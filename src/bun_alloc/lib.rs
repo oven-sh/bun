@@ -820,9 +820,9 @@ pub fn secure_zero(bytes: &mut [u8]) {
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
-/// As [`secure_zero`], for room of which it is not known how much has been written.
+/// [`secure_zero`] for memory that can be uninitialized.
 #[inline]
-pub fn secure_zero_uninit<T>(room: &mut [core::mem::MaybeUninit<T>]) {
+pub fn secure_zero_uninit<T>(room: &mut [MaybeUninit<T>]) {
     // A `memset` of nothing is slow at an address that is not mapped.
     if room.is_empty() {
         return;

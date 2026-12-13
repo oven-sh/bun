@@ -1,5 +1,7 @@
 use bun_core::String as BunString;
-use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper, StringOrJsBytes};
+use bun_jsc::bindgen::{
+    self, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, StringOrJsBytes,
+};
 use bun_jsc::uuid::{self, UUID, UUID5, UUID7};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::SubtleCrypto;
@@ -16,7 +18,7 @@ impl Crypto {
         this: JsWrapper<'a, Self>,
         heap: &JsHeap<'a>,
     ) -> JsWrapper<'a, SubtleCrypto> {
-        this.realm(heap).create_subtle_crypto()
+        SubtleCrypto.into_js(this.realm(heap))
     }
 
     pub(crate) fn get_random_values<'a>(

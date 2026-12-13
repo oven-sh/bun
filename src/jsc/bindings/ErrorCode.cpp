@@ -879,7 +879,7 @@ static void appendOutOfRangeReceived(JSC::JSGlobalObject* globalObject, MessageB
     JSValueToStringSafe(globalObject, builder, input);
 }
 
-extern "C" BunString Bun__ErrorCode__describeOutOfRange(JSC::JSGlobalObject* globalObject, EncodedJSValue value)
+extern "C" BunString Bun__ErrorCode__inspectForOutOfRange(JSC::JSGlobalObject* globalObject, EncodedJSValue value)
 {
     auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     MessageBuilder builder;
@@ -1144,25 +1144,6 @@ JSC::EncodedJSValue INVALID_ARG_TYPE(JSC::ThrowScope& throwScope, JSC::JSGlobalO
     auto message = Message::ERR_INVALID_ARG_TYPE(throwScope, globalObject, arg_name, JSC::ArgList(types), val_actual_value);
     RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
     throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_ARG_TYPE, message));
-    throwScope.release();
-    return {};
-}
-
-JSC::EncodedJSValue INVALID_ARG_TYPE_INSTANCE(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::ASCIILiteral arg_name, WTF::ASCIILiteral expected_type, WTF::ASCIILiteral expected_instance_types, JSC::JSValue val_actual_value)
-{
-    JSC::VM& vm = globalObject->vm();
-    MessageBuilder builder;
-    builder.append("The \""_s);
-    builder.append(arg_name);
-    builder.append("\" argument must be of type "_s);
-    builder.append(expected_type);
-    builder.append(" or an instance of "_s);
-    builder.append(expected_instance_types);
-    builder.append(". Received "_s);
-    determineSpecificType(vm, globalObject, builder, val_actual_value);
-    RELEASE_RETURN_IF_EXCEPTION(throwScope, {});
-
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_ARG_TYPE, builder));
     throwScope.release();
     return {};
 }
@@ -1449,33 +1430,6 @@ JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobal
     return {};
 }
 
-JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, WTF::ASCIILiteral name, WTF::ASCIILiteral reason, JSC::JSValue value, const std::span<const int32_t> oneOf)
-{
-    MessageBuilder builder;
-    builder.append("The "_s);
-    if (WTF::find(name.span(), '.') != WTF::notFound) {
-        builder.append("property '"_s);
-    } else {
-        builder.append("argument '"_s);
-    }
-    builder.append(name);
-    builder.append("' "_s);
-    builder.append(reason);
-
-    bool first = true;
-    for (int32_t oneOfStr : oneOf) {
-        if (!first) {
-            builder.append(", "_s);
-        }
-        first = false;
-        builder.append(oneOfStr);
-    }
-
-    throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_INVALID_ARG_VALUE, builder));
-    throwScope.release();
-    return {};
-}
-
 JSC::EncodedJSValue INVALID_ARG_VALUE(JSC::ThrowScope& throwScope, JSC::JSGlobalObject* globalObject, const WTF::String& name, JSC::JSValue value, const WTF::String& reason)
 {
     MessageBuilder builder;
@@ -1505,17 +1459,6 @@ JSC::EncodedJSValue UNKNOWN_ENCODING(JSC::ThrowScope& throwScope, JSC::JSGlobalO
     message.append("Unknown encoding: "_s, encoding);
     throwScope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_UNKNOWN_ENCODING, message));
     throwScope.release();
-    return {};
-}
-
-JSC::EncodedJSValue UNKNOWN_ENCODING(JSC::ThrowScope& scope, JSGlobalObject* globalObject, JSValue encodingValue)
-{
-    MessageBuilder builder;
-    builder.append("Unknown encoding: "_s);
-    JSValueToStringSafe(globalObject, builder, encodingValue);
-    RELEASE_RETURN_IF_EXCEPTION(scope, {});
-    scope.throwException(globalObject, createError(globalObject, ErrorCode::ERR_UNKNOWN_ENCODING, builder));
-    scope.release();
     return {};
 }
 

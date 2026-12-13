@@ -3,18 +3,27 @@ import * as b from "../../../codegen/bindgen-lib.ts";
 const js = { capability: "js", throws: true } as const;
 const method = { enumerable: false, invalidThis: "throwAsNode", ...js } as const;
 /** The message names the base class for what is no key, and the subclass for a key of another kind. */
-const getter = { invalidThis: "accept", capability: "heap", throws: true } as const;
+const accessor = { invalidThis: "accept", capability: "heap", throws: true } as const;
+/** https://github.com/nodejs/node/blob/95b0f9d448832eeb75586c89fab0777a1a4b0610/lib/internal/crypto/keys.js#L146 */
 const subclass = { configurable: true, inheritsToStringTag: true } as const;
-const construct = { args: { handle: b.any }, rustName: "from_handle", ...js } as const;
+const construct = { args: { handle: b.any }, rustName: "reject_handle", ...js } as const;
 const exportAs = (rustName: string) =>
   ({ args: { options: b.any }, returns: b.any.returning("string", "object"), rustName, ...method }) as const;
 
 export const KeyObjectType = b.enumeration(["public", "private", "secret"]);
-/** In the order of `bun_crypto::key::Algorithm`. */
-export const AsymmetricKeyType = b.enumeration(
-  "rsa dsa dh ec ed25519 x25519 ml-dsa-44 ml-dsa-65 ml-dsa-87 ml-kem-768 ml-kem-1024".split(" "),
-  { spellings: true },
-);
+export const AsymmetricKeyType = b.enumeration([
+  "rsa",
+  "dsa",
+  "dh",
+  "ec",
+  "ed25519",
+  "x25519",
+  "ml-dsa-44",
+  "ml-dsa-65",
+  "ml-dsa-87",
+  "ml-kem-768",
+  "ml-kem-1024",
+]);
 
 const toJS = { toJS: true } as const;
 export const RsaKeyDetails = b.dictionary({ modulusLength: b.u32, publicExponent: b.any }, toJS);
@@ -30,6 +39,7 @@ export const KeyObject = b.class({
   construct: { args: { type: b.any, handle: b.any }, ...js },
   static: { from: { args: { key: b.any }, returns: b.self, enumerable: false, ...js } },
   proto: {
+    /** The argument is checked first: https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/lib/internal/crypto/keys.js#L225-L228 */
     equals: { args: { otherKeyObject: b.any }, returns: b.bool, ...method, invalidThis: "accept" },
     type: { getter: KeyObjectType, invalidThis: "throwAsNode" },
     toCryptoKey: { args: { algorithm: b.any, extractable: b.any, keyUsages: b.any }, returns: b.object, ...method },
@@ -43,7 +53,7 @@ export const SecretKeyObject = b.class({
   construct,
   proto: {
     export: { ...exportAs("export_secret"), invalidThis: "accept" },
-    symmetricKeySize: { getter: b.u32, ...getter },
+    symmetricKeySize: { getter: b.u32, ...accessor },
   },
 });
 
@@ -53,8 +63,8 @@ export const AsymmetricKeyObject = b.class({
   ...subclass,
   construct: { args: { type: b.any, handle: b.any }, length: 0, rustName: "constructor", ...js },
   proto: {
-    asymmetricKeyType: { getter: AsymmetricKeyType.optional, ...getter },
-    asymmetricKeyDetails: { getter: b.any, ...getter },
+    asymmetricKeyType: { getter: AsymmetricKeyType.optional, ...accessor },
+    asymmetricKeyDetails: { getter: b.any, ...accessor },
   },
 });
 

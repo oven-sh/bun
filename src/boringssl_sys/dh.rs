@@ -5,7 +5,7 @@ use core::ptr::{NonNull, null_mut};
 
 use bun_core::SensitiveBytes;
 
-use crate::{BIGNUM, BigNum, output};
+use crate::{BIGNUM, OwnedBignum, output};
 
 pub const DH_CHECK_PUBKEY_TOO_SMALL: c_int = 0x1;
 pub const DH_CHECK_PUBKEY_TOO_LARGE: c_int = 0x2;
@@ -16,17 +16,24 @@ bun_opaque::opaque_handle! {
 }
 
 bun_opaque::owned_handle! {
-    /// It has a prime and a generator once it leaves this module.
+    /// It has a prime and a generator once it leaves this crate.
     pub OwnedDh(DH) => DH_free;
 }
-
-type Taken = Option<NonNull<BIGNUM>>;
 
 unsafe extern "C" {
     safe fn DH_new() -> Option<OwnedDh>;
     fn DH_free(dh: *mut DH);
-    fn DH_set0_pqg(dh: &DH, p: Taken, q: Taken, g: Taken) -> c_int;
-    fn DH_set0_key(dh: &DH, pub_key: Taken, priv_key: Taken) -> c_int;
+    fn DH_set0_pqg(
+        dh: &DH,
+        p: Option<NonNull<BIGNUM>>,
+        q: Option<NonNull<BIGNUM>>,
+        g: Option<NonNull<BIGNUM>>,
+    ) -> c_int;
+    fn DH_set0_key(
+        dh: &DH,
+        pub_key: Option<NonNull<BIGNUM>>,
+        priv_key: Option<NonNull<BIGNUM>>,
+    ) -> c_int;
     safe fn DH_get0_p(dh: &DH) -> &BIGNUM;
     safe fn DH_get0_g(dh: &DH) -> &BIGNUM;
     safe fn DH_get0_pub_key(dh: &DH) -> Option<&BIGNUM>;
@@ -44,10 +51,10 @@ unsafe extern "C" {
 }
 
 impl OwnedDh {
-    pub fn new(p: BigNum, g: BigNum) -> Option<Self> {
+    pub fn new(p: OwnedBignum, g: OwnedBignum) -> Option<Self> {
         let dh = DH_new()?;
         // SAFETY: nothing else has `dh`, which takes them over.
-        let ok = BigNum::give([p, g], |[p, g]| unsafe {
+        let ok = OwnedBignum::hand_over_all([p, g], |[p, g]| unsafe {
             DH_set0_pqg(&dh, Some(p), None, Some(g))
         });
         ok.then_some(dh)
@@ -66,14 +73,14 @@ impl OwnedDh {
         unsafe { DH_generate_key(self) == 1 }
     }
 
-    pub fn set_public_key(&mut self, key: BigNum) -> bool {
+    pub fn set_public_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: nothing borrows the key that it replaces, and it takes this one over.
-        BigNum::give([key], |[key]| unsafe { DH_set0_key(self, Some(key), None) })
+        OwnedBignum::hand_over_all([key], |[key]| unsafe { DH_set0_key(self, Some(key), None) })
     }
 
-    pub fn set_private_key(&mut self, key: BigNum) -> bool {
+    pub fn set_private_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: as in `set_public_key`.
-        BigNum::give([key], |[key]| unsafe { DH_set0_key(self, None, Some(key)) })
+        OwnedBignum::hand_over_all([key], |[key]| unsafe { DH_set0_key(self, None, Some(key)) })
     }
 }
 

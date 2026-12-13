@@ -234,6 +234,7 @@ impl<'a> JsHeap<'a> {
             fill(characters.unfilled());
             assert!(characters.len() == length);
         };
+        // The engine shares the strings of no and of one character.
         if length < 2 {
             let mut room = [core::mem::MaybeUninit::new(0)];
             fill(&mut room[..length]);
@@ -278,7 +279,7 @@ impl<'a> JsHeap<'a> {
 
     /// At most [`JSString::MAX_LENGTH`] characters. `None` when they cannot be allocated.
     #[inline]
-    pub(crate) fn try_copy_latin1(&self, latin1: &[u8]) -> Option<JsLocal<'a, JSString>> {
+    fn try_copy_latin1(&self, latin1: &[u8]) -> Option<JsLocal<'a, JSString>> {
         let global = self.global_object();
         Some(JsLocal::from_raw(match *latin1 {
             [] => JSValue::js_empty_string(global),
@@ -411,7 +412,7 @@ impl<'a> JsHeap<'a> {
         JsLocal::from_js_result(JSValue::create_buffer_from_box(self.global_object(), bytes))
     }
 
-    /// As [`create_buffer_from_box`](Self::create_buffer_from_box), with the capacity to spare.
+    /// A `Buffer` that takes over the allocation of `bytes`, spare capacity included.
     #[inline]
     pub fn create_buffer_from_vec(&self, bytes: Vec<u8>) -> Result<'a, JsLocal<'a, BufferSource>> {
         JsLocal::from_js_result(JSValue::create_buffer(self.global_object(), bytes))
@@ -962,6 +963,12 @@ impl<'a> JsLocal<'a> {
     pub fn as_callable(self) -> Option<JsLocal<'a, Callable>> {
         self.0.is_callable().then(|| JsLocal::from_raw(self.0))
     }
+
+    /// `typeof value === "object" && value !== null`
+    #[inline]
+    pub fn as_non_callable_object(self) -> Option<JsLocal<'a, JSObject>> {
+        self.downcast().filter(|_| !self.0.is_callable())
+    }
 }
 
 impl<'a> JsLocal<'a, JSObject> {
@@ -1072,7 +1079,7 @@ impl<'a> JsLocal<'a, JSString> {
         cell.view(heap.global_object()).map_err(Error::pending)
     }
 
-    /// What `find` has under this name, in a table whose names are ASCII and have fewer than 64 characters.
+    /// `find` of the first 64 characters. It must only find ASCII that is shorter than that.
     #[inline]
     pub fn look_up<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
         const LONGER_THAN_ANY: usize = 64;
@@ -1080,7 +1087,7 @@ impl<'a> JsLocal<'a, JSString> {
         let name = match self.flat_latin1() {
             Some(name) => name.characters(),
             None => {
-                copy = self.start_as_utf8(heap, LONGER_THAN_ANY)?;
+                copy = self.utf8_prefix(heap, LONGER_THAN_ANY)?;
                 &copy
             }
         };
@@ -1090,7 +1097,7 @@ impl<'a> JsLocal<'a, JSString> {
     }
 
     #[cold]
-    fn start_as_utf8(self, heap: &JsHeap<'a>, units: usize) -> Result<'a, Vec<u8>> {
+    fn utf8_prefix(self, heap: &JsHeap<'a>, units: usize) -> Result<'a, Vec<u8>> {
         let text = self.view(heap)?;
         Ok(text.to_encoded_slice().trunc(units).to_utf8().to_vec())
     }

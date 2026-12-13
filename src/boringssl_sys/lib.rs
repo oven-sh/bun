@@ -1,24 +1,33 @@
 #![feature(core_io_borrowed_buf)]
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 #![warn(unused_must_use)]
+mod asn1;
 mod bio;
 mod bn;
 pub mod boringssl;
 mod cipher;
 mod dh;
 mod digest;
+mod dsa;
 mod ec;
 mod err;
 mod output;
 mod pkey;
 mod rsa;
 mod x509;
-pub use {
-    bio::*, bn::*, boringssl::*, cipher::*, dh::*, digest::*, ec::*, err::*, pkey::*, rsa::*,
-    x509::*,
-};
-
-use core::ptr::{NonNull, null, null_mut};
+pub use asn1::*;
+pub use bio::*;
+pub use bn::*;
+pub use boringssl::*;
+pub use cipher::*;
+pub use dh::*;
+pub use digest::*;
+pub use dsa::*;
+pub use ec::*;
+pub use err::*;
+pub use pkey::*;
+pub use rsa::*;
+pub use x509::*;
 
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
@@ -47,75 +56,13 @@ pub fn rand_bytes_buf(mut buf: BorrowedCursor<'_, u8>) {
     }
 }
 
-/// Formats `packed_error` into `buf` via `ERR_error_string_n`, cut short to fit.
-pub fn error_string(packed_error: u32, buf: &mut [u8]) -> &[u8] {
-    // SAFETY: BoringSSL writes at most `buf.len()` bytes.
-    unsafe { boringssl::ERR_error_string_n(packed_error, buf.as_mut_ptr().cast(), buf.len()) };
-    bun_core::slice_to_nul(buf)
-}
-
-/// Fills `out` via `PKCS5_PBKDF2_HMAC`.
-pub fn pbkdf2_hmac(
-    password: &[u8],
-    salt: &[u8],
-    iterations: u32,
-    digest: &EVP_MD,
-    out: &mut [u8],
-) -> bool {
-    let mut out = bun_core::vec::BorrowedBuf::from(out);
-    digest.pbkdf2(password, salt, iterations, out.unfilled())
-}
-
-/// Encrypts each block on its own, for a mode of operation that BoringSSL does not have.
-pub struct Aes(NonNull<boringssl::EVP_CIPHER_CTX>);
-
-// SAFETY: it is the only owner of the context, which is tied to no thread.
-unsafe impl Send for Aes {}
-
-impl Aes {
-    /// `None` unless `key` has 16, 24 or 32 bytes, and there is memory.
-    pub fn new(key: &[u8]) -> Option<Self> {
-        let cipher = match key.len() {
-            16 => boringssl::EVP_aes_128_ecb(),
-            24 => boringssl::EVP_aes_192_ecb(),
-            32 => boringssl::EVP_aes_256_ecb(),
-            _ => return None,
-        };
-        let this = NonNull::new(boringssl::EVP_CIPHER_CTX_new()).map(Self);
-        // SAFETY: `key` is as long as `cipher` takes it, which has no IV.
-        let this = this.filter(|it| unsafe {
-            boringssl::EVP_EncryptInit_ex(it.0.as_ptr(), cipher, null_mut(), key.as_ptr(), null())
-                == 1
-        });
-        if this.is_none() {
-            boringssl::ERR_clear_error();
-        }
-        this
+/// For a function that takes over what `owner` owns if it returns 1.
+fn hand_over<T>(owner: T, take: impl FnOnce(&T) -> core::ffi::c_int) -> bool {
+    let ok = take(&owner) == 1;
+    if ok {
+        let _ = core::mem::ManuallyDrop::new(owner);
     }
-
-    /// Panics if `out` is shorter than `blocks`.
-    pub fn encrypt(&mut self, blocks: &[[u8; 16]], out: &mut [[u8; 16]]) {
-        let (blocks, out, mut written) = (blocks.as_flattened(), out.as_flattened_mut(), 0);
-        // SAFETY: `new` initialized the context, and each pointer is valid for the length next to it.
-        unsafe {
-            boringssl::EVP_EncryptUpdate_ex(
-                self.0.as_ptr(),
-                out.as_mut_ptr(),
-                &mut written,
-                out.len(),
-                blocks.as_ptr(),
-                blocks.len(),
-            );
-        }
-        assert_eq!(written, blocks.len());
-    }
-}
-
-impl Drop for Aes {
-    fn drop(&mut self) {
-        // SAFETY: nothing else has the pointer.
-        unsafe { boringssl::EVP_CIPHER_CTX_free(self.0.as_ptr()) }
-    }
+    ok
 }
 
 /// Constant-time byte-slice equality via BoringSSL `CRYPTO_memcmp`.

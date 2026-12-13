@@ -723,25 +723,12 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsKeyObject = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSKeyObject>();
-    const bool expectedIsKeyObject = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSKeyObject>();
-    if (actualIsKeyObject || expectedIsKeyObject) {
-        if (!actualIsKeyObject || !expectedIsKeyObject)
-            return false;
-        if (!uncheckedDowncast<Bun::Bindgen::Generated::JSKeyObject>(actual.asCell())->isSameKeyAs(expected))
-            return false;
-        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
-    }
-
-    const bool actualIsCryptoKey = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSCryptoKey>();
-    const bool expectedIsCryptoKey = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSCryptoKey>();
-    if (actualIsCryptoKey || expectedIsCryptoKey) {
-        if (!actualIsCryptoKey || !expectedIsCryptoKey)
-            return false;
-        if (!uncheckedDowncast<Bun::Bindgen::Generated::JSCryptoKey>(actual.asCell())->isSameKeyAs(expected))
-            return false;
-        return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
-    }
+    if (auto* key = dynamicDowncast<Bun::Bindgen::Generated::JSKeyObject>(actual))
+        return key->isSameKeyAs(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+    if (auto* key = dynamicDowncast<Bun::Bindgen::Generated::JSCryptoKey>(actual))
+        return key->isSameKeyAs(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+    if (expected.inherits<Bun::Bindgen::Generated::JSKeyObject>() || expected.inherits<Bun::Bindgen::Generated::JSCryptoKey>())
+        return false;
 
     const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
     const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();

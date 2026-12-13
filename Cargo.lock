@@ -524,7 +524,6 @@ dependencies = [
 name = "bun_crypto"
 version = "0.0.0"
 dependencies = [
- "bitflags",
  "bun_alloc",
  "bun_base64",
  "bun_boringssl_sys",
@@ -532,6 +531,9 @@ dependencies = [
  "bun_ptr",
  "bun_simdutf_sys",
  "bun_sort",
+ "enumset",
+ "strum",
+ "thiserror",
 ]
 
 [[package]]

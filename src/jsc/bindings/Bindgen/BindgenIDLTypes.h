@@ -107,8 +107,6 @@ struct IDLNativePromiseContext : WebCore::IDLType<void*> {};
 template<typename T>
 struct IDLStackOnlyDictionary : WebCore::IDLType<T> {
     using SequenceStorageType = void;
-    using ParameterType = const T&;
-    using NullableParameterType = const T&;
 };
 
 // A generated union: a struct with a tag and a member for each alternative, so that the chosen one is converted where it stays. A large one is a std::optional, made when chosen.

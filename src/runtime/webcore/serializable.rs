@@ -30,9 +30,9 @@ impl Shared for SharedBlockList {
     }
 }
 
-struct SharedKey(Key);
+struct SharedKeyObject(Key);
 
-impl Shared for SharedKey {
+impl Shared for SharedKeyObject {
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         KeyObject::create(heap, self.0.clone())
             .as_value()
@@ -59,7 +59,7 @@ fn __bun_share_with_clones(value: JSValue) -> Option<Box<dyn Shared>> {
         return Some(Box::new(SharedBlockList(list)));
     }
     if let Some(object) = js_KeyObject::from_js(&value) {
-        return Some(Box::new(SharedKey(object.key().clone())));
+        return Some(Box::new(SharedKeyObject(object.key().clone())));
     }
     let histogram = js_Histogram::from_js(&value)?;
     Some(Box::new(histogram::Shared::new(&histogram, value)))
@@ -98,13 +98,13 @@ fn __bun_create_key_object(heap: &JsHeap<'_>, key: Key) -> JSValue {
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_x509_of_certificate(value: JSValue) -> Option<OwnedX509> {
+fn __bun_x509_of_x509_certificate(value: JSValue) -> Option<OwnedX509> {
     Some(OwnedX509::retain(
         js_X509Certificate::from_js(&value)?.x509(),
     ))
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_create_certificate(heap: &JsHeap<'_>, certificate: OwnedX509) -> JSValue {
-    X509Certificate::create(heap, certificate).to_js()
+fn __bun_create_x509_certificate(heap: &JsHeap<'_>, x509: OwnedX509) -> JSValue {
+    X509Certificate::create(heap, x509).to_js()
 }

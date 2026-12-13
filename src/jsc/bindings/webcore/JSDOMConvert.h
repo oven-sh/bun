@@ -36,5 +36,3 @@
 #include "JSDOMConvertOptional.h"
 #include "JSDOMConvertSequences.h"
 #include "JSDOMConvertStrings.h"
-
-#include "JSBuffer.h"

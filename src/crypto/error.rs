@@ -1,84 +1,87 @@
-//! What BoringSSL has to say about a failure.
+//! An error for each operation, because each is reported to JavaScript in its own way.
 
-use core::ffi::c_int;
+use bun_alloc::AllocError;
 
-use bun_boringssl_sys::*;
+use crate::ErrorQueue;
 
-/// The error queue of a thread, to be reported on any.
-#[derive(Default)]
-pub struct Errors {
-    /// 0 if there is none.
-    reported: u32,
-    /// The oldest is first.
-    others: Vec<u32>,
+#[derive(Debug, thiserror::Error)]
+#[error("{fallback}")]
+pub struct LibraryError {
+    pub queue: ErrorQueue,
+    /// The message if the queue has no error to report.
+    pub fallback: &'static str,
 }
 
-pub struct Origin {
-    pub library: &'static [u8],
-    pub function: &'static [u8],
-    pub reason: Vec<u8>,
-    /// `ERR_OSSL_…`
-    pub code: Vec<u8>,
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum DhPublicKeyError {
+    #[error("Supplied key is too small")]
+    TooSmall,
+    #[error("Supplied key is too large")]
+    TooLarge,
+    #[error("Supplied key is invalid")]
+    Invalid,
+    #[error("Unspecified validation error")]
+    CheckFailed,
 }
 
-/// By `ERR_LIB_*`.
-const LIBRARIES: [&str; 35] = [
-    "", "", "SYS_", "BN_", "RSA_", "DH_", "EVP_", "BUF_", "OBJ_", "PEM_", "DSA_", "X509_", "ASN1_",
-    "CONF_", "CRYPTO_", "EC_", "SSL_", "BIO_", "PKCS7_", "", "X509V3_", "RAND_", "ENGINE_",
-    "OCSP_", "UI_", "COMP_", "ECDSA_", "ECDH_", "HMAC_", "", "", "", "", "CMS_", "USER_",
-];
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum JwkExportError {
+    #[error("Unsupported JWK Key Type.")]
+    UnsupportedKeyType,
+    #[error("Unsupported JWK EC curve: {}.", .0.escape_ascii())]
+    UnsupportedCurve(&'static [u8]),
+    #[error("Failed to export JWK")]
+    Failed,
+}
 
-impl Errors {
-    /// Empties the queue. The oldest error is the one to report.
-    pub fn take() -> Self {
-        Self::take_with(ERR_get_error())
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum ParseKeyError {
+    #[error("Passphrase required for encrypted key")]
+    NeedsPassphrase,
+    #[error(transparent)]
+    Library(#[from] LibraryError),
+    #[error(transparent)]
+    Alloc(#[from] AllocError),
+}
 
-    /// Empties the queue.
-    pub fn take_with(reported: u32) -> Self {
-        let next = || Some(ERR_get_error()).filter(|&error| error != 0);
-        Self {
-            reported,
-            others: core::iter::from_fn(next).collect(),
-        }
-    }
+#[derive(Debug, thiserror::Error)]
+pub enum ParseCertificatesError {
+    #[error("Failed to parse certificate")]
+    Library(ErrorQueue),
+    #[error(transparent)]
+    Alloc(#[from] AllocError),
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.reported == 0 && self.others.is_empty()
-    }
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum RawExportError {
+    #[error("The selected key encoding is incompatible with the key type")]
+    Incompatible,
+    #[error("{0}")]
+    Failed(&'static str),
+}
 
-    pub(crate) fn is(&self, library: c_int, reason: c_int) -> bool {
-        self.reported == ERR_PACK(library, reason)
-    }
+/// The error queue of the thread tells why.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+pub enum SignatureError {
+    #[error("Failed to initialize signing context")]
+    InitializeSigning,
+    #[error("Failed to initialize verification context")]
+    InitializeVerification,
+    #[error("Failed to set signature message digest")]
+    SetDigest,
+    #[error("Failed to set RSA padding")]
+    SetPadding,
+    #[error("Failed to create signature")]
+    Sign,
+}
 
-    pub fn message(&self) -> Option<Vec<u8>> {
-        (self.reported != 0).then(|| error_string(self.reported, &mut [0; 128]).to_vec())
-    }
+/// Whatever the reason, so that no host is checked against a part of the names.
+#[derive(Debug, Clone, Copy, thiserror::Error)]
+#[error("Failed to format subject alternative name")]
+pub struct Unprintable;
 
-    /// The newest is first.
-    pub fn stack(&self) -> impl ExactSizeIterator<Item = Vec<u8>> {
-        let others = self.others.iter().rev();
-        others.map(|&error| error_string(error, &mut [0; 256]).to_vec())
-    }
-
-    pub fn origin(&self) -> Option<Origin> {
-        let error = match self.reported {
-            0 => *self.others.first()?,
-            reported => reported,
-        };
-        let (library, reason) = (ERR_GET_LIB(error), reason_error_string(error));
-        let prefix = if library == ERR_LIB_SSL { "" } else { "OSSL_" };
-        let name = LIBRARIES.get(library as usize).copied().unwrap_or_default();
-        let mut code = [b"ERR_", prefix.as_bytes(), name.as_bytes()].concat();
-        code.extend(reason.iter().map(|&byte| match byte {
-            b' ' => b'_',
-            byte => byte.to_ascii_uppercase(),
-        }));
-        Some(Origin {
-            library: ERR_lib_error_string(error).to_cstr().to_bytes(),
-            function: ERR_func_error_string(error).to_cstr().to_bytes(),
-            reason,
-            code,
-        })
+impl From<AllocError> for Unprintable {
+    fn from(_: AllocError) -> Self {
+        Self
     }
 }

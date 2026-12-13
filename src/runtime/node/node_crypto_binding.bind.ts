@@ -1,7 +1,7 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 import { randomIntCallbackCell } from "../../codegen/builtins/host/native-cells.ts";
 import * as table from "../../codegen/builtins/lib.ts";
-import { KeyObject } from "./crypto/KeyObject.bind.ts";
+import { KeyObject } from "./crypto/key_object.bind.ts";
 
 export default b.module({ rustPath: "crate::node::crypto" });
 
@@ -9,6 +9,7 @@ const INT32_MAX = 2 ** 31 - 1;
 const UINT32_MAX = 2 ** 32 - 1;
 
 const js = { capability: "js", throws: true } as const;
+const heap = { capability: "heap", throws: true } as const;
 /** The bytes of the view are written once the operation has ended, and then the callback is called. */
 const fillsLater = {
   buf: [...table.retainedByNativeCode, table.writesContents()],
@@ -32,9 +33,11 @@ const stringOrBufferNames = ["string", "ArrayBuffer", "Buffer", "TypedArray", "D
 const passwordAndSaltNames = { password: stringOrBufferNames, salt: stringOrBufferNames };
 const stringOrBuffer = b.bytes({ from: ["string", "buffer"], held: "handle" });
 /** For a job: the body copies the bytes once nothing more can run JavaScript. */
-const stringOrBufferHandle = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
-const passwordAndSaltHandles = { password: stringOrBufferHandle, salt: stringOrBufferHandle };
+const stringOrBufferAsIs = b.bytes({ from: ["string", "buffer"], string: "asIs", held: "handle" });
+const passwordAndSaltAsIs = { password: stringOrBufferAsIs, salt: stringOrBufferAsIs };
 const bufferNames = ["ArrayBuffer", "ArrayBufferView"];
+/** Setting the properties of an error from BoringSSL can run a setter. */
+const derivesSync = { returns: b.bufferSource, ...js } as const;
 const keylen = b.u32.validateInteger(0, INT32_MAX);
 
 const pbkdf2Parameters = {
@@ -84,119 +87,120 @@ const argon2Parameters = {
 };
 
 /** The body checks the arguments, in the order and with the messages of Node. */
-const anyArguments = (...names: string[]) => Object.fromEntries(names.map(name => [name, b.any]));
-const snakeCase = (name: string) => name.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase());
-const inModule = (module: string, functions: Record<string, object>) =>
-  Object.fromEntries(
-    Object.entries(functions).map(([name, options]) => [
-      name,
-      { rustPath: `crate::node::crypto::${module}::${snakeCase(name)}`, ...options },
-    ]),
-  );
-const taking = (names: string[], returns?: b.Type) => ({ args: anyArguments(...names), returns, ...js }) as const;
-const method = (names: string[], returns?: b.Type, length = names.length) =>
-  ({ ...taking(names, returns), length, invalidThis: "throwAsNode" }) as const;
-const chainable = (length: number) =>
-  ({ ...method(["key", "encoding"], b.self, length), passThis: true, answersThis: true }) as const;
-const heap = { capability: "heap", throws: true } as const;
+const unchecked = (...names: string[]) => Object.fromEntries(names.map(name => [name, b.any]));
+const fn = (args: Record<string, b.Type>, returns?: b.Type) => ({ args, returns, ...js }) as const;
+const method = (args: Record<string, b.Type>, returns?: b.Type, length = Object.keys(args).length) =>
+  ({ ...fn(args, returns), length, invalidThis: "throwAsNode" }) as const;
 const heapMethod = { ...heap, invalidThis: "throwAsNode" } as const;
 const shape = { jsType: "JSC::ObjectType", configurable: true, estimatedSize: true } as const;
 const encoded = b.any.returning("string", "Buffer");
-const isFromStream = b.bool.default(false);
-const update = (returns: b.Type, length: number) =>
-  ({ ...method([], returns, length), args: { data: b.any, encoding: b.any, isFromStream } }) as const;
+
+/** Node's `_transform()` and `_flush()` go to the handle, past the checks of `update()` and `digest()`. */
+export const CalledBy = b.enumeration(["method", "stream"]);
+const calledBy = CalledBy.default("method");
+const updateArguments = { ...unchecked("data", "encoding"), calledBy };
 
 export const Hash = b.class({
   rustPath: "crate::node::crypto::hash::Hash",
   ...shape,
-  construct: taking(["algorithm", "options"]),
+  construct: fn(unchecked("algorithm", "options")),
   proto: {
-    update: update(b.bool, 1),
-    digest: { ...method([], encoded, 1), args: { encoding: b.any, isFromStream } },
+    update: method(updateArguments, b.bool, 1),
+    digest: method({ encoding: b.any, calledBy }, encoded, 1),
   },
 });
 
 export const Hmac = b.class({
   rustPath: "crate::node::crypto::hash::Hmac",
   ...shape,
-  construct: taking(["algorithm", "key", "options"]),
-  proto: { update: update(b.bool, 1), digest: method(["encoding"], encoded) },
+  construct: fn(unchecked("algorithm", "key", "options")),
+  proto: { update: method(updateArguments, b.bool, 1), digest: method(unchecked("encoding"), encoded) },
 });
+
+const signBase = { rustTarget: "crate::node::crypto::sign::SignBase", ...shape } as const;
 
 export const Sign = b.class({
   rustPath: "crate::node::crypto::sign::Sign",
-  ...shape,
-  construct: taking(["algorithm"]),
-  proto: { update: method(["data", "encoding"]), sign: method(["key", "encoding"], encoded) },
+  ...signBase,
+  construct: { ...fn(unchecked("algorithm")), rustName: "construct_sign" },
+  proto: { update: method(unchecked("data", "encoding")), sign: method(unchecked("key", "encoding"), encoded) },
 });
 
 export const Verify = b.class({
   rustPath: "crate::node::crypto::sign::Verify",
-  ...shape,
-  construct: taking(["algorithm"]),
-  proto: { update: method(["data", "encoding"]), verify: method(["key", "signature", "encoding"], b.bool) },
+  ...signBase,
+  construct: { ...fn(unchecked("algorithm")), rustName: "construct_verify" },
+  proto: {
+    update: method(unchecked("data", "encoding")),
+    verify: method(unchecked("key", "signature", "encoding"), b.bool),
+  },
 });
+
+export const CipherKind = b.enumeration(["cipher", "decipher"]);
 
 export const Cipher = b.class({
   rustPath: "crate::node::crypto::cipher::Cipher",
   ...shape,
-  construct: { args: { isDecipher: b.bool, ...anyArguments("cipher", "key", "iv", "options") }, ...js },
+  construct: fn({ kind: CipherKind, ...unchecked("cipher", "key", "iv", "options") }),
   proto: {
-    update: update(b.bufferSource, 2),
-    final: method([], b.bufferSource),
+    update: method(updateArguments, b.bufferSource, 2),
+    final: method({}, b.bufferSource),
     setAutoPadding: { args: { padding: b.bool.loose }, ...heapMethod },
     getAuthTag: { returns: b.bufferSource, ...heapMethod },
-    setAuthTag: method(["tag", "encoding"], undefined, 1),
-    setAAD: { ...method(["aad", "options"]), rustName: "set_aad" },
+    setAuthTag: method(unchecked("tag", "encoding"), undefined, 1),
+    setAAD: { ...method(unchecked("aad", "options")), rustName: "set_aad" },
   },
 });
 
-const exchange = {
-  rustTarget: "crate::node::crypto::diffie_hellman::Exchange",
+const keySetter = (length: number) =>
+  ({ ...method(unchecked("key", "encoding"), b.self, length), passThis: true, answersThis: true }) as const;
+const computeSecretArguments = unchecked("key", "inputEncoding", "outputEncoding");
+const diffieHellmanBase = {
+  rustTarget: "crate::node::crypto::diffie_hellman::DiffieHellmanBase",
   ...shape,
   own: { verifyError: { getter: b.i32, invalidThis: "throwAsNode", configurable: true } },
 } as const;
-const exchangeMethods = {
-  generateKeys: method(["encoding"], encoded, 0),
-  computeSecret: method(["key", "inputEncoding", "outputEncoding"], encoded, 1),
-  getPrime: method(["encoding"], encoded, 0),
-  getGenerator: method(["encoding"], encoded, 0),
-  getPublicKey: method(["encoding"], encoded, 0),
-  getPrivateKey: method(["encoding"], encoded, 0),
+const diffieHellmanBaseMethods = {
+  generateKeys: method(unchecked("encoding"), encoded, 0),
+  computeSecret: method(computeSecretArguments, encoded, 1),
+  getPrime: method(unchecked("encoding"), encoded, 0),
+  getGenerator: method(unchecked("encoding"), encoded, 0),
+  getPublicKey: method(unchecked("encoding"), encoded, 0),
+  getPrivateKey: method(unchecked("encoding"), encoded, 0),
 };
-const primeAndGenerator = ["sizeOrKey", "keyEncoding", "generator", "generatorEncoding"];
+const primeAndGenerator = unchecked("sizeOrKey", "keyEncoding", "generator", "generatorEncoding");
 
 export const DiffieHellman = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::DiffieHellman",
-  ...exchange,
-  construct: { ...taking(primeAndGenerator), length: 2 },
-  call: taking(primeAndGenerator, b.self),
-  proto: { ...exchangeMethods, setPublicKey: chainable(1), setPrivateKey: chainable(1) },
+  ...diffieHellmanBase,
+  construct: { ...fn(primeAndGenerator), length: 2 },
+  call: fn(primeAndGenerator, b.self),
+  proto: { ...diffieHellmanBaseMethods, setPublicKey: keySetter(1), setPrivateKey: keySetter(1) },
 });
 
 export const DiffieHellmanGroup = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::DiffieHellmanGroup",
-  ...exchange,
-  construct: { ...taking(["name"]), rustName: "construct_group" },
-  call: { ...taking(["name"], b.self), rustName: "call_group" },
-  proto: exchangeMethods,
+  ...diffieHellmanBase,
+  construct: { ...fn(unchecked("name")), rustName: "construct_group" },
+  call: { ...fn(unchecked("name"), b.self), rustName: "call_group" },
+  proto: diffieHellmanBaseMethods,
 });
 
 export const ECDH = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::ECDH",
   ...shape,
-  construct: { ...taking(["curve"]), length: 2 },
-  call: taking(["curve"], b.self),
+  construct: { ...fn(unchecked("curve")), length: 2 },
+  call: fn(unchecked("curve"), b.self),
   static: {
-    convertKey: { ...taking(["key", "curve", "inputEncoding", "outputEncoding", "format"], encoded), length: 3 },
+    convertKey: { ...fn(unchecked("key", "curve", "inputEncoding", "outputEncoding", "format"), encoded), length: 3 },
   },
   proto: {
-    getPublicKey: method(["encoding", "format"], encoded),
-    getPrivateKey: method(["encoding"], encoded),
-    setPublicKey: chainable(2),
-    setPrivateKey: chainable(2),
-    generateKeys: method(["encoding", "format"], encoded, 0),
-    computeSecret: method(["key", "inputEncoding", "outputEncoding"], encoded),
+    getPublicKey: method(unchecked("encoding", "format"), encoded),
+    getPrivateKey: method(unchecked("encoding"), encoded),
+    setPublicKey: keySetter(2),
+    setPrivateKey: keySetter(2),
+    generateKeys: method(unchecked("encoding", "format"), encoded, 0),
+    computeSecret: method(computeSecretArguments, encoded),
   },
 });
 
@@ -206,6 +210,7 @@ export const CipherInfo = b.dictionary(
     name: b.string.local,
     nid: b.i32,
     keyLength: b.u32,
+    /** This and the next are there as `undefined`, where `.optional` would leave them out. */
     blockSize: b.any,
     ivLength: b.any,
   },
@@ -213,80 +218,114 @@ export const CipherInfo = b.dictionary(
 );
 export const KeyPair = b.dictionary({ publicKey: b.any, privateKey: b.any });
 
-const names = { returns: b.jsArray, ...heap } as const;
-const readsSpkac = { args: { spkac: b.bufferSource.allowShared }, returns: b.any, ...heap } as const;
-const transforms = taking(["key", "buffer"], b.bufferSource);
+const listsNames = { returns: b.array(b.string.utf8) } as const;
+/** An empty string stands for what cannot be read. */
+const readsSpkac = (result: "boolean" | "Buffer") =>
+  ({ args: { spkac: b.bufferSource.allowShared }, returns: b.any.returning(result, "string"), ...heap }) as const;
+const rsaCipher = fn(unchecked("key", "buffer"), b.bufferSource);
 const keyObject = b.instance(() => KeyObject);
+const hkdfArguments = unchecked("digest", "key", "salt", "info", "length");
 
 export const crypto = b.namespace({
-  ...inModule("x509_certificate", {
-    certVerifySpkac: readsSpkac,
-    certExportPublicKey: readsSpkac,
-    certExportChallenge: readsSpkac,
-  }),
-  ...inModule("hash", {
-    getHashes: names,
-    oneShotDigest: {
-      args: {
-        algorithm: b.string.local,
-        input: b.bytes({ from: ["string", "buffer", "blob"] }),
-        encoding: b.string.local,
-        outputLength: b.u32.optional,
-        hasDigestOptions: b.bool.default(false),
-      },
-      expected: { input: ["string", "Buffer", "TypedArray", "DataView"] },
-      returns: b.any,
-      ...heap,
+  certVerifySpkac: { ...readsSpkac("boolean"), rustPath: "crate::node::crypto::spkac::cert_verify_spkac" },
+  certExportPublicKey: { ...readsSpkac("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_public_key" },
+  certExportChallenge: { ...readsSpkac("Buffer"), rustPath: "crate::node::crypto::spkac::cert_export_challenge" },
+  getHashes: { ...listsNames, rustPath: "crate::node::crypto::hash::get_hashes" },
+  oneShotDigest: {
+    args: {
+      algorithm: b.string.local,
+      /** Only Bun takes a Blob. */
+      input: b.bytes({ from: ["string", "buffer", "blob"] }),
+      encoding: b.string.local,
+      outputLength: b.u32.optional,
+      hasDigestOptions: b.bool.default(false),
     },
-  }),
-  ...inModule("cipher", {
-    getCiphers: names,
-    getCipherInfo: { ...taking(["nameOrNid", "options"], CipherInfo.optional), length: 1 },
-    publicEncrypt: transforms,
-    publicDecrypt: transforms,
-    privateEncrypt: transforms,
-    privateDecrypt: transforms,
-  }),
-  ...inModule("sign", {
-    sign: taking(["algorithm", "data", "key", "callback"], b.any),
-    verify: { ...taking(["algorithm", "data", "key", "signature", "callback"], b.any), length: 4 },
-  }),
-  ...inModule("diffie_hellman", {
-    getCurves: names,
-    diffieHellman: taking(["options", "callback"], b.any),
-  }),
-  ...inModule("prime", {
-    generatePrime: taking(["size", "options", "callback"]),
-    generatePrimeSync: taking(["size", "options"], b.any),
-    checkPrime: taking(["candidate", "options", "callback"]),
-    checkPrimeSync: taking(["candidate", "options"], b.any),
-  }),
-  ...inModule("kdf", {
-    hkdf: taking(["digest", "ikm", "salt", "info", "keylen", "callback"]),
-    hkdfSync: taking(["digest", "ikm", "salt", "info", "keylen"], b.any),
-  }),
-  ...inModule("key_object", {
-    createSecretKey: taking(["key", "encoding"], keyObject),
-    createPublicKey: taking(["key"], keyObject),
-    createPrivateKey: taking(["key"], keyObject),
-  }),
-  ...inModule("keygen", {
-    generateKey: taking(["type", "options", "callback"]),
-    generateKeySync: taking(["type", "options"], b.any),
-    generateKeyPair: taking(["type", "options", "callback"]),
-    generateKeyPairSync: taking(["type", "options"], KeyPair),
-  }),
+    expected: { input: ["string", "Buffer", "TypedArray", "DataView"] },
+    returns: encoded,
+    rustPath: "crate::node::crypto::hash::one_shot_digest",
+    ...heap,
+  },
+  getCiphers: { ...listsNames, rustPath: "crate::node::crypto::cipher::get_ciphers" },
+  getCipherInfo: {
+    ...fn(unchecked("nameOrNid", "options"), CipherInfo.optional),
+    length: 1,
+    rustPath: "crate::node::crypto::cipher::get_cipher_info",
+  },
+  publicEncrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::public_encrypt" },
+  publicDecrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::public_decrypt" },
+  privateEncrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::private_encrypt" },
+  privateDecrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::private_decrypt" },
+  sign: {
+    ...fn(unchecked("algorithm", "data", "key", "callback"), b.any),
+    rustPath: "crate::node::crypto::sign::sign",
+  },
+  verify: {
+    ...fn(unchecked("algorithm", "data", "key", "signature", "callback"), b.any),
+    length: 4,
+    rustPath: "crate::node::crypto::sign::verify",
+  },
+  getCurves: { ...listsNames, rustPath: "crate::node::crypto::diffie_hellman::get_curves" },
+  diffieHellman: {
+    ...fn(unchecked("options", "callback"), b.any),
+    rustPath: "crate::node::crypto::diffie_hellman::diffie_hellman",
+  },
+  generatePrime: {
+    ...fn(unchecked("size", "options", "callback")),
+    rustPath: "crate::node::crypto::prime::generate_prime",
+  },
+  generatePrimeSync: {
+    ...fn(unchecked("size", "options"), b.any),
+    rustPath: "crate::node::crypto::prime::generate_prime_sync",
+  },
+  checkPrime: {
+    ...fn(unchecked("candidate", "options", "callback")),
+    rustPath: "crate::node::crypto::prime::check_prime",
+  },
+  checkPrimeSync: {
+    ...fn(unchecked("candidate", "options"), b.any.returning("boolean")),
+    rustPath: "crate::node::crypto::prime::check_prime_sync",
+  },
+  hkdf: { ...fn({ ...hkdfArguments, callback: b.any }), rustPath: "crate::node::crypto::kdf::hkdf" },
+  hkdfSync: { ...fn(hkdfArguments, b.any.returning("ArrayBuffer")), rustPath: "crate::node::crypto::kdf::hkdf_sync" },
+  createSecretKey: {
+    ...fn(unchecked("key", "encoding"), keyObject),
+    rustPath: "crate::node::crypto::key_object::create_secret_key",
+  },
+  createPublicKey: {
+    ...fn(unchecked("key"), keyObject),
+    rustPath: "crate::node::crypto::key_object::create_public_key",
+  },
+  createPrivateKey: {
+    ...fn(unchecked("key"), keyObject),
+    rustPath: "crate::node::crypto::key_object::create_private_key",
+  },
+  generateKey: {
+    ...fn(unchecked("type", "options", "callback")),
+    rustPath: "crate::node::crypto::keygen::generate_key",
+  },
+  generateKeySync: {
+    ...fn(unchecked("type", "options"), b.any.returning("object")),
+    rustPath: "crate::node::crypto::keygen::generate_key_sync",
+  },
+  generateKeyPair: {
+    ...fn(unchecked("type", "options", "callback")),
+    rustPath: "crate::node::crypto::keygen::generate_key_pair",
+  },
+  generateKeyPairSync: {
+    ...fn(unchecked("type", "options"), KeyPair),
+    rustPath: "crate::node::crypto::keygen::generate_key_pair_sync",
+  },
   pbkdf2: [
     /** `callback` is optional so that a call without one is this overload and reports `digest` first. The body reports the missing `callback`. */
     {
-      args: { ...passwordAndSaltHandles, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
+      args: { ...passwordAndSaltAsIs, ...pbkdf2Parameters, digest: b.string.local, callback: b.callable.optional },
       expected: { ...passwordAndSaltNames, digest: ["string"], callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2",
       length: 6,
       ...js,
     },
     {
-      args: { ...passwordAndSaltHandles, ...pbkdf2Parameters, callback: b.callable },
+      args: { ...passwordAndSaltAsIs, ...pbkdf2Parameters, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::pbkdf2_without_digest",
       ...js,
@@ -295,9 +334,8 @@ export const crypto = b.namespace({
   pbkdf2Sync: {
     args: { password: stringOrBuffer, salt: stringOrBuffer, ...pbkdf2Parameters, digest: b.string.local },
     expected: { ...passwordAndSaltNames, digest: ["string"] },
-    returns: b.bufferSource,
     rustPath: "crate::node::crypto::kdf::pbkdf2_sync",
-    ...js,
+    ...derivesSync,
   },
   randomInt: [
     {
@@ -366,14 +404,14 @@ export const crypto = b.namespace({
   setEngine: { length: 2, capability: "heap", throws: true },
   scrypt: [
     {
-      args: { ...passwordAndSaltHandles, keylen, options: ScryptOptions, callback: b.callable },
+      args: { ...passwordAndSaltAsIs, keylen, options: ScryptOptions, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt",
       length: 5,
       ...js,
     },
     {
-      args: { ...passwordAndSaltHandles, keylen, callback: b.callable },
+      args: { ...passwordAndSaltAsIs, keylen, callback: b.callable },
       expected: { ...passwordAndSaltNames, callback: ["function"] },
       rustPath: "crate::node::crypto::kdf::scrypt_with_defaults",
       ...js,
@@ -382,9 +420,8 @@ export const crypto = b.namespace({
   scryptSync: {
     args: { password: stringOrBuffer, salt: stringOrBuffer, keylen, options: ScryptOptions },
     expected: passwordAndSaltNames,
-    returns: b.bufferSource,
     rustPath: "crate::node::crypto::kdf::scrypt_sync",
-    ...js,
+    ...derivesSync,
   },
   argon2: {
     args: { ...argon2Parameters, callback: b.callable },
@@ -393,8 +430,7 @@ export const crypto = b.namespace({
   },
   argon2Sync: {
     args: argon2Parameters,
-    returns: b.bufferSource,
     rustPath: "crate::node::crypto::kdf::argon2_sync",
-    ...js,
+    ...derivesSync,
   },
 });

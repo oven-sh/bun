@@ -354,7 +354,6 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "JSMySQLQuery.bind.ts": null,
   "JSON5Object.bind.ts": "typeof Bun.JSON5",
   "JSONCObject.bind.ts": "typeof Bun.JSONC",
-  "KeyObject.bind.ts": null,
   "Listener.bind.ts": null,
   "MIMEType.bind.ts": null,
   "MarkdownObject.bind.ts": "typeof Bun.markdown",
@@ -397,7 +396,6 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "UpgradedDuplex.bind.ts": null,
   "WebSocket.bind.ts": "typeof globalThis",
   "Worker.bind.ts": "typeof globalThis",
-  "X509Certificate.bind.ts": null,
   "XMLObject.bind.ts": "typeof Bun.XML",
   "YAMLObject.bind.ts": "typeof Bun.YAML",
   "answer_jsc.bind.ts": null,
@@ -441,6 +439,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "jest.bind.ts": null,
   "js_bun_spawn_bindings.bind.ts": "typeof Bun",
   "jsc_hooks.bind.ts": null,
+  "key_object.bind.ts": null,
   "legacy_certificate.bind.ts": null,
   "linear_fifo_testing.bind.ts": null,
   "macros.bind.ts": null,
@@ -494,6 +493,7 @@ const PUBLISHED_AS: Record<string, string | null> = {
   "vi_utils.bind.ts": null,
   "vi_wait.bind.ts": null,
   "virtual_machine_exports.bind.ts": null,
+  "x509_certificate.bind.ts": null,
 };
 
 /** `jest` and `vi` each have their own function for these: `jestUseFakeTimers` and `viUseFakeTimers`. */

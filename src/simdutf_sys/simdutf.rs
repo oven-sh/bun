@@ -134,9 +134,10 @@ impl<'a> WithUtf8Len<'a, u8> {
         Self { slice, utf8_len }
     }
 
-    pub fn latin1_worst_case(slice: &'a [u8]) -> Self {
+    /// `None` if the worst case does not fit in `capacity` bytes.
+    pub fn latin1_worst_case(slice: &'a [u8], capacity: usize) -> Option<Self> {
         let utf8_len = slice.len() * 2;
-        Self { slice, utf8_len }
+        (utf8_len <= capacity).then_some(Self { slice, utf8_len })
     }
 }
 

@@ -43,9 +43,7 @@ public:
     template<typename OtherType> ExceptionOr(const OtherType&, typename std::enable_if<std::is_scalar<OtherType>::value && std::is_convertible<OtherType, ReturnType>::value>::type* = nullptr);
 
     bool hasException() const;
-    const Exception& exception() const;
     Exception releaseException();
-    const ReturnType& returnValue() const;
     ReturnType releaseReturnValue();
 
 private:
@@ -64,9 +62,7 @@ public:
     ExceptionOr(ReturnReferenceType&);
 
     bool hasException() const;
-    const Exception& exception() const;
     Exception releaseException();
-    const ReturnReferenceType& returnValue() const;
     ReturnReferenceType& releaseReturnValue();
 
 private:
@@ -81,7 +77,6 @@ public:
     ExceptionOr() = default;
 
     bool hasException() const;
-    const Exception& exception() const;
     Exception releaseException();
 
 private:
@@ -108,19 +103,9 @@ template<typename ReturnType> inline bool ExceptionOr<ReturnType>::hasException(
     return !m_value.has_value();
 }
 
-template<typename ReturnType> inline const Exception& ExceptionOr<ReturnType>::exception() const
-{
-    return m_value.error();
-}
-
 template<typename ReturnType> inline Exception ExceptionOr<ReturnType>::releaseException()
 {
     return WTF::move(m_value.error());
-}
-
-template<typename ReturnType> inline const ReturnType& ExceptionOr<ReturnType>::returnValue() const
-{
-    return m_value.value();
 }
 
 template<typename ReturnType> inline ReturnType ExceptionOr<ReturnType>::releaseReturnValue()
@@ -143,19 +128,9 @@ template<typename ReturnReferenceType> inline bool ExceptionOr<ReturnReferenceTy
     return m_value.hasException();
 }
 
-template<typename ReturnReferenceType> inline const Exception& ExceptionOr<ReturnReferenceType&>::exception() const
-{
-    return m_value.exception();
-}
-
 template<typename ReturnReferenceType> inline Exception ExceptionOr<ReturnReferenceType&>::releaseException()
 {
     return m_value.releaseException();
-}
-
-template<typename ReturnReferenceType> inline const ReturnReferenceType& ExceptionOr<ReturnReferenceType&>::returnValue() const
-{
-    return *m_value.returnValue();
 }
 
 template<typename ReturnReferenceType> inline ReturnReferenceType& ExceptionOr<ReturnReferenceType&>::releaseReturnValue()
@@ -171,11 +146,6 @@ inline ExceptionOr<void>::ExceptionOr(Exception&& exception)
 inline bool ExceptionOr<void>::hasException() const
 {
     return !m_value.has_value();
-}
-
-inline const Exception& ExceptionOr<void>::exception() const
-{
-    return m_value.error();
 }
 
 inline Exception ExceptionOr<void>::releaseException()

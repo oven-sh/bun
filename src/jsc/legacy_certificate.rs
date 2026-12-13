@@ -1,21 +1,24 @@
-//! What `tlsSocket.getPeerCertificate()` returns.
+//! What `tlsSocket.getPeerCertificate()` and `x509.toLegacyObject()` return, and the parts that `X509Certificate` shares.
 
 #![forbid(unsafe_code)]
 
 use bun_alloc::AllocError;
 use bun_boringssl_sys::{
-    EC_curve_nid2nist, EVP_MD, EVP_sha1, EVP_sha256, EVP_sha512, MarkPopErrorOnReturn, Validity,
-    X509, X509_NAME,
+    EC_curve_nid2nist, EVP_MD, EVP_sha1, EVP_sha256, EVP_sha512, MarkPopErrorOnReturn,
+    ValidityBound, X509, X509_NAME,
 };
 use bun_collections::StringArrayHashMap;
 use bun_core::EncodedSlice;
-use bun_crypto::x509::{self, Charset, Malformed};
+use bun_core::fmt::hex_byte_upper;
+use bun_core::vec::try_concat;
+use bun_crypto::x509::{self, Charset};
+use bun_crypto::{Unprintable, ec};
 
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
 use crate::generated_bindgen::legacy_certificate::LegacyCertificate;
 use crate::{JSGlobalObject, JSObject, JSString, JSValue, JsResult};
 
-/// A name to `tls.checkServerIdentity()`, which so does not look at the subject, and matches no host.
+/// A DNS name that matches no host, so `tls.checkServerIdentity()` does not fall back to the common name.
 const MALFORMED_SUBJECT_ALT_NAME: &[u8] = b"DNS:";
 
 fn create_record<'a, T>(
@@ -32,8 +35,10 @@ fn create_record<'a, T>(
 
 fn create_text<'a>(heap: &JsHeap<'a>, text: &[u8], charset: Charset) -> Result<'a, JsLocal<'a>> {
     match charset {
-        // The error takes memory too. This one is made once what has been parsed is freed.
-        Charset::Latin1 => Ok(heap.try_copy_latin1(text).ok_or(AllocError)?.as_value()),
+        // An `AllocError`, because an error object needs memory that the caller still holds.
+        Charset::Latin1 => Ok(heap
+            .try_create_string(EncodedSlice::latin1(text))?
+            .as_value()),
         Charset::Utf8 => Ok(heap.create_utf8_string(text)?.as_value()),
     }
 }
@@ -53,13 +58,13 @@ fn create_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, JsLocal<'a
     })
 }
 
-fn create_info_access<'a>(heap: &JsHeap<'a>, certificate: &X509) -> Result<'a, JsLocal<'a>> {
+fn create_info_access<'a>(heap: &JsHeap<'a>, cert: &X509) -> Result<'a, JsLocal<'a>> {
     let mut methods = StringArrayHashMap::<Vec<_>>::default();
-    let has_methods = x509::for_each_access_method(certificate, |method, location| {
-        let key = x509::try_concat(&[method, b" - ", location.kind.as_bytes()])?;
+    let has_methods = x509::for_each_access_method(cert, |method, location| {
+        let key = try_concat(&[method, b" - ", location.prefix.as_bytes()])?;
         let locations = methods.get_or_put(&key)?.value_ptr;
         locations.try_reserve(1).map_err(|_| AllocError)?;
-        locations.push((x509::try_concat(&[&location.text])?, location.charset));
+        locations.push((try_concat(&[&location.text])?, location.charset));
         Ok(())
     })?;
     if !has_methods {
@@ -73,64 +78,63 @@ fn create_info_access<'a>(heap: &JsHeap<'a>, certificate: &X509) -> Result<'a, J
 }
 
 impl<'a> JsHeap<'a> {
-    pub fn create_extended_key_usage(&self, certificate: &X509) -> Result<'a, JsLocal<'a>> {
+    pub fn create_extended_key_usage(&self, cert: &X509) -> Result<'a, JsLocal<'a>> {
         let _pop = MarkPopErrorOnReturn::enter();
-        let Some(usages) = certificate.extended_key_usage() else {
+        let Some(usages) = cert.extended_key_usage() else {
             return Ok(JsLocal::UNDEFINED);
         };
         let array = self.create_array(usages.iter(), |heap, it| {
-            create_text(heap, &x509::oid(it), Charset::Latin1)
+            create_text(heap, &x509::oid_to_text(it), Charset::Latin1)
         });
         array.map(JsLocal::as_value)
     }
 
-    pub fn create_fingerprint(
+    pub fn create_x509_fingerprint(
         &self,
-        certificate: &X509,
+        cert: &X509,
         md: &EVP_MD,
     ) -> Result<'a, JsLocal<'a, JSString>> {
-        let digest = certificate.fingerprint(md).ok_or(AllocError)?;
-        let digits = |byte: u8| [byte >> 4, byte & 15].map(|it| b"0123456789ABCDEF"[it as usize]);
+        let digest = cert.fingerprint(md).ok_or(AllocError)?;
         self.try_create_latin1_string_with(3 * digest.len() - 1, |mut to| {
-            to.append(&digits(digest[0]));
+            to.append(&hex_byte_upper(digest[0]));
             for &byte in &digest[1..] {
-                let [high, low] = digits(byte);
+                let [high, low] = hex_byte_upper(byte);
                 to.append(&[b':', high, low]);
             }
         })
     }
 
-    pub fn create_legacy_certificate(&self, certificate: &X509) -> Result<'a, JsLocal<'a>> {
+    pub fn create_legacy_certificate(&self, cert: &X509) -> Result<'a, JsLocal<'a>> {
         let _pop = MarkPopErrorOnReturn::enter();
         let ascii = |text: Option<&[u8]>| self.try_create_latin1_string(text.ok_or(AllocError)?);
-        let time = |which| ascii(certificate.print_time(which).as_deref());
-        let fingerprint = |md| self.create_fingerprint(certificate, md);
+        let time = |which| ascii(cert.print_time(which).as_deref());
+        let fingerprint = |md| self.create_x509_fingerprint(cert, md);
         let mut object = LegacyCertificate {
-            subject: create_name(self, certificate.subject())?,
-            issuer: create_name(self, certificate.issuer())?,
-            subjectaltname: match x509::subject_alt_name(certificate) {
+            subject: create_name(self, cert.subject())?,
+            issuer: create_name(self, cert.issuer())?,
+            subjectaltname: match x509::print_subject_alt_name(cert) {
                 Ok(None) => JsLocal::UNDEFINED,
                 Ok(Some(names)) => self.create_utf8_string(&names)?.as_value(),
-                Err(Malformed) => ascii(Some(MALFORMED_SUBJECT_ALT_NAME))?.as_value(),
+                Err(Unprintable) => ascii(Some(MALFORMED_SUBJECT_ALT_NAME))?.as_value(),
             },
-            info_access: create_info_access(self, certificate)?,
+            info_access: create_info_access(self, cert)?,
             modulus: None,
             exponent: None,
             bits: None,
             pubkey: None,
             asn1_curve: None,
             nist_curve: None,
-            valid_from: time(Validity::NotBefore)?,
-            valid_to: time(Validity::NotAfter)?,
+            valid_from: time(ValidityBound::NotBefore)?,
+            valid_to: time(ValidityBound::NotAfter)?,
             fingerprint: fingerprint(EVP_sha1())?,
             fingerprint256: fingerprint(EVP_sha256())?,
             fingerprint512: fingerprint(EVP_sha512())?,
-            ext_key_usage: self.create_extended_key_usage(certificate)?,
-            serial_number: ascii(x509::serial_number(certificate).as_deref())?,
-            raw: self.create_buffer(&certificate.to_der().ok_or(AllocError)?)?,
-            ca: x509::is_ca(certificate),
+            ext_key_usage: self.create_extended_key_usage(cert)?,
+            serial_number: ascii(x509::serial_number_hex(cert).as_deref())?,
+            raw: self.create_buffer(&cert.to_der().ok_or(AllocError)?)?,
+            ca: x509::is_ca(cert),
         };
-        let Some(key) = certificate.public_key() else {
+        let Some(key) = cert.public_key() else {
             return object.into_js(self);
         };
         if let Some(rsa) = key.rsa() {
@@ -138,26 +142,24 @@ impl<'a> JsHeap<'a> {
             object.modulus = Some(ascii(x509::hex_digits(rsa.n()).as_deref())?);
             object.exponent = Some(ascii(exponent.as_deref())?);
             object.bits = Some(rsa.bits());
-            object.pubkey = Some(self.create_buffer(&key.marshal_spki().ok_or(AllocError)?)?);
+            object.pubkey = Some(self.create_buffer(&key.to_spki_der().ok_or(AllocError)?)?);
         } else if let Some(ec) = key.ec_key() {
             let group = ec.group();
             let point = (ec.public_key()).and_then(|it| group.encode_point(it, ec.point_form()));
-            let nist_name = EC_curve_nid2nist(group.curve_name()).map(|it| it.to_cstr().to_bytes());
+            let nist_name = EC_curve_nid2nist(group.curve_nid()).map(|it| it.to_cstr().to_bytes());
             let name = |name: Option<&[u8]>| name.map(|it| self.create_latin1_string(it));
             object.bits = Some(group.order().num_bits());
             object.pubkey = point.map(|it| self.create_buffer(&it)).transpose()?;
-            object.asn1_curve = name(bun_crypto::ec::short_name(group));
+            object.asn1_curve = name(ec::short_name(group));
             object.nist_curve = name(nist_name);
         }
         object.into_js(self)
     }
 }
 
-impl JSGlobalObject {
-    pub fn create_legacy_certificate(&self, certificate: &X509) -> JsResult<JSValue> {
-        JsScope::of(self, |cx| {
-            let object = cx.heap.create_legacy_certificate(certificate);
-            (object.map(JsLocal::to_js)).map_err(|error| error.into_js_error(cx.global()))
-        })
-    }
+pub fn to_js(cert: &X509, global: &JSGlobalObject) -> JsResult<JSValue> {
+    JsScope::of(global, |cx| {
+        let object = cx.heap.create_legacy_certificate(cert);
+        (object.map(JsLocal::to_js)).map_err(|error| error.into_js_error(cx.global()))
+    })
 }

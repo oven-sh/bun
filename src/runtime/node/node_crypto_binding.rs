@@ -1,4 +1,4 @@
-//! `node:crypto` native binding — `random*`. The rest is in `crypto/`.
+//! `node:crypto` native binding — `random*`, and the stubs for FIPS, engines and the secure heap. The rest is in `crypto/`.
 
 use bun_boringssl as boringssl;
 use bun_core::String as BunString;
@@ -12,8 +12,14 @@ use crate::generated_bindgen::node_crypto_binding::RandomUUIDOptions;
 
 #[path = "crypto/arguments.rs"]
 mod arguments;
+#[path = "crypto/byte_source.rs"]
+mod byte_source;
+#[path = "crypto/cell.rs"]
+mod cell;
 #[path = "crypto/cipher.rs"]
 pub(crate) mod cipher;
+#[path = "crypto/crypto_job.rs"]
+mod crypto_job;
 #[path = "crypto/diffie_hellman.rs"]
 pub(crate) mod diffie_hellman;
 #[path = "crypto/hash.rs"]
@@ -32,8 +38,8 @@ pub(crate) mod keygen;
 pub(crate) mod prime;
 #[path = "crypto/sign.rs"]
 pub(crate) mod sign;
-#[path = "crypto/task.rs"]
-mod task;
+#[path = "crypto/spkac.rs"]
+pub(crate) mod spkac;
 #[path = "crypto/x509_certificate.rs"]
 pub(crate) mod x509_certificate;
 
@@ -61,13 +67,6 @@ impl JSValueCryptoExt for JSValue {
     }
 }
 
-// ───────────────────────────────────────────────────────────────────────────
-// CryptoJob<Ctx>
-// ───────────────────────────────────────────────────────────────────────────
-
-// No `Clone`: `value` is JSC-protected in `init`/unprotected in `deinit`, and
-// `InPlace` borrows into that ArrayBuffer. Cloning would alias the protect/unprotect
-// pair and the borrowed buffer. `CryptoJob::init` moves the ctx by value.
 /// `crypto.randomFill` / `randomBytes` off the JS thread.
 enum RandomFillJob {
     /// `randomBytes`: the ArrayBuffer was allocated by us and nothing else

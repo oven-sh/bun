@@ -57,20 +57,21 @@ export const timingSafeEqual = b.fn(equal);
 
 export const Crypto = b.class({
   rustPath: "crate::webcore::crypto::Crypto",
-  outlivesFeature: "names",
+  outlivesFeature: "exceptFunctions",
   construct: "illegal",
   proto: {
     /** A view that is not an integer typed array throws WebCrypto's `TypeMismatchError`, which no type here throws. */
     getRandomValues: { args: { array: b.any }, returns: b.any, capability: "js", throws: true, requiredArguments: 1 },
     randomUUID: { returns: b.string },
     timingSafeEqual: equal,
+    /** Libraries that polyfill `crypto.subtle` assign to it. */
     subtle: {
       getter: b.instance(() => SubtleCrypto),
       cache: true,
       passThis: true,
       capability: "heap",
       invalidThis: "throwAsNode",
-      ignoresAssignment: "asSuccess",
+      ignoresAssignment: "lenientSetter",
     },
   },
 });

@@ -48,6 +48,7 @@ pub use bun_jsc_macros::{JsAffine, host_call};
 // ──────────────────────────────────────────────────────────────────────────
 pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
+mod argument_validation;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
 mod crypto_error;
@@ -1259,10 +1260,9 @@ pub use self::array_buffer::JSTypedArrayBytesDeallocator;
 // inseparable from `bun_runtime` (streams/fetch). Code that needs to downcast
 // a `JSValue` to `Request`/`Response` lives in `bun_runtime`.
 // ──────────────────────────────────────────────────────────────────────────
-mod legacy_certificate;
+pub mod legacy_certificate;
 #[path = "node_path.rs"]
 pub mod node_path;
-mod node_validators;
 #[path = "webcore_types.rs"]
 pub mod webcore_types;
 

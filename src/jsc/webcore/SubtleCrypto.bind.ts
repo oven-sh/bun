@@ -5,8 +5,7 @@ const ofKey = { invalidThis: "throwAsNode" } as const;
 const madeOnce = { cache: true, passThis: true, capability: "heap", throws: true, ...ofKey } as const;
 
 export const KeyType = b.enumeration(["public", "private", "secret"]);
-const indexed = { toJS: true, spellings: true } as const;
-/** In the order of `bun_crypto::web::Usages`. */
+const toJS = { toJS: true } as const;
 export const KeyUsage = b.enumeration(
   [
     "encrypt",
@@ -22,11 +21,16 @@ export const KeyUsage = b.enumeration(
     "decapsulateKey",
     "decapsulateBits",
   ],
-  indexed,
+  toJS,
 );
-/** In the order of `bun_crypto::jwk::Name`. */
-export const JwkMember = b.enumeration("alg crv d dp dq e ext k key_ops kty n p priv pub q qi x y".split(" "), indexed);
-export const JwkTypeOrCurve = b.enumeration("oct RSA EC OKP AKP P-256 P-384 P-521 Ed25519 X25519".split(" "), indexed);
+export const JwkMember = b.enumeration(
+  ["alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "p", "priv", "pub", "q", "qi", "x", "y"],
+  toJS,
+);
+export const JwkTypeOrCurve = b.enumeration(
+  ["oct", "RSA", "EC", "OKP", "AKP", "P-256", "P-384", "P-521", "Ed25519", "X25519"],
+  { toJS: true, spellings: true },
+);
 
 export const CryptoKey = b.class({
   rustPath: "crate::webcore::CryptoKey",
@@ -50,7 +54,6 @@ export const CryptoKey = b.class({
   calledFromCpp: { isSameKeyAs: { args: { other: b.any }, returns: b.bool } },
 });
 
-const toJS = { toJS: true } as const;
 const name = b.string.local;
 const key = b.instance(() => CryptoKey);
 export const KeyAlgorithm = b.dictionary({ name }, toJS);
@@ -77,7 +80,7 @@ const method = (length: number) =>
 export const SubtleCrypto = b.class({
   rustPath: "crate::webcore::SubtleCrypto",
   webIDL: true,
-  outlivesFeature: "names",
+  outlivesFeature: "exceptFunctions",
   construct: "illegal",
   static: { supports: { args, length: 2, returns: b.bool, ...js } },
   proto: {

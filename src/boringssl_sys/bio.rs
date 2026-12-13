@@ -1,4 +1,4 @@
-//! Memory for what BoringSSL encodes or prints, and passphrases for what it decrypts.
+//! Memory for what BoringSSL encodes or prints, and passphrases for what it encrypts or decrypts.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{NonNull, null, null_mut};
@@ -7,9 +7,20 @@ use bun_core::{CStrRef, RacyBytes};
 
 use crate::boringssl::BIO_free;
 use crate::{
-    BIO, BIO_METHOD, BIO_new, MarkPopErrorOnReturn, MemBio, OpensslBytes, PEM_bytes_read_bio,
-    pem_password_cb,
+    BIO, BIO_METHOD, BIO_new, EVP_CIPHER, MarkPopErrorOnReturn, MemBio, OpensslBytes,
+    PEM_bytes_read_bio, pem_password_cb,
 };
+
+type ReadFn<T, R> = unsafe extern "C" fn(*mut BIO, *mut *mut T, pem_password_cb, *mut c_void) -> R;
+type WriteEncryptedFn<T> = unsafe extern "C" fn(
+    &BIO,
+    &T,
+    Option<&'static EVP_CIPHER>,
+    *const u8,
+    c_int,
+    Option<pem_password_cb>,
+    *mut c_void,
+) -> c_int;
 
 unsafe extern "C" {
     safe fn BIO_s_mem() -> &'static BIO_METHOD;
@@ -26,9 +37,10 @@ impl BioBytes {
     }
 
     /// `None` unless `write` returns `true`.
-    pub(crate) fn collect(write: impl FnOnce(*mut BIO) -> bool) -> Option<Self> {
-        let mut this = Self::new()?;
-        write(this.as_mut_ptr()).then_some(this)
+    pub(crate) fn collect(write: impl FnOnce(&BIO) -> bool) -> Option<Self> {
+        let this = Self::new()?;
+        // SAFETY: it is alive, and nothing borrows the bytes yet.
+        write(unsafe { this.0.as_ref() }).then_some(this)
     }
 
     pub(crate) fn as_mut_ptr(&mut self) -> *mut BIO {
@@ -61,13 +73,44 @@ impl Drop for BioBytes {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Asn1Format {
+    Der,
+    Pem,
+}
+
+/// How to encrypt a private key.
+#[derive(Clone, Copy)]
+pub struct KeyEncryption<'a> {
+    pub cipher: &'static EVP_CIPHER,
+    pub passphrase: &'a [u8],
+}
+
+pub(crate) fn write_bio<T>(value: &T, write: extern "C" fn(&BIO, &T) -> c_int) -> Option<BioBytes> {
+    BioBytes::collect(|bio| write(bio, value) == 1)
+}
+
+/// SAFETY: `write` takes its arguments as `PEM_write_bio_PrivateKey` does.
+pub(crate) unsafe fn write_encrypted<T>(
+    key: &T,
+    encryption: Option<KeyEncryption<'_>>,
+    write: WriteEncryptedFn<T>,
+) -> Option<BioBytes> {
+    let (cipher, passphrase) = encryption.map(|it| (it.cipher, it.passphrase)).unzip();
+    let passphrase = passphrase.unwrap_or_default();
+    let pass = passphrase.as_ptr();
+    let len = c_int::try_from(passphrase.len()).ok()?;
+    // SAFETY: it writes to `bio`, and reads `len` bytes of the passphrase.
+    BioBytes::collect(|bio| unsafe { write(bio, key, cipher, pass, len, None, null_mut()) == 1 })
+}
+
 unsafe extern "C" fn copy_passphrase(
     buf: *mut c_char,
     size: c_int,
     _: c_int,
     passphrase: *mut c_void,
 ) -> c_int {
-    // SAFETY: `with_passphrase` gives out this function with such a pointer.
+    // SAFETY: it points to the argument of `with_passphrase`, which is alive while `read` runs.
     let passphrase = unsafe { *passphrase.cast::<Option<&[u8]>>() };
     let fits = |passphrase: &&[u8]| passphrase.len() <= size.max(0) as usize;
     let Some(passphrase) = passphrase.filter(fits) else {
@@ -79,11 +122,23 @@ unsafe extern "C" fn copy_passphrase(
 }
 
 /// The arguments of `read` belong together, and are not to be kept.
-pub(crate) fn with_passphrase<R>(
+fn with_passphrase<R>(
     mut passphrase: Option<&[u8]>,
     read: impl FnOnce(pem_password_cb, *mut c_void) -> R,
 ) -> R {
     read(copy_passphrase, (&raw mut passphrase).cast())
+}
+
+/// SAFETY: `read` takes its arguments as `PEM_read_bio_PrivateKey` does, and `R` is an `Option` of what owns its result.
+pub(crate) unsafe fn read_with_passphrase<T, R>(
+    bio: &MemBio<'_>,
+    passphrase: Option<&[u8]>,
+    read: ReadFn<T, R>,
+) -> R {
+    // SAFETY: it reads from `bio`, and keeps nothing.
+    with_passphrase(passphrase, |cb, user| unsafe {
+        read(bio.as_ptr(), null_mut(), cb, user)
+    })
 }
 
 /// Parses the payload of the first block of that name. If there is none, the error queue stays as it is.

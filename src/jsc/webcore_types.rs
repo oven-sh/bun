@@ -997,8 +997,8 @@ pub mod serializable {
         ) -> Result<Option<JSValue>, AllocError>;
         fn __bun_key_of_key_object(value: JSValue) -> Option<Key>;
         fn __bun_create_key_object(heap: &JsHeap<'_>, key: Key) -> JSValue;
-        fn __bun_x509_of_certificate(value: JSValue) -> Option<OwnedX509>;
-        fn __bun_create_certificate(heap: &JsHeap<'_>, certificate: OwnedX509) -> JSValue;
+        fn __bun_x509_of_x509_certificate(value: JSValue) -> Option<OwnedX509>;
+        fn __bun_create_x509_certificate(heap: &JsHeap<'_>, x509: OwnedX509) -> JSValue;
     }
 
     impl Class {
@@ -1033,11 +1033,11 @@ pub mod serializable {
         JsLocal::new(heap, __bun_create_key_object(heap, key))
     }
 
-    pub(crate) fn certificate_of(certificate: JSValue) -> Option<OwnedX509> {
-        __bun_x509_of_certificate(certificate)
+    pub(crate) fn x509_of(x509_certificate: JSValue) -> Option<OwnedX509> {
+        __bun_x509_of_x509_certificate(x509_certificate)
     }
 
-    pub(crate) fn create_certificate<'a>(heap: &JsHeap<'a>, x509: OwnedX509) -> JsLocal<'a> {
-        JsLocal::new(heap, __bun_create_certificate(heap, x509))
+    pub(crate) fn create_x509_certificate<'a>(heap: &JsHeap<'a>, x509: OwnedX509) -> JsLocal<'a> {
+        JsLocal::new(heap, __bun_create_x509_certificate(heap, x509))
     }
 }

@@ -104,25 +104,6 @@ JSC::JSValue toJSNewlyCreated(JSC::JSGlobalObject*, JSDOMGlobalObject* globalObj
     return createWrapper<DOMClass>(globalObject, WTF::move(impl));
 }
 
-template<typename DOMClass> inline JSC::JSValue wrap(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, DOMClass& domObject)
-{
-    if (auto* wrapper = getCachedWrapper(domObject))
-        return wrapper;
-    return toJSNewlyCreated(lexicalGlobalObject, globalObject, Ref<DOMClass>(domObject));
-}
-
-template<typename DOMClass, typename = typename JSDOMWrapperConverterTraits<DOMClass>::WrapperClass>
-JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, DOMClass& impl)
-{
-    return wrap(lexicalGlobalObject, globalObject, impl);
-}
-
-template<typename DOMClass, typename = typename JSDOMWrapperConverterTraits<DOMClass>::WrapperClass>
-JSC::JSValue toJS(JSC::JSGlobalObject* lexicalGlobalObject, JSDOMGlobalObject* globalObject, DOMClass* impl)
-{
-    return impl ? toJS(lexicalGlobalObject, globalObject, *impl) : JSC::jsNull();
-}
-
 // The subclass path (`Reflect.construct` / `class extends`), shared across wrapper classes. nullptr on exception.
 JSC::Structure* subclassStructure(JSC::JSGlobalObject* lexicalGlobalObject, JSC::CallFrame*, JSC::Structure* (*baseStructure)(JSC::VM&, JSDOMGlobalObject&));
 

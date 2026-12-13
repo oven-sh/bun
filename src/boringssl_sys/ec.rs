@@ -1,4 +1,4 @@
-//! Elliptic curves: those of NIST, and Curve25519.
+//! The elliptic curves of NIST.
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -7,15 +7,21 @@ use core::ptr::{NonNull, null, null_mut};
 use bun_core::vec::BorrowedBuf;
 use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
 
-use crate::{BIGNUM, BigNum, OpensslBytes, output};
+use crate::asn1::unless_undefined;
+use crate::bio::{write_bio, write_encrypted};
+use crate::{
+    BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, output,
+    pem_password_cb,
+};
 
 pub const NID_X9_62_prime256v1: c_int = 415;
-pub const NID_secp256k1: c_int = 714;
 pub const NID_secp384r1: c_int = 715;
 pub const NID_secp521r1: c_int = 716;
 pub const OPENSSL_EC_EXPLICIT_CURVE: c_int = 0;
 pub const OPENSSL_EC_NAMED_CURVE: c_int = 1;
 const EC_PKEY_NO_PUBKEY: c_uint = 0x002;
+const EC_MAX_BYTES: usize = 66;
+const EC_MAX_UNCOMPRESSED: usize = 2 * EC_MAX_BYTES + 1;
 
 bun_opaque::opaque_handle! {
     /// `struct ec_group_st`
@@ -36,7 +42,7 @@ bun_opaque::owned_handle! {
 
 /// `point_conversion_form_t`
 #[repr(C)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub enum PointForm {
     Compressed = 2,
     Uncompressed = 4,
@@ -50,6 +56,8 @@ struct EC_builtin_curve {
     comment: *const c_char,
 }
 
+bun_opaque::assert_ffi_layout!(EC_builtin_curve, 16, 8; nid @ 0);
+
 unsafe extern "C" {
     /// The groups that have a name are static.
     safe fn EC_GROUP_new_by_curve_name(nid: c_int) -> Option<&'static EC_GROUP>;
@@ -57,7 +65,7 @@ unsafe extern "C" {
     safe fn EC_GROUP_get_degree(group: &EC_GROUP) -> c_uint;
     safe fn EC_GROUP_get0_order(group: &EC_GROUP) -> &BIGNUM;
     pub safe fn EC_curve_nid2nist(nid: c_int) -> Option<CStrRef<'static>>;
-    pub safe fn EC_curve_nist2nid(name: CStrRef<'_>) -> c_int;
+    safe fn EC_curve_nist2nid(name: CStrRef<'_>) -> c_int;
     fn EC_get_builtin_curves(out_curves: *mut EC_builtin_curve, max_num_curves: usize) -> usize;
 
     safe fn EC_POINT_new(group: &EC_GROUP) -> Option<OwnedEcPoint>;
@@ -149,17 +157,35 @@ unsafe extern "C" {
         key: &EC_KEY,
     ) -> c_int;
     safe fn ECDSA_size_p1363(key: &EC_KEY) -> usize;
+    safe fn i2d_ECPrivateKey_bio(bio: &BIO, eckey: &EC_KEY) -> c_int;
+    fn PEM_write_bio_ECPrivateKey(
+        bio: &BIO,
+        key: &EC_KEY,
+        enc: Option<&'static EVP_CIPHER>,
+        pass: *const u8,
+        pass_len: c_int,
+        cb: Option<pem_password_cb>,
+        userdata: *mut c_void,
+    ) -> c_int;
 }
 
 /// The NIDs of the curves there are.
 pub fn builtin_curves() -> impl Iterator<Item = c_int> {
     // SAFETY: it writes as many as it is told at most.
     let count = unsafe { EC_get_builtin_curves(null_mut(), 0) };
-    let (nid, comment) = (0, null());
-    let mut curves = vec![EC_builtin_curve { nid, comment }; count];
+    let empty = EC_builtin_curve {
+        nid: 0,
+        comment: null(),
+    };
+    let mut curves = vec![empty; count];
     // SAFETY: as above.
     unsafe { EC_get_builtin_curves(curves.as_mut_ptr(), count) };
     curves.into_iter().map(|curve| curve.nid)
+}
+
+/// `EC_curve_nist2nid`
+pub fn nid_by_nist_name(name: CStrRef<'_>) -> Option<c_int> {
+    unless_undefined(EC_curve_nist2nid(name))
 }
 
 impl EC_GROUP {
@@ -167,29 +193,24 @@ impl EC_GROUP {
         EC_GROUP_new_by_curve_name(nid)
     }
 
-    pub fn curve_name(&self) -> c_int {
+    pub fn curve_nid(&self) -> c_int {
         EC_GROUP_get_curve_name(self)
-    }
-
-    /// The bits of a coordinate.
-    pub fn degree(&self) -> u32 {
-        EC_GROUP_get_degree(self)
     }
 
     /// The bytes of a coordinate.
     pub fn field_size(&self) -> usize {
-        self.degree().div_ceil(8) as usize
+        EC_GROUP_get_degree(self).div_ceil(8) as usize
     }
 
     pub fn order(&self) -> &BIGNUM {
         EC_GROUP_get0_order(self)
     }
 
-    pub fn decode_point<'a>(&self, bytes: impl Into<RacyBytes<'a>>) -> Option<OwnedEcPoint> {
-        // One byte more than the longest is as wrong as all of them.
-        let mut room = [MaybeUninit::uninit(); 133 + 1];
+    pub fn decode_point(&self, bytes: RacyBytes<'_>) -> Option<OwnedEcPoint> {
+        // Anything longer is invalid, so one more byte is enough to copy.
+        let mut room = [MaybeUninit::uninit(); EC_MAX_UNCOMPRESSED + 1];
         let mut copy = BorrowedBuf::from(&mut room[..]);
-        bytes.into().append_to(copy.unfilled());
+        bytes.copy_to_buf(copy.unfilled());
         let bytes = copy.filled();
         // SAFETY: nothing else has the point. BoringSSL reads `bytes.len()` bytes at most.
         EC_POINT_new(self).filter(|point| unsafe {
@@ -215,8 +236,8 @@ impl EC_GROUP {
         })
     }
 
-    pub fn coordinates_of(&self, point: &EC_POINT) -> Option<(BigNum, BigNum)> {
-        let (x, y) = (BigNum::zero()?, BigNum::zero()?);
+    pub fn coordinates_of(&self, point: &EC_POINT) -> Option<(OwnedBignum, OwnedBignum)> {
+        let (x, y) = (OwnedBignum::zero()?, OwnedBignum::zero()?);
         // SAFETY: nothing else has the numbers.
         let ok = unsafe { EC_POINT_get_affine_coordinates(self, point, &x, &y, null_mut()) };
         (ok == 1).then_some((x, y))
@@ -230,11 +251,11 @@ impl EC_GROUP {
 }
 
 impl OwnedEcKey {
-    pub fn by_curve_name(nid: c_int) -> Option<Self> {
+    pub fn new_by_curve_name(nid: c_int) -> Option<Self> {
         EC_KEY_new_by_curve_name(nid)
     }
 
-    pub fn generate(&mut self) -> bool {
+    pub fn generate_key(&mut self) -> bool {
         // SAFETY: nothing borrows what it replaces.
         unsafe { EC_KEY_generate_key(self) == 1 }
     }
@@ -276,14 +297,16 @@ impl EC_KEY {
         EC_KEY_get0_private_key(self)
     }
 
+    /// BoringSSL does not parse the hybrid form.
     pub fn point_form(&self) -> PointForm {
-        match EC_KEY_get_conv_form(self) == PointForm::Compressed as c_uint {
-            true => PointForm::Compressed,
-            false => PointForm::Uncompressed,
+        if EC_KEY_get_conv_form(self) == PointForm::Compressed as c_uint {
+            PointForm::Compressed
+        } else {
+            PointForm::Uncompressed
         }
     }
 
-    pub fn check(&self) -> bool {
+    pub fn check_key(&self) -> bool {
         EC_KEY_check_key(self) == 1
     }
 
@@ -302,26 +325,35 @@ impl EC_KEY {
         // SAFETY: each pointer is valid for the length next to it.
         let signature = unsafe {
             output::collect(ECDSA_size_p1363(self), |out, room| {
-                let (mut len, digest_len) = (0, digest.len());
-                let ok = ECDSA_sign_p1363(digest.as_ptr(), digest_len, out, &mut len, room, self);
+                let mut len = 0;
+                let ok = ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, room, self);
                 (ok == 1).then_some(len)
             })
         };
         signature.map(SensitiveBytes::into_vec)
     }
 
-    pub fn verify_p1363(&self, digest: &[u8], signature: &[u8]) -> bool {
+    pub fn verify_p1363(&self, signature: &[u8], digest: &[u8]) -> bool {
         let (sig, sig_len) = (signature.as_ptr(), signature.len());
         // SAFETY: each pointer is valid for the length next to it.
         unsafe { ECDSA_verify_p1363(digest.as_ptr(), digest.len(), sig, sig_len, self) == 1 }
     }
+
+    pub fn to_sec1_der(&self) -> Option<BioBytes> {
+        write_bio(self, i2d_ECPrivateKey_bio)
+    }
+
+    pub fn to_sec1_pem(&self, encryption: Option<KeyEncryption<'_>>) -> Option<BioBytes> {
+        // SAFETY: it is a function of that kind.
+        unsafe { write_encrypted(self, encryption, PEM_write_bio_ECPrivateKey) }
+    }
 }
 
 impl OwnedEcdsaSig {
-    pub fn new(r: BigNum, s: BigNum) -> Option<Self> {
+    pub fn new(r: OwnedBignum, s: OwnedBignum) -> Option<Self> {
         let sig = ECDSA_SIG_new()?;
         // SAFETY: nothing else has the signature, which takes them over.
-        let ok = BigNum::give([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
+        let ok = OwnedBignum::hand_over_all([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
         ok.then_some(sig)
     }
 

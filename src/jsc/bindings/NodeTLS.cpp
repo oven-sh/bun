@@ -10,26 +10,15 @@
 
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
-#include "openssl/aes.h"
 #include "openssl/base.h"
 #include "openssl/bio.h"
 #include "openssl/bn.h"
-#include "openssl/bytestring.h"
-#include "openssl/cipher.h"
 #include "openssl/err.h"
-#include "openssl/hmac.h"
 #include "openssl/pem.h"
 #include "openssl/pool.h"
 #include "openssl/x509.h"
 #include "../../packages/bun-usockets/src/crypto/root_certs_header.h"
 #include "wtf/SIMDUTF.h"
-
-// What src/boringssl_sys and src/crypto take these for.
-static_assert(sizeof(EVP_MD_CTX) == 264 && sizeof(HMAC_CTX) == 800 && sizeof(AES_KEY) == 244);
-static_assert(sizeof(CBB) == 48 && sizeof(CBS) == 16 && sizeof(BN_GENCB) == 16);
-static_assert(sizeof(EVP_CIPHER_CTX) == 144 && offsetof(EVP_CIPHER_CTX, flags) == 32);
-static_assert(offsetof(EVP_CIPHER_CTX, final_used) == 108 && offsetof(EVP_CIPHER_CTX, final) == 112);
-static_assert(ERR_LIB_SSL == 16 && ERR_LIB_CMS == 33 && ERR_LIB_USER == 34);
 
 namespace Bun {
 

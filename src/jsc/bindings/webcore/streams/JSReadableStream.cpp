@@ -125,7 +125,7 @@ static ConvertedUnderlyingSource convertUnderlyingSource(JSC::VM& vm, JSGlobalOb
     JSValue autoAllocateChunkSize = sourceObject->get(globalObject, names.autoAllocateChunkSizePublicName());
     RETURN_IF_EXCEPTION(scope, result);
     if (!autoAllocateChunkSize.isUndefined()) {
-        uint64_t value = convertToIntegerEnforceRange<uint64_t>(*globalObject, autoAllocateChunkSize);
+        uint64_t value = convertToUInt64EnforceRange(*globalObject, autoAllocateChunkSize);
         RETURN_IF_EXCEPTION(scope, result);
         result.dict.autoAllocateChunkSize = value;
     }

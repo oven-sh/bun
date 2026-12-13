@@ -417,12 +417,15 @@ impl HeadersInit {
     /// Of `DOMString`s.
     fn from_argument<'a>(
         cx: &mut JsScope<'a>,
-        name: &'static core::ffi::CStr,
+        name: &'static str,
         init: JsLocal<'a>,
     ) -> JsResult<Self> {
         match init.downcast() {
             Some(init) => Self::convert(cx, init, StringType::Dom),
-            None => Err(cx.throw_invalid_arg_instance(name, c"Headers, Array, or Object", init)),
+            None => {
+                let expected = "an instance of Headers, Array, or Object";
+                Err((cx.invalid_arg_type(&name, expected, init)).into_js_error(cx.global()))
+            }
         }
     }
 
@@ -499,7 +502,7 @@ impl HeadersRef {
             if value.is_undefined() {
                 return Ok(None);
             }
-            let init = HeadersInit::from_argument(cx, c"headers", value)?;
+            let init = HeadersInit::from_argument(cx, "headers", value)?;
             (init.validate(&cx.heap)).map_err(|it| it.into_js_error(cx.global()))
         })
     }
@@ -950,7 +953,7 @@ impl Headers {
         let init = if init.is_undefined() {
             HeadersInit(Ok(None))
         } else {
-            HeadersInit::from_argument(cx, c"init", init)?
+            HeadersInit::from_argument(cx, "init", init)?
         };
         let structure = new_target.structure(cx)?;
         let list = (init.validate(&cx.heap)?).unwrap_or_else(HeadersRef::create_empty);

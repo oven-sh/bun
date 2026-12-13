@@ -3020,7 +3020,7 @@ export interface SignatureOptions extends SignatureColumns, EntryColumns {
   rejects?: boolean;
   /** A call with fewer arguments throws `ERR_MISSING_ARGS`. Defaults to 0: an argument that was not passed is `undefined`. */
   requiredArguments?: number;
-  /** The message of `requiredArguments` is WebCore's. Defaults to the class's. */
+  /** The message of `requiredArguments` is WebCore's, and with `rejects` the promise stays pending in a context that has stopped. Defaults to the class's. */
   webIDL?: boolean;
   /** The body is not called if the script has been asked to stop. See "checksTermination" in the docs. */
   checksTermination?: boolean;
@@ -3534,8 +3534,8 @@ export interface GetterField extends SignatureColumns, EntryColumns {
   looksLikeData?: boolean;
   /** When `this` is not an instance: `"throwAsFunction"` throws what a function of the class does, and the others are as a function's. Defaults to the engine's `TypeError`. */
   invalidThis?: "throwAsFunction" | "throwAsNode" | "undefined" | "accept";
-  /** Without a setter: assigning does nothing in strict mode either. With `"asSuccess"`, `Reflect.set()` returns `true`. */
-  ignoresAssignment?: true | "asSuccess";
+  /** Without a setter: assigning does nothing in strict mode either. With `"lenientSetter"`, `Reflect.set()` returns `true`, as for `[LegacyLenientSetter]`. */
+  ignoresAssignment?: true | "lenientSetter";
 }
 
 /** An accessor that reads an internal field in C++, without calling Rust. With `setter: true` it also stores any value assigned to it. */
@@ -3634,8 +3634,8 @@ export interface ClassOptions extends ClassTableColumns {
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
   immutablePrototype?: boolean;
-  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"names"`, every function goes. */
-  outlivesFeature?: boolean | "names";
+  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"exceptFunctions"`, every function goes. */
+  outlivesFeature?: boolean | "exceptFunctions";
   /** The class inherits from this one, which has `final: false`, as one WebIDL interface does from another. See "extends" in the docs. */
   extends?: ClassType;
   /** The struct is intrusively refcounted and the JS object holds one ref, so it can outlive the object. Every member takes `&self`. */
@@ -3940,8 +3940,8 @@ export class Getter {
     );
     assert(!(this.ignoresAssignment && this.looksLikeData), `${name}: ignoresAssignment is not with looksLikeData`);
     assert(
-      !(isStatic && this.ignoresAssignment === "asSuccess"),
-      `${name}: ignoresAssignment: "asSuccess" is not for a static getter`,
+      !(isStatic && this.ignoresAssignment === "lenientSetter"),
+      `${name}: ignoresAssignment: "lenientSetter" is not for a static getter`,
     );
     if (this.hasSetter) refuseResultType(name, this.type);
     assert(!(isStatic && options.cache), `${name}: a static getter has no cache`);
@@ -4072,7 +4072,7 @@ export class ClassType extends NamedType {
   readonly errorCodeIfCalled: string | undefined;
   readonly inheritsToStringTag: boolean;
   readonly immutablePrototype: boolean;
-  readonly outlivesFeature: boolean | "names";
+  readonly outlivesFeature: boolean | "exceptFunctions";
   readonly refCounted: boolean;
   /** No member has `mutates`, so every member takes `&self`. */
   readonly sharedThis: boolean;
@@ -4171,6 +4171,7 @@ export class ClassType extends NamedType {
       assert(!this.base.forBind, "extends: the base is not forBind");
       assert(!this.base.refCounted || !this.base.base, "extends: a refCounted base extends nothing");
       assert(this.webIDL === this.base.webIDL, "extends: both are webIDL, or neither");
+      assert(!options.construct || this.base.construct, "extends: the base has a constructor too");
     }
     if (this.base && this.hasOwnStruct) {
       assert(this.base.structSize !== undefined, "extends with a rustPath: the base has a structSize");
@@ -4178,7 +4179,6 @@ export class ClassType extends NamedType {
       assert(!this.base.estimatedSize, "extends with a rustPath: the base has no estimatedSize");
       for (const key of ["refCounted", "forBind", "prototypeBase", "call", "callInstance", "jsType", "own"] as const)
         assert(options[key] === undefined, `${key}: a class with extends does not have it`);
-      assert(!options.construct || this.base.construct, "extends: the base has a constructor too");
     } else if (this.base) {
       for (const key of [
         "structSize",
@@ -4199,7 +4199,6 @@ export class ClassType extends NamedType {
         "calledFromRust",
       ] as const)
         assert(options[key] === undefined, `${key}: a class with extends has what its base has`);
-      assert(!options.construct || this.base.construct, "extends: the base has a constructor too");
       assert(
         typeof options.construct !== "object" ||
           !(this.webIDL || this.base.refCounted || "passStructure" in options.construct),

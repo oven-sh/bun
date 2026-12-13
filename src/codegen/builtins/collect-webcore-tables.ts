@@ -125,18 +125,17 @@ function bodyOf(text: string, name: string): string | null {
 
 interface Answers {
   idlTypes: string[];
-  /** IDLOperation<JSX>::call and IDLAttribute<JSX>::get throw on a receiver that is no JSX. */
+  /** IDLOperation<JSX>::call throws on a receiver that is no JSX. */
   testsReceiver: boolean;
   /** Every body takes its operands through conversions that hand native code nothing of the operand to write to. */
   changesNoOperand: boolean;
 }
 
-// convert<> of these reads the operand and runs its code. What native code gets is a copy, a wrapped object of its own kind, or a function to keep and call.
-// Not among them: a dictionary (its members may be values, or buffers and their memory).
+// convert<> of these reads the operand and runs its code. What native code gets is a copy, or a function to keep and call. Not so for a dictionary, whose members may be values, or buffers and their memory.
 const conversionsThatOnlyRead = new Set(
   `IDLDOMString IDLUSVString IDLByteString IDLBoolean IDLEnumeration IDLByte IDLOctet IDLShort IDLUnsignedShort IDLLong IDLUnsignedLong IDLLongLong
    IDLUnsignedLongLong IDLFloat IDLUnrestrictedFloat IDLDouble IDLUnrestrictedDouble IDLAtomStringAdaptor IDLRequiresExistingAtomStringAdaptor
-   IDLLegacyNullToEmptyStringAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLSequence IDLInterface
+   IDLLegacyNullToEmptyStringAdaptor IDLClampAdaptor IDLNullable IDLOptional IDLSequence
    IDLCallbackFunction IDLCallbackInterface IDLEventListener`.split(/\s+/),
 );
 
@@ -152,7 +151,7 @@ const waysToLookAtOperand = [
   /\bUNUSED_PARAM\(callFrame\);/g,
   // The bodies behind these are read in their turn.
   /\b\w+(?:Body|Dispatcher|Caller)\(lexicalGlobalObject, callFrame\b/g,
-  /::call\w*<\w+(?:, [\w:]+)?>\(\*lexicalGlobalObject, \*callFrame\b/g,
+  /::call<\w+>\(\*lexicalGlobalObject, \*callFrame\b/g,
 ];
 
 function changesNoOperand(body: string): boolean {
@@ -187,8 +186,7 @@ const valuesMadeDirectly: Readonly<Record<string, string>> = {
 const emptyValue = /^return (?:\{\s*\}|encodedJSValue\(\)|(?:JSC::)?JSValue::encode\((?:JSC::)?JSValue\s*\{\s*\}\));$/;
 const valueMadeDirectly = /^return (?:(?:JSC::)?JSValue::encode\()?(?:JSC::)?js(\w+)\(/;
 const throwsOnly = /\bthrow\w*\(|\bBun::ERR::\w+\(|\brejectPromiseWith\w*\(/;
-const entersBody =
-  /\b(?:IDLOperation|IDLAttribute)<(\w+)>::(?:call|get)<(\w+)[,>]|\b(?:IDLOperation|IDLAttribute)<\w+>::(?:callStatic|getStatic)<(\w+)[,>]|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
+const entersBody = /\bIDLOperation<(\w+)>::call<(\w+)>|\(\(?(\w+(?:Body|Dispatcher|Caller|Getter))\(/g;
 
 // Null unless every `return` of the body, and of the bodies that it hands the call to, is one that this reads.
 function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<string>): Answers | null {
@@ -202,9 +200,6 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
     if (!line.endsWith(";")) return null;
     // One of two values: only where both throw is it plain what the line answers.
     if (line.includes(" ? ") && /\btoJS|\bencode\(|\bjs[A-Z]\w*\(/.test(line)) return null;
-    // A receiver of another class is answered with something else than a throw.
-    if (line.includes("CastedThisErrorBehavior::") && !/CastedThisErrorBehavior::(?:Assert|Throw)\b/.test(line))
-      return null;
     const conversions = Array.from(line.matchAll(/\btoJS(?:NewlyCreated)?</g));
     if (conversions.length > 0) {
       for (const conversion of conversions) {
@@ -216,8 +211,8 @@ function answersOf({ text, cppClass }: WebCoreClass, name: string, seen: Set<str
     }
     const entered = Array.from(line.matchAll(entersBody));
     if (entered.length > 0) {
-      for (const [, receiverClass, bodyBehindTest, staticBody, otherBody] of entered) {
-        const inner = answersOf({ text, cppClass } as WebCoreClass, bodyBehindTest ?? staticBody ?? otherBody, seen);
+      for (const [, receiverClass, bodyBehindTest, otherBody] of entered) {
+        const inner = answersOf({ text, cppClass } as WebCoreClass, bodyBehindTest ?? otherBody, seen);
         if (inner === null) return null;
         answers.idlTypes.push(...inner.idlTypes);
         answers.testsReceiver ||= receiverClass === cppClass || inner.testsReceiver;
@@ -268,12 +263,11 @@ function typeProvenBy(idlType: string, context: TypeContext): b.TableType | null
   const typeArguments = open === -1 ? [] : splitTypeArguments(idlType.slice(open + 1, idlType.lastIndexOf(">")));
   const proven = typeArguments.map(argument => typeProvenBy(argument, context));
   if (name === "IDLUndefined") return b.undefined;
+  if (name === "IDLNull") return b.strictNull;
   if (name === "IDLBoolean") return b.bool;
   if (numberTypes.has(name)) return b.f64;
-  // JSDOMConvertEnumeration.h: the text of the enumerator.
-  if (stringTypes.has(name) || name === "IDLEnumeration") return b.string;
+  if (stringTypes.has(name)) return b.string;
   if (name === "IDLAtomStringAdaptor" || name === "IDLRequiresExistingAtomStringAdaptor") return proven[0];
-  if (name === "IDLNull") return b.strictNull;
   if (name === "IDLNullable") return proven[0] === null ? null : b.union(proven[0], b.strictNull);
   if (name === "IDLInterface") {
     const builtinClass = context.classOfInterface.get(typeArguments[0]);

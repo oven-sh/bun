@@ -1,11 +1,15 @@
 //! Message digests by name.
 
-use bun_boringssl_sys::*;
+use bun_boringssl_sys::{
+    EVP_MD, EVP_blake2b256, EVP_blake2b512, EVP_get_digestbyname, EVP_md4, EVP_md5, EVP_md5_sha1,
+    EVP_ripemd160, EVP_sha1, EVP_sha3_224, EVP_sha3_256, EVP_sha3_384, EVP_sha3_512, EVP_sha224,
+    EVP_sha256, EVP_sha384, EVP_sha512, EVP_sha512_224, EVP_sha512_256,
+};
 
 type Getter = extern "C" fn() -> &'static EVP_MD;
 
 bun_core::comptime_string_map! {
-    /// Few enough for a tree of comparisons.
+    /// At most 64, so that it is a tree of comparisons. The rest is in `LONG_NAMES`.
     static DIGESTS: Getter = {
         b"blake2b256" => EVP_blake2b256,
         b"blake2b-512" => EVP_blake2b512,
@@ -66,7 +70,7 @@ bun_core::comptime_string_map! {
 }
 
 bun_core::comptime_string_map! {
-    static SIGNATURE_ALGORITHMS: Getter = {
+    static LONG_NAMES: Getter = {
         b"md5withrsaencryption" => EVP_md5,
         b"ripemd160withrsa" => EVP_ripemd160,
         b"sha1withrsaencryption" => EVP_sha1,
@@ -83,7 +87,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-/// What `crypto.getHashes()` lists, but for the digests that BoringSSL does not have.
+/// Node's `getHashes()`, in its order, for what [`by_name`] finds, and md4, which Node leaves to its legacy provider.
 pub const NAMES: &[&str] = &[
     "RSA-MD5",
     "RSA-RIPEMD160",
@@ -150,17 +154,22 @@ pub const NAMES: &[&str] = &[
 ];
 
 pub fn by_name(name: &[u8]) -> Option<&'static EVP_MD> {
+    // Most names are in lower case, which saves folding them.
     let known = (DIGESTS.get(name))
         .or_else(|| DIGESTS.get_ascii_case_insensitive(name))
-        .or_else(|| SIGNATURE_ALGORITHMS.get_ascii_case_insensitive(name));
+        .or_else(|| LONG_NAMES.get_ascii_case_insensitive(name));
     if let Some(get) = known {
         return Some(get());
     }
     match name {
+        // DSA's names for SHA-1, which Node takes in these two spellings.
         b"dss1" | b"DSS1" => Some(EVP_sha1()),
-        _ => crate::look_up(name, EVP_get_digestbyname),
+        _ => crate::with_c_name(name, EVP_get_digestbyname),
     }
 }
+
+/// Node's limit.
+pub const MAX_HKDF_INFO_LENGTH: usize = 1024;
 
 /// RFC 5869, 2.3
 pub fn max_hkdf_length(md: &EVP_MD) -> usize {

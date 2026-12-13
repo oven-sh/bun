@@ -7,8 +7,8 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_alloc::AllocError;
 use bun_boringssl_sys::{
-    ClearErrorOnReturn, DigestContext, ERR_LIB_EVP, EVP_MAX_MD_SIZE, EVP_MD,
-    EVP_R_NOT_XOF_OR_INVALID_LENGTH, HmacContext, put_error,
+    ClearErrorOnReturn, DigestCtx, ERR_LIB_EVP, EVP_MAX_MD_SIZE, EVP_MD,
+    EVP_R_NOT_XOF_OR_INVALID_LENGTH, HmacCtx, put_error,
 };
 use bun_core::{EncodedSlice, SensitiveBytes};
 use bun_crypto::digest;
@@ -16,101 +16,134 @@ use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSObject};
 
 use super::arguments::{
-    Context, Input, State, Text, digest_named, encode, encoding_named, error, feed_copies,
-    is_keyword, library_error,
+    Text, digest_by_name, encode, encoding_by_name, error_with_code, is_keyword, string_option,
+    take_crypto_error_or,
 };
-use super::key_input::Secret;
+use super::byte_source::{ByteSource, feed_copies};
+use super::cell::{Consumable, HeapBoundCell};
+use super::key_input::PreparedSecretKey;
 use crate::crypto::crypto_hasher::CryptoHasherZig;
+use crate::generated_bindgen::node_crypto_binding::CalledBy;
 use crate::node::Encoding;
 
 #[cold]
 fn already_digested<'a>(heap: &JsHeap<'a>) -> Error<'a> {
-    error(
-        heap,
-        ErrorCode::CRYPTO_HASH_FINALIZED,
-        "Digest already called",
-    )
+    let message = "Digest already called";
+    error_with_code(heap, ErrorCode::CRYPTO_HASH_FINALIZED, message)
 }
 
-/// A stream passes the failure to its callback.
 #[cold]
-fn update_failed<'a>(heap: &JsHeap<'a>, is_from_stream: bool) -> Result<'a, bool> {
-    match is_from_stream {
-        true => Ok(false),
-        false => Err(error(
-            heap,
-            ErrorCode::CRYPTO_HASH_UPDATE_FAILED,
-            "Hash update failed",
-        )),
-    }
+fn update_failed<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+    let message = "Hash update failed";
+    error_with_code(heap, ErrorCode::CRYPTO_HASH_UPDATE_FAILED, message)
 }
 
-/// What is not known is `"buffer"`.
-#[inline]
-fn encoding_of_digest<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Encoding> {
-    if !value.to_boolean() {
-        return Ok(Encoding::Buffer);
-    }
-    let name = value.to_string(cx)?;
-    Ok(encoding_named(&cx.heap, name)?.unwrap_or(Encoding::Buffer))
-}
-
-enum Algorithm {
-    Library(&'static EVP_MD),
-    /// What BoringSSL does not have.
-    Other(CryptoHasherZig),
-}
-
-impl Algorithm {
-    #[inline]
-    fn named(name: &[u8]) -> Option<Self> {
-        (digest::by_name(name).map(Self::Library))
-            .or_else(|| CryptoHasherZig::init(name).map(Self::Other))
-    }
-
-    /// The length of the digest, and whether it can be another.
-    fn output(&self) -> (usize, bool) {
+impl CalledBy {
+    /// A stream is told `false`.
+    #[cold]
+    fn refuse_update<'a>(
+        self,
+        heap: &JsHeap<'a>,
+        error: fn(&JsHeap<'a>) -> Error<'a>,
+    ) -> Result<'a, bool> {
         match self {
-            Self::Library(md) => (md.size(), false),
-            Self::Other(hasher) => output_of(hasher),
+            Self::Method => Err(error(heap)),
+            Self::Stream => Ok(false),
         }
     }
 }
 
-fn output_of(hasher: &CryptoHasherZig) -> (usize, bool) {
-    (hasher.digest_length.into(), hasher.is_xof())
+/// `` encoding && `${encoding}` ``. What is not known is `"buffer"`.
+#[inline]
+fn parse_digest_encoding<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Encoding> {
+    if !value.to_boolean() {
+        return Ok(Encoding::Buffer);
+    }
+    let name = value.to_string(cx)?;
+    Ok(encoding_by_name(&cx.heap, name)?.unwrap_or(Encoding::Buffer))
 }
 
-fn squeeze(
+enum HashAlgorithm {
+    Evp(&'static EVP_MD),
+    /// What BoringSSL does not have.
+    RustCrypto(CryptoHasherZig),
+}
+
+#[derive(Clone, Copy)]
+enum OutputLength {
+    Fixed(usize),
+    /// With the default.
+    Extendable(usize),
+}
+
+impl OutputLength {
+    fn of(hasher: &CryptoHasherZig) -> Self {
+        if hasher.is_xof() {
+            Self::Extendable(hasher.digest_length.into())
+        } else {
+            Self::Fixed(hasher.digest_length.into())
+        }
+    }
+
+    fn default_length(self) -> usize {
+        match self {
+            Self::Fixed(length) | Self::Extendable(length) => length,
+        }
+    }
+
+    fn allows(self, length: usize) -> bool {
+        match self {
+            Self::Fixed(fixed) => length == fixed,
+            Self::Extendable(_) => true,
+        }
+    }
+}
+
+impl HashAlgorithm {
+    #[inline]
+    fn by_name(name: &[u8]) -> Option<Self> {
+        (digest::by_name(name).map(Self::Evp))
+            .or_else(|| CryptoHasherZig::init(name).map(Self::RustCrypto))
+    }
+
+    fn output_length(&self) -> OutputLength {
+        match self {
+            Self::Evp(md) => OutputLength::Fixed(md.size()),
+            Self::RustCrypto(hasher) => OutputLength::of(hasher),
+        }
+    }
+}
+
+fn finish_into_bytes(
     hasher: &mut CryptoHasherZig,
     length: usize,
 ) -> core::result::Result<SensitiveBytes, AllocError> {
-    let mut digest = SensitiveBytes::from(bun_core::vec::try_zeroed(length)?);
+    let mut digest = SensitiveBytes::try_zeroed(length)?;
     hasher.final_with_len(&mut digest, length);
     Ok(digest)
 }
 
-struct ShortDigest([u8; EVP_MAX_MD_SIZE as usize]);
+struct InlineDigest([u8; EVP_MAX_MD_SIZE as usize]);
 
-impl Drop for ShortDigest {
+impl Drop for InlineDigest {
     fn drop(&mut self) {
         bun_core::secure_zero(&mut self.0);
     }
 }
 
+/// The digest is kept, because a stream and `digest()` can both ask for it.
 enum Stage {
-    Library(DigestContext),
-    Other(CryptoHasherZig),
-    /// A stream and `digest()` can both ask for it.
-    Short(ShortDigest),
-    Long(SensitiveBytes),
+    Evp(DigestCtx),
+    RustCrypto(CryptoHasherZig),
+    InlineDigest(InlineDigest),
+    BoxedDigest(SensitiveBytes),
 }
 
 pub(crate) struct Hash {
-    state: State<Stage>,
-    /// For the collector's threads.
-    size: AtomicUsize,
-    length: u32,
+    state: HeapBoundCell<Stage>,
+    /// The collector's threads read it too. To them it is a hint, so it is relaxed.
+    estimated_size: AtomicUsize,
+    output_length: u32,
     is_finalized: Cell<bool>,
 }
 
@@ -121,65 +154,69 @@ impl Hash {
         options: JsLocal<'a>,
     ) -> Result<'a, Self> {
         const NOT_SUPPORTED: &str = "Digest method not supported";
-        enum Source<T> {
+        enum HashSource<T> {
             Original(T),
-            Named(Algorithm),
+            Named(HashAlgorithm),
         }
         let source = match algorithm.as_class_ref::<Self>() {
-            Some(original) => Source::Original(original),
+            Some(original) => HashSource::Original(original),
             None => {
                 let name = cx.validate_string(algorithm, &"algorithm")?;
-                let algorithm = name.look_up(&cx.heap, Algorithm::named)?;
-                Source::Named(
+                let algorithm = name.look_up(&cx.heap, HashAlgorithm::by_name)?;
+                HashSource::Named(
                     algorithm.ok_or_else(|| cx.heap.error(format_args!("{NOT_SUPPORTED}")))?,
                 )
             }
         };
-        let (usual_length, is_xof) = match &source {
-            Source::Named(algorithm) => algorithm.output(),
-            Source::Original(original) => match original.state.get(&cx.heap) {
+        let allowed = match &source {
+            HashSource::Named(algorithm) => algorithm.output_length(),
+            HashSource::Original(original) => match original.state.get(&cx.heap) {
                 _ if original.is_finalized.get() => return Err(already_digested(&cx.heap)),
-                Stage::Library(context) => (context.md().size(), false),
-                Stage::Other(hasher) => output_of(hasher),
-                Stage::Short(_) | Stage::Long(_) => return Err(already_digested(&cx.heap)),
+                Stage::Evp(context) => OutputLength::Fixed(context.md().size()),
+                Stage::RustCrypto(hasher) => OutputLength::of(hasher),
+                // The stream has ended. Node returns a copy that cannot be used.
+                Stage::InlineDigest(_) | Stage::BoxedDigest(_) => {
+                    return Err(already_digested(&cx.heap));
+                }
             },
         };
-        let mut length = usual_length as u32;
+        let mut output_length = allowed.default_length() as u32;
         if let Some(options) = options.downcast::<JSObject>() {
-            let asked_for = options.get_named(cx, "outputLength")?;
-            if !asked_for.is_undefined() {
-                length = cx.validate_uint32(asked_for, &"options.outputLength")?;
+            let value = options.get_named(cx, "outputLength")?;
+            if !value.is_undefined() {
+                output_length = cx.validate_uint32(value, &"options.outputLength")?;
             }
         }
-        if !is_xof && length as usize != usual_length {
+        if !allowed.allows(output_length as usize) {
             let _clear = ClearErrorOnReturn::enter();
+            // https://github.com/nodejs/node/blob/2a6f90813f4802def79f2df1bfe20e95df279abf/src/crypto/crypto_hash.cc#L346
             put_error(ERR_LIB_EVP, EVP_R_NOT_XOF_OR_INVALID_LENGTH);
-            return Err(library_error(cx, NOT_SUPPORTED));
+            return Err(take_crypto_error_or(cx, NOT_SUPPORTED));
         }
         let (state, size) = match source {
-            Source::Named(Algorithm::Library(md)) => {
-                (Stage::Library(DigestContext::new(md)), DigestContext::SIZE)
+            HashSource::Named(HashAlgorithm::Evp(md)) => {
+                (Stage::Evp(DigestCtx::new(md)), DigestCtx::HEAP_SIZE)
             }
-            Source::Named(Algorithm::Other(hasher)) => (Stage::Other(hasher), 0),
-            // The getter can have used it.
-            Source::Original(original) => match original.state.get(&cx.heap) {
-                Stage::Library(it) => (Stage::Library(it.clone()), DigestContext::SIZE),
-                Stage::Other(it) => (Stage::Other(it.copy()), 0),
-                Stage::Short(_) | Stage::Long(_) => {
+            HashSource::Named(HashAlgorithm::RustCrypto(hasher)) => (Stage::RustCrypto(hasher), 0),
+            // An `outputLength` getter can have digested `original`.
+            HashSource::Original(original) => match original.state.get(&cx.heap) {
+                Stage::Evp(it) => (Stage::Evp(it.clone()), DigestCtx::HEAP_SIZE),
+                Stage::RustCrypto(it) => (Stage::RustCrypto(it.copy()), 0),
+                Stage::InlineDigest(_) | Stage::BoxedDigest(_) => {
                     return Err(cx.heap.error(format_args!("Digest copy error")));
                 }
             },
         };
         Ok(Self {
-            state: State::new(state),
-            size: AtomicUsize::new(size + length as usize),
-            length,
+            state: HeapBoundCell::new(state),
+            estimated_size: AtomicUsize::new(size + output_length as usize),
+            output_length,
             is_finalized: Cell::new(false),
         })
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.size.load(Ordering::Relaxed)
+        self.estimated_size.load(Ordering::Relaxed)
     }
 
     pub(crate) fn update<'a>(
@@ -187,72 +224,78 @@ impl Hash {
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        is_from_stream: bool,
+        called_by: CalledBy,
     ) -> Result<'a, bool> {
-        if self.is_finalized.get() && !is_from_stream {
+        if self.is_finalized.get() && called_by == CalledBy::Method {
             return Err(already_digested(&cx.heap));
         }
-        let (data, heap) = (Input::chunk(cx, data, encoding, is_from_stream)?, &cx.heap);
+        let data = ByteSource::from_update_args(cx, data, encoding, called_by)?;
+        let heap = &cx.heap;
         let mut has_failed = false;
-        match self.state.get(&cx.heap) {
-            Stage::Other(_) => data.feed_stable(heap, &mut |piece| {
-                self.state.with(&cx.heap, |state| match state {
-                    Stage::Other(hasher) => hasher.update(piece),
+        match self.state.get(heap) {
+            Stage::RustCrypto(_) => data.feed_stable(heap, &mut |piece| {
+                self.state.with_mut(heap, |state| match state {
+                    Stage::RustCrypto(hasher) => hasher.update(piece),
                     _ => has_failed = true,
                 });
             })?,
             _ => data.feed(heap, |piece| {
-                self.state.with(&cx.heap, |state| match state {
-                    Stage::Library(context) => context.update(piece),
+                self.state.with_mut(heap, |state| match state {
+                    Stage::Evp(context) => context.update(piece),
+                    // https://github.com/openssl/openssl/blob/openssl-3.5.0/crypto/evp/digest.c#L387-L393
                     _ => has_failed |= !piece.is_empty(),
                 });
             })?,
         }
-        match has_failed {
-            true => update_failed(heap, is_from_stream),
-            false => Ok(true),
+        if has_failed {
+            return called_by.refuse_update(heap, update_failed);
         }
+        Ok(true)
     }
 
     pub(crate) fn digest<'a>(
         &self,
         cx: &mut JsScope<'a>,
         encoding: JsLocal<'a>,
-        is_from_stream: bool,
+        called_by: CalledBy,
     ) -> Result<'a, JsLocal<'a>> {
-        if self.is_finalized.get() && !is_from_stream {
+        if self.is_finalized.get() && called_by == CalledBy::Method {
             return Err(already_digested(&cx.heap));
         }
-        let (encoding, length) = (encoding_of_digest(cx, encoding)?, self.length as usize);
-        self.state.with(&cx.heap, |state| {
+        let encoding = parse_digest_encoding(cx, encoding)?;
+        let length = self.output_length as usize;
+        self.state.with_mut(&cx.heap, |state| {
             match state {
-                Stage::Library(_) => {
-                    let before = core::mem::replace(state, Stage::Short(ShortDigest([0; _])));
-                    if let (Stage::Library(context), Stage::Short(digest)) = (before, state) {
+                Stage::Evp(_) => {
+                    let before =
+                        core::mem::replace(state, Stage::InlineDigest(InlineDigest([0; _])));
+                    if let (Stage::Evp(context), Stage::InlineDigest(digest)) = (before, state) {
                         digest.0[..length].copy_from_slice(&context.finish());
                     }
                 }
-                Stage::Other(hasher) if length != 0 => {
-                    *state = Stage::Long(squeeze(hasher, length)?);
+                Stage::RustCrypto(hasher) if length != 0 => {
+                    *state = Stage::BoxedDigest(finish_into_bytes(hasher, length)?);
                 }
-                Stage::Other(_) | Stage::Short(_) | Stage::Long(_) => {}
+                Stage::RustCrypto(_) | Stage::InlineDigest(_) | Stage::BoxedDigest(_) => {}
             }
             Ok::<_, AllocError>(())
         })?;
-        self.size.store(length, Ordering::Relaxed);
-        if !is_from_stream {
+        self.estimated_size.store(length, Ordering::Relaxed);
+        // https://github.com/nodejs/node/blob/v26.3.0/lib/internal/crypto/hash.js#L129-L160
+        if called_by == CalledBy::Method {
             self.is_finalized.set(true);
         }
         let digest = match self.state.get(&cx.heap) {
-            Stage::Short(digest) => &digest.0[..length],
-            Stage::Long(digest) => digest,
-            Stage::Other(_) => &[],
-            Stage::Library(_) => unreachable!(),
+            Stage::InlineDigest(digest) => &digest.0[..length],
+            Stage::BoxedDigest(digest) => digest,
+            Stage::RustCrypto(_) => &[],
+            Stage::Evp(_) => unreachable!(),
         };
         encode(&cx.heap, digest, encoding)
     }
 }
 
+/// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_hash.cc#L362-L501
 pub(crate) fn one_shot_digest<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
@@ -261,7 +304,7 @@ pub(crate) fn one_shot_digest<'a>(
     output_length: Option<u32>,
     has_digest_options: bool,
 ) -> Result<'a, JsLocal<'a>> {
-    let naming = |before: &str, after: &str| match name.view(heap) {
+    let error_naming = |before: &str, after: &str| match name.view(heap) {
         Ok(name) => {
             let [before, after] = [before, after].map(|it| EncodedSlice::latin1(it.as_bytes()));
             heap.error_of_parts([before, name.to_encoded_slice(), after])
@@ -269,34 +312,33 @@ pub(crate) fn one_shot_digest<'a>(
         Err(error) => error,
     };
     let algorithm = name
-        .look_up(heap, Algorithm::named)?
-        .ok_or_else(|| naming("Digest method ", " is not supported"))?;
-    let encoding = encoding_named(heap, encoding)?.unwrap_or(Encoding::Buffer);
-    let (usual_length, is_xof) = algorithm.output();
-    let length = output_length.map_or(usual_length, |it| it as usize);
-    if !is_xof && length != usual_length {
+        .look_up(heap, HashAlgorithm::by_name)?
+        .ok_or_else(|| error_naming("Digest method ", " is not supported"))?;
+    let encoding = encoding_by_name(heap, encoding)?.unwrap_or(Encoding::Buffer);
+    let allowed = algorithm.output_length();
+    let length = output_length.map_or_else(|| allowed.default_length(), |it| it as usize);
+    if !allowed.allows(length) {
         let before = format!("Output length {length} is invalid for ");
-        return Err(naming(&before, ", which does not support XOF"));
+        return Err(error_naming(&before, ", which does not support XOF"));
     }
+    // They are for cSHAKE, which BoringSSL does not have.
     if has_digest_options {
         return Err(heap.error(format_args!("Digest options are not supported")));
     }
     match algorithm {
-        Algorithm::Library(md) => encode(heap, &md.digest(input), encoding),
-        Algorithm::Other(mut hasher) => {
+        HashAlgorithm::Evp(md) => encode(heap, &md.digest(input.into()), encoding),
+        HashAlgorithm::RustCrypto(mut hasher) => {
             hasher.update(input);
-            encode(heap, &squeeze(&mut hasher, length)?, encoding)
+            encode(heap, &finish_into_bytes(&mut hasher, length)?, encoding)
         }
     }
 }
 
-pub(crate) fn get_hashes<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, bun_jsc::JSArray>> {
-    heap.create_array(digest::NAMES, |heap, name| {
-        Ok(heap.create_latin1_string(name.as_bytes()).as_value())
-    })
+pub(crate) fn get_hashes() -> impl IntoIterator<Item = impl AsRef<[u8]>> {
+    digest::NAMES
 }
 
-pub(crate) struct Hmac(Context<HmacContext>);
+pub(crate) struct Hmac(Consumable<HmacCtx>);
 
 impl Hmac {
     pub(crate) fn constructor<'a>(
@@ -306,27 +348,30 @@ impl Hmac {
         options: JsLocal<'a>,
     ) -> Result<'a, Self> {
         let algorithm = cx.validate_string(algorithm, &"hmac")?;
-        let encoding = super::arguments::string_option(cx, options, "encoding")?;
-        let key = Secret::new(cx, key, encoding)?;
+        let encoding = string_option(cx, options, "encoding")?;
+        let key = PreparedSecretKey::new(cx, key, encoding)?;
         let heap = &cx.heap;
-        let context = key.with(heap, |key| {
-            let md = digest_named(heap, algorithm)?;
+        let context = key.with_racy_bytes(heap, |key| {
+            let md = digest_by_name(heap, algorithm)?;
             if key.len() <= md.block_size() {
-                return Ok(HmacContext::new(md, key));
+                return Ok(HmacCtx::new(md, key));
             }
-            // It stands for its digest, and a digest can read a byte again.
-            let mut digest = DigestContext::new(md);
-            feed_copies(key, &mut |piece| digest.update(piece));
-            Ok(HmacContext::new(md, &*digest.finish()))
+            // RFC 2104, 3: it is replaced by its digest, which can read a byte twice.
+            let mut digest = DigestCtx::new(md);
+            feed_copies(key, &mut |piece| digest.update(piece.into()));
+            Ok(HmacCtx::new(md, digest.finish()[..].into()))
         })?;
         match context {
-            Some(context) => Ok(Self(Context::new(context))),
-            None => Err(library_error(cx, "Failed to initialize HMAC context")),
+            Some(context) => Ok(Self(Consumable::new(context))),
+            None => Err(take_crypto_error_or(
+                cx,
+                "Failed to initialize HMAC context",
+            )),
         }
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        usize::from(self.0.is_held()) * HmacContext::SIZE
+        self.0.size_if_held(HmacCtx::HEAP_SIZE)
     }
 
     pub(crate) fn update<'a>(
@@ -334,17 +379,14 @@ impl Hmac {
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        is_from_stream: bool,
+        called_by: CalledBy,
     ) -> Result<'a, bool> {
         if !self.0.is_held() {
-            return match is_from_stream {
-                true => Ok(false),
-                false => Err(already_digested(&cx.heap)),
-            };
+            return called_by.refuse_update(&cx.heap, already_digested);
         }
-        let data = Input::chunk(cx, data, encoding, is_from_stream)?;
+        let data = ByteSource::from_update_args(cx, data, encoding, called_by)?;
         data.feed(&cx.heap, |piece| {
-            self.0.with(&cx.heap, |context| context.update(piece));
+            self.0.with_mut(&cx.heap, |context| context.update(piece));
         })?;
         Ok(true)
     }
@@ -355,14 +397,15 @@ impl Hmac {
         encoding: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         if !self.0.is_held() {
-            return match encoding.to_boolean() && !is_keyword(&cx.heap, encoding, "buffer")? {
-                true => Ok(cx.heap.empty_string().as_value()),
-                false => encode(&cx.heap, &[], Encoding::Buffer),
-            };
+            if encoding.to_boolean() && !is_keyword(&cx.heap, encoding, "buffer")? {
+                return Ok(cx.heap.empty_string().as_value());
+            }
+            return encode(&cx.heap, &[], Encoding::Buffer);
         }
-        let encoding = encoding_of_digest(cx, encoding)?;
+        let encoding = parse_digest_encoding(cx, encoding)?;
         match self.0.take() {
             Some(context) => encode(&cx.heap, &context.finish(), encoding),
+            // The `toString()` of the encoding has taken the digest.
             None => encode(&cx.heap, &[], encoding),
         }
     }

@@ -249,7 +249,7 @@ template<> uint32_t convertToInteger<uint32_t>(JSC::JSGlobalObject& lexicalGloba
     return value.toUInt32(&lexicalGlobalObject);
 }
 
-template<> uint64_t convertToIntegerEnforceRange<uint64_t>(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
+uint64_t convertToUInt64EnforceRange(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
 {
     if (value.isUInt32())
         return value.asUInt32();

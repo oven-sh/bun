@@ -26,17 +26,8 @@
 #pragma once
 
 #include "StringAdaptors.h"
-#include <JavaScriptCore/HandleTypes.h>
-#include <JavaScriptCore/Strong.h>
-#include <type_traits>
-#include <variant>
 #include <wtf/StdLibExtras.h>
 #include <wtf/URL.h>
-
-namespace JSC {
-class JSValue;
-class JSObject;
-}
 
 namespace WebCore {
 
@@ -47,9 +38,6 @@ struct IDLType {
     using SequenceStorageType = T;
     using ConversionResultType = T;
     using NullableConversionResultType = std::optional<T>;
-
-    using ParameterType = T;
-    using NullableParameterType = std::optional<ImplementationType>;
 
     using InnerParameterType = T;
     using NullableInnerParameterType = std::optional<ImplementationType>;
@@ -107,8 +95,6 @@ struct IDLUnrestrictedDouble : IDLFloatingPoint<double> {
 template<typename StringType> struct IDLString : IDLType<StringType> {
     using ConversionResultType = StringType;
     using NullableConversionResultType = StringType;
-    using ParameterType = const StringType&;
-    using NullableParameterType = const StringType&;
 
     using NullableType = StringType;
     static StringType nullValue() { return StringType(); }
@@ -139,9 +125,6 @@ template<typename T> struct IDLWrapper : IDLType<RefPtr<T>> {
     using ConversionResultType = std::reference_wrapper<T>;
     using NullableConversionResultType = T*;
 
-    using ParameterType = T&;
-    using NullableParameterType = T*;
-
     using InnerParameterType = Ref<T>;
     using NullableInnerParameterType = RefPtr<T>;
 
@@ -155,8 +138,6 @@ template<typename T> struct IDLInterface : IDLWrapper<T> {
 };
 
 template<typename T> struct IDLDictionary : IDLType<T> {
-    using ParameterType = const T&;
-    using NullableParameterType = const T&;
 };
 
 template<typename T> struct IDLEnumeration : IDLType<T> {
@@ -167,8 +148,6 @@ template<typename T> struct IDLNullable : IDLType<typename T::NullableType> {
 
     using ConversionResultType = typename T::NullableConversionResultType;
     using NullableConversionResultType = std::optional<ConversionResultType>;
-    using ParameterType = typename T::NullableParameterType;
-    using NullableParameterType = typename T::NullableParameterType;
 
     using InnerParameterType = typename T::NullableInnerParameterType;
     using NullableInnerParameterType = typename T::NullableInnerParameterType;
@@ -186,9 +165,6 @@ template<typename T> struct IDLOptional : IDLNullable<T> {
 template<typename T, typename VectorType = Vector<typename T::SequenceStorageType>>
 struct IDLSequence : IDLType<VectorType> {
     using InnerType = T;
-
-    using ParameterType = const VectorType&;
-    using NullableParameterType = const std::optional<VectorType>&;
 };
 
 // Non-WebIDL extensions

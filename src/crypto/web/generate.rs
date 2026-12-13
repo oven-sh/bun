@@ -1,27 +1,29 @@
-use bun_boringssl_sys::*;
-use bun_core::SensitiveBytes;
+//! `generateKey()`
+
+use bun_boringssl_sys::{CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, OPENSSL_EC_NAMED_CURVE};
 
 use super::algorithm::exponent_as_u32;
+use super::error::check;
 use super::{
-    Algorithm, CryptoKey, Error, ErrorKind, Family, Hash, Normalized, Params, Result, Usages,
-    check, public_key_of,
+    Algorithm, CryptoKey, Error, ErrorKind, Family, HashAlgorithm, KeyUsages, NormalizedAlgorithm,
+    Params, Result, public_key_of,
 };
-use crate::key::{Key, Parameters};
+use crate::key::{Key, KeyGenParams};
 
 enum Material {
     Secret(usize),
-    Pair(Parameters),
+    Pair(KeyGenParams),
 }
 
-pub struct Generate {
+pub struct GenerateKeyOperation {
     algorithm: Algorithm,
-    hash: Option<Hash>,
+    hash: Option<HashAlgorithm>,
     is_extractable: bool,
-    usages: Usages,
+    usages: KeyUsages,
     material: Material,
 }
 
-pub enum Generated {
+pub enum GeneratedKey {
     Key(CryptoKey),
     Pair {
         public: CryptoKey,
@@ -29,14 +31,22 @@ pub enum Generated {
     },
 }
 
-impl Generate {
-    pub fn new(normalized: &Normalized, is_extractable: bool, usages: Usages) -> Result<Self> {
+impl GenerateKeyOperation {
+    pub fn new(
+        normalized: &NormalizedAlgorithm,
+        is_extractable: bool,
+        usages: KeyUsages,
+    ) -> Result<Self> {
         let algorithm = normalized.algorithm;
-        let (public, private) = algorithm.usages();
-        algorithm.check_usages(usages, public | private)?;
+        let allowed = algorithm.allowed_usages();
+        algorithm.check_acceptable_usages(usages, allowed.public | allowed.private)?;
         normalized.validate()?;
         let message = "Usages cannot be empty when creating a key.";
-        check(usages.intersects(private), ErrorKind::Syntax, message)?;
+        check(
+            !usages.is_disjoint(allowed.private),
+            ErrorKind::SyntaxError,
+            message,
+        )?;
         let material = match (&normalized.params, algorithm.family()) {
             (
                 Params::RsaKeyGen {
@@ -45,22 +55,20 @@ impl Generate {
                     ..
                 },
                 _,
-            ) => Material::Pair(Parameters::Rsa {
+            ) => Material::Pair(KeyGenParams::Rsa {
                 bits: (*modulus_length).try_into().unwrap_or(i32::MAX),
                 exponent: exponent_as_u32(public_exponent)?,
             }),
-            (Params::Curve(Some(curve)), _) => Material::Pair(Parameters::Ec {
+            (Params::NamedCurve(Some(curve)), _) => Material::Pair(KeyGenParams::Ec {
                 nid: curve.nid(),
-                encoding: OPENSSL_EC_NAMED_CURVE,
+                param_encoding: OPENSSL_EC_NAMED_CURVE,
             }),
-            (_, Family::OctetKeyPair(it) | Family::PostQuantum(it)) => {
-                Material::Pair(Parameters::Other(it))
-            }
+            (_, Family::Okp(it) | Family::Akp(it)) => Material::Pair(KeyGenParams::Other(it)),
             (Params::AesLength(length), _) => Material::Secret(usize::from(length / 8)),
             (Params::HmacKeyGen { hash, length }, _) => {
                 Material::Secret(length.unwrap_or_else(|| hash.block_bits()) as usize / 8)
             }
-            (_, Family::ChaCha20Poly1305) => Material::Secret(32),
+            (_, Family::ChaCha20Poly1305) => Material::Secret(CHACHA20_POLY1305_KEY_LENGTH),
             _ => return Err(Error::operation_failed()),
         };
         Ok(Self {
@@ -72,36 +80,34 @@ impl Generate {
         })
     }
 
-    pub fn is_slow(&self) -> bool {
-        matches!(self.material, Material::Pair(Parameters::Rsa { .. }))
+    /// An RSA key takes a search for primes.
+    pub fn runs_off_thread(&self) -> bool {
+        matches!(self.material, Material::Pair(KeyGenParams::Rsa { .. }))
     }
 
-    pub fn run(self) -> Result<Generated> {
+    pub fn run(self) -> Result<GeneratedKey> {
         let _clear = ClearErrorOnReturn::enter();
-        let wrap = |key, is_extractable, allowed| CryptoKey {
+        let new_key = |key, usages| CryptoKey {
             algorithm: self.algorithm,
             hash: self.hash,
-            is_extractable,
-            usages: self.usages & allowed,
+            is_extractable: self.is_extractable,
+            usages: self.usages & usages,
             key,
         };
-        let (of_public, of_private) = self.algorithm.usages();
+        let allowed = self.algorithm.allowed_usages();
         let generated = match self.material {
-            Material::Secret(len) => {
-                SensitiveBytes::try_with_capacity(len)
-                    .ok()
-                    .map(|mut bytes| {
-                        bytes.append_with(len, rand_bytes_buf);
-                        Generated::Key(wrap(Key::secret(bytes), self.is_extractable, of_private))
-                    })
-            }
-            Material::Pair(parameters) => parameters.generate().and_then(|private| {
-                Some(Generated::Pair {
-                    public: wrap(Key::Public(public_key_of(&private)?), true, of_public),
-                    private: wrap(Key::Private(private), self.is_extractable, of_private),
+            Material::Secret(len) => (Key::random_secret(len).ok())
+                .map(|secret| GeneratedKey::Key(new_key(secret, allowed.private))),
+            Material::Pair(params) => params.generate_key().and_then(|private| {
+                Some(GeneratedKey::Pair {
+                    public: CryptoKey {
+                        is_extractable: true,
+                        ..new_key(Key::Public(public_key_of(&private)?), allowed.public)
+                    },
+                    private: new_key(Key::Private(private), allowed.private),
                 })
             }),
         };
-        generated.ok_or_else(|| Error::operation_failed_because("Key generation job failed"))
+        generated.ok_or_else(|| Error::from_error_queue("Key generation job failed"))
     }
 }

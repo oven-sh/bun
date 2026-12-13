@@ -21,11 +21,11 @@ pub use broadcast_channel::{BroadcastChannel, BroadcastChannelRef, BroadcastTask
 #[path = "webcore/CloseEvent.rs"]
 mod close_event;
 pub use close_event::CloseEvent;
-#[path = "webcore/crypto_idl.rs"]
-mod crypto_idl;
 #[path = "webcore/CryptoKey.rs"]
 mod crypto_key;
 pub use crypto_key::CryptoKey;
+#[path = "webcore/crypto_webidl.rs"]
+mod crypto_webidl;
 #[path = "webcore/CustomEvent.rs"]
 mod custom_event;
 pub use custom_event::CustomEvent;
@@ -55,7 +55,7 @@ pub mod fetch_headers;
 pub use fetch_headers::{Headers, HeadersIterator};
 #[path = "webcore/GlobalScope.rs"]
 pub(crate) mod global_scope;
-pub use global_scope::{Deprecation, GlobalScope};
+pub use global_scope::{CryptoDeprecation, GlobalScope};
 #[path = "webcore/HTTPHeaderName.rs"]
 mod http_header_name;
 pub use http_header_name::HTTPHeaderName;

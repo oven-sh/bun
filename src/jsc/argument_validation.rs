@@ -2,22 +2,43 @@
 #![forbid(unsafe_code)]
 
 use core::fmt::Display;
-use core::ops::RangeInclusive;
+use core::ops::{RangeFrom, RangeInclusive};
 
 use bun_core::EncodedSlice;
 
-use crate::bindgen::{Callable, Error, JsLocal, JsScope, Result};
-use crate::{ErrorCode, JSGlobalObject, JSObject, JSString, JSValue, JsResult};
+use crate::bindgen::{Callable, Error, JsHeap, JsLocal, JsScope, Result};
+use crate::{ErrorCode, JSArray, JSGlobalObject, JSObject, JSString, JSValue, JsResult};
 
-fn kind_of(name: &str) -> &'static str {
-    match bun_core::strings::contains_char(name.as_bytes(), b'.') {
-        true => "property",
-        false => "argument",
+fn argument_or_property(name: &str) -> &'static str {
+    if bun_core::strings::contains_char(name.as_bytes(), b'.') {
+        "property"
+    } else {
+        "argument"
+    }
+}
+
+impl<'a> JsHeap<'a> {
+    /// `name` can be as long as a string gets.
+    #[cold]
+    pub fn error_naming(
+        &self,
+        code: ErrorCode,
+        before: &str,
+        name: JsLocal<'a, JSString>,
+        after: &str,
+    ) -> Error<'a> {
+        let [before, after] = [before, after].map(|it| EncodedSlice::latin1(it.as_bytes()));
+        match name.view(self) {
+            Ok(name) => {
+                self.error_with_code_of_parts(code, [before, name.to_encoded_slice(), after])
+            }
+            Err(error) => error,
+        }
     }
 }
 
 impl<'a> JsScope<'a> {
-    fn error_about(
+    fn error_with_received(
         &mut self,
         code: ErrorCode,
         message: &str,
@@ -37,23 +58,18 @@ impl<'a> JsScope<'a> {
         }
     }
 
-    /// A message that ends in `%s`.
+    /// `message`, and `value` as `%s` of `util.format()` has it.
     #[cold]
-    pub fn error_ending_in(
+    pub fn error_with_value(
         &mut self,
         code: ErrorCode,
         message: &str,
         value: JsLocal<'a>,
     ) -> Error<'a> {
-        let message = EncodedSlice::latin1(message.as_bytes());
         if let Some(text) = value.as_string() {
-            return match text.view(&self.heap) {
-                Ok(text) => {
-                    (self.heap).error_with_code_of_parts(code, [message, text.to_encoded_slice()])
-                }
-                Err(error) => error,
-            };
+            return self.heap.error_naming(code, message, text, "");
         }
+        let message = EncodedSlice::latin1(message.as_bytes());
         match JSGlobalObject::inspect_for_error_message(self.global(), value.to_js()) {
             Ok(text) => {
                 (self.heap).error_with_code_of_parts(code, [message, text.to_encoded_slice()])
@@ -71,27 +87,30 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
     ) -> Error<'a> {
         let name = name.to_string();
-        let message = format!("The \"{name}\" {} must be {expected}", kind_of(&name));
+        let message = format!(
+            "The \"{name}\" {} must be {expected}",
+            argument_or_property(&name)
+        );
         let describe = JSGlobalObject::determine_specific_type;
-        self.error_about(ErrorCode::INVALID_ARG_TYPE, &message, value, describe)
+        self.error_with_received(ErrorCode::INVALID_ARG_TYPE, &message, value, describe)
     }
 
     #[cold]
     pub fn invalid_arg_value(&mut self, name: &dyn Display, value: JsLocal<'a>) -> Error<'a> {
-        self.invalid_arg_value_because(name, value, &"is invalid")
+        self.invalid_arg_value_with_reason(name, value, &"is invalid")
     }
 
     #[cold]
-    pub fn invalid_arg_value_because(
+    pub fn invalid_arg_value_with_reason(
         &mut self,
         name: &dyn Display,
         value: JsLocal<'a>,
         reason: &dyn Display,
     ) -> Error<'a> {
         let name = name.to_string();
-        let message = format!("The {} '{name}' {reason}", kind_of(&name));
+        let message = format!("The {} '{name}' {reason}", argument_or_property(&name));
         let describe = JSGlobalObject::inspect_for_error_message;
-        self.error_about(ErrorCode::INVALID_ARG_VALUE, &message, value, describe)
+        self.error_with_received(ErrorCode::INVALID_ARG_VALUE, &message, value, describe)
     }
 
     #[cold]
@@ -102,8 +121,8 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
     ) -> Error<'a> {
         let message = format!("The value of \"{name}\" is out of range. It must be {range}");
-        let describe = JSGlobalObject::describe_out_of_range;
-        self.error_about(ErrorCode::OUT_OF_RANGE, &message, value, describe)
+        let describe = JSGlobalObject::inspect_for_out_of_range;
+        self.error_with_received(ErrorCode::OUT_OF_RANGE, &message, value, describe)
     }
 
     #[inline]
@@ -126,10 +145,10 @@ impl<'a> JsScope<'a> {
 
     #[inline]
     pub fn validate_boolean(&mut self, value: JsLocal<'a>, name: &dyn Display) -> Result<'a, bool> {
-        match value.to_js().is_boolean() {
-            true => Ok(!value.is_false()),
-            false => Err(self.invalid_arg_type(name, "of type boolean", value)),
+        if !value.to_js().is_boolean() {
+            return Err(self.invalid_arg_type(name, "of type boolean", value));
         }
+        Ok(value.to_js().as_boolean())
     }
 
     /// Neither an array nor a function.
@@ -138,9 +157,9 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
         name: &dyn Display,
     ) -> Result<'a, JsLocal<'a, JSObject>> {
-        let is_array = self.is_array(value)?;
-        match value.downcast() {
-            Some(object) if !is_array && value.as_callable().is_none() => Ok(object),
+        let is_array = JSArray::is_array(self.global(), value.to_js())?;
+        match value.as_non_callable_object() {
+            Some(object) if !is_array => Ok(object),
             _ => Err(self.invalid_arg_type(name, "of type object", value)),
         }
     }
@@ -155,6 +174,7 @@ impl<'a> JsScope<'a> {
         let Some(number) = value.to_js().get_number() else {
             return Err(self.invalid_arg_type(name, "of type number", value));
         };
+        // The fraction of NaN and of the infinities is NaN.
         if number.fract() != 0.0 {
             return Err(self.out_of_range(name, &"an integer", value));
         }
@@ -170,9 +190,9 @@ impl<'a> JsScope<'a> {
         &mut self,
         value: JsLocal<'a>,
         name: &dyn Display,
-        min: i32,
+        range: RangeFrom<i32>,
     ) -> Result<'a, i32> {
-        let range = min.into()..=i32::MAX.into();
+        let range = range.start.into()..=i32::MAX.into();
         Ok(self.validate_integer(value, name, range)? as i32)
     }
 

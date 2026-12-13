@@ -3,7 +3,7 @@
 use core::ffi::{c_char, c_int, c_uint};
 use core::marker::PhantomData;
 
-use crate::{ERR_clear_error, ERR_reason_error_string};
+use crate::{ERR_clear_error, ERR_error_string_n, ERR_reason_error_string};
 
 pub const ERR_LIB_BN: c_int = 3;
 pub const ERR_LIB_DH: c_int = 5;
@@ -43,6 +43,13 @@ pub const fn ERR_PACK(library: c_int, reason: c_int) -> u32 {
 pub fn put_error(library: c_int, reason: c_int) {
     // SAFETY: the queue keeps the pointer, which is to a static string.
     unsafe { ERR_put_error(library, 0, reason, c"".as_ptr(), 0) }
+}
+
+/// Formats `packed_error` into `buf` via `ERR_error_string_n`, cut short to fit.
+pub fn error_string(packed_error: u32, buf: &mut [u8]) -> &[u8] {
+    // SAFETY: BoringSSL writes at most `buf.len()` bytes.
+    unsafe { ERR_error_string_n(packed_error, buf.as_mut_ptr().cast(), buf.len()) };
+    bun_core::slice_to_nul(buf)
 }
 
 /// `ERR_reason_error_string`

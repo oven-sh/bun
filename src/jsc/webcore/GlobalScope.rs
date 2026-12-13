@@ -2,6 +2,8 @@
 
 use core::cell::Cell;
 
+use strum::VariantArray as _;
+
 use super::event::{Event, EventType};
 use super::event_target::{Change, EventTarget, Overrides, Target};
 use super::message_port::MessagePortRef;
@@ -15,11 +17,11 @@ use crate::{JSObject, JSValue, JsResult, Stopped, WeakDomContext};
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
-    has_warned_of: [Cell<bool>; 2],
+    has_warned_of: [Cell<bool>; CryptoDeprecation::VARIANTS.len()],
 }
 
-#[derive(Clone, Copy)]
-pub enum Deprecation {
+#[derive(Clone, Copy, strum::VariantArray)]
+pub enum CryptoDeprecation {
     CryptoKeyInNodeCrypto,
     KeyObjectFromNonExtractableKey,
 }
@@ -52,19 +54,24 @@ impl GlobalScope {
         })
     }
 
+    // ── node:crypto ──
+
     /// Once for each realm.
     #[cold]
-    pub fn warn_of(cx: &mut JsScope<'_>, deprecation: Deprecation) -> JsResult<()> {
+    pub fn warn_of_deprecation(
+        cx: &mut JsScope<'_>,
+        deprecation: CryptoDeprecation,
+    ) -> JsResult<()> {
         let this = Self::of(cx.heap.default_realm()).payload_guard();
         if this.has_warned_of[deprecation as usize].replace(true) {
             return Ok(());
         }
         let (code, message) = match deprecation {
-            Deprecation::CryptoKeyInNodeCrypto => (
+            CryptoDeprecation::CryptoKeyInNodeCrypto => (
                 "DEP0203",
                 "Passing a CryptoKey to node:crypto functions is deprecated.",
             ),
-            Deprecation::KeyObjectFromNonExtractableKey => (
+            CryptoDeprecation::KeyObjectFromNonExtractableKey => (
                 "DEP0204",
                 "Passing a non-extractable CryptoKey to KeyObject.from() is deprecated.",
             ),

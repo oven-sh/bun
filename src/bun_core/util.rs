@@ -3234,13 +3234,23 @@ impl SensitiveBytes {
         (Vec::try_with_capacity(capacity).map(Self)).map_err(|_| bun_alloc::AllocError)
     }
 
+    pub fn try_zeroed(len: usize) -> Result<Self, bun_alloc::AllocError> {
+        crate::vec::try_zeroed(len).map(Self)
+    }
+
     pub fn try_copy<'a>(
         bytes: impl Into<crate::RacyBytes<'a>>,
     ) -> Result<Self, bun_alloc::AllocError> {
-        let bytes = bytes.into();
-        let mut copy = Self::try_with_capacity(bytes.len())?;
-        bytes.try_append_to(&mut copy.0)?;
-        Ok(copy)
+        bytes.into().try_to_vec().map(Self)
+    }
+
+    /// `None` if there is no memory, or if `fill` returns `false`.
+    pub fn try_filled_by(
+        capacity: usize,
+        fill: impl FnOnce(crate::vec::BorrowedCursor<'_, u8>) -> bool,
+    ) -> Option<Self> {
+        let mut bytes = Self::try_with_capacity(capacity).ok()?;
+        bytes.append_with(capacity, fill).then_some(bytes)
     }
 
     /// [`append_with`](crate::vec::append_with)

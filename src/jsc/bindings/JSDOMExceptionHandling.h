@@ -23,7 +23,6 @@
 
 #pragma once
 
-#include "ExceptionDetails.h"
 #include "ExceptionOr.h"
 #include "wtf/text/ASCIILiteral.h"
 #include <JavaScriptCore/ThrowScope.h>
@@ -33,8 +32,6 @@ class TopExceptionScope;
 }
 
 namespace WebCore {
-
-class CachedScript;
 
 WEBCORE_EXPORT void throwNonFiniteTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&);
 WEBCORE_EXPORT void throwSequenceTypeError(JSC::JSGlobalObject&, JSC::ThrowScope&, ASCIILiteral functionName = {}, ASCIILiteral argumentName = {});
@@ -55,12 +52,9 @@ JSC::EncodedJSValue throwNotEnoughArgumentsError(JSC::JSGlobalObject&);
 WEBCORE_EXPORT JSC::EncodedJSValue rejectPromiseWithThisTypeError(JSC::JSGlobalObject&, ASCIILiteral interfaceName, ASCIILiteral operationName);
 
 String retrieveErrorMessage(JSC::JSGlobalObject&, JSC::VM&, JSC::JSValue exception, JSC::TopExceptionScope&);
-WEBCORE_EXPORT void reportException(JSC::JSGlobalObject*, JSC::Exception*, CachedScript* = nullptr, bool = false, ExceptionDetails* = nullptr);
 
 JSC::JSValue createDOMException(JSC::JSGlobalObject&, Exception&&);
 JSC::JSValue createDOMException(JSC::JSGlobalObject*, ExceptionCode, const String& = emptyString());
-// Always a DOMException: createDOMException() turns ExceptionCode::SyntaxError into JavaScript's own SyntaxError.
-JSC::JSValue createDOMExceptionObject(JSC::JSGlobalObject*, ExceptionCode, const String& message);
 
 // Convert a DOM implementation exception into a JavaScript exception in the execution lexicalGlobalObject.
 WEBCORE_EXPORT void propagateExceptionSlowPath(JSC::JSGlobalObject&, JSC::ThrowScope&, Exception&&);
@@ -76,11 +70,6 @@ inline void propagateException(JSC::JSGlobalObject& lexicalGlobalObject, JSC::Th
 {
     if (value.hasException()) [[unlikely]]
         propagateException(lexicalGlobalObject, throwScope, value.releaseException());
-}
-
-ALWAYS_INLINE void propagateException(JSC::JSGlobalObject* lexicalGlobalObject, JSC::ThrowScope& throwScope, Exception&& exception)
-{
-    return propagateException(*lexicalGlobalObject, throwScope, WTF::move(exception));
 }
 
 } // namespace WebCore

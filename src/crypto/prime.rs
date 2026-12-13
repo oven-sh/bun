@@ -1,16 +1,22 @@
-//! Prime numbers. The functions give up once `go_on` returns `false`.
+//! Prime numbers. The functions give up once `should_continue` returns `false`.
 
 use core::cmp::Ordering;
 use core::ffi::c_int;
 use core::num::{NonZeroU16, NonZeroU32};
 
-use bun_boringssl_sys::*;
+use bun_boringssl_sys::{
+    BIGNUM, BN_R_BIGNUM_TOO_LONG, BN_R_BITS_TOO_SMALL, BN_prime_checks_for_generation,
+    BN_prime_checks_for_validation, ERR_LIB_BN, OwnedBignum, PrimeKind, put_error,
+};
 
-const FOUR: NonZeroU16 = NonZeroU16::new(4).unwrap();
+const FOUR: NonZeroU16 = NonZeroU16::MIN.saturating_add(3);
 
+/// About as many as BoringSSL tries.
 fn small_odd_primes() -> Vec<NonZeroU16> {
-    let mut primes = Vec::<NonZeroU16>::with_capacity(1027);
-    for number in (3..8192).step_by(2).filter_map(NonZeroU16::new) {
+    const LIMIT: u16 = 8192;
+    const COUNT: usize = 1027;
+    let mut primes = Vec::<NonZeroU16>::with_capacity(COUNT);
+    for number in (3..LIMIT).step_by(2).filter_map(NonZeroU16::new) {
         let mut divisors = (primes.iter()).take_while(|it| it.get() * it.get() <= number.get());
         if divisors.all(|&it| number.get() % it != 0) {
             primes.push(number);
@@ -19,12 +25,12 @@ fn small_odd_primes() -> Vec<NonZeroU16> {
     primes
 }
 
-/// They tell the number that leaves them.
+/// Zeroed, because they give the prime away.
 struct Residues(Vec<u16>);
 
 impl Residues {
     fn of(number: &BIGNUM, primes: &[NonZeroU16]) -> Self {
-        Self(primes.iter().map(|&it| number.rem_word(it)).collect())
+        Self(primes.iter().map(|&it| number.rem_u16(it)).collect())
     }
 }
 
@@ -35,77 +41,88 @@ impl Drop for Residues {
     }
 }
 
-/// If so, only the factor itself can be prime.
-fn all_share_a_factor(safe: bool, add: &BIGNUM, rem: &BIGNUM) -> Option<bool> {
-    if add.gcd(rem)?.word() != Some(1) {
+/// Whether all the candidates, or all their halves, share a factor, so that only the factor itself can be prime.
+fn all_share_a_factor(kind: PrimeKind, add: &BIGNUM, rem: &BIGNUM) -> Option<bool> {
+    if add.gcd(rem)?.to_word() != Some(1) {
         return Some(true);
     }
-    let twice_the_half = rem.add(add)?.sub(&*BigNum::from_word(1)?)?;
-    Some(safe && !matches!(add.gcd(&twice_the_half)?.word(), Some(1 | 2)))
+    let candidate_minus_one = rem.add(add)?.sub(&*OwnedBignum::from_word(1)?)?;
+    Some(
+        kind == PrimeKind::Safe && !matches!(add.gcd(&candidate_minus_one)?.to_word(), Some(1 | 2)),
+    )
 }
 
-/// BoringSSL's search does not end, or ends elsewhere, for an `add` that shares a factor with `rem - 1` or is odd.
+/// `BN_generate_prime_ex` does not end, or ends elsewhere, for an `add` that shares a factor with `rem - 1` or is odd.
 fn generate_congruent(
     bits: c_int,
-    safe: bool,
+    kind: PrimeKind,
     add: &BIGNUM,
     rem: &BIGNUM,
-    mut go_on: impl FnMut() -> bool,
-) -> Option<BigNum> {
+    mut should_continue: impl FnMut() -> bool,
+) -> Option<OwnedBignum> {
     const CHECKS: c_int = BN_prime_checks_for_generation;
+    /// So few that `step * stride` fits in 32 bits.
+    const STEPS_PER_ROUND: u32 = 1 << 16;
+    /// A factor `q` of `add` is at most `add`, so neither `q` nor `2 * q + 1` is more than two steps away.
+    const STEPS_TO_SHARED_FACTOR: u32 = 3;
+    let is_safe = kind == PrimeKind::Safe;
     // A sum has no leading zeros, which BoringSSL would compute with.
-    let zero = BigNum::from_word(0)?;
+    let zero = OwnedBignum::from_word(0)?;
     let (add, rem) = (&*add.add(&zero)?, &*rem.add(&zero)?);
-    // A short candidate can be one of them.
+    // A short candidate can be one of the small primes.
     let is_long = bits > 32;
     let primes = if is_long { small_odd_primes() } else { vec![] };
-    let close_to = |number: BigNum| number.sub(&*number.rem(add)?)?.add(rem);
-    let after =
-        |first: &BIGNUM, steps: u32| add.mul(&*BigNum::from_word(steps.into())?)?.add(first);
+    let round_to_class = |number: OwnedBignum| number.sub(&*number.rem(add)?)?.add(rem);
+    let advance =
+        |first: &BIGNUM, steps: u32| add.mul(&*OwnedBignum::from_word(steps.into())?)?.add(first);
 
-    let mut first = close_to(BigNum::random(bits)?)?;
-    let are_few = all_share_a_factor(safe, add, rem)?;
-    if are_few {
+    let mut first = round_to_class(OwnedBignum::random(bits)?)?;
+    let share_a_factor = all_share_a_factor(kind, add, rem)?;
+    if share_a_factor {
         first = rem.try_clone()?;
     }
-    let steps = if are_few { 3 } else { 1 << 16 };
-    let mut started_at_lowest = are_few;
+    let steps = if share_a_factor {
+        STEPS_TO_SHARED_FACTOR
+    } else {
+        STEPS_PER_ROUND
+    };
+    let mut started_at_lowest = share_a_factor;
     let strides = Residues::of(add, &primes);
-    while go_on() {
+    while should_continue() {
         let starts = Residues::of(&first, &primes);
         for step in 0..steps {
-            // What leaves 1 is one more than twice a multiple.
+            // With a residue of 0 the prime divides the candidate, and with 1 it divides `(candidate - 1) / 2`.
             if (primes.iter().zip(&starts.0).zip(&strides.0)).any(|((&prime, &start), &stride)| {
                 (u32::from(start) + step * u32::from(stride)) % NonZeroU32::from(prime)
-                    <= u32::from(safe)
+                    <= u32::from(is_safe)
             }) {
                 continue;
             }
-            let candidate = after(&first, step)?;
+            let candidate = advance(&first, step)?;
             match candidate.num_bits().cmp(&bits.cast_unsigned()) {
                 Ordering::Less => continue,
                 Ordering::Greater if !started_at_lowest => break,
                 // A longer one only if none is as long as asked for.
                 Ordering::Equal | Ordering::Greater => {}
             }
-            if safe && is_long && candidate.rem_word(FOUR) != 3 {
+            if is_safe && is_long && candidate.rem_u16(FOUR) != 3 {
                 continue;
             }
-            if !go_on() {
+            if !should_continue() {
                 return None;
             }
-            if candidate.is_prime(CHECKS, &mut go_on)?
-                && (!safe || candidate.half()?.is_prime(CHECKS, &mut go_on)?)
+            if candidate.is_prime(CHECKS, &mut should_continue)?
+                && (!is_safe || candidate.half()?.is_prime(CHECKS, &mut should_continue)?)
             {
                 return Some(candidate);
             }
         }
-        if are_few {
+        if share_a_factor {
             return None;
         }
-        first = after(&first, steps)?;
+        first = advance(&first, steps)?;
         if !started_at_lowest && first.num_bits() > bits.cast_unsigned() {
-            first = close_to(BigNum::power_of_two(bits - 1)?)?;
+            first = round_to_class(OwnedBignum::power_of_two(bits - 1)?)?;
             started_at_lowest = true;
         }
     }
@@ -114,36 +131,46 @@ fn generate_congruent(
 
 pub fn generate(
     bits: c_int,
-    safe: bool,
+    kind: PrimeKind,
     add: Option<&BIGNUM>,
     rem: Option<&BIGNUM>,
-    go_on: impl FnMut() -> bool,
-) -> Option<BigNum> {
-    const LONGEST_THAT_CAN_BE_TESTED: c_int = 16384;
-    if bits > LONGEST_THAT_CAN_BE_TESTED {
+    should_continue: impl FnMut() -> bool,
+) -> Option<OwnedBignum> {
+    /// `BN_MONTGOMERY_MAX_WORDS`, beyond which BoringSSL cannot test a candidate.
+    const MAX_BITS: c_int = 16384;
+    if bits > MAX_BITS {
         put_error(ERR_LIB_BN, BN_R_BIGNUM_TOO_LONG);
         return None;
     }
-    let exists = match (safe, add) {
-        (false, _) => bits >= 2,
-        (true, Some(_)) => bits >= 3,
-        // BoringSSL sets the two highest bits.
-        (true, None) => bits == 3 || bits >= 6,
+    // https://github.com/nodejs/node/blob/v26.12.1/deps/openssl/openssl/crypto/bn/bn_prime.c#L137-L145
+    let exists = match (kind, add) {
+        (PrimeKind::Any, _) => bits >= 2,
+        (PrimeKind::Safe, Some(_)) => bits >= 3,
+        // BoringSSL sets the two highest bits, which 11 and 23 do not have, and would search forever.
+        (PrimeKind::Safe, None) => bits == 3 || bits >= 6,
     };
     if !exists {
         put_error(ERR_LIB_BN, BN_R_BITS_TOO_SMALL);
         return None;
     }
     match (add, rem) {
-        (None, _) => BigNum::generate_prime(bits, safe, go_on),
-        (Some(add), Some(rem)) => generate_congruent(bits, safe, add, rem, go_on),
+        (None, _) => OwnedBignum::generate_prime(bits, kind, should_continue),
+        (Some(add), Some(rem)) => generate_congruent(bits, kind, add, rem, should_continue),
         (Some(add), None) => {
-            let rem = BigNum::from_word(if safe { 3 } else { 1 })?;
-            generate_congruent(bits, safe, add, &rem, go_on)
+            let rem = OwnedBignum::from_word(match kind {
+                PrimeKind::Any => 1,
+                PrimeKind::Safe => 3,
+            })?;
+            generate_congruent(bits, kind, add, &rem, should_continue)
         }
     }
 }
 
-pub fn check(candidate: &BIGNUM, checks: c_int, go_on: impl FnMut() -> bool) -> Option<bool> {
-    candidate.is_prime(checks.max(BN_prime_checks_for_validation), go_on)
+/// Fewer checks than those for validation only suit a candidate that was drawn at random.
+pub fn check(
+    candidate: &BIGNUM,
+    checks: c_int,
+    should_continue: impl FnMut() -> bool,
+) -> Option<bool> {
+    candidate.is_prime(checks.max(BN_prime_checks_for_validation), should_continue)
 }

@@ -1,143 +1,65 @@
 //! The Web Crypto API. The checks, their order and their messages are those of Node.js.
 
 mod algorithm;
+mod error;
 mod export;
 mod generate;
 mod import;
+mod jwk;
 mod operations;
 
-use core::ffi::c_int;
-use std::borrow::Cow;
+pub use algorithm::{
+    Algorithm, Dictionary, Family, HashAlgorithm, NormalizedAlgorithm, Operation, Params,
+};
+pub use error::{Cause, Error, ErrorKind, Result};
+pub use export::{ExportedKey, export_key, export_pkcs8};
+pub use generate::{GenerateKeyOperation, GeneratedKey};
+pub use import::{ClonedKey, KeyData, get_public_key, import_cloned_key, import_key};
+pub use jwk::{JsonWebKey, KeyOps, jwk_to_json};
+pub use operations::{
+    CipherOperation, DeriveBitsOperation, SignOperation, can_derive, check_digest_input,
+    decapsulate, encapsulate,
+};
 
-use bun_boringssl_sys::*;
+use bun_boringssl_sys::{EVP_PKEY, OwnedEcKey, OwnedEvpPkey};
+use strum::VariantArray as _;
 
-pub use algorithm::*;
-pub use export::*;
-pub use generate::*;
-pub use import::*;
-pub use operations::*;
-
-use crate::error::Errors;
+use crate::ec::NamedCurve;
 use crate::key::{Key, KeyType};
 
-#[derive(Clone, Copy)]
-pub enum ErrorKind {
-    NotSupported,
-    Syntax,
-    InvalidAccess,
-    Data,
-    Operation,
-    /// `ERR_INVALID_ARG_VALUE`, which is not a `DOMException`.
-    InvalidArgValue,
+/// In the order of `CryptoKey.usages`.
+#[derive(enumset::EnumSetType, strum::IntoStaticStr)]
+#[strum(serialize_all = "camelCase")]
+pub enum KeyUsage {
+    Encrypt,
+    Decrypt,
+    Sign,
+    Verify,
+    DeriveKey,
+    DeriveBits,
+    WrapKey,
+    UnwrapKey,
+    EncapsulateKey,
+    EncapsulateBits,
+    DecapsulateKey,
+    DecapsulateBits,
 }
 
-pub enum Cause {
-    /// With what to say if BoringSSL has nothing to report.
-    Library(Errors, &'static str),
-    /// `ERR_CRYPTO_OPERATION_FAILED`
-    OperationFailed(&'static str),
-    InvalidJwk(&'static str),
-    InvalidKeyData,
-}
+pub type KeyUsages = enumset::EnumSet<KeyUsage>;
 
-pub struct Error {
-    pub kind: ErrorKind,
-    pub message: Cow<'static, str>,
-    pub cause: Option<Cause>,
-}
+impl KeyUsage {
+    pub fn from_name(name: &bun_core::String) -> Option<Self> {
+        (KeyUsages::all().iter()).find(|it| name.eq_ascii(it.name().as_bytes()))
+    }
 
-pub type Result<T> = core::result::Result<T, Error>;
-
-impl ErrorKind {
-    #[cold]
-    pub fn with(self, message: impl Into<Cow<'static, str>>) -> Error {
-        Error {
-            kind: self,
-            message: message.into(),
-            cause: None,
-        }
+    fn name(self) -> &'static str {
+        self.into()
     }
 }
 
-impl Error {
-    const OPERATION_FAILED: &str = "The operation failed for an operation-specific reason";
-
-    pub fn operation_failed() -> Self {
-        ErrorKind::Operation.with(Self::OPERATION_FAILED)
-    }
-
-    /// Empties the error queue.
-    #[cold]
-    fn operation_failed_because(fallback: &'static str) -> Self {
-        Self {
-            cause: Some(Cause::Library(Errors::take(), fallback)),
-            ..Self::operation_failed()
-        }
-    }
-
-    #[cold]
-    fn invalid_key_data(cause: impl Into<Option<Cause>>) -> Self {
-        Self {
-            cause: cause.into(),
-            ..ErrorKind::Data.with("Invalid keyData")
-        }
-    }
-}
-
-fn check(is_ok: bool, kind: ErrorKind, message: &'static str) -> Result<()> {
-    match is_ok {
-        true => Ok(()),
-        false => Err(kind.with(message)),
-    }
-}
-
-bitflags::bitflags! {
-    #[derive(Clone, Copy, Default, PartialEq, Eq)]
-    pub struct Usages: u16 {
-        const ENCRYPT = 1 << 0;
-        const DECRYPT = 1 << 1;
-        const SIGN = 1 << 2;
-        const VERIFY = 1 << 3;
-        const DERIVE_KEY = 1 << 4;
-        const DERIVE_BITS = 1 << 5;
-        const WRAP_KEY = 1 << 6;
-        const UNWRAP_KEY = 1 << 7;
-        const ENCAPSULATE_KEY = 1 << 8;
-        const ENCAPSULATE_BITS = 1 << 9;
-        const DECAPSULATE_KEY = 1 << 10;
-        const DECAPSULATE_BITS = 1 << 11;
-    }
-}
-
-impl Usages {
-    /// By the number of the bit.
-    const NAMES: [&str; 12] = [
-        "encrypt",
-        "decrypt",
-        "sign",
-        "verify",
-        "deriveKey",
-        "deriveBits",
-        "wrapKey",
-        "unwrapKey",
-        "encapsulateKey",
-        "encapsulateBits",
-        "decapsulateKey",
-        "decapsulateBits",
-    ];
-
-    pub fn by_name(name: &bun_core::String) -> Option<Self> {
-        let bit = (Self::NAMES.iter()).position(|it| name.eq_ascii(it.as_bytes()))?;
-        Some(Self::from_bits_retain(1 << bit))
-    }
-
-    pub fn names(self) -> impl Iterator<Item = &'static str> {
-        (self.iter()).map(|usage| Self::NAMES[usage.bits().trailing_zeros() as usize])
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Format {
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[strum(serialize_all = "kebab-case")]
+pub enum KeyFormat {
     Raw,
     RawPublic,
     RawSeed,
@@ -148,86 +70,13 @@ pub enum Format {
     Jwk,
 }
 
-impl Format {
-    /// In the order of the variants.
-    const ALL: [(Self, &str); 8] = [
-        (Self::Raw, "raw"),
-        (Self::RawPublic, "raw-public"),
-        (Self::RawSeed, "raw-seed"),
-        (Self::RawSecret, "raw-secret"),
-        (Self::RawPrivate, "raw-private"),
-        (Self::Pkcs8, "pkcs8"),
-        (Self::Spki, "spki"),
-        (Self::Jwk, "jwk"),
-    ];
-
-    pub fn by_name(name: &bun_core::String) -> Option<Self> {
-        let found = Self::ALL.iter().find(|it| name.eq_ascii(it.1.as_bytes()));
-        found.map(|it| it.0)
+impl KeyFormat {
+    pub fn from_name(name: &bun_core::String) -> Option<Self> {
+        (Self::VARIANTS.iter().copied()).find(|it| name.eq_ascii(it.name().as_bytes()))
     }
 
     fn name(self) -> &'static str {
-        Self::ALL[self as usize].1
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Curve {
-    P256,
-    P384,
-    P521,
-}
-
-impl Curve {
-    /// In the order of the variants: the name, the NID, the OID, and what a JWK calls ECDSA on it.
-    const ALL: [(Self, &str, c_int, &[u8], &str); 3] = [
-        (
-            Self::P256,
-            "P-256",
-            NID_X9_62_prime256v1,
-            b"\x2a\x86\x48\xce\x3d\x03\x01\x07",
-            "ES256",
-        ),
-        (
-            Self::P384,
-            "P-384",
-            NID_secp384r1,
-            b"\x2b\x81\x04\x00\x22",
-            "ES384",
-        ),
-        (
-            Self::P521,
-            "P-521",
-            NID_secp521r1,
-            b"\x2b\x81\x04\x00\x23",
-            "ES512",
-        ),
-    ];
-
-    pub fn by_name(name: bun_core::EncodedSlice<'_>) -> Option<Self> {
-        let found = Self::ALL.iter().find(|it| name.eq_ascii(it.1.as_bytes()));
-        found.map(|it| it.0)
-    }
-
-    fn of(key: &EVP_PKEY) -> Option<Self> {
-        let nid = key.ec_key()?.group().curve_name();
-        Self::ALL.iter().find(|it| it.2 == nid).map(|it| it.0)
-    }
-
-    pub fn name(self) -> &'static str {
-        Self::ALL[self as usize].1
-    }
-
-    fn nid(self) -> c_int {
-        Self::ALL[self as usize].2
-    }
-
-    fn oid(self) -> &'static [u8] {
-        Self::ALL[self as usize].3
-    }
-
-    fn jwk_alg(self) -> &'static str {
-        Self::ALL[self as usize].4
+        self.into()
     }
 }
 
@@ -236,9 +85,9 @@ impl Curve {
 pub struct CryptoKey {
     algorithm: Algorithm,
     /// For HMAC and RSA.
-    hash: Option<Hash>,
+    hash: Option<HashAlgorithm>,
     is_extractable: bool,
-    usages: Usages,
+    usages: KeyUsages,
     key: Key,
 }
 
@@ -247,7 +96,7 @@ impl CryptoKey {
         self.algorithm
     }
 
-    pub fn hash(&self) -> Option<Hash> {
+    pub fn hash(&self) -> Option<HashAlgorithm> {
         self.hash
     }
 
@@ -255,7 +104,7 @@ impl CryptoKey {
         self.is_extractable
     }
 
-    pub fn usages(&self) -> Usages {
+    pub fn usages(&self) -> KeyUsages {
         self.usages
     }
 
@@ -263,34 +112,38 @@ impl CryptoKey {
         &self.key
     }
 
-    pub fn curve(&self) -> Option<Curve> {
-        Curve::of(self.key.as_asymmetric()?)
+    pub fn key_type(&self) -> KeyType {
+        self.key.key_type()
     }
 
-    fn require_public(&self, message: &'static str) -> Result<&PKey> {
+    pub fn curve(&self) -> Option<NamedCurve> {
+        curve_of(self.key.as_asymmetric()?)
+    }
+
+    fn require_public(&self, message: &'static str) -> Result<&OwnedEvpPkey> {
         match &self.key {
             Key::Public(key) => Ok(key),
-            _ => Err(ErrorKind::InvalidAccess.with(message)),
+            _ => Err(ErrorKind::InvalidAccessError.with(message)),
         }
     }
 
-    fn require_private(&self, message: &'static str) -> Result<&PKey> {
+    fn require_private(&self, message: &'static str) -> Result<&OwnedEvpPkey> {
         match &self.key {
             Key::Private(key) => Ok(key),
-            _ => Err(ErrorKind::InvalidAccess.with(message)),
+            _ => Err(ErrorKind::InvalidAccessError.with(message)),
         }
-    }
-
-    fn key_type(&self) -> KeyType {
-        self.key.key_type()
     }
 }
 
+fn curve_of(key: &EVP_PKEY) -> Option<NamedCurve> {
+    NamedCurve::of(key.ec_key()?.group())
+}
+
 /// One that shares nothing with the private key, and is not compressed when it is encoded.
-fn public_key_of(key: &EVP_PKEY) -> Option<PKey> {
+fn public_key_of(key: &EVP_PKEY) -> Option<OwnedEvpPkey> {
     let Some(ec) = key.ec_key() else {
         return key.copy_public_key();
     };
-    let mut public = OwnedEcKey::by_curve_name(ec.group().curve_name())?;
-    (public.set_public_key(ec.public_key()?)).then(|| PKey::from_ec_key(public))?
+    let mut public = OwnedEcKey::new_by_curve_name(ec.group().curve_nid())?;
+    (public.set_public_key(ec.public_key()?)).then(|| OwnedEvpPkey::from_ec_key(public))?
 }

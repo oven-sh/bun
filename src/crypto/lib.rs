@@ -1,14 +1,23 @@
-//! What `node:crypto` and the Web Crypto API compute, without JavaScript.
-
-#![forbid(unsafe_code)]
-#![allow(non_upper_case_globals, reason = "BoringSSL's constants")]
+//! What `node:crypto` and the Web Crypto API compute, without JavaScript. Parts derive from Node.js and WebKit (LICENSE.md).
 #![feature(core_io_borrowed_buf)]
+#![forbid(unsafe_code)]
+// Keys and certificates come from anywhere and a panic aborts the process.
+#![deny(
+    clippy::indexing_slicing,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable
+)]
+#![warn(unused_must_use)]
 
 pub mod cipher;
+mod der;
 pub mod dh;
 pub mod digest;
 pub mod ec;
-pub mod error;
+mod error;
+mod error_queue;
 pub mod jwk;
 pub mod key;
 pub mod prime;
@@ -17,9 +26,15 @@ pub mod spkac;
 pub mod web;
 pub mod x509;
 
+pub use error::{
+    DhPublicKeyError, JwkExportError, LibraryError, ParseCertificatesError, ParseKeyError,
+    RawExportError, SignatureError, Unprintable,
+};
+pub use error_queue::{ErrorDetails, ErrorQueue, library_prefix};
+
 use bun_alloc::AllocError;
 use bun_base64::Alphabet;
-use bun_core::vec::try_zeroed;
+use bun_core::strings::BOM;
 use bun_core::{CStrRef, EncodedSlice, RacyBytes, SensitiveBytes};
 
 /// As `Buffer.from()` does. It takes both alphabets, and is faster at the one it expects.
@@ -29,52 +44,31 @@ pub fn decode_base64(
 ) -> Result<SensitiveBytes, AllocError> {
     let mut low_bytes;
     let text = if text.is_16bit() {
-        low_bytes = SensitiveBytes::from(try_zeroed(text.len)?);
+        low_bytes = SensitiveBytes::try_zeroed(text.len)?;
         bun_core::strings::copy_u16_into_u8(&mut low_bytes, text.utf16_slice());
         &low_bytes
     } else {
         text.slice()
     };
-    let room = bun_base64::decode_lenient_len(text.len());
-    let mut bytes = SensitiveBytes::from(try_zeroed(room)?);
+    let mut bytes = SensitiveBytes::try_zeroed(bun_base64::decode_lenient_len(text.len()))?;
     let len = bun_base64::decode_lenient(&mut bytes, text, alphabet);
     bytes.truncate(len);
     Ok(bytes)
 }
 
-/// For a table of BoringSSL's, all of whose names are shorter than the buffer.
-fn look_up<T>(name: &[u8], find: impl FnOnce(CStrRef<'_>) -> Option<T>) -> Option<T> {
+/// As in Node, the name ends at a NUL. `None` if it is longer than any in BoringSSL's tables.
+fn with_c_name<T>(name: &[u8], find: impl FnOnce(CStrRef<'_>) -> Option<T>) -> Option<T> {
     let name = bun_core::slice_to_nul(name);
     let mut buffer = [0u8; 64];
-    buffer[..63].get_mut(..name.len())?.copy_from_slice(name);
+    let [room @ .., _nul] = &mut buffer;
+    room.get_mut(..name.len())?.copy_from_slice(name);
     find(CStrRef::from_slice_with_nul(&buffer))
 }
 
-fn skip_byte_order_mark(pem: RacyBytes<'_>) -> RacyBytes<'_> {
-    match pem.split_at(3) {
-        Some((mark, rest)) if mark.first() == Some([0xefu8, 0xbb, 0xbf]) && !rest.is_empty() => {
-            rest
-        }
+/// OpenSSL's PEM reader skips it if something follows, and BoringSSL's does not.
+fn without_utf8_bom(pem: RacyBytes<'_>) -> RacyBytes<'_> {
+    match pem.split_at(BOM::UTF8_BYTES.len()) {
+        Some((mark, rest)) if mark.first() == Some(BOM::UTF8_BYTES) && !rest.is_empty() => rest,
         _ => pem,
     }
-}
-
-/// The lengths of the header and of the contents of the SEQUENCE that `der` starts with.
-fn sequence_lengths(der: RacyBytes<'_>) -> Option<(usize, usize)> {
-    match der.first::<[u8; 2]>()? {
-        [0x30, len @ ..=0x7f] => Some((2, len.into())),
-        [0x30, count] => {
-            let count = Some(usize::from(count & 0x7f)).filter(|&it| it <= size_of::<usize>())?;
-            let len = der.split_at(2)?.1.split_at(count)?.0.chunks::<u8>();
-            let len = len.fold(0, |len, byte| len << 8 | usize::from(byte));
-            Some((2 + count, len))
-        }
-        _ => None,
-    }
-}
-
-/// `None` unless all of it is there.
-fn first_sequence(der: RacyBytes<'_>) -> Option<RacyBytes<'_>> {
-    let (header, contents) = sequence_lengths(der)?;
-    Some(der.split_at(header.checked_add(contents)?)?.0)
 }

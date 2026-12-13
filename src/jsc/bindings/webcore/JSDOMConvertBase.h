@@ -37,15 +37,6 @@ namespace WebCore {
 // Conversion from JSValue -> Implementation
 template<typename T> struct Converter;
 
-namespace Detail {
-
-template<typename T> inline T* getPtrOrRef(const T* p) { return const_cast<T*>(p); }
-template<typename T> inline T& getPtrOrRef(const T& p) { return const_cast<T&>(p); }
-template<typename T> inline T* getPtrOrRef(const RefPtr<T>& p) { return p.get(); }
-template<typename T> inline T& getPtrOrRef(const Ref<T>& p) { return p.get(); }
-
-}
-
 struct DefaultExceptionThrower {
     void operator()(JSC::JSGlobalObject& lexicalGlobalObject, JSC::ThrowScope& scope)
     {
@@ -56,7 +47,6 @@ struct DefaultExceptionThrower {
 template<typename T> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue);
 template<typename T> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue, JSC::JSObject&);
 template<typename T> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue, JSDOMGlobalObject&);
-template<typename T, typename ExceptionThrower> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue, ExceptionThrower&&);
 template<typename T, typename ExceptionThrower> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue, ExceptionThrower&&, ASCIILiteral functionName, ASCIILiteral argumentName);
 
 template<typename T, typename ExceptionThrower> typename Converter<T>::ReturnType convert(JSC::JSGlobalObject&, JSC::JSValue, JSC::JSObject&, ExceptionThrower&&);
@@ -75,11 +65,6 @@ template<typename T> inline typename Converter<T>::ReturnType convert(JSC::JSGlo
 template<typename T> inline typename Converter<T>::ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, JSDOMGlobalObject& globalObject)
 {
     return Converter<T>::convert(lexicalGlobalObject, value, globalObject);
-}
-
-template<typename T, typename ExceptionThrower> inline typename Converter<T>::ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower)
-{
-    return Converter<T>::convert(lexicalGlobalObject, value, std::forward<ExceptionThrower>(exceptionThrower));
 }
 
 template<typename T, typename ExceptionThrower> inline typename Converter<T>::ReturnType convert(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value, ExceptionThrower&& exceptionThrower, ASCIILiteral functionName, ASCIILiteral argumentName)
@@ -102,45 +87,17 @@ template<typename T> struct JSConverter;
 
 template<typename T, typename U> inline JSC::JSValue toJS(U&&);
 template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject&, U&&);
-template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject&, JSDOMGlobalObject&, U&&);
 template<typename T, typename U> inline JSC::JSValue toJSNewlyCreated(JSC::JSGlobalObject&, JSDOMGlobalObject&, U&&);
 
 template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject&, JSC::ThrowScope&, U&& valueOrFunctor);
-template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject&, JSDOMGlobalObject&, JSC::ThrowScope&, U&& valueOrFunctor);
 template<typename T, typename U> inline JSC::JSValue toJSNewlyCreated(JSC::JSGlobalObject&, JSDOMGlobalObject&, JSC::ThrowScope&, U&& valueOrFunctor);
 
 template<typename T, bool needsState = JSConverter<T>::needsState, bool needsGlobalObject = JSConverter<T>::needsGlobalObject>
 struct JSConverterOverloader;
 
 template<typename T>
-struct JSConverterOverloader<T, true, true> {
-    template<typename U> static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, U&& value)
-    {
-        return JSConverter<T>::convert(lexicalGlobalObject, globalObject, std::forward<U>(value));
-    }
-};
-
-template<typename T>
-struct JSConverterOverloader<T, true, false> {
-    template<typename U> static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, U&& value)
-    {
-        return JSConverter<T>::convert(lexicalGlobalObject, std::forward<U>(value));
-    }
-
-    template<typename U> static JSC::JSValue convert(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject&, U&& value)
-    {
-        return JSConverter<T>::convert(lexicalGlobalObject, std::forward<U>(value));
-    }
-};
-
-template<typename T>
 struct JSConverterOverloader<T, false, false> {
     template<typename U> static JSC::JSValue convert(JSC::JSGlobalObject&, U&& value)
-    {
-        return JSConverter<T>::convert(std::forward<U>(value));
-    }
-
-    template<typename U> static JSC::JSValue convert(JSC::JSGlobalObject&, JSDOMGlobalObject&, U&& value)
     {
         return JSConverter<T>::convert(std::forward<U>(value));
     }
@@ -154,11 +111,6 @@ template<typename T, typename U> inline JSC::JSValue toJS(U&& value)
 template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject& lexicalGlobalObject, U&& value)
 {
     return JSConverterOverloader<T>::convert(lexicalGlobalObject, std::forward<U>(value));
-}
-
-template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, U&& value)
-{
-    return JSConverterOverloader<T>::convert(lexicalGlobalObject, globalObject, std::forward<U>(value));
 }
 
 template<typename T, typename U> inline JSC::JSValue toJSNewlyCreated(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, U&& value)
@@ -194,37 +146,6 @@ template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject& l
             return toJS<T>(lexicalGlobalObject, valueOrFunctor.releaseReturnValue());
         } else
             return toJS<T>(lexicalGlobalObject, std::forward<U>(valueOrFunctor));
-    }
-}
-
-template<typename T, typename U> inline JSC::JSValue toJS(JSC::JSGlobalObject& lexicalGlobalObject, JSDOMGlobalObject& globalObject, JSC::ThrowScope& throwScope, U&& valueOrFunctor)
-{
-    if constexpr (std::is_invocable_v<U>) {
-        using FunctorReturnType = std::invoke_result_t<U>;
-
-        if constexpr (std::is_same_v<void, FunctorReturnType>) {
-            valueOrFunctor();
-            return JSC::jsUndefined();
-        } else if constexpr (std::is_same_v<ExceptionOr<void>, FunctorReturnType>) {
-            auto result = valueOrFunctor();
-            RETURN_IF_EXCEPTION(throwScope, {});
-            if (result.hasException()) [[unlikely]] {
-                propagateException(lexicalGlobalObject, throwScope, result.releaseException());
-                return {};
-            }
-            return JSC::jsUndefined();
-        } else
-            return toJS<T>(lexicalGlobalObject, globalObject, throwScope, valueOrFunctor());
-    } else {
-        if constexpr (IsExceptionOr<U>) {
-            if (valueOrFunctor.hasException()) [[unlikely]] {
-                propagateException(lexicalGlobalObject, throwScope, valueOrFunctor.releaseException());
-                return {};
-            }
-
-            return toJS<T>(lexicalGlobalObject, globalObject, valueOrFunctor.releaseReturnValue());
-        } else
-            return toJS<T>(lexicalGlobalObject, globalObject, std::forward<U>(valueOrFunctor));
     }
 }
 

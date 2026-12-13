@@ -7,7 +7,7 @@ use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 use crate::array_buffer::Bun__allocUint8ArrayForCopy;
 use crate::bindgen::{self, BufferSource, Fresh, FreshIfFillable, JsHeap, JsLocal, JsScope, Maybe};
-use crate::{JSGlobalObject, JSStringView, JSType, JSValue, JsResult};
+use crate::{JSGlobalObject, JSStringView, JSType, JsResult};
 
 bun_opaque::opaque_handle! {
     /// An `ArrayBuffer` or a `SharedArrayBuffer`.
@@ -129,11 +129,11 @@ unsafe extern "C" {
         capacity: usize,
     ) -> usize;
     fn JSC__BufferSource__contents(source: JsLocal<'_, BufferSource>, contents: &mut RacyBytes<'_>);
-    safe fn Bun__createUninitializedBuffer(
-        global: &JSGlobalObject,
+    fn JSBuffer__createUninitializedWithArrayBuffer<'a>(
+        heap: &JsHeap<'a>,
         length: usize,
         start: &mut *mut u8,
-    ) -> JSValue;
+    ) -> Maybe<'a, BufferSource>;
     fn JSC__JSArrayBufferView__bytes(view: View<'_>, length: &mut usize) -> *mut u8;
     fn JSC__JSArrayBuffer__adoptAsShared<'a>(
         default_realm: &JsHeap<'a>,
@@ -310,32 +310,36 @@ impl Drop for BorrowedBytes<'_, '_> {
     }
 }
 
-/// For bytes that another thread can write meanwhile.
-impl<'a> JsLocal<'a, BufferSource> {
+impl<'a> JsLocal<'a> {
     #[inline]
-    pub fn with_racy_bytes<R>(self, _: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
-        let mut bytes = RacyBytes::from(&[][..]);
-        // SAFETY: as in `with_bytes`. Another thread can only add to the memory.
-        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
-        let result = f(bytes);
-        self.keep_alive();
-        core::hint::black_box(bytes);
-        result
+    pub fn as_buffer_source(self) -> Option<JsLocal<'a, BufferSource>> {
+        (self.downcast::<JSArrayBufferView>().map(JsLocal::upcast))
+            .or_else(|| self.downcast::<JSArrayBuffer>().map(JsLocal::upcast))
     }
+}
 
-    #[inline]
-    pub fn borrow_bytes<'h>(self, _: &'h JsHeap<'a>) -> BorrowedBytes<'h, 'a> {
-        let mut bytes = RacyBytes::from(&[][..]);
-        // SAFETY: as in `with_racy_bytes`. The result holds `self`.
-        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
-        BorrowedBytes { owner: self, bytes }
-    }
-
+impl JsLocal<'_, BufferSource> {
     pub fn is_detached(self) -> bool {
         match self.downcast::<JSArrayBufferView>() {
             Some(view) => view.is_detached(),
             None => (self.downcast::<JSArrayBuffer>()).is_some_and(|it| it.is_detached()),
         }
+    }
+}
+
+/// For bytes that another thread can write meanwhile.
+impl<'a> JsLocal<'a, BufferSource> {
+    #[inline]
+    pub fn with_racy_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
+        f(self.borrow_racy_bytes(heap).racy())
+    }
+
+    #[inline]
+    pub fn borrow_racy_bytes<'h>(self, _: &'h JsHeap<'a>) -> BorrowedBytes<'h, 'a> {
+        let mut bytes = RacyBytes::from(&[][..]);
+        // SAFETY: as in `with_bytes`, and the result holds `self`. Another thread can only add to the memory.
+        unsafe { JSC__BufferSource__contents(self, &mut bytes) };
+        BorrowedBytes { owner: self, bytes }
     }
 
     /// As many as fit. Returns how many.
@@ -467,43 +471,41 @@ impl<'a> JsHeap<'a> {
         Ok(array)
     }
 
-    /// A `Buffer` of what `fill` writes, unless it returns `false`. Its bytes never move, so they leave no copy behind.
+    /// As [`create_buffer_for_secret`](Self::create_buffer_for_secret), of what `fill` writes. `None` if it returns `false`.
     #[inline]
-    pub fn create_buffer_with(
+    pub fn create_buffer_for_secret_with(
         &self,
-        room: usize,
+        capacity: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
     ) -> bindgen::Result<'a, Option<JsLocal<'a, BufferSource>>> {
         let mut start = core::ptr::null_mut();
-        // SAFETY: it only allocates or throws. The buffer has `room` bytes, and is only returned if all are written.
+        // SAFETY: the buffer has `capacity` bytes, and is only returned if all are written.
         let (buffer, bytes) = unsafe {
-            let global = self.global();
-            let buffer = crate::call_zero_is_throw(global, || {
-                Bun__createUninitializedBuffer(global, room, &mut start)
+            let buffer = self.empty_is_throw(|| {
+                JSBuffer__createUninitializedWithArrayBuffer(self, capacity, &mut start)
             })?;
-            let bytes = bun_core::ffi::slice_mut(start.cast::<MaybeUninit<u8>>(), room);
-            (JsLocal::from_extern(buffer, self), bytes)
+            let bytes = bun_core::ffi::slice_mut(start.cast::<MaybeUninit<u8>>(), capacity);
+            (buffer, bytes)
         };
         let mut bytes = BorrowedBuf::from(bytes);
-        let result = match fill(bytes.unfilled()) {
-            true if bytes.len() == room => Some(buffer),
-            true => {
-                let shorter = self.create_buffer_for_secret(bytes.filled());
-                bun_core::secure_zero(bytes.filled_mut());
-                Some(shorter?)
-            }
-            false => None,
+        let is_filled = fill(bytes.unfilled());
+        let result = if is_filled && bytes.len() == capacity {
+            Ok(Some(buffer))
+        } else {
+            let shorter = is_filled.then(|| self.create_buffer_for_secret(bytes.filled()));
+            bun_core::secure_zero(bytes.filled_mut());
+            shorter.transpose()
         };
         buffer.keep_alive();
-        Ok(result)
+        result
     }
 
-    /// As [`create_buffer`](Self::create_buffer), whose first `subarray()` moves the bytes, out of the reach of a later `fill(0)`.
+    /// Unlike those of [`create_buffer`](Self::create_buffer), its bytes never move, so a later `fill(0)` reaches them.
     pub fn create_buffer_for_secret(
         &self,
         bytes: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let buffer = self.create_buffer_with(bytes.len(), |mut to| {
+        let buffer = self.create_buffer_for_secret_with(bytes.len(), |mut to| {
             to.append(bytes);
             true
         });

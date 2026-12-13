@@ -1,50 +1,52 @@
-//! Which algorithms there are, and what they have to be told.
+//! The algorithms, and the parameters that each operation takes for them.
 
-use bun_boringssl_sys::*;
+use bun_boringssl_sys::{
+    AES_BLOCK_SIZE, CHACHA20_POLY1305_KEY_LENGTH, CHACHA20_POLY1305_NONCE_LENGTH, EVP_MD, EVP_sha1,
+    EVP_sha3_256, EVP_sha3_384, EVP_sha3_512, EVP_sha224, EVP_sha256, EVP_sha384, EVP_sha512,
+    MLKEM_SHARED_SECRET_BYTES,
+};
+use strum::VariantArray as _;
 
-use super::{CryptoKey, Curve, Error, ErrorKind, Result, Usages, check};
-use crate::key::{self, KeyType};
+use super::error::check;
+use super::{CryptoKey, Error, ErrorKind, KeyUsage, KeyUsages, Result};
+use crate::digest::MAX_HKDF_INFO_LENGTH;
+use crate::ec::NamedCurve;
+use crate::key::{AsymmetricAlgorithm, KeyType};
+use crate::sign::MAX_CONTEXT_LENGTH;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Hash {
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+pub enum HashAlgorithm {
+    #[strum(serialize = "SHA-1")]
     Sha1,
+    #[strum(serialize = "SHA-224")]
     Sha224,
+    #[strum(serialize = "SHA-256")]
     Sha256,
+    #[strum(serialize = "SHA-384")]
     Sha384,
+    #[strum(serialize = "SHA-512")]
     Sha512,
+    #[strum(serialize = "SHA3-256")]
     Sha3_256,
+    #[strum(serialize = "SHA3-384")]
     Sha3_384,
+    #[strum(serialize = "SHA3-512")]
     Sha3_512,
 }
 
-fn unrecognized_name() -> Error {
-    ErrorKind::NotSupported.with("Unrecognized algorithm name")
-}
-
-impl Hash {
-    /// In the order of the variants: the name, and the bits of a block.
-    const ALL: [(Self, &str, u32); 8] = [
-        (Self::Sha1, "SHA-1", 512),
-        (Self::Sha224, "SHA-224", 512),
-        (Self::Sha256, "SHA-256", 512),
-        (Self::Sha384, "SHA-384", 1024),
-        (Self::Sha512, "SHA-512", 1024),
-        (Self::Sha3_256, "SHA3-256", 1088),
-        (Self::Sha3_384, "SHA3-384", 832),
-        (Self::Sha3_512, "SHA3-512", 576),
-    ];
-
-    pub fn by_name(name: &[u8]) -> Result<Self> {
-        let found = (Self::ALL.iter()).find(|it| it.1.as_bytes().eq_ignore_ascii_case(name));
-        found.map(|it| it.0).ok_or_else(unrecognized_name)
+impl HashAlgorithm {
+    pub fn from_name(name: &[u8]) -> Result<Self> {
+        (Self::VARIANTS.iter().copied())
+            .find(|it| it.name().as_bytes().eq_ignore_ascii_case(name))
+            .ok_or_else(Error::unrecognized_name)
     }
 
     pub fn name(self) -> &'static str {
-        Self::ALL[self as usize].1
+        self.into()
     }
 
     pub(super) fn block_bits(self) -> u32 {
-        Self::ALL[self as usize].2
+        self.md().block_size() as u32 * 8
     }
 
     pub fn md(self) -> &'static EVP_MD {
@@ -61,29 +63,50 @@ impl Hash {
     }
 }
 
-/// Those that have keys.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// All but the digests.
+#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 pub enum Algorithm {
+    #[strum(serialize = "RSASSA-PKCS1-v1_5")]
     RsassaPkcs1V15,
+    #[strum(serialize = "RSA-PSS")]
     RsaPss,
+    #[strum(serialize = "RSA-OAEP")]
     RsaOaep,
+    #[strum(serialize = "ECDSA")]
     Ecdsa,
+    #[strum(serialize = "ECDH")]
     Ecdh,
+    #[strum(serialize = "AES-CTR")]
     AesCtr,
+    #[strum(serialize = "AES-CBC")]
     AesCbc,
+    #[strum(serialize = "AES-GCM")]
     AesGcm,
+    #[strum(serialize = "AES-CFB-8")]
     AesCfb,
+    #[strum(serialize = "AES-KW")]
     AesKw,
+    #[strum(serialize = "HMAC")]
     Hmac,
+    #[strum(serialize = "HKDF")]
     Hkdf,
+    #[strum(serialize = "PBKDF2")]
     Pbkdf2,
+    #[strum(serialize = "Ed25519")]
     Ed25519,
+    #[strum(serialize = "X25519")]
     X25519,
+    #[strum(serialize = "ChaCha20-Poly1305")]
     ChaCha20Poly1305,
+    #[strum(serialize = "ML-DSA-44")]
     MlDsa44,
+    #[strum(serialize = "ML-DSA-65")]
     MlDsa65,
+    #[strum(serialize = "ML-DSA-87")]
     MlDsa87,
+    #[strum(serialize = "ML-KEM-768")]
     MlKem768,
+    #[strum(serialize = "ML-KEM-1024")]
     MlKem1024,
 }
 
@@ -93,9 +116,9 @@ pub enum Family {
     Rsa,
     Ec,
     /// Ed25519 and X25519
-    OctetKeyPair(key::Algorithm),
+    Okp(AsymmetricAlgorithm),
     /// ML-DSA and ML-KEM
-    PostQuantum(key::Algorithm),
+    Akp(AsymmetricAlgorithm),
     Aes,
     Hmac,
     ChaCha20Poly1305,
@@ -103,8 +126,8 @@ pub enum Family {
     Derivation,
 }
 
-/// An operation takes what its inverse takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// `Encrypt`, `Sign`, `WrapKey` and `Encapsulate` also stand for their inverse, which takes the same.
+#[derive(Clone, Copy)]
 pub enum Operation {
     Encrypt,
     Sign,
@@ -117,7 +140,7 @@ pub enum Operation {
     GetKeyLength,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, strum::IntoStaticStr)]
 pub enum Dictionary {
     /// Nothing but a name.
     Algorithm,
@@ -144,73 +167,39 @@ pub enum Dictionary {
 
 impl Dictionary {
     pub fn name(self) -> &'static str {
-        match self {
-            Self::Algorithm => "Algorithm",
-            Self::RsaHashedKeyGenParams => "RsaHashedKeyGenParams",
-            Self::RsaHashedImportParams => "RsaHashedImportParams",
-            Self::RsaPssParams => "RsaPssParams",
-            Self::RsaOaepParams => "RsaOaepParams",
-            Self::EcKeyGenParams => "EcKeyGenParams",
-            Self::EcKeyImportParams => "EcKeyImportParams",
-            Self::EcdsaParams => "EcdsaParams",
-            Self::EcdhKeyDeriveParams => "EcdhKeyDeriveParams",
-            Self::AesKeyGenParams => "AesKeyGenParams",
-            Self::AesDerivedKeyParams => "AesDerivedKeyParams",
-            Self::AesCtrParams => "AesCtrParams",
-            Self::AesCbcParams => "AesCbcParams",
-            Self::AesCfbParams => "AesCfbParams",
-            Self::AeadParams => "AeadParams",
-            Self::HmacKeyGenParams => "HmacKeyGenParams",
-            Self::HmacImportParams => "HmacImportParams",
-            Self::HkdfParams => "HkdfParams",
-            Self::Pbkdf2Params => "Pbkdf2Params",
-            Self::ContextParams => "ContextParams",
-        }
+        self.into()
     }
 }
 
-impl Algorithm {
-    /// In the order of the variants.
-    const ALL: [(Self, &str); 21] = [
-        (Self::RsassaPkcs1V15, "RSASSA-PKCS1-v1_5"),
-        (Self::RsaPss, "RSA-PSS"),
-        (Self::RsaOaep, "RSA-OAEP"),
-        (Self::Ecdsa, "ECDSA"),
-        (Self::Ecdh, "ECDH"),
-        (Self::AesCtr, "AES-CTR"),
-        (Self::AesCbc, "AES-CBC"),
-        (Self::AesGcm, "AES-GCM"),
-        (Self::AesCfb, "AES-CFB-8"),
-        (Self::AesKw, "AES-KW"),
-        (Self::Hmac, "HMAC"),
-        (Self::Hkdf, "HKDF"),
-        (Self::Pbkdf2, "PBKDF2"),
-        (Self::Ed25519, "Ed25519"),
-        (Self::X25519, "X25519"),
-        (Self::ChaCha20Poly1305, "ChaCha20-Poly1305"),
-        (Self::MlDsa44, "ML-DSA-44"),
-        (Self::MlDsa65, "ML-DSA-65"),
-        (Self::MlDsa87, "ML-DSA-87"),
-        (Self::MlKem768, "ML-KEM-768"),
-        (Self::MlKem1024, "ML-KEM-1024"),
-    ];
+pub(super) struct AllowedUsages {
+    pub(super) public: KeyUsages,
+    /// Of a secret key too.
+    pub(super) private: KeyUsages,
+}
 
-    pub fn look_up(name: &[u8], operation: Operation) -> Result<(Self, Dictionary)> {
-        use Operation::*;
-        let found = (Self::ALL.iter()).find(|it| it.1.as_bytes().eq_ignore_ascii_case(name));
-        match found.and_then(|it| Some((it.0, it.0.dictionary(operation)?))) {
+/// 0, 1 or 2 for a key of 16, 24 or 32 bytes.
+pub(super) fn aes_key_index(len: usize) -> Option<usize> {
+    (len / 8).checked_sub(2)
+}
+
+impl Algorithm {
+    pub fn from_name(name: &[u8], operation: Operation) -> Result<(Self, Dictionary)> {
+        use Operation::{Encrypt, GenerateKey, ImportKey};
+        let found = (Self::VARIANTS.iter().copied())
+            .find(|it| it.name().as_bytes().eq_ignore_ascii_case(name));
+        match found.and_then(|it| Some((it, it.dictionary(operation)?))) {
             Some(found) => Ok(found),
             None if matches!(operation, Encrypt | GenerateKey | ImportKey)
                 && name.eq_ignore_ascii_case(b"RSAES-PKCS1-v1_5") =>
             {
-                Err(ErrorKind::NotSupported.with("RSAES-PKCS1-v1_5 support is deprecated"))
+                Err(ErrorKind::NotSupportedError.with("RSAES-PKCS1-v1_5 support is deprecated"))
             }
-            None => Err(unrecognized_name()),
+            None => Err(Error::unrecognized_name()),
         }
     }
 
     pub fn name(self) -> &'static str {
-        Self::ALL[self as usize].1
+        self.into()
     }
 
     pub fn family(self) -> Family {
@@ -220,92 +209,98 @@ impl Algorithm {
             Self::AesCtr | Self::AesCbc | Self::AesGcm | Self::AesCfb | Self::AesKw => Family::Aes,
             Self::Hmac => Family::Hmac,
             Self::Hkdf | Self::Pbkdf2 => Family::Derivation,
-            Self::Ed25519 => Family::OctetKeyPair(key::Algorithm::Ed25519),
-            Self::X25519 => Family::OctetKeyPair(key::Algorithm::X25519),
+            Self::Ed25519 => Family::Okp(AsymmetricAlgorithm::Ed25519),
+            Self::X25519 => Family::Okp(AsymmetricAlgorithm::X25519),
             Self::ChaCha20Poly1305 => Family::ChaCha20Poly1305,
-            Self::MlDsa44 => Family::PostQuantum(key::Algorithm::MlDsa44),
-            Self::MlDsa65 => Family::PostQuantum(key::Algorithm::MlDsa65),
-            Self::MlDsa87 => Family::PostQuantum(key::Algorithm::MlDsa87),
-            Self::MlKem768 => Family::PostQuantum(key::Algorithm::MlKem768),
-            Self::MlKem1024 => Family::PostQuantum(key::Algorithm::MlKem1024),
+            Self::MlDsa44 => Family::Akp(AsymmetricAlgorithm::MlDsa44),
+            Self::MlDsa65 => Family::Akp(AsymmetricAlgorithm::MlDsa65),
+            Self::MlDsa87 => Family::Akp(AsymmetricAlgorithm::MlDsa87),
+            Self::MlKem768 => Family::Akp(AsymmetricAlgorithm::MlKem768),
+            Self::MlKem1024 => Family::Akp(AsymmetricAlgorithm::MlKem1024),
         }
     }
 
     pub fn is_asymmetric(self) -> bool {
-        use Family::*;
-        matches!(self.family(), Rsa | Ec | OctetKeyPair(_) | PostQuantum(_))
+        matches!(
+            self.family(),
+            Family::Rsa | Family::Ec | Family::Okp(_) | Family::Akp(_)
+        )
     }
 
     fn dictionary(self, operation: Operation) -> Option<Dictionary> {
-        use Dictionary::*;
         Some(match (operation, self.family()) {
             (Operation::Encrypt, _) => match self {
-                Self::RsaOaep => RsaOaepParams,
-                Self::AesCtr => AesCtrParams,
-                Self::AesCbc => AesCbcParams,
-                Self::AesCfb => AesCfbParams,
-                Self::AesGcm | Self::ChaCha20Poly1305 => AeadParams,
+                Self::RsaOaep => Dictionary::RsaOaepParams,
+                Self::AesCtr => Dictionary::AesCtrParams,
+                Self::AesCbc => Dictionary::AesCbcParams,
+                Self::AesCfb => Dictionary::AesCfbParams,
+                Self::AesGcm | Self::ChaCha20Poly1305 => Dictionary::AeadParams,
                 _ => return None,
             },
             (Operation::Sign, _) => match self {
-                Self::RsassaPkcs1V15 | Self::Ed25519 | Self::Hmac => Algorithm,
-                Self::RsaPss => RsaPssParams,
-                Self::Ecdsa => EcdsaParams,
-                Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => ContextParams,
+                Self::RsassaPkcs1V15 | Self::Ed25519 | Self::Hmac => Dictionary::Algorithm,
+                Self::RsaPss => Dictionary::RsaPssParams,
+                Self::Ecdsa => Dictionary::EcdsaParams,
+                Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => Dictionary::ContextParams,
                 _ => return None,
             },
             (Operation::DeriveBits, _) => match self {
-                Self::Ecdh | Self::X25519 => EcdhKeyDeriveParams,
-                Self::Hkdf => HkdfParams,
-                Self::Pbkdf2 => Pbkdf2Params,
+                Self::Ecdh | Self::X25519 => Dictionary::EcdhKeyDeriveParams,
+                Self::Hkdf => Dictionary::HkdfParams,
+                Self::Pbkdf2 => Dictionary::Pbkdf2Params,
                 _ => return None,
             },
-            (Operation::WrapKey, _) if self == Self::AesKw => Algorithm,
+            (Operation::WrapKey, _) if self == Self::AesKw => Dictionary::Algorithm,
             (Operation::Encapsulate, _) if matches!(self, Self::MlKem768 | Self::MlKem1024) => {
-                Algorithm
+                Dictionary::Algorithm
             }
             (Operation::WrapKey | Operation::Encapsulate, _) => return None,
             (Operation::GenerateKey | Operation::ExportKey, Family::Derivation) => return None,
-            (Operation::GenerateKey, Family::Rsa) => RsaHashedKeyGenParams,
-            (Operation::GenerateKey, Family::Ec) => EcKeyGenParams,
-            (Operation::GenerateKey, Family::Aes) => AesKeyGenParams,
-            (Operation::GenerateKey, Family::Hmac) => HmacKeyGenParams,
-            (Operation::ImportKey, Family::Rsa) => RsaHashedImportParams,
-            (Operation::ImportKey, Family::Ec) => EcKeyImportParams,
-            (Operation::ImportKey | Operation::GetKeyLength, Family::Hmac) => HmacImportParams,
-            (Operation::GetKeyLength, Family::Aes) => AesDerivedKeyParams,
+            (Operation::GenerateKey, Family::Rsa) => Dictionary::RsaHashedKeyGenParams,
+            (Operation::GenerateKey, Family::Ec) => Dictionary::EcKeyGenParams,
+            (Operation::GenerateKey, Family::Aes) => Dictionary::AesKeyGenParams,
+            (Operation::GenerateKey, Family::Hmac) => Dictionary::HmacKeyGenParams,
+            (Operation::ImportKey, Family::Rsa) => Dictionary::RsaHashedImportParams,
+            (Operation::ImportKey, Family::Ec) => Dictionary::EcKeyImportParams,
+            (Operation::ImportKey | Operation::GetKeyLength, Family::Hmac) => {
+                Dictionary::HmacImportParams
+            }
+            (Operation::GetKeyLength, Family::Aes) => Dictionary::AesDerivedKeyParams,
             (Operation::GetKeyLength, _) if self.is_asymmetric() => return None,
-            _ => Algorithm,
+            _ => Dictionary::Algorithm,
         })
     }
 
-    /// Of a public key, and of a private or secret one.
-    pub(super) fn usages(self) -> (Usages, Usages) {
-        let seal = Usages::ENCRYPT | Usages::WRAP_KEY;
-        let open = Usages::DECRYPT | Usages::UNWRAP_KEY;
-        match self {
+    pub(super) fn allowed_usages(self) -> AllowedUsages {
+        use KeyUsage::*;
+        let none = KeyUsages::empty();
+        let (seal, open) = (Encrypt | WrapKey, Decrypt | UnwrapKey);
+        let (public, private) = match self {
             Self::RsassaPkcs1V15 | Self::RsaPss | Self::Ecdsa | Self::Ed25519 => {
-                (Usages::VERIFY, Usages::SIGN)
+                (Verify.into(), Sign.into())
             }
-            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => (Usages::VERIFY, Usages::SIGN),
+            Self::MlDsa44 | Self::MlDsa65 | Self::MlDsa87 => (Verify.into(), Sign.into()),
             Self::RsaOaep => (seal, open),
-            Self::Ecdh | Self::X25519 | Self::Hkdf | Self::Pbkdf2 => {
-                (Usages::empty(), Usages::DERIVE_KEY | Usages::DERIVE_BITS)
-            }
+            Self::Ecdh | Self::X25519 | Self::Hkdf | Self::Pbkdf2 => (none, DeriveKey | DeriveBits),
             Self::AesCtr | Self::AesCbc | Self::AesGcm | Self::AesCfb | Self::ChaCha20Poly1305 => {
-                (Usages::empty(), seal | open)
+                (none, seal | open)
             }
-            Self::AesKw => (Usages::empty(), Usages::WRAP_KEY | Usages::UNWRAP_KEY),
-            Self::Hmac => (Usages::empty(), Usages::SIGN | Usages::VERIFY),
+            Self::AesKw => (none, WrapKey | UnwrapKey),
+            Self::Hmac => (none, Sign | Verify),
             Self::MlKem768 | Self::MlKem1024 => (
-                Usages::ENCAPSULATE_KEY | Usages::ENCAPSULATE_BITS,
-                Usages::DECAPSULATE_KEY | Usages::DECAPSULATE_BITS,
+                EncapsulateKey | EncapsulateBits,
+                DecapsulateKey | DecapsulateBits,
             ),
-        }
+        };
+        AllowedUsages { public, private }
     }
 
-    pub(super) fn check_usages(self, usages: Usages, allowed: Usages) -> Result<()> {
-        if allowed.contains(usages) {
+    pub(super) fn check_acceptable_usages(
+        self,
+        usages: KeyUsages,
+        allowed: KeyUsages,
+    ) -> Result<()> {
+        if allowed.is_superset(usages) {
             return Ok(());
         }
         let article = match self.family() {
@@ -313,13 +308,20 @@ impl Algorithm {
             _ => "",
         };
         let name = self.name();
-        Err(ErrorKind::Syntax.with(format!("Unsupported key usage for {article}{name} key")))
+        Err(ErrorKind::SyntaxError.with(format!("Unsupported key usage for {article}{name} key")))
     }
 
-    /// What `alg` is in a JWK, for the algorithms that it tells the hash or the length of.
-    pub(super) fn jwk_alg(self, hash: Option<Hash>, len: usize) -> Option<&'static str> {
-        let by_hash = |names: [&'static str; 5]| names.get(hash? as usize).copied();
-        let by_len = |names: [&'static str; 3]| names.get((len / 8).checked_sub(2)?).copied();
+    /// `alg` of a JWK. That of ECDSA goes by the curve, and that of an algorithm key pair is part of the key.
+    pub(super) fn jwk_alg(self, hash: Option<HashAlgorithm>, len: usize) -> Option<&'static str> {
+        let by_hash = |[sha1, sha224, sha256, sha384, sha512]: [&'static str; 5]| match hash? {
+            HashAlgorithm::Sha1 => Some(sha1),
+            HashAlgorithm::Sha224 => Some(sha224),
+            HashAlgorithm::Sha256 => Some(sha256),
+            HashAlgorithm::Sha384 => Some(sha384),
+            HashAlgorithm::Sha512 => Some(sha512),
+            HashAlgorithm::Sha3_256 | HashAlgorithm::Sha3_384 | HashAlgorithm::Sha3_512 => None,
+        };
+        let by_len = |names: [&'static str; 3]| names.get(aes_key_index(len)?).copied();
         match self {
             Self::RsassaPkcs1V15 => by_hash(["RS1", "RS224", "RS256", "RS384", "RS512"]),
             Self::RsaPss => by_hash(["PS1", "PS224", "PS256", "PS384", "PS512"]),
@@ -349,9 +351,10 @@ pub enum Params {
     RsaKeyGen {
         modulus_length: u32,
         public_exponent: Vec<u8>,
-        hash: Hash,
+        hash: HashAlgorithm,
     },
-    Hash(Hash),
+    /// Of ECDSA, and of an RSA key to import.
+    Hash(HashAlgorithm),
     RsaPss {
         salt_length: u32,
     },
@@ -359,7 +362,7 @@ pub enum Params {
         label: Vec<u8>,
     },
     /// `None` if there is none of that name.
-    Curve(Option<Curve>),
+    NamedCurve(Option<NamedCurve>),
     PublicKey(CryptoKey),
     AesLength(u16),
     AesCtr {
@@ -373,43 +376,43 @@ pub enum Params {
         tag_length: Option<u8>,
     },
     HmacKeyGen {
-        hash: Hash,
+        hash: HashAlgorithm,
         length: Option<u32>,
     },
     HmacImport {
-        hash: Hash,
+        hash: HashAlgorithm,
         length: Option<u32>,
     },
     Hkdf {
-        hash: Hash,
+        hash: HashAlgorithm,
         info: Vec<u8>,
         salt: Vec<u8>,
     },
     Pbkdf2 {
-        hash: Hash,
+        hash: HashAlgorithm,
         iterations: u32,
         salt: Vec<u8>,
     },
     Context(Vec<u8>),
 }
 
-pub struct Normalized {
+pub struct NormalizedAlgorithm {
     pub algorithm: Algorithm,
     pub params: Params,
 }
 
 pub(super) fn check_max_length(len: usize, name: &str, max: usize) -> Result<()> {
-    match len <= max {
-        true => Ok(()),
-        false => Err(ErrorKind::Operation.with(format!("{name} must be at most {max} bytes"))),
+    if len <= max {
+        return Ok(());
     }
+    Err(ErrorKind::OperationError.with(format!("{name} must be at most {max} bytes")))
 }
 
-fn check_length(bytes: &[u8], name: &str, len: usize) -> Result<()> {
-    match bytes.len() == len {
-        true => Ok(()),
-        false => Err(ErrorKind::Operation.with(format!("{name} must contain exactly {len} bytes"))),
+fn check_exact_length(bytes: &[u8], name: &str, len: usize) -> Result<()> {
+    if bytes.len() == len {
+        return Ok(());
     }
+    Err(ErrorKind::OperationError.with(format!("{name} must contain exactly {len} bytes")))
 }
 
 pub(super) const MAX_BUFFER_LENGTH: usize = i32::MAX as usize;
@@ -418,16 +421,16 @@ pub(super) fn exponent_as_u32(big_endian: &[u8]) -> Result<u32> {
     let (high, low) = big_endian.split_at(big_endian.len().saturating_sub(4));
     check(
         bun_core::strings::index_of_not_char(high, 0).is_none(),
-        ErrorKind::Operation,
+        ErrorKind::OperationError,
         "algorithm.publicExponent must fit in an unsigned 32-bit integer",
     )?;
     Ok(low.iter().fold(0, |all, &byte| all << 8 | u32::from(byte)))
 }
 
-impl Normalized {
-    /// What can be told without a key.
+impl NormalizedAlgorithm {
+    /// What can be told from the parameters alone.
     pub fn validate(&self) -> Result<()> {
-        use ErrorKind::*;
+        use ErrorKind::{DataError, InvalidAccessError, NotSupportedError, OperationError};
         match &self.params {
             Params::RsaKeyGen {
                 modulus_length,
@@ -435,31 +438,38 @@ impl Normalized {
                 ..
             } => {
                 let message = "algorithm.modulusLength must be at least 512";
-                check(*modulus_length >= 512, Operation, message)?;
+                check(*modulus_length >= 512, OperationError, message)?;
                 let exponent = exponent_as_u32(public_exponent)?;
                 let message = "algorithm.publicExponent must be at least 3";
-                check(exponent >= 3, Operation, message)?;
+                check(exponent >= 3, OperationError, message)?;
                 let message = "algorithm.publicExponent must be odd";
-                check(exponent % 2 == 1, Operation, message)
+                check(exponent % 2 == 1, OperationError, message)
             }
-            Params::Curve(curve) => check(curve.is_some(), NotSupported, "Unrecognized namedCurve"),
+            Params::NamedCurve(curve) => check(
+                curve.is_some(),
+                NotSupportedError,
+                "Unrecognized namedCurve",
+            ),
             Params::PublicKey(key) => {
                 let message = "algorithm.public must be a public key";
-                check(key.key_type() == KeyType::Public, InvalidAccess, message)?;
-                let is_same = key.algorithm == self.algorithm;
-                check(is_same, InvalidAccess, "key algorithm mismatch")
+                check(
+                    key.key_type() == KeyType::Public,
+                    InvalidAccessError,
+                    message,
+                )?;
+                key.check_algorithm(self.algorithm, "key algorithm mismatch")
             }
             Params::AesLength(length) => check(
                 matches!(length, 128 | 192 | 256),
-                Operation,
+                OperationError,
                 "AES key length must be 128, 192, or 256 bits",
             ),
             Params::AesCtr { counter, length } => {
-                check_length(counter, "algorithm.counter", 16)?;
+                check_exact_length(counter, "algorithm.counter", AES_BLOCK_SIZE)?;
                 let message = "AES-CTR algorithm.length must be between 1 and 128";
-                check(matches!(length, 1..=128), Operation, message)
+                check(matches!(length, 1..=128), OperationError, message)
             }
-            Params::Iv(iv) => check_length(iv, "algorithm.iv", 16),
+            Params::Iv(iv) => check_exact_length(iv, "algorithm.iv", AES_BLOCK_SIZE),
             Params::Aead {
                 additional_data,
                 iv,
@@ -468,34 +478,38 @@ impl Normalized {
                 let is_gcm = self.algorithm == Algorithm::AesGcm;
                 let name = "algorithm.additionalData";
                 check_max_length(additional_data.len(), name, MAX_BUFFER_LENGTH)?;
-                match is_gcm {
-                    true => check_max_length(iv.len(), "algorithm.iv", MAX_BUFFER_LENGTH)?,
-                    false => check_length(iv, "algorithm.iv", 12)?,
+                if is_gcm {
+                    check_max_length(iv.len(), "algorithm.iv", MAX_BUFFER_LENGTH)?;
+                } else {
+                    check_exact_length(iv, "algorithm.iv", CHACHA20_POLY1305_NONCE_LENGTH)?;
                 }
                 match *tag_length {
                     None | Some(128) => Ok(()),
                     Some(32 | 64 | 96 | 104 | 112 | 120) if is_gcm => Ok(()),
                     Some(length) => {
                         let name = self.algorithm.name();
-                        Err(Operation.with(format!("{length} is not a valid {name} tag length")))
+                        Err(OperationError
+                            .with(format!("{length} is not a valid {name} tag length")))
                     }
                 }
             }
             Params::HmacKeyGen { length, .. } => match length {
-                Some(0) => Err(Operation.with("HmacKeyGenParams.length cannot be 0")),
+                Some(0) => Err(OperationError.with("HmacKeyGenParams.length cannot be 0")),
                 Some(length) if length % 8 != 0 => Err(Error::operation_failed()),
                 _ => Ok(()),
             },
             Params::HmacImport { length, .. } => match length {
-                Some(0) => Err(Data.with("HmacImportParams.length cannot be 0")),
+                Some(0) => Err(DataError.with("HmacImportParams.length cannot be 0")),
                 Some(length) if length % 8 != 0 => {
-                    Err(NotSupported.with("Unsupported HmacImportParams.length"))
+                    Err(NotSupportedError.with("Unsupported HmacImportParams.length"))
                 }
                 _ => Ok(()),
             },
-            Params::Hkdf { info, .. } => check_max_length(info.len(), "algorithm.info", 1024),
+            Params::Hkdf { info, .. } => {
+                check_max_length(info.len(), "algorithm.info", MAX_HKDF_INFO_LENGTH)
+            }
             Params::Context(context) => {
-                check_max_length(context.len(), "ContextParams.context", 255)
+                check_max_length(context.len(), "ContextParams.context", MAX_CONTEXT_LENGTH)
             }
             Params::None
             | Params::Hash(_)
@@ -505,7 +519,7 @@ impl Normalized {
         }
     }
 
-    pub(super) fn hash(&self) -> Option<Hash> {
+    pub(super) fn hash(&self) -> Option<HashAlgorithm> {
         match self.params {
             Params::RsaKeyGen { hash, .. }
             | Params::Hash(hash)
@@ -526,14 +540,17 @@ impl Normalized {
             Params::HmacImport { hash, length } => {
                 Ok(Some(length.unwrap_or_else(|| hash.block_bits())))
             }
-            _ => Ok((self.algorithm == Algorithm::ChaCha20Poly1305).then_some(256)),
+            _ => Ok((self.algorithm == Algorithm::ChaCha20Poly1305)
+                .then_some(CHACHA20_POLY1305_KEY_LENGTH as u32 * 8)),
         }
     }
 
-    /// Whether what ML-KEM agrees on makes a key.
-    pub fn takes_shared_key(&self) -> bool {
+    /// Whether the shared secret of ML-KEM can be imported as a key.
+    pub fn can_import_raw_secret(&self) -> bool {
         match self.params {
-            Params::HmacImport { length, .. } => length.is_none_or(|length| length == 256),
+            Params::HmacImport { length, .. } => {
+                length.is_none_or(|length| length as usize == MLKEM_SHARED_SECRET_BYTES * 8)
+            }
             _ => !self.algorithm.is_asymmetric(),
         }
     }

@@ -1,17 +1,19 @@
 //! https://w3c.github.io/webcrypto/#cryptokey-interface
 
-use bun_core::{EncodedSlice, WTFString};
+use bun_core::WTFString;
+use bun_crypto::jwk;
 use bun_crypto::key::{self, Key};
-use bun_crypto::web::{self, Family};
+use bun_crypto::web::{self, Family, KeyData, Operation};
 
+use super::crypto_webidl::{IdlValue, OrError as _};
 use super::inspect;
+use crate::JSArray;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::subtle_crypto::{
-    AesKeyAlgorithm, CryptoKeyForInspect, EcKeyAlgorithm, HmacKeyAlgorithm, KeyAlgorithm, KeyType,
-    KeyUsage, RsaHashedKeyAlgorithm,
+    AesKeyAlgorithm, CryptoKeyForInspect, EcKeyAlgorithm, HmacKeyAlgorithm, JwkMember,
+    JwkTypeOrCurve, KeyAlgorithm, KeyType, KeyUsage, RsaHashedKeyAlgorithm,
 };
 use crate::webcore_types::serializable;
-use crate::{JSArray, JSString};
 
 #[derive(Clone)]
 pub struct CryptoKey(web::CryptoKey);
@@ -26,12 +28,6 @@ impl core::ops::Deref for CryptoKey {
     }
 }
 
-impl<'a> JsHeap<'a> {
-    pub fn create_crypto_key(&self, key: web::CryptoKey) -> Object<'a> {
-        CryptoKey(key).into_js(self.default_realm())
-    }
-}
-
 impl serializable::Shared for CryptoKey {
     fn to_js<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         self.clone().into_js(heap).as_value().as_value()
@@ -43,8 +39,8 @@ impl serializable::Shared for CryptoKey {
 }
 
 impl From<key::KeyType> for KeyType {
-    fn from(kind: key::KeyType) -> Self {
-        match kind {
+    fn from(key_type: key::KeyType) -> Self {
+        match key_type {
             key::KeyType::Public => Self::Public,
             key::KeyType::Private => Self::Private,
             key::KeyType::Secret => Self::Secret,
@@ -52,21 +48,110 @@ impl From<key::KeyType> for KeyType {
     }
 }
 
-fn atom<'a>(heap: &JsHeap<'a>, text: &'static str) -> JsLocal<'a, JSString> {
-    (heap.create_atom_string(EncodedSlice::latin1(text.as_bytes()))).upcast()
+impl From<web::KeyUsage> for KeyUsage {
+    fn from(usage: web::KeyUsage) -> Self {
+        match usage {
+            web::KeyUsage::Encrypt => Self::Encrypt,
+            web::KeyUsage::Decrypt => Self::Decrypt,
+            web::KeyUsage::Sign => Self::Sign,
+            web::KeyUsage::Verify => Self::Verify,
+            web::KeyUsage::DeriveKey => Self::DeriveKey,
+            web::KeyUsage::DeriveBits => Self::DeriveBits,
+            web::KeyUsage::WrapKey => Self::WrapKey,
+            web::KeyUsage::UnwrapKey => Self::UnwrapKey,
+            web::KeyUsage::EncapsulateKey => Self::EncapsulateKey,
+            web::KeyUsage::EncapsulateBits => Self::EncapsulateBits,
+            web::KeyUsage::DecapsulateKey => Self::DecapsulateKey,
+            web::KeyUsage::DecapsulateBits => Self::DecapsulateBits,
+        }
+    }
 }
 
-pub(super) fn create_usages<'a>(
+impl From<jwk::Member> for JwkMember {
+    fn from(member: jwk::Member) -> Self {
+        match member {
+            jwk::Member::Alg => Self::Alg,
+            jwk::Member::Crv => Self::Crv,
+            jwk::Member::D => Self::D,
+            jwk::Member::Dp => Self::Dp,
+            jwk::Member::Dq => Self::Dq,
+            jwk::Member::E => Self::E,
+            jwk::Member::Ext => Self::Ext,
+            jwk::Member::K => Self::K,
+            jwk::Member::KeyOps => Self::KeyOps,
+            jwk::Member::Kty => Self::Kty,
+            jwk::Member::N => Self::N,
+            jwk::Member::P => Self::P,
+            jwk::Member::Priv => Self::Priv,
+            jwk::Member::Pub => Self::Pub,
+            jwk::Member::Q => Self::Q,
+            jwk::Member::Qi => Self::Qi,
+            jwk::Member::X => Self::X,
+            jwk::Member::Y => Self::Y,
+        }
+    }
+}
+
+fn create_usages<'a>(
     heap: &JsHeap<'a>,
-    usages: web::Usages,
+    usages: web::KeyUsages,
 ) -> Result<'a, JsLocal<'a, JSArray>> {
-    heap.create_array(usages.iter(), |heap, usage| {
-        let (name, _) = KeyUsage::SPELLINGS[usage.bits().trailing_zeros() as usize];
-        Ok(name.to_js_string(heap).as_value())
+    heap.create_array(usages, |heap, usage| {
+        Ok(KeyUsage::from(usage).to_js_string(heap).as_value())
     })
 }
 
+impl<'a> JsHeap<'a> {
+    pub fn create_jwk(&self, members: &jwk::Members<'_>) -> Result<'a, JsLocal<'a>> {
+        /// `JSFinalObject::defaultInlineCapacity`, for the structure of `{}`.
+        const DEFAULT_INLINE_CAPACITY: usize = 6;
+        let object = self.create_object_with_room_for(members.len().max(DEFAULT_INLINE_CAPACITY));
+        for (member, value) in members {
+            let value = match value {
+                jwk::Value::Text(text) => {
+                    match (JwkTypeOrCurve::SPELLINGS.iter()).find(|it| it.1[0] == *text) {
+                        Some((known, _)) => known.to_js_string(self).as_value(),
+                        None => self.create_latin1_string(text.as_bytes()).as_value(),
+                    }
+                }
+                jwk::Value::True => JsLocal::boolean(true),
+                jwk::Value::KeyOps(usages) => create_usages(self, *usages)?.as_value(),
+                jwk::Value::Bytes(_) | jwk::Value::Secret(_) => {
+                    let bytes = value.bytes().unwrap_or_default();
+                    let len = jwk::encoded_len(bytes);
+                    (self.try_create_latin1_string_with(len, |to| jwk::encode(bytes, to))?)
+                        .as_value()
+                }
+            };
+            let name = JwkMember::from(*member).to_js_string(self);
+            object.upcast().put_under_atom(self, name, value)?;
+        }
+        Ok(object.as_seen().as_value())
+    }
+}
+
 impl CryptoKey {
+    pub(super) fn create<'a>(heap: &JsHeap<'a>, key: web::CryptoKey) -> Object<'a> {
+        Self(key).into_js(heap.default_realm())
+    }
+
+    /// `keyObject.toCryptoKey()`
+    pub fn from_key_object<'a>(
+        cx: &mut JsScope<'a>,
+        key: &Key,
+        algorithm: JsLocal<'a>,
+        extractable: JsLocal<'a>,
+        usages: JsLocal<'a>,
+    ) -> Result<'a, Object<'a>> {
+        let algorithm = IdlValue::for_key_object(algorithm).algorithm(cx)?;
+        let algorithm = algorithm.normalize(cx, Operation::ImportKey)?;
+        let usages = IdlValue::for_key_object(usages).usages(cx)?;
+        let is_extractable = extractable.to_boolean();
+        let key = web::import_key(KeyData::Key(key), &algorithm, is_extractable, usages);
+        let key = key.or_error(cx)?;
+        Ok(Self::create(&cx.heap, key))
+    }
+
     pub(crate) fn estimated_size(&self) -> usize {
         self.key().estimated_size()
     }
@@ -76,7 +161,7 @@ impl CryptoKey {
     }
 
     pub(crate) fn get_type(&self) -> KeyType {
-        self.key().key_type().into()
+        self.key_type().into()
     }
 
     pub(crate) fn get_extractable(&self) -> bool {
@@ -84,20 +169,17 @@ impl CryptoKey {
     }
 
     fn create_algorithm<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a>> {
-        let name = atom(heap, self.algorithm().name());
+        let atom = |text: &str| heap.create_latin1_atom_string(text.as_bytes()).upcast();
+        let name = atom(self.algorithm().name());
         let hash = match self.hash() {
             Some(hash) => {
-                let name = atom(heap, hash.name());
+                let name = atom(hash.name());
                 KeyAlgorithm { name }.into_js(heap)?
             }
             None => JsLocal::UNDEFINED,
         };
-        let length = match self.key() {
-            Key::Secret(secret) => secret.len() as f64 * 8.0,
-            Key::Public(_) | Key::Private(_) => 0.0,
-        };
         if let Some(curve) = self.curve() {
-            let named_curve = atom(heap, curve.name());
+            let named_curve = atom(curve.name());
             return EcKeyAlgorithm { name, named_curve }.into_js(heap);
         }
         if let Some(rsa) = self.key().as_asymmetric().and_then(|it| it.rsa()) {
@@ -110,6 +192,10 @@ impl CryptoKey {
             }
             .into_js(heap);
         }
+        let Key::Secret(secret) = self.key() else {
+            return KeyAlgorithm { name }.into_js(heap);
+        };
+        let length = secret.len() as f64 * 8.0;
         match self.algorithm().family() {
             Family::Aes => AesKeyAlgorithm { name, length }.into_js(heap),
             Family::Hmac => HmacKeyAlgorithm { name, hash, length }.into_js(heap),

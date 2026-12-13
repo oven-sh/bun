@@ -507,9 +507,12 @@ impl JSGlobalObject {
     }
 
     /// Renders `value` the way Node's `ERR_OUT_OF_RANGE` does.
-    pub(crate) fn describe_out_of_range(global: &Self, value: JSValue) -> JsResult<BunString> {
+    pub(crate) fn inspect_for_out_of_range(
+        global: &Self,
+        value: JSValue,
+    ) -> JsResult<bun_core::String> {
         crate::top_scope!(scope, global);
-        let str = Bun__ErrorCode__describeOutOfRange(global, value);
+        let str = Bun__ErrorCode__inspectForOutOfRange(global, value);
         scope.return_if_exception()?;
         Ok(str)
     }
@@ -1386,7 +1389,7 @@ unsafe extern "C" {
         value: JSValue,
     ) -> BunString;
 
-    safe fn Bun__ErrorCode__describeOutOfRange(
+    safe fn Bun__ErrorCode__inspectForOutOfRange(
         global: &JSGlobalObject,
         value: JSValue,
     ) -> BunString;
@@ -1512,19 +1515,6 @@ unsafe extern "C" {
     safe fn JSC__createErrorForLimitOfHeap<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     safe fn Bun__createCodeGenerationFromStringsError<'a>(heap: &JsHeap<'a>) -> JsLocal<'a>;
     safe fn Bun__validateArray(global: &JSGlobalObject, value: JsLocal<'_>, name: CStrRef<'static>);
-    safe fn JSC__isArray(global: &JSGlobalObject, value: JsLocal<'_>) -> bool;
-    safe fn Bun__throwInvalidArgType(
-        global: &JSGlobalObject,
-        value: JsLocal<'_>,
-        name: CStrRef<'static>,
-        expected: CStrRef<'static>,
-    );
-    safe fn Bun__throwInvalidArgInstance(
-        global: &JSGlobalObject,
-        value: JsLocal<'_>,
-        name: CStrRef<'static>,
-        expected: CStrRef<'static>,
-    );
     safe fn Bun__Process__emitWorkerEvent(global: &JSGlobalObject, worker: JsLocal<'_>);
     safe fn Bun__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
 }
@@ -1585,43 +1575,6 @@ impl<'a> JsScope<'a> {
     ) -> JsResult<()> {
         let global = self.global();
         crate::call_check_slow(global, || Bun__validateArray(global, value, name.into()))
-    }
-
-    /// `Array.isArray()`
-    pub(crate) fn is_array(&mut self, value: JsLocal<'a>) -> JsResult<bool> {
-        match value.to_js().js_type() {
-            crate::JSType::ProxyObject => {
-                let global = self.global();
-                crate::call_check_slow(global, || JSC__isArray(global, value))
-            }
-            kind => Ok(kind.is_array()),
-        }
-    }
-
-    /// `throw new ERR_INVALID_ARG_TYPE(name, expected, value)`
-    #[cold]
-    pub fn throw_invalid_arg_type(
-        &mut self,
-        name: &'static CStr,
-        expected: &'static CStr,
-        value: JsLocal<'a>,
-    ) -> JsError {
-        let global = self.global();
-        let throw = || Bun__throwInvalidArgType(global, value, name.into(), expected.into());
-        crate::call_check_slow(global, throw).expect_err("it throws")
-    }
-
-    /// As [`throw_invalid_arg_type`](Self::throw_invalid_arg_type), with "an instance of" for "of type".
-    #[cold]
-    pub fn throw_invalid_arg_instance(
-        &mut self,
-        name: &'static CStr,
-        expected: &'static CStr,
-        value: JsLocal<'a>,
-    ) -> JsError {
-        let global = self.global();
-        let throw = || Bun__throwInvalidArgInstance(global, value, name.into(), expected.into());
-        crate::call_check_slow(global, throw).expect_err("it throws")
     }
 
     /// `process.emit("worker", worker)`, on the next tick.

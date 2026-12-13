@@ -2,6 +2,7 @@ import { bindgen as bindings } from "bun:internal-for-testing";
 import { estimateShallowMemoryUsageOf, heapStats } from "bun:jsc";
 import { describe as describeAlways, expect, it as itAlways } from "bun:test";
 import { bunEnv, bunExe, runWithError, tempDir } from "harness";
+import { DiffieHellmanGroup } from "node:crypto";
 import { BlockList, SocketAddress } from "node:net";
 import { join } from "node:path";
 import { inspect, MIMEParams, MIMEType } from "node:util";
@@ -410,8 +411,8 @@ itAlways("mistakes in a schema are errors when it loads", () => {
       "x: ignoresAssignment is not with looksLikeData",
     ],
     [
-      { static: { x: { getter: b.u32, ignoresAssignment: "asSuccess" } } },
-      'x: ignoresAssignment: "asSuccess" is not for a static getter',
+      { static: { x: { getter: b.u32, ignoresAssignment: "lenientSetter" } } },
+      'x: ignoresAssignment: "lenientSetter" is not for a static getter',
     ],
     [
       { webIDL: true, static: { x: [{ rustName: "y" }, { rustName: "z", args: { z: b.string } }] } },
@@ -3453,26 +3454,6 @@ describe("classes", () => {
       expect(Object.hasOwn(TestTriangle.prototype, Symbol.toStringTag)).toBe(false);
       expect(Object.prototype.toString.call(new TestTriangle(1))).toBe("[object TestShape]");
     });
-
-    it('a getter with invalidThis: "throwAsNode"', () => {
-      const { get } = Object.getOwnPropertyDescriptor(TestTriangle.prototype, "side")!;
-      for (const receiver of [makeShape(3), makeSquare(3), {}, undefined, 1, TestTriangle.prototype])
-        expect(() => get!.call(receiver)).toThrow(
-          expect.objectContaining({
-            name: "TypeError",
-            code: "ERR_INVALID_THIS",
-            message: 'Value of "this" must be of type TestTriangle',
-          }),
-        );
-    });
-
-    it('a getter with invalidThis: "accept"', () => {
-      const { get } = Object.getOwnPropertyDescriptor(TestTriangle.prototype, "receiver")!;
-      for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
-        expect(get!.call(receiver)).toBe(receiver);
-      const heir = Object.create(TestTriangle.prototype);
-      expect(heir.receiver).toBe(heir);
-    });
   });
 
   describe("what the classes of the Web APIs use", () => {
@@ -3515,6 +3496,39 @@ describe("classes", () => {
       const invalidThis = expect.objectContaining({ code: "ERR_INVALID_THIS" });
       expect(() => get!.call({})).toThrow(invalidThis);
       expect(() => set!.call({}, "text")).toThrow(invalidThis);
+    });
+
+    it('a getter with invalidThis: "throwAsNode"', () => {
+      const { TestTriangle, makeShape, makeSquare } = bindgen as any;
+      const { get } = descriptor(TestTriangle.prototype, "side");
+      for (const receiver of [makeShape(3), makeSquare(3), {}, undefined, 1, TestTriangle.prototype])
+        expect(() => get!.call(receiver)).toThrow(
+          expect.objectContaining({
+            name: "TypeError",
+            code: "ERR_INVALID_THIS",
+            message: 'Value of "this" must be of type TestTriangle',
+          }),
+        );
+    });
+
+    it('a getter with invalidThis: "accept"', () => {
+      const { TestTriangle, makeShape } = bindgen as any;
+      const { get } = descriptor(TestTriangle.prototype, "receiver");
+      for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
+        expect(get!.call(receiver)).toBe(receiver);
+      const heir = Object.create(TestTriangle.prototype);
+      expect(heir.receiver).toBe(heir);
+    });
+
+    it("the rustName of call", () => {
+      const group = (DiffieHellmanGroup as any)("modp5");
+      expect(Object.getPrototypeOf(group)).toBe(DiffieHellmanGroup.prototype);
+      expect(group.getPrime()).toHaveLength(1536 / 8);
+    });
+
+    it("an own accessor is configurable if it says so", () => {
+      expect(descriptor(new DiffieHellmanGroup("modp5"), "verifyError").configurable).toBe(true);
+      expect(descriptor(new Event("a"), "isTrusted").configurable).toBe(false);
     });
 
     it("ignoresAssignment", () => {

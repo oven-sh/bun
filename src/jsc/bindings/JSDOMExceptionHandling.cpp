@@ -23,6 +23,7 @@
 
 #include "ErrorCode.h"
 
+#include "ExceptionDetails.h"
 #include "GeneratedDOMException.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMOperation.h"
@@ -39,7 +40,7 @@
 namespace WebCore {
 using namespace JSC;
 
-void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript, bool fromModule, ExceptionDetails* exceptionDetails)
+static void reportException(JSGlobalObject* lexicalGlobalObject, JSC::Exception* exception, CachedScript* cachedScript = nullptr, bool fromModule = false, ExceptionDetails* exceptionDetails = nullptr)
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);
     RELEASE_ASSERT(vm.currentThreadIsHoldingAPILock());
@@ -141,7 +142,7 @@ String retrieveErrorMessage(JSGlobalObject& lexicalGlobalObject, VM& vm, JSValue
     return errorMessage;
 }
 
-JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
+static JSValue createDOMExceptionObject(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec, const String& message)
 {
     return Bun::Bindgen::Generated::JSDOMException::createWithCode(lexicalGlobalObject, ec, jsString(getVM(lexicalGlobalObject), message));
 }
@@ -153,9 +154,6 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
         return jsUndefined();
 
     switch (ec) {
-    case ExceptionCode::ExistingExceptionError:
-        return jsUndefined();
-
     // FIXME: Handle other WebIDL exception types.
     case ExceptionCode::TypeError:
         if (message.isEmpty())
@@ -181,9 +179,6 @@ JSValue createDOMException(JSGlobalObject* lexicalGlobalObject, ExceptionCode ec
 
     case ExceptionCode::OutOfMemoryError:
         return createOutOfMemoryError(lexicalGlobalObject);
-
-    case ExceptionCode::InvalidThisError:
-        return Bun::createInvalidThisError(lexicalGlobalObject, message.isEmpty() ? "Expected this to be of a different type"_s : message);
 
     default:
         return createDOMExceptionObject(lexicalGlobalObject, ec, message);

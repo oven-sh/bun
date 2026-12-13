@@ -26,7 +26,6 @@
 #include <wtf/text/WTFString.h>
 
 #include "JSDOMWrapperCache.h"
-#include "JSDOMAttribute.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConvertBase.h"
 #include "JSDOMConvertBoolean.h"

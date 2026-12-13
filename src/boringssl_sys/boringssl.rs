@@ -1,10 +1,12 @@
-//! Hand-rolled BoringSSL FFI surface.
+//! Hand-rolled BoringSSL FFI surface: TLS, and the declarations that the other modules share.
 //!
 //! Ground truth: `vendor/boringssl/include/openssl/*.h`. This file exposes
 //! only the subset of symbols Bun's Rust crates actually consume — it is
 //! **not** a full bindgen dump. When the bindgen pipeline lands this module
 //! is replaced wholesale.
 
+use crate::asn1::V_ASN1_SEQUENCE;
+use crate::x509::{GEN_DNS, GEN_IPADD, GEN_URI};
 use bun_core::CStrRef;
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -16,7 +18,7 @@ use core::mem::MaybeUninit;
 /// `#define EVP_MAX_MD_SIZE 64` — SHA-512 is the longest digest.
 pub const EVP_MAX_MD_SIZE: c_int = 64;
 
-pub const NID_undef: c_int = 0;
+pub(crate) const NID_undef: c_int = 0;
 pub(crate) const NID_md5: c_int = 4;
 /// `#define NID_commonName 13`
 pub(crate) const NID_commonName: c_int = 13;
@@ -25,19 +27,12 @@ pub(crate) const NID_sha1: c_int = 64;
 pub(crate) const NID_subject_alt_name: c_int = 85;
 pub(crate) const NID_rsassaPss: c_int = 912;
 
-pub(crate) const V_ASN1_SEQUENCE: c_int = 16;
-
-pub(crate) const GEN_DNS: c_int = 2;
-pub(crate) const GEN_URI: c_int = 6;
-pub(crate) const GEN_IPADD: c_int = 7;
-
 // ═══════════════════════════════════════════════════════════════════════════
 // ASN.1 string types
 // ═══════════════════════════════════════════════════════════════════════════
 
 /// `struct asn1_string_st` — backing store for every `ASN1_*STRING` typedef.
 #[repr(C)]
-#[derive(Copy, Clone)]
 pub struct asn1_string_st {
     pub(crate) length: c_int,
     pub r#type: c_int,
@@ -243,7 +238,7 @@ pub struct GENERAL_NAME {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// OPENSSL_STACK low-level ABI (used by `GeneralNames`)
+// OPENSSL_STACK low-level ABI
 // ═══════════════════════════════════════════════════════════════════════════
 
 type OPENSSL_sk_free_func = Option<unsafe extern "C" fn(*mut c_void)>;
@@ -253,7 +248,7 @@ pub(crate) type OPENSSL_sk_cmp_func =
 
 /// `struct stack_st` / `OPENSSL_STACK`.
 #[repr(C)]
-struct OPENSSL_STACK {
+pub(crate) struct OPENSSL_STACK {
     pub num: usize,
     pub data: *mut *mut c_void,
     pub sorted: c_int,
@@ -766,21 +761,9 @@ unsafe extern "C" fn call_general_name_free(_: OPENSSL_sk_free_func, ptr: *mut c
     unsafe { GENERAL_NAME_free(ptr.cast::<GENERAL_NAME>()) }
 }
 
-/// SAFETY: `stack` is a `STACK_OF` something.
-pub(crate) unsafe fn stack_len(stack: *const c_void) -> usize {
-    // SAFETY: forwarded.
-    unsafe { sk_num(stack.cast()) }
-}
-
-/// SAFETY: as `stack_len`.
-pub(crate) unsafe fn stack_value(stack: *const c_void, index: usize) -> *mut c_void {
-    // SAFETY: forwarded.
-    unsafe { sk_value(stack.cast(), index) }
-}
-
 unsafe extern "C" {
-    fn sk_num(sk: *const OPENSSL_STACK) -> usize;
-    fn sk_value(sk: *const OPENSSL_STACK, i: usize) -> *mut c_void;
+    pub(crate) fn sk_num(sk: *const OPENSSL_STACK) -> usize;
+    pub(crate) fn sk_value(sk: *const OPENSSL_STACK, i: usize) -> *mut c_void;
     /// `None` past the end.
     #[link_name = "OPENSSL_sk_value"]
     pub safe fn sk_X509_value(sk: &struct_stack_st_X509, i: usize) -> Option<&X509>;
@@ -973,9 +956,6 @@ pub const ssl_renegotiate_never: ssl_renegotiate_mode_t = 0;
 /// kept so callers can mirror the OpenSSL clear/set dance verbatim.
 pub const SSL_OP_LEGACY_SERVER_CONNECT: u32 = 0;
 
-/// `#define RSA_PKCS1_OAEP_PADDING 4` (`openssl/rsa.h`).
-pub const RSA_PKCS1_OAEP_PADDING: c_int = 4;
-
 // ═══════════════════════════════════════════════════════════════════════════
 // BIO
 // (`vendor/boringssl/include/openssl/bio.h`)
@@ -1021,7 +1001,7 @@ pub(crate) type SSL_verify_cb = Option<extern "C" fn(c_int, &X509_STORE_CTX) -> 
 pub type pem_password_cb = unsafe extern "C" fn(*mut c_char, c_int, c_int, *mut c_void) -> c_int;
 
 // ═══════════════════════════════════════════════════════════════════════════
-// Extern functions — SSL / BIO / ERR / HMAC / RSA / PBKDF2
+// Extern functions — SSL / BIO / ERR / HMAC / RSA
 // ═══════════════════════════════════════════════════════════════════════════
 
 unsafe extern "C" {
@@ -1190,66 +1170,6 @@ unsafe extern "C" {
     pub fn HMAC_Update(ctx: *mut HMAC_CTX, data: *const u8, data_len: usize) -> c_int;
     pub fn HMAC_Final(ctx: *mut HMAC_CTX, out: *mut u8, out_len: *mut c_uint) -> c_int;
     pub fn HMAC_size(ctx: *const HMAC_CTX) -> usize;
-
-    // ── scrypt ───────────────────────────────────────────────────────────
-    pub(crate) fn EVP_PBE_validate_scrypt_params(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        N: u64,
-        r: u64,
-        p: u64,
-        max_mem: usize,
-        out_key: *mut u8,
-        key_len: usize,
-    ) -> c_int;
-    pub(crate) fn EVP_PBE_scrypt(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        N: u64,
-        r: u64,
-        p: u64,
-        max_mem: usize,
-        out_key: *mut u8,
-        key_len: usize,
-    ) -> c_int;
-
-    // ── PBKDF2 ───────────────────────────────────────────────────────────
-    pub(crate) fn PKCS5_PBKDF2_HMAC(
-        password: *const u8,
-        password_len: usize,
-        salt: *const u8,
-        salt_len: usize,
-        iterations: c_uint,
-        digest: *const EVP_MD,
-        key_len: usize,
-        out_key: *mut u8,
-    ) -> c_int;
-
-    // ── AES ──────────────────────────────────────────────────────────────
-    pub(crate) safe fn EVP_aes_128_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_aes_192_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_aes_256_ecb() -> *const EVP_CIPHER;
-    pub(crate) safe fn EVP_CIPHER_CTX_new() -> *mut EVP_CIPHER_CTX;
-    pub(crate) fn EVP_CIPHER_CTX_free(ctx: *mut EVP_CIPHER_CTX);
-    pub(crate) fn EVP_EncryptInit_ex(
-        ctx: *mut EVP_CIPHER_CTX,
-        cipher: *const EVP_CIPHER,
-        engine: *mut ENGINE,
-        key: *const u8,
-        iv: *const u8,
-    ) -> c_int;
-    pub(crate) fn EVP_EncryptUpdate_ex(
-        ctx: *mut EVP_CIPHER_CTX,
-        out: *mut u8,
-        out_len: &mut usize,
-        max_out_len: usize,
-        input: *const u8,
-        input_len: usize,
-    ) -> c_int;
 
     // ── RSA / PEM ────────────────────────────────────────────────────────
     pub fn RSA_free(rsa: *mut RSA);

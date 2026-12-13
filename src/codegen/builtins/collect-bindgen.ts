@@ -841,7 +841,8 @@ function collectAccessor(type: ClassType, accessor: Getter | InternalFieldAccess
   const passesReceiver = getter !== null && (getter.passThis || getter.invalidThis === "accept");
   const touchesNoCell =
     getter !== null && getter.capability === "none" && !passesReceiver && !throwsOwnError && isImmediate(result);
-  const isAssignable = accessor.hasSetter || (getter?.writable ?? false) || getter?.ignoresAssignment === "asSuccess";
+  const isAssignable =
+    accessor.hasSetter || (getter?.writable ?? false) || getter?.ignoresAssignment === "lenientSetter";
   const isGetterHeld = getter !== null && checkedWordsOf(getter.type) !== null;
   const usesOfReceiver = isPure ? [b.readsContents()] : usesOfGetterReceiver(passesReceiver, result);
   return declareMember(path, isStatic, {
@@ -951,9 +952,9 @@ function collectConstruction(type: ClassType, construction: Construction): Decla
   if (type.illegalConstructor)
     return { ...createField(construction, null, b.never.spec, true), capability: "heap", throws: true };
   const instance = b.instance(type.name);
-  // Where the row says `fresh`, it lists the own names itself.
-  const made = type.ownGetters.length > 0 ? instance.unaliased : instance.fresh;
-  const field = createField(construction, null, (construction.isFresh ? made : instance).spec, true);
+  // `fresh` claims that the row lists the own properties of a new instance, and this one lists none.
+  const freshInstance = type.ownGetters.length > 0 ? instance.unaliased : instance.fresh;
+  const field = createField(construction, null, (construction.isFresh ? freshInstance : instance).spec, true);
   const isLongest = type.constructions.every(({ args }) => args.length <= construction.args.length);
   return isLongest ? field : { ...field, args: { ...field.args, $next: b.notPassed } };
 }
@@ -1044,7 +1045,8 @@ function collectClass(type: ClassType, joins: Joins): Declaration[] {
     ),
     ...(prototypeBase === null ? [] : b.inherits(joinPath([path, "prototype"]), prototypeBase)),
     // setup${name}ClassStructure() in bindgen-emit.ts puts these on the prototype beside the members of the schema, and nothing else.
-    ...[...(type.inheritsToStringTag ? [] : ["@@toStringTag"]), ...(type.prototypeBase === "Error" ? ["name"] : [])]
+    ...[type.inheritsToStringTag ? [] : ["@@toStringTag"], type.prototypeBase === "Error" ? ["name"] : []]
+      .flat()
       .map(member => pathOfMember(path, "proto", member))
       .filter(member => !joins.writtenMembers.has(member))
       .flatMap(member => b.method(member, b.property(b.string))),

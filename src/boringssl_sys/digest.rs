@@ -6,18 +6,17 @@ use core::ptr::{NonNull, null, null_mut};
 
 use bun_alloc::ApartBox;
 use bun_core::RacyBytes;
-use bun_core::vec::BorrowedCursor;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 
 use crate::{
     EVP_Digest, EVP_DigestFinal_ex, EVP_DigestUpdate, EVP_MAX_MD_SIZE, EVP_MD, EVP_MD_CTX,
-    EVP_MD_size, EVP_PBE_scrypt, EVP_PBE_validate_scrypt_params, HMAC, HMAC_CTX, HMAC_Final,
-    HMAC_Init_ex, HMAC_Update, PKCS5_PBKDF2_HMAC, output,
+    EVP_MD_size, HMAC, HMAC_CTX, HMAC_Final, HMAC_Init_ex, HMAC_Update, output,
 };
 
 unsafe extern "C" {
     pub safe fn EVP_md5_sha1() -> &'static EVP_MD;
     #[link_name = "EVP_DigestInit"]
-    safe fn digest_init(ctx: &mut MaybeUninit<EVP_MD_CTX>, md: &'static EVP_MD) -> c_int;
+    safe fn EVP_DigestInit_uninit(ctx: &mut MaybeUninit<EVP_MD_CTX>, md: &'static EVP_MD) -> c_int;
     safe fn EVP_MD_block_size(md: &EVP_MD) -> usize;
     pub(crate) fn EVP_MD_CTX_cleanse(ctx: *mut EVP_MD_CTX);
     safe fn HMAC_CTX_new() -> Option<NonNull<HMAC_CTX>>;
@@ -33,10 +32,43 @@ unsafe extern "C" {
         info: *const u8,
         info_len: usize,
     ) -> c_int;
+    fn EVP_PBE_validate_scrypt_params(
+        password: *const u8,
+        password_len: usize,
+        salt: *const u8,
+        salt_len: usize,
+        N: u64,
+        r: u64,
+        p: u64,
+        max_mem: usize,
+        out_key: *mut u8,
+        key_len: usize,
+    ) -> c_int;
+    fn EVP_PBE_scrypt(
+        password: *const u8,
+        password_len: usize,
+        salt: *const u8,
+        salt_len: usize,
+        N: u64,
+        r: u64,
+        p: u64,
+        max_mem: usize,
+        out_key: *mut u8,
+        key_len: usize,
+    ) -> c_int;
+    fn PKCS5_PBKDF2_HMAC(
+        password: *const u8,
+        password_len: usize,
+        salt: *const u8,
+        salt_len: usize,
+        iterations: c_uint,
+        digest: *const EVP_MD,
+        key_len: usize,
+        out_key: *mut u8,
+    ) -> c_int;
 }
 
 /// The result of a digest or an HMAC.
-#[derive(Clone, Copy)]
 pub struct DigestBytes {
     bytes: [MaybeUninit<u8>; EVP_MAX_MD_SIZE as usize],
     len: c_uint,
@@ -52,6 +84,12 @@ impl DigestBytes {
         };
         write(this.bytes.as_mut_ptr().cast(), &raw mut this.len);
         this
+    }
+
+    /// For a function that writes nothing if it fails.
+    #[inline]
+    pub(crate) fn unless_empty(self) -> Option<Self> {
+        (!self.is_empty()).then_some(self)
     }
 }
 
@@ -76,8 +114,7 @@ impl EVP_MD {
     }
 
     #[inline]
-    pub fn digest<'a>(&self, data: impl Into<RacyBytes<'a>>) -> DigestBytes {
-        let data = data.into();
+    pub fn digest(&self, data: RacyBytes<'_>) -> DigestBytes {
         // SAFETY: BoringSSL reads `data.len()` bytes, whatever they are.
         unsafe {
             DigestBytes::new(|out, len| {
@@ -86,14 +123,15 @@ impl EVP_MD {
         }
     }
 
-    pub fn hmac(&self, key: &[u8], data: &[u8]) -> DigestBytes {
+    pub fn hmac(&self, key: &[u8], data: &[u8]) -> Option<DigestBytes> {
         // SAFETY: each pointer is valid for the length next to it.
-        unsafe {
+        let hmac = unsafe {
             DigestBytes::new(|out, len| {
                 let (key, key_len) = (key.as_ptr().cast(), key.len());
                 HMAC(self, key, key_len, data.as_ptr(), data.len(), out, len);
             })
-        }
+        };
+        hmac.unless_empty()
     }
 
     /// Fills all of `out`.
@@ -150,15 +188,27 @@ impl EVP_MD {
     }
 }
 
+/// [`EVP_MD::pbkdf2`] for memory that is initialized.
+pub fn pbkdf2_hmac(
+    password: &[u8],
+    salt: &[u8],
+    iterations: u32,
+    digest: &EVP_MD,
+    out: &mut [u8],
+) -> bool {
+    let mut out = BorrowedBuf::from(out);
+    digest.pbkdf2(password, salt, iterations, out.unfilled())
+}
+
 #[derive(Clone, Copy)]
-pub struct Scrypt {
+pub struct ScryptParams {
     pub n: u64,
     pub r: u64,
     pub p: u64,
-    pub max_memory: usize,
+    pub max_mem: usize,
 }
 
-impl Scrypt {
+impl ScryptParams {
     pub fn is_valid(self) -> bool {
         let Self { n, r, p, .. } = self;
         // SAFETY: there is nothing to read or write.
@@ -171,7 +221,7 @@ impl Scrypt {
                 n,
                 r,
                 p,
-                self.max_memory,
+                self.max_mem,
                 null_mut(),
                 0,
             ) == 1
@@ -191,7 +241,7 @@ impl Scrypt {
                     self.n,
                     self.r,
                     self.p,
-                    self.max_memory,
+                    self.max_mem,
                     out,
                     len,
                 );
@@ -201,21 +251,20 @@ impl Scrypt {
     }
 }
 
-const _: () = assert!(size_of::<EVP_MD_CTX>() == 264 && size_of::<HMAC_CTX>() == 800);
+bun_opaque::assert_ffi_layout!(EVP_MD_CTX, 264, 8; digest @ 240, pctx @ 248);
+bun_opaque::assert_ffi_layout!(HMAC_CTX, 800, 8);
 
 /// A digest that is being computed. The state has no pointer into itself, or to anything that it owns.
-pub struct DigestContext(ApartBox<MaybeUninit<EVP_MD_CTX>>);
+#[derive(Clone)]
+pub struct DigestCtx(ApartBox<MaybeUninit<EVP_MD_CTX>>);
 
-// SAFETY: the only pointer in it that is not null is to a static `EVP_MD`.
-unsafe impl Send for DigestContext {}
-
-impl DigestContext {
-    pub const SIZE: usize = size_of::<EVP_MD_CTX>();
+impl DigestCtx {
+    pub const HEAP_SIZE: usize = size_of::<EVP_MD_CTX>();
 
     #[inline]
     pub fn new(md: &'static EVP_MD) -> Self {
         let mut this = Self(ApartBox::new(MaybeUninit::uninit()));
-        digest_init(&mut this.0, md);
+        EVP_DigestInit_uninit(&mut this.0, md);
         this
     }
 
@@ -226,8 +275,7 @@ impl DigestContext {
     }
 
     #[inline]
-    pub fn update<'a>(&mut self, data: impl Into<RacyBytes<'a>>) {
-        let data = data.into();
+    pub fn update(&mut self, data: RacyBytes<'_>) {
         // SAFETY: `new` has initialized the state. BoringSSL reads `data.len()` bytes, whatever they are.
         unsafe { EVP_DigestUpdate(self.0.as_mut_ptr(), data.as_ptr().cast(), data.len()) };
     }
@@ -243,14 +291,7 @@ impl DigestContext {
     }
 }
 
-impl Clone for DigestContext {
-    #[inline]
-    fn clone(&self) -> Self {
-        Self(self.0.clone())
-    }
-}
-
-impl Drop for DigestContext {
+impl Drop for DigestCtx {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: `new` has initialized the state.
@@ -259,16 +300,13 @@ impl Drop for DigestContext {
 }
 
 /// An HMAC that is being computed. It stays where it is, so that no move leaves behind what is derived from the key.
-pub struct HmacContext(NonNull<HMAC_CTX>);
+pub struct HmacCtx(NonNull<HMAC_CTX>);
 
-// SAFETY: it is the only owner of the context, which is tied to no thread.
-unsafe impl Send for HmacContext {}
+impl HmacCtx {
+    pub const HEAP_SIZE: usize = size_of::<HMAC_CTX>();
 
-impl HmacContext {
-    pub const SIZE: usize = size_of::<HMAC_CTX>();
-
-    pub fn new<'a>(md: &'static EVP_MD, key: impl Into<RacyBytes<'a>>) -> Option<Self> {
-        let (this, key) = (Self(HMAC_CTX_new()?), key.into());
+    pub fn new(md: &'static EVP_MD, key: RacyBytes<'_>) -> Option<Self> {
+        let this = Self(HMAC_CTX_new()?);
         let (key, len) = (key.as_ptr().cast(), key.len());
         // SAFETY: BoringSSL reads `len` bytes, whatever they are.
         let ok = unsafe { HMAC_Init_ex(this.0.as_ptr(), key, len, md, null_mut()) };
@@ -276,8 +314,7 @@ impl HmacContext {
     }
 
     #[inline]
-    pub fn update<'a>(&mut self, data: impl Into<RacyBytes<'a>>) {
-        let data = data.into();
+    pub fn update(&mut self, data: RacyBytes<'_>) {
         // SAFETY: `new` has initialized the state. BoringSSL reads `data.len()` bytes, whatever they are.
         unsafe { HMAC_Update(self.0.as_ptr(), data.as_ptr(), data.len()) };
     }
@@ -293,7 +330,7 @@ impl HmacContext {
     }
 }
 
-impl Drop for HmacContext {
+impl Drop for HmacCtx {
     #[inline]
     fn drop(&mut self) {
         // SAFETY: nothing else has the pointer.

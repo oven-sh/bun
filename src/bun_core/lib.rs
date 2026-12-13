@@ -277,6 +277,20 @@ pub mod vec {
         Ok(unsafe { zeroed.assume_init() }.into_vec())
     }
 
+    /// `extend_from_slice` for each part. It reports a refusal.
+    pub fn try_extend(v: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
+        let len = parts.iter().map(|it| it.len()).sum();
+        v.try_reserve(len).map_err(|_| bun_alloc::AllocError)?;
+        parts.iter().for_each(|it| v.extend_from_slice(it));
+        Ok(())
+    }
+
+    /// `parts.concat()` that reports a refusal.
+    pub fn try_concat(parts: &[&[u8]]) -> Result<Vec<u8>, bun_alloc::AllocError> {
+        let mut all = Vec::new();
+        try_extend(&mut all, parts).map(|()| all)
+    }
+
     /// Zeros, for what holds input: see [`bun_alloc::ApartBox`].
     pub fn try_apart_zeroed<T: bun_pod::Zeroable>()
     -> Result<bun_alloc::ApartBox<T>, bun_alloc::AllocError> {
@@ -1476,21 +1490,31 @@ pub(crate) mod strings_impl {
 
     #[cold]
     fn write_ill_formed_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, mut rest: &[u16]) {
-        let mut room = [core::mem::MaybeUninit::uninit(); 2048];
-        let used = rest.len().min(room.len());
+        const UNITS_AT_ONCE: usize = 2048;
+        let mut room = [core::mem::MaybeUninit::uninit(); UNITS_AT_ONCE];
+        let used = rest.len().min(UNITS_AT_ONCE);
         while !rest.is_empty() {
-            let mut units = rest.len().min(room.len());
-            if units < rest.len() && crate::strings::u16_is_lead(rest[units - 1]) {
-                units -= 1;
-            }
+            let ill_formed;
+            (ill_formed, rest) = split_utf16_at_most(rest, UNITS_AT_ONCE);
             let mut piece = BorrowedBuf::from(&mut room[..]);
-            simdutf::convert::utf16::to::well_formed_le(&rest[..units], piece.unfilled());
+            simdutf::convert::utf16::to::well_formed_le(ill_formed, piece.unfilled());
             let piece = WithUtf8Len::utf16_worst_case(piece.filled(), to.capacity())
                 .unwrap_or_else(|| WithUtf8Len::utf16(piece.filled()));
             simdutf::convert::utf16::to::utf8::with_errors::le(piece, to.reborrow());
-            rest = &rest[units..];
         }
+        // The text can be a secret.
         bun_alloc::secure_zero_uninit(&mut room[..used]);
+    }
+
+    /// After `max` units, or one earlier if the last is a lead surrogate.
+    #[inline]
+    pub fn split_utf16_at_most(text: &[u16], max: usize) -> (&[u16], &[u16]) {
+        debug_assert!(max >= 2, "the first part can be empty");
+        match text.split_at_checked(max) {
+            Some(([.., last], [_, ..])) if u16_is_lead(*last) => text.split_at(max - 1),
+            Some(parts) => parts,
+            None => (text, &[]),
+        }
     }
 
     fn copy_utf16_into_utf8_with_utf8_len(

@@ -1372,7 +1372,6 @@ ${standIn ? `    if (!thisObject) [[unlikely]]\n        thisObject = ${standIn}(
 ${throughCaller ? "    auto allArguments = Bun::Bindgen::variadicArguments(callFrame, 0);\n" : ""}`,
   "",
   throughCaller ? ["JSC::JSValue::encode(callFrame->jsCallee())", toExtern("allArguments")] : [],
-  type.webIDL,
 )}
 ${
   declared === type.callInstance
@@ -1526,7 +1525,7 @@ ${cppSetterPrologue(type)}
 }
 `;
 
-const cppSetterThatIgnores = (type: ClassType, getter: Getter) => `
+const cppLenientSetter = (type: ClassType, getter: Getter) => `
 static JSC_DECLARE_CUSTOM_SETTER(${setterHostFunctionName(type, getter)});
 JSC_DEFINE_CUSTOM_SETTER(${setterHostFunctionName(type, getter)}, (JSC::JSGlobalObject*, JSC::EncodedJSValue, JSC::EncodedJSValue, JSC::PropertyName))
 {
@@ -1610,7 +1609,7 @@ ${indent(cppReturnIfFailed("!!result", "{}"), 4)}
     return JSC::JSValue::encode(result);`
 }
 }
-${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : getter.ignoresAssignment === "asSuccess" ? cppSetterThatIgnores(type, getter) : ""}`;
+${getter.hasSetter ? cppSetter(type, getter) : getter.writable ? cppInternalFieldSetter(type, getter) : getter.ignoresAssignment === "lenientSetter" ? cppLenientSetter(type, getter) : ""}`;
 }
 
 function cppSourceForClass(type: ClassType, guards: Guards): string {
@@ -1661,7 +1660,8 @@ function cppSourceForClass(type: ClassType, guards: Guards): string {
   // DOMAttribute has JSC check that the receiver is an instance. A static getter ignores it, and a forBind getter's is a bound function.
   const getterRow = (getter: Getter | InternalFieldAccessor) => {
     const assignable =
-      getter.hasSetter || (getter instanceof Getter && (getter.writable || getter.ignoresAssignment === "asSuccess"));
+      getter.hasSetter ||
+      (getter instanceof Getter && (getter.writable || getter.ignoresAssignment === "lenientSetter"));
     const isStatic = getter instanceof Getter && getter.isStatic;
     const isReadOnly = !assignable && !(getter instanceof Getter && getter.ignoresAssignment);
     return row(
@@ -2035,7 +2035,6 @@ function cppHostFunction(
   takeThis = "",
   record = "",
   afterThis: readonly string[] = [],
-  isWebIDL = false,
 ): string {
   const defineHostFunction = `${fn.exportName ? "BUN" : "JSC"}_DEFINE_HOST_FUNCTION(${name}, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callFrame))`;
   const leading = takeThis ? ["thisObject", ...afterThis] : cppLeadingOfFunction(fn);
@@ -2048,7 +2047,7 @@ ${defineHostFunction}
 ${record}${cppPrologue}
     auto result = ${throwing}(globalObject, callFrame);
     if (scope.exception()) [[unlikely]]
-        return ${isWebIDL ? "Bun::Bindgen::rejectedPromiseUnlessContextIsStopped(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
+        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedPromiseUnlessContextIsStopped(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
     return result;
 }`;
   }
@@ -3427,6 +3426,7 @@ const rustTraitImports = (file: SchemaFile) =>
     .map(path => `\n    use ${path} as _;`)
     .join("");
 
+/** Such a file never names `JSGlobalObject`, and an unused import is an error. */
 const onlyReturnsDictionaries = (file: SchemaFile) =>
   file.types.length > 0 &&
   file.functions.length === 0 &&

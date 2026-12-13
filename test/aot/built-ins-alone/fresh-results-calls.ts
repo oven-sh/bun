@@ -452,6 +452,9 @@ export const calls: Record<string, string[]> = {
     'getCipherInfo("rc4")',
     'getCipherInfo("unknown")',
   ),
+  "%NodeCryptoBindingCrypto%.getCiphers": ofCrypto("getCiphers", "getCiphers()"),
+  "%NodeCryptoBindingCrypto%.getCurves": ofCrypto("getCurves", "getCurves()"),
+  "%NodeCryptoBindingCrypto%.getHashes": ofCrypto("getHashes", "getHashes()"),
   CompressionStream: ['new CompressionStream("gzip")'],
   DecompressionStream: ['new DecompressionStream("gzip")'],
   FinalizationRegistry: ["new FinalizationRegistry(() => {})"],
@@ -642,13 +645,13 @@ export const familiesNotCalled: { rows: RegExp; why: string }[] = [
 ];
 
 export const notCalled: Record<string, string> = {
+  "%AsymmetricKeyObject%": alwaysThrows,
   "%Expect%": alwaysThrows,
   "%ExpectTypeOf%": alwaysThrows,
   "%KeyObject%": alwaysThrows,
-  "%SecretKeyObject%": alwaysThrows,
-  "%AsymmetricKeyObject%": alwaysThrows,
-  "%PublicKeyObject%": alwaysThrows,
   "%PrivateKeyObject%": alwaysThrows,
+  "%PublicKeyObject%": alwaysThrows,
+  "%SecretKeyObject%": alwaysThrows,
   "%ServerWebSocket%": alwaysThrows,
   "%TypedArray%": alwaysThrows,
   "%LinkTimeConstant:arrayFromFastWithoutMapFn%": ofTheEngine,

@@ -28,10 +28,8 @@ pub(crate) unsafe fn collect(
     room: usize,
     write: impl FnOnce(*mut u8, usize) -> Option<usize>,
 ) -> Option<SensitiveBytes> {
-    let mut bytes = SensitiveBytes::try_with_capacity(room).ok()?;
     // SAFETY: forwarded.
-    let ok = bytes.append_with(room, |out| unsafe { fill(out, write) });
-    ok.then_some(bytes)
+    SensitiveBytes::try_filled_by(room, |out| unsafe { fill(out, write) })
 }
 
 /// SAFETY: `call` returns 1 if it succeeds. Given null, it sets the length to the room it needs. Otherwise, it takes the length for

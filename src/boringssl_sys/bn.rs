@@ -2,28 +2,27 @@
 
 use core::cmp::Ordering;
 use core::ffi::{CStr, c_char, c_int, c_uint, c_void};
-use core::mem::ManuallyDrop;
 use core::num::NonZeroU16;
 use core::ptr::{NonNull, null, null_mut};
 
 use bun_core::vec::BorrowedCursor;
 use bun_core::{RacyBytes, SensitiveBytes};
 
-use crate::{OpensslBytes, output};
+use crate::{OpensslBytes, hand_over, output};
 
 bun_opaque::opaque_handle! {
-    /// `struct bignum_st`. Nothing changes it through `&BIGNUM`.
+    /// `struct bignum_st`. Nothing changes it once it leaves this crate.
     pub struct BIGNUM;
     struct BN_CTX;
 }
 
 bun_opaque::owned_handle! {
-    pub BigNum(BIGNUM) => BN_clear_free;
-    BnCtx(BN_CTX) => BN_CTX_free;
+    pub OwnedBignum(BIGNUM) => BN_clear_free;
+    OwnedBnCtx(BN_CTX) => BN_CTX_free;
 }
 
 // SAFETY: it is the only owner of the number, which is tied to no thread.
-unsafe impl Send for BigNum {}
+unsafe impl Send for OwnedBignum {}
 
 pub const BN_prime_checks_for_generation: c_int = 0;
 pub const BN_prime_checks_for_validation: c_int = 64;
@@ -36,11 +35,13 @@ struct BN_GENCB {
     callback: unsafe extern "C" fn(c_int, c_int, *mut BN_GENCB) -> c_int,
 }
 
+bun_opaque::assert_ffi_layout!(BN_GENCB, 16, 8; arg @ 0, callback @ 8);
+
 unsafe extern "C" {
-    safe fn BN_new() -> Option<BigNum>;
+    safe fn BN_new() -> Option<OwnedBignum>;
     fn BN_clear_free(bn: *mut BIGNUM);
-    safe fn BN_dup(src: &BIGNUM) -> Option<BigNum>;
-    fn BN_bin2bn(input: *const u8, len: usize, ret: *mut BIGNUM) -> Option<BigNum>;
+    safe fn BN_dup(src: &BIGNUM) -> Option<OwnedBignum>;
+    fn BN_bin2bn(input: *const u8, len: usize, ret: *mut BIGNUM) -> Option<OwnedBignum>;
     fn BN_bn2bin_padded(out: *mut u8, len: usize, input: &BIGNUM) -> c_int;
     safe fn BN_bn2hex(bn: &BIGNUM) -> *mut c_char;
     safe fn BN_cmp(a: &BIGNUM, b: &BIGNUM) -> c_int;
@@ -62,9 +63,9 @@ unsafe extern "C" {
     fn BN_gcd(r: &BIGNUM, a: &BIGNUM, b: &BIGNUM, ctx: &BN_CTX) -> c_int;
     fn BN_set_bit(a: &BIGNUM, n: c_int) -> c_int;
     fn BN_rshift1(r: &BIGNUM, a: &BIGNUM) -> c_int;
-    fn BN_mod_word(a: &BIGNUM, w: u64) -> u64;
+    safe fn BN_mod_word(a: &BIGNUM, w: u64) -> u64;
     fn BN_rand(rnd: &BIGNUM, bits: c_int, top: c_int, bottom: c_int) -> c_int;
-    safe fn BN_CTX_new() -> Option<BnCtx>;
+    safe fn BN_CTX_new() -> Option<OwnedBnCtx>;
     fn BN_CTX_free(ctx: *mut BN_CTX);
     fn BN_generate_prime_ex(
         ret: &BIGNUM,
@@ -75,26 +76,29 @@ unsafe extern "C" {
         cb: &mut BN_GENCB,
     ) -> c_int;
     fn BN_is_prime_ex(candidate: &BIGNUM, checks: c_int, ctx: &BN_CTX, cb: &mut BN_GENCB) -> c_int;
-    fn BN_get_rfc3526_prime_1536(ret: *mut BIGNUM) -> Option<BigNum>;
-    fn BN_get_rfc3526_prime_2048(ret: *mut BIGNUM) -> Option<BigNum>;
-    fn BN_get_rfc3526_prime_3072(ret: *mut BIGNUM) -> Option<BigNum>;
-    fn BN_get_rfc3526_prime_4096(ret: *mut BIGNUM) -> Option<BigNum>;
-    fn BN_get_rfc3526_prime_6144(ret: *mut BIGNUM) -> Option<BigNum>;
-    fn BN_get_rfc3526_prime_8192(ret: *mut BIGNUM) -> Option<BigNum>;
+    fn BN_get_rfc3526_prime_1536(ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_get_rfc3526_prime_2048(ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_get_rfc3526_prime_3072(ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_get_rfc3526_prime_4096(ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_get_rfc3526_prime_6144(ret: *mut BIGNUM) -> Option<OwnedBignum>;
+    fn BN_get_rfc3526_prime_8192(ret: *mut BIGNUM) -> Option<OwnedBignum>;
 }
 
 /// `call` must not keep the callback.
-fn with_progress<F: FnMut() -> bool, R>(mut go_on: F, call: impl FnOnce(&mut BN_GENCB) -> R) -> R {
+fn with_progress<F: FnMut() -> bool, R>(
+    mut should_continue: F,
+    call: impl FnOnce(&mut BN_GENCB) -> R,
+) -> R {
     unsafe extern "C" fn callback<F: FnMut() -> bool>(
         _: c_int,
         _: c_int,
         cb: *mut BN_GENCB,
     ) -> c_int {
-        // SAFETY: `cb` is the one below, and nothing else uses `go_on` while `call` runs.
+        // SAFETY: `cb` is the one below, and nothing else uses `should_continue` while `call` runs.
         c_int::from(unsafe { (*(*cb).arg.cast::<F>())() })
     }
     call(&mut BN_GENCB {
-        arg: (&raw mut go_on).cast(),
+        arg: (&raw mut should_continue).cast(),
         callback: callback::<F>,
     })
 }
@@ -102,21 +106,27 @@ fn with_progress<F: FnMut() -> bool, R>(mut go_on: F, call: impl FnOnce(&mut BN_
 /// The MODP groups of RFC 3526, by the bits of their primes.
 #[derive(Clone, Copy)]
 pub enum Rfc3526Prime {
-    Bits1536,
-    Bits2048,
-    Bits3072,
-    Bits4096,
-    Bits6144,
-    Bits8192,
+    Bits1536 = 1536,
+    Bits2048 = 2048,
+    Bits3072 = 3072,
+    Bits4096 = 4096,
+    Bits6144 = 6144,
+    Bits8192 = 8192,
 }
 
-impl BigNum {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PrimeKind {
+    Any,
+    /// `(p - 1) / 2` is prime too.
+    Safe,
+}
+
+impl OwnedBignum {
     pub(crate) fn zero() -> Option<Self> {
         BN_new()
     }
 
-    pub fn from_be_bytes<'a>(bytes: impl Into<RacyBytes<'a>>) -> Option<Self> {
-        let bytes = bytes.into();
+    pub fn from_be_bytes(bytes: RacyBytes<'_>) -> Option<Self> {
         // SAFETY: BoringSSL reads `bytes.len()` bytes, whatever they are.
         unsafe { BN_bin2bn(bytes.as_ptr(), bytes.len(), null_mut()) }
     }
@@ -144,11 +154,16 @@ impl BigNum {
         unsafe { get(null_mut()) }
     }
 
-    /// Gives up once `go_on` returns `false`.
-    pub fn generate_prime(bits: c_int, safe: bool, go_on: impl FnMut() -> bool) -> Option<Self> {
+    /// Gives up once `should_continue` returns `false`.
+    pub fn generate_prime(
+        bits: c_int,
+        kind: PrimeKind,
+        should_continue: impl FnMut() -> bool,
+    ) -> Option<Self> {
         let prime = BN_new()?;
+        let safe = kind == PrimeKind::Safe;
         // SAFETY: nothing else has `prime`, and the callback is not kept.
-        let ok = with_progress(go_on, |cb| unsafe {
+        let ok = with_progress(should_continue, |cb| unsafe {
             BN_generate_prime_ex(&prime, bits, safe.into(), null(), null(), cb)
         });
         (ok == 1).then_some(prime)
@@ -163,15 +178,13 @@ impl BigNum {
     }
 
     /// For a function that takes the numbers over if it returns 1.
-    pub(crate) fn give<const N: usize>(
+    pub(crate) fn hand_over_all<const N: usize>(
         numbers: [Self; N],
         take: impl FnOnce([NonNull<BIGNUM>; N]) -> c_int,
     ) -> bool {
-        let ok = take(numbers.each_ref().map(|number| number.0)) == 1;
-        if ok {
-            let _ = ManuallyDrop::new(numbers);
-        }
-        ok
+        hand_over(numbers, |numbers| {
+            take(numbers.each_ref().map(|number| number.0))
+        })
     }
 }
 
@@ -189,7 +202,7 @@ impl BIGNUM {
     }
 
     /// The absolute value, if it is below `u64::MAX`.
-    pub fn word(&self) -> Option<u64> {
+    pub fn to_word(&self) -> Option<u64> {
         Some(BN_get_word(self)).filter(|&word| word != u64::MAX)
     }
 
@@ -197,44 +210,43 @@ impl BIGNUM {
         BN_cmp(self, other).cmp(&0)
     }
 
-    pub fn try_clone(&self) -> Option<BigNum> {
+    pub fn try_clone(&self) -> Option<OwnedBignum> {
         BN_dup(self)
     }
 
-    pub fn add(&self, other: &Self) -> Option<BigNum> {
+    pub fn add(&self, other: &Self) -> Option<OwnedBignum> {
         // SAFETY: nothing else has the sum.
         BN_new().filter(|sum| unsafe { BN_add(sum, self, other) } == 1)
     }
 
-    pub fn sub(&self, other: &Self) -> Option<BigNum> {
+    pub fn sub(&self, other: &Self) -> Option<OwnedBignum> {
         // SAFETY: nothing else has the difference.
         BN_new().filter(|difference| unsafe { BN_sub(difference, self, other) } == 1)
     }
 
-    pub fn mul(&self, other: &Self) -> Option<BigNum> {
+    pub fn mul(&self, other: &Self) -> Option<OwnedBignum> {
         let ctx = BN_CTX_new()?;
         // SAFETY: nothing else has the product.
         BN_new().filter(|product| unsafe { BN_mul(product, self, other, &ctx) } == 1)
     }
 
-    pub fn rem(&self, divisor: &Self) -> Option<BigNum> {
+    pub fn rem(&self, divisor: &Self) -> Option<OwnedBignum> {
         let ctx = BN_CTX_new()?;
         // SAFETY: nothing else has the remainder.
         BN_new().filter(|rem| unsafe { BN_div(None, rem, self, divisor, &ctx) } == 1)
     }
 
-    pub fn gcd(&self, other: &Self) -> Option<BigNum> {
+    pub fn gcd(&self, other: &Self) -> Option<OwnedBignum> {
         let ctx = BN_CTX_new()?;
         // SAFETY: nothing else has the result or the context.
         BN_new().filter(|gcd| unsafe { BN_gcd(gcd, self, other, &ctx) } == 1)
     }
 
-    pub fn rem_word(&self, divisor: NonZeroU16) -> u16 {
-        // SAFETY: it only reads the number.
-        unsafe { BN_mod_word(self, divisor.get().into()) as u16 }
+    pub fn rem_u16(&self, divisor: NonZeroU16) -> u16 {
+        BN_mod_word(self, divisor.get().into()) as u16
     }
 
-    pub fn half(&self) -> Option<BigNum> {
+    pub fn half(&self) -> Option<OwnedBignum> {
         // SAFETY: nothing else has the result.
         BN_new().filter(|half| unsafe { BN_rshift1(half, self) } == 1)
     }
@@ -256,9 +268,7 @@ impl BIGNUM {
     /// At least `len` bytes.
     pub fn to_be_bytes_padded(&self, len: usize) -> Option<SensitiveBytes> {
         let len = len.max(self.num_bytes());
-        let mut bytes = SensitiveBytes::try_with_capacity(len).ok()?;
-        let ok = bytes.append_with(len, |out| self.write_be_bytes(out));
-        ok.then_some(bytes)
+        SensitiveBytes::try_filled_by(len, |out| self.write_be_bytes(out))
     }
 
     /// Two digits for each byte. Zero is `0`.
@@ -268,11 +278,11 @@ impl BIGNUM {
         unsafe { OpensslBytes::from_raw(hex.cast(), CStr::from_ptr(hex).count_bytes()) }
     }
 
-    /// `None` if that could not be told, or once `go_on` returns `false`.
-    pub fn is_prime(&self, checks: c_int, go_on: impl FnMut() -> bool) -> Option<bool> {
+    /// `None` if that could not be told, or once `should_continue` returns `false`.
+    pub fn is_prime(&self, checks: c_int, should_continue: impl FnMut() -> bool) -> Option<bool> {
         let ctx = BN_CTX_new()?;
         // SAFETY: the callback is not kept.
-        let result = with_progress(go_on, |cb| unsafe {
+        let result = with_progress(should_continue, |cb| unsafe {
             BN_is_prime_ex(self, checks, &ctx, cb)
         });
         (result >= 0).then_some(result > 0)

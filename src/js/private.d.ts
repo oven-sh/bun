@@ -2700,11 +2700,6 @@ interface Worker extends EventTarget {
   cpuUsageInternal(): Promise<{ user: number; system: number }>;
 }
 
-// node:crypto
-declare namespace $Node {
-  type CryptoData = string | AnyView;
-}
-
 // The native handles of `node:quic`: src/runtime/node/quic/quic.bind.ts, endpoint.rs, session.rs, stream.rs
 declare namespace $Bindgen {
   interface QuicTransportParams {

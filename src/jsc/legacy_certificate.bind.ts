@@ -2,6 +2,7 @@ import * as b from "../codegen/bindgen-lib.ts";
 
 const text = b.string.local;
 
+/** A member that is `b.any` is there as `undefined` if the certificate lacks it, and an optional one is left out. */
 export const LegacyCertificate = b.dictionary(
   {
     subject: b.object,

@@ -83,12 +83,12 @@ const ROWS: Row[] = [
   {
     name: "crypto.pbkdf2",
     worker: `require("node:crypto").pbkdf2("p", "s", 1000, 32, "sha256", () => {});`,
-    ticket: "crypto/task.rs",
+    ticket: "crypto_job.rs",
   },
   {
     name: "crypto.scrypt",
     worker: `require("node:crypto").scrypt("p", "s", 32, () => {});`,
-    ticket: "crypto/task.rs",
+    ticket: "crypto_job.rs",
   },
   {
     name: "crypto.randomFill",
@@ -98,7 +98,7 @@ const ROWS: Row[] = [
   {
     name: "crypto.generateKeyPair",
     worker: `require("node:crypto").generateKeyPair("ec", { namedCurve: "P-256" }, () => {});`,
-    ticket: "crypto/task.rs",
+    ticket: "crypto_job.rs",
   },
   {
     name: "crypto.subtle.digest",

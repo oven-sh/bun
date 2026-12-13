@@ -91,8 +91,8 @@ export default b.declarations(
     "%PublicKeyObject%",
     "%PrivateKeyObject%",
     "%X509Certificate%",
-    ...nativeBindings("Bindgen", "KeyObject.bind.ts", "KeyObject"),
-    ...nativeBindings("Bindgen", "X509Certificate.bind.ts", "X509Certificate"),
+    ...nativeBindings("Bindgen", "key_object.bind.ts", "KeyObject"),
+    ...nativeBindings("Bindgen", "x509_certificate.bind.ts", "X509Certificate"),
   ),
 
   extendAll(

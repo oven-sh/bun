@@ -477,7 +477,7 @@ impl SocketAddress {
         })
     }
 
-    /// `sockaddr.addrfamily`
+    /// `sockaddr.addrfamily`, whose values differ across platforms.
     pub(crate) fn get_addrfamily(&self) -> u16 {
         match self.family() {
             AddressFamily::Ipv4 => inet::AF_INET as u16,
@@ -485,8 +485,6 @@ impl SocketAddress {
         }
     }
 
-    /// NOTE: this returns whatever address-family value the system uses,
-    /// which may differ across platforms.
     pub(crate) fn family(&self) -> AddressFamily {
         // NOTE: sockaddr_in and sockaddr_in6 have the same layout for family.
         // `sa_family_t` width varies (u8 on Darwin/the BSDs, u16 on Linux/

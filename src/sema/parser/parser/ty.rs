@@ -1977,7 +1977,6 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         if element.form == TupleElemForm::OptionalAfterDots {
             let at = (element.start, element.end);
             self.flag(DiagnosticKind::Grammar, 5085, at, &[]);
-            // `getTupleElementFlags`: it counts as optional, not as rest.
             element.ty = self.rest_element_type(element.ty);
         }
     }

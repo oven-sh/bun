@@ -43,7 +43,7 @@ fn run_pass_over<'s>(
             requested,
             questions: Some(Questions {
                 after_file: &|checker, file, _| after_file(checker, file),
-                note_cycles_entered: &|_, _| {},
+                note_cycles_entered: None,
             }),
             after_commit: &|_| {},
             frees_tree: &|_| options.frees_trees,
@@ -191,7 +191,7 @@ fn is_tree_of_last_file_gone(is_last_pass: bool) -> bool {
                             has_committed.wait_guarded(&mut committed);
                         }
                     },
-                    note_cycles_entered: &|_, _| {},
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {
                     *committed.lock() += 1;
@@ -897,7 +897,7 @@ fn variances_measured_around_a_type_that_asks_for_them_are_not_shared_before_the
                         };
                         parts.run(readers.len(), &check_reader, &mut || {});
                     },
-                    note_cycles_entered: &|_, _| {},
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {},
                 frees_tree: &|_| false,
@@ -989,7 +989,7 @@ fn measuring_cyclic_variances_returns_unused_ids() {
                         parts.run(readers.len(), &check_reader, &mut || {});
                         assert_eq!(types.count_unreturned_ids(), before);
                     },
-                    note_cycles_entered: &|_, _| {},
+                    note_cycles_entered: None,
                 }),
                 after_commit: &|_| {},
                 frees_tree: &|_| false,

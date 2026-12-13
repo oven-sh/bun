@@ -6186,7 +6186,7 @@ fn check_loaded_files<'s>(loaded: LoadedFiles<'_, 's>) -> Report {
     let lost: Guarded<Vec<usize>> = Guarded::new(Vec::new());
     let note_cycles_entered = file_work
         .filter(|work| !(work.is_last_pass)())
-        .and_then(|work| Some(work.questions.as_ref()?.note_cycles_entered));
+        .and_then(|work| work.questions.as_ref()?.note_cycles_entered);
     // Which files are final, and the length of the final prefix in program order. The task that checks the next file
     // enters a cycle where `tsc --singleThreaded` does. See `Checker::set_precedence`.
     let final_files = Guarded::new((vec![false; to_check.len()], 0usize));

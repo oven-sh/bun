@@ -314,7 +314,7 @@ pub(crate) type AfterFile<'a, 's> =
 /// What a pass that asks about its files does beside checking them.
 pub(crate) struct Questions<'a, 's> {
     pub after_file: &'a AfterFile<'a, 's>,
-    pub note_cycles_entered: &'a (dyn Fn(FileId, CyclesEntered) + Sync),
+    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
 }
 
 pub(crate) struct FileWork<'a, 's> {

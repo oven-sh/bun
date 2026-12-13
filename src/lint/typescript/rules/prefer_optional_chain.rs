@@ -795,7 +795,7 @@ enum ComparisonType {
 struct ValidOperand<'a> {
     compared_name: Compared<'a>,
     comparison_type: NullishComparisonType,
-    /// `None` if `node` isn't a comparison.
+    /// `None` if `node` isn't a `BinaryExpression`.
     compared_side: Option<Side>,
     node: Expr<'a>,
     /// The next operand tests the same expression for the other of `null` and `undefined` and isn't in the chain:

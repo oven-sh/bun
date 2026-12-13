@@ -136,9 +136,9 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
                     *products[slot as usize].lock() = Some(product);
                 }
             },
-            note_cycles_entered: &|file, cycles| {
+            note_cycles_entered: Some(&|file, cycles| {
                 loaded.note_cycles_entered(LOWERING_ROUNDS, file, cycles);
-            },
+            }),
         }),
         after_commit: &|file| {
             if let Some(slot) = slots[file.idx()]

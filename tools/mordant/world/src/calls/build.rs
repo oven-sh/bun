@@ -50,8 +50,6 @@ pub(super) struct Builder<'a> {
     pub foreign_calls: FastMap<Def, Vec<Def>>,
     /// What code out of sight is given to run later or elsewhere: the callee, and the argument.
     pub given: Vec<(Def, Ty, Option<Cell>)>,
-    /// The bodies that call something of which nothing is known.
-    pub blind: FastSet<Def>,
 }
 
 impl<'a> Builder<'a> {
@@ -80,7 +78,6 @@ impl<'a> Builder<'a> {
             runners: world.foreign.runners.find(world),
             foreign_calls,
             given: Vec::new(),
-            blind: FastSet::default(),
         };
         // The node of an item without arguments has the number of the item.
         for def in world.defs() {

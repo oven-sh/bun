@@ -7,6 +7,7 @@ use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, all
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{self, Body, ConstOperand, ConstValue};
 use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TypeVisitableExt, TypingEnv};
+use rustc_span::def_id::DefId;
 use rustc_span::{Span, sym};
 
 use super::items::Recorder;
@@ -117,14 +118,7 @@ impl<'tcx> Recorder<'tcx> {
         self.build_options.insert(item, false);
         let (id, args) = item;
         let follows = if tcx.is_trivial_const(id) {
-            // It has no MIR.
-            let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
-            let text = text.unwrap_or_default();
-            let value = text
-                .split(';')
-                .next()
-                .and_then(|it| it.trim().strip_prefix('='));
-            !value.is_some_and(|it| is_about_target(it.trim().trim_start_matches("cfg!")))
+            self.literal_is_build_option(id)
         } else {
             let mut constants = Constants(Vec::new());
             constants.visit_body(tcx.mir_for_ctfe(id));
@@ -140,14 +134,29 @@ impl<'tcx> Recorder<'tcx> {
         follows
     }
 
+    /// For a `bool` constant without MIR.
+    fn literal_is_build_option(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
+        let text = text.unwrap_or_default();
+        let value = text
+            .split(';')
+            .next()
+            .and_then(|it| it.trim().strip_prefix('='));
+        !value.is_some_and(|it| is_about_target(it.trim().trim_start_matches("cfg!")))
+    }
+
     /// The compiler keeps no MIR for a constant that is only a literal.
-    pub(super) fn literal_body(&mut self, value: ConstValue, ty: Ty<'tcx>) -> ir::Body {
+    pub(super) fn literal_body(&mut self, id: DefId, value: ConstValue, ty: Ty<'tcx>) -> ir::Body {
         let ty = self.tcx.erase_and_anonymize_regions(ty);
         let literal = ir::Const {
             ty: self.ty(ty),
             item: None,
             args: Box::default(),
-            value: self.value(value, ty, 0),
+            value: match ty.is_bool() && self.literal_is_build_option(id) {
+                true => Value::Unknown,
+                false => self.value(value, ty, 0),
+            },
         };
         let (ty, span) = (literal.ty, ir::Span::default());
         let value = ir::Rvalue::Use(ir::Operand::Const(Box::new(literal)));
@@ -314,6 +323,19 @@ impl<'tcx> Recorder<'tcx> {
         }
     }
 
+    fn can_hold_function(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        let inner = |it| depth > MAX_DEPTH || self.can_hold_function(it, depth + 1);
+        match *ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => false,
+            ty::Array(it, _) | ty::Slice(it) | ty::Ref(_, it, _) => inner(it),
+            ty::Tuple(items) => items.iter().any(inner),
+            ty::Adt(adt, args) => {
+                (adt.all_fields()).any(|it| inner(it.ty(self.tcx, args).skip_norm_wip()))
+            }
+            _ => true,
+        }
+    }
+
     /// The value, if it says all that the constant does about the functions in it.
     fn whole_value(&mut self, c: &ConstOperand<'tcx>) -> Option<Value> {
         let constant = self.constant(c, &[]);
@@ -321,7 +343,7 @@ impl<'tcx> Recorder<'tcx> {
             ir::TyKind::FnDef(_, args) => args.is_empty(),
             _ => true,
         };
-        if constant.item.is_some() {
+        if constant.item.is_some() && self.can_hold_function(c.const_.ty(), 0) {
             (constant.value)
                 .walk(&mut |it| is_whole &= !matches!(it, Value::Unknown | Value::Fn(_)));
         }

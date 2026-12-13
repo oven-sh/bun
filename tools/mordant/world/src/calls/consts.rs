@@ -6,7 +6,22 @@ use super::types::Instance;
 use crate::FastMap;
 use crate::ir::*;
 
-type Known = FastMap<Local, u128>;
+#[derive(Clone, Copy)]
+enum Scalar {
+    Bool(bool),
+    Bits(u128),
+}
+
+impl Scalar {
+    fn bits(self) -> u128 {
+        match self {
+            Scalar::Bool(it) => it.into(),
+            Scalar::Bits(it) => it,
+        }
+    }
+}
+
+type Known = FastMap<Local, Scalar>;
 
 impl Builder<'_> {
     /// The blocks that can run in the instance. Empty if that is all of them.
@@ -54,7 +69,7 @@ impl Builder<'_> {
                 arms,
                 otherwise,
             } => {
-                let bits = self.operand(on, env, known, depth)?;
+                let bits = self.operand(on, env, known, depth)?.bits();
                 Some(
                     arms.iter()
                         .find(|it| it.0 == bits)
@@ -65,49 +80,58 @@ impl Builder<'_> {
         }
     }
 
-    fn rvalue(&mut self, value: &Rvalue, env: Instance, known: &Known, depth: u8) -> Option<u128> {
-        let world = self.world;
-        let mut bits = |it| self.operand(it, env, known, depth);
+    fn rvalue(
+        &mut self,
+        value: &Rvalue,
+        env: Instance,
+        known: &Known,
+        depth: u8,
+    ) -> Option<Scalar> {
+        use Scalar::{Bits, Bool};
+        let mut scalar = |it| self.operand(it, env, known, depth);
         match value {
-            Rvalue::Use(it) => bits(it),
-            Rvalue::Binary(op, left, right) => {
-                let (left, right) = (bits(left)?, bits(right)?);
-                match op {
-                    BinOp::Eq => Some((left == right).into()),
-                    BinOp::Ne => Some((left != right).into()),
-                    BinOp::BitAnd => Some(left & right),
-                    BinOp::BitOr => Some(left | right),
-                    _ => None,
-                }
-            }
-            Rvalue::Unary(UnOp::Not, Operand::Const(it)) if *world.ty(it.ty) != TyKind::Bool => {
-                None
-            }
-            Rvalue::Unary(UnOp::Not, it) => bits(it).filter(|&it| it < 2).map(|it| 1 - it),
+            Rvalue::Use(it) => scalar(it),
+            Rvalue::Binary(op, left, right) => match (op, scalar(left)?, scalar(right)?) {
+                (BinOp::Eq, left, right) => Some(Bool(left.bits() == right.bits())),
+                (BinOp::Ne, left, right) => Some(Bool(left.bits() != right.bits())),
+                (BinOp::BitAnd, Bool(left), Bool(right)) => Some(Bool(left & right)),
+                (BinOp::BitOr, Bool(left), Bool(right)) => Some(Bool(left | right)),
+                (BinOp::BitAnd, left, right) => Some(Bits(left.bits() & right.bits())),
+                (BinOp::BitOr, left, right) => Some(Bits(left.bits() | right.bits())),
+                _ => None,
+            },
+            Rvalue::Unary(UnOp::Not, it) => match scalar(it)? {
+                Bool(it) => Some(Bool(!it)),
+                Bits(_) => None,
+            },
             _ => None,
         }
     }
 
-    fn operand(&mut self, it: &Operand, env: Instance, known: &Known, depth: u8) -> Option<u128> {
+    fn operand(&mut self, it: &Operand, env: Instance, known: &Known, depth: u8) -> Option<Scalar> {
         let Operand::Const(constant) = it else {
             return known.get(&it.as_local()?).copied();
         };
-        match (&constant.value, constant.item) {
-            (&Value::Int(bits), _) => Some(bits),
+        let bits = match (&constant.value, constant.item) {
+            (&Value::Int(bits), _) => bits,
             (&Value::Param(name), _) => match self.types.lookup(name, env) {
-                Arg::Const(bits) => Some(bits),
-                _ => None,
+                Arg::Const(bits) => bits,
+                _ => return None,
             },
             (Value::Unknown, Some(item)) if depth < 4 => {
                 let args = self.types.fill_args(&constant.args, env);
                 let is_open = crate::first_ty(&args).is_some_and(|it| self.types.is_unknown(it));
                 match self.resolve(item, &args)[..] {
-                    [item] if !is_open => self.value_of(item, depth + 1),
-                    _ => None,
+                    [item] if !is_open => self.value_of(item, depth + 1)?,
+                    _ => return None,
                 }
             }
-            _ => None,
-        }
+            _ => return None,
+        };
+        Some(match self.world.ty(constant.ty) {
+            TyKind::Bool => Scalar::Bool(bits != 0),
+            _ => Scalar::Bits(bits),
+        })
     }
 
     fn value_of(&mut self, item: Instance, depth: u8) -> Option<u128> {
@@ -123,7 +147,7 @@ impl Builder<'_> {
                     None => return None,
                 }
             }
-            known.get(&RETURN).copied()
+            known.get(&RETURN).map(|it| it.bits())
         });
         self.values.insert(item, value);
         value

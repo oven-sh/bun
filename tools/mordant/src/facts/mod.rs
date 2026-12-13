@@ -184,7 +184,7 @@ impl<'tcx> Recorder<'tcx> {
                 let is_for_types = tcx.def_kind(id) == DefKind::AnonConst
                     && tcx.anon_const_kind(id) != ty::AnonConstKind::NonTypeSystemInline;
                 (!is_for_types).then(|| match tcx.trivial_const(id) {
-                    Some((value, ty)) => self.literal_body(value, ty),
+                    Some((value, ty)) => self.literal_body(id.to_def_id(), value, ty),
                     None => self.body(tcx.mir_for_ctfe(id), &tcx.promoted_mir(id).raw),
                 })
             }

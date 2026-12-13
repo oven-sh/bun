@@ -9,10 +9,6 @@
         reason = "an analysis picks the few shapes of code that it knows"
     )
 )]
-#![cfg_attr(
-    mordant,
-    allow(unused_pub, reason = "the lints that use the call graph come later")
-)]
 
 mod body;
 mod bools;

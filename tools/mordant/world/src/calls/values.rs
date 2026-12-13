@@ -209,10 +209,10 @@ impl Builder<'_> {
 
     fn watch_all(&mut self, it: Use, ty: Ty) {
         let is_fn = |it: Option<Def>| it.is_some_and(|it| is_fn_trait(self.world.path(it)));
-        match (self.types.kind(ty), it.op) {
-            (&TyKind::Dyn(of), _) if !is_fn(of) => self.watch_behind(it, of),
-            (_, Op::Call(..)) => self.blind.extend(self.def_of(it.at.node)),
-            _ => {}
+        if let &TyKind::Dyn(of) = self.types.kind(ty)
+            && !is_fn(of)
+        {
+            self.watch_behind(it, of);
         }
     }
 
@@ -321,7 +321,6 @@ impl Builder<'_> {
                     Op::Call(len, ty)
                         if len.is_some() || matches!(self.types.kind(ty), TyKind::FnPtr(..)) =>
                     {
-                        self.blind.extend(self.def_of(it.at.node));
                         let is_telling = matches!(self.types.kind(ty), TyKind::FnPtr(inputs, _)
                             if inputs.iter().any(|&it| self.carriers.is_ours(it)));
                         let same = self.flow.of_type.get(&ty).filter(|_| is_telling);

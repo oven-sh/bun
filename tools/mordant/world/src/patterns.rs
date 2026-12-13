@@ -11,7 +11,7 @@ use crate::{FastSet, World};
 pub struct Patterns(Vec<String>);
 
 #[derive(serde::Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, expecting = "expected a string or a list of strings")]
 enum OneOrMore {
     One(String),
     More(Vec<String>),

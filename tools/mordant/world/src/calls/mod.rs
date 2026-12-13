@@ -100,7 +100,6 @@ pub struct Calls {
     callees: Vec<Vec<(Def, Edge)>>,
     callers: Vec<Vec<(Def, Edge)>>,
     indirect: FastSet<Def>,
-    blind: FastSet<Def>,
     drops: Vec<Vec<Def>>,
     /// `Rc` and `Arc`.
     counts: Vec<Def>,
@@ -147,14 +146,17 @@ impl Calls {
             let drops = world.flags(ty).has(TyFlags::NEEDS_DROP);
             (calls.glue_of_ty).push(drops.then(|| built.node(build::Node::Glue(ty))));
         }
-        for (callee, node) in built.handed_over() {
-            calls
-                .given_to
-                .entry(callee)
-                .or_default()
-                .push(Instance(node));
+        let mut handed_over = Vec::new();
+        loop {
+            built.settle();
+            let before = std::mem::replace(&mut handed_over, built.handed_over());
+            if before.len() == handed_over.len() {
+                break;
+            }
         }
-        built.settle();
+        for (callee, node) in handed_over {
+            (calls.given_to.entry(callee).or_default()).push(Instance(node));
+        }
         for (cell, value) in built.flow.each() {
             if let (Cell::Field(id), Value::Fn(it)) = (cell, value) {
                 calls.in_fields.entry(id).or_default().push(Instance(it));
@@ -166,7 +168,6 @@ impl Calls {
         calls.link(world, &built);
         calls.flatten_glue();
         calls.project(world, &sites);
-        calls.blind = std::mem::take(&mut built.blind);
         calls
     }
 
@@ -306,7 +307,7 @@ impl Calls {
                 _ if !seen.insert(ty) => {}
                 (_, Some(glue)) => found.extend(&drops[glue as usize]),
                 (TyKind::Ref(..) | TyKind::Ptr(..) | TyKind::FnDef(..) | TyKind::Alias(..), _) => {}
-                (TyKind::Adt(def, _), _) if unseen::never_drops(world.path(*def)) => {}
+                (TyKind::Adt(def, _), _) if crate::may_call::never_drops(world.path(*def)) => {}
                 _ if !world.flags(ty).has(TyFlags::GENERIC) => {}
                 (kind, _) => {
                     let adt = world.as_adt(ty).and_then(|it| world.adt(it.0));
@@ -425,11 +426,6 @@ impl Calls {
         self.indirect.contains(&from)
     }
 
-    /// Whether the body calls a pointer that no function of the workspace was seen to get to.
-    pub fn calls_blindly(&self, from: Def) -> bool {
-        self.blind.contains(&from)
-    }
-
     /// The functions whose pointers each field can hold.
     pub fn in_fields(&self) -> impl Iterator<Item = (FieldId, &[Instance])> {
         self.in_fields.iter().map(|it| (*it.0, &it.1[..]))
@@ -445,15 +441,11 @@ impl World {
     /// The functions that a call can enter with its arguments, as far as they are known.
     pub fn targets(&self, callee: &Callee) -> Vec<(Def, Edge)> {
         match *callee {
-            Callee::Pointer(_) => Vec::new(),
             Callee::Fn {
-                resolved: Some(to), ..
-            } => [Some(to), self.linked(to)]
-                .into_iter()
-                .flatten()
-                .map(|it| (it, Edge::Direct))
-                .collect(),
-            Callee::Fn { def, .. } if self.is_member(def) => {
+                def,
+                resolved: None,
+                ..
+            } if self.is_member(def) => {
                 let calls = self.calls();
                 let made = calls.made_at(callee).unwrap_or_default().iter();
                 let steps = made.flat_map(|&(func, block)| calls.steps_at(func, block));
@@ -462,7 +454,7 @@ impl World {
                     .map(|it| it.0.to);
                 sorted(entered.chain([def]).map(|it| (it, Edge::Virtual)))
             }
-            Callee::Fn { def, .. } => vec![(def, Edge::Direct)],
+            _ => crate::may_call::targets(self, callee),
         }
     }
 

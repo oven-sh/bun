@@ -7,16 +7,7 @@ use super::sites::{Cell, Site, is_fn_trait};
 use super::types::{Args, Instance, parts};
 use super::values::{Op, Use, Value};
 use crate::ir::*;
-
-pub(super) fn never_drops(path: &str) -> bool {
-    matches!(
-        path,
-        "core::mem::manually_drop::ManuallyDrop"
-            | "core::mem::maybe_uninit::MaybeUninit"
-            | "core::marker::PhantomData"
-            | "core::ptr::non_null::NonNull"
-    ) || path.starts_with("alloc::") && path.ends_with("::Weak")
-}
+use crate::may_call::never_drops;
 
 pub(super) fn counts_references(path: &str) -> bool {
     path.starts_with("alloc::") && (path.ends_with("::Rc") || path.ends_with("::Arc"))
@@ -115,7 +106,7 @@ impl Builder<'_> {
     /// What each function out of sight is given to run later or elsewhere.
     pub fn handed_over(&mut self) -> Vec<(Def, u32)> {
         let mut all = Vec::new();
-        for (callee, ty, cell) in std::mem::take(&mut self.given) {
+        for (callee, ty, cell) in self.given.clone() {
             let mut tys = vec![ty];
             for &value in cell.map_or(&[][..], |it| self.flow.held(it)) {
                 match value {

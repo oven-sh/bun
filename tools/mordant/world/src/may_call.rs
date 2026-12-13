@@ -193,7 +193,7 @@ impl MayCall {
     }
 }
 
-fn never_drops(path: &str) -> bool {
+pub(crate) fn never_drops(path: &str) -> bool {
     matches!(
         path,
         "core::mem::manually_drop::ManuallyDrop"
@@ -237,7 +237,7 @@ fn declared_drops(world: &World, start: Def) -> Vec<Def> {
     found
 }
 
-fn targets(world: &World, callee: &Callee) -> Vec<(Def, Edge)> {
+pub(crate) fn targets(world: &World, callee: &Callee) -> Vec<(Def, Edge)> {
     match *callee {
         Callee::Pointer(_) => Vec::new(),
         Callee::Fn {

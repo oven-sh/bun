@@ -63,6 +63,12 @@ Regenerate and commit it after fixing a finding. When any crate goes over the ba
 cargo mordant --workspace --keep-going
 ```
 
+A count that is too high lets a fixed finding come back. `--deny-stale-baseline` fails the run on such a count and shows the line to change, and `--lower-baseline` changes it. Both take what the run does not build for gone, so give them every `--target` and feature that the baseline covers:
+
+```sh
+cargo mordant --workspace --keep-going --deny-stale-baseline
+```
+
 ## Lints
 
 There are 53, in families. Each family is a lint group, so `#![allow(mordant_naming)]` silences every naming lint. `cargo mordant --list` describes each in a line, and [`ui/`](ui) has examples.

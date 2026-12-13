@@ -2689,7 +2689,7 @@ impl<'s> PrivateBodies<'s> {
     pub(crate) fn of(trees: &'s ModuleTrees<'s>) -> Option<PrivateBodies<'s>> {
         let ModuleTrees { hir, bound, .. } = trees;
         // In JavaScript an assignment in any function can declare a property.
-        if hir.is_js || bound.has_signature_that_names_a_local {
+        if hir.is_js() || bound.has_signature_that_names_a_local {
             return None;
         }
         let mut ranges: Vec<(u32, u32)> = (hir.fns.iter().zip(0..bound.fns.len() as u32))
@@ -4374,6 +4374,7 @@ impl<'p, 's> Types<'p, 's> {
                         | Literalness::EmptyObject
                         | Literalness::OfUnknown
                         | Literalness::AutoArray
+                        | Literalness::OfLiteralKeyof
                         | Literalness::EmptyTypeLiteral
                         | Literalness::SyntheticDefault
                 );

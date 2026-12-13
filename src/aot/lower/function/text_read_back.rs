@@ -9,7 +9,7 @@ use bun_sema::hir::{
 use bun_sema::node::{Node, NodeData};
 use bun_sema::resolve::ScriptKind;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 use bun_sort::SortByNumber;
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -454,16 +454,14 @@ fn make_readers<'r, 's>(
             script_kind: Some(script_kind),
             experimental_decorators: hir.legacy_decorators,
             every_file_is_a_module: hir.is_forced_module,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: true,
             ignores_pure_comments: false,
         },
     };
-    let kind_of_file = match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => ScriptKind::Jsx,
-        (true, _) => ScriptKind::Js,
-        (false, FileKind::Tsx) => ScriptKind::Tsx,
-        (false, _) => ScriptKind::Ts,
+    let kind_of_file = match hir.kind {
+        FileKind::Code(kind) => kind,
+        FileKind::Declaration | FileKind::Json => ScriptKind::Ts,
     };
     Readers {
         of_file: read_as(kind_of_file),
@@ -782,7 +780,7 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
@@ -814,7 +812,7 @@ mod tests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };

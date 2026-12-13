@@ -267,6 +267,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             Operand::RuntimeChecks(_) => ir::Operand::Const(Box::new(ir::Const {
                 ty: self.to.ty(self.to.tcx.types.bool),
                 item: None,
+                args: Box::default(),
                 value: Value::Int(0),
             })),
         }

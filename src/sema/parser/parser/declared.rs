@@ -7,8 +7,10 @@
 //! modules. The linter works out the rest.
 
 use super::Parser;
+use crate::{Language, Options};
 use bun_sema::atom::{Atom, KNOWN_TEXTS, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ParserFamily;
 
 /// oxc's `SymbolFlags`, as far as its `..Excludes` constants distinguish them.
 mod flag {
@@ -147,7 +149,7 @@ pub(crate) struct Mark {
 pub(crate) struct Declared {
     /// False unless `ParserFamily::Oxc` tracks names, and false again once the answer is "maybe".
     is_on: bool,
-    is_javascript: bool,
+    language: Language,
     /// How many of the innermost scopes have no level yet. Most blocks don't declare anything, so a block only gets a
     /// level at its first declaration. While `is_on` is false, every scope is counted here.
     unopened: u32,
@@ -174,14 +176,6 @@ pub(crate) struct Declared {
     parameters: (Span<TypeParamId>, Span<ParamId>),
 }
 
-#[derive(Copy, Clone)]
-pub(crate) struct DeclaredNames {
-    pub(crate) are_collected: bool,
-    /// `note_odd_exports` will be called.
-    pub(crate) need_table: bool,
-    pub(crate) are_of_javascript: bool,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ScopeKind {
     /// `var` declarations pass through it.
@@ -191,10 +185,11 @@ enum ScopeKind {
 }
 
 impl Declared {
-    pub(crate) fn begin(&mut self, text_len: usize, names: DeclaredNames) {
-        (self.is_on, self.is_javascript, self.unopened) =
-            (names.are_collected, names.are_of_javascript, 0);
-        if !names.are_collected && !names.need_table {
+    pub(crate) fn begin(&mut self, text_len: usize, options: &Options) {
+        self.is_on = options.dialect.family == ParserFamily::Oxc { tracks_names: true };
+        (self.language, self.unopened) = (options.language, 0);
+        let notes_odd_exports = options.dialect.is_oxc() && options.language.is_javascript();
+        if !self.is_on && !notes_odd_exports {
             return;
         }
         // A file with its own atoms numbers them from 0. Beyond a million names, some share a slot.
@@ -232,7 +227,7 @@ impl Declared {
     #[inline(always)]
     fn rule(&self, kind: Declares) -> (u16, u16) {
         let (flags, in_typescript, in_javascript) = RULES[kind as usize];
-        match self.is_javascript {
+        match self.language.is_javascript() {
             true => (flags, in_javascript),
             false => (flags, in_typescript),
         }
@@ -247,7 +242,7 @@ impl Declared {
         let (flags, excludes) = self.rule(kind);
         let table_index = name.0 & self.mask;
         let is_hoisted = (kind == Declares::Var
-            || kind == Declares::Function && self.is_javascript)
+            || kind == Declares::Function && self.language.is_javascript())
             && scope_of(self.stamp) != self.var_scope;
         let Some(entry) = self.table.get_mut(table_index as usize) else {
             return false;

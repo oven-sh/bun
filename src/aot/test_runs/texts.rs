@@ -9,7 +9,7 @@ use bun_sema::bind::{
 use bun_sema::file_analysis::{FileAnalysis, FileInputs, analyze_file};
 use bun_sema::fold::{Constant, FoldInputs, FoldOptions, FoldedValue};
 use bun_sema::hir::{BinOp, ExportSpecId, ExprId, ExprKind, File, FileKind, Flags, PatKind};
-use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxMode, TextsOfFile};
+use bun_sema::import_sites::{FoundPath, ImportSiteKind, ImportSpecifier, JsxMode, TextsOfFile};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::resolve::{
     FinishedFile, JsxSettings, TransformRequest, TranspileSettings, TreeChange, parent_directory,
@@ -17,7 +17,7 @@ use bun_sema::resolve::{
 use bun_sema::session::Session;
 use bun_sema::util::SharedSort;
 use bun_sema_driver::host::from_argument;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{FoundInTexts, LeftOpenByText};
 use crate::builtins::{
@@ -540,7 +540,7 @@ impl<'t> Look<'t> {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: true,
             ignores_pure_comments: false,
         };
@@ -584,7 +584,7 @@ impl<'t> Look<'t> {
             },
             import_meta_main: None,
         };
-        let file_of_run = FileOfTestRun::default();
+        let file_of_run = FileOfTestRun::TextReadAsCode;
         if import_used_names(arena, atoms, &mut request, file_of_run) == TreeChange::Changed {
             (bound, analysis) = analyze_file(&mut hir, bind_options, &fold, file, atoms, arena);
         }
@@ -799,10 +799,11 @@ impl<'a, 's> TextReader<'a, 's> {
             _ => None,
         };
         let value = hir.skip_type_assertions(quoted.unwrap_or(part));
-        let (text, starts_at_own_directory) = self.texts_of_file.find_path(value)?;
-        let text = match starts_at_own_directory {
-            true => from_argument(self.tree.folder?, self.tree.text_of(text)),
-            false => self.tree.text_of(text).to_vec(),
+        let text = match self.texts_of_file.find_path(value)? {
+            FoundPath::FromOwnDirectory(text) => {
+                from_argument(self.tree.folder?, self.tree.text_of(text))
+            }
+            FoundPath::Written(text) => self.tree.text_of(text).to_vec(),
         };
         Some(match quoted {
             Some(_) => quote(&text),

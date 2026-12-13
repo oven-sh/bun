@@ -119,11 +119,33 @@ pub struct Process {
     exit_signal: Cell<u8>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
-    event_loop: EventLoopHandle,
-    /// How the waiter thread delivers this process's exit to a JS VM
-    /// (`None` when owned by a mini event loop, which it posts to directly).
     #[cfg(unix)]
-    pub(crate) js_poster: Option<bun_event_loop::JsPoster>,
+    event_loop: OwnerLoop,
+    #[cfg(windows)]
+    event_loop: EventLoopHandle,
+}
+
+/// An [`EventLoopHandle`] that the waiter thread can deliver an exit to.
+#[cfg(unix)]
+pub enum OwnerLoop {
+    Js {
+        owner: bun_event_loop::JsEventLoop,
+        poster: bun_event_loop::JsPoster,
+    },
+    Mini(&'static bun_event_loop::MiniEventLoop::MiniEventLoop),
+}
+
+#[cfg(unix)]
+impl From<EventLoopHandle> for OwnerLoop {
+    fn from(handle: EventLoopHandle) -> Self {
+        match handle {
+            EventLoopHandle::Js { owner } => Self::Js {
+                owner,
+                poster: owner.js_poster(),
+            },
+            EventLoopHandle::Mini(mini) => Self::Mini(mini),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -199,12 +221,15 @@ impl Process {
         matches!(self.status(), Some(Status::Exited(_) | Status::Signaled(_)))
     }
 
-    /// Bridge `self.event_loop` (`EventLoopHandle`) to `bun_io::EventLoopCtx`
+    /// Bridge `self.event_loop` to `bun_io::EventLoopCtx`
     /// for FilePoll/KeepAlive calls; reconstitutes the aio-level ctx here.
     #[cfg(unix)]
     #[inline]
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
-        event_loop_handle_to_ctx(self.event_loop)
+        event_loop_handle_to_ctx(match self.event_loop {
+            OwnerLoop::Js { owner, .. } => EventLoopHandle::Js { owner },
+            OwnerLoop::Mini(mini) => EventLoopHandle::Mini(mini),
+        })
     }
 }
 
@@ -864,9 +889,7 @@ pub mod waiter_thread_posix {
         /// `jsc::Task` tag for this `T`'s `ResultTask`; callers supply it.
         const TASK_TAG: TaskTag;
         fn pid(&self) -> PidT;
-        fn event_loop(&self) -> EventLoopHandle;
-        /// The poster for a JS-owned process (see `Process::js_poster`).
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster>;
+        fn event_loop(&self) -> &OwnerLoop;
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
@@ -881,12 +904,8 @@ pub mod waiter_thread_posix {
             self.pid
         }
         #[inline]
-        fn event_loop(&self) -> EventLoopHandle {
-            self.event_loop
-        }
-        #[inline]
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster> {
-            self.js_poster.as_ref()
+        fn event_loop(&self) -> &OwnerLoop {
+            &self.event_loop
         }
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
@@ -944,16 +963,16 @@ pub mod waiter_thread_posix {
         rusage: &Rusage,
     ) {
         match process.event_loop() {
-            EventLoopHandle::Js { .. } => {
+            OwnerLoop::Js { poster, .. } => {
                 // Its own: the JS thread may free the process before `post` has returned.
-                let poster = (process.js_poster().cloned()).expect("JS-owned process has a poster");
+                let poster = std::sync::Arc::clone(poster);
                 poster.post_boxed(Box::new(ResultTask {
                     result,
                     subprocess: process,
                     rusage: *rusage,
                 }));
             }
-            EventLoopHandle::Mini(mini) => {
+            &OwnerLoop::Mini(mini) => {
                 let task = Box::new(ResultTaskMini {
                     result,
                     subprocess: process,
@@ -1167,7 +1186,8 @@ impl SpawnResultExt for SpawnResult {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             pidfd: JsCell::new(self.pidfd),
             #[cfg(unix)]
-            js_poster: event_loop.js_poster(),
+            event_loop: event_loop.into(),
+            #[cfg(windows)]
             event_loop,
             #[cfg(unix)]
             poller: JsCell::new(Poller::Detached),
@@ -1395,10 +1415,7 @@ mod spawn_process_body {
 
         let options = windows_process::Options {
             descriptors: &descriptors,
-            inherited_handles: match options.inherits_all_handles {
-                true => InheritedHandles::All,
-                false => InheritedHandles::Explicit(options.inherited_handle),
-            },
+            inherited_handles: options.inherited_handles,
             console: match options.pseudoconsole {
                 Some(console) => Console::Pseudo(console),
                 None if options.hide_window && !has_inherited_fd => Console::Hidden,
@@ -1525,7 +1542,9 @@ mod spawn_process_body {
             // Without pipes, the child is the foreground program on our console.
             let _child = (!has_pipes).then(crate::ctrl_c::Child::enter);
             let mut spawn_options = options.to_spawn_options(false);
-            spawn_options.inherits_all_handles = options.inherits_all_handles && !has_pipes;
+            if options.inherits_all_handles && !has_pipes {
+                spawn_options.inherited_handles = InheritedHandles::All;
+            }
             let (child, mut pipes) = create_process(&spawn_options, argv, options.envp)?;
             let process = child.handle.as_raw_handle();
             let [stdout, stderr] = bun_iocp::read_to_end([pipes[1].take(), pipes[2].take()])

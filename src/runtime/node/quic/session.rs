@@ -13,7 +13,7 @@ use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
 };
 
-use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
+use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr, StreamKind};
 use bun_uws::TlsRole;
 
 use super::callbacks;
@@ -689,17 +689,16 @@ impl QuicSession {
     }
     pub(super) fn take_pending_local_stream(
         &self,
-        uni: bool,
+        kind: StreamKind,
     ) -> Option<*mut super::stream::QuicStream> {
-        let key = self.pending_local(uni).with_mut(VecDeque::pop_front)?;
+        let key = self.pending_local(kind).with_mut(VecDeque::pop_front)?;
         self.stream_ptr(key)
     }
     /// One key per stream request that lsquic still counts as delayed, oldest first.
-    fn pending_local(&self, uni: bool) -> &JsCell<VecDeque<super::stream::Key>> {
-        if uni {
-            &self.pending_local_uni
-        } else {
-            &self.pending_local_bidi
+    fn pending_local(&self, kind: StreamKind) -> &JsCell<VecDeque<super::stream::Key>> {
+        match kind {
+            StreamKind::Bidirectional => &self.pending_local_bidi,
+            StreamKind::Unidirectional => &self.pending_local_uni,
         }
     }
     /// Creates a stream for this session and registers it.
@@ -717,15 +716,15 @@ impl QuicSession {
     }
     pub(super) fn remove_stream(&self, key: super::stream::Key) {
         self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
-        for uni in [false, true] {
-            let queue = self.pending_local(uni);
+        for kind in [StreamKind::Bidirectional, StreamKind::Unidirectional] {
+            let queue = self.pending_local(kind);
             let Some(at) = queue.get().iter().position(|&k| k == key) else {
                 continue;
             };
             queue.with_mut(|q| q.remove(at));
             // Otherwise lsquic later opens a stream that nothing waits for, and it uses up the peer's stream credit.
             if let Some(c) = self.conn() {
-                c.cancel_pending_stream(uni);
+                c.cancel_pending_stream(kind);
             }
         }
     }

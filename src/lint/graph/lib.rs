@@ -15,7 +15,7 @@
 //! Specifiers are resolved the way `bun check` resolves them, with the `tsconfig.json` closest to the file. That covers
 //! `paths`, `./a.js` for `./a.ts`, `exports` and `imports` in `package.json`, and symbolic links. Each directory is
 //! listed only once. For oxlint, specifiers are resolved the way Node.js resolves them, after `paths`. See
-//! [`AsRequire::as_import`].
+//! [`LinterResolver::Oxc`].
 
 #![forbid(unsafe_code)]
 #![deny(clippy::iter_over_hash_type)]
@@ -38,7 +38,8 @@ use bun_sema::config::{
 use bun_sema::hir::ResolutionMode;
 use bun_sema::json::Json;
 use bun_sema::resolve::{
-    AsRequire, CaseSensitivity, Host, Resolver, ScriptKind, ancestors, join, typescript_path,
+    AsRequire, CaseSensitivity, Host, LinterResolver, Resolver, ScriptKind, ancestors, join,
+    typescript_path,
 };
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, ShardedMap};
@@ -197,16 +198,7 @@ fn with_file<R>(
     let atoms = Interner::new_in(&session);
     let arena = session.arena();
     let how = language.parse_options(path);
-    let mut hir = bun_sema_parser::summarize_as(
-        how.dialect,
-        arena,
-        path,
-        how.script_kind,
-        text,
-        &atoms,
-        how.experimental_decorators,
-        how.every_file_is_a_module,
-    );
+    let mut hir = bun_sema_parser::summarize_as(how, arena, path, text, &atoms);
     hir.text = Cow::Borrowed(text);
     let bind_options = BindOptions {
         emit_standard_class_fields: true,
@@ -675,9 +667,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories,
             paths: &paths,
-            through_paths: false,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintNode,
         };
         // No TypeScript config applies here.
         let plain = self.resolver_of(b"", cwd);
@@ -707,9 +697,7 @@ impl<'h> Graph<'h> {
             extensions,
             module_directories: &[b"node_modules"],
             paths: &[],
-            through_paths: true,
-            as_import: false,
-            base_url: None,
+            like: LinterResolver::EslintTypeScript,
         };
         let from_base_url = || {
             let base_url = base_url
@@ -874,9 +862,9 @@ impl<'h> Graph<'h> {
                 extensions: &EXTENSIONS,
                 module_directories: &[b"node_modules"],
                 paths: &[],
-                through_paths: true,
-                as_import: true,
-                base_url: base_url.map(Vec::as_slice),
+                like: LinterResolver::Oxc {
+                    base_url: base_url.map(Vec::as_slice),
+                },
             };
             let code = self.real(resolver.resolve_as_require(specifier, from, &how)?.0);
             let is_external = is_in_package(&code);

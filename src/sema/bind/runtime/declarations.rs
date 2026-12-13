@@ -385,7 +385,7 @@ impl Declarations<'_, '_> {
                     .then(|| bound.find_in_table(locals, name))
                     .flatten();
                 let symbol = symbol.filter(|&it| {
-                    hir.is_js
+                    hir.is_js()
                         || bound.symbols[it.idx()].decls.contains(&decl)
                             && !has_local_value(hir, bound, it)
                 });

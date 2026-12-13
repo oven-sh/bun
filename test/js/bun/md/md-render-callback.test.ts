@@ -514,6 +514,36 @@ describe("Bun.markdown buffer input", () => {
     expect((input.buffer as ArrayBuffer).detached).toBe(true);
   });
 
+  test.each([
+    [
+      "a large view whose buffer was never read",
+      (bytes: Buffer) => {
+        const view = new Uint8Array(bytes);
+        return { view, release: () => view.buffer.transfer(0) };
+      },
+    ],
+    [
+      "a view of a WebAssembly.Memory",
+      (bytes: Buffer) => {
+        const memory = new WebAssembly.Memory({ initial: 1 });
+        const view = new Uint8Array(memory.buffer, 0, bytes.length);
+        view.set(bytes);
+        return { view, release: () => (memory.grow(1), new Uint8Array(memory.buffer).fill(0x78)) };
+      },
+    ],
+  ])("renders what %s held when the call began", (_, create) => {
+    const source = "# a\n\n" + Buffer.alloc(40_000, "paragraph\n\n").toString();
+    const { view, release } = create(Buffer.from(source));
+    const result = Markdown.render(view, {
+      heading: (children: string) => {
+        release();
+        for (let i = 0; i < 8; i++) new Uint8Array(source.length).fill(0x78);
+        return children;
+      },
+    });
+    expect(result).toBe(Markdown.render(source, {}));
+  });
+
   // A pin prevents a detach but not a shrink, and `resize()` unmaps the trimmed pages.
   // The options are read before the bytes, so a getter that shrinks the input leaves nothing to render.
   describe("survives a resizable input that shrinks during the call", () => {

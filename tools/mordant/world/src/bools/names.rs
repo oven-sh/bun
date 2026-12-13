@@ -5,7 +5,7 @@ use crate::{FastMap, FastSet};
 /// Whatever is not the one is the other, so the word is evidence enough. The words in
 /// parentheses are too common for that.
 const CLOSED: &str = "client/server (file)/directory (file)/dir (file)/folder always/never \
-    ascending/descending asc/desc getter/setter posix/windows (unix)/windows ipv4/ipv6 v4/v6 \
+    ascending/descending asc/desc (getter)/(setter) posix/windows (unix)/windows ipv4/ipv6 v4/v6 \
     tcp/udp prefix/postfix lookahead/lookbehind opener/closer leading/trailing \
     forward/backward static/(instance) request/response uppercase/lowercase \
     horizontal/vertical incoming/outgoing inbound/outbound preceding/following reader/writer \
@@ -45,7 +45,7 @@ const VERBS: &str = "has have had should shall can could was were will would use
 
 /// True or false of too many things to stand for one enum.
 const QUALITIES: &str = "first last async open closed done visible hidden read written \
-    private public relative";
+    private public relative head";
 
 /// A name with one of these asks a question.
 const QUESTIONS: &str = "is are was has can does";
@@ -154,6 +154,32 @@ impl Claim {
     }
 }
 
+/// An entry of `opposite-names`.
+#[derive(Debug, PartialEq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct Pair(String);
+
+impl TryFrom<String> for Pair {
+    type Error = String;
+
+    fn try_from(entry: String) -> Result<Pair, String> {
+        let is_word = |it: &str| {
+            let inner = it.strip_prefix('(').and_then(|it| it.strip_suffix(')'));
+            let word = inner.unwrap_or(it);
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|it| it.is_ascii_alphanumeric() || it == b'_')
+        };
+        match entry.split_once('/') {
+            Some((a, b)) if is_word(a) && is_word(b) => Ok(Pair(entry)),
+            _ => Err(format!(
+                "`{entry}` in `opposite-names` is not two words with a `/` between them"
+            )),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Opposites {
     of: FastMap<String, Vec<String>>,
@@ -163,7 +189,8 @@ pub struct Opposites {
 
 impl Opposites {
     /// `own` are the project's pairs, written like those of [`CLOSED`].
-    pub fn new(own: &[String]) -> Opposites {
+    pub fn new(own: &[Pair]) -> Opposites {
+        let own = Vec::from_iter(own.iter().map(|it| it.0.as_str()));
         let mut all = Opposites::default();
         all.decisive = all.add(CLOSED);
         all.decisive_after_is = all.add(&format!("{CLOSED_AFTER_IS} {}", own.join(" ")));

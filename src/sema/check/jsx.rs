@@ -7,6 +7,7 @@
 //! `getIntrinsicAttributesTypeFromStringLiteralType` and
 //! `createJsxAttributesTypeFromAttributesProperty` in TypeScript 7.1's jsx.go.
 
+use super::decl::MissingTypeArgument;
 use super::*;
 use crate::check::errors_jsx::JsxFactory;
 use crate::check::services::SignatureKind;
@@ -79,7 +80,7 @@ impl<'p, 's> Checker<'p, 's> {
         &mut self,
         managed_sym: Sym,
         type_arguments: &[TypeId],
-        in_javascript: bool,
+        missing: MissingTypeArgument,
     ) -> Option<TypeId> {
         if self
             .files()
@@ -88,7 +89,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             let params = self.local_type_params_of_symbol(managed_sym);
             if params.len() >= type_arguments.len() {
-                let args = self.fill_type_args_as(&params, type_arguments, in_javascript);
+                let args = self.fill_type_args_as(&params, type_arguments, missing);
                 return Some(self.type_reference(managed_sym, &args));
             }
         }
@@ -105,7 +106,7 @@ impl<'p, 's> Checker<'p, 's> {
         if params.len() < type_arguments.len() {
             return None;
         }
-        let args = self.fill_type_args_as(&params, type_arguments, in_javascript);
+        let args = self.fill_type_args_as(&params, type_arguments, missing);
         Some(self.type_reference(target, &args))
     }
 
@@ -117,8 +118,8 @@ impl<'p, 's> Checker<'p, 's> {
         location: Node,
     ) -> Option<TypeId> {
         let sym = self.jsx_symbol(file, location, known::ElementType)?;
-        let in_javascript = self.hir(file).is_js;
-        let t = self.instantiate_alias_or_interface_with_defaults(sym, &[], in_javascript)?;
+        let missing = MissingTypeArgument::in_file(self.hir(file));
+        let t = self.instantiate_alias_or_interface_with_defaults(sym, &[], missing)?;
         (!self.is_error_type(t)).then_some(t)
     }
 
@@ -414,13 +415,10 @@ impl<'p, 's> Checker<'p, 's> {
             return attributes;
         };
         let ctor_type = self.static_type_of_referenced_jsx_constructor(file, e);
-        let (type_arguments, in_javascript) = ([ctor_type, attributes], self.hir(file).is_js);
-        self.instantiate_alias_or_interface_with_defaults(
-            managed_sym,
-            &type_arguments,
-            in_javascript,
-        )
-        .unwrap_or(attributes)
+        let type_arguments = [ctor_type, attributes];
+        let missing = MissingTypeArgument::in_file(self.hir(file));
+        self.instantiate_alias_or_interface_with_defaults(managed_sym, &type_arguments, missing)
+            .unwrap_or(attributes)
     }
 
     /// `getStaticTypeOfReferencedJsxConstructor`
@@ -545,8 +543,8 @@ impl<'p, 's> Checker<'p, 's> {
                         declared
                     } else {
                         let instance = self.sig_return(sig);
-                        let in_javascript = self.hir(file).is_js;
-                        let args = self.fill_type_args_as(&params, &[instance], in_javascript);
+                        let missing = MissingTypeArgument::in_file(self.hir(file));
+                        let args = self.fill_type_args_as(&params, &[instance], missing);
                         let mapper = self.mapper_from(&params, &args);
                         self.instantiate(declared, mapper)
                     }

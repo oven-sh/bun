@@ -298,7 +298,6 @@
 "generic_body_not_generic:src/runtime/socket/socket_body.rs" = 3
 "generic_body_not_generic:src/runtime/webcore/ReadableStream.rs" = 2
 "generic_body_not_generic:src/runtime/webcore/TextDecoder.rs" = 1
-"generic_body_not_generic:src/runtime/webcore/websocket/WebSocketUpgradeClient.rs" = 1
 "generic_body_not_generic:src/runtime/webcore/websocket/websocket_client.rs" = 6
 "reimplemented_helper:src/runtime/hw_exports.rs" = 1
 "safe_fn_returns_shared_mut:src/runtime/api/JSBundler.rs" = 1

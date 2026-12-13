@@ -352,6 +352,7 @@ const calledFunctionsByPath: Readonly<Record<b.BuiltinPath, readonly b.CalledFun
     "prelude/array-sort",
     "toSorted",
     "toSortedByDifference",
+    "toSortedByKeys",
     "toSortedByReversedDifference",
   ).map(called => ({ ...called, when: b.whenCallRunsOtherCode })),
   "Buffer.from": functionsIn("builtins/JSBufferConstructor", "from"),

@@ -795,6 +795,34 @@ export function sortByKeys<T>(array: T[], comparator: unknown, direction: number
   return array;
 }
 
+$visibility = "Private";
+export function toSortedByKeys<T>(array: T[], comparator: unknown, direction: number): T[] {
+  const kind = $arrayStorageKind(array);
+  const count = array.length;
+  if ((kind !== $arrayStorageContiguous && kind !== $arrayStorageInt32) || count < 2)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const keys: unknown[] = $sortKeyArray<unknown>(count);
+  let index = 0;
+  for (; index < count && $hasContiguousIndex(array, index); index = (index + 1) | 0) {
+    const value: T = $getOwnContiguousIndex<T>(array, index);
+    if (value === undefined)
+      $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+    const key: unknown = $call<unknown>(comparator, undefined, value);
+    if (typeof key !== "number")
+      $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+    $putOwnContiguousIndex(keys, index, key);
+  }
+  if (index < count)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const sorted: T[] = $newContiguousArray<T>(count);
+  const isCopied: boolean = $tryCopyFilledElements(sorted, array, count);
+  if (!isCopied)
+    $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  const isSorted: boolean = $sortByKeys(sorted, keys, direction | 0);
+  if (!isSorted) $throwTypeError("Array.prototype.toSorted requires the comparator argument to be a function or undefined");
+  return $truncateNewArray<T>(sorted, count);
+}
+
 // Storage of another kind need not be as long as the list, as behind `a[300_000_000] = 1`, and the list may be longer than storage in one piece can be.
 // The copy grows with what is found, and a result that is longer than the copy is made as the program's own `new Array(length)` is. Array itself is not named here:
 // whoever sorts would hold all that stands behind that name.

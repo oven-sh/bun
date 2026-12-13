@@ -132,6 +132,13 @@ const sortByKeysInPlace = {
   implementation: b.compiled("prelude/array-sort", "sortByKeys"),
 } satisfies b.FunctionField;
 
+const copySortedByKeys = {
+  ...sortByKeysInPlace,
+  returns: b.instance("Array").fresh.dense,
+  uses: { ...sortByKeysInPlace.uses, array: [b.contentsStoredIn(b.resultSlot("element"))] },
+  implementation: b.compiled("prelude/array-sort", "toSortedByKeys"),
+} satisfies b.FunctionField;
+
 // A helper calls the functions that a list holds, and defines on a class what they return. No word says either.
 const calledOrChanged = [b.everything];
 const changedOrReturned = [b.everything, b.returned];
@@ -473,6 +480,7 @@ export default b.declarations(
     sortByKeys: sortByKeysInPlace,
     sortByReversedDifference: sortInPlace("sortByReversedDifference"),
     toSortedByDifference: sortedCopy("toSortedByDifference"),
+    toSortedByKeys: copySortedByKeys,
     toSortedByReversedDifference: sortedCopy("toSortedByReversedDifference"),
     // The protocol of iteration, for a loop over a value of which the engine knows nothing. The engine calls the functions directly, and goes by what their code does.
     ...helpersIn("prelude/iterator-consumers", {

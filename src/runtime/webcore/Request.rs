@@ -28,7 +28,7 @@ use bun_jsc::AbortSignalRef;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
-use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::webcore_types::BlobInterface;
 use bun_ptr::RefPtr;
 use bun_ptr::weak_ptr::WeakPtrData;
@@ -63,10 +63,8 @@ pub(crate) struct Request {
     pub(crate) url: JsCell<BunString>,
 
     headers: JsCell<Option<HeadersRef>>,
-    // AbortSignal is an opaque C++ handle with intrusive WebCore refcounting —
-    // `Arc` of an opaque ZST is meaningless (its payload address is not the
-    // C++ object). `AbortSignalRef` wraps `NonNull<AbortSignal>` and routes
-    // Clone/Drop to the C++ ref/unref.
+    /// Its own, which no other object has: `Bun.serve` makes it for a request it receives, and [`Unwrapped`] for
+    /// one that script makes from a signal or from a Request that has one. `None` if nothing can abort it.
     signal: JsCell<Option<AbortSignalRef>>,
     /// Owning `+1` handle into the per-VM `Body::Value` hive pool. The
     /// `Request` and (when served by `Bun.serve`) the `RequestContext` each
@@ -499,26 +497,18 @@ impl Request {
         JSValue::js_empty_string(cx.global())
     }
 
-    /// The `AbortSignal` this request was constructed with or lazily created
-    /// for its `signal` getter, if any.
+    /// The signal that aborts this request, if any can.
     pub(crate) fn abort_signal(&self) -> Option<&AbortSignalRef> {
         self.signal.get().as_ref()
     }
 
+    /// The wrapper caches the result, and [`Unwrapped`] fills that cache for a Request that script made with a signal.
     pub(crate) fn get_signal(&self, cx: &mut JsScope<'_>) -> JSValue {
-        let global_this = cx.global();
-        // Already have a C++ instance
-        if let Some(signal) = self.signal.get() {
-            return signal.to_js(global_this);
+        match self.signal.get() {
+            Some(signal) => signal.to_js(cx.global()),
+            // Nothing can abort this one, so only script uses it.
+            None => AbortSignal::create(cx.global()),
         }
-        // Lazy create default signal
-        let js_signal = AbortSignal::create(global_this);
-        js_signal.ensure_still_alive();
-        if let Some(signal) = AbortSignal::ref_from_js(js_signal) {
-            // `ref_from_js` already bumped the C++ refcount.
-            self.signal.set(Some(signal));
-        }
-        js_signal
     }
 
     pub(crate) fn get_method(&self, cx: &mut JsScope<'_>) -> JSValue {
@@ -767,19 +757,18 @@ impl Request {
         <Self as BodyMixin>::check_body_stream_ref(self, global_object)
     }
 
-    /// A Request that script made.
+    /// A Request that script made. [`Unwrapped`] gives it its signal.
     fn from_members(
         url: BunString,
         method: OwnedMethod,
         headers: Option<HeadersRef>,
-        signal: Option<AbortSignalRef>,
         body: BodyValue,
         flags: Flags,
     ) -> Request {
         Request {
             url: JsCell::new(url),
             headers: JsCell::new(headers),
-            signal: JsCell::new(signal),
+            signal: JsCell::new(None),
             body: body::hive_alloc(body),
             js_ref: JsCell::new(JsRef::empty()),
             method,
@@ -795,7 +784,7 @@ impl Request {
         cx: &bun_jsc::JsThread<'_>,
         input: JSValue,
         init: JSValue,
-    ) -> JsResult<Request> {
+    ) -> JsResult<Unwrapped> {
         let global = cx.global();
         if !input.is_cell() {
             return Err(global.throw_type_error(format_args!(
@@ -882,12 +871,14 @@ impl Request {
             }
         }
 
-        let signal = sources.object_member(|object| {
-            request_init::signal_member(global, object, || {
+        // From the fields of a Request: its `signal` makes one for a Request that nothing can abort.
+        let signal = sources.object_member(|object| match Pristine::of(&object) {
+            Pristine::Request(request) => Ok(Some(request.abort_signal().cloned())),
+            _ => request_init::signal_member(global, object, || {
                 global.throw_type_error(format_args!(
                     "Failed to construct 'Request': signal is not of type AbortSignal."
                 ))
-            })
+            }),
         })?;
 
         // `Some(None)`: an empty list, which still replaces the headers of `input`.
@@ -951,16 +942,18 @@ impl Request {
             body.put_content_type_default(headers, global)?;
         }
 
-        let req = Self::from_members(
+        let request = Self::from_members(
             href,
             method.unwrap_or_else(|| Method::GET.into()),
             headers,
-            signal.flatten(),
             body,
             flags,
         );
-        req.calculate_estimated_byte_size();
-        Ok(req)
+        request.calculate_estimated_byte_size();
+        Ok(Unwrapped {
+            request,
+            source: signal.flatten(),
+        })
     }
 
     pub(crate) fn constructor<'a>(
@@ -970,8 +963,7 @@ impl Request {
         init: JsLocal<'a>,
     ) -> JsResult<JsWrapper<'a, Self>> {
         let request = Self::construct_into(&cx.js_thread(), input.to_js(), init.to_js())?;
-        let request = RefPtr::new(request);
-        let this_value = structure.create(&cx.heap, request);
+        let this_value = request.wrap_with(cx, |heap, request| structure.create(heap, request));
         this_value.set_js_ref_weak();
         Self::wrapped_by(this_value).check_body_stream_ref(cx.global());
         Ok(this_value)
@@ -985,28 +977,86 @@ impl Request {
         let cx = cx.js_thread();
         let global_this = cx.global();
         self.throw_if_body_unusable(global_this)?;
-        let js_wrapper = RefPtr::new(self.clone(&cx)?).to_js(global_this);
+        let js_wrapper = self.clone(&cx)?.wrap(global_this).to_js();
         self.sync_cloned_body_stream_caches(this_value.to_js(), js_wrapper, global_this);
         Ok(js_wrapper)
     }
 
-    /// A copy with its own headers and body, at `url` if there is one.
-    fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Request> {
+    /// A copy with its own headers and body, at `url` if there is one. What aborts this Request aborts it.
+    fn cloned(&self, cx: &bun_jsc::JsThread<'_>, url: Option<BunString>) -> JsResult<Unwrapped> {
         let _ = self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
-        Ok(Self::from_members(
-            url.unwrap_or_else(|| self.url.get().clone()),
-            self.method.clone(),
-            headers,
-            self.signal.get().clone(),
-            body,
-            self.flags,
-        ))
+        Ok(Unwrapped {
+            request: Self::from_members(
+                url.unwrap_or_else(|| self.url.get().clone()),
+                self.method.clone(),
+                headers,
+                body,
+                self.flags,
+            ),
+            source: self.signal.get().clone(),
+        })
     }
 
-    pub(crate) fn clone(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Request> {
+    pub(crate) fn clone(&self, cx: &bun_jsc::JsThread<'_>) -> JsResult<Unwrapped> {
         self.cloned(cx, None)
+    }
+}
+
+/// A Request that script made, which has no JS object yet.
+pub(crate) struct Unwrapped {
+    request: Request,
+    /// What aborts it: the signal of `init`, or that of the Request it is a copy of.
+    source: Option<AbortSignalRef>,
+}
+
+impl From<Request> for Unwrapped {
+    /// Nothing aborts it.
+    fn from(request: Request) -> Self {
+        Self {
+            request,
+            source: None,
+        }
+    }
+}
+
+impl Unwrapped {
+    /// https://fetch.spec.whatwg.org/#dom-request: the Request gets a signal of its own, which `source` aborts.
+    /// Returns the object of that signal for the Request's to hold, so that neither script nor a collection sees
+    /// another one in its place.
+    fn with_own_signal<'a>(
+        self,
+        heap: &JsHeap<'a>,
+    ) -> (RefPtr<Request>, Option<JsWrapper<'a, AbortSignalRef>>) {
+        let signal = self.source.map(|source| AbortSignal::following(heap, &source));
+        let own = signal.map(|it| AbortSignalRef::clone(&it.payload_guard()));
+        self.request.signal.set(own);
+        (RefPtr::new(self.request), signal)
+    }
+
+    /// As [`Request::wrap`].
+    pub(crate) fn wrap(self, global: &JSGlobalObject) -> bun_jsc::WrapperGuard<'_, Request> {
+        let (request, signal) = self.with_own_signal(JsHeap::from_global(global));
+        let this = request.wrap(global);
+        if let Some(signal) = signal {
+            js::signal_set_cached(this.to_js(), global, signal.to_js());
+        }
+        this
+    }
+
+    /// `wrap` makes the JS object, of `Request` or of a subclass.
+    pub(crate) fn wrap_with<'a, T>(
+        self,
+        cx: &mut JsScope<'a>,
+        wrap: impl FnOnce(&JsHeap<'a>, RefPtr<Request>) -> JsWrapper<'a, T>,
+    ) -> JsWrapper<'a, T> {
+        let (request, signal) = self.with_own_signal(&cx.heap);
+        let this = wrap(&cx.heap, request);
+        if let Some(signal) = signal {
+            js::signal_set_cached(this.to_js(), cx.global(), signal.to_js());
+        }
+        this
     }
 }
 

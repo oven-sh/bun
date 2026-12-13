@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe } from "harness";
 import net from "node:net";
 
 test("undefined args don't throw", () => {
@@ -220,6 +221,325 @@ describe("RequestInit signal presence", () => {
       const pre = new Request(url, { signal: AbortSignal.abort(new Error("pre")) });
       await expect(fetch(pre, { signal: {} as any })).rejects.toThrow(TypeError);
       await expect(fetch(url, { signal: "" as any })).rejects.toThrow(TypeError);
+    });
+  });
+});
+
+// https://fetch.spec.whatwg.org/#dom-request and https://fetch.spec.whatwg.org/#dom-request-clone
+// A Request has a signal of its own. The signal it was made with, or that of the Request it is a copy of, aborts it.
+describe("Request signal", () => {
+  const url = "http://example.com/";
+  class SubRequest extends Request {}
+  // The ways to make a Request that `signal` aborts. A child process runs their text too.
+  const producers: Record<string, (signal: AbortSignal) => Request> = {
+    "new Request(url, { signal })": signal => new Request(url, { signal }),
+    "new Request({ url, signal })": signal => new Request({ url, signal } as any),
+    "new SubRequest(url, { signal })": signal => new SubRequest(url, { signal }),
+    "new Request(request)": signal => new Request(new Request(url, { signal })),
+    "new Request(request, init)": signal => new Request(new Request(url, { signal }), { method: "POST" }),
+    "new Request(url, request)": signal => new Request(url, new Request(url, { signal })),
+    "new Request(subRequest)": signal => new Request(new SubRequest(url, { signal })),
+    "request.clone()": signal => new Request(url, { signal }).clone(),
+  };
+
+  describe.each(Object.entries(producers))("%s", (_, make) => {
+    test("is not the signal it was made with, which aborts it", () => {
+      const controller = new AbortController();
+      const source = Object.assign(controller.signal, { tag: "source" });
+      const request = make(source);
+      const signal = request.signal;
+      expect(signal).toBeInstanceOf(AbortSignal);
+      expect(signal).not.toBe(source);
+      expect(request.signal).toBe(signal);
+      expect({ tag: (signal as any).tag, aborted: signal.aborted }).toEqual({ tag: undefined, aborted: false });
+
+      const order: string[] = [];
+      source.addEventListener("abort", () => order.push("source"));
+      signal.addEventListener("abort", () => order.push("request"));
+      const reason = new Error("stop");
+      controller.abort(reason);
+      expect({ aborted: signal.aborted, order }).toEqual({ aborted: true, order: ["source", "request"] });
+      expect(signal.reason).toBe(reason);
+    });
+
+    test("is aborted from the start if the signal it was made with is", () => {
+      const reason = new Error("stop");
+      const signal = make(AbortSignal.abort(reason)).signal;
+      expect(signal.aborted).toBe(true);
+      expect(signal.reason).toBe(reason);
+
+      const source = AbortSignal.abort();
+      expect(make(source).signal.reason).toBe(source.reason);
+    });
+  });
+
+  test("has its own listeners and handler", () => {
+    const controller = new AbortController();
+    const request = new Request(url, { signal: controller.signal });
+    const calls: string[] = [];
+    controller.signal.onabort = () => calls.push("source");
+    request.signal.onabort = null;
+    request.signal.dispatchEvent(new Event("abort"));
+    expect(calls).toEqual([]);
+    controller.abort();
+    expect(calls).toEqual(["source"]);
+  });
+
+  test("is another signal in a copy, whether `signal` was read before the copy or not", () => {
+    const controller = new AbortController();
+    for (const original of [new Request(url, { signal: controller.signal }), new Request(url)]) {
+      const before = original.clone();
+      const signal = original.signal;
+      const after = original.clone();
+      expect(before.signal).not.toBe(signal);
+      expect(after.signal).not.toBe(signal);
+      expect(after.signal).not.toBe(before.signal);
+    }
+  });
+
+  // Runs `script` in a process of its own, which prints one JSON value.
+  async function run(script: string) {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+          import { heapStats } from "bun:jsc";
+          const url = ${JSON.stringify(url)};
+          const turn = () => new Promise(resolve => setImmediate(resolve));
+          const count = name => heapStats().objectTypeCounts[name] ?? 0;
+          async function collect() {
+            for (let i = 0; i < 4; i++) {
+              Bun.gc(true);
+              await turn();
+            }
+          }
+          ${script}
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+    return JSON.parse(stdout);
+  }
+
+  // The controller is gone when the Request is read, and so is the object of the signal it was made with.
+  test.concurrent("is the same, with the reason of its abort, after a collection", async () => {
+    const kept = await run(`
+      class SubRequest extends Request {}
+      const producers = { ${Object.entries(producers).map(([name, make]) => `${JSON.stringify(name)}: ${make}`)} };
+      const kept = {};
+      for (const [name, make] of Object.entries(producers)) {
+        const requests = Array.from({ length: 20 }, (_, index) => {
+          const controller = new AbortController();
+          controller.signal.tag = "source";
+          const request = make(controller.signal);
+          controller.abort(new Error("stop " + index));
+          return request;
+        });
+        await collect();
+        const rejections = await Promise.all(requests.map(it => fetch(it).then(() => "resolved", error => error)));
+        kept[name] = requests.filter(({ signal }, index) => {
+          const { tag, aborted, reason } = signal;
+          return tag === undefined && aborted && reason?.message === "stop " + index && rejections[index] === reason;
+        }).length;
+      }
+      console.log(JSON.stringify(kept));
+    `);
+    expect(kept).toEqual(Object.fromEntries(Object.keys(producers).map(name => [name, 20])));
+  });
+
+  test.concurrent("calls its listeners when only the controller is left", async () => {
+    const calls = await run(`
+      const controllers = [];
+      let calls = 0;
+      (() => {
+        for (let i = 0; i < 20; i++) {
+          const controller = new AbortController();
+          controllers.push(controller);
+          const request = new Request(url, { signal: controller.signal });
+          request.signal.addEventListener("abort", () => calls++);
+          request.clone().signal.onabort = () => calls++;
+        }
+      })();
+      await collect();
+      for (const controller of controllers) controller.abort();
+      console.log(calls);
+    `);
+    expect(calls).toBe(40);
+  });
+
+  test.concurrent("is collected with its Request and its controller, which a listener reaches", async () => {
+    const left = await run(`
+      await collect();
+      const before = { controllers: count("AbortController"), requests: count("Request"), signals: count("AbortSignal") };
+      (() => {
+        for (let i = 0; i < 200; i++) {
+          const controller = new AbortController();
+          const request = new Request(url, { signal: controller.signal });
+          request.signal.addEventListener("abort", () => [controller, request]);
+          const copy = request.clone();
+          copy.signal.onabort = () => copy;
+        }
+      })();
+      await collect();
+      console.log(JSON.stringify({
+        controllers: count("AbortController") - before.controllers,
+        requests: count("Request") - before.requests,
+        signals: count("AbortSignal") - before.signals,
+      }));
+    `);
+    expect(left.controllers).toBeLessThan(20);
+    expect(left.requests).toBeLessThan(20);
+    expect(left.signals).toBeLessThan(20);
+  });
+
+  test.concurrent("does not keep the signal of a timeout that only it had", async () => {
+    const left = await run(`
+      await collect();
+      const before = count("AbortSignal");
+      (() => {
+        for (let i = 0; i < 200; i++) new Request(url, { signal: AbortSignal.timeout(3_600_000) });
+      })();
+      await collect();
+      console.log(count("AbortSignal") - before);
+    `);
+    expect(left).toBeLessThan(20);
+  });
+
+  test.concurrent("calls its listeners for a timeout when nothing else is left", async () => {
+    const result = await run(`
+      const deadline = 1000;
+      const started = performance.now();
+      let calls = 0;
+      (() => {
+        for (let i = 0; i < 20; i++) {
+          const request = new Request(url, { signal: AbortSignal.timeout(deadline) });
+          request.signal.addEventListener("abort", event => (calls += event.target.reason.name === "TimeoutError"));
+        }
+      })();
+      await collect();
+      const collectedBeforeDeadline = performance.now() - started < deadline;
+      await new Promise(resolve => AbortSignal.timeout(deadline + 100).addEventListener("abort", resolve));
+      console.log(JSON.stringify({ collectedBeforeDeadline, calls }));
+    `);
+    expect(result).toEqual({ collectedBeforeDeadline: true, calls: 20 });
+  });
+
+  describe("of a copy of a request that Bun.serve received", () => {
+    // What the handler saw of the signals of three copies, which the client aborts by going away.
+    async function abortedCopies(routes: boolean) {
+      const arrived = Promise.withResolvers<void>();
+      const seen = Promise.withResolvers<unknown>();
+      async function handle(request: Request) {
+        const copies = [request.clone(), new Request(request), new Request(request, { method: "POST" })];
+        const reasons = copies.map(copy => {
+          const { promise, resolve } = Promise.withResolvers<string>();
+          copy.signal.addEventListener("abort", () => resolve(copy.signal.reason.name));
+          return promise;
+        });
+        arrived.resolve();
+        seen.resolve({
+          reasons: await Promise.all(reasons),
+          own: copies.map(copy => copy.signal !== request.signal),
+          aborted: request.signal.aborted,
+        });
+        return new Response();
+      }
+      await using server = Bun.serve({
+        port: 0,
+        ...(routes ? { routes: { "/:id": handle } } : { fetch: handle }),
+      });
+      const client = new AbortController();
+      const response = fetch(new URL("/1", server.url), { signal: client.signal }).catch(() => {});
+      await arrived.promise;
+      client.abort();
+      await response;
+      return seen.promise;
+    }
+
+    test.each([
+      ["fetch", false],
+      ["a route", true],
+    ])("in %s", async (_, routes) => {
+      expect(await abortedCopies(routes)).toEqual({
+        reasons: ["AbortError", "AbortError", "AbortError"],
+        own: [true, true, true],
+        aborted: true,
+      });
+    });
+
+    test("that server.fetch() made", async () => {
+      const seen = Promise.withResolvers<Request>();
+      await using server = Bun.serve({
+        port: 0,
+        fetch(request) {
+          seen.resolve(request);
+          return new Response();
+        },
+      });
+      const controller = new AbortController();
+      const given = new Request(server.url, { signal: controller.signal });
+      await server.fetch(given);
+      const request = await seen.promise;
+      expect(request).not.toBe(given);
+      expect(request.signal).not.toBe(given.signal);
+      expect(request.signal).not.toBe(controller.signal);
+      const reason = new Error("stop");
+      controller.abort(reason);
+      expect(request.signal.reason).toBe(reason);
+    });
+
+    // The request's own signal has no JS object here: nothing read `request.signal`.
+    test.concurrent("calls its listener and aborts its pipe after the copy was collected", async () => {
+      const seen = await run(`
+        const arrived = Promise.withResolvers();
+        const canceled = Promise.withResolvers();
+        const seen = [];
+        const server = Bun.serve({
+          port: 0,
+          idleTimeout: 0,
+          fetch(request) {
+            request.clone().signal.addEventListener("abort", event => seen.push(event.target.reason.name));
+            new ReadableStream({ cancel: reason => canceled.resolve(seen.push(reason.name)) })
+              .pipeTo(new WritableStream(), { signal: new Request(request).signal })
+              .catch(() => {});
+            arrived.resolve();
+            return new Promise(() => {});
+          },
+        });
+        const client = new AbortController();
+        fetch(server.url, { signal: client.signal }).catch(() => {});
+        await arrived.promise;
+        await collect();
+        client.abort();
+        await canceled.promise;
+        console.log(JSON.stringify(seen));
+        process.exit();
+      `);
+      expect(seen).toEqual(["AbortError", "AbortError"]);
+    });
+
+    test.concurrent("is collected after the response, with a listener that reaches the request", async () => {
+      const left = await run(`
+        await collect();
+        const before = count("Request");
+        using server = Bun.serve({
+          port: 0,
+          fetch(request) {
+            new Request(request).signal.addEventListener("abort", () => request);
+            return new Response("ok");
+          },
+        });
+        for (let i = 0; i < 50; i++) await (await fetch(server.url)).text();
+        await collect();
+        console.log(count("Request") - before);
+      `);
+      expect(left).toBeLessThan(10);
     });
   });
 });

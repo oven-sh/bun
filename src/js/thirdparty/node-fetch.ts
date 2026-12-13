@@ -187,6 +187,7 @@ class Response extends WebResponse {
 var ResponsePrototype = Response.prototype;
 
 const kUrl = Symbol("kUrl");
+const kSignal = Symbol("kSignal");
 const ObjectHasOwn = Object.hasOwn;
 
 // https.Agent applies `agent.options` to every tls.connect() it makes.
@@ -202,6 +203,7 @@ function tlsFromAgent(agent, url) {
 
 class Request extends WebRequest {
   [kUrl]?: string;
+  [kSignal]?: AbortSignal;
 
   constructor(input, init) {
     init = withWebBody(init, lazyWebStreamFromOldStyleStream);
@@ -215,10 +217,19 @@ class Request extends WebRequest {
     } else {
       super(input, init);
     }
+
+    // node-fetch hands out the signal it was given. A web Request has one of its own, which that signal aborts.
+    const given = $isObject(init) ? init.signal : undefined;
+    const signal = given !== undefined ? given : input?.[kSignal];
+    if (signal != null) this[kSignal] = signal;
   }
 
   get url() {
     return this[kUrl] ?? super.url;
+  }
+
+  get signal() {
+    return this[kSignal] ?? super.signal;
   }
 }
 

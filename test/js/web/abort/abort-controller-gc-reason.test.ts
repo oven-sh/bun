@@ -422,5 +422,68 @@ describe("AbortController GC", () => {
         console.log(left < 50 ? "PASS" : "left: " + left);
       `),
     );
+
+    test.concurrent("is collected along with a listener that knows its controller", () =>
+      run(`
+        import { heapStats } from "bun:jsc";
+        (() => {
+          for (let i = 0; i < 200; i++) {
+            const controller = new AbortController();
+            AbortSignal.any([controller.signal]).addEventListener("abort", () => controller);
+            const other = new AbortController();
+            const dependent = AbortSignal.any([other.signal, AbortSignal.any([controller.signal])]);
+            dependent.onabort = () => [other, dependent];
+          }
+        })();
+        await collect();
+        const left = heapStats().objectTypeCounts.AbortController ?? 0;
+        console.log(left < 50 ? "PASS" : "left: " + left);
+      `),
+    );
+
+    test.concurrent("calls its listeners when a controller that is left aborts", () =>
+      run(`
+        const controllers = [];
+        let calls = 0;
+        (() => {
+          for (let i = 0; i < 20; i++) {
+            const controller = new AbortController();
+            controllers.push(controller);
+            const signal = AbortSignal.any([new AbortController().signal, AbortSignal.any([controller.signal])]);
+            signal.addEventListener("abort", () => calls++);
+            const removed = () => calls--;
+            signal.addEventListener("abort", removed);
+            signal.removeEventListener("abort", removed);
+          }
+        })();
+        await collect();
+        for (const controller of controllers) controller.abort();
+        console.log(calls === 20 ? "PASS" : "calls: " + calls);
+      `),
+    );
+
+    test.concurrent("calls its listeners for a timeout, and is collected with one that nothing listens to", () =>
+      run(`
+        import { heapStats } from "bun:jsc";
+        // A full collection of the debug heap takes about 100 ms under ASAN. The deadline only has to come after four.
+        const deadline = 1000;
+        const started = performance.now();
+        let calls = 0;
+        (() => {
+          for (let i = 0; i < 20; i++) {
+            const signal = AbortSignal.any([AbortSignal.timeout(deadline)]);
+            signal.addEventListener("abort", () => (calls += signal.reason.name === "TimeoutError"));
+          }
+          for (let i = 0; i < 200; i++) AbortSignal.any([AbortSignal.timeout(3_600_000)]);
+        })();
+        await collect();
+        const left = heapStats().objectTypeCounts.AbortSignal;
+        const collectedBeforeDeadline = performance.now() - started < deadline;
+        await new Promise(resolve => AbortSignal.timeout(deadline + 100).addEventListener("abort", resolve));
+        const result = { calls, left: left < 100, collectedBeforeDeadline };
+        const passed = calls === 20 && left < 100 && collectedBeforeDeadline;
+        console.log(passed ? "PASS" : JSON.stringify({ ...result, left }));
+      `),
+    );
   });
 });

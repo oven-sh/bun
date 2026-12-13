@@ -108,7 +108,8 @@ impl Request {
         cx: &mut JsScope<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         self.throw_if_body_unusable(cx.global())?;
-        let clone = RefPtr::new(self.clone(&cx.js_thread())?).into_bun_request(&cx.heap);
+        let clone = self.clone(&cx.js_thread())?;
+        let clone = clone.wrap_with(cx, |heap, request| request.into_bun_request(heap));
         let request = js::guard(clone);
         request.set_js_ref_weak();
         request.check_body_stream_ref(cx.global());

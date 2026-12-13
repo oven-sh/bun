@@ -7,9 +7,8 @@ use bun_sort::SortByNumber;
 use super::graph::{ModuleGraph, StoredSiteAnswer};
 use super::interop::ImportPhase;
 use super::reexport_paths::{PathStep, ReexportPath, Reexports, Request};
-use super::{ExportBinding, ImportBinding, ModuleKind, ModuleRef};
+use super::{ExportBinding, ImportBinding, ModuleKind, ModuleRef, RequestForm};
 use crate::builtins::RuntimeModule;
-use crate::ir::generated::ModuleRequestKind;
 use bun_sema::util::{FxHashMap, FxHashSet};
 use smallvec::{SmallVec, smallvec};
 
@@ -123,8 +122,8 @@ impl ModuleGraph {
         exports.sort_numbers();
         exports.dedup();
         let requests = self.requests_of(ModuleRef::File(file)).iter();
-        let imported = requests
-            .filter(|request| request.kind == ModuleRequestKind::Import && !request.is_hoisted);
+        let imported =
+            requests.filter(|request| request.form == RequestForm::Import { is_hoisted: false });
         let mut found_by_loader: Vec<ModuleRef> = Vec::new();
         let targets = imported.filter_map(|request| match request.target {
             ModuleRef::File(target) | ModuleRef::Facade(target) => Some(target),
@@ -377,7 +376,7 @@ impl ModuleGraph {
                 return Some(path);
             }
             let stars = self.requests(passed).iter();
-            let stars = stars.filter(|it| it.is_star_export || it.is_dynamic_star_export);
+            let stars = stars.filter(|it| it.is_star_export());
             let stars = stars.filter_map(|star| match star.target {
                 ModuleRef::File(next) => Some((next, name)),
                 _ => None,

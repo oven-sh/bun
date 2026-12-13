@@ -47,6 +47,7 @@ pub struct LinkUnit {
     pub(super) written_keys: Vec<PropertyKeyId>,
     pub(super) read_keys: Vec<PropertyKeyId>,
     pub(super) keys_laid_by_descriptors: Vec<PropertyKeyId>,
+    pub(super) keys_written_by_parsers: Vec<PropertyKeyId>,
     pub(super) variable_definitions: Vec<(VariableId, Variable)>,
     pub(super) records: UnitRecords,
     pub(super) supertype_edges: Vec<(LayoutId, LayoutId)>,
@@ -158,6 +159,7 @@ impl LinkUnit {
             written_keys: trimmed(fragment.written_keys),
             read_keys: trimmed(fragment.read_keys),
             keys_laid_by_descriptors: trimmed(fragment.keys_laid_by_descriptors),
+            keys_written_by_parsers: trimmed(fragment.keys_written_by_parsers),
             variable_definitions: trimmed(fragment.variables),
             records: UnitRecords {
                 eval_scopes: fragment.eval_scopes,

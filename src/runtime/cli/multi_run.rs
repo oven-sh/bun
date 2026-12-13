@@ -85,17 +85,16 @@ impl Shared {
 struct ScriptOutput<'a> {
     shared: &'a Shared,
     config: &'a ScriptConfig,
-    is_stderr: bool,
+    destination: Destination,
     line_buffer: Vec<u8>,
 }
 
 impl ScriptOutput<'_> {
     /// Child stdout -> parent stdout, child stderr -> parent stderr
     fn writer(&self) -> &'static OutputWriter {
-        if self.is_stderr {
-            Output::error_writer()
-        } else {
-            Output::writer()
+        match self.destination {
+            Destination::Stderr => Output::error_writer(),
+            Destination::Stdout => Output::writer(),
         }
     }
 
@@ -133,13 +132,13 @@ pub(crate) struct PipeReader<'a> {
 }
 
 impl<'a> PipeReader<'a> {
-    fn new(shared: &'a Shared, config: &'a ScriptConfig, is_stderr: bool) -> Self {
+    fn new(shared: &'a Shared, config: &'a ScriptConfig, destination: Destination) -> Self {
         Self {
             reader: BufferedReader::init(),
             output: ScriptOutput {
                 shared,
                 config,
-                is_stderr,
+                destination,
                 line_buffer: Vec::new(),
             },
         }
@@ -274,7 +273,7 @@ bun_spawn::link_impl_ProcessExit! {
     }
 }
 
-use bun_core::output::ansi;
+use bun_core::output::{Destination, ansi};
 const COLORS: [&[u8]; 6] = [
     ansi::CYAN.as_bytes(),
     ansi::YELLOW.as_bytes(),
@@ -943,8 +942,8 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         handles.push(ProcessHandle {
             shared: &shared,
             config,
-            stdout_reader: PipeReader::new(&shared, config, false),
-            stderr_reader: PipeReader::new(&shared, config, true),
+            stdout_reader: PipeReader::new(&shared, config, Destination::Stdout),
+            stderr_reader: PipeReader::new(&shared, config, Destination::Stderr),
             process: None,
             finished: false,
             options: SpawnOptions {
@@ -954,7 +953,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                 cwd: config.cwd.clone(),
                 stream: true,
                 #[cfg(windows)]
-                inherits_all_handles: true,
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
         });

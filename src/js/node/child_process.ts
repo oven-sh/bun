@@ -16,6 +16,7 @@ var ObjectAssign = Object.assign;
 const ObjectKeys = Object.keys;
 var BufferConcat = Buffer.concat;
 var BufferIsEncoding = Buffer.isEncoding;
+const BufferPrototypeUtf8Slice = Buffer.prototype.utf8Slice;
 
 var kEmptyObject = ObjectCreate(null);
 let signals;
@@ -681,6 +682,10 @@ function spawnSync(file, args, options?): SpawnSyncResult {
 
   return result;
 }
+const moduleToForkInExecutable: (path: string, cwd: string | undefined) => string | undefined = $bindgen(
+  "node_util_binding.bind.ts",
+  "moduleToForkInExecutable",
+);
 const etimedoutErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "etimedoutErrorCode");
 const enobufsErrorCode: () => number = $bindgen("node_util_binding.bind.ts", "enobufsErrorCode");
 
@@ -835,7 +840,19 @@ function fork(modulePath, args: string[] | Record<string, unknown> | null = [], 
     }
   }
 
-  args = [...execArgv, modulePath, ...(args as string[])];
+  const env = options.env || process.env;
+  const cwd = options.cwd != null ? getValidatedPath(options.cwd, "options.cwd") : undefined;
+  // With BUN_BE_BUN=1 an executable is `bun`, which takes the path of a file.
+  const ownModule =
+    typeof modulePath === "string" && options.execPath === process.execPath && !env.BUN_BE_BUN
+      ? moduleToForkInExecutable(modulePath, isUint8Array(cwd) ? BufferPrototypeUtf8Slice.$call(cwd) : cwd)
+      : undefined;
+  if (ownModule) {
+    args = ["--bun-fork=" + ownModule, ...(args as string[])];
+  } else {
+    if (ownModule === "") options.env = { ...env, BUN_BE_BUN: "1" };
+    args = [...execArgv, modulePath, ...(args as string[])];
+  }
 
   if (typeof options.stdio === "string") {
     options.stdio = stdioStringToArray(options.stdio, "ipc");

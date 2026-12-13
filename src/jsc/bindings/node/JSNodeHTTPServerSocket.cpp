@@ -3,7 +3,7 @@
 #include "AsyncContextFrame.h"
 #include "ZigGlobalObject.h"
 #include "DOMIsoSubspaces.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "helpers.h"
 #include "JSBuffer.h"
 #include <JavaScriptCore/TopExceptionScope.h>

@@ -454,7 +454,10 @@ pub fn do_patch_commit(
     match load_result {
         lockfile::LoadResult::NotFound => {
             Output::err_generic(
-                "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them.",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Cannot find lockfile. Install packages with `<cyan>bun install<r>` before patching them."
+                ),
                 (),
             );
             Global::crash();
@@ -737,7 +740,7 @@ fn diff_against_cache(old_folder: &[u8], new_folder: &[u8]) -> Option<Vec<u8>> {
         Err(e) => {
             Output::err(
                 e,
-                "failed to prepare <b>{s}<r> for the diff",
+                bun_core::pretty_str!(stderr, "failed to prepare <b>{s}<r> for the diff"),
                 (bstr::BStr::new(new_folder),),
             );
             return None;
@@ -828,7 +831,7 @@ impl HiddenFromDiff {
         // bun.lock does not record the hash, so the names come from the folder.
         let mut iter = sys::iterate_dir(self.folder.fd);
         while let Some(entry) = iter.next()? {
-            if entry.kind != sys::EntryKind::Directory
+            if entry.kind() != sys::EntryKind::Directory
                 && strings::has_prefix(entry.name.slice_u8(), crate::bun_hash_tag)
             {
                 let name = entry.name.as_zstr();
@@ -1236,7 +1239,11 @@ fn real_folder(
     let resolve = |path: &[u8]| match resolve_links(path) {
         Ok(real) => real,
         Err(e) => {
-            Output::err(e, "failed to resolve <b>{s}<r>", (bstr::BStr::new(folder),));
+            Output::err(
+                e,
+                bun_core::pretty_str!(stderr, "failed to resolve <b>{s}<r>"),
+                (bstr::BStr::new(folder),),
+            );
             Global::crash();
         }
     };
@@ -1427,7 +1434,7 @@ fn move_entries(from: &Dir, to: &Dir) -> sys::Result<()> {
         let Err(refused) = sys::renameat(from.fd, name, to.fd, name) else {
             continue;
         };
-        let kind = crate::prune::entry_kind(from, name.as_bytes(), entry.kind);
+        let kind = crate::prune::entry_kind(from, name.as_bytes(), entry.kind());
         if kind != sys::EntryKind::Directory {
             return Err(refused);
         }
@@ -1467,7 +1474,7 @@ fn link_entries(from: &[u8], to: &[u8], except: &[u8]) -> sys::Result<()> {
         if target.as_bytes() == except {
             continue;
         }
-        if entry.kind == sys::EntryKind::Directory && strings::starts_with_char(name, b'@') {
+        if entry.kind() == sys::EntryKind::Directory && strings::starts_with_char(name, b'@') {
             link_entries(target.as_bytes(), link.as_bytes(), except)?;
             continue;
         }

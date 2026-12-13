@@ -10,6 +10,7 @@
 //! `getDefaultReactImports`, `getNamedReactImports` and the two functions that add to them have one
 //! user, `hook-use-state`, which reads the imports itself.
 
+use crate::util_props::is_required_prop_type;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::{estree_parent, estree_span, normalize, sort};
@@ -119,34 +120,45 @@ impl<'a> Queue<'a> {
 
 // ───────────────────────────── what the stages store ─────────────────────────────
 
-/// `type` of a declared prop type.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PropTypeKind {
-    Shape,
-    Exact,
-    Object,
-    Union,
+/// `type` of a declared prop type, with its `children`.
+#[derive(Clone, Default)]
+pub(crate) enum PropTypeKind<'a> {
+    /// Neither is set.
+    #[default]
+    Any,
+    Shape(DeclaredPropTypes<'a>),
+    Exact(DeclaredPropTypes<'a>),
+    Object(DeclaredPropTypes<'a>),
+    Union(Vec<DeclaredPropType<'a>>),
 }
 
-/// `children` of a declared prop type.
-#[derive(Clone, Default)]
-pub(crate) enum Children<'a> {
+/// `isRequired` of a declared prop type.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Requirement {
     #[default]
-    None,
-    Named(DeclaredPropTypes<'a>),
-    Union(Vec<DeclaredPropType<'a>>),
+    Unspecified,
+    Required,
+    Optional,
+}
+
+impl Requirement {
+    pub(crate) fn of(prop_type: Expr<'_>) -> Requirement {
+        match is_required_prop_type(prop_type) {
+            true => Requirement::Required,
+            false => Requirement::Optional,
+        }
+    }
 }
 
 /// The result of `buildReactDeclarationTypes` and `DeclarePropTypesForTSTypeAnnotation`. The
 /// default is `{}`, which accepts everything.
 #[derive(Clone, Default)]
 pub(crate) struct DeclaredPropType<'a> {
-    pub(crate) kind: Option<PropTypeKind>,
-    pub(crate) children: Children<'a>,
+    pub(crate) kind: PropTypeKind<'a>,
     pub(crate) full_name: Option<Cow<'a, [u8]>>,
     pub(crate) name: Option<Cow<'a, [u8]>>,
     pub(crate) node: Option<Node<'a>>,
-    pub(crate) is_required: Option<bool>,
+    pub(crate) requirement: Requirement,
 }
 
 /// `declaredPropTypes`, or a shape's `children`. Upstream uses a plain JavaScript object. This only
@@ -236,27 +248,40 @@ impl<'a> DeclaredPropTypes<'a> {
     }
 }
 
+/// The syntax that reads a prop.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PropRead {
+    /// `props.a`, `props[1]`
+    Member,
+    /// `{ a } = props`, where `node.kind === "init"`
+    PatternKey,
+    /// The same with a number: `{ 1: a } = props`
+    NumericPatternKey,
+}
+
 /// An element of `usedPropTypes`.
 #[derive(Clone)]
 pub(crate) struct UsedPropType<'a> {
     pub(crate) name: &'a [u8],
-    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
-    pub(crate) is_number: bool,
     pub(crate) all_names: SmallVec<[&'a [u8]; 2]>,
     /// The range of `node`.
     pub(crate) at: Span,
-    /// `node.kind === "init"`
-    pub(crate) is_property: bool,
+    pub(crate) read_by: PropRead,
 }
 
 impl<'a> UsedPropType<'a> {
+    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
+    pub(crate) fn is_number(&self) -> bool {
+        self.read_by == PropRead::NumericPatternKey
+    }
+
     /// The key upstream's `usedPropTypesAreEquivalent` compares: `name` and `allNames.join("")`.
     fn equivalence(&self) -> (&'a [u8], bool, Cow<'a, [u8]>) {
         let all_names = match self.all_names.as_slice() {
             [only] => Cow::Borrowed(*only),
             all_names => Cow::Owned(all_names.concat()),
         };
-        (self.name, self.is_number, all_names)
+        (self.name, self.is_number(), all_names)
     }
 }
 
@@ -453,7 +478,7 @@ impl<'a> ComponentList<'a> {
                 continue;
             };
             let used = uncertain.used_prop_types.iter().flatten();
-            let mut new_used_props = used.filter(|it| !it.is_property).cloned();
+            let mut new_used_props = used.filter(|it| it.read_by == PropRead::Member).cloned();
             let (props_list, equivalents) = used_prop_types.entry(component).or_default();
             equivalents.merge_used_prop_types(props_list, &mut new_used_props);
         }

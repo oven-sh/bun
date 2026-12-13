@@ -13,7 +13,7 @@ use bun_uws::{self as uws, WebSocketUpgradeContext};
 use crate::server::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use crate::server::{NewServer, PendingRequest, RangeRequest};
 use crate::webcore::{
-    self as WebCore, AnyBlob, CookieMap, CookieMapRef, FetchHeaders, Request, Response,
+    self as WebCore, AnyBlob, CookieMapRef, FetchHeaders, Request, Response,
     blob::SizeType as BlobSizeType, body, readable_stream, request, response,
 };
 
@@ -47,11 +47,8 @@ const REQUEST_CONTEXT_POOL_CAPACITY: usize = if bun_alloc::heap_breakdown::ENABL
     2048
 };
 
-pub(crate) type RequestContextStackAllocator<const SSL: bool, const DBG: bool, const MUX: bool> =
-    bun_collections::hive_array::Fallback<
-        RequestContext<SSL, DBG, MUX>,
-        REQUEST_CONTEXT_POOL_CAPACITY,
-    >;
+pub(crate) type RequestContextStackAllocator<const SSL: bool, const MUX: bool> =
+    bun_collections::hive_array::Fallback<RequestContext<SSL, MUX>, REQUEST_CONTEXT_POOL_CAPACITY>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum UpgradeState {
@@ -97,20 +94,19 @@ impl<T: AnyRefCounted> AttachedResponse<T> {
 /// `align(16)`: `NativePromiseContext`'s deferred-deref task packs a 4-bit
 /// type tag into the low bits of a pointer to this.
 #[repr(align(16))]
-pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool> {
+pub(crate) struct RequestContext<const SSL_ENABLED: bool, const MUX: bool> {
     /// BACKREF to the `Server`, which outlives its requests. `None` once detached.
-    server: JsCell<Option<PendingRequest<bun_ptr::BackRef<NewServer<SSL_ENABLED, DEBUG_MODE>>>>>,
+    server: JsCell<Option<PendingRequest<bun_ptr::BackRef<NewServer<SSL_ENABLED>>>>>,
     pub(crate) resp: AttachedResponse<Self>,
     /// HTTP/1 only: HTTP/2 and HTTP/3 populate url/headers eagerly.
     req: Cell<Option<NonNull<uws::Request>>>,
     pub(crate) request_weakref: JsCell<request::WeakRef>,
     pub(crate) signal: JsCell<Option<jsc::PendingAbortSignal>>,
     pub method: Method,
-    /// Owned `+1` ref on a C++ `CookieMap` (taken in `set_cookies`, released
-    /// when the field is dropped/replaced — `CookieMapRef` handles the unref).
+    /// `request.cookies`, once the handler has read it.
     pub(crate) cookies: JsCell<Option<CookieMapRef>>,
 
-    pub(crate) flags: Flags<DEBUG_MODE>,
+    pub(crate) flags: Flags,
 
     pub(crate) upgrade_context: Cell<UpgradeState>,
 
@@ -173,9 +169,7 @@ pub(crate) struct RequestContext<const SSL_ENABLED: bool, const DEBUG_MODE: bool
     // TODO: support builtin compression
 }
 
-impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
-    RequestContext<SSL_ENABLED, DEBUG_MODE, MUX>
-{
+impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> {
     #[inline]
     pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
         let p = self.root.get();
@@ -212,6 +206,7 @@ use crate::node::types::PathLikeExt as _;
 use crate::server::{AnyRequestContext, FileResponseStream, HTTPStatusText, file_response_stream};
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::sink::ReadableSinkController;
+use crate::webcore::streams::ResponseEnd;
 use crate::webcore::{Blob, body as Body};
 use bun_core::Output;
 use bun_core::strings;
@@ -226,13 +221,13 @@ use std::io::Write as _;
 /// pointer as the first statement: the guard's ref keeps the pooled context
 /// alive for the whole frame even if the body drops the base ref, and the
 /// actual pool release happens here at drop.
-struct RequestContextRef<const SSL: bool, const DBG: bool, const MUX: bool> {
-    ctx: RefPtr<RequestContext<SSL, DBG, MUX>>,
+struct RequestContextRef<const SSL: bool, const MUX: bool> {
+    ctx: RefPtr<RequestContext<SSL, MUX>>,
 }
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> RequestContextRef<SSL, DBG, MUX> {
+impl<const SSL: bool, const MUX: bool> RequestContextRef<SSL, MUX> {
     #[inline]
-    fn pin(this: *mut RequestContext<SSL, DBG, MUX>) -> Self {
+    fn pin(this: *mut RequestContext<SSL, MUX>) -> Self {
         // SAFETY: `this` is a live context registered as the callback's
         // user-data; the base ref cannot be released before this returns.
         let ctx = unsafe { RefPtr::init_ref(this) };
@@ -241,12 +236,12 @@ impl<const SSL: bool, const DBG: bool, const MUX: bool> RequestContextRef<SSL, D
     }
 
     #[inline]
-    fn ctx(&self) -> &RequestContext<SSL, DBG, MUX> {
+    fn ctx(&self) -> &RequestContext<SSL, MUX> {
         &self.ctx
     }
 }
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for RequestContextRef<SSL, DBG, MUX> {
+impl<const SSL: bool, const MUX: bool> Drop for RequestContextRef<SSL, MUX> {
     #[inline]
     fn drop(&mut self) {
         self.ctx.pin_count.set(self.ctx.pin_count.get() - 1);
@@ -254,32 +249,30 @@ impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for RequestContextR
 }
 
 /// A handler's frame. A context that completes under it keeps its pool slot until this drops.
-pub(crate) struct Dispatch<const SSL: bool, const DBG: bool, const MUX: bool>(
-    bun_ptr::BackRef<RequestContext<SSL, DBG, MUX>>,
+pub(crate) struct Dispatch<const SSL: bool, const MUX: bool>(
+    bun_ptr::BackRef<RequestContext<SSL, MUX>>,
 );
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> Dispatch<SSL, DBG, MUX> {
-    pub(crate) fn new(ctx: &RequestContext<SSL, DBG, MUX>) -> Self {
+impl<const SSL: bool, const MUX: bool> Dispatch<SSL, MUX> {
+    pub(crate) fn new(ctx: &RequestContext<SSL, MUX>) -> Self {
         ctx.dispatch_count.update(|count| count + 1);
         Self(bun_ptr::BackRef::new(ctx))
     }
 
-    pub(crate) fn as_non_null(&self) -> NonNull<RequestContext<SSL, DBG, MUX>> {
+    pub(crate) fn as_non_null(&self) -> NonNull<RequestContext<SSL, MUX>> {
         self.0.into()
     }
 }
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> core::ops::Deref
-    for Dispatch<SSL, DBG, MUX>
-{
-    type Target = RequestContext<SSL, DBG, MUX>;
+impl<const SSL: bool, const MUX: bool> core::ops::Deref for Dispatch<SSL, MUX> {
+    type Target = RequestContext<SSL, MUX>;
 
     fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for Dispatch<SSL, DBG, MUX> {
+impl<const SSL: bool, const MUX: bool> Drop for Dispatch<SSL, MUX> {
     fn drop(&mut self) {
         self.dispatch_count.update(|count| count - 1);
         if self.flags.has_marked_complete() {
@@ -288,9 +281,7 @@ impl<const SSL: bool, const DBG: bool, const MUX: bool> Drop for Dispatch<SSL, D
     }
 }
 
-impl<const SSL: bool, const DBG: bool, const MUX: bool> AnyRefCounted
-    for RequestContext<SSL, DBG, MUX>
-{
+impl<const SSL: bool, const MUX: bool> AnyRefCounted for RequestContext<SSL, MUX> {
     unsafe fn rc_ref(this: *mut Self) {
         // SAFETY: caller contract.
         unsafe { (*this).ref_() }
@@ -308,7 +299,7 @@ impl<const SSL: bool, const DBG: bool, const MUX: bool> AnyRefCounted
 /// Reports an error that no `error()` handled. The server keeps running, so a
 /// Worker prints it like the main thread does. Its own handler ends the Worker.
 fn report_unhandled_error(vm: &jsc::VirtualMachine, global: &JSGlobalObject, value: JSValue) {
-    if vm.worker.get().is_some() {
+    if vm.worker_ref().is_some() {
         jsc::VirtualMachine::default_on_unhandled_rejection(vm, global, value);
     } else {
         (vm.on_unhandled_rejection.get())(vm, global, value);
@@ -397,19 +388,17 @@ macro_rules! ctx_log { ($($t:tt)*) => { bun_core::scoped_log!(RequestContext, $(
 macro_rules! stream_log { ($($t:tt)*) => { bun_core::scoped_log!(ReadableStream, $($t)*) }; }
 
 /// One instantiation's `Bun__HTTPRequestContext*__on*`, which C++'s `promiseHandlerID` knows by address.
-impl<const SSL: bool, const DBG: bool, const MUX: bool> RequestContext<SSL, DBG, MUX> {
-    const ON_RESOLVE: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).0;
-    const ON_REJECT: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).1;
-    const ON_RESOLVE_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).2;
-    const ON_REJECT_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, DBG, MUX).3;
+impl<const SSL: bool, const MUX: bool> RequestContext<SSL, MUX> {
+    const ON_RESOLVE: bun_jsc::JSHostFn = exported_host_fns(SSL, MUX).0;
+    const ON_REJECT: bun_jsc::JSHostFn = exported_host_fns(SSL, MUX).1;
+    const ON_RESOLVE_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, MUX).2;
+    const ON_REJECT_STREAM: bun_jsc::JSHostFn = exported_host_fns(SSL, MUX).3;
 }
 
-impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
-    RequestContext<SSL_ENABLED, DEBUG_MODE, MUX>
-{
+impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> {
     /// The lifetime is decoupled from `&self`: the server outlives calls that recycle this context.
     #[inline]
-    pub(crate) fn server<'r>(&self) -> &'r NewServer<SSL_ENABLED, DEBUG_MODE> {
+    pub(crate) fn server<'r>(&self) -> &'r NewServer<SSL_ENABLED> {
         // SAFETY: BACKREF — `server` is `Some(non-null)` after `init()` and
         // the pointee `NewServer` outlives this context.
         // `'r` may exceed `&self` because the server is not borrowed from
@@ -422,9 +411,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
     }
 
-    pub(crate) fn try_server(
-        &self,
-    ) -> Option<bun_ptr::BackRef<NewServer<SSL_ENABLED, DEBUG_MODE>>> {
+    pub(crate) fn try_server(&self) -> Option<bun_ptr::BackRef<NewServer<SSL_ENABLED>>> {
         self.server.get().as_deref().copied()
     }
 
@@ -533,10 +520,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         resp.on_aborted(Self::on_close, self.as_ctx_ptr());
     }
 
-    pub(crate) fn set_cookies(&self, cookie_map: Option<&CookieMap>) {
-        // `new_ref` takes a ref for storage. Replacing drops (and so unrefs)
-        // the old one.
-        drop(self.cookies.replace(cookie_map.map(CookieMapRef::new_ref)));
+    pub(crate) fn set_cookies(&self, cookie_map: CookieMapRef) {
+        drop(self.cookies.replace(Some(cookie_map)));
     }
 
     pub(crate) fn on_resolve(
@@ -896,11 +881,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
         let mut unhandled = value;
         if server_js.is_cell()
-            && let Some(on_error) = crate::server::server_js_cached!(
-                SSL_ENABLED,
-                DEBUG_MODE,
-                on_error_get_cached(server_js)
-            )
+            && let Some(on_error) =
+                crate::server::server_js_cached!(SSL_ENABLED, on_error_get_cached(server_js))
         {
             let result = on_error
                 .call(global, server_js, &[value])
@@ -1001,7 +983,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     fn render_missing_corked(&self) {
         let ctx = self;
         if let Some(resp) = ctx.resp.get() {
-            if !DEBUG_MODE {
+            if !ctx.flags.is_development() {
                 if !ctx.flags.has_written_status() {
                     resp.write_status(b"204 No Content");
                 }
@@ -1135,7 +1117,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     }
 
     /// `end_stream()` for a response the sink already ended
-    /// (`HTTPServerWritable::ended_response`), where `resp` must no longer be
+    /// (`ResponseEnd::Ended`), where `resp` must no longer be
     /// dereferenced. `markDone()` already did what `detach_response()` would.
     ///
     /// HTTP/1 arrives from the stream's resolve/reject reaction, by then
@@ -1147,7 +1129,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     /// `onAborted` before the context goes, or it fires on a freed pool slot.
     pub(crate) fn end_already_responded_stream(&self) {
         ctx_log!("endAlreadyRespondedStream");
-        // `resp` may be freed (see above); the sink resumed it at `ended_response = true`.
+        // `resp` may be freed (see above); the sink resumed it at `ResponseEnd::Ended`.
         self.flags.set_request_body_paused(false);
         if let Some((_, _base_ref)) = self.resp.take() {
             self.flags.set_is_waiting_for_request_body(false);
@@ -1268,18 +1250,20 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     /// The handler that received `resp` ends it, upgrades it or calls `to_async`.
     pub(crate) unsafe fn create(
         slot: HiveSlot<'_, Self, REQUEST_CONTEXT_POOL_CAPACITY>,
-        server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        server: &NewServer<SSL_ENABLED>,
         req: uws::AnyRequest<'_>,
         resp: uws::AnyResponse,
         method: Method,
-    ) -> Dispatch<SSL_ENABLED, DEBUG_MODE, MUX> {
+    ) -> Dispatch<SSL_ENABLED, MUX> {
         let range = RangeRequest::raw_from_request(&req);
         let if_range = RangeRequest::if_range_from_request(&req, range);
         let root = slot.addr().as_ptr();
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
+        let flags = Flags::default();
+        flags.set_is_development(server.development.is_development());
         // SAFETY: unchecked invariant of this type: code that ends, aborts or upgrades the response must clear the
-        // `resp` field. A sink that ends it with `end` or `try_end` sets `ended_response` instead. After `to_async`,
+        // `resp` field. A sink that ends it with `end` or `try_end` sets `ResponseEnd::Ended` instead. After `to_async`,
         // a close invokes the abort handler, or the call that disabled that handler also ends the response.
         let resp = unsafe { uws::StoredResponse::new(resp) };
         let this = slot.write(Self {
@@ -1296,7 +1280,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             request_weakref: JsCell::new(request::WeakRef::EMPTY),
             signal: JsCell::new(None),
             cookies: JsCell::new(None),
-            flags: Flags::<DEBUG_MODE>::default(),
+            flags,
             upgrade_context: Cell::new(UpgradeState::None),
             response_root: ResponseRoot::default(),
             ref_count: Cell::new(1),
@@ -1488,7 +1472,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         // The stream ref itself is errored and released by `end_request_streaming()` below.
         self.detach_request_body_producer();
 
-        // Releases the ref taken in `set_cookies` (via `CookieMapRef::drop`).
         drop(self.cookies.replace(None));
 
         if let Some(request) = self.request() {
@@ -1631,12 +1614,10 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let Some(headers) = self.response().and_then(|r| r.get_init_headers()) else {
             return false;
         };
-        let etag = headers
-            .fast_get(jsc::HTTPHeaderName::ETag)
-            .map(|v| v.to_utf8().into_owned());
+        let etag = headers.fast_get(jsc::HTTPHeaderName::ETag);
         let last_modified_ms = headers
             .fast_get(jsc::HTTPHeaderName::LastModified)
-            .and_then(|v| crate::jsc_hooks::parse_http_date(v.to_utf8().slice()));
+            .and_then(|v| crate::jsc_hooks::parse_http_date(v.slice()));
         RangeRequest::if_range_matches(if_range, etag.as_deref(), last_modified_ms)
     }
 
@@ -1666,11 +1647,11 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     fn render_range_not_satisfiable(&self, total: BlobSizeType) {
         let resp = self.resp.get().expect("infallible: resp bound");
         self.do_write_status(416);
-        if let Some(mut headers) = self
+        if let Some(headers) = self
             .response()
             .and_then(|response| response.swap_init_headers())
         {
-            self.do_write_headers(&mut headers);
+            self.do_write_headers(&headers);
         }
         let mut buffer = [0u8; RangeRequest::CONTENT_RANGE_BUF];
         resp.write_header(
@@ -1708,9 +1689,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             fd,
             opened,
             file_type,
-            pollable,
-            is_regular,
-            size: stat_size,
+            regular_size,
         } = match BodyFile::open(&file.pathlike, global_this) {
             Ok(opened) => opened,
             Err((js_err, errno)) => {
@@ -1724,13 +1703,13 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             _ => unreachable!(),
         };
 
-        self.flags.set_needs_content_length(is_regular);
+        self.flags.set_needs_content_length(regular_size.is_some());
         let mut sendfile = SendfileContext {
             remain: blob_offset + original_size,
             offset: blob_offset,
             total: 0,
         };
-        if is_regular {
+        if let Some(stat_size) = regular_size {
             sendfile.offset = sendfile.offset.min(stat_size);
             sendfile.remain = sendfile
                 .remain
@@ -1763,10 +1742,11 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             false
         };
         let is_whole_file = blob_offset == 0
-            && (original_size == crate::webcore::blob::MAX_SIZE || original_size == stat_size);
+            && (original_size == crate::webcore::blob::MAX_SIZE
+                || Some(original_size) == regular_size);
         // RFC 9110 §14.2: Range is only defined for GET (HEAD mirrors GET's headers).
         let method_allows_range = self.method == Method::GET || self.method == Method::HEAD;
-        if is_regular
+        if let Some(stat_size) = regular_size
             && method_allows_range
             && !user_handles_range
             && is_whole_file
@@ -1794,9 +1774,9 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         resp.run_corked_with_type(Self::render_metadata, self);
 
         let sendfile = self.sendfile.get();
-        if (is_regular && sendfile.remain == 0) || !self.method.has_body() {
+        if (regular_size.is_some() && sendfile.remain == 0) || !self.method.has_body() {
             drop(opened);
-            if !is_regular {
+            if regular_size.is_none() {
                 // A pipe or a device has no length to report.
                 return self.end_head_without_length();
             }
@@ -1809,7 +1789,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
         // A closed HTTP/1 socket takes no handler, so `FileResponseStream` would not hear of the close.
         if !MUX && resp.is_closed() {
-            if is_regular {
+            if regular_size.is_some() {
                 let _base_ref = self.detach_response();
                 self.end_request_streaming_and_drain();
             }
@@ -1837,13 +1817,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             resp: unsafe { uws::StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type,
-            pollable,
             offset: sendfile.offset as u64,
-            length: if is_regular {
-                Some(sendfile.remain as u64)
-            } else {
-                None
-            },
+            length: regular_size.map(|_| sendfile.remain as u64),
             owner: file_response_stream::StreamOwner::Ctx {
                 ctx: self.as_ctx_ptr().cast::<c_void>(),
                 on_complete: Self::on_file_stream_complete,
@@ -1942,7 +1917,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
     }
 
-    fn do_render_stream(pair: &StreamPair<'_, SSL_ENABLED, DEBUG_MODE, MUX>) {
+    fn do_render_stream(pair: &StreamPair<'_, SSL_ENABLED, MUX>) {
         ctx_log!("doRenderStream");
         let this: &Self = pair.this;
         let stream = &pair.stream;
@@ -2101,8 +2076,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                         stream_log!("promise Rejected");
                         // Consuming the rejection here is what keeps it out of
                         // the unhandledRejection reporter, so surface it here.
-                        // DEBUG_MODE already reports it in handle_reject_stream.
-                        if !DEBUG_MODE
+                        // In development, handle_reject_stream already reports it.
+                        if !this.flags.is_development()
                             && let Some(server) = this.try_server()
                             && !err.is_empty_or_undefined_or_null()
                         {
@@ -2174,7 +2149,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     pub(crate) fn to_async(&self, req: Option<&uws::Request>, request_object: &Request) {
         ctx_log!("toAsync");
         self.to_async_without_abort_handler(req, request_object);
-        if DEBUG_MODE {
+        if self.flags.is_development() {
             self.pathname.set(request_object.url.get().clone());
         }
         self.set_abort_handler();
@@ -2267,7 +2242,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             || self.server().terminated()
     }
 
-    fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, DEBUG_MODE, MUX>) {
+    fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, MUX>) {
         let this = pair.this;
         let response = &pair.response;
         if this.resp.get().is_none() {
@@ -2308,7 +2283,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 // first respect the headers
                 if !MUX
                     && headers
-                        .fast_get(jsc::HTTPHeaderName::TransferEncoding)
+                        .fast_get_string(jsc::HTTPHeaderName::TransferEncoding)
                         .is_some()
                 {
                     this.render_metadata();
@@ -2317,13 +2292,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                     return;
                 }
                 if let Some(content_length) = headers.fast_get(jsc::HTTPHeaderName::ContentLength) {
-                    // Parse before renderMetadata(), which derefs the FetchHeaders and frees the borrowed StringImpl.
-                    let content_length_str = content_length.to_utf8();
-                    let len = HTTP::parse_content_length_strict(content_length_str.slice());
-                    drop(content_length_str);
-
                     // A value that is not a length is not forwarded.
-                    if let Some(len) = len {
+                    if let Some(len) = HTTP::parse_content_length_strict(content_length.slice()) {
                         this.render_metadata();
                         resp.write_header_int(b"content-length", len);
                         this.end_without_body(this.should_close_connection());
@@ -2387,11 +2357,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
     /// Drops the callback's result as for any aborted request; `set_abort_handler` delivers the missed close.
     #[cold]
-    fn on_connection_closed_during_dispatch(
-        &self,
-        this: &NewServer<SSL_ENABLED, DEBUG_MODE>,
-        result: JSValue,
-    ) {
+    fn on_connection_closed_during_dispatch(&self, this: &NewServer<SSL_ENABLED>, result: JSValue) {
         ctx_log!("connection closed during dispatch");
         self.discard_handler_result(this.global_this(), result);
         self.set_abort_handler();
@@ -2399,8 +2365,8 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
     /// Ends `dispatch` with what the handler returned. `Some`: the request goes on asynchronously.
     pub(crate) fn respond(
-        dispatch: Dispatch<SSL_ENABLED, DEBUG_MODE, MUX>,
-        server: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        dispatch: Dispatch<SSL_ENABLED, MUX>,
+        server: &NewServer<SSL_ENABLED>,
         request_value: JSValue,
         response_value: JSValue,
     ) -> Option<bun_ptr::BackRef<Self>> {
@@ -2435,7 +2401,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
     // drain in the middle of the handler.
     fn on_response(
         &self,
-        this: &NewServer<SSL_ENABLED, DEBUG_MODE>,
+        this: &NewServer<SSL_ENABLED>,
         request_value: JSValue,
         response_value: JSValue,
     ) {
@@ -2600,7 +2566,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             let aborted = self.flags.aborted() || sink.is_aborted();
             self.flags.set_aborted(aborted);
             wrote_anything = sink.wrote > 0;
-            ended_response = sink.ended_response;
+            ended_response = sink.response_end == ResponseEnd::Ended;
             if ended_response {
                 // `resp` may be freed; the sink already resumed it. Clear these
                 // before `detach()` below re-enters JS so any drain callback /
@@ -2681,7 +2647,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         if let Some(owned_sink) = self.sink.take() {
             // SAFETY: the pump has settled, so nothing else borrows the sink.
             let sink = unsafe { &mut *owned_sink.as_ptr() };
-            ended_response = sink.ended_response;
+            ended_response = sink.response_end == ResponseEnd::Ended;
             if ended_response {
                 // `resp` may be freed; the sink already resumed it. Clear before JS below.
                 self.flags.set_request_body_paused(false);
@@ -2716,7 +2682,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         }
 
         // Production mode keeps this asynchronous JS path quiet.
-        if DEBUG_MODE && self.report_committed_body_error(err, !ended_response) {
+        if self.flags.is_development() && self.report_committed_body_error(err, !ended_response) {
             return;
         }
         // HTTP/1 only: the sink already fully ended the response, so `resp`
@@ -2738,7 +2704,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             return false;
         }
         let server = self.server();
-        if !DEBUG_MODE || !resp_writable || server.dev_server().is_none() {
+        if !self.flags.is_development() || !resp_writable || server.dev_server().is_none() {
             server.vm().run_error_handler(err, None);
             return false;
         }
@@ -3196,8 +3162,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                 .then(|| {
                     let s = response
                         .get_init_headers()?
-                        .fast_get(jsc::HTTPHeaderName::ContentLength)?
-                        .to_utf8();
+                        .fast_get(jsc::HTTPHeaderName::ContentLength)?;
                     HTTP::parse_content_length_strict(s.slice())
                 })
                 .flatten();
@@ -3298,7 +3263,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         true
     }
 
-    fn ensure_pathname(&self) -> PathnameFormatter<'_, SSL_ENABLED, DEBUG_MODE, MUX> {
+    fn ensure_pathname(&self) -> PathnameFormatter<'_, SSL_ENABLED, MUX> {
         PathnameFormatter { ctx: self }
     }
 
@@ -3321,14 +3286,14 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         let vm = server.vm();
         // A missing or unreadable `Bun.file()` isn't an unhandled error, so it gets no dev error page and leaves the exit code alone.
         if matches!(status, 403 | 404) {
-            if DEBUG_MODE {
+            if server.development.is_development() {
                 vm.run_error_handler(value, None);
             }
             self.render_production_error(status);
             vm.log.reset();
             return;
         }
-        if DEBUG_MODE {
+        if server.development.is_development() {
             let mut exception_list: jsc::ExceptionList = Vec::new();
             let prev_exception_list = vm.on_unhandled_rejection_exception_list.get();
             vm.on_unhandled_rejection_exception_list
@@ -3493,7 +3458,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             get_content_type(response.get_init_headers(), blob);
         let mut has_content_disposition = false;
         let mut has_content_range = false;
-        if let Some(mut headers_) = response.swap_init_headers() {
+        if let Some(headers_) = response.swap_init_headers() {
             has_content_disposition = headers_.fast_has(jsc::HTTPHeaderName::ContentDisposition);
             has_content_range = headers_.fast_has(jsc::HTTPHeaderName::ContentRange);
             // For .slice()-driven ranges, only promote to 206 if the user
@@ -3505,7 +3470,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
             }
 
             self.do_write_status(status);
-            self.do_write_headers(&mut headers_);
+            self.do_write_headers(&headers_);
         } else if needs_content_range {
             status = 206;
             self.do_write_status(status);
@@ -3524,7 +3489,6 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
                     .vm()
                     .run_error_handler(global_this.take_exception(err), None);
             }
-            // `cookies` drops here, releasing the ref taken in `set_cookies`.
         }
         let blob = self.blob.get();
 
@@ -3614,7 +3578,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         crate::server::write_status(resp, status);
     }
 
-    fn do_write_headers(&self, headers: &mut FetchHeaders) {
+    fn do_write_headers(&self, headers: &FetchHeaders) {
         ctx_log!("writeHeaders");
         if let Some(resp) = self.resp.get() {
             headers.to_uws_response(resp);
@@ -3833,13 +3797,13 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
 
     /// `resp` for everything outside the end/abort paths (`server.requestIP()`,
     /// `server.timeout()`, request-body resume): `None` once a streaming sink
-    /// has set `ended_response`, after which `resp` may point at a freed
+    /// has set `ResponseEnd::Ended`, after which `resp` may point at a freed
     /// `us_socket_t` (see `end_already_responded_stream`; the sink resumed it).
     #[inline]
     fn live_resp(&self) -> Option<uws::AnyResponse<'_>> {
         if let Some(sink) = self.sink.get() {
             // SAFETY: `sink` is owned by this context and freed in `handle_resolve_stream`/`deinit`.
-            if unsafe { (*sink.as_ptr()).ended_response } {
+            if unsafe { (*sink.as_ptr()).response_end } == ResponseEnd::Ended {
                 return None;
             }
         }
@@ -3983,7 +3947,7 @@ impl<const SSL_ENABLED: bool, const DEBUG_MODE: bool, const MUX: bool>
         Some(uws::SocketAddress {
             ip: info.ip().to_vec().into_boxed_slice(),
             port: info.port,
-            is_ipv6: info.is_ipv6,
+            family: info.family,
         })
     }
 
@@ -4010,7 +3974,6 @@ const MUX_REQUEST_BODY_HIGH_WATER_MARK: usize = 256 * 1024;
 /// `RequestContext.bind.ts` has one set of reactions for each instantiation.
 const fn exported_host_fns(
     ssl: bool,
-    debug: bool,
     mux: bool,
 ) -> (
     bun_jsc::JSHostFn,
@@ -4019,54 +3982,30 @@ const fn exported_host_fns(
     bun_jsc::JSHostFn,
 ) {
     use crate::generated_bindgen::request_context::*;
-    match (ssl, debug, mux) {
-        (false, false, false) => (
+    match (ssl, mux) {
+        (false, false) => (
             Bun__HTTPRequestContext__onResolve,
             Bun__HTTPRequestContext__onReject,
             Bun__HTTPRequestContext__onResolveStream,
             Bun__HTTPRequestContext__onRejectStream,
         ),
-        (true, false, false) => (
+        (true, false) => (
             Bun__HTTPRequestContextTLS__onResolve,
             Bun__HTTPRequestContextTLS__onReject,
             Bun__HTTPRequestContextTLS__onResolveStream,
             Bun__HTTPRequestContextTLS__onRejectStream,
         ),
-        (false, true, false) => (
-            Bun__HTTPRequestContextDebug__onResolve,
-            Bun__HTTPRequestContextDebug__onReject,
-            Bun__HTTPRequestContextDebug__onResolveStream,
-            Bun__HTTPRequestContextDebug__onRejectStream,
-        ),
-        (true, true, false) => (
-            Bun__HTTPRequestContextDebugTLS__onResolve,
-            Bun__HTTPRequestContextDebugTLS__onReject,
-            Bun__HTTPRequestContextDebugTLS__onResolveStream,
-            Bun__HTTPRequestContextDebugTLS__onRejectStream,
-        ),
-        (false, false, true) => (
+        (false, true) => (
             Bun__HTTPRequestContextMux__onResolve,
             Bun__HTTPRequestContextMux__onReject,
             Bun__HTTPRequestContextMux__onResolveStream,
             Bun__HTTPRequestContextMux__onRejectStream,
         ),
-        (true, false, true) => (
+        (true, true) => (
             Bun__HTTPRequestContextMuxTLS__onResolve,
             Bun__HTTPRequestContextMuxTLS__onReject,
             Bun__HTTPRequestContextMuxTLS__onResolveStream,
             Bun__HTTPRequestContextMuxTLS__onRejectStream,
-        ),
-        (false, true, true) => (
-            Bun__HTTPRequestContextDebugMux__onResolve,
-            Bun__HTTPRequestContextDebugMux__onReject,
-            Bun__HTTPRequestContextDebugMux__onResolveStream,
-            Bun__HTTPRequestContextDebugMux__onRejectStream,
-        ),
-        (true, true, true) => (
-            Bun__HTTPRequestContextDebugMuxTLS__onResolve,
-            Bun__HTTPRequestContextDebugMuxTLS__onReject,
-            Bun__HTTPRequestContextDebugMuxTLS__onResolveStream,
-            Bun__HTTPRequestContextDebugMuxTLS__onRejectStream,
         ),
     }
 }
@@ -4117,9 +4056,8 @@ struct BodyFile {
     /// `None` if `fd` is the caller's.
     opened: Option<bun_sys::File>,
     file_type: bun_io::FileType,
-    pollable: bool,
-    is_regular: bool,
-    size: BlobSizeType,
+    /// The size, if it is a regular file.
+    regular_size: Option<BlobSizeType>,
 }
 
 impl BodyFile {
@@ -4166,42 +4104,39 @@ impl BodyFile {
             sys.message = BunString::static_("Cannot stream a directory as a response body");
             return Err((sys.to_error_instance(global_this), Some(bun_sys::E::EISDIR)));
         }
-        let (file_type, pollable) = if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
-            (bun_io::FileType::Pipe, true)
+        let file_type = if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
+            bun_io::FileType::Pipe
         } else if bun_sys::S::ISSOCK(mode) {
-            (bun_io::FileType::Socket, true)
+            bun_io::FileType::Socket
         } else {
-            (bun_io::FileType::File, false)
+            bun_io::FileType::File
         };
 
         Ok(Self {
             fd,
             opened,
             file_type,
-            pollable,
-            is_regular: bun_sys::S::ISREG(mode),
-            size: BlobSizeType::try_from(stat.st_size.max(0)).unwrap(),
+            regular_size: bun_sys::S::ISREG(mode)
+                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
         })
     }
 }
 
-struct StreamPair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
-    pub this: &'a RequestContext<SSL, DBG, MUX>,
+struct StreamPair<'a, const SSL: bool, const MUX: bool> {
+    pub this: &'a RequestContext<SSL, MUX>,
     pub stream: WebCore::ReadableStream,
 }
 
-struct HeaderResponsePair<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
-    pub this: &'a RequestContext<SSL, DBG, MUX>,
+struct HeaderResponsePair<'a, const SSL: bool, const MUX: bool> {
+    pub this: &'a RequestContext<SSL, MUX>,
     pub(crate) response: WrapperGuard<'a, Response>,
 }
 
-struct PathnameFormatter<'a, const SSL: bool, const DBG: bool, const MUX: bool> {
-    ctx: &'a RequestContext<SSL, DBG, MUX>,
+struct PathnameFormatter<'a, const SSL: bool, const MUX: bool> {
+    ctx: &'a RequestContext<SSL, MUX>,
 }
 
-impl<'a, const SSL: bool, const DBG: bool, const MUX: bool> core::fmt::Display
-    for PathnameFormatter<'a, SSL, DBG, MUX>
-{
+impl<'a, const SSL: bool, const MUX: bool> core::fmt::Display for PathnameFormatter<'a, SSL, MUX> {
     fn fmt(&self, writer: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let this = self.ctx;
 
@@ -4260,12 +4195,13 @@ bitflags::bitflags! {
         const REQUEST_BODY_BUFFER_ALL     = 1 << 17;
         /// The body outgrew `maxRequestBodySize`, so its reads reject with that error.
         const REQUEST_BODY_REFUSED        = 1 << 18;
+        const IS_DEVELOPMENT              = 1 << 19;
     }
 }
 
 #[repr(transparent)]
 #[derive(Default)]
-pub(crate) struct Flags<const DEBUG_MODE: bool>(Cell<FlagsBits>);
+pub(crate) struct Flags(Cell<FlagsBits>);
 
 macro_rules! flag_accessor {
     ($get:ident, $set:ident, $bit:ident) => {
@@ -4282,7 +4218,7 @@ macro_rules! flag_accessor {
     };
 }
 
-impl<const DEBUG_MODE: bool> Flags<DEBUG_MODE> {
+impl Flags {
     flag_accessor!(
         has_marked_complete,
         set_has_marked_complete,
@@ -4342,18 +4278,12 @@ impl<const DEBUG_MODE: bool> Flags<DEBUG_MODE> {
         REQUEST_BODY_REFUSED
     );
 
-    #[inline]
-    pub(crate) fn is_web_browser_navigation(&self) -> bool {
-        DEBUG_MODE && self.0.get().contains(FlagsBits::IS_WEB_BROWSER_NAVIGATION)
-    }
-    #[inline]
-    pub(crate) fn set_is_web_browser_navigation(&self, v: bool) {
-        if DEBUG_MODE {
-            let mut bits = self.0.get();
-            bits.set(FlagsBits::IS_WEB_BROWSER_NAVIGATION, v);
-            self.0.set(bits);
-        }
-    }
+    flag_accessor!(
+        is_web_browser_navigation,
+        set_is_web_browser_navigation,
+        IS_WEB_BROWSER_NAVIGATION
+    );
+    flag_accessor!(is_development, set_is_development, IS_DEVELOPMENT);
 
     #[inline]
     pub(crate) fn has_finalized(&self) -> bool {
@@ -4378,10 +4308,9 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
 
     let content_type: MimeType = 'brk: {
         if let Some(headers_) = headers {
+            needs_content_type = !headers_.fast_has(jsc::HTTPHeaderName::ContentType);
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
-                needs_content_type = false;
-
-                break 'brk MimeType::init(content.to_utf8().slice());
+                break 'brk MimeType::init(content.slice());
             }
         }
 

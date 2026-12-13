@@ -12,7 +12,7 @@ use crate::module_list::{
 use crate::modules::{Candidates, ModuleGraph, ModuleKind, ModuleRef, SiteAnswer};
 use bun_ast::{ImportKind, Loader, Target};
 use bun_core::strings;
-use bun_resolve_builtins::{Alias, Cfg};
+use bun_resolve_builtins::{Alias, Cfg, Provider};
 use bun_sema::atom::{Atom, Interner};
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
 use bun_sema::program::{FileId, Files};
@@ -170,7 +170,7 @@ fn find_files_of_expected_names(
         for name in &names_of_file {
             unexplained.remove(name);
         }
-        if !module.is_lib && !is_host_path(module.file_name()) {
+        if !module.is_lib() && !is_host_path(module.file_name()) {
             found.push((file, text.len() as u64, !names_of_file.is_empty()));
         }
     }
@@ -271,7 +271,7 @@ impl Collector<'_, '_> {
         let mut names: Vec<Vec<u8>> = exports
             .map(|export| self.atoms.bytes(export.name).to_vec())
             .collect();
-        names.shared_sort_unstable();
+        names.shared_sort_by(|a, b| strings::order_utf16(a, b));
         names.dedup();
         names
     }
@@ -314,7 +314,7 @@ impl Collector<'_, '_> {
             return;
         }
         for request in self.graph.requests(file) {
-            let kind = match request.kind {
+            let kind = match request.kind() {
                 ModuleRequestKind::Import => ImportKind::Stmt,
                 ModuleRequestKind::Require => ImportKind::Require,
             };
@@ -330,7 +330,11 @@ impl Collector<'_, '_> {
     fn builtin_path(&self, specifier: &[u8]) -> Vec<u8> {
         let alias = Alias::get(specifier, Target::Bun, self.aliases);
         match specifier.strip_prefix(b"node:") {
-            Some(bare) if !alias.is_some_and(|alias| alias.node_only_prefix) => bare.to_vec(),
+            Some(bare)
+                if !alias.is_some_and(|alias| alias.provider == Provider::NodeWithPrefixOnly) =>
+            {
+                bare.to_vec()
+            }
             _ => specifier.to_vec(),
         }
     }

@@ -94,6 +94,19 @@ test.concurrent.each<[string, Record<string, string>, string[]]>([
       "u.ts(3,14): error TS2322: Type 'K' is not assignable to type 'string'.",
     ],
   ],
+  [
+    "the default beside a function that is exported as the default",
+    {
+      "a.d.ts": "declare namespace f {\n  const p: 1;\n}\nexport = f;\nexport default function g(): void;\n",
+      "r.ts": 'export { default as Im } from "./a";\n',
+      "u.ts":
+        'import D from "./a";\nimport { Im } from "./r";\nexport const s: string = D.p;\nexport const t: string = Im.p;\n',
+    },
+    [
+      "u.ts(3,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+      "u.ts(4,14): error TS2322: Type 'number' is not assignable to type 'string'.",
+    ],
+  ],
 ])("%s", async (_, files, errors) => {
   using dir = tempDir("check-export-equals", { ...files, "tsconfig.json": JSON.stringify({ compilerOptions }) });
   for (const threads of [1, 2, 8]) {

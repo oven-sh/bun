@@ -118,12 +118,17 @@ impl PackageManagerCommand {
         // use [foo] for multiple arguments or flags for foo.
         // use <bar> to emphasize 'bar'
 
-        let intro_text = r"
+        let intro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Usage<r>: <b><green>bun pm<r> <cyan>[flags]<r> <blue>[\<command\>]<r>
 
   Run package manager utilities.
-";
-        let outro_text = r"
+"
+        );
+        let outro_text = bun_core::pretty_str!(
+            stdout,
+            r"
 <b>Commands:<r>
 
   <b><green>bun pm<r> <blue>scan<r>                 scan all packages in lockfile for security vulnerabilities
@@ -184,13 +189,10 @@ impl PackageManagerCommand {
   <b><green>bun pm<r> <blue>default-trusted<r>      print the default trusted dependencies list
 
 Learn more about these at <magenta>https://bun.com/docs/cli/pm<r>.
-";
+"
+        );
 
-        #[allow(clippy::disallowed_methods)]
-        // help-text consts contain <tag> markup that must be tag-walked
-        Output::pretty(format_args!("{}", intro_text));
-        #[allow(clippy::disallowed_methods)]
-        Output::pretty(format_args!("{}", outro_text));
+        Output::print(format_args!("{intro_text}{outro_text}"));
         Output::flush();
     }
 }
@@ -329,13 +331,19 @@ pub(crate) enum HeldAbout {
 pub(crate) struct ManifestFailure {
     /// The messages to log, stored as errors.
     pub(crate) msgs: Vec<bun_ast::Msg>,
-    /// The registry answered 404, so it has no package of this name.
-    pub(crate) is_missing: bool,
-    /// True if no attempt got a response about the package. `fail_update_requests` reads this.
-    pub(crate) is_unanswered: bool,
-    /// An optional dependency that needs the manifest only logs a warning.
-    pub(crate) spares_optional: bool,
+    pub(crate) cause: FailureCause,
     pub(crate) reported: FailureReport,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailureCause {
+    /// The registry answered 404, so it has no package of this name.
+    Missing,
+    /// No attempt got a response about the package. `fail_update_requests` reads this.
+    Unanswered,
+    /// The only cause that is an error for an optional dependency too.
+    Unparsable,
+    Other,
 }
 
 impl ManifestFailure {
@@ -353,9 +361,7 @@ impl Default for ManifestFailure {
     fn default() -> Self {
         ManifestFailure {
             msgs: Vec::new(),
-            is_missing: false,
-            is_unanswered: false,
-            spares_optional: true,
+            cause: FailureCause::Other,
             reported: FailureReport::NotYet,
         }
     }
@@ -552,11 +558,8 @@ pub struct PackageManager {
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
-    // The HTTP thread takes the requests of both batches in their boxes.
-    #[expect(clippy::vec_box)]
-    pub(crate) network_tarball_batch: Vec<Box<http::AsyncHTTP<'static>>>,
-    #[expect(clippy::vec_box)]
-    pub(crate) network_resolve_batch: Vec<Box<http::AsyncHTTP<'static>>>,
+    pub(crate) network_tarball_batch: Vec<http::ReadyRequest>,
+    pub(crate) network_resolve_batch: Vec<http::ReadyRequest>,
     pub(crate) network_task_fifo: NetworkQueue,
     pub(crate) retry_queue: crate::retry_timer::RetryQueue,
     /// Joins `task_batch` in `flush_dependency_queue`.
@@ -857,19 +860,63 @@ pub struct CatalogUpdateInfo {
     pub new_version_literal: Option<Box<[u8]>>,
 }
 
-pub struct UpdateTargetWorkspace {
-    pub is_root: bool,
-    pub name_hash: PackageNameHash,
-    pub name: Box<[u8]>,
+pub enum UpdateTargetWorkspace {
+    Root,
+    Member {
+        name_hash: PackageNameHash,
+        name: Box<[u8]>,
+    },
 }
 
 impl UpdateTargetWorkspace {
-    /// Root is unique, so `is_root` alone identifies it; members match by hash then name.
-    pub fn matches(&self, is_root: bool, name_hash: PackageNameHash, name: &[u8]) -> bool {
-        if self.is_root || is_root {
-            return self.is_root && is_root;
+    pub fn matches(&self, importer: Importer<'_>) -> bool {
+        match (self, importer) {
+            (Self::Root, Importer::Root) => true,
+            (Self::Root, Importer::Member { .. }) | (Self::Member { .. }, Importer::Root) => false,
+            (
+                Self::Member { name_hash, name },
+                Importer::Member {
+                    name_hash: other_hash,
+                    name: other,
+                },
+            ) => *name_hash == other_hash && &**name == other,
         }
-        self.name_hash == name_hash && &*self.name == name
+    }
+}
+
+/// A borrowed [`UpdateTargetWorkspace`].
+#[derive(Clone, Copy)]
+pub enum Importer<'a> {
+    Root,
+    Member {
+        name_hash: PackageNameHash,
+        name: &'a [u8],
+    },
+}
+
+impl<'a> Importer<'a> {
+    pub(crate) fn new(
+        tag: crate::resolution::Tag,
+        name_hash: PackageNameHash,
+        name: &'a [u8],
+    ) -> Self {
+        if tag == crate::resolution::Tag::Root {
+            Importer::Root
+        } else {
+            Importer::Member { name_hash, name }
+        }
+    }
+}
+
+impl From<Importer<'_>> for UpdateTargetWorkspace {
+    fn from(importer: Importer<'_>) -> Self {
+        match importer {
+            Importer::Root => Self::Root,
+            Importer::Member { name_hash, name } => Self::Member {
+                name_hash,
+                name: Box::from(name),
+            },
+        }
     }
 }
 
@@ -1018,15 +1065,8 @@ impl PackageManager {
         Ok(())
     }
 
-    pub fn http_proxy(&self, url: &URL<'_>) -> Option<URL<'static>> {
-        // `env_mut()` yields an unbounded `&'a Loader` (process-lifetime
-        // singleton), so the returned `URL<'_>` borrows for `'static`.
-        self.env_mut().get_http_proxy_for(url)
-    }
-
-    /// The proxy settings in the environment. They are passed along with `http_proxy` so that a
-    /// redirect uses the proxy that applies to its own URL.
-    pub(crate) fn proxy_settings(&self) -> Option<Box<http::ProxySettings>> {
+    /// The proxy settings in the environment.
+    pub(crate) fn proxy_settings(&self) -> Option<http::ProxySettings<'static>> {
         http::ProxySettings::from_env(self.env())
     }
 
@@ -1052,14 +1092,12 @@ impl PackageManager {
         headers_buf: &'a [u8],
         body: &'a [u8],
     ) -> Box<http::AsyncHTTP<'a>> {
-        let http_proxy = self.http_proxy(&url);
         let mut req = http::AsyncHTTP::init_sync(
             method,
             url,
             headers,
             headers_buf,
             body,
-            http_proxy,
             self.proxy_settings(),
             http::FetchRedirect::Follow,
         );
@@ -2808,7 +2846,7 @@ fn parse_runtime_root(
             json,
             &mut (),
             bun_install::Features {
-                is_main: true,
+                kind: bun_install::PackageKind::Main,
                 dev_dependencies: true,
                 optional_dependencies: true,
                 workspaces: true,

@@ -94,17 +94,13 @@ impl PmPkgCommand {
     }
 
     fn print_help() {
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup that must be tag-walked
-        Output::prettyln(format_args!(
-            "{}",
-            const_format::concatcp!(
-                "<r><b>bun pm pkg<r> <d>v",
-                Global::package_json_version_with_sha,
-                "<r>"
-            )
-        ));
-        const HELP_TEXT: &str = r#"  Manage data in package.json
+        bun_core::prettyln!(
+            "<r><b>bun pm pkg<r> <d>v{}<r>",
+            Global::package_json_version_with_sha
+        );
+        let help = bun_core::pretty_str!(
+            stdout,
+            r#"  Manage data in package.json
 
 <b>Subcommands<r>:
   <cyan>get<r> <blue>[key ...]<r>          Get values from package.json
@@ -126,10 +122,9 @@ impl PmPkgCommand {
   <d>$<r> <b><green>bun pm pkg<r> <cyan>fix<r>
 
 <b>More info<r>: <magenta>https://bun.com/docs/cli/pm#pkg<r>
-"#;
-        #[allow(clippy::disallowed_methods)]
-        // help-text const contains <tag> markup and literal JSON braces
-        Output::pretty(format_args!("{}", HELP_TEXT));
+"#
+        );
+        Output::print(format_args!("{help}"));
         Output::flush();
     }
 
@@ -247,7 +242,10 @@ impl PmPkgCommand {
     ) -> Result<(), Error> {
         if args.is_empty() {
             Output::err_generic(
-                "<blue>bun pm pkg set<r> expects a key=value pair of args",
+                bun_core::pretty_str!(
+                    stderr,
+                    "<blue>bun pm pkg set<r> expects a key=value pair of args"
+                ),
                 (),
             );
             Global::exit(1);
@@ -294,7 +292,10 @@ impl PmPkgCommand {
         cwd: &[u8],
     ) -> Result<(), Error> {
         if args.is_empty() {
-            Output::err_generic("<blue>bun pm pkg <b>delete<r> expects key args", ());
+            Output::err_generic(
+                bun_core::pretty_str!(stderr, "<blue>bun pm pkg <b>delete<r> expects key args"),
+                (),
+            );
             Global::exit(1);
         }
 
@@ -603,7 +604,7 @@ impl PmPkgCommand {
                     .find(|msg| msg.kind == bun_ast::Kind::Err)
                     .map_or(b"Syntax Error", |msg| &msg.data.text);
                 Output::err_generic(
-                    "Invalid JSON value for <b>\"{s}\"<r>: {s}",
+                    bun_core::pretty_str!(stderr, "Invalid JSON value for <b>\"{s}\"<r>: {s}"),
                     (bstr::BStr::new(key), bstr::BStr::new(reason)),
                 );
                 bun_core::note!(

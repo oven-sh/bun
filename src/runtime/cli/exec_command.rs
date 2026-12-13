@@ -33,7 +33,11 @@ impl ExecCommand {
         let cwd: &[u8] = match bun_sys::getcwd(&mut *buf) {
             Ok(n) => &buf[..n],
             Err(e) => {
-                Output::err(e, "failed to run script <b>{}<r>", (BStr::new(&script),));
+                Output::err(
+                    e,
+                    bun_core::pretty_str!(stderr, "failed to run script <b>{}<r>"),
+                    (BStr::new(&script),),
+                );
                 Global::exit(1);
             }
         };
@@ -51,7 +55,7 @@ impl ExecCommand {
                 Err(err) => {
                     Output::err(
                         err,
-                        "failed to run script <b>{}<r>",
+                        bun_core::pretty_str!(stderr, "failed to run script <b>{}<r>"),
                         (BStr::new(script_path),),
                     );
                     Global::exit(1);

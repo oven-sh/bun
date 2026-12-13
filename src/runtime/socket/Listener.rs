@@ -16,6 +16,7 @@ use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult};
 use bun_ptr::RefPtr;
 use bun_sys::{self, Fd};
 use bun_uws as uws;
+use bun_uws::TlsRole;
 use bun_uws_sys as uws_sys;
 
 use crate::api::SSLContextCache::SSLContextCache;
@@ -110,6 +111,14 @@ pub(crate) enum ListenerType {
     None,
 }
 
+/// The socket that node:net has already made for its dial.
+#[derive(Clone, Copy)]
+pub(crate) enum PreviousSocket<'a> {
+    Tcp(&'a RefPtr<TCPSocket>),
+    Tls(&'a RefPtr<TLSSocket>),
+    None,
+}
+
 impl Listener {
     pub(crate) fn get_data<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         log!("getData()");
@@ -132,7 +141,7 @@ fn prebuilt_ssl_ctx(
     global: &JSGlobalObject,
     opts: JSValue,
     config: &mut SocketConfig,
-    is_server: bool,
+    role: TlsRole,
 ) -> JsResult<Option<boring_sys::OwnedSslCtx>> {
     let Some(tls_js) = opts.get_truthy(global, "tls")? else {
         return Ok(None);
@@ -141,7 +150,7 @@ fn prebuilt_ssl_ctx(
         return Ok(None);
     };
     // The context is served as it is: its trust store would not be the `ca` written next to `requestCert`.
-    if is_server
+    if role == TlsRole::Server
         && config.ssl.as_ref().is_some_and(|ssl| ssl.request_cert != 0)
         && !crate::socket::server_ctx_requests_cert(Some(&ctx))
     {
@@ -155,7 +164,7 @@ fn prebuilt_ssl_ctx(
             .throw());
     }
     if config.ssl.is_none() {
-        config.ssl = Some(vm.tls_config(Default::default(), is_server));
+        config.ssl = Some(vm.tls_config(Default::default(), role));
     }
     Ok(Some(ctx))
 }
@@ -187,7 +196,7 @@ impl Listener {
             reject_unauthorized: crate::socket::resolve_reject_unauthorized(
                 vm,
                 config.ssl.as_ref(),
-                true,
+                TlsRole::Server,
             ),
             pause_on_connect: config.pause_on_connect,
             default_timeout: config.default_timeout,
@@ -256,7 +265,8 @@ impl Listener {
                 ));
             }
         }
-        let prebuilt_ctx = prebuilt_ssl_ctx(vm, cx.global(), opts, &mut socket_config, true)?;
+        let prebuilt_ctx =
+            prebuilt_ssl_ctx(vm, cx.global(), opts, &mut socket_config, TlsRole::Server)?;
         let ssl_enabled = socket_config.ssl.is_some();
         let socket_flags = socket_config.socket_flags();
         let allow_half_open = socket_config.allow_half_open;
@@ -702,14 +712,13 @@ impl Listener {
     }
 
     pub(crate) fn connect(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
-        Self::connect_inner(&cx.js_thread(), None, None, options.to_js())
+        Self::connect_inner(&cx.js_thread(), PreviousSocket::None, options.to_js())
     }
 
     /// `Bun.connect`, and node:net's dial (which hands in the socket it already made).
     pub(crate) fn connect_inner(
         cx: &bun_jsc::JsThread<'_>,
-        prev_maybe_tcp: Option<&RefPtr<TCPSocket>>,
-        prev_maybe_tls: Option<&RefPtr<TLSSocket>>,
+        previous: PreviousSocket<'_>,
         opts: JSValue,
     ) -> JsResult<JSValue> {
         // What script of a disposed `Bun.ModuleGraph` opens is closed at once and reports nothing.
@@ -732,7 +741,8 @@ impl Listener {
         let handlers = Rc::clone(&socket_config.handlers);
 
         let port = socket_config.port;
-        let mut owned_ssl_ctx = prebuilt_ssl_ctx(vm, cx.global(), opts, &mut socket_config, false)?;
+        let mut owned_ssl_ctx =
+            prebuilt_ssl_ctx(vm, cx.global(), opts, &mut socket_config, TlsRole::Client)?;
         // Without a SecureContext, the context is built from the config, for a socket and for a named pipe alike.
         if owned_ssl_ctx.is_none()
             && let Some(ssl_cfg) = socket_config.ssl.as_ref()
@@ -781,7 +791,10 @@ impl Listener {
         if ssl_enabled {
             connect_finish::<true>(
                 cx,
-                prev_maybe_tls,
+                match previous {
+                    PreviousSocket::Tls(socket) => Some(socket),
+                    PreviousSocket::Tcp(_) | PreviousSocket::None => None,
+                },
                 handlers,
                 connection,
                 local_binding,
@@ -797,7 +810,10 @@ impl Listener {
         } else {
             connect_finish::<false>(
                 cx,
-                prev_maybe_tcp,
+                match previous {
+                    PreviousSocket::Tcp(socket) => Some(socket),
+                    PreviousSocket::Tls(_) | PreviousSocket::None => None,
+                },
                 handlers,
                 connection,
                 local_binding,
@@ -918,7 +934,7 @@ fn connect_finish<const IS_SSL: bool>(
         default_data,
     );
     socket_ref.reset_client_tls_flags(
-        IS_SSL && crate::socket::resolve_reject_unauthorized(vm, ssl.as_deref(), false),
+        IS_SSL && crate::socket::resolve_reject_unauthorized(vm, ssl.as_deref(), TlsRole::Client),
     );
     socket_ref.update_flags(|f| {
         f.set(SocketFlags::ENDS_ON_PEER_FIN, !allow_half_open);
@@ -966,7 +982,6 @@ fn tls_listen_socket<'a>(listener: &TLSListener<'a>) -> Option<&'a uws_sys::List
             _ => None,
         },
         TLSListener::Https(server) => server.listener(),
-        TLSListener::DebugHttps(server) => server.listener(),
         TLSListener::Ignored(_) => None,
     }
 }

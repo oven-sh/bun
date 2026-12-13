@@ -107,7 +107,7 @@ pub(crate) fn normalize(path: &[u8], bytes: &[u8], options: Options) -> Option<N
                 let source = bun_ast::Source::init_path_string(path, bytes);
                 let mut ast = parse_js(&arena, &source, loader, options)?;
                 let symbols = take_symbols(&mut ast);
-                relayout(&arena, &mut ast, options.relayout);
+                relayout(&arena, &mut ast, options.relayout)?;
                 print_js(&arena, &ast, symbols, &source, options)
             };
             printed.map(|printed| printed.decode(bytes))
@@ -213,7 +213,7 @@ fn print_pair(
     let renaming = Renaming {
         names: Arena::new(),
         all_names,
-        prints_apart,
+        otherwise,
         as_written: Cell::new(None),
     };
     let decode = |printed: Option<(Printed, Option<Printed>)>, source: &[u8]| {
@@ -231,7 +231,7 @@ fn print_pair(
                     options[0],
                     !all_names,
                     |o| {
-                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?);
+                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?).unzip();
                         send_symbols.send(n).ok()?;
                         o
                     },
@@ -282,9 +282,9 @@ fn print_pair(
                     options[0],
                     !all_names,
                     |o| {
-                        let (o, n) = renaming.symbols_for(o, n.take()?);
-                        symbols_n = n;
-                        o
+                        let (o, n) = renaming.symbols_for(o, n.take()?)?;
+                        symbols_n = Some(n);
+                        Some(o)
                     },
                 );
                 symbols_n.or_else(|| renaming.not_renamed(n?))
@@ -313,7 +313,7 @@ fn print_pair(
             old: apart(o.map(|it| it.0), old),
             new: apart(n.map(|it| it.0), new),
         },
-        // The printer gave up after the symbols were renamed.
+        // Too deep to lay out or print, after the symbols were renamed.
         _ => one_by_one(),
     }
 }
@@ -322,7 +322,7 @@ fn print_pair(
 struct Renaming {
     names: Arena,
     all_names: bool,
-    prints_apart: bool,
+    otherwise: Otherwise,
     as_written: Cell<Option<Vec<Vec<u8>>>>,
 }
 
@@ -332,24 +332,24 @@ type SymbolsToPrint<'a> = (Symbols<'a>, bool);
 
 impl Renaming {
     fn not_renamed<'a>(&self, side: Locals<'a>) -> Option<SymbolsToPrint<'a>> {
-        self.prints_apart.then_some((side.symbols, false))
+        match self.otherwise {
+            Otherwise::PrintApart => Some((side.symbols, false)),
+            Otherwise::GiveUp => None,
+        }
     }
 
     fn symbols_for<'r: 'o + 'n, 'o, 'n>(
         &'r self,
         old: Locals<'o>,
         new: Locals<'n>,
-    ) -> (Option<SymbolsToPrint<'o>>, Option<SymbolsToPrint<'n>>) {
+    ) -> Option<(SymbolsToPrint<'o>, SymbolsToPrint<'n>)> {
         if old.nesting.max(new.nesting) > MAX_NESTING {
-            return (self.not_renamed(old), self.not_renamed(new));
+            return self.not_renamed(old).zip(self.not_renamed(new));
         }
         let mut namer = Namer::new(&self.names, old, new, self.all_names);
         namer.plan(Some(0), Some(0), 0);
         self.as_written.set(Some(namer.taken));
-        (
-            Some((namer.old.symbols, true)),
-            Some((namer.new.symbols, true)),
-        )
+        Some(((namer.old.symbols, true), (namer.new.symbols, true)))
     }
 }
 
@@ -378,10 +378,10 @@ fn print_with<'a>(
     symbols_for: impl FnOnce(Locals<'a>) -> Option<SymbolsToPrint<'a>>,
 ) -> Option<(Printed, Option<Printed>)> {
     let mut ast = parse_js(arena, source, loader, options)?;
-    let locals = Locals::take_from(&mut ast);
+    let locals = Locals::take_from(&mut ast)?;
     let as_parsed = also_apart.then(|| locals.symbols.iter().map(copy_symbol).collect());
     let (symbols, renamed) = symbols_for(locals)?;
-    relayout(arena, &mut ast, options.relayout);
+    relayout(arena, &mut ast, options.relayout)?;
     let printed = print_js(arena, &ast, symbols, source, options)?;
     let apart = (as_parsed.filter(|_| renamed))
         .and_then(|it| print_js(arena, &ast, it, source, options.without_source_map()));
@@ -638,12 +638,17 @@ fn print_js<'a>(
         mangled_props: None,
         ..Default::default()
     };
-    let print_ast = if options.source_map {
-        bun_js_printer::print_ast::<false, true>
-    } else {
-        bun_js_printer::print_ast::<false, false>
-    };
-    print_ast(&mut printer, arena, ast, symbols, source, print_opts).ok()?;
+    bun_js_printer::print_ast(
+        &mut printer,
+        arena,
+        ast,
+        symbols,
+        source,
+        print_opts,
+        false,
+        options.source_map,
+    )
+    .ok()?;
     Some(Printed {
         text: printer.ctx.buffer.list,
         map: chunk.into_inner(),
@@ -757,21 +762,21 @@ struct Locals<'a> {
 }
 
 impl<'a> Locals<'a> {
-    fn take_from(ast: &mut bun_ast::Ast<'a>) -> Self {
+    fn take_from(ast: &mut bun_ast::Ast<'a>) -> Option<Self> {
         let (scopes, members, nesting) = flatten(&ast.module_scope);
         let exports = ast.named_exports.values().iter();
         let mut pinned: Vec<u32> = exports.map(|export| export.ref_.inner_index()).collect();
         if ast.module_scope.contains_direct_eval {
             pinned.extend((ast.module_scope.members.values()).map(|it| it.ref_.inner_index()));
         }
-        Locals {
+        Some(Locals {
             pinned,
-            profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len()),
+            profiles: super::pm_diff_profile::profiles(ast, ast.symbols.len())?,
             symbols: take_symbols(ast),
             scopes,
             members,
             nesting,
-        }
+        })
     }
 }
 

@@ -35,14 +35,14 @@ fn load_returns_file_contents() {
     let Loaded::Source {
         contents,
         loader,
-        is_from_plugin,
+        origin,
     } = load(&|| Some(Cow::Borrowed(b"let a".as_slice())))
     else {
         panic!("expected Loaded::Source");
     };
     assert_eq!(&*contents, b"let a");
     assert_eq!(loader, Loader::Ts);
-    assert!(!is_from_plugin);
+    assert_eq!(origin, SourceOrigin::File);
 }
 
 #[test]

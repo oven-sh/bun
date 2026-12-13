@@ -33,21 +33,25 @@ impl Rule for PreferNumberCoercion {
         if name.is_some_and(|it| !cx.state.contains(&it)) || call_expr.is_optional() {
             return;
         }
-        let Some(is_parse_int) = parse_target(call_expr.callee()) else {
+        let Some(target) = parse_target(call_expr.callee()) else {
             return;
         };
         let args = call_expr.args();
         let is_base_10 = |it: Expr| matches!(it.kind(), ExprKind::Number(value) if value == 10.0) && !it.is_parenthesized();
-        if args.len() != (if is_parse_int { 2 } else { 1 }) || is_parse_int && !args.get(1).is_some_and(is_base_10) {
+        let is_coercion = match target {
+            ParseTarget::ParseInt => args.len() == 2 && args.get(1).is_some_and(is_base_10),
+            ParseTarget::ParseFloat => args.len() == 1,
+        };
+        if !is_coercion {
             return;
         }
         let Some(first_argument) = args.first().filter(|it| it.tag() != ExprTag::Spread) else {
             return;
         };
         let first_argument_text = cx.slice(first_argument.outer_span());
-        let replacement_text = match is_parse_int {
-            true => concat(&[b"Math.trunc(Number(", first_argument_text, b"))"]),
-            false => concat(&[b"Number(", first_argument_text, b")"]),
+        let replacement_text = match target {
+            ParseTarget::ParseInt => concat(&[b"Math.trunc(Number(", first_argument_text, b"))"]),
+            ParseTarget::ParseFloat => concat(&[b"Number(", first_argument_text, b")"]),
         };
         cx.report(e, PREFER_NUMBER_COERCION)
             .data("replacement", replacement_text.clone())
@@ -55,9 +59,14 @@ impl Rule for PreferNumberCoercion {
     }
 }
 
-/// Returns `true` for a call of `parseInt` and `false` for `parseFloat`, either the global function
-/// or the global `Number`'s method.
-fn parse_target(callee: Expr) -> Option<bool> {
+#[derive(Copy, Clone)]
+enum ParseTarget {
+    ParseInt,
+    ParseFloat,
+}
+
+/// The function `callee` is, either the global one or the global `Number`'s method.
+fn parse_target(callee: Expr) -> Option<ParseTarget> {
     let (name, global) = match callee.kind() {
         ExprKind::Ident(name) => (name, callee),
         ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. } if !callee.is_chain_root() => {
@@ -65,10 +74,10 @@ fn parse_target(callee: Expr) -> Option<bool> {
         }
         _ => return None,
     };
-    let is_parse_int = match name.bytes() {
-        b"parseInt" => true,
-        b"parseFloat" => false,
+    let target = match name.bytes() {
+        b"parseInt" => ParseTarget::ParseInt,
+        b"parseFloat" => ParseTarget::ParseFloat,
         _ => return None,
     };
-    is_reference_to_global_variable(global).then_some(is_parse_int)
+    is_reference_to_global_variable(global).then_some(target)
 }

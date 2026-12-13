@@ -222,7 +222,7 @@ impl<'a> Expr<'a> {
                 type_args: List::ids(file, file.hir.list_at(type_args)),
             },
             hir::ExprKind::Jsx(jsx) => ExprKind::Jsx(Jsx::new(file, jsx, self)),
-            hir::ExprKind::ImportCall { args } => ExprKind::ImportCall {
+            hir::ExprKind::ImportCall { args, .. } => ExprKind::ImportCall {
                 args: List::ids(file, args),
             },
             hir::ExprKind::ImportMeta => ExprKind::ImportMeta,
@@ -250,8 +250,8 @@ impl<'a> Expr<'a> {
         if !file.is_jsx_attribute_string(self.id) {
             return ExprKind::String(value);
         }
-        let is_espree = file.language().parser == Parser::Espree;
-        ExprKind::String(match super::entities::unescape(value.bytes(), is_espree) {
+        let parser = file.language().parser;
+        ExprKind::String(match super::entities::unescape(value.bytes(), parser) {
             std::borrow::Cow::Borrowed(_) => value,
             std::borrow::Cow::Owned(decoded) => file.name(file.atoms.intern(&decoded)),
         })
@@ -282,8 +282,7 @@ impl<'a> Expr<'a> {
     /// The `value` of ESLint's `JSXText`: the source text, including all whitespace, with `&amp;` and the like decoded.
     /// `None` if it isn't [JSX text](Expr::is_jsx_text). espree replaces each `\r\n` with `\n`.
     pub fn jsx_text_value(self) -> Option<std::borrow::Cow<'a, [u8]>> {
-        let is_espree = self.file.language().parser == Parser::Espree;
-        (self.is_jsx_text()).then(|| jsx_text_value_of(self.text(), is_espree))
+        (self.is_jsx_text()).then(|| jsx_text_value_of(self.text(), self.file.language().parser))
     }
 
     /// True for the name in a JSX tag, or a part of it: the `a`, `a.b` and `a.b.c` of `<a.b.c>`. In ESLint that's a
@@ -703,7 +702,7 @@ impl<'a> Expr<'a> {
     #[inline]
     pub fn as_import_call(self) -> Option<List<'a, Expr<'a>>> {
         match self.try_raw()?.kind {
-            hir::ExprKind::ImportCall { args } => Some(List::ids(self.file, args)),
+            hir::ExprKind::ImportCall { args, .. } => Some(List::ids(self.file, args)),
             _ => None,
         }
     }
@@ -1144,18 +1143,10 @@ impl<'a> Expr<'a> {
 
     /// `"defer"` for `import.defer(..)`, `"source"` for `import.source(..)`.
     pub fn import_call_phase(self) -> Option<&'static str> {
-        let deferred = self.file.hir.deferred_import_calls;
-        if deferred.is_empty() {
-            return None;
+        match self.try_raw()?.kind {
+            hir::ExprKind::ImportCall { phase, .. } => phase_name(phase),
+            _ => None,
         }
-        let ExprKind::ImportCall { args } = self.kind() else {
-            return None;
-        };
-        let first = args.first()?;
-        let text = self.file.text();
-        let dot = skip_trivia(text, self.span().start + "import".len() as u32);
-        (deferred.iter().any(|it| it.0 == first.id))
-            .then(|| self.file.phase_at(skip_trivia(text, dot + 1)))
     }
 
     /// The comma operator's operands: `a`, `b` and `c` for `a, b, c`, which are the `expressions` of a single
@@ -1191,16 +1182,16 @@ impl<'a> File<'a> {
     }
 }
 
-impl File<'_> {
-    /// The HIR has a single flag for both import phases. The word at `pos` tells which one it is.
-    pub(super) fn phase_at(&self, pos: u32) -> &'static str {
-        let rest = self.hir.text.get(pos as usize..).unwrap_or_default();
-        match rest.get(..crate::tokens::token_len(rest)) {
-            Some(b"source") => "source",
-            _ => "defer",
-        }
+/// ESTree's `phase`.
+pub(super) fn phase_name(phase: hir::ImportPhase) -> Option<&'static str> {
+    match phase {
+        hir::ImportPhase::Evaluation => None,
+        hir::ImportPhase::Defer => Some("defer"),
+        hir::ImportPhase::Source => Some("source"),
     }
+}
 
+impl File<'_> {
     /// The HIR's number at index `at`.
     #[inline]
     fn number(&self, at: u32) -> f64 {
@@ -1706,10 +1697,10 @@ impl<'a> Jsx<'a> {
 }
 
 /// [`Expr::jsx_text_value`] for the given `source_text`.
-pub(crate) fn jsx_text_value_of(source_text: &[u8], is_espree: bool) -> std::borrow::Cow<'_, [u8]> {
+pub(crate) fn jsx_text_value_of(source_text: &[u8], parser: Parser) -> std::borrow::Cow<'_, [u8]> {
     use bun_core::strings;
-    if !is_espree || !strings::contains(source_text, b"\r\n") {
-        return super::entities::unescape(source_text, is_espree);
+    if parser != Parser::Espree || !strings::contains(source_text, b"\r\n") {
+        return super::entities::unescape(source_text, parser);
     }
     let mut normalized = Vec::with_capacity(source_text.len());
     for (at, line) in strings::split(source_text, b"\r\n").enumerate() {
@@ -1718,6 +1709,6 @@ pub(crate) fn jsx_text_value_of(source_text: &[u8], is_espree: bool) -> std::bor
         }
         normalized.extend_from_slice(line);
     }
-    let value = super::entities::unescape(&normalized, is_espree);
+    let value = super::entities::unescape(&normalized, parser);
     value.into_owned().into()
 }

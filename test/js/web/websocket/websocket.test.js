@@ -1027,9 +1027,8 @@ describe("WebSocket constructor rejects", () => {
 
 // The Zig-heap-allocated SSLConfig (holding duped cert/key/ca strings) used
 // to leak on every early-return path between parseSSLConfig and the point
-// where the Zig upgrade client takes ownership: throwing option getters
-// (JSWebSocket.cpp), invalid proxy, and any connect() validation failure
-// (WebSocket.cpp). Exercise both families of paths with a large `ca` payload
+// where the Zig upgrade client takes ownership: throwing option getters,
+// invalid proxy, and any connect() validation failure. Exercise both families of paths with a large `ca` payload
 // and assert RSS stays bounded.
 describe("WebSocket tls option does not leak SSLConfig on error paths", () => {
   const fixture = /* js */ `
@@ -1041,7 +1040,7 @@ describe("WebSocket tls option does not leak SSLConfig on error paths", () => {
 
     function hit() {
       // Path 1: getter on a later option throws after the SSLConfig has
-      // already been heap-allocated in constructJSWebSocket3.
+      // already been heap-allocated.
       try {
         new WebSocket("wss://127.0.0.1:1", {
           tls,

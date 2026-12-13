@@ -2,6 +2,7 @@
 //! version-tagged subdir store the post-transpile source + JSC bytecode; the
 //! stored source is byte-compared on load so stale caches recompile normally.
 
+use crate::resolved_source::ModuleSystem;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use bstr::ByteSlice;
@@ -43,7 +44,7 @@ struct CacheState {
 struct Entry {
     /// `path.text` of the module (absolute file path).
     filename: Box<[u8]>,
-    is_cjs: bool,
+    system: ModuleSystem,
     code_hash: [u8; HASH_SIZE],
     code_size: u32,
     /// Post-transpile text; `None` when the module never transpiled
@@ -148,8 +149,8 @@ fn errno_tail(e: &sys::Error) -> String {
 
 /// Human-readable module name for logs: plain path for CommonJS, `file://`
 /// URL for ESM — matching Node's output.
-fn display_name(filename: &[u8], is_cjs: bool) -> String {
-    if is_cjs {
+fn display_name(filename: &[u8], system: ModuleSystem) -> String {
+    if system == ModuleSystem::CommonJs {
         filename.as_bstr().to_string()
     } else if cfg!(windows) {
         let mut bytes = Vec::with_capacity(filename.len() + 8);
@@ -164,8 +165,11 @@ fn display_name(filename: &[u8], is_cjs: bool) -> String {
     }
 }
 
-fn type_name(is_cjs: bool) -> &'static str {
-    if is_cjs { "CommonJS" } else { "ESM" }
+fn type_name(system: ModuleSystem) -> &'static str {
+    match system {
+        ModuleSystem::CommonJs => "CommonJS",
+        ModuleSystem::Esm => "ESM",
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -180,8 +184,8 @@ fn sha256(bytes: &[u8]) -> [u8; HASH_SIZE] {
 
 /// First 8 digest bytes of `SHA256(type byte || filename)`: the in-memory map
 /// key and the on-disk entry name (16 hex chars).
-fn cache_key(filename: &[u8], is_cjs: bool) -> u64 {
-    let type_byte: [u8; 1] = [is_cjs as u8];
+fn cache_key(filename: &[u8], system: ModuleSystem) -> u64 {
+    let type_byte: [u8; 1] = [(system == ModuleSystem::CommonJs) as u8];
     let mut ctx = core::mem::MaybeUninit::<boring::SHA256_CTX>::uninit();
     let mut out = [0u8; HASH_SIZE];
     boring::SHA256_Init(&mut ctx);
@@ -203,7 +207,7 @@ fn hex(digest: &[u8; HASH_SIZE]) -> String {
 /// Portable mode keys on the path relative to the cache dir (Node parity).
 /// Falls back to absolute keys when no relative form exists (e.g. different
 /// Windows drives, where `relative` returns `to` unchanged — Node parity).
-fn key_for(state: &CacheState, filename: &[u8], is_cjs: bool) -> u64 {
+fn key_for(state: &CacheState, filename: &[u8], system: ModuleSystem) -> u64 {
     if state.portable {
         let rel: &[u8] = &bun_paths::Path::relative(&state.dir, filename);
         if !rel.is_empty() && !bun_paths::is_absolute(rel) {
@@ -212,10 +216,10 @@ fn key_for(state: &CacheState, filename: &[u8], is_cjs: bool) -> u64 {
                 rel.as_bstr(),
                 state.dir.as_bstr()
             );
-            return cache_key(rel, is_cjs);
+            return cache_key(rel, system);
         }
     }
-    cache_key(filename, is_cjs)
+    cache_key(filename, system)
 }
 
 /// `v<bun version>-<arch>-<revision>-<uid>`, mirroring Node's
@@ -243,10 +247,11 @@ fn version_tag() -> String {
 // Enable / init
 // ──────────────────────────────────────────────────────────────────────────
 
-pub struct EnableResult {
-    pub status: i32,
-    pub directory: Option<Vec<u8>>,
-    pub message: Option<String>,
+pub enum EnableResult {
+    Failed { message: String },
+    Enabled { directory: Vec<u8> },
+    AlreadyEnabled { directory: Option<Vec<u8>> },
+    Disabled,
 }
 
 #[inline]
@@ -309,18 +314,12 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult {
-            status: STATUS_DISABLED,
-            directory: None,
-            message: Some("Disabled by NODE_DISABLE_COMPILE_CACHE".to_string()),
-        };
+        return EnableResult::Disabled;
     }
 
     if is_enabled() {
-        return EnableResult {
-            status: STATUS_ALREADY_ENABLED,
+        return EnableResult::AlreadyEnabled {
             directory: get_dir(),
-            message: None,
         };
     }
 
@@ -364,10 +363,8 @@ fn platform_tmp_dir() -> &'static [u8] {
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let tag = version_tag();
-    let path_too_long = || EnableResult {
-        status: STATUS_FAILED,
-        directory: None,
-        message: Some("Cannot create cache directory: path too long".to_string()),
+    let path_too_long = || EnableResult::Failed {
+        message: "Cannot create cache directory: path too long".to_string(),
     };
 
     // Resolve `dir` to an absolute path against the process cwd.
@@ -379,13 +376,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         let cwd_len = match sys::getcwd(&mut cwd_buf[..]) {
             Ok(n) => n,
             Err(e) => {
-                return EnableResult {
-                    status: STATUS_FAILED,
-                    directory: None,
-                    message: Some(format!(
-                        "Cannot resolve cache directory: {}",
-                        errno_name(&e)
-                    )),
+                return EnableResult::Failed {
+                    message: format!("Cannot resolve cache directory: {}", errno_name(&e)),
                 };
             }
         };
@@ -423,10 +415,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 tagged.as_bstr(),
                 errname
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(format!("Cannot create cache directory: {errname}")),
+            return EnableResult::Failed {
+                message: format!("Cannot create cache directory: {errname}"),
             };
         }
     };
@@ -440,13 +430,10 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
                 tagged.as_bstr()
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(
+            return EnableResult::Failed {
+                message:
                     "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
                         .to_string(),
-                ),
             };
         }
     }
@@ -461,10 +448,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         if let Some(existing) = state.as_ref() {
             // Lost an enable race (env init on another thread vs the API):
             // keep the installed cache — replacing it would drop live blobs.
-            return EnableResult {
-                status: STATUS_ALREADY_ENABLED,
+            return EnableResult::AlreadyEnabled {
                 directory: Some(existing.dir.to_vec()),
-                message: None,
             };
         }
         if portable {
@@ -484,11 +469,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         ENABLED.store(2, Ordering::Relaxed);
     }
 
-    EnableResult {
-        status: STATUS_ENABLED,
-        directory: Some(directory),
-        message: None,
-    }
+    EnableResult::Enabled { directory }
 }
 
 /// The version-tagged cache directory (`module.getCompileCacheDir()`), or
@@ -510,7 +491,7 @@ pub fn get_dir() -> Option<Vec<u8>> {
 /// transpile text). The pointer stays valid for the process (entry map owns it).
 pub fn fetch(
     filename: &[u8],
-    is_cjs: bool,
+    system: ModuleSystem,
     code: &[u8],
 ) -> Option<crate::resolved_source::Bytecode> {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
@@ -523,7 +504,7 @@ pub fn fetch(
 
     let mut guard = STATE.lock();
     let state = guard.as_mut()?;
-    let key = key_for(state, filename, is_cjs);
+    let key = key_for(state, filename, system);
 
     if let Some(entry) = state.entries.get(&key) {
         if entry.code_hash == code_hash && entry.code_size == code_size {
@@ -537,7 +518,7 @@ pub fn fetch(
 
     let mut entry = Entry {
         filename: filename.into(),
-        is_cjs,
+        system,
         code_hash,
         code_size,
         code: None,
@@ -550,8 +531,8 @@ pub fn fetch(
     let result = if entry.blob.is_some() {
         cclog!(
             "[compile cache] code cache for {} {} was accepted, keeping the in-memory entry\n",
-            type_name(is_cjs),
-            display_name(filename, is_cjs)
+            type_name(system),
+            display_name(filename, system)
         );
         entry
             .blob
@@ -560,8 +541,8 @@ pub fn fetch(
     } else {
         cclog!(
             "[compile cache] code cache for {} {} was not initialized, initializing the in-memory entry\n",
-            type_name(is_cjs),
-            display_name(filename, is_cjs)
+            type_name(system),
+            display_name(filename, system)
         );
         entry.code = Some(code.into());
         None
@@ -578,19 +559,19 @@ pub fn fetch(
 /// Parse-failure hook: mirrors Node registering an entry before compilation.
 /// The entry stays "not initialized" so exit-time persist logs the skip line
 /// (and the cache directory exists with zero entries — Node parity).
-pub fn note_parse_failure(filename: &[u8], is_cjs: bool) {
+pub fn note_parse_failure(filename: &[u8], system: ModuleSystem) {
     if !is_enabled() || filename.is_empty() || !bun_paths::is_absolute(filename) {
         return;
     }
     let mut guard = STATE.lock();
     let Some(state) = guard.as_mut() else { return };
-    let key = key_for(state, filename, is_cjs);
+    let key = key_for(state, filename, system);
     if state.entries.contains_key(&key) {
         return;
     }
     let mut entry = Entry {
         filename: filename.into(),
-        is_cjs,
+        system,
         code_hash: [0u8; HASH_SIZE],
         code_size: 0,
         code: None,
@@ -626,8 +607,8 @@ fn read_cache_file(state: &CacheState, key: u64, entry: &mut Entry, code: Option
             state.dir.as_bstr(),
             SEP as char,
             core::str::from_utf8(&basename).expect("hex"),
-            type_name(entry.is_cjs),
-            display_name(&entry.filename, entry.is_cjs)
+            type_name(entry.system),
+            display_name(&entry.filename, entry.system)
         );
     }
     // Emits `line` + lazily-built `tail` once the outcome is known.
@@ -867,13 +848,12 @@ fn generate_bytecode(format: Format, code: &[u8], url: &[u8]) -> Option<Box<[u8]
 
 /// One unit of persist work, snapshotted out of `STATE` so bytecode generation runs with the lock
 /// dropped. `code` is moved out (concurrent `fetch` sees `code: None` and skips). Keys hash
-/// `(is_cjs, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
+/// `(system, filename)` — not content — so Phase 3 re-checks `code_hash` before touching the entry.
 struct PersistJob {
     key: u64,
-    format: Format,
     code: Box<[u8]>,
     filename: Box<[u8]>,
-    is_cjs: bool,
+    system: ModuleSystem,
     code_size: u32,
     code_hash: [u8; HASH_SIZE],
 }
@@ -884,9 +864,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
     let mut jobs = Vec::new();
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
     for (&key, entry) in state.entries.iter_mut() {
-        let tname = type_name(entry.is_cjs);
+        let tname = type_name(entry.system);
         let name = if logging {
-            display_name(&entry.filename, entry.is_cjs)
+            display_name(&entry.filename, entry.system)
         } else {
             String::new()
         };
@@ -909,14 +889,9 @@ fn collect_persist_jobs(state: &mut CacheState) -> Vec<PersistJob> {
         };
         jobs.push(PersistJob {
             key,
-            format: if entry.is_cjs {
-                Format::Cjs
-            } else {
-                Format::Esm
-            },
             code,
             filename: entry.filename.clone(),
-            is_cjs: entry.is_cjs,
+            system: entry.system,
             code_size: entry.code_size,
             code_hash: entry.code_hash,
         });
@@ -933,9 +908,9 @@ fn write_persist_job_locked(
     blob: &[u8],
 ) -> Result<(), ()> {
     let logging = LOG_ENABLED.load(Ordering::Relaxed);
-    let tname = type_name(job.is_cjs);
+    let tname = type_name(job.system);
     let name = if logging {
-        display_name(&job.filename, job.is_cjs)
+        display_name(&job.filename, job.system)
     } else {
         String::new()
     };
@@ -1035,12 +1010,12 @@ fn persist_pass() {
     // Phase 2: generate bytecode, unlocked.
     let mut generated: Vec<(PersistJob, Option<Box<[u8]>>)> = Vec::with_capacity(jobs.len());
     for job in jobs {
-        let blob = generate_bytecode(job.format, &job.code, &job.filename);
+        let blob = generate_bytecode(job.system.into(), &job.code, &job.filename);
         if blob.is_none() {
             cclog!(
                 "[compile cache] generating cache for {} {} failed, skipping\n",
-                type_name(job.is_cjs),
-                display_name(&job.filename, job.is_cjs)
+                type_name(job.system),
+                display_name(&job.filename, job.system)
             );
         }
         generated.push((job, blob));
@@ -1143,13 +1118,28 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
             Some(portable != 0)
         },
     );
-    if let Some(directory) = result.directory {
-        out_directory.write(BunString::clone_utf8(&directory));
+    match result {
+        EnableResult::Failed { message } => {
+            out_message.write(BunString::clone_utf8(message.as_bytes()));
+            STATUS_FAILED
+        }
+        EnableResult::Enabled { directory } => {
+            out_directory.write(BunString::clone_utf8(&directory));
+            STATUS_ENABLED
+        }
+        EnableResult::AlreadyEnabled { directory } => {
+            if let Some(directory) = directory {
+                out_directory.write(BunString::clone_utf8(&directory));
+            }
+            STATUS_ALREADY_ENABLED
+        }
+        EnableResult::Disabled => {
+            out_message.write(BunString::clone_utf8(
+                b"Disabled by NODE_DISABLE_COMPILE_CACHE",
+            ));
+            STATUS_DISABLED
+        }
     }
-    if let Some(message) = result.message {
-        out_message.write(BunString::clone_utf8(message.as_bytes()));
-    }
-    result.status
 }
 
 /// The C++ caller `transferToJS()`s the result.

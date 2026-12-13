@@ -2045,10 +2045,7 @@ impl<'a> Repl<'a> {
                 .collect(),
         );
 
-        if bun_js_printer::print_ast::<
-            /* ASCII_ONLY */ true,
-            /* GENERATE_SOURCE_MAP */ false,
-        >(
+        if bun_js_printer::print_ast(
             &mut buffer_printer,
             arena,
             &ast,
@@ -2058,6 +2055,8 @@ impl<'a> Repl<'a> {
                 mangled_props: None,
                 ..Default::default()
             },
+            /* is_bun_platform */ true,
+            /* generate_source_map */ false,
         )
         .is_err()
         {

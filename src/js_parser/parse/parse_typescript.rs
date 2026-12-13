@@ -4,7 +4,9 @@ use bun_collections::VecExt;
 use crate::Error;
 use crate::lexer::{self as js_lexer, T};
 use crate::p::P;
-use crate::parser::{FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope};
+use crate::parser::{
+    Export, FnOrArrowDataParse, ParseStatementOptions, Ref, StatementScope, TypeArgumentsIn,
+};
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::expr::EFlags;
 use bun_ast::flags;
@@ -31,7 +33,7 @@ fn clone_ts_member_data(d: &TSNamespaceMemberData) -> TSNamespaceMemberData {
     }
 }
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parse_type_script_decorators(
         &mut self,
     ) -> Result<&'a mut [ExprNodeIndex], Error> {
@@ -193,7 +195,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 _ => {
                     // "@x<y>" / "@x.y<z>"
                     if Self::IS_TYPESCRIPT_ENABLED
-                        && p.skip_type_script_type_arguments::<false, false>()?
+                        && p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?
                     {
                         continue;
                     }
@@ -219,7 +221,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         // Generate the namespace object
         // Arena-owned `StoreRef<TSNamespaceScope>`.
         let mut ts_namespace: js_ast::StoreRef<js_ast::TSNamespaceScope> =
-            p.get_or_create_exported_namespace_members(name_text, opts.is_export, false);
+            p.get_or_create_exported_namespace_members(name_text, opts.is_export(), false);
         let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
             ts_namespace.exported_members;
         let ns_member_data = TSNamespaceMemberData::Namespace(exported_members);
@@ -253,7 +255,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             p.lexer.next()?;
 
             let mut _opts = ParseStatementOptions {
-                is_export: true,
+                export: Export::Named,
                 scope: StatementScope::Namespace,
                 is_typescript_declare: opts.is_typescript_declare,
                 ..ParseStatementOptions::default()
@@ -469,7 +471,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 name,
                 arg: arg_ref,
                 stmts: bun_ast::StoreSlice::new_mut(stmts_slice),
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
             },
             loc,
         ))
@@ -563,7 +565,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             S::Local {
                 kind,
                 decls,
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
                 origin: S::LocalOrigin::TsImportEquals,
             },
             loc,
@@ -588,7 +590,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         // Generate the namespace object
         let mut arg_ref: Ref = Ref::NONE;
         let mut ts_namespace: js_ast::StoreRef<js_ast::TSNamespaceScope> =
-            p.get_or_create_exported_namespace_members(name_text, opts.is_export, true);
+            p.get_or_create_exported_namespace_members(name_text, opts.is_export(), true);
         let mut exported_members: js_ast::StoreRef<TSNamespaceMemberMap> =
             ts_namespace.exported_members;
 
@@ -723,7 +725,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
         p.lexer.expect(T::TCloseBrace)?;
 
         if opts.is_typescript_declare {
-            if opts.scope.is_namespace() && opts.is_export {
+            if opts.scope.is_namespace() && opts.is_export() {
                 p.has_non_local_export_declare_inside_namespace = true;
             }
 
@@ -737,7 +739,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
                 name,
                 arg: arg_ref,
                 values: bun_ast::StoreSlice::new_mut(values.into_bump_slice_mut()),
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
             },
             loc,
         ))

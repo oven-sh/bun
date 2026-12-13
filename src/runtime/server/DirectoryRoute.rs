@@ -121,8 +121,9 @@ impl DirectoryRoute {
         };
         let rel: &[u8] = &path_buf.0[..rel_len];
 
-        let (file, stat, is_index) = match route.open_subpath(rel, had_trailing_slash) {
-            Some(Subpath::File(f, s, idx)) => (f, s, idx),
+        let (file, stat, ext) = match route.open_subpath(rel, had_trailing_slash) {
+            Some(Subpath::File(f, s)) => (f, s, extension_for_mime(rel)),
+            Some(Subpath::DirectoryIndex(f, s)) => (f, s, &b"html"[..]),
             Some(Subpath::RedirectSlash) => {
                 let mut loc = bun_paths::path_buffer_pool::get();
                 let n = build_slash_redirect(req.url(), &mut loc.0[..]);
@@ -164,11 +165,6 @@ impl DirectoryRoute {
         req.set_yield(false);
         write_status(resp, status_code);
 
-        let ext: &[u8] = if is_index {
-            b"html"
-        } else {
-            extension_for_mime(rel)
-        };
         resp.write_header(
             b"content-type",
             &bun_http_types::MimeType::by_extension(ext).value,
@@ -224,7 +220,6 @@ impl DirectoryRoute {
             resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
-            pollable: false,
             offset: body_offset,
             length: Some(body_len),
             owner: StreamOwner::DirectoryRoute(route),
@@ -244,7 +239,7 @@ impl DirectoryRoute {
         if rel.is_empty() {
             let (f, s) = open_and_stat(b"index.html")?;
             return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::File(f, s, true));
+                .then_some(Subpath::DirectoryIndex(f, s));
         }
         let (file, stat) = open_and_stat(rel)?;
         let mode = stat.st_mode as bun_sys::Mode;
@@ -255,11 +250,11 @@ impl DirectoryRoute {
             }
             let (f, s) = open_and_stat(&bun_paths::Path::from_parts(&[rel, b"index.html"]))?;
             return bun_sys::S::ISREG(s.st_mode as bun_sys::Mode)
-                .then_some(Subpath::File(f, s, true));
+                .then_some(Subpath::DirectoryIndex(f, s));
         }
         // Trailing slash on a regular file is a miss (nginx, npm `send`):
         // `/file/` would route past an exact `/file` handler in uWS.
-        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat, false))
+        (bun_sys::S::ISREG(mode) && !had_trailing_slash).then_some(Subpath::File(file, stat))
     }
 
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
@@ -322,7 +317,8 @@ impl Served for RefPtr<DirectoryRoute> {
 // `Stat` is ~144 bytes; boxing it would add a heap alloc on the hot path.
 #[allow(clippy::large_enum_variant)]
 enum Subpath {
-    File(File, bun_sys::Stat, bool),
+    File(File, bun_sys::Stat),
+    DirectoryIndex(File, bun_sys::Stat),
     RedirectSlash,
 }
 

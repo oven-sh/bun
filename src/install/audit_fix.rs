@@ -61,10 +61,18 @@ pub struct Blocker {
     pub dependent: Box<[u8]>,
     pub range: Box<[u8]>,
     pub bundled: bool,
-    pub peer: bool,
-    pub latest_fixes: bool,
+    pub kind: BlockerKind,
     /// `OverrideSelector::key` of the `overrides` rule that holds the version.
     pub override_rule: Option<Box<[u8]>>,
+}
+
+#[derive(PartialEq, Eq)]
+pub enum BlockerKind {
+    /// `--latest` would rewrite the range.
+    LatestFixes,
+    /// A peer dependency's own range.
+    Peer,
+    Other,
 }
 
 pub struct BlockedFix {
@@ -73,6 +81,12 @@ pub struct BlockedFix {
     pub needs: Box<[u8]>,
     pub needs_is_downgrade: bool,
     pub blockers: Vec<Blocker>,
+}
+
+impl BlockedFix {
+    fn latest_fixes(&self) -> bool {
+        (self.blockers.iter()).any(|blocker| blocker.kind == BlockerKind::LatestFixes)
+    }
 }
 
 pub struct UnfixableFix {
@@ -684,13 +698,11 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
     advisory_still_present.toggle_all();
 
     for inst in instances {
-        let mut expired = false;
         let scope = manager.options.scope_for_package_name(&inst.name);
-        let Some(manifest) = manager.manifests.by_name_allow_expired(
+        let Some((manifest, _)) = manager.manifests.by_name_allow_expired(
             cache_ctx,
             scope,
             &inst.name,
-            Some(&mut expired),
             min_age.is_some(),
         ) else {
             for &a in &inst.advisories {
@@ -939,8 +951,13 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
                     }
                 },
                 bundled: edge.bundled,
-                peer: edge.peer && edge.override_rule.is_none() && !edge.latest_fixes,
-                latest_fixes: edge.latest_fixes,
+                kind: if edge.latest_fixes {
+                    BlockerKind::LatestFixes
+                } else if edge.peer && edge.override_rule.is_none() {
+                    BlockerKind::Peer
+                } else {
+                    BlockerKind::Other
+                },
                 override_rule: edge.override_rule.clone(),
             };
             // Every edge a rule holds reports the same blocker.
@@ -954,7 +971,11 @@ pub fn plan_fixes(manager: &mut PackageManager, advisories: &[Advisory]) -> crat
         }
         // If the root's copy is upgraded, the vulnerable version is removed even though these peer
         // dependencies' ranges reject the new version.
-        if !(matches!(root_target, Some(Some(_))) && blockers.iter().all(|blocker| blocker.peer)) {
+        if !(matches!(root_target, Some(Some(_)))
+            && blockers
+                .iter()
+                .all(|blocker| blocker.kind == BlockerKind::Peer))
+        {
             for &a in &inst.advisories {
                 advisory_still_present.set(a);
             }
@@ -1083,12 +1104,12 @@ impl FixPlan {
                         Some(rule) if **rule != *item.name => {
                             pretty!(" ({})", escape_control_chars(rule));
                         }
-                        None if blocker.peer => pretty!(" <d>(peer)<r>"),
+                        None if blocker.kind == BlockerKind::Peer => pretty!(" <d>(peer)<r>"),
                         _ => {}
                     }
                     prettyln!("");
                 }
-                if item.blockers.iter().any(|blocker| blocker.latest_fixes) {
+                if item.latest_fixes() {
                     prettyln!("    <cyan>bun audit fix --latest<r>");
                 }
             }

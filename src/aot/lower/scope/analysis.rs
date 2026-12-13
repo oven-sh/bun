@@ -9,6 +9,7 @@ use bun_sema::program::FileId;
 use bun_sema::util::SharedSort;
 
 use super::ScopeSlot;
+use super::walk::Wrapper;
 use crate::ir::generated::FunctionFlags;
 use crate::ir::{FunctionKey, VariableKey};
 use crate::lower::captures::Capture;
@@ -218,13 +219,13 @@ pub(crate) struct ScopeAnalysis {
     pub(super) summaries_of_source_functions: Vec<u32>,
     pub(super) captures: Vec<Capture>,
     pub(super) arguments_objects: ArgumentsObjects,
+    pub(super) functions_that_name_arguments_once: Vec<FnId>,
     pub(super) loops: LoopStores,
     pub(super) tries: StoresUnderHandlers,
     pub(super) field_initializers: Vec<(MemberId, FunctionKey)>,
     pub(super) initialized_holders: Vec<(FunctionKey, SymbolId)>,
     pub(super) registries: Vec<(ScopeId, BindingRef)>,
-    pub(super) has_wrapper_parameters: bool,
-    pub(super) wrapper_slots: WrapperSlots,
+    pub(super) wrapper: Wrapper,
 }
 
 pub(super) fn find_by_key<K: Copy + Ord, V: Copy>(list: &[(K, V)], key: K) -> Option<V> {
@@ -237,6 +238,17 @@ pub(super) fn sort_unique<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
     if list.len() > 1 {
         sort_unique_of_several(list);
     }
+}
+
+pub(super) fn sort_unique_and_list_unrepeated<T: NumberKey + Copy + PartialEq>(
+    list: &mut Vec<T>,
+) -> Vec<T> {
+    list.sort_numbers();
+    let runs = list.chunk_by(|first, second| first == second);
+    let unrepeated = runs.filter(|run| run.len() == 1).map(|run| run[0]);
+    let unrepeated = unrepeated.collect();
+    list.dedup();
+    unrepeated
 }
 
 fn sort_unique_of_several<T: NumberKey + PartialEq>(list: &mut Vec<T>) {
@@ -394,16 +406,22 @@ impl ScopeAnalysis {
 
     #[inline]
     pub(in crate::lower) fn has_wrapper_parameters(&self) -> bool {
-        self.has_wrapper_parameters
+        self.wrapper.has_parameters()
     }
 
     #[inline]
     pub(in crate::lower) fn wrapper_slots(&self) -> WrapperSlots {
-        self.wrapper_slots
+        self.wrapper.slots()
     }
 
     pub(in crate::lower) fn arguments_object(&self, unit: CodeUnit) -> ArgumentsObject {
         self.arguments_objects.get(unit)
+    }
+
+    pub(in crate::lower) fn names_arguments_once(&self, function: FnId) -> bool {
+        self.functions_that_name_arguments_once
+            .binary_search(&function)
+            .is_ok()
     }
 
     pub(in crate::lower) fn stored_in_loop(&self, statement: StmtId) -> &[BindingRef] {

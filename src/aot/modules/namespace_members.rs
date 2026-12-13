@@ -1,22 +1,26 @@
 use super::bindings::{
     AccessedModule, AnswerMember, CopiedExports, Holder, ImportBinding, ShownNames,
 };
-use super::imports::{FileBinder, NamedMember, PendingBinding, find_names_spied_on};
+use super::imports::{
+    FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on,
+    may_be_stored_on_object,
+};
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
-use super::plan::{Member, ModuleRef, View};
+use super::plan::{KnownMarker, Member, ModuleRef, View};
 use super::wrapped::InnerModuleKind;
 use crate::builtins::table;
+use crate::ir::generated::ModuleRequestKind;
 use crate::known_helpers::{Helper, KnownFunction, KnownReference, Shape as HelperShape};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, Decl, InitialState, Parent, SymbolId};
+use bun_sema::bind::{Binding, BindingInitializer, Bound, Decl, InitialState, Parent, SymbolId};
 use bun_sema::fold::{Constant, Decision, FoldedValue};
 use bun_sema::hir::{
-    self, BinOp, Chain, ExprId, ExprKind, MemberKey, NodeData, PatId, PatKind, PropKey, PropKind,
-    StmtKind, UnOp, VarDeclId, VarKind,
+    self, BinOp, Branches, Chain, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, NodeData,
+    PatId, PatKind, PropKey, PropKind, StmtKind, UnOp, VarDeclId, VarKind,
 };
-use bun_sema::program::Sym;
+use bun_sema::program::{FileId, Sym};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
 type GettersOfHelpers = FxHashMap<(SymbolId, Atom), (u32, Option<SymbolId>)>;
@@ -28,17 +32,34 @@ struct Root {
     holder: Option<u32>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum CopyKind {
+    Marked,
+    Unmarked,
+    Star,
+    DefaultAlone,
+}
+
+impl CopyKind {
+    fn of(copy: &CopiedExports) -> CopyKind {
+        if copy.has_marker {
+            CopyKind::Marked
+        } else if copy.passes_marked_answer_on {
+            CopyKind::Star
+        } else if copy.wraps_unmarked_answer {
+            CopyKind::DefaultAlone
+        } else {
+            CopyKind::Unmarked
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(super) enum StandsFor {
     ImportedNamespace(ModuleRef),
     RequiredNamespace(ModuleRef),
     Exports(ModuleRef),
-    Copy {
-        module: ModuleRef,
-        has_marker: bool,
-        is_star: bool,
-        has_default_alone: bool,
-    },
+    Copy { module: ModuleRef, kind: CopyKind },
 }
 
 impl StandsFor {
@@ -50,6 +71,12 @@ impl StandsFor {
             | StandsFor::Copy { module, .. } => module,
         }
     }
+}
+
+struct FunctionCalled {
+    file: FileId,
+    function: FnId,
+    library: Option<ModuleRef>,
 }
 
 impl FileBinder<'_, '_> {
@@ -99,11 +126,11 @@ impl FileBinder<'_, '_> {
         if getters.is_empty() {
             return;
         }
-        let (is_any_name_spied_on, names_spied_on) =
-            (context.names_spied_on).get_or_init(|| find_names_spied_on(context));
-        if *is_any_name_spied_on {
+        let SpiedNames::Listed(names_spied_on) =
+            (context.names_spied_on).get_or_init(|| find_names_spied_on(context))
+        else {
             return;
-        }
+        };
         let names = self.imports.bindings.iter();
         let imported: FxHashSet<SymbolId> = names.map(|&(symbol, _)| symbol).collect();
         for reference in (0..hir.exprs.len() as u32).map(ExprId) {
@@ -466,7 +493,7 @@ impl FileBinder<'_, '_> {
                     && !self.is_exported(symbol)
                     && !self.bound.is_visible_to_eval(symbol);
                 return match is_holder {
-                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, answer, None),
+                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, None),
                     false => self.look_at(answer),
                 };
             }
@@ -474,17 +501,20 @@ impl FileBinder<'_, '_> {
         if (self.context.is_required_by_star)(self.file, call) {
             return self.imports.unread_sites.push((call, false));
         }
-        if let Some(symbol) = self.find_holder_of_marked_module(call, answer) {
+        if let Some((symbol, library)) = self.find_holder_of_marked_module(call, answer) {
+            self.imports.libraries_relied_on.extend(library);
             self.imports.unread_sites.push((call, false));
-            return add_holder(roots, holders, symbol, call, view, answer, None);
+            return add_holder(roots, holders, symbol, call, view, None);
         }
         let (hir, bound) = (self.hir, self.bound);
+        if let (_, Parent::VarInit(declaration)) = self.find_use_behind_known_conditions(call)
+            && let Some(symbol) = self.find_holder_declared_by(declaration)
+        {
+            self.imports.unread_sites.push((call, false));
+            return add_holder(roots, holders, symbol, call, view, None);
+        }
         match bound.parent_of_expr(find_outermost_type_assertion(hir, bound, call)) {
             Parent::VarInit(declaration) => {
-                if let Some(symbol) = self.find_holder_declared_by(declaration) {
-                    self.imports.unread_sites.push((call, false));
-                    return add_holder(roots, holders, symbol, call, view, answer, None);
-                }
                 if self.bind_pattern(hir[declaration].pat, answer) {
                     return self.imports.unread_sites.push((call, false));
                 }
@@ -504,9 +534,36 @@ impl FileBinder<'_, '_> {
         }
     }
 
+    /// `const lib = feature("LIB") ? require("./lib") : null`, where the build knows the condition.
+    pub(super) fn find_use_behind_known_conditions(&self, mut value: ExprId) -> (ExprId, Parent) {
+        let (hir, bound, decisions) = (self.hir, self.bound, &self.analysis.decisions);
+        loop {
+            value = find_outermost_type_assertion(hir, bound, value);
+            let Some(chosen_by) = parent_expression(bound, value) else {
+                return (value, bound.parent_of_expr(value));
+            };
+            let ExprKind::Cond { test, branches } = hir[chosen_by].kind else {
+                return (value, Parent::Expr(chosen_by));
+            };
+            let Branches { yes, no } = hir.branches(branches);
+            let other = if yes == value { no } else { yes };
+            let is_chosen = !self.context.runs_tests()
+                && value != test
+                && decisions.is_dead_expr(other)
+                && matches!(
+                    decisions.constant(hir, hir.skip_type_assertions(test)),
+                    FoldedValue::Constant(_)
+                );
+            if !is_chosen {
+                return (value, Parent::Expr(chosen_by));
+            }
+            value = chosen_by;
+        }
+    }
+
     fn is_marked(&self, answer: StandsFor) -> bool {
         let module = answer.module();
-        (self.context.marker)(module) == Some(true)
+        (self.context.marker)(module) == Some(KnownMarker::Present)
             && match answer {
                 StandsFor::RequiredNamespace(_) => {
                     self.resolve_name(module, known::__esModule).is_err()
@@ -520,7 +577,7 @@ impl FileBinder<'_, '_> {
         &self,
         required: ExprId,
         answer: StandsFor,
-    ) -> Option<SymbolId> {
+    ) -> Option<(SymbolId, Option<ModuleRef>)> {
         let (hir, bound, context) = (self.hir, self.bound, self.context);
         let operand = find_outermost_type_assertion(hir, bound, required);
         let written = parent_expression(bound, operand)?;
@@ -536,19 +593,92 @@ impl FileBinder<'_, '_> {
             return None;
         }
         let helpers = context.known_helpers;
-        let known = helpers.callee_returning_marked_value(context.files, self.file, call.callee)?;
-        if !matches!(
-            known.shape.helper(),
-            Helper::ImportStar | Helper::ImportDefault
-        ) {
-            return None;
-        }
+        let known = helpers.callee_returning_marked_value(context.files, self.file, call.callee);
+        let is_known = known.is_some_and(|known| {
+            matches!(
+                known.shape.helper(),
+                Helper::ImportStar | Helper::ImportDefault
+            )
+        });
+        let library = match is_known {
+            true => None,
+            false => {
+                let called = self.find_function_called(call.callee)?;
+                let files = context.files;
+                let (hir, bound) = (files.hir(called.file), files.bound(called.file));
+                if !returns_marked_argument(hir, bound, called.function) {
+                    return None;
+                }
+                called.library
+            }
+        };
         let Parent::VarInit(declaration) =
             bound.parent_of_expr(find_outermost_type_assertion(hir, bound, written))
         else {
             return None;
         };
-        self.find_holder_declared_by(declaration)
+        Some((self.find_holder_declared_by(declaration)?, library))
+    }
+
+    /// `help(...)` of a function of the file, and `library.help(...)` of one that a CommonJS file exports.
+    fn find_function_called(&self, callee: ExprId) -> Option<FunctionCalled> {
+        let (hir, bound, context) = (self.hir, self.bound, self.context);
+        let mut callee = hir.skip_type_assertions(callee);
+        if let ExprKind::Binary {
+            op: BinOp::Comma,
+            left,
+            right,
+        } = hir[callee].kind
+            && matches!(hir[left].kind, ExprKind::Number(_))
+        {
+            callee = hir.skip_type_assertions(right);
+        }
+        let initializer_of = |name: ExprId| {
+            let Binding::Symbol(symbol) = bound.binding(name) else {
+                return None;
+            };
+            let is_fixed = matches!(hir[name].kind, ExprKind::Ident(_))
+                && bound.dynamic_lookup_scope(NodeData::Expr(name)).is_none()
+                && bound.is_stable_binding(symbol)
+                && !bound.is_visible_to_eval(symbol);
+            is_fixed.then(|| bound.binding_initializer(hir, symbol))
+        };
+        let Some((library, MemberKey::Name(name))) = hir.member_key(callee) else {
+            return match initializer_of(callee)? {
+                BindingInitializer::Function(function) => Some(FunctionCalled {
+                    file: self.file,
+                    function,
+                    library: None,
+                }),
+                _ => None,
+            };
+        };
+        let BindingInitializer::Expression(loaded) =
+            initializer_of(hir.skip_type_assertions(library))?
+        else {
+            return None;
+        };
+        let key = SiteKey::Call(hir.skip_type_assertions(loaded));
+        let mut sites = context.sites.of(self.file).iter();
+        let site = sites.find(|site| site.key == key)?;
+        let target = site.target;
+        let may_answer_another_object = context.evicted.is_stored_in_cache(target)
+            || (context.order.is_code_of_program(target) && context.evicted.contains(target));
+        let is_loaded_first =
+            site.evaluates && site.is_proven && site.position == SitePosition::InOrder;
+        if !is_loaded_first
+            || may_answer_another_object
+            || context.libraries_used_whole.contains(&target)
+            || may_be_stored_on_object(context, name)
+        {
+            return None;
+        }
+        let (file, function) = (context.find_function_exported)(target, name)?;
+        Some(FunctionCalled {
+            file,
+            function,
+            library: Some(target),
+        })
     }
 
     fn bind_copy(
@@ -579,13 +709,7 @@ impl FileBinder<'_, '_> {
         if site.evaluates {
             self.imports.unread_sites.push((call, false));
         }
-        let stands_for = StandsFor::Copy {
-            module: site.target,
-            has_marker: copy.has_marker,
-            is_star: copy.passes_marked_answer_on,
-            has_default_alone: copy.wraps_unmarked_answer,
-        };
-        add_holder(roots, holders, symbol, call, view, stands_for, Some(copy));
+        add_holder(roots, holders, symbol, call, view, Some(copy));
         true
     }
 
@@ -608,7 +732,7 @@ impl FileBinder<'_, '_> {
             is_called_through: false,
         };
         let wrapping = |written: ExprId| {
-            let is_marked = (context.marker)(target) == Some(true);
+            let is_marked = (context.marker)(target) == Some(KnownMarker::Present);
             let exports_function = context.tables.commonjs.exports_function(target);
             (exports_function && !is_marked).then_some(CopiedExports {
                 written,
@@ -646,7 +770,8 @@ impl FileBinder<'_, '_> {
             }
             _ => self.exports_ordinary_object(target),
         };
-        let is_marked = self.is_commonjs(target) && (context.marker)(target) == Some(true);
+        let is_marked =
+            self.is_commonjs(target) && (context.marker)(target) == Some(KnownMarker::Present);
         let copy = CopiedExports {
             written,
             is_of_ordinary_object: is_ordinary_object,
@@ -705,7 +830,7 @@ impl FileBinder<'_, '_> {
             may_hold_answer: is_ordinary_object
                 && (asks_for_marker_alone
                     || passes_over_marker
-                    || (context.marker)(target) == Some(false)),
+                    || (context.marker)(target) == Some(KnownMarker::Absent)),
             ..copy
         })
     }
@@ -800,7 +925,7 @@ impl FileBinder<'_, '_> {
         member: ExprId,
         name: Atom,
         module: ModuleRef,
-        is_star: bool,
+        kind: CopyKind,
     ) -> Option<bool> {
         let (hir, bound) = (self.hir, self.bound);
         let Binding::Symbol(holder) = bound.binding(hir.skip_type_assertions(holder)) else {
@@ -808,7 +933,7 @@ impl FileBinder<'_, '_> {
         };
         let is_called = is_callee(hir, bound, member);
         if name == known::default {
-            if is_star || is_called {
+            if kind == CopyKind::Star || is_called {
                 return None;
             }
             let whole = AnswerMember { holder, name: None };
@@ -830,7 +955,7 @@ impl FileBinder<'_, '_> {
         if is_called {
             self.imports.copies_called_through.push(holder);
         }
-        Some(is_star || matches!(module, ModuleRef::Runtime(_)))
+        Some(kind == CopyKind::Star || matches!(module, ModuleRef::Runtime(_)))
     }
 
     fn find_holder_declared_by(&self, declaration: VarDeclId) -> Option<SymbolId> {
@@ -960,19 +1085,21 @@ impl FileBinder<'_, '_> {
         }
         match stands_for {
             StandsFor::Copy {
-                has_default_alone: true,
+                kind: CopyKind::DefaultAlone,
                 ..
             } if name != known::default => return None,
             StandsFor::Copy {
-                has_marker: false,
-                is_star,
+                kind: kind @ (CopyKind::Unmarked | CopyKind::Star | CopyKind::DefaultAlone),
                 ..
             } => {
-                if self.bind_member_of_answer(reference, member, name, module, is_star)? {
+                if self.bind_member_of_answer(reference, member, name, module, kind)? {
                     return Some((member, None));
                 }
             }
-            StandsFor::Copy { .. } => {
+            StandsFor::Copy {
+                kind: CopyKind::Marked,
+                ..
+            } => {
                 if is_callee(hir, bound, member)
                     && let Binding::Symbol(holder) =
                         bound.binding(hir.skip_type_assertions(reference))
@@ -992,11 +1119,15 @@ impl FileBinder<'_, '_> {
             NamedMember::Binding(binding) => binding,
         };
         self.imports.members.push((member, binding));
-        let is_imported = matches!(stands_for, StandsFor::ImportedNamespace(_));
+        let request_kind = if matches!(stands_for, StandsFor::ImportedNamespace(_)) {
+            ModuleRequestKind::Import
+        } else {
+            ModuleRequestKind::Require
+        };
         let accessed = AccessedModule {
             module,
             name,
-            is_imported,
+            request_kind,
         };
         self.imports.accessed.push((member, accessed));
         if is_callee(hir, bound, member) {
@@ -1005,7 +1136,7 @@ impl FileBinder<'_, '_> {
                     module: owner,
                     name,
                 } if is_exports => self.imports.called_members.push((module, owner, name)),
-                _ if is_imported && self.is_commonjs(module) => {
+                _ if request_kind == ModuleRequestKind::Import && self.is_commonjs(module) => {
                     self.imports.called_namespace_members.push((module, name));
                 }
                 _ => {}
@@ -1102,9 +1233,16 @@ fn add_holder(
     symbol: SymbolId,
     call: ExprId,
     view: View,
-    stands_for: StandsFor,
     copy: Option<CopiedExports>,
 ) {
+    let stands_for = match (view, &copy) {
+        (View::Namespace(module) | View::Exports(module), Some(copy)) => StandsFor::Copy {
+            module,
+            kind: CopyKind::of(copy),
+        },
+        (View::Namespace(module), None) => StandsFor::RequiredNamespace(module),
+        (View::Exports(module), None) => StandsFor::Exports(module),
+    };
     roots.push(Root {
         symbol,
         stands_for,
@@ -1117,6 +1255,59 @@ fn add_holder(
         is_needed_as_value: false,
         copy,
     });
+}
+
+/// Whether the first that `function` does is to answer an argument that has `__esModule`.
+fn returns_marked_argument(hir: &hir::File<'_>, bound: &Bound<'_>, function: FnId) -> bool {
+    let function = hir[function];
+    let Some(parameter) = function.params.iter().next().map(|it| hir[it]) else {
+        return false;
+    };
+    if function.flags.intersects(Flags::ASYNC | Flags::GENERATOR)
+        || parameter.flags.contains(Flags::REST)
+        || parameter.default.is_some()
+        || !matches!(hir[parameter.pat].kind, PatKind::Ident(_))
+    {
+        return false;
+    }
+    let argument = Binding::Symbol(bound.declared_symbol(Decl::Param(parameter.pat)));
+    let is_argument = |expression: ExprId| {
+        matches!(hir[expression].kind, ExprKind::Ident(_)) && bound.binding(expression) == argument
+    };
+    let asks_for_marker = |test: ExprId| {
+        let ExprKind::Binary {
+            op: BinOp::And,
+            left,
+            right,
+        } = hir[test].kind
+        else {
+            return false;
+        };
+        is_argument(left)
+            && matches!(hir.member_key(right), Some((object, MemberKey::Name(known::__esModule))) if is_argument(object))
+    };
+    let chooses_argument = |answer: ExprId| {
+        matches!(hir[answer].kind, ExprKind::Cond { test, branches }
+            if asks_for_marker(test) && is_argument(hir.branches(branches).yes))
+    };
+    let statements = match function.body {
+        FnBody::None => return false,
+        FnBody::Expr(answer) => return chooses_argument(answer),
+        FnBody::Block(statements) => statements,
+    };
+    let mut statements = hir.ids(statements).map(|statement| hir[statement].kind);
+    match statements.find(|kind| !matches!(kind, StmtKind::Directive { .. })) {
+        Some(StmtKind::Return(answer)) => answer.is_some() && chooses_argument(answer),
+        Some(StmtKind::If { test, yes, .. }) => {
+            let first = match hir[yes].kind {
+                StmtKind::Block(inner) => hir.ids(inner).next().map(|inner| hir[inner].kind),
+                kind => Some(kind),
+            };
+            asks_for_marker(test)
+                && matches!(first, Some(StmtKind::Return(answer)) if answer.is_some() && is_argument(answer))
+        }
+        _ => false,
+    }
 }
 
 pub(super) fn imported_module(binding: PendingBinding) -> Option<StandsFor> {

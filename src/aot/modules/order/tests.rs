@@ -199,7 +199,7 @@ fn what_a_late_site_may_run_is_exposed() {
             "exports.f = () => require('./a.cjs'); require('./c.cjs');",
         ),
         ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = 1;"),
+        ("b.cjs", "exports.x = console.log();"),
         ("c.cjs", "exports.x = 1;"),
     ];
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
@@ -210,9 +210,72 @@ fn what_an_import_call_names_is_exposed() {
     let files = [
         ("main.cjs", "import('./a.cjs');"),
         ("a.cjs", "require('./b.cjs');"),
-        ("b.cjs", "exports.x = 1;"),
+        ("b.cjs", "exports.x = console.log();"),
     ];
     assert_eq!(half(&files), ["a.cjs", "b.cjs"]);
+}
+
+#[test]
+fn a_file_that_runs_its_own_code_alone_is_never_found_half_done() {
+    let quiet = [
+        "exports.x = 1;",
+        "exports.x = exports.y = void 0; exports.y = function () {};",
+        "const keys = { a: Symbol('a'), b: Symbol() }; module.exports = keys;",
+        "const b = require('./b.cjs'); module.exports = { b, f() { return b.x; } };",
+        "class A { x = console.log(); get y() { return 1; } static f() {} } module.exports = A;",
+        "'use strict'; Object.defineProperty(exports, '__esModule', { value: true }); exports.x = 1;",
+        "exports = module.exports = { a: [1, 'b'] }; module.exports.c = () => 2;",
+        "module.exports = exports = { a: 1 }; exports.b = exports.c = 2;",
+        "exports = module.exports = function () {}; const y = exports.x;",
+        "module.exports = { get x() { return console.log(); } }; const y = exports.x;",
+        "class A { constructor(a, b = console.log()) {} static f({ c = console.log() }) {} } module.exports = A;",
+    ];
+    let loud = [
+        "exports.x = globalThis.run();",
+        "exports.x = new Map();",
+        "const { x } = require('./b.cjs'); exports.x = x;",
+        "exports.x = require('./b.cjs').x;",
+        "exports.x = Symbol({ toString: globalThis.run });",
+        "class A { static x = globalThis.run(); }",
+        "class A { static { globalThis.run(); } }",
+        "class A { [globalThis.run()]() {} }",
+        "class A extends globalThis.Base {}",
+        "class A { static set x(y) { globalThis.run(); } } module.exports = A; module.exports.x = 1;",
+        "class A { static set x(y) { globalThis.run(); } } module.exports = A; exports = {}; module.exports.x = 1;",
+        "module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
+        "exports = module.exports = { set x(y) { globalThis.run(); } }; module.exports.x = 1;",
+        "const above = { set x(y) { globalThis.run(); } }; module.exports = { __proto__: above }; module.exports.x = 1;",
+        "const above = { get x() { return globalThis.run(); } }; exports = { __proto__: above }; const y = exports.x;",
+        "exports = { get x() { return globalThis.run(); } }; const y = exports.x;",
+        "const a = { get x() { return globalThis.run(); } }; exports = a; const y = exports.x;",
+        "const a = {}; module.exports = { ...a };",
+        "const a = {}; module.exports = { [a]: 1 };",
+        "const a = {}; exports.x = `${a}`;",
+        "const { x = globalThis.run() } = {};",
+        "class A { constructor(@globalThis.inject a) {} } module.exports = A;",
+        "class A { f(@globalThis.inject a) {} } module.exports = A;",
+        "class A { @globalThis.decorate f() {} } module.exports = A;",
+        "class A { static accessor x = globalThis.run(); }",
+        "exports.__proto__ = globalThis.above;",
+        "Object.defineProperty(exports, 'x', { get: globalThis.run });",
+        "if (globalThis.x) exports.x = 1;",
+        "exports.x = `${globalThis.x}`;",
+        "const loud = require('./loud.cjs'); exports.x = 1;",
+    ];
+    let files_with = |a| {
+        [
+            ("main.cjs", "exports.f = () => require('./a.cjs');"),
+            ("a.cjs", a),
+            ("b.cjs", "exports.x = 1;"),
+            ("loud.cjs", "globalThis.run();"),
+        ]
+    };
+    for a in quiet {
+        assert!(half(&files_with(a)).is_empty(), "{a}");
+    }
+    for a in loud {
+        assert!(half(&files_with(a)).contains(&"a.cjs"), "{a}");
+    }
 }
 
 #[test]
@@ -222,7 +285,7 @@ fn what_a_computed_require_may_name_is_exposed() {
             "main.cjs",
             "module.exports = (name) => require(`./pages/${name}.js`);",
         ),
-        ("pages/home.js", "exports.x = 1;"),
+        ("pages/home.js", "exports.x = console.log();"),
     ];
     assert_eq!(half(&files), ["pages/home.js"]);
 }
@@ -266,7 +329,7 @@ fn the_main_entry_point_that_an_unknown_name_may_find_is_seen_half_done() {
         "main.cjs",
         "require('./asker.cjs'); module.exports = function () {};",
     );
-    let page = ("pages/home.js", "exports.x = 1;");
+    let page = ("pages/home.js", "exports.x = console.log();");
     let rows: [(&str, &[&str]); 4] = [
         ("require(process.argv[1]);", &["main.cjs"]),
         (

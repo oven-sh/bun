@@ -51,7 +51,7 @@ bun_core::declare_linked! {
     ) -> Option<Dependency::Version>;
 }
 use crate::cache::Set as CacheSet;
-use crate::compiled_program::PackageLookup;
+use crate::compiled_program::{LoadKind, PackageLookup};
 use ::bun_resolve_builtins::{Alias as HardcodedAlias, Cfg as HardcodedAliasCfg};
 
 /// `Dependency` namespace as the body spells it (`Dependency::Version` /
@@ -789,15 +789,7 @@ impl<'a> Resolver<'a> {
     /// pattern. Does NOT consider `packages = external`; use
     /// `isExternalPattern` for the combined check.
     pub(crate) fn matches_user_external_pattern(&self, import_path: &[u8]) -> bool {
-        for pattern in self.opts.external.patterns.iter() {
-            if import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
-                && (import_path.starts_with(pattern.prefix.as_ref())
-                    && import_path.ends_with(pattern.suffix.as_ref()))
-            {
-                return true;
-            }
-        }
-        false
+        self.opts.external.matches_pattern(import_path)
     }
 
     /// Resolves `import_path` via the enclosing tsconfig's `paths`. Returns
@@ -913,7 +905,7 @@ impl<'a> Resolver<'a> {
         self.standalone_module_graph?.resolve_module(
             source_dir,
             &path_of_specifier(specifier, kind),
-            is_require(kind),
+            load_kind(kind),
             &search,
         )
     }
@@ -937,7 +929,7 @@ impl<'a> Resolver<'a> {
         let Some(graph) = self.standalone_module_graph else {
             return PackageLookup::Unknown;
         };
-        graph.resolve_package(source_dir, specifier, is_require(kind), &search)
+        graph.resolve_package(source_dir, specifier, load_kind(kind), &search)
     }
 
     /// What the executable holds under `import_path` for whoever looks from `source_dir`.
@@ -964,7 +956,7 @@ impl<'a> Resolver<'a> {
                 public_root,
                 known_to_program.as_deref().unwrap_or(source_dir),
                 import_path,
-                is_require(kind),
+                load_kind(kind),
             )
         });
         if let Some(file_name) = followed.filter(|_| self.custom_dir_paths.is_none()) {
@@ -1160,7 +1152,7 @@ impl<'a> Resolver<'a> {
         };
         let how = crate::compiled_program::HowNamed {
             names_directory: Self::import_path_names_directory(specifier),
-            is_require: is_require(kind),
+            load_kind: load_kind(kind),
         };
         program
             .resolve_module_at_source_path(path, how, &search)
@@ -2107,36 +2099,22 @@ impl<'a> Resolver<'a> {
 
             // Check for external packages first
             if !kind.is_entry_point()
-                && self.opts.external.node_modules.count() > 0
-                // Imports like "process/" need to resolve to the filesystem, not a builtin
-                && !import_path.ends_with(b"/")
+                && let Some(query) = self.opts.external.package_of(import_path)
             {
-                let mut query = import_path;
-                loop {
-                    if self.opts.external.node_modules.contains(query) {
-                        if let Some(debug) = self.debug_logs.as_mut() {
-                            debug.add_note_fmt(format_args!(
-                                "The path \"{}\" was marked as external by the user",
-                                bstr::BStr::new(query)
-                            ));
-                        }
-                        return ResultUnion::Success(Result {
-                            path_pair: PathPair {
-                                primary: Fs::Path::init(query),
-                                secondary: None,
-                            },
-                            flags: ResultFlags::IS_EXTERNAL,
-                            ..Default::default()
-                        });
-                    }
-
-                    // If the module "foo" has been marked as external, we also want to treat
-                    // paths into that module such as "foo/bar" as external too.
-                    let Some(slash) = strings::last_index_of_char(query, b'/') else {
-                        break;
-                    };
-                    query = &query[0..slash];
+                if let Some(debug) = self.debug_logs.as_mut() {
+                    debug.add_note_fmt(format_args!(
+                        "The path \"{}\" was marked as external by the user",
+                        bstr::BStr::new(query)
+                    ));
                 }
+                return ResultUnion::Success(Result {
+                    path_pair: PathPair {
+                        primary: Fs::Path::init(query),
+                        secondary: None,
+                    },
+                    flags: ResultFlags::IS_EXTERNAL,
+                    ..Default::default()
+                });
             }
 
             if let Some(custom_paths) = self.custom_dir_paths {
@@ -2285,11 +2263,7 @@ impl<'a> Resolver<'a> {
                             .is_success()
                         {
                             let mut flags = ResultFlags::default();
-                            flags.set_external_kind(if match_result.is_external {
-                                ExternalKind::ExternalRewritePath
-                            } else {
-                                ExternalKind::NotExternal
-                            });
+                            flags.set_external_kind(match_result.external_kind);
                             return ResultUnion::Success(Result {
                                 path_pair: match_result.path_pair,
                                 dirname_fd: match_result.dirname_fd,
@@ -2476,11 +2450,7 @@ impl<'a> Resolver<'a> {
                 result.module_type = res.module_type;
                 // Potentially rewrite the import path if it's external that
                 // was remapped to a different path
-                result.flags.set_external_kind(if res.is_external {
-                    ExternalKind::ExternalRewritePath
-                } else {
-                    ExternalKind::NotExternal
-                });
+                result.flags.set_external_kind(res.external_kind);
 
                 if result.path_pair.primary.is_disabled && result.path_pair.secondary.is_none() {
                     return ResultUnion::Success(result);
@@ -2526,11 +2496,7 @@ impl<'a> Resolver<'a> {
 
                                     // Potentially rewrite the import path if it's external that
                                     // was remapped to a different path
-                                    result.flags.set_external_kind(if remapped.is_external {
-                                        ExternalKind::ExternalRewritePath
-                                    } else {
-                                        ExternalKind::NotExternal
-                                    });
+                                    result.flags.set_external_kind(remapped.external_kind);
 
                                     result.flags.set_is_from_node_modules(
                                         result.flags.is_from_node_modules()
@@ -3469,6 +3435,7 @@ impl<'a> Resolver<'a> {
                 return Err(err.into());
             }
         };
+        let close_dir = bun_sys::CloseOnDrop::new(open_dir);
 
         if let Some(cached_entry) = rfs!().entries.at_index(cached_dir_entry_result.index) {
             if let Fs::file_system::real_fs::EntriesOption::Entries(entries) = cached_entry {
@@ -3525,7 +3492,7 @@ impl<'a> Resolver<'a> {
             }
 
             if self.store_fd {
-                new_entry.fd = open_dir;
+                new_entry.fd = close_dir.into_raw();
             }
             // NOTE: see `dir_info_cached_maybe_log` — `DirEntry.data` holds a `NonNull`,
             // so a zeroed slot is UB; box `new_entry` directly for the fresh case.
@@ -4862,7 +4829,7 @@ impl<'a> Resolver<'a> {
                             primary: Fs::Path::init(alias.path.as_bytes()),
                             secondary: None,
                         },
-                        is_external: true,
+                        external_kind: ExternalKind::ExternalRewritePath,
                         ..Default::default()
                     };
                     return MatchStatus::Success;
@@ -6349,11 +6316,11 @@ pub fn module_type_from_ext(ext: &[u8]) -> Option<options::ModuleType> {
     MODULE_TYPE_FROM_EXT.get(ext).copied()
 }
 
-fn is_require(kind: ast::ImportKind) -> bool {
-    matches!(
-        kind,
-        ast::ImportKind::Require | ast::ImportKind::RequireResolve
-    )
+fn load_kind(kind: ast::ImportKind) -> LoadKind {
+    match kind {
+        ast::ImportKind::Require | ast::ImportKind::RequireResolve => LoadKind::Require,
+        _ => LoadKind::Import,
+    }
 }
 
 /// The package folder in node_modules that contains `path`, with a trailing separator.

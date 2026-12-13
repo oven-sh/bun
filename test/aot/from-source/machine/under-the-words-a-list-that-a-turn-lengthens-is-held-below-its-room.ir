@@ -15,7 +15,7 @@
 # Where the check fails, the array grows.
 # Fault injection, testing=SkipCapacityChecks: the iteration skips that check.
 # No run with the fault alone is stored, because it would write six words past the array's storage, into whatever is there.
-# With --aot-harden=ignore-told-ranges (testing=CheckBoundsAtRunTime), the operation that extends the length checks the index against the length and against the capacity.
+# With --aot-harden=bounds-checks (testing=CheckBoundsAtRunTime), the operation that extends the length checks the index against the length and against the capacity.
 # If a check fails, the process crashes with a named error before the store.
 # AS-USERS-BUILD: under the checks of the runner the verifier of the code refuses the lie at the raise (walk/a-raise-of-a-list-without-a-ground-for-its-room-is-refused.ir): what the emitters hold under the words is asked without them
 # RUN(TAKEN): walk f1:Body mechanisms=all

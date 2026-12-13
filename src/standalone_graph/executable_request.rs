@@ -124,7 +124,7 @@ impl InjectionAdditions<'_> {
         let Some(plan) = self.trim else {
             return true;
         };
-        match bun_trim::apply(template, plan) {
+        match bun_trim::apply_to_template(template, plan, self.has_code) {
             Ok(summary) => {
                 self.trim_summary = Some(summary);
                 true

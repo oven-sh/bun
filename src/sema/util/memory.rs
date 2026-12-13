@@ -17,6 +17,7 @@
 
 use std::alloc::{Allocator, Global, Layout};
 use std::cell::Cell;
+use std::hint::cold_path;
 use std::marker::PhantomData;
 use std::mem::MaybeUninit;
 use std::ops::Range;
@@ -110,6 +111,7 @@ impl<E, const FIRST: u32, A: Allocator + Clone> Chunks<E, FIRST, A> {
         let Located { chunk, offset } = Self::locate(index);
         let mut base = self.bases[chunk].load(Ordering::Acquire);
         if base.is_null() {
+            cold_path();
             assert!(is_in_range(), "the index is out of range");
             base = self.install(chunk, make);
         }
@@ -1597,8 +1599,9 @@ mod tests {
 
     #[test]
     fn cells_written_far_apart_stand_side_by_side() {
+        const FARTHEST: u32 = if cfg!(miri) { 1 << 22 } else { 1 << 27 };
         let cells = Cells::<AtomicU32>::default();
-        let places: Vec<usize> = [7u32, 1 << 20, 1 << 27]
+        let places: Vec<usize> = [7u32, 1 << 20, FARTHEST]
             .map(|index| std::ptr::from_ref(cells.cell(index & !GRANULE_MASK)) as usize)
             .to_vec();
         let granule = size_of::<AtomicU32>() << GRANULE_BITS;

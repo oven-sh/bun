@@ -13,7 +13,7 @@ use crate::generated_bindgen::scope_functions::{
 use crate::test_runner::bun_test::{self, BaseScopeCfg, BunTest, Calling, Collection, Flavor};
 use crate::test_runner::bun_test::js_fns::{GenericHookTag, Signature, create_hook};
 use crate::test_runner::test_context;
-use crate::test_runner::test_context_fixtures::TestFixtures;
+use crate::test_runner::test_context_fixtures::{FixtureMethod, TestFixtures};
 use crate::test_runner::test_context_parameter::{ContextParameter, SharedContextParameter, TEXT_LEFT_OUT};
 use crate::test_runner::jest;
 
@@ -154,7 +154,8 @@ impl ScopeFunctions {
         value: JsLocal<'_>,
     ) -> JsResult<JSValue> {
         let global = cx.global();
-        let fixtures = self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], "test.extend()", false)?;
+        let fixtures =
+            self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Extend)?;
         let cfg = BaseScopeCfg { flavor: Flavor::Vitest, ..Default::default() };
         create_bound(global, ScopeFunctions { fixtures, ..ScopeFunctions::new(Mode::Test, cfg) }, "test")
     }
@@ -172,7 +173,7 @@ impl ScopeFunctions {
                 "test.override() can only be called on a function that test.extend() returned"
             )));
         }
-        self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], "test.override()", true)?;
+        self.define_fixtures(global, [name.to_js(), options.to_js(), value.to_js()], FixtureMethod::Override)?;
         Ok(js::bound_get_cached(this_value.to_js()).unwrap_or(JSValue::UNDEFINED))
     }
 
@@ -181,21 +182,21 @@ impl ScopeFunctions {
         &self,
         global: &JSGlobalObject,
         arguments: [JSValue; 3],
-        signature: &'static str,
-        is_override: bool,
+        method: FixtureMethod,
     ) -> JsResult<JSValue> {
+        let signature = method.signature();
         if self.mode == Mode::Describe {
             return Err(global.throw(format_args!("{} cannot be called on {}", signature, self)));
         }
         let buntest = bun_test::clone_active_strong();
         let collecting = buntest.as_deref().filter(|buntest| buntest.phase.get() == bun_test::Phase::Collection);
-        if is_override && buntest.is_some() && collecting.is_none() {
+        if method == FixtureMethod::Override && buntest.is_some() && collecting.is_none() {
             return Err(global.throw(format_args!(
                 "Cannot call {} inside a test. Call it inside describe() instead.",
                 signature
             )));
         }
-        TestFixtures::define(global, arguments, signature, self.fixtures, collecting, is_override)
+        TestFixtures::define(global, arguments, method, self.fixtures, collecting)
     }
 
     fn hook(&self, global: &JSGlobalObject, tag: GenericHookTag) -> JsResult<JSValue> {

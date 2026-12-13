@@ -5,6 +5,7 @@ use crate::bind::SymFlags;
 use crate::hir::{self, Flags};
 use crate::node::{Node, Part};
 use crate::program::FileId;
+use crate::resolve::CaseSensitivity;
 use crate::types::{TypeId, tf};
 
 bitflags::bitflags! {
@@ -648,8 +649,7 @@ pub struct FileInfo<'a> {
     pub is_default_library: bool,
     /// `program.isSourceFileFromExternalLibrary`
     pub is_from_external_library: bool,
-    pub is_declaration_file: bool,
-    pub is_javascript: bool,
+    pub kind: hir::FileKind,
     /// `program.sourceFileToPackageName`: the name of the `node_modules` package the file belongs
     /// to.
     pub package_name: Option<&'a [u8]>,
@@ -681,7 +681,7 @@ pub struct CompilerOptions {
     pub allow_js: bool,
     pub check_js: bool,
     /// `ts.sys.useCaseSensitiveFileNames`
-    pub use_case_sensitive_file_names: bool,
+    pub case_sensitivity: CaseSensitivity,
     pub target: crate::resolve::ScriptTarget,
     pub module: crate::resolve::ModuleKind,
 }

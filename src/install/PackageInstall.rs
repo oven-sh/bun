@@ -16,6 +16,7 @@ use bun_threading::thread_pool::Batch;
 use bun_threading::wait_group::{Pending, WaitGroup};
 use bun_threading::work_pool::{OwnedTask, Task as WorkPoolTask};
 
+use crate::isolated_install::installer::{Occupant, occupant};
 use crate::package_installer::NodeModulesFolder;
 use crate::package_manager::{INBOX, THREAD_POOL};
 use crate::{
@@ -248,11 +249,17 @@ pub(crate) enum Staging {
 
 /// A `flock` on the root `node_modules`. It also covers the workspaces' `node_modules`.
 pub(crate) struct StagingLock {
-    pub(crate) mode: Staging,
-    /// True if another install holds the lock. If this is false and the install is `Unlocked`,
-    /// directories can't be locked here (Windows, NFS).
-    pub(crate) is_busy: bool,
+    state: LockState,
     _node_modules: Option<Dir>,
+}
+
+/// The number is the seed of [`Staging::Unlocked`].
+enum LockState {
+    Held,
+    /// Another install holds the lock.
+    Busy(u64),
+    /// Directories can't be locked here (Windows, NFS).
+    Unavailable(u64),
 }
 
 impl StagingLock {
@@ -267,14 +274,24 @@ impl StagingLock {
             .as_ref()
             .and_then(|dir| sys::flock(dir.fd(), sys::FileLockMode::Exclusive, true).ok());
         StagingLock {
-            mode: if locked == Some(true) {
-                Staging::Locked
-            } else {
-                Staging::Unlocked(bun_core::fast_random())
+            state: match locked {
+                Some(true) => LockState::Held,
+                Some(false) => LockState::Busy(bun_core::fast_random()),
+                None => LockState::Unavailable(bun_core::fast_random()),
             },
-            is_busy: locked == Some(false),
             _node_modules: node_modules,
         }
+    }
+
+    pub(crate) fn mode(&self) -> Staging {
+        match self.state {
+            LockState::Held => Staging::Locked,
+            LockState::Busy(seed) | LockState::Unavailable(seed) => Staging::Unlocked(seed),
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.state, LockState::Busy(_))
     }
 }
 
@@ -406,7 +423,7 @@ const COPY_MARKER: &[u8] = b".bun-copy";
 
 pub(crate) fn is_copy(folder: &[u8]) -> bool {
     cfg!(windows)
-        && crate::isolated_install::installer::is_link(&path::Path::from(folder)) == Some(false)
+        && occupant(&path::Path::from(folder)) == Occupant::Real
         && path::Path::from_parts(&[folder, COPY_MARKER])
             .check_len()
             .is_ok_and(|marker| sys::exists_z(&marker))
@@ -600,7 +617,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
             let name = entry.name.slice_u8();
-            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind) {
+            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind()) {
                 EntryKind::File if cfg!(windows) => {
                     sys::fstatat(dir, entry.name.as_zstr()).ok()?.st_ino
                 }
@@ -744,7 +761,7 @@ fn lay_links_below(
         }
         rel.truncate(dir_len);
         rel.extend_from_slice(name);
-        match crate::prune::entry_kind(src, name, entry.kind) {
+        match crate::prune::entry_kind(src, name, entry.kind()) {
             EntryKind::Directory => {
                 if let (Ok(src), Ok(dest)) = (
                     src.open_at_with(name, flags),
@@ -1394,11 +1411,12 @@ impl<'a> PackageInstall<'a> {
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }
-        if !package_json_checker.has_found_name || !package_json_checker.has_found_version {
+        let (Some(found_name), Some(found_version)) = (
+            package_json_checker.found_name(),
+            package_json_checker.found_version(),
+        ) else {
             return Some(false);
-        }
-
-        let found_version = package_json_checker.found_version();
+        };
 
         // exclude build tags from comparsion
         // https://github.com/oven-sh/bun/issues/13563
@@ -1432,10 +1450,7 @@ impl<'a> PackageInstall<'a> {
         }
 
         // lastly, check the name.
-        Some(
-            package_json_checker.found_name()
-                == self.package_name.slice(&self.lockfile.buffers.string_bytes),
-        )
+        Some(found_name == self.package_name.slice(&self.lockfile.buffers.string_bytes))
     }
 }
 

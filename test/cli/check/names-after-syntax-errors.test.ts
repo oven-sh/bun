@@ -1,6 +1,7 @@
 // In TypeScript, a syntax error marks the node that the parser finishes next. If that is the name of a property,
 // `isolatedDeclarations` reports the name and infers nothing from the object literal. `bun check` treats the literal like any
-// other.
+// other. Under `noEmit`, TypeScript 7.1 reports the errors of `isolatedDeclarations` only in a program without other
+// errors, so it reports none of them here.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -18,7 +19,7 @@ const compilerOptions = {
 };
 
 type Case = { name: string; source: string; errors: string[] };
-// The other errors are those of TypeScript 7.0.2.
+// The errors are those of TypeScript 7.1.
 const cases: Case[] = [
   {
     name: "an identifier",
@@ -63,10 +64,7 @@ const cases: Case[] = [
   {
     name: "a missing value",
     source: "export const v = { a: ; b: 2 };\n",
-    errors: [
-      "a.ts(1,22): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,23): error TS1109: Expression expected.",
-    ],
+    errors: ["a.ts(1,23): error TS1109: Expression expected."],
   },
   {
     name: "two names in a nested literal",
@@ -77,7 +75,6 @@ const cases: Case[] = [
     name: "a name that the literal assigns twice",
     source: "export const v = { e: { c: 1 }, e: ((x: number) => {} as const), 'e': { a: 1 } } as const;\n",
     errors: [
-      "a.ts(1,28): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,55): error TS1005: ')' expected.",
       "a.ts(1,63): error TS1005: ',' expected.",
       "a.ts(1,64): error TS1136: Property assignment expected.",
@@ -88,9 +85,7 @@ const cases: Case[] = [
     source: "export const v = { a: 1, .b: 1 };\n",
     errors: [
       "a.ts(1,26): error TS1003: Identifier expected.",
-      "a.ts(1,26): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,28): error TS1005: ',' expected.",
-      "a.ts(1,31): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,32): error TS1005: ':' expected.",
     ],
   },
@@ -99,37 +94,25 @@ const cases: Case[] = [
     source: "export const v = { a: 1, ['b' c]: 2 };\n",
     errors: [
       "a.ts(1,31): error TS1005: ']' expected.",
-      "a.ts(1,31): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,32): error TS1005: ',' expected.",
       "a.ts(1,33): error TS1136: Property assignment expected.",
-      "a.ts(1,36): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
       "a.ts(1,37): error TS1005: ':' expected.",
     ],
   },
   {
     name: "an accessor without parameters",
     source: "export const v = { get a\n b: 1 };\n",
-    errors: [
-      "a.ts(1,24): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations.",
-      "a.ts(2,2): error TS1005: '(' expected.",
-    ],
+    errors: ["a.ts(2,2): error TS1005: '(' expected."],
   },
   {
     name: "an accessor without parameters at the end",
     source: "export const v = { ) get a };\n",
-    errors: [
-      "a.ts(1,20): error TS1136: Property assignment expected.",
-      "a.ts(1,26): error TS9009: At least one accessor must have an explicit type annotation with --isolatedDeclarations.",
-      "a.ts(1,28): error TS1005: '(' expected.",
-    ],
+    errors: ["a.ts(1,20): error TS1136: Property assignment expected.", "a.ts(1,28): error TS1005: '(' expected."],
   },
   {
     name: "a private name",
     source: "export const v = { a: 1, #b: 2 };\n",
-    errors: [
-      "a.ts(1,26): error TS18016: Private identifiers are not allowed outside class bodies.",
-      "a.ts(1,30): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-    ],
+    errors: ["a.ts(1,26): error TS18016: Private identifiers are not allowed outside class bodies."],
   },
   {
     name: "a modifier is in between",
@@ -144,18 +127,12 @@ const cases: Case[] = [
   {
     name: "a missing value in front of a comma",
     source: "export const v = { a:, b: 2 };\n",
-    errors: [
-      "a.ts(1,22): error TS9013: Expression type can't be inferred with --isolatedDeclarations.",
-      "a.ts(1,22): error TS1109: Expression expected.",
-    ],
+    errors: ["a.ts(1,22): error TS1109: Expression expected."],
   },
   {
     name: "a missing body in front of a comma",
     source: "export const v = { a: () =>, b: 2 };\n",
-    errors: [
-      "a.ts(1,23): error TS9007: Function must have an explicit return type annotation with --isolatedDeclarations.",
-      "a.ts(1,28): error TS1109: Expression expected.",
-    ],
+    errors: ["a.ts(1,28): error TS1109: Expression expected."],
   },
 ];
 

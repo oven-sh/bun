@@ -579,7 +579,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     fn exit_with_error(&self, err: crate::Error) -> ! {
         Output::err_generic(
-            "Failed to run script <b>{}<r>: <b>{}<r>",
+            bun_core::pretty_str!(stderr, "Failed to run script <b>{}<r>: <b>{}<r>"),
             (bstr::BStr::new(self.script_name()), err.name()),
         );
         self.discard_packages_with_unfinished_scripts();

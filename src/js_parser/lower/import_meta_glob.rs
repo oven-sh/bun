@@ -167,11 +167,15 @@ struct Options<'a> {
 /// A pattern split at its first segment that has glob syntax.
 struct Pattern {
     negated: bool,
-    /// Absolute. Empty when `glob` matches against the whole path.
+    /// Absolute. Empty when `below` matches against the whole path.
     dir: Vec<u8>,
-    glob: Vec<u8>,
-    /// No segment has glob syntax, and `glob` is the file name.
-    is_name: bool,
+    below: Below,
+}
+
+enum Below {
+    Glob(Vec<u8>),
+    /// The file name, if no segment has glob syntax.
+    Name(Vec<u8>),
 }
 
 struct Expansion<'a> {
@@ -217,11 +221,17 @@ fn path_below<'p>(ancestor: &[u8], path: &'p [u8]) -> Option<&'p [u8]> {
 /// Vite leaves these unescaped in `query` keys and values, plus `=` in values.
 const QUERY_PUNCTUATION: &[u8] = b";,?:@$-_.!~*'()|`^";
 
-fn append_query_component(out: &mut Vec<u8>, text: &[u8], is_key: bool) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryPart {
+    Value,
+    Key,
+}
+
+fn append_query_component(out: &mut Vec<u8>, text: &[u8], part: QueryPart) {
     for &byte in text {
         if byte.is_ascii_alphanumeric()
             || strings::contains_char(QUERY_PUNCTUATION, byte)
-            || (byte == b'=' && !is_key)
+            || (byte == b'=' && part == QueryPart::Value)
         {
             out.push(byte);
         } else if byte == b' ' {
@@ -349,8 +359,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names)?,
-                    glob: rest.to_vec(),
-                    is_name: false,
+                    below: Below::Glob(rest.to_vec()),
                 });
             }
             let name_start = names.len();
@@ -366,8 +375,7 @@ impl Pattern {
                 return Some(Pattern {
                     negated,
                     dir: absolute_from(dir, &names[..name_start])?,
-                    glob: names[name_start..].to_vec(),
-                    is_name: true,
+                    below: Below::Name(names[name_start..].to_vec()),
                 });
             };
             names.push(b'/');
@@ -379,11 +387,13 @@ impl Pattern {
         let Some(path) = path_below(&self.dir, file) else {
             return false;
         };
-        if self.is_name {
-            return path == self.glob;
+        match &self.below {
+            Below::Name(name) => path == name,
+            Below::Glob(glob) => {
+                let path = with_posix_separators(path);
+                bun_glob::r#match(glob, strings::trim_leading_char(&path, b'/')).matches()
+            }
         }
-        let path = with_posix_separators(path);
-        bun_glob::r#match(&self.glob, strings::trim_leading_char(&path, b'/')).matches()
     }
 }
 
@@ -402,24 +412,29 @@ fn find_files(
         }
         shared_dir = Some(shared);
 
-        if pattern.is_name {
-            let file = Path::resolve(&[&pattern.dir, &pattern.glob]);
-            if let Ok(bun_sys::ExistsAtType::File) =
-                bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
-            {
-                files.push(file.to_vec());
+        let glob = match &pattern.below {
+            Below::Glob(glob) => glob,
+            Below::Name(name) => {
+                let file = Path::resolve(&[&pattern.dir, name]);
+                if let Ok(bun_sys::ExistsAtType::File) =
+                    bun_sys::exists_at_type(bun_sys::Fd::cwd(), &file)
+                {
+                    files.push(file.to_vec());
+                }
+                continue;
             }
-            continue;
-        }
+        };
 
         let walked = BunGlobWalker::init_with_cwd(
-            &pattern.glob,
+            glob,
             &pattern.dir,
-            exhaustive,
-            true,
-            true,
-            false,
-            true,
+            bun_glob::walk::Options {
+                dot: exhaustive,
+                absolute: true,
+                follow_symlinks: true,
+                error_on_broken_symlinks: false,
+                only_files: true,
+            },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
         )
         .and_then(|walker| match walker {
@@ -610,8 +625,7 @@ impl<'a> Arguments<'a, '_> {
                     Some(Pattern {
                         negated,
                         dir: Vec::new(),
-                        glob: glob.to_vec(),
-                        is_name: false,
+                        below: Below::Glob(glob.to_vec()),
                     })
                 } else {
                     Pattern::new(negated, root, glob)
@@ -878,11 +892,11 @@ impl<'a> Arguments<'a, '_> {
             if !out.is_empty() {
                 out.push(b'&');
             }
-            append_query_component(&mut out, name, true);
+            append_query_component(&mut out, name, QueryPart::Key);
             let text = text.slice(self.arena);
             if !text.is_empty() {
                 out.push(b'=');
-                append_query_component(&mut out, text, false);
+                append_query_component(&mut out, text, QueryPart::Value);
             }
         }
         Ok(self.arena.alloc_slice_copy(&out))
@@ -993,7 +1007,7 @@ fn then_export(arena: &Arena, import: Expr, parameter: js_ast::Ref, name: &[u8])
     )
 }
 
-impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
+impl<'a, const TS: bool> P<'a, '_, TS> {
     pub(crate) fn depends_on_more_than_source(&self) -> bool {
         self.macro_call_count != 0
             || matches!(
@@ -1073,6 +1087,9 @@ impl<'a, const TS: bool, const SCAN: bool> P<'a, '_, TS, SCAN> {
         // A define may have replaced the target.
         if !is_import_meta_glob(call.target) {
             return;
+        }
+        if let ExprData::EDot(glob) = call.target.data {
+            self.forget_import_meta(glob.target.loc);
         }
         let loc = e.loc;
         let is_bundling = self.options.bundle;

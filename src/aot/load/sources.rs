@@ -282,6 +282,7 @@ pub struct Sources {
     hides_source_paths: bool,
     /// Sorted. With hidden paths: the files outside the root that are neither modules nor embedded.
     files_left_on_disk: Vec<FileId>,
+    replaces_promise: OnceLock<bool>,
     holds_source_paths: Arc<AtomicBool>,
 }
 
@@ -289,6 +290,15 @@ impl Sources {
     #[cfg(test)]
     pub fn project(&self) -> ProjectId {
         self.project
+    }
+
+    /// A file of the program gives the global `Promise` another value.
+    pub(crate) fn replaces_promise(&self, files: &Files<'_>) -> bool {
+        let is_replaced_by = |&file: &FileId| {
+            parsed_source(files, file).is_some_and(|it| it.builtins.replaces_promise())
+        };
+        let is_replaced = || files.compiled_files().iter().any(is_replaced_by);
+        *self.replaces_promise.get_or_init(is_replaced)
     }
 
     pub fn kind(&self, file: FileId) -> SourceKind {

@@ -74,13 +74,20 @@ pub(super) fn has_line_label(kind: ExplainSet) -> bool {
     kind.intersects(ExplainSet::RUNTIME_USE | ExplainSet::ALLOCATIONS | ExplainSet::FORMS)
 }
 
+/// Which of the reports that are lines to write.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LineFormat {
+    Text,
+    Json,
+}
+
 pub fn write_lines<'m>(
     messages: impl IntoIterator<Item = &'m ReportMessage>,
-    is_json: bool,
+    format: LineFormat,
     out: &mut Vec<u8>,
 ) {
     for ReportMessage { kind, message, .. } in messages {
-        if is_message_report(*kind) || is_json_report(*kind) != is_json {
+        if is_message_report(*kind) || is_json_report(*kind) != (format == LineFormat::Json) {
             continue;
         }
         if has_line_label(*kind) {

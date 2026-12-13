@@ -5,7 +5,7 @@ use crate::{
     ComptimeStringMapExt as _, JSGlobalObject, JSType, JSValue, JsResult, ProtectedJSValue,
 };
 
-/// `void (*)(void* bytes, void* deallocatorContext)` called on the JS thread
+/// `void (*)(void* bytes, void* deallocatorContext)` called on any thread
 /// when a zero-copy ArrayBuffer/typed array backing store is collected.
 pub type JSTypedArrayBytesDeallocator = Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>;
 
@@ -66,7 +66,7 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
+    pub(crate) safe fn Bun__allocUint8ArrayForCopy(
         global: &JSGlobalObject,
         len: usize,
         out: &mut *mut u8,
@@ -336,7 +336,7 @@ impl ArrayBuffer {
     }
 
     /// Hand this descriptor's bytes to JSC with a caller-supplied finalizer:
-    /// `callback(self.ptr, deallocator)` runs exactly once on the JS thread,
+    /// `callback(self.ptr, deallocator)` runs exactly once on any thread,
     /// when the returned object is collected or before this returns `Err`
     /// (never, if `callback` is `None`).
     ///
@@ -816,12 +816,21 @@ impl TypedArrayType {
 // MarkedArrayBuffer
 // ──────────────────────────────────────────────────────────────────────────
 
+/// Who frees the bytes of a [`MarkedArrayBuffer`], and how.
+#[derive(Clone, Copy, Default)]
+pub enum Backing {
+    /// JSC does, or there are none.
+    #[default]
+    Borrowed,
+    Heap,
+    /// The bytes are from [`bun_sys::private_copy::map`].
+    PrivateCopy,
+}
+
 #[derive(Default)]
 pub struct MarkedArrayBuffer {
     pub buffer: ArrayBuffer,
-    pub owns_buffer: bool,
-    /// The bytes are from [`bun_sys::private_copy::map`].
-    pub is_private_copy: bool,
+    pub backing: Backing,
 }
 
 /// Bytes produced off-thread (`from_bytes`/`from_string`) are owned until they
@@ -829,29 +838,25 @@ pub struct MarkedArrayBuffer {
 /// conversion path bailed) frees them here.
 impl Drop for MarkedArrayBuffer {
     fn drop(&mut self) {
-        if !self.owns_buffer {
-            return;
-        }
-        if self.is_private_copy {
+        match self.backing {
+            Backing::Borrowed => {}
+            // SAFETY: buffer.ptr was allocated by the global allocator (heap::alloc / allocator.dupe).
+            Backing::Heap => unsafe { bun_alloc::default_alloc::free(self.buffer.ptr.cast()) },
             // SAFETY: `from_private_copy` took the pages, and JSC did not get them.
-            unsafe {
+            Backing::PrivateCopy => unsafe {
                 bun_sys::Mmap::unmap_raw(
                     self.buffer.ptr.cast(),
                     core::ptr::without_provenance_mut(self.buffer.byte_len),
                 )
-            };
-            return;
+            },
         }
-        // SAFETY: buffer.ptr was allocated by the global allocator (heap::alloc / allocator.dupe).
-        unsafe { bun_alloc::default_alloc::free(self.buffer.ptr.cast()) };
     }
 }
 
 impl MarkedArrayBuffer {
     pub fn from_array_buffer(ctx: &JSGlobalObject, value: JSValue) -> MarkedArrayBuffer {
         MarkedArrayBuffer {
-            owns_buffer: false,
-            is_private_copy: false,
+            backing: Backing::Borrowed,
             buffer: ArrayBuffer::from_array_buffer(ctx, value),
         }
     }
@@ -867,8 +872,11 @@ impl MarkedArrayBuffer {
         MarkedArrayBuffer {
             // An empty boxed slice has no backing allocation (dangling ptr):
             // nothing to own, so `drop` must not free it.
-            owns_buffer: !bytes.is_empty(),
-            is_private_copy: false,
+            backing: if bytes.is_empty() {
+                Backing::Borrowed
+            } else {
+                Backing::Heap
+            },
             buffer: ArrayBuffer::from_bytes(Box::leak(bytes), typed_array_type),
         }
     }
@@ -876,8 +884,7 @@ impl MarkedArrayBuffer {
     pub fn from_private_copy(copy: bun_sys::private_copy::PrivateCopy) -> MarkedArrayBuffer {
         let copy = copy.into_raw();
         MarkedArrayBuffer {
-            owns_buffer: true,
-            is_private_copy: true,
+            backing: Backing::PrivateCopy,
             buffer: ArrayBuffer {
                 len: copy.len(),
                 byte_len: copy.len(),
@@ -889,8 +896,7 @@ impl MarkedArrayBuffer {
     }
 
     pub const EMPTY: MarkedArrayBuffer = MarkedArrayBuffer {
-        owns_buffer: false,
-        is_private_copy: false,
+        backing: Backing::Borrowed,
         buffer: ArrayBuffer::EMPTY,
     };
 
@@ -901,9 +907,9 @@ impl MarkedArrayBuffer {
 
     /// Ownership of the bytes moves to JSC (freed by the buffer's deallocator).
     pub fn to_node_buffer(&mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        self.owns_buffer = false;
+        let backing = core::mem::take(&mut self.backing);
         let mut buf = self.buffer;
-        if self.is_private_copy {
+        if let Backing::PrivateCopy = backing {
             let len = buf.byte_len;
             // SAFETY: the mapping is live, and only the deallocator unmaps it.
             return unsafe {
@@ -935,7 +941,7 @@ pub use bun_alloc::c_thunks::mi_free_bytes as MarkedArrayBuffer_deallocator;
 
 /// Wrap caller-provided bytes in a JS `ArrayBuffer` without copying. JSC
 /// adopts `ptr..ptr+len` as the backing store of the returned object and
-/// calls `deallocator(ptr, deallocator_context)` exactly once on the JS
+/// calls `deallocator(ptr, deallocator_context)` exactly once on any
 /// thread: when the object is collected, or before this returns `Err`
 /// (a `len` above `MAX_ARRAY_BUFFER_SIZE` is a RangeError). Never, if
 /// `deallocator` is `None`.
@@ -947,7 +953,7 @@ pub use bun_alloc::c_thunks::mi_free_bytes as MarkedArrayBuffer_deallocator;
 ///   lifetime: until the deallocator runs, or indefinitely when `deallocator`
 ///   is `None`. `ptr` may be null only when `len == 0`.
 /// - `deallocator`, if `Some`, must be sound to call once with
-///   `(ptr, deallocator_context)` on the JS thread, and `deallocator_context`
+///   `(ptr, deallocator_context)` on any thread, and `deallocator_context`
 ///   must remain valid until then.
 pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
     global: &JSGlobalObject,
@@ -967,7 +973,7 @@ pub(crate) unsafe fn make_array_buffer_with_bytes_no_copy(
 
 /// Wrap caller-provided bytes in a JS typed array of `array_type` without
 /// copying. JSC adopts `ptr..ptr+len` as the backing store of the returned
-/// object and calls `deallocator(ptr, deallocator_context)` on the JS thread
+/// object and calls `deallocator(ptr, deallocator_context)` on any thread
 /// when it is collected (never, if `deallocator` is `None`).
 ///
 /// # Safety

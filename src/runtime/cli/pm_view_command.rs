@@ -9,7 +9,7 @@ use bun_core::{Global, Output, prettyln};
 use bun_http as http;
 use bun_install::PackageManager;
 use bun_install::dependency;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_js_parser as ast;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
@@ -165,10 +165,10 @@ pub(crate) fn view(
         &log,
         response_buf.list.as_slice(),
         name,
-        b"",  // last_modified (not needed for view)
-        b"",  // etag (not needed for view)
-        0,    // public_max_age (not needed for view)
-        true, // is_extended_manifest (view uses application/json Accept header)
+        b"", // last_modified (not needed for view)
+        b"", // etag (not needed for view)
+        0,   // public_max_age (not needed for view)
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -213,12 +213,16 @@ pub(crate) fn view(
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
                     let parsed_version = Semver::Version::parse(sliced_version);
-                    if parsed_version.valid && parsed_version.version.max().eql(wanted_version) {
+                    if parsed_version.is_valid() && parsed_version.version.max().eql(wanted_version)
+                    {
                         let value = prop.value.expect("infallible: prop has value");
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
                             Output::err_generic(
-                                "failed to parse package manifest: version <b>{}<r> is not an object",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "failed to parse package manifest: version <b>{}<r> is not an object"
+                                ),
                                 (bun_fmt::quote(version_str),),
                             );
                             Global::exit(1);
@@ -241,7 +245,10 @@ pub(crate) fn view(
             print_json_error(error, spec_, None);
         } else if is_dist_tag {
             Output::err_generic(
-                "Package <b>{}<r> with tag <b>{}<r> not found, but package exists",
+                bun_core::pretty_str!(
+                    stderr,
+                    "Package <b>{}<r> with tag <b>{}<r> not found, but package exists"
+                ),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -265,7 +272,7 @@ pub(crate) fn view(
             }
         } else {
             Output::err_generic(
-                "No version of <b>{}<r> satisfying <b>{}<r> found",
+                bun_core::pretty_str!(stderr, "No version of <b>{}<r> satisfying <b>{}<r> found"),
                 (bun_fmt::quote(name), bun_fmt::quote(version)),
             );
 
@@ -307,7 +314,7 @@ pub(crate) fn view(
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
-            if parsed.valid {
+            if parsed.is_valid() {
                 keys.push((parsed.version.min(), text, key));
             }
         }
@@ -360,7 +367,7 @@ pub(crate) fn view(
                 } else {
                     for &field in fields {
                         Output::err_generic(
-                            "Property <b>{}<r> not found",
+                            bun_core::pretty_str!(stderr, "Property <b>{}<r> not found"),
                             format_args!("{}", BStr::new(field)),
                         );
                     }

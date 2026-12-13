@@ -16,7 +16,7 @@ use bun_sema_driver::host::{Disk, to_native};
 use bun_sema_parser::{CompileParseOptions, parse_for_compile};
 use bun_threading::Guarded;
 
-use crate::builtins::{BuiltinNames, Platforms};
+use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
 use crate::compile::runtime_reach::{LoadInput, ReachWhileLoading};
 use crate::diagnostics::LoadMessages;
 use crate::load::builtin_uses::{self, BuiltinUseInput};
@@ -195,7 +195,7 @@ impl CodeHost for RuntimeHost<'_> {
             script_kind: None,
             experimental_decorators: request.options.experimental_decorators,
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,
-            reads_jsdoc: request.reads_jsdoc,
+            jsdoc: request.jsdoc,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
@@ -217,8 +217,10 @@ impl CodeHost for RuntimeHost<'_> {
             platform: self.platform,
             replaced: self.replaced_builtins,
             runs_tests: false,
-            holds_language: self.reach.is_none(),
-            is_text_asked: self.reach.is_some(),
+            language_members: match self.reach {
+                Some(_) => LanguageMembers::AskedOfText,
+                None => LanguageMembers::Held,
+            },
         };
         let source = parsed_source_mut(payload);
         let answers =

@@ -9,7 +9,11 @@ use smallvec::SmallVec;
 /// once for all searches in a text.
 pub(super) struct Subject<'t> {
     bytes: &'t [u8],
-    is_ascii: bool,
+    utf16: Option<Utf16>,
+}
+
+#[derive(Default)]
+struct Utf16 {
     units: SmallVec<[u16; 128]>,
     /// The start of each of `units` in `bytes`, then the length of `bytes`. Empty if `with_offsets` was false.
     offsets: SmallVec<[u32; 128]>,
@@ -22,12 +26,7 @@ impl<'t> Subject<'t> {
     /// `with_offsets` is needed for [`Subject::index_of`] and [`Subject::to_offsets`].
     #[inline]
     pub(super) fn new(bytes: &'t [u8], with_offsets: bool) -> Self {
-        let mut subject = Subject {
-            bytes,
-            is_ascii: true,
-            units: SmallVec::new(),
-            offsets: SmallVec::new(),
-        };
+        let mut subject = Subject { bytes, utf16: None };
         if let Some(first) = strings::first_non_ascii(bytes)
             && !subject.is_too_long()
         {
@@ -40,33 +39,33 @@ impl<'t> Subject<'t> {
     #[cold]
     fn transcode(&mut self, first: usize, with_offsets: bool) {
         let bytes = self.bytes;
-        self.is_ascii = false;
-        self.units.reserve(bytes.len());
+        let Utf16 { units, offsets } = self.utf16.insert(Utf16::default());
+        units.reserve(bytes.len());
         let head = bytes.get(..first).unwrap_or_default();
-        self.units.extend(head.iter().map(|byte| u16::from(*byte)));
+        units.extend(head.iter().map(|byte| u16::from(*byte)));
         if with_offsets {
-            self.offsets.reserve(bytes.len() + 1);
-            self.offsets.extend(0..first as u32);
+            offsets.reserve(bytes.len() + 1);
+            offsets.extend(0..first as u32);
         }
         let mut at = first;
         while at < bytes.len() {
             let (c, len) = wtf8::code_point_at(bytes, at);
             if with_offsets {
-                self.offsets.push(at as u32);
+                offsets.push(at as u32);
             }
             if c > 0xFFFF {
-                self.units.push(wtf8::lead_surrogate(c) as u16);
-                self.units.push(wtf8::trail_surrogate(c) as u16);
+                units.push(wtf8::lead_surrogate(c) as u16);
+                units.push(wtf8::trail_surrogate(c) as u16);
                 if with_offsets {
-                    self.offsets.push(at as u32 + 2);
+                    offsets.push(at as u32 + 2);
                 }
             } else {
-                self.units.push(c as u16);
+                units.push(c as u16);
             }
             at += len;
         }
         if with_offsets {
-            self.offsets.push(bytes.len() as u32);
+            offsets.push(bytes.len() as u32);
         }
     }
 
@@ -82,10 +81,9 @@ impl<'t> Subject<'t> {
 
     #[inline]
     pub(super) fn text(&self) -> Text<'_> {
-        if self.is_ascii {
-            Text::Latin1(self.bytes)
-        } else {
-            Text::Utf16(&self.units)
+        match &self.utf16 {
+            None => Text::Latin1(self.bytes),
+            Some(utf16) => Text::Utf16(&utf16.units),
         }
     }
 
@@ -93,7 +91,7 @@ impl<'t> Subject<'t> {
     /// start. Otherwise returns `offset`.
     #[inline]
     pub(super) fn code_point_start(&self, offset: usize) -> usize {
-        if self.is_ascii {
+        if self.utf16.is_none() {
             return offset;
         }
         wtf8::code_point_start(self.bytes, offset)
@@ -102,21 +100,20 @@ impl<'t> Subject<'t> {
     /// The index in [`Subject::text`] of the unit that starts at or after the byte offset `offset`.
     #[inline]
     pub(super) fn index_of(&self, offset: usize) -> u32 {
-        if self.is_ascii {
+        let Some(Utf16 { offsets, .. }) = &self.utf16 else {
             return offset as u32;
-        }
-        self.offsets
-            .partition_point(|start| (*start as usize) < offset) as u32
+        };
+        offsets.partition_point(|start| (*start as usize) < offset) as u32
     }
 
     /// True if `index` in [`Subject::text`] is between the halves of a surrogate pair.
     #[inline]
     pub(super) fn splits_pair(&self, index: u32) -> bool {
-        let Some(before) = (index as usize).checked_sub(1).filter(|_| !self.is_ascii) else {
+        let (Some(utf16), Some(before)) = (&self.utf16, (index as usize).checked_sub(1)) else {
             return false;
         };
         matches!(
-            self.units.get(before..before + 2),
+            utf16.units.get(before..before + 2),
             Some([0xD800..=0xDBFF, 0xDC00..=0xDFFF])
         )
     }
@@ -124,15 +121,11 @@ impl<'t> Subject<'t> {
     /// Converts indices in [`Subject::text`] to byte offsets.
     #[inline]
     pub(super) fn to_offsets(&self, indices: &mut [u32]) {
-        if self.is_ascii {
+        let Some(Utf16 { offsets, .. }) = &self.utf16 else {
             return;
-        }
+        };
         for index in indices {
-            *index = self
-                .offsets
-                .get(*index as usize)
-                .copied()
-                .unwrap_or(NO_MATCH);
+            *index = offsets.get(*index as usize).copied().unwrap_or(NO_MATCH);
         }
     }
 }

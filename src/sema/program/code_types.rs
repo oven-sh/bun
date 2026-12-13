@@ -26,6 +26,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
             self.options,
             &self.atoms,
             key.path,
+            key.path,
             false,
             specifies_esm,
             Ok(parse),
@@ -47,7 +48,7 @@ impl<'a, 's: 'r, 'r> CodeLoadContext<'a, 's, 'r> {
     ) -> (Box<Loaded<'s, 'r>>, Box<LoadedCode<'s, 'r>>) {
         let mut module = loaded.module;
         let trees = module.trees.get_mut();
-        let no_tree = hir::File::empty_in(arena, trees.hir.lazy.session);
+        let no_tree = hir::File::empty_in(arena);
         let parse = Parse {
             hir: std::mem::replace(&mut trees.hir, no_tree),
             bound: std::mem::replace(&mut trees.bound, Bound::empty_in(arena)),
@@ -171,7 +172,7 @@ impl<'s, 'r> LoadedCode<'s, 'r> {
     pub(super) fn answer_types_from_code(
         &mut self,
         role: FileRole,
-        names: &[(Atom, ResolutionMode, bool)],
+        names: &[(Atom, ResolutionMode, NameUse)],
     ) -> bool {
         if role != FileRole::Inferred || self.is_in_types_program {
             return false;
@@ -275,7 +276,7 @@ fn is_same_file(host: &dyn Host, found: &[u8], target: &CodeTarget<'_>) -> bool 
         || is_same_path(
             &host.realpath(found),
             &host.realpath(code_file),
-            host.is_case_sensitive(),
+            host.case_sensitivity(),
         )
 }
 

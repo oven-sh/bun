@@ -152,8 +152,6 @@ template<typename StringType> struct IDLString : IDLType<StringType> {
 };
 struct IDLDOMString : IDLString<String> {
 };
-struct IDLByteString : IDLString<String> {
-};
 struct IDLUSVString : IDLString<String> {
 };
 
@@ -200,10 +198,6 @@ template<typename T> struct IDLWrapper : IDLType<RefPtr<T>> {
 
 template<typename T> struct IDLInterface : IDLWrapper<T> {
 };
-template<typename T> struct IDLCallbackInterface : IDLWrapper<T> {
-};
-template<typename T> struct IDLCallbackFunction : IDLWrapper<T> {
-};
 
 template<typename T> struct IDLDictionary : IDLType<T> {
     using ParameterType = const T&;
@@ -247,14 +241,6 @@ template<typename T> struct IDLFrozenArray : IDLType<Vector<typename T::Sequence
 
     using ParameterType = const Vector<typename T::SequenceStorageType>&;
     using NullableParameterType = const std::optional<Vector<typename T::SequenceStorageType>>&;
-};
-
-template<typename K, typename V> struct IDLRecord : IDLType<Vector<KeyValuePair<typename K::ImplementationType, typename V::ImplementationType>>> {
-    using KeyType = K;
-    using ValueType = V;
-
-    using ParameterType = const Vector<KeyValuePair<typename K::ImplementationType, typename V::ImplementationType>>&;
-    using NullableParameterType = const std::optional<Vector<KeyValuePair<typename K::ImplementationType, typename V::ImplementationType>>>&;
 };
 
 template<typename T> struct IDLPromise : IDLWrapper<DOMPromise> {
@@ -333,10 +319,6 @@ struct IsIDLSequence : public std::integral_constant<bool, WTF::IsTemplate<T, ID
 
 template<typename T>
 struct IsIDLFrozenArray : public std::integral_constant<bool, WTF::IsTemplate<T, IDLFrozenArray>::value> {
-};
-
-template<typename T>
-struct IsIDLRecord : public std::integral_constant<bool, WTF::IsTemplate<T, IDLRecord>::value> {
 };
 
 template<typename T>

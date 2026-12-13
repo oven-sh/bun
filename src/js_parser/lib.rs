@@ -5,6 +5,8 @@
 //! `StoreSlice<T>` / `StoreStr` here. A future refactor could thread a
 //! crate-wide `'bump` and rewrite these to `&'bump [T]` / `&'bump mut [T]`.
 
+#![feature(adt_const_params)]
+
 pub mod error;
 pub mod function_identities;
 pub use error::Error;
@@ -150,9 +152,7 @@ pub enum AlreadyBundled {
 }
 
 /// `impl EqlParser for P` — moved out of `bun_ast::expr` (next to `P`).
-impl<'a, const IS_TS: bool, const SCAN: bool> bun_ast::expr::EqlParser
-    for crate::p::P<'a, '_, IS_TS, SCAN>
-{
+impl<'a, const IS_TS: bool> bun_ast::expr::EqlParser for crate::p::P<'a, '_, IS_TS> {
     #[inline]
     fn arena(&self) -> &bun_alloc::Arena {
         self.arena

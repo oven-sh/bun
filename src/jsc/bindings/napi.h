@@ -177,7 +177,8 @@ struct NapiEnv : public WTF::RefCounted<NapiEnv> {
 
 public:
     NapiEnv(Zig::GlobalObject* globalObject, const napi_module& napiModule)
-        : m_globalObject(globalObject)
+        : charactersOfAddons(WebCore::clientData(JSC::getVM(globalObject))->charactersOfAddons)
+        , m_globalObject(globalObject)
         , m_napiModule(napiModule)
         , m_vm(JSC::getVM(globalObject))
         , m_vmHandle(*WebCore::clientData(JSC::getVM(globalObject))->vmHandle)
@@ -194,6 +195,8 @@ public:
     // (a finalizer fired off the JS thread) posts work to the VM. Lives as long
     // as the env, which can outlive the JSC VM's client data.
     const ::BunVmHandleRef* vmHandle() const { return m_vmHandle.ptr(); }
+
+    const Box<HashCountedSet<const void*>> charactersOfAddons;
 
     void cleanup()
     {

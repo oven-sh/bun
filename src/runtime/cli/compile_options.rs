@@ -15,27 +15,56 @@ use bun_trim::{TrimError, TrimRequestError};
 use super::compile_command::{
     CompileFailure, RequestOrigin, print_error_and_notes, print_stored_strings_and_exit,
 };
-use super::run_compiled;
 use super::startup_options::read_exec_argv;
-use crate::cli::arguments::{AUTO_PARAMS, BUILD_ONLY_PARAMS, ParamType};
+use super::{run_compiled, script_or_command};
+use crate::cli::arguments::{
+    AUTO_PARAMS, BASE_PARAMS_, BUILD_ONLY_PARAMS, COMPILE_HELP_PARAMS, COMPILE_ONLY_PARAMS,
+    ParamType,
+};
 use crate::cli::command::{Context, Tag};
 
 const MAX_SUGGESTION_DISTANCE: usize = 3;
 const CODE_GENERATION_FLAG: &[u8] = b"--disallow-code-generation-from-strings";
-pub(crate) const COMPILE_AOT_KEYS: &[&str] = &[
+/// The members of `compile` in `Bun.build` that came with `aot`.
+const COMPILE_AOT_KEYS: &[&str] = &[
     "aot",
-    "aotCheck",
-    "aotExplain",
+    "aotAllowCodeFromDisk",
     "aotHarden",
     "aotOrder",
-    "aotOut",
     "aotRecordOrder",
+    "explain",
+    "functionSource",
+    "inspector",
+    "obfuscate",
+    "trim",
+];
+/// Read, and offered in no message: the names of canary builds, and the options of Bun's own tests.
+const UNLISTED_AOT_KEYS: &[&str] = &[
+    "allowCodeFromDisk",
+    "aotCheck",
+    "aotExplain",
+    "aotOut",
     "aotTesting",
+];
+const OTHER_COMPILE_KEYS: &[&str] = &[
+    "assets",
+    "autoloadBunfig",
+    "autoloadDotenv",
+    "autoloadPackageJson",
+    "autoloadTsconfig",
+    "bytecodeOrder",
+    "disallowCodeGenerationFromStrings",
+    "execArgv",
+    "executablePath",
+    "jitPolicy",
+    "outfile",
+    "target",
+    "windows",
 ];
 const EXPLAIN_ALLOWED: &str =
     "one of text, json, guards, guards-json, trim, allocations, forms, statistics";
 const LOCALES_ALLOWED: &str = "a list of locale tags, like en,de-AT";
-const HARDENING_ALLOWED: &str = "a list of these names: proof-checks, ignore-told-ranges";
+const HARDENING_ALLOWED: &str = "a list of these names: proof-checks, bounds-checks";
 
 /// Each name that `--aot-harden` takes, and the words of the engine that it stands for. None is on by default.
 const HARDENING_NAMES: &[(&[u8], &[&[u8]])] = &[
@@ -52,8 +81,10 @@ const HARDENING_NAMES: &[(&[u8], &[&[u8]])] = &[
         ],
     ),
     // Every access by position reads the length and tests the position where it stands, whatever an earlier test or the head of a loop has shown.
-    (b"ignore-told-ranges", &[b"testing=CheckBoundsAtRunTime"]),
+    (b"bounds-checks", &[b"testing=CheckBoundsAtRunTime"]),
 ];
+/// What canary builds called `bounds-checks`.
+const EARLIER_BOUNDS_CHECKS: &[u8] = b"ignore-told-ranges";
 /// The words of `BUN_DEBUG_TEST_AOT_WORDS` that start with `TestRun`. With any of them the runner says what the build hands over.
 /// `TestRunLayers:0` asks for one program, which every run is.
 const TEST_RUN_WORDS: &[&[u8]] = &[
@@ -117,7 +148,14 @@ const RUN_FLAGS: FlagGroup = FlagGroup {
 };
 
 const BUILD_FLAGS: FlagGroup = FlagGroup {
-    flags: &["--aot", "--aot-allow-code-from-disk", "--aot-huge-heap"],
+    flags: &[
+        "--aot",
+        "--aot-allow-code-from-disk",
+        "--aot-harden",
+        "--aot-huge-heap",
+        "--aot-order",
+        "--aot-record-order",
+    ],
     other_commands: "bun run and bun test",
     other_params: AUTO_PARAMS,
 };
@@ -166,11 +204,19 @@ impl TrimFlags<'_> {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AotRequest {
+    #[default]
+    Off,
+    On,
+    /// Both `--aot` and `--no-aot`.
+    Contradicted,
+}
+
 #[derive(Default)]
 pub(crate) struct CompileFlags<'a> {
     pub is_executable: bool,
-    pub aot: bool,
-    pub no_aot: bool,
+    pub aot: AotRequest,
     pub explain: Vec<&'a [u8]>,
     pub has_huge_heap: bool,
     pub is_in_place: bool,
@@ -249,7 +295,7 @@ fn write_spelling(option: OptionName, origin: RequestOrigin, out: &mut Vec<u8>) 
         (Name::Aot, BuildFlag | CompileCommand) => "--aot",
         (Name::Aot, BuildApi) => "compile.aot",
         (Name::Explain, BuildFlag | CompileCommand) => "--explain",
-        (Name::Explain, BuildApi) => "compile.aotExplain",
+        (Name::Explain, BuildApi) => "compile.explain",
         (Name::Trim, BuildFlag | CompileCommand) => "--trim",
         (Name::Trim, BuildApi) => "compile.trim",
         (Name::TrimLocales, BuildFlag | CompileCommand) => "--trim-locales",
@@ -263,7 +309,7 @@ fn write_spelling(option: OptionName, origin: RequestOrigin, out: &mut Vec<u8>) 
         (Name::Inspector, BuildFlag | CompileCommand) => "--compile-inspector",
         (Name::Inspector, BuildApi) => "compile.inspector",
         (Name::CodeFromDisk, BuildFlag | CompileCommand) => "--aot-allow-code-from-disk",
-        (Name::CodeFromDisk, BuildApi) => "compile.allowCodeFromDisk",
+        (Name::CodeFromDisk, BuildApi) => "compile.aotAllowCodeFromDisk",
         (Name::ExecArgv, BuildFlag | CompileCommand) => "--compile-exec-argv",
         (Name::ExecArgv, BuildApi) => "compile.execArgv",
         (Name::CodeGenerationFromStrings, BuildFlag | CompileCommand) => {
@@ -411,15 +457,19 @@ fn write_unknown_compile_key(key: &[u8], suggestion: Option<&str>, out: &mut Vec
         out.extend_from_slice(suggestion.as_bytes());
         out.push(b'?');
     }
-    out.extend_from_slice(b" Options that start with \"aot\": ");
-    out.extend_from_slice(COMPILE_AOT_KEYS.join(", ").as_bytes());
+    if key.starts_with(b"aot") {
+        let keys = COMPILE_AOT_KEYS.iter().copied();
+        let keys: Vec<&str> = keys.filter(|key| key.starts_with("aot")).collect();
+        out.extend_from_slice(b" Options that start with \"aot\": ");
+        out.extend_from_slice(keys.join(", ").as_bytes());
+    }
 }
 
 pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, OptionError<'a>> {
     check_combination(flags)?;
     let explain = explain_set(&flags.explain)?;
     let trim = resolve_trim(flags)?;
-    if !flags.aot {
+    if flags.aot == AotRequest::Off {
         return Ok(CompileSettings { aot: None, trim });
     }
     let embedded = read_exec_argv(flags.exec_argv);
@@ -474,13 +524,13 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
 }
 
 fn check_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>> {
-    if flags.aot && flags.no_aot {
+    if flags.aot == AotRequest::Contradicted {
         return Err(OptionError::BothAotAndNoAot);
     }
     if !flags.is_executable {
         check_requires_executable(flags)?;
     }
-    if flags.aot {
+    if flags.aot == AotRequest::On {
         check_aot_combination(flags)
     } else {
         check_requires_aot(flags)
@@ -489,7 +539,7 @@ fn check_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>
 
 fn check_requires_executable<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>> {
     let trim = &flags.trim;
-    let option = if flags.aot {
+    let option = if flags.aot == AotRequest::On {
         OptionName::Aot
     } else if trim.asks_to_remove_unused() {
         OptionName::Trim
@@ -513,6 +563,8 @@ fn check_requires_aot<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a
         OptionName::HugeHeap
     } else if flags.is_in_place {
         OptionName::InPlace
+    } else if flags.omits_function_source {
+        OptionName::FunctionSource
     } else if flags.obfuscates {
         OptionName::Obfuscate
     } else if flags.admits_inspector {
@@ -731,6 +783,10 @@ pub(crate) fn apply_developer_word<'a>(
         }
         "harden" => {
             for name in strings::split(text, b",") {
+                let name = match name {
+                    EARLIER_BOUNDS_CHECKS => b"bounds-checks",
+                    name => name,
+                };
                 let known = HARDENING_NAMES.iter().find(|(known, _)| *known == name);
                 let Some(&(_, words)) = known else {
                     return Err(OptionError::InvalidValue {
@@ -800,31 +856,40 @@ fn normalize_name(name: &[u8]) -> Vec<u8> {
 
 fn suggest(written: &[u8], candidates: &[&'static str]) -> Option<&'static str> {
     let written = normalize_name(written);
+    let furthest = (written.len() / 3).clamp(1, MAX_SUGGESTION_DISTANCE);
     let mut best: Option<(&'static str, usize)> = None;
     for &candidate in candidates {
         let distance = strings::edit_distance(
             written.iter().copied(),
             &normalize_name(candidate.as_bytes()),
         );
-        if distance <= MAX_SUGGESTION_DISTANCE
-            && best.is_none_or(|(_, smallest)| distance < smallest)
-        {
+        if distance <= furthest && best.is_none_or(|(_, smallest)| distance < smallest) {
             best = Some((candidate, distance));
         }
     }
     best.map(|(candidate, _)| candidate)
 }
 
-pub(crate) fn misplaced_key<'a>(key: &'a [u8], is_inside_compile: bool) -> Option<OptionError<'a>> {
-    let is_aot_key = COMPILE_AOT_KEYS.iter().any(|known| known.as_bytes() == key);
-    if is_inside_compile {
-        (key.starts_with(b"aot") && !is_aot_key).then(|| OptionError::UnknownCompileKey {
+/// Without `aot`, a key that Bun doesn't know is ignored as it always was, unless its name starts with `aot`.
+fn is_judged(key: &[u8], is_aot: bool) -> bool {
+    is_aot || key.starts_with(b"aot")
+}
+
+pub(crate) fn unknown_compile_key(key: &[u8], is_aot: bool) -> Option<OptionError<'_>> {
+    let listed = [COMPILE_AOT_KEYS, OTHER_COMPILE_KEYS].concat();
+    let mut known = listed.iter().chain(UNLISTED_AOT_KEYS);
+    (is_judged(key, is_aot) && !known.any(|known| known.as_bytes() == key)).then(|| {
+        OptionError::UnknownCompileKey {
             key,
-            suggestion: suggest(key, COMPILE_AOT_KEYS),
-        })
-    } else {
-        is_aot_key.then_some(OptionError::KeyBelongsInCompile { key })
-    }
+            suggestion: suggest(key, &listed),
+        }
+    })
+}
+
+pub(crate) fn keys_refused_beside_compile(is_aot: bool) -> impl Iterator<Item = &'static str> {
+    let keys = [COMPILE_AOT_KEYS, UNLISTED_AOT_KEYS, OTHER_COMPILE_KEYS].into_iter();
+    (keys.flatten().copied())
+        .filter(move |key| *key != "target" && is_judged(key.as_bytes(), is_aot))
 }
 
 pub(crate) fn is_aot_requested(cmd: Tag, args: &clap::Args<clap::Help>) -> bool {
@@ -946,12 +1011,17 @@ fn read_build_flags<'c>(
     } else {
         WRITES_NO_AOT.load(Ordering::Relaxed)
     };
-    let no_aot = writes_no_aot && args.flag(b"--aot");
+    let aot = if writes_no_aot && args.flag(b"--aot") {
+        AotRequest::Contradicted
+    } else if is_aot_requested(cmd, args) {
+        AotRequest::On
+    } else {
+        AotRequest::Off
+    };
     let locale_lists = args.options(b"--trim-locales");
     CompileFlags {
         is_executable: options.compile,
-        aot: is_aot_requested(cmd, args) || no_aot,
-        no_aot,
+        aot,
         explain: args.options(b"--explain").to_vec(),
         has_huge_heap: args.flag(b"--aot-huge-heap"),
         is_in_place: args.flag(b"--compile-in-place"),
@@ -1273,4 +1343,37 @@ pub(crate) fn reject_unknown_flags(cmd: Tag, unknown: &[clap::UnknownLongFlag<'s
     {
         exit_with_message(&message);
     }
+}
+
+/// A flag that `bun compile` skips can leave names or source text in an executable that ships, and its value becomes an entry point.
+pub(crate) fn reject_unknown_compile_flags(cmd: Tag, unknown: &[clap::UnknownLongFlag<'_>]) {
+    let Some(flag) = unknown.iter().find(|flag| {
+        !flag.is_from_bun_options
+            && flag.name != b"no-aot"
+            && !script_or_command::is_flag_of_bun_before_command(flag.name)
+    }) else {
+        return;
+    };
+    let (command, skipped) = match cmd {
+        Tag::CompileCommand => ("compile", 0),
+        _ => ("build", COMPILE_ONLY_PARAMS.len()),
+    };
+    let listed: Vec<&'static str> = (COMPILE_HELP_PARAMS.iter().skip(skipped))
+        .chain(BASE_PARAMS_)
+        .filter(|param| !param.id.msg.is_empty())
+        .filter_map(|param| strings::str_utf8(param.names.long?))
+        .collect();
+    let is_of_bun = (AUTO_PARAMS.iter()).any(|param| param.names.matches_long(flag.name));
+    let embedded = read_exec_argv(&[b"--", flag.name, b" value"].concat());
+    let advice = if matches!(flag.name, b"preload" | b"require" | b"import") {
+        "\nnote: import that file from the entry point".to_owned()
+    } else if is_of_bun && embedded.first_that_loads_code().is_none() {
+        "\nnote: flags for the executable go in --compile-exec-argv".to_owned()
+    } else if !is_of_bun && let Some(suggestion) = suggest(flag.name, &listed) {
+        format!(". Did you mean --{suggestion}?")
+    } else {
+        format!("\nnote: run 'bun {command} --help' to list the flags")
+    };
+    let name = bstr::BStr::new(flag.name);
+    exit_with_message(format!("unknown flag --{name}{advice}").as_bytes());
 }

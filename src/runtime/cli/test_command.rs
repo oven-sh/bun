@@ -302,7 +302,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -784,27 +784,24 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     Ok(())
 }
 
-fn fmt_status_text_line(
-    status: bun_test::Execution::Result,
-    emoji_or_color: bool,
-) -> Output::PrettyBuf {
+fn fmt_status_text_line(status: bun_test::Execution::Result, emoji_or_color: bool) -> &'static str {
     // emoji and color might be split into two different options in the future
     // some terminals support color, but not emoji.
     // For now, they are the same.
     match emoji_or_color {
         true => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<true>("<r><d>…<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<true>("<r><green>✓<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<true>("<r><red>✗<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<true>("<r><yellow>»<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<true>("<r><magenta>✎<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>…<r>", true),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>✓<r>", true),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>✗<r>", true),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>»<d>", true),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>✎<r>", true),
         },
         false => match status.basic_result() {
-            bun_test::BasicResult::Pending => Output::pretty_fmt::<false>("<r><d>(pending)<r>"),
-            bun_test::BasicResult::Pass => Output::pretty_fmt::<false>("<r><green>(pass)<r>"),
-            bun_test::BasicResult::Fail => Output::pretty_fmt::<false>("<r><red>(fail)<r>"),
-            bun_test::BasicResult::Skip => Output::pretty_fmt::<false>("<r><yellow>(skip)<d>"),
-            bun_test::BasicResult::Todo => Output::pretty_fmt::<false>("<r><magenta>(todo)<r>"),
+            bun_test::BasicResult::Pending => bun_core::pretty_fmt!("<r><d>(pending)<r>", false),
+            bun_test::BasicResult::Pass => bun_core::pretty_fmt!("<r><green>(pass)<r>", false),
+            bun_test::BasicResult::Fail => bun_core::pretty_fmt!("<r><red>(fail)<r>", false),
+            bun_test::BasicResult::Skip => bun_core::pretty_fmt!("<r><yellow>(skip)<d>", false),
+            bun_test::BasicResult::Todo => bun_core::pretty_fmt!("<r><magenta>(todo)<r>", false),
         },
     }
 }
@@ -915,16 +912,20 @@ pub(crate) struct JunitReporter {
     pub(crate) hostname_value: Option<Box<[u8]>>,
 }
 
-#[derive(Default)]
 pub(crate) struct SuiteInfo {
     pub name: Box<[u8]>,
     pub(crate) offset_of_attributes: usize,
     pub(crate) metrics: Metrics,
-    pub(crate) is_file_suite: bool,
-    pub(crate) started_ns: u64,
+    pub(crate) kind: SuiteKind,
 }
 
-// We dupe the name unconditionally in begin_test_suite_with_line, so the
+#[derive(Copy, Clone)]
+pub(crate) enum SuiteKind {
+    File { started_ns: u64 },
+    Describe { line: u32 },
+}
+
+// We dupe the name unconditionally in begin_test_suite_of_kind, so the
 // unconditional drop is correct.
 
 #[derive(Default, Clone, Copy)]
@@ -1235,15 +1236,15 @@ impl JunitReporter {
     }
 
     pub(crate) fn begin_test_suite(&mut self, name: &[u8]) -> crate::Result<()> {
-        self.begin_test_suite_with_line(name, 0, true)
+        let started_ns = self.file_start_ns;
+        self.begin_test_suite_of_kind(name, SuiteKind::File { started_ns })
     }
 
     #[optimize(size)]
-    pub(crate) fn begin_test_suite_with_line(
+    pub(crate) fn begin_test_suite_of_kind(
         &mut self,
         name: &[u8],
-        line_number: u32,
-        is_file_suite: bool,
+        kind: SuiteKind,
     ) -> crate::Result<()> {
         self.start_document();
 
@@ -1253,7 +1254,7 @@ impl JunitReporter {
         escape_xml(name, &mut self.contents)?;
         self.contents.extend_from_slice(b"\"");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.contents.extend_from_slice(b" file=\"");
             escape_xml(name, &mut self.contents)?;
             self.contents.extend_from_slice(b"\"");
@@ -1265,16 +1266,18 @@ impl JunitReporter {
             self.contents.extend_from_slice(b"\"");
         }
 
-        if line_number > 0 {
+        if let SuiteKind::Describe { line } = kind
+            && line > 0
+        {
             // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
-            let _ = write!(&mut self.contents, " line=\"{}\"", line_number);
+            let _ = write!(&mut self.contents, " line=\"{}\"", line);
         }
 
         self.contents.extend_from_slice(b" ");
         let offset_of_attributes = self.contents.len();
         self.contents.extend_from_slice(b">\n");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             if self.properties_list_to_repeat_in_every_test_suite.is_none() {
                 self.generate_properties_list()?;
             }
@@ -1290,12 +1293,11 @@ impl JunitReporter {
             name: Box::<[u8]>::from(name),
             offset_of_attributes,
             metrics: Metrics::default(),
-            is_file_suite,
-            started_ns: if is_file_suite { self.file_start_ns } else { 0 },
+            kind,
         });
 
         self.current_depth += 1;
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.current_file = Box::<[u8]>::from(name);
         }
         Ok(())
@@ -1332,14 +1334,16 @@ impl JunitReporter {
         self.current_depth -= 1;
         let suite_info = self.suite_stack.swap_remove(self.suite_stack.len() - 1);
 
-        let elapsed_time_seconds = if suite_info.is_file_suite
+        let elapsed_time_seconds = if let SuiteKind::File { .. } = suite_info.kind
             && let Some(ns) = file_elapsed_ns
         {
             ns as f64 / bun::time::NS_PER_S as f64
-        } else if suite_info.is_file_suite && suite_info.started_ns > 0 {
+        } else if let SuiteKind::File { started_ns } = suite_info.kind
+            && started_ns > 0
+        {
             bun::Timespec::now(bun::TimespecMockMode::ForceRealTime)
                 .ns()
-                .saturating_sub(suite_info.started_ns) as f64
+                .saturating_sub(started_ns) as f64
                 / bun::time::NS_PER_S as f64
         } else {
             suite_info.metrics.elapsed_time as f64 / bun::time::MS_PER_S as f64
@@ -1390,7 +1394,7 @@ impl JunitReporter {
     pub(crate) fn record_test_case(&mut self, t: &TestCaseReport<'_>) -> crate::Result<()> {
         if !strings::eql(&self.current_file, t.file) {
             while let Some(top) = self.suite_stack.last()
-                && !top.is_file_suite
+                && let SuiteKind::Describe { .. } = top.kind
             {
                 self.end_test_suite(None)?;
             }
@@ -1426,7 +1430,7 @@ impl JunitReporter {
             self.end_test_suite(None)?;
         }
         for &(name, line) in &scopes[keep..] {
-            self.begin_test_suite_with_line(name, line, false)?;
+            self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
         }
 
         // Innermost scope first, matching what the serial reporter always did.
@@ -1797,7 +1801,10 @@ impl CommandLineReporter {
                     };
                     Output::err(
                         crate::Error::AssertionError,
-                        "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "expected <green>{} assertion{}<r>, but test ended with <red>{} assertion{}<r>\n"
+                        ),
                         (
                             expected_count,
                             if expected_count == 1 { "" } else { "s" },
@@ -1814,7 +1821,10 @@ impl CommandLineReporter {
                 bun_test::Execution::Result::FailBecauseExpectedHasAssertions => {
                     Output::err(
                         crate::Error::AssertionError,
-                        "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n",
+                        bun_core::pretty_str!(
+                            stderr,
+                            "received <red>0 assertions<r>, but expected <green>at least one assertion<r> to be called\n"
+                        ),
                         (),
                     );
                     Output::flush();
@@ -1845,13 +1855,13 @@ impl CommandLineReporter {
                     let _ = writer.write_all(b" ");
 
                     let prefix = if DIM {
-                        Output::pretty_fmt::<true>("<r><d>")
+                        bun_core::pretty_fmt!("<r><d>", true)
                     } else {
-                        Output::pretty_fmt::<true>("<r>")
+                        bun_core::pretty_fmt!("<r>", true)
                     };
-                    let _ = writer.write_all(&prefix);
+                    let _ = writer.write_all(prefix.as_bytes());
                     let _ = writer.write_all(name);
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
+                    let _ = writer.write_all(bun_core::pretty_fmt!("<d>", true).as_bytes());
                     let _ = writer.write_all(b" >");
                 }
             } else {
@@ -1869,13 +1879,13 @@ impl CommandLineReporter {
 
             if Output::enable_ansi_colors_stderr() {
                 let label_prefix = if DIM {
-                    Output::pretty_fmt::<true>("<r><d> ")
+                    bun_core::pretty_fmt!("<r><d> ", true)
                 } else {
-                    Output::pretty_fmt::<true>("<r><b> ")
+                    bun_core::pretty_fmt!("<r><b> ", true)
                 };
-                let _ = writer.write_all(&label_prefix);
+                let _ = writer.write_all(label_prefix.as_bytes());
                 let _ = writer.write_all(display_label);
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+                let _ = writer.write_all(bun_core::pretty_fmt!("<r>", true).as_bytes());
             } else {
                 let _ = writer.write_all(b" ");
                 let _ = writer.write_all(display_label);
@@ -2106,9 +2116,9 @@ impl CommandLineReporter {
                 this.jest.bun_test_root.on_before_print();
 
                 if Output::enable_ansi_colors_stderr() {
-                    let _ = writer.write_all(&fmt_status_text_line(result, true));
+                    let _ = writer.write_all(fmt_status_text_line(result, true).as_bytes());
                 } else {
-                    let _ = writer.write_all(&fmt_status_text_line(result, false));
+                    let _ = writer.write_all(fmt_status_text_line(result, false).as_bytes());
                 }
                 let dim = match basic {
                     bun_test::BasicResult::Todo => !this.jest.run_todo,
@@ -2591,19 +2601,12 @@ impl TestCommand {
             // print the version so you know its doing stuff if it takes a sec
             let w = Output::writer();
             let colors = Output::enable_ansi_colors_stdout();
-            let _ = w.write_all(&if colors {
-                Output::pretty_fmt::<true>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            } else {
-                Output::pretty_fmt::<false>(const_format::concatcp!(
-                    "<r><b>bun test <r><d>v",
-                    Global::package_json_version_with_sha,
-                    "<r>"
-                ))
-            });
+            let _ = bun_core::write_pretty!(
+                w,
+                colors,
+                "<r><b>bun test <r><d>v{}<r>",
+                Global::package_json_version_with_sha
+            );
             if ctx.test_options.parallel > 0 {
                 if colors {
                     let _ = write!(
@@ -2742,7 +2745,7 @@ impl TestCommand {
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
             smol: ctx.runtime_options.smol,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             graph: run_compiled::graph(),
             ..Default::default()
         };
@@ -2892,7 +2895,7 @@ impl TestCommand {
                                 );
                             }
                             vm.exit_handler.exit_code.set(1);
-                            vm.is_shutting_down.set(true);
+                            vm.begin_shutdown();
                             vm.run_with_api_lock(|| vm.global_exit());
                         }
                     }
@@ -2943,7 +2946,7 @@ impl TestCommand {
                         );
                     }
                     vm.exit_handler.exit_code.set(1);
-                    vm.is_shutting_down.set(true);
+                    vm.begin_shutdown();
                     vm.run_with_api_lock(|| vm.global_exit());
                 }
             }
@@ -3991,10 +3994,13 @@ impl TestCommand {
                 // It has no test to list under "N tests failed:".
                 if !reporter.reporters.dots && !reporter.reporters.only_failures {
                     let mut failures = reporter.failures_to_repeat_buf.take();
-                    failures.extend_from_slice(&fmt_status_text_line(
-                        bun_test::Execution::Result::Fail,
-                        Output::enable_ansi_colors_stderr(),
-                    ));
+                    failures.extend_from_slice(
+                        fmt_status_text_line(
+                            bun_test::Execution::Result::Fail,
+                            Output::enable_ansi_colors_stderr(),
+                        )
+                        .as_bytes(),
+                    );
                     let top_level_dir = FileSystem::instance().top_level_dir();
                     let title = Path::relative(top_level_dir, file_path);
                     let _ = writeln!(failures, " {}", bstr::BStr::new(title.as_bytes()));

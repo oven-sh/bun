@@ -4,7 +4,7 @@ use crate::parser::{FindSymbolResult, LOC_MODULE_SCOPE};
 use bun_ast as js_ast;
 use bun_ast::{Ref, Scope};
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn find_symbol(
         &mut self,
         loc: bun_ast::Loc,
@@ -112,7 +112,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, '_, TYPESCRIPT, SC
             }
 
             let new_ref = self.new_symbol(js_ast::symbol::Kind::Unbound, name);
-            if self.options.features.inject_jest_globals {
+            if self.options.features.test_role.injects_globals() {
                 self.jest.did_declare_unbound(name, new_ref);
             }
 

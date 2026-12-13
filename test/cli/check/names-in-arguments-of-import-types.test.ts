@@ -44,9 +44,20 @@ test.each([
   ["typeof import('./a').default.none<X>", [unused, "c.ts:2:44 TS2694"]],
   ["typeof import('./a').N.o.m<X>", []],
   ["typeof import('./a').N.o.m<Wrong>", [unused, "c.ts:2:42 TS2304"]],
+  ["import('./a').G<{ t: X }>", [unused]],
+  ["import('./a').G<{ t: Wrong }>", [unused]],
+  ["import('./a').G<(x: Wrong) => Wrong>", [unused]],
+  ["import('./a').G<[{ t: Wrong }, X]>", []],
+  ["import('./a').G<import('./a').A<{ t: import('./none').A }>>", [unused]],
+  ["import('./a').G<{ t: Wrong } | Wrong>", [unused, "c.ts:2:46 TS2304"]],
 ])("%s", async (type, errors) => {
   expect(await check(`import { X } from "./b";\nexport let x: ${type};\n`)).toEqual({
     errors,
     exitCode: errors.length ? 1 : 0,
   });
+});
+
+test("a member of an object type that the file reads", async () => {
+  const text = `import { X } from "./b";\nexport declare const x: import('./a').G<{ t: Wrong; u: Wrong }>;\nexport const t: X = x.g.t;\n`;
+  expect(await check(text)).toEqual({ errors: ["c.ts:2:46 TS2304"], exitCode: 1 });
 });

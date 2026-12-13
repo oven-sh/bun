@@ -41,7 +41,6 @@ impl PackageManager {
     pub fn manifest_disk_cache_ctx(&mut self) -> crate::package_manifest_map::DiskCacheCtx {
         let enable_manifest_cache = self.options.enable.manifest_cache();
         crate::package_manifest_map::DiskCacheCtx {
-            enable_manifest_cache,
             enable_manifest_cache_control: self.options.enable.manifest_cache_control(),
             cache_directory: enable_manifest_cache.then(|| get_cache_directory(self).handle.fd()),
             timestamp_for_manifest_cache_control: self.timestamp_for_manifest_cache_control,
@@ -1023,7 +1022,7 @@ pub fn compute_cache_dir_and_subpath<'a>(
     let too_long = |_| {
         Output::err(
             "ENAMETOOLONG",
-            "folder path for package <b>{}<r> is too long",
+            bun_core::pretty_str!(stderr, "folder path for package <b>{}<r> is too long"),
             (bun_fmt::s(name),),
         );
         Global::exit(1)
@@ -1073,7 +1072,10 @@ pub fn compute_cache_dir_and_subpath<'a>(
             );
             if cache_dir_subpath.is_empty() {
                 Output::err_generic(
-                    "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "no integrity in lockfile for <b>{}@{}<r>, run <cyan>bun install<r> first"
+                    ),
                     (
                         bun_fmt::s(name),
                         bun_fmt::for_terminal(resolution.fmt(

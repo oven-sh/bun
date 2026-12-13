@@ -18,7 +18,7 @@
 use crate::util_annotations::{is_annotated_function_props_declaration, is_props};
 use crate::util_ast::{get_key_value, get_property_name};
 use crate::util_components::{Components, Instructions, Visit};
-use crate::util_components_list::{Children, DeclaredPropType, DeclaredPropTypes};
+use crate::util_components_list::{DeclaredPropType, DeclaredPropTypes, PropTypeKind, Requirement};
 use crate::util_is_create_element::is_member_called;
 use crate::util_is_first_letter_capitalized::is_first_letter_capitalized;
 use crate::util_jsx::Branches;
@@ -28,7 +28,7 @@ use crate::util_prop_types_declaration::{
     key_in_full_name,
 };
 use crate::util_prop_wrapper::is_prop_wrapper_function;
-use crate::util_props::{is_prop_types_declaration, is_required_prop_type};
+use crate::util_props::is_prop_types_declaration;
 use crate::util_variable::{get_latest_variable_definition, get_variable_from_context};
 use crate::util_version::{Version, get_flow_version_from_context};
 use bun_core::strings;
@@ -272,7 +272,10 @@ impl<'a> PropTypesInstructions<'a> {
             let prop_name = get_property_name(Node::Expr(prop_types)).unwrap_or(UNDEFINED);
             cur_declared_prop_types = match cur.get_mut(prop_name) {
                 Some(DeclaredPropType {
-                    children: Children::Named(children),
+                    kind:
+                        PropTypeKind::Shape(children)
+                        | PropTypeKind::Exact(children)
+                        | PropTypeKind::Object(children),
                     ..
                 }) => Some(children),
                 Some(_) => None,
@@ -304,7 +307,7 @@ impl<'a> PropTypesInstructions<'a> {
             )),
             name: name.map(Cow::Borrowed),
             node: Some(Node::Expr(assignment)),
-            is_required: Some(right.is_some_and(is_required_prop_type)),
+            requirement: right.map_or(Requirement::Optional, Requirement::of),
             ..built
         };
         if let Some(cur) = cur_declared_prop_types {
@@ -364,7 +367,7 @@ impl<'a> PropTypesInstructions<'a> {
                             full_name: key.clone(),
                             name: key.clone(),
                             node: Some(Node::Prop(prop_node)),
-                            is_required: Some(is_required_prop_type(value)),
+                            requirement: Requirement::of(value),
                             ..built
                         };
                         declared_prop_types.insert(key.unwrap_or(Cow::Borrowed(UNDEFINED)), types);

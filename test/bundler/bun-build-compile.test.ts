@@ -2281,6 +2281,7 @@ export function inOther() {
     // Test with default target (current platform)
     const result = await Bun.build({
       entrypoints: [join(dir + "", "app.js")],
+      outdir: String(dir),
       compile: {
         outfile: "app-with-resources",
       },
@@ -2288,7 +2289,7 @@ export function inOther() {
 
     expect(result.success).toBe(true);
     expect(result.outputs.length).toBe(1);
-    expect(result.outputs[0].path).toEndWith(isWindows ? "app-with-resources.exe" : "app-with-resources");
+    expect(result.outputs[0].path).toBe(join(String(dir), isWindows ? "app-with-resources.exe" : "app-with-resources"));
 
     // The test passes if compilation succeeds - the actual embedded resource
     // path handling is verified by the successful compilation
@@ -2538,6 +2539,14 @@ if (isLinux) {
         }
       }
       expect(foundBunSection).toBe(true);
+    });
+
+    // The payload goes behind .bss, which then has to be in the file.
+    test.skipIf(isDebug || isASAN)("a compiled binary is not much larger than Bun", async () => {
+      using dir = tempDir("build-compile-size", { "app.js": `console.log("hi");` });
+      const outfile = join(String(dir), "app");
+      await Bun.build({ entrypoints: [join(String(dir), "app.js")], compile: { outfile } });
+      expect((await Bun.file(outfile).stat()).size - Bun.file(process.execPath).size).toBeLessThan(4 * 2 ** 20);
     });
 
     // Regression guard for #29963. WSL1's kernel ELF loader rejects `execve`

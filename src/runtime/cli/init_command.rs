@@ -30,9 +30,7 @@ pub(crate) struct InitCommand;
 
 impl InitCommand {
     pub(crate) fn prompt(label: &'static str, default: &[u8]) -> Result<Vec<u8>, Error> {
-        #[allow(clippy::disallowed_methods)]
-        // label is a runtime parameter that may contain <tag> markup
-        Output::pretty(format_args!("{}", label));
+        Output::print(format_args!("{label}"));
         if !default.is_empty() {
             bun_core::pretty!("<d>({}):<r> ", bstr::BStr::new(default));
         }
@@ -66,15 +64,7 @@ impl InitCommand {
 
     fn process_radio_button<C: RadioChoice>(label: &[u8]) -> Result<C, Error> {
         let colors = Output::enable_ansi_colors_stdout();
-        // PERF: built at runtime once.
-        let choices: Vec<Output::PrettyBuf> = (0..C::COUNT)
-            .map(|i| {
-                let e = C::from_index(i);
-                #[allow(clippy::disallowed_methods)]
-                // template selected at runtime per enum variant
-                Output::pretty_fmt_rt(e.fmt(), colors)
-            })
-            .collect();
+        let choices: Vec<&str> = (0..C::COUNT).map(|i| C::from_index(i).fmt()).collect();
 
         // Print the question prompt
         bun_core::prettyln!(
@@ -114,7 +104,7 @@ impl InitCommand {
                     bun_core::prettyln!(
                         "<r><green>✓<r> {}<d>:<r> {}<r>",
                         bstr::BStr::new(label),
-                        &choices[$sel.to_index()],
+                        choices[$sel.to_index()],
                     );
                 }
             }};
@@ -132,13 +122,9 @@ impl InitCommand {
                 if i == selected.to_index() {
                     if colors {
                         bun_core::pretty!("<r><cyan>❯<r>   ");
-                    } else {
-                        bun_core::pretty!("<r><cyan>><r>   ");
-                    }
-                    if colors {
                         Output::print(format_args!("\x1B[4m{}\x1B[24m\x1B[0K\n", option));
                     } else {
-                        Output::print(format_args!("    {}\x1B[0K\n", option));
+                        Output::print(format_args!(">   {}\x1B[0K\n", option));
                     }
                 } else {
                     Output::print(format_args!("    {}\x1B[0K\n", option));
@@ -171,11 +157,9 @@ impl InitCommand {
                 b'1'..=b'9' => {
                     let choice = (byte - b'1') as usize;
                     if choice < choices.len() {
-                        // `selected` is intentionally NOT updated before returning,
-                        // so the reprinted menu shows the previously highlighted
-                        // option, not the one just picked (long-standing behavior).
+                        selected = C::from_index(choice);
                         finish!(reprint_menu, selected);
-                        return Ok(C::from_index(choice));
+                        return Ok(selected);
                     }
                 }
                 b'j' => {
@@ -543,7 +527,7 @@ impl InitCommand {
                 };
                 let mut it = bun_sys::iterate_dir(dir.fd());
                 while let Some(file) = it.next().map_err(crate::Error::from)? {
-                    if file.kind != bun_sys::FileKind::File {
+                    if file.kind() != bun_sys::FileKind::File {
                         continue;
                     }
                     let ext = bun_paths::extension(file.name.slice_u8());
@@ -575,21 +559,25 @@ impl InitCommand {
                 match selected {
                     ProjectTemplateChoice::Library => {
                         template = Template::TypescriptLibrary;
-                        fields.name = match Self::prompt("<r><cyan>package name<r> ", &fields.name)
-                        {
+                        fields.name = match Self::prompt(
+                            bun_core::pretty_str!(stdout, "<r><cyan>package name<r> "),
+                            &fields.name,
+                        ) {
                             Ok(v) => v,
                             Err(crate::Error::Core(bun_core::Error::EndOfStream)) => return Ok(()),
                             Err(e) => return Err(e),
                         };
                         fields.name = Self::normalize_package_name(&fields.name)?;
-                        fields.entry_point =
-                            match Self::prompt("<r><cyan>entry point<r> ", &fields.entry_point) {
-                                Ok(v) => v,
-                                Err(crate::Error::Core(bun_core::Error::EndOfStream)) => {
-                                    return Ok(());
-                                }
-                                Err(e) => return Err(e),
-                            };
+                        fields.entry_point = match Self::prompt(
+                            bun_core::pretty_str!(stdout, "<r><cyan>entry point<r> "),
+                            &fields.entry_point,
+                        ) {
+                            Ok(v) => v,
+                            Err(crate::Error::Core(bun_core::Error::EndOfStream)) => {
+                                return Ok(());
+                            }
+                            Err(e) => return Err(e),
+                        };
                         fields.private = false;
                     }
                     ProjectTemplateChoice::React => {
@@ -978,8 +966,7 @@ impl Assets {
         asset: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, asset_name, "", is_template, args)
+        Self::create_full(asset, asset_name, "", args)
     }
 
     pub(crate) fn create_with_contents(
@@ -987,8 +974,7 @@ impl Assets {
         contents: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_with_contents(asset_name, contents, "", is_template, args)
+        Self::create_full_with_contents(asset_name, contents, "", args)
     }
 
     fn create_new(filename: &ZStr, contents: &[u8]) -> Result<(), Error> {
@@ -1021,17 +1007,6 @@ impl Assets {
         message_suffix: &'static str,
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, filename, message_suffix, is_template, args)
-    }
-
-    fn create_full_inner(
-        asset: &'static [u8],
-        filename: &[u8],
-        message_suffix: &'static str,
-        is_template: bool,
-        args: &[(&[u8], &[u8])],
-    ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
             Fd::cwd(),
             filename,
@@ -1040,7 +1015,7 @@ impl Assets {
         )?;
 
         // Write contents of known assets to the new file. Template assets get formatted.
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(asset, args);
             file.write_all(&buf)?;
         } else {
@@ -1061,9 +1036,7 @@ impl Assets {
         contents: &'static [u8],
         // optionally add a suffix to the end of the `+ filename` message. Must have a leading space.
         message_suffix: &'static str,
-        // Treat the asset as a format string, using `args` to populate it. Only applies to known assets.
-        is_template: bool,
-        // Format arguments
+        // Unless empty, `contents` is a format string that they populate.
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
@@ -1073,7 +1046,7 @@ impl Assets {
             0o666,
         )?;
 
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(contents, args);
             file.write_all(&buf)?;
         } else {
@@ -1130,9 +1103,9 @@ impl RadioChoice for ProjectTemplateChoice {
     const DEFAULT: Self = Self::Blank;
     fn fmt(self) -> &'static str {
         match self {
-            Self::Blank => "<yellow>Blank<r>",
-            Self::React => "<cyan>React<r>",
-            Self::Library => "<blue>Library<r>",
+            Self::Blank => bun_core::pretty_str!(stdout, "<yellow>Blank<r>"),
+            Self::React => bun_core::pretty_str!(stdout, "<cyan>React<r>"),
+            Self::Library => bun_core::pretty_str!(stdout, "<blue>Library<r>"),
         }
     }
     fn from_index(i: usize) -> Self {
@@ -1161,9 +1134,9 @@ impl RadioChoice for ReactTemplateChoice {
     const DEFAULT: Self = Self::Default;
     fn fmt(self) -> &'static str {
         match self {
-            Self::Default => "<blue>Default (blank)<r>",
-            Self::Tailwind => "<magenta>TailwindCSS<r>",
-            Self::ShadcnTailwind => "<green>Shadcn + TailwindCSS<r>",
+            Self::Default => bun_core::pretty_str!(stdout, "<blue>Default (blank)<r>"),
+            Self::Tailwind => bun_core::pretty_str!(stdout, "<magenta>TailwindCSS<r>"),
+            Self::ShadcnTailwind => bun_core::pretty_str!(stdout, "<green>Shadcn + TailwindCSS<r>"),
         }
     }
     fn from_index(i: usize) -> Self {

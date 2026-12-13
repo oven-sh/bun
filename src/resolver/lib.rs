@@ -1103,10 +1103,9 @@ pub mod fs {
                 // do iff created with SYMBOLIC_LINK_FLAG_DIRECTORY; AppExec
                 // links and file symlinks don't), so this is already the
                 // correct `Entry.Kind` without following the chain.
-                cache.kind = if file.is_directory {
-                    EntryKind::Dir
-                } else {
-                    EntryKind::File
+                cache.kind = match file.kind {
+                    bun_sys::ExistsAtType::Directory => EntryKind::Dir,
+                    bun_sys::ExistsAtType::File => EntryKind::File,
                 };
                 if !file.is_reparse_point {
                     return Ok(cache);
@@ -1513,20 +1512,18 @@ pub mod dir_entry_accessor {
                 // glob walk (`bun run --filter`), before any concurrent
                 // resolver exists to rewrite the map.
                 let kind = entry.kind(&FS::get().fs, true);
-                let fskind = match kind {
-                    EntryKind::File => bun_sys::FileKind::File,
-                    EntryKind::Dir => bun_sys::FileKind::Directory,
-                    // The walker gets to apply its own broken-symlink handling.
-                    EntryKind::Dangling => bun_sys::FileKind::SymLink,
-                };
                 // `Entry::kind` resolved through symlinks above; a non-empty
                 // cached realpath is what records the entry as a symlink.
                 let symlink_target = entry.cache().symlink.as_bytes();
-                Ok(Some(walk::AccessorDirEntry {
-                    name: key,
-                    kind: fskind,
-                    symlink_target: (!symlink_target.is_empty()).then_some(symlink_target),
-                }))
+                let kind = match kind {
+                    EntryKind::File => walk::AccessorEntryKind::File,
+                    EntryKind::Dir => walk::AccessorEntryKind::Directory {
+                        symlink_target: (!symlink_target.is_empty()).then_some(symlink_target),
+                    },
+                    // The walker gets to apply its own broken-symlink handling.
+                    EntryKind::Dangling => walk::AccessorEntryKind::SymLink,
+                };
+                Ok(Some(walk::AccessorDirEntry { name: key, kind }))
             } else {
                 Ok(None)
             }

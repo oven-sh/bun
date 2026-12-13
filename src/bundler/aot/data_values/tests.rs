@@ -282,14 +282,9 @@ fn number_key_repeats_string_key() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn collection_key_is_not_data() {
+fn undefined_or_big_int_key_is_not_data() {
     with_scope(|_, _, scratch| {
-        let keys = [
-            array_from(&[]),
-            Expr::init(E::Object::default(), Loc::EMPTY),
-            Expr::init(E::Undefined, Loc::EMPTY),
-            big_int_expr(b"1"),
-        ];
+        let keys = [Expr::init(E::Undefined, Loc::EMPTY), big_int_expr(b"1")];
         for key in keys {
             let root = object_with_keys(&[key]);
             assert!(matches!(write_error(&root, scratch), NotData::Expression));

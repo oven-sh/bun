@@ -1615,6 +1615,31 @@ test.concurrent.each([
   expect(`${res.status} ${await res.text()}`).toBe(post);
 });
 
+test.concurrent.each([
+  { name: "a /* route", first: `routes: { "/*": reload }` },
+  { name: "fetch", first: `fetch: reload` },
+])("$name of app/server.ts can call server.reload() in a project with pages", async ({ first }) => {
+  using dir = tempDir("bake-command-star-reload", {
+    "app/pages/index.ts": `export default "page";`,
+    "render/server.ts": `export function render(request, meta) { return new Response(meta.pageModule.default); }`,
+    "bake.config.ts": `export default { plugins: [{ name: "fw", framework: { fileSystemRouterTypes: [{ root: "app/pages", style: "nextjs-pages", serverEntryPoint: "./render/server.ts", extensions: [".ts"] }] } }] };`,
+    "app/server.ts": `
+      function reload(request, server) {
+        server.reload({ routes: { "/*": () => new Response("second") }, fetch: () => new Response("fetch") });
+        return new Response("first");
+      }
+      export default { ${first} };
+    `,
+  });
+  await using proc = spawnBake(String(dir), ["bake", "--port=0"]);
+  const url = await getServerUrl(proc);
+
+  expect(await get(url, "/")).toBe("200 page");
+  expect(await get(url, "/any/path")).toBe("200 first");
+  expect(await get(url, "/any/path")).toBe("200 second");
+  expect(await get(url, "/")).toBe("200 page");
+});
+
 test.concurrent("bun bake serves a /* page of app/server.ts after the pages of a framework", async () => {
   using dir = tempDir("bake-command-star-html", {
     "app/pages/index.ts": `export default "page";`,

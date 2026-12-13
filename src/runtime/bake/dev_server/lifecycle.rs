@@ -615,9 +615,7 @@ impl DevServer {
                 router.route_raw($method, $pattern, dev, |dev, req, resp| {
                     // SAFETY: the server clears the routes, or destroys the app, before it drops `dev`.
                     // Every handler takes `&mut DevServer`, so this borrow adds no aliasing requirement to theirs.
-                    let result = on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp);
-                    // Reports a pending exception from bundling for a framework request handler.
-                    crate::dispatch::fold(result)
+                    on_dev_route::<SSL, { $id }>(unsafe { &mut *dev }, req, resp)
                 })
             };
         }
@@ -654,7 +652,12 @@ impl DevServer {
         // Only attach a catch-all handler if the framework has filesystem
         // router types. Otherwise, this can just be Bun.serve's default handler.
         if self.has_pages() {
-            route!(None, b"/*", DevHandlerId::Request);
+            router.route_raw(None, b"/*", dev, |dev, req, resp| {
+                // SAFETY: as for the routes above. Nothing borrows `dev` between requests.
+                let result = unsafe { on_request(dev, req, AnyResponse::from(resp)) };
+                // Reports a pending exception from bundling for a framework request handler.
+                crate::dispatch::fold(result)
+            });
             Ok(true)
         } else {
             Ok(false)

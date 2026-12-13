@@ -70,3 +70,27 @@ test.concurrent.each([
   },
   120_000,
 );
+
+test.concurrent.each([[[]], [["--aot-testing=ShareEverything"]], [["--aot-testing=CheckSharingAtRunTime"]]])(
+  "a result is returned field by field in front of a shared store to it, with %j",
+  async flags => {
+    await compareWithInterpreter(
+      `function make(text) { let match = null, n = 0; for (const c of text) { match = { c, prev: match }; n++; } return { n, match }; }
+      function tree(text) {
+        const result = text.length > 5 ? make(text + "q") : make(text);
+        for (let i = 0; i < text.length; i++) { result.n += i; globalThis.hook?.(); }
+        if (result.match === null) return result;
+        let item = result.match;
+        const host = (result.match = { list: [] });
+        for (; item !== null; item = item.prev) host.list.push(item.c);
+        return result;
+      }
+      function show(text) { let result = tree(text); if (!result.match) result = tree(text + "z"); return result.n + ":" + result.match.list; }
+      const text = process.argv[2] ?? "ab";
+      globalThis.api = { tree, show };
+      console.log(show(""), tree(text).n + make(text).n, new Thread(() => show(text) + globalThis.api.tree("a").n++).join());`,
+      ...flags,
+    );
+  },
+  120_000,
+);

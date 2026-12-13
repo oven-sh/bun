@@ -81,12 +81,11 @@ impl TypeRanges {
             }
             at = range.end;
         }
-        PackedTypeRanges {
-            replacement: None,
+        PackedTypeRanges::Ranges(PackedRanges {
             bytes: bytes.into_boxed_slice(),
             removed: self.ranges.last().map_or(0, |last| last.removed_behind()),
             written_over: self.written_over.clone().into_boxed_slice(),
-        }
+        })
     }
 
     pub fn map_offset(&self, offset: u32) -> u32 {
@@ -118,38 +117,56 @@ impl TypeRanges {
     }
 }
 
-#[derive(Default, Clone, PartialEq, Eq, Debug)]
-pub struct PackedTypeRanges {
-    replacement: Option<Box<[u8]>>,
-    bytes: Box<[u8]>,
-    removed: i64,
-    written_over: Box<[(u32, Box<[u8]>)]>,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum PackedTypeRanges {
+    Ranges(PackedRanges),
+    /// In place of the file's text.
+    Replacement(Box<[u8]>),
+}
+
+impl Default for PackedTypeRanges {
+    fn default() -> PackedTypeRanges {
+        PackedTypeRanges::Ranges(PackedRanges::default())
+    }
 }
 
 impl PackedTypeRanges {
     /// `text` in place of the file's text.
     pub fn of_text(text: Vec<u8>) -> PackedTypeRanges {
-        PackedTypeRanges {
-            replacement: Some(text.into_boxed_slice()),
-            ..PackedTypeRanges::default()
-        }
+        PackedTypeRanges::Replacement(text.into_boxed_slice())
     }
 
     pub fn replacement_text(&self) -> Option<&[u8]> {
-        self.replacement.as_deref()
+        match self {
+            PackedTypeRanges::Ranges(_) => None,
+            PackedTypeRanges::Replacement(replacement) => Some(replacement),
+        }
     }
 
     pub fn kept_len(&self, len_of_text: usize) -> usize {
-        match &self.replacement {
-            Some(replacement) => replacement.len(),
-            None => (len_of_text as i64 - self.removed) as usize,
+        match self {
+            PackedTypeRanges::Ranges(ranges) => (len_of_text as i64 - ranges.removed) as usize,
+            PackedTypeRanges::Replacement(replacement) => replacement.len(),
         }
     }
 
     pub fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
-        if let Some(replacement) = &self.replacement {
-            return kept.copy_from_slice(replacement);
+        match self {
+            PackedTypeRanges::Ranges(ranges) => ranges.remove_from(text, kept),
+            PackedTypeRanges::Replacement(replacement) => kept.copy_from_slice(replacement),
         }
+    }
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Debug)]
+pub struct PackedRanges {
+    bytes: Box<[u8]>,
+    removed: i64,
+    written_over: Box<[(u32, Box<[u8]>)]>,
+}
+
+impl PackedRanges {
+    fn remove_from(&self, text: &[u8], kept: &mut [u8]) {
         let (mut bytes, mut at, mut written) = (&self.bytes[..], 0, 0);
         let mut keep = |part: &[u8], added_behind: usize| {
             kept[written..written + part.len()].copy_from_slice(part);

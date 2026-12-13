@@ -1411,7 +1411,7 @@ impl QuicEndpoint {
                 )
                 .throw());
         };
-        let mut settings = lsquic::Settings::new(role == TlsRole::Server, is_http);
+        let mut settings = lsquic::Settings::new(role, is_http);
         // Node always advertises datagram support.
         settings.datagrams(1);
         // Delayed ACKs send ACK_FREQUENCY, and an lsquic server closes the connection on one in a 0-RTT packet.

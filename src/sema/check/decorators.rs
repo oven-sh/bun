@@ -41,6 +41,16 @@ pub(super) struct DecoratorInProgress {
     reported_by_nested: Option<Vec<Reported>>,
 }
 
+/// `getDiagnosticHeadMessageForDecoratorResolution`
+pub(super) fn head_message_for_decorator_resolution(hir: &File, owner: DecoratorOwner) -> u32 {
+    match owner {
+        DecoratorOwner::Class(_) => 1238,
+        DecoratorOwner::Param(_) => 1239,
+        DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
+        DecoratorOwner::Member(_) => 1241,
+    }
+}
+
 impl<'p, 's> Checker<'p, 's> {
     fn class_of_decorated(
         &self,
@@ -775,12 +785,6 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }
-        let head = match owner {
-            DecoratorOwner::Class(_) => 1238,
-            DecoratorOwner::Param(_) => 1239,
-            DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
-            DecoratorOwner::Member(_) => 1241,
-        };
         if self
             .decorator_signatures_in_progress
             .contains(&(file, owner))
@@ -821,7 +825,7 @@ impl<'p, 's> Checker<'p, 's> {
                 e,
                 apparent,
                 (SignatureKind::Call, false),
-                Some(head),
+                Some(head_message_for_decorator_resolution(hir, owner)),
             );
             return any_signature;
         }
@@ -840,7 +844,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             ExpectsReturn::Yes,
-            Some(head),
         );
         // A decorator has no entry in `calls`.
         if let Some(reported) = self.call_resolution_errors.take() {

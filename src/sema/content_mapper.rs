@@ -667,11 +667,29 @@ const INITIALIZE_TIMEOUT_SECONDS: u32 = 5;
 /// `maxContentMapperFailures`: after this many failed transforms in a program, a mapper isn't used anymore.
 const MAX_CONTENT_MAPPER_FAILURES: u32 = 5;
 
+#[derive(Copy, Clone)]
+pub enum Method {
+    Initialize,
+    OpenProject,
+    Transform,
+    CloseProject,
+}
+
+impl Method {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Method::Initialize => b"initialize",
+            Method::OpenProject => b"openProject",
+            Method::Transform => b"transform",
+            Method::CloseProject => b"closeProject",
+        }
+    }
+}
+
 /// A request to a mapper's process.
 pub struct Call<'a> {
     pub mapper: &'a Mapper,
-    /// `initialize`, `openProject`, `transform` or `closeProject`
-    pub method: &'static str,
+    pub method: Method,
     pub params: Json,
     /// How long to wait for the response. `None`: until the process answers or exits.
     pub timeout_seconds: Option<u32>,
@@ -866,7 +884,7 @@ pub struct Connection {
 
 impl Connection {
     /// The first half of `Call`.
-    pub fn begin(&self, method: &str, params: &Json) -> Result<BegunCall, CallError> {
+    pub fn begin(&self, method: Method, params: &Json) -> Result<BegunCall, CallError> {
         let id = {
             let mut state = self.state.lock();
             if let Some(terminal) = &state.terminal {
@@ -881,7 +899,7 @@ impl Connection {
             b"{\"jsonrpc\":\"2.0\",\"id\":\"api",
             &number(id)[..],
             b"\",\"method\":\"",
-            method.as_bytes(),
+            method.name(),
             b"\",\"params\":",
         ]
         .concat();
@@ -1328,7 +1346,7 @@ impl Processes {
         let encodings = [&b"utf-8"[..], b"utf-16"].map(|it| Json::String(it.to_vec()));
         let response = self.transport.call(&Call {
             mapper,
-            method: "initialize",
+            method: Method::Initialize,
             params: Json::Object(vec![(
                 b"positionEncodings".to_vec(),
                 Json::Array(encodings.into()),
@@ -1535,7 +1553,7 @@ impl<'a> Project<'a> {
         })?;
         let response = self.processes.transport.call(&Call {
             mapper,
-            method: "transform",
+            method: Method::Transform,
             params: Json::Object(vec![
                 (b"fileName".to_vec(), path_value(file_name)),
                 (b"content".to_vec(), Json::String(content.to_vec())),
@@ -1578,7 +1596,7 @@ impl<'a> Project<'a> {
         params.push((b"compilerOptions".to_vec(), self.compiler_options.clone()));
         let response = self.processes.transport.call(&Call {
             mapper,
-            method: "openProject",
+            method: Method::OpenProject,
             params: Json::Object(params),
             timeout_seconds: None,
         });
@@ -1611,7 +1629,7 @@ impl<'a> Project<'a> {
             // the errors, and never exits if the mapper doesn't answer.
             let _ = self.processes.transport.call(&Call {
                 mapper,
-                method: "closeProject",
+                method: Method::CloseProject,
                 params: Json::Object(vec![(b"projectHandle".to_vec(), handle)]),
                 timeout_seconds: Some(0),
             });

@@ -13,12 +13,10 @@ pub(super) const NO_FUNCTION: FnInfo = FnInfo {
     scope: ScopeId::NONE,
     enclosing: FnId::NONE,
     returns: IdList::EMPTY,
-    yields: IdList::EMPTY,
     end: UNREACHABLE,
-    exit: FlowId::NONE,
     contains_this: false,
     is_in_conditional_type: false,
-    is_context_sensitive: None,
+    is_context_sensitive: false,
     may_infer_parameter_types: true,
 };
 
@@ -56,7 +54,7 @@ const REACHED: ScopeId = ScopeId(0);
 /// True if the file needs the full binder, because nodes that come from JSDoc comments are bound
 /// where the comment is.
 fn needs_full_binder<S: Storage>(f: &FileIn<S>) -> bool {
-    f.is_js && !f.jsdoc_comments.is_empty()
+    f.is_js() && !f.jsdoc_comments.is_empty()
 }
 
 /// [`bind`] for a formatter, which only needs each node's parent. Nothing is declared or resolved.
@@ -341,7 +339,7 @@ fn fill<S: Storage, const LINT: bool>(f: &FileIn<S>, lists: Lists) -> bool {
             }
             ExprKind::Template { exprs, .. } => list!(exprs),
             ExprKind::Array(items) => list!(items),
-            ExprKind::ImportCall { args } => {
+            ExprKind::ImportCall { args, .. } => {
                 list!(args);
                 if !f.import_call_type_args.is_empty() {
                     tys!(f.type_args_of_import_call(args));

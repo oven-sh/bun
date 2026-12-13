@@ -122,7 +122,7 @@ pub(crate) use bun_jsc::webcore_types::{
 /// 1: Initial
 /// 2: Added byte for whether it's a dom file, length and bytes for `stored_name`,
 ///    and f64 for `last_modified`.
-/// 3: Added File name serialization for File objects (when is_jsdom_file is true)
+/// 3: Added File name serialization for File objects
 /// 4: Added the blob's `size` to file-backed stores so a sliced Bun.file()
 ///    keeps its window's end across structuredClone/postMessage
 const SERIALIZATION_VERSION: u8 = 4;
@@ -175,16 +175,13 @@ pub(crate) trait BlobExt {
     );
     fn get_content_type(&self) -> Option<Utf8Bytes<'_>>;
     fn on_structured_clone_serialize<W: bun_io::Write>(&self, writer: &mut W) -> crate::Result<()>;
-    fn from_url_search_params(
-        global_this: &JSGlobalObject,
-        search_params: &jsc::URLSearchParams,
-    ) -> Blob
+    fn from_url_encoded_form(global_this: &JSGlobalObject, bytes: Vec<u8>) -> Blob
     where
         Self: Sized;
     /// Returns the error instead of throwing it if a file-backed entry can't be read.
     fn from_dom_form_data(
         global_this: &JSGlobalObject,
-        form_data: &jsc::DOMFormData,
+        form_data: &DOMFormData,
     ) -> bun_sys::Result<Blob>
     where
         Self: Sized;
@@ -425,9 +422,10 @@ impl BlobExt for Blob {
             self.do_read_file_internal(ctx, cx);
             return Ok(());
         }
-        if self.is_s3() {
-            let store = self.store().expect("infallible: store present");
-            let (s3, store) = (store.data.as_s3(), store.clone());
+        if let Some(store) = self.store()
+            && let store::Data::S3(s3) = &store.data
+        {
+            let store = store.clone();
             let callback = Box::new(move |result: S3DownloadResult<'_>| {
                 let result = match result {
                     // `body` is owned by us (simple_request.rs); take the Vec's items as-is.
@@ -552,11 +550,11 @@ impl BlobExt for Blob {
             }
         }
 
-        writer.write_int_le::<u8>(self.is_jsdom_file.get() as u8)?;
+        writer.write_int_le::<u8>((self.interface.get() == BlobInterface::File) as u8)?;
         write_float::<W>(self.last_modified.get(), writer)?;
 
         // Serialize File name if this is a File object
-        if self.is_jsdom_file.get() {
+        if self.interface.get() == BlobInterface::File {
             if let Some(name_string) = self.get_name_string() {
                 let name_slice = name_string.to_utf8();
                 writer.write_int_le::<u32>(name_slice.slice().len() as u32)?;
@@ -568,14 +566,9 @@ impl BlobExt for Blob {
         }
         Ok(())
     }
-    fn from_url_search_params(
-        global_this: &JSGlobalObject,
-        search_params: &jsc::URLSearchParams,
-    ) -> Blob {
-        let mut converter = URLSearchParamsConverter { buf: Vec::new() };
-        search_params.to_string(&mut converter, URLSearchParamsConverter::convert);
+    fn from_url_encoded_form(global_this: &JSGlobalObject, bytes: Vec<u8>) -> Blob {
         let store = RefPtr::new(Store::new(
-            store::Data::Bytes(store::Bytes::init(converter.buf)),
+            store::Data::Bytes(store::Bytes::init(bytes)),
             bun_http_types::MimeType::Compact::from(
                 // The bare tag, *without* `;charset=UTF-8` (charset promotion is
                 // Compact::to_mime_type's job, applied when read).
@@ -595,7 +588,7 @@ impl BlobExt for Blob {
 
     fn from_dom_form_data(
         global_this: &JSGlobalObject,
-        form_data: &jsc::DOMFormData,
+        form_data: &DOMFormData,
     ) -> bun_sys::Result<Blob> {
         // "----WebKitFormBoundary" (22 bytes) + 32 lowercase-hex chars of a fresh UUID.
         const BOUNDARY_PREFIX: &[u8; 22] = b"----WebKitFormBoundary";
@@ -607,6 +600,7 @@ impl BlobExt for Blob {
             &boundary_buf
         };
 
+        let entries = form_data.entry_list();
         let mut context = FormDataContext {
             joiner: bun_core::string_joiner::StringJoiner::default(),
             boundary,
@@ -614,67 +608,8 @@ impl BlobExt for Blob {
         };
         // Size the node list up front: a file entry pushes at most 13 slices, a
         // string entry 8, plus 3 for the closing boundary.
-        context.joiner.reserve(form_data.count() * 13 + 3);
-
-        // Every raw deref is wrapped locally; the safe fn item coerces to the
-        // callback-pointer type at `DOMFormData__forEach`.
-        extern "C" fn for_each_thunk(
-            ctx_ptr: *mut c_void,
-            name_: *mut EncodedSlice,
-            value_ptr: *mut c_void,
-            filename: *mut EncodedSlice,
-            is_blob: u8,
-        ) {
-            // SAFETY: `ctx_ptr` is the `&mut FormDataContext` passed below; the
-            // erased lifetime is the caller's stack frame in `from_dom_form_data`.
-            let ctx = unsafe { bun_ptr::callback_ctx::<FormDataContext<'_>>(ctx_ptr) };
-            let entry = if is_blob == 0 {
-                // SAFETY: when `is_blob == 0`, `value_ptr` points to an `EncodedSlice`. Its
-                // bytes are a string of the `DOMFormData`, which is borrowed past `joiner.done()`.
-                FormDataEntry::String(unsafe { *value_ptr.cast::<EncodedSlice>() })
-            } else {
-                FormDataEntry::File {
-                    // SAFETY: `value_ptr` is the `RefCountedBlob` that the entry's `WebCore::Blob` owns a
-                    // ref on; the `DOMFormData` is borrowed past `joiner.done()`.
-                    blob: unsafe { &*value_ptr.cast::<RefCountedBlob>() },
-                    filename: if filename.is_null() {
-                        EncodedSlice::EMPTY
-                    } else {
-                        // SAFETY: non-null `filename` is a valid `*EncodedSlice` for this call.
-                        // Its bytes are the file name that the same `WebCore::Blob` holds.
-                        unsafe { *filename }
-                    },
-                }
-            };
-            // SAFETY: `name_` is always a valid non-null `*EncodedSlice` for this callback.
-            // Its bytes are a string of the `DOMFormData` too.
-            ctx.on_entry(unsafe { *name_ }, entry);
-        }
-        unsafe extern "C" {
-            // `ctx`/`cb` are stored opaquely and only used synchronously. Module-private
-            // with one call site below — no caller-side precondition remains.
-            safe fn DOMFormData__forEach(
-                this: &jsc::DOMFormData,
-                ctx: *mut c_void,
-                // Safe fn-ptr: `for_each_thunk` is a safe `extern "C" fn` (its
-                // body localises every raw deref individually), so the callback
-                // type carries no caller-side precondition.
-                cb: extern "C" fn(
-                    *mut c_void,
-                    *mut EncodedSlice,
-                    *mut c_void,
-                    *mut EncodedSlice,
-                    u8,
-                ),
-            );
-        }
-        // C++ invokes the callback synchronously and does not retain `ctx`/`cb`
-        // past this call.
-        DOMFormData__forEach(
-            form_data,
-            (&raw mut context).cast::<c_void>(),
-            for_each_thunk,
-        );
+        context.joiner.reserve(entries.len() * 13 + 3);
+        entries.iter().for_each(|entry| context.on_entry(entry));
         if let Some(err) = context.read_error {
             // Drop the joiner (Drop runs StringJoiner::deinit) so every
             // heap-owned slice already pushed — escaped names, non-ASCII
@@ -699,8 +634,7 @@ impl BlobExt for Blob {
         let mut ct = Vec::with_capacity(CONTENT_TYPE_PREFIX.len() + boundary.len());
         ct.extend_from_slice(CONTENT_TYPE_PREFIX);
         ct.extend_from_slice(boundary);
-        blob.content_type
-            .set(BlobContentType::Owned(std::sync::Arc::from(ct)));
+        blob.content_type.set(BlobContentType::owned(ct));
         blob.content_type_was_set.set(true);
 
         Ok(blob)
@@ -722,32 +656,9 @@ impl BlobExt for Blob {
         F: jsc::ConsoleFormatter,
         W: core::fmt::Write,
     {
-        if self.is_detached() {
-            // A blob with no store and size > 0 was genuinely detached (e.g. after
-            // transferring its contents). An empty `new Blob([])` or `new File([])`
-            // also has no store but is a valid zero-byte blob — render it like a
-            // normal zero-sized blob instead of calling it "detached".
-            if self.size.get() > 0 {
-                if self.is_jsdom_file.get() {
-                    bun_core::write_pretty!(
-                        writer,
-                        ENABLE_ANSI_COLORS,
-                        "<d>[<r>File<r> detached<d>]<r>"
-                    )?;
-                } else {
-                    bun_core::write_pretty!(
-                        writer,
-                        ENABLE_ANSI_COLORS,
-                        "<d>[<r>Blob<r> detached<d>]<r>"
-                    )?;
-                }
-                return Ok(());
-            }
-            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.is_jsdom_file.get(), 0, writer)?;
-        } else {
+        if let Some(store) = self.store() {
             let content_type = self.content_type_slice();
             let offset = self.offset.get();
-            let store = self.store().expect("infallible: store present");
             match &store.data {
                 store::Data::S3(s3) => {
                     S3File::write_format::<F, W, ENABLE_ANSI_COLORS>(
@@ -807,21 +718,42 @@ impl BlobExt for Blob {
                 }
                 store::Data::Bytes(_) => {
                     write_format_for_size::<W, ENABLE_ANSI_COLORS>(
-                        self.is_jsdom_file.get(),
+                        self.interface.get(),
                         self.size.get() as usize,
                         writer,
                     )?;
                 }
             }
+        } else {
+            // A blob with no store and size > 0 was genuinely detached (e.g. after
+            // transferring its contents). An empty `new Blob([])` or `new File([])`
+            // also has no store but is a valid zero-byte blob — render it like a
+            // normal zero-sized blob instead of calling it "detached".
+            if self.size.get() > 0 {
+                if self.interface.get() == BlobInterface::File {
+                    bun_core::write_pretty!(
+                        writer,
+                        ENABLE_ANSI_COLORS,
+                        "<d>[<r>File<r> detached<d>]<r>"
+                    )?;
+                } else {
+                    bun_core::write_pretty!(
+                        writer,
+                        ENABLE_ANSI_COLORS,
+                        "<d>[<r>Blob<r> detached<d>]<r>"
+                    )?;
+                }
+                return Ok(());
+            }
+            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.interface.get(), 0, writer)?;
         }
 
-        let show_name = (self.is_jsdom_file.get() && self.get_name_string().is_some())
+        let show_name = (self.interface.get() == BlobInterface::File
+            && self.get_name_string().is_some())
             || (!self.name.get().is_empty()
-                && self.store.get().is_some()
-                && matches!(
-                    self.store().expect("infallible: store present").data,
-                    store::Data::Bytes(_)
-                ));
+                && self
+                    .store()
+                    .is_some_and(|store| matches!(store.data, store::Data::Bytes(_))));
         if !self.is_s3()
             && (!self.content_type_slice().is_empty()
                 || self.offset.get() > 0
@@ -1069,9 +1001,7 @@ impl BlobExt for Blob {
     fn unlink(&self, cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         let cx = cx.js_thread();
 
-        validate_writable_blob(cx.global(), self)?;
-
-        let store = self.store().expect("infallible: store present").clone();
+        let store = validate_writable_blob(cx.global(), self)?.clone();
         match &store.data {
             store::Data::S3(s3) => s3.unlink(store.clone(), &cx, Some(options.to_js())),
             store::Data::File(file) => file.unlink(&cx),
@@ -1192,9 +1122,7 @@ impl BlobExt for Blob {
                 .throw_invalid_arguments(format_args!("options must be an object or undefined")));
         }
 
-        validate_writable_blob(global_this, self)?;
-
-        let store = self.store().expect("infallible: store present").clone();
+        let store = validate_writable_blob(global_this, self)?.clone();
         if self.is_s3() {
             // Borrow `s3` through the
             // cloned `store: RefPtr<Store>` (independent of `self`) so the
@@ -1462,7 +1390,7 @@ impl BlobExt for Blob {
             }
         }
 
-        if self.is_jsdom_file.get() {
+        if self.interface.get() == BlobInterface::File {
             return self.last_modified.get();
         }
 
@@ -1505,46 +1433,33 @@ impl BlobExt for Blob {
         let cx = cx.js_thread();
         let global_this = cx.global();
         // TODO: make this async for files
-        let tag = match self.store.get() {
-            None => return Ok(JSValue::UNDEFINED),
-            Some(s) => s.data.tag(),
+        let Some(store) = self.store() else {
+            return Ok(JSValue::UNDEFINED);
         };
-        match tag {
-            store::DataTag::File => {
-                let file = self
-                    .store()
-                    .expect("infallible: store present")
-                    .data
-                    .as_file();
-                match &file.pathlike {
-                    PathOrFileDescriptor::Path(path_like) => {
-                        let vm = global_this.bun_vm();
-                        Ok(crate::node::fs::async_::Stat::schedule(
-                            &cx,
-                            crate::node::fs::args::Stat::owned_copy_of(path_like),
-                            vm,
-                            None,
-                        ))
-                    }
-                    PathOrFileDescriptor::Fd(fd) => {
-                        let vm = global_this.bun_vm();
-                        Ok(crate::node::fs::async_::Fstat::schedule(
-                            &cx,
-                            crate::node::fs::args::Fstat::for_fd(*fd),
-                            vm,
-                            None,
-                        ))
-                    }
+        match &store.data {
+            store::Data::File(file) => match &file.pathlike {
+                PathOrFileDescriptor::Path(path_like) => {
+                    let vm = global_this.bun_vm();
+                    Ok(crate::node::fs::async_::Stat::schedule(
+                        &cx,
+                        crate::node::fs::args::Stat::owned_copy_of(path_like),
+                        vm,
+                        None,
+                    ))
                 }
-            }
-            store::DataTag::S3 => crate::webcore::s3_file::S3BlobStatTask::stat(&cx, self),
-            store::DataTag::Bytes => {
-                let name = &self
-                    .store()
-                    .expect("infallible: store present")
-                    .data
-                    .as_bytes()
-                    .stored_name;
+                PathOrFileDescriptor::Fd(fd) => {
+                    let vm = global_this.bun_vm();
+                    Ok(crate::node::fs::async_::Fstat::schedule(
+                        &cx,
+                        crate::node::fs::args::Fstat::for_fd(*fd),
+                        vm,
+                        None,
+                    ))
+                }
+            },
+            store::Data::S3(_) => crate::webcore::s3_file::S3BlobStatTask::stat(&cx, self),
+            store::Data::Bytes(bytes) => {
+                let name = &bytes.stored_name;
                 if !bun_standalone_graph::Graph::get_ref().is_some_and(|graph| {
                     graph.compiled_program.is_some() && graph.contains_file(name)
                 }) {
@@ -1569,14 +1484,13 @@ impl BlobExt for Blob {
             self.resolve_size();
             if self.size.get() == MAX_SIZE && self.store.get().is_some() {
                 return f64::INFINITY;
-            } else if self.size.get() == 0 && self.store.get().is_some() {
-                if let store::Data::File(file) =
-                    &self.store().expect("infallible: store present").data
-                {
-                    if !file.seekable().unwrap_or(true) && file.max_size() == MAX_SIZE {
-                        return f64::INFINITY;
-                    }
-                }
+            } else if self.size.get() == 0
+                && let Some(store) = self.store()
+                && let store::Data::File(file) = &store.data
+                && !file.seekable().unwrap_or(true)
+                && file.max_size() == MAX_SIZE
+            {
+                return f64::INFINITY;
             }
         }
         self.size.get() as f64
@@ -2007,7 +1921,7 @@ impl BlobExt for Blob {
 
         let view = self.shared_view();
         if view.is_empty() {
-            return Ok(jsc::DOMFormData::create(cx.global()));
+            return Ok(DOMFormData::default().to_js(cx.global()));
         }
         Ok(self.to_form_data_with_bytes(cx.global(), view))
     }
@@ -2056,11 +1970,11 @@ impl BlobExt for Blob {
             jsc::JSType::Array | jsc::JSType::DerivedArray => {
                 let mut top_iter = jsc::JSArrayIterator::init(current, global)?;
                 might_only_be_one_thing = top_iter.len == 1;
-                if top_iter.len == 0 {
-                    return Ok(Blob::init_empty(global));
-                }
-                if might_only_be_one_thing {
-                    top_value = top_iter.next()?.unwrap();
+                if top_iter.len <= 1 {
+                    let Some(only) = top_iter.next()? else {
+                        return Ok(Blob::init_empty(global));
+                    };
+                    top_value = only;
                 }
             }
             _ => {
@@ -2119,7 +2033,7 @@ impl BlobExt for Blob {
                                         blob.content_type_was_set.get(),
                                     ),
                                     charset: Cell::new(blob.charset.get()),
-                                    is_jsdom_file: Cell::new(blob.is_jsdom_file.get()),
+                                    interface: Cell::new(blob.interface.get()),
                                     body_facts: Cell::new(blob.body_facts.get()),
                                     global_this: Cell::new(blob.global_this.get()),
                                     last_modified: Cell::new(blob.last_modified.get()),
@@ -2493,6 +2407,7 @@ use self::write_file::WriteFileWaitFromLockedValueTask;
 use crate::api::archive::Archive;
 use crate::image::Image;
 use crate::node;
+use crate::webcore::dom_form_data::{self, DOMFormData};
 use crate::webcore::s3::client as s3_client;
 use crate::webcore::s3::simple_request::{S3DownloadResult, S3UploadResult};
 use crate::webcore::s3_file as S3File;
@@ -2500,16 +2415,7 @@ use bun_bundler::options_impl::LoaderExt as _;
 use bun_core::string_joiner::StringJoiner;
 use bun_jsc::JsClass as _;
 use bun_jsc::SysErrorJsc as _;
-
-/// One entry of a `DOMFormData`, as `DOMFormData__forEach` hands it out.
-#[derive(Clone, Copy)]
-pub(crate) enum FormDataEntry<'a> {
-    String(EncodedSlice<'a>),
-    File {
-        blob: &'a Blob,
-        filename: EncodedSlice<'a>,
-    },
-}
+use bun_jsc::webcore_types::BlobInterface;
 
 // ──────────────────────────────────────────────────────────────────────────
 // FormDataContext
@@ -2607,7 +2513,7 @@ impl<'a> FormDataContext<'a> {
         }
     }
 
-    fn on_entry(&mut self, name: EncodedSlice<'a>, entry: FormDataEntry<'a>) {
+    fn on_entry(&mut self, (name, value): &'a dom_form_data::Entry) {
         if self.read_error.is_some() {
             return;
         }
@@ -2621,16 +2527,18 @@ impl<'a> FormDataContext<'a> {
         joiner.push_static(b"\r\n");
 
         joiner.push_static(b"Content-Disposition: form-data; name=\"");
-        Self::push_string_slice(joiner, name.to_utf8(), FormDataComponent::Name);
+        let to_utf8 = |string: &'a bun_core::WTFString| string.to_encoded_slice().to_utf8();
+        Self::push_string_slice(joiner, to_utf8(name), FormDataComponent::Name);
 
-        match entry {
-            FormDataEntry::String(value) => {
+        match value {
+            dom_form_data::Value::String(value) => {
                 joiner.push_static(b"\"\r\n\r\n");
-                Self::push_string_slice(joiner, value.to_utf8(), FormDataComponent::StringValue);
+                Self::push_string_slice(joiner, to_utf8(value), FormDataComponent::StringValue);
             }
-            FormDataEntry::File { blob, filename } => {
+            dom_form_data::Value::File(file) => {
+                let blob: &Blob = &file.blob;
                 joiner.push_static(b"\"; filename=\"");
-                Self::push_string_slice(joiner, filename.to_utf8(), FormDataComponent::Filename);
+                Self::push_string_slice(joiner, to_utf8(&file.name), FormDataComponent::Filename);
                 joiner.push_static(b"\"\r\n");
 
                 // Borrowed from the blob, which the `DOMFormData` keeps alive
@@ -2646,16 +2554,11 @@ impl<'a> FormDataContext<'a> {
                 joiner.push(content_type);
                 joiner.push_static(b"\r\n\r\n");
 
-                if blob.store.get().is_some() {
+                if let Some(store) = blob.store() {
                     // `read_file` reads a file of unknown size to EOF. macOS reports only the buffered bytes as a pipe's `st_size`.
                     if blob.size.get() == MAX_SIZE && !blob.needs_to_read_file() {
                         blob.resolve_size();
                     }
-                    let store = blob
-                        .store
-                        .get()
-                        .as_deref()
-                        .expect("infallible: store present");
                     match &store.data {
                         store::Data::S3(_) => {
                             // TODO: s3
@@ -2820,7 +2723,11 @@ pub(crate) fn on_structured_clone_deserialize(
             break 'versions;
         }
 
-        blob.is_jsdom_file.set(read_number::<u8>(reader)? != 0);
+        blob.interface.set(if read_number::<u8>(reader)? != 0 {
+            BlobInterface::File
+        } else {
+            BlobInterface::Blob
+        });
         blob.last_modified.set(read_number::<f64>(reader)?);
 
         if version == 2 {
@@ -2828,7 +2735,7 @@ pub(crate) fn on_structured_clone_deserialize(
         }
 
         // Version 3: Read File name if this is a File object
-        if blob.is_jsdom_file.get() {
+        if blob.interface.get() == BlobInterface::File {
             let name_len = read_number::<u32>(reader)?;
             let name_bytes = read_slice(reader, name_len as usize)?;
             blob.name.set(BunString::clone_utf8(&name_bytes));
@@ -2870,60 +2777,21 @@ pub(crate) fn on_structured_clone_deserialize(
 }
 
 // ──────────────────────────────────────────────────────────────────────────
-// URLSearchParamsConverter / fromURLSearchParams / fromDOMFormData
-// ──────────────────────────────────────────────────────────────────────────
-
-struct URLSearchParamsConverter {
-    buf: Vec<u8>,
-}
-
-impl URLSearchParamsConverter {
-    extern "C" fn convert(&mut self, str: &EncodedSlice) {
-        self.buf = str.to_owned_slice();
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────────
-// C-exported helpers
-// ──────────────────────────────────────────────────────────────────────────
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__dupeFromJS(value: JSValue) -> Option<RefPtr<RefCountedBlob>> {
-    Some(Blob__dupe(&*Blob::from_js(&value)?))
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__setAsFile(this: &RefCountedBlob, path_str: &BunString) {
-    this.is_jsdom_file.set(true);
-    if !path_str.is_empty() {
-        this.name.set(path_str.clone());
-    }
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__dupe(this: &Blob) -> RefPtr<RefCountedBlob> {
-    Blob::new(this.dupe())
-}
-
-#[unsafe(no_mangle)]
-pub(crate) extern "C" fn Blob__getFileNameString(this: &RefCountedBlob) -> BunString {
-    this.get_name_string()
-        .map_or(BunString::EMPTY, Clone::clone)
-}
-
-// ──────────────────────────────────────────────────────────────────────────
 // writeFormat
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn write_format_for_size<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
-    is_jdom_file: bool,
+    interface: BlobInterface,
     size: usize,
     writer: &mut W,
 ) -> core::fmt::Result {
-    if is_jdom_file {
-        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>File<r>")?;
-    } else {
-        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>Blob<r>")?;
+    match interface {
+        BlobInterface::File => {
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>File<r>")?;
+        }
+        BlobInterface::Blob => {
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>Blob<r>")?;
+        }
     }
     bun_core::write_pretty!(
         writer,
@@ -3490,10 +3358,9 @@ pub(crate) fn write_file_internal(
 
     if let Some(mkdir) = options.mkdirp_if_not_exists {
         if mkdir
-            && matches!(*path_or_blob, PathOrBlob::Blob(ref b)
-                if b.store.get().is_some()
-                    && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
-                        if matches!(f.pathlike, PathOrFileDescriptor::Fd(_))))
+            && let PathOrBlob::Blob(blob) = &*path_or_blob
+            && let Some(store::Data::File(file)) = blob.store().map(|store| &store.data)
+            && file.pathlike.is_fd()
         {
             return Err(cx.global().throw_invalid_arguments(format_args!(
                 "Cannot create a directory for a file descriptor"
@@ -3504,75 +3371,42 @@ pub(crate) fn write_file_internal(
     // If you're doing Bun.write(), try to go fast by writing short input on the main thread.
     // This is a heuristic, but it's a good one.
     {
-        let mut needs_async = false;
         let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(ref p) if !is_s3_path(p))
             || (matches!(*path_or_blob, PathOrBlob::Blob(ref b)
                 if b.offset.get() == 0 && !b.is_s3()
                     && !(b.store.get().is_some()
                         && matches!(b.store().expect("infallible: store present").data, store::Data::File(ref f)
                             if bun_core::kind_from_mode(f.mode()) == bun_core::FileKind::File))));
-        if fast_path_ok {
+        if fast_path_ok && let Some(pathlike) = destination {
             if data.is_string() {
                 let len = data.get_length(cx.global())?;
                 if len < 256 * 1024 {
                     let str = data.to_bun_string(cx.global())?;
-                    let pathlike: &PathOrFileDescriptor = match &*path_or_blob {
-                        PathOrBlob::Path(p) => p,
-                        PathOrBlob::Blob(b) => {
-                            &b.store()
-                                .expect("infallible: store present")
-                                .data
-                                .as_file()
-                                .pathlike
-                        }
-                    };
                     let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-                        write_string_to_file_fast::<true>(
-                            cx.global(),
-                            pathlike,
-                            &str,
-                            &mut needs_async,
-                        )
+                        write_string_to_file_fast::<true>(cx.global(), pathlike, &str)
                     } else {
-                        write_string_to_file_fast::<false>(
-                            cx.global(),
-                            pathlike,
-                            &str,
-                            &mut needs_async,
-                        )
+                        write_string_to_file_fast::<false>(cx.global(), pathlike, &str)
                     };
-                    if !needs_async {
+                    if let Some(result) = result {
                         return Ok(result);
                     }
                 }
             } else if let Some(buffer_view) = data.as_array_buffer(cx.global()) {
                 if buffer_view.byte_len < 256 * 1024 {
-                    let pathlike: &PathOrFileDescriptor = match &*path_or_blob {
-                        PathOrBlob::Path(p) => p,
-                        PathOrBlob::Blob(b) => {
-                            &b.store()
-                                .expect("infallible: store present")
-                                .data
-                                .as_file()
-                                .pathlike
-                        }
-                    };
                     let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
                         write_bytes_to_file_fast::<true>(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
-                            &mut needs_async,
                         )
                     } else {
                         write_bytes_to_file_fast::<false>(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
-                            &mut needs_async,
                         )
                     };
-                    if !needs_async {
+                    if let Some(result) = result {
                         return Ok(result);
                     }
                 }
@@ -3670,11 +3504,10 @@ pub(crate) fn write_file_internal(
                     ))
                 }
                 BodyTag::Locked => {
-                    if destination_blob.is_s3() {
-                        let dest_store = destination_blob
-                            .store()
-                            .expect("infallible: store present")
-                            .clone();
+                    if let Some(dest_store) = destination_blob.store()
+                        && destination_blob.is_s3()
+                    {
+                        let dest_store = dest_store.clone();
                         let s3 = dest_store.data.as_s3();
                         let aws_options =
                             s3.get_credentials_with_options(options.extra_options, cx.global())?;
@@ -3845,7 +3678,10 @@ pub(crate) fn write_file_internal(
     write_file_with_source_destination(cx, &mut source_blob, &mut destination_blob, &options)
 }
 
-fn validate_writable_blob(global_this: &JSGlobalObject, blob: &Blob) -> JsResult<()> {
+fn validate_writable_blob<'a>(
+    global_this: &JSGlobalObject,
+    blob: &'a Blob,
+) -> JsResult<&'a RefPtr<Store>> {
     let Some(store) = blob.store.get() else {
         return Err(global_this.throw(format_args!("Cannot write to a detached Blob")));
     };
@@ -3854,7 +3690,7 @@ fn validate_writable_blob(global_this: &JSGlobalObject, blob: &Blob) -> JsResult
             "Cannot write to a Blob backed by bytes, which are always read-only"
         )));
     }
-    Ok(())
+    Ok(store)
 }
 
 /// Parses the destination argument of `Bun.write` (shared by `Image.write`):
@@ -3947,14 +3783,15 @@ pub(crate) fn write(
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;
 
+// The `*_to_file_fast` functions return the promise, or `None` for a write that has to be asynchronous.
+
 #[cfg(windows)]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
-    needs_async: &mut bool,
-) -> JSValue {
-    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), needs_async)
+) -> Option<JSValue> {
+    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8())
 }
 
 #[cfg(windows)]
@@ -3962,14 +3799,11 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     // `write_file_with_empty_source_to_destination` is synchronous too.
-    let promise = (!bytes.is_empty())
+    (!bytes.is_empty())
         .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
-        .flatten();
-    *needs_async = promise.is_none();
-    promise.unwrap_or_default()
+        .flatten()
 }
 
 #[cfg(not(windows))]
@@ -3977,8 +3811,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     let (lent, opened);
     let file: &bun_sys::File = if !NEEDS_OPEN {
         lent = pathlike.fd();
@@ -3999,14 +3832,15 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::ENOENT {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
-                return JSPromise::rejected_promise(
-                    global_this,
-                    err.with_path(pathlike.path().slice()).to_js(global_this),
-                )
-                .to_js();
+                return Some(
+                    JSPromise::rejected_promise(
+                        global_this,
+                        err.with_path(pathlike.path().slice()).to_js(global_this),
+                    )
+                    .to_js(),
+                );
             }
         }
     };
@@ -4040,21 +3874,23 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
                 bun_sys::Result::Err(err) => {
                     truncate.set(false);
                     if err.get_errno() == bun_sys::E::EAGAIN {
-                        *needs_async = true;
-                        return JSValue::ZERO;
+                        return None;
                     }
                     let err_js = if !NEEDS_OPEN {
                         err.to_js(global_this)
                     } else {
                         err.with_path(pathlike.path().slice()).to_js(global_this)
                     };
-                    return JSPromise::rejected_promise(global_this, err_js).to_js();
+                    return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
                 }
             }
         }
     }
 
-    JSPromise::resolved_promise_value(global_this, JSValue::js_number(written.get() as f64))
+    Some(JSPromise::resolved_promise_value(
+        global_this,
+        JSValue::js_number(written.get() as f64),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -4062,8 +3898,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     let (lent, opened);
     let file: &bun_sys::File = if !NEEDS_OPEN {
         lent = pathlike.fd();
@@ -4082,14 +3917,15 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::ENOENT {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
-                return JSPromise::rejected_promise(
-                    global_this,
-                    err.with_path(pathlike.path().slice()).to_js(global_this),
-                )
-                .to_js();
+                return Some(
+                    JSPromise::rejected_promise(
+                        global_this,
+                        err.with_path(pathlike.path().slice()).to_js(global_this),
+                    )
+                    .to_js(),
+                );
             }
         }
     };
@@ -4109,15 +3945,14 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::EAGAIN {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
                 let err_js = if !NEEDS_OPEN {
                     err.to_js(global_this)
                 } else {
                     err.with_path(pathlike.path().slice()).to_js(global_this)
                 };
-                return JSPromise::rejected_promise(global_this, err_js).to_js();
+                return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
             }
         }
     }
@@ -4126,7 +3961,10 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
         let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written).expect("int cast"));
     }
 
-    JSPromise::resolved_promise_value(global_this, JSValue::js_number(written as f64))
+    Some(JSPromise::resolved_promise_value(
+        global_this,
+        JSValue::js_number(written as f64),
+    ))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -4212,7 +4050,7 @@ pub(crate) fn jsdom_file_construct(
     }
 
     blob.calculate_estimated_byte_size();
-    blob.is_jsdom_file.set(true);
+    blob.interface.set(BlobInterface::File);
     Ok(Blob::new(blob))
 }
 
@@ -4420,8 +4258,7 @@ impl S3BlobDownloadTask {
         let promise = this.promise.value();
         let callback =
             Box::new(move |result: S3DownloadResult<'_>| this.on_s3_download_resolved(result));
-        let store::Data::S3(s3_store) = &blob.store().expect("infallible: store present").data
-        else {
+        let Some(store::Data::S3(s3_store)) = blob.store().map(|store| &store.data) else {
             unreachable!("S3BlobDownloadTask::init on non-S3 blob")
         };
         let credentials = s3_store.get_credentials();
@@ -4530,8 +4367,7 @@ pub(crate) fn from_bytes_with_type(
     let blob = from_bytes(global_this, bytes);
     let mime_slice = mime.to_cstr().to_bytes();
     if !mime_slice.is_empty() {
-        blob.content_type
-            .set(BlobContentType::Owned(mime_slice.into()));
+        blob.content_type.set(BlobContentType::owned(mime_slice));
         blob.content_type_was_set.set(true);
     }
     blob
@@ -4571,8 +4407,7 @@ pub(crate) unsafe extern "C" fn Blob__fromMmapWithType(
         let blob = Blob::init_with_store(store, global_this);
         let mime_slice = mime.to_cstr().to_bytes();
         if !mime_slice.is_empty() {
-            blob.content_type
-                .set(BlobContentType::Owned(mime_slice.into()));
+            blob.content_type.set(BlobContentType::owned(mime_slice));
             blob.content_type_was_set.set(true);
         }
         Blob::new(blob)
@@ -5290,6 +5125,6 @@ bun_jsc::jsc_host_abi! {
     ) -> bool {
         jsc::mark_binding();
         let Some(blob) = value.as_class_ref::<Blob>() else { return false };
-        blob.is_jsdom_file.get()
+        blob.interface.get() == BlobInterface::File
     }
 }

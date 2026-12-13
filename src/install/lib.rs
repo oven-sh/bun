@@ -240,7 +240,9 @@ pub mod windows_shim {
     #[cfg(windows)]
     pub use crate::_bun_shim_impl as bun_shim_impl;
     #[cfg(windows)]
-    pub(crate) use bin_linking_shim::{BinLinkingShim, Shebang, embedded_executable_data};
+    pub(crate) use bin_linking_shim::{
+        BinLinkingShim, BinPathKind, Shebang, embedded_executable_data,
+    };
 }
 
 #[path = "resolvers/folder_resolver.rs"]
@@ -602,7 +604,10 @@ impl RunCommand {
                 }
             }
 
-            if !path.is_empty() && *path.last().unwrap() != bun_paths::DELIMITER {
+            if path
+                .last()
+                .is_some_and(|&last| last != bun_paths::DELIMITER)
+            {
                 path.push(bun_paths::DELIMITER);
             }
 
@@ -686,7 +691,10 @@ impl RunCommand {
                 }
             }
 
-            if !path.is_empty() && *path.last().unwrap() != bun_paths::DELIMITER {
+            if path
+                .last()
+                .is_some_and(|&last| last != bun_paths::DELIMITER)
+            {
                 path.push(bun_paths::DELIMITER);
             }
 
@@ -789,7 +797,7 @@ pub(crate) fn initialize_mini_store() {
     }
 
     INSTANCE.with(|instance| {
-        if instance.get().is_none() {
+        let Some(mini_store) = instance.get() else {
             let heap = Arena::new();
             let memory_store = bun_ast::ASTMemoryAllocator::new(&heap);
             let mini_store = bun_core::heap::into_raw(Box::new(MiniStore { heap, memory_store }));
@@ -799,25 +807,25 @@ pub(crate) fn initialize_mini_store() {
                 (*mini_store).memory_store.push();
             }
             instance.set(Some(mini_store));
-        } else {
-            // SAFETY: pointer was heap-allocated on this thread in the branch above and is
-            // never freed; INSTANCE is thread-local and `Cell::get` copies the raw pointer
-            // out (no borrow of the Cell is held), so this `&mut` is the sole live reference
-            // to the allocation for its entire scope — no aliasing.
-            let mini_store = unsafe { &mut *instance.get().unwrap() };
-            // `ASTMemoryAllocator` collapses SFA+fallback into a single bumpalo arena,
-            // so there is no stack-buffer watermark to inspect — `reset()` already
-            // releases all bump allocations. The size gate is
-            // `reset_retain_with_limit` — only pay `mi_heap_destroy + mi_heap_new`
-            // once accumulated bytes exceed 8 MiB. The `AstAlloc` state stays
-            // installed across the re-arm (`push()` without `pop()`), so
-            // `reset_retain_with_limit` resets it in place when it recycles.
-            let _ = &mini_store.heap;
-            mini_store
-                .memory_store
-                .reset_retain_with_limit(8 * 1024 * 1024);
-            mini_store.memory_store.push();
-        }
+            return;
+        };
+        // SAFETY: pointer was heap-allocated on this thread in the branch above and is
+        // never freed; INSTANCE is thread-local and `Cell::get` copies the raw pointer
+        // out (no borrow of the Cell is held), so this `&mut` is the sole live reference
+        // to the allocation for its entire scope — no aliasing.
+        let mini_store = unsafe { &mut *mini_store };
+        // `ASTMemoryAllocator` collapses SFA+fallback into a single bumpalo arena,
+        // so there is no stack-buffer watermark to inspect — `reset()` already
+        // releases all bump allocations. The size gate is
+        // `reset_retain_with_limit` — only pay `mi_heap_destroy + mi_heap_new`
+        // once accumulated bytes exceed 8 MiB. The `AstAlloc` state stays
+        // installed across the re-arm (`push()` without `pop()`), so
+        // `reset_retain_with_limit` resets it in place when it recycles.
+        let _ = &mini_store.heap;
+        mini_store
+            .memory_store
+            .reset_retain_with_limit(8 * 1024 * 1024);
+        mini_store.memory_store.push();
     });
 }
 
@@ -889,7 +897,7 @@ pub enum Origin {
 // `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
 // down) can name a single shared `Features` without a `bun_install` upward
 // edge. Re-exported here for existing `crate::Features` callers.
-pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
+pub use bun_install_types::resolver_hooks::{Features, PackageKind, PreinstallState};
 
 #[derive(Default)]
 pub struct ExtractDataJson {

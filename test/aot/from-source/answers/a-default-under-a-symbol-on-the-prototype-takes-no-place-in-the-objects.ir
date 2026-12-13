@@ -1,0 +1,23 @@
+# -- source: main.mjs
+# const kPending = Symbol("pending");
+# function Reply(status) { this.status = status; this.callbacks = []; }
+# Reply.prototype[kPending] = undefined;
+# Reply.prototype.hold = function (callback) { this[kPending] = callback; };
+# Reply.prototype.close = function () {
+#   const callback = this[kPending];
+#   if (callback !== undefined) return callback(this.status);
+#   return this.status + this.callbacks.length;
+# };
+# let sum = 0;
+# for (let i = 0; i < 100; i++) sum += new Reply(i).close();
+# const held = new Reply(7);
+# held.hold(status => status * 2);
+# print(sum, held.close(), Object.keys(held).join());
+# -- end of source
+# A field that only a method stores is one of the constructor's. Not where the prototype has a default under its name, here a symbol: most objects never get it, and each read of the empty place went up the chain. The field is at most appended.
+# RUN(FIELD): link fields mechanisms=all
+# FIELD: field L0.1 "callbacks"
+# FIELD-NOT: symbol("pending")@m0:0 proven
+# RUN(ANSWER): run-in-shell
+# ANSWER: 4950 14 status,callbacks
+# ANSWER-NEXT: exited with 0

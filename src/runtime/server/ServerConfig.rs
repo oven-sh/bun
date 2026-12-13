@@ -5,13 +5,14 @@ use bun_core::ZBox;
 use bun_collections::StringHashMap;
 use bun_core::strings;
 use bun_ptr::{AnyRefCounted, RefPtr};
+use bun_uws::TlsRole;
 use bun_uws_sys as uws;
 use bun_uws_sys::router::Routes;
 use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
 use bun_removable_features::{Feature, is_removed};
-use bun_url::URL;
+use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
 
 use super::server_body::ServerInitContext;
@@ -41,6 +42,13 @@ pub(crate) enum ServerTls {
 impl ServerTls {
     pub(crate) fn is_on(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    fn scheme(&self) -> HttpScheme {
+        match self {
+            Self::Off => HttpScheme::Http,
+            Self::Options { .. } | Self::Context(_) => HttpScheme::Https,
+        }
     }
 }
 
@@ -533,8 +541,8 @@ fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<J
 }
 
 /// `protocol://hostname[:port]/pathname`, without the protocol's default port.
-fn format_base_uri(tls: bool, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
-    let (protocol, default_port) = if tls { ("https", 443) } else { ("http", 80) };
+fn format_base_uri(scheme: HttpScheme, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
+    let (protocol, default_port) = (scheme.as_str(), scheme.default_port());
     let (open, close) = if bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[' {
         ("[", "]")
     } else {
@@ -1201,7 +1209,8 @@ impl ServerConfig {
             if tls.js_type().is_array() {
                 let mut value_iter = tls.array_iterator(global)?;
                 while let Some(item) = value_iter.next()? {
-                    let Some(ssl_config) = ParsedTls::from_js(vm, global, item, true)?.or_none()
+                    let Some(ssl_config) =
+                        ParsedTls::from_js(vm, global, item, TlsRole::Server)?.or_none()
                     else {
                         // Backwards-compatibility; we ignored empty tls objects.
                         continue;
@@ -1222,7 +1231,9 @@ impl ServerConfig {
             {
                 // Only node:http passes a `secureContext`, so no other server reads the key.
                 args.tls = ServerTls::Context(ctx);
-            } else if let Some(ssl_config) = ParsedTls::from_js(vm, global, tls, true)?.or_none() {
+            } else if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, tls, TlsRole::Server)?.or_none()
+            {
                 args.tls = from_options(ssl_config);
             }
         }
@@ -1230,7 +1241,9 @@ impl ServerConfig {
         // @compatibility Bun v0.x - v0.2.1
         // this used to be top-level, now it's "tls" object
         if !args.tls.is_on() {
-            if let Some(ssl_config) = ParsedTls::from_js(vm, global, arg, true)?.or_none() {
+            if let Some(ssl_config) =
+                ParsedTls::from_js(vm, global, arg, TlsRole::Server)?.or_none()
+            {
                 args.tls = from_options(ssl_config);
             }
         }
@@ -1277,7 +1290,7 @@ impl ServerConfig {
             if base_url.protocol.is_empty() {
                 let pathname = strings::trim_leading_char(base_url.pathname, b'/');
                 args.base_uri =
-                    format_base_uri(args.tls.is_on(), base_url.hostname, port, pathname);
+                    format_base_uri(args.tls.scheme(), base_url.hostname, port, pathname);
             }
         } else {
             let hostname: &[u8] = match &args.address {
@@ -1287,7 +1300,7 @@ impl ServerConfig {
                 } => hostname.as_bytes(),
                 Address::Tcp { hostname: None, .. } | Address::Unix(_) => b"0.0.0.0",
             };
-            args.base_uri = format_base_uri(args.tls.is_on(), hostname, port, b"");
+            args.base_uri = format_base_uri(args.tls.scheme(), hostname, port, b"");
 
             if !strings::is_all_ascii(hostname) {
                 args.base_uri = Box::default();

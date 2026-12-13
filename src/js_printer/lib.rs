@@ -51,6 +51,7 @@ mod lexer {
 use bun_ast::ImportRecordFlags;
 
 use bun_sourcemap as SourceMap;
+use bun_sourcemap::chunk::MappingsFormat;
 
 // ──────────────────────────────────────────────────────────────────────────
 // renamer — defined in `renamer.rs`. The five former leak sites
@@ -71,6 +72,7 @@ pub type MangledProps = bun_collections::ArrayHashMap<Ref, Box<[u8]>>;
 /// js_printer is the sole producer of ModuleInfo records; the bundler/runtime
 /// only consume the serialized form.
 pub mod analyze_transpiled_module {
+    use bun_ast::Loader;
     use bun_collections::HashMap;
 
     /// Every record kind carries one trailing bitcast-`FetchParameters` slot
@@ -115,19 +117,19 @@ pub mod analyze_transpiled_module {
         }
     }
 
-    /// Kept as plain bools for ergonomic field access
-    /// (`mi.flags.contains_import_meta = true`); bitcast at the (de)serialize boundary.
+    /// Kept as plain fields for ergonomic access
+    /// (`mi.flags.contains_import_meta = true`); packed at the serialize boundary.
     #[derive(Clone, Copy, Default)]
     pub struct Flags {
         pub contains_import_meta: bool,
-        pub is_typescript: bool,
+        pub loader: Loader,
         pub has_tla: bool,
     }
     impl Flags {
         #[inline]
         pub(crate) fn to_byte(self) -> u8 {
             (self.contains_import_meta as u8)
-                | ((self.is_typescript as u8) << 1)
+                | ((self.loader.is_typescript() as u8) << 1)
                 | ((self.has_tla as u8) << 2)
         }
     }
@@ -465,10 +467,10 @@ pub mod analyze_transpiled_module {
     }
 
     impl ModuleInfo {
-        pub fn create(is_typescript: bool) -> Box<Self> {
-            Box::new(Self::init(is_typescript))
+        pub fn create(loader: Loader) -> Box<Self> {
+            Box::new(Self::init(loader))
         }
-        fn init(is_typescript: bool) -> Self {
+        fn init(loader: Loader) -> Self {
             Self {
                 strings_map: HashMap::default(),
                 strings_buf: Vec::new(),
@@ -477,7 +479,7 @@ pub mod analyze_transpiled_module {
                 buffer: Vec::new(),
                 record_kinds: Vec::new(),
                 flags: Flags {
-                    is_typescript,
+                    loader,
                     ..Flags::default()
                 },
                 exported_names: HashMap::default(),
@@ -710,7 +712,7 @@ pub mod analyze_transpiled_module {
         /// of a chunk in parallel, each into its own `ModuleInfo`, then appends
         /// them to the chunk's `ModuleInfo` in output order, so the chunk's
         /// record lists its dependencies in the order JSC's parser would derive
-        /// from the printed source. `is_typescript` describes the destination
+        /// from the printed source. `loader` describes the destination
         /// module and is left alone.
         pub fn append(&mut self, other: &ModuleInfo) {
             debug_assert!(!self.finalized);
@@ -770,12 +772,18 @@ pub mod analyze_transpiled_module {
         pub fn finalize(&mut self) -> Result<(), ()> {
             debug_assert!(!self.finalized);
             #[derive(Clone, Copy)]
+            enum Imported {
+                Namespace,
+                Single {
+                    name: StringID,
+                    record_kinds_idx: usize,
+                },
+            }
+            #[derive(Clone, Copy)]
             struct LocalImport {
                 module_name: StringID,
-                import_name: StringID,
                 fetch_parameters: StringID,
-                record_kinds_idx: usize,
-                is_namespace: bool,
+                imported: Imported,
             }
             let mut local_name_to_module_name: HashMap<StringID, LocalImport> = HashMap::default();
             {
@@ -789,10 +797,11 @@ pub mod analyze_transpiled_module {
                             self.buffer[i + 2],
                             LocalImport {
                                 module_name: self.buffer[i],
-                                import_name: self.buffer[i + 1],
                                 fetch_parameters: self.buffer[i + 3],
-                                record_kinds_idx: idx,
-                                is_namespace: false,
+                                imported: Imported::Single {
+                                    name: self.buffer[i + 1],
+                                    record_kinds_idx: idx,
+                                },
                             },
                         );
                     } else if k == RecordKind::ImportInfoNamespace {
@@ -800,10 +809,8 @@ pub mod analyze_transpiled_module {
                             self.buffer[i + 2],
                             LocalImport {
                                 module_name: self.buffer[i],
-                                import_name: StringID::STAR_NAMESPACE,
                                 fetch_parameters: self.buffer[i + 3],
-                                record_kinds_idx: idx,
-                                is_namespace: true,
+                                imported: Imported::Namespace,
                             },
                         );
                     }
@@ -825,14 +832,21 @@ pub mod analyze_transpiled_module {
                             // so the record stays the same length and toJSModuleRecord
                             // dispatches to addNamespaceExport.
                             *k = RecordKind::ExportInfoIndirect;
-                            self.buffer[i + 1] = ip.import_name;
+                            self.buffer[i + 1] = match ip.imported {
+                                Imported::Namespace => StringID::STAR_NAMESPACE,
+                                Imported::Single { name, .. } => name,
+                            };
                             self.buffer[i + 2] = ip.module_name;
                             self.buffer[i + 3] = ip.fetch_parameters;
                             // In TypeScript, the re-exported import may target a type-only
                             // export that was elided. Convert the import to SingleTypeScript
                             // so JSC tolerates it being NotFound during linking.
-                            if !ip.is_namespace && self.flags.is_typescript {
-                                ts_fixups.push(ip.record_kinds_idx);
+                            if let Imported::Single {
+                                record_kinds_idx, ..
+                            } = ip.imported
+                                && self.flags.loader.is_typescript()
+                            {
+                                ts_fixups.push(record_kinds_idx);
                             }
                         }
                     }
@@ -1553,10 +1567,17 @@ pub(crate) mod __gated_printer {
     }
 
     pub(crate) use bun_core::strings::encode_wtf8_rune as encode_wtf8_rune_t;
-    pub(crate) struct Printer<'a, W> {
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Dialect {
+        Js,
         /// For Bun itself, which loads the text as Latin-1: identifiers and strings are ASCII.
-        pub(crate) is_bun_platform: bool,
-        pub(crate) is_json: bool,
+        BunJs,
+        Json,
+    }
+
+    pub(crate) struct Printer<'a, W> {
+        pub(crate) dialect: Dialect,
         pub(crate) generate_source_map: bool,
 
         pub(crate) import_records: &'a [ImportRecord<'a>],
@@ -1585,7 +1606,7 @@ pub(crate) mod __gated_printer {
         pub(crate) stack_overflowed: bool,
 
         pub(crate) was_lazy_export: bool,
-        /// Only if `is_bun_platform`.
+        /// Only for [`Dialect::BunJs`].
         pub(crate) module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
 
         /// Arena for transient allocations during printing (rope flattening,
@@ -1884,7 +1905,7 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_global_bun_import_statement(&mut self, import: &S::Import) {
-            debug_assert!(self.is_bun_platform);
+            debug_assert!(self.dialect == Dialect::BunJs);
             self.print_internal_bun_import(import, Some(b"globalThis.Bun"));
         }
 
@@ -1893,7 +1914,7 @@ pub(crate) mod __gated_printer {
             import: &S::Import,
             statement: Option<&'static [u8]>,
         ) {
-            debug_assert!(self.is_bun_platform);
+            debug_assert!(self.dialect == Dialect::BunJs);
 
             if !import.star_name_loc.is_empty() {
                 self.print(b"var ");
@@ -2469,7 +2490,7 @@ pub(crate) mod __gated_printer {
             str: &E::String,
             allow_backtick: bool,
         ) -> u8 {
-            if self.is_json {
+            if self.dialect == Dialect::Json {
                 return b'"';
             }
             if str.is_utf8() {
@@ -2499,7 +2520,7 @@ pub(crate) mod __gated_printer {
                 // In this case, it's always going to unsigned since that conversion has already happened.
                 let val = float as u64;
                 // JSON.stringify prints every integer below 1e21 as plain digits.
-                if !self.is_json {
+                if self.dialect != Dialect::Json {
                     if let Some(e) = bun_core::fmt::pow10_exp_1e4_to_1e9(val) {
                         self.print(b"1e");
                         self.print(&[b'0' + e]);
@@ -2523,8 +2544,8 @@ pub(crate) mod __gated_printer {
                 text,
                 &mut writer,
                 quote,
-                self.is_bun_platform,
-                self.is_json,
+                self.dialect == Dialect::BunJs,
+                self.dialect == Dialect::Json,
             );
         }
 
@@ -2536,8 +2557,8 @@ pub(crate) mod __gated_printer {
                 slice,
                 &mut writer,
                 quote,
-                self.is_bun_platform,
-                self.is_json,
+                self.dialect == Dialect::BunJs,
+                self.dialect == Dialect::Json,
             );
         }
 
@@ -2623,7 +2644,7 @@ pub(crate) mod __gated_printer {
             let record = self.import_record(import_record_index as usize);
             let module_type = self.options.module_type;
 
-            if self.is_bun_platform {
+            if self.dialect == Dialect::BunJs {
                 // "bun" is not a real module. It's just globalThis.Bun.
                 //
                 //  transform from:
@@ -3009,7 +3030,7 @@ pub(crate) mod __gated_printer {
             }
             debug_assert!(is_valid_wtf8(str));
 
-            let quote = if !self.is_json {
+            let quote = if self.dialect != Dialect::Json {
                 best_quote_char_for_string(str, allow_backtick)
             } else {
                 b'"'
@@ -3086,7 +3107,7 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn can_print_identifier_utf16(&self, name: &[u16]) -> bool {
-            if self.is_bun_platform || ASCII_ONLY_ALWAYS_ON_UNLESS_MINIFYING {
+            if self.dialect == Dialect::BunJs || ASCII_ONLY_ALWAYS_ON_UNLESS_MINIFYING {
                 lexer::is_latin1_identifier_u16(name)
             } else {
                 lexer::is_identifier_utf16(name)
@@ -3094,7 +3115,7 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_raw_template_literal(&mut self, bytes: &[u8]) {
-            if self.is_json || !self.is_bun_platform {
+            if self.dialect != Dialect::BunJs {
                 self.print(bytes);
                 return;
             }
@@ -3197,7 +3218,15 @@ pub(crate) mod __gated_printer {
                         self.print_symbol(self.options.hmr_ref);
                         self.print(b".importMeta");
                     } else if self.options.import_meta_is_empty {
-                        self.print(b"({})");
+                        self.print(b"(");
+                        // In a cycle of imports, a function can run before the top of its file.
+                        if self.options.import_meta_ref.is_valid() {
+                            self.print_symbol(self.options.import_meta_ref);
+                            self.print_space();
+                            self.print(b"??=");
+                            self.print_space();
+                        }
+                        self.print(b"{})");
                     } else if !self.options.import_meta_ref.is_valid() {
                         // Most of the time, leave it in there
                         if let Some(mi) = self.module_info() {
@@ -3856,7 +3885,7 @@ pub(crate) mod __gated_printer {
                 }
                 ExprData::EObject(e) => {
                     let n = self.writer.written();
-                    let wrap = if self.is_json {
+                    let wrap = if self.dialect == Dialect::Json {
                         false
                     } else {
                         self.stmt_start == n || self.arrow_expr_start == n
@@ -3879,11 +3908,11 @@ pub(crate) mod __gated_printer {
                     self.mark_object_brace();
                     self.print(b"{");
                     if !props.is_empty() {
-                        if !e.is_single_line || self.is_json {
+                        if !e.is_single_line || self.dialect == Dialect::Json {
                             self.indent();
                         }
 
-                        if e.is_single_line && !self.is_json {
+                        if e.is_single_line && self.dialect != Dialect::Json {
                             self.print_space();
                         } else {
                             self.print_newline();
@@ -3894,7 +3923,7 @@ pub(crate) mod __gated_printer {
                         if props.len() > 1 {
                             for property in &props[1..] {
                                 self.print(b",");
-                                if e.is_single_line && !self.is_json {
+                                if e.is_single_line && self.dialect != Dialect::Json {
                                     self.print_space();
                                 } else {
                                     self.print_newline();
@@ -3904,7 +3933,7 @@ pub(crate) mod __gated_printer {
                             }
                         }
 
-                        if e.is_single_line && !self.is_json {
+                        if e.is_single_line && self.dialect != Dialect::Json {
                             self.print_space();
                         } else {
                             self.unindent();
@@ -3931,8 +3960,8 @@ pub(crate) mod __gated_printer {
                 ExprData::EObjectJSON(e) => {
                     let e = e.get();
                     let n = self.writer.written();
-                    let wrap =
-                        !self.is_json && (self.stmt_start == n || self.arrow_expr_start == n);
+                    let wrap = self.dialect != Dialect::Json
+                        && (self.stmt_start == n || self.arrow_expr_start == n);
                     if wrap {
                         self.print(b"(");
                     }
@@ -3966,7 +3995,7 @@ pub(crate) mod __gated_printer {
                 ExprData::EString(e) => {
                     // The `--no-bundle` data-loader path prints the TOML AST
                     // as-is; the bundler lowers these to a real call first.
-                    if let Some(kind) = e.toml_datetime {
+                    if let Some(kind) = e.toml_datetime() {
                         let wrap = level.gte(Level::New) || flags.contains(ExprFlag::ForbidCall);
                         if wrap {
                             self.print(b"(");
@@ -4589,7 +4618,7 @@ pub(crate) mod __gated_printer {
                 self.print(b" ");
             }
 
-            if self.is_bun_platform {
+            if self.dialect == Dialect::BunJs {
                 // Translate any non-ASCII to unicode escape sequences
                 let mut ascii_start: usize = 0;
                 let mut is_ascii = false;
@@ -4666,7 +4695,7 @@ pub(crate) mod __gated_printer {
                         self.print(b",");
                     }
                     if e.is_single_line {
-                        if i > 0 || !self.is_json {
+                        if i > 0 || self.dialect != Dialect::Json {
                             self.print_space();
                         }
                     } else {
@@ -4680,7 +4709,7 @@ pub(crate) mod __gated_printer {
                     self.print_json_value(&prop.value);
                 }
                 if e.is_single_line {
-                    if !self.is_json {
+                    if self.dialect != Dialect::Json {
                         self.print_space();
                     }
                 } else {
@@ -4744,7 +4773,7 @@ pub(crate) mod __gated_printer {
 
         pub(crate) fn print_property(&mut self, item_in: &G::Property) {
             let mut item = *item_in;
-            if !self.is_json {
+            if self.dialect != Dialect::Json {
                 if item.kind == G::PropertyKind::Spread {
                     self.print(b"...");
                     self.print_expr(
@@ -4853,7 +4882,7 @@ pub(crate) mod __gated_printer {
             let key = item.key.expect("infallible: prop has key");
 
             // Automatically print keys that would cause a syntax error as computed properties
-            if !self.is_json
+            if self.dialect != Dialect::Json
                 && !item.flags.contains(js_ast::flags::Property::IsComputed)
                 && self.property_key_must_be_computed(&key)
             {
@@ -4863,7 +4892,9 @@ pub(crate) mod __gated_printer {
                 set_flag(&mut item.flags, js_ast::flags::Property::IsComputed, true);
             }
 
-            if !self.is_json && item.flags.contains(js_ast::flags::Property::IsComputed) {
+            if self.dialect != Dialect::Json
+                && item.flags.contains(js_ast::flags::Property::IsComputed)
+            {
                 self.print(b"[");
                 self.print_expr(key, Level::Comma, ExprFlag::none());
                 self.print(b"]");
@@ -4888,7 +4919,7 @@ pub(crate) mod __gated_printer {
 
             match &key.data {
                 ExprData::EPrivateIdentifier(priv_) => {
-                    debug_assert!(!self.is_json);
+                    debug_assert!(self.dialect != Dialect::Json);
                     self.add_source_mapping(key.loc);
                     self.print_symbol(priv_.ref_);
                 }
@@ -4898,7 +4929,7 @@ pub(crate) mod __gated_printer {
                         self.print_space_before_identifier();
                         self.add_source_mapping(key.loc);
                         let mut allow_shorthand = true;
-                        if !self.is_json && lexer::is_identifier(key_str.slice8()) {
+                        if self.dialect != Dialect::Json && lexer::is_identifier(key_str.slice8()) {
                             self.print_identifier(key_str.slice8());
                         } else {
                             allow_shorthand = false;
@@ -4939,7 +4970,9 @@ pub(crate) mod __gated_printer {
                                 _ => {}
                             }
                         }
-                    } else if !self.is_json && self.can_print_identifier_utf16(key_str.slice16()) {
+                    } else if self.dialect != Dialect::Json
+                        && self.can_print_identifier_utf16(key_str.slice16())
+                    {
                         self.print_space_before_identifier();
                         self.add_source_mapping(key.loc);
                         self.print_identifier_utf16(key_str.slice16())
@@ -4989,13 +5022,13 @@ pub(crate) mod __gated_printer {
                     }
                 }
                 _ => {
-                    debug_assert!(!self.is_json);
+                    debug_assert!(self.dialect != Dialect::Json);
                     self.print_expr(key, Level::Lowest, ExprFlagSet::empty());
                 }
             }
 
             if item.kind != G::PropertyKind::Normal && item.kind != G::PropertyKind::AutoAccessor {
-                debug_assert!(!self.is_json);
+                debug_assert!(self.dialect != Dialect::Json);
                 if let ExprData::EFunction(func) = &item
                     .value
                     .as_ref()
@@ -5019,7 +5052,7 @@ pub(crate) mod __gated_printer {
                 self.print_expr(*val, Level::Comma, ExprFlagSet::empty());
             }
 
-            if self.is_json {
+            if self.dialect == Dialect::Json {
                 debug_assert!(item.initializer.is_none());
             }
 
@@ -5959,7 +5992,7 @@ pub(crate) mod __gated_printer {
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
 
-                    if self.is_bun_platform {
+                    if self.dialect == Dialect::BunJs {
                         if record.tag == ImportRecordTag::Bun {
                             self.print_global_bun_import_statement(s);
                             self.prev_stmt_tag = new_tag;
@@ -6132,7 +6165,7 @@ pub(crate) mod __gated_printer {
                     self.print_import_record_path(record);
 
                     // backwards compatibility: previously, we always stripped type
-                    if self.is_bun_platform {
+                    if self.dialect == Dialect::BunJs {
                         if let Some(loader) = record.loader {
                             use bun_ast::Loader;
                             match loader {
@@ -6315,7 +6348,7 @@ pub(crate) mod __gated_printer {
                     self.print_semicolon_after_statement();
                 }
                 StmtData::SDirective(s) => {
-                    debug_assert!(!self.is_json);
+                    debug_assert!(self.dialect != Dialect::Json);
                     self.print_indent();
                     self.print_space_before_identifier();
                     self.add_source_mapping(stmt.loc);
@@ -6382,7 +6415,7 @@ pub(crate) mod __gated_printer {
         }
 
         pub(crate) fn print_import_record_path(&mut self, import_record: &ImportRecord) {
-            debug_assert!(!self.is_json);
+            debug_assert!(self.dialect != Dialect::Json);
 
             let quote = best_quote_char_for_string(import_record.path.text, false);
             self.print(quote);
@@ -6691,7 +6724,7 @@ pub(crate) mod __gated_printer {
 
         #[inline]
         pub(crate) fn print_identifier(&mut self, identifier: &[u8]) {
-            if self.is_bun_platform {
+            if self.dialect == Dialect::BunJs {
                 self.print_identifier_ascii_only(identifier);
             } else {
                 self.print(identifier);
@@ -6752,7 +6785,7 @@ pub(crate) mod __gated_printer {
                     i += 1;
                 }
 
-                if self.is_bun_platform && c > LAST_ASCII {
+                if self.dialect == Dialect::BunJs && c > LAST_ASCII {
                     match c {
                         0..=0xFFFF => self.print(&bmp_escape(c)[..]),
                         _ => {
@@ -6776,7 +6809,7 @@ pub(crate) mod __gated_printer {
 
         pub(crate) fn print_number(&mut self, value: f64, level: Level) {
             let abs_value = value.abs();
-            if self.is_json && !value.is_finite() {
+            if self.dialect == Dialect::Json && !value.is_finite() {
                 // JSON has no token for these. As JSON.stringify.
                 self.print_space_before_identifier();
                 self.print(b"null");
@@ -6872,8 +6905,7 @@ pub(crate) mod __gated_printer {
         ) -> Self {
             Self {
                 bump,
-                is_bun_platform: false,
-                is_json: false,
+                dialect: Dialect::Js,
                 generate_source_map: false,
                 import_records,
                 needs_semicolon: false,
@@ -7472,7 +7504,7 @@ impl GenerateSourceMap {
 // `bun_sourcemap::chunk::Builder: Default` blockers are all real now, so the
 // former `__gated_entry_points` wrapper has been flattened away).
 // ───────────────────────────────────────────────────────────────────────────
-use self::__gated_printer::{Printer, slice_of};
+use self::__gated_printer::{Dialect, Printer, slice_of};
 use SourceMap::chunk::LineOffsetTables;
 use js_ast::Ast;
 
@@ -7490,8 +7522,13 @@ pub(crate) fn get_source_map_builder<'a>(
     let mut builder = SourceMap::chunk::Builder {
         source_map: SourceMap::chunk::SourceMapFormat::init(
             // opts.source_map_allocator orelse opts.allocator — allocator dropped
-            (is_bun_platform || opts.internal_source_map)
-                && generate_source_map == GenerateSourceMap::Lazy,
+            if (is_bun_platform || opts.internal_source_map)
+                && generate_source_map == GenerateSourceMap::Lazy
+            {
+                MappingsFormat::Internal
+            } else {
+                MappingsFormat::Vlq
+            },
         ),
         cover_lines_without_mappings: true,
         line_offset_tables: match opts.line_offset_tables.take() {
@@ -7632,7 +7669,11 @@ pub fn print_ast<'a>(
         tree.approximate_newline_count,
     );
     let mut printer = Printer {
-        is_bun_platform,
+        dialect: if is_bun_platform {
+            Dialect::BunJs
+        } else {
+            Dialect::Js
+        },
         generate_source_map,
         was_lazy_export: tree.has_lazy_export,
         module_info: if is_bun_platform {
@@ -7736,7 +7777,7 @@ pub fn print_json<W: WriterTrait>(
         rename::Renamer::no_op(&symbols, source),
         SourceMap::chunk::Builder::default(), // undefined
     );
-    printer.is_json = true;
+    printer.dialect = Dialect::Json;
     printer.binary_expression_stack = Vec::new();
 
     printer.print_expr(expr, js_ast::op::Level::Lowest, ExprFlagSet::empty());
@@ -7816,7 +7857,11 @@ pub fn print_with_writer<'a, W: WriterTrait>(
         ast.approximate_newline_count,
     );
     let mut printer = Printer {
-        is_bun_platform,
+        dialect: if is_bun_platform {
+            Dialect::BunJs
+        } else {
+            Dialect::Js
+        },
         generate_source_map: generate_source_maps,
         was_lazy_export: ast.has_lazy_export,
         module_info: if is_bun_platform {

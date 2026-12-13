@@ -40,7 +40,7 @@ impl Rule for MaxDependencies {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return import_declarations(file).nth(self.max as usize).is_some().then_some(());
         }
         // Upper bound: a file can't depend on more modules than it has statements and calls that can load one.
@@ -63,7 +63,7 @@ impl Rule for MaxDependencies {
         };
         // oxlint only iterates over the bindings that top-level `import`s declare, and reports the first source over
         // the limit.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             let mut first_exceeding = None;
             for entry in import_entries(cx.file()) {
                 if add(entry.declaration.spec().bytes(), entry.is_type()) {

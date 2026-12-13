@@ -6,6 +6,7 @@ use super::format::{self, Reader, Text, Writer};
 use super::{Failure, Result};
 use crate::bindgen::{JsHeap, JsLocal};
 use crate::crypto_key::{Algorithm, CryptoKeyProperties, JSCryptoKey, KeyClass, KeyParts};
+use crate::js_string::TextEncoding;
 
 const KEY_FORMAT_VERSION: u32 = 2;
 /// The tag of a usage is the number of its bit.
@@ -89,7 +90,7 @@ pub(super) fn write(writer: &mut Writer, key: &CryptoKeyProperties, parts: &KeyP
         }
         KeyClass::Ec => {
             writer.u8(algorithm);
-            writer.text(Text::new(parts.at(0), true));
+            writer.text(Text::new(parts.at(0), TextEncoding::Latin1));
             writer.u8(key.is_private.into());
             writer.counted(parts.at(1));
         }

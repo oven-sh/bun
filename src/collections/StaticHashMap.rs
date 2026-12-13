@@ -160,6 +160,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
     fn shift(&self) -> u8;
 
     /// Full backing slice (capacity + overflow).
+    #[cfg(test)]
     fn slice(&mut self) -> &mut [Entry<K, V>] {
         // The storage carries its exact length; the assert checks it stays
         // consistent with the `shift`-derived `capacity + overflow` size.
@@ -172,6 +173,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         self.storage_mut()
     }
 
+    #[cfg(test)]
     fn put_assume_capacity(&mut self, key: K, value: V)
     where
         K: Copy,
@@ -232,6 +234,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         }
     }
 
+    #[cfg(test)]
     fn get(&self, key: K) -> Option<V>
     where
         K: Copy,
@@ -264,6 +267,7 @@ pub trait HashMapMixin<K: 'static, V: 'static, Ctx> {
         false
     }
 
+    #[cfg(test)]
     fn delete(&mut self, key: K) -> Option<V>
     where
         K: Copy + Default,

@@ -41,12 +41,12 @@ fn irregular_at(text: &[u8]) -> Option<(Irregular, usize)> {
 
 /// The default for `skipJSXText`, `skipRegExps` and `skipTemplates`: on in oxlint 1.87.
 fn skips_by_default(file: &File) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
 }
 
 /// oxlint reports each character instead of each run of them.
 fn oxlint_reports_each_character(file: &File) -> bool {
-    file.language().is_oxlint
+    file.language().is_oxlint()
 }
 
 /// Returns the kind of the token that contains `offset`, if that's clear from `node`, the innermost node around it in a
@@ -204,7 +204,7 @@ impl NoIrregularWhitespace {
         // oxc's lexer makes the line separator that ends a `//` comment part of the comment, and doesn't record it.
         let ends_comment = |whitespace_span: Span| {
             let before = whitespace_span.start.checked_sub(1);
-            cx.language().is_oxlint
+            cx.language().is_oxlint()
                 && matches!(
                     irregular_at(cx.slice(whitespace_span)),
                     Some((Irregular::LineTerminator, _))

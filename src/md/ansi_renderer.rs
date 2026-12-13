@@ -236,31 +236,26 @@ struct InlineStyle {
 }
 
 impl InlineStyle {
-    fn of(span_type: SpanType) -> Option<InlineStyle> {
-        match span_type {
-            SpanType::Em => Some(InlineStyle {
-                flag: SPAN_EM,
-                on: ansi_b::ITALIC,
-                off: b"\x1b[23m",
-            }),
-            SpanType::Strong => Some(InlineStyle {
-                flag: SPAN_STRONG,
-                on: ansi_b::BOLD,
-                off: b"\x1b[22m",
-            }),
-            SpanType::U => Some(InlineStyle {
-                flag: SPAN_U,
-                on: ansi_b::UNDERLINE,
-                off: b"\x1b[24m",
-            }),
-            SpanType::Del => Some(InlineStyle {
-                flag: SPAN_DEL,
-                on: ansi_b::STRIKETHROUGH,
-                off: b"\x1b[29m",
-            }),
-            _ => None,
-        }
-    }
+    const EM: InlineStyle = InlineStyle {
+        flag: SPAN_EM,
+        on: ansi_b::ITALIC,
+        off: b"\x1b[23m",
+    };
+    const STRONG: InlineStyle = InlineStyle {
+        flag: SPAN_STRONG,
+        on: ansi_b::BOLD,
+        off: b"\x1b[22m",
+    };
+    const U: InlineStyle = InlineStyle {
+        flag: SPAN_U,
+        on: ansi_b::UNDERLINE,
+        off: b"\x1b[24m",
+    };
+    const DEL: InlineStyle = InlineStyle {
+        flag: SPAN_DEL,
+        on: ansi_b::STRIKETHROUGH,
+        off: b"\x1b[29m",
+    };
 }
 
 impl<'a> AnsiRenderer<'a> {
@@ -554,13 +549,26 @@ impl<'a> AnsiRenderer<'a> {
     // Span rendering
     // ========================================
 
+    fn enter_style(&mut self, style: &InlineStyle) {
+        self.span_flags |= style.flag;
+        self.write_styled(style.on, b"");
+    }
+
+    fn leave_style(&mut self, style: &InlineStyle) {
+        self.span_flags &= !style.flag;
+        self.write_styled(style.off, b"");
+        // An off-code can turn off a heading's own bold/italic.
+        if self.heading_level > 0 {
+            self.reapply_styles();
+        }
+    }
+
     pub(crate) fn enter_span(&mut self, span_type: SpanType, detail: SpanDetail) {
         match span_type {
-            SpanType::Em | SpanType::Strong | SpanType::U | SpanType::Del => {
-                let s = InlineStyle::of(span_type).unwrap();
-                self.span_flags |= s.flag;
-                self.write_styled(s.on, b"");
-            }
+            SpanType::Em => self.enter_style(&InlineStyle::EM),
+            SpanType::Strong => self.enter_style(&InlineStyle::STRONG),
+            SpanType::U => self.enter_style(&InlineStyle::U),
+            SpanType::Del => self.enter_style(&InlineStyle::DEL),
             SpanType::Code => {
                 self.span_flags |= SPAN_CODE;
                 // Inline code: faint background + surround padding.
@@ -613,16 +621,10 @@ impl<'a> AnsiRenderer<'a> {
 
     pub(crate) fn leave_span(&mut self, span_type: SpanType) {
         match span_type {
-            SpanType::Em | SpanType::Strong | SpanType::U | SpanType::Del => {
-                let s = InlineStyle::of(span_type).unwrap();
-                self.span_flags &= !s.flag;
-                self.write_styled(s.off, b"");
-                // An off-code can turn off a heading's own bold/italic —
-                // reapply if we're inside a heading buffer.
-                if self.heading_level > 0 {
-                    self.reapply_styles();
-                }
-            }
+            SpanType::Em => self.leave_style(&InlineStyle::EM),
+            SpanType::Strong => self.leave_style(&InlineStyle::STRONG),
+            SpanType::U => self.leave_style(&InlineStyle::U),
+            SpanType::Del => self.leave_style(&InlineStyle::DEL),
             SpanType::Code => {
                 self.span_flags &= !SPAN_CODE;
                 // Restore default fg+bg without touching bold/italic/etc.
@@ -1902,7 +1904,7 @@ impl<'a> AnsiRenderer<'a> {
         let saved_depth = self.image_depth;
         self.image_depth = 0;
 
-        let has_src = src.as_deref().is_some_and(|s| !s.is_empty());
+        let nonempty_src = src.as_deref().filter(|s| !s.is_empty());
 
         // Kitty Graphics Protocol path: for local files, emit an APC
         // sequence that tells the terminal to read the file directly
@@ -1917,8 +1919,11 @@ impl<'a> AnsiRenderer<'a> {
         // blowing up the column / underline size. Images in cells
         // always fall back to alt-text rendering.
         let kitty_allowed = !self.in_cell && self.heading_level == 0;
-        if kitty_allowed && self.theme.colors && self.theme.kitty_graphics && has_src {
-            let s = src.as_deref().unwrap();
+        if kitty_allowed
+            && self.theme.colors
+            && self.theme.kitty_graphics
+            && let Some(s) = nonempty_src
+        {
             // data:image/png;base64,... → transmit payload directly via
             // t=d so no temp file needs to live on disk. Other data:
             // formats (jpeg/gif/webp) don't map to a Kitty format code
@@ -1969,14 +1974,15 @@ impl<'a> AnsiRenderer<'a> {
         // Also skip when we're inside an enclosing link span
         // (`[![alt](img)](url)`) — emitting our own OSC 8 would overwrite
         // the outer link destination for subsequent text on that line.
-        let link_ok = self.theme.colors
-            && self.theme.hyperlinks
-            && has_src
-            && self.link.is_none()
-            && !src.as_deref().unwrap().starts_with(b"data:");
-        if link_ok {
+        let href = nonempty_src.filter(|s| {
+            self.theme.colors
+                && self.theme.hyperlinks
+                && self.link.is_none()
+                && !s.starts_with(b"data:")
+        });
+        if let Some(href) = href {
             self.write_raw_no_color(b"\x1b]8;;");
-            self.write_raw_no_color(src.as_deref().unwrap());
+            self.write_raw_no_color(href);
             self.write_raw_no_color(b"\x1b\\");
         }
         let img_marker: &[u8] = if self.theme.colors {
@@ -2002,7 +2008,7 @@ impl<'a> AnsiRenderer<'a> {
         }
         self.write_styled(ansi_b::RESET, b"");
         self.reapply_styles();
-        if link_ok {
+        if href.is_some() {
             self.write_raw_no_color(b"\x1b]8;;\x1b\\");
         }
 
@@ -2460,11 +2466,8 @@ fn extract_language(src_text: &[u8], info_beg: u32) -> &[u8] {
 /// Caller owns the returned memory.
 fn resolve_href(detail: &SpanDetail) -> Box<[u8]> {
     let mut buf: Vec<u8> = Vec::new();
-    if detail.autolink_email {
-        buf.extend_from_slice(b"mailto:");
-    }
-    if detail.autolink_www {
-        buf.extend_from_slice(b"http://");
+    if let Some(kind) = detail.autolink {
+        buf.extend_from_slice(kind.href_prefix());
     }
     let mut scratch: Vec<u8> = Vec::new();
     buf.extend_from_slice(sanitize_source_text(detail.href, &mut scratch));

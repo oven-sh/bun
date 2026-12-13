@@ -35,6 +35,15 @@ const COMPRESSOR_MASK: i32 = 0x00ff;
 const LONG_MESSAGE_LEN: usize = 16 * 1024;
 const TIMEOUT_REASON: &[u8] = b"WebSocket timed out from inactivity";
 
+/// Whose rules a socket closes and fails by.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WebSocketApi {
+    /// `Bun.serve({ websocket })`
+    BunServe,
+    /// `end()` only sends the Close frame, and a protocol error is reported as `ws.ts` reads it.
+    WsPackage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct WebSocketBehavior {
     /// The low byte is the compressor's window bits and memory level, the next one the decompressor's window bits.
@@ -46,8 +55,7 @@ pub struct WebSocketBehavior {
     pub send_pings_automatically: bool,
     pub auto_pong: bool,
     pub skip_utf8_validation: bool,
-    /// `end()` only sends the Close frame, and a protocol error is reported as `ws.ts` reads it.
-    pub is_ws_package: bool,
+    pub api: WebSocketApi,
 }
 
 impl Default for WebSocketBehavior {
@@ -61,7 +69,7 @@ impl Default for WebSocketBehavior {
             send_pings_automatically: true,
             auto_pong: true,
             skip_utf8_validation: false,
-            is_ws_package: false,
+            api: WebSocketApi::BunServe,
         }
     }
 }
@@ -91,13 +99,13 @@ impl WebSocketBehavior {
             send_pings_automatically: false,
             auto_pong,
             skip_utf8_validation,
-            is_ws_package: true,
+            api: WebSocketApi::WsPackage,
         }
     }
 
     fn timeouts(&self) -> Timeouts {
         let answer = match self.idle_timeout {
-            _ if self.is_ws_package => 0,
+            _ if self.api == WebSocketApi::WsPackage => 0,
             ..16 => 4,
             16..32 => 8,
             32.. => 16,
@@ -689,7 +697,19 @@ impl AnyWebSocket {
         drops
     }
 
-    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool, fin: bool) -> SendStatus {
+    /// Sends a whole message.
+    #[inline]
+    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool) -> SendStatus {
+        self.send_frame(message, opcode, compress, true)
+    }
+
+    pub fn send_frame(
+        &self,
+        message: &[u8],
+        opcode: Opcode,
+        compress: bool,
+        fin: bool,
+    ) -> SendStatus {
         if self.drops_message() {
             return SendStatus::Dropped;
         }
@@ -789,7 +809,7 @@ impl AnyWebSocket {
             self.state().needs_drain_event.set(true);
             return SendStatus::Backpressure;
         }
-        if !self.behavior().is_ws_package && !self.is_paused() {
+        if self.behavior().api == WebSocketApi::BunServe && !self.is_paused() {
             self.restart_idle_timeout();
         }
         SendStatus::Success
@@ -815,7 +835,7 @@ impl AnyWebSocket {
     }
 
     pub fn end(&self, code: i32, message: &[u8]) {
-        if self.behavior().is_ws_package {
+        if self.behavior().api == WebSocketApi::WsPackage {
             self.send_close_frame(code, message);
         } else {
             self.conclude(code, message);
@@ -863,7 +883,7 @@ impl AnyWebSocket {
 
     fn fail(&self, failure: Failure) {
         let (code, reason) = failure.close();
-        let reason = if self.behavior().is_ws_package {
+        let reason = if self.behavior().api == WebSocketApi::WsPackage {
             b""
         } else {
             reason
@@ -874,7 +894,7 @@ impl AnyWebSocket {
     }
 
     fn emit_failure(&self, failure: Failure) {
-        if !self.behavior().is_ws_package {
+        if self.behavior().api == WebSocketApi::BunServe {
             return self.emit(Event::Close(1006, failure.close().1));
         }
         let (kind, number) = failure.for_ws_package();
@@ -1000,7 +1020,7 @@ impl AnyWebSocket {
                     && !self.state().is_close_frame_sent.get()
                     && self.get_buffered_amount() <= AUTO_PONG_BACKPRESSURE_LIMIT
                 {
-                    self.send(payload, Opcode::Pong, false, true);
+                    self.send(payload, Opcode::Pong, false);
                 }
                 self.emit(Event::Ping(payload));
             }

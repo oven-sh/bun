@@ -1,6 +1,6 @@
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{PrivateMembers, PrivateNameId};
-use bun_sema::hir::{ClassId, ExprId, ExprKind, MemberId, UnOp};
+use bun_sema::hir::{ClassId, ClassSide, ExprId, ExprKind, MemberId, UnOp};
 
 use super::{PrivateBinding, PrivateHolder, StoredValue};
 use crate::ir::generated::RuntimeErrorKind;
@@ -349,7 +349,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let mut names = self.file.bound.private_names_of_class(class);
         let fails_at_first_private_field = class::is_derived_class(self.file.hir, class)
             && !names.any(|(_, name)| {
-                !name.is_static && !matches!(name.members, PrivateMembers::Field(_))
+                name.side == ClassSide::Instance
+                    && !matches!(name.members, PrivateMembers::Field(_))
             });
         if !fails_at_first_private_field {
             self.builder

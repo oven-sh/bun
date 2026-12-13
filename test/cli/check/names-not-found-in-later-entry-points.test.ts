@@ -49,16 +49,7 @@ test.concurrent.each([
 test.concurrent.each([1, 60])("a build, %d files before", async many => {
   using dir = tempDir("build-names-in-later-entry-points", files(many));
   const { stdout, stderr, exitCode } = await run(
-    [
-      bunExe(),
-      "build",
-      "--no-install",
-      "--compile",
-      "--aot",
-      "./first.ts",
-      "./second.ts",
-      `--outfile=${join(String(dir), "out")}`,
-    ],
+    [bunExe(), "build", "--compile", "--aot", "./first.ts", "./second.ts", `--outfile=${join(String(dir), "out")}`],
     String(dir),
     { ...bunEnv, NO_COLOR: "1" },
   );

@@ -8,7 +8,7 @@ use crate::diagnostic_codes::Code;
 use crate::engine::{
     RegExpLiteralCreation, classify_regexp_literal, describe_regexp_construction_error,
 };
-use crate::ir::generated::{BlockRole, RegExpFlags};
+use crate::ir::generated::RegExpFlags;
 use crate::ir::{StringId, TypeId, TypeTable, ValueId};
 use crate::lower::call::Arguments;
 use crate::lower::context::regexp_pattern_as_printed;
@@ -71,7 +71,7 @@ fn emit_deeply_nested_regexp(
     letters: &[u8],
 ) -> ValueId {
     let after = lowering.create_block();
-    let handler = lowering.begin_handler(BlockRole::CatchHandler, None);
+    let handler = lowering.begin_handler();
     let created = emit_regexp_construction(lowering, pattern, letters);
     lowering.end_handler(handler);
     lowering.jump(after);

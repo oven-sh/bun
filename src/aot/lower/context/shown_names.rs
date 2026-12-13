@@ -1,13 +1,14 @@
 use bun_sort::SortByNumber;
 use std::iter::successors;
 use std::mem::take;
+use std::sync::OnceLock;
 
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, Bound, Decl, FunctionFlags, Parent, PrivateNameId, ScopeId, ScopeKind, SymbolId,
 };
 use bun_sema::fold::{TreeNode, push_children};
-use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind};
+use bun_sema::hir::{ExprId, ExprKind, File, PropKey, PropKind, StmtKind};
 use bun_sema::program::FileId;
 use bun_sema::program::Sym;
 use rustc_hash::FxHashMap;
@@ -21,13 +22,17 @@ use crate::modules::ImportBinding;
 #[derive(Default)]
 pub(super) struct ShownNames {
     shortens_bindings: bool,
+    leaves_out_unread_names: bool,
     scopes_around_evals: Vec<ScopeId>,
     short_binding_names: Vec<Option<StringId>>,
     short_function_names: Option<FxHashMap<SymbolId, Option<StringId>>>,
     symbols_of_copied_factories: Option<FxHashMap<u32, SymbolId>>,
     pub(super) written_function_names: Vec<u8>,
     pub(super) private_names: FxHashMap<(FileId, PrivateNameId), StringId>,
+    hidden_constants: OnceLock<[bool; NAMES_OF_CONSTANTS.len()]>,
 }
+
+const NAMES_OF_CONSTANTS: [Atom; 3] = [known::undefined, known::NaN, known::Infinity];
 
 impl ShownNames {
     pub(super) fn new(
@@ -37,7 +42,9 @@ impl ShownNames {
         bound: &Bound<'_>,
     ) -> ShownNames {
         let is_with = |kind| matches!(kind, ScopeKind::With(_));
-        if !(options.minifies_identifiers || options.obfuscates)
+        let shortens_bindings = options.minifies_identifiers || options.obfuscates;
+        let leaves_out_unread_names = options.removable.leaves_out_unread_names();
+        if !(shortens_bindings || leaves_out_unread_names)
             || source != SourceKind::Program
             || bound.scopes.iter().any(|scope| is_with(scope.kind))
         {
@@ -51,7 +58,8 @@ impl ShownNames {
         scopes_around_evals.sort_numbers();
         scopes_around_evals.dedup();
         ShownNames {
-            shortens_bindings: true,
+            shortens_bindings,
+            leaves_out_unread_names,
             scopes_around_evals,
             short_binding_names: vec![None; FIRST_CHARACTERS.len()],
             short_function_names: options.minifies_identifiers.then(FxHashMap::default),
@@ -218,30 +226,62 @@ impl FileLowering<'_, '_, '_, '_> {
         false
     }
 
-    /// The key that a function or a class, written as `value`, shows instead of its own name. The minifier of a build without
-    /// AOT leaves out a name that nothing reads.
-    pub(in crate::lower) fn find_key_shown_as_name(
-        &self,
-        value: ExprId,
-        own_name: Binding,
-    ) -> Option<Atom> {
-        let options = &self.inputs.options;
-        let minifies_syntax =
-            options.removable.is_told_to_minify_syntax && !options.removable.has_no_bundle;
-        let shows_keys = minifies_syntax && !options.obfuscates;
-        if !shows_keys || self.shown_names.short_function_names.is_none() {
-            return None;
+    /// The minifier of a build without AOT leaves out the name of a function or class expression that nothing reads. The
+    /// function or class is then named like one that is written without a name. A build with an external source map keeps
+    /// the short name, by which the map finds the written one, unless the key of an object literal gives a name.
+    pub(in crate::lower) fn leaves_out_own_name(&self, value: ExprId, own_name: Binding) -> bool {
+        let (options, names) = (&self.inputs.options, &self.shown_names);
+        let Binding::Symbol(own_name) = own_name else {
+            return false;
+        };
+        names.leaves_out_unread_names
+            && !options.obfuscates
+            && (!options.lists_names_in_map || self.is_value_of_key(value))
+            && own_name.is_some()
+            && self.bound.has_runtime_value(own_name)
+            && !self.is_exported_as_default(value)
+            && !self.stands_around_eval(own_name)
+            && !self.is_declared_in_known_evaluation(own_name)
+            && !self.reads_own_name(value, own_name)
+    }
+
+    /// Whether the code around the function or class expression that declares `own_name` calls `eval()` directly.
+    fn stands_around_eval(&self, own_name: SymbolId) -> bool {
+        let around_evals = &self.shown_names.scopes_around_evals;
+        if around_evals.is_empty() {
+            return false;
         }
-        let own_name = self.find_shortened_symbol(own_name)?;
+        let own = self.bound.symbol_scope(own_name);
+        let outer = own
+            .some()
+            .map(|own| self.bound.runtime_parent_scope(self.hir, own));
+        let mut scopes = [Some(own), outer].into_iter().flatten();
+        scopes.any(|scope| scope.is_none() || around_evals.binary_search(&scope).is_ok())
+    }
+
+    /// `export default (function f() {})`: the bundler calls the variable that holds the function `f`.
+    fn is_exported_as_default(&self, mut value: ExprId) -> bool {
+        let hir = self.hir;
+        loop {
+            match self.bound.parent_of_expr(value) {
+                Parent::Expr(above) if hir.skip_type_assertions(above) != above => value = above,
+                Parent::Stmt(statement) => {
+                    return matches!(hir[statement].kind, StmtKind::ExportDefault(_));
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    fn is_value_of_key(&self, value: ExprId) -> bool {
         let Parent::Prop(property) = self.bound.parent_of_expr(value) else {
-            return None;
+            return false;
         };
         let property = &self.hir[property];
-        let key = match (property.kind, property.key) {
-            (PropKind::Init, PropKey::Name(key)) if key != known::__proto__ => key,
-            _ => return None,
-        };
-        (!self.reads_own_name(value, own_name)).then_some(key)
+        match (property.kind, property.key) {
+            (PropKind::Init, PropKey::Name(key)) => key != known::__proto__,
+            _ => false,
+        }
     }
 
     fn find_position_of_declaration(&self, symbol: SymbolId) -> Option<u32> {
@@ -280,6 +320,25 @@ impl FileLowering<'_, '_, '_, '_> {
         let found = symbols.get(&written).copied().unwrap_or(symbol);
         self.shown_names.symbols_of_copied_factories = written_symbols;
         found
+    }
+
+    /// Whether a variable of the file may hide `undefined`, `NaN` or `Infinity`.
+    pub(in crate::lower) fn may_hide_constant(&self, name: Atom) -> bool {
+        let place_of = |name| {
+            NAMES_OF_CONSTANTS
+                .iter()
+                .position(|&constant| constant == name)
+        };
+        let hidden = self.shown_names.hidden_constants.get_or_init(|| {
+            let mut hidden = [false; NAMES_OF_CONSTANTS.len()];
+            for symbol in self.bound.symbols.iter() {
+                if let Some(place) = place_of(symbol.name) {
+                    hidden[place] = true;
+                }
+            }
+            hidden
+        });
+        place_of(name).is_some_and(|place| hidden[place])
     }
 
     pub(crate) fn short_function_name(&mut self, binding: Binding) -> Option<StringId> {

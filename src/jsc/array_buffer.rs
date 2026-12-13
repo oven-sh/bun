@@ -66,7 +66,7 @@ unsafe extern "C" {
     // safe: `JSGlobalObject` is an opaque `UnsafeCell`-backed ZST handle;
     // `&mut *mut u8` is ABI-identical to a non-null `void**` out-param the
     // callee fills on success.
-    safe fn Bun__allocUint8ArrayForCopy(
+    pub(crate) safe fn Bun__allocUint8ArrayForCopy(
         global: &JSGlobalObject,
         len: usize,
         out: &mut *mut u8,
@@ -527,8 +527,17 @@ impl PinnedArrayBuffer {
         !self.buffer.can_be_freed_while_pinned() || self.snapshot(global)
     }
 
+    /// The same for a borrow that ends with the call, whose copy no collection would free.
+    pub fn copy_for_call_if_freeable_while_pinned(&mut self) -> bool {
+        !self.buffer.can_be_freed_while_pinned() || self.copy_bytes(|_| {})
+    }
+
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
     pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+        self.copy_bytes(|len| global.vm().report_extra_memory(len))
+    }
+
+    fn copy_bytes(&mut self, report: impl FnOnce(usize)) -> bool {
         if self.buffer.byte_len == 0 || self.copy.is_some() {
             return true;
         }
@@ -538,7 +547,7 @@ impl PinnedArrayBuffer {
             return false;
         }
         copy.extend_from_slice(bytes);
-        global.vm().report_extra_memory(copy.len());
+        report(copy.len());
         self.buffer.ptr = copy.as_mut_ptr();
         self.copy = Some(Box::new(NativeCopy {
             bytes: copy,
@@ -816,12 +825,21 @@ impl TypedArrayType {
 // MarkedArrayBuffer
 // ──────────────────────────────────────────────────────────────────────────
 
+/// Who frees the bytes of a [`MarkedArrayBuffer`], and how.
+#[derive(Clone, Copy, Default)]
+pub enum Backing {
+    /// JSC does, or there are none.
+    #[default]
+    Borrowed,
+    Heap,
+    /// The bytes are from [`bun_sys::private_copy::map`].
+    PrivateCopy,
+}
+
 #[derive(Default)]
 pub struct MarkedArrayBuffer {
     pub buffer: ArrayBuffer,
-    pub owns_buffer: bool,
-    /// The bytes are from [`bun_sys::private_copy::map`].
-    pub is_private_copy: bool,
+    pub backing: Backing,
 }
 
 /// Bytes produced off-thread (`from_bytes`/`from_string`) are owned until they
@@ -829,29 +847,25 @@ pub struct MarkedArrayBuffer {
 /// conversion path bailed) frees them here.
 impl Drop for MarkedArrayBuffer {
     fn drop(&mut self) {
-        if !self.owns_buffer {
-            return;
-        }
-        if self.is_private_copy {
+        match self.backing {
+            Backing::Borrowed => {}
+            // SAFETY: buffer.ptr was allocated by the global allocator (heap::alloc / allocator.dupe).
+            Backing::Heap => unsafe { bun_alloc::default_alloc::free(self.buffer.ptr.cast()) },
             // SAFETY: `from_private_copy` took the pages, and JSC did not get them.
-            unsafe {
+            Backing::PrivateCopy => unsafe {
                 bun_sys::Mmap::unmap_raw(
                     self.buffer.ptr.cast(),
                     core::ptr::without_provenance_mut(self.buffer.byte_len),
                 )
-            };
-            return;
+            },
         }
-        // SAFETY: buffer.ptr was allocated by the global allocator (heap::alloc / allocator.dupe).
-        unsafe { bun_alloc::default_alloc::free(self.buffer.ptr.cast()) };
     }
 }
 
 impl MarkedArrayBuffer {
     pub fn from_array_buffer(ctx: &JSGlobalObject, value: JSValue) -> MarkedArrayBuffer {
         MarkedArrayBuffer {
-            owns_buffer: false,
-            is_private_copy: false,
+            backing: Backing::Borrowed,
             buffer: ArrayBuffer::from_array_buffer(ctx, value),
         }
     }
@@ -867,8 +881,11 @@ impl MarkedArrayBuffer {
         MarkedArrayBuffer {
             // An empty boxed slice has no backing allocation (dangling ptr):
             // nothing to own, so `drop` must not free it.
-            owns_buffer: !bytes.is_empty(),
-            is_private_copy: false,
+            backing: if bytes.is_empty() {
+                Backing::Borrowed
+            } else {
+                Backing::Heap
+            },
             buffer: ArrayBuffer::from_bytes(Box::leak(bytes), typed_array_type),
         }
     }
@@ -876,8 +893,7 @@ impl MarkedArrayBuffer {
     pub fn from_private_copy(copy: bun_sys::private_copy::PrivateCopy) -> MarkedArrayBuffer {
         let copy = copy.into_raw();
         MarkedArrayBuffer {
-            owns_buffer: true,
-            is_private_copy: true,
+            backing: Backing::PrivateCopy,
             buffer: ArrayBuffer {
                 len: copy.len(),
                 byte_len: copy.len(),
@@ -889,8 +905,7 @@ impl MarkedArrayBuffer {
     }
 
     pub const EMPTY: MarkedArrayBuffer = MarkedArrayBuffer {
-        owns_buffer: false,
-        is_private_copy: false,
+        backing: Backing::Borrowed,
         buffer: ArrayBuffer::EMPTY,
     };
 
@@ -901,9 +916,9 @@ impl MarkedArrayBuffer {
 
     /// Ownership of the bytes moves to JSC (freed by the buffer's deallocator).
     pub fn to_node_buffer(&mut self, global: &JSGlobalObject) -> JsResult<JSValue> {
-        self.owns_buffer = false;
+        let backing = core::mem::take(&mut self.backing);
         let mut buf = self.buffer;
-        if self.is_private_copy {
+        if let Backing::PrivateCopy = backing {
             let len = buf.byte_len;
             // SAFETY: the mapping is live, and only the deallocator unmaps it.
             return unsafe {

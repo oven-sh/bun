@@ -8,6 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_alloc::Arena;
 use bun_ast::ASTMemoryAllocator;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_ast::{ImportRecord, ImportRecordFlags};
 use bun_bundler::analyze_transpiled_module;
 use bun_bundler::options::ModuleType;
@@ -29,7 +30,7 @@ use bun_threading::{Guarded, Link, UnboundedQueue};
 use bun_watcher::Watcher;
 
 use crate::event_loop::{ConcurrentTaskItem as ConcurrentTask, EventLoop};
-use crate::resolved_source::PrintedAst;
+use crate::resolved_source::{ModuleSystem, PrintedAst};
 use crate::resolved_source_tag::ResolvedSourceTag;
 use crate::runtime_transpiler_cache::{ModuleType as CacheModuleType, RuntimeTranspilerCache};
 use crate::saved_source_map::SavedSourceMap;
@@ -263,6 +264,8 @@ impl RuntimeTranspilerStore {
         package_json: Option<&PackageJSON>,
         // `Transpiler::find_aot_package_config` of `path`.
         aot_package_config: Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+        // A copy of the resolver's `extra_cjs_extensions`.
+        extra_cjs_extensions: Box<[Box<[u8]>]>,
         module_loader: JSValue,
     ) -> *mut c_void {
         let path_text = Box::<[u8]>::from(path.text);
@@ -300,6 +303,7 @@ impl RuntimeTranspilerStore {
                 log: bun_ast::Log::init(),
                 loader,
                 aot_package_config,
+                extra_cjs_extensions,
                 promise: StrongOptional::create(promise.to_js(), global_object),
                 module_loader: if module_loader.is_empty() {
                     StrongOptional::empty()
@@ -348,6 +352,8 @@ pub struct TranspilerJob {
     /// `Transpiler::find_aot_package_config`, asked on the JS thread.
     pub(crate) aot_package_config:
         Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
+    /// The resolver's list, copied on the JS thread: that thread frees its own when `Module._extensions` changes.
+    pub(crate) extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub(crate) promise: StrongOptional,
     /// The `JSModuleLoader` that is fetching, when it is not the global object's (a
     /// `Bun.ModuleGraph`'s): handed back with the result. Empty otherwise.
@@ -579,6 +585,13 @@ impl TranspilerJob {
         transpiler.set_arena(&arena);
         transpiler.resolver.log = &log;
         transpiler.resolver.package_manager_log = None;
+        // SAFETY: `resolver.opts` is a value field of this copy, which is never dropped, so an alias of the job's list, which outlives the copy, can overwrite its list.
+        unsafe {
+            ptr::write(
+                &raw mut transpiler.resolver.opts.extra_cjs_extensions,
+                ptr::read(&raw const this.extra_cjs_extensions),
+            );
+        }
 
         let hash = Watcher::get_hash(path.text);
 
@@ -625,8 +638,10 @@ impl TranspilerJob {
             replace_exports: Default::default(),
             dont_bundle_twice: true,
             allow_commonjs: true,
-            inject_jest_globals: transpiler.options.rewrite_jest_for_tests,
-            is_test_entry_point: false,
+            test_role: match transpiler.options.rewrite_jest_for_tests {
+                true => TestRunRole::Import,
+                false => TestRunRole::None,
+            },
             set_breakpoint_on_first_line: debugger()
                 .is_some_and(|d| d.set_breakpoint_on_first_line)
                 && is_main
@@ -745,7 +760,9 @@ impl TranspilerJob {
                 },
             ) {
                 // The `module.import` tracing channel publishes it as it is written.
-                if replacement.node_builtin && import_record.kind == bun_ast::ImportKind::Dynamic {
+                if replacement.is_node_builtin()
+                    && import_record.kind == bun_ast::ImportKind::Dynamic
+                {
                     continue;
                 }
                 import_record.path.text = replacement.path.as_bytes();
@@ -780,15 +797,13 @@ impl TranspilerJob {
         }
 
         let printed_ast = PrintedAst::new(&parse_result.ast);
-        let is_commonjs_module = printed_ast.is_commonjs_module;
+        let system = printed_ast.system;
         let mut module_info: Option<Box<analyze_transpiled_module::ModuleInfo>> =
             if use_isolation_source_provider_cache
-                && !is_commonjs_module
+                && system == ModuleSystem::Esm
                 && loader.is_java_script_like()
             {
-                Some(analyze_transpiled_module::ModuleInfo::create(
-                    loader.is_type_script(),
-                ))
+                Some(analyze_transpiled_module::ModuleInfo::create(loader))
             } else {
                 None
             };

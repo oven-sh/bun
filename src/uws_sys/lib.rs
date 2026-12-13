@@ -135,6 +135,7 @@ impl create_bun_socket_error_t {
     }
 }
 
+pub use bun_boringssl_sys::TlsRole;
 pub use bun_websocket::frame::Opcode;
 
 /// From best to worst.
@@ -200,6 +201,8 @@ pub mod ssl {
         pub safe fn us_ssl_sni_refused(ssl: &SSL) -> c_int;
         /// Hands the ALPN protocols of this SSL's ClientHello to `us_dispatch_alpn_offer`.
         pub safe fn us_ssl_on_alpn_offer(ssl: &SSL);
+        /// Turns on the PSK suites, whose key `us_dispatch_psk` supplies. 0 if a server's hint is too long.
+        pub safe fn us_ssl_on_psk(ssl: &SSL, identity_hint: bun_core::CStrRef<'_>) -> c_int;
         /// The local certificate: of several, the one the handshake selected.
         pub safe fn us_ssl_get_certificate(ssl: &mut SSL) -> Option<&X509>;
         /// `setKeyCert()` on a server. Returns 0 if `ctx` has no certificate.
@@ -371,14 +374,14 @@ pub use body_reader_mixin::BodyReaderMixin;
 pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
-pub use response::{AnyResponse, ResponseCell, SocketAddress, StoredResponse};
+pub use response::{AddressFamily, AnyResponse, ResponseCell, SocketAddress, StoredResponse};
 pub use socket_context::BunSocketContextOptions;
 pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
 pub use socket_owner::{
     AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
     register_vtable,
 };
-pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_t};
+pub use us_socket::{CloseCode, QueuedInput, SniAnswer, UsIoVec, us_socket_t};
 pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.

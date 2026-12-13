@@ -16,10 +16,6 @@ pub(crate) fn write_ts_mapped_type<'a>(
 ) {
     let param = mapped.param();
     let key = param.name();
-    // A mapped type with a line break after its `{` in the source stays broken.
-    let should_expand = f.options().expand == Expand::Auto
-        && f.source_text()
-            .has_line_terminator_after_skipping_comments(ty.span().start + 1);
 
     let format_inner = format_with(|f| {
         if !f.is_quiet() {
@@ -91,8 +87,11 @@ pub(crate) fn write_ts_mapped_type<'a>(
                 &format_inner,
                 f.options().bracket_spacing.value()
             ))
-            .should_expand(should_expand)
-            .stays_expanded(f.options().expand == Expand::Auto),
+            // A mapped type with a line break after its `{` in the source stays broken.
+            .expand_like_source(f.options().expand, || {
+                f.source_text()
+                    .has_line_terminator_after_skipping_comments(ty.span().start + 1)
+            }),
             "}",
         ]
     );

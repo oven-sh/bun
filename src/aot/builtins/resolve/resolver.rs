@@ -4,9 +4,9 @@ use super::unnamed_uses::SyntaxOutsideExpressions;
 use super::written_members::find_what_opens_where_handed_on;
 use super::{
     BuiltinPath, CommonJsBuiltins, EvaluatedText, ExposedReceivers, GLOBALS_LEFT_ALONE,
-    KeyOfModuleCache, LOADED_BELOW_VITEST, LOADED_BY_WORKER, ModuleObjectMention, ResolveInput,
-    Resolved, ResolvedBuiltins, SourceDialect, SpyCall, WhereMoreIsHandedOn,
-    WhereTestsLayNamesAbove,
+    KeyOfModuleCache, LOADED_BELOW_VITEST, LOADED_BY_WORKER, LanguageMembers, ModuleObjectMention,
+    ResolveInput, Resolved, ResolvedBuiltins, SourceDialect, SpyCall, UnknownLoads,
+    WhereMoreIsHandedOn, WhereTestsLayNamesAbove,
 };
 use crate::builtins::runtime_uses::{
     ENTRIES_LEADING_TO_HOOK_OF_INSTANCEOF, Mentions, RoadsToNamespaces, RuntimeUses,
@@ -222,7 +222,7 @@ fn entries_within(entries: &[(u32, u32)], keys: Range<u32>) -> &[(u32, u32)] {
 impl FileFacts {
     pub fn new(input: &ResolveInput<'_, '_>) -> FileFacts {
         let hir = input.hir;
-        let mut resolver = Resolver::new(input, None, None);
+        let mut resolver = Resolver::new(input, None);
         resolver.collect_exported_symbols();
         let mut facts = FileFacts {
             exprs_by_position: (0..hir.exprs.len() as u32)
@@ -350,10 +350,26 @@ pub(super) struct FunctionsReadingThis {
     pub(super) is_any_this_of_nobody_known: bool,
 }
 
+pub(super) struct PartOfFile<'a> {
+    pub(super) ranges: &'a [Range<u32>],
+    pub(super) facts: Option<&'a FileFacts>,
+    named_outside: OnceCell<FxHashSet<SymbolId>>,
+}
+
+impl<'a> PartOfFile<'a> {
+    pub(super) fn new(ranges: &'a [Range<u32>], facts: Option<&'a FileFacts>) -> PartOfFile<'a> {
+        PartOfFile {
+            ranges,
+            facts,
+            named_outside: OnceCell::new(),
+        }
+    }
+}
+
 pub(super) struct Resolver<'a, 's> {
     pub(super) input: &'a ResolveInput<'a, 's>,
     states: ExprStates,
-    pub(super) facts: Option<&'a FileFacts>,
+    pub(super) part: Option<PartOfFile<'a>>,
     has_seen_declarations: bool,
     pub(super) aliases: FxHashMap<SymbolId, AliasSource>,
     pub(super) exported_symbols: FxHashSet<SymbolId>,
@@ -372,8 +388,6 @@ pub(super) struct Resolver<'a, 's> {
     pub(super) values_of_functions: OnceCell<FxHashMap<FnId, ExprId>>,
     pub(super) imported_spy_implementations: OnceCell<Vec<ExprId>>,
     pub(super) output: ResolverOutput,
-    within: Option<&'a [Range<u32>]>,
-    named_outside: OnceCell<FxHashSet<SymbolId>>,
     names_by_variable: OnceCell<Vec<(u32, u32)>>,
     names_by_text: OnceCell<Vec<(u32, u32)>>,
     pub(super) kept_variables: RefCell<FxHashMap<(SymbolId, BuiltinId), bool>>,
@@ -442,30 +456,32 @@ pub(super) fn is_of_loader(id: BuiltinId) -> bool {
         )
 }
 
-fn reaches_loader_of_paths(
+fn find_unknown_loads(
     loaded: &[BuiltinId],
     called: &[BuiltinId],
     exposed: &[BuiltinId],
     platform: Platforms,
-) -> bool {
+) -> UnknownLoads {
+    if !reaches_unknown_module_loader(loaded, called, exposed, platform) {
+        return UnknownLoads::None;
+    }
     let takes_paths = |id: &BuiltinId| {
         table::canonical_id(*id) != table::canonical_id(BuiltinId::ProcessGetBuiltinModule)
     };
     let lists = [loaded, called, exposed];
     if lists.iter().all(|list| list.iter().all(takes_paths)) {
-        return true;
+        return UnknownLoads::OfPaths;
     }
     let [loaded, called, exposed] =
         lists.map(|list| -> Vec<BuiltinId> { list.iter().copied().filter(takes_paths).collect() });
-    reaches_unknown_module_loader(&loaded, &called, &exposed, platform)
+    match reaches_unknown_module_loader(&loaded, &called, &exposed, platform) {
+        true => UnknownLoads::OfPaths,
+        false => UnknownLoads::OfBuiltinModules,
+    }
 }
 
-pub(super) fn run(
-    input: &ResolveInput<'_, '_>,
-    within: Option<&[Range<u32>]>,
-    facts: Option<&FileFacts>,
-) -> ResolvedBuiltins {
-    let mut resolver = Resolver::new(input, within, facts);
+pub(super) fn run(input: &ResolveInput<'_, '_>, part: Option<PartOfFile<'_>>) -> ResolvedBuiltins {
+    let mut resolver = Resolver::new(input, part);
     resolver.mark_unevaluated_exprs();
     resolver.resolve_commonjs_variables();
     resolver.collect_exported_symbols();
@@ -480,7 +496,9 @@ pub(super) fn run(
     resolver.collect_module_object_mentions();
     resolver.visit_implicit_references();
     resolver.visit_import_sites();
-    if input.is_text_asked || resolver.spells_name_that_every_file_is_asked_for() {
+    if input.language_members == LanguageMembers::AskedOfText
+        || resolver.spells_name_that_every_file_is_asked_for()
+    {
         resolver.collect_what_is_reached_without_a_name();
     }
     resolver.finish()
@@ -492,7 +510,7 @@ pub(super) fn count_states(
     ranges: &[Range<u32>],
     facts: &FileFacts,
 ) -> usize {
-    let resolver = Resolver::new(input, Some(ranges), Some(facts));
+    let resolver = Resolver::new(input, Some(PartOfFile::new(ranges, Some(facts))));
     resolver.states.ids().len()
 }
 
@@ -504,21 +522,19 @@ fn binding_of_defined_root(input: &ResolveInput<'_, '_>, expression: ExprId) -> 
 }
 
 impl<'a, 's> Resolver<'a, 's> {
-    fn new(
-        input: &'a ResolveInput<'a, 's>,
-        within: Option<&'a [Range<u32>]>,
-        facts: Option<&'a FileFacts>,
-    ) -> Resolver<'a, 's> {
-        let evaluated = match (within, facts) {
-            (Some(ranges), Some(facts)) => facts.ids_within(ranges),
-            (Some(_) | None, _) => 0..input.hir.exprs.len() as u32,
+    fn new(input: &'a ResolveInput<'a, 's>, part: Option<PartOfFile<'a>>) -> Resolver<'a, 's> {
+        let evaluated = match &part {
+            Some(PartOfFile {
+                ranges,
+                facts: Some(facts),
+                ..
+            }) => facts.ids_within(ranges),
+            Some(PartOfFile { facts: None, .. }) | None => 0..input.hir.exprs.len() as u32,
         };
         Resolver {
             input,
-            within,
-            facts,
+            part,
             has_seen_declarations: false,
-            named_outside: OnceCell::new(),
             names_by_variable: OnceCell::new(),
             names_by_text: OnceCell::new(),
             kept_variables: RefCell::default(),
@@ -586,20 +602,23 @@ impl<'a, 's> Resolver<'a, 's> {
 
     pub(super) fn is_exported(&self, symbol: SymbolId) -> bool {
         self.exported_symbols.contains(&symbol)
-            || self.facts.is_some_and(|facts| {
+            || self.facts().is_some_and(|facts| {
                 facts.symbols_exported_by_name.contains(&symbol)
                     || (self.has_seen_declarations
                         && facts.symbols_exported_where_declared.contains(&symbol))
             })
     }
 
-    pub(super) fn add_declared_aliases_of_part(&mut self, facts: &FileFacts) {
+    pub(super) fn add_declared_aliases_of_part(
+        &mut self,
+        ranges: &[Range<u32>],
+        facts: &FileFacts,
+    ) {
         self.has_seen_declarations = true;
         let ids = self.states.ids();
         let by_initializer = entries_within(&facts.aliases_by_initializer, ids);
-        let ranges = self.within.unwrap_or_default().iter();
-        let by_position =
-            ranges.flat_map(|range| entries_within(&facts.aliases_by_position, range.clone()));
+        let by_position = (ranges.iter())
+            .flat_map(|range| entries_within(&facts.aliases_by_position, range.clone()));
         for &(_, index) in by_initializer.iter().chain(by_position) {
             let (symbol, source) = &facts.declared_aliases[index as usize];
             self.aliases
@@ -725,13 +744,19 @@ impl<'a, 's> Resolver<'a, 's> {
         self.states.code(expr) == UNVISITED
     }
 
+    #[inline]
     pub(super) fn ranges(&self) -> Option<&'a [Range<u32>]> {
-        self.within
+        self.part.as_ref().map(|part| part.ranges)
+    }
+
+    #[inline]
+    pub(super) fn facts(&self) -> Option<&'a FileFacts> {
+        self.part.as_ref()?.facts
     }
 
     #[inline]
     fn is_within(&self, position: u32) -> bool {
-        match self.within {
+        match self.ranges() {
             None => true,
             Some([range]) => range.contains(&position),
             Some(ranges) => {
@@ -753,7 +778,7 @@ impl<'a, 's> Resolver<'a, 's> {
 
     /// Every expression of the file that is this name, whatever the name is bound to, in ascending order.
     pub(super) fn places_that_write(&self, name: Atom) -> Vec<ExprId> {
-        let names = match self.facts {
+        let names = match self.facts() {
             Some(facts) => facts
                 .names_by_text
                 .get_or_init(|| list_names_by_text(self.input.hir)),
@@ -766,11 +791,11 @@ impl<'a, 's> Resolver<'a, 's> {
     }
 
     pub(super) fn is_named_outside(&self, symbol: SymbolId) -> bool {
-        if self.within.is_none() {
+        let Some(part) = &self.part else {
             return false;
-        }
+        };
         let input = self.input;
-        let named_outside = self.named_outside.get_or_init(|| {
+        let named_outside = part.named_outside.get_or_init(|| {
             let names = (0..input.hir.exprs.len() as u32)
                 .map(ExprId)
                 .filter(|&name| {
@@ -890,7 +915,7 @@ impl<'a, 's> Resolver<'a, 's> {
     fn resolve_exprs(&mut self) {
         let (hir, bound) = (self.input.hir, self.input.bound);
         // A part of a file has few expressions, and may have many variables around it.
-        let aliases = self.within.is_none().then(|| self.mark_aliases());
+        let aliases = self.part.is_none().then(|| self.mark_aliases());
         let is_name_without_alias = |expr: ExprId| {
             let Some(aliases) = &aliases else {
                 return false;
@@ -1100,8 +1125,8 @@ impl<'a, 's> Resolver<'a, 's> {
             namespace_names_read: &sorted_unique(output.namespace_names_read),
             called: &output.called,
             receivers: &sorted_unique(output.receivers),
-            is_of_program: input.dialect == SourceDialect::Program,
-            holds_language: input.holds_language,
+            dialect: input.dialect,
+            language_members: input.language_members,
         };
         let uses = RuntimeUses::of_mentions(&mentions, input.platform);
         let leads_alone = |id: &BuiltinId| input.runs_tests && !is_of_loader(*id);
@@ -1112,14 +1137,12 @@ impl<'a, 's> Resolver<'a, 's> {
             without_what_leads(&output.called),
             without_what_leads(&exposed),
         );
-        let loads_unknown_modules = match input.dialect {
+        let unknown_loads = match input.dialect {
             SourceDialect::Program => {
-                reaches_unknown_module_loader(&output.loaded, &called, &handed_on, input.platform)
+                find_unknown_loads(&output.loaded, &called, &handed_on, input.platform)
             }
-            SourceDialect::Runtime => false,
+            SourceDialect::Runtime => UnknownLoads::None,
         };
-        let hands_on_loader_of_paths = loads_unknown_modules
-            && reaches_loader_of_paths(&output.loaded, &called, &handed_on, input.platform);
         let hold_where_handed_on = |handed_on: &[BuiltinId]| {
             let (mut called, mut exposed) = (output.called.clone(), exposed.to_vec());
             for &id in handed_on {
@@ -1133,13 +1156,11 @@ impl<'a, 's> Resolver<'a, 's> {
             };
             let uses = RuntimeUses::of_mentions(&mentions, input.platform);
             let (called, handed_on) = (without_what_leads(&called), without_what_leads(&exposed));
-            let loads_unknown_modules =
-                reaches_unknown_module_loader(&output.loaded, &called, &handed_on, input.platform);
+            let unknown_loads =
+                find_unknown_loads(&output.loaded, &called, &handed_on, input.platform);
             WhereMoreIsHandedOn {
                 uses,
-                loads_unknown_modules,
-                hands_on_loader_of_paths: loads_unknown_modules
-                    && reaches_loader_of_paths(&output.loaded, &called, &handed_on, input.platform),
+                unknown_loads,
             }
         };
         let handed_to_hooks = &output.handed_to_hooks_of_instanceof;
@@ -1262,8 +1283,7 @@ impl<'a, 's> Resolver<'a, 's> {
             may_call_unnamed_evaluator,
             exposed,
             uses,
-            loads_unknown_modules,
-            hands_on_loader_of_paths,
+            unknown_loads,
             where_hooks_of_instanceof_exist,
             hooks_of_instanceof_may_exist: OnceLock::new(),
             where_tests_lay_names_above,

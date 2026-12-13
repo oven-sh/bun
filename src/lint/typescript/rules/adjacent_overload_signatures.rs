@@ -14,11 +14,17 @@ const ADJACENT_SIGNATURE: &Message = &Message::new(
 );
 
 #[derive(PartialEq, Eq, Hash)]
+enum MethodKind {
+    Instance,
+    Static,
+    CallSignature,
+    ConstructSignature,
+}
+
+#[derive(PartialEq, Eq, Hash)]
 struct Method<'a> {
     name: MemberName<'a>,
-    /// `None` for a call or construct signature, which never equals a method.
-    is_static: Option<bool>,
-    is_call_signature: bool,
+    kind: MethodKind,
 }
 
 /// oxlint's `static_name` and `get_kind_from_key`: a string is treated like an identifier, a number and a template are
@@ -38,14 +44,13 @@ fn oxlint_name_of(member: Member<'_>) -> Option<MemberName<'_>> {
 }
 
 fn get_member_method(member: Member<'_>) -> Option<Method<'_>> {
-    let is_oxlint = member.file().language().is_oxlint;
-    let signature = |name: &'static [u8], is_call_signature| Method {
+    let is_oxlint = member.file().language().is_oxlint();
+    let signature = |name: &'static [u8], kind| Method {
         name: MemberName {
             name: Cow::Borrowed(name),
             kind: MemberNameType::Normal,
         },
-        is_static: None,
-        is_call_signature,
+        kind,
     };
     match member.kind() {
         // oxlint treats an abstract method like any other method.
@@ -54,12 +59,11 @@ fn get_member_method(member: Member<'_>) -> Option<Method<'_>> {
         {
             Some(Method {
                 name: if is_oxlint { oxlint_name_of(member)? } else { get_name_from_member(member) },
-                is_static: Some(member.is_static()),
-                is_call_signature: false,
+                kind: if member.is_static() { MethodKind::Static } else { MethodKind::Instance },
             })
         }
-        MemberKind::CallSignature => Some(signature(b"call", true)),
-        MemberKind::ConstructSignature => Some(signature(b"new", false)),
+        MemberKind::CallSignature => Some(signature(b"call", MethodKind::CallSignature)),
+        MemberKind::ConstructSignature => Some(signature(b"new", MethodKind::ConstructSignature)),
         _ => None,
     }
 }
@@ -99,7 +103,7 @@ fn check_body_for_overload_methods<'a, T: Handle<'a>, M: Eq + Hash>(
 
 /// oxlint points at the earlier one. For a function that's its name.
 fn report_span(member: Span, before: Span, cx: &Cx<'_, AdjacentOverloadSignatures>) -> Span {
-    if cx.language().is_oxlint { before } else { member }
+    if cx.language().is_oxlint() { before } else { member }
 }
 
 fn check_statements<'a>(statements: List<'a, Stmt<'a>>, cx: &Cx<'a, AdjacentOverloadSignatures>) {
@@ -133,7 +137,7 @@ fn oxlint_span_of(member: Member, is_in_class: bool) -> Span {
 
 fn check_members<'a>(members: List<'a, Member<'a>>, is_in_class: bool, cx: &Cx<'a, AdjacentOverloadSignatures>) {
     check_body_for_overload_methods(members, get_member_method, |member, method, before| {
-        let prefix: &[u8] = if method.is_static == Some(true) { b"static " } else { b"" };
+        let prefix: &[u8] = if method.kind == MethodKind::Static { b"static " } else { b"" };
         cx.report(report_span(member.span(), oxlint_span_of(before, is_in_class), cx), ADJACENT_SIGNATURE)
             .data("name", [prefix, &method.name.name[..]].concat())
             .labels_with(|labels| labels.push(oxlint_span_of(member, is_in_class), ""));

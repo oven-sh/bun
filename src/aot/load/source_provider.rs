@@ -64,11 +64,17 @@ pub struct LoadRequest<'a> {
     pub read_file: &'a dyn Fn() -> Option<Cow<'static, [u8]>>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum SourceOrigin {
+    File,
+    Plugin,
+}
+
 pub enum Loaded {
     Source {
         contents: Cow<'static, [u8]>,
         loader: Loader,
-        is_from_plugin: bool,
+        origin: SourceOrigin,
     },
     Deferred,
     NotFound,
@@ -80,7 +86,7 @@ impl Loaded {
             Some(contents) => Loaded::Source {
                 contents,
                 loader: default_loader,
-                is_from_plugin: false,
+                origin: SourceOrigin::File,
             },
             None => Loaded::NotFound,
         }

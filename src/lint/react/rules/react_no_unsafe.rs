@@ -2,7 +2,6 @@ use bun_lint_oxlint::ast_util::{as_method_definition, as_object_property, static
 use crate::react::{get_parent_component, is_es5_component, is_jsx, supports_unsafe_lifecycle_prefix};
 use crate::util_ast::{Property, get_component_properties, get_property_name};
 use crate::util_component_util::{self, Pragmas};
-use crate::util_version::get_react_version_from_context;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
@@ -58,18 +57,15 @@ impl Rule for NoUnsafe {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
-        if (is_oxlint && !is_jsx(file))
+        let tool = file.language().tool();
+        if (tool == Tool::Oxlint && !is_jsx(file))
             || !(file.mentions_any(&UNSAFE_METHODS) || self.check_aliases && file.mentions_any(&ALIASES))
         {
             return None;
         }
         // oxlint doesn't accept `"detect"` and has no default version. It checks the aliases regardless of the version.
-        let check_unsafe_prefix = match is_oxlint {
-            true => supports_unsafe_lifecycle_prefix(file),
-            false => get_react_version_from_context(file) >= (16, 3, 0),
-        };
-        (is_oxlint || check_unsafe_prefix).then(|| State {
+        let check_unsafe_prefix = supports_unsafe_lifecycle_prefix(file);
+        (tool == Tool::Oxlint || check_unsafe_prefix).then(|| State {
             check_unsafe_prefix,
             parent_component: AncestorMemo::default(),
             in_es5_component: AncestorMemo::default(),
@@ -80,7 +76,7 @@ impl Rule for NoUnsafe {
 
     fn member<'a>(&self, member: Member<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint only checks methods.
-        if !cx.language().is_oxlint || as_method_definition(Node::Member(member)).is_some() {
+        if !cx.language().is_oxlint() || as_method_definition(Node::Member(member)).is_some() {
             self.check(Node::Member(member), member.key(), cx);
         }
     }
@@ -95,7 +91,7 @@ impl Rule for NoUnsafe {
 impl NoUnsafe {
     /// `property` is a class member or an object literal property.
     fn check<'a>(&self, property: Node<'a>, key: Option<Key<'a>>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         // Upstream reads `key.name`, so `[a]` and `#a` are both `a`, and `"a"` has no name.
         let name = if is_oxlint { key.and_then(static_name).map(Name::bytes) } else { get_property_name(property) };
         let Some((method, new_method)) = name.and_then(|it| Some((it, self.new_method(it, cx)?))) else {

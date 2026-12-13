@@ -302,7 +302,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")
@@ -742,11 +742,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {
@@ -912,16 +912,20 @@ pub(crate) struct JunitReporter {
     pub(crate) hostname_value: Option<Box<[u8]>>,
 }
 
-#[derive(Default)]
 pub(crate) struct SuiteInfo {
     pub name: Box<[u8]>,
     pub(crate) offset_of_attributes: usize,
     pub(crate) metrics: Metrics,
-    pub(crate) is_file_suite: bool,
-    pub(crate) started_ns: u64,
+    pub(crate) kind: SuiteKind,
 }
 
-// We dupe the name unconditionally in begin_test_suite_with_line, so the
+#[derive(Copy, Clone)]
+pub(crate) enum SuiteKind {
+    File { started_ns: u64 },
+    Describe { line: u32 },
+}
+
+// We dupe the name unconditionally in begin_test_suite_of_kind, so the
 // unconditional drop is correct.
 
 #[derive(Default, Clone, Copy)]
@@ -1232,15 +1236,15 @@ impl JunitReporter {
     }
 
     pub(crate) fn begin_test_suite(&mut self, name: &[u8]) -> crate::Result<()> {
-        self.begin_test_suite_with_line(name, 0, true)
+        let started_ns = self.file_start_ns;
+        self.begin_test_suite_of_kind(name, SuiteKind::File { started_ns })
     }
 
     #[optimize(size)]
-    pub(crate) fn begin_test_suite_with_line(
+    pub(crate) fn begin_test_suite_of_kind(
         &mut self,
         name: &[u8],
-        line_number: u32,
-        is_file_suite: bool,
+        kind: SuiteKind,
     ) -> crate::Result<()> {
         self.start_document();
 
@@ -1250,7 +1254,7 @@ impl JunitReporter {
         escape_xml(name, &mut self.contents)?;
         self.contents.extend_from_slice(b"\"");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.contents.extend_from_slice(b" file=\"");
             escape_xml(name, &mut self.contents)?;
             self.contents.extend_from_slice(b"\"");
@@ -1262,16 +1266,18 @@ impl JunitReporter {
             self.contents.extend_from_slice(b"\"");
         }
 
-        if line_number > 0 {
+        if let SuiteKind::Describe { line } = kind
+            && line > 0
+        {
             // Std::io::Write removed; bun_io::Write (top-level) provides write_fmt.
-            let _ = write!(&mut self.contents, " line=\"{}\"", line_number);
+            let _ = write!(&mut self.contents, " line=\"{}\"", line);
         }
 
         self.contents.extend_from_slice(b" ");
         let offset_of_attributes = self.contents.len();
         self.contents.extend_from_slice(b">\n");
 
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             if self.properties_list_to_repeat_in_every_test_suite.is_none() {
                 self.generate_properties_list()?;
             }
@@ -1287,12 +1293,11 @@ impl JunitReporter {
             name: Box::<[u8]>::from(name),
             offset_of_attributes,
             metrics: Metrics::default(),
-            is_file_suite,
-            started_ns: if is_file_suite { self.file_start_ns } else { 0 },
+            kind,
         });
 
         self.current_depth += 1;
-        if is_file_suite {
+        if let SuiteKind::File { .. } = kind {
             self.current_file = Box::<[u8]>::from(name);
         }
         Ok(())
@@ -1329,14 +1334,16 @@ impl JunitReporter {
         self.current_depth -= 1;
         let suite_info = self.suite_stack.swap_remove(self.suite_stack.len() - 1);
 
-        let elapsed_time_seconds = if suite_info.is_file_suite
+        let elapsed_time_seconds = if let SuiteKind::File { .. } = suite_info.kind
             && let Some(ns) = file_elapsed_ns
         {
             ns as f64 / bun::time::NS_PER_S as f64
-        } else if suite_info.is_file_suite && suite_info.started_ns > 0 {
+        } else if let SuiteKind::File { started_ns } = suite_info.kind
+            && started_ns > 0
+        {
             bun::Timespec::now(bun::TimespecMockMode::ForceRealTime)
                 .ns()
-                .saturating_sub(suite_info.started_ns) as f64
+                .saturating_sub(started_ns) as f64
                 / bun::time::NS_PER_S as f64
         } else {
             suite_info.metrics.elapsed_time as f64 / bun::time::MS_PER_S as f64
@@ -1387,7 +1394,7 @@ impl JunitReporter {
     pub(crate) fn record_test_case(&mut self, t: &TestCaseReport<'_>) -> crate::Result<()> {
         if !strings::eql(&self.current_file, t.file) {
             while let Some(top) = self.suite_stack.last()
-                && !top.is_file_suite
+                && let SuiteKind::Describe { .. } = top.kind
             {
                 self.end_test_suite(None)?;
             }
@@ -1423,7 +1430,7 @@ impl JunitReporter {
             self.end_test_suite(None)?;
         }
         for &(name, line) in &scopes[keep..] {
-            self.begin_test_suite_with_line(name, line, false)?;
+            self.begin_test_suite_of_kind(name, SuiteKind::Describe { line })?;
         }
 
         // Innermost scope first, matching what the serial reporter always did.
@@ -2738,7 +2745,7 @@ impl TestCommand {
             debugger: core::mem::take(&mut ctx.runtime_options.debugger),
             env_loader: core::ptr::NonNull::new(&raw mut *env_loader),
             smol: ctx.runtime_options.smol,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             graph: run_compiled::graph(),
             ..Default::default()
         };
@@ -2888,7 +2895,7 @@ impl TestCommand {
                                 );
                             }
                             vm.exit_handler.exit_code.set(1);
-                            vm.is_shutting_down.set(true);
+                            vm.begin_shutdown();
                             vm.run_with_api_lock(|| vm.global_exit());
                         }
                     }
@@ -2939,7 +2946,7 @@ impl TestCommand {
                         );
                     }
                     vm.exit_handler.exit_code.set(1);
-                    vm.is_shutting_down.set(true);
+                    vm.begin_shutdown();
                     vm.run_with_api_lock(|| vm.global_exit());
                 }
             }

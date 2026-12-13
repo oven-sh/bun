@@ -1,11 +1,13 @@
 //! `ExportMap` and `ExportMapBuilder` from eslint-plugin-import 2.32.0: the exports of another file as it is on disk,
 //! evaluated with the settings, resolvers and `esModuleInterop` of the file being linted.
 
-use crate::import_export_record::{self, Dependency, Entry, ExportRecord, Reexport, When};
+use crate::import_export_record::{
+    self, Dependency, Entry, ExportRecord, ParseGoal, Reexport, When,
+};
 use crate::import_resolve::{Resolved, Resolvers};
 use crate::import_settings::{DocStyle, Settings};
 use bun_lint::language::Parser;
-use bun_lint::modules::{Modules, Reader};
+use bun_lint::modules::{ModuleSystem, Modules, Reader};
 use bun_lint::paths;
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -192,7 +194,7 @@ impl<'a> ExportMap<'a> {
 
     /// `parseGoal === 'ambiguous'`
     pub(crate) fn is_ambiguous(self) -> bool {
-        !self.facts.record.is_module
+        self.facts.record.parse_goal != ParseGoal::Module
     }
 
     fn id(self) -> Id {
@@ -345,7 +347,9 @@ impl<'a> ExportMaps<'a> {
 
     /// `ExportMapBuilder.get(source, context)`
     pub(crate) fn get(&self, source: &[u8]) -> Option<ExportMap<'a>> {
-        let path = self.resolvers.resolve(self.file, source, false);
+        let path = self
+            .resolvers
+            .resolve(self.file, source, ModuleSystem::Import);
         self.at(path.file()?)
     }
 
@@ -366,7 +370,7 @@ impl<'a> ExportMaps<'a> {
         let facts = modules.facts(&path, language, &READER)?;
         let facts = facts.downcast_ref::<Facts>()?;
         // "ambiguous modules return null"
-        (!facts.record.is_null).then_some(ExportMap { facts, is_relative })
+        (facts.record.parse_goal != ParseGoal::Null).then_some(ExportMap { facts, is_relative })
     }
 
     /// `RemotePath.resolve`, in `map`. `None` is `null` or `undefined`.
@@ -374,7 +378,7 @@ impl<'a> ExportMaps<'a> {
         let from = map.path();
         match self
             .resolvers
-            .resolve_from(self.modules, from, value, false)
+            .resolve_from(self.modules, from, value, ModuleSystem::Import)
         {
             Resolved::File(path) => Some(path),
             Resolved::Nothing | Resolved::Builtin => None,
@@ -479,9 +483,13 @@ impl<'a> ExportMaps<'a> {
         map.entry(interop, Some(name)).is_some()
     }
 
-    /// `hasDeep`. Returns `found` and `path`. A query that recurs while it's still running counts as not found, where
-    /// upstream overflows the stack.
-    pub(crate) fn has_deep(&self, map: ExportMap<'a>, name: &[u8]) -> (bool, Vec<ExportMap<'a>>) {
+    /// `hasDeep`. `Err` holds the `path` if `name` isn't found. A query that recurs while it's still running counts as
+    /// not found, where upstream overflows the stack.
+    pub(crate) fn has_deep(
+        &self,
+        map: ExportMap<'a>,
+        name: &[u8],
+    ) -> Result<(), Vec<ExportMap<'a>>> {
         let interop = self.is_es_module_interop();
         let mut running: Vec<HasDeep<'a, '_>> = Vec::new();
         let mut visited = FxHashSet::default();
@@ -491,13 +499,13 @@ impl<'a> ExportMaps<'a> {
                 let rest = None;
                 running.push(HasDeep { this, name, rest });
                 if this.entry(interop, name).is_some() {
-                    return (true, HasDeep::path_of(&running));
+                    return Ok(());
                 }
                 let is_new = visited.insert((this.id(), name));
                 if let Some(reexports) = this.reexport(name) {
                     // "if import is ignored, return explicit 'null'"
                     let Some(imported) = self.resolve_import(this, &reexports.source) else {
-                        return (true, HasDeep::path_of(&running));
+                        return Ok(());
                     };
                     let local = reexports.local.as_deref();
                     // "safeguard against cycles, only if name matches"
@@ -516,17 +524,17 @@ impl<'a> ExportMaps<'a> {
                 }
             }
             let Some((top, callers)) = running.split_last_mut() else {
-                return (false, Vec::new());
+                return Err(Vec::new());
             };
             match top.rest.as_mut().and_then(Rest::next) {
-                Some(None) => return (true, HasDeep::path_of(&running)),
+                Some(None) => return Ok(()),
                 // "safeguard against cycles"
                 Some(Some(inner_map)) if inner_map.is(top.this) => {}
                 Some(Some(inner_map)) => call = Some((inner_map, top.name)),
                 // This call didn't find it, and neither did the callers that just return its result.
                 None => match callers.iter().rposition(|it| it.rest.is_some()) {
                     Some(caller) => running.truncate(caller + 1),
-                    None => return (false, HasDeep::path_of(&running)),
+                    None => return Err(HasDeep::path_of(&running)),
                 },
             }
         }

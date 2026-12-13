@@ -311,13 +311,18 @@ pub struct CheckedProgram<T> {
 pub(crate) type AfterFile<'a, 's> =
     dyn Fn(&mut Checker<'_, 's>, FileId, &PartsOfVisit<'_, 's>) + Sync + 'a;
 
+/// What a pass that asks about its files does beside checking them.
+pub(crate) struct Questions<'a, 's> {
+    pub after_file: &'a AfterFile<'a, 's>,
+    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
+}
+
 pub(crate) struct FileWork<'a, 's> {
     pub requested: &'a (dyn Fn(FileId) -> Requested + Sync),
-    pub after_file: Option<&'a AfterFile<'a, 's>>,
+    pub questions: Option<Questions<'a, 's>>,
     pub after_commit: &'a (dyn Fn(FileId) + Sync),
     pub frees_tree: &'a (dyn Fn(FileId) -> bool + Sync),
     pub is_last_pass: &'a (dyn Fn() -> bool + Sync),
-    pub note_cycles_entered: Option<&'a (dyn Fn(FileId, CyclesEntered) + Sync)>,
     pub cycles_entered_before: &'a (dyn Fn() -> CyclesEntered + Sync),
     pub first_round: u32,
     pub left_out_bodies: Option<&'a LeftOutBodies>,

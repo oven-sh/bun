@@ -31,7 +31,7 @@ use crate::ir::run_serially;
 use crate::load::ProjectId;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
-    SourceFile, SourceProvider, WithoutServices,
+    SourceFile, SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::load::sources::parsed_source;
 use crate::module_keys::name_of_text;
@@ -168,7 +168,7 @@ impl SourceProvider for EmbedsWhatPluginMakes {
             true => Ok(Loaded::Source {
                 contents: Cow::Borrowed(TEXT_MADE_BY_PLUGIN),
                 loader: Loader::File,
-                is_from_plugin: true,
+                origin: SourceOrigin::Plugin,
             }),
             false => EmbedsFiles.load(request, log),
         }
@@ -275,7 +275,9 @@ fn describe_starts(files: &Files<'_>, name: &str, are_given_to_constructor: bool
     let file = file_named(files, name);
     let starts = contents_of(files, name).worker_starts.iter();
     starts
-        .filter(|start| (start.place == PlaceOfName::Constructor) == are_given_to_constructor)
+        .filter(|start| {
+            matches!(start.place, PlaceOfName::Constructor { .. }) == are_given_to_constructor
+        })
         .map(|start| describe_start(files, file, start))
         .collect()
 }
@@ -332,8 +334,8 @@ fn flags_of(loaded: &LoadedBuild<'_, '_>) -> [bool; 7] {
         contents.loads_by_unknown_name,
         contents.loads_by_unknown_path,
         names_plugin(files_of(loaded)),
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on,
+        contents.worker_constructor.is_named(),
+        contents.worker_constructor.is_handed_on(),
     ]
 }
 
@@ -361,8 +363,8 @@ fn describe_file_contents(files: &Files<'_>, file: FileId, contents: &FileConten
         names.loads_by_unknown_name,
         names.loads_by_path_alone,
         names.loads_by_unknown_path,
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on,
+        contents.worker_constructor.is_named(),
+        contents.worker_constructor.is_handed_on(),
         contents.starts_worker_out_of_sight,
     ];
     format!(
@@ -595,7 +597,7 @@ fn file_whose_copy_a_worker_starts_from_is_compiled() {
         let site = files.analysis(main).import_sites[site as usize];
         assert!(matches!(site.kind, ImportSiteKind::Import(_)));
         assert_eq!(describe_name(files, main, &site.specifier), "./w.ts");
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         let [found] = &loaded.contents.found_entry_points[..] else {
             panic!("one file is found");
         };
@@ -858,12 +860,12 @@ fn worker_constructor_is_recognized_by_binding() {
         load(&project, |loaded| {
             let files = files_of(loaded);
             let contents = contents_of(files, "main.ts");
-            assert_eq!(contents.names_worker_constructor, is_worker, "{text}");
+            assert_eq!(contents.worker_constructor.is_named(), is_worker, "{text}");
             let starts = describe_starts(files, "main.ts", true);
             assert_eq!(!starts.is_empty(), is_worker, "{text}");
-            assert!(!contents.hands_worker_constructor_on, "{text}");
+            assert!(!contents.worker_constructor.is_handed_on(), "{text}");
             let program = loaded.contents;
-            assert_eq!(program.names_worker_constructor, is_worker, "{text}");
+            assert_eq!(program.worker_constructor.is_named(), is_worker, "{text}");
             assert_eq!(find_file(files, "w.ts").is_some(), is_worker, "{text}");
         });
     }
@@ -880,10 +882,18 @@ fn worker_constructor_used_as_a_value_is_handed_on() {
         let project = executable(&[("main.ts", text), ("w.ts", WORKER)]);
         load(&project, |loaded| {
             let contents = contents_of(files_of(loaded), "main.ts");
-            assert!(contents.names_worker_constructor, "{text}");
-            assert_eq!(contents.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert!(contents.worker_constructor.is_named(), "{text}");
+            assert_eq!(
+                contents.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
             let program = loaded.contents;
-            assert_eq!(program.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert_eq!(
+                program.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
         });
     }
 }
@@ -970,8 +980,12 @@ fn constructor_that_is_looked_up_at_run_time_counts_as_the_global() {
         load(&project, |loaded| {
             let files = files_of(loaded);
             let contents = contents_of(files, "main.cjs");
-            assert!(contents.names_worker_constructor, "{text}");
-            assert_eq!(contents.hands_worker_constructor_on, is_handed_on, "{text}");
+            assert!(contents.worker_constructor.is_named(), "{text}");
+            assert_eq!(
+                contents.worker_constructor.is_handed_on(),
+                is_handed_on,
+                "{text}"
+            );
             assert_eq!(contents.worker_starts.is_empty(), is_handed_on, "{text}");
             assert_eq!(find_file(files, "w.ts").is_some(), !is_handed_on, "{text}");
         });
@@ -1034,7 +1048,7 @@ fn worker_start_with_an_unknown_name_is_recorded() {
         let [start] = contents_of(files_of(loaded), "main.ts").worker_starts[..] else {
             panic!("the file has one start");
         };
-        assert_eq!(start.place, PlaceOfName::Constructor);
+        assert!(matches!(start.place, PlaceOfName::Constructor { .. }));
         assert_eq!(start.name, ImportSpecifier::Unknown);
         assert!(loaded.contents.found_entry_points.is_empty());
     });
@@ -1413,13 +1427,13 @@ fn url_counts_whichever_file_names_the_constructor() {
             let files = files_of(loaded);
             let starts = describe_starts(files, "url.ts", false);
             assert_eq!(starts, ["FromOwnFolder ./w.ts"], "{main}");
-            assert!(!contents_of(files, "url.ts").names_worker_constructor);
+            assert!(!contents_of(files, "url.ts").worker_constructor.is_named());
             let found: &[&str] = match is_found {
                 true => &["w.ts MayStartWorker"],
                 false => &[],
             };
             let program = loaded.contents;
-            assert_eq!(program.names_worker_constructor, is_found, "{main}");
+            assert_eq!(program.worker_constructor.is_named(), is_found, "{main}");
             assert_eq!(describe_found(&program.found_entry_points), found, "{main}");
             assert_eq!(find_file(files, "w.ts").is_some(), is_found, "{main}");
         });

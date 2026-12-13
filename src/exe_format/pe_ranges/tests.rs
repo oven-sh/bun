@@ -1,5 +1,5 @@
 use super::*;
-use crate::cut_model::RemovableBytes;
+use crate::cut_model::{Contents, RemovableBytes};
 use crate::elf_program_headers::tests::toy_byte;
 use crate::image::ImageEditor;
 
@@ -823,7 +823,7 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
     assert_eq!(model.capacity, CutCapacity::Cuts(0));
     let beside_the_hole = RemovableBytes {
         range: page_cut(6 * PAGE),
-        is_code: false,
+        contents: Contents::Data,
         can_be_cut: true,
         can_be_filled: true,
     };
@@ -841,7 +841,7 @@ fn file_that_was_cut_is_cut_again_beside_its_holes() {
 fn executable_whose_table_is_full_is_cut_and_given_a_program_again() {
     let removable = |range: AddressRange| RemovableBytes {
         range,
-        is_code: false,
+        contents: Contents::Data,
         can_be_cut: true,
         can_be_filled: true,
     };
@@ -968,7 +968,7 @@ fn hole_stays_where_the_table_does_not_say_whose_it_is() {
 fn executable_on_a_full_template_is_cut_where_the_whole_file_is_cut() {
     let removable = |range: AddressRange| RemovableBytes {
         range,
-        is_code: false,
+        contents: Contents::Data,
         can_be_cut: true,
         can_be_filled: true,
     };
@@ -1128,8 +1128,12 @@ fn function_directory(bytes: &[u8]) -> AddressRange {
 }
 
 fn fill(range: AddressRange) -> Fill {
-    let is_code = range.end <= u64::from(RDATA_ADDRESS);
-    Fill { range, is_code }
+    let contents = if range.end <= u64::from(RDATA_ADDRESS) {
+        Contents::Code
+    } else {
+        Contents::Data
+    };
+    Fill { range, contents }
 }
 
 fn functions_outside(functions: &[ToyFunction], ranges: &[Range<usize>]) -> Vec<ToyFunction> {
@@ -1338,7 +1342,7 @@ fn slot_is_kept_for_the_pages_that_the_table_gives_up() {
     };
     let removable = |index: u32| RemovableBytes {
         range: page_cut((3 * index + 2) * PAGE),
-        is_code: true,
+        contents: Contents::Code,
         can_be_cut: true,
         can_be_filled: true,
     };

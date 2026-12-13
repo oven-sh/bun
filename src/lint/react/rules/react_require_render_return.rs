@@ -31,11 +31,11 @@ impl Rule for RequireRenderReturn {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         // For upstream, what counts as a component depends on the code before it, so the work happens in `finish`.
-        if file.language().is_oxlint { On::new().funcs() } else { On::new().finish() }
+        if file.language().is_oxlint() { On::new().funcs() } else { On::new().finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
-        let is_candidate = if file.language().is_oxlint {
+        let is_candidate = if file.language().is_oxlint() {
             is_jsx(file) && file.mentions("render")
         } else {
             // Upstream treats `#render` like `render`.

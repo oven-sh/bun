@@ -96,13 +96,20 @@ pub(super) enum Source {
     Argument(FnId),
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Depth {
+    Outermost,
+    #[default]
+    Inside,
+    /// In a field of the source or of its elements.
+    InField,
+}
+
 #[derive(Clone, Default)]
 pub(super) struct Value {
     pub source: Source,
     pub path: u64,
-    pub is_outermost: bool,
-    /// It's in a field of the source or of its elements.
-    pub is_in_field: bool,
+    pub depth_in_source: Depth,
     /// Each of their iterations gets another value. For a function, each call.
     pub loops: SmallVec<[u32; 2]>,
     /// They may change what the value holds.
@@ -138,7 +145,7 @@ impl Value {
         Value {
             source,
             path,
-            is_outermost: true,
+            depth_in_source: Depth::Outermost,
             ..Value::default()
         }
     }
@@ -187,7 +194,7 @@ impl Value {
 
     pub(super) fn step(mut self, step: u64) -> Value {
         self.path = (self.path.rotate_left(26) ^ step).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        self.is_outermost = false;
+        self.depth_in_source = self.depth_in_source.max(Depth::Inside);
         add_all(&mut self.loops, &self.loops_that_touch);
         self.changes_out_of_sight |= self.is_touched_out_of_sight;
         self
@@ -195,7 +202,7 @@ impl Value {
 
     fn field(mut self, name: Atom) -> Value {
         self.fields.push(name);
-        self.is_in_field = true;
+        self.depth_in_source = Depth::InField;
         self.step(name.0.into())
     }
 
@@ -386,7 +393,8 @@ impl<'t, 'a, 's> Tracer<'t, 'a, 's> {
 
     fn value_of_property(&self, object: &Value, name: Atom) -> Option<ExprId> {
         let hir = self.tree.hir;
-        let (Source::Made(literal), true) = (object.source, object.is_outermost) else {
+        let (Source::Made(literal), Depth::Outermost) = (object.source, object.depth_in_source)
+        else {
             return None;
         };
         let ExprKind::Object(properties) = hir[literal].kind else {
@@ -459,7 +467,7 @@ impl<'t, 'a, 's> Tracer<'t, 'a, 's> {
 
     fn is_map(&mut self, object: ExprId, depth: u32) -> bool {
         let (tree, value) = (self.tree, self.trace(object, depth));
-        let (Source::Made(made), true) = (value.source, value.is_outermost) else {
+        let (Source::Made(made), Depth::Outermost) = (value.source, value.depth_in_source) else {
             return false;
         };
         matches!(
@@ -685,7 +693,7 @@ impl<'t, 'a, 's> Tracer<'t, 'a, 's> {
         let tree = self.tree;
         let holder = match value.source {
             Source::None => return,
-            Source::Made(it) if value.is_outermost => Some(it),
+            Source::Made(it) if value.depth_in_source == Depth::Outermost => Some(it),
             _ => None,
         };
         let is_result =
@@ -778,7 +786,7 @@ impl<'t, 'a, 's> Tracer<'t, 'a, 's> {
             _ => entry,
         };
         let kind = match tree.kind(written) {
-            _ if !value.is_outermost => EntryKind::Other,
+            _ if value.depth_in_source != Depth::Outermost => EntryKind::Other,
             ExprKind::Object(_) => EntryKind::ObjectLiteral,
             ExprKind::New(_) => EntryKind::Copy,
             ExprKind::Call(site) if tree.is_conversion(tree.callee(site)) => EntryKind::Copy,

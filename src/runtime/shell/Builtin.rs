@@ -357,11 +357,7 @@ impl Builtin {
                 let perm: bun_sys::Mode = 0o666;
                 let cwd_fd = Self::cwd(interp, cmd);
 
-                let mut pollable = false;
-                let mut is_socket = false;
-                let mut is_nonblocking = false;
-
-                let redirfd: bun_sys::File = if redirect.stdin() {
+                if redirect.stdin() {
                     let flags = redirect.to_flags();
                     let opened = shell_openat(cwd_fd, path, flags, perm).or_else(|error| {
                         let cwd = Self::shell(interp, cmd).cwd();
@@ -380,66 +376,69 @@ impl Builtin {
                                 ),
                             ));
                         }
-                        Ok(f) => bun_sys::File::from_fd(f),
-                    }
-                } else {
-                    let cwd = Self::shell(interp, cmd).cwd();
-                    let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                    let result = refused.and_then(|()| {
-                        bun_io::open_for_writing_impl(
-                            cwd_fd,
-                            &path,
-                            redirect.to_flags(),
-                            perm,
-                            &mut pollable,
-                            &mut is_socket,
-                            false,
-                            &mut is_nonblocking,
-                            (),
-                            |_| {},
-                            is_pollable_from_mode,
-                            shell_openat,
-                        )
-                    });
-                    match result {
-                        Err(e) => {
-                            let sys = e.to_shell_system_error();
-                            return Some(Self::cmd_write_failing_error(
-                                interp,
-                                cmd,
-                                format_args!(
-                                    "bun: {}: {}",
-                                    bstr::BStr::new(sys.message.byte_slice()),
-                                    bstr::BStr::new(path.as_bytes()),
-                                ),
-                            ));
-                        }
                         Ok(f) => {
-                            note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
-                            f
+                            let r = interp.init_exclusive_reader(bun_sys::File::from_fd(f));
+                            Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
+                            return None;
                         }
+                    }
+                }
+
+                let cwd = Self::shell(interp, cmd).cwd();
+                let refused = refuse_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+                let result = refused.and_then(|()| {
+                    bun_io::open_for_writing_impl(
+                        cwd_fd,
+                        &path,
+                        redirect.to_flags(),
+                        perm,
+                        false,
+                        is_pollable_from_mode,
+                        shell_openat,
+                    )
+                });
+                let opened = match result {
+                    Err(e) => {
+                        let sys = e.to_shell_system_error();
+                        return Some(Self::cmd_write_failing_error(
+                            interp,
+                            cmd,
+                            format_args!(
+                                "bun: {}: {}",
+                                bstr::BStr::new(sys.message.byte_slice()),
+                                bstr::BStr::new(path.as_bytes()),
+                            ),
+                        ));
+                    }
+                    Ok(f) => {
+                        note_shell_redirect(cwd, path.as_bytes(), redirect.to_flags());
+                        f
                     }
                 };
 
-                if redirect.stdin() {
-                    let r = interp.init_exclusive_reader(redirfd);
-                    Self::of_mut(interp, cmd).stdin = BuiltinInput::Fd(r);
-                    return None;
-                }
-
-                // Honor the `pollable` computed by `open_for_writing_impl` on
+                // Honor the `target` computed by `open_for_writing_impl` on
                 // POSIX so a FIFO/socket target (whose fd is now O_NONBLOCK)
                 // takes the pollable path.
+                #[cfg(not(windows))]
+                let polling = match opened.target {
+                    bun_io::WriteTarget::File => io_writer::Polling::Off,
+                    bun_io::WriteTarget::Pipe | bun_io::WriteTarget::Tty => {
+                        io_writer::Polling::Fifo
+                    }
+                    bun_io::WriteTarget::Socket => io_writer::Polling::Socket,
+                };
                 #[cfg(windows)]
-                let pollable = !bun_sys::windows::is_disk_file(redirfd.fd());
+                let polling = if bun_sys::windows::is_disk_file(opened.file.fd()) {
+                    io_writer::Polling::Off
+                } else {
+                    io_writer::Polling::Fifo
+                };
                 let redirect_writer = interp.init_writer(
-                    redirfd,
+                    opened.file,
                     io_writer::Flags {
-                        pollable,
+                        polling,
                         #[cfg(not(windows))]
-                        nonblock: is_nonblocking,
-                        #[cfg(not(windows))]
-                        is_socket,
+                        nonblock: opened.nonblocking,
                         ..Default::default()
                     },
                 );

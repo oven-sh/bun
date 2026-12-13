@@ -14,33 +14,13 @@ pub(crate) const CDATA_OPEN: &[u8] = b"![CDATA[";
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(Copy, Clone)]
-pub struct SetextResult {
-    pub(crate) is_setext: bool,
-    pub(crate) level: u32,
-}
-
-#[derive(Copy, Clone)]
 pub struct AtxResult {
-    pub(crate) is_atx: bool,
     pub(crate) level: u32,
     pub(crate) content_beg: OFF,
 }
 
-#[derive(Copy, Clone)]
-pub struct FenceResult {
-    pub(crate) is_fence: bool,
-    pub(crate) fence_data: u32,
-}
-
-#[derive(Copy, Clone)]
-pub struct TableUnderlineResult {
-    pub(crate) is_underline: bool,
-    pub(crate) col_count: u32,
-}
-
 #[derive(Clone)]
 pub struct ContainerMarkResult {
-    pub(crate) is_container: bool,
     pub(crate) container: Container,
     pub(crate) off: OFF,
 }
@@ -52,13 +32,11 @@ fn ch(text: &[u8], pos: OFF) -> u8 {
 }
 
 impl Parser<'_> {
-    pub(crate) fn is_setext_underline(&self, off: OFF) -> SetextResult {
+    /// The level of the heading that the line underlines.
+    pub(crate) fn match_setext_underline(&self, off: OFF) -> Option<u32> {
         let c = ch(self.text, off);
         if c != b'=' && c != b'-' {
-            return SetextResult {
-                is_setext: false,
-                level: 0,
-            };
+            return None;
         }
 
         let mut pos = off;
@@ -72,17 +50,10 @@ impl Parser<'_> {
         }
 
         if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
-            let level: u32 = if c == b'=' { 1 } else { 2 };
-            return SetextResult {
-                is_setext: true,
-                level,
-            };
+            return Some(if c == b'=' { 1 } else { 2 });
         }
 
-        SetextResult {
-            is_setext: false,
-            level: 0,
-        }
+        None
     }
 
     pub(crate) fn is_hr_line(&self, off: OFF) -> bool {
@@ -112,7 +83,7 @@ impl Parser<'_> {
         count >= 3
     }
 
-    pub(crate) fn is_atx_header_line(&self, off: OFF) -> AtxResult {
+    pub(crate) fn match_atx_header_line(&self, off: OFF) -> Option<AtxResult> {
         let mut pos = off;
         let mut level: u32 = 0;
 
@@ -122,11 +93,7 @@ impl Parser<'_> {
         }
 
         if level == 0 || level > 6 {
-            return AtxResult {
-                is_atx: false,
-                level: 0,
-                content_beg: 0,
-            };
+            return None;
         }
 
         // Must be followed by space or end of line
@@ -135,11 +102,7 @@ impl Parser<'_> {
             && !helpers::is_newline(ch(self.text, pos))
         {
             if !self.flags.permissive_atx_headers {
-                return AtxResult {
-                    is_atx: false,
-                    level: 0,
-                    content_beg: 0,
-                };
+                return None;
             }
         }
 
@@ -148,19 +111,15 @@ impl Parser<'_> {
             pos += 1;
         }
 
-        AtxResult {
-            is_atx: true,
+        Some(AtxResult {
             level,
             content_beg: pos,
-        }
+        })
     }
 
-    pub(crate) fn is_opening_code_fence(&self, off: OFF) -> FenceResult {
+    pub(crate) fn match_opening_code_fence(&self, off: OFF) -> Option<u32> {
         if off >= self.size {
-            return FenceResult {
-                is_fence: false,
-                fence_data: 0,
-            };
+            return None;
         }
         let fence_char = ch(self.text, off);
         let mut pos = off;
@@ -172,10 +131,7 @@ impl Parser<'_> {
         }
 
         if count < if fence_char == b'$' { 2 } else { 3 } {
-            return FenceResult {
-                is_fence: false,
-                fence_data: 0,
-            };
+            return None;
         }
 
         // Backtick fences can't have backticks in info string
@@ -183,21 +139,14 @@ impl Parser<'_> {
             let mut check = pos;
             while check < self.size && !helpers::is_newline(ch(self.text, check)) {
                 if ch(self.text, check) == fence_char {
-                    return FenceResult {
-                        is_fence: false,
-                        fence_data: 0,
-                    };
+                    return None;
                 }
                 check += 1;
             }
         }
 
         // Encode: fence_char in low byte, count in next bytes
-        let data: u32 = (fence_char as u32) | (count << 8);
-        FenceResult {
-            is_fence: true,
-            fence_data: data,
-        }
+        Some((fence_char as u32) | (count << 8))
     }
 
     pub(crate) fn is_closing_code_fence(&self, off: OFF, fence_data: u32) -> bool {
@@ -644,7 +593,8 @@ impl Parser<'_> {
         pos >= self.size || helpers::is_newline(ch(self.text, pos))
     }
 
-    pub(crate) fn is_table_underline(&mut self, off: OFF) -> TableUnderlineResult {
+    /// The number of columns. Fills `table_alignments`.
+    pub(crate) fn match_table_underline(&mut self, off: OFF) -> Option<u32> {
         let mut pos = off;
         let mut col_count: u32 = 0;
         let mut had_pipe = false;
@@ -673,10 +623,7 @@ impl Parser<'_> {
             }
 
             if dash_count == 0 {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
 
             let has_right_colon = pos < self.size && ch(self.text, pos) == b':';
@@ -701,10 +648,7 @@ impl Parser<'_> {
 
             col_count += 1;
             if col_count > types::TABLE_MAXCOLCOUNT {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
 
             // Skip whitespace
@@ -725,24 +669,15 @@ impl Parser<'_> {
             } else if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
                 break;
             } else {
-                return TableUnderlineResult {
-                    is_underline: false,
-                    col_count: 0,
-                };
+                return None;
             }
         }
 
         if col_count == 0 || (!had_pipe && !had_colon && col_count < 2) {
-            return TableUnderlineResult {
-                is_underline: false,
-                col_count: 0,
-            };
+            return None;
         }
 
-        TableUnderlineResult {
-            is_underline: true,
-            col_count,
-        }
+        Some(col_count)
     }
 
     /// Count the number of pipe-delimited columns in a table row.
@@ -817,10 +752,9 @@ impl Parser<'_> {
         if off >= self.size || self.is_hr_line(off) {
             return false;
         }
-        let mark = self.is_container_mark(indentation.indent, off);
-        if !mark.is_container {
+        let Some(mark) = self.match_container_mark(indentation.indent, off) else {
             return false;
-        }
+        };
         if matches!(mark.container.ch, b'>' | b'^') {
             return true;
         }
@@ -847,22 +781,18 @@ impl Parser<'_> {
             && (after >= self.size || helpers::is_newline(ch(self.text, after)))
     }
 
-    pub(crate) fn is_container_mark(&self, indent: u32, off: OFF) -> ContainerMarkResult {
+    pub(crate) fn match_container_mark(
+        &self,
+        indent: u32,
+        off: OFF,
+    ) -> Option<ContainerMarkResult> {
         if off >= self.size {
-            return ContainerMarkResult {
-                is_container: false,
-                container: Container::default(),
-                off,
-            };
+            return None;
         }
 
         // md4c: indent >= code_indent_offset means this is indented code, not a container
         if indent >= self.code_indent_offset {
-            return ContainerMarkResult {
-                is_container: false,
-                container: Container::default(),
-                off,
-            };
+            return None;
         }
 
         let c = ch(self.text, off);
@@ -872,8 +802,7 @@ impl Parser<'_> {
         // indent are handled by the caller via lineIndentation + the
         // whitespace adjustment logic, matching md4c's behavior.
         if c == b'>' {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: b'>',
                     mark_indent: indent,
@@ -881,14 +810,13 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
 
         // The definition of a footnote: [^label]:
         if c == b'[' && self.flags.footnotes {
             if let Some(mark_end) = self.footnote_definition_mark_end(off) {
-                return ContainerMarkResult {
-                    is_container: true,
+                return Some(ContainerMarkResult {
                     container: Container {
                         ch: b'^',
                         mark_indent: indent,
@@ -896,7 +824,7 @@ impl Parser<'_> {
                         ..Container::default()
                     },
                     off: mark_end,
-                };
+                });
             }
         }
 
@@ -913,8 +841,7 @@ impl Parser<'_> {
             if fence_len >= 3 && starts_name && self.directives.len() < 32 {
                 let rest = &self.text[name as usize..];
                 let len = bun_core::strings::index_of_any(rest, b"\r\n").unwrap_or(rest.len());
-                return ContainerMarkResult {
-                    is_container: true,
+                return Some(ContainerMarkResult {
                     container: Container {
                         ch: b':',
                         start: fence_len,
@@ -923,7 +850,7 @@ impl Parser<'_> {
                         ..Container::default()
                     },
                     off: name + len as OFF,
-                };
+                });
             }
         }
 
@@ -934,8 +861,7 @@ impl Parser<'_> {
             && off + 1 < self.size
             && helpers::is_blank(ch(self.text, off + 1))
         {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: c,
                     mark_indent: indent,
@@ -943,14 +869,13 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
         // Empty unordered list item: marker followed by newline or EOF
         if (c == b'-' || c == b'+' || c == b'*')
             && (off + 1 >= self.size || helpers::is_newline(ch(self.text, off + 1)))
         {
-            return ContainerMarkResult {
-                is_container: true,
+            return Some(ContainerMarkResult {
                 container: Container {
                     ch: c,
                     mark_indent: indent,
@@ -958,7 +883,7 @@ impl Parser<'_> {
                     ..Container::default()
                 },
                 off: off + 1,
-            };
+            });
         }
 
         // Ordered list: digits followed by . or )
@@ -975,8 +900,7 @@ impl Parser<'_> {
                 if pos < self.size && helpers::is_blank(ch(self.text, pos)) {
                     // contents_indent = indent + marker_width (digits + delimiter)
                     let mark_width = pos - off;
-                    return ContainerMarkResult {
-                        is_container: true,
+                    return Some(ContainerMarkResult {
                         container: Container {
                             ch: delim,
                             start: num,
@@ -985,13 +909,12 @@ impl Parser<'_> {
                             ..Container::default()
                         },
                         off: pos,
-                    };
+                    });
                 }
                 // Empty list item
                 if pos >= self.size || helpers::is_newline(ch(self.text, pos)) {
                     let mark_width = pos - off;
-                    return ContainerMarkResult {
-                        is_container: true,
+                    return Some(ContainerMarkResult {
                         container: Container {
                             ch: delim,
                             start: num,
@@ -1000,15 +923,11 @@ impl Parser<'_> {
                             ..Container::default()
                         },
                         off: pos,
-                    };
+                    });
                 }
             }
         }
 
-        ContainerMarkResult {
-            is_container: false,
-            container: Container::default(),
-            off,
-        }
+        None
     }
 }

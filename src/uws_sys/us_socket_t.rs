@@ -6,6 +6,7 @@ use core::ptr::{self, NonNull};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_core::Fd;
 
+use crate::udp::SocketBuffer;
 use crate::{InitializedGroup, LIBUS_SOCKET_DESCRIPTOR, SocketGroup, SocketKind, SslCtx};
 
 bun_core::declare_scope!(uws, visible);
@@ -69,6 +70,24 @@ pub enum QueuedInput {
     Eof = LIBUS_QUEUED_INPUT_EOF,
     /// The read side failed, for example a reset.
     Error = LIBUS_QUEUED_INPUT_ERROR,
+}
+
+/// What an asynchronous SNICallback answers.
+pub enum SniAnswer {
+    Context(OwnedSslCtx),
+    DefaultContext,
+    Abort,
+}
+
+impl SniAnswer {
+    /// The `ctx` and `error` arguments of `us_socket_sni_resolve` and `us_ssl_sni_resolve`.
+    pub(crate) fn into_ffi(self) -> (Option<OwnedSslCtx>, c_int) {
+        match self {
+            SniAnswer::Context(ctx) => (Some(ctx), 0),
+            SniAnswer::DefaultContext => (None, 0),
+            SniAnswer::Abort => (None, 1),
+        }
+    }
 }
 
 /// Layout-compatible with `struct us_iovec_t` in libusockets.h (== POSIX iovec).
@@ -267,9 +286,9 @@ impl us_socket_t {
         c::us_socket_get_tos(self)
     }
 
-    /// `None` falls through to the default context; `error` aborts instead.
-    pub(crate) fn sni_resolve(&self, ctx: Option<OwnedSslCtx>, error: bool) {
-        c::us_socket_sni_resolve(self, ctx, error as c_int);
+    pub(crate) fn sni_resolve(&self, answer: SniAnswer) {
+        let (ctx, error) = answer.into_ffi();
+        c::us_socket_sni_resolve(self, ctx, error);
     }
 
     /// Node-compat `_handle` shape: `SSL*` for TLS sockets, fd-as-pointer for
@@ -437,8 +456,8 @@ impl us_socket_t {
 
     /// SO_RCVBUF / SO_SNDBUF. `size == 0` reads the current value, non-zero sets it. Returns 0
     /// and writes the resulting value to `out`, or the failing setsockopt/getsockopt result.
-    pub fn buffer_size(&self, is_recv: bool, size: i32, out: &mut c_int) -> c_int {
-        c::us_socket_buffer_size(self, is_recv as c_int, size, out)
+    pub fn buffer_size(&self, buffer: SocketBuffer, size: i32, out: &mut c_int) -> c_int {
+        c::us_socket_buffer_size(self, (buffer == SocketBuffer::Receive) as c_int, size, out)
     }
 
     pub(crate) fn get_fd(&self) -> Fd {

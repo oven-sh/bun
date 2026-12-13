@@ -558,7 +558,7 @@ fn trees_stay_until_lowering() {
         let main = program.file("main.ts");
         let dep = program.file("node_modules/dep/index.ts");
         let has_tree = |file: FileId| !files.hir(file).stmts.is_empty();
-        assert!(files.module(main).is_leaf);
+        assert!(files.module(main).is_leaf());
         let files_to_lower = files.compiled_files();
         let (loaded, host, request) = (program.loaded, program.host, program.request);
         let roles = decide_roles(loaded, host, request, files_to_lower);

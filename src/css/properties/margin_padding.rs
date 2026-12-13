@@ -752,8 +752,7 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // preserve the previous value as a fallback.
         if category != self.category
             || (self.physical_slot_is_some(field)
-                && context.targets.browsers.is_some()
-                && !val.is_compatible(&context.targets.browsers.unwrap()))
+                && matches!(&context.targets.browsers, Some(browsers) if !val.is_compatible(browsers)))
         {
             self.flush(spec, dest, context);
         }
@@ -774,8 +773,7 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // preserve the previous value as a fallback.
         if category != self.category
             || (self.logical_slot_is_some(field)
-                && context.targets.browsers.is_some()
-                && !val.is_compatible(&context.targets.browsers.unwrap()))
+                && matches!(&context.targets.browsers, Some(browsers) if !val.is_compatible(browsers)))
         {
             self.flush(spec, dest, context);
         }
@@ -908,22 +906,11 @@ impl<'bump> SizeHandlerImpl<'bump> {
             );
         } else if inline_start.is_some() || inline_end.is_some() {
             // Raw union-tag equality, which is `false` for `Unparsed`.
-            let start_matches = inline_start
-                .as_ref()
-                .map(|p| p.variant_tag() == spec.inline_start)
-                .unwrap_or(false);
-            let end_matches = inline_end
-                .as_ref()
-                .map(|p| p.variant_tag() == spec.inline_end)
-                .unwrap_or(false);
-            let values_equal = if start_matches && end_matches {
-                (spec.extract_inline_start)(inline_start.as_ref().unwrap())
-                    == (spec.extract_inline_end)(inline_end.as_ref().unwrap())
-            } else {
-                false
-            };
-
-            if start_matches && end_matches && values_equal {
+            if let (Some(start), Some(end)) = (&inline_start, &inline_end)
+                && start.variant_tag() == spec.inline_start
+                && end.variant_tag() == spec.inline_end
+                && (spec.extract_inline_start)(start) == (spec.extract_inline_end)(end)
+            {
                 Self::prop(
                     &mut inline_start,
                     spec.inline_start,
@@ -1023,28 +1010,19 @@ impl<'bump> SizeHandlerImpl<'bump> {
         // Raw discriminant comparison. `variant_tag()` keeps `Unparsed` distinct so an
         // unparsed longhand falls through to the else branch and is appended
         // as-is, instead of hitting `unreachable!()` in `extract_*`.
-        if start
-            .as_ref()
-            .map(|p| p.variant_tag() == start_prop)
-            .unwrap_or(false)
-            && end
-                .as_ref()
-                .map(|p| p.variant_tag() == end_prop)
-                .unwrap_or(false)
+        if let (Some(start), Some(end)) = (&*start, &*end)
+            && start.variant_tag() == start_prop
+            && end.variant_tag() == end_prop
             && shorthand_supported
         {
             // The ≤2-field invariant is upheld structurally by `make_*_shorthand`.
             let start_v = match pair {
-                LogicalSidePair::Block => {
-                    (spec.extract_block_start)(start.as_ref().unwrap()).clone()
-                }
-                LogicalSidePair::Inline => {
-                    (spec.extract_inline_start)(start.as_ref().unwrap()).clone()
-                }
+                LogicalSidePair::Block => (spec.extract_block_start)(start).clone(),
+                LogicalSidePair::Inline => (spec.extract_inline_start)(start).clone(),
             };
             let end_v = match pair {
-                LogicalSidePair::Block => (spec.extract_block_end)(end.as_ref().unwrap()).clone(),
-                LogicalSidePair::Inline => (spec.extract_inline_end)(end.as_ref().unwrap()).clone(),
+                LogicalSidePair::Block => (spec.extract_block_end)(end).clone(),
+                LogicalSidePair::Inline => (spec.extract_inline_end)(end).clone(),
             };
             let prop = match pair {
                 LogicalSidePair::Block => (spec.make_block_shorthand)(start_v, end_v),

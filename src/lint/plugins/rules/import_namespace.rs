@@ -49,7 +49,7 @@ impl Rule for Namespace {
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             let maps = file.has_stmts([StmtTag::Import]).then(|| ExportMaps::of(file))??;
             return Some(State { maps: Some(maps), ..State::default() });
         }

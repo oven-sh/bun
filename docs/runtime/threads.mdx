@@ -411,6 +411,8 @@ Only the main thread can load or call a native addon, call `process.chdir()`, or
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores. There are two exceptions: a call that takes or returns a JavaScript value can run on another native thread, with another `errno`, and it holds up other threads. So can a call that is given a `WebAssembly.Memory` that isn't shared, typically once more than 8 memories exist.
 
+Read `errno` right after the call that sets it, because whatever runs in between can change it. Get its address before that call, as `__errno_location()` gives it on Linux, and read it with `read.i32()`.
+
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 
 ## Node.js APIs

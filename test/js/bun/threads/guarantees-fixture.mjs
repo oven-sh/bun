@@ -1584,9 +1584,8 @@ const cases = {
         same(k & 1 ? c.close(-1) : c.socket(-1, 1, 0), -1, "result");
         spin();
         const errno = read.i32(c.__errno_location()),
-          { EBADF, EAFNOSUPPORT, EINVAL } = require("node:os").constants.errno;
-        // EINVAL is left by an allocator that names its mappings, on a kernel that cannot.
-        if (errno !== EINVAL) same(errno, k & 1 ? EBADF : EAFNOSUPPORT, "errno");
+          { EBADF, EAFNOSUPPORT } = require("node:os").constants.errno;
+        same(errno, k & 1 ? EBADF : EAFNOSUPPORT, "errno");
         if (!rand(9)) c.usleep(200);
         await hop();
         same(c.gettid(), tid, "native thread");

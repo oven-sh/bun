@@ -110,8 +110,8 @@ impl fmt::Display for NodeId {
 /// live as enum variants in a single `Vec<Node>` so the only outstanding
 /// borrow at any time is `&mut Interpreter`.
 pub(crate) enum Node<'a> {
-    /// Freed slot, available for reuse by `alloc_node`.
-    Free,
+    /// Freed slot, available for reuse by `alloc_node`. Stores the next free slot, or `NodeId::NONE`.
+    Free(NodeId),
     Script(Script<'a>),
     Stmt(Stmt<'a>),
     Binary(Binary<'a>),
@@ -128,7 +128,7 @@ pub(crate) enum Node<'a> {
 impl Node<'_> {
     pub(crate) fn kind(&self) -> StateKind {
         match self {
-            Node::Free => StateKind::Free,
+            Node::Free(_) => StateKind::Free,
             Node::Script(_) => StateKind::Script,
             Node::Stmt(_) => StateKind::Stmt,
             Node::Binary(_) => StateKind::Binary,
@@ -147,7 +147,7 @@ impl Node<'_> {
     /// hoisted accessor.
     pub(crate) fn base(&self) -> Option<&Base> {
         match self {
-            Node::Free => None,
+            Node::Free(_) => None,
             Node::Script(s) => Some(&s.base),
             Node::Stmt(s) => Some(&s.base),
             Node::Binary(s) => Some(&s.base),
@@ -164,7 +164,7 @@ impl Node<'_> {
 
     fn base_mut(&mut self) -> Option<&mut Base> {
         match self {
-            Node::Free => None,
+            Node::Free(_) => None,
             Node::Script(s) => Some(&mut s.base),
             Node::Stmt(s) => Some(&mut s.base),
             Node::Binary(s) => Some(&mut s.base),
@@ -271,9 +271,9 @@ pub(crate) type Rejection = (crate::jsc::JSValue, crate::jsc::JSValue);
 /// that execution can be suspended and resumed to support async.
 pub(crate) struct Interpreter<'a> {
     /// Flat arena of state-machine nodes. Indices are `NodeId`s; freed slots
-    /// are recycled via `free_list`.
+    /// are recycled via `free_head`.
     pub(crate) nodes: Vec<Node<'a>>,
-    free_list: Vec<u32>,
+    free_head: NodeId,
 
     root_io: IO,
     pub(crate) envs: ShellExecEnvs<'a>,
@@ -297,13 +297,24 @@ pub(crate) struct Interpreter<'a> {
     args: ShellArgs<'a>,
 }
 
+/// What runs the script.
+enum Host<'a> {
+    Js(&'a crate::jsc::JSGlobalObject),
+    Cli {
+        mini: &'static bun_event_loop::MiniEventLoop::MiniEventLoop,
+        ctx: &'a mut bun_options_types::context::ContextData,
+    },
+}
+
 /// Source of the values of `$N`.
-pub(crate) struct VarArgv {
-    event_loop: EventLoopHandle,
-    /// Lazily-populated UTF-8 cache of a Worker's argv.
-    vm_args_utf8: Vec<bun_core::Utf8Bytes<'static>>,
-    /// `bun run` CLI context on the mini event loop. Null when constructed from JS.
-    command_ctx: *mut bun_options_types::context::ContextData,
+pub(crate) enum VarArgv {
+    Vm {
+        event_loop: EventLoopHandle,
+        /// Lazily-populated UTF-8 cache of a Worker's argv.
+        args_utf8: Vec<bun_core::Utf8Bytes<'static>>,
+    },
+    /// `bun run` CLI context on the mini event loop.
+    Command(NonNull<bun_options_types::context::ContextData>),
 }
 
 /// Back-pointer for I/O callbacks and tasks. Dangles once the interpreter is dropped.
@@ -421,18 +432,33 @@ impl ShellInterpreter {
     /// dropped.
     ///
     /// Note: `allocator` parameter dropped (always global mimalloc).
-    /// `ctx` is stored for `bun run` argv access from builtins.
     // `ShellErr` is the shared shell-wide error type defined in `shell_body.rs`;
     // boxing it here would change `pub fn` signatures across every
     // `?`-propagating shell caller.
     #[allow(clippy::result_large_err)]
     fn init(
-        ctx: *mut bun_options_types::context::ContextData,
-        event_loop: EventLoopHandle,
+        host: Host<'_>,
         shargs: ShellArgs<'static>,
         export_env: EnvMap<'static>,
         cwd_: Option<&[u8]>,
     ) -> ShellResult<ShellInterpreter> {
+        let (event_loop, var_argv) = match host {
+            Host::Js(global) => {
+                // bun_vm() returns the live thread-local VM for a Bun-owned global; that
+                // pointer is the live `jsc::EventLoop` `EventLoopHandle::init` expects.
+                let event_loop = EventLoopHandle::init(global.bun_vm().event_loop_ptr());
+                let var_argv = VarArgv::Vm {
+                    event_loop,
+                    args_utf8: Vec::new(),
+                };
+                (event_loop, var_argv)
+            }
+            Host::Cli { mini, ctx } => (
+                EventLoopHandle::init_mini(mini),
+                VarArgv::Command(NonNull::from(ctx)),
+            ),
+        };
+
         // ── cwd / cwd_fd ───────────────────────────────────────────────────
         // Hoisted PathBuffer so the error's borrowed `.path` stays valid until
         // we've converted it to an owned `ShellErr`. Heap-pooled (not stack) —
@@ -469,7 +495,7 @@ impl ShellInterpreter {
         let interpreter = ShellInterpreter {
             interp: RefCell::new(Some(Interpreter {
                 nodes: Vec::new(),
-                free_list: Vec::new(),
+                free_head: NodeId::NONE,
                 root_io: IO {
                     stdin: crate::shell::io::InKind::Fd(stdin_reader),
                     // `setup_io_before_run()` upgrades these to IOWriters if `!quiet`.
@@ -496,11 +522,7 @@ impl ShellInterpreter {
                 failed: false,
                 // `async_cmd_done` finishes the script only after `on_root_child_done` sets `exit_code`.
                 exit_code: None,
-                var_argv: VarArgv {
-                    event_loop,
-                    vm_args_utf8: Vec::new(),
-                    command_ctx: ctx,
-                },
+                var_argv,
                 args: shargs,
             })),
             event_loop,
@@ -614,12 +636,11 @@ impl Interpreter<'_> {
             export_env.insert(EnvStr::Slice(key), EnvStr::Slice(&value.value));
         }
         // Boxed: `run` hands out its address.
-        let interp =
-            match ShellInterpreter::init(std::ptr::from_mut(ctx), evtloop, shargs, export_env, cwd)
-            {
-                Ok(i) => Box::new(i),
-                Err(e) => e.throw_mini(),
-            };
+        let interp = match ShellInterpreter::init(Host::Cli { mini, ctx }, shargs, export_env, cwd)
+        {
+            Ok(i) => Box::new(i),
+            Err(e) => e.throw_mini(),
+        };
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -742,9 +763,13 @@ impl<'a> Interpreter<'a> {
     /// Allocate a fresh slot in the node arena and return its id. Reuses
     /// freed slots when available.
     pub(crate) fn alloc_node(&mut self, node: Node<'a>) -> NodeId {
-        if let Some(slot) = self.free_list.pop() {
-            self.nodes[slot as usize] = node;
-            return NodeId(slot);
+        let id = self.free_head;
+        if let Some(slot) = self.nodes.get_mut(id.idx())
+            && let Node::Free(next) = *slot
+        {
+            *slot = node;
+            self.free_head = next;
+            return id;
         }
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(node);
@@ -760,10 +785,13 @@ impl<'a> Interpreter<'a> {
         if id == NodeId::NONE || id == NodeId::INTERPRETER {
             return;
         }
-        debug_assert!(!matches!(self.node(id), Node::Free), "double-free of {id}");
-        self.nodes[id.idx()] = Node::Free;
+        debug_assert!(
+            !matches!(self.node(id), Node::Free(_)),
+            "double-free of {id}"
+        );
+        self.nodes[id.idx()] = Node::Free(self.free_head);
         self.envs.remove(id);
-        self.free_list.push(id.0);
+        self.free_head = id;
     }
 
     /// Gives a subshell or pipeline member its env.
@@ -1010,11 +1038,12 @@ impl ShellInterpreter {
         let mut size = interp.args.memory_cost();
         size += interp.envs.root.memory_cost();
         size += interp.root_io.memory_cost();
-        for arg in &interp.var_argv.vm_args_utf8 {
-            size += arg.slice().len();
+        if let VarArgv::Vm { args_utf8, .. } = &interp.var_argv {
+            for arg in args_utf8 {
+                size += arg.slice().len();
+            }
+            size += args_utf8.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
         }
-        size +=
-            interp.var_argv.vm_args_utf8.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
         size
     }
 
@@ -1315,7 +1344,7 @@ impl ShellInterpreter {
 
     /// Drops the `Interpreter` without waiting for the wrapper to be collected.
     fn drop_interp(&self) {
-        debug_assert!(self.with_mut(|interp| interp.free_list.len() == interp.nodes.len()));
+        debug_assert!(self.with_mut(|it| it.nodes.iter().all(|n| matches!(n, Node::Free(_)))));
         // Note: free the parse arena eagerly. `bun_alloc::Arena` is
         // a `MimallocArena` (a full `mi_heap_t`): every shell parse pulls
         // several fresh 64 KiB pages, and with `MI_DEBUG=3` each page-init
@@ -1351,8 +1380,11 @@ impl VarArgv {
     /// Appends the value of `$N` to `out`.
     pub(crate) fn append(&mut self, out: &mut Vec<u8>, original_int: u8) {
         let mut int = original_int;
-        match self.event_loop {
-            EventLoopHandle::Js { .. } => {
+        match self {
+            VarArgv::Vm {
+                event_loop,
+                args_utf8,
+            } => {
                 if int == 0 {
                     if let Ok(p) = bun_core::self_exe_path() {
                         out.extend_from_slice(p.as_bytes());
@@ -1361,8 +1393,7 @@ impl VarArgv {
                 }
                 int -= 1;
 
-                let vm_ptr = self
-                    .event_loop
+                let vm_ptr = event_loop
                     .bun_vm()
                     .cast::<bun_jsc::virtual_machine::VirtualMachine>();
                 if vm_ptr.is_null() {
@@ -1384,14 +1415,14 @@ impl VarArgv {
                     if int as usize >= argv.len() {
                         return;
                     }
-                    if self.vm_args_utf8.len() != argv.len() {
-                        self.vm_args_utf8.reserve(argv.len());
+                    if args_utf8.len() != argv.len() {
+                        args_utf8.reserve(argv.len());
                         for arg in argv {
-                            self.vm_args_utf8
+                            args_utf8
                                 .push(crate::node::process::worker_option_string(arg).into_utf8());
                         }
                     }
-                    out.extend_from_slice(self.vm_args_utf8[int as usize].slice());
+                    out.extend_from_slice(args_utf8[int as usize].slice());
                     return;
                 }
 
@@ -1399,12 +1430,9 @@ impl VarArgv {
                     out.extend_from_slice(&vm.argv[int as usize]);
                 }
             }
-            EventLoopHandle::Mini(_) => {
-                if self.command_ctx.is_null() {
-                    return;
-                }
+            VarArgv::Command(ctx) => {
                 // SAFETY: derived from the `ctx` argument of `init_and_run_impl`, which outlives the interpreter.
-                let ctx = unsafe { &*self.command_ctx };
+                let ctx = unsafe { ctx.as_ref() };
                 if int as usize > ctx.passthrough.len() {
                     return;
                 }
@@ -1426,9 +1454,7 @@ impl Drop for ShellInterpreter {
             "Interpreter(0x{:x}) drop",
             std::ptr::from_ref(self) as usize
         );
-        if let Some(interp) = self.interp.get_mut()
-            && interp.free_list.len() != interp.nodes.len()
-        {
+        if let Some(interp) = self.interp.get_mut() {
             for node in &mut interp.nodes {
                 if let Node::Cmd(cmd) = node {
                     cmd.deinit_from_finalizer();
@@ -2108,13 +2134,8 @@ pub(crate) fn create_shell_interpreter<'a>(
 
     let cwd_slice = cwd.as_ref().map(|c| c.to_utf8());
 
-    // bun_vm() returns the live thread-local VM for a Bun-owned global; that
-    // pointer is the live `jsc::EventLoop` `EventLoopHandle::init` expects.
-    let event_loop = EventLoopHandle::init(global.bun_vm().event_loop_ptr());
     let mut interpreter = match ShellInterpreter::init(
-        // command_ctx — unused on the JS event-loop path.
-        core::ptr::null_mut(),
-        event_loop,
+        Host::Js(global),
         shargs,
         export_env.unwrap_or_else(EnvMap::init),
         cwd_slice.as_ref().map(|c| c.slice()),

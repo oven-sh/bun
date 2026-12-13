@@ -243,7 +243,7 @@ impl Parser<'_> {
             && vline.beg <= vline.end
             && vline.end <= self.size
         {
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines.push((0, vline.beg));
             }
             let text = self.text;
@@ -263,7 +263,7 @@ impl Parser<'_> {
             if !self.buffer.is_empty() {
                 self.buffer.push(b'\n');
             }
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines
                     .push((self.buffer.len() as u32, vline.beg));
             }
@@ -776,7 +776,7 @@ impl Parser<'_> {
     /// Hands on the text of a code span: a line ending in it is a space (CommonMark 6.1), or `\n` for who wants the source.
     fn emit_code_text(&mut self, written: &[u8]) -> crate::types::JsResult<()> {
         if self.marks_seen & MARK_LINE_END != 0
-            && !self.track
+            && self.track.is_none()
             && let Some(first) = bun_core::strings::index_of_char_usize(written, b'\n')
         {
             return self.emit_code_text_with_spaces(written, first);
@@ -849,7 +849,7 @@ impl Parser<'_> {
     /// inline content is in the document.
     #[inline]
     pub(crate) fn at(&mut self, beg: usize, end: usize) {
-        if self.track {
+        if self.track.is_some() {
             self.tell_inline_source(beg, end);
         }
     }

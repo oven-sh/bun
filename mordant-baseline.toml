@@ -1,7 +1,6 @@
 [bun_aot]
 "bool_cluster:src/aot/load/test_runner_names.rs" = 1
 "bool_cluster:src/aot/lower/scope/walk.rs" = 1
-"bool_picks_one_of_two:src/aot/lower/module/library.rs" = 1
 "bool_picks_one_of_two:src/aot/report/outline/tree.rs" = 1
 "derived_field:src/aot/load/contents/worker_entries.rs" = 1
 "field_valid_only_when:src/aot/lower/class.rs" = 1
@@ -219,10 +218,11 @@
 "field_valid_only_when:src/lint/driver/fmt/config.rs" = 1
 
 [bun_lint_oxlint]
-"bool_named_like_variant:src/lint/oxlint/module_record.rs" = 1
+"bool_picks_one_of_two:src/lint/oxlint/module_record.rs" = 1
 
 [bun_lint_plugins]
 "bool_named_like_variant:src/lint/plugins/rules/import_extensions.rs" = 2
+"bool_picks_one_of_two:src/lint/plugins/rules/import_extensions.rs" = 2
 "bool_picks_one_of_two:src/lint/plugins/rules/import_order.rs" = 1
 
 [bun_lint_react]
@@ -425,9 +425,7 @@
 [bun_text_diff]
 "generic_body_not_generic:src/text_diff/lib.rs" = 3
 
-[bun_uws]
 "bool_picks_one_of_two:src/uws/lib.rs" = 1
-
 [bun_uws_sys]
 "bool_picks_one_of_two:src/uws_sys/Response.rs" = 1
 "unused_pub:src/uws_sys/Loop.rs" = 2

@@ -43,8 +43,11 @@ inline JSC::JSObject* getDOMConstructor(JSC::VM& vm, const Zig::GlobalObject& gl
             return constructor;
     }
     JSC::JSObject* constructor = ConstructorClass::create(vm, ConstructorClass::createStructure(vm, const_cast<Zig::GlobalObject&>(globalObject), ConstructorClass::prototypeForStructure(vm, globalObject)), const_cast<Zig::GlobalObject&>(globalObject));
-    ASSERT(!globalObject.constructors().array()[static_cast<unsigned>(constructorID)].get());
     Zig::GlobalObject& mutableGlobalObject = const_cast<Zig::GlobalObject&>(globalObject);
+    // It is immutable before another thread finds it.
+    if (JSC::threadsEnabled()) [[unlikely]]
+        mutableGlobalObject.didCreateDOMConstructor(constructor);
+    ASSERT(!globalObject.constructors().array()[static_cast<unsigned>(constructorID)].get());
     JSC::publicationFence();
     mutableGlobalObject.constructors().array()[static_cast<unsigned>(constructorID)].set(vm, &globalObject, constructor);
     if (vm.hasCompiledCode()) [[unlikely]]

@@ -650,6 +650,364 @@ describe("bundler", () => {
     },
   });
 
+  // The parser makes one node of `require("x")`, of `require.resolve("x")` and of `import(x)`. In a compiled
+  // function each has to stay a call: made where the source makes it, once, in source order. The compiler took the
+  // first two for constants: it dropped one whose value nothing reads, moved a used one to the reads of its local,
+  // and read the first module for a local that is a different module on each path.
+  //
+  // Each form below is rendered four times as one mounted component, so a later render goes through what an
+  // earlier one cached, and `no` is true in the third render only. A line has the result of each render, and after
+  // a `+` each module that ran in it. It is what the same build prints without the compiler.
+  //
+  // The number is the size of the memo cache in the client build, or `null` where the function is left as written.
+  // A module is a global: a function that writes to one while it renders is not compiled, as for an import, and one
+  // that writes to it in a handler or an effect is.
+  const requireForms: Record<string, [slots: number | null, renders: string, withoutEffects?: string]> = {
+    AssignsToTheModule: [null, "1 | 2 | 3 | 4"],
+    CallbackWritesTheModule: [null, "1 | 2 | 3 | 4"],
+    // babel-plugin-react-compiler 1.0.0 has 2: it reads the module in the block of the call.
+    CallsTheExport: [3, "called with true +function | called with true | called with true | called with true"],
+    Conditional: [0, "ok +conditional-yes | ok | ok +conditional-no | ok"],
+    EffectWritesTheModule: [3, "1 | 2 | 3 | 4", "0 | 0 | 0 | 0"],
+    HookOfAModuleInALocal: [1, "hook | hook | hook | hook"],
+    HookOfTheModule: [1, "hook | hook | hook | hook"],
+    IfElse: [2, "if-b +if-b | if-b | if-a +if-a | if-b"],
+    ImportAfterAWrite: [7, "true,function | true,function | true,function | true,function"],
+    ImportIsCalled: [2, "TypeError | TypeError | TypeError | TypeError"],
+    InEffect: [0, "ok +effect | ok | ok | ok", "ok | ok | ok | ok"],
+    OptionalDependency: [2, "fallback +throws | fallback | fallback | fallback"],
+    Order: [2, "order-1,order-2 +order-1 +order-2 | order-1,order-2 | order-1,order-2 | order-1,order-2"],
+    PushesToTheModule: [1, "1 | 2 | 3 | 4"],
+    ReadsTheModule: [1, "read +read | read | read | read"],
+    Reassigned: [2, "reassigned-2 +reassigned-1 +reassigned-2 | reassigned-2 | reassigned-2 | reassigned-2"],
+    RequireOrAModule: [2, "object +or-a-module | object | function | object"],
+    RequireThatBecameAnImport: [2, "1 | 1 | 1 | 1"],
+    ResolveMissing: [0, "missing | missing | missing | missing"],
+    ResolvePerPath: [2, "resolve-b.js | resolve-b.js | resolve-a.js | resolve-b.js"],
+    ResolveUnused: [0, "ok | ok | ok | ok"],
+    Sequence: [0, "1 +sequence | 1 | 1 | 1"],
+    Statement: [0, "ok +statement | ok | ok | ok"],
+    Ternary: [2, "ternary-b +ternary-b | ternary-b | ternary-a +ternary-a | ternary-b"],
+    TernaryInTheSpecifier: [2, "specifier-b +specifier-b | specifier-b | specifier-a +specifier-a | specifier-b"],
+    UnusedLocal: [0, "ok +unused-local | ok | ok | ok"],
+    UpdatesTheModule: [null, "1 | 2 | 3 | 4"],
+    Void: [0, "ok +void | ok | ok | ok"],
+    useHandler: [0, "ok +handler | ok | ok | ok"],
+    useHandlerThatWritesTheModule: [1, "1 | 2 | 3 | 4"],
+  };
+  for (const { name, ...build } of [
+    { name: "bun", target: "bun", client: false },
+    { name: "browser", target: "browser", client: true },
+    { name: "node-cjs", target: "node", format: "cjs", client: false },
+  ] as const) {
+    const { client, ...options } = build;
+    itBundled(`react-compiler/RequireIsACall-${name}`, {
+      files: {
+        "/entry.ts": /* ts */ `
+          import * as forms from "./forms";
+          globalThis.slots = {};
+          const lines: string[] = [];
+          for (const [name, form] of Object.entries(forms)) {
+            globalThis.instance = name;
+            const renders: string[] = [];
+            for (const no of [false, false, true, false]) {
+              globalThis.evaluated = [];
+              let result;
+              try {
+                result = form({ yes: true, no });
+                if (typeof result === "function") result = result();
+              } catch (e) {
+                result = "threw " + e;
+              }
+              renders.push([result, ...globalThis.evaluated.map(name => "+" + name)].join(" "));
+            }
+            // A compiled function has no inline effect: the compiler outlines it, or removes it in the ssr mode.
+            const verdict = String(form).includes("useEffect(() => {})")
+              ? "as written"
+              : name in globalThis.slots
+                ? "compiled, " + globalThis.slots[name] + " slots"
+                : "compiled";
+            lines.push(name + " (" + verdict + "): " + renders.join(" | "));
+          }
+          console.log(lines.join("\\n"));
+        `,
+        "/forms.tsx": /* tsx */ `
+          import { useEffect } from "react";
+
+          const items = [1];
+
+          export function Statement() {
+            useEffect(() => {});
+            require("./side/statement");
+            return "ok";
+          }
+          export function useHandler() {
+            useEffect(() => {});
+            return () => {
+              require("./side/handler");
+              return "ok";
+            };
+          }
+          export function InEffect() {
+            useEffect(() => {});
+            useEffect(() => {
+              require("./side/effect");
+            });
+            return "ok";
+          }
+          export function Conditional({ yes, no }) {
+            useEffect(() => {});
+            if (yes) require("./side/conditional-yes");
+            if (no) require("./side/conditional-no");
+            return "ok";
+          }
+          export function Void() {
+            useEffect(() => {});
+            void require("./side/void");
+            return "ok";
+          }
+          export function Sequence() {
+            useEffect(() => {});
+            const one = (require("./side/sequence"), 1);
+            return String(one);
+          }
+          export function UnusedLocal() {
+            useEffect(() => {});
+            const unused = require("./side/unused-local");
+            return "ok";
+          }
+          export function Ternary({ no }) {
+            useEffect(() => {});
+            const mod = no ? require("./side/ternary-a") : require("./side/ternary-b");
+            return mod.name;
+          }
+          // The parser makes a ternary of two require() of this.
+          export function TernaryInTheSpecifier({ no }) {
+            useEffect(() => {});
+            const mod = require(no ? "./side/specifier-a" : "./side/specifier-b");
+            return mod.name;
+          }
+          export function IfElse({ no }) {
+            useEffect(() => {});
+            let mod;
+            if (no) {
+              mod = require("./side/if-a");
+            } else {
+              mod = require("./side/if-b");
+            }
+            return mod.name;
+          }
+          export function RequireOrAModule({ no }) {
+            useEffect(() => {});
+            const mod = no ? require : require("./side/or-a-module");
+            return typeof mod;
+          }
+          export function Order() {
+            useEffect(() => {});
+            const first = require("./side/order-1");
+            const { name } = require("./side/order-2");
+            return first.name + "," + name;
+          }
+          export function Reassigned() {
+            useEffect(() => {});
+            let mod = require("./side/reassigned-1");
+            try {
+              mod = require("./side/reassigned-2");
+            } catch {}
+            return mod.name;
+          }
+          export function OptionalDependency() {
+            useEffect(() => {});
+            let mod;
+            try {
+              mod = require("./side/throws");
+            } catch {
+              mod = { name: "fallback" };
+            }
+            return mod.name;
+          }
+          export function ReadsTheModule() {
+            useEffect(() => {});
+            const mod = require("./side/read");
+            return [mod.name];
+          }
+          export function CallsTheExport({ yes }) {
+            useEffect(() => {});
+            return require("./side/function")(yes);
+          }
+          // unwrap_commonjs_to_esm makes an import of this require(). What is left prints the namespace: a
+          // value, not a call, with no memo slot of its own.
+          export function RequireThatBecameAnImport() {
+            useEffect(() => {});
+            const { unstable_now } = require("scheduler");
+            return [String(unstable_now())];
+          }
+          export function HookOfTheModule() {
+            useEffect(() => {});
+            return require("./side/hooks").useName();
+          }
+          export function HookOfAModuleInALocal() {
+            useEffect(() => {});
+            const hooks = require("./side/hooks");
+            return hooks.useName();
+          }
+
+          export function UpdatesTheModule() {
+            useEffect(() => {});
+            require("./side/updated").count++;
+            return require("./side/updated").count;
+          }
+          export function AssignsToTheModule() {
+            useEffect(() => {});
+            const mod = require("./side/assigned");
+            mod.count = mod.count + 1;
+            return mod.count;
+          }
+          export function CallbackWritesTheModule() {
+            useEffect(() => {});
+            const mod = require("./side/written-by-a-callback");
+            const seen = items.map(() => ++mod.count);
+            return seen.join();
+          }
+          // A call that may write to the module does not stop the compiler, as for an import.
+          export function PushesToTheModule() {
+            useEffect(() => {});
+            const list = require("./side/pushed").list;
+            list.push(1);
+            return list.length;
+          }
+          export function useHandlerThatWritesTheModule() {
+            useEffect(() => {});
+            const mod = require("./side/written-by-a-handler");
+            return () => ++mod.count;
+          }
+          export function EffectWritesTheModule() {
+            useEffect(() => {});
+            const mod = require("./side/written-by-an-effect");
+            const last = {};
+            useEffect(() => {
+              mod.last = last;
+              mod.count++;
+            });
+            return mod.count;
+          }
+
+          export function ResolveMissing() {
+            useEffect(() => {});
+            try {
+              require.resolve("./side/not-there");
+              return "found";
+            } catch {
+              return "missing";
+            }
+          }
+          export function ResolveUnused() {
+            useEffect(() => {});
+            require.resolve("./side/resolve-unused");
+            return "ok";
+          }
+          export function ResolvePerPath({ no }) {
+            useEffect(() => {});
+            const path = no ? require.resolve("./side/resolve-a") : require.resolve("./side/resolve-b");
+            return path.slice(-12);
+          }
+
+          export function ImportIsCalled({ yes }) {
+            useEffect(() => {});
+            try {
+              return import("./side/imported")(yes);
+            } catch (error) {
+              return error.constructor.name;
+            }
+          }
+          // A memo block ends at the write, between the callee of import() and its argument.
+          export function ImportAfterAWrite({ yes }) {
+            useEffect(() => {});
+            const seen = {};
+            const promise = import(((seen.yes = yes), "./side/imported"));
+            return [seen.yes, typeof promise.then];
+          }
+        `,
+        ...Object.fromEntries(
+          [
+            "statement",
+            "handler",
+            "effect",
+            "conditional-yes",
+            "conditional-no",
+            "void",
+            "sequence",
+            "unused-local",
+            "ternary-a",
+            "ternary-b",
+            "specifier-a",
+            "specifier-b",
+            "if-a",
+            "if-b",
+            "or-a-module",
+            "order-1",
+            "reassigned-1",
+            "reassigned-2",
+            "read",
+          ].map(name => [`/side/${name}.js`, `globalThis.evaluated.push("${name}"); exports.name = "${name}";`]),
+        ),
+        "/side/order-2.js": `globalThis.evaluated.push("order-2"); export const name = "order-2";`,
+        "/side/function.js": `globalThis.evaluated.push("function"); module.exports = arg => "called with " + arg;`,
+        "/side/throws.js": `globalThis.evaluated.push("throws"); throw new Error("no");`,
+        "/side/hooks.js": `exports.useName = () => "hook";`,
+        "/side/updated.js": `exports.count = 0;`,
+        "/side/assigned.js": `exports.count = 0;`,
+        "/side/written-by-a-callback.js": `exports.count = 0;`,
+        "/side/written-by-a-handler.js": `exports.count = 0;`,
+        "/side/written-by-an-effect.js": `exports.count = 0;`,
+        "/side/pushed.js": `exports.list = [];`,
+        "/side/resolve-unused.js": ``,
+        "/side/resolve-a.js": ``,
+        "/side/resolve-b.js": ``,
+        "/side/imported.js": `export const name = "imported";`,
+        "/node_modules/scheduler/package.json": `{"name":"scheduler","main":"./index.js"}`,
+        "/node_modules/scheduler/index.js": `exports.unstable_now = () => 1;`,
+        "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+        "/node_modules/react/index.js": /* js */ `
+          export function useEffect(effect) {
+            effect();
+          }
+        `,
+        // The memo cache of a form is kept between its renders, as React keeps it for a mounted component.
+        "/node_modules/react/compiler-runtime.js": /* js */ `
+          const caches = new Map();
+          export function c(size) {
+            let cache = caches.get(globalThis.instance);
+            if (!cache) {
+              caches.set(globalThis.instance, (cache = new Array(size).fill(Symbol.for("react.memo_cache_sentinel"))));
+              globalThis.slots[globalThis.instance] = size;
+            }
+            return cache;
+          }
+        `,
+      },
+      reactCompiler: true,
+      backend: "cli",
+      ...options,
+      run: {
+        // The ssr output mode has no memo cache and removes effects, as they do not run on the server.
+        stdout: Object.keys(requireForms)
+          .sort()
+          .map(form => {
+            const [slots, renders, withoutEffects = renders] = requireForms[form];
+            const verdict =
+              slots === null ? "as written" : client && slots > 0 ? `compiled, ${slots} slots` : "compiled";
+            return `${form} (${verdict}): ${client ? renders : withoutEffects}`;
+          })
+          .join("\n"),
+      },
+      onAfterBundle(api) {
+        // Nothing reads what this returns, and it does not throw, so only the text shows that it is kept.
+        expect(api.readFile("/out.js")).toMatch(/resolve\("[^"]*resolve-unused[^"]*"\)/);
+      },
+    });
+  }
+
   itBundled("react-compiler/BranchBooleanFeatureFlagPreservesDCE", {
     files: {
       "/entry.jsx": /* jsx */ `
@@ -2011,10 +2369,7 @@ describe("bundler", () => {
     },
   });
 
-  // `import()` lowers as a CallExpression whose callee carries the original
-  // `EImport` (with `import_record_index`) as a BunOpaque LoadGlobal; codegen
-  // reconstructs `E::Import` so the bundler's chunk linkage is preserved.
-  // Previously the callee was `UnsupportedNode("Import")`, which bailed at codegen.
+  // import() in a compiled function keeps its import record, so the bundler still links the chunk.
   itBundled("react-compiler/DynamicImportInRender", {
     files: {
       "/entry.jsx": /* jsx */ `

@@ -12,6 +12,9 @@ use crate::hir::globals::Global;
 use crate::hir::globals::GlobalRegistry;
 use crate::hir::globals::{self};
 use crate::hir::object_shape::BUILT_IN_MIXED_READONLY_ID;
+use crate::hir::object_shape::BUN_MODULE_ID;
+use crate::hir::object_shape::BUN_REQUIRE_ID;
+use crate::hir::object_shape::BUN_REQUIRE_RESOLVE_ID;
 use crate::hir::object_shape::FunctionSignature;
 use crate::hir::object_shape::HookKind;
 use crate::hir::object_shape::HookSignatureBuilder;
@@ -431,7 +434,19 @@ impl Environment {
         loc: Option<SourceLocation>,
     ) -> Result<Option<Global>, CompilerError> {
         match &binding.kind {
-            NonLocalKind::BunOpaque(_) => Ok(None),
+            NonLocalKind::BunOpaque(_) | NonLocalKind::BunCallee(BunCalleeKind::Import) => Ok(None),
+            NonLocalKind::BunCallee(BunCalleeKind::Require) => Ok(Some(Type::Function {
+                shape_id: Some(BUN_REQUIRE_ID),
+                return_type: Box::new(Type::Object {
+                    shape_id: Some(BUN_MODULE_ID),
+                }),
+                is_constructor: false,
+            })),
+            NonLocalKind::BunCallee(BunCalleeKind::RequireResolve) => Ok(Some(Type::Function {
+                shape_id: Some(BUN_REQUIRE_RESOLVE_ID),
+                return_type: Box::new(Type::Primitive),
+                is_constructor: false,
+            })),
             NonLocalKind::ModuleLocal { name, .. } => {
                 if is_hook_name(name) {
                     Ok(Some(self.get_custom_hook_type()))

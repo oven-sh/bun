@@ -50,6 +50,9 @@ pub const BUILT_IN_START_TRANSITION_ID: &str = "BuiltInStartTransition";
 pub const BUILT_IN_USE_EFFECT_EVENT_ID: &str = "BuiltInUseEffectEvent";
 pub const BUILT_IN_EFFECT_EVENT_ID: &str = "BuiltInEffectEventFunction";
 pub const REANIMATED_SHARED_VALUE_ID: &str = "ReanimatedSharedValueId";
+pub const BUN_MODULE_ID: &str = "BunModule";
+pub const BUN_REQUIRE_ID: &str = "BunRequire";
+pub const BUN_REQUIRE_RESOLVE_ID: &str = "BunRequireResolve";
 
 // =============================================================================
 // Core types

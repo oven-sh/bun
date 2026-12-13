@@ -349,6 +349,11 @@ pub(crate) fn validate_hooks_usage(
                     value_kinds.insert(lvalue_id, kind);
                 }
                 InstructionValue::CallExpression { callee, args, .. } => {
+                    let ty = &env.types[env.identifiers[lvalue_id.0 as usize].type_.0 as usize];
+                    // Not in upstream: a module that `require("x")` returned is a global, and a hook read off it is a hook.
+                    if crate::hir::is_bun_module_type(ty) {
+                        value_kinds.insert(lvalue_id, Kind::Global);
+                    }
                     let callee_kind = get_kind_for_place(callee, &value_kinds, &env.identifiers);
                     let is_hook_callee =
                         callee_kind == Kind::KnownHook || callee_kind == Kind::PotentialHook;

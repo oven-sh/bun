@@ -690,7 +690,7 @@ pub enum InstructionValue {
     CallExpression {
         callee: Place,
         args: HirVec<PlaceOrSpread>,
-        bun_kind: bun_ast::E::CallKind,
+        bun: BunCall,
         loc: Option<SourceLocation>,
     },
     MethodCall {
@@ -864,6 +864,9 @@ pub enum InstructionValue {
         loc: Option<SourceLocation>,
     },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<InstructionValue>() == 128);
 
 impl InstructionValue {
     pub fn loc(&self) -> Option<&SourceLocation> {
@@ -1405,11 +1408,62 @@ pub enum NonLocalKind {
     Global {
         name: StoreStr,
     },
-    /// A Bun-synthetic value expression the compiler treats as an opaque frozen
-    /// constant. The original `Expr` is carried whole so codegen emits it
-    /// unchanged and the bundler keeps any `import_record_index` / `Ref` /
-    /// variant tag it holds.
-    BunOpaque(bun_ast::Expr),
+    /// A node of Bun's parser that is a value. Codegen prints the node back, with the import record or `Ref` it holds.
+    BunOpaque(BunValue),
+    /// The callee of a `BunCall::Node` call. It gives the call a type and is never printed.
+    BunCallee(BunCalleeKind),
+}
+
+/// A node of Bun's parser that a read has no effect on: a pass can drop the read, move it or repeat it.
+#[derive(Clone, Copy)]
+pub struct BunValue(bun_ast::Expr);
+
+impl BunValue {
+    /// `None` for a node that is not on the list. A call is a `BunCall::Node`, never a value.
+    pub fn new(node: bun_ast::Expr) -> Option<Self> {
+        use bun_ast::E::Special;
+        use bun_ast::ExprData as Data;
+        let is_value = match node.data {
+            Data::ERequireCallTarget
+            | Data::ERequireResolveCallTarget
+            | Data::ERequireMain
+            | Data::EImportMetaMain(_)
+            | Data::ESpecial(Special::ModuleExports | Special::ResolvedSpecifierString(_)) => true,
+            // `unwrap_commonjs_to_esm` made it an import: it prints the namespace, not a call.
+            Data::ERequireString(require) => require.unwrapped_id.get().is_some(),
+            _ => false,
+        };
+        is_value.then_some(Self(node))
+    }
+
+    pub fn node(self) -> bun_ast::Expr {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BunCalleeKind {
+    Import,
+    Require,
+    RequireResolve,
+}
+
+/// How a `CallExpression` is printed.
+#[derive(Clone, Copy)]
+pub enum BunCall {
+    /// The callee is printed. The kind is how it was written, which decides `this`.
+    Callee(bun_ast::E::CallKind),
+    /// The parser made one node of the whole call. Codegen prints the node and not the callee, a `NonLocalKind::BunCallee`.
+    Node(bun_ast::Expr),
+}
+
+impl std::fmt::Debug for BunCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Callee(kind) => f.debug_tuple("Callee").field(kind).finish(),
+            Self::Node(node) => f.debug_tuple("Node").field(&node.data.tag()).finish(),
+        }
+    }
 }
 
 impl std::fmt::Debug for NonLocalKind {
@@ -1439,7 +1493,11 @@ impl std::fmt::Debug for NonLocalKind {
                 f.debug_struct("ModuleLocal").field("name", name).finish()
             }
             Self::Global { name } => f.debug_struct("Global").field("name", name).finish(),
-            Self::BunOpaque(e) => f.debug_tuple("BunOpaque").field(&e.data.tag()).finish(),
+            Self::BunOpaque(value) => f
+                .debug_tuple("BunOpaque")
+                .field(&value.node().data.tag())
+                .finish(),
+            Self::BunCallee(kind) => f.debug_tuple("BunCallee").field(kind).finish(),
         }
     }
 }
@@ -1453,20 +1511,22 @@ impl NonLocalBinding {
             | NonLocalKind::ImportNamespace { name, .. }
             | NonLocalKind::ModuleLocal { name, .. }
             | NonLocalKind::Global { name, .. } => name.slice(),
-            NonLocalKind::BunOpaque(e) => {
+            NonLocalKind::BunOpaque(value) => {
                 use bun_ast::expr::Tag;
-                match e.data.tag() {
+                match value.node().data.tag() {
                     Tag::ERequireString | Tag::ERequireCallTarget => b"require",
-                    Tag::ERequireResolveString | Tag::ERequireResolveCallTarget => {
-                        b"require.resolve"
-                    }
+                    Tag::ERequireResolveCallTarget => b"require.resolve",
                     Tag::ERequireMain => b"require.main",
                     Tag::EImportMetaMain => b"import.meta.main",
-                    Tag::EBranchBoolean => b"feature()",
                     Tag::ESpecial => b"module.exports",
                     _ => b"<bun-opaque>",
                 }
             }
+            NonLocalKind::BunCallee(kind) => match kind {
+                BunCalleeKind::Import => b"import",
+                BunCalleeKind::Require => b"require",
+                BunCalleeKind::RequireResolve => b"require.resolve",
+            },
         }
     }
 
@@ -1730,6 +1790,11 @@ pub fn is_use_ref_type(ty: &Type) -> bool {
 /// Returns true if the type is a ref or ref value.
 pub fn is_ref_or_ref_value(ty: &Type) -> bool {
     is_use_ref_type(ty) || is_ref_value_type(ty)
+}
+
+/// Returns true if the type is the result of a literal `require("x")`.
+pub fn is_bun_module_type(ty: &Type) -> bool {
+    matches!(ty, Type::Object { shape_id: Some(id) } if *id == object_shape::BUN_MODULE_ID)
 }
 
 /// Returns true if the type is a setState function (BuiltInSetState).

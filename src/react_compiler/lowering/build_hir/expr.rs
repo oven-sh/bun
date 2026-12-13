@@ -1,7 +1,8 @@
 //! Port of build_hir.rs lines 663–2303 and 6553–6713 — see mod.rs.
 
 use crate::diagnostics::{
-    CompilerDiagnostic, CompilerError, CompilerErrorDetail, ErrorCategory, JsString, cold_todo,
+    CompilerDiagnostic, CompilerError, CompilerErrorDetail, ErrorCategory, JsString,
+    cold_invariant, cold_todo,
 };
 use crate::hir::*;
 use bun_ast::expr::Data;
@@ -94,7 +95,7 @@ pub(crate) fn lower_expression(
                 Ok(InstructionValue::CallExpression {
                     callee,
                     args,
-                    bun_kind: call.kind,
+                    bun: BunCall::Callee(call.kind),
                     loc,
                 })
             }
@@ -259,16 +260,6 @@ pub(crate) fn lower_expression(
             Ok(unsupported_node("Super", loc))
         }
         Data::EImport(i) => {
-            let callee = lower_value_to_temporary(
-                builder,
-                InstructionValue::LoadGlobal {
-                    binding: NonLocalBinding {
-                        ref_: Ref::NONE,
-                        kind: NonLocalKind::BunOpaque(*expr),
-                    },
-                    loc,
-                },
-            )?;
             let mut args: HirVec<PlaceOrSpread> = AstAlloc::vec();
             args.push(PlaceOrSpread::Place(lower_expression_to_temporary(
                 builder, &i.expr,
@@ -278,12 +269,7 @@ pub(crate) fn lower_expression(
                     builder, &i.options,
                 )?));
             }
-            Ok(InstructionValue::CallExpression {
-                callee,
-                args,
-                bun_kind: E::CallKind::Plain,
-                loc,
-            })
+            lower_bun_node_call(builder, expr, BunCalleeKind::Import, args)
         }
         Data::EThis(_) => {
             builder.record_error(CompilerErrorDetail {
@@ -328,27 +314,23 @@ pub(crate) fn lower_expression(
             value: PrimitiveValue::Boolean(lit.value),
             loc,
         }),
+        Data::ERequireString(require) if require.unwrapped_id.get().is_none() => {
+            lower_bun_node_call(builder, expr, BunCalleeKind::Require, AstAlloc::vec())
+        }
+        Data::ERequireResolveString(_) => lower_bun_node_call(
+            builder,
+            expr,
+            BunCalleeKind::RequireResolve,
+            AstAlloc::vec(),
+        ),
         Data::ERequireCallTarget
         | Data::ERequireResolveCallTarget
         | Data::ERequireString(_)
-        | Data::ERequireResolveString(_)
         | Data::EImportMetaMain(_)
-        | Data::ERequireMain => Ok(InstructionValue::LoadGlobal {
-            binding: NonLocalBinding {
-                ref_: Ref::NONE,
-                kind: NonLocalKind::BunOpaque(*expr),
-            },
-            loc,
-        }),
+        | Data::ERequireMain => lower_bun_value(expr),
         Data::ESpecial(special) => match special {
             E::Special::ModuleExports | E::Special::ResolvedSpecifierString(_) => {
-                Ok(InstructionValue::LoadGlobal {
-                    binding: NonLocalBinding {
-                        ref_: Ref::NONE,
-                        kind: NonLocalKind::BunOpaque(*expr),
-                    },
-                    loc,
-                })
+                lower_bun_value(expr)
             }
             E::Special::HotEnabled
             | E::Special::HotDisabled
@@ -361,6 +343,50 @@ pub(crate) fn lower_expression(
         Data::ECommonjsExportIdentifier(_) => Err(todo_err("ECommonjsExportIdentifier", loc)),
         Data::ENameOfSymbol(_) => Err(todo_err("ENameOfSymbol", loc)),
     }
+}
+
+/// `import()`, `require("x")` and `require.resolve("x")`. The callee is loaded last, so that it stays in front of its call.
+fn lower_bun_node_call(
+    builder: &mut HirBuilder,
+    node: &Expr,
+    kind: BunCalleeKind,
+    args: HirVec<PlaceOrSpread>,
+) -> Result<InstructionValue, CompilerError> {
+    let loc = convert_loc(node.loc);
+    let callee = lower_value_to_temporary(
+        builder,
+        InstructionValue::LoadGlobal {
+            binding: NonLocalBinding {
+                ref_: Ref::NONE,
+                kind: NonLocalKind::BunCallee(kind),
+            },
+            loc,
+        },
+    )?;
+    Ok(InstructionValue::CallExpression {
+        callee,
+        args,
+        bun: BunCall::Node(*node),
+        loc,
+    })
+}
+
+fn lower_bun_value(node: &Expr) -> Result<InstructionValue, CompilerError> {
+    let loc = convert_loc(node.loc);
+    let Some(value) = BunValue::new(*node) else {
+        return Err(cold_invariant(
+            "Expected a node of Bun's parser that is a value",
+            None,
+            loc,
+        ));
+    };
+    Ok(InstructionValue::LoadGlobal {
+        binding: NonLocalBinding {
+            ref_: Ref::NONE,
+            kind: NonLocalKind::BunOpaque(value),
+        },
+        loc,
+    })
 }
 
 fn lower_identifier_reference(

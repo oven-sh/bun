@@ -82,11 +82,18 @@ pub(crate) fn infer_mutation_aliasing_effects(
     for ctx_place in &func.context {
         let value_id = ValueId(next_value_id);
         next_value_id += 1;
+        let ty = &env.types[env.identifiers[ctx_place.identifier.0 as usize].type_.0 as usize];
+        // Not in upstream: a module that `require("x")` returned is a global in the closure that captures it too.
+        let (kind, reason) = if crate::hir::is_bun_module_type(ty) {
+            (ValueKind::Global, ValueReason::Global)
+        } else {
+            (ValueKind::Context, ValueReason::Other)
+        };
         initial_state.initialize(
             value_id,
             AbstractValue {
-                kind: ValueKind::Context,
-                reason: hashset_of(ValueReason::Other),
+                kind,
+                reason: hashset_of(reason),
             },
         );
         initial_state.define(ctx_place.identifier, value_id);

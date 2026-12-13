@@ -184,7 +184,7 @@ impl<'s> Folder<'_, 's> {
     fn effects_of_casts_around(&self, mut written: ExprId) -> Effects {
         let mut effects = Effects::None;
         while let Some(operand) = self.hir.type_assertion_operand(written) {
-            if !self.hir.is_js && matches!(self.hir[written].kind, ExprKind::As { .. }) {
+            if !self.hir.is_js() && matches!(self.hir[written].kind, ExprKind::As { .. }) {
                 effects = Effects::TypeTest;
             }
             written = operand;

@@ -258,7 +258,7 @@ impl ProgramOrigins<'_, '_> {
         let Some(name) = name.and_then(|name| files.atoms.lookup(name)) else {
             return false;
         };
-        if !files.hir(container.file).is_js || !files.module(container.file).is_module() {
+        if !files.hir(container.file).is_js() || !files.module(container.file).is_module() {
             return false;
         }
         let module = files.file_symbol(container.file);
@@ -368,7 +368,7 @@ impl ProgramOrigins<'_, '_> {
             let is_named_by_configuration = (files.options.file_specs.iter())
                 .any(|(_, named)| is_same_path(named, module.file_name(), files.case_sensitivity));
             !is_named_by_configuration
-                && !module.is_lib
+                && !module.is_lib()
                 && !module.is_from_external_library
                 && !files.is_reached_from_code(file)
         })

@@ -143,14 +143,11 @@ pub(super) fn rest_element_type_node(hir: &hir::File, elem: &TupleElem) -> Optio
 
 /// `getTupleElementFlags`. Among unnamed elements, only those without `...` are optional.
 fn tuple_element_flags(hir: &hir::File, elem: &TupleElem) -> ElemFlags {
-    if elem.optional {
-        ElemFlags::OPTIONAL
-    } else if !elem.has_dots() {
-        ElemFlags::REQUIRED
-    } else if rest_element_type_node(hir, elem).is_some() {
-        ElemFlags::REST
-    } else {
-        ElemFlags::VARIADIC
+    match elem.form {
+        TupleElemForm::Optional | TupleElemForm::OptionalAfterDots => ElemFlags::OPTIONAL,
+        TupleElemForm::Required => ElemFlags::REQUIRED,
+        TupleElemForm::Rest if rest_element_type_node(hir, elem).is_some() => ElemFlags::REST,
+        TupleElemForm::Rest => ElemFlags::VARIADIC,
     }
 }
 

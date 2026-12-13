@@ -20,8 +20,6 @@ pub enum Value {
 }
 
 impl Value {
-    bun_core::enum_unwrap!(pub Value, Manifest => fn manifest / manifest_mut -> npm::PackageManifest);
-
     fn with_freshness(&mut self) -> Option<(&mut npm::PackageManifest, Freshness)> {
         match self {
             Value::Manifest(m) => Some((m, Freshness::Fresh)),

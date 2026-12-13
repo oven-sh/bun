@@ -1014,7 +1014,7 @@ impl Checker<'_, '_> {
             }
         }
         // `checkCallExpression`: the same for `require(path)` in JavaScript.
-        if hir.is_js && reports_computed_specifiers {
+        if hir.is_js() && reports_computed_specifiers {
             for &call in index.of(ExprTag::Call) {
                 let is_computed = crate::bind::require_argument(hir, call).is_some_and(is_computed);
                 if is_computed
@@ -1030,7 +1030,7 @@ impl Checker<'_, '_> {
         // `checkAliasSymbol` for the names that `const a = require("m")` declares, and
         // `resolveExternalModuleTypeByLiteral` for every other `require("m")`. JavaScript only. Both report at the
         // string.
-        if hir.is_js {
+        if hir.is_js() {
             let bound = self.bound(file);
             let is_identifier = |pat: PatId| matches!(hir[pat].kind, PatKind::Ident(_));
             for &call in index.of(ExprTag::Call) {
@@ -1448,7 +1448,7 @@ impl Checker<'_, '_> {
             2305
         } else if self.module_options(from).module >= crate::resolve::ModuleKind::Es2015 {
             2595
-        } else if self.hir(from).is_js {
+        } else if self.hir(from).is_js() {
             2597
         } else {
             2616
@@ -2411,7 +2411,7 @@ impl Checker<'_, '_> {
     #[cold]
     fn reports_identifier_of_later_file(&self, visited: FileId, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
-        hir.is_js
+        hir.is_js()
             && self.is_checked_no_later_than(visited, file)
             && self.unchecked_jsdoc_types(file).contain(hir[e].pos)
             && !self.was_discarded_by_earlier_file((file, hir[e].pos))
@@ -3468,7 +3468,7 @@ fn sort_key_of_first_declaration(files: &Files, sym: Sym) -> Option<(bool, u32, 
     let (file, decl) = files.decls_of(sym).first().copied()?;
     let pos = files.start_of_declaration(file, decl);
     Some((
-        !files.module(file).is_lib,
+        !files.module(file).is_lib(),
         files.index_in_program(file),
         pos,
     ))

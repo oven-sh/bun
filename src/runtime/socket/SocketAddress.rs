@@ -15,6 +15,7 @@ use bun_jsc::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{CommonString, JSGlobalObject, JSString, JSValue, JsError, JsResult, StringJsc};
 use bun_ptr::JsCell;
+use bun_uws::AddressFamily;
 
 pub(crate) struct SocketAddress {
     // NOTE: not C.sockaddr_storage b/c it's _huge_. we need >= 28 bytes for sockaddr_in6,
@@ -32,7 +33,7 @@ pub(crate) struct SocketAddress {
 }
 
 pub(crate) struct Options {
-    pub(crate) family: AF,
+    pub(crate) family: AddressFamily,
     /// When `None`, default is determined by address family.
     /// - `127.0.0.1` for IPv4
     /// - `::1` for IPv6
@@ -45,7 +46,7 @@ pub(crate) struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
-            family: AF::INET,
+            family: AddressFamily::Ipv4,
             address: None,
             port: 0,
             flowlabel: None,
@@ -73,11 +74,11 @@ impl Options {
             None
         };
 
-        let _family: AF = if let Some(fam) = obj.get(global, "family")? {
+        let _family: AddressFamily = if let Some(fam) = obj.get(global, "family")? {
             // "ipv4" or "ipv6", ignoring case
-            AF::from_js(global, fam)?
+            family_from_js(global, fam)?
         } else {
-            AF::INET
+            AddressFamily::Ipv4
         };
 
         // required. Validated by `validatePort`.
@@ -231,7 +232,7 @@ impl SocketAddress {
         let options = Options::from_js(global, options.to_js())?;
 
         // fast path for { family: 'ipv6' }
-        if options.family == AF::INET6
+        if options.family == AddressFamily::Ipv6
             && options.address.is_none()
             && options.flowlabel.is_none()
             && options.port == 0
@@ -259,7 +260,7 @@ impl SocketAddress {
             ));
         }
         let address_: BunString = BunString::from_js(address_js, global)?;
-        let family_: AF = AF::from_js(global, family_js)?;
+        let family_: AddressFamily = family_from_js(global, family_js)?;
         Self::init_js(
             global,
             Options {
@@ -281,14 +282,16 @@ impl SocketAddress {
                 drop(text);
                 (ip, if goes_on { BunString::DEAD } else { address })
             }
-            (None, AF::INET) => (Some(Ipv4Addr::LOCALHOST.into()), BunString::EMPTY),
-            (None, AF::INET6) => (Some(inet::IN6ADDR_ANY_INIT.into()), BunString::EMPTY),
+            (None, AddressFamily::Ipv4) => (Some(Ipv4Addr::LOCALHOST.into()), BunString::EMPTY),
+            (None, AddressFamily::Ipv6) => (Some(inet::IN6ADDR_ANY_INIT.into()), BunString::EMPTY),
         };
 
         let port = options.port.to_be();
         let addr = match (options.family, ip) {
-            (AF::INET, Some(IpAddr::V4(ip))) => sockaddr::v4(port, u32::from_ne_bytes(ip.octets())),
-            (AF::INET6, Some(IpAddr::V6(ip))) => {
+            (AddressFamily::Ipv4, Some(IpAddr::V4(ip))) => {
+                sockaddr::v4(port, u32::from_ne_bytes(ip.octets()))
+            }
+            (AddressFamily::Ipv6, Some(IpAddr::V6(ip))) => {
                 sockaddr::v6(port, ip.octets(), options.flowlabel.unwrap_or(0), 0)
             }
             _ => return Err(throw_invalid_address(global)),
@@ -383,7 +386,7 @@ impl SocketAddress {
             global,
             address.into_js(global)?,
             self.port(),
-            self.family() == AF::INET6,
+            self.family() == AddressFamily::Ipv6,
         ))
     }
 
@@ -397,7 +400,7 @@ impl SocketAddress {
         global_object: &JSGlobalObject,
         addr_: &[u8],
         port_: u16,
-        is_ipv6: bool,
+        family: AddressFamily,
     ) -> JsResult<JSValue> {
         debug_assert!(!addr_.is_empty());
 
@@ -405,7 +408,7 @@ impl SocketAddress {
             global_object,
             bun_string_jsc::create_utf8_for_js(global_object, addr_)?,
             port_,
-            is_ipv6,
+            family == AddressFamily::Ipv6,
         ))
     }
 }
@@ -429,8 +432,8 @@ impl SocketAddress {
         Ok(match addr_.tag() {
             bun_core::Tag::Dead => unreachable!(),
             bun_core::Tag::Empty => match self.family() {
-                AF::INET => global.common_strings().in4_loopback(),
-                AF::INET6 => global.common_strings().in6_any(),
+                AddressFamily::Ipv4 => global.common_strings().in4_loopback(),
+                AddressFamily::Ipv6 => global.common_strings().in6_any(),
             },
             _ => addr_.to_js(global)?,
         })
@@ -469,28 +472,29 @@ impl SocketAddress {
     /// use `"IPv4"` and `"IPv6"`. This is annoying.
     pub(crate) fn get_family<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a, JSString> {
         heap.common_string(match self.family() {
-            AF::INET => CommonString::Ipv4Lower,
-            AF::INET6 => CommonString::Ipv6Lower,
+            AddressFamily::Ipv4 => CommonString::Ipv4Lower,
+            AddressFamily::Ipv6 => CommonString::Ipv6Lower,
         })
     }
 
-    /// `sockaddr.addrfamily`
+    /// `sockaddr.addrfamily`, whose values differ across platforms.
     pub(crate) fn get_addrfamily(&self) -> u16 {
-        self.family() as u16
+        match self.family() {
+            AddressFamily::Ipv4 => inet::AF_INET as u16,
+            AddressFamily::Ipv6 => inet::AF_INET6 as u16,
+        }
     }
 
-    /// NOTE: this returns whatever address-family value the system uses,
-    /// which may differ across platforms.
-    pub(crate) fn family(&self) -> AF {
+    pub(crate) fn family(&self) -> AddressFamily {
         // NOTE: sockaddr_in and sockaddr_in6 have the same layout for family.
         // `sa_family_t` width varies (u8 on Darwin/the BSDs, u16 on Linux/
-        // Windows); widen to u16 and compare. `family` is always one of the
-        // AF discriminants we constructed.
+        // Windows); widen to u16 and compare. `family` is always `AF_INET`
+        // or `AF_INET6`.
         let raw = self._addr.family_raw() as u16;
         if raw == inet::AF_INET6 as u16 {
-            AF::INET6
+            AddressFamily::Ipv6
         } else {
-            AF::INET
+            AddressFamily::Ipv4
         }
     }
 
@@ -561,82 +565,61 @@ fn throw_invalid_address(global: &JSGlobalObject) -> JsError {
 
 // =============================================================================
 
-#[repr(u16)]
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum AF {
-    INET = inet::AF_INET as u16,
-    INET6 = inet::AF_INET6 as u16,
-}
+fn family_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AddressFamily> {
+    if value.is_string() {
+        let fam_str = BunString::from_js(value, global)?;
+        if fam_str.length() != 4 {
+            return Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("'ipv4' or 'ipv6'"),
+                value,
+            ));
+        }
 
-impl AF {
-    #[inline]
-    fn int(self) -> inet::sa_family_t {
-        self as inet::sa_family_t
-    }
-
-    fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<AF> {
-        if value.is_string() {
-            let fam_str = BunString::from_js(value, global)?;
-            if fam_str.length() != 4 {
-                return Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ));
+        if fam_str.is_8bit() {
+            let slice = fam_str.latin1();
+            if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv4") {
+                return Ok(AddressFamily::Ipv4);
             }
-
-            if fam_str.is_8bit() {
-                let slice = fam_str.latin1();
-                if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv4") {
-                    return Ok(AF::INET);
-                }
-                if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv6") {
-                    return Ok(AF::INET6);
-                }
-                Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ))
-            } else {
-                // not full ignore-case since that would require converting
-                // utf16 -> latin1 and the allocation isn't worth it.
-                if fam_str.eq_ascii(b"ipv4") || fam_str.eq_ascii(b"IPv4") {
-                    return Ok(AF::INET);
-                }
-                if fam_str.eq_ascii(b"ipv6") || fam_str.eq_ascii(b"IPv6") {
-                    return Ok(AF::INET6);
-                }
-                Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("'ipv4' or 'ipv6'"),
-                    value,
-                ))
+            if bun_core::strings::eql_case_insensitive_ascii_check_length(slice, b"ipv6") {
+                return Ok(AddressFamily::Ipv6);
             }
-        } else if value.is_uint32_as_any_int() {
-            match value.to_u32() {
-                v if v == AF::INET.int() as u32 => Ok(AF::INET),
-                v if v == AF::INET6.int() as u32 => Ok(AF::INET6),
-                _ => Err(global.throw_invalid_argument_property_value(
-                    b"options.family",
-                    Some("AF_INET or AF_INET6"),
-                    value,
-                )),
-            }
-        } else {
             Err(global.throw_invalid_argument_property_value(
                 b"options.family",
-                Some("a string or number"),
+                Some("'ipv4' or 'ipv6'"),
+                value,
+            ))
+        } else {
+            // not full ignore-case since that would require converting
+            // utf16 -> latin1 and the allocation isn't worth it.
+            if fam_str.eq_ascii(b"ipv4") || fam_str.eq_ascii(b"IPv4") {
+                return Ok(AddressFamily::Ipv4);
+            }
+            if fam_str.eq_ascii(b"ipv6") || fam_str.eq_ascii(b"IPv6") {
+                return Ok(AddressFamily::Ipv6);
+            }
+            Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("'ipv4' or 'ipv6'"),
                 value,
             ))
         }
-    }
-
-    pub(crate) fn upper(self) -> &'static str {
-        match self {
-            AF::INET => "IPv4",
-            AF::INET6 => "IPv6",
+    } else if value.is_uint32_as_any_int() {
+        match value.to_u32() {
+            v if v == inet::AF_INET as u32 => Ok(AddressFamily::Ipv4),
+            v if v == inet::AF_INET6 as u32 => Ok(AddressFamily::Ipv6),
+            _ => Err(global.throw_invalid_argument_property_value(
+                b"options.family",
+                Some("AF_INET or AF_INET6"),
+                value,
+            )),
         }
+    } else {
+        Err(global.throw_invalid_argument_property_value(
+            b"options.family",
+            Some("a string or number"),
+            value,
+        ))
     }
 }
 
@@ -751,10 +734,10 @@ impl sockaddr {
         None
     }
 
-    pub(crate) fn family(&self) -> AF {
+    pub(crate) fn family(&self) -> AddressFamily {
         match self.family_raw() {
-            v if v == inet::AF_INET as inet::sa_family_t => AF::INET,
-            v if v == inet::AF_INET6 as inet::sa_family_t => AF::INET6,
+            v if v == inet::AF_INET as inet::sa_family_t => AddressFamily::Ipv4,
+            v if v == inet::AF_INET6 as inet::sa_family_t => AddressFamily::Ipv6,
             _ => unreachable!(),
         }
     }

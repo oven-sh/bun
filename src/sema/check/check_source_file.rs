@@ -236,7 +236,7 @@ impl<'s> Checker<'_, 's> {
         self.check_names_resolved_on_demand(never_checked);
         if self.never_checked.borrow().len() != never_checked {
             // The check of an earlier file that refers to this one may still resolve what's left.
-            (self.task).wait_for_earlier_files(self.files().module(file).is_closed);
+            (self.task).wait_for_earlier_files(self.files().module(file).is_closed());
         }
     }
 
@@ -502,7 +502,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `checkConstructorDeclaredProperties`
     fn check_constructor_declared_properties(&mut self, file: FileId, class: ClassId) {
-        if !self.hir(file).is_js {
+        if !self.hir(file).is_js() {
             return;
         }
         let class_type = self.declared_type(self.class_sym(file, class));
@@ -788,7 +788,7 @@ impl<'s> Checker<'_, 's> {
 
     /// `shouldCheckErasableSyntax`
     fn should_check_erasable_syntax(&self, file: FileId) -> bool {
-        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js
+        self.module_options(file).erasable_syntax_only && !self.hir(file).is_js()
     }
 
     /// From `checkAssertion`, for `<T>operand`: reports 7059 in a `.mts` or `.cts` file, and 1294 from the `<` up to
@@ -1573,7 +1573,7 @@ impl<'s> Checker<'_, 's> {
             } => {}
             // `checkJSDocType`: `checkJSDocTypeIsInJsFile`
             TypeNodeKind::JSDoc { ty, .. } => {
-                if !hir.is_js {
+                if !hir.is_js() {
                     self.report_jsdoc_type(file, node, DiagnosticClass::TypeScriptGrammar);
                 }
                 self.check_type_node(file, ty);

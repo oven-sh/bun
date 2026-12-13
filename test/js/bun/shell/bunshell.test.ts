@@ -21,6 +21,7 @@ import {
   tmpdirSync,
 } from "harness";
 import { join, sep } from "path";
+import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -3019,7 +3020,7 @@ describe("subshell", () => {
     .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
     .stderr(() => {})
     .exitCode(0)
-    .env(bunEnv)
+    .env({ ...bunEnv, ...npmAtOneMoment() })
     .runAsTest("sharp");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");

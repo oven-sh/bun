@@ -54,12 +54,12 @@ pub(crate) fn html<'a>(
     options: Option<&MarkdownOptions>,
 ) -> JsResult<JSValue> {
     let options = parser_options!(options);
-    Ok(create(cx.global(), options, Format::Html, None))
+    Ok(create(cx.global(), options, Format::Html))
 }
 
 pub(crate) fn ansi<'a>(cx: &mut JsScope<'a>, theme: &AnsiTheme) -> JsResult<JSValue> {
     let format = Format::Ansi(md::ansi::AnsiStream::new(ansi_theme(theme)));
-    Ok(create(cx.global(), md::Options::TERMINAL, format, None))
+    Ok(create(cx.global(), md::Options::TERMINAL, format))
 }
 
 pub(crate) fn render<'a>(
@@ -70,7 +70,9 @@ pub(crate) fn render<'a>(
     let global = cx.global();
     let callbacks = Callbacks::new(callbacks).to_array(global)?;
     let options = parser_options!(options);
-    Ok(create(global, options, Format::Callbacks, Some(callbacks)))
+    let this_value = create(global, options, Format::Callbacks);
+    js_MarkdownStream::overrides_set_cached(this_value, global, callbacks);
+    Ok(this_value)
 }
 
 pub(crate) fn react<'a>(
@@ -82,12 +84,9 @@ pub(crate) fn react<'a>(
     let components = Components::new(components).to_array(global)?;
     let version = react_version(options);
     let options = parser_options!(options);
-    Ok(create(
-        global,
-        options,
-        Format::React { version },
-        Some(components),
-    ))
+    let this_value = create(global, options, Format::React { version });
+    js_MarkdownStream::overrides_set_cached(this_value, global, components);
+    Ok(this_value)
 }
 
 pub(crate) fn tokens<'a>(
@@ -95,16 +94,11 @@ pub(crate) fn tokens<'a>(
     options: Option<&MarkdownOptions>,
 ) -> JsResult<JSValue> {
     let options = token_options(options);
-    Ok(create(cx.global(), options, Format::Tokens, None))
+    Ok(create(cx.global(), options, Format::Tokens))
 }
 
-fn create(
-    global: &JSGlobalObject,
-    options: md::Options,
-    format: Format,
-    overrides: Option<JSValue>,
-) -> JSValue {
-    let this_value = MarkdownStream {
+fn create(global: &JSGlobalObject, options: md::Options, format: Format) -> JSValue {
+    MarkdownStream {
         returns_arrays: matches!(format, Format::React { .. } | Format::Tokens),
         status: Cell::new(Status::Open(Box::new(Document {
             stream: Stream::new(options),
@@ -115,11 +109,7 @@ fn create(
         size: AtomicUsize::new(size_of::<Document>()),
     }
     .into_js_wrapper(global)
-    .to_js();
-    if let Some(overrides) = overrides {
-        js_MarkdownStream::overrides_set_cached(this_value, global, overrides);
-    }
-    this_value
+    .to_js()
 }
 
 impl MarkdownStream {

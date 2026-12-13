@@ -138,11 +138,17 @@ pub fn parse(text: &[u8], options: Options) -> Result<Tokens, ParserError> {
     builder.finish()
 }
 
+/// Where the markers of the containers are on a line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Markers {
+    Ahead,
+    Behind,
+}
+
 #[derive(Clone, Copy)]
 struct Place {
     off: OFF,
-    /// The markers of the containers are still ahead.
-    is_line_start: bool,
+    markers: Markers,
     /// The columns of a tab before `off` that no marker has taken.
     tab_left: u32,
 }
@@ -151,7 +157,7 @@ impl Place {
     fn line_start(off: OFF) -> Place {
         Place {
             off,
-            is_line_start: true,
+            markers: Markers::Ahead,
             tab_left: 0,
         }
     }
@@ -159,7 +165,7 @@ impl Place {
     fn in_line(off: OFF) -> Place {
         Place {
             off,
-            is_line_start: false,
+            markers: Markers::Behind,
             tab_left: 0,
         }
     }
@@ -422,7 +428,9 @@ impl<'a> TokenBuilder<'a> {
             return Str::EMPTY;
         }
         if depth <= 1
-            || (!start.is_line_start && start.tab_left == 0 && self.line_end(start.off) >= end)
+            || (start.markers == Markers::Behind
+                && start.tab_left == 0
+                && self.line_end(start.off) >= end)
         {
             return Str {
                 from: From::Source,
@@ -433,12 +441,12 @@ impl<'a> TokenBuilder<'a> {
         let beg = self.pool.list.len();
         let Place {
             mut off,
-            mut is_line_start,
+            mut markers,
             tab_left,
         } = start;
         self.pool_spaces(tab_left);
         loop {
-            if is_line_start {
+            if markers == Markers::Ahead {
                 let left;
                 (off, left) = self.skip_markers(off, depth);
                 self.pool_spaces(left);
@@ -452,7 +460,7 @@ impl<'a> TokenBuilder<'a> {
                 break;
             }
             self.pool.write_byte(b'\n');
-            (off, is_line_start) = (self.next_line(line_end), true);
+            (off, markers) = (self.next_line(line_end), Markers::Ahead);
             if off >= end {
                 break;
             }

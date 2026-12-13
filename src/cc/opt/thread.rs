@@ -83,7 +83,7 @@ impl Sweep<'_> {
             d.c = self.translated(d.c, b, index, depth - 1)?;
         }
         Some(if d == *self.f.at(v) {
-            v
+            self.resolve(v)
         } else {
             self.f.remake(d)
         })

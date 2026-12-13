@@ -440,8 +440,6 @@ pub(crate) struct Link {
     /// By variable: the missing symbol.
     lacks: BTreeMap<u32, u32>,
     given_away: Vec<u32>,
-    /// By place in the code: the missing symbol.
-    diversions: BTreeMap<u32, u32>,
     /// Of those that have been called ahead of any definition.
     is_unknown_to_host: BTreeMap<u32, bool>,
     pub(crate) imports: UVec<[u32; 2]>,
@@ -1647,7 +1645,6 @@ impl Link {
         (self.lacks.get(&g).copied()).or_else(|| (is_firm && self.is_missing(g)).then_some(g))
     }
     fn divert_to_compiler(&mut self, from: u32, missing: u32) -> bool {
-        self.diversions.insert(from, missing);
         match self.target.arch {
             Arch::X64 => x64::divert_to_compiler(self, from, missing | IS_MISSING),
             Arch::Arm64 => arm64::divert_to_compiler(self, from, missing | IS_MISSING),
@@ -2129,19 +2126,8 @@ impl Tu {
         let Some(&handler) = l.stubbed.all().iter().find(is_there) else {
             return Ok(address.wrapping_sub(l.base) >= BYTES_OF_PROGRAM as u64);
         };
-        self.settle_if_found(handler)?;
-        let l = &mut self.g.link;
-        let it = l.syms[l.aliased(handler)];
-        let start = it.addr.wrapping_sub(l.base) as u32;
-        // It is there to be called, and no place from which to end the program.
-        if let Some((&at, &missing)) = l.diversions.range(start..).next()
-            && at - start < it.size
-            && it.fl & G_OPTIMIZED == 0
-        {
-            l.fail_for_want_of(missing);
-            self.check_linking()?;
-        }
-        if self.g.bodies[it.body].state & B_SERVES_HANDLER != 0 {
+        let state = self.g.bodies[l.syms[l.aliased(handler)].body].state;
+        if state & B_SERVES_HANDLER != 0 {
             return Ok(true);
         }
         let library = self.library().into_iter().filter(|&it| it != 0);

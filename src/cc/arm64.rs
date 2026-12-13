@@ -137,8 +137,8 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
 }
 /// There is no way back.
 pub(crate) fn divert_to_compiler(l: &mut Link, from: u32, number: u32) -> bool {
-    let at = l.bump(CODE, 20, 4);
-    let [page, add] = address_in(X16, at, l.first_call);
+    let detour = l.bump(CODE, 20, 4);
+    let [page, add] = address_in(X16, detour, l.first_call);
     let code = [
         page,
         add,
@@ -146,8 +146,8 @@ pub(crate) fn divert_to_compiler(l: &mut Link, from: u32, number: u32) -> bool {
         MOVK | 1 << 21 | number >> 16 << 5 | X17 as u32,
         rrr(BR_REG, 0, X16, 0),
     ];
-    write_code(l, at, &code);
-    let jump = aimed(B_IMM, from, at);
+    write_code(l, detour, &code);
+    let jump = aimed(B_IMM, from, detour);
     jump.inspect(|&it| write_code(l, from, &[it])).is_some()
 }
 pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {

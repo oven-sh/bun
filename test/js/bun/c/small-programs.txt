@@ -8229,3 +8229,28 @@ int main(void) { int v = f(); printf("%d %d\n", v, a); }
 int printf(const char *, ...); int abs(int); int atoi(const char *); volatile int v;
 int f(int i) { static int (*const t[])() = { abs, atoi }; static int (*const *all)() = t; return (i ? t[1] : all[0]) == (i ? (int (*)())atoi : (int (*)())abs); }
 int main(void) { int s = 0; for (int i = 0; i < 300000; i++) s += f(i & 1); printf("%d\n", s); }
+//// all: a load and a call leave the loop in which a branch is looked through
+//// 123
+#include <stdio.h>
+int flags[2];
+__attribute__((noinline)) int wanted(int n) { return n & 5; }
+__attribute__((noinline)) int sum(int rows, int columns, int ok, int bad) {
+  int all = 0, factor = 1;
+  for (int i = 0; i < rows; i++)
+    for (int j = 0; j < columns; j++) {
+      bad = bad || flags[1];
+      if (wanted(rows)) {
+        if (ok) ok = wanted(rows);
+        if (bad) continue;
+        if (ok) continue;
+        factor *= 3;
+      }
+      all += j;
+    }
+  return all * factor;
+}
+int main(void) {
+  int all = 0;
+  for (int turn = 0; turn < 64; turn++) flags[turn >> 5] = turn & 16, all += sum(1 + turn % 2, turn % 4, turn >> 2 & 1, turn >> 3 & 1);
+  printf("%d\n", all);
+}

@@ -2499,14 +2499,32 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     ["if (number) seen = &absent;", ""],
     ["if (number) seen = &absent;", "handle(0);"],
     ["static int *it = &absent; if (number) seen = it;", ""],
-  ])("an address that a handler misses is reported when it is set: %s %s", async (body, first) => {
+  ])("an address that a handler misses is reported when it gets there: %s %s", async (body, first) => {
     const source = `#include <signal.h>
       #include <stdio.h>
       extern int absent; int *volatile seen;
       __attribute__((noinline)) static void handle(int number) { ${body} }
-      int main(void) { ${first} puts("before"); fflush(stdout); signal(SIGUSR2, handle); puts("after"); }`;
+      int main(void) { ${first} signal(SIGUSR2, handle); puts("set"); raise(SIGUSR2); puts("handled"); }`;
     const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
-    expect(result).toMatchObject({ stdout: "before", stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+    expect(result).toMatchObject({ stdout: "set", stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+  });
+
+  test.skipIf(isWindows).each([
+    ["if (never) seen = &absent;", "signal(SIGUSR2, handle);"],
+    ["if (never) seen = &absent;", "signal(SIGUSR1, set); raise(SIGUSR1);"],
+    ["BARRIER; if (off()) seen = &absent;", "other(); signal(SIGUSR2, handle);"],
+    ["static int *it = &absent; if (off()) seen = it;", "other(); handle(0); signal(SIGUSR2, handle);"],
+  ])("and not if it never does: %s %s", async (body, first) => {
+    const source = `#include <signal.h>
+      #define BARRIER __asm__ volatile("" ::: "memory")
+      extern int absent; int *volatile seen; volatile int last; static int never;
+      static int off(void) { return 0; }
+      __attribute__((noinline)) static void handle(int number) { ${body} last = number; }
+      static void set(int unused) { signal(SIGUSR2, handle); }
+      static void other(void) { if (off()) seen = &absent; if (off()) handle(0); }
+      int main(void) { ${first} raise(SIGUSR2); return last == SIGUSR2 ? 5 : 6; }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
   test.skipIf(!isLinux)("a handler does not answer for what is compiled along with it", async () => {
@@ -2520,18 +2538,6 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       int main(void) { signal(SIGUSR2, handle); raise(SIGUSR2); return *seen; }`;
     const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
     expect(result).toMatchObject({ stderr: "", exitCode: 5 });
-  });
-
-  test.skipIf(isWindows)("nor for what lies behind its optimized code", async () => {
-    const source = `#include <signal.h>
-      #define TEN(it) it it it it it it it it it it
-      extern int absent; int *volatile seen;
-      __attribute__((noinline)) static void handle(int unused) { TEN(TEN(unused = unused * unused + 1;)) }
-      __attribute__((noinline)) static int late(int never) { if (never) seen = &absent; return 3; }
-      int main(void) { TEN(handle(0);) int result = late(0); signal(SIGUSR2, handle); return result; }`;
-    using dir = tempDir("c-optimized-handler", { "main.c": source + Buffer.alloc(1 << 20, "\n") });
-    const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" });
-    expect(result).toMatchObject({ stderr: "", exitCode: 3 });
   });
 
   test.skipIf(!isLinux)("a variable is shared with the library beside a missing thread-local one", async () => {
@@ -3803,12 +3809,17 @@ describe.skipIf(!isSupported).concurrent("bun build", () => {
       "bunfig.toml": `preload = ["./preload.js"]`,
       "preload.js": `console.log("preload")`,
     });
-    const stdoutOf = async (...flags: string[]) => {
-      await spawn([bunExe(), "build", "--compile", ...flags, "main.c", "--outfile=out"], String(dir));
-      return (await spawn([executable, "arg"], String(dir))).stdout;
+    const resultOf = async (...flags: string[]) => {
+      const built = await spawn([bunExe(), "build", "--compile", ...flags, "main.c", "--outfile=out"], String(dir));
+      expect(built).toMatchObject({ stderr: "", exitCode: 0 });
+      return await spawn([executable, "arg"], String(dir));
     };
-    expect(await stdoutOf()).toBe("2 arg");
-    expect(await stdoutOf(`--banner=console.log("banner")`)).toBe("preload\nbanner\n2 arg");
+    expect(await resultOf()).toMatchObject({ stdout: "2 arg", stderr: "", exitCode: 5 });
+    expect(await resultOf(`--banner=console.log("banner")`)).toMatchObject({
+      stdout: "preload\nbanner\n2 arg",
+      stderr: "",
+      exitCode: 5,
+    });
   });
 
   test.skipIf(isWindows)("--compile of a C program leaves the process as it is", async () => {

@@ -140,6 +140,11 @@ impl<'a> Types<'a> {
         self.lists[args.0 as usize].1
     }
 
+    /// The types that only filling in makes, in the order of their numbers.
+    pub fn own(&self) -> impl Iterator<Item = &TyKind> {
+        self.own.iter().map(|it| &it.0)
+    }
+
     pub fn params(&self, def: Def) -> &'a [Sym] {
         self.world.generics(def).map_or(&[], |it| &it.params)
     }
@@ -447,7 +452,7 @@ fn lends(path: &str) -> bool {
 }
 
 /// The types that a type names.
-pub(super) fn parts(kind: &TyKind) -> Vec<Ty> {
+pub(crate) fn parts(kind: &TyKind) -> Vec<Ty> {
     match kind {
         TyKind::Ref(_, it) | TyKind::Ptr(_, it) | TyKind::Array(it, _) | TyKind::Slice(it) => {
             vec![*it]
@@ -458,7 +463,7 @@ pub(super) fn parts(kind: &TyKind) -> Vec<Ty> {
     }
 }
 
-pub(super) fn tys_in(args: &[Arg]) -> Vec<Ty> {
+pub(crate) fn tys_in(args: &[Arg]) -> Vec<Ty> {
     let ty = |it: &Arg| match it {
         Arg::Ty(ty) => Some(*ty),
         _ => None,

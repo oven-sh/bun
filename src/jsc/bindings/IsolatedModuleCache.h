@@ -38,6 +38,9 @@ public:
     // the same path → not cacheable by path alone).
     static bool canUse(JSC::VM&, void* bunVM, const BunString* typeAttribute = nullptr);
 
+    // Also false if require.extensions has an entry for the file, which decides what require() makes of it.
+    static bool canUseForRequire(Zig::GlobalObject*, const WTF::String& key, const BunString* typeAttribute = nullptr);
+
     // Only tags whose provider holds transpiled JS, from the on-disk file at the
     // cache key or from a plugin's contents. Loader-specific outputs (File, JSON,
     // Object*, custom CJS extensions, Wasm, builtins) are excluded — they can be

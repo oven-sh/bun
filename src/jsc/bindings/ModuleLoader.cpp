@@ -806,7 +806,7 @@ static JSValue requireFromIsolatedModuleCache(Zig::GlobalObject* globalObject, J
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    if (!Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM(), typeAttribute))
+    if (!(pluginContents ? Bun::IsolatedModuleCache::canUse(vm, globalObject->bunVM(), typeAttribute) : Bun::IsolatedModuleCache::canUseForRequire(globalObject, key, typeAttribute)))
         return {};
     auto* cached = Bun::IsolatedModuleCache::lookup(vm, key, pluginContents);
     if (!cached)
@@ -1080,7 +1080,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
     }
 
     auto&& provider = Zig::SourceProvider::create(globalObject, res->result.value);
-    if (Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute))
+    if (pluginContents ? Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute) : Bun::IsolatedModuleCache::canUseForRequire(globalObject, specifierWtfString, typeAttribute))
         Bun::IsolatedModuleCache::insertIfAbsent(vm, specifierWtfString, provider.get(), pluginContents);
     // provideFetch() now drives the C++ loader pipeline (parse -> module record)
     // via internal microtasks. We're about to hand this entry to require(esm)'s

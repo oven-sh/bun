@@ -139,6 +139,59 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["a function", `module => (module.exports = "handler")`, "handler"],
+    ["the loader of .js", `require.extensions[".js"]`, "script"],
+    [
+      "a function that calls the loader of .js",
+      `(module, filename) => (require.extensions[".js"](module, filename), (module.exports += " and handler"))`,
+      "script and handler",
+    ],
+  ])("with --isolate, %s in require.extensions counts for its own file only", async (_, entry, expected) => {
+    const source = `module.exports = "script";`;
+    const file = (setup: string, expected: unknown) => `
+      const { test, expect } = require("bun:test");
+      ${setup}
+      test("loads", () => expect({ ...Object(require("./data.txt")) }).toEqual({ ...Object(${JSON.stringify(expected)}) }));
+    `;
+    using dir = tempDir("isolate-own-require-extension", {
+      "a.test.js": file(`require.extensions[".txt"] = ${entry};`, expected),
+      "b.test.js": file("", { default: source }),
+      "c.test.js": file(`require.extensions[".txt"] = ${entry};`, expected),
+      "data.txt": source,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a.test.js", "./b.test.js", "./c.test.js"],
+    );
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("with --isolate, what a preload puts in require.extensions runs in every file", async () => {
+    const file = `
+      const { test, expect } = require("bun:test");
+      test("loads", () => expect(require("./data.js")).toBe("script and handler"));
+    `;
+    using dir = tempDir("isolate-preload-require-extension", {
+      "preload.cjs": `
+        const load = require.extensions[".js"];
+        require.extensions[".js"] = (module, filename) => (load(module, filename), (module.exports += " and handler"));
+      `,
+      "a.test.js": file,
+      "b.test.js": file,
+      "data.js": `module.exports = "script";`,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate", "--preload", "./preload.cjs"],
+      ["./a.test.js", "./b.test.js"],
+    );
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
     using dir = tempDir("isolate-tls-defaults", {
       "ca.pem": tls.cert,

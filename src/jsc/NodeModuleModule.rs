@@ -213,6 +213,16 @@ pub fn find_longest_registered_extension<'a>(
 }
 
 #[unsafe(no_mangle)]
+extern "C" fn NodeModuleModule__hasRequireExtensionFor(
+    global: &JSGlobalObject,
+    filename: &BunString,
+) -> bool {
+    let vm = global.bun_vm();
+    vm.commonjs_custom_extensions.get().len() > 0
+        && find_longest_registered_extension(vm, filename.to_utf8().slice()).is_some()
+}
+
+#[unsafe(no_mangle)]
 extern "C" fn NodeModuleModule__onRequireExtensionModify(
     global: &JSGlobalObject,
     str: &BunString,

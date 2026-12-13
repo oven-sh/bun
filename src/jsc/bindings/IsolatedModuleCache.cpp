@@ -25,6 +25,16 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
     return true;
 }
 
+extern "C" bool NodeModuleModule__hasRequireExtensionFor(JSC::JSGlobalObject*, const BunString* filename);
+
+bool IsolatedModuleCache::canUseForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute)
+{
+    if (!canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
+        return false;
+    BunString borrowedKey = Bun::toString(key);
+    return !NodeModuleModule__hasRequireExtensionFor(globalObject, &borrowedKey);
+}
+
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
 extern "C" bool Bun__VM__hasGlobalsOfVitest(void* bunVM);
 

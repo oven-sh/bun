@@ -29,7 +29,7 @@
 
 use crate::document::{Document, Loc, Node, OutOfRange};
 use bun_format::markdown::ast::Kind;
-use bun_lint::context::Cx;
+use bun_lint::context::{Cx, ErrorClass};
 use bun_lint::rule::{Message, Rule, When};
 use bun_lint::span::{Position, Span};
 
@@ -335,7 +335,7 @@ impl<'c, 'a, R: Listens + Rule> Calls<'c, 'a> for Walked<'c, 'a, R> {
     }
 
     fn throw(&self, at: Span, message: String) {
-        self.cx.throw(at, "RangeError", message);
+        self.cx.throw(at, ErrorClass::RangeError, message);
     }
 }
 

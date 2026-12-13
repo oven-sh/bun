@@ -5,7 +5,7 @@ use core::ffi::{c_char, c_int, c_long, c_void};
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use std::io::Write as _;
-use std::sync::{Once, OnceLock};
+use std::sync::OnceLock;
 
 use bstr::BStr;
 
@@ -457,7 +457,7 @@ static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR: OnceLock<bun_core::ZBox> = OnceLock::n
 #[cfg(any(target_os = "linux", target_os = "android"))]
 static CACHED_DEFAULT_SYSTEM_LIBRARY_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
-static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR_ONCE: Once = Once::new();
+static CACHED_DEFAULT_SYSTEM_INCLUDE_DIR_ONCE: std::sync::Once = std::sync::Once::new();
 
 impl CompileC {
     /// # Safety
@@ -654,14 +654,8 @@ impl CompileC {
             }
         };
 
-        if let Some(compiler_rt_dir) = CompilerRT::dir() {
-            if state.add_sys_include_path(compiler_rt_dir).is_err() {
-                bun_output::scoped_log!(TCC, "TinyCC failed to add sysinclude path");
-            }
-        }
-
-        if let Some(node_dir) = CompilerRT::node_dir() {
-            if state.add_sys_include_path(node_dir).is_err() {
+        for dir in CompilerRT::include_dirs().into_iter().flatten() {
+            if state.add_sys_include_path(dir.as_zstr()).is_err() {
                 bun_output::scoped_log!(TCC, "TinyCC failed to add sysinclude path");
             }
         }
@@ -2311,10 +2305,8 @@ use super::abi_type::ABIType;
 
 struct CompilerRT;
 
-// Process-lifetime singleton — PORTING.md §Forbidden: use OnceLock, never
-// `static mut` + leak.
-static COMPILER_RT_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
-static COMPILER_RT_NODE_DIR: OnceLock<bun_core::ZBox> = OnceLock::new();
+/// Where `CompilerRtSources::SOURCES` and `CompilerRtSources::NODE_HEADERS` were staged.
+type CompilerRtDirs = [ZBox; 2];
 
 struct CompilerRtSources;
 impl CompilerRtSources {
@@ -2342,41 +2334,33 @@ impl CompilerRtSources {
     ];
 }
 
-static CREATE_COMPILER_RT_DIR_ONCE: Once = Once::new();
-
 impl CompilerRT {
-    fn create_compiler_rt_dir() {
+    fn create_compiler_rt_dir() -> Option<CompilerRtDirs> {
         let mut path =
             bun_paths::Path::resolve_as_os(bun_core::top_level_dir(), Fs::RealFS::tmpdir_path());
-        let Ok(tmpdir) = bun_sys::Dir::open(&path) else {
-            return;
-        };
+        let tmpdir = bun_sys::Dir::open(&path).ok()?;
 
         // Prefer the reusable per-user directory; if it cannot be safely
         // populated, fall back to a freshly created, randomly named one.
         #[cfg(unix)]
         if let Some((bun_cc, name)) = Self::open_owned_compiler_rt_dir(&tmpdir)
-            && Self::populate_compiler_rt_dir(&bun_cc, &path.push_scoped(&name))
+            && let Ok(dirs) = Self::populate_compiler_rt_dir(&bun_cc, &path.push_scoped(&name))
         {
-            return;
+            return Some(dirs);
         }
         for _ in 0..8 {
-            let Some(name) = Self::fresh_compiler_rt_dir_name() else {
-                return;
-            };
+            let name = Self::fresh_compiler_rt_dir_name()?;
             match bun_sys::mkdirat(tmpdir.fd(), name.as_zstr(), 0o700) {
                 Ok(()) => {}
                 Err(err) if err.get_errno() == bun_sys::E::EEXIST => continue,
-                Err(_) => return,
+                Err(_) => return None,
             }
             let dir_flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NOFOLLOW;
-            let Ok(dir) = tmpdir.open_at_with(name.as_bytes(), dir_flags) else {
-                return;
-            };
+            let dir = tmpdir.open_at_with(name.as_bytes(), dir_flags).ok()?;
             path.push(name.as_bytes());
-            let _ = Self::populate_compiler_rt_dir(&dir, &path);
-            return;
+            return Self::populate_compiler_rt_dir(&dir, &path).ok();
         }
+        None
     }
 
     /// Random name for a freshly created header directory. The Windows shape
@@ -2404,36 +2388,36 @@ impl CompilerRT {
         }
     }
 
-    /// Stage every header into `bun_cc` and publish its path; returns false
-    /// (leaving nothing published) if any entry could not be written -- e.g.
-    /// a pre-planted symlinked entry refused by the no-follow write.
-    fn populate_compiler_rt_dir(bun_cc: &bun_sys::Dir, path: &ZStr) -> bool {
+    /// Stage every header into `bun_cc`; fails if any entry could not be written --
+    /// e.g. a pre-planted symlinked entry refused by the no-follow write.
+    fn populate_compiler_rt_dir(
+        bun_cc: &bun_sys::Dir,
+        path: &ZStr,
+    ) -> bun_sys::Result<CompilerRtDirs> {
         for (name, source) in CompilerRtSources::SOURCES {
-            if !Self::write_compiler_rt_file(bun_cc, name.as_bytes(), source) {
-                return false;
-            }
+            Self::write_compiler_rt_file(bun_cc, name.as_bytes(), source)?;
         }
-        let Ok(node_dir) = bun_cc.make_open_path(b"node", bun_sys::OpenDirOptions::default())
-        else {
-            return false;
-        };
+        let node_dir = bun_cc.make_open_path(b"node", bun_sys::OpenDirOptions::default())?;
         for (name, source) in CompilerRtSources::NODE_HEADERS {
-            if !Self::write_compiler_rt_file(&node_dir, name.as_bytes(), source) {
-                return false;
-            }
+            Self::write_compiler_rt_file(&node_dir, name.as_bytes(), source)?;
         }
 
-        let _ = COMPILER_RT_DIR.set(path.to_zbox());
-        let _ = COMPILER_RT_NODE_DIR.set(bun_paths::Path::from_parts(&[path, b"node"]).to_zbox());
-        true
+        Ok([
+            path.to_zbox(),
+            bun_paths::Path::from_parts(&[path, b"node"]).to_zbox(),
+        ])
     }
 
     /// Write one staged header without following a pre-planted symlinked
     /// entry inside the header directory.
-    fn write_compiler_rt_file(dir: &bun_sys::Dir, name: &[u8], source: &[u8]) -> bool {
+    fn write_compiler_rt_file(
+        dir: &bun_sys::Dir,
+        name: &[u8],
+        source: &[u8],
+    ) -> bun_sys::Result<()> {
         #[cfg(unix)]
         {
-            let Ok(file) = dir.open_file(
+            let file = dir.open_file(
                 name,
                 bun_sys::O::WRONLY
                     | bun_sys::O::CREAT
@@ -2441,15 +2425,13 @@ impl CompilerRT {
                     | bun_sys::O::CLOEXEC
                     | bun_sys::O::NOFOLLOW,
                 0o644,
-            ) else {
-                return false;
-            };
-            file.write_all(source).is_ok()
+            )?;
+            file.write_all(source)
         }
         #[cfg(windows)]
         {
             let name_z = ZBox::from_bytes(name);
-            bun_sys::File::write_file(dir.fd(), name_z.as_zstr(), source).is_ok()
+            bun_sys::File::write_file(dir.fd(), name_z.as_zstr(), source)
         }
     }
 
@@ -2483,20 +2465,9 @@ impl CompilerRT {
         Some((dir, dir_name))
     }
 
-    pub(crate) fn dir() -> Option<&'static ZStr> {
-        CREATE_COMPILER_RT_DIR_ONCE.call_once(Self::create_compiler_rt_dir);
-        COMPILER_RT_DIR
-            .get()
-            .map(|b| b.as_zstr())
-            .filter(|d| !d.is_empty())
-    }
-
-    pub(crate) fn node_dir() -> Option<&'static ZStr> {
-        CREATE_COMPILER_RT_DIR_ONCE.call_once(Self::create_compiler_rt_dir);
-        COMPILER_RT_NODE_DIR
-            .get()
-            .map(|b| b.as_zstr())
-            .filter(|d| !d.is_empty())
+    fn include_dirs() -> Option<&'static CompilerRtDirs> {
+        static DIRS: OnceLock<Option<CompilerRtDirs>> = OnceLock::new();
+        DIRS.get_or_init(Self::create_compiler_rt_dir).as_ref()
     }
 
     #[inline(never)]

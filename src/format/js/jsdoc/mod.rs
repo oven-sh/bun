@@ -66,33 +66,15 @@ fn format<'a>(
         .filter(|doc| !doc.is_all_asterisks())?;
     let before = f.source_text().text_for(&Span::before(0, comment.span()));
     let tab_width = f.options().indent_width.value() as usize;
-    let space = before
+    let indent: usize = before
         .iter()
         .rev()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'));
-    let in_source: usize = space
-        .clone()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
         .map(|&byte| if byte == b'\t' { tab_width } else { 1 })
         .sum();
-    let is_on_own_line = matches!(
-        before.iter().rev().nth(space.count()),
-        None | Some(b'\n' | b'\r')
-    );
-    let format = |indent: usize| {
-        let width = (f.options().line_width.value() as usize).saturating_sub(indent);
-        format_jsdoc_comment(doc, f.file(), options, f.options(), width, stack)
-    };
-    // oxfmt always measures the indentation in the source, so a file that's indented differently from what it prints
-    // gets its comments wrapped once more the next time.
-    let printed = f.indentation().map_or(in_source, |it| it as usize);
-    let formatted = match is_on_own_line {
-        true => format(printed),
-        false => match format(in_source) {
-            // It gets its own line now.
-            Some(FormattedJsdoc::MultiLine(_)) => format(printed),
-            formatted => formatted,
-        },
-    };
+    let available_width = (f.options().line_width.value() as usize).saturating_sub(indent);
+    let formatted =
+        format_jsdoc_comment(doc, f.file(), options, f.options(), available_width, stack);
     // Removing an escape or a space could produce a `*/`, which would end the comment early.
     formatted.filter(|formatted| match formatted {
         FormattedJsdoc::SingleLine(text) | FormattedJsdoc::MultiLine(text) => {

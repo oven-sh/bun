@@ -659,24 +659,6 @@ function f() {}
 `,
     ],
     [
-      "the width doesn't depend on the indentation in the source",
-      `class A {
-        /**
-         * One two three four five six seven eight nine ten eleven twelve thirteen fourteen.
-         */
-        b() {}
-}
-`,
-      `class A {
-  /**
-   * One two three four five six seven eight nine ten eleven twelve thirteen
-   * fourteen.
-   */
-  b() {}
-}
-`,
-    ],
-    [
       "a type after `return` that gets several lines doesn't end the statement",
       `function f(a) {
   return /** @type {Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | Bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb | Ccccccccc} */ (a);
@@ -704,25 +686,6 @@ function f() {}
   /** One two three four five six seven eight nine ten eleven twelve thirteen fou */
   a: 1,
 };
-`,
-    ],
-    [
-      "a comment in an arrow function that's indented is as wide as that leaves",
-      `const a = ({ b }) => (c) => (d) => {
-  /** One two three four five six seven eight nine ten eleven twelve thirteen x. */
-  e();
-};
-`,
-      `const a =
-  ({ b }) =>
-  (c) =>
-  (d) => {
-    /**
-     * One two three four five six seven eight nine ten eleven twelve thirteen
-     * x.
-     */
-    e();
-  };
 `,
     ],
     [

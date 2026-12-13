@@ -87,8 +87,8 @@ pub trait QueryCondition<'bump>: Sized + ToCss {
     fn feature_to_css(f: &Self::Feature, dest: &mut Printer) -> core::result::Result<(), PrintErr>;
 
     /// Serialize a variant that isn't `Feature`/`Not`/`Operation`
-    /// (e.g. `ContainerCondition::Style`). Implementors with no extra
-    /// variants leave the default.
+    /// (e.g. `ContainerCondition::Style`). Implementors that pass no such
+    /// variant to `condition_to_css` leave the default.
     fn extra_to_css(&self, _dest: &mut Printer) -> core::result::Result<(), PrintErr> {
         unreachable!("QueryCondition: no extra variants")
     }
@@ -753,7 +753,10 @@ fn operation_to_css<'bump, C: QueryCondition<'bump>>(
 
 impl ToCss for MediaCondition<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        self.condition_to_css(dest)
+        match self {
+            Self::Unknown(raw) => dest.write_bytes(raw),
+            Self::Feature(_) | Self::Not(_) | Self::Operation { .. } => self.condition_to_css(dest),
+        }
     }
 }
 
@@ -789,12 +792,6 @@ impl<'bump> QueryCondition<'bump> for MediaCondition<'bump> {
         f.to_css(dest)
     }
     const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(MediaCondition::Unknown);
-    fn extra_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        let Self::Unknown(raw) = self else {
-            unreachable!()
-        };
-        dest.write_bytes(raw)
-    }
 
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         let feature = MediaFeature::parse(input)?;

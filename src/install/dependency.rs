@@ -1,5 +1,6 @@
 use core::cmp::Ordering;
 
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_semver as Semver;
 use bun_semver::{SlicedString, String};
@@ -288,21 +289,15 @@ pub struct Context<'a> {
 
 pub(crate) fn to_dependency(this: External, ctx: &mut Context<'_>) -> Dependency {
     let name = String {
-        bytes: this[0..8].try_into().expect("infallible: size matches"),
+        bytes: bytes_at(&this, 0),
     };
     // SAFETY: same-size POD bitcast
-    let name_hash: u64 =
-        u64::from_ne_bytes(this[8..16].try_into().expect("infallible: size matches"));
+    let name_hash: u64 = u64::from_ne_bytes(bytes_at(&this, 8));
     Dependency {
         name,
         name_hash,
         behavior: Behavior::from_bits_retain(this[16]),
-        version: Version::to_version(
-            name,
-            name_hash,
-            this[17..SIZE].try_into().expect("infallible: size matches"),
-            ctx,
-        ),
+        version: Version::to_version(name, name_hash, bytes_at(&this, 17), ctx),
     }
 }
 
@@ -676,19 +671,18 @@ impl VersionExt for Version {
         bytes: VersionExternal,
         ctx: &mut Context<'_>,
     ) -> Version {
-        let slice = String {
-            bytes: bytes[1..9].try_into().expect("infallible: size matches"),
-        };
+        let [tag, literal @ ..] = bytes;
+        let slice = String { bytes: literal };
         if !slice.is_inline() {
             let ptr = slice.ptr();
             if (ptr.off as usize).saturating_add(ptr.len as usize) > ctx.buffer.len() {
                 return Version::default();
             }
         }
-        // bytes[0] was written by `to_external` from a valid `Tag`; decode by
+        // `tag` was written by `to_external` from a valid `Tag`; decode by
         // exhaustive match so a corrupt lockfile byte degrades to an
         // uninitialized version (and a logged error) instead of aborting.
-        let tag: Tag = match bytes[0] {
+        let tag: Tag = match tag {
             0 => Tag::Uninitialized,
             1 => Tag::Npm,
             2 => Tag::DistTag,

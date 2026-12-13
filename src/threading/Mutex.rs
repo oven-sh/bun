@@ -67,11 +67,11 @@ impl Mutex {
 
     /// Debug-only check that the calling thread already holds this mutex.
     /// Intended for `debug_assert!`-ing a "caller must hold the lock" contract
-    /// (e.g. the resolver's `entries_mutex`). In release builds the locking-thread
+    /// (e.g. the resolver's `entries`). In release builds the locking-thread
     /// id is not tracked, so this just returns `true` to make the assert a
     /// no-op there.
     #[inline]
-    pub fn is_held_by_current_thread(&self) -> bool {
+    pub(crate) fn is_held_by_current_thread(&self) -> bool {
         #[cfg(debug_assertions)]
         {
             self.impl_.locking_thread.load(Ordering::Relaxed) == current_thread_id()

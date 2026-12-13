@@ -4,7 +4,6 @@
 //! in `bun_runtime` consumes these via `bun_shell_parser::*`.
 
 use core::fmt;
-use std::io::Write as _;
 
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVecExt as _;
@@ -2861,9 +2860,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             self.strpool.push(u8::try_from(char).expect("int cast"));
             self.j += 1;
         } else {
-            if char <= 0x7F {
-                // guarded by char <= 0x7F
-                self.strpool.push(u8::try_from(char).expect("int cast"));
+            if let Ok(ascii @ ..=0x7F) = u8::try_from(char) {
+                self.strpool.push(ascii);
                 self.j += 1;
                 return Ok(());
             } else {
@@ -3246,16 +3244,13 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                 match bytes[i] {
                     b'0'..=b'9' => {
                         if digit_buf_count as usize >= digit_buf.len() {
-                            let mut error_buf = Vec::new();
-                            write!(
-                                &mut error_buf,
+                            let error_buf = format!(
                                 "Invalid {} (number too high):  {}{}",
                                 name,
                                 bstr::BStr::new(&digit_buf[..digit_buf_count as usize]),
                                 bytes[i] as char
-                            )
-                            .unwrap();
-                            self.add_error(&error_buf);
+                            );
+                            self.add_error(error_buf.as_bytes());
                             return None;
                         }
                         digit_buf[digit_buf_count as usize] = bytes[i];
@@ -3267,17 +3262,14 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             }
 
             if digit_buf_count == 0 {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (no idx)", name).expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (no idx)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
 
             if i >= bytes.len() || bytes[i] != LEX_JS_REF_TERMINATOR {
-                let mut e = Vec::new();
-                write!(&mut e, "Invalid {} (unterminated)", name)
-                    .expect("infallible: in-memory write");
-                self.add_error(&e);
+                let e = format!("Invalid {} (unterminated)", name);
+                self.add_error(e.as_bytes());
                 return None;
             }
             i += 1;
@@ -3286,9 +3278,8 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
             {
                 Ok(n) => n,
                 Err(_) => {
-                    let mut e = Vec::new();
-                    write!(&mut e, "Invalid {} ref ", name).expect("infallible: in-memory write");
-                    self.add_error(&e);
+                    let e = format!("Invalid {} ref ", name);
+                    self.add_error(e.as_bytes());
                     return None;
                 }
             };

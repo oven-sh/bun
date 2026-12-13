@@ -1,6 +1,7 @@
 //! Starting bundles: choosing entry points, the bundle queue, and plugin loading.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 use bun_ptr::detach_lifetime_mut;
 
 impl DevServer {
@@ -461,8 +462,7 @@ impl DevServer {
         }
 
         self.start_async_bundle(batch.entry_points, true, Instant::now())
-            // bun.handleOom(err) — Rust aborts on OOM by default
-            .expect("OOM");
+            .unwrap_or_oom();
     }
 
     pub(super) fn start_next_bundle_if_present(&mut self) {
@@ -520,7 +520,7 @@ impl DevServer {
 
             if !entry_points.set.is_empty() {
                 self.start_async_bundle(entry_points, is_reload, timer)
-                    .expect("oom");
+                    .unwrap_or_oom();
             }
 
             self.next_bundle.route_queue.clear_retaining_capacity();

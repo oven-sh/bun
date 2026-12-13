@@ -525,7 +525,7 @@ enum FileMode {
 
 impl FileMode {
     fn to_bun_mode(self) -> sys::Mode {
-        sys::Mode::try_from(self as u32).expect("int cast")
+        self as u32
     }
 
     fn from_u32(mode: u32) -> Option<FileMode> {

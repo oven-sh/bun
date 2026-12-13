@@ -500,7 +500,7 @@ pub(crate) mod help_command {
     #[inline(never)]
     pub(crate) fn print_with_reason(reason: Reason, show_all_flags: bool) {
         let mut rand = bun_core::rand::DefaultPrng::init(
-            u64::try_from(bun_core::time::milli_timestamp().max(0)).expect("int cast"),
+            bun_core::time::milli_timestamp().max(0).unsigned_abs(),
         );
         // xoshiro256++ next_u64() % len is close
         // enough for filler-word selection (no rejection sampling needed here).

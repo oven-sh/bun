@@ -39,7 +39,7 @@ impl<'tcx> Recorder<'tcx> {
     /// `promoted` has the value of each of the body's borrowed constants.
     pub(super) fn constant(&mut self, c: &ConstOperand<'tcx>, promoted: &[Value]) -> ir::Const {
         let (tcx, ty) = (self.tcx, c.const_.ty());
-        let mut item = None;
+        let (mut item, mut args) = (None, Box::default());
         let value = match c.const_ {
             mir::Const::Val(..) if ty.is_bool() && self.is_build_option(c.span) => Value::Unknown,
             mir::Const::Val(value, _) => self.value(value, ty, 0),
@@ -52,6 +52,7 @@ impl<'tcx> Recorder<'tcx> {
                 Some(index) => (promoted.get(index.as_usize()).cloned()).unwrap_or(Value::Unknown),
                 None => {
                     item = Some(self.def(named.def));
+                    args = self.args(named.args);
                     let env = TypingEnv::fully_monomorphized();
                     let is_sound = match self.always_compiled {
                         true => !named.args.has_non_region_param(),
@@ -70,6 +71,7 @@ impl<'tcx> Recorder<'tcx> {
         ir::Const {
             ty: self.ty(ty),
             item,
+            args,
             value,
         }
     }
@@ -136,6 +138,35 @@ impl<'tcx> Recorder<'tcx> {
         };
         self.build_options.insert(item, follows);
         follows
+    }
+
+    /// The compiler keeps no MIR for a constant that is only a literal.
+    pub(super) fn literal_body(&mut self, value: ConstValue, ty: Ty<'tcx>) -> ir::Body {
+        let ty = self.tcx.erase_and_anonymize_regions(ty);
+        let literal = ir::Const {
+            ty: self.ty(ty),
+            item: None,
+            args: Box::default(),
+            value: self.value(value, ty, 0),
+        };
+        let (ty, span) = (literal.ty, ir::Span::default());
+        let value = ir::Rvalue::Use(ir::Operand::Const(Box::new(literal)));
+        let kind = ir::StmtKind::Assign(ir::Place::local(ir::RETURN), value);
+        ir::Body {
+            arg_count: 0,
+            locals: Box::new([ir::LocalDecl {
+                ty,
+                name: None,
+                span,
+            }]),
+            captures: Box::default(),
+            blocks: Box::new([ir::BlockData {
+                stmts: Box::new([ir::Stmt { span, kind }]),
+                term: ir::Term::Return,
+                span,
+            }]),
+            promoted: Box::default(),
+        }
     }
 
     fn size_of(&self, ty: Ty<'tcx>) -> Option<Size> {
@@ -283,6 +314,20 @@ impl<'tcx> Recorder<'tcx> {
         }
     }
 
+    /// The value, if it says all that the constant does about the functions in it.
+    fn whole_value(&mut self, c: &ConstOperand<'tcx>) -> Option<Value> {
+        let constant = self.constant(c, &[]);
+        let mut is_whole = match &self.unit.tys[constant.ty.0 as usize].kind {
+            ir::TyKind::FnDef(_, args) => args.is_empty(),
+            _ => true,
+        };
+        if constant.item.is_some() {
+            (constant.value)
+                .walk(&mut |it| is_whole &= !matches!(it, Value::Unknown | Value::Fn(_)));
+        }
+        is_whole.then_some(constant.value)
+    }
+
     /// The value of a borrowed constant that is only literals and constructors.
     pub(super) fn fold_promoted(&mut self, body: &Body<'tcx>) -> Option<Value> {
         let mut values: FxHashMap<mir::Local, Value> = FxHashMap::default();
@@ -294,7 +339,7 @@ impl<'tcx> Recorder<'tcx> {
                     continue;
                 };
                 let operand = |this: &mut Self, it: &mir::Operand<'tcx>| match it {
-                    mir::Operand::Constant(c) => Some(this.constant(c, &[]).value),
+                    mir::Operand::Constant(c) => this.whole_value(c),
                     _ => values.get(&it.place()?.as_local()?).cloned(),
                 };
                 let value = match &assign.1 {

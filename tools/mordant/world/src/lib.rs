@@ -9,6 +9,10 @@
         reason = "an analysis picks the few shapes of code that it knows"
     )
 )]
+#![cfg_attr(
+    mordant,
+    allow(unused_pub, reason = "the lints that use the call graph come later")
+)]
 
 mod body;
 mod bools;
@@ -17,8 +21,10 @@ mod codec;
 pub mod flow;
 pub mod ir;
 mod lints;
+mod may_call;
 mod patterns;
 pub mod print;
+pub mod reentry;
 mod states;
 mod types;
 pub mod unit;
@@ -92,6 +98,7 @@ pub fn judge(
     let mut passes = lints::passes(config, is_on);
     let (mut found, mut seen) = (Vec::new(), Vec::new());
     for mut world in worlds {
+        world.foreign = config.foreign();
         (passes.iter_mut()).for_each(|pass| pass.check(&world, &mut found));
         world.forget_bodies();
         seen.push(world);

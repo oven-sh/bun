@@ -21,8 +21,15 @@ async function run(cmd: string[], files: Record<string, string> = {}) {
 }
 
 function testCases(command: () => string[]) {
-  test.concurrent.each(cases.filter(name => !/stdout|stderr/.test(name)))("%s", async name => {
+  test.concurrent.each(cases.filter(name => !/stdout|stderr|^open stdin/.test(name)))("%s", async name => {
     expect(await run([...command(), name])).toEqual(silent);
+  });
+
+  test.concurrent.each(cases.filter(name => name.startsWith("open stdin")))("%s", async name => {
+    await using proc = Bun.spawn({ cmd: [...command(), name], env: bunEnv, stdin: "pipe", stderr: "pipe" });
+    proc.stdin.write("x");
+    await proc.stdin.flush();
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["", "", 0]);
   });
 
   test.concurrent("stdout outlives the thread that made it", async () => {

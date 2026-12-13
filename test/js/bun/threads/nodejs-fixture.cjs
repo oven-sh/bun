@@ -79,6 +79,15 @@ async function serveAndAskFromEveryThread(http, tls) {
   shared.close();
 }
 
+// Takes the first chunk, and leaves a read pending.
+async function readOn(stream) {
+  const keepAlive = setInterval(() => {}, 1e6);
+  const chunks = stream[Symbol.asyncIterator]();
+  assert.strictEqual(Buffer.from((await chunks.next()).value).toString(), "x");
+  chunks.next();
+  clearInterval(keepAlive);
+}
+
 const cases = {
   async "of the threads that call listen() on one server, one listens"() {
     const tls = JSON.parse(process.env.TLS_OPTIONS);
@@ -377,6 +386,60 @@ const cases = {
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a thread that pauses stdin does not take it"() {
+    await new Thread(() => void process.stdin.pause()).asyncJoin();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a thread that destroys stdin does not take it"() {
+    await new Thread(() => void process.stdin.destroy()).asyncJoin();
+    assert.strictEqual(await text(Bun.stdin.stream()), "input");
+  },
+
+  async "a thread reads stdin in the tick in which another pauses it"() {
+    process.stdin.pause();
+    assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+  },
+
+  async "open stdin: unref() does not take it, and holds for the thread that reads it"() {
+    process.stdin.unref();
+    await new Thread(() => readOn(process.stdin)).asyncJoin();
+  },
+
+  async "open stdin: unref() holds for a later Bun.stdin.stream()"() {
+    await new Thread(() => void process.stdin.unref()).asyncJoin();
+    await readOn(Bun.stdin.stream());
+    // There a reader forgets what came before its start, also without threads.
+    if (process.platform === "win32") process.stdin.unref();
+  },
+
+  async "open stdin: unref() reaches a source that Readable.fromWeb() has taken"() {
+    const stdin = process.stdin.pause();
+    await new Promise(setImmediate);
+    await readOn(require("node:stream").Readable.fromWeb(Bun.stdin.stream()));
+    stdin.unref();
+  },
+
+  async "open stdin: pause() releases a reader that is older than process.stdin"() {
+    await readOn(Bun.stdin.stream());
+    process.stdin.pause();
+  },
+
+  async "open stdin: pause() releases a read() of the same tick"() {
+    process.stdin.pause().read();
+  },
+
+  async "open stdin: a thread takes it in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.unref().read()).join();
+  },
+
+  async "open stdin: pause() releases a reader after threads have raced to look at it"() {
+    await race(() => process.stdin.isTTY);
+    await readOn(Bun.stdin.stream());
+    process.stdin.pause();
   },
 
   async "a thread reads stdin"() {

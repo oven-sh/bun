@@ -426,6 +426,22 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionSourceOfOpenedStream"), {
+    args: { blob: b.any },
+    returns: b.any,
+    capability: "heap",
+    uses: { blob: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionUnrefStreamWhenOpened"), {
+    args: { blob: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { blob: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionLockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule"), locksOrUnlocks),
   b.static(cpp("InternalThreads.cpp", "jsFunctionThrowConcurrentAccessError"), {

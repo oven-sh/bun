@@ -144,6 +144,7 @@ using namespace JSC;
     macro(onClose) \
     macro(onDrain) \
     macro(onEndCallbacks) \
+    macro(opensUnrefed) \
     macro(originalColumn) \
     macro(originalLine) \
     macro(overridableRequire) \

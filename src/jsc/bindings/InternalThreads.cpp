@@ -137,6 +137,13 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * glo
     return encodedJSUndefined();
 }
 
+extern "C" bool Bun__JSThreads__isAnyExiting(void* bunVM);
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAnyThreadExiting, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsBoolean(Bun__JSThreads__isAnyExiting(WebCore::clientData(globalObject->vm())->bunVM)));
+}
+
 extern "C" void Bun__WorkerThreads__shareOutput(JSGlobalObject*, bool isStderr, EncodedJSValue port);
 extern "C" EncodedJSValue Bun__WorkerThreads__sendOutput(JSGlobalObject*, bool isStderr, EncodedJSValue chunks);
 

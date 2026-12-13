@@ -297,7 +297,7 @@ describe("bundler", () => {
       "entry.js.map": {
         files: ["../a.cjs", "../entry.js"],
         mappingsExactMatch:
-          ";;;;;;;EAAA;AAAA,EACAA,QAAO,2BAAW,QAAS,GAAG;AAAA,IAAE,OAAO,OAAO;AAAA,EAAK,GAAG;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
+          ";;;;;;;EAAA;AAAA,EACAA,QAAO,WAAW,QAAS,GAAG;AAAA,IAAE,OAAO,OAAO;AAAA,EAAK,GAAG;AAAA;;;ACDtD,QAAQ,IAAI,WAAkB;",
       },
     },
   });

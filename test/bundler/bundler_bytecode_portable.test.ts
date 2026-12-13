@@ -486,10 +486,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode all.js": {
-          "js": "4fae68d63ec46229b21907d5f3f874f1ed26d5dbb22f5f018dbc6a425482edb0",
+          "js": "8e7863f279b9263b6e23839af9e64be08834744fc04679a09bd3794c5e705cb7",
           "jsc": {
-            "bytes": 1873200,
-            "sha256": "345520069e7a6ee0ff38904b770c0b433c4b5f54903e32af5cf900bcf804e4e6",
+            "bytes": 1872928,
+            "sha256": "7cffdc7b7ba03a799f11f015774b86b75a4d62057f5f75061a0b99f696cb24ab",
           },
         },
         "bun build --bytecode big.js": {
@@ -514,10 +514,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode immutable/dist/immutable.es.js": {
-          "js": "2fca73dac67d447be5beebe98218929ed3dfa9194a4355fa70c16dae54943ee0",
+          "js": "d74847c90910dcab1f13df7fba021b6b4db9afaab6609f174cb2383297bebc56",
           "jsc": {
-            "bytes": 239104,
-            "sha256": "ac3ea69ee5b5ea321920ba01ef952d06168fd9ad6aa1d8d1624a588b78fba9a5",
+            "bytes": 239072,
+            "sha256": "03281e305949dcb43b5b68f64759af0c528b1340da597a8ac159810a4e2769a0",
           },
         },
         "bun build --bytecode libraries.js": {
@@ -535,10 +535,10 @@ describe("bytecode cache portability", () => {
           },
         },
         "bun build --bytecode react-dom/cjs/react-dom.development.js": {
-          "js": "81a85bedef697789065317df6672ecee70509c723a4bade16517d7b12b409794",
+          "js": "73cfa05c912b36c9b20b04ca23fa12fccd4c52639dbd91d91e30d76ee7ec0d93",
           "jsc": {
-            "bytes": 827872,
-            "sha256": "3452a0dead3f015f4e83a15112e35d65a7e3903299c13acc6c656d705f52711d",
+            "bytes": 827840,
+            "sha256": "c4faa579911d60dc1cd24920093a38265e14f242bfd2c9f594b3005ce2b28429",
           },
         },
         "bun build --bytecode records.js": {

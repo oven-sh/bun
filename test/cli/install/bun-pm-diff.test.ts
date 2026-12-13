@@ -534,6 +534,67 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(0);
   });
 
+  // https://github.com/oven-sh/bun/issues/19205
+  test("a folder is compared with the fields that publishConfig replaces in place, as `bun pm pack` publishes it", async () => {
+    const manifest = (pkg: object) => JSON.stringify(pkg, null, 2) + "\n";
+    const a = {
+      name: "ws-a",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      bin: "./src/cli.ts",
+      files: ["dist/index.js"],
+      dependencies: { "ws-b": "workspace:^" },
+      publishConfig: { access: "public", main: "./dist/index.js", bin: "./dist/cli.js" },
+    };
+    const files = (cli: string) => ({
+      "package.json": manifest(a),
+      "src/index.ts": "export default 1;\n",
+      "src/cli.ts": "#!/usr/bin/env bun\n",
+      "dist/index.js": "module.exports = 1;\n",
+      "dist/cli.js": cli,
+    });
+    using dir = tempDir("pm-diff-publish-config", {
+      "package.json": manifest({ name: "ws-root", workspaces: ["packages/*"] }),
+      "packages/a": files("#!/usr/bin/env node\n"),
+      "packages/b/package.json": manifest({ name: "ws-b", version: "2.0.0" }),
+      "next/a": files("#!/usr/bin/env node\nrequire('./index.js');\n"),
+      "out/.keep": "",
+    });
+    const member = join(String(dir), "packages", "a");
+    // pack makes a bin executable.
+    chmodSync(join(member, "dist", "cli.js"), 0o755);
+    const tgz = await pack(member, join(String(dir), "out"));
+
+    expect(await diff([tgz, "."], member)).toEqual({
+      stdout: `${tgz} → .\nNo differences (3 files)\n`,
+      stderr: "",
+      exitCode: 0,
+    });
+
+    // Two folders compare as written, so the patch between them applies to the files on disk. The bin that ships is
+    // still the one of publishConfig.
+    const folders = await diff(["./packages/a", "./next/a", "--json"], String(dir));
+    expect(folders.stderr).toBe("");
+    const changed = JSON.parse(folders.stdout);
+    expect({ files: changed.files.map((file: any) => file.path), notes: changed.notes }).toEqual({
+      files: ["dist/cli.js"],
+      notes: [],
+    });
+    expect(folders.exitCode).toBe(0);
+  });
+
+  test("the published version is compared with the fields that publishConfig replaces in place", async () => {
+    const { main, ...rest } = JSON.parse(v2["package.json"]);
+    using dir = tempDir("pm-diff-publish-config-registry", {
+      ...v2,
+      "package.json": JSON.stringify({ ...rest, main: "src/index.ts", publishConfig: { main } }),
+    });
+    const { stdout, exitCode } = await diff(["--json"], String(dir));
+    const { from, notes } = JSON.parse(stdout);
+    expect({ from, notes }).toEqual({ from: "diffme@2.0.0", notes: [] });
+    expect(exitCode).toBe(0);
+  });
+
   test("a workspace: version that doesn't resolve, or a folder outside of any project, is left as written", async () => {
     const pkg = JSON.stringify({ name: "lonely", version: "1.0.0", dependencies: { gone: "workspace:^" } });
     using dir = tempDir("pm-diff-unresolved", {

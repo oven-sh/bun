@@ -613,7 +613,8 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
     Ok(())
 }
 
-/// With `as_published_by`, `workspace:` and `catalog:` versions read as `bun pm pack` publishes them.
+/// With `as_published_by`, package.json reads as `bun pm pack` publishes it: `workspace:` and
+/// `catalog:` versions resolved, and the fields that `publishConfig` replaces in their place.
 fn read_dir_tree(
     root: &[u8],
     as_published_by: Option<&mut PackageManager>,
@@ -647,6 +648,7 @@ fn read_dir_tree(
     // bins — not the whole checkout with its vendor/ and build/.
     'package: {
         if let Ok(pkg) = bun_sys::File::read_from(&root_dir, b"package.json") {
+            let as_published = as_published_by.is_some();
             // This has to come before the parse below, because it parses other package.json files.
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
             let bump = Bump::new();
@@ -657,6 +659,8 @@ fn read_dir_tree(
                 &bump,
             ) {
                 crate::cli::pack_command::drop_shadowed_properties(json);
+                // The bins that pack publishes are the ones of the package.json it writes.
+                let hoisted = crate::cli::pack_command::hoist_publish_config_fields(json, &bump)?;
                 // pack crashes on a malformed `files`; here that just means "not a package we understand": full walk.
                 let files_ok = json.get(b"files").is_none_or(|f| {
                     f.as_array().is_some_and(|mut a| {
@@ -695,6 +699,11 @@ fn read_dir_tree(
                 let pkg = match &manifests {
                     Some(manifests) => with_published_versions(&pkg, json, manifests, root),
                     None => pkg,
+                };
+                let pkg = if hoisted && as_published {
+                    with_publish_config_fields(pkg)
+                } else {
+                    pkg
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
                 return Ok(tree);
@@ -844,6 +853,31 @@ fn with_published_versions(
     }
     out.extend_from_slice(&manifest[copied..]);
     out
+}
+
+/// `manifest` as `bun pm pack` prints it once the fields that `publishConfig` replaces are in
+/// their place. A manifest that can't be printed is left as written.
+fn with_publish_config_fields(manifest: Vec<u8>) -> Vec<u8> {
+    use crate::cli::pack_command::{
+        drop_shadowed_properties, hoist_publish_config_fields, print_package_json,
+    };
+    let bump = Bump::new();
+    let source =
+        bun_ast::Source::init_path_string(b"package.json", bump.alloc_slice_copy(&manifest));
+    let Ok(json) =
+        bun_parsers::json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump)
+    else {
+        return manifest;
+    };
+    drop_shadowed_properties(json);
+    if hoist_publish_config_fields(json, &bump).is_err() {
+        return manifest;
+    }
+    let indentation = bun_parsers::json::guess_indentation(&manifest);
+    match print_package_json(json, &source, indentation) {
+        Ok(printed) => printed.into_vec(),
+        Err(_) => manifest,
+    }
 }
 
 /// Fetches `name`'s manifest, resolves `version` (exact, range, or dist-tag), downloads that tarball and unpacks it in memory.

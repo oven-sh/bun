@@ -486,6 +486,268 @@ describe.concurrent("package.json names and versions", () => {
   });
 });
 
+// https://github.com/oven-sh/bun/issues/19205
+describe.concurrent("publishConfig", () => {
+  function packedPackageJson(dir: string, name: string) {
+    const tarball = readTarball(join(dir, `${name}-1.0.0.tgz`));
+    expect(tarball.entries[0].pathname).toBe("package/package.json");
+    return JSON.parse(tarball.entries[0].contents);
+  }
+
+  test("its fields replace the package's own in the packed package.json", async () => {
+    using dir = tempDir("pack-publish-config", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config",
+        version: "1.0.0",
+        type: "commonjs",
+        main: "./src/index.ts",
+        exports: { ".": "./src/index.ts" },
+        types: "./src/index.ts",
+        engines: { bun: "*" },
+        publishConfig: {
+          access: "public",
+          type: "module",
+          main: "./dist/index.js",
+          module: "./dist/index.mjs",
+          exports: { ".": { import: "./dist/index.mjs", require: "./dist/index.js" } },
+          types: "./dist/index.d.ts",
+          typesVersions: { "*": { "*": ["./dist/*"] } },
+          engines: { node: ">=20" },
+          name: "not-the-name",
+          directory: "dist",
+        },
+      }),
+      "src/index.ts": "export {}",
+      "dist/index.js": indexJs,
+    });
+
+    await pack(dir, bunEnv);
+
+    const packed = packedPackageJson(dir, "pack-publish-config");
+    expect(packed).toEqual({
+      name: "pack-publish-config",
+      version: "1.0.0",
+      type: "module",
+      main: "./dist/index.js",
+      exports: { ".": { import: "./dist/index.mjs", require: "./dist/index.js" } },
+      types: "./dist/index.d.ts",
+      engines: { node: ">=20" },
+      module: "./dist/index.mjs",
+      typesVersions: { "*": { "*": ["./dist/*"] } },
+      publishConfig: { access: "public", name: "not-the-name", directory: "dist" },
+    });
+    // A replaced field keeps its place. A new one comes after the package's own fields.
+    expect(Object.keys(packed)).toEqual([
+      "name",
+      "version",
+      "type",
+      "main",
+      "exports",
+      "types",
+      "engines",
+      "publishConfig",
+      "module",
+      "typesVersions",
+    ]);
+  });
+
+  test.each([
+    // Nothing else was in it, so it goes away.
+    [{ main: "./dist/index.js" }, { main: "./dist/index.js" }],
+    [{ main: null }, { main: null }],
+    [
+      { "umd:main": "./dist/umd.js", unpkg: "./dist/umd.js", os: ["linux"], cpu: ["x64"], libc: ["glibc"] },
+      {
+        main: "./src/index.ts",
+        "umd:main": "./dist/umd.js",
+        unpkg: "./dist/umd.js",
+        os: ["linux"],
+        cpu: ["x64"],
+        libc: ["glibc"],
+      },
+    ],
+    // Without one of those fields, it stays as it is written.
+    [{}, { main: "./src/index.ts", publishConfig: {} }],
+    ["public", { main: "./src/index.ts", publishConfig: "public" }],
+    [
+      { access: "public", tag: "next" },
+      { main: "./src/index.ts", publishConfig: { access: "public", tag: "next" } },
+    ],
+  ])("%j", async (publishConfig, expected) => {
+    using dir = tempDir("pack-publish-config-left", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-left",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        publishConfig,
+      }),
+      "dist/index.js": indexJs,
+    });
+
+    await pack(dir, bunEnv);
+
+    expect(packedPackageJson(dir, "pack-publish-config-left")).toEqual({
+      name: "pack-publish-config-left",
+      version: "1.0.0",
+      ...expected,
+    });
+  });
+
+  test("its bin is the one packed, listed and made executable", async () => {
+    using dir = tempDir("pack-publish-config-bin", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-bin",
+        version: "1.0.0",
+        files: ["index.js"],
+        bin: { cli: "./src/cli.ts" },
+        publishConfig: { bin: { cli: "./dist/cli.js" } },
+      }),
+      "index.js": indexJs,
+      "src/cli.ts": "#!/usr/bin/env bun\n",
+      "dist/cli.js": "#!/usr/bin/env node\n",
+    });
+
+    const dryRun = await runPack(dir, ["--dry-run"]);
+    expect(dryRun.err).toBe("");
+    expect([...dryRun.out.matchAll(/^packed \S+ (.+)$/gm)].map(match => match[1])).toEqual([
+      "package.json",
+      "dist/cli.js",
+      "index.js",
+    ]);
+    expect(dryRun.exitCode).toBe(0);
+
+    await pack(dir, bunEnv);
+
+    const tarball = readTarball(join(dir, "pack-publish-config-bin-1.0.0.tgz"));
+    expect(entryNames(tarball)).toEqual(["package/package.json", "package/dist/cli.js", "package/index.js"]);
+    expect(JSON.parse(tarball.entries[0].contents).bin).toEqual({ cli: "./dist/cli.js" });
+    expect(tarball.entries[1].perm & 0o111).toBe(0o111);
+  });
+
+  // An empty "bin" is no "bin", so "directories.bin" names the commands.
+  test('an empty bin leaves the commands to "directories.bin"', async () => {
+    using dir = tempDir("pack-publish-config-empty-bin", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-empty-bin",
+        version: "1.0.0",
+        files: ["index.js"],
+        bin: "./src/cli.ts",
+        directories: { bin: "bins" },
+        publishConfig: { bin: {} },
+      }),
+      "index.js": indexJs,
+      "src/cli.ts": "#!/usr/bin/env bun\n",
+      "bins/cli.js": "#!/usr/bin/env node\n",
+    });
+
+    await pack(dir, bunEnv);
+
+    const tarball = readTarball(join(dir, "pack-publish-config-empty-bin-1.0.0.tgz"));
+    expect(entryNames(tarball)).toEqual(["package/package.json", "package/bins/cli.js", "package/index.js"]);
+    expect(JSON.parse(tarball.entries[0].contents).bin).toEqual({});
+  });
+
+  test("is read after the prepack script", async () => {
+    const published = {
+      name: "pack-publish-config-prepack",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      publishConfig: { main: "./dist/index.js" },
+    };
+    using dir = tempDir("pack-publish-config-prepack", {
+      "package.json": JSON.stringify({
+        name: "pack-publish-config-prepack",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        scripts: { prepack: `${bunExe()} write.js` },
+      }),
+      "write.js": `require("fs").writeFileSync("package.json", ${JSON.stringify(JSON.stringify(published))});`,
+    });
+
+    const { exitCode } = await runPack(dir);
+    expect(packedPackageJson(dir, "pack-publish-config-prepack")).toEqual({
+      name: "pack-publish-config-prepack",
+      version: "1.0.0",
+      main: "./dist/index.js",
+    });
+    expect(exitCode).toBe(0);
+  });
+
+  test("leaves package.json on disk as it is, so a second pack writes the same one", async () => {
+    const packageJson = JSON.stringify({
+      name: "pack-publish-config-on-disk",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      publishConfig: { main: "./dist/index.js" },
+    });
+    using dir = tempDir("pack-publish-config-on-disk", { "package.json": packageJson });
+
+    await pack(dir, bunEnv);
+    expect(await file(join(dir, "package.json")).text()).toBe(packageJson);
+    const first = readTarball(join(dir, "pack-publish-config-on-disk-1.0.0.tgz")).entries[0].contents;
+    expect(JSON.parse(first).main).toBe("./dist/index.js");
+
+    await pack(dir, bunEnv);
+    expect(await file(join(dir, "package.json")).text()).toBe(packageJson);
+    expect(readTarball(join(dir, "pack-publish-config-on-disk-1.0.0.tgz")).entries[0].contents).toBe(first);
+  });
+
+  // As in pnpm. The bundled package is not the one being published.
+  test.skipIf(isWindows)("of a bundled workspace is packed as it is written", async () => {
+    const util = {
+      name: "util",
+      version: "1.0.0",
+      main: "./src/index.ts",
+      bin: "./src/cli.ts",
+      files: ["dist"],
+      dependencies: { other: "workspace:^" },
+      publishConfig: { main: "./dist/index.js", bin: "./dist/cli.js" },
+    };
+    using dir = tempDir("pack-publish-config-bundled", {
+      "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
+      // Nothing in it needs the other workspaces, so they are first loaded for `util`.
+      "packages/lib/package.json": JSON.stringify({
+        name: "lib",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        dependencies: { util: "1.0.0" },
+        bundledDependencies: ["util"],
+        publishConfig: { main: "./dist/index.js" },
+      }),
+      "packages/util/package.json": JSON.stringify(util),
+      "packages/util/dist/index.js": indexJs,
+      "packages/util/dist/cli.js": indexJs,
+      "packages/util/src/index.ts": indexJs,
+      "packages/util/src/cli.ts": indexJs,
+      "packages/other/package.json": JSON.stringify({ name: "other", version: "2.0.0" }),
+      "node_modules": {},
+    });
+    await symlink(join("..", "packages", "util"), join(dir, "node_modules", "util"));
+    const lib = join(dir, "packages", "lib");
+
+    const { err, exitCode } = await runPack(lib);
+    expect(err).toBe("");
+    expect(exitCode).toBe(0);
+
+    const tarball = readTarball(join(lib, "lib-1.0.0.tgz"));
+    expect(entryNames(tarball)).toEqual([
+      "package/package.json",
+      "package/node_modules/util/dist/cli.js",
+      "package/node_modules/util/dist/index.js",
+      "package/node_modules/util/package.json",
+      "package/node_modules/util/src/cli.ts",
+    ]);
+    expect(JSON.parse(tarball.entries[0].contents)).toEqual({
+      name: "lib",
+      version: "1.0.0",
+      main: "./dist/index.js",
+      dependencies: { util: "1.0.0" },
+      bundledDependencies: ["util"],
+    });
+    expect(JSON.parse(tarball.entries[3].contents)).toEqual({ ...util, dependencies: { other: "^2.0.0" } });
+  });
+});
+
 describe.concurrent("flags", () => {
   test("--dry-run", async () => {
     using dir = tempDir("pack-dry-run", {

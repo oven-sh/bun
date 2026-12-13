@@ -20,6 +20,7 @@ use super::declarations::declaration_path_beside;
 use super::{LibraryError, Project, URL_SYNTAX, absolute_path};
 use crate::cli::check_command::{CompilerOptions, declaration_file_beside};
 use crate::cli::compile_command::build::asset_output_file;
+use crate::cli::pack_command::{PublishConfigField, publish_config_field};
 
 const FIELDS_COPIED_FIRST: [&[u8]; 11] = [
     b"name",
@@ -34,7 +35,7 @@ const FIELDS_COPIED_FIRST: [&[u8]; 11] = [
     b"funding",
     b"repository",
 ];
-const FIELDS_COPIED_LAST: [&[u8]; 8] = [
+const FIELDS_COPIED_LAST: [&[u8]; 7] = [
     b"engines",
     b"os",
     b"cpu",
@@ -42,7 +43,6 @@ const FIELDS_COPIED_LAST: [&[u8]; 8] = [
     b"peerDependencies",
     b"peerDependenciesMeta",
     b"optionalDependencies",
-    b"publishConfig",
 ];
 const NODE_IMPORT: [&[u8]; 3] = [b"node", b"import", b"default"];
 const NODE_REQUIRE: [&[u8]; 3] = [b"node", b"require", b"default"];
@@ -221,6 +221,28 @@ impl JsonBuilder<'_> {
                 self.put(to, field, value);
             }
         }
+    }
+
+    /// `bun pm pack` puts the entry points of `publishConfig` in place of the package's own. Those
+    /// of the project lead to its files, not to the ones written here, so they are left out.
+    /// `None` if nothing else is in `publish_config`.
+    fn without_entry_points(self, publish_config: Expr) -> Option<Expr> {
+        let is_entry_point = |property: &bun_ast::G::Property| {
+            matches!(
+                publish_config_field(property),
+                Some((_, PublishConfigField::EntryPoint))
+            )
+        };
+        let ExprData::EObject(object) = publish_config.data else {
+            return Some(publish_config);
+        };
+        if !object.properties.iter().any(is_entry_point) {
+            return Some(publish_config);
+        }
+        let mut kept = E::Object::default();
+        let others = object.properties.iter().filter(|it| !is_entry_point(it));
+        kept.properties.extend(others.copied());
+        (!kept.properties.is_empty()).then(|| self.object(kept))
     }
 }
 
@@ -762,6 +784,10 @@ pub(super) fn write_package_json(
         json.put(&mut package, b"sideEffects", side_effects);
     }
     json.copy_fields(existing.as_ref(), &FIELDS_COPIED_LAST, &mut package);
+    let publish_config = existing.as_ref().and_then(|it| it.get(b"publishConfig"));
+    if let Some(publish_config) = publish_config.and_then(|it| json.without_entry_points(it)) {
+        json.put(&mut package, b"publishConfig", publish_config);
+    }
 
     let mut buffer = bun_js_printer::BufferWriter::init();
     buffer.append_newline = true;

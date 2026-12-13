@@ -15,6 +15,8 @@ bun pm pack
 
 `bun pm pack` creates a `.tgz` file containing all files that would be published to npm, following the same rules as `npm pack`.
 
+The `package.json` in the tarball is the one `bun publish` publishes. Unlike `npm pack`, it has the [fields that `publishConfig` replaces](/pm/cli/publish#fields-that-publishconfig-replaces), such as `main` and `exports`, in place of the package's own.
+
 ## Examples
 
 Basic usage:
@@ -290,7 +292,7 @@ is-number@6.0.0 → is-number@7.0.0
 
 With one package name, Bun compares the version in `bun.lock` with `latest`, so `bun pm diff <pkg>` shows what an update would pull in. In a workspace, that's the version the workspace's own dependency resolved to. An alias such as `"legacy": "npm:pkg@1"` names the package behind it.
 
-A local folder with a `package.json` is compared as `bun pm pack` would publish it: the `files` field, `.npmignore` and `.gitignore` apply, so files that wouldn't ship, such as `node_modules`, are left out.
+A local folder with a `package.json` is compared as `bun pm pack` would publish it: the `files` field, `.npmignore` and `.gitignore` apply, so files that wouldn't ship, such as `node_modules`, are left out. Its `package.json` is compared with the [fields that `publishConfig` replaces](/pm/cli/publish#fields-that-publishconfig-replaces) in place. Between two folders, `package.json` is compared as it is written, and `publishConfig.bin` still names the `bin` files that ship.
 
 Registry, scope and auth settings come from `bunfig.toml` and `.npmrc`, as for `bun install`. Outside a project, only registry specs and absolute or `./` paths work.
 

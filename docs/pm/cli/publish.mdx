@@ -131,6 +131,29 @@ Bun uses the credentials configured for that registry: a `//registry.myorg.examp
 
 As in npm, `publishConfig` is read like the name and the version: from the `package.json` that the `prepublishOnly`, `prepack` and `prepare` scripts leave behind.
 
+### Fields that `publishConfig` replaces
+
+Unlike npm, and like pnpm, Bun publishes some fields of `publishConfig` in place of the package's own. A package can point its entry points at its sources during development and at its build output once published:
+
+```json package.json icon="file-json"
+{
+  "name": "my-package",
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "publishConfig": {
+    "access": "public",
+    "main": "./dist/index.js",
+    "exports": { ".": "./dist/index.js" }
+  }
+}
+```
+
+The published `package.json` has `"main": "./dist/index.js"`, the `exports` of `publishConfig`, and `"publishConfig": { "access": "public" }`. The fields that moved are no longer in `publishConfig`, and a `publishConfig` with nothing left in it is left out. The `package.json` on disk does not change.
+
+The fields are `bin`, `browser`, `cpu`, `engines`, `es2015`, `esnext`, `exports`, `imports`, `libc`, `main`, `module`, `os`, `type`, `types`, `typesVersions`, `typings`, `umd:main` and `unpkg`. `name` is not one of them. The `bin` files that Bun packs and makes executable are the ones the published `package.json` lists.
+
+`bun pm pack` writes the same `package.json`, so the tarball it makes installs the same way as the published package. Two things are published as they are written: a tarball passed to `bun publish`, and the `package.json` of a workspace that another package bundles through `bundledDependencies`.
+
 ### `--dry-run`
 
 `--dry-run` runs the publish process without publishing the package, so you can verify what would be published.

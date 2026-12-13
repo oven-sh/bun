@@ -160,6 +160,54 @@ describe.concurrent("bun build --library", () => {
     expect([...packed.stdout.matchAll(/^packed \S+ (.+)$/gm)].map(match => match[1]).sort()).toEqual(filesIn(dist));
   });
 
+  // `bun pm pack` publishes some fields of publishConfig in place of the package's own. The ones of the project
+  // lead to its files, not to the ones in dist.
+  test.each([
+    [
+      {
+        access: "public",
+        type: "commonjs",
+        main: "./dist/index.js",
+        types: "./dist/index.d.ts",
+        exports: { ".": "./dist/index.js" },
+        bin: "./dist/cli.js",
+        engines: { node: ">=20" },
+      },
+      { access: "public", engines: { node: ">=20" } },
+    ],
+    [{ main: "./dist/index.js", exports: { ".": "./dist/index.js" } }, undefined],
+  ])("publishConfig %j keeps no entry points, so a pack of dist publishes the ones of dist", async (from, kept) => {
+    using dir = tempDir("library-publish-config", {
+      ...sources,
+      "package.json": JSON.stringify({
+        name: "shapes",
+        version: "1.0.0",
+        main: "./src/index.ts",
+        engines: { bun: "*" },
+        publishConfig: from,
+      }),
+    });
+    const built = await bun(String(dir), "build", "--library", "src/index.ts");
+    expect(built.stderr).toBe("");
+    expect(built.exitCode).toBe(0);
+    const dist = join(String(dir), "dist");
+    const written = json(join(dist, "package.json"));
+    expect(written.publishConfig).toEqual(kept);
+
+    const packed = await bun(dist, "pm", "pack", "--quiet");
+    expect(packed.stderr).toBe("");
+    const files = await new Bun.Archive(readFileSync(join(dist, "shapes-1.0.0.tgz"))).files();
+    const published = JSON.parse(await files.get("package/package.json")!.text());
+    const { publishConfig: _, engines: __, ...entryPoints } = written;
+    expect(published).toMatchObject({ ...entryPoints, engines: kept?.engines ?? { bun: "*" } });
+    expect(published.bin).toBeUndefined();
+    expect(published.publishConfig).toEqual(kept && { access: "public" });
+    for (const path of [published.main, published.types, ...Object.values<string>(published.exports["."])]) {
+      expect([...files.keys()]).toContain(join("package", path).replaceAll("\\", "/"));
+    }
+    expect(packed.exitCode).toBe(0);
+  });
+
   test("without a package.json, the package is named after the folder", async () => {
     using dir = tempDir("library-unnamed", { "My Shapes!/x": "" });
     const project = join(String(dir), "My Shapes!");

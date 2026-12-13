@@ -99,6 +99,8 @@ bun build --library
 
 To keep your own `package.json`, run [`bun build --dts`](/bundler#dts) and add the `"aot"` condition yourself. Put it first, because the first condition that matches wins.
 
+If your `package.json` has a `publishConfig`, the one in `dist` keeps it without the [entry points that it would replace](/pm/cli/publish#fields-that-publishconfig-replaces) when published, such as `main`, `exports` and `bin`: those lead to the files of your project, not to the ones in `dist`. It keeps `engines`, `os`, `cpu` and `libc`, and everything else, such as `access`.
+
 The build of a program doesn't report type errors in your package, so run `bun check` before you publish, and try the package in an app. There, `bun check --aot --all ./main.ts` lists them too.
 
 ```bash terminal icon="terminal"

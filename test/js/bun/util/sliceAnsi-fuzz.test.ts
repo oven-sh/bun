@@ -127,6 +127,39 @@ describe("sliceAnsi invariants", () => {
     }
   });
 
+  // Property: a cut that keeps no cluster returns exactly the ellipsis string.
+  // Not two ellipses, and no SGR or hyperlink codes around it. Every range that
+  // is cut at `end`, named in each of the four index forms.
+  test("a cut that keeps no cluster returns exactly the ellipsis, in every index form", () => {
+    const rng = makeRng(0xb4e1);
+    const e = "\u2026"; // not a character that randomStringNoC1 generates
+    let seen = 0;
+    for (let i = 0; i < 16; i++) {
+      const s = randomStringNoC1(rng, 4, 16);
+      // A lone ESC can start a control string that has no end. sliceAnsi keeps those bytes and stripANSI removes
+      // them, so the filter below cannot tell what such a result shows.
+      if (s.replace(/\x1b\[[\d;]*m|\x1b\]8;;[^\x07]*\x07/g, "").includes("\x1b")) continue;
+      const w = Bun.stringWidth(s);
+      for (let a = 0; a < w; a++) {
+        for (let b = a + 1; b < w; b++) {
+          for (const [x, y] of [
+            [a, b],
+            [a, b - w],
+            [a - w, b],
+            [a - w, b - w],
+          ]) {
+            const out = Bun.sliceAnsi(s, x, y, e);
+            // Only results that show the ellipsis and nothing else.
+            if (!/^\u2026+$/.test(Bun.stripANSI(out))) continue;
+            seen++;
+            expect({ s, x, y, out }).toEqual({ s, x, y, out: e });
+          }
+        }
+      }
+    }
+    expect(seen).toBeGreaterThan(0);
+  });
+
   // Property: ellipsis width accounting. Output width with ellipsis ≤ requested.
   test("ellipsis output width respects budget", () => {
     const rng = makeRng(0xe111);

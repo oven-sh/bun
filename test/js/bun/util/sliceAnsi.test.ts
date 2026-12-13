@@ -1395,6 +1395,85 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi("ЖЗ\n", 0, 2, e)).toBe("ЖЗ");
     });
 
+    test("both edges cut and no cluster is kept returns the bare ellipsis in every index form", () => {
+      // a(0) 安(1-2) 宁(3-4) 哈(5-6) 世(7-8) 界(9-10). The range is columns [1, 4). The start ellipsis takes
+      // column 1 and the end ellipsis takes column 3. 安 straddles column 2 and 宁 starts in column 3, so no
+      // cluster is kept. The string is 11 columns wide: -7 names column 4 and -10 names column 1.
+      const s = "a安宁哈世界";
+      expect(Bun.sliceAnsi(s, 1, 4, E)).toBe(E);
+      expect(Bun.sliceAnsi(s, 1, -7, E)).toBe(E);
+      expect(Bun.sliceAnsi(s, -10, 4, E)).toBe(E);
+      expect(Bun.sliceAnsi(s, -10, -7, E)).toBe(E);
+      expect(Bun.sliceAnsi(s, 1, 4, { ellipsis: E })).toBe(E);
+      expect(Bun.sliceAnsi(s, 1, 4, E, true)).toBe(E);
+
+      // Columns [start, end) named in each of the four ways. `end` is before the end of the input.
+      const everyForm = (input: string, start: number, end: number, options: Bun.SliceAnsiOptions) => {
+        const width = Bun.stringWidth(input, { ambiguousIsNarrow: options.ambiguousIsNarrow ?? true });
+        return [
+          Bun.sliceAnsi(input, start, end, options),
+          Bun.sliceAnsi(input, start, end - width, options),
+          Bun.sliceAnsi(input, start - width, end, options),
+          Bun.sliceAnsi(input, start - width, end - width, options),
+        ];
+      };
+      const all = (result: string) => [result, result, result, result];
+      const red = "\x1b[31m",
+        reset = "\x1b[39m";
+      const linkOpen = "\x1b]8;;http://x\x07",
+        linkClose = "\x1b]8;;\x07";
+
+      // The bare ellipsis carries no SGR codes and no hyperlink, as in the other degenerate ranges.
+      expect(everyForm(red + s + reset, 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm(linkOpen + s + linkClose, 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm("a安" + red + "宁哈世界" + reset, 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm("a安" + linkOpen + "宁哈世界" + linkClose, 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm(red + "a安宁" + reset + "哈世界", 1, 4, { ellipsis: E })).toEqual(all(E));
+      // The last cluster extends past `end`: the cut is found at the end of the input.
+      expect(everyForm("a安宁", 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm(red + "a安宁" + reset, 1, 4, { ellipsis: E })).toEqual(all(E));
+      // A run of ASCII follows the wide cluster, after an escape sequence and directly. `b` starts in the end
+      // ellipsis column, so it is not kept.
+      expect(everyForm("a安\x1b[0mbcdefgh", 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm("a安" + red + "bcdef", 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm("a安" + linkOpen + "bcdef" + linkClose, 1, 4, { ellipsis: E })).toEqual(all(E));
+      expect(everyForm("a安bcdefgh", 1, 4, { ellipsis: E })).toEqual(all(E));
+      // A zero-width cluster is the first one in the end ellipsis column.
+      expect(everyForm("a安\n宁哈", 1, 4, { ellipsis: E })).toEqual(all(E));
+      // Ellipses that are 3 and 2 columns wide.
+      expect(everyForm(s, 1, 8, { ellipsis: "..." })).toEqual(all("..."));
+      expect(everyForm(red + s + reset, 1, 8, { ellipsis: "..." })).toEqual(all("..."));
+      expect(everyForm("ab安宁哈世界", 1, 6, { ellipsis: ".." })).toEqual(all(".."));
+      expect(everyForm("ab安宁哈世界", 1, 6, { ellipsis: "漢" })).toEqual(all("漢"));
+      expect(everyForm(red + "ab安宁哈世界" + reset, 1, 6, { ellipsis: "漢" })).toEqual(all("漢"));
+      // 8-bit input: U+00A7 is 2 columns under ambiguousIsNarrow: false.
+      const sections = "a\u00A7\u00A7\u00A7\u00A7\u00A7";
+      expect(everyForm(sections, 1, 4, { ellipsis: ".", ambiguousIsNarrow: false })).toEqual(all("."));
+      expect(Bun.sliceAnsi(sections, 1, 4, ".", false)).toBe(".");
+      // No cluster starts in the range: one cluster covers columns 1 to 4.
+      const conjunct = "\u0915\u094D\u0937\u094D\u092E\u094D\u092F"; // क्ष्म्य
+      expect(Bun.stringWidth(conjunct)).toBe(4);
+      expect(everyForm("a" + conjunct + "bcdef", 1, 5, { ellipsis: E })).toEqual(all(E));
+      // The first cluster written starts in the second of two end ellipsis columns.
+      expect(everyForm("ab" + conjunct + "cdef", 1, 7, { ellipsis: ".." })).toEqual(all(".."));
+      expect(everyForm("ab" + conjunct + "\x1b[0mcdef", 1, 7, { ellipsis: ".." })).toEqual(all(".."));
+      expect(everyForm(red + "ab" + conjunct + "cdef" + reset, 1, 7, { ellipsis: ".." })).toEqual(all(".."));
+
+      // One cluster is kept between the ellipses: both ellipses stay.
+      expect(everyForm("a安b宁哈", 1, 5, { ellipsis: E })).toEqual(all(E + "b" + E));
+
+      // The input is not cut at `end`: the cluster in the end ellipsis column is kept, after the start ellipsis.
+      expect(Bun.sliceAnsi("a安b", 1, 4, E)).toBe(E + "b");
+      expect(Bun.sliceAnsi("a安b", -3, 4, E)).toBe(E + "b");
+      expect(Bun.sliceAnsi(red + "a安b" + reset, 1, 4, E)).toBe(red + E + "b" + reset);
+      expect(Bun.sliceAnsi(linkOpen + "a安b" + linkClose, 1, 4, E)).toBe(E + linkOpen + "b" + linkClose);
+      expect(Bun.sliceAnsi("a安宁" + red + "bcd", 1, 8, "...")).toBe(red + "...bcd" + reset);
+      expect(Bun.sliceAnsi("a安宁\x1b[0mbcd", 1, 8, "...")).toBe("...bcd");
+      expect(Bun.sliceAnsi("ab安cd", 1, 6, "..")).toBe("..cd");
+      expect(Bun.sliceAnsi("ab" + conjunct + "c", 1, 7, "..")).toBe("..c");
+      expect(Bun.sliceAnsi("a\u00A7b", 1, 4, ".", false)).toBe(".b");
+    });
+
     test("trailing ANSI stays after speculative-zone content when string fits exactly", () => {
       const red = "\x1b[31m";
       const green = "\x1b[32m";

@@ -992,6 +992,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     // is reached first (no cut) → keep the zone, cancel the ellipsis.
     bool inSpecZone = false;
     unsigned specZoneMark = 0;
+    unsigned contentMark = 0; // length of `result` where the first written cluster goes
     SgrStyleState specStyles;
     bool specHyperlink = false;
     String specHyperlinkClosePrefix, specHyperlinkTerminator;
@@ -1071,6 +1072,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                 activeStyles.emitOpenCodes(result);
                 if (needStartEllipsis) result.append(ellipsis);
                 if (activeHyperlink) result.append(activeHyperlinkCode);
+                contentMark = result.hasOverflowed() ? 0 : result.length();
             }
             if (include) {
                 flushPending(/*filterCloseOnly=*/false);
@@ -1179,6 +1181,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                     activeStyles.emitOpenCodes(result);
                     if (needStartEllipsis) result.append(ellipsis);
                     if (activeHyperlink) result.append(activeHyperlinkCode);
+                    contentMark = result.hasOverflowed() ? 0 : result.length();
                 }
                 if (bulkN > 0 && include) {
                     flushPending(/*filterCloseOnly=*/false);
@@ -1314,6 +1317,8 @@ walkDone:;
             // state from the zone boundary, so the ellipsis and close codes
             // below reflect only what remains in result.
             if (inSpecZone) {
+                // The zone starts where the content starts: no cluster is kept.
+                if (specZoneMark == contentMark && !result.hasOverflowed()) return ellipsis.toString();
                 result.shrink(specZoneMark);
                 activeStyles = std::move(specStyles);
                 activeHyperlink = specHyperlink;

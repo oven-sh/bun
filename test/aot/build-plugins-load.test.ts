@@ -47,6 +47,15 @@ console.log(JSON.stringify([json, n, jsonc, json5, toml, table, yaml, text, obje
       }),
     ],
   },
+  "json behind a byte order mark, from a plugin and in a data: URL": {
+    files: {
+      "main.ts": `// @ts-nocheck
+import plugin from "virtual:marked"; import url from "data:application/json,%EF%BB%BF{%22n%22:7}";
+console.log(JSON.stringify([plugin, url]));`,
+    },
+    plugins: [virtualModules({ marked: `{ contents: "\\ufeff" + '{"n":6}', loader: "json" }` })],
+    prints: `[{"n":6},{"n":7}]\n`,
+  },
   "loaders for files: file, wasm, sqlite, napi, css, html": {
     files: {
       "main.ts": `// @ts-nocheck

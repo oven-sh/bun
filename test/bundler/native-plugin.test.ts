@@ -43,7 +43,7 @@ const many_baz = ["baz","baz","baz","baz","baz","baz","baz"]
 console.log(JSON.stringify(json));
 values;`,
       "stuff.ts": `export default { foo: "bar", baz: "baz" }`,
-      "lmao.json": ``,
+      "lmao.json": `{}`,
       "binding.gyp": /* gyp */ `{
         "targets": [
           {
@@ -741,6 +741,38 @@ console.log(JSON.stringify(json))
 
     const compilationCtxFreedCount = await napiModule.getCompilationCtxFreedCount(external);
     expect(compilationCtxFreedCount).toBe(2);
+  });
+
+  it("reads the json that a native plugin hands over behind a byte order mark", async () => {
+    await Bun.write(path.join(tempdir, "marked.json"), `{ "a": 16 }`);
+    await Bun.write(
+      path.join(tempdir, "marked_entry.ts"),
+      `import json from "./marked.json";\nconsole.log(JSON.stringify(json));\n`,
+    );
+
+    const napiModule = require(path.join(tempdir, "build/Release/xXx123_foo_counter_321xXx.node"));
+    const external = napiModule.createExternal();
+
+    const result = await Bun.build({
+      outdir,
+      entrypoints: [path.join(tempdir, "marked_entry.ts")],
+      plugins: [
+        {
+          name: "xXx123_foo_counter_321xXx",
+          setup(build) {
+            build.onBeforeParse(
+              { filter: /marked\.json$/ },
+              { napiModule, symbol: "plugin_impl_byte_order_mark", external },
+            );
+          },
+        },
+      ],
+      throw: false,
+    });
+    expect(result.logs.map(log => log.message)).toEqual([]);
+
+    const output = await Bun.$`${bunExe()} run dist/marked_entry.js`.cwd(tempdir).json();
+    expect(output).toEqual({ a: 16 });
   });
 
   it("frees the plugin-provided source exactly once when the replaced contents fail to parse", async () => {

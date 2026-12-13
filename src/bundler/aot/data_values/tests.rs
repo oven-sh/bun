@@ -1,6 +1,6 @@
 use bun_alloc::AstAlloc;
 use bun_ast::{ExprNodeList, Ref, Source};
-use bun_parsers::json::{parse_json_into_arena, parse_utf8};
+use bun_parsers::json::{parse_json_text_into_arena, parse_utf8};
 use bun_sema::session::Session;
 
 use super::super::services::with_ast_scope;
@@ -16,7 +16,7 @@ fn with_scope(test: impl for<'s> FnOnce(&Interner<'s>, &'s Arena, &Arena)) {
 
 fn parse_tape(text: &'static [u8], scratch: &Arena) -> Expr {
     let source = Source::init_path_string(b"/value.json", text);
-    parse_json_into_arena(&source, &mut Log::default(), scratch)
+    parse_json_text_into_arena(&source, &mut Log::default(), scratch)
         .unwrap_or_else(|_| panic!("valid JSON"))
 }
 

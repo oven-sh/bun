@@ -70,6 +70,8 @@ import pkg from "./package.json";
 pkg.name; // => "my-package"
 ```
 
+A `.json` file holds what `JSON.parse` takes, at runtime and in the bundler. A comment, a trailing comma, a single-quoted string, a number such as `0x10` or `.5`, or an empty file is an error. To keep comments or trailing commas in a file, name it `.jsonc`. Bun reads `package.json`, `tsconfig.json` and `jsconfig.json` as JSONC already.
+
 During bundling, Bun inlines the parsed JSON into the bundle as a JavaScript object.
 
 ```js

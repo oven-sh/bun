@@ -1,4 +1,4 @@
-// Seeded differential fuzz of Bun.JSONC.parse against JSON.parse; replay a
+// Seeded differential fuzz of Bun.JSONC.parse and of the bundler's json loader against JSON.parse; replay a
 // failure with BUN_JSON_FUZZ_SEED=<seed> (and BUN_JSON_FUZZ_ITERS for a soak).
 import { expect, test } from "bun:test";
 
@@ -441,6 +441,50 @@ test(`differential fuzz: mutated documents (seed=${SEED}, iters=${MUTATION_ITERS
   expect(jscAccepted).toBeLessThan(MUTATION_ITERS);
   expect(bunAccepted).toBeGreaterThanOrEqual(jscAccepted);
   expect(bothAccepted).toBe(jscAccepted);
+});
+
+// `bun run` hands a `.json` file to JSON.parse, so the json loader of the bundler takes what JSON.parse takes.
+test(`differential fuzz: Bun.build takes a mutated .json file when JSON.parse takes its text (seed=${SEED}, iters=${MUTATION_ITERS})`, async () => {
+  const rng = new Rng((SEED ^ 0x85ebca6b) >>> 0);
+  const mutants: string[] = [];
+  let base = "";
+  for (let i = 0; i < MUTATION_ITERS; i++) {
+    if (i % 4 === 0) base = joinTokens(genDocTokens(rng), rng);
+    mutants.push(mutate(base, rng));
+  }
+
+  const build = await Bun.build({
+    entrypoints: ["/entry.js"],
+    files: {
+      "/entry.js": mutants.map((_, i) => `import "/mutant${i}.json";`).join("\n"),
+      ...Object.fromEntries(mutants.map((text, i) => [`/mutant${i}.json`, text])),
+    },
+    throw: false,
+  });
+  const refused = new Set(
+    build.logs
+      .filter(log => log.level === "error")
+      .map(log => /mutant(\d+)\.json$/.exec((log.position?.file ?? "").replaceAll("\\", "/"))?.[1]),
+  );
+
+  let jscAccepted = 0;
+  for (const [i, text] of mutants.entries()) {
+    let jscOk = true;
+    try {
+      // A json module drops one leading byte order mark, as a file read at run time does.
+      JSON.parse(text.startsWith("\ufeff") ? text.slice(1) : text);
+    } catch {
+      jscOk = false;
+    }
+    if (jscOk) jscAccepted++;
+    if (jscOk === refused.has(String(i))) {
+      throw new Error(
+        `mutant ${jscOk ? "accepted" : "rejected"} by JSON.parse but ${jscOk ? "rejected" : "accepted"} by the json loader. ${reproInfo(i, text)}`,
+      );
+    }
+  }
+  expect(jscAccepted).toBeGreaterThan(0);
+  expect(jscAccepted).toBeLessThan(MUTATION_ITERS);
 });
 
 test("__proto__ key becomes an own data property and never pollutes Object.prototype", () => {

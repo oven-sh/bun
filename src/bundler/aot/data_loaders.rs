@@ -131,7 +131,8 @@ fn parse_structured<'s>(
     atoms: &Interner<'s>,
     log: &mut Log,
 ) -> Result<DataModule<'s>, DataFailure> {
-    let default: &'s DataValue<'s> = if is_short_blank_text(source.contents()) {
+    let is_blank = is_short_blank_text(source.contents());
+    let default: &'s DataValue<'s> = if is_blank && !matches!(format, StructuredFormat::Json) {
         arena.alloc(DataValue::Object(&[]))
     } else {
         parse_structured_value(format, source, arena, atoms, log)?
@@ -177,7 +178,7 @@ fn parse_tree<'a>(
 ) -> Option<Expr> {
     match format {
         StructuredFormat::Json => {
-            bun_parsers::json::parse_json_into_arena(source, log, scratch).ok()
+            bun_parsers::json::parse_json_text_into_arena(source, log, scratch).ok()
         }
         StructuredFormat::Jsonc => {
             bun_parsers::json::parse_jsonc_into_arena(source, log, scratch).ok()
@@ -415,7 +416,6 @@ mod tests {
     fn empty_and_short_blank_files_are_empty_objects() {
         for contents in [&b""[..], &b" \n\r"[..], &[b' '; 32][..]] {
             for loader in [
-                Loader::Json,
                 Loader::Jsonc,
                 Loader::Json5,
                 Loader::Toml,
@@ -433,13 +433,220 @@ mod tests {
         }
     }
 
+    const NOT_JSON: &[&[u8]] = &[
+        b"",
+        b" \n\r",
+        &[b' '; 32],
+        b" \n\t",
+        &[b' '; 33],
+        b"{\"a\": 0x10}",
+        b"[0123]",
+        b"[1_000]",
+        b"[.5]",
+        b"[5.]",
+        b"[- 1]",
+        b"{'a': 1}",
+        b"[\"\\x41\"]",
+        b"[\"\\v\"]",
+        b"[\\u0074rue]",
+        "[\u{a0}1]".as_bytes(),
+        b"[\x0b1]",
+        "\u{feff}[1]".as_bytes(),
+        b"[1] [2]",
+        b"[1],",
+        b"[1]\0",
+    ];
+
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn blank_file_with_a_tab_or_of_33_bytes_goes_to_its_parser() {
-        for contents in [&b" \n\t"[..], &[b' '; 33][..]] {
-            load(Loader::Json, contents, |outcome| {
-                assert!(matches!(outcome.result, Err(DataFailure::InvalidText)));
-            });
+    fn json_is_the_text_that_json_parse_takes() {
+        for contents in NOT_JSON {
+            assert_fails_with_error(Loader::Json, contents);
+        }
+        load(Loader::Json, b" \t\r\n[0.5, -1e2]\r\n ", |outcome| {
+            let items = [DataValue::Number(0.5), DataValue::Number(-100.0)];
+            let module = DataModule::Value {
+                default: &DataValue::Array(&items),
+                exports_keys: true,
+            };
+            assert_eq!(outcome.result.unwrap(), module);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn jsonc_keeps_the_javascript_literals() {
+        let contents =
+            "{'a': 0x10, \"b\": .5, \"c\": 1_0, \"d\": \"\\x41\", \"e\": \\u0074rue,\u{a0}} x";
+        load(Loader::Jsonc, contents.as_bytes(), |outcome| {
+            let properties = [
+                (outcome.atoms.intern(b"a"), DataValue::Number(16.0)),
+                (outcome.atoms.intern(b"b"), DataValue::Number(0.5)),
+                (outcome.atoms.intern(b"c"), DataValue::Number(10.0)),
+                (
+                    outcome.atoms.intern(b"d"),
+                    DataValue::String(outcome.atoms.intern(b"A")),
+                ),
+                (outcome.atoms.intern(b"e"), DataValue::Boolean(true)),
+            ];
+            let module = DataModule::Value {
+                default: &DataValue::Object(&properties),
+                exports_keys: true,
+            };
+            assert_eq!(outcome.result.unwrap(), module);
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn only_the_entries_of_a_json_module_refuse_javascript_literals() {
+        use bun_parsers::json;
+        let text = b"{'name': 'n', \"version\": \"1.0.0\", \"a\": 0x10, \"b\": .5, \"c\": \"\\x41\", \"d\": \\u0074rue}";
+        with_ast_scope(|scratch| {
+            let source = Source::init_path_string(b"/project/package.json", text);
+            let errors = |parse: &dyn Fn(&Log) -> bool| {
+                let log = Log::init();
+                (parse(&log), log.errors.get())
+            };
+
+            assert_eq!(
+                errors(&|log| json::parse_json_text(&source, log, scratch).is_ok()),
+                (false, 1)
+            );
+            assert_eq!(
+                errors(&|log| json::parse_json_text_into_arena(&source, log, scratch).is_ok()),
+                (false, 1)
+            );
+
+            assert_eq!(
+                errors(&|log| json::parse_utf8(&source, log, scratch).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::ParsedJson::parse_json(&source, log).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::ParsedJson::parse_npm_manifest(&source, log).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::parse_ts_config(&source, log, scratch).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::parse_package_json_utf8(&source, log, scratch).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::parse_for_macro(text, log, scratch).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::parse_env_json(&source, log, scratch).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::ParsedJson::parse_jsonc(&source, log).is_ok()),
+                (true, 0)
+            );
+            assert_eq!(
+                errors(&|log| json::ParsedJson::parse_package_json(&source, log).is_ok()),
+                (true, 0)
+            );
+            let log = Log::init();
+            let mut checker = json::PackageJSONVersionChecker::init(&source, &log);
+            assert!(checker.parse().is_ok() && !checker.has_errors());
+            assert_eq!(
+                (checker.found_name(), checker.found_version()),
+                (&b"n"[..], &b"1.0.0"[..])
+            );
+        });
+    }
+
+    /// The number grammar of RFC 8259.
+    fn is_json_number(t: &[u8]) -> bool {
+        let digits = |mut i: usize| {
+            while t.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            i
+        };
+        let mut i = usize::from(t.first() == Some(&b'-'));
+        i = match t.get(i) {
+            Some(b'0') => i + 1,
+            Some(b'1'..=b'9') => digits(i),
+            _ => return false,
+        };
+        if t.get(i) == Some(&b'.') {
+            let end = digits(i + 1);
+            if end == i + 1 {
+                return false;
+            }
+            i = end;
+        }
+        if matches!(t.get(i), Some(b'e' | b'E')) {
+            let first = i + 1 + usize::from(matches!(t.get(i + 1), Some(b'+' | b'-')));
+            let end = digits(first);
+            if end == first {
+                return false;
+            }
+            i = end;
+        }
+        i == t.len()
+    }
+
+    fn only_number(array: Option<Expr>) -> Option<u64> {
+        let number = match array?.data {
+            bun_ast::ExprData::EArray(array) => match array.slice() {
+                [item] => item.data.as_e_number()?.value(),
+                _ => return None,
+            },
+            bun_ast::ExprData::EArrayJSON(array) => match array.get().items() {
+                [bun_ast::E::JsonValue::Number(number)] => number.value(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(number.to_bits())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_json_module_reads_the_numbers_of_the_json_grammar() {
+        use bun_parsers::json;
+        const SYMBOLS: &[u8] = b"019.eE+-_x";
+        let mut text = Vec::new();
+        for len in 1..=5 {
+            for mut n in 0..SYMBOLS.len().pow(len) {
+                text.clear();
+                text.push(b'[');
+                for _ in 0..len {
+                    text.push(SYMBOLS[n % SYMBOLS.len()]);
+                    n /= SYMBOLS.len();
+                }
+                text.push(b']');
+                let number = std::str::from_utf8(&text[1..text.len() - 1]).unwrap();
+                let want = is_json_number(number.as_bytes())
+                    .then(|| number.parse::<f64>().unwrap().to_bits());
+                with_ast_scope(|scratch| {
+                    let source = Source::init_path_string(b"/project/data.json", &text[..]);
+                    let parsed = |parse: &dyn Fn(&Log) -> Option<Expr>| {
+                        let log = Log::init();
+                        only_number(parse(&log).filter(|_| log.errors.get() == 0))
+                    };
+                    let classic = parsed(&|log| json::parse_json_text(&source, log, scratch).ok());
+                    let rows =
+                        parsed(&|log| json::parse_json_text_into_arena(&source, log, scratch).ok());
+                    assert_eq!((classic, rows), (want, want), "{number}");
+                    if want.is_some() {
+                        let lenient = parsed(&|log| json::parse_utf8(&source, log, scratch).ok());
+                        let jsonc =
+                            parsed(&|log| json::parse_ts_config(&source, log, scratch).ok());
+                        assert_eq!((lenient, jsonc), (want, want), "{number}");
+                    }
+                });
+            }
         }
     }
 

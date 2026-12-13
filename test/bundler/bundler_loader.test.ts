@@ -1,5 +1,6 @@
 import { fileURLToPath, Loader } from "bun";
-import { describe, expect } from "bun:test";
+import { describe, expect, test } from "bun:test";
+import { bunEnv, bunExe, tempDir } from "harness";
 import fs, { readdirSync } from "node:fs";
 import { join } from "path";
 import { itBundled } from "./expectBundled";
@@ -986,6 +987,420 @@ describe("bundler", async () => {
         const cssFile = readdirSync(api.outdir).find(x => x.endsWith(".css"))!;
         expect(api.readFile(join("/out", cssFile))).toContain("color: red");
       },
+    });
+  });
+
+  // `bun run` hands a json-loader module to JSON.parse. The bundler reads the same text and nothing else.
+  describe("json loader reads the text JSON.parse reads", () => {
+    // Forms that JavaScript, JSONC or an earlier JSON parser of Bun accepts, and forms JSON has.
+    const texts: string[] = [
+      // numbers
+      `{"a": 0x10}`,
+      `[0X1F]`,
+      `[0o17]`,
+      `[0b101]`,
+      `[0123]`,
+      `[018]`,
+      `[00]`,
+      `[-01]`,
+      `[1_000]`,
+      `[1.0_1]`,
+      `[1e1_0]`,
+      `[.5]`,
+      `[-.5]`,
+      `[5.]`,
+      `[5.e1]`,
+      `[- 1]`,
+      `[-\t1]`,
+      `[+1]`,
+      `[NaN]`,
+      `[Infinity]`,
+      `[-Infinity]`,
+      `[1n]`,
+      `[0x]`,
+      `[1e]`,
+      `[0, -0, 10, -10, 0.5, -0.5, 0e1, 0E+1, 1e5, 1E-5, 12.5e-1, 1e400, 123456789012345678901234567890]`,
+      // strings
+      `{"a": 'x'}`,
+      `{'a': 1}`,
+      `["\\x41"]`,
+      `["\\v"]`,
+      `["\\0"]`,
+      `["\\8"]`,
+      `["\\'"]`,
+      `["\\u{41}"]`,
+      `["\\a"]`,
+      `["x\\\ny"]`,
+      `["x\ty"]`,
+      `["x\ny"]`,
+      `["x\u2028y\u007f"]`,
+      `["\\u00e9\\ud83d\\ude00\\n\\t\\"\\\\\\/\\b\\f\\r", "\\ud800"]`,
+      // keywords
+      `[\\u0074rue]`,
+      `[True]`,
+      `[undefined]`,
+      `[nul]`,
+      `[true, false, null]`,
+      // whitespace
+      `[\u00a01]`,
+      `[1\u00a0]`,
+      `[\x0b1]`,
+      `[\x0c1]`,
+      `[\u20281]`,
+      `[\u20291]`,
+      `[\u30001]`,
+      `[\ufeff1]`,
+      `\ufeff\ufeff[1]`,
+      `\ufeff[1]`,
+      ` \t\r\n[ 1 ,\r\n\t2 ]\r\n `,
+      // the document
+      ``,
+      ` \n`,
+      `\ufeff`,
+      `{"a":1} {"b":2}`,
+      `{"a":1} x`,
+      `{"a":1},`,
+      `{"a":1}]`,
+      `[1]\0`,
+      `"x"`,
+      `1`,
+      `null`,
+      // JSONC
+      `[1,]`,
+      `{"a":1,}`,
+      `{a:1}`,
+      `// c\n[1]`,
+      `[1] /* c */`,
+      // objects
+      `{"a":1,"a":2}`,
+      `{"a":{"b":[false,{}],"":[]},"a b":"c"}`,
+    ];
+
+    // A json module drops one leading byte order mark, as a file read at run time does.
+    const parse = (text: string) => JSON.parse(text.startsWith("\ufeff") ? text.slice(1) : text);
+    const isJson = (text: string) => {
+      try {
+        parse(text);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const accepted = texts.filter(isJson);
+    const rejected = texts.filter(text => !isJson(text));
+    const fileMap = (list: string[]) => Object.fromEntries(list.map((text, i) => [`/case${i}.json`, text]));
+    const errors = (build: Bun.BuildOutput) => build.logs.filter(log => log.level === "error").map(log => log.message);
+    // The value a bundle with one CommonJS entry point exports.
+    const load = async (build: Bun.BuildOutput, dir: string, name: string) => {
+      const file = join(dir, name + ".cjs");
+      await Bun.write(file, await build.outputs[0].text());
+      return require(file);
+    };
+
+    test("the sample has both kinds", () => {
+      expect({ accepted: accepted.length, rejected: rejected.length }).toEqual({ accepted: 11, rejected: 62 });
+    });
+
+    test.concurrent("a text that JSON.parse takes has the value JSON.parse gives", async () => {
+      using dir = tempDir("json-loader-values", {});
+      const statements = accepted.map((_, i) => `import case${i} from "/case${i}.json";`);
+      const imported = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: {
+          "/entry.js": `${statements.join("\n")}\nexport default [${accepted.map((_, i) => `case${i}`).join(", ")}];`,
+          ...fileMap(accepted),
+        },
+        format: "cjs",
+        target: "bun",
+        throw: false,
+      });
+      expect(errors(imported)).toEqual([]);
+      const required = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: {
+          "/entry.js": `module.exports = [${accepted.map((_, i) => `require("/case${i}.json")`).join(", ")}];`,
+          ...fileMap(accepted),
+        },
+        format: "cjs",
+        target: "bun",
+        throw: false,
+      });
+      expect(errors(required)).toEqual([]);
+
+      const fromImport = (await load(imported, String(dir), "imported")).default;
+      const fromRequire = await load(required, String(dir), "required");
+      // The order of the keys shows in the text only, and the sign of zero in the value only.
+      const expected = accepted.map(text => JSON.stringify(parse(text)));
+      const values = (exports: unknown[]) => exports.map(value => JSON.stringify(value));
+      expect(values(fromImport)).toEqual(expected);
+      expect(values(fromRequire)).toEqual(expected);
+      expect(fromImport).toStrictEqual(accepted.map(parse));
+      expect(fromRequire).toStrictEqual(accepted.map(parse));
+    });
+
+    test("Bun.Transpiler takes the same texts under the json loader", () => {
+      const transpiler = new Bun.Transpiler();
+      const takes = (read: (text: string) => unknown) => (text: string) => {
+        try {
+          read(text);
+          return true;
+        } catch {
+          return false;
+        }
+      };
+      // Bun.Transpiler throws for a warning too, and a key that comes twice has one.
+      const taken = accepted.filter(text => text !== `{"a":1,"a":2}`);
+      expect(texts.filter(takes(text => transpiler.transformSync(text, "json")))).toEqual(taken);
+      expect(texts.filter(takes(text => transpiler.scan(text, "json")))).toEqual(taken);
+    });
+
+    test.concurrent("a text that JSON.parse refuses is a build error", async () => {
+      const build = await Bun.build({
+        entrypoints: ["/entry.js"],
+        files: {
+          "/entry.js": rejected.map((_, i) => `import "/case${i}.json";`).join("\n"),
+          ...fileMap(rejected),
+        },
+        target: "bun",
+        throw: false,
+      });
+      expect(build.success).toBe(false);
+      const files = new Set(
+        build.logs.filter(log => log.level === "error").map(log => (log.position?.file ?? "").replaceAll("\\", "/")),
+      );
+      const withoutError = rejected.filter((_, i) => ![...files].some(file => file.endsWith(`/case${i}.json`)));
+      expect(withoutError).toEqual([]);
+    });
+
+    test.concurrent("the error names what is not JSON", async () => {
+      const messages: [string, string][] = [
+        [`{"a": 0x10}`, "Unexpected 0x10"],
+        [`{"a": 0123}`, "Unexpected 0123"],
+        [`{"a": 1_000}`, "Unexpected 1_000"],
+        [`{"a": .5}`, "Unexpected .5"],
+        [`{"a": 1.}`, "Unexpected 1."],
+        [`{"a": - 1}`, "Unexpected -"],
+        [`{"a": 'x'}`, "JSON strings must use double quotes"],
+        [`{'a': 1}`, "JSON strings must use double quotes"],
+        [`{"a": \\u0074rue}`, "Unexpected \\u0074rue"],
+        [`{"a":1} {"b":2}`, "Unexpected {"],
+        [``, "Unexpected end of file"],
+        [` \n`, "Unexpected end of file"],
+      ];
+      for (const [text, message] of messages) {
+        const build = await Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": `import "/data.json";`, "/data.json": text },
+          throw: false,
+        });
+        expect({ text, errors: errors(build) }).toEqual({ text, errors: [message] });
+      }
+    });
+
+    test.concurrent("jsonc, package.json and tsconfig.json keep the JavaScript literals", async () => {
+      const literals = `{"a": 0x10, "b": 0o17, "c": 0b101, "d": 0123, "e": 1_000, "f": .5, "g": 1., "h": - 1, 'i': 'single', "j": "\\x41\\v", "k": \\u0074rue,\u00a0/* c */}`;
+      const value = { a: 16, b: 15, c: 5, d: 83, e: 1000, f: 0.5, g: 1, h: -1, i: "single", j: "A\v", k: true };
+      using dir = tempDir("json-loader-lenient", {});
+      const build = await Bun.build({
+        entrypoints: ["/project/entry.js"],
+        files: {
+          "/project/entry.js": `
+            import jsonc from "./data.jsonc";
+            import pkg from "./package.json";
+            import tsconfig from "./tsconfig.json";
+            import attribute from "./data.txt" with { type: "jsonc" };
+            import blank from "./blank.jsonc";
+            export default [jsonc, pkg, tsconfig, attribute, blank];
+          `,
+          "/project/data.jsonc": literals,
+          "/project/package.json": literals,
+          "/project/tsconfig.json": literals,
+          "/project/data.txt": literals,
+          "/project/blank.jsonc": " \n",
+        },
+        format: "cjs",
+        target: "bun",
+        throw: false,
+      });
+      expect(errors(build)).toEqual([]);
+      expect((await load(build, String(dir), "lenient")).default).toEqual([value, value, value, value, {}]);
+    });
+
+    test.concurrent("the loader decides, not the way the module is reached", async () => {
+      using dir = tempDir("json-loader-shapes", {
+        "bad.json": `{"a": 0x10}`,
+        "bad.txt": `{"a": 'x'}`,
+        "good.json": `{"a": 16}`,
+        "bom.json": `\ufeff{"a": 16}`,
+        "two-boms.json": `\ufeff\ufeff{"a": 16}`,
+      });
+      const onDisk = (file: string, attribute = "") =>
+        Bun.build({
+          entrypoints: ["/entry.js"],
+          files: {
+            "/entry.js": `import value from ${JSON.stringify(join(String(dir), file))}${attribute}; export default value;`,
+          },
+          format: "cjs",
+          target: "bun",
+          throw: false,
+        });
+      const inMemory = (text: string) =>
+        Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": `import value from "/data.json"; export default value;`, "/data.json": text },
+          format: "cjs",
+          target: "bun",
+          throw: false,
+        });
+      const fromPlugin = (contents: string) =>
+        Bun.build({
+          entrypoints: ["/entry.js"],
+          files: { "/entry.js": `import value from "virtual:data"; export default value;` },
+          format: "cjs",
+          target: "bun",
+          throw: false,
+          plugins: [
+            {
+              name: "virtual json",
+              setup(build) {
+                build.onResolve({ filter: /^virtual:data$/ }, () => ({ path: "data", namespace: "virtual" }));
+                build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents, loader: "json" }));
+              },
+            },
+          ],
+        });
+      const fromDataUrl = (text: string) =>
+        Bun.build({
+          entrypoints: ["/entry.js"],
+          files: {
+            "/entry.js": `import value from ${JSON.stringify("data:application/json," + encodeURIComponent(text))}; export default value;`,
+          },
+          format: "cjs",
+          target: "bun",
+          throw: false,
+        });
+      let outputs = 0;
+      const outcome = async (pending: Promise<Bun.BuildOutput>) => {
+        const build = await pending;
+        return build.success ? (await load(build, String(dir), `out${outputs++}`)).default : errors(build);
+      };
+
+      expect({
+        disk: await outcome(onDisk("good.json")),
+        diskRefused: await outcome(onDisk("bad.json")),
+        diskWithMark: await outcome(onDisk("bom.json")),
+        diskWithTwoMarks: await outcome(onDisk("two-boms.json")),
+        attribute: await outcome(onDisk("bad.txt", ` with { type: "json" }`)),
+        memory: await outcome(inMemory(`{"a": 16}`)),
+        memoryRefused: await outcome(inMemory(`{"a": 0x10}`)),
+        memoryWithMark: await outcome(inMemory(`\ufeff{"a": 16}`)),
+        memoryWithTwoMarks: await outcome(inMemory(`\ufeff\ufeff{"a": 16}`)),
+        plugin: await outcome(fromPlugin(`{"a": 16}`)),
+        pluginRefused: await outcome(fromPlugin(`{"a": 0x10}`)),
+        pluginWithMark: await outcome(fromPlugin(`\ufeff{"a": 16}`)),
+        pluginWithTwoMarks: await outcome(fromPlugin(`\ufeff\ufeff{"a": 16}`)),
+        dataUrl: await outcome(fromDataUrl(`{"a": 16}`)),
+        dataUrlRefused: await outcome(fromDataUrl(`{"a": 0x10}`)),
+        dataUrlWithMark: await outcome(fromDataUrl(`\ufeff{"a": 16}`)),
+      }).toEqual({
+        disk: { a: 16 },
+        diskRefused: ["Unexpected 0x10"],
+        diskWithMark: { a: 16 },
+        diskWithTwoMarks: ["Unexpected \ufeff"],
+        attribute: ["JSON strings must use double quotes"],
+        memory: { a: 16 },
+        memoryRefused: ["Unexpected 0x10"],
+        memoryWithMark: { a: 16 },
+        memoryWithTwoMarks: ["Unexpected \ufeff"],
+        plugin: { a: 16 },
+        pluginRefused: ["Unexpected 0x10"],
+        pluginWithMark: { a: 16 },
+        pluginWithTwoMarks: ["Unexpected \ufeff"],
+        dataUrl: { a: 16 },
+        dataUrlRefused: ["Unexpected 0x10"],
+        dataUrlWithMark: { a: 16 },
+      });
+    });
+
+    test.concurrent("bun run, bun build and bun build --no-bundle agree", async () => {
+      using dir = tempDir("json-loader-cli", {
+        "good.json": `{"a": [16, 0.5, -1], "b": "x"}`,
+        "bad.json": `{"a": 0123, "b": 0x10, "c": 1_000, "d": .5, "e": - 1}`,
+        "blank.json": ` \n`,
+        "empty.json": ``,
+        "two-values.json": `[1] [2]`,
+        "no-break-space.json": `[\u00a01]`,
+        "tsconfig.json": `{\n  // a comment\n  "compilerOptions": {"strict": true,},\n}`,
+        "bunfig.json": `{\n  // a comment\n  'console': { "depth": 0x1, },\n}`,
+        "depth.js": `console.log({ a: { b: { c: 1 } } });`,
+        "good.js": `import value from "./good.json"; console.log(JSON.stringify(value));`,
+        "bad.js": `import value from "./bad.json"; console.log(JSON.stringify(value));`,
+        "blank.js": `import value from "./blank.json"; console.log(JSON.stringify(value));`,
+      });
+      const run = async (...args: string[]) => {
+        await using proc = Bun.spawn({
+          cmd: [bunExe(), ...args],
+          env: bunEnv,
+          cwd: String(dir),
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        return { stdout, stderr, exitCode };
+      };
+      const printRefused = Promise.all(
+        ["empty.json", "two-values.json", "no-break-space.json"].map(file => run("build", "--no-bundle", file)),
+      );
+      const withConfig = run("--config=bunfig.json", "depth.js");
+      const [runGood, runBad, runBlank, buildGood, buildBad, buildBlank, printGood, printBad, printBlank, printConfig] =
+        await Promise.all([
+          run("good.js"),
+          run("bad.js"),
+          run("blank.js"),
+          run("build", "good.js", "--outfile=good.out.js").then(() => run("good.out.js")),
+          run("build", "bad.js", "--outfile=bad.out.js"),
+          run("build", "blank.js", "--outfile=blank.out.js"),
+          run("build", "--no-bundle", "good.json"),
+          run("build", "--no-bundle", "bad.json"),
+          run("build", "--no-bundle", "blank.json"),
+          run("build", "--no-bundle", "tsconfig.json"),
+        ]);
+
+      expect(runGood).toEqual({ stdout: `{"a":[16,0.5,-1],"b":"x"}\n`, stderr: "", exitCode: 0 });
+      expect(buildGood).toEqual(runGood);
+      expect(printGood.stdout).toContain("[16, 0.5, -1]");
+      expect(printGood.exitCode).toBe(0);
+
+      expect(runBad.stderr).toContain("JSON Parse error");
+      expect(buildBad.stderr).toContain("error: Unexpected 0123");
+      expect(printBad.stderr).toContain("error: Unexpected 0123");
+      expect(runBlank.stderr).toContain("JSON Parse error");
+      expect(buildBlank.stderr).toContain("error: Unexpected end of file");
+      expect(printBlank.stderr).toContain("error: Unexpected end of file");
+      expect([runBad, buildBad, printBad, runBlank, buildBlank, printBlank].map(result => result.exitCode)).toEqual([
+        1, 1, 1, 1, 1, 1,
+      ]);
+
+      expect(
+        (await printRefused).map(({ stdout, stderr, exitCode }) => ({
+          stdout,
+          exitCode,
+          error: /error: .*/.exec(stderr)?.[0],
+        })),
+      ).toEqual([
+        { stdout: "", exitCode: 1, error: "error: Unexpected end of file" },
+        { stdout: "", exitCode: 1, error: "error: Unexpected [" },
+        { stdout: "", exitCode: 1, error: "error: Unexpected \u00a01" },
+      ]);
+
+      expect(printConfig.stdout).toContain("strict: true");
+      expect(printConfig.exitCode).toBe(0);
+      // A config file in JSON is JSONC with the JavaScript literals: a depth of 0x1 shows one level less.
+      expect(await withConfig).toEqual({
+        stdout: "{\n  a: {\n    b: [Object ...],\n  },\n}\n",
+        stderr: "",
+        exitCode: 0,
+      });
     });
   });
 });

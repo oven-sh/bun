@@ -35,10 +35,6 @@ unsafe extern "C" {
         function: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void),
     );
-    fn Bun__SharedStandardOutput__runWriteOfError(
-        function: *mut c_void,
-        call: unsafe extern "C" fn(*mut c_void),
-    );
     fn Bun__SharedStandardOutput__runBehindBacklog(
         is_stderr: bool,
         function: *mut c_void,
@@ -171,22 +167,6 @@ pub(crate) unsafe fn with_standard_stream(is_stderr: bool, mut f: &mut dyn FnMut
     let f = (&raw mut f).cast();
     // SAFETY: fn contract. It is not called after this returns.
     unsafe { Bun__SharedStandardOutput__runBehindBacklog(is_stderr, f, call_on_any_thread) };
-}
-
-/// Writes to stderr, whose reader may be waiting for another thread. Unlike
-/// [`with_standard_stream`] it only queues behind errors, and also writes for a terminated Thread.
-#[cold]
-pub fn write_error(vm: &VirtualMachine, text: &[u8]) {
-    let mut write: &mut dyn FnMut() = &mut || {
-        let stderr = bun_core::Output::error_writer_buffered();
-        let _ = stderr.write_all(text);
-        let _ = stderr.flush();
-    };
-    // `Bun.serve` makes its error page from this, and resets it.
-    let _log = vm.log.set_for_scope(bun_ast::Log::default());
-    let write = (&raw mut write).cast();
-    // SAFETY: it uses nothing of the VM or of this native thread, and is not called after this.
-    unsafe { Bun__SharedStandardOutput__runWriteOfError(write, call_on_any_thread) };
 }
 
 /// In front of whatever depends on which thread the kernel takes this one to be.

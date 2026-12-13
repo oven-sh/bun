@@ -8,7 +8,6 @@
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/StrongInlines.h>
-#include <JavaScriptCore/ThreadLocks.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <wtf/Box.h>
@@ -184,13 +183,13 @@ private:
     bool m_isAwaitedByOthers { false };
 };
 
-static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, const ScopedLambda<void()>& function, Seconds patience = patienceWithBriefCall)
+static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, const ScopedLambda<void()>& function)
 {
     // The console prints what it has formatted before an exception.
     std::optional<JSC::SuspendExceptionScope> suspended;
     if (vm.exceptionForInspection() && !vm.hasPendingTerminationException())
         suspended.emplace(vm);
-    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patience, lane);
+    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patienceWithBriefCall, lane);
 }
 
 static JSC::VM* sharedVM()
@@ -199,30 +198,16 @@ static JSC::VM* sharedVM()
     return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
 }
 
-static void runWrite(Seconds patience, const auto& write)
+static void runWrite(const auto& write)
 {
     JSC::VM* vm = sharedVM();
-    if (!vm || !tryWriteElsewhere(*vm, nullptr, write, patience))
+    if (!vm || !tryWriteElsewhere(*vm, nullptr, write))
         JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
 }
 
 extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
 {
-    runWrite(patienceWithBriefCall, [&] { call(function); });
-}
-
-// The other Threads of the VM could exit ahead of the error, so they are held back for longer.
-extern "C" void Bun__SharedStandardOutput__runWriteOfError(void* function, void (*call)(void*))
-{
-    // An exit waits for the error of a listener of `process` by the emitter's lock, which blocking would let go.
-    if (JSC::ThreadLocks::holdsAny())
-        return call(function);
-    runWrite(1_s, [&] {
-        // Or a later, shorter error would end the process first.
-        static Lock lock;
-        Locker locker { lock };
-        call(function);
-    });
+    runWrite([&] { call(function); });
 }
 
 // Not on a helper of the pool: a child inherits the priority and the sandbox of its parent thread, whose end also triggers PR_SET_PDEATHSIG.
@@ -244,7 +229,7 @@ extern "C" void Bun__SharedStandardOutput__runSpawn(void* function, int32_t (*ca
     if (!parent)
         return JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, [&] { call(function); });
     parent->detach();
-    runWrite(patienceWithBriefCall, [&] { didSpawn->wait(); });
+    runWrite([&] { didSpawn->wait(); });
 }
 
 // The function may be called on another native thread, while the other Threads of this VM run, or not at all if they are terminated.

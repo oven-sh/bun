@@ -991,10 +991,10 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _ = stderr.flush();
     if !collected.is_empty() {
-        bun_jsc::js_threads::write_error(vm_ref, &collected);
+        let _ = stderr.write_all(&collected);
     }
+    let _ = stderr.flush();
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in

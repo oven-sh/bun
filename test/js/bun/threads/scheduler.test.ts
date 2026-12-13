@@ -657,24 +657,6 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
           while (!["JS Blocking", "JS Thread"].some(name => hasNativeThread("(" + name + ") D "))) Bun.sleepSync(1);
         }`;
 
-      test.each(["setTimeout(() => { throw error; })", "Promise.reject(error)", "reportError(error)"])(
-        "%s",
-        async fail => {
-          const script = `${setupWithFifo()}
-          const error = new Error(String(line(200_000)).trim());
-          process.on("exit", () => until(3));
-          await all(
-            () => {
-              go(1), read(pipe[0], 1), pauseAll();
-              for (let text = "", bytes = Buffer.alloc(65536); !text.includes(error.message); ) text += bytes.subarray(0, readSync(pipe[0], bytes));
-              console.log("has all of it"), go(3);
-            },
-            () => void (until(1), ${fail}),
-          );`;
-          expect(await runScript(script, { env })).toEqual({ stdout: "has all of it\n", stderr: "", exitCode: 1 });
-        },
-      );
-
       test.each([
         "Bun.$`sh -c cat < ${new Response(Bun.file(path))} | cat > ${path + 2}`",
         `Bun.spawn(["cat"], { stdin: Bun.file(path), stdout: Bun.file(path + 2) }).exited`,
@@ -763,17 +745,6 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         );
         while (hasNativeThread("(JS Spawn)")) await Bun.sleep(1);`;
       expect(await runScript(script)).toEqual(prints("true true\n0\n"));
-    });
-
-    test("an uncaught error that waits holds back the other Threads of its VM for a second", async () => {
-      const script = `${setup()}
-        let start;
-        all(
-          () => (go(1), until(2), console.log(performance.now() - start > 900), process.exit(0)),
-          () => (until(1), (start = performance.now()), reportError(new Error(String(line(2_000_000))))),
-        );
-        read(pipe[0], 1), go(2);`;
-      expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("true\n"));
     });
 
     test.each([

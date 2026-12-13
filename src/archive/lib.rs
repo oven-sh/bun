@@ -4,7 +4,7 @@
 
 use bun_alloc::AllocError;
 use bun_collections::StringArrayHashMap;
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_core::{Output, slice_as_bytes};
 use bun_paths::{MAX_PATH_BYTES, OSPath, OSPathChar, PATH_MAX_WIDE, Path, SEP};
 #[cfg(unix)]
@@ -439,7 +439,7 @@ impl Archiver {
             let pathname: &[u8] = &Path::from(&destination);
             let first_sep = strings::index_of_char_usize(pathname, SEP);
 
-            let size: usize = usize::try_from(entry.size().max(0)).unwrap();
+            let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
             let in_the_way = leaves_root(pathname)?
                 || (size > 0
                     && match bun_sys::openat_a(&dir, pathname, bun_sys::O::WRONLY, 0)
@@ -672,7 +672,7 @@ impl Archiver {
 
                     let output = File::from_fd(file_handle_native);
 
-                    let size: usize = usize::try_from(entry.size().max(0)).unwrap();
+                    let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
                     if size > 0 {
                         if let Some(ctx_) = ctx.as_deref_mut() {

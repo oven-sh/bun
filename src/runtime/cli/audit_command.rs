@@ -1,8 +1,8 @@
 use bstr::BStr;
-use std::io::Write as _;
 
 use bun_ast::{ExprData, e as E};
 use bun_collections::{DynamicBitSet, HashMap, StringHashMap, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::escape_control_chars;
 use bun_core::{Global, Output, pretty, prettyln};
 use bun_core::{MutableString, strings};
@@ -487,7 +487,7 @@ fn collect_packages_for_audit(
         let found_package = &mut groups[group_idx].1[list_idx];
 
         ver_scratch.clear();
-        write!(&mut ver_scratch, "{}", res.npm().version.fmt(buf)).expect("unreachable");
+        ver_scratch.push_fmt(format_args!("{}", res.npm().version.fmt(buf)));
 
         let versions = &mut found_package.versions;
         if !versions.iter().any(|existing| **existing == *ver_scratch) {
@@ -517,24 +517,20 @@ fn build_body(packages_list: &[PackageVersions]) -> Box<[u8]> {
         if pkg_idx > 0 {
             body.push(b',');
         }
-        write!(
-            &mut body,
+        body.push_fmt(format_args!(
             "{}",
             bun_core::fmt::format_json_string_utf8(&package.name, Default::default())
-        )
-        .expect("unreachable");
+        ));
         body.push(b':');
         body.push(b'[');
         for (ver_idx, version) in package.versions.iter().enumerate() {
             if ver_idx > 0 {
                 body.push(b',');
             }
-            write!(
-                &mut body,
+            body.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::format_json_string_utf8(version, Default::default())
-            )
-            .expect("unreachable");
+            ));
         }
         body.push(b']');
     }

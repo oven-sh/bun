@@ -141,7 +141,7 @@ pub(super) fn lower_regexp_literal(
     if creation == RegExpLiteralCreation::NeverBuilt
         && let Some(message) = describe_regexp_construction_error(&text, letters)
     {
-        let error = emit_syntax_error(lowering, &message);
+        let error = emit_syntax_error(lowering, message);
         lowering.emit_throw(error);
         return lowering.builder.undefined();
     }

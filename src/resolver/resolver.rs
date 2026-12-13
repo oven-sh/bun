@@ -525,13 +525,13 @@ impl<'a> Resolver<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn fs_ref(&self) -> &'static Fs::FileSystem {
+    pub(crate) fn fs(&self) -> &'static Fs::FileSystem {
         Fs::FileSystem::get()
     }
 
     #[inline(always)]
-    pub(crate) fn rfs_ref(&self) -> &'static Fs::file_system::RealFS {
-        &self.fs_ref().fs
+    pub(crate) fn rfs(&self) -> &'static Fs::file_system::RealFS {
+        &self.fs().fs
     }
 
     /// Lazily initializing
@@ -546,7 +546,7 @@ impl<'a> Resolver<'a> {
     /// directory was deleted or is unreadable — callers surface that as a
     /// resolve failure rather than panicking.
     pub fn get_package_manager(&mut self) -> crate::CrateResult<*mut dyn AutoInstaller> {
-        let top_level_dir = self.fs_ref().top_level_dir();
+        let top_level_dir = self.fs().top_level_dir();
         self.get_package_manager_for(top_level_dir)
     }
 
@@ -1606,7 +1606,7 @@ impl<'a> Resolver<'a> {
                         // resolver's lifetime; the `'static` erase only releases the `&self` borrow.
                         let path: &'static [u8] =
                             unsafe { &*std::ptr::from_ref::<[u8]>(path.as_ref()) };
-                        let top = self.fs_ref().top_level_dir();
+                        let top = self.fs().top_level_dir();
                         return self.resolve(top, path, ast::ImportKind::EntryPointBuild);
                     }
                 }
@@ -1696,7 +1696,7 @@ impl<'a> Resolver<'a> {
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
-                let symlink_path = query.entry().symlink(self.rfs_ref(), self.store_fd);
+                let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
                 if !symlink_path.is_empty() {
                     path.set_realpath(symlink_path);
                     if !result.file_fd.is_valid() {
@@ -1734,7 +1734,7 @@ impl<'a> Resolver<'a> {
                     }
 
                     // NOTE: snapshot `need_to_close_files` so the guard does not borrow `self`.
-                    let need_close = self.fs_ref().fs.need_to_close_files();
+                    let need_close = self.fs().fs.need_to_close_files();
                     let e = query.entry();
                     scopeguard::defer! {
                         if need_close {
@@ -2148,10 +2148,7 @@ impl<'a> Resolver<'a> {
             return ResultUnion::Success(Result {
                 path_pair: PathPair {
                     primary: Path::init(
-                        self.fs_ref()
-                            .dirname_store
-                            .append_slice(abs_path)
-                            .expect("oom"),
+                        self.fs().dirname_store.append_slice(abs_path).expect("oom"),
                     ),
                     secondary: None,
                 },
@@ -2176,7 +2173,7 @@ impl<'a> Resolver<'a> {
                         // Is the path disabled?
                         if remap.is_empty() {
                             let mut _path = Path::init(
-                                self.fs_ref()
+                                self.fs()
                                     .dirname_store
                                     .append_slice(abs_path)
                                     .expect("unreachable"),
@@ -2488,7 +2485,7 @@ impl<'a> Resolver<'a> {
 
     /// Bust the directory cache for the given path, which may end in a separator.
     pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
-        Self::bust_dir_cache_in(self.rfs_ref(), path)
+        Self::bust_dir_cache_in(self.rfs(), path)
     }
 
     /// [`Self::bust_dir_cache`] without a resolver: both caches are process-wide.
@@ -2908,7 +2905,7 @@ impl<'a> Resolver<'a> {
                         // network drive). Report it as a catchable resolve
                         // error; the `Metadata::Resolve` msg carries the text
                         // for `import.meta.resolveSync` & co.
-                        let top_level_dir = this.fs_ref().top_level_dir();
+                        let top_level_dir = this.fs().top_level_dir();
                         let off_because = match err {
                             crate::Error::SecurityScannerConfigured => {
                                 Some("a security scanner is configured")
@@ -3345,7 +3342,7 @@ impl<'a> Resolver<'a> {
         // Hold the `entries` lock across the in-place `DirEntry` rewrite below and
         // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
         // route loaders iterate the `DirEntry.data` map under this lock.
-        let mut cache = self.rfs_ref().entries.lock();
+        let mut cache = self.rfs().entries.lock();
         let mut cached_dir_entry_result = cache.get_or_put(dir_path)?;
 
         // NOTE: always assigned by either the cached-hit arm or the
@@ -3624,7 +3621,7 @@ impl<'a> Resolver<'a> {
                 // rewrites the `DirEntry` in place under that lock. The entry
                 // stays valid after unlock (EntryStore-owned).
                 let looked_up = {
-                    let mut cache = self.rfs_ref().entries.lock();
+                    let mut cache = self.rfs().entries.lock();
                     resolved_dir_info
                         .get_entries_ref_locked(&mut cache, self.generation)
                         .map(|entries| (entries.get(base), entries.fd))
@@ -3635,7 +3632,7 @@ impl<'a> Resolver<'a> {
                 };
                 let entry_kind = entry_lookup
                     .as_ref()
-                    .map(|q| q.entry().kind(self.rfs_ref(), self.store_fd));
+                    .map(|q| q.entry().kind(self.rfs(), self.store_fd));
                 let entry_query = match entry_lookup {
                     Some(q) if entry_kind != Some(Fs::file_system::EntryKind::Dangling) => q,
                     _ => {
@@ -3686,7 +3683,7 @@ impl<'a> Resolver<'a> {
                                 let index_query =
                                     dir_info_ref.get_entry(self.generation, file_name);
                                 if let Some(iq) = index_query {
-                                    if iq.entry().kind(self.rfs_ref(), self.store_fd)
+                                    if iq.entry().kind(self.rfs(), self.store_fd)
                                         == Fs::file_system::EntryKind::File
                                     {
                                         if let Some(debug) = self.debug_logs.as_mut() {
@@ -3717,7 +3714,7 @@ impl<'a> Resolver<'a> {
                     .entry()
                     .abs_path_or_fill(|| {
                         Interned::from_static(
-                            self.fs_ref()
+                            self.fs()
                                 .dirname_store
                                 .append_slice(abs_esm_path)
                                 .expect("unreachable"),
@@ -3787,7 +3784,7 @@ impl<'a> Resolver<'a> {
                     continue;
                 };
                 if let Some(ext_query) = resolved_dir_info.get_entry(self.generation, file_name) {
-                    if ext_query.entry().kind(self.rfs_ref(), self.store_fd)
+                    if ext_query.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::File
                     {
                         if let Some(debug) = self.debug_logs.as_mut() {
@@ -3826,7 +3823,7 @@ impl<'a> Resolver<'a> {
                     };
                     if let Some(ts_query) = resolved_dir_info.get_entry(self.generation, file_name)
                     {
-                        if ts_query.entry().kind(self.rfs_ref(), self.store_fd)
+                        if ts_query.entry().kind(self.rfs(), self.store_fd)
                             == Fs::file_system::EntryKind::File
                         {
                             if let Some(debug) = self.debug_logs.as_mut() {
@@ -3862,7 +3859,7 @@ impl<'a> Resolver<'a> {
     ) -> bool {
         let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
             Ok::<_, ()>(Interned::from_static(
-                self.fs_ref()
+                self.fs()
                     .dirname_store
                     .append_slice(&query.entry().build_abs_path().ok_or(())?)
                     .expect("unreachable"),
@@ -3935,7 +3932,7 @@ impl<'a> Resolver<'a> {
         // and if those errors need to print the filename
         // then it will be undefined memory if we parse another tsconfig.json later
         let key_path = self
-            .fs_ref()
+            .fs()
             .dirname_store
             .append_slice(file)
             .expect("unreachable");
@@ -3983,7 +3980,7 @@ impl<'a> Resolver<'a> {
     fn add_bin_dir(&self, bin_path: &[u8]) {
         let mut folders = BIN_FOLDERS.lock();
         if !folders.const_slice().contains(&bin_path)
-            && let Ok(stored) = self.fs_ref().dirname_store.append_slice(bin_path)
+            && let Ok(stored) = self.fs().dirname_store.append_slice(bin_path)
         {
             let _ = folders.append(stored);
         }
@@ -4054,7 +4051,7 @@ impl<'a> Resolver<'a> {
         let mut input_path = raw_input_path;
 
         if is_dot_slash(input_path) || input_path == b"." {
-            input_path = self.fs_ref().top_level_dir();
+            input_path = self.fs().top_level_dir();
         }
 
         // A path longer than MAX_PATH_BYTES cannot name a real directory.
@@ -4142,7 +4139,7 @@ impl<'a> Resolver<'a> {
 
         let mut top_parent = None;
 
-        let mut cache = self.rfs_ref().entries.lock();
+        let mut cache = self.rfs().entries.lock();
 
         for top in bun_paths::ancestors(&path[..input_path_len]).skip(1) {
             let result = self.dir_cache.get_or_put(top);
@@ -4358,9 +4355,9 @@ impl<'a> Resolver<'a> {
                     let input = &path[..input_path_len];
                     if input[input.len() - 1] != SEP {
                         let parts: [&[u8]; 2] = [input, SEP_STR.as_bytes()];
-                        _safe_path = Some(self.fs_ref().dirname_store.append_parts(&parts)?);
+                        _safe_path = Some(self.fs().dirname_store.append_parts(&parts)?);
                     } else {
-                        _safe_path = Some(self.fs_ref().dirname_store.append_slice(input)?);
+                        _safe_path = Some(self.fs().dirname_store.append_slice(input)?);
                     }
                 }
 
@@ -4892,7 +4889,7 @@ impl<'a> Resolver<'a> {
                     {
                         // Is the path disabled?
                         if remap.is_empty() {
-                            let store = &this.fs_ref().dirname_store;
+                            let store = &this.fs().dirname_store;
                             let mut _path =
                                 Path::init(store.append_slice(field_abs_path).expect("oom"));
                             _path.is_disabled = true;
@@ -4995,7 +4992,7 @@ impl<'a> Resolver<'a> {
         // for the rewrite this guards against); the fd gate matches
         // `DirInfo::get_file_descriptor`.
         let looked_up = {
-            let mut cache = self.rfs_ref().entries.lock();
+            let mut cache = self.rfs().entries.lock();
             dir_info
                 .get_entries_ref_locked(&mut cache, self.generation)
                 .map(|entries| {
@@ -5010,14 +5007,12 @@ impl<'a> Resolver<'a> {
                 })
         };
         if let Some((Some(lookup), dirname_fd)) = looked_up {
-            if lookup.entry().kind(self.rfs_ref(), self.store_fd)
-                == Fs::file_system::EntryKind::File
-            {
+            if lookup.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
                 let Ok(out_buf) = lookup.entry().abs_path_or_try_fill(|| {
                     let parts = [dir_info.abs_path, base];
                     let out_buf_ = abs_path_in(bufs!(index), &parts).ok_or(())?;
                     Ok::<_, ()>(Interned::from_static(
-                        self.fs_ref()
+                        self.fs()
                             .dirname_store
                             .append_slice(out_buf_)
                             .expect("unreachable"),
@@ -5105,7 +5100,7 @@ impl<'a> Resolver<'a> {
                     {
                         // Is the path disabled?
                         if remap.is_empty() {
-                            let store = &self.fs_ref().dirname_store;
+                            let store = &self.fs().dirname_store;
                             let mut _path =
                                 Path::init(store.append_slice(index_abs_path).expect("oom"));
                             _path.is_disabled = true;
@@ -5426,7 +5421,7 @@ impl<'a> Resolver<'a> {
         // while each read goes through safe `BackRef: Deref` (pointee outlives
         // holder by ARENA invariant).
         let dir_entry: bun_ptr::BackRef<Fs::file_system::real_fs::EntriesOption> = match this
-            .rfs_ref()
+            .rfs()
             .read_directory(dir_path, None, this.generation, this.store_fd)
         {
             Ok(e) => bun_ptr::BackRef::new(e),
@@ -5468,15 +5463,14 @@ impl<'a> Resolver<'a> {
         // in-place rewrite this guards against).
         let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
         if let Some(query) = plain_query {
-            if query.entry().kind(this.rfs_ref(), this.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(this.rfs(), this.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = this.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(base)));
                 }
 
                 let Ok(abs_path) = query.entry().abs_path_or_try_fill(|| {
                     Ok::<_, ()>(Interned::from_static(
-                        this.fs_ref()
+                        this.fs()
                             .dirname_store
                             .append_slice(&query.entry().build_abs_path().ok_or(())?)
                             .expect("unreachable"),
@@ -5546,7 +5540,7 @@ impl<'a> Resolver<'a> {
 
                     let (ts_query, ts_dirname_fd) = dir_entry.get().lookup(file_name);
                     if let Some(query) = ts_query {
-                        if query.entry().kind(this.rfs_ref(), this.store_fd)
+                        if query.entry().kind(this.rfs(), this.store_fd)
                             == Fs::file_system::EntryKind::File
                         {
                             if let Some(debug) = this.debug_logs.as_mut() {
@@ -5562,7 +5556,7 @@ impl<'a> Resolver<'a> {
                                     .abs_path_or_fill(|| {
                                         let mut path = bun_paths::Path::from(query.entry().dir);
                                         path.push(file_name);
-                                        let store = &this.fs_ref().filename_store;
+                                        let store = &this.fs().filename_store;
                                         Interned::from_static(
                                             store.append_slice(&path).expect("unreachable"),
                                         )
@@ -5621,8 +5615,7 @@ impl<'a> Resolver<'a> {
 
         let (ext_query, dirname_fd) = dir_entry.get().lookup(file_name);
         if let Some(query) = ext_query {
-            if query.entry().kind(self.rfs_ref(), self.store_fd) == Fs::file_system::EntryKind::File
-            {
+            if query.entry().kind(self.rfs(), self.store_fd) == Fs::file_system::EntryKind::File {
                 if let Some(debug) = self.debug_logs.as_mut() {
                     debug.add_note_fmt(format_args!("Found file \"{}\" ", bstr::BStr::new(path)));
                 }
@@ -5633,7 +5626,7 @@ impl<'a> Resolver<'a> {
                         .entry()
                         .abs_path_or_fill(|| {
                             Interned::from_static(
-                                self.fs_ref()
+                                self.fs()
                                     .dirname_store
                                     .append_slice(path)
                                     .expect("unreachable"),
@@ -5690,7 +5683,7 @@ impl<'a> Resolver<'a> {
             if let Some(entry) = entries!().get_comptime_query(b"node_modules") {
                 info.flags.set_present(
                     DirInfo::Flag::HasNodeModules,
-                    entry.entry().kind(self.rfs_ref(), self.store_fd)
+                    entry.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::Dir,
                 );
             }
@@ -5743,7 +5736,7 @@ impl<'a> Resolver<'a> {
                             lookup.entry().set_cache_fd(entries_fd);
                         }
 
-                        let mut symlink = lookup.entry().symlink(self.rfs_ref(), self.store_fd);
+                        let mut symlink = lookup.entry().symlink(self.rfs(), self.store_fd);
                         if !symlink.is_empty() {
                             if let Some(logs) = self.debug_logs.as_mut() {
                                 let mut buf = Vec::new();
@@ -5761,7 +5754,7 @@ impl<'a> Resolver<'a> {
                         {
                             // this might leak a little i'm not sure
                             symlink = self
-                                .fs_ref()
+                                .fs()
                                 .dirname_store
                                 .append_slice(&joined)
                                 .expect("unreachable");
@@ -5798,7 +5791,7 @@ impl<'a> Resolver<'a> {
         // Record if this directory has a package.json file
         if self.opts.load_package_json {
             if let Some(lookup) = entries!().get_comptime_query(b"package.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
                     // A package in the global cache has a `package_id`, and keeps it even if its
@@ -5867,7 +5860,7 @@ impl<'a> Resolver<'a> {
         if self.opts.load_tsconfig_json {
             let mut tsconfig_path = None;
             if let Some(lookup) = entries!().get_comptime_query(b"tsconfig.json") {
-                if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                if lookup.entry().kind(self.rfs(), self.store_fd)
                     == Fs::file_system::EntryKind::File
                 {
                     let parts = [path, b"tsconfig.json".as_slice()];
@@ -5876,7 +5869,7 @@ impl<'a> Resolver<'a> {
             }
             if tsconfig_path.is_none() {
                 if let Some(lookup) = entries!().get_comptime_query(b"jsconfig.json") {
-                    if lookup.entry().kind(self.rfs_ref(), self.store_fd)
+                    if lookup.entry().kind(self.rfs(), self.store_fd)
                         == Fs::file_system::EntryKind::File
                     {
                         let parts = [path, b"jsconfig.json".as_slice()];
@@ -6079,7 +6072,7 @@ impl<'a> Resolver<'a> {
         let (package_directory, true) = package? else {
             return None;
         };
-        let working_directory = self.fs_ref().top_level_dir();
+        let working_directory = self.fs().top_level_dir();
         if bun_paths::is_parent_or_equal(package_directory, working_directory)
             != bun_paths::ParentEqual::Unrelated
         {

@@ -1566,12 +1566,11 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         end: usize,
         buf: &'b mut Option<ArenaVec<'a, U>>,
     ) -> &'b mut ArenaVec<'a, U> {
-        if buf.is_none() {
+        buf.get_or_insert_with(|| {
             let mut b: ArenaVec<'a, U> = ArenaVec::with_capacity_in(end - start + 32, bump);
             b.extend_from_slice(&src[start..end]);
-            *buf = Some(b);
-        }
-        buf.as_mut().expect("just set")
+            b
+        })
     }
 
     /// A `Plain`, `System` or `Pubid` literal after the opening quote: no

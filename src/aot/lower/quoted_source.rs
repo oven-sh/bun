@@ -3,7 +3,7 @@ mod jsx;
 
 use bun_core::fmt::pow10_exp_1e4_to_1e9;
 use bun_core::identifier::is_identifier;
-use bun_core::printer::write_pre_quoted_string;
+use bun_core::printer::{StringSyntax, write_pre_quoted_string};
 use bun_core::strings::{CodepointIterator, Cursor, Encoding, index_of, index_of_char_usize};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, FnOwner, InitialState, Parent, PatParent};
@@ -500,9 +500,8 @@ impl Printer<'_, '_, '_, '_, '_> {
         write_pre_quoted_string(
             self.file.queries.atom_bytes(text),
             &mut self.text,
-            quote,
+            StringSyntax::Js { quote_char: quote },
             true,
-            false,
             Encoding::Utf8,
         )
         .expect("a list of bytes takes every byte");
@@ -673,7 +672,8 @@ impl Printer<'_, '_, '_, '_, '_> {
         match quote {
             b'`' => {
                 self.text.push(b'`');
-                write_pre_quoted_string(name, &mut self.text, b'`', true, false, Encoding::Utf8)
+                let syntax = StringSyntax::Js { quote_char: b'`' };
+                write_pre_quoted_string(name, &mut self.text, syntax, true, Encoding::Utf8)
                     .expect("a list of bytes takes every byte");
                 self.text.push(b'`');
             }
@@ -2074,7 +2074,8 @@ fn append_string_literal(text: &[u8], may_be_template: bool, printed: &mut Vec<u
         b'"'
     };
     printed.push(quote);
-    write_pre_quoted_string(text, printed, quote, true, false, Encoding::Utf8)
+    let syntax = StringSyntax::Js { quote_char: quote };
+    write_pre_quoted_string(text, printed, syntax, true, Encoding::Utf8)
         .expect("a list of bytes takes every byte");
     printed.push(quote);
 }

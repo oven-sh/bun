@@ -967,7 +967,7 @@ fn parse_args_impl(
         Some(bun_jsc::JSPropertyIterator::init(
             global,
             config_options.get_object().unwrap(),
-            bun_jsc::JSPropertyIteratorOptions::new(false, true),
+            bun_jsc::JSPropertyIteratorOptions::with_values(),
         )?)
     } else {
         None

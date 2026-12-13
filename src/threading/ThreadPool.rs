@@ -1089,20 +1089,29 @@ impl ThreadPool {
     }
 
     #[inline(never)]
-    fn wait(&self, _is_waking: bool) -> Result<Woken, WaitError> {
-        let mut is_idle = false;
-        let mut is_waking = _is_waking;
+    fn wait(&self, is_waking: bool) -> Result<Woken, WaitError> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Waiter {
+            Waking,
+            Awake,
+            Idle,
+        }
+        let mut waiter = if is_waking {
+            Waiter::Waking
+        } else {
+            Waiter::Awake
+        };
         let mut sync = self.sync.load(Ordering::Relaxed);
 
         loop {
             if sync.state() == SyncState::Shutdown {
                 return Err(WaitError::Shutdown);
             }
-            if is_waking {
+            if waiter == Waiter::Waking {
                 debug_assert!(sync.state() == SyncState::Waking);
             }
 
-            if is_idle && sync.summoned() > 0 {
+            if waiter == Waiter::Idle && sync.summoned() > 0 {
                 let mut new_sync = sync;
                 new_sync.set_summoned(sync.summoned() - 1);
                 sync = match self.sync.cmpxchg_weak(
@@ -1118,7 +1127,7 @@ impl ThreadPool {
             } else if sync.notified() {
                 let mut new_sync = sync;
                 new_sync.set_notified(false);
-                if is_idle {
+                if waiter == Waiter::Idle {
                     new_sync.set_idle(new_sync.idle() - 1);
                 }
                 if sync.state() == SyncState::Signaled {
@@ -1135,14 +1144,15 @@ impl ThreadPool {
                 ) {
                     Some(cur) => cur,
                     None => {
-                        let is_waking = is_waking || (sync.state() == SyncState::Signaled);
+                        let is_waking =
+                            waiter == Waiter::Waking || sync.state() == SyncState::Signaled;
                         return Ok(Woken::Notified { is_waking });
                     }
                 };
-            } else if !is_idle {
+            } else if waiter != Waiter::Idle {
                 let mut new_sync = sync;
                 new_sync.set_idle(new_sync.idle() + 1);
-                if is_waking {
+                if waiter == Waiter::Waking {
                     new_sync.set_state(SyncState::Pending);
                 }
 
@@ -1154,8 +1164,7 @@ impl ThreadPool {
                 ) {
                     Some(cur) => cur,
                     None => {
-                        is_waking = false;
-                        is_idle = true;
+                        waiter = Waiter::Idle;
                         continue;
                     }
                 };

@@ -8,7 +8,7 @@ use crate::format::{self, Format};
 use crate::inferred::Inferred;
 use crate::lint::{Context, elapsed};
 use crate::results::{Counts, FileResult};
-use crate::suppressions::{self, Suppressions};
+use crate::suppressions::{self, Saved, Suppressions};
 use crate::typed::{self, Typed};
 use crate::{Linter, explain, fs, git, paths};
 use bstr::BStr;
@@ -17,7 +17,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::formats::Reason;
 use bun_lint::js_plugin::{Engine, HEAVY, Host, Loading, Route, Work, realms_for};
-use bun_lint::language::Parser;
+use bun_lint::language::{Parser, Tool};
 use bun_lint::linter::{
     FileConfig, LintMessage, Registry, ResolvedConfig, RuleId, formatting_rule, is_parse_error,
 };
@@ -518,8 +518,8 @@ struct Suppressed {
     has_unused: bool,
     /// There are errors from rules it doesn't list. Only oxlint reports that.
     has_new: bool,
-    /// Set if this run saved it. `Some(true)` if it already existed.
-    updated: Option<bool>,
+    /// Set if this run saved it.
+    saved: Option<Saved>,
 }
 
 struct Linted {
@@ -597,18 +597,18 @@ impl Run<'_> {
             .unwrap_or_else(|| configs::emulates_oxlint(self.options.flavor, &self.environment.cwd))
     }
 
-    /// `is_oxlint` means the working directory's config is oxlint's. `is_native` means it has no config.
-    fn format(&self, is_oxlint: bool, is_native: bool) -> Result<Format, Vec<u8>> {
+    /// `flavor` is that of the working directory's config.
+    fn format(&self, flavor: Flavor) -> Result<Format, Vec<u8>> {
         let name: &[u8] = match &self.options.format {
             Some(name) => &name[..],
             // This format shows the code, so an agent doesn't have to open the files.
             None if self.environment.is_ai_agent => b"agent",
-            None if is_oxlint && is_agent_for_oxlint() => b"agent",
-            None if is_oxlint && self.environment.is_github_action => b"github",
-            None if is_oxlint || is_native => b"default",
+            None if flavor == Flavor::Oxlint && is_agent_for_oxlint() => b"agent",
+            None if flavor == Flavor::Oxlint && self.environment.is_github_action => b"github",
+            None if matches!(flavor, Flavor::Oxlint | Flavor::BuiltIn) => b"default",
             None => b"stylish",
         };
-        Format::by_name(name, is_oxlint).ok_or_else(|| Format::unknown_format_error(name))
+        Format::by_name(name, flavor.tool()).ok_or_else(|| Format::unknown_format_error(name))
     }
 
     /// Returns the error for an option combination that ESLint's `cli.execute` rejects.
@@ -954,7 +954,7 @@ impl Run<'_> {
             }
             let needing = config
                 .configured()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.requires_types);
+                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
             if loader.wants_types(&target.loaded, config) {
                 match config.has_enabled(|it| it.triggers_type_check()) || context.checks_types {
                     true => with_types.push((
@@ -1249,10 +1249,10 @@ impl Run<'_> {
         }
         // An unreadable config is reported when a file is linted with it.
         let cwd_config = loader.for_directory(&environment.cwd).ok();
-        let is_oxlint = cwd_config
-            .as_ref()
-            .is_some_and(|it| it.flavor == Flavor::Oxlint);
-        self.emulates_oxlint = Some(is_oxlint || cwd_config.is_none() && loader.emulates_oxlint());
+        let flavor = (cwd_config.as_ref()).map_or(Flavor::Eslint, |it| it.flavor);
+        let tool = flavor.tool();
+        self.emulates_oxlint =
+            Some(tool == Tool::Oxlint || cwd_config.is_none() && loader.emulates_oxlint());
         if let Some(rejection) = loader.refused() {
             return self.reject_flag(rejection);
         }
@@ -1263,9 +1263,8 @@ impl Run<'_> {
             self.out.exit_code = 2;
             return self.out;
         }
-        let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
         let store = bun_lint_graph::Store::new(&environment.cwd);
-        let store = if is_native {
+        let store = if flavor == Flavor::BuiltIn {
             store.with_nearest_tsconfig()
         } else {
             store
@@ -1280,7 +1279,7 @@ impl Run<'_> {
             let run_state = (&*linter, environment, &js_plugins);
             discover::list_as_eslint_8(run_state, &pool, patterns, extensions)
         }));
-        let format = match self.format(is_oxlint, is_native) {
+        let format = match self.format(flavor) {
             Ok(format) => format,
             Err(error) => return self.reject(&error),
         };
@@ -1433,7 +1432,10 @@ impl Run<'_> {
             false => self.lint_files(&loader, &context, &pool, &mut phases),
         };
         let warnings = std::mem::take(&mut *loader.warnings.lock());
-        for warning in warnings.iter().filter(|_| !(is_native && options.silent)) {
+        for warning in warnings
+            .iter()
+            .filter(|_| !(flavor == Flavor::BuiltIn && options.silent))
+        {
             self.warn(warning);
         }
         let ignored_eslint_config = loader.ignored_eslint_configs_below();
@@ -1544,7 +1546,7 @@ impl Run<'_> {
                 .concat(),
             };
             // With an oxlint config the flag doesn't select the project.
-            let or_the_flag: &[u8] = match options.tsconfig.is_some() || is_oxlint {
+            let or_the_flag: &[u8] = match options.tsconfig.is_some() || tool == Tool::Oxlint {
                 true => b".",
                 false => b" or pass --tsconfig.",
             };
@@ -1575,13 +1577,12 @@ impl Run<'_> {
                 _ => b" rules enabled in comments",
             };
             // With no config file there's no plugin package these rules could come from, so skip the advice.
-            let is_native = (cwd_config.as_ref()).is_some_and(|it| it.flavor == Flavor::BuiltIn);
             loader.add_unsupported(&[
                 in_comments.len().to_string().as_bytes(),
                 noun,
                 b" did not run: ",
                 &in_comments.join(&b", "[..]),
-                match is_native {
+                match flavor == Flavor::BuiltIn {
                     true => &b""[..],
                     false => b"\n  Enable at least one rule from the same plugin in your config.",
                 },
@@ -1757,7 +1758,7 @@ impl Run<'_> {
 
         let suppressed = match options.stdin {
             true => Suppressed::default(),
-            false => match self.apply_suppressions(&mut results, is_oxlint, is_native) {
+            false => match self.apply_suppressions(&mut results, flavor) {
                 Ok(suppressed) => suppressed,
                 Err(Fatal(error)) => return self.fail(&error),
             },
@@ -1769,9 +1770,9 @@ impl Run<'_> {
         }
         let has_unused = suppressed.has_unused && !options.pass_on_unpruned_suppressions;
         // oxlint reports these like problems, after every file's problems.
-        let suppression_errors = match is_oxlint {
-            true => format::summary::suppression_errors(has_unused, suppressed.has_new),
-            false => None,
+        let suppression_errors = match tool {
+            Tool::Oxlint => format::summary::suppression_errors(has_unused, suppressed.has_new),
+            Tool::Eslint => None,
         };
 
         let mut counts = Counts::default();
@@ -1791,7 +1792,7 @@ impl Run<'_> {
         let denies_warnings =
             options.deny_warnings || cwd_config.as_ref().is_some_and(|it| it.denies_warnings);
         // Outside oxlint mode, `--deny-warnings` is `--max-warnings 0`.
-        let max_warnings = match denies_warnings && !is_oxlint {
+        let max_warnings = match denies_warnings && tool == Tool::Eslint {
             true => 0,
             false => max_warnings,
         };
@@ -1810,17 +1811,17 @@ impl Run<'_> {
         }
         results.extend(suppression_errors);
         // oxlint prints its parser's message without ESLint's `Parsing error: ` prefix.
-        if is_oxlint {
+        if tool == Tool::Oxlint {
             let messages = results.iter_mut().flat_map(|it| &mut it.messages);
             for message in messages.filter(|it| is_parse_error(it)) {
                 message.message.drain(..b"Parsing error: ".len());
             }
         }
         // With `--silent`, oxlint's formats print what they print when there are no problems.
-        if is_oxlint && options.silent {
+        if tool == Tool::Oxlint && options.silent {
             results.clear();
         }
-        let has_no_files = is_oxlint
+        let has_no_files = tool == Tool::Oxlint
             && files == 0
             && !options.stdin
             && !options.pass_on_no_patterns
@@ -1843,15 +1844,15 @@ impl Run<'_> {
             color_option: options.color,
             max_warnings_exceeded: has_too_many_warnings.then_some((max_warnings, counts.warnings)),
             shows_all: options.all,
-            github_annotations: environment.is_github_action && !is_oxlint,
+            github_annotations: environment.is_github_action && tool == Tool::Eslint,
             found: counts,
             fixed,
-            updated_suppressions: suppressed.updated,
+            saved_suppressions: suppressed.saved,
             run: format::oxlint::Run {
                 files,
                 rules: cwd_config
                     .as_ref()
-                    .filter(|_| is_oxlint && !loader.has_nested_configurations())
+                    .filter(|_| tool == Tool::Oxlint && !loader.has_nested_configurations())
                     .map(|it| {
                         let with_types = options.type_aware.or(config_wants_types) == Some(true);
                         it.config
@@ -1860,14 +1861,13 @@ impl Run<'_> {
                 threads: pool.threads(),
                 seconds: self.began.elapsed().as_secs_f64(),
             },
-            is_oxlint,
-            is_native,
+            flavor,
             pool: &pool,
             version: environment.version,
         };
         let output = if has_no_files {
             format::summary::without_files(format, &meta, options.error_on_unmatched_pattern)
-        } else if (options.silent && !is_oxlint)
+        } else if (options.silent && tool == Tool::Eslint)
             || (only.is_some() && files == 0 && format.is_human_readable())
         {
             Vec::new()
@@ -1906,7 +1906,7 @@ impl Run<'_> {
             self.out.stdout.push(b'\n');
         }
 
-        if !is_oxlint && !options.silent && counts.errors == 0 && has_too_many_warnings {
+        if tool == Tool::Eslint && !options.silent && counts.errors == 0 && has_too_many_warnings {
             self.error(&format::summary::too_many_warnings(max_warnings));
         }
         if !options.silent {
@@ -1915,7 +1915,7 @@ impl Run<'_> {
         }
         if let Some(only) = (only.as_ref()).filter(|_| files == 0 && !options.silent) {
             let _ = writeln!(self.out.stderr, "{}", only.no_files_message("lint"));
-        } else if !is_oxlint && !options.stdin && !options.silent {
+        } else if tool == Tool::Eslint && !options.stdin && !options.silent {
             format::summary::write(
                 &mut self.out.stderr,
                 environment.stderr.colors,
@@ -1960,7 +1960,7 @@ impl Run<'_> {
             self.out.exit_code = 2;
             return self.out;
         }
-        if has_unused && !is_oxlint {
+        if has_unused && tool == Tool::Eslint {
             self.error(
                 b"There are suppressions left that do not occur anymore. To resolve this, re-run the command with `--prune-suppressions` to remove unused suppressions. To ignore unused suppressions, use `--pass-on-unpruned-suppressions`.",
             );
@@ -1981,7 +1981,7 @@ impl Run<'_> {
         }
         self.out.exit_code = if options.exit_on_fatal_error && counts.fatal_errors > 0 {
             2
-        } else if is_oxlint && options.suppress_all && !has_no_files {
+        } else if tool == Tool::Oxlint && options.suppress_all && !has_no_files {
             // oxlint exits 0 once it has saved the suppressions file, even if problems remain.
             0
         } else {
@@ -1994,18 +1994,17 @@ impl Run<'_> {
     fn apply_suppressions(
         &self,
         results: &mut [FileResult],
-        is_oxlint: bool,
-        is_native: bool,
+        flavor: Flavor,
     ) -> Result<Suppressed, Fatal> {
         let (options, cwd) = (self.options, &self.environment.cwd);
         let location = options
             .suppressions_location
             .as_deref()
             .map(paths::from_native);
-        let default = if is_oxlint {
-            suppressions::OXLINT_FILE_NAME
-        } else {
-            suppressions::DEFAULT_FILE_NAME
+        let tool = flavor.tool();
+        let default = match tool {
+            Tool::Oxlint => suppressions::OXLINT_FILE_NAME,
+            Tool::Eslint => suppressions::DEFAULT_FILE_NAME,
         };
         // One file serves runs from any directory in the project, so its paths are relative to bunfig.toml's directory.
         // If no location is configured, the nearest file between the working directory and that directory is used, and
@@ -2020,7 +2019,7 @@ impl Run<'_> {
                 .find(|it| fs::is_file(&paths::join(it, default)))
                 .map_or_else(
                     || {
-                        if is_native {
+                        if flavor == Flavor::BuiltIn {
                             project.clone()
                         } else {
                             cwd.clone()
@@ -2044,30 +2043,33 @@ impl Run<'_> {
         if !writes && !options.prune_suppressions && !exists {
             return Ok(Suppressed::default());
         }
-        let updated = (writes || (options.prune_suppressions && exists)).then_some(exists);
+        let saved = match exists {
+            true => (writes || options.prune_suppressions).then_some(Saved::Updated),
+            false => writes.then_some(Saved::Created),
+        };
         let mut suppressed = Suppressions::load(&path)?;
         if writes {
-            suppressed.suppress(results, cwd, options.suppress_rule.as_deref(), is_oxlint);
+            suppressed.suppress(results, cwd, options.suppress_rule.as_deref(), tool);
             suppressed.save(cwd, &path)?;
         }
-        let unused = suppressed.apply(results, cwd, is_oxlint);
+        let unused = suppressed.apply(results, cwd, tool);
         if options.prune_suppressions {
             suppressed.prune(&unused, cwd);
             suppressed.save(cwd, &path)?;
             return Ok(Suppressed {
-                updated,
+                saved,
                 ..Suppressed::default()
             });
         }
         let is_new = |it: &LintMessage| {
-            it.severity == Severity::Error && suppressions::rule_of(it, true).is_some()
+            it.severity == Severity::Error && suppressions::rule_of(it, Tool::Oxlint).is_some()
         };
         Ok(Suppressed {
             has_unused: !unused.is_empty(),
-            has_new: is_oxlint
+            has_new: tool == Tool::Oxlint
                 && !writes
                 && (results.iter()).any(|it| it.messages.iter().any(is_new)),
-            updated,
+            saved,
         })
     }
 

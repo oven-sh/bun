@@ -1,10 +1,10 @@
 use super::guessed_workers::refuse_guessed_file;
 use super::runtime_reach::{
-    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
+    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode, UsesReached,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
 use super::summary::find_origin_and_package;
-use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
+use super::{BoundBuild, Build, CodeLoadedAtRunTime, LoadedBuild, LoadedProject};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
@@ -43,9 +43,9 @@ use bun_sema::messages;
 use bun_sema::program::{FileId, FileRole, Files};
 use bun_sema::util::SharedSort;
 use bun_sema_driver::{
-    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, PartsOfVisit,
-    RoleDecision, TextLocator, decide_roles, keep_verified_roles, run_on_one_thread_while,
-    run_on_threads_while,
+    self as driver, BuildDiagnostic, CheckedProgram, CompileRequest, Incomplete, IncompleteBecause,
+    PartsOfVisit, RoleDecision, TextLocator, decide_roles, keep_verified_roles,
+    run_on_one_thread_while, run_on_threads_while,
 };
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
@@ -561,16 +561,18 @@ impl Build<'_> {
             names: loaded.builtin_names,
             platform: self.platform,
             used_at_start: &used_at_start,
-            holds_what_unseen_code_finds: loaded.holds_what_unseen_code_finds
-                && uses_of_kept_code.is_none(),
-            uses_of_kept_code: uses_of_kept_code.as_ref(),
-            can_load_code_at_run_time: loaded.can_load_code_at_run_time
-                && !(loaded.loads_code_by_unknown_names_alone
-                    && bound
-                        .projects
-                        .application
-                        .left_out
-                        .holds_every_load_by_unknown_name),
+            uses: match (&uses_of_kept_code, loaded.holds_what_unseen_code_finds) {
+                (Some(uses), _) => UsesReached::OfKeptCode(uses),
+                (None, true) => UsesReached::OfFilesAndUnseenCode,
+                (None, false) => UsesReached::OfFiles,
+            },
+            can_load_code_at_run_time: match loaded.code_loaded_at_run_time {
+                CodeLoadedAtRunTime::None => false,
+                CodeLoadedAtRunTime::Announced => true,
+                CodeLoadedAtRunTime::ByUnknownNamesAlone => {
+                    !(bound.projects.application.left_out).holds_every_load_by_unknown_name
+                }
+            },
         };
         let known = (loaded.known_library_regions)();
         find_reached_runtime_code(&reach_input, known, &self.parallel_runner())
@@ -727,7 +729,7 @@ impl Build<'_> {
         let is_own_module = |file: FileId| {
             program.origin(file) == FileOrigin::ProgramSource
                 && roles.role(file) == FileRole::Checked
-                && !files.hir(file).is_script_for_project
+                && files.hir(file).script_for_project.is_none()
                 && !left_out_bodies.contains_file(file)
                 && parsed_source(files, file).is_some_and(|it| it.plugin_module.is_none())
         };
@@ -752,7 +754,7 @@ impl Build<'_> {
             brings_declarations
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
-                || file.is_some_and(|file| files.hir(file).is_script_for_project)
+                || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
         });
         self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
@@ -1163,7 +1165,7 @@ impl Build<'_> {
         let erases_types = self.options.aot.erases_types && project == ProjectId::Application;
         let lowering_roles = roles_for_lowering(&roles.roles, files, erases_types);
         let may_replace_evaluators = project == ProjectId::Application
-            && may_replace_evaluators(files, loaded.can_load_code_at_run_time);
+            && may_replace_evaluators(files, loaded.can_load_code_at_run_time());
         let library = Library {
             project: LinkedProject {
                 files: loaded.project(ProjectId::Runtime).loaded.files(),
@@ -1203,7 +1205,7 @@ impl Build<'_> {
         files_of_dependencies.sort_numbers();
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
-            && (loaded.can_load_code_at_run_time
+            && (loaded.can_load_code_at_run_time()
                 || lowered_files.any(|file| {
                     file.makes_registries()
                         || file.builtins.mentions_evaluator()
@@ -1427,12 +1429,12 @@ fn incomplete_record_of(files: &Files<'_>, file: FileId) -> Incomplete {
     let hir = files.hir(file);
     Incomplete {
         path: files.module(file).file_name().to_vec(),
-        is_nested_too_deeply: hir.ran_out_of_stack,
-        deepest_nesting: match hir.ran_out_of_stack {
-            true => 0,
-            false => hir.deepest_nesting(),
+        because: match hir.ran_out_of_stack {
+            true => IncompleteBecause::NestedTooDeeply { at: None },
+            false => IncompleteBecause::OutOfStack {
+                deepest_nesting: hir.deepest_nesting(),
+            },
         },
-        nested_too_deeply_at: None,
     }
 }
 

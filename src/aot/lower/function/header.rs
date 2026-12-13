@@ -429,7 +429,7 @@ fn find_frames_mark(file: &FileLowering<'_, '_, '_, '_>, function: FnId) -> Opti
 fn compute_source_flags(hir: &hir::File<'_>, function: FnId) -> FunctionFlags {
     let func = hir[function];
     let mut flags = generator::coroutine_flags(hir, function);
-    if !func.is_strict {
+    if !func.is_strict() {
         flags |= FunctionFlags::IS_SLOPPY;
     }
     let last_parameter = func.params.iter().next_back();

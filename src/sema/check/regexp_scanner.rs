@@ -86,6 +86,13 @@ enum ClassAtom {
     Text,
 }
 
+/// Where an escape is. `Atom` is tsgo's `atomEscape`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EscapePlace {
+    Atom,
+    Class,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ClassSetExpressionType {
     ClassIntersection,
@@ -595,7 +602,7 @@ impl<'a> RegExpParser<'a> {
             }
             _ => {
                 if !self.scan_character_class_escape() && !self.scan_decimal_escape() {
-                    self.scan_character_escape(true);
+                    self.scan_character_escape(EscapePlace::Atom);
                 }
             }
         }
@@ -619,7 +626,7 @@ impl<'a> RegExpParser<'a> {
 
     /// `scanCharacterEscape`: after the backslash, `c` and a letter, a syntax character, or an
     /// escape that `scan_escape_sequence` handles.
-    fn scan_character_escape(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_character_escape(&mut self, place: EscapePlace) -> ClassAtom {
         let Some(ch) = self.peek() else {
             self.error(1513, self.pos - 1, 1);
             return ClassAtom::Char(BACKSLASH);
@@ -636,7 +643,7 @@ impl<'a> RegExpParser<'a> {
                 }
                 if self.any_unicode_mode {
                     self.error(1512, self.pos - 2, 2);
-                } else if atom_escape {
+                } else if place == EscapePlace::Atom {
                     self.pos -= 1;
                     return ClassAtom::Char(BACKSLASH);
                 }
@@ -650,14 +657,14 @@ impl<'a> RegExpParser<'a> {
             _ => {
                 // Back up to the backslash.
                 self.pos -= 1;
-                self.scan_escape_sequence(atom_escape)
+                self.scan_escape_sequence(place)
             }
         }
     }
 
     /// `scanEscapeSequence`, at the backslash, with the flags that `scanCharacterEscape` passes it:
     /// `RegularExpression`, `AnnexB`, `AnyUnicodeMode` in that mode, and `AtomEscape` outside a class.
-    fn scan_escape_sequence(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_escape_sequence(&mut self, place: EscapePlace) -> ClassAtom {
         let start = self.pos;
         self.pos += 1;
         let Some(ch) = self.peek() else {
@@ -683,7 +690,7 @@ impl<'a> RegExpParser<'a> {
                     .iter()
                     .fold(0u32, |code, &digit| code * 8 + u32::from(digit - b'0'));
                 self.error_with(
-                    if !atom_escape && ch != b'0' {
+                    if place == EscapePlace::Class && ch != b'0' {
                         1536
                     } else {
                         1487
@@ -701,7 +708,10 @@ impl<'a> RegExpParser<'a> {
                 let text = self.text;
                 let end = self.pos;
                 self.error_with(
-                    if atom_escape { 1488 } else { 1537 },
+                    match place {
+                        EscapePlace::Atom => 1488,
+                        EscapePlace::Class => 1537,
+                    },
                     start,
                     end - start,
                     || vec![text[start..end].to_vec()],
@@ -1336,7 +1346,7 @@ impl<'a> RegExpParser<'a> {
                     self.pos += 1;
                     ClassAtom::Char(u32::from(inner))
                 }
-                _ => self.scan_character_escape(false),
+                _ => self.scan_character_escape(EscapePlace::Class),
             };
         }
         if self.peek_at(1) == Some(ch)
@@ -1391,7 +1401,7 @@ impl<'a> RegExpParser<'a> {
                 ClassAtom::Char(u32::from(b'-'))
             }
             _ if self.scan_character_class_escape() => ClassAtom::None,
-            _ => self.scan_character_escape(false),
+            _ => self.scan_character_escape(EscapePlace::Class),
         }
     }
 
@@ -1436,23 +1446,27 @@ impl<'a> RegExpParser<'a> {
                 let property_value = self.scan_word_characters();
                 if self.pos == property_value_start {
                     self.error(1525, self.pos, 0);
-                } else if let Some(&is_general_category) = values
-                    && !match is_general_category {
-                        true => GENERAL_CATEGORY_VALUES.contains(property_value),
-                        false => SCRIPT_VALUES.contains(property_value),
+                } else if let Some(&value_set) = values
+                    && !match value_set {
+                        UnicodeValueSet::GeneralCategory => {
+                            GENERAL_CATEGORY_VALUES.contains(property_value)
+                        }
+                        UnicodeValueSet::Script => SCRIPT_VALUES.contains(property_value),
                     }
                 {
                     let (start, length) = (property_value_start, property_value.len());
                     self.error(1526, start, length);
                     // `getSpellingSuggestionForUnicodePropertyValue`
-                    match is_general_category {
-                        true => self.suggest(
+                    match value_set {
+                        UnicodeValueSet::GeneralCategory => self.suggest(
                             start,
                             length,
                             property_value,
                             GENERAL_CATEGORY_VALUES.iter(),
                         ),
-                        false => self.suggest(start, length, property_value, SCRIPT_VALUES.iter()),
+                        UnicodeValueSet::Script => {
+                            self.suggest(start, length, property_value, SCRIPT_VALUES.iter())
+                        }
                     }
                 }
             } else if self.pos == property_name_or_value_start {
@@ -1784,12 +1798,18 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
     (distance <= max_value).then_some(distance)
 }
 
+#[derive(Clone, Copy)]
+enum UnicodeValueSet {
+    GeneralCategory,
+    Script,
+}
+
 bun_core::comptime_string_map! {
-    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set. `true` means
-    /// `General_Category` values. `false` means `Script` values, which `Script_Extensions` also accepts.
-    static NON_BINARY_UNICODE_PROPERTIES: bool = {
-        b"General_Category" => true, b"gc" => true,
-        b"Script" => false, b"sc" => false, b"Script_Extensions" => false, b"scx" => false,
+    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set.
+    static NON_BINARY_UNICODE_PROPERTIES: UnicodeValueSet = {
+        b"General_Category" => UnicodeValueSet::GeneralCategory, b"gc" => UnicodeValueSet::GeneralCategory,
+        b"Script" => UnicodeValueSet::Script, b"sc" => UnicodeValueSet::Script,
+        b"Script_Extensions" => UnicodeValueSet::Script, b"scx" => UnicodeValueSet::Script,
     };
 }
 

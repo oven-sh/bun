@@ -7,7 +7,7 @@ use crate::fold::{FoldError, FoldErrorKind, FoldInputs, FoldOptions};
 use crate::hir::{
     BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func, Import,
     ImportPhase, ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey, PropKind,
-    ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId, rare,
+    ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, rare,
 };
 use crate::import_sites::JsxMode;
 use crate::session::Session;
@@ -263,8 +263,7 @@ fn add_function(file: &mut FileBuilder, parameter: Atom, body: &[StmtId]) -> Stm
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict: false,
-        is_strict_by_syntax: false,
+        strictness: Strictness::Sloppy,
     };
     let function = file.add_fn(function);
     file.stmt(StmtKind::Fn(function), 0)

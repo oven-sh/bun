@@ -1,6 +1,6 @@
-use super::builder::{BuilderScratch, Edge, FunctionBuilder, Handler};
+use super::builder::{BuilderScratch, Edge, FunctionBuilder, Handler, HandlerRole};
 use super::declared::DeclaredType;
-use super::generated::{BlockRole, Function, FunctionFlags};
+use super::generated::{Function, FunctionFlags};
 use super::ids::{BlockId, Id, LayoutId, StringId, TypeId};
 use super::print::Printer;
 use super::program::Program;
@@ -43,7 +43,7 @@ pub fn create_blocks<const COUNT: usize>(builder: &mut FunctionBuilder) -> [Bloc
 }
 
 pub fn create_catch_handler(builder: &mut FunctionBuilder) -> Handler {
-    builder.create_handler(BlockRole::CatchHandler, None, None)
+    builder.create_handler(HandlerRole::Catch, None)
 }
 
 pub fn enter_block(builder: &mut FunctionBuilder, handler: Option<Handler>) -> BlockId {

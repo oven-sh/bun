@@ -198,13 +198,16 @@ pub struct UTF16Replacement {
     pub code_point: u32,
     pub len: U3Fast,
 
-    /// Explicit fail boolean to distinguish between a Unicode Replacement Codepoint
-    /// that was already in there
-    /// and a genuine error.
-    pub fail: bool,
-
-    pub(crate) can_buffer: bool,
+    sequence: Sequence,
     pub(crate) is_lead: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Sequence {
+    Valid,
+    Invalid,
+    /// The UTF-8 input ends where more of it could make the sequence valid.
+    Truncated,
 }
 
 impl Default for UTF16Replacement {
@@ -212,14 +215,32 @@ impl Default for UTF16Replacement {
         Self {
             code_point: unicode_replacement,
             len: 0,
-            fail: false,
-            can_buffer: true,
+            sequence: Sequence::Valid,
             is_lead: false,
         }
     }
 }
 
 impl UTF16Replacement {
+    /// `len` bytes start a sequence, and the next of the `remaining_len` bytes does not continue it.
+    #[inline]
+    fn not_continued(len: U3Fast, remaining_len: usize) -> Self {
+        Self {
+            len,
+            sequence: match remaining_len <= usize::from(len) {
+                true => Sequence::Truncated,
+                false => Sequence::Invalid,
+            },
+            ..Default::default()
+        }
+    }
+
+    /// Tells a genuine error from a U+FFFD that was in the input.
+    #[inline]
+    pub fn failed(self) -> bool {
+        self.sequence != Sequence::Valid
+    }
+
     #[inline]
     pub fn utf8_width(self) -> U3Fast {
         match self.code_point {
@@ -242,12 +263,7 @@ fn convert_utf8_bytes_into_utf16_with_length(
             debug_assert!(sequence[0] >= 0xC0);
             debug_assert!(sequence[0] <= 0xDF);
             if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                return UTF16Replacement {
-                    len: 1,
-                    fail: true,
-                    can_buffer: remaining_len < 2,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(1, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -261,42 +277,22 @@ fn convert_utf8_bytes_into_utf16_with_length(
             match sequence[0] {
                 0xE0 => {
                     if sequence[1] < 0xA0 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 0xED => {
                     if sequence[1] < 0x80 || sequence[1] > 0x9F {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 _ => {
                     if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
             }
             if sequence[2] < 0x80 || sequence[2] > 0xBF {
-                return UTF16Replacement {
-                    len: 2,
-                    fail: true,
-                    can_buffer: remaining_len < 3,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(2, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -311,22 +307,12 @@ fn convert_utf8_bytes_into_utf16_with_length(
             match sequence[0] {
                 0xF0 => {
                     if sequence[1] < 0x90 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 0xF4 => {
                     if sequence[1] < 0x80 || sequence[1] > 0x8F {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
                 // invalid code point
@@ -334,38 +320,22 @@ fn convert_utf8_bytes_into_utf16_with_length(
                 0..=0xEF | 0xF5..=u8::MAX => {
                     return UTF16Replacement {
                         len: 1,
-                        fail: true,
-                        can_buffer: false,
+                        sequence: Sequence::Invalid,
                         ..Default::default()
                     };
                 }
                 _ => {
                     if sequence[1] < 0x80 || sequence[1] > 0xBF {
-                        return UTF16Replacement {
-                            len: 1,
-                            fail: true,
-                            can_buffer: remaining_len < 2,
-                            ..Default::default()
-                        };
+                        return UTF16Replacement::not_continued(1, remaining_len);
                     }
                 }
             }
 
             if sequence[2] < 0x80 || sequence[2] > 0xBF {
-                return UTF16Replacement {
-                    len: 2,
-                    fail: true,
-                    can_buffer: remaining_len < 3,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(2, remaining_len);
             }
             if sequence[3] < 0x80 || sequence[3] > 0xBF {
-                return UTF16Replacement {
-                    len: 3,
-                    fail: true,
-                    can_buffer: remaining_len < 4,
-                    ..Default::default()
-                };
+                return UTF16Replacement::not_continued(3, remaining_len);
             }
             UTF16Replacement {
                 len,
@@ -381,7 +351,7 @@ fn convert_utf8_bytes_into_utf16_with_length(
         // 1 or 0 are both invalid here
         _ => UTF16Replacement {
             len: 1,
-            fail: true,
+            sequence: Sequence::Invalid,
             ..Default::default()
         },
     }
@@ -718,7 +688,7 @@ fn incomplete_utf8_tail_len(bytes: &[u8]) -> usize {
     };
     let tail = &last[lead..];
     if non_ascii_sequence_length(tail[0]) as usize > tail.len()
-        && convert_utf8_bytes_into_utf16(tail).can_buffer
+        && convert_utf8_bytes_into_utf16(tail).sequence == Sequence::Truncated
     {
         tail.len()
     } else {
@@ -808,7 +778,7 @@ pub fn decode_utf8_alloc_maybe_buffered<const FAIL_IF_INVALID: bool, const FLUSH
         let converted = convert_utf8_bytes_into_utf16(remaining);
 
         if FAIL_IF_INVALID {
-            if converted.fail {
+            if converted.failed() {
                 debug_assert!(converted.code_point == unicode_replacement);
                 return Err(ToUTF16Error::InvalidByteSequence);
             }
@@ -854,7 +824,7 @@ fn utf16_codepoint_with_fffd_and_first_input_char(char: u16, input: &[u16]) -> U
         let c1 = input[1];
         if !u16_is_trail(c1) {
             return UTF16Replacement {
-                fail: true,
+                sequence: Sequence::Invalid,
                 len: 1,
                 code_point: unicode_replacement,
                 is_lead: true,
@@ -870,7 +840,7 @@ fn utf16_codepoint_with_fffd_and_first_input_char(char: u16, input: &[u16]) -> U
     } else if u16_is_trail(char) {
         // return error.UnexpectedSecondSurrogateHalf;
         UTF16Replacement {
-            fail: true,
+            sequence: Sequence::Invalid,
             len: 1,
             code_point: unicode_replacement,
             ..Default::default()

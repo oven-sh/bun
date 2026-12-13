@@ -113,7 +113,7 @@ pub(crate) mod valid_expect {
             let Some(jest_fn_call) = parse_expect_jest_fn_call(ctx.file, possible_jest_node) else {
                 return;
             };
-            if let Some(expect_error) = jest_fn_call.expect_error {
+            if let Some(expect_error) = jest_fn_call.expect_error() {
                 let whole = find_top_most_member_expression(node).unwrap_or(node);
                 // `(expect(1) as any).toBeOne()`, `const one = expect(1)`: the matcher can be called elsewhere.
                 if ctx.runner == Runner::Bun
@@ -1154,8 +1154,7 @@ pub(crate) mod no_standalone_expect {
                 if let [member] = jest_fn_call.members.as_slice()
                     && member.is_name_unequal("assertions")
                     && member.is_name_unequal("hasAssertions")
-                    && jest_fn_call.head.parent_kind
-                        == Some(KnownMemberExpressionParentKind::Member)
+                    && jest_fn_call.head.followed_by == KnownMemberExpressionParentKind::Member
                 {
                     continue;
                 }
@@ -1667,7 +1666,6 @@ pub(crate) mod prefer_expect_assertions {
         }
 
         pub(crate) fn run_once<'a>(&self, ctx: &Ctx<'a, '_>) {
-            let is_for_vitest = ctx.runner == Runner::Vitest;
             // The local name that `expect` is imported as.
             let file_expect_prefix = (import_entries(ctx.file)
                 .take_while(|_| ctx.file.mentions("expect"))
@@ -1716,7 +1714,6 @@ pub(crate) mod prefer_expect_assertions {
                                 call_expr,
                                 is_parameterized,
                                 file_expect_prefix,
-                                is_for_vitest,
                                 ctx,
                             );
                         }
@@ -1732,7 +1729,6 @@ pub(crate) mod prefer_expect_assertions {
             call_expr: Call<'a>,
             is_parameterized: bool,
             file_expect_prefix: &'a [u8],
-            is_for_vitest: bool,
             ctx: &Ctx<'a, '_>,
         ) {
             let Some((callback, func)) = find_test_callback(call_expr, ctx.runner).filter(|it| {
@@ -1743,7 +1739,7 @@ pub(crate) mod prefer_expect_assertions {
             let parameter_prefix = |parameters: &[Param<'a>], index: usize| {
                 resolve_expect_parameter_prefix_from_pattern(parameters.get(index)?.pat())
             };
-            let prefix = if !is_for_vitest {
+            let prefix = if ctx.runner != Runner::Vitest {
                 if ctx.file.mentions("expect")
                     && func.scope().is_some_and(|it| it.get("expect").is_some())
                 {
@@ -1783,7 +1779,7 @@ pub(crate) mod prefer_expect_assertions {
                 || self.only_functions_with_expect_in_loop;
             if has_options
                 && !self.should_check(func, &prefix)
-                && !(is_for_vitest
+                && !(ctx.runner == Runner::Vitest
                     && *prefix != *file_expect_prefix
                     && self.should_check(func, file_expect_prefix))
             {
@@ -1792,10 +1788,9 @@ pub(crate) mod prefer_expect_assertions {
             if check_first_statement(func, &prefix, ctx) {
                 return;
             }
-            let message = if is_for_vitest {
-                HAVE_EXPECT_ASSERTIONS_VITEST
-            } else {
-                HAVE_EXPECT_ASSERTIONS_JEST
+            let message = match ctx.runner {
+                Runner::Vitest => HAVE_EXPECT_ASSERTIONS_VITEST,
+                Runner::Jest | Runner::Bun => HAVE_EXPECT_ASSERTIONS_JEST,
             };
             let mut report = ctx.report(node, message).data("prefix", prefix.clone());
             for (message, method) in [

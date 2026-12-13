@@ -59,12 +59,10 @@ impl Ahead {
     pub(crate) fn share_of(text: &[u8], options: &Options) -> Option<usize> {
         let is_shared = (SHORTEST_TEXT..1 << 30).contains(&text.len())
             && options.may_use_helpers
-            && options.is_declaration_file
+            && options.language == Language::Declaration
             && options.dialect == Default::default()
             && options.part.is_none()
-            && !(options.is_javascript
-                || options.is_jsx
-                || options.recovers
+            && !(options.recovers
                 || options.attach_comments
                 || options.compiles
                 || options.skips_function_blocks
@@ -181,7 +179,7 @@ fn parse_stretch(
     let mut stacks = std::mem::take(&mut scratch.stacks);
     stacks.clear();
     let mut declared = std::mem::take(&mut scratch.declared);
-    declared.begin(text.len(), declared_names(&options));
+    declared.begin(text.len(), &options);
     let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
     set_up_lexer(&mut lx, &options);
     lx.start_at(from.at);

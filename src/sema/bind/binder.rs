@@ -5,6 +5,22 @@ use bun_sort::SortByNumber;
 
 mod runtime_hooks;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LabelKind {
+    /// `FlowFlagsBranchLabel`
+    Branch,
+    /// `FlowFlagsLoopLabel`
+    Loop,
+}
+
+/// A link of an optional chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChainLink {
+    Continue,
+    /// `?.` (`IsOptionalChainRoot`)
+    Start,
+}
+
 /// A label while the file is being bound.
 struct Label {
     /// Its antecedents.
@@ -15,7 +31,7 @@ struct Label {
     indexed_edges: u32,
     /// Its flow node, created once something follows it.
     node: FlowId,
-    is_loop: bool,
+    kind: LabelKind,
 }
 
 /// A scope's names, or a symbol's exports or members, while the file is being bound. Most tables
@@ -383,6 +399,12 @@ struct InstanceStates {
     /// The query reached a module that was `InProgress`.
     reached_in_progress: bool,
     ran_out_of_stack: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
 }
 
 impl<'f, 's> Binder<'f, 's> {
@@ -1131,23 +1153,23 @@ impl<'f, 's> Binder<'f, 's> {
         FlowId(self.b.flow.len() as u32 - 1)
     }
 
-    fn new_label(&mut self, is_loop: bool) -> FlowId {
+    fn new_label(&mut self, kind: LabelKind) -> FlowId {
         self.label_edges.push(Label {
             edges: Default::default(),
             highest_edge: FlowId(0),
             indexed_edges: 0,
             node: FlowId::NONE,
-            is_loop,
+            kind,
         });
         FlowId(PENDING | (self.label_edges.len() as u32 - 1))
     }
 
     fn branch_label(&mut self) -> FlowId {
-        self.new_label(false)
+        self.new_label(LabelKind::Branch)
     }
 
     fn loop_label(&mut self) -> FlowId {
-        self.new_label(true)
+        self.new_label(LabelKind::Loop)
     }
 
     /// Index of `label` in `label_edges`.
@@ -1160,10 +1182,9 @@ impl<'f, 's> Binder<'f, 's> {
         let at = self.edges_of(label);
         if self.label_edges[at].node.is_none() {
             let (start, len) = (at as u32, 0);
-            self.label_edges[at].node = self.new_flow(if self.label_edges[at].is_loop {
-                Flow::Loop { start, len }
-            } else {
-                Flow::Label { start, len }
+            self.label_edges[at].node = self.new_flow(match self.label_edges[at].kind {
+                LabelKind::Loop => Flow::Loop { start, len },
+                LabelKind::Branch => Flow::Label { start, len },
             });
         }
         self.label_edges[at].node
@@ -1468,7 +1489,7 @@ impl<'f, 's> Binder<'f, 's> {
         ) && !is_parenthesized(self.f, expr)
             && !matches!(self.b.parent_of_expr(expr), Parent::Expr(p)
                 if matches!(self.f[p].kind, ExprKind::Binary { op: BinOp::Nullish, .. })
-                    || self.chain_of(p).is_some_and(|(inner, is_root)| is_root && inner == expr))
+                    || self.chain_of(p) == Some((expr, ChainLink::Start)))
         {
             return UNREACHABLE;
         }
@@ -2866,8 +2887,8 @@ impl<'f, 's> Binder<'f, 's> {
                 handler,
                 finalizer,
             } => self.try_stmt(id, block, param, handler, finalizer),
-            StmtKind::Break(label) => self.jump(label, false),
-            StmtKind::Continue(label) => self.jump(label, true),
+            StmtKind::Break(label) => self.jump(label, Jump::Break),
+            StmtKind::Continue(label) => self.jump(label, Jump::Continue),
             StmtKind::Labeled { label, body } => {
                 // `bindChildren`: nothing is reported for an unreachable labeled statement.
                 let is_reached = self.flow != UNREACHABLE;
@@ -3007,7 +3028,7 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `bindBreakOrContinueStatement`
-    fn jump(&mut self, label: Atom, is_continue: bool) {
+    fn jump(&mut self, label: Atom, kind: Jump) {
         // `bindChildren`: an unreachable statement is ignored and doesn't count as a use of the
         // label.
         if self.flow == UNREACHABLE {
@@ -3020,9 +3041,12 @@ impl<'f, 's> Binder<'f, 's> {
                 .find(|l| l.0 == label)
                 .map_or(FlowId::NONE, |l| {
                     l.3 = true;
-                    if is_continue { l.2 } else { l.1 }
+                    match kind {
+                        Jump::Continue => l.2,
+                        Jump::Break => l.1,
+                    }
                 })
-        } else if is_continue {
+        } else if kind == Jump::Continue {
             self.continue_target
         } else {
             self.break_target
@@ -3696,7 +3720,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = prop.value;
                     }
                     let element = PatParent::Prop(pat, p);
-                    self.element_default(prop.value, element, Parent::PatPropDefault(p));
+                    self.element_default(prop.value, element);
                     self.pat(prop.value, element, flags);
                     self.associated_declaration = associated;
                     self.scope_change_of = scope_change_of;
@@ -3710,7 +3734,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = elem.pat;
                     }
                     let element = PatParent::Elem(pat, e);
-                    self.element_default(elem.pat, element, Parent::PatElemDefault(e));
+                    self.element_default(elem.pat, element);
                     self.pat(elem.pat, element, flags);
                     self.associated_declaration = associated;
                 }
@@ -3720,7 +3744,7 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// Binds the default of the binding element `element`, whose name is `name`.
     /// `checkVariableLikeDeclaration` returns before it reaches the default of an alias.
-    fn element_default(&mut self, name: PatId, element: PatParent, parent: Parent) {
+    fn element_default(&mut self, name: PatId, element: PatParent) {
         let default = element.initializer(self.f);
         if default.is_none() {
             return;
@@ -3729,7 +3753,7 @@ impl<'f, 's> Binder<'f, 's> {
         let was_unchecked = self.is_unchecked;
         self.is_unchecked |= matches!(self.f[name].kind, PatKind::Ident(_))
             && self.b.required_by(self.f, name).is_some();
-        self.conditional_default(default, parent);
+        self.conditional_default(default, element.parent_of_initializer());
         self.is_unchecked = was_unchecked;
     }
 
@@ -4821,13 +4845,13 @@ impl<'f, 's> Binder<'f, 's> {
                 for e in elems.iter() {
                     let elem = &self.f[e];
                     // A `RestType`, or a `NamedTupleMember` with a `DotDotDotToken`.
-                    if elem.has_dots || elem.member_type == TupleMemberType::Rest {
+                    if elem.has_dots() || elem.member_type == TupleMemberType::Rest {
                         self.note_infer(elem.written, InferPosition::Rest);
                     }
                     // `T?` and `...T` without a name are separate nodes, which
                     // `isResolvedByTypeAlias` doesn't look through.
                     self.by_alias =
-                        by_alias && (elem.name.is_some() || !elem.optional && !elem.rest);
+                        by_alias && (elem.name.is_some() || !elem.optional && !elem.is_rest());
                     // Whichever of `ty` and `written` contains the other.
                     self.ty(match elem.member_type {
                         TupleMemberType::Optional => elem.ty,
@@ -5603,10 +5627,10 @@ impl<'f, 's> Binder<'f, 's> {
     }
 
     /// `IsOptionalChain`: returns the expression before the last link of the optional chain `e`,
-    /// and whether that link is a `?.` (`IsOptionalChainRoot`).
+    /// and that link.
     /// `tryReparseOptionalChain`: `x!` is a link if a link without `?.` follows it, which is
     /// visible from its parent. `enter_expr` records the parent.
-    fn chain_of(&self, e: ExprId) -> Option<(ExprId, bool)> {
+    fn chain_of(&self, e: ExprId) -> Option<(ExprId, ChainLink)> {
         let (inner, chain) = match self.f.checked_kind(e) {
             ExprKind::Dot { obj, chain, .. } | ExprKind::Index { obj, chain, .. } => (obj, chain),
             ExprKind::Call(c) => (self.f[c].callee, self.f[c].chain),
@@ -5614,11 +5638,16 @@ impl<'f, 's> Binder<'f, 's> {
                 let Parent::Expr(parent) = self.b.parent_of_expr(e) else {
                     return None;
                 };
-                return (self.chain_of(parent) == Some((e, false))).then_some((x, false));
+                return (self.chain_of(parent) == Some((e, ChainLink::Continue)))
+                    .then_some((x, ChainLink::Continue));
             }
             _ => return None,
         };
-        (chain != Chain::No).then_some((inner, chain == Chain::Start))
+        match chain {
+            Chain::No => None,
+            Chain::Start => Some((inner, ChainLink::Start)),
+            Chain::Continue => Some((inner, ChainLink::Continue)),
+        }
     }
 
     /// `isTopLevelLogicalExpression`. `enter_expr` records the parents.
@@ -5673,24 +5702,20 @@ impl<'f, 's> Binder<'f, 's> {
     /// `bindOptionalChain`: `a?.b.c` is bound like `a && a.b.c`, `a?.b?.c` like `a && a.b && a.b.c`.
     fn optional_chain(&mut self, id: ExprId, on_true: FlowId, on_false: FlowId) {
         let me = Parent::Expr(id);
-        let Some((inner, is_root)) = self.chain_of(id) else {
+        let Some((inner, link)) = self.chain_of(id) else {
             return;
         };
-        let pre_chain = if is_root {
-            self.branch_label()
-        } else {
-            FlowId::NONE
-        };
+        let pre_chain = (link == ChainLink::Start).then(|| self.branch_label());
         // `bindOptionalExpression`
-        let inner_true = if is_root { pre_chain } else { on_true };
+        let inner_true = pre_chain.unwrap_or(on_true);
         let saved = (self.true_target, self.false_target);
         (self.true_target, self.false_target) = (inner_true, on_false);
         self.expr(inner, me);
         (self.true_target, self.false_target) = saved;
-        if self.chain_of(inner).is_none() || is_root {
+        if self.chain_of(inner).is_none() || pre_chain.is_some() {
             self.flow_conditions(inner, inner_true, on_false);
         }
-        if is_root {
+        if let Some(pre_chain) = pre_chain {
             self.flow = self.finish_label(pre_chain);
         }
         // `bindOptionalChainRest`: only reached if the chain hasn't short-circuited.
@@ -5709,7 +5734,7 @@ impl<'f, 's> Binder<'f, 's> {
         let is_outermost = match self.b.parent_of_expr(id) {
             Parent::Expr(p) => self
                 .chain_of(p)
-                .is_none_or(|(before, parent_is_root)| parent_is_root || before != id),
+                .is_none_or(|(before, link)| link == ChainLink::Start || before != id),
             _ => true,
         };
         if is_outermost {

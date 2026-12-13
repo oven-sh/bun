@@ -86,7 +86,7 @@ fn add_async<'a>(fixer: Fixer<'a>, node: Func<'a>) -> Option<Fix> {
 
 /// oxlint reports the whole function, starting at its first decorator or modifier.
 fn report_span<'a>(node: Func<'a>, cx: &Cx<'a, PromiseFunctionAsync>) -> Span {
-    if cx.language().is_oxlint { node.span() } else { get_function_head_loc(node) }
+    if cx.language().is_oxlint() { node.span() } else { get_function_head_loc(node) }
 }
 
 impl PromiseFunctionAsync {
@@ -106,7 +106,7 @@ impl PromiseFunctionAsync {
                         && !member.flags().contains(Flags::ABSTRACT)
                 }
                 // In an object literal it's a `MethodDeclaration` for tsgolint.
-                _ if cx.language().is_oxlint => self.check_method_declarations,
+                _ if cx.language().is_oxlint() => self.check_method_declarations,
                 // For typescript-eslint it's a `FunctionExpression` in a `Property`.
                 _ => self.check_function_expressions,
             },
@@ -138,26 +138,26 @@ impl PromiseFunctionAsync {
 
         let names = &self.all_allowed_promise_names;
         let has_explicit_return_type = node.return_type().is_some();
-        let is_oxlint = cx.language().is_oxlint;
-        let every_signature_returns_promise = return_types.iter().all(|ty| match is_oxlint {
+        let tool = cx.language().tool();
+        let every_signature_returns_promise = return_types.iter().all(|ty| match tool {
             // tsgolint passes `hasExplicitReturnType` as `matchAnyInstead`.
-            true => contains_all_types_by_name_as_tsgolint(*ty, names, has_explicit_return_type),
+            Tool::Oxlint => contains_all_types_by_name_as_tsgolint(*ty, names, has_explicit_return_type),
             // Without an explicit return type, it's enough if one part of the return type is a Promise.
-            false => contains_all_types_by_name(*ty, true, names, !has_explicit_return_type),
+            Tool::Eslint => contains_all_types_by_name(*ty, names, !has_explicit_return_type),
         });
         if !every_signature_returns_promise {
             return;
         }
-        let is_hybrid_return_type = match is_oxlint {
-            true => {
+        let is_hybrid_return_type = match tool {
+            Tool::Oxlint => {
                 !has_explicit_return_type
                     && return_types.iter().any(|ty| {
                         ty.is_union()
                             && !ty.types().iter().all(|part| contains_all_types_by_name_as_tsgolint(part, names, true))
                     })
             }
-            false => return_types.iter().any(|ty| {
-                ty.is_union() && !ty.types().iter().all(|part| contains_all_types_by_name(part, true, names, false))
+            Tool::Eslint => return_types.iter().any(|ty| {
+                ty.is_union() && !ty.types().iter().all(|part| contains_all_types_by_name(part, names, false))
             }),
         };
         let message = match is_hybrid_return_type {
@@ -165,13 +165,13 @@ impl PromiseFunctionAsync {
             false => MISSING_ASYNC,
         };
         let report = cx.report(report_span(node, cx), message);
-        match (cx.language().is_oxlint, is_hybrid_return_type) {
+        match (cx.language().tool(), is_hybrid_return_type) {
             // tsgolint only suggests it.
-            (true, true) => report.suggest(MISSING_ASYNC_HYBRID_RETURN_SUGGESTION, |fixer| {
+            (Tool::Oxlint, true) => report.suggest(MISSING_ASYNC_HYBRID_RETURN_SUGGESTION, |fixer| {
                 add_async_as_tsgolint(fixer, node)
             }),
-            (true, false) => report.fix(|fixer| add_async_as_tsgolint(fixer, node)),
-            (false, _) => report.fix(|fixer| add_async(fixer, node)),
+            (Tool::Oxlint, false) => report.fix(|fixer| add_async_as_tsgolint(fixer, node)),
+            (Tool::Eslint, _) => report.fix(|fixer| add_async(fixer, node)),
         };
     }
 }

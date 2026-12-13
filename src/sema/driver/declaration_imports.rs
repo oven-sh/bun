@@ -4,13 +4,16 @@ use bun_core::fmt::hex_lower;
 use bun_core::strings;
 use bun_sema::atom::{Interner, known};
 use bun_sema::check::spans::skip_trivia;
-use bun_sema::check::{Checker, DeclaredImport, NamedGlobal};
+use bun_sema::check::{Checker, DeclaredImport, Linkage, NamedGlobal};
 use bun_sema::hir::{
     ExprKind, File, Flags, ImportEqualsTarget, ModuleName, ResolutionMode, SpecifierKind, StmtId,
     StmtKind,
 };
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
+use bun_sema::resolve::{
+    SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
+};
 use bun_sema::session::Session;
 use bun_sort::SortByNumber;
 
@@ -40,6 +43,14 @@ pub enum Described {
     Untyped,
 }
 
+/// How an [`Import`] is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSyntax {
+    ModuleSpecifier,
+    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
+    ReferencePath,
+}
+
 /// A module specifier or a `/// <reference path>` of a declaration file.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Import {
@@ -55,8 +66,7 @@ pub struct Import {
     pub statement: Option<(u32, u32)>,
     /// Nothing but statements like this one makes the file a module.
     pub makes_module: bool,
-    /// `/// <reference path="..." />`, which names a declaration file and not the JavaScript beside it.
-    pub is_reference: bool,
+    pub syntax: ImportSyntax,
     /// The `*` of an `export * from` that's an error, which JavaScript can have. It's written as `{}`.
     pub invalid_star: Option<u32>,
     pub default: ImportedDefault,
@@ -91,17 +101,17 @@ pub enum Written {
     Drop,
 }
 
-/// Whether the JavaScript gets what a specifier names from a package. `None`: it doesn't import that.
-pub type IsExternal<'a> = &'a (dyn Fn(&[u8]) -> Option<bool> + Sync);
+/// `None`: the JavaScript doesn't import what the specifier names.
+pub type LinkageOf<'a> = &'a (dyn Fn(&[u8]) -> Option<Linkage> + Sync);
 
 /// `text` is the declaration file emitted for `file`, or that file's own text if it is one.
 pub fn resolve_imports(
     checker: &mut Checker<'_, '_>,
     file: FileId,
     text: &[u8],
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Declarations {
-    let imports = resolve_imports_in(None, checker, (file, file), text, is_external);
+    let imports = resolve_imports_in(None, checker, (file, file), text, linkage_of);
     with_globals(checker, (&[file], Some(file)), text, imports)
 }
 
@@ -110,7 +120,7 @@ pub fn describe(
     checker: &mut Checker<'_, '_>,
     owner: FileId,
     (source, described): (&[u8], Described),
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Option<Declarations> {
     let parts = match described {
         Described::Json(module) | Described::Ambient(module) => checker.describe_module(module)?,
@@ -125,14 +135,14 @@ pub fn describe(
         }
         Described::Copy(file) => {
             let text = checker.file_text(file)?;
-            let imports = resolve_imports_in(None, checker, (file, owner), text, is_external);
+            let imports = resolve_imports_in(None, checker, (file, owner), text, linkage_of);
             return Some(with_globals(checker, (&[file], Some(file)), text, imports));
         }
     };
     let from: Vec<FileId> = parts.iter().map(|it| it.0).collect();
     let (mut text, mut imports) = (Vec::new(), Vec::new());
     for (file, part) in parts {
-        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, is_external);
+        let of_part = resolve_imports_in(Some(source), checker, (file, owner), &part, linkage_of);
         imports.extend(of_part.into_iter().map(|it| it.moved_by(text.len() as u32)));
         text.extend(part);
     }
@@ -140,7 +150,7 @@ pub fn describe(
 }
 
 impl Import {
-    fn added(start: usize, is_reference: bool, target: Target) -> Import {
+    fn added(start: usize, syntax: ImportSyntax, target: Target) -> Import {
         Import {
             start: start as u32,
             end: start as u32 + 2,
@@ -148,7 +158,7 @@ impl Import {
             loads: false,
             statement: None,
             makes_module: false,
-            is_reference,
+            syntax,
             invalid_star: None,
             default: ImportedDefault::None,
             target,
@@ -185,7 +195,11 @@ impl Declarations {
     /// `before`, a specifier that leads to `source`, and `after`.
     pub fn add_import(&mut self, before: &[u8], source: &[u8], after: &[u8]) -> &mut Import {
         self.add(before);
-        let added = Import::added(self.text.len(), false, Target::Source(source.to_vec()));
+        let added = Import::added(
+            self.text.len(),
+            ImportSyntax::ModuleSpecifier,
+            Target::Source(source.to_vec()),
+        );
         self.text.extend([b"\"\"", after].concat());
         self.imports.push_mut(added)
     }
@@ -197,15 +211,21 @@ impl Declarations {
         let at = at.map_or(0, |it| it + 1);
         self.text.splice(at..at, [&before[..], after].concat());
         let moved = std::mem::take(&mut self.imports).into_iter();
-        let added = Import::added(at + before.len(), true, target);
+        let added = Import::added(at + before.len(), ImportSyntax::ReferencePath, target);
         let moved = moved.map(|it| it.moved_by((before.len() + after.len()) as u32));
         self.imports = std::iter::once(added).chain(moved).collect();
     }
 }
 
+fn as_module() -> SummaryOptions {
+    SummaryOptions {
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    }
+}
+
 fn parse<'s>(session: &'s Session, atoms: &Interner<'s>, text: &[u8]) -> File<'s> {
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    bun_sema_parser::summarize_as(dialect, arena, b"a.d.ts", None, text, atoms, false, true)
+    bun_sema_parser::summarize_as(as_module(), session.arena(), b"a.d.ts", text, atoms)
 }
 
 /// `from`: the files that `text` was written for, and the one that it stands for.
@@ -268,7 +288,7 @@ fn resolve_imports_in(
     checker: &mut Checker<'_, '_>,
     (file, owner): (FileId, FileId),
     text: &[u8],
-    is_external: IsExternal<'_>,
+    linkage_of: LinkageOf<'_>,
 ) -> Vec<Import> {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
@@ -296,8 +316,11 @@ fn resolve_imports_in(
             .find(|&it| kind == SpecifierKind::SideEffect && holds(it));
         let makes_module = !has_other_module_syntax
             && statement.is_some_and(|statement| top_level().any(|it| it == statement));
-        let is_external = is_external(specifier)
-            .or_else(|| checker.names_a_dependency(owner, specifier).then_some(true));
+        let linkage = linkage_of(specifier).or_else(|| {
+            checker
+                .names_a_dependency(owner, specifier)
+                .then_some(Linkage::External)
+        });
         let is_in_block = kind != SpecifierKind::ImportType && is_in_block(&parsed, start);
         let (mut attributes, end_of_attributes) = attributes_after(end, (&parsed, text), &atoms);
         let loading = (end_of_attributes > end)
@@ -310,7 +333,7 @@ fn resolve_imports_in(
         }
         let named = (specifier, &attributes[..]);
         let mut declared =
-            checker.resolve_declared_import((file, owner), named, kind, mode, is_external);
+            checker.resolve_declared_import((file, owner), named, kind, mode, linkage);
         if let DeclaredImport::Ambient(module, _) = declared
             && !attributes.is_empty()
             && checker.describe_module(module).is_none()
@@ -342,7 +365,7 @@ fn resolve_imports_in(
             loads: loading.is_some(),
             statement: statement.map(range).filter(|_| !has_to_stay),
             makes_module,
-            is_reference: false,
+            syntax: ImportSyntax::ModuleSpecifier,
             invalid_star: star.filter(|_| checker.has_export_assignment(&declared)),
             default,
             target: match target_of(checker, specifier, declared) {
@@ -379,7 +402,11 @@ fn resolve_imports_in(
         let target = target_of(checker, value, DeclaredImport::File(target));
         list.push(Import {
             end: pos + value.len() as u32 + 1,
-            ..Import::added(pos.saturating_sub(1) as usize, true, target)
+            ..Import::added(
+                pos.saturating_sub(1) as usize,
+                ImportSyntax::ReferencePath,
+                target,
+            )
         });
     }
     list.sort_by_number(|import| import.start);
@@ -429,9 +456,7 @@ fn loads_a_module(parsed: &File<'_>, statement: StmtId) -> bool {
 pub fn declares_globals(path: &[u8], text: &[u8]) -> bool {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    let parsed =
-        bun_sema_parser::summarize_as(dialect, arena, path, None, text, &atoms, false, true);
+    let parsed = bun_sema_parser::summarize_as(as_module(), session.arena(), path, text, &atoms);
     has_globals(&parsed, &atoms)
 }
 
@@ -540,7 +565,7 @@ fn imports_default(parsed: &File<'_>, is_meant: impl Fn(StmtId) -> bool) -> bool
 pub fn write_imports(
     text: &[u8],
     imports: &[Import],
-    is_commonjs: bool,
+    module_format: ModuleFormat,
     write: &dyn Fn(&Import) -> Written,
 ) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(text.len());
@@ -553,7 +578,7 @@ pub fn write_imports(
         }
         let end_of_attributes = end.max(import.end_of_attributes as usize);
         match write(import) {
-            Written::Keep if is_commonjs && import.loads => {
+            Written::Keep if module_format == ModuleFormat::CommonJs && import.loads => {
                 out.extend_from_slice(&text[copied..end]);
                 copied = end_of_attributes;
             }
@@ -564,13 +589,15 @@ pub fn write_imports(
                     copied = star + 1;
                 }
                 out.extend_from_slice(&text[copied..start]);
-                write_quoted(&specifier, text[start], import.is_reference, &mut out);
+                write_quoted(&specifier, text[start], import.syntax, &mut out);
                 // They say how to load the file, and can lead away from the types that were written for it.
                 let names_the_file = match import.target {
                     Target::Package(_) => !specifier.starts_with(b"untyped:"),
                     _ => import.loads && specifier.ends_with(b".json"),
                 };
-                copied = match names_the_file && !(is_commonjs && import.loads) {
+                copied = match names_the_file
+                    && !(module_format == ModuleFormat::CommonJs && import.loads)
+                {
                     true => end,
                     false => end_of_attributes,
                 };
@@ -599,16 +626,17 @@ pub fn write_imports(
     out
 }
 
-fn write_quoted(specifier: &[u8], quote: u8, is_reference: bool, out: &mut Vec<u8>) {
+fn write_quoted(specifier: &[u8], quote: u8, syntax: ImportSyntax, out: &mut Vec<u8>) {
     // A reference has no escapes.
-    let quote = match is_reference && strings::contains_char(specifier, quote) {
-        true if quote == b'"' => b'\'',
-        true => b'"',
-        false => quote,
-    };
+    let quote =
+        match syntax == ImportSyntax::ReferencePath && strings::contains_char(specifier, quote) {
+            true if quote == b'"' => b'\'',
+            true => b'"',
+            false => quote,
+        };
     out.push(quote);
     for &byte in specifier {
-        if !is_reference && (byte == quote || byte == b'\\') {
+        if syntax == ImportSyntax::ModuleSpecifier && (byte == quote || byte == b'\\') {
             out.push(b'\\');
         }
         out.push(byte);
@@ -645,12 +673,22 @@ mod tests {
         Import {
             end,
             statement,
-            ..Import::added(start as usize, false, Target::Unresolved)
+            ..Import::added(
+                start as usize,
+                ImportSyntax::ModuleSpecifier,
+                Target::Unresolved,
+            )
         }
     }
 
     fn written(text: &str, imports: &[Import], write: impl Fn(&Import) -> Written) -> String {
-        BStr::new(&write_imports(text.as_bytes(), imports, false, &write)).to_string()
+        BStr::new(&write_imports(
+            text.as_bytes(),
+            imports,
+            ModuleFormat::Esm,
+            &write,
+        ))
+        .to_string()
     }
 
     #[test]
@@ -669,7 +707,7 @@ mod tests {
         let write = |_: &Import| Written::Specifier(b"./it's".into());
         assert_eq!(written("'a'", &[import(0, 3, None)], write), r"'./it\'s'");
         let reference = Import {
-            is_reference: true,
+            syntax: ImportSyntax::ReferencePath,
             ..import(0, 3, None)
         };
         assert_eq!(written("'a'", &[reference], write), "\"./it's\"");

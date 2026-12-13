@@ -280,8 +280,7 @@ lists! {
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
         optional: false,
-        rest: false,
-        has_dots: false,
+        dots: TupleDots::None,
         start: 0,
         end: 0,
     };
@@ -379,7 +378,7 @@ fields! {
     Pat { kind; pos, end }
     Func {
         type_params, params, this_param, ret, body;
-        kind, flags, name, name_pos, anchor, start, text_start, is_strict, is_strict_by_syntax
+        kind, flags, name, name_pos, anchor, start, text_start, strictness
     }
     Class {
         type_params, extends, extends_args, other_extends, implements, other_implements, members, modifiers;
@@ -398,7 +397,7 @@ fields! {
     Export { items, stmt, attributes; spec, has_module_specifier, type_only, mode }
     Mapped {
         param, name_ty, ty, members;
-        readonly, optional, is_readonly_with_plus, is_optional_with_plus
+        readonly_token, question_token
     }
     PatProp { key, value, default; name_kind, is_rest, pos, key_pos, end }
     PatElem { pat, default; is_rest, start, end }
@@ -409,7 +408,7 @@ fields! {
     VarDecl { pat, ty, init; kind, flags, loc }
     ImportSpec { import; start, imported, local, pos, type_only, imported_pos, end }
     ExportSpec { export; start, local, exported, pos, type_only, local_pos, end }
-    TupleElem { ty, written; member_type, name, optional, rest, has_dots, start, end }
+    TupleElem { ty, written; member_type, name, optional, dots, start, end }
     Modifier { kind; pos }
     Name { ; text, packed_pos }
     SpecifierUse { ; spec, pos, kind, mode }
@@ -516,14 +515,10 @@ impl Moves for TypeNodeKind {
             K::Keyof(ty) => K::Keyof(ty.moved(by)),
             K::Readonly(ty) => K::Readonly(ty.moved(by)),
             K::Unique(ty) => K::Unique(ty.moved(by)),
-            K::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => K::JSDoc {
+            K::JSDoc { ty, kind, fixity } => K::JSDoc {
                 ty: ty.moved(by),
                 kind,
-                is_postfix,
+                fixity,
             },
             K::Typeof {
                 name,
@@ -769,8 +764,7 @@ impl Stretch {
             is_flow: _,
             check_directive: _,
             is_forced_module: _,
-            is_script_for_project: _,
-            is_script_with_code: _,
+            script_for_project: _,
             runs_beside_loader: _,
             legacy_decorators: _,
             source_len: _,
@@ -779,8 +773,7 @@ impl Stretch {
             jsx_pragmas: _,
             bases: _,
             lazy: _,
-            is_strict: _,
-            is_strict_by_syntax: _,
+            strictness: _,
             has_module_syntax,
             has_errors,
             ran_out_of_stack,

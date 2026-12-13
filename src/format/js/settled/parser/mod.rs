@@ -11,6 +11,7 @@ mod types;
 
 use super::lexer::{Gap, Lexer, Position, T, trait_of};
 use super::tree::{Id, K, NONE, Node, Tree, flag};
+use crate::options::{ArrowParentheses, AttributePosition, Semicolons};
 use crate::tailwind::Tailwind;
 use bun_core::strings;
 
@@ -67,14 +68,46 @@ const MAX_HEIGHT: u16 = 600;
 /// For `a + b + ..` and `a.b.c..`, which are as deep as they're long.
 const MAX_CHAIN: u32 = 250;
 
-#[derive(Copy, Clone)]
-pub(super) struct Language {
-    pub(super) is_typescript: bool,
-    pub(super) has_jsx: bool,
-    pub(super) allows_module_syntax: bool,
+/// By the extension of the file.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Language {
+    /// Also `.jsx` and `.mjs`.
+    Js,
+    Cjs,
+    Ts,
+    Tsx,
+    Mts,
+    Cts,
+    /// `.d.ts`
+    Dts,
+}
+
+impl Language {
+    #[inline]
+    pub(super) fn is_javascript(self) -> bool {
+        matches!(self, Language::Js | Language::Cjs)
+    }
+
+    #[inline]
+    pub(super) fn is_typescript(self) -> bool {
+        !self.is_javascript()
+    }
+
+    #[inline]
+    fn has_jsx(self) -> bool {
+        matches!(self, Language::Js | Language::Cjs | Language::Tsx)
+    }
+
+    #[inline]
+    fn allows_module_syntax(self) -> bool {
+        !matches!(self, Language::Cjs | Language::Cts)
+    }
+
     /// `<T>() => {}` needs a comma or a constraint.
-    pub(super) reserves_angle_brackets: bool,
-    pub(super) is_declaration_file: bool,
+    #[inline]
+    fn reserves_angle_brackets(self) -> bool {
+        matches!(self, Language::Mts | Language::Cts)
+    }
 }
 
 /// The options that matter for code on one line.
@@ -82,10 +115,10 @@ pub(super) struct Language {
 pub(super) struct Style {
     pub(super) quote: u8,
     pub(super) jsx_quote: u8,
-    pub(super) has_semicolons: bool,
+    pub(super) semicolons: Semicolons,
     pub(super) inside_braces: Gap,
-    pub(super) avoids_arrow_parentheses: bool,
-    pub(super) has_one_attribute_per_line: bool,
+    pub(super) arrow_parentheses: ArrowParentheses,
+    pub(super) attribute_position: AttributePosition,
     pub(super) has_consistent_keys: bool,
 }
 
@@ -297,7 +330,7 @@ impl<'a> Parser<'a> {
 
     #[inline]
     fn require_typescript(&self) -> P<()> {
-        require(self.language.is_typescript)
+        require(self.language.is_typescript())
     }
 
     #[inline]
@@ -577,7 +610,7 @@ impl<'a> Parser<'a> {
 
     fn semicolon(&mut self) -> P<()> {
         let has_semicolon = self.eat_suffix(T::Semicolon);
-        self.odd_if(has_semicolon != self.style.has_semicolons);
+        self.odd_if(has_semicolon != self.style.semicolons.is_always());
         require(
             has_semicolon
                 || matches!(self.token(), T::CloseBrace | T::Eof)

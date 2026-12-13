@@ -808,15 +808,15 @@ impl<'bump> UnresolvedColor<'bump> {
         depth: usize,
     ) -> Result<'bump, UnresolvedColor<'bump>> {
         use css_values::color::{
-            ComponentParser, HSL, RgbComponents, SRGB, parse_hsl_hwb_components,
+            ColorSyntax, ComponentParser, HSL, RgbComponents, SRGB, parse_hsl_hwb_components,
             parse_rgb_components,
         };
         let mut parser = ComponentParser::new(false);
         crate::match_ignore_ascii_case! { f, {
             b"rgb" => return input.parse_nested_block(|input2| {
                 parser.parse_relative::<SRGB, UnresolvedColor, _>(input2, |i, p| {
-                    let RgbComponents { r, g, b, is_legacy } = parse_rgb_components(i, p)?;
-                    if is_legacy {
+                    let RgbComponents { r, g, b, syntax } = parse_rgb_components(i, p)?;
+                    if syntax == ColorSyntax::Legacy {
                         return Err(i.new_custom_error(ParserError::invalid_value));
                     }
                     i.expect_delim(b'/')?;
@@ -826,8 +826,8 @@ impl<'bump> UnresolvedColor<'bump> {
             }),
             b"hsl" => return input.parse_nested_block(|input2| {
                 parser.parse_relative::<HSL, UnresolvedColor, _>(input2, |i, p| {
-                    let (h, s, l, is_legacy) = parse_hsl_hwb_components(i, p, false)?;
-                    if is_legacy {
+                    let (h, s, l, syntax) = parse_hsl_hwb_components(i, p, false)?;
+                    if syntax == ColorSyntax::Legacy {
                         return Err(i.new_custom_error(ParserError::invalid_value));
                     }
                     i.expect_delim(b'/')?;

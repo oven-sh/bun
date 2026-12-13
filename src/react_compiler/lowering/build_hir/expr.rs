@@ -1067,15 +1067,22 @@ fn lower_unary(
     }
 }
 
+#[derive(Clone, Copy)]
+enum Fixity {
+    Prefix,
+    Postfix,
+}
+
 fn lower_update(
     builder: &mut HirBuilder,
     unary: &E::Unary,
     loc: Option<SourceLocation>,
 ) -> Result<InstructionValue, CompilerError> {
-    let prefix = matches!(unary.op, OpCode::UnPreInc | OpCode::UnPreDec);
-    let operation = match unary.op {
-        OpCode::UnPreInc | OpCode::UnPostInc => UpdateOperator::Increment,
-        OpCode::UnPreDec | OpCode::UnPostDec => UpdateOperator::Decrement,
+    let (fixity, operation) = match unary.op {
+        OpCode::UnPreInc => (Fixity::Prefix, UpdateOperator::Increment),
+        OpCode::UnPreDec => (Fixity::Prefix, UpdateOperator::Decrement),
+        OpCode::UnPostInc => (Fixity::Postfix, UpdateOperator::Increment),
+        OpCode::UnPostDec => (Fixity::Postfix, UpdateOperator::Decrement),
         _ => unreachable!(),
     };
     match &unary.value.data {
@@ -1128,17 +1135,20 @@ fn lower_update(
                 )?,
             };
 
-            let result_place = if prefix { new_value_place } else { prev_value };
+            let result_place = match fixity {
+                Fixity::Prefix => new_value_place,
+                Fixity::Postfix => prev_value,
+            };
             Ok(InstructionValue::LoadLocal {
                 loc: result_place.loc,
                 place: result_place,
             })
         }
         Data::EIdentifier(ident) => {
-            lower_update_identifier(builder, ident.ref_, unary.value.loc, prefix, operation, loc)
+            lower_update_identifier(builder, ident.ref_, unary.value.loc, fixity, operation, loc)
         }
         Data::EImportIdentifier(ident) => {
-            lower_update_identifier(builder, ident.ref_, unary.value.loc, prefix, operation, loc)
+            lower_update_identifier(builder, ident.ref_, unary.value.loc, fixity, operation, loc)
         }
         _ => {
             builder.record_error(CompilerErrorDetail {
@@ -1157,7 +1167,7 @@ fn lower_update_identifier(
     builder: &mut HirBuilder,
     ref_: Ref,
     arg_bun_loc: Loc,
-    prefix: bool,
+    fixity: Fixity,
     operation: UpdateOperator,
     loc: Option<SourceLocation>,
 ) -> Result<InstructionValue, CompilerError> {
@@ -1206,20 +1216,19 @@ fn lower_update_identifier(
 
     let value = lower_identifier(builder, ref_, ident_loc)?;
 
-    if prefix {
-        Ok(InstructionValue::PrefixUpdate {
+    match fixity {
+        Fixity::Prefix => Ok(InstructionValue::PrefixUpdate {
             lvalue: lvalue_place,
             operation,
             value,
             loc,
-        })
-    } else {
-        Ok(InstructionValue::PostfixUpdate {
+        }),
+        Fixity::Postfix => Ok(InstructionValue::PostfixUpdate {
             lvalue: lvalue_place,
             operation,
             value,
             loc,
-        })
+        }),
     }
 }
 
@@ -1303,7 +1312,7 @@ fn convert_template_contents(
 ) -> Result<TemplateQuasi, CompilerError> {
     match c {
         E::TemplateContents::Cooked(s) => {
-            let cooked = if s.is_utf16 {
+            let cooked = if s.is_utf16() {
                 arena_utf8_from_utf16(s.slice16(), loc)?
             } else if s.next.is_some() {
                 arena_str_from_rope(s)
@@ -1340,7 +1349,7 @@ fn arena_str_from_rope(s: &E::EString) -> StoreStr {
     let mut buf: HirVec<u8> = AstAlloc::vec_with_capacity(s.len());
     let mut cur = Some(s);
     while let Some(seg) = cur {
-        debug_assert!(!seg.is_utf16);
+        debug_assert!(!seg.is_utf16());
         buf.extend_from_slice(seg.slice8());
         cur = seg.next.as_ref().map(|r| r.get());
     }

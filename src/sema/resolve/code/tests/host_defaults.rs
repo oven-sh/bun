@@ -7,6 +7,7 @@ use crate::hir::File;
 use crate::import_sites::JsxMode;
 use crate::module_format::DeclaredModuleType;
 use crate::program::HostLoader;
+use crate::resolve::JsDocComments;
 
 const MAIN: &[u8] = b"/project/main.js";
 const MAIN_TEXT: &[u8] = b"source";
@@ -51,10 +52,10 @@ impl Host for Bare {
         arena: &'s Arena,
         path: &[u8],
         text: &[u8],
-        atoms: &Interner<'s>,
+        _atoms: &Interner<'s>,
         options: ParseOptions,
     ) -> File<'s> {
-        let mut file = File::empty_in(arena, atoms.session());
+        let mut file = File::empty_in(arena);
         file.is_js = is_javascript(path);
         file.source_len = text.len() as u32;
         file.legacy_decorators = options.experimental_decorators;
@@ -153,7 +154,7 @@ fn default_host_parses_code_with_parse() {
             experimental_decorators: true,
             ..ParseOptions::default()
         },
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         settings: &settings,
         declared_module_type: DeclaredModuleType::Unknown,
     };

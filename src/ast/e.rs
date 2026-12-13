@@ -1587,13 +1587,21 @@ pub struct EString {
     pub end: Option<StoreRef<EString>>,
     pub rope_len: u32,
     pub prefer_template: bool,
-    pub is_utf16: bool,
+    pub content: StringContent,
+}
+
+/// What [`EString::data`] holds.
+#[derive(Clone, Copy)]
+pub enum StringContent {
+    Utf8,
+    Utf16,
     /// Set only by the TOML parser on a date/time literal (`data` is its
     /// ASCII source text). The TOML AST never enters the JS visit passes;
     /// the sinks that materialize or print it check this tag and produce a
     /// Temporal value instead of a string.
-    pub toml_datetime: Option<TomlDateTimeKind>,
+    TomlDateTime(TomlDateTimeKind),
 }
+
 // Also exported as `String`; `EString` avoids colliding with bun_core::String.
 pub use EString as String;
 
@@ -1622,8 +1630,7 @@ impl Default for EString {
             next: None,
             end: None,
             rope_len: 0,
-            is_utf16: false,
-            toml_datetime: None,
+            content: StringContent::Utf8,
         }
     }
 }
@@ -1632,16 +1639,27 @@ impl Default for EString {
 impl EString {
     #[inline]
     pub const fn is_utf8(&self) -> bool {
-        !self.is_utf16
+        !self.is_utf16()
+    }
+    #[inline]
+    pub const fn is_utf16(&self) -> bool {
+        matches!(self.content, StringContent::Utf16)
+    }
+    #[inline]
+    pub fn toml_datetime(&self) -> Option<TomlDateTimeKind> {
+        match self.content {
+            StringContent::TomlDateTime(kind) => Some(kind),
+            StringContent::Utf8 | StringContent::Utf16 => None,
+        }
     }
     #[inline]
     pub fn slice8(&self) -> &[u8] {
-        debug_assert!(!self.is_utf16);
+        debug_assert!(!self.is_utf16());
         self.data.slice()
     }
     #[inline]
     pub fn slice16(&self) -> &[u16] {
-        debug_assert!(self.is_utf16);
+        debug_assert!(self.is_utf16());
         // SAFETY: when `is_utf16`, `data` was constructed by `init_utf16` from a
         // `&[u16]`: `data.ptr` is the original u16-aligned pointer (reinterpreted
         // as `*const u8` for storage only) and `data.len` deliberately stores the
@@ -1670,8 +1688,7 @@ impl EString {
             next: None,
             end: None,
             rope_len: 0,
-            is_utf16: false,
-            toml_datetime: None,
+            content: StringContent::Utf8,
         }
     }
     /// `data` is arena-owned (source text or `Expr.Data.Store` / bump arena)
@@ -1688,7 +1705,7 @@ impl EString {
     pub fn init_toml_datetime(data: &[u8], kind: TomlDateTimeKind) -> Self {
         Self {
             data: Str::new(data),
-            toml_datetime: Some(kind),
+            content: StringContent::TomlDateTime(kind),
             ..Default::default()
         }
     }
@@ -1706,7 +1723,7 @@ impl EString {
         let bytes = &bun_core::slice_as_bytes(data)[..data.len()];
         Self {
             data: Str::new(bytes),
-            is_utf16: true,
+            content: StringContent::Utf16,
             ..Default::default()
         }
     }
@@ -1719,20 +1736,19 @@ impl EString {
         } else {
             // PERF: transcodes to a heap Vec then copies into the bump
             // arena — profile.
-            // `fail_if_invalid = false` means the only possible error is `OutOfMemory`.
-            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false, false));
+            let utf16 = bun_core::handle_oom(strings::to_utf16_alloc_for_real(utf8, false));
             let arena_slice: &mut [u16] = bump.alloc_slice_copy(&utf16);
             Self::init_utf16(arena_slice)
         }
     }
     /// Ensure `data` is UTF-8 (transcode from UTF-16 rope if needed).
     pub fn to_utf8(&mut self, bump: &Bump) -> Result<(), AllocError> {
-        if !self.is_utf16 {
+        if !self.is_utf16() {
             return Ok(());
         }
         let v = strings::to_utf8_alloc(self.slice16());
         self.data = Str::new(bump.alloc_slice_copy(&v));
-        self.is_utf16 = false;
+        self.content = StringContent::Utf8;
         Ok(())
     }
 }
@@ -1930,8 +1946,7 @@ impl EString {
             next: self.next,
             end: self.end,
             rope_len: self.rope_len,
-            is_utf16: self.is_utf16,
-            toml_datetime: self.toml_datetime,
+            content: self.content,
         }
     }
 
@@ -2385,7 +2400,7 @@ impl Import {
         };
         let str_ = Object::get(with_obj, b"type")?.data.as_e_string()?;
 
-        if !str_.is_utf16 {
+        if !str_.is_utf16() {
             if let Some(loader) = crate::Loader::from_string(&str_.data) {
                 if loader == crate::Loader::Sqlite {
                     let Some(embed) = Object::get(with_obj, b"embed") else {

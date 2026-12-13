@@ -1,10 +1,12 @@
 use super::alternatives::{
-    AskedOfDataFiles, AskedOfOwnExports, FindingsOfFile, Folder, Found, UnknownValues,
+    AskedOfDataFiles, AskedOfOwnExports, FindingsOfFile, Folder, Found, FoundForm, UnknownValues,
     WrittenNames, find_alternatives, find_elements_of_list_that_nothing_changes,
     find_names_as_written, find_path_around_parameter, find_texts_of_key, find_worker_names,
     names_own_url, writes_url_path,
 };
-use super::changed_files::{TextsOfFile, find_file_path_operands, find_list_iterated_by_read};
+use super::changed_files::{
+    PathUse, TextsOfFile, find_file_path_operands, find_list_iterated_by_read,
+};
 use super::made_requires::{
     OwnRequire, StepsLeft, Text, UrlsHanded, find_imported_export, find_own_require,
     follow_settled_bindings, follow_to_own_require, holds_import_meta_require, is_nothing,
@@ -17,7 +19,8 @@ use super::named_paths::{
 use super::parameters::{find_names_exported_for, find_parameter_named};
 use super::{
     Alternatives, CallerRelativeRead, ChangedPath, ExportedFileChanger, ImportSite, ImportSiteKind,
-    ImportSpecifier, NamedPath, OwnUrlArgument, ResolvedForm, ResolvedFrom, ScanInputs, WorkerName,
+    ImportSpecifier, NamedPath, OwnUrlArgument, PathAccess, ResolvedForm, ResolvedFrom, ScanInputs,
+    WorkerName,
 };
 use crate::atom::{Atom, Interner, known};
 use crate::bind::{
@@ -760,12 +763,12 @@ fn read_path_given_to_create_require(
     )
     .ok_or(UnreadPath)?;
     let is_url_from_own_file = matches!(
-        found.resolved_form,
-        Some(ResolvedForm::Url | ResolvedForm::UrlObject)
+        found.form,
+        FoundForm::Resolved(ResolvedForm::Url | ResolvedForm::UrlObject)
     );
     let ([ImportSpecifier::Constant(path)], true, false) = (
         &found.alternatives[..],
-        found.start_at_own_directory || is_url_from_own_file,
+        found.form == FoundForm::FromOwnDirectory || is_url_from_own_file,
         found.is_from_data_file,
     ) else {
         return Err(UnreadPath);
@@ -884,12 +887,8 @@ fn find_folders_listed_under(
             None,
             None,
         )?;
-        match (
-            &found.alternatives[..],
-            found.start_at_own_directory,
-            found.is_from_data_file,
-        ) {
-            ([ImportSpecifier::Constant(path)], true, false) => Some(*path),
+        match (&found.alternatives[..], found.form, found.is_from_data_file) {
+            ([ImportSpecifier::Constant(path)], FoundForm::FromOwnDirectory, false) => Some(*path),
             _ => None,
         }
     });
@@ -959,7 +958,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     let mut folders_entered = Vec::new();
     let mut reads_below_working_folder = Vec::new();
     let mut path_queries: Vec<ExprId> = Vec::new();
-    let mut reads: Vec<(ExprId, bool)> = Vec::new();
+    let mut reads: Vec<(ExprId, PathAccess)> = Vec::new();
     let mut file_object_paths = Vec::new();
     let mut changed_operands = Vec::new();
     let mut operands_that_may_change = Vec::new();
@@ -1010,7 +1009,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
                     }
                     if !decisions.is_dead_expr(call) {
                         let read = find_database_read(inputs, call);
-                        reads.extend(read.map(|path| (path, false)));
+                        reads.extend(read.map(|path| (path, PathAccess::Contents)));
                     }
                 }
                 ExprKind::Index { .. } => {
@@ -1042,39 +1041,47 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         }
         if let (false, CallForm::Call { callee, args }) = (is_dead, form) {
             let named = find_file_path_operands(inputs, callee, args);
-            if let Some(named) = &named {
-                reads.extend(named.read.map(|operand| (operand, named.is_query)));
+            if let Some(PathUse::Read(path, access)) = named.as_ref().and_then(|it| it.used) {
+                reads.push((path, access));
             }
-            if let Some((list, is_query)) = find_list_iterated_by_read(inputs, callee, args) {
+            if let Some((list, access)) = find_list_iterated_by_read(inputs, callee, args) {
                 let names = &alternatives.written_names;
                 let is_spread = |it: ExprId| matches!(hir[it].kind, ExprKind::Spread(_));
                 let written = find_elements_of_list_that_nothing_changes(inputs, names, list);
                 match written.filter(|&paths| !hir.ids(paths).any(is_spread)) {
-                    Some(paths) => reads.extend(hir.ids(paths).map(|path| (path, is_query))),
-                    None => walked_lists.push((list, is_query)),
+                    Some(paths) => reads.extend(hir.ids(paths).map(|path| (path, access))),
+                    None => walked_lists.push((list, access)),
                 }
             }
             if bound.may_name_own_path() {
                 own_url_arguments.extend(find_own_url_arguments(hir, bound, callee, args));
             }
             if let Some(named) = named {
-                known_operands.extend(named.made);
-                let is_discarded = matches!(bound.parent_of_expr(call), Parent::Stmt(statement)
-                    if matches!(hir[statement].kind, StmtKind::Expr(_)));
-                let made = named.made.filter(|_| !is_discarded);
-                file_object_paths.extend(made.map(|path| (path, call)));
                 let changed = named.changed.iter().map(|it| it.0.operand);
                 match named.may_call_another_function {
                     true => operands_that_may_change.extend(changed),
                     false => changed_operands.extend(changed),
                 }
-                created_operands.extend(named.created);
-                known_operands.extend(named.created);
-                if let Some(operand) = named.listed {
-                    reads.push((operand, false));
+                if let Some(PathUse::Listed(operand) | PathUse::Entered(operand)) = named.used {
+                    reads.push((operand, PathAccess::Contents));
                     path_listings.push(operand);
                 }
-                entered_operands.extend(named.entered);
+                match named.used {
+                    Some(PathUse::Made(path)) => {
+                        known_operands.insert(path);
+                        let is_discarded = matches!(bound.parent_of_expr(call), Parent::Stmt(it)
+                            if matches!(hir[it].kind, StmtKind::Expr(_)));
+                        if !is_discarded {
+                            file_object_paths.push((path, call));
+                        }
+                    }
+                    Some(PathUse::Created(operand)) => {
+                        created_operands.push(operand);
+                        known_operands.insert(operand);
+                    }
+                    Some(PathUse::Entered(operand)) => entered_operands.push(operand),
+                    Some(PathUse::Read(..) | PathUse::Listed(_)) | None => {}
+                }
                 for (mut changed, around) in named.changed {
                     let names = alternatives.names_from_data_files.len();
                     changed.path = path_specifier(inputs, changed.operand, &mut alternatives);
@@ -1205,7 +1212,11 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         texts.is_written_alone(made)
     };
     file_object_paths.retain(|it| !is_used(&it.0) && !is_written_alone(it.1));
-    reads.extend(file_object_paths.into_iter().map(|it| (it.0, false)));
+    reads.extend(
+        file_object_paths
+            .into_iter()
+            .map(|it| (it.0, PathAccess::Contents)),
+    );
     let written = changed_operands.iter().chain(&operands_that_may_change);
     for &operand in written.chain(&created_operands) {
         let texts = texts_of_file.get_or_insert_with(create_texts);
@@ -1214,7 +1225,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
     known_operands.extend(reads.iter().map(|it| it.0).chain(changed_operands));
     let mut found_reads = Vec::with_capacity(reads.len());
     let mut unsure: FxHashMap<ExprId, bool> = FxHashMap::default();
-    for (operand, is_query) in reads {
+    for (operand, access) in reads {
         let texts = texts_of_file.get_or_insert_with(create_texts);
         let found = texts.find_module_relative_reads(operand);
         let found_count = found.paths.len() + found.patterns.len();
@@ -1225,7 +1236,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         if found_count > 0 || !is_known {
             *unsure.entry(operand).or_default() |= found_count > 0;
         }
-        found_reads.push((operand, is_query, found));
+        found_reads.push((operand, access, found));
     }
     let executed = match unsure.is_empty() {
         true => FxHashMap::default(),
@@ -1234,7 +1245,7 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
             texts.find_executed_reads(unsure)
         }
     };
-    for (operand, is_query, mut found) in found_reads {
+    for (operand, access, mut found) in found_reads {
         let texts = texts_of_file.get_or_insert_with(create_texts);
         if let Some((paths, false)) = executed.get(&operand) {
             let text = |atom: Atom| inputs.atoms.bytes(atom);
@@ -1260,14 +1271,14 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         reads_below_working_folder.extend(below_working_folder.map(|path| (operand, path)));
         let patterns = found.patterns.into_iter();
         module_relative_patterns.extend(patterns.map(|(prefix, suffix)| (operand, prefix, suffix)));
-        if is_query {
+        if access == PathAccess::Query {
             path_queries.push(operand);
         }
         let open = found.open_parameters.iter();
         reading_functions.extend(open.filter_map(|&it| texts.find_function_of(it)));
         if let Some(&parameter) = found.open_parameters.first() {
             caller_relative_reads
-                .extend(texts.find_caller_relative_reads(operand, parameter, is_query));
+                .extend(texts.find_caller_relative_reads(operand, parameter, access));
         }
     }
     known_operands.extend(sites.iter().map(|it| it.specifier_node));
@@ -1297,12 +1308,12 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         let texts = texts_of_file.get_or_insert_with(create_texts);
         add_forwarding_functions(inputs, texts, &mut reading_functions);
     }
-    for (list, is_query) in walked_lists {
+    for (list, access) in walked_lists {
         let texts = texts_of_file.get_or_insert_with(create_texts);
         let paths = texts.find_module_relative_elements(list);
         module_relative_reads.extend(paths.into_iter().map(|path| (list, path)));
         unknown_path_reads.push(list);
-        if is_query {
+        if access == PathAccess::Query {
             path_queries.push(list);
         }
     }
@@ -1884,16 +1895,15 @@ fn record_alternatives(
     };
     if let Some(pattern) = only_pattern
         && folded != ImportSpecifier::Unknown
-        && found.resolved_form.is_none()
+        && !matches!(found.form, FoundForm::Resolved(_))
         && length_of_start(pattern) <= length_of_start(folded)
     {
         return folded;
     }
-    if found.start_at_own_directory {
-        alternatives.paths_from_own_directory.push(argument);
-    }
-    if let Some(form) = found.resolved_form {
-        alternatives.answers_of_resolvers.push((argument, form));
+    match found.form {
+        FoundForm::Written => {}
+        FoundForm::FromOwnDirectory => alternatives.paths_from_own_directory.push(argument),
+        FoundForm::Resolved(form) => alternatives.answers_of_resolvers.push((argument, form)),
     }
     only_pattern.unwrap_or_else(|| {
         let first = alternatives.found.len() as u32;
@@ -2118,7 +2128,7 @@ fn find_path_below_working_directory(
         None,
         None,
     )?;
-    if !found.start_at_own_directory || found.is_from_data_file {
+    if found.form != FoundForm::FromOwnDirectory || found.is_from_data_file {
         return None;
     }
     let first = alternatives.found.len() as u32;

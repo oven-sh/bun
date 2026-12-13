@@ -12,7 +12,7 @@ use crate::shared::cached_structure::{column_name_to_js, transform_name};
 use crate::shared::connection_ctor_args::ConnectionCtorArgs;
 use crate::shared::connection_timers::{ConnectionTimers, Phase, TimedConnection};
 use crate::shared::server_identity;
-use crate::shared::sql_data_cell::SQLDataCell;
+use crate::shared::sql_data_cell::{RowShape, SQLDataCell};
 use crate::shared::start_tls::{StartTlsError, start_tls, verifies_certificate};
 use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::OffsetByteList;
@@ -776,18 +776,18 @@ impl JSMySQLConnection {
             return Ok(());
         }
         let result_mode = request.result_mode.get();
-        let cached_structure = match result_mode {
+        let shape = match result_mode {
             ResultMode::Objects => {
                 let owner = self.js_value.get().try_get().unwrap_or_default();
-                Some(statement.structure(owner, &self.global_object))
+                RowShape::Object(statement.structure(owner, &self.global_object))
             }
-            ResultMode::Raw | ResultMode::Values => None,
+            ResultMode::Values => RowShape::Values,
+            ResultMode::Raw => RowShape::Raw,
         };
-        let structure = cached_structure.and_then(|cached| cached.js_value());
         let row = ResultSet::Row {
             global_object: &self.global_object,
             columns: &statement.wire.get().columns,
-            binary: !request.simple,
+            protocol: request.protocol,
             raw: result_mode == ResultMode::Raw,
             bigint: request.bigint,
         };
@@ -799,11 +799,9 @@ impl JSMySQLConnection {
         let Ok(row_value) = SQLDataCell::to_js_object(
             &self.global_object,
             pending_value,
-            structure.unwrap_or(JSValue::UNDEFINED),
             &mut cells,
             statement.fields_flags.get(),
-            result_mode as u8,
-            cached_structure,
+            shape,
         ) else {
             return self.on_undecodable_row(request, AnyMySQLErrorT::JSError);
         };

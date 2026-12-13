@@ -128,6 +128,14 @@ impl ConsoleObject {
     fn writer(&self) -> &bun_core::io::Writer {
         &self.writer
     }
+
+    #[inline]
+    fn writer_for(&self, stream: Destination) -> &bun_core::io::Writer {
+        match stream {
+            Destination::Stderr => self.error_writer(),
+            Destination::Stdout => self.writer(),
+        }
+    }
 }
 
 #[repr(u32)]
@@ -230,46 +238,44 @@ thread_local! {
 /// mutex on first entry), releases on `Drop` (decrementing and unlocking on
 /// last exit).
 struct ConsoleStreamLock {
-    use_stderr: bool,
+    stream: Destination,
 }
 
 impl ConsoleStreamLock {
-    fn acquire(use_stderr: bool) -> Self {
-        if use_stderr {
-            STDERR_LOCK_COUNT.with(|c| {
+    fn acquire(stream: Destination) -> Self {
+        match stream {
+            Destination::Stderr => STDERR_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
                     STDERR_MUTEX.lock();
                 }
                 c.set(c.get() + 1);
-            });
-        } else {
-            STDOUT_LOCK_COUNT.with(|c| {
+            }),
+            Destination::Stdout => STDOUT_LOCK_COUNT.with(|c| {
                 if c.get() == 0 {
                     STDOUT_MUTEX.lock();
                 }
                 c.set(c.get() + 1);
-            });
+            }),
         }
-        Self { use_stderr }
+        Self { stream }
     }
 }
 
 impl Drop for ConsoleStreamLock {
     fn drop(&mut self) {
-        if self.use_stderr {
-            STDERR_LOCK_COUNT.with(|c| {
+        match self.stream {
+            Destination::Stderr => STDERR_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
                     STDERR_MUTEX.unlock();
                 }
-            });
-        } else {
-            STDOUT_LOCK_COUNT.with(|c| {
+            }),
+            Destination::Stdout => STDOUT_LOCK_COUNT.with(|c| {
                 c.set(c.get() - 1);
                 if c.get() == 0 {
                     STDOUT_MUTEX.unlock();
                 }
-            });
+            }),
         }
     }
 }
@@ -400,12 +406,15 @@ pub fn message_with_type_and_level(
     global: &JSGlobalObject,
     vals: &[JSValue],
 ) {
-    let stream = match level {
+    if let Err(err) = print_message(message_type, level, stream_for(level), global, vals) {
+        leave_pending(global, err);
+    }
+}
+
+fn stream_for(level: MessageLevel) -> Destination {
+    match level {
         MessageLevel::Warning | MessageLevel::Error => Destination::Stderr,
         _ => Destination::Stdout,
-    };
-    if let Err(err) = print_message(message_type, level, stream, global, vals) {
-        leave_pending(global, err);
     }
 }
 
@@ -413,16 +422,12 @@ pub fn message_with_type_and_level(
 /// so no `Formatter` is made and no option is looked up: what `format2` writes for a lone
 /// string is the indent of the open groups, its characters and a line break.
 fn print_one_text(level: MessageLevel, global: &JSGlobalObject, text: JSValue) -> JsResult<()> {
-    let use_stderr = matches!(level, MessageLevel::Warning | MessageLevel::Error);
-    let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+    let stream = stream_for(level);
+    let _stream_lock = ConsoleStreamLock::acquire(stream);
     let is_red = level == MessageLevel::Error && Output::enable_ansi_colors_stderr();
     let console = vm_console(global);
     let default_indent = console.default_indent.get();
-    let mut writer = if use_stderr {
-        console.error_writer()
-    } else {
-        console.writer()
-    };
+    let mut writer = console.writer_for(stream);
     if let Some(hooks) = crate::virtual_machine::runtime_hooks() {
         (hooks.console_on_before_print)();
     }
@@ -480,9 +485,12 @@ fn print_message(
 
     // Lock/unlock a mutex incase two JS threads are console.log'ing at the same
     // time. We do this the slightly annoying way to avoid assigning a pointer.
-    let is_stderr = stream == Destination::Stderr;
-    let use_stderr = is_stderr || message_type == MessageType::Assert;
-    let stream_lock = ConsoleStreamLock::acquire(use_stderr);
+    let locked = if message_type == MessageType::Assert {
+        Destination::Stderr
+    } else {
+        stream
+    };
+    let stream_lock = ConsoleStreamLock::acquire(locked);
 
     if message_type == MessageType::Clear {
         Output::reset_terminal();
@@ -501,19 +509,14 @@ fn print_message(
         return Ok(());
     }
 
-    let enable_colors = if is_stderr {
-        Output::enable_ansi_colors_stderr()
-    } else {
-        Output::enable_ansi_colors_stdout()
+    let enable_colors = match stream {
+        Destination::Stderr => Output::enable_ansi_colors_stderr(),
+        Destination::Stdout => Output::enable_ansi_colors_stdout(),
     };
 
     let default_indent = console.default_indent.get();
 
-    let mut raw_writer = if is_stderr {
-        console.error_writer()
-    } else {
-        console.writer()
-    };
+    let mut raw_writer = console.writer_for(stream);
     let writer: &mut dyn bun_io::Write = &mut raw_writer;
 
     // LAYERING: `Jest::runner()` lives in `bun_runtime::test_runner` (forward
@@ -568,7 +571,7 @@ fn print_message(
                 // A subscriber can wait for a thread that prints.
                 drop(stream_lock);
                 if !publish_table(global, hook, &text)? {
-                    let _stream_lock = ConsoleStreamLock::acquire(use_stderr);
+                    let _stream_lock = ConsoleStreamLock::acquire(locked);
                     let _ = writer.write_all(&text);
                     let _ = writer.flush();
                 }
@@ -1554,7 +1557,6 @@ pub mod formatter {
         /// Set for `bun:test` matcher messages. Returns true if the value was a DOM node or collection and it printed it.
         pub dom_printer:
             Option<fn(&mut Formatter<'_>, &mut dyn bun_io::Write, JSValue) -> JsResult<bool>>,
-        pub call_own_getters: bool,
     }
 
     impl<'a> Formatter<'a> {
@@ -1583,7 +1585,6 @@ pub mod formatter {
                 error_display_level: ErrorDisplayLevel::Full,
                 format_buffer_as_text: false,
                 dom_printer: None,
-                call_own_getters: false,
             }
         }
 
@@ -1620,7 +1621,6 @@ pub mod formatter {
                 error_display_level: self.error_display_level,
                 format_buffer_as_text: self.format_buffer_as_text,
                 dom_printer: self.dom_printer,
-                call_own_getters: self.call_own_getters,
             }
         }
 
@@ -1659,6 +1659,20 @@ pub mod formatter {
     }
 
     impl Formatter<'_> {
+        fn prints_matcher_message(&self) -> bool {
+            self.dom_printer.is_some()
+        }
+
+        fn property_layout(&mut self) -> PropertyLayout {
+            if self.single_line {
+                PropertyLayout::SingleLine
+            } else if self.always_newline_scope || self.good_time_for_a_new_line() {
+                PropertyLayout::OnePerLine
+            } else {
+                PropertyLayout::Wrapped
+            }
+        }
+
         pub(crate) fn good_time_for_a_new_line(&mut self) -> bool {
             if self.estimated_line_length > 80 {
                 self.reset_line();
@@ -2846,12 +2860,26 @@ pub mod formatter {
         }
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PropertyKeyKind {
+        String,
+        Symbol,
+        PrivateSymbol,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PropertyLayout {
+        SingleLine,
+        /// A new line starts when the line is full.
+        Wrapped,
+        OnePerLine,
+    }
+
     pub(crate) struct PropertyIteratorCtx<'a, 'b, const C: bool> {
         pub(crate) formatter: &'a mut Formatter<'b>,
         pub(crate) writer: &'a mut dyn bun_io::Write,
         pub(crate) i: usize,
-        pub(crate) single_line: bool,
-        pub(crate) always_newline: bool,
+        pub(crate) layout: PropertyLayout,
         pub(crate) parent: JSValue,
     }
 
@@ -2873,15 +2901,13 @@ pub mod formatter {
                 }
             }
 
-            if !self.single_line {
-                self.always_newline = true;
-            }
             self.formatter.estimated_line_length = (self.formatter.indent as usize) * 2 + 1;
             self.formatter.indent += 1;
             self.formatter.depth += 1;
-            if self.single_line {
+            if self.layout == PropertyLayout::SingleLine {
                 let _ = self.writer.write_all(b"{ ");
             } else {
+                self.layout = PropertyLayout::OnePerLine;
                 let _ = self.writer.write_all(b"{\n");
                 let _ = self.formatter.write_indent(self.writer);
             }
@@ -2897,12 +2923,11 @@ pub mod formatter {
         fn write_property_key(
             writer: &mut WrappedWriter<'_>,
             key: &EncodedSlice,
-            is_symbol: bool,
-            is_private_symbol: bool,
+            key_kind: PropertyKeyKind,
             quote_keys: bool,
             value_is_string_like: bool,
         ) {
-            if !is_symbol {
+            if key_kind == PropertyKeyKind::String {
                 // TODO: make this one pass?
                 if (!key.is_16bit()
                     && (!quote_keys && JSLexer::is_latin1_identifier_u8(key.slice())))
@@ -2947,7 +2972,7 @@ pub mod formatter {
                         pfmt!("<r><d>:<r> ", C),
                     ));
                 }
-            } else if cfg!(debug_assertions) && is_private_symbol {
+            } else if cfg!(debug_assertions) && key_kind == PropertyKeyKind::PrivateSymbol {
                 writer.add_for_new_line(1 + "$:".len() + key.len);
                 writer.print(format_args!(
                     "{}{}{}{}",
@@ -2988,8 +3013,7 @@ pub mod formatter {
             global_this: &JSGlobalObject,
             key: &EncodedSlice,
             value: JSValue,
-            is_symbol: bool,
-            is_private_symbol: bool,
+            key_kind: PropertyKeyKind,
         ) -> Option<TagResult> {
             if key.eq_ascii(b"constructor") {
                 return None;
@@ -3033,7 +3057,7 @@ pub mod formatter {
 
             if i_before > 0 {
                 if !single_line
-                    && (ctx.always_newline
+                    && (ctx.layout == PropertyLayout::OnePerLine
                         || always_newline_scope
                         || writer.good_time_for_a_new_line(indent))
                 {
@@ -3048,8 +3072,7 @@ pub mod formatter {
             Self::write_property_key(
                 &mut writer,
                 key,
-                is_symbol,
-                is_private_symbol,
+                key_kind,
                 quote_keys,
                 tag.cell.is_string_like(),
             );
@@ -3069,9 +3092,12 @@ pub mod formatter {
             is_symbol: bool,
             is_private_symbol: bool,
         ) {
-            let Some(tag) =
-                Self::for_each_prelude(ctx, global_this, key, value, is_symbol, is_private_symbol)
-            else {
+            let key_kind = match (is_symbol, is_private_symbol) {
+                (false, _) => PropertyKeyKind::String,
+                (true, false) => PropertyKeyKind::Symbol,
+                (true, true) => PropertyKeyKind::PrivateSymbol,
+            };
+            let Some(tag) = Self::for_each_prelude(ctx, global_this, key, value, key_kind) else {
                 return;
             };
 
@@ -3800,7 +3826,7 @@ pub mod formatter {
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
         ) -> JsResult<()> {
-            if self.single_line && self.dom_printer.is_some() {
+            if self.single_line && self.prints_matcher_message() {
                 let _ = write!(writer_, "[{}]", value.to_bun_string(self.global_this)?);
                 return Ok(());
             }
@@ -4392,15 +4418,12 @@ pub mod formatter {
                     // Hoist field reads before `formatter: self` reborrows the
                     // whole `*self` (struct-literal field order is not eval
                     // order in the borrow checker's eyes once `self` is moved).
-                    let always_newline = !self.single_line
-                        && (self.always_newline_scope || self.good_time_for_a_new_line());
-                    let single_line = self.single_line;
+                    let layout = self.property_layout();
                     let global_this = self.global_this;
                     let mut iter = PropertyIteratorCtx::<C> {
                         formatter: self,
                         writer: writer_,
-                        always_newline,
-                        single_line,
+                        layout,
                         parent: value,
                         i: i as usize,
                     };
@@ -5241,20 +5264,17 @@ pub mod formatter {
             // `formatter: self` is a `&mut Self` reborrow, so once it's moved
             // into the struct literal we can no longer touch `self` until
             // `iter` is dropped (or via `iter.formatter`).
-            let single_line = self.single_line;
-            let always_newline =
-                !single_line && (self.always_newline_scope || self.good_time_for_a_new_line());
+            let layout = self.property_layout();
             if self.depth > self.max_depth {
                 return self.print_object_depth_exceeded::<C>(writer_, value);
             }
             let ordered_properties = self.ordered_properties;
-            let call_own_getters = self.call_own_getters;
+            let call_own_getters = self.prints_matcher_message();
             let global_this = self.global_this;
             let mut iter = PropertyIteratorCtx::<C> {
                 formatter: self,
                 writer: writer_,
-                always_newline,
-                single_line,
+                layout,
                 parent: value,
                 i: 0,
             };
@@ -5278,13 +5298,13 @@ pub mod formatter {
             // Extract what we need from `iter` so its `&mut self` / `&mut writer_`
             // reborrows end here (NLL) and the tail can use `self`/`writer_` again.
             let iter_i = iter.i;
-            let iter_always_newline = iter.always_newline;
+            let layout = iter.layout;
 
             if self.failed {
                 return Ok(());
             }
 
-            self.print_object_tail::<C>(writer_, value, js_type, iter_i, iter_always_newline)
+            self.print_object_tail::<C>(writer_, value, js_type, iter_i, layout)
         }
 
         #[inline(never)]
@@ -5342,7 +5362,7 @@ pub mod formatter {
             value: JSValue,
             js_type: jsc::JSType,
             iter_i: usize,
-            iter_always_newline: bool,
+            layout: PropertyLayout,
         ) -> JsResult<()> {
             if iter_i == 0 {
                 if value.is_callable() {
@@ -5367,7 +5387,7 @@ pub mod formatter {
             } else {
                 self.depth -= 1;
 
-                if iter_always_newline {
+                if layout == PropertyLayout::OnePerLine {
                     self.indent = self.indent.saturating_sub(1);
                     self.print_comma::<C>(writer_).expect("unreachable");
                     let _ = writer_.write_all(b"\n");

@@ -17,6 +17,7 @@ use bun_uws_sys::app::{Address, AppBuilder};
 use bun_uws_sys::router::{Router, Routes, clear_routes, with_router};
 
 use bun_jsc::bindgen::{JsHeap, JsLocal};
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
 use bun_ptr::AsCtxPtr;
 
@@ -497,23 +498,15 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Build the server's base URL string (`http(s)://host:port/`, or a
     /// `unix://`/abstract-socket URL) from the configured listen address.
     pub(crate) fn get_url_as_string(&self) -> bun_core::String {
-        use bun_core::fmt::{URLFormatter, URLProto};
+        use bun_core::fmt::URLFormatter;
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
                 if unix.len() > 1 && unix[0] == 0 {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter {
-                        proto: URLProto::Abstract,
-                        hostname: Some(&unix[1..]),
-                        port: None,
-                    }
+                    URLFormatter::Abstract(&unix[1..])
                 } else {
-                    URLFormatter {
-                        proto: URLProto::Unix,
-                        hostname: Some(unix),
-                        port: None,
-                    }
+                    URLFormatter::Unix(unix)
                 }
             }
             server_config::Address::Tcp { port, hostname } => {
@@ -525,10 +518,11 @@ impl<const SSL: bool> NewServer<SSL> {
                         port = h3l.get_local_port().unwrap_or(port);
                     }
                 }
-                URLFormatter {
-                    proto: if SSL { URLProto::Https } else { URLProto::Http },
-                    hostname: hostname.as_ref().map(|h| h.as_bytes()),
-                    port: Some(port),
+                let hostname = hostname.as_ref().map(|h| h.as_bytes());
+                if SSL {
+                    URLFormatter::Https { hostname, port }
+                } else {
+                    URLFormatter::Http { hostname, port }
                 }
             }
         };
@@ -781,7 +775,9 @@ impl<const SSL: bool> NewServer<SSL> {
             // before the response object existed. Nothing adopted the response;
             // answer it natively as above.
             if !result.is_empty() && !result.is_termination_exception() {
-                let _ = self.vm().uncaught_exception(global, result, false);
+                let _ =
+                    self.vm()
+                        .uncaught_exception(global, result, ErrorOrigin::UncaughtException);
             }
             server_body::respond_stopped_503(resp.into());
             return;
@@ -865,7 +861,11 @@ impl<const SSL: bool> NewServer<SSL> {
                 let _ = self.vm().uncaught_exception(
                     global,
                     *err,
-                    matches!(http_result, HttpResult::Rejection(_)),
+                    if matches!(http_result, HttpResult::Rejection(_)) {
+                        ErrorOrigin::UnhandledRejection
+                    } else {
+                        ErrorOrigin::UncaughtException
+                    },
                 );
 
                 nhr.on_dispatch_threw();

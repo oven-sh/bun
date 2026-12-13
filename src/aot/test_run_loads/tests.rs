@@ -122,7 +122,7 @@ fn find_files_changed_by(calls: &[String]) -> Vec<Vec<String>> {
         .collect();
     load(&test_run(&files, calls.len()), |_, loaded| {
         let loads = &loaded.contents.run.loads;
-        assert!(!loads.is_every_file);
+        assert!(!loads.is_every_file());
         let changed = names_of(files_of(loaded), &loads.files_changed_on_disk);
         let of_folder = |folder: usize| -> Vec<String> {
             let prefix = format!("c{folder}/");
@@ -282,7 +282,7 @@ fn file_leaves_by_its_key() {
     for (statement, taken_out, is_every_file) in uses {
         load_statement(statement, |loaded| {
             let loads = &loaded.contents.run.loads;
-            assert_eq!(loads.is_every_file, is_every_file, "{statement}");
+            assert_eq!(loads.is_every_file(), is_every_file, "{statement}");
             let found = names_of(files_of(loaded), &loads.files_taken_out);
             assert_eq!(found, taken_out, "{statement}");
             let reads_files = is_every_file || !taken_out.is_empty();
@@ -310,7 +310,7 @@ fn file_leaves_by_its_key_in_the_cache_of_an_imported_require() {
         ];
         load(&test_run(&files, 1), |_, loaded| {
             let loads = &loaded.contents.run.loads;
-            assert!(!loads.is_every_file, "{maker}");
+            assert!(!loads.is_every_file(), "{maker}");
             let found = names_of(files_of(loaded), &loads.files_taken_out);
             assert_eq!(found, ["a.cjs"], "{maker}");
         });
@@ -358,7 +358,7 @@ fn place_that_lets_every_file_load_again_is_named() {
                 .map(|&(file, why, _)| (name_of(files, file), why))
                 .collect();
             assert_eq!(whys, [(String::from("uses.cjs"), why)], "{statement}");
-            assert!(loads.is_every_file, "{statement}");
+            assert!(loads.is_every_file(), "{statement}");
             let said = describe_notices(loaded, loads, &[]);
             assert!(said.contains(&format!("uses.cjs:{line}:")), "{said}");
             let whole = format!("{sentence} After that, any file in this test run may load again");
@@ -388,7 +388,7 @@ fn query_behind_a_spelled_path_copies_that_file_alone() {
                 "{name}"
             );
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{name}"
             );
             assert!(loads.files_taken_out.is_empty(), "{name}");
@@ -399,7 +399,7 @@ fn query_behind_a_spelled_path_copies_that_file_alone() {
         let loads = &loaded.contents.run.loads;
         let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
         assert_eq!(whys, [WhyEveryFile::LoadsFileUnderQuery]);
-        assert!(loads.files_copied_under_queries.is_empty() && loads.is_every_file);
+        assert!(loads.files_copied_under_queries.is_empty() && loads.is_every_file());
     });
 }
 
@@ -411,7 +411,7 @@ fn reset_of_the_modules_has_a_notice_of_its_own() {
         let loads = &loaded.contents.run.loads;
         let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
         assert_eq!(whys, [WhyEveryFile::ResetsModules]);
-        assert!(loads.is_every_file);
+        assert!(loads.is_every_file());
         assert!(loads.library_modules_that_entries_may_answer.is_empty());
         assert_eq!(describe_notices(loaded, loads, &[]), "");
     });
@@ -708,7 +708,7 @@ fn key_behind_a_test_of_its_start_takes_out_what_lies_below() {
                 "{uses}"
             );
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{uses}"
             );
         });
@@ -726,7 +726,10 @@ fn key_behind_a_test_of_its_start_takes_out_what_lies_below() {
         with_uses(uses, &|_, loads| {
             let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
             assert_eq!(whys, [WhyEveryFile::TakesOutUnderUnknownKey], "{uses}");
-            assert!(loads.is_every_file && loads.is_any_file_taken_out, "{uses}");
+            assert!(
+                loads.is_every_file() && loads.is_any_file_taken_out(),
+                "{uses}"
+            );
         });
     }
 }
@@ -777,7 +780,7 @@ fn key_known_in_part_takes_out_the_files_that_fit() {
         with_uses(uses, &|files, loads| {
             assert_eq!(names_of(files, &loads.files_taken_out), taken_out, "{uses}");
             assert!(
-                loads.why_every_file.is_empty() && !loads.is_every_file,
+                loads.why_every_file.is_empty() && !loads.is_every_file(),
                 "{uses}"
             );
         });
@@ -787,7 +790,7 @@ fn key_known_in_part_takes_out_the_files_that_fit() {
         &|_, loads| {
             let whys: Vec<WhyEveryFile> = loads.why_every_file.iter().map(|it| it.1).collect();
             assert_eq!(whys, [WhyEveryFile::TakesOutUnderUnknownKey]);
-            assert!(loads.is_every_file && loads.is_any_file_taken_out);
+            assert!(loads.is_every_file() && loads.is_any_file_taken_out());
         },
     );
 }

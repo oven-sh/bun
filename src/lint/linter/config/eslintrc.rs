@@ -11,14 +11,15 @@
 //! 3. [`Legacy::convert`]: one flat config object per element.
 //! 4. [`resolve`]: for the elements that apply to a file, what ESLint 8's `Linter` does with `env` and `parserOptions`.
 
-use super::flat::{ConfigError, LoadLocatedPlugin, Reader, Semantics};
+use super::flat::{ConfigError, LoadLocatedPlugin, Reader};
 use super::ignore_lines::IgnoreLines;
 use super::merge::RuleSetting;
 use super::rc::strings_of;
-use super::{Config, ConfigObject, eslint8, presets};
+use super::{Config, ConfigObject, GlobalIgnores, eslint8, presets};
 use crate::context::Severity;
 use crate::js_plugin;
-use crate::language::Global;
+use crate::language::{ConfigFlavor, Global};
+use crate::linter::directives::CommentKind;
 use crate::linter::message::{RuleId, write_js_string};
 use crate::linter::registry::{Registry, parse_rule_id};
 use crate::linter::resolved::{ConfiguredRule, ResolvedConfig, find_js_rule};
@@ -777,6 +778,13 @@ struct Criterion {
     is_from_bunfig: bool,
 }
 
+/// `type` of a `ConfigArrayElement`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ElementType {
+    Config,
+    ImplicitProcessor,
+}
+
 /// `ConfigArrayFactoryLoadingContext`
 #[derive(Clone)]
 struct Context<'c> {
@@ -789,8 +797,7 @@ struct Context<'c> {
     base_path: &'c [u8],
     /// `pluginBasePath`
     plugins_from: &'c [u8],
-    /// `type` is `"implicit-processor"`.
-    is_implicit_processor: bool,
+    kind: ElementType,
     /// The criteria of the enclosing overrides. All of them have to match.
     criteria: Vec<Criterion>,
 }
@@ -868,10 +875,8 @@ struct PluginUse {
 struct ParserUse {
     /// Its `languageOptions.parser` value.
     name: Json,
-    /// `$parser`, unless Bun replaces the parser.
-    location: Option<Json>,
-    /// The error ESLint throws for a file that uses this parser.
-    error: Option<Vec<u8>>,
+    /// `$parser`, unless Bun replaces the parser. `Err` holds what ESLint throws for a file that uses this parser.
+    location: Result<Option<Json>, Vec<u8>>,
 }
 
 /// `ConfigArrayElement`
@@ -879,8 +884,7 @@ struct Element<'c> {
     name: Vec<u8>,
     base_path: &'c [u8],
     criteria: Vec<Criterion>,
-    /// `type` is `"config"`.
-    is_config: bool,
+    kind: ElementType,
     root: Option<bool>,
     env: Option<Json>,
     globals: Option<Json>,
@@ -1083,23 +1087,19 @@ impl<'c> Legacy<'_, '_, 'c> {
         match (self.load)(LegacyKind::Parser, name, &context.path, context.entry) {
             Ok(loaded) => ParserUse {
                 name: loaded.get(b"name").cloned().unwrap_or_else(|| text(name)),
-                location: loaded.get(b"location").cloned(),
-                error: None,
+                location: Ok(loaded.get(b"location").cloned()),
             },
             Err(failure) => ParserUse {
                 name: text(name),
-                location: None,
-                error: Some(
-                    [
-                        b"Failed to load parser '",
-                        name,
-                        b"' declared in '",
-                        &context.name,
-                        b"': ",
-                        &failure.message,
-                    ]
-                    .concat(),
-                ),
+                location: Err([
+                    b"Failed to load parser '",
+                    name,
+                    b"' declared in '",
+                    &context.name,
+                    b"': ",
+                    &failure.message,
+                ]
+                .concat()),
             },
         }
     }
@@ -1256,7 +1256,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                     &mut config,
                     &Context {
                         name,
-                        is_implicit_processor: true,
+                        kind: ElementType::ImplicitProcessor,
                         ..context.clone()
                     },
                 )?;
@@ -1292,7 +1292,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             name: context.name.clone(),
             base_path: context.base_path,
             criteria: context.criteria.clone(),
-            is_config: !context.is_implicit_processor,
+            kind: context.kind,
             root,
             env: part(b"env"),
             globals: part(b"globals"),
@@ -1334,7 +1334,7 @@ impl<'c> Legacy<'_, '_, 'c> {
                 entry: &file.path,
                 base_path: &file.base_path,
                 plugins_from: given.unwrap_or_else(|| paths::dirname(&file.path)),
-                is_implicit_processor: false,
+                kind: ElementType::Config,
                 criteria: Vec::new(),
             },
         )
@@ -1559,8 +1559,9 @@ impl<'c> Legacy<'_, '_, 'c> {
         let lines: Vec<&[u8]> = lines.iter().map(|it| &it[..]).collect();
         [&DOT_PATTERNS[..], &lines[..]].map(|lines| ConfigObject {
             base_path: Some(base_path.to_vec()),
-            ignore_lines: Some(IgnoreLines::of_eslint_8(lines)),
-            is_global_ignores: true,
+            global_ignores: Some(GlobalIgnores {
+                lines: Some(IgnoreLines::of_eslint_8(lines)),
+            }),
             ..ConfigObject::default()
         })
     }
@@ -1606,12 +1607,13 @@ impl<'c> Legacy<'_, '_, 'c> {
         let mut own: Vec<(&[u8], Json)> = Vec::new();
         if let Some(parser) = &element.parser {
             language_options.push((b"parser", parser.name.clone()));
-            own.push((
-                b"parserError",
-                parser.error.as_deref().map_or(Json::Null, text),
-            ));
+            let (location, error) = match &parser.location {
+                Ok(location) => (location.clone().unwrap_or(Json::Null), Json::Null),
+                Err(error) => (Json::Null, text(error)),
+            };
+            own.push((b"parserError", error));
             // Set it even if there's none, so an earlier element's `$parser` no longer applies.
-            flat.push((b"$parser", parser.location.clone().unwrap_or(Json::Null)));
+            flat.push((b"$parser", location));
         }
         let mut error = None;
         if let Some(uses) = &element.plugins {
@@ -1688,7 +1690,7 @@ impl<'c> Legacy<'_, '_, 'c> {
             return Ok(());
         }
         // `isAdditionalTargetPath`, which isn't used with `--ext`.
-        let adds_targets = element.is_config
+        let adds_targets = element.kind == ElementType::Config
             && self.options.extensions.is_none()
             && !element.criteria.iter().any(|it| it.ends_with_wildcard);
         let mut read = self.object(object(flat), &element.criteria, element.base_path)?;
@@ -2076,11 +2078,10 @@ impl Eslint8 {
     }
 
     /// ESLint's message about a comment that starts with `label` when `noInlineConfig` is on.
-    pub(crate) fn no_inline_config_message(&self, label: &[u8], is_block: bool) -> Vec<u8> {
-        let (open, close): (&[u8], &[u8]) = if is_block {
-            (b"/*", b"*/")
-        } else {
-            (b"//", b"")
+    pub(crate) fn no_inline_config_message(&self, label: &[u8], kind: CommentKind) -> Vec<u8> {
+        let (open, close): (&[u8], &[u8]) = match kind {
+            CommentKind::Block => (b"/*", b"*/"),
+            CommentKind::Line => (b"//", b""),
         };
         let name = match &self.name_of_no_inline_config[..] {
             b"" => Vec::new(),
@@ -2254,8 +2255,7 @@ impl Config {
             reader: Reader {
                 registry,
                 base_path: paths::absolute(options.root),
-                prefers_typescript_rules: false,
-                has_every_rule: false,
+                flavor: ConfigFlavor::EslintRc,
                 objects: Vec::new(),
                 notes: Vec::new(),
                 advice: Vec::new(),
@@ -2332,11 +2332,7 @@ impl Config {
             lints_all_named_files: !options.ignore,
             dot_patterns: Some(dot_patterns),
             eslint_major: options.eslint_major,
-            ..legacy.reader.finish(Semantics {
-                keeps_options: true,
-                accepts_all_plugins: true,
-                is_legacy: true,
-            })
+            ..legacy.reader.finish()
         })
     }
 }

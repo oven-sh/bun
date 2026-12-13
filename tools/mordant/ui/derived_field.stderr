@@ -1,0 +1,71 @@
+warning: `limit` of `Exceeded` always has the same value for a given `ceiling`
+  --> $DIR/derived_field.rs:18:5
+   |
+LL |     limit: u32,
+   |     ^^^^^
+   |
+note: one of the places
+  --> $DIR/derived_field.rs:23:5
+   |
+LL | /     Exceeded {
+LL | |         ceiling: Ceiling::Words,
+LL | |         limit: MAX_WORDS,
+LL | |         wanted,
+LL | |     }
+   | |_____^
+   = help: delete `limit` and ask the type of `ceiling`
+   = note: `#[warn(derived_field)]` on by default
+
+warning: `scale` of `Measure` always has the same value for a given `unit`
+  --> $DIR/derived_field.rs:265:5
+   |
+LL |     scale: u32,
+   |     ^^^^^
+   |
+note: one of the places
+  --> $DIR/derived_field.rs:269:5
+   |
+LL | /     Measure {
+LL | |         unit: Unit::Bytes,
+LL | |         scale: 1,
+LL | |     }
+   | |_____^
+   = help: delete `scale` and ask the type of `unit`
+
+warning: `remaining` of `Entries` is `None` unless `header` is `Wide`
+  --> $DIR/derived_field.rs:60:5
+   |
+LL |     remaining: Option<u32>,
+   |     ^^^^^^^^^
+   |
+note: `remaining` can be `Some` from here
+  --> $DIR/derived_field.rs:72:5
+   |
+LL | /     Entries {
+LL | |         buf,
+LL | |         header: Header::Wide,
+LL | |         remaining: Some(count),
+LL | |     }
+   | |_____^
+   = help: make `header` an enum that carries `remaining` in that case
+   = note: `#[warn(field_valid_only_when)]` on by default
+
+warning: `remaining` of `EntriesTwin` is `None` unless `header` is `Wide`
+  --> $DIR/derived_field.rs:343:5
+   |
+LL |     remaining: Option<u32>,
+   |     ^^^^^^^^^
+   |
+note: `remaining` can be `Some` from here
+  --> $DIR/derived_field.rs:355:5
+   |
+LL | /     EntriesTwin {
+LL | |         buf,
+LL | |         header: HeaderTwin::Wide,
+LL | |         remaining: Some(count),
+LL | |     }
+   | |_____^
+   = help: make `header` an enum that carries `remaining` in that case
+
+warning: 4 warnings emitted
+

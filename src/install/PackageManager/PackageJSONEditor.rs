@@ -336,7 +336,7 @@ fn edit_update_aliases_of_requests(
     current_package_json: &mut Expr,
     options: EditOptions,
 ) -> Result<bool, bun_alloc::AllocError> {
-    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased && r.name == name);
+    let is_request = |name: &[u8]| updates.iter().any(|r| r.is_aliased() && r.name == name);
     let is_alias_of_request = |key: &[u8], literal: &[u8]| {
         split_npm_alias(literal).is_some_and(|(alias, _)| is_request(&alias[b"npm:".len()..]))
             && !is_request(key)
@@ -1032,7 +1032,7 @@ pub(crate) fn edit(
                 let request = &mut updates[i];
                 // `"<spec>": "<spec>"` has a name now, which the file may declare already.
                 let resolved_name = if fold_positionals
-                    && !request.is_aliased
+                    && !request.is_aliased()
                     && string_entry(current_package_json, dependency_list, request.get_name())
                         .is_some()
                 {
@@ -1189,7 +1189,7 @@ pub(crate) fn edit(
                                 // the alias. `e_string.is_none()` guards so a match in an
                                 // earlier dependency list isn't re-counted across iterations.
                                 if request.e_string.is_none()
-                                    && !request.is_aliased
+                                    && !request.is_aliased()
                                     && (!move_to_target || list == dependency_list)
                                     && matches!(
                                         request.version.tag(),
@@ -1338,7 +1338,7 @@ pub(crate) fn edit(
             // name. If the list already declared this package under the resolved name
             // with a different literal (e.g. a new commit hash), that stale entry is
             // still present, so drop it or the file ends up with a duplicate key.
-            if !request.is_aliased && k < new_dependencies.len() {
+            if !request.is_aliased() && k < new_dependencies.len() {
                 let resolved_name = request.get_resolved_name(&manager.lockfile);
                 let mut j = new_dependencies.len();
                 while j > 0 {

@@ -8,7 +8,8 @@ use super::lexer::id_len;
 use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
 use crate::css::doc::{self, Doc, Elements, IndentCommand, Line};
-use crate::options::EmbeddedLanguageFormatting;
+use crate::front_matter::Language;
+use crate::options::{EmbeddedLanguageFormatting, QuoteStyle};
 use crate::stack::Stack;
 use crate::text;
 use bun_core::strings;
@@ -62,7 +63,6 @@ pub(crate) struct Printer<'a> {
     pub(crate) options: &'a FormatOptions,
     /// `options.htmlWhitespaceSensitivity !== "ignore"`
     pub(crate) is_white_space_sensitive: bool,
-    pub(crate) single_quote: bool,
     pub(crate) out: &'a mut Elements,
     /// The number of enclosing elements in which all whitespace is significant.
     pub(crate) pre_depth: usize,
@@ -340,13 +340,12 @@ impl<'a> Printer<'a> {
                 return None;
             }
             let language = &raw[front_matter.explicit_language.0..front_matter.explicit_language.1];
-            let is_toml = language == b"toml" || (language.is_empty() && raw.starts_with(b"+++"));
-            let is_yaml = language == b"yaml" || (language.is_empty() && !is_toml);
+            let kind = Language::of(language, raw);
             let value =
                 strings::trim_js_whitespace_start(&raw[front_matter.value.0..front_matter.value.1]);
             let value = match crate::front_matter::trim_end_to_last_line(value) {
-                b"" if is_yaml || is_toml => Doc::EMPTY,
-                value if is_yaml => crate::yaml::document(value, self.options)
+                b"" if kind.is_some() => Doc::EMPTY,
+                value if kind == Some(Language::Yaml) => crate::yaml::document(value, self.options)
                     .and_then(doc::text_to_doc)
                     .ok()?,
                 _ => return None,
@@ -545,7 +544,7 @@ impl<'a> Printer<'a> {
                 single += strings::count_char(self.text(chars), b'\'');
             }
         }
-        preferred_quote(double, single, self.single_quote)
+        preferred_quote(double, single, self.options.quote_style)
     }
 
     fn attr_node(&mut self, name: &[u8], value: NodeId) {
@@ -1088,8 +1087,11 @@ impl<'a> Printer<'a> {
                     strings::count_char(value, b'"'),
                     strings::count_char(value, b'\''),
                 );
-                let quote =
-                    preferred_quote(double, single, self.single_quote != needs_opposite_quote);
+                let preferred = match needs_opposite_quote {
+                    true => self.options.quote_style.other(),
+                    false => self.options.quote_style,
+                };
+                let quote = preferred_quote(double, single, preferred);
                 self.token(quote);
                 while let Some(at) = strings::index_of_char_usize(value, quote.as_bytes()[0]) {
                     self.verbatim(&value[..at]);
@@ -1201,11 +1203,10 @@ fn is_negative_number(name: &[u8]) -> bool {
 }
 
 /// `getPreferredQuote`, for a text with that many quotes of each kind.
-fn preferred_quote(double: usize, single: usize, prefers_single: bool) -> &'static str {
-    let is_single = if prefers_single {
-        single <= double
-    } else {
-        double > single
+fn preferred_quote(double: usize, single: usize, preferred: QuoteStyle) -> &'static str {
+    let is_single = match preferred {
+        QuoteStyle::Single => single <= double,
+        QuoteStyle::Double => double > single,
     };
     if is_single { "'" } else { "\"" }
 }

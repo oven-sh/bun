@@ -31,7 +31,8 @@ pub(crate) use call_sites::{
 };
 pub use call_sites::{is_load_found_late, is_site_of_handed_url};
 pub use changed_files::{
-    TextsOfFile, find_texts_of_exports, write_from_other_folder, write_start_from_other_folder,
+    FoundPath, TextsOfFile, find_texts_of_exports, write_from_other_folder,
+    write_start_from_other_folder,
 };
 pub use encoders::{ENCODERS, Encoder};
 pub use exported_paths::ExportedPath;
@@ -143,6 +144,14 @@ pub struct ExportedFileChanger {
     pub starts_at_own_directory: bool,
 }
 
+/// What a call does with the file at a path.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum PathAccess {
+    Contents,
+    /// It only asks about the file: `FileAnalysis::path_queries`.
+    Query,
+}
+
 /// `function` reads `path` relative to the module whose `import.meta.url` is passed as argument `place`, or as `property` of that argument.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct CallerRelativeRead {
@@ -150,8 +159,14 @@ pub struct CallerRelativeRead {
     pub place: u32,
     pub property: Option<Atom>,
     pub path: Atom,
-    /// `FileAnalysis::path_queries`.
-    pub is_query: bool,
+    pub access: PathAccess,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum DiskUse {
+    Path,
+    /// A process starts in it.
+    WorkingFolder,
 }
 
 /// A path that the file names relative to its own folder, whoever reads it: `load(path.join(__dirname, "a.txt"))`, `load("a.txt", import.meta.url)`.
@@ -164,9 +179,7 @@ pub struct NamedPath {
     /// A function of an installed package is called with it: `express.static(path.join(__dirname, "public"))`.
     pub is_passed_to_package: bool,
     /// Another program gets it, or is it, or it is found on the disk alone: `spawn("python3", [path.join(__dirname, "a.py")])`.
-    pub is_needed_on_disk: bool,
-    /// A process starts in it.
-    pub becomes_working_folder: bool,
+    pub needed_on_disk: Option<DiskUse>,
 }
 
 /// A call that passes the module's own URL: `function(import.meta.url)` or `function({ property: import.meta.url })`.

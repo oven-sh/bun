@@ -5,7 +5,7 @@
 //! parses speculatively in the same places as that parser, so both resolve every ambiguity the same way.
 //!
 //! It's compiled twice. The first instance only parses valid code. It has no error recovery, reports no errors, and
-//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::reads_jsdoc`])
+//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::jsdoc`])
 //! continues after an error the way TypeScript's parser does and reports the same errors. [`summarize`] and its
 //! siblings try the first instance and fall back to the second for text the first rejected.
 
@@ -19,8 +19,9 @@ mod pragmas;
 mod summarize;
 mod token;
 
+pub use bun_sema::resolve::JsDocComments;
 pub use names::FileAtoms;
-pub use parser::{AppendedExpression, AppendedExpressionFilter, keyword_suggestion};
+pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
 
 use bun_sema::atom::Intern;
 use bun_sema::hir::FileBuilder;
@@ -125,17 +126,44 @@ impl Rejected {
     }
 }
 
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub enum Language {
+    /// JavaScript without JSX, as in a [`Part`].
+    Js,
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`
+    Jsx,
+    /// `.json`: `parseJSONText`. It counts as JavaScript with JSX, as in `initializeState`.
+    Json,
+    Tsx,
+    #[default]
+    Ts,
+    /// `.d.ts` and the like.
+    Declaration,
+}
+
+impl Language {
+    #[inline(always)]
+    pub(crate) fn is_javascript(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx | Language::Json)
+    }
+
+    /// JavaScript, but not JSON.
+    #[inline(always)]
+    pub(crate) fn is_javascript_code(self) -> bool {
+        matches!(self, Language::Js | Language::Jsx)
+    }
+
+    /// JSX is part of the grammar and `<T>e` isn't.
+    #[inline(always)]
+    pub(crate) fn has_jsx(self) -> bool {
+        matches!(self, Language::Jsx | Language::Json | Language::Tsx)
+    }
+}
+
 /// Parser options.
 #[derive(Copy, Clone, Default)]
 pub struct Options {
-    /// `.d.ts` and the like.
-    pub is_declaration_file: bool,
-    /// JSX is part of the grammar and `<T>e` isn't.
-    pub is_jsx: bool,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`
-    pub is_javascript: bool,
-    /// `.json`: `parseJSONText`. Set together with `is_javascript` and `is_jsx`, as in `initializeState`.
-    pub is_json: bool,
+    pub language: Language,
     /// The top level isn't an await context.
     pub await_is_a_name: bool,
     /// For oxc, in a file whose name doesn't tell whether it's a module or a script. Until something marks it as a
@@ -143,10 +171,10 @@ pub struct Options {
     pub is_module_or_script: bool,
     /// Report syntax errors and continue after them, like TypeScript's parser.
     pub recovers: bool,
-    /// Read JSDoc tags the way TypeScript's parser does. In a JavaScript file they become types, casts and
+    /// `Read`: JSDoc tags are read the way TypeScript's parser does. In a JavaScript file they become types, casts and
     /// declarations. In a TypeScript file only the tags the checker looks at are read. Only [`parse`] supports this,
     /// for TypeScript's dialect and for JavaScript parsed with `compiles`.
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub dialect: bun_sema::resolve::Dialect,
     /// Parse only this part of the text.
     pub part: Option<Part>,
@@ -154,7 +182,7 @@ pub struct Options {
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
     /// Accepts `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript rejects since 7.1, as
-    /// `Dialect::typescript_5` does.
+    /// `Dialect::is_typescript_5` does.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,
@@ -223,6 +251,15 @@ pub struct Scratch {
     recorded_first_parse: parser::FirstParse,
 }
 
+/// The order in which an error counts as the first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ErrorOrder {
+    /// As the parser reported them.
+    Reported,
+    /// As they stand in the text.
+    Text,
+}
+
 impl Scratch {
     /// Keeps `file` so the next file can reuse its lists.
     pub fn recycle(&mut self, file: Box<FileBuilder>) {
@@ -230,10 +267,10 @@ impl Scratch {
     }
 
     /// Returns an error the parser reported in the last rejected text (`len` bytes long) before it gave up, if any:
-    /// either the first in the text or the first reported.
+    /// the first one in `order`.
     pub fn error_before_rejection(
         &self,
-        is_first_in_text: bool,
+        order: ErrorOrder,
         len: usize,
     ) -> Option<&bun_sema::hir::Diagnostic> {
         let errors = self.recycled.iter().flat_map(|it| &it.diagnostics);
@@ -241,9 +278,9 @@ impl Scratch {
         let mut errors = errors.filter(|it| {
             it.kind == bun_sema::hir::DiagnosticKind::Parse && (it.start as usize) < len
         });
-        match is_first_in_text {
-            true => errors.min_by_key(|it| it.start),
-            false => errors.next(),
+        match order {
+            ErrorOrder::Text => errors.min_by_key(|it| it.start),
+            ErrorOrder::Reported => errors.next(),
         }
     }
 
@@ -277,8 +314,8 @@ pub(crate) fn parse(
     {
         return Ok(parsed);
     }
-    let can_read_jsdoc =
-        options.reads_jsdoc && !options.is_javascript && !options.is_declaration_file;
+    let can_read_jsdoc = options.jsdoc == JsDocComments::Read
+        && matches!(options.language, Language::Ts | Language::Tsx);
     // Whether the comments of a TypeScript file get read depends on all of its comments. The text says what it will
     // most likely be, and the comments that the parse has found say whether that was right.
     if can_read_jsdoc
@@ -346,7 +383,7 @@ pub fn appears_to_be_binary(text: &[u8], is_jsx: bool) -> bool {
         return false;
     }
     let options = Options {
-        is_jsx,
+        language: if is_jsx { Language::Tsx } else { Language::Ts },
         recovers: true,
         compiles: true,
         ..Options::default()

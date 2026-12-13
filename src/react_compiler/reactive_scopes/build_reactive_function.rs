@@ -61,18 +61,8 @@ pub(crate) fn build_reactive_function(
 
 #[derive(Debug)]
 enum ControlFlowTarget {
-    If {
-        block: BlockId,
-        id: u32,
-    },
-    Switch {
-        block: BlockId,
-        id: u32,
-    },
-    Case {
-        block: BlockId,
-        id: u32,
-    },
+    /// What follows a terminal that isn't a loop, or a `case` that an earlier one falls into.
+    Break { block: BlockId, id: u32 },
     Loop {
         block: BlockId,
         continue_block: BlockId,
@@ -85,19 +75,15 @@ enum ControlFlowTarget {
 impl ControlFlowTarget {
     fn block(&self) -> BlockId {
         match self {
-            ControlFlowTarget::If { block, .. }
-            | ControlFlowTarget::Switch { block, .. }
-            | ControlFlowTarget::Case { block, .. }
-            | ControlFlowTarget::Loop { block, .. } => *block,
+            ControlFlowTarget::Break { block, .. } | ControlFlowTarget::Loop { block, .. } => {
+                *block
+            }
         }
     }
 
     fn id(&self) -> u32 {
         match self {
-            ControlFlowTarget::If { id, .. }
-            | ControlFlowTarget::Switch { id, .. }
-            | ControlFlowTarget::Case { id, .. }
-            | ControlFlowTarget::Loop { id, .. } => *id,
+            ControlFlowTarget::Break { id, .. } | ControlFlowTarget::Loop { id, .. } => *id,
         }
     }
 
@@ -118,6 +104,8 @@ struct Context<'a> {
     scheduled: HashSet<BlockId>,
     catch_handlers: HashSet<BlockId>,
     control_flow_stack: Vec<ControlFlowTarget>,
+    /// How many targets of `control_flow_stack` are outside of the innermost `switch`.
+    targets_outside_switch: usize,
 }
 
 impl<'a> Context<'a> {
@@ -130,6 +118,7 @@ impl<'a> Context<'a> {
             scheduled: HashSet::default(),
             catch_handlers: HashSet::default(),
             control_flow_stack: Vec::new(),
+            targets_outside_switch: 0,
         }
     }
 
@@ -146,7 +135,7 @@ impl<'a> Context<'a> {
         !matches!(block.terminal, Terminal::Unreachable { .. })
     }
 
-    fn schedule(&mut self, block: BlockId, target_type: &str) -> Result<u32, CompilerDiagnostic> {
+    fn schedule(&mut self, block: BlockId) -> Result<u32, CompilerDiagnostic> {
         let id = self.next_schedule_id;
         self.next_schedule_id += 1;
         if self.scheduled.contains(&block) {
@@ -157,19 +146,8 @@ impl<'a> Context<'a> {
             ));
         }
         self.scheduled.insert(block);
-        let target = match target_type {
-            "if" => ControlFlowTarget::If { block, id },
-            "switch" => ControlFlowTarget::Switch { block, id },
-            "case" => ControlFlowTarget::Case { block, id },
-            _ => {
-                return Err(CompilerDiagnostic::new(
-                    ErrorCategory::Invariant,
-                    format!("Unknown target type: {}", target_type),
-                    None,
-                ));
-            }
-        };
-        self.control_flow_stack.push(target);
+        self.control_flow_stack
+            .push(ControlFlowTarget::Break { block, id });
         Ok(id)
     }
 
@@ -235,8 +213,8 @@ impl<'a> Context<'a> {
                     }
                 }
             }
-            _ => {
-                self.scheduled.remove(&last.block());
+            ControlFlowTarget::Break { block, .. } => {
+                self.scheduled.remove(block);
             }
         }
         Ok(())
@@ -262,7 +240,8 @@ impl<'a> Context<'a> {
             let target = &self.control_flow_stack[i];
             if target.block() == block {
                 let kind = if target.is_loop() {
-                    if has_preceding_loop {
+                    // Without a label, `break` only leaves the innermost loop or `switch`.
+                    if has_preceding_loop || i < self.targets_outside_switch {
                         ReactiveTerminalTargetKind::Labeled
                     } else {
                         ReactiveTerminalTargetKind::Unlabeled
@@ -394,7 +373,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                     };
 
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     let consequent_block = if self.cx.is_scheduled(*consequent) {
@@ -459,8 +438,12 @@ impl<'a, 'b> Driver<'a, 'b> {
                         } else {
                             None
                         };
+                    let targets_outside_outer_switch = std::mem::replace(
+                        &mut self.cx.targets_outside_switch,
+                        self.cx.control_flow_stack.len(),
+                    );
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "switch")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     // TS processes cases in reverse order, then reverses the result.
@@ -484,7 +467,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         }
 
                         let consequent = self.traverse_block(case_block_id)?;
-                        let case_schedule_id = self.cx.schedule(case_block_id, "case")?;
+                        let case_schedule_id = self.cx.schedule(case_block_id)?;
                         schedule_ids.push(case_schedule_id);
 
                         reactive_cases.push(ReactiveSwitchCase {
@@ -494,6 +477,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         });
                     }
                     reactive_cases.reverse();
+                    self.cx.targets_outside_switch = targets_outside_outer_switch;
 
                     self.cx.unschedule_all(&schedule_ids)?;
                     block_value.push(ReactiveStatement::Terminal(ReactiveTerminalStatement {
@@ -827,7 +811,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                             None
                         };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     if self.cx.is_scheduled(*label_block) {
@@ -873,7 +857,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
 
                     let result = self.visit_value_block_terminal(&terminal)?;
@@ -943,7 +927,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                             None
                         };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                     }
                     self.cx.schedule_catch_handler(*handler);
 
@@ -982,7 +966,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                         self.cx.scope_fallthroughs.insert(ft);
                     }
 
@@ -1017,7 +1001,7 @@ impl<'a, 'b> Driver<'a, 'b> {
                         None
                     };
                     if let Some(ft) = fallthrough_id {
-                        schedule_ids.push(self.cx.schedule(ft, "if")?);
+                        schedule_ids.push(self.cx.schedule(ft)?);
                         self.cx.scope_fallthroughs.insert(ft);
                     }
 

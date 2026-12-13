@@ -1423,6 +1423,94 @@ describe("bundler", () => {
     },
   });
 
+  itBundled("react-compiler/BreakOutOfALoopFromASwitch", {
+    files: {
+      "/entry.jsx": /* jsx */ `
+        function ForOf(props) {
+          const seen = [];
+          outer: for (const item of props.items) {
+            switch (item) {
+              case 2:
+                break outer;
+              default:
+                seen.push(item);
+            }
+            seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function NothingFollowsTheSwitch(props) {
+          const seen = [];
+          let i = 0;
+          outer: while (i < props.items.length) {
+            seen.push(props.items[i++]);
+            switch (i) {
+              case 1:
+                continue;
+              default:
+                break outer;
+            }
+          }
+          return <div>{seen}</div>;
+        }
+        function TwoSwitches(props) {
+          const seen = [];
+          let i = 0;
+          outer: do {
+            switch (props.items[i]) {
+              case 2:
+                switch (i) {
+                  case 0:
+                    seen.push("first");
+                }
+                if (props.items.length > 2) break outer;
+            }
+            seen.push(props.items[i++]);
+          } while (i < props.items.length);
+          return <div>{seen}</div>;
+        }
+        function LoopInASwitch(props) {
+          const seen = [];
+          switch (props.items.length) {
+            case 3:
+              for (let i = 0; i < 3; i++) {
+                if (props.items[i] === 2) break;
+                seen.push(props.items[i]);
+              }
+              seen.push("after");
+          }
+          return <div>{seen}</div>;
+        }
+        function AfterTheSwitch(props) {
+          const seen = [];
+          for (const key in props.items) {
+            switch (key) {
+              case "0":
+                seen.push("first");
+            }
+            if (key === "1") break;
+            seen.push(key);
+          }
+          return <div>{seen}</div>;
+        }
+        for (const component of [ForOf, NothingFollowsTheSwitch, TwoSwitches, LoopInASwitch, AfterTheSwitch]) {
+          console.log(component({ items: [1, 2, 3] }).p.children.join());
+        }
+      `,
+      "/node_modules/react/jsx-runtime.js": `exports.jsx = (t, p) => ({ t, p }); exports.jsxs = exports.jsx;`,
+      "/node_modules/react/jsx-dev-runtime.js": `exports.jsxDEV = (t, p) => ({ t, p });`,
+      "/node_modules/react/compiler-runtime.js": `exports.c = n => new Array(n).fill(Symbol.for("react.memo_cache_sentinel"));`,
+      "/node_modules/react/package.json": `{"name":"react","main":"./index.js"}`,
+    },
+    reactCompiler: true,
+    target: "browser",
+    backend: "cli",
+    run: { stdout: ["1,after", "1,2", "1", "1,after", "first,0"].join("\n") },
+    onAfterBundle(api) {
+      expect(api.readFile("/out.js").match(/\$\[0\] !== props\.items\b/g)).toHaveLength(5);
+    },
+  });
+
   // The scope around each loop has the variable as an output and as a dependency. Upstream gives the variable to a scope
   // in the loop alone, and prunes the one around it.
   itBundled("react-compiler/LoopThatAssignsWhatItReads", {

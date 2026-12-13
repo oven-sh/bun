@@ -257,7 +257,7 @@ impl Stream {
         self.text.capacity()
             + self.state.ref_defs.capacity() * (size_of::<RefDef>() + size_of::<Box<[u8]>>())
             + self.state.ref_def_bytes
-            + self.state.heading_ids.slug_bytes
+            + self.state.heading_ids.slug_bytes()
             + open.blocks.capacity() * size_of::<BlockHeader>()
             + open.block_lines.capacity() * size_of::<VerbatimLine>()
             + open.containers.capacity() * size_of::<Container>()
@@ -420,7 +420,7 @@ impl Parser<'_> {
         budget: &mut RefDefBudget,
     ) -> Result<OpenBlocks, ParserError> {
         let (mut beg, mut off, mut n_held, mut pivot_line);
-        let is_past_first_line;
+        let (is_past_first_line, container_sources);
         OpenBlocks {
             beg,
             off,
@@ -431,7 +431,7 @@ impl Parser<'_> {
             directives: self.directives,
             quotes: self.quotes,
             container_ends: self.container_ends,
-            container_sources: self.container_sources,
+            container_sources,
             blocks: self.blocks,
             block_lines: self.block_lines,
             current_block: self.current_block,
@@ -444,6 +444,9 @@ impl Parser<'_> {
             last_header_opens_list_item: self.last_header_opens_list_item,
             last_line_is_only_a_task_mark: self.last_line_is_only_a_task_mark,
         } = open;
+        if let Some(track) = &mut self.track {
+            track.container_sources = container_sources;
+        }
         self.n_containers = self.containers.len() as u32;
         if !is_past_first_line {
             off = self.first_line_beg();
@@ -460,7 +463,7 @@ impl Parser<'_> {
             let n_finished = self.n_finished_blocks();
             if n_finished > n_held {
                 self.grant_ref_def_output(off, budget);
-                if self.tracks_content && !self.has_open_block() {
+                if self.tracks_content() && !self.has_open_block() {
                     n_held = self.n_blocks_of_last();
                 }
                 if n_finished > n_held {
@@ -468,7 +471,7 @@ impl Parser<'_> {
                     beg = self.start_of_first_block();
                 }
             }
-            if !self.tracks_content && !self.has_open_block() {
+            if !self.tracks_content() && !self.has_open_block() {
                 beg = off;
             }
         }
@@ -497,7 +500,10 @@ impl Parser<'_> {
             directives: core::mem::take(&mut self.directives),
             quotes: core::mem::take(&mut self.quotes),
             container_ends: core::mem::take(&mut self.container_ends),
-            container_sources: core::mem::take(&mut self.container_sources),
+            container_sources: self
+                .track
+                .take()
+                .map_or_else(Vec::new, |it| it.container_sources),
             blocks: core::mem::take(&mut self.blocks),
             block_lines: core::mem::take(&mut self.block_lines),
             current_block: self.current_block,

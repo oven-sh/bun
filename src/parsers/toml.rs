@@ -1196,7 +1196,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
     /// Counts the quote run at the cursor. Runs of 3-5 close a multi-line
     /// string (the final 3 are the delimiter, up to 2 belong to the content);
     /// longer runs are an error.
-    fn quote_run_close(&mut self, quote: u8) -> PResult<(usize, bool)> {
+    fn quote_run(&mut self, quote: u8) -> PResult<usize> {
         let mut run = 0usize;
         while self.peek_at(self.pos + run) == quote {
             run += 1;
@@ -1207,7 +1207,7 @@ impl<'a, 'log> Scanner<'a, 'log> {
                 b"Too many quotes at the end of a multi-line string",
             ));
         }
-        Ok((run, run >= 3))
+        Ok(run)
     }
 
     /// Copies the borrowed prefix `src[start..end]` into a buffer the first
@@ -1261,9 +1261,8 @@ impl<'a, 'log> Scanner<'a, 'log> {
                         self.pos += 1;
                         return Ok((text, is_ascii));
                     }
-                    let (run, closes) = self.quote_run_close(b'"')?;
-                    if closes {
-                        let extra = run - 3;
+                    let run = self.quote_run(b'"')?;
+                    if let Some(extra) = run.checked_sub(3) {
                         let text = match buf.take() {
                             Some(mut b) => {
                                 for _ in 0..extra {
@@ -1482,9 +1481,8 @@ impl<'a, 'log> Scanner<'a, 'log> {
                         self.pos += 1;
                         return Ok((text, is_ascii));
                     }
-                    let (run, closes) = self.quote_run_close(b'\'')?;
-                    if closes {
-                        let extra = run - 3;
+                    let run = self.quote_run(b'\'')?;
+                    if let Some(extra) = run.checked_sub(3) {
                         let text = match buf.take() {
                             Some(mut b) => {
                                 for _ in 0..extra {

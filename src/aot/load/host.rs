@@ -2149,7 +2149,7 @@ impl CodeHost for LoadHost<'_> {
         };
         source.contents = scan_file(request, &source.builtins, &scan);
         let builtins = &source.builtins;
-        let starts_workers = source.contents.names_worker_constructor
+        let starts_workers = source.contents.worker_constructor.is_named()
             || builtins.mentions_evaluator()
             || builtins.exposes_global_object();
         if starts_workers {

@@ -220,7 +220,6 @@ impl DirectoryRoute {
             resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
-            pollable: false,
             offset: body_offset,
             length: Some(body_len),
             owner: StreamOwner::DirectoryRoute(route),

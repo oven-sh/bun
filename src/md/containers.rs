@@ -8,7 +8,7 @@ use crate::types::{self, BlockType, Container, ContainerEnds, OFF, VerbatimLine}
 
 impl Parser<'_> {
     pub(crate) fn keeps_quotes(&self) -> bool {
-        self.track || compat::tag_does_not_end_a_list(&self.flags)
+        self.track.is_some() || compat::tag_does_not_end_a_list(&self.flags)
     }
 
     /// How many containers are open up to the innermost `>`, with it.
@@ -79,8 +79,8 @@ impl Parser<'_> {
         flags: u32,
         source: (OFF, OFF, u32),
     ) -> Result<(), parser::Error> {
-        if self.track {
-            self.container_sources.push(source);
+        if let Some(track) = &mut self.track {
+            track.container_sources.push(source);
         }
         self.append_block_header(BlockHeader {
             block_type,
@@ -268,10 +268,11 @@ impl Parser<'_> {
             next.line += n_lines as usize;
             let block_lines = &lines[first_line..next.line];
 
-            if self.track
+            if let Some(track) = &self.track
                 && flags & (types::BLOCK_CONTAINER_OPENER | types::BLOCK_CONTAINER_CLOSER) != 0
             {
-                if let Some(&(beg, end, indent)) = self.container_sources.get(next.container_source)
+                if let Some(&(beg, end, indent)) =
+                    track.container_sources.get(next.container_source)
                 {
                     self.renderer.ptr.container_source(beg, end, indent);
                 }
@@ -311,9 +312,9 @@ impl Parser<'_> {
             }
 
             // Determine if we're in a tight list (md4c approach: check innermost container)
-            let is_in_tight_list = !self.track && is_loose.last() == Some(&false);
+            let is_in_tight_list = self.track.is_none() && is_loose.last() == Some(&false);
             let is_read_by_consumer =
-                self.track && self.renderer.ptr.leaf_source(block_type, block_lines);
+                self.track.is_some() && self.renderer.ptr.leaf_source(block_type, block_lines);
 
             // Process leaf blocks — skip <p> enter/leave in tight lists
             if !is_in_tight_list || block_type != BlockType::P {
@@ -325,7 +326,7 @@ impl Parser<'_> {
                 BlockType::Code => self.process_code_block(block_lines, data, flags)?,
                 BlockType::Html => self.process_html_block(block_lines)?,
                 BlockType::Table => self.process_table_block(block_lines, first_line, data)?,
-                BlockType::P if self.tracks_content => {
+                BlockType::P if self.tracks_content() => {
                     self.process_paragraph_as_written(block_lines)?
                 }
                 BlockType::P => self.process_leaf_block(block_lines, true)?,
@@ -333,7 +334,7 @@ impl Parser<'_> {
                     if let Some(reuse) = &mut self.reuse {
                         reuse.n_headings += 1;
                     }
-                    if self.tracks_content && flags & types::BLOCK_SETEXT_HEADER != 0 {
+                    if self.tracks_content() && flags & types::BLOCK_SETEXT_HEADER != 0 {
                         self.process_paragraph_as_written(block_lines)?
                     } else {
                         self.process_leaf_block(block_lines, true)?

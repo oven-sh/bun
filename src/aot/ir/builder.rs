@@ -4,9 +4,8 @@ use core::ops::Range;
 use super::entry_parameters::EntryPosition;
 use super::finish::FinishScratch;
 use super::generated::{
-    BlockFrequency, BlockRole, EntryParameter, Function, Opcode, STANDS_IN_TAIL_POSITION,
-    TerminatorKind, ValueHead, WRITTEN_POSITION_FOLLOWS, visit_terminator_fields,
-    visit_value_fields,
+    BlockFrequency, EntryParameter, Function, Opcode, STANDS_IN_TAIL_POSITION, TerminatorKind,
+    ValueHead, WRITTEN_POSITION_FOLLOWS, visit_terminator_fields, visit_value_fields,
 };
 use super::ids::{BlockId, Id, StringId, TypeId, ValueId, optional_id_to_word};
 use super::ssa::SsaState;
@@ -26,6 +25,14 @@ pub struct Place {
     pub(super) block: BlockId,
     pub(super) behind: u32,
     position: Option<u32>,
+}
+
+#[derive(Copy, Clone, Debug)]
+pub enum HandlerRole {
+    Catch,
+    Cleanup,
+    IterationCleanup(ValueId),
+    DisposalCleanup(ValueId),
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -280,6 +287,17 @@ impl PendingTerminator {
     }
 }
 
+pub(super) struct Covering {
+    pub(super) handler: Handler,
+    pub(super) edge: PendingTarget,
+}
+
+#[derive(Copy, Clone)]
+pub(super) struct Landing {
+    pub(super) role: HandlerRole,
+    pub(super) visible_variable_count: u32,
+}
+
 pub(super) struct PendingBlock {
     pub(super) parameters: ListInArena,
     pub(super) variable_parameters: ListInArena,
@@ -289,12 +307,21 @@ pub(super) struct PendingBlock {
     pub(super) value_count: u32,
     pub(super) value_word_count: u32,
     pub(super) terminator: Option<PendingTerminator>,
-    pub(super) handler: Option<PendingTarget>,
-    pub(super) covering: Option<Handler>,
-    pub(super) role: BlockRole,
+    pub(super) covering: Option<Covering>,
+    pub(super) landing: Option<Landing>,
     pub(super) frequency: BlockFrequency,
-    pub(super) subject: Option<ValueId>,
-    pub(super) visible_variable_count: u32,
+}
+
+impl PendingBlock {
+    #[inline]
+    pub(super) fn handler(&self) -> Option<Handler> {
+        self.covering.as_ref().map(|covering| covering.handler)
+    }
+
+    #[inline]
+    pub(super) fn handler_edge(&self) -> Option<&PendingTarget> {
+        self.covering.as_ref().map(|covering| &covering.edge)
+    }
 }
 
 impl Default for PendingBlock {
@@ -308,12 +335,9 @@ impl Default for PendingBlock {
             value_count: 0,
             value_word_count: 0,
             terminator: None,
-            handler: None,
             covering: None,
-            role: BlockRole::Ordinary,
+            landing: None,
             frequency: BlockFrequency::Normal,
-            subject: None,
-            visible_variable_count: 0,
         }
     }
 }
@@ -418,9 +442,8 @@ impl FunctionBuilder {
                 !self.ssa.is_sealed(handler.block),
                 "a sealed handler covers no new block"
             );
-            let pending = &mut self.blocks[block.index()];
-            pending.handler = Some(PendingTarget::new(handler.block));
-            pending.covering = Some(handler);
+            let edge = PendingTarget::new(handler.block);
+            self.blocks[block.index()].covering = Some(Covering { handler, edge });
             self.ssa.add_predecessor(handler.block, block);
         }
         block
@@ -430,19 +453,13 @@ impl FunctionBuilder {
         self.blocks[block.index()].frequency = frequency;
     }
 
-    pub fn create_handler(
-        &mut self,
-        role: BlockRole,
-        subject: Option<ValueId>,
-        outer: Option<Handler>,
-    ) -> Handler {
-        debug_assert!(role != BlockRole::Ordinary, "a handler block has a role");
+    pub fn create_handler(&mut self, role: HandlerRole, outer: Option<Handler>) -> Handler {
         let block = self.create_block(outer);
         let visible_variable_count = self.ssa.variable_count();
-        let pending = &mut self.blocks[block.index()];
-        pending.role = role;
-        pending.subject = subject;
-        pending.visible_variable_count = visible_variable_count;
+        self.blocks[block.index()].landing = Some(Landing {
+            role,
+            visible_variable_count,
+        });
         Handler {
             block,
             visible_variable_count,
@@ -452,7 +469,7 @@ impl FunctionBuilder {
 
     #[inline]
     pub fn handler_of(&self, block: BlockId) -> Option<Handler> {
-        self.blocks[block.index()].covering
+        self.blocks[block.index()].handler()
     }
 
     pub fn add_parameter(&mut self, block: BlockId, declared: Option<TypeId>) -> ValueId {
@@ -481,7 +498,7 @@ impl FunctionBuilder {
             "explicit parameters are added before the first edge"
         );
         debug_assert!(
-            self.blocks[block.index()].role == BlockRole::Ordinary,
+            self.blocks[block.index()].landing.is_none(),
             "a handler block has variable parameters only"
         );
     }
@@ -775,7 +792,7 @@ impl FunctionBuilder {
             "a sealed block gets no new predecessor"
         );
         debug_assert!(
-            target.role == BlockRole::Ordinary,
+            target.landing.is_none(),
             "only handler edges reach a handler block"
         );
         debug_assert!(

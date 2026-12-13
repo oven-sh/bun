@@ -122,16 +122,11 @@ pub(crate) struct Parser<'a> {
     // Stack overflow protection for recursive inline processing
     pub(crate) stack_check: StackCheck,
 
-    // `RendererImpl::wants_source`
-    pub(crate) track: bool,
-    // `RendererImpl::wants_inline_content`
-    pub(crate) tracks_content: bool,
+    // `Some` if `RendererImpl::wants_source`
+    pub(crate) track: Option<SourceTracking>,
     // How many emphasis and strikethrough spans are open
     pub(crate) emph_depth: u32,
     pub(crate) reuse: Option<Box<crate::stream::Reuse>>,
-    // What `container_source` is told, for each container opener and closer
-    // in `blocks`, in their order.
-    pub(crate) container_sources: Vec<(OFF, OFF, u32)>,
     // Where the line that is being analyzed starts.
     pub(crate) line_beg: OFF,
     // That line is the `:::` that ends the outermost of the containers that it ends.
@@ -144,10 +139,25 @@ pub(crate) struct Parser<'a> {
     pub(crate) inline_line: usize,
     // `Extensions::leaf_bytes`
     pub(crate) starts_extension_leaf: bun_collections::ByteSet,
-    // Where the lines of the document start.
-    pub(crate) line_starts: Vec<OFF>,
     // The labels of the footnotes that are defined, normalized.
     pub(crate) footnote_labels: bun_collections::StringSet,
+}
+
+pub(crate) struct SourceTracking {
+    pub(crate) subject: Subject,
+    // What `container_source` is told, for each container opener and closer
+    // in `blocks`, in their order.
+    pub(crate) container_sources: Vec<(OFF, OFF, u32)>,
+    // Where the lines of the document start.
+    pub(crate) line_starts: Vec<OFF>,
+}
+
+/// What inline offsets are offsets in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Subject {
+    Document,
+    /// `RendererImpl::wants_inline_content`
+    InlineContent,
 }
 
 #[derive(Clone, Copy)]
@@ -275,8 +285,14 @@ impl<'a> Parser<'a> {
         flags: Flags,
         rend: Renderer<'a>,
     ) -> Parser<'a> {
-        let track = rend.ptr.wants_source();
-        let tracks_content = track && rend.ptr.wants_inline_content();
+        let track = rend.ptr.wants_source().then(|| SourceTracking {
+            subject: match rend.ptr.wants_inline_content() {
+                true => Subject::InlineContent,
+                false => Subject::Document,
+            },
+            container_sources: Vec::new(),
+            line_starts: Vec::new(),
+        });
         let mut p = Parser {
             text,
             size,
@@ -320,17 +336,14 @@ impl<'a> Parser<'a> {
             max_ref_def_output: max_ref_def_output(u64::from(size)),
             stack_check: StackCheck::init(),
             track,
-            tracks_content,
             emph_depth: 0,
             reuse: None,
-            container_sources: Vec::new(),
             line_beg: 0,
             is_directive_end: false,
             extensions: None,
             inline_lines: Vec::new(),
             inline_line: 0,
             starts_extension_leaf: bun_collections::ByteSet::init_empty(),
-            line_starts: Vec::new(),
             footnote_labels: bun_collections::StringSet::new(),
         };
         p.build_mark_char_map();
@@ -342,7 +355,12 @@ impl<'a> Parser<'a> {
     /// The consumer reads what is written in the document by itself.
     #[inline]
     pub(crate) fn tracks_document(&self) -> bool {
-        self.track && !self.tracks_content
+        matches!(&self.track, Some(track) if track.subject == Subject::Document)
+    }
+
+    #[inline]
+    pub(crate) fn tracks_content(&self) -> bool {
+        matches!(&self.track, Some(track) if track.subject == Subject::InlineContent)
     }
 
     #[inline]

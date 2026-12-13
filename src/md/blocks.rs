@@ -1,7 +1,7 @@
 use crate::autolinks::is_list_item_mark;
 use crate::compat;
 use crate::helpers;
-use crate::parser::{self, Parser};
+use crate::parser::{self, Parser, Subject};
 use crate::types::{self, BlockType, Container, Line, OFF, VerbatimLine};
 
 type BlockHeader = parser::BlockHeader;
@@ -24,8 +24,10 @@ impl Parser<'_> {
 
         self.read_lines(&mut off, &mut pivot_line, ReadUntil::End)?;
         self.close_blocks()?;
-        if self.tracks_document() {
-            self.renderer.ptr.line_starts(&self.line_starts);
+        if let Some(track) = &self.track
+            && track.subject == Subject::Document
+        {
+            self.renderer.ptr.line_starts(&track.line_starts);
         }
         self.render_blocks(self.blocks.len(), self.block_lines.len())?;
         self.renderer.ptr.source_end(self.size);
@@ -95,7 +97,9 @@ impl Parser<'_> {
             reuse.is_on &= !has_ref_defs;
         }
         let n_sources = self.process_blocks(&blocks[..n_blocks], &lines[..n_lines])?;
-        self.container_sources.drain(..n_sources);
+        if let Some(track) = &mut self.track {
+            track.container_sources.drain(..n_sources);
+        }
         blocks.drain(..n_blocks);
         lines.drain(..n_lines);
         self.blocks = blocks;
@@ -112,8 +116,10 @@ impl Parser<'_> {
     ) -> Result<(), parser::Error> {
         let mut off = off_start;
         self.line_beg = off_start;
-        if self.tracks_document() {
-            self.line_starts.push(off_start);
+        if let Some(track) = &mut self.track
+            && track.subject == Subject::Document
+        {
+            track.line_starts.push(off_start);
         }
         let mut total_indent: u32 = 0;
         let mut n_parents: u32 = 0;
@@ -678,14 +684,14 @@ impl Parser<'_> {
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
                     let end = end.clamp(off, self.size);
-                    while self.track
+                    while let Some(track) = &mut self.track
                         && let Some(len) = bun_core::strings::index_of_char_usize(
                             &self.text[off as usize..end as usize],
                             b'\n',
                         )
                     {
                         off += len as OFF + 1;
-                        self.line_starts.push(off);
+                        track.line_starts.push(off);
                     }
                     off = end;
                     break;
@@ -892,7 +898,7 @@ impl Parser<'_> {
             self.enter_child_containers(n_children)?;
         }
 
-        if self.track {
+        if self.track.is_some() {
             let count = match is_empty {
                 true => self.containers_up_to_quote(),
                 false => self.n_containers,

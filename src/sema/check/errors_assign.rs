@@ -1889,6 +1889,8 @@ impl Checker<'_, '_> {
         }
         // In `CompareTypes` order, because ties go to whichever comes first, or last.
         let parts = self.parts(target);
+        let as_met = self.members_as_met(parts);
+        let parts = as_met.as_deref().unwrap_or(parts);
         // `findMatchingTypeReferenceOrTypeAliasReference`
         if let TypeData::Ref { target: declared, .. } = *self.data(source)
             && let Some(&same) = parts.iter().find(|&&t| matches!(*self.data(t), TypeData::Ref { target: other, .. } if other == declared))

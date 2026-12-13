@@ -1,5 +1,5 @@
 use super::{
-    BuiltinPath, FileFacts, ImportTargets, LanguageMembers, ResolveInput, Resolved,
+    BuiltinPath, FileFacts, ImportTargets, LanguageMembers, PartOfFile, ResolveInput, Resolved,
     ResolvedBuiltins, SourceDialect, can_lay_key_that_native_code_asks_of_process, resolve_file,
     resolve_within, resolver,
 };
@@ -170,7 +170,7 @@ fn find_target(atoms: &Interner<'_>, specifier: ImportSpecifier) -> Option<Runti
 fn assert_same_answers(with_facts: &ResolvedBuiltins, without: &ResolvedBuiltins, source: &str) {
     let describe = |resolved: &ResolvedBuiltins| {
         format!(
-            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}",
             resolved.exprs,
             resolved.expr_bits,
             resolved.exprs_with_side_effects,
@@ -189,8 +189,7 @@ fn assert_same_answers(with_facts: &ResolvedBuiltins, without: &ResolvedBuiltins
             resolved.mentioned,
             resolved.exposed,
             resolved.uses,
-            resolved.loads_unknown_modules,
-            resolved.hands_on_loader_of_paths,
+            resolved.unknown_loads,
         )
     };
     assert_eq!(describe(with_facts), describe(without), "{source}");
@@ -295,7 +294,7 @@ fn with_parts<R>(
         let resolved = resolve_within(&input, ranges, &facts);
         assert_same_answers(
             &resolved,
-            &resolver::run(&input, Some(ranges), None),
+            &resolver::run(&input, Some(PartOfFile::new(ranges, None))),
             source,
         );
         resolved

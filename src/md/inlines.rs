@@ -338,7 +338,7 @@ impl Parser<'_> {
             && vline.beg <= vline.end
             && vline.end <= self.size
         {
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines.push((0, vline.beg));
             }
             let text = self.text;
@@ -358,7 +358,7 @@ impl Parser<'_> {
             if !self.buffer.is_empty() {
                 self.buffer.push(b'\n');
             }
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines
                     .push((self.buffer.len() as u32, vline.beg));
             }
@@ -420,7 +420,7 @@ impl Parser<'_> {
         self.code_span_ends.get_mut().reset();
 
         self.inline_serial = self.inline_serial.wrapping_add(1);
-        if self.tracks_content {
+        if self.tracks_content() {
             self.renderer.ptr.inline_content(content);
         }
 
@@ -771,7 +771,7 @@ impl Parser<'_> {
                 // Permissive autolinks: detect URL, email, and WWW autolinks
                 // Suppress inside explicit links to avoid double-wrapping (md4c issue #152)
                 if self.link_nesting_level == 0
-                    && !(self.tracks_content && self.image_nesting_level > 0)
+                    && !(self.tracks_content() && self.image_nesting_level > 0)
                     && frames.len() < self.flags.max_nesting as usize
                     && ((c == b':' && self.flags.permissive_url_autolinks)
                         || (c == b'@' && self.flags.permissive_email_autolinks)
@@ -789,7 +789,7 @@ impl Parser<'_> {
                     }
                     let next_matched = resolved.get(matched_cursor).map_or(usize::MAX, |d| d.pos);
                     let mut find = |limit: usize| {
-                        if !self.tracks_content || c == b'@' {
+                        if !self.tracks_content() || c == b'@' {
                             return find_autolink_between_emphasis(&content[..limit], i, &resolved);
                         }
                         find_url_like_marked(&content[..limit], i, base, &mut unclosed_parens)
@@ -901,14 +901,14 @@ impl Parser<'_> {
     }
 
     pub(crate) fn enter_span(&mut self, span_type: SpanType) -> crate::types::JsResult<()> {
-        if self.image_nesting_level > 0 && !self.tracks_content {
+        if self.image_nesting_level > 0 && !self.tracks_content() {
             return Ok(());
         }
         self.renderer.enter_span(span_type, Default::default())
     }
 
     pub(crate) fn leave_span(&mut self, span_type: SpanType) -> crate::types::JsResult<()> {
-        if self.image_nesting_level > 0 && !self.tracks_content {
+        if self.image_nesting_level > 0 && !self.tracks_content() {
             return Ok(());
         }
         self.renderer.leave_span(span_type)
@@ -984,13 +984,13 @@ impl Parser<'_> {
     /// inline content is in the document.
     #[inline]
     pub(crate) fn at(&mut self, beg: usize, end: usize) {
-        if self.track {
+        if self.track.is_some() {
             self.tell_inline_source(beg, end);
         }
     }
 
     fn tell_inline_source(&mut self, beg: usize, end: usize) {
-        if self.tracks_content {
+        if self.tracks_content() {
             return self.renderer.ptr.inline_source(beg as OFF, end as OFF);
         }
         let beg = self.in_document(beg);

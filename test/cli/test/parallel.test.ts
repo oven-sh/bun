@@ -994,6 +994,29 @@ test.each(
   expect(await proc.exited).toBe(end === "interrupted" ? 143 : 1);
 });
 
+test("--parallel --coverage counts a worker that exits in its second file once", async () => {
+  const file = `import {test} from "bun:test";
+    test("a", () => { if (globalThis.isSecond) process.exit(0); globalThis.isSecond = true; });`;
+  using dir = tempDir("parallel-coverage-second-file", { "a.test.js": file, "b.test.js": file });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--parallel=2", "--parallel-delay=1000000", "--no-isolate", "--coverage"],
+    env: bunEnv,
+    cwd: String(dir),
+    stderr: "pipe",
+    stdout: "ignore",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect({ lines: stderr.match(/\(worker crashed.*$|^error: .*$|^ \d+ \w+$/gm), exitCode }).toEqual({
+    lines: [
+      "(worker crashed: exit code 0)",
+      "error: test worker 1 exited (exit code 0) before it reported the coverage of its test files",
+      " 1 pass",
+      " 1 fail",
+    ],
+    exitCode: 1,
+  });
+});
+
 test("--parallel --dots prints one status character per test", async () => {
   using dir = tempDir("parallel-dots", {
     "a.test.js": `import {test,expect} from "bun:test";

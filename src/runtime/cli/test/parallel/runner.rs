@@ -193,6 +193,7 @@ pub(crate) fn run_as_coordinator(
     }
     if coord.lacks_coverage {
         vm.coverage.set(with_counts);
+        vm.exit_handler.exit_code.set(1);
     }
     Ok(true)
 }

@@ -641,7 +641,6 @@ impl<'a> Coordinator<'a> {
                     describe_status(status),
                 );
                 Output::flush();
-                (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + 1);
             }
         }
 

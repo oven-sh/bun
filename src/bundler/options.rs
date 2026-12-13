@@ -2124,7 +2124,7 @@ pub fn find_unterminated_placeholder(template: &[u8]) -> Option<(usize, &[u8])> 
 
 // Shared body for PathTemplate::print / PathTemplateConst::print (D064).
 // Writes raw path bytes via a byte-writer free fn (not `core::fmt::Display`).
-fn path_template_print<W: bun_io::Write>(
+fn path_template_print<W: bun_core::write::Write>(
     writer: &mut W,
     data: &[u8],
     dir: &[u8],
@@ -2133,7 +2133,7 @@ fn path_template_print<W: bun_io::Write>(
     hash: Option<bun_core::fmt::ContentHash>,
     target: &[u8],
     sanitize_parent_dirs: bool,
-) -> bun_io::Result<()> {
+) -> bun_core::write::Result<()> {
     let mut remain: &[u8] = data;
     while let Some(j) = strings::index_of_char(remain, b'[') {
         let j = j as usize;
@@ -2211,10 +2211,10 @@ fn path_template_print<W: bun_io::Write>(
 /// Rewrite every `..` path segment to `_.._` so the path cannot traverse above
 /// its base directory on disk. Separators become native on Windows, matching
 /// the rest of the path template output.
-pub fn write_sanitized_parent_dirs<W: bun_io::Write>(
+pub fn write_sanitized_parent_dirs<W: bun_core::write::Write>(
     writer: &mut W,
     dir: &[u8],
-) -> bun_io::Result<()> {
+) -> bun_core::write::Result<()> {
     // The path from one drive or share to another is absolute. `D:\a` becomes `D_\a`.
     let (volume, mut rest) = dir.split_at(bun_paths::volume(dir).len());
     for byte in volume {
@@ -2350,10 +2350,10 @@ impl PathTemplate {
     }
 
     #[inline]
-    fn write_replacing_slashes_on_windows<W: bun_io::Write>(
+    fn write_replacing_slashes_on_windows<W: bun_core::write::Write>(
         w: &mut W,
         slice: &[u8],
-    ) -> bun_io::Result<()> {
+    ) -> bun_core::write::Result<()> {
         w.write_all(&bun_paths::to_native(slice))
     }
 
@@ -2399,11 +2399,11 @@ impl PathTemplate {
         placeholder: PlaceholderConst::DEFAULT,
     };
 
-    pub(crate) fn print<W: bun_io::Write>(
+    pub(crate) fn print<W: bun_core::write::Write>(
         &self,
         writer: &mut W,
         sanitize_parent_dirs: bool,
-    ) -> bun_io::Result<()> {
+    ) -> bun_core::write::Result<()> {
         path_template_print(
             writer,
             &self.data,
@@ -2496,11 +2496,11 @@ impl PathTemplateConst {
     /// Kept as an inherent method so callers writing
     /// to `Vec<u8>` via `write!(.., "{}", template)` resolve through the
     /// blanket [`core::fmt::Display`] impl below.
-    pub(crate) fn print<W: bun_io::Write>(
+    pub(crate) fn print<W: bun_core::write::Write>(
         &self,
         writer: &mut W,
         sanitize_parent_dirs: bool,
-    ) -> bun_io::Result<()> {
+    ) -> bun_core::write::Result<()> {
         path_template_print(
             writer,
             self.data,

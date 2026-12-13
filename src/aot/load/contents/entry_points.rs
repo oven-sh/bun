@@ -54,9 +54,7 @@ impl FoundBecause {
     pub(crate) fn is_for_worker(self) -> bool {
         matches!(
             self,
-            FoundBecause::StartsWorker
-                | FoundBecause::StartsProcess
-                | FoundBecause::MayStartWorker
+            FoundBecause::StartsWorker | FoundBecause::StartsProcess | FoundBecause::MayStartWorker
         )
     }
 

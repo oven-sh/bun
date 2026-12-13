@@ -199,13 +199,15 @@ A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start
 
 ### Stack trace settings
 
-Many packages save `Error.stackTraceLimit` or `Error.prepareStackTrace`, replace it for one call and restore it. That is safe on any number of threads at once.
+Many packages save `Error.stackTraceLimit` or `Error.prepareStackTrace`, replace it for one call and restore it. That is safe on any number of threads at once, as long as the code doesn't await or block between replacing and restoring. If it does, the temporary value can stay for good, on every thread.
 
 Each thread, including the main thread, reads and writes its own copy of both until it returns to the event loop, waits, ends or starts a thread. If it has left a different value by then, that value applies to every thread.
 
-Waiting means calling `join()`, `Atomics.wait()` or a `Condition`'s `wait()`. A `Lock`, `Bun.sleepSync()` or blocking I/O doesn't pass a copy on or refresh it, and `Atomics` operations on these two properties throw. If two threads leave different values, the last to finish wins. Making a property read-only keeps the copy of the thread that does so. Unlike without threads, a new `Error.prepareStackTrace` still takes effect after `Object.seal(Error)`. So set them, or install `source-map-support`, before you start your threads.
+Waiting means blocking in `join()`, `Atomics.wait()` or a `Condition`'s `wait()`. A call that has nothing to wait for passes nothing on, but refreshes a copy that is unchanged. Restoring a value after either kind of call undoes what another thread has set meanwhile. A `Lock`, `Bun.sleepSync()` or blocking I/O doesn't pass a copy on or refresh it, and `Atomics` operations on these two properties throw. If two threads leave different values, the last to finish wins. Making a property read-only drops what other threads haven't passed on yet, and keeps this thread's copy if it has assigned to it, even only to restore it. So set them, or install `source-map-support`, before you start your threads.
 
-Other threads can still see a temporary value in these cases:
+Unlike without threads, a new `Error.prepareStackTrace` also takes effect after `Object.seal(Error)`, or when you define it as enumerable or non-configurable. To remove it, assign the old value: `delete` leaves it in effect.
+
+Other threads can still see a temporary value, and it can stay for good, in these cases:
 
 - The code awaits, waits, calls something that runs microtasks, or starts a thread before it restores the value.
 - The property has been deleted, spied on, or redefined as read-only or as an accessor. Threads have no copies of it from then on.

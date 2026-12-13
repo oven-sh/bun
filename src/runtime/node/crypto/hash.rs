@@ -233,7 +233,7 @@ impl Hash {
         let heap = &cx.heap;
         let mut has_failed = false;
         match self.state.get(heap) {
-            Stage::RustCrypto(_) => data.feed_stable(heap, &mut |piece| {
+            Stage::RustCrypto(_) => data.feed_stable(heap, |piece| {
                 self.state.with_mut(heap, |state| match state {
                     Stage::RustCrypto(hasher) => hasher.update(piece),
                     _ => has_failed = true,
@@ -359,7 +359,7 @@ impl Hmac {
             }
             // RFC 2104, 3: it is replaced by its digest, which can read a byte twice.
             let mut digest = DigestCtx::new(md);
-            feed_copies(key, &mut |piece| digest.update(piece.into()));
+            feed_copies(key, |piece| digest.update(piece.into()));
             Ok(HmacCtx::new(md, digest.finish()[..].into()))
         })?;
         match context {

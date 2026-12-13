@@ -178,7 +178,7 @@ impl Cipher {
         };
         // GCM reads each byte twice: for the tag, and to decrypt it.
         let mut ok = true;
-        feed_copies(data, &mut |it| {
+        feed_copies(data, |it| {
             ok &= context.update(it.into(), out.reborrow());
         });
         ok

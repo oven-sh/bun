@@ -254,11 +254,11 @@ impl<'a> ByteSource<'a> {
     pub(super) fn feed_stable(
         self,
         heap: &JsHeap<'a>,
-        update: &mut dyn FnMut(&[u8]),
+        mut update: impl FnMut(&[u8]),
     ) -> Result<'a, ()> {
         match self.source() {
             Source::Buffer(buffer) => buffer.with_racy_bytes(heap, |it| feed_copies(it, update)),
-            Source::Text(text) => feed_text(heap, text, self.encoding, update)?,
+            Source::Text(text) => feed_text(heap, text, self.encoding, &mut update)?,
         }
         Ok(())
     }
@@ -376,7 +376,8 @@ pub(super) fn utf8_of(text: EncodedSlice<'_>) -> core::result::Result<SensitiveB
 const UNITS_FED_AT_ONCE: usize = 4096;
 
 /// For what reads a byte twice, and counts on it to be the same.
-pub(super) fn feed_copies(mut bytes: RacyBytes<'_>, update: &mut dyn FnMut(&[u8])) {
+#[inline(never)] // Keeps the 8 KB out of the stack frames of its callers.
+pub(super) fn feed_copies(mut bytes: RacyBytes<'_>, mut update: impl FnMut(&[u8])) {
     const BYTES_FED_AT_ONCE: usize = 8192;
     let mut room = [MaybeUninit::uninit(); BYTES_FED_AT_ONCE];
     let used = bytes.len().min(room.len());

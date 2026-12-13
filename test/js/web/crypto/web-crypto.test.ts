@@ -2323,6 +2323,25 @@ describe("SubtleCrypto errors", () => {
     });
   });
 
+  it.each([
+    ["PBKDF2", "spki", true, "sign", "PBKDF2 keys are not extractable"],
+    ["PBKDF2", "spki", false, "sign", "Unsupported key usage for a PBKDF2 key"],
+    ["HKDF", "jwk", true, "sign", "HKDF keys are not extractable"],
+    ["HKDF", "jwk", false, "sign", "Unsupported key usage for a HKDF key"],
+    ["AES-GCM", "raw-seed", true, "sign", "Unsupported key usage for AES-GCM key"],
+    ["ML-DSA-44", "jwk", true, "encrypt", "Unsupported key usage for ML-DSA-44 key"],
+    ["ML-KEM-768", "jwk", true, "encrypt", "Unsupported key usage for ML-KEM-768 key"],
+  ])(
+    "importKey() of %s looks at data in %s after extractable (%p) and the usage (%s)",
+    async (algorithm, format, extractable, usage, message) => {
+      const data = format === "jwk" ? { kty: "oct", k: "AAAA" } : filled(16);
+      await expect(subtle.importKey(format, data, algorithm, extractable, [usage])).rejects.toMatchObject({
+        name: "SyntaxError",
+        message,
+      });
+    },
+  );
+
   it("the message does not quote key data", async () => {
     const text = "ThisCouldBeTheKey";
     const key = await importSecret("AES-GCM", cipherUsages);

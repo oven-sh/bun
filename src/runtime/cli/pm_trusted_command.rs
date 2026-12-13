@@ -66,12 +66,16 @@ struct Blocked {
     /// Other projects share the directory, so nothing runs there until an install moves the
     /// package.
     in_global_store: bool,
-    /// Where the file system has no links: the source of each copy of the package, and the
-    /// `node_modules` that the copy is in.
-    copies: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Its scripts would run in a copy that the next install replaces.
-    original_unknown: bool,
+    copies: Copies,
     action: Action,
+}
+
+/// The copies of a package on a file system that has no links.
+enum Copies {
+    /// The source of each one, and the `node_modules` that it is in.
+    Known(Vec<(Vec<u8>, Vec<u8>)>),
+    /// The scripts would run in a copy that the next install replaces.
+    OriginalUnknown,
 }
 
 impl Blocked {
@@ -157,8 +161,7 @@ impl Blocked {
                 scripts_list,
                 in_global_store: !is_link
                     && bun_sys::readlink(&entry_dir, &mut link_buf[..]).is_ok(),
-                copies: Vec::new(),
-                original_unknown: false,
+                copies: Copies::Known(Vec::new()),
                 action: Action::Skip,
             });
         }
@@ -226,10 +229,13 @@ impl Blocked {
                         depth: node_modules.depth,
                         scripts_list,
                         in_global_store: false,
-                        copies,
-                        original_unknown: bun_install::package_installer::is_original_unknown(
+                        copies: if bun_install::package_installer::is_original_unknown(
                             pm, package_id, &folder,
-                        ),
+                        ) {
+                            Copies::OriginalUnknown
+                        } else {
+                            Copies::Known(copies)
+                        },
                         action: Action::Skip,
                     });
                 }
@@ -527,9 +533,13 @@ impl TrustCommand {
             return Ok(());
         }
 
-        if (blocked.iter()).any(|info| info.action == Action::Run && info.original_unknown) {
-            // Exits with the reason why the directory cannot be opened.
+        if (blocked.iter()).any(|info| {
+            info.action == Action::Run && matches!(info.copies, Copies::OriginalUnknown)
+        }) {
+            // Exits with the reason, unless the directory can be opened by now.
             let _ = bun_install::package_manager_real::directories::global_link_dir(pm);
+            Output::err_generic("failed to open the global link directory", ());
+            Global::crash();
         }
 
         Blocked::find_bin_conflicts(pm, &mut blocked)?;
@@ -606,8 +616,11 @@ impl TrustCommand {
 
         let mut failed_to_copy = false;
         for info in blocked.iter().filter(|info| info.action == Action::Run) {
+            let Copies::Known(copies) = &info.copies else {
+                continue;
+            };
             let (alias, _) = info.names(&pm.lockfile);
-            for (src, node_modules) in &info.copies {
+            for (src, node_modules) in copies {
                 failed_to_copy |=
                     !bun_install::package_installer::copy_package_again(src, node_modules, alias);
             }

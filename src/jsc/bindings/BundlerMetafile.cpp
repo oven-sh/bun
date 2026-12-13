@@ -29,6 +29,13 @@ JSC_DEFINE_CUSTOM_GETTER(bundlerMetafileLazyGetter, (JSGlobalObject * globalObje
         return JSValue::encode(jsUndefined());
     }
 
+    JSC::CellLocker threadLocker { thisObject };
+    // Another thread can have replaced this getter with its result, and taken the string.
+    if (JSC::threadsEnabled()) [[unlikely]] {
+        if (JSValue current = thisObject->getDirect(vm, property); current && !current.isCustomGetterSetter() && !current.isGetterSetter())
+            return JSValue::encode(current);
+    }
+
     // Get the raw JSON string from private property
     const auto& privateName = WebCore::builtinNames(vm).metafileJsonPrivateName();
     JSValue metafileStringValue = thisObject->getDirect(vm, privateName);

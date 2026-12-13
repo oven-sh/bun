@@ -258,12 +258,12 @@ impl HTMLRewriter {
             BunString::EMPTY,
             false,
         ));
-        let noun = if is_string {
-            "a string"
+        let return_type = if is_string {
+            SyncReturnType::String
         } else {
-            "an ArrayBuffer"
+            SyncReturnType::ArrayBuffer
         };
-        let out = RewriterPipe::init(self, this_value, &cx, &response, Some(noun))?;
+        let out = RewriterPipe::init(self, this_value, &cx, &response, Some(return_type))?;
         let Some(out_response) = js_Response::from_js(&out) else {
             return Ok(out);
         };
@@ -282,6 +282,14 @@ impl HTMLRewriter {
 // ─────────────────────────── RewriterPipe ────────────────────────────────
 
 type LolRewriter = lol_html::HtmlRewriter<'static, OutputSink<'static>>;
+
+#[derive(Clone, Copy, strum::IntoStaticStr)]
+enum SyncReturnType {
+    #[strum(serialize = "a string")]
+    String,
+    #[strum(serialize = "an ArrayBuffer")]
+    ArrayBuffer,
+}
 
 enum State {
     Idle(Box<LolRewriter>),
@@ -368,8 +376,8 @@ pub struct RewriterPipe {
     pub(crate) cell: JsCell<JsRef>,
     /// The context of the script that called `transform()`.
     script_context: bun_jsc::ContextId,
-    /// What `transform()` has to return synchronously ("a string"), so no handler may suspend.
-    sync_only_noun: Option<&'static str>,
+    /// What `transform()` has to return synchronously, so no handler may suspend.
+    sync_return_type: Option<SyncReturnType>,
     state: JsCell<State>,
 
     input_source: Cell<SourceHandle>,
@@ -539,7 +547,7 @@ impl RewriterPipe {
         rewriter_value: JSValue,
         cx: &bun_jsc::JsThread<'_>,
         original: &Response,
-        sync_only_noun: Option<&'static str>,
+        sync_return_type: Option<SyncReturnType>,
     ) -> JsResult<JSValue> {
         // https://github.com/oven-sh/bun/issues/3334
         let headers = original.clone_init_headers();
@@ -548,7 +556,7 @@ impl RewriterPipe {
             global: GlobalRef::from(cx.global()),
             cell: JsCell::new(JsRef::empty()),
             script_context: cx.context().id(),
-            sync_only_noun,
+            sync_return_type,
             state: JsCell::new(State::Done),
             input_source: Cell::new(SourceHandle::None),
             input_end: Cell::new(InputEnd::Open),
@@ -620,7 +628,7 @@ impl RewriterPipe {
 
         Self::wire_input(this, cell, cx, value, owned_readable_stream)?;
 
-        // Only a `sync_only_noun` rewrite leaves its error here.
+        // Only a `sync_return_type` rewrite leaves its error here.
         if let Some(err) = this.take_handler_error() {
             return Err(cx.global().throw_value(err));
         }
@@ -646,7 +654,7 @@ impl RewriterPipe {
             }
         }
 
-        // The bytes are in memory. `sync_only_noun` always lands here.
+        // The bytes are in memory. `sync_return_type` always lands here.
         let Some(stream) = stream else {
             // Encodes a string body as UTF-8.
             let any_blob = value.use_as_any_blob();
@@ -1211,7 +1219,7 @@ impl RewriterPipe {
         let captured = self.take_handler_error();
         // The call can hit the memory limit after a handler suspended. lol-html parks nothing then.
         self.take_suspension_promise();
-        if self.sync_only_noun.is_some() {
+        if self.sync_return_type.is_some() {
             // `init()` is still on the stack; make `transform()` throw.
             return self.set_handler_error(
                 captured.unwrap_or_else(|| create_lolhtml_error(&self.global, e)),
@@ -1681,7 +1689,7 @@ impl RewriterPipe {
         }
 
         // `call` returns `undefined` without calling, as if the handler had nothing to change.
-        let caller_is_listening = self.sync_only_noun.is_some();
+        let caller_is_listening = self.sync_return_type.is_some();
         if !caller_is_listening && callback.function.call_may_have_been_dropped(global) {
             return stopped();
         }
@@ -1741,7 +1749,7 @@ impl RewriterPipe {
                 fail(promise.result(global.vm()))
             }
             jsc::js_promise::Status::Pending => {
-                if let Some(noun) = self.sync_only_noun {
+                if let Some(noun) = self.sync_return_type.map(<&str>::from) {
                     return fail(global.create_type_error_instance(format_args!(
                         "HTMLRewriter.transform() cannot synchronously return {noun} because a \
                          content handler returned a Promise that did not resolve within a microtask. \

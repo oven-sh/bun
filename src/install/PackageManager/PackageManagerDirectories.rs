@@ -41,7 +41,6 @@ impl PackageManager {
     pub fn manifest_disk_cache_ctx(&mut self) -> crate::package_manifest_map::DiskCacheCtx {
         let enable_manifest_cache = self.options.enable.manifest_cache();
         crate::package_manifest_map::DiskCacheCtx {
-            enable_manifest_cache,
             enable_manifest_cache_control: self.options.enable.manifest_cache_control(),
             cache_directory: enable_manifest_cache.then(|| get_cache_directory(self).handle.fd()),
             timestamp_for_manifest_cache_control: self.timestamp_for_manifest_cache_control,

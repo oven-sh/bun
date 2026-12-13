@@ -142,13 +142,17 @@ pub enum ViewTransitionGroup<'bump> {
 
 #[derive(Default)]
 pub struct TransitionHandler<'bump> {
-    pub(crate) properties: Option<(SmallList<PropertyId<'bump>, 1>, VendorPrefix)>,
-    pub(crate) durations: Option<(SmallList<Time, 1>, VendorPrefix)>,
-    pub(crate) delays: Option<(SmallList<Time, 1>, VendorPrefix)>,
-    pub(crate) timing_functions: Option<(SmallList<EasingFunction, 1>, VendorPrefix)>,
+    held: Option<HeldTransition<'bump>>,
+}
+
+#[derive(Default)]
+struct HeldTransition<'bump> {
+    properties: Option<(SmallList<PropertyId<'bump>, 1>, VendorPrefix)>,
+    durations: Option<(SmallList<Time, 1>, VendorPrefix)>,
+    delays: Option<(SmallList<Time, 1>, VendorPrefix)>,
+    timing_functions: Option<(SmallList<EasingFunction, 1>, VendorPrefix)>,
     /// `flush` writes `transition` only if the rule did: it also resets `transition-behavior`.
-    pub(crate) has_shorthand: bool,
-    pub(crate) has_any: bool,
+    has_shorthand: bool,
 }
 
 // Passing both `&mut self` and `&mut self.<field>` to a generic fn trips
@@ -158,7 +162,7 @@ macro_rules! handler_maybe_flush {
     ($this:expr, $dest:expr, $context:expr, $field:ident, $val:expr, $vp:expr) => {{
         // If two vendor prefixes for the same property have different
         // values, we need to flush what we have immediately to preserve order.
-        if let Some((v, prefixes)) = &$this.$field {
+        if let Some((v, prefixes)) = $this.held.as_ref().and_then(|held| held.$field.as_ref()) {
             if !SmallList::eql($val, v) && !prefixes.contains($vp) {
                 $this.flush($dest, $context);
             }
@@ -171,15 +175,15 @@ macro_rules! handler_property {
         handler_maybe_flush!($this, $dest, $context, $field, $val, $vp);
 
         // Otherwise, update the value and add the prefix.
-        if let Some((v, prefixes)) = &mut $this.$field {
+        let held = $this.held.get_or_insert_default();
+        if let Some((v, prefixes)) = &mut held.$field {
             *v = $val.deep_clone($arena);
             prefixes.insert($vp);
             *prefixes = $context.targets.prefixes(*prefixes, $feature);
         } else {
             let prefixes = $context.targets.prefixes($vp, $feature);
             let cloned_val = $val.deep_clone($arena);
-            $this.$field = Some((cloned_val, prefixes));
-            $this.has_any = true;
+            held.$field = Some((cloned_val, prefixes));
         }
     }};
 }
@@ -325,7 +329,7 @@ mod transition_handler_body {
                         &timing_functions,
                         vp
                     );
-                    self.has_shorthand = true;
+                    self.held.get_or_insert_default().has_shorthand = true;
                 }
                 Property::Unparsed(x) => {
                     if is_transition_property(&x.property_id) {
@@ -368,20 +372,18 @@ mod transition_handler_body {
             dest: &mut DeclarationList<'bump>,
             context: &mut PropertyHandlerContext<'_, 'bump>,
         ) {
-            if !self.has_any {
+            let Some(HeldTransition {
+                properties: mut _properties,
+                durations: mut _durations,
+                delays: mut _delays,
+                timing_functions: mut _timing_functions,
+                has_shorthand,
+            }) = self.held.take()
+            else {
                 return;
-            }
-            self.has_any = false;
-            let has_shorthand = core::mem::take(&mut self.has_shorthand);
+            };
 
             let arena = dest.bump();
-
-            let mut _properties: Option<(SmallList<PropertyId, 1>, VendorPrefix)> =
-                self.properties.take();
-            let mut _durations: Option<(SmallList<Time, 1>, VendorPrefix)> = self.durations.take();
-            let mut _delays: Option<(SmallList<Time, 1>, VendorPrefix)> = self.delays.take();
-            let mut _timing_functions: Option<(SmallList<EasingFunction, 1>, VendorPrefix)> =
-                self.timing_functions.take();
 
             let mut rtl_properties: Option<SmallList<PropertyId, 1>> =
                 if let Some(p) = &mut _properties {
@@ -474,16 +476,6 @@ mod transition_handler_body {
                     )));
                 }
             }
-
-            self.reset();
-        }
-
-        fn reset(&mut self) {
-            self.properties = None;
-            self.durations = None;
-            self.delays = None;
-            self.timing_functions = None;
-            self.has_any = false;
         }
     }
 

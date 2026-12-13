@@ -1118,7 +1118,7 @@ impl<'p, 's> Checker<'p, 's> {
             // The copy has no types, but what is written there calls the factory, whose parameters may have them.
             ExprKind::Binary { left, right, .. } if left == e => {
                 let copied = hir.copied_factory_of(parent)?;
-                (hir.is_js.then_some(right), copied.call)
+                (hir.is_js().then_some(right), copied.call)
             }
             _ => return None,
         };
@@ -1134,7 +1134,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         let hir = self.hir(file);
         // A type that the file declares goes before what a copy without types returns.
-        if !hir.is_js || hir.copied_factory_of(sequence).is_none() {
+        if !hir.is_js() || hir.copied_factory_of(sequence).is_none() {
             return None;
         }
         let &[signature] = &self.signatures(copy, SignatureKind::Call)[..] else {
@@ -1345,7 +1345,6 @@ impl<'p, 's> Checker<'p, 's> {
                 &args,
                 this_arg,
                 ExpectsReturn::Yes,
-                None,
             );
         }
         if let ExprKind::Binary {
@@ -1464,7 +1463,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             None,
             ExpectsReturn::Yes,
-            None,
         )
     }
 
@@ -1588,7 +1586,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             expects_return,
-            None,
         );
         // `checkCallExpression`: `new` on something that isn't a constructor yields `any`.
         if is_call_by_new {
@@ -1686,7 +1683,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             Some(right),
             ExpectsReturn::Yes,
-            Some(2860),
         )
     }
 
@@ -1802,7 +1798,6 @@ impl<'p, 's> Checker<'p, 's> {
         args: &[Arg],
         this_arg: Option<ExprId>,
         expects_return: ExpectsReturn,
-        head_message: Option<u32>,
     ) -> ResolvedCall {
         let candidates = self.candidates_in_order(signatures);
         // `unknownSignature`
@@ -1891,7 +1886,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.calls_with_own_instantiation.push((file, call));
             }
             let since = self.reported.len();
-            self.report_call_resolution_errors(&s, signatures, head_message);
+            self.report_call_resolution_errors(&s, signatures);
             self.calls_with_own_instantiation.truncate(marked);
             self.pop_resolved_meanwhile();
             if is_decorator {
@@ -2060,7 +2055,7 @@ impl<'p, 's> Checker<'p, 's> {
                 } else {
                     let mut context =
                         Box::new(Inference::for_params(&type_params, Some(candidate)));
-                    context.any_default = self.hir(s.file).is_js;
+                    context.any_default = self.hir(s.file).is_js();
                     // A recursive resolution of a call with one candidate skips the constraints, which could
                     // otherwise be circular.
                     context.no_constraint_checks =
@@ -2326,7 +2321,7 @@ impl<'p, 's> Checker<'p, 's> {
             // declaration that comes earlier has been checked, so that type is resolved.
             ExprKind::Ident(_) => {
                 let symbol = bound.symbol_of_expr(e);
-                symbol.is_some() && self.target_kind(file, e).definite && {
+                symbol.is_some() && self.target_kind(file, e) == AssignmentKind::Definite && {
                     let declarations = bound.symbol(symbol).decls;
                     !declarations.is_empty()
                         && declarations.iter().all(|&declaration| {
@@ -2687,7 +2682,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `inferSignatureInstantiationForOverloadFailure`
         let mut context = Box::new(Inference::for_params(&type_params, Some(candidate)));
-        context.any_default = self.hir(s.file).is_js;
+        context.any_default = self.hir(s.file).is_js();
         let check_mode = CheckMode::SKIP_CONTEXT_SENSITIVE | CheckMode::SKIP_GENERIC_FUNCTIONS;
         let mapper = self.infer_type_arguments(s, candidate, check_mode, &mut context);
         self.instantiate_sig(candidate, mapper)

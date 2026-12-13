@@ -904,7 +904,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             // `resolution` always has the real package's name, never an alias.
             let version_str = sbuf!(this).append(version)?;
             let parsed = semver::Version::parse(version_str.sliced(string_bytes!(this)));
-            if !parsed.valid || parsed.wildcard != semver::query::token::Wildcard::None {
+            if !parsed.is_valid() || parsed.wildcard != semver::query::token::Wildcard::None {
                 bail!(
                     log,
                     "yarn.lock entry \"{}\" has an invalid version",
@@ -1803,7 +1803,7 @@ fn extensions_of<'a>(
         return extended;
     };
     let parsed = semver::Version::parse(semver::SlicedString::init(version, version));
-    if !parsed.valid {
+    if !parsed.is_valid() {
         return extended;
     }
     let matches =

@@ -84,7 +84,6 @@ type Key<'a> = (u32, Name<'a>);
 
 struct Binder<'a> {
     file: &'a File<'a>,
-    is_typescript: bool,
     is_module: bool,
     /// Even in TypeScript, report an import that isn't `import type` and clashes with a variable, a function or a
     /// class. oxc leaves that to the type checker, which can tell whether the import is a type.
@@ -281,13 +280,13 @@ impl<'a> Binder<'a> {
         let symbol = self.declare(
             (here, name),
             declared,
-            match (self.is_typescript, is_body_of_if) {
-                (true, _) => excludes::FUNCTION,
-                (false, true) => 0,
-                (false, false) => excludes::FUNCTION & !flag::FUNCTION_SCOPED,
+            match (self.file.is_javascript(), is_body_of_if) {
+                (false, _) => excludes::FUNCTION,
+                (true, true) => 0,
+                (true, false) => excludes::FUNCTION & !flag::FUNCTION_SCOPED,
             },
         );
-        if self.is_typescript {
+        if !self.file.is_javascript() {
             return;
         }
         // Annex B.3.2.1: in sloppy mode, a plain function in a block is also a variable of the enclosing function.
@@ -360,7 +359,7 @@ impl<'a> Binder<'a> {
                 } else {
                     let scope = self.file.scope_at(pat.span().start);
                     let symbol = self.declare_var(scope, name, span);
-                    if !self.is_typescript {
+                    if self.file.is_javascript() {
                         self.check_var(scope, name, symbol, declarator.span());
                     }
                     return;
@@ -382,7 +381,7 @@ impl<'a> Binder<'a> {
                 };
                 let symbol = self.declare(here, declared, excludes::CLASS);
                 // `check_class_redeclaration`
-                if !self.is_typescript
+                if self.file.is_javascript()
                     && let Some(previous) = self.previous(symbol)
                     && previous.flags & flag::FUNCTION != 0
                 {
@@ -418,7 +417,7 @@ impl<'a> Binder<'a> {
 
     /// `check_import_value_redeclarations`, which oxc runs after it has finished the file.
     fn check_imports(&mut self) {
-        if !self.imports_are_values && (self.is_typescript || !self.is_module) {
+        if !self.imports_are_values && (!self.file.is_javascript() || !self.is_module) {
             return;
         }
         let top = self.top;
@@ -464,10 +463,10 @@ fn import_flag(is_type_only: bool) -> u32 {
 /// True if `symbol`'s declarations (it has several) can clash. Filters out the harmless cases that many files have:
 /// overloads, merged namespaces, a type and a value with the same name, a `var` that's declared again or shares a
 /// parameter's name.
-fn may_clash(symbol: Symbol, is_typescript: bool) -> bool {
+fn may_clash(symbol: Symbol) -> bool {
     type Kinds = DeclarationKinds;
     let kinds = symbol.declaration_kinds();
-    if is_typescript {
+    if !symbol.file().is_javascript() {
         let not_types = Kinds::VARIABLE
             .union(Kinds::PARAMETER)
             .union(Kinds::FUNCTION_NAME)
@@ -496,11 +495,10 @@ fn may_clash(symbol: Symbol, is_typescript: bool) -> bool {
 /// name has to be replayed.
 fn candidates<'a>(file: &'a File<'a>) -> FxHashSet<Name<'a>> {
     let mut names = FxHashSet::default();
-    let is_typescript = !file.is_javascript();
     let declared_twice = file.symbols_declared_twice();
     names.extend(
         declared_twice
-            .filter(|&it| may_clash(it, is_typescript))
+            .filter(|&it| may_clash(it))
             .map(|it| it.name()),
     );
     // A block's declaration can clash with a name hoisted through the block on its way up to the function: a `var`, or
@@ -566,7 +564,6 @@ fn replay<'a>(file: &'a File<'a>, imports_are_values: bool) -> Vec<SyntaxError> 
     crate::utils::sort::sort_unstable_by_key(&mut all, |it| it.0.start);
     let mut binder = Binder {
         file,
-        is_typescript: !file.is_javascript(),
         is_module: source_type(file) == SourceType::Module,
         imports_are_values,
         top: file.top_level_scope().id().0,

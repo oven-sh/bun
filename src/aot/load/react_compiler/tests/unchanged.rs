@@ -3,7 +3,7 @@ use bun_ast::{Loader, Log};
 use bun_sema::hir::{ExprTag, FnBody};
 use bun_sema::hir_from_data::{DataValue, HostValue};
 use bun_sema::resolve::TreeChange;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{
     COMPILER_RUNTIME, HELLO, MAIN_PATH, RULE, Tree, UNTYPED_HELLO, with_compiled_tree,
@@ -325,7 +325,7 @@ fn name_that_binds_to_another_declaration_behind_the_writer_is_found() {
                 script_kind: None,
                 experimental_decorators: false,
                 every_file_is_a_module: true,
-                reads_jsdoc: true,
+                jsdoc: JsDocComments::Read,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };

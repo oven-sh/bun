@@ -75,7 +75,7 @@
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/lower/import_meta_glob.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 4
+"field_valid_only_when:src/js_parser/parser.rs" = 3
 "generic_body_not_generic:src/js_parser/fold.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_decorators.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_esm_exports_hmr.rs" = 2

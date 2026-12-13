@@ -1073,8 +1073,8 @@ impl Image {
         deliver: Deliver,
     ) -> JsResult<JSValue> {
         let pending = PendingTask::new(self, this_value, cx.global());
-        if matches!(self.source.get(), Source::Blob(_)) {
-            return BlobReadChain::start(self, cx, pending, kind, deliver);
+        if let Source::Blob(blob) = self.source.get() {
+            return BlobReadChain::start(blob.get(), cx, pending, kind, deliver);
         }
         Self::schedule_pipeline(cx, pending, kind, deliver)
     }
@@ -1229,7 +1229,7 @@ struct BlobReadChain {
 
 impl BlobReadChain {
     fn start(
-        image: &Image,
+        blob_js: JSValue,
         cx: &bun_jsc::JsThread<'_>,
         pending: PendingTask,
         kind: Kind,
@@ -1238,10 +1238,6 @@ impl BlobReadChain {
         // `deliver` may carry a `.write_dest` Strong; on these defensive
         // early-returns the chain is never created so its Drop can't free it.
         // (Same contract as schedule()'s detached-buffer branch.)
-        let Source::Blob(strong) = image.source.get() else {
-            unreachable!()
-        };
-        let blob_js = strong.get();
         let Some(blob) = blob_js.as_class_ref::<Blob>() else {
             drop(deliver);
             return Err(cx
@@ -1602,23 +1598,25 @@ impl PipelineTask {
             }
         }
 
-        if matches!(self.kind, Kind::Metadata) {
-            // Reached only for HEIC/AVIF (probe fell through).
-            self.result = TaskResult::Meta {
-                w: decoded.width,
-                h: decoded.height,
-                format: src_format,
-            };
-            return;
-        }
-
-        if matches!(self.kind, Kind::Placeholder) {
-            self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
-                Ok(r) => r,
-                Err(e) => TaskResult::Err(e),
-            };
-            return;
-        }
+        let enc_opt = match self.kind {
+            Kind::Metadata => {
+                // Reached only for HEIC/AVIF (probe fell through).
+                self.result = TaskResult::Meta {
+                    w: decoded.width,
+                    h: decoded.height,
+                    format: src_format,
+                };
+                return;
+            }
+            Kind::Placeholder => {
+                self.result = match make_placeholder(&decoded.rgba, decoded.width, decoded.height) {
+                    Ok(r) => r,
+                    Err(e) => TaskResult::Err(e),
+                };
+                return;
+            }
+            Kind::Encode(enc_opt) => enc_opt,
+        };
 
         if let Err(e) = self.apply_pipeline(&mut decoded) {
             self.result = TaskResult::Err(e);
@@ -1630,10 +1628,7 @@ impl PipelineTask {
         // "HEIC/AVIF require macOS or Windows" message, which is wrong twice
         // over. Emit PNG instead — it's the lossless, everywhere-supported
         // default Sharp uses for the same case.
-        let Kind::Encode(enc_opt) = &self.kind else {
-            unreachable!()
-        };
-        let enc: codecs::EncodeOptions = enc_opt.unwrap_or(codecs::EncodeOptions {
+        let enc = enc_opt.unwrap_or_else(|| codecs::EncodeOptions {
             format: match src_format {
                 codecs::Format::Bmp | codecs::Format::Tiff | codecs::Format::Gif => {
                     codecs::Format::Png

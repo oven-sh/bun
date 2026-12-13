@@ -84,7 +84,7 @@ mod posix {
     use bun_io::OwnedFilePoll;
     use bun_io::posix_event_loop::FlagsSet;
     #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-    use bun_io::{Owner, PollFlag as Flags, PollTag};
+    use bun_io::{Owner, PollKind, PollTag};
     use bun_jsc::JSGlobalObject;
     use bun_jsc::virtual_machine::VirtualMachine;
 
@@ -222,7 +222,7 @@ mod posix {
             let owner = Owner::new(PollTag::MemoryPressure, core::ptr::null_mut());
             // SAFETY: this tag has no pointee.
             let poll = unsafe { OwnedFilePoll::new(global.bun_vm().loop_ctx(), fd, owner) };
-            poll.register(Flags::MemoryPressure, false).ok()?;
+            poll.register(PollKind::MemoryPressure, false).ok()?;
             Some(OsWatch {
                 _poll: poll,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -264,7 +264,7 @@ mod posix {
         // the cgroup was removed). kernfs reports that permanently, so tear
         // the watch down instead of emitting to avoid a level-triggered spin.
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        if flags.contains(Flags::Eof) || flags.contains(Flags::Hup) {
+        if flags.contains(bun_io::PollFlag::Eof) || flags.contains(bun_io::PollFlag::Hup) {
             slot(vm).set(None);
             return;
         }

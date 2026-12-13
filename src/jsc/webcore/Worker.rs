@@ -21,7 +21,7 @@ use super::worker_mailbox::{
     Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
     ToParent, ToParentTask, drain, string_or_empty,
 };
-use super::worker_options::Requested;
+use super::worker_options::{Requested, RequestedEnv};
 use crate::bindgen::{
     Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
 };
@@ -33,9 +33,18 @@ use crate::process_env::SharedEnvStore;
 use crate::virtual_machine::VirtualMachine;
 use crate::web_worker::{self, ProcessEnv, StartError, WebWorker, WorkerKind, WorkerThread};
 use crate::{
-    BuiltinName, DOMURL, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue,
-    JsCell, JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
+    BuiltinName, ErrorCode, JSGlobalObject, JSObject, JSPromise, JSPromiseStrong, JSValue, JsCell,
+    JsRef, JsResult, MarkedList, Stopped, WeakDomContext,
 };
+
+#[derive(Default)]
+enum ThreadState {
+    Running(WorkerThread),
+    /// Its global scope is destroyed, and the last events are being dispatched.
+    Closing(WorkerThread),
+    #[default]
+    Released,
+}
 
 /// While it has a thread, `VirtualMachine::child_workers` holds it.
 pub struct Worker {
@@ -45,10 +54,9 @@ pub struct Worker {
     id: u32,
     kind: WorkerKind,
     name: Option<SharedString>,
-    /// `None` once it is released. It is not borrowed while script runs.
-    thread: RefCell<Option<WorkerThread>>,
+    /// It is not borrowed while script runs.
+    thread: RefCell<ThreadState>,
     was_terminated: Cell<bool>,
-    is_closing: Cell<bool>,
     /// What has left the mailbox and has not been dispatched.
     taken: RefCell<Queue>,
     unanswered: RefCell<Ordered<JSPromiseStrong, 0>>,
@@ -87,8 +95,8 @@ fn dispatch_unless_terminated<'a>(
 }
 
 fn read_filename<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, BunString> {
-    let href = DOMURL::cast(&value.to_js()).and_then(|it| it.valid_href());
-    let filename = match href {
+    let href = (value.as_wrapper::<super::DOMURL>()).map(|it| it.valid_href(&cx.heap));
+    let filename = match href.transpose()?.flatten() {
         Some(href) => href,
         None if value.as_string().is_some() => value.to_js().to_bun_string(cx.global())?,
         None => {
@@ -237,7 +245,17 @@ impl ErrorReport {
 
 impl Worker {
     pub(crate) fn with_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
-        self.thread.borrow().as_ref().map(f)
+        match &*self.thread.borrow() {
+            ThreadState::Running(thread) | ThreadState::Closing(thread) => Some(f(thread)),
+            ThreadState::Released => None,
+        }
+    }
+
+    fn with_running_thread<R>(&self, f: impl FnOnce(&WorkerThread) -> R) -> Option<R> {
+        match &*self.thread.borrow() {
+            ThreadState::Running(thread) => Some(f(thread)),
+            ThreadState::Closing(_) | ThreadState::Released => None,
+        }
     }
 
     fn object<'a>(&self, heap: &JsHeap<'a>) -> Option<Object<'a>> {
@@ -246,12 +264,12 @@ impl Worker {
 
     #[inline]
     fn dispatches_events(&self) -> bool {
-        !self.was_terminated.get() && self.thread.borrow().is_some()
+        !self.was_terminated.get() && !matches!(*self.thread.borrow(), ThreadState::Released)
     }
 
     #[inline]
     fn has_exited(&self) -> bool {
-        self.is_closing.get() || self.thread.borrow().is_none()
+        !matches!(*self.thread.borrow(), ThreadState::Running(_))
     }
 
     // ── what script asks for ──
@@ -303,9 +321,7 @@ impl Worker {
             })?
         };
         let envelope = envelope.map_err(|failure| failure.into_error(&cx.heap))?;
-        if !self.is_closing.get() {
-            self.with_thread(|it| it.mailbox.send_to_worker(envelope));
-        }
+        self.with_running_thread(|it| it.mailbox.send_to_worker(envelope));
         Ok(())
     }
 
@@ -314,7 +330,7 @@ impl Worker {
         cx.heap.check_termination()?;
         let id = self.next_request_id.replace(self.next_request_id.get() + 1);
         let ask = |thread: &WorkerThread| thread.mailbox.ask(Request { id, question });
-        let promise = if !self.is_closing.get() && self.with_thread(ask) == Some(true) {
+        let promise = if self.with_running_thread(ask) == Some(true) {
             let promise = JSPromiseStrong::init(cx.global());
             let value = promise.value();
             self.unanswered.borrow_mut().push(id, promise);
@@ -476,7 +492,9 @@ impl Worker {
     fn global_scope_destroyed(&self, exit_code: i32, stopped_by_parent: bool) -> Completion {
         let is_failure = self.kind == WorkerKind::Node && stopped_by_parent;
         let exit_code = if is_failure { 1 } else { exit_code };
-        self.is_closing.set(true);
+        if let ThreadState::Running(thread) | ThreadState::Closing(thread) = self.thread.take() {
+            self.thread.replace(ThreadState::Closing(thread));
+        }
         let result = (self.reject_unanswered())
             .and_then(|()| self.dispatch_messages(Budget::Unlimited).map(drop))
             .and_then(|()| self.dispatch_close_event(exit_code));
@@ -486,7 +504,7 @@ impl Worker {
 
     /// The ports that have not arrived are closed.
     fn release_thread(&self) {
-        if let Some(thread) = self.thread.take() {
+        if let ThreadState::Running(thread) | ThreadState::Closing(thread) = self.thread.take() {
             thread.release(VirtualMachine::get());
         }
         self.taken.take();
@@ -553,10 +571,10 @@ impl Worker {
             };
             // Nothing from here on can be taken back.
             let structure = new_target.structure(cx)?;
-            let env = match requested.env.take() {
-                _ if requested.shares_env => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
-                Some(variables) => ProcessEnv::Given(variables),
-                None => ProcessEnv::OfParent,
+            let env = match core::mem::take(&mut requested.env) {
+                RequestedEnv::Shared => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
+                RequestedEnv::Given(variables) => ProcessEnv::Given(variables),
+                RequestedEnv::OfParent => ProcessEnv::OfParent,
             };
             let mut worker_data = requested.worker_data;
             // The ports that such a context has made are closed, and a worker of it is sent nothing.
@@ -608,9 +626,8 @@ impl Worker {
             id,
             kind,
             name,
-            thread: RefCell::new(thread),
+            thread: RefCell::new(thread.map_or(ThreadState::Released, ThreadState::Running)),
             was_terminated: Cell::new(false),
-            is_closing: Cell::new(false),
             taken: RefCell::default(),
             unanswered: RefCell::default(),
             next_request_id: Cell::new(0),

@@ -1,6 +1,7 @@
 //! Tokens. Anything unusual is a [`T::Unknown`], which no rule of the parser accepts.
 
 use crate::js::utils::number::format_trimmed_number;
+use crate::text::CommentKind;
 use bun_core::strings;
 use bun_highway::ScannerStops;
 
@@ -243,7 +244,7 @@ pub(super) fn is_plain_name_at(src: &[u8], start: usize) -> bool {
 pub(super) struct Comment {
     pub(super) start: u32,
     pub(super) end: u32,
-    pub(super) is_line: bool,
+    pub(super) kind: CommentKind,
     /// Only whitespace is before it on its line.
     pub(super) is_first_on_line: bool,
 }
@@ -487,7 +488,8 @@ impl<'a> Lexer<'a> {
                 let before = self.comments.partition_point(|it| it.start < end);
                 let last = before.checked_sub(1).and_then(|it| self.comments.get(it));
                 if let Some(comment) = last.filter(|it| {
-                    it.end >= end && (it.is_line || it.is_first_on_line || it.start < start)
+                    it.end >= end
+                        && (it.kind == CommentKind::Line || it.is_first_on_line || it.start < start)
                 }) {
                     let code = self.src.get(start as usize..comment.start as usize);
                     end = start + code.unwrap_or_default().trim_ascii_end().len() as u32;
@@ -732,15 +734,21 @@ impl<'a> Lexer<'a> {
     /// Returns the end of the comment at `start`, or `None` if it isn't closed.
     fn comment(&mut self, start: usize) -> Option<usize> {
         let rest = self.src.get(start + 2..)?;
-        let is_line = self.byte(start + 1) == b'/';
+        let kind = if self.byte(start + 1) == b'/' {
+            CommentKind::Line
+        } else {
+            CommentKind::Block
+        };
         let before = self
             .src
             .get(..start)?
             .iter()
             .rfind(|b| !matches!(b, b' ' | b'\t'));
-        let end = match is_line {
-            true => start + 2 + strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len()),
-            false => {
+        let end = match kind {
+            CommentKind::Line => {
+                start + 2 + strings::index_of_char_usize(rest, b'\n').unwrap_or(rest.len())
+            }
+            CommentKind::Block => {
                 let Some(len) = strings::index_of(rest, b"*/") else {
                     self.wasted = self.wasted.saturating_add(rest.len() as u32);
                     return None;
@@ -751,7 +759,7 @@ impl<'a> Lexer<'a> {
         self.comments.push(Comment {
             start: start as u32,
             end: end as u32,
-            is_line,
+            kind,
             is_first_on_line: matches!(before, None | Some(b'\n')),
         });
         Some(end)

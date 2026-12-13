@@ -10,6 +10,7 @@
 //! `getDefaultReactImports`, `getNamedReactImports` and the two functions that add to them have one
 //! user, `hook-use-state`, which reads the imports itself.
 
+use crate::util_props::is_required_prop_type;
 use bun_lint::prelude::*;
 use bun_lint::utils::ancestor_memo::AncestorMemo;
 use bun_lint::utils::{estree_parent, estree_span, normalize, sort};
@@ -119,34 +120,45 @@ impl<'a> Queue<'a> {
 
 // ───────────────────────────── what the stages store ─────────────────────────────
 
-/// `type` of a declared prop type.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PropTypeKind {
-    Shape,
-    Exact,
-    Object,
-    Union,
+/// `type` of a declared prop type, with its `children`.
+#[derive(Clone, Default)]
+pub(crate) enum PropTypeKind<'a> {
+    /// Neither is set.
+    #[default]
+    Any,
+    Shape(DeclaredPropTypes<'a>),
+    Exact(DeclaredPropTypes<'a>),
+    Object(DeclaredPropTypes<'a>),
+    Union(Vec<DeclaredPropType<'a>>),
 }
 
-/// `children` of a declared prop type.
-#[derive(Clone, Default)]
-pub(crate) enum Children<'a> {
+/// `isRequired` of a declared prop type.
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Requirement {
     #[default]
-    None,
-    Named(DeclaredPropTypes<'a>),
-    Union(Vec<DeclaredPropType<'a>>),
+    Unspecified,
+    Required,
+    Optional,
+}
+
+impl Requirement {
+    pub(crate) fn of(prop_type: Expr<'_>) -> Requirement {
+        match is_required_prop_type(prop_type) {
+            true => Requirement::Required,
+            false => Requirement::Optional,
+        }
+    }
 }
 
 /// The result of `buildReactDeclarationTypes` and `DeclarePropTypesForTSTypeAnnotation`. The
 /// default is `{}`, which accepts everything.
 #[derive(Clone, Default)]
 pub(crate) struct DeclaredPropType<'a> {
-    pub(crate) kind: Option<PropTypeKind>,
-    pub(crate) children: Children<'a>,
+    pub(crate) kind: PropTypeKind<'a>,
     pub(crate) full_name: Option<Cow<'a, [u8]>>,
     pub(crate) name: Option<Cow<'a, [u8]>>,
     pub(crate) node: Option<Node<'a>>,
-    pub(crate) is_required: Option<bool>,
+    pub(crate) requirement: Requirement,
 }
 
 /// `declaredPropTypes`, or a shape's `children`. Upstream uses a plain JavaScript object. This only

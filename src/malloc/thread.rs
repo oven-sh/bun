@@ -5,7 +5,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize
 
 use crate::bitmap::Stash;
 use crate::cell::{Link, Plain};
-use crate::heap::{HEAPS, Heap, MAIN};
+use crate::heap::{HEAPS, Heap, MAIN, RECENT};
 use crate::inbox::Inbox;
 use crate::list::List;
 use crate::lock::Lock;
@@ -31,12 +31,15 @@ pub(crate) struct Thread {
     /// The classes that needed more than a light slice since the last sweep.
     pub(crate) heavy_classes: AtomicU64,
     /// Shards of heaps in which this was not the first thread to allocate. They may have been reused since.
-    pub(crate) recent: [Link<Shard>; 16],
+    pub(crate) recent: [Link<Shard>; RECENT],
     pub(crate) spare_heap: Link<Heap>,
     /// Guards `shards`. Without it, the thread only touches a shard on behalf of a call that uses its heap.
     pub(crate) lock: Lock,
     shards: Link<Shard>,
     pub(crate) random: AtomicU64,
+    /// On Windows: when it may again wait for memory that it was refused.
+    #[cfg(windows)]
+    pub(crate) waits_from: AtomicU64,
     /// A sweep ends an epoch if that has lasted for `purge_holes_min_interval`.
     pub(crate) next_epoch_at: AtomicU64,
     /// Since an epoch last ended with the thread idle.
@@ -149,6 +152,8 @@ impl Thread {
         let thread = THREADS.take()?;
         thread.number.set(orphans::new_thread_number());
         thread.attach(&thread.main, &MAIN);
+        #[cfg(windows)]
+        thread.waits_from.set(0);
         os::tls::set(thread);
         os::call_at_thread_exit(thread);
         stats::THREADS.add(1);
@@ -281,23 +286,37 @@ mod fork {
             .chain(heap::all().map(|it| &it.orphans.lock))
             .chain(orphans::OF_MAIN_HEAP.iter().map(|it| &it.lock))
             .chain([&profile::LOCK, &arena::GROW_LOCK, &arena::PURGE_LOCK])
+            .chain([&arena::MAP_LOCK])
             .chain([&map::LOCK, &bitmap::LOCK, &meta::LOCK])
     }
+
+    /// Only whoever has the allocator's locks uses this.
+    #[cfg(target_env = "gnu")]
+    static HAS_STREAM_LIST: AtomicBool = AtomicBool::new(false);
 
     pub(super) extern "C" fn prepare() {
         // Another library's handler may allocate next, and only a thread with a record can enter its own locks.
         _ = Thread::current();
         // `fork` takes it next, and whoever has it may be waiting for a stream whose holder allocates.
+        // Otherwise it stays free, since a later handler may wait for a thread that opens a stream.
         #[cfg(target_env = "gnu")]
-        os::_IO_list_lock();
+        let has_stream_list = os::does_c_library_allocate_here();
+        #[cfg(target_env = "gnu")]
+        if has_stream_list {
+            os::_IO_list_lock();
+        }
         OUTER.into_iter().for_each(Lock::hold);
         inner().for_each(Lock::hold);
+        #[cfg(target_env = "gnu")]
+        HAS_STREAM_LIST.set(has_stream_list);
     }
 
     pub(super) extern "C" fn parent() {
-        inner().chain(OUTER).for_each(Lock::unlock);
         #[cfg(target_env = "gnu")]
-        os::_IO_list_unlock();
+        if HAS_STREAM_LIST.get() {
+            os::_IO_list_unlock();
+        }
+        inner().chain(OUTER).for_each(Lock::unlock);
     }
 
     pub(super) extern "C" fn child() {
@@ -305,7 +324,9 @@ mod fork {
         inner().chain(OUTER).for_each(Lock::unlock);
         // Not an unlock: glibc has reset it already if there were other threads.
         #[cfg(target_env = "gnu")]
-        os::_IO_list_resetlock();
+        if HAS_STREAM_LIST.get() {
+            os::_IO_list_resetlock();
+        }
     }
 }
 

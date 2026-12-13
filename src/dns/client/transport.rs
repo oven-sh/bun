@@ -996,8 +996,8 @@ impl<S: System, R> Client<S, R> {
         let Some(Entry::Occupied(entry)) = entry else {
             return false;
         };
-        let is_final = connection.transport == Transport::Tcp;
-        let Some(received) = Message::receive(bytes, &entry.get().question, is_final) else {
+        let transport = connection.transport;
+        let Some(received) = Message::receive(bytes, &entry.get().question, transport) else {
             return false;
         };
         let (id, it) = entry.remove_entry();
@@ -1010,25 +1010,28 @@ impl<S: System, R> Client<S, R> {
             ..
         } = it;
         let took = self.now.saturating_sub(sent);
-        if is_final {
-            connection.cleared_up_to = self.connections.last_try;
-            if connection.is_retired {
-                self.go_back_to(connection);
+        match transport {
+            Transport::Tcp => {
+                connection.cleared_up_to = self.connections.last_try;
+                if connection.is_retired {
+                    self.go_back_to(connection);
+                }
             }
-        } else {
-            // Not worth the memory if each socket closes after one reply.
-            if !connection.tries.is_empty() || self.connections.recent_ids.count > 0 {
-                self.connections.recent_ids.insert(id);
+            Transport::Udp => {
+                // Not worth the memory if each socket closes after one reply.
+                if !connection.tries.is_empty() || self.connections.recent_ids.count > 0 {
+                    self.connections.recent_ids.insert(id);
+                }
+                connection.room = S::DATAGRAMS_HELD.min(connection.room + 1);
+                connection.quiet_since = connection.quiet_since.max(self.now);
             }
-            connection.room = S::DATAGRAMS_HELD.min(connection.room + 1);
-            connection.quiet_since = connection.quiet_since.max(self.now);
         }
         connection.is_second_chance &= matches!(received, Received::Malformed);
         connection.unsent.remove(&deadline.1);
         self.connections.deadlines.remove(&deadline);
         let is_refusal = matches!(&received, Received::Reply(it) if it.is_refusal());
         connection.refusals_in_a_row = (connection.refusals_in_a_row + 1) * usize::from(is_refusal);
-        let may_be_overloaded = is_refusal && is_in_crowd && !is_final && {
+        let may_be_overloaded = is_refusal && is_in_crowd && transport == Transport::Udp && {
             let server = self.servers.get(connection.server);
             server.is_some_and(|it| it.refuses_until <= self.now)
         };

@@ -7,7 +7,14 @@ use core::ffi::c_void;
 #[cfg(all(any(target_os = "linux", target_os = "android"), not(bun_asan)))]
 mod c_library;
 
-#[cfg(not(bun_asan))]
+#[cfg(all(bun_hardened_malloc, not(bun_asan)))]
+mod sorted;
+
+#[cfg(all(bun_hardened_malloc, not(bun_asan)))]
+#[global_allocator]
+static ALLOC: sorted::Sorted = sorted::Sorted;
+
+#[cfg(not(any(bun_hardened_malloc, bun_asan)))]
 #[global_allocator]
 static ALLOC: bun_malloc::Global = bun_malloc::Global;
 
@@ -42,7 +49,11 @@ fn or_crash(block: *mut c_void) -> *mut c_void {
 
 #[inline(never)]
 fn new_slowly(size: usize) -> *mut c_void {
-    or_crash(bun_malloc::inlined::malloc(size))
+    #[cfg(windows)]
+    let block = bun_malloc::patient::mi_malloc(size);
+    #[cfg(not(windows))]
+    let block = bun_malloc::inlined::malloc(size);
+    or_crash(block)
 }
 
 #[unsafe(no_mangle)]
@@ -58,7 +69,7 @@ pub extern "C" fn mi_new_nothrow(size: usize) -> *mut c_void {
 
 #[unsafe(no_mangle)]
 extern "C" fn mi_new_aligned(size: usize, align: usize) -> *mut c_void {
-    or_crash(bun_malloc::mi_malloc_aligned(size, align))
+    or_crash(bun_malloc::patient::mi_malloc_aligned(size, align))
 }
 
 #[unsafe(no_mangle)]

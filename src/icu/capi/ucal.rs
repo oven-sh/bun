@@ -10,8 +10,11 @@ use crate::common::uloc::ulocimp_set_keyword_value;
 use crate::common::utypes::*;
 use crate::i18n::calendar::{Calendar, CalendarType, Field, SharedCalendar};
 use crate::i18n::gregoimp::UDate;
-use crate::i18n::timezone::{LocalOptions, TZEnumeration, TimeZone, host_time_zone_id};
+use crate::i18n::timezone::{
+    LocalOption, LocalOptions, TZEnumeration, TimeZone, host_time_zone_id,
+};
 use crate::i18n::tzfmt;
+use crate::i18n::tzrule::TimeType;
 use crate::i18n::unicode::ucal::*;
 use bun_icu_macros::capi;
 use std::ffi::c_char;
@@ -240,9 +243,9 @@ fn ucal_getTimeZoneOffsetFromLocal(
     dst_offset: Out<i32>,
     status: ErrorCode,
 ) {
-    let is_latter = |option| match option {
-        UCAL_TZ_LOCAL_FORMER => Ok(false),
-        UCAL_TZ_LOCAL_LATTER => Ok(true),
+    let to_option = |option| match option {
+        UCAL_TZ_LOCAL_FORMER => Ok(LocalOption::Former),
+        UCAL_TZ_LOCAL_LATTER => Ok(LocalOption::Latter),
         _ => Err(U_UNSUPPORTED_ERROR),
     };
     status.run((), |_| {
@@ -251,8 +254,8 @@ fn ucal_getTimeZoneOffsetFromLocal(
             return Err(U_ILLEGAL_ARGUMENT_ERROR);
         }
         let options = LocalOptions {
-            skipped_is_latter: is_latter(non_existing_time_opt)?,
-            repeated_is_latter: is_latter(duplicated_time_opt)?,
+            skipped: to_option(non_existing_time_opt)?,
+            repeated: to_option(duplicated_time_opt)?,
         };
         let offsets = cal
             .time_zone()?
@@ -343,13 +346,13 @@ fn ucal_getTimeZoneDisplayName(
     status: ErrorCode,
 ) -> i32 {
     status.run(-1, |status| {
-        let is_daylight = match display_type {
-            UCAL_STANDARD => false,
-            UCAL_DST => true,
+        let time_type = match display_type {
+            UCAL_STANDARD => TimeType::Standard,
+            UCAL_DST => TimeType::Daylight,
             _ => return Err(U_UNSUPPORTED_ERROR),
         };
         let locale = Locale::from_name(locale_id(locale)?);
-        let name = tzfmt::display_name(cal.non_null()?.time_zone()?, is_daylight, &locale);
+        let name = tzfmt::display_name(cal.non_null()?.time_zone()?, time_type, &locale);
         Ok(result.extract_to(&name, status))
     })
 }

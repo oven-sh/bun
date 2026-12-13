@@ -107,7 +107,7 @@ impl Host for Tester<'_> {
                     );
                     linted.messages
                 }
-                Some(framework) if config.language.is_oxlint => {
+                Some(framework) if config.language.is_oxlint() => {
                     let linted = context.verify_scripts(framework, case.path, case.code, &config);
                     linted.messages
                 }
@@ -197,6 +197,7 @@ fn configuration_case(registry: &Registry, case: &Json) -> Json {
                 plugins_from: None,
                 cascade: 1,
                 named: &[],
+                eslint_major: 8,
             },
             &mut [LegacyFile {
                 path: paths::join(base_path, b".eslintrc.json"),

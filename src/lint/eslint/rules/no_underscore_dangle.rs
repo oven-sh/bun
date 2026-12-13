@@ -71,10 +71,10 @@ impl NoUnderscoreDangle {
         if let Some(func) = statement.as_fn()
             && let Some(name) = func.name()
             && self.is_unexpected(name.bytes())
-            && (func.has_body() || cx.language().is_oxlint)
+            && (func.has_body() || cx.language().is_oxlint())
         {
             // Here and below, oxlint points at the name.
-            let location = if cx.language().is_oxlint {
+            let location = if cx.language().is_oxlint() {
                 name.span()
             } else {
                 statement.span_without_export()
@@ -91,7 +91,7 @@ impl NoUnderscoreDangle {
             && !param.is_parameter_property()
             && param.func().is_some_and(ast_utils::is_function_with_body)
         {
-            let location = if cx.language().is_oxlint {
+            let location = if cx.language().is_oxlint() {
                 param.pat().span()
             } else {
                 param.span_without_modifiers()
@@ -112,7 +112,7 @@ impl NoUnderscoreDangle {
                 && is_declarator()
                 && !(is_using && self.allow_in_using_declarations)
             {
-                let location = if cx.language().is_oxlint {
+                let location = if cx.language().is_oxlint() {
                     pat.span()
                 } else {
                     declaration.span()
@@ -143,7 +143,7 @@ impl NoUnderscoreDangle {
                 _ => false,
             };
             if !is_allowed_here && !self.is_allowed(name.bytes()) {
-                let location = if cx.language().is_oxlint {
+                let location = if cx.language().is_oxlint() {
                     binding.span()
                 } else {
                     declaration.span()
@@ -171,9 +171,9 @@ impl NoUnderscoreDangle {
             return;
         }
         let location = match e.member_name() {
-            Some(name) if cx.language().is_oxlint => name.span(),
+            Some(name) if cx.language().is_oxlint() => name.span(),
             // oxlint doesn't report `a[_b]`.
-            None if cx.language().is_oxlint => return,
+            None if cx.language().is_oxlint() => return,
             _ => e.span(),
         };
         cx.report(location, UNEXPECTED_UNDERSCORE)
@@ -219,11 +219,11 @@ impl NoUnderscoreDangle {
         };
         if self.is_unexpected(strings::without_prefix(name.bytes(), b"#")) {
             // oxlint prints the name without the `#`.
-            match cx.language().is_oxlint {
-                true => cx
+            match cx.language().tool() {
+                Tool::Oxlint => cx
                     .report(key.inner_span(cx.file()), UNEXPECTED_UNDERSCORE)
                     .data("identifier", strings::without_prefix(name.bytes(), b"#")),
-                false => cx
+                Tool::Eslint => cx
                     .report(at, UNEXPECTED_UNDERSCORE)
                     .data("identifier", name),
             };
@@ -295,7 +295,7 @@ impl Rule for NoUnderscoreDangle {
             .stmts(&[StmtTag::Fn])
             .var_decls()
             .exprs(&[ExprTag::Dot]);
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             on = on.exprs(&[ExprTag::Index]);
         }
         if !file.is_javascript() {

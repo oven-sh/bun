@@ -18,7 +18,7 @@ use crate::common::utf16::from_latin1;
 use crate::common::utypes::*;
 use crate::i18n::gregoimp::{U_MILLIS_PER_SECOND, UDate, grego};
 use crate::i18n::olsontz::OlsonTimeZone;
-use crate::i18n::tzrule::{TimeZoneRule, TimeZoneTransition};
+use crate::i18n::tzrule::{TimeType, TimeZoneRule, TimeZoneTransition};
 use crate::i18n::zonemeta;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -65,26 +65,26 @@ impl std::ops::Deref for ZoneId {
     }
 }
 
-/// Whether a wall time that a transition skips or repeats gets the offsets after the transition.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum LocalOption {
+    /// The offsets before the transition.
+    Former,
+    /// The offsets after the transition.
+    Latter,
+}
+
+/// The offsets that a wall time gets if a transition skips or repeats it.
 #[derive(Clone, Copy)]
 pub(crate) struct LocalOptions {
-    pub(crate) skipped_is_latter: bool,
-    pub(crate) repeated_is_latter: bool,
+    pub(crate) skipped: LocalOption,
+    pub(crate) repeated: LocalOption,
 }
 
 impl LocalOptions {
     pub(crate) const DEFAULT: Self = Self {
-        skipped_is_latter: false,
-        repeated_is_latter: true,
+        skipped: LocalOption::Former,
+        repeated: LocalOption::Latter,
     };
-
-    pub(crate) fn picks_latter(self, is_skipped: bool) -> bool {
-        if is_skipped {
-            self.skipped_is_latter
-        } else {
-            self.repeated_is_latter
-        }
-    }
 }
 
 pub(crate) enum TimeZone {
@@ -121,13 +121,13 @@ impl TimeZone {
     }
 
     /// Returns the offset of standard time, or of daylight time if the zone observes it in the current year.
-    pub(crate) fn current_offset(&self, is_daylight: bool) -> i32 {
-        match self {
-            Fixed { raw_offset, .. } => *raw_offset,
-            Olson(zone) if is_daylight => zone
+    pub(crate) fn current_offset(&self, time_type: TimeType) -> i32 {
+        match (self, time_type) {
+            (Fixed { raw_offset, .. }, _) => *raw_offset,
+            (Olson(zone), TimeType::Standard) => zone.get_raw_offset(),
+            (Olson(zone), TimeType::Daylight) => zone
                 .get_raw_offset()
                 .wrapping_add(zone.current_dst_savings()),
-            Olson(zone) => zone.get_raw_offset(),
         }
     }
 

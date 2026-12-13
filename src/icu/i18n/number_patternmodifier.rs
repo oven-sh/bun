@@ -11,7 +11,7 @@ use crate::i18n::number_affixutils::{AffixToken, tokens};
 use crate::i18n::number_decimalquantity::{DecimalQuantity, Signum};
 use crate::i18n::number_fluent::{SignDisplay, UnitWidth};
 use crate::i18n::number_modifiers::{
-    AdoptingSignumModifierStore, ConstantMultiFieldModifier, MiddleModifier,
+    AdoptingSignumModifierStore, Affix, ConstantMultiFieldModifier, MiddleModifier,
 };
 use crate::i18n::number_patternstring::{ParsedPatternInfo, PatternSignType};
 use crate::i18n::number_rounding::RoundingImpl;
@@ -144,16 +144,19 @@ impl PatternModifier {
         plural: PluralForm,
     ) -> Result<(), UErrorCode> {
         modifier.overwrite = !pattern.has_body;
-        let (sign_type, mut affix) = (self.sign_type(signum), Vec::new());
-        for (is_prefix, output) in [(true, &mut modifier.prefix), (false, &mut modifier.suffix)] {
+        let (sign_type, mut text) = (self.sign_type(signum), Vec::new());
+        for (affix, output) in [
+            (Affix::Prefix, &mut modifier.prefix),
+            (Affix::Suffix, &mut modifier.suffix),
+        ] {
             pattern.write_affix(
-                is_prefix,
+                affix,
                 sign_type,
                 self.approximately,
                 self.per_mille_replaces_percent,
-                &mut affix,
+                &mut text,
             );
-            self.unescape(&affix, output, field, plural);
+            self.unescape(&text, output, field, plural);
             output.outcome()?;
         }
         if pattern.has_currency_sign {

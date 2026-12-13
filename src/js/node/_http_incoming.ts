@@ -658,7 +658,7 @@ function matchKnownFields(field, lowercased?) {
 // winner and drop the second. Extended header fields (those beginning with
 // 'x-') are always joined.
 //
-// Bun__NodeHTTP__buildHeadersObject (NodeHTTP.cpp) builds what this makes of a
+// CapturedHeaders::to_object (node_http_headers.rs) builds what this makes of a
 // request that names no header twice. A change to what one occurrence of a
 // field becomes has to be made there as well.
 IncomingMessage.prototype._addHeaderLine = _addHeaderLine;

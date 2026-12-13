@@ -15,7 +15,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let fall_through = CleanupExit {
                 exit: Exit::FallThrough,
                 block,
-                returned: None,
             };
             cleanup.exits.insert(0, fall_through);
         }
@@ -24,12 +23,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         (cleanup, after)
     }
 
-    fn continue_exit(&mut self, exit: CleanupExit, returned: Option<ValueId>, after: BlockId) {
-        match exit.exit {
+    fn continue_exit(&mut self, exit: Exit, after: BlockId) {
+        match exit {
             Exit::FallThrough => self.jump(after),
-            Exit::Break(_) | Exit::Continue(_) | Exit::Return => {
-                self.emit_exit(exit.exit, returned);
-            }
+            Exit::Break(_) | Exit::Continue(_) | Exit::Return(_) => self.emit_exit(exit),
         }
     }
 
@@ -42,7 +39,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         for exit in &cleanup.exits {
             self.continue_in(exit.block);
             emit(self, CleanupPath::Normal);
-            self.continue_exit(*exit, exit.returned, after);
+            self.continue_exit(exit.exit, after);
         }
         self.continue_in(cleanup.handler.block());
         match landing {
@@ -71,12 +68,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let shared = self.create_block();
         let builder = &mut self.builder;
         let selector = (!exits.is_empty()).then(|| builder.add_parameter(shared, None));
-        let has_return_path = exits.iter().any(|path| path.exit == Exit::Return);
+        let has_return_path = exits.iter().any(|path| path.exit.returned().is_some());
         let shared_returned = has_return_path.then(|| builder.add_parameter(shared, None));
         let shared_thrown = builder.add_parameter(shared, None);
 
         let landing = (cleanup.handler.block(), None);
-        let entries = exits.iter().map(|exit| (exit.block, exit.returned));
+        let entries = exits.iter().map(|exit| (exit.block, exit.exit.returned()));
         for (path, (block, returned)) in entries.chain([landing]).enumerate() {
             self.continue_in(block);
             let builder = &mut self.builder;
@@ -112,9 +109,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         for (exit, continuation) in exits.iter().zip(exit_paths) {
             self.continue_in(*continuation);
-            let returned = exit.returned.and(shared_returned);
+            let returned = exit.exit.returned().and(shared_returned);
             let returned = returned.map(|returned| self.convert_to_result(returned));
-            self.continue_exit(*exit, returned, after);
+            self.continue_exit(returned.map_or(exit.exit, Exit::Return), after);
         }
         self.continue_in(landing_path);
         self.emit_throw(shared_thrown);

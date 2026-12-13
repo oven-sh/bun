@@ -56,6 +56,12 @@ pub(crate) struct NumberWriter {
     pub(crate) symbols: Arc<DecimalFormatSymbols>,
 }
 
+enum NotationHandler {
+    Simple,
+    Scientific(ScientificHandler),
+    Compact(Box<CompactHandler>),
+}
+
 pub(crate) struct NumberFormatterImpl {
     pub(crate) writer: NumberWriter,
     /// The numbering system whose patterns apply.
@@ -63,9 +69,8 @@ pub(crate) struct NumberFormatterImpl {
     scale: i32,
     rounder: RoundingImpl,
     min_integer_digits: i32,
-    scientific: Option<ScientificHandler>,
+    notation: NotationHandler,
     long_names: Option<Box<LongNameHandler>>,
-    compact: Option<Box<CompactHandler>>,
     pattern: ParsedPatternInfo,
     pattern_modifier: PatternModifier,
     /// `None` for `BuildMode::OneShot`.
@@ -112,7 +117,7 @@ impl NumberFormatterImpl {
     pub(crate) fn new(macros: &MacroProps, mode: BuildMode) -> Result<Self, UErrorCode> {
         let (locale, unit, unit_width) = (&macros.locale, &macros.unit, macros.unit_width);
         let is_full_name = unit_width == UnitWidth::FullName;
-        let is_compact = matches!(macros.notation, Notation::Compact { .. });
+        let is_compact = matches!(macros.notation, Notation::Compact(_));
         let is_permille = unit.is_permille();
         let uses_percent_pattern =
             (is_permille || unit.is_percent()) && !is_full_name && !is_compact;
@@ -185,21 +190,20 @@ impl NumberFormatterImpl {
             long_names = Some(try_box_result(&mut handler)?);
         }
 
-        let (mut scientific, mut compact) = (None, None);
-        match macros.notation {
-            Notation::Simple => {}
-            Notation::Scientific(handler) => scientific = Some(handler),
-            Notation::Compact { is_long } => {
+        let notation = match macros.notation {
+            Notation::Simple => NotationHandler::Simple,
+            Notation::Scientific(handler) => NotationHandler::Scientific(handler),
+            Notation::Compact(style) => {
                 let rules = PluralRules::cardinal(locale)?;
                 let mut handler =
-                    CompactHandler::new(locale, &ns_name, is_long, has_currency_symbol, rules);
+                    CompactHandler::new(locale, &ns_name, style, has_currency_symbol, rules);
                 let mut handler: Box<CompactHandler> = try_box_result(&mut handler)?;
                 if mode != BuildMode::OneShot {
                     handler.precompute_all_modifiers(&pattern_modifier)?;
                 }
-                compact = Some(handler);
+                NotationHandler::Compact(handler)
             }
-        }
+        };
 
         Ok(Self {
             writer: NumberWriter {
@@ -213,9 +217,8 @@ impl NumberFormatterImpl {
             scale: macros.scale,
             rounder,
             min_integer_digits: macros.min_integer_digits,
-            scientific,
+            notation,
             long_names,
-            compact,
             pattern,
             pattern_modifier,
             immutable,
@@ -278,7 +281,7 @@ impl NumberFormatterImpl {
     ) -> Result<Modifiers<'_>, UErrorCode> {
         let (mut rounder, mut inner, mut middle, mut outer) = (self.rounder, None, None, None);
         quantity.adjust_magnitude(self.scale);
-        if let Some(scientific) = &self.scientific {
+        if let NotationHandler::Scientific(scientific) = &self.notation {
             inner = scientific.process_quantity(quantity, &mut rounder, &self.writer.symbols)?;
         }
         // The name of the unit is selected before compact notation scales the number.
@@ -287,7 +290,7 @@ impl NumberFormatterImpl {
         } else if let Some(mixed) = mixed {
             mixed.select_names(quantity, &rounder)?;
         }
-        if let Some(compact) = &self.compact {
+        if let NotationHandler::Compact(compact) = &self.notation {
             middle = compact.process_quantity(quantity, &mut rounder, &self.pattern_modifier)?;
         }
         rounder.apply(quantity)?;

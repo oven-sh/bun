@@ -26,10 +26,12 @@ use crate::linker_context::generate_compile_result_for_css_chunk::{
 use crate::linker_context::generate_compile_result_for_html_chunk::generate_compile_result_for_html_chunk;
 use crate::linker_context::generate_compile_result_for_js_chunk::generate_compile_result_for_js_chunk;
 use crate::linker_context::output_file_list_builder::OutputFileList as OutputFileListBuilder;
+use crate::linker_context::post_process_js_chunk::exports_of_bundle;
 use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
 
+use crate::bytecode_order::Goal;
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
 // `Chunk.final_rel_path` is an owned `Box<[u8]>`; assignments
@@ -1216,6 +1218,15 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         }
     }
 
+    if c.options.is_library {
+        let files = chunks.iter().zip(&mut output_files.output_files);
+        for (chunk, file) in
+            files.filter(|it| it.0.is_entry_point() && it.0.content.is_javascript())
+        {
+            file.exports = exports_of_bundle(c, chunk.entry_point.source_index());
+        }
+    }
+
     // Only `StandaloneModuleGraph::to_bytes` reads these.
     if is_compile {
         let (order, startup_count) = chunk_load_order(
@@ -1246,7 +1257,11 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         linked_bytecode_chunks.sort_by_number(|&(chunk_index, _, _)| {
             output_files.output_files[chunk_index].load_order
         });
-        let is_esm = c.options.output_format == options::Format::Esm;
+        let goal = if c.options.output_format == options::Format::Esm {
+            Goal::Module
+        } else {
+            Goal::Script
+        };
         // What `IntermediateOutput::code` wrote where a text imports a chunk.
         let mut chunk_paths: Vec<Vec<u8>> = chunks
             .iter()
@@ -1262,7 +1277,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             .iter()
             .map(|&(chunk_index, _, _)| crate::bytecode_order::Named::Chunk {
                 text: output_files.output_files[chunk_index].value.as_slice(),
-                is_esm,
+                goal,
                 chunk_paths: &chunk_paths,
             })
             .collect();

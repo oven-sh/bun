@@ -7,10 +7,9 @@
 
 pub use crate::w;
 
+pub(crate) mod code_units;
 #[path = "escapeRegExp.rs"]
 pub mod escape_reg_exp;
-#[path = "HashedString.rs"]
-pub mod hashed_string;
 #[path = "StringBuilder.rs"]
 pub mod string_builder;
 #[path = "StringJoiner.rs"]
@@ -1347,7 +1346,7 @@ impl<'a> EncodedSlice<'a> {
     }
 
     /// Exact UTF-8 byte length needed to encode this string.
-    pub(crate) fn utf8_byte_length(self) -> usize {
+    pub fn utf8_byte_length(self) -> usize {
         if self.is_utf8() {
             return self.len;
         }
@@ -1478,7 +1477,7 @@ impl<'a> EncodedSlice<'a> {
     }
     /// Clamp `len`, preserving the pointer (and its tag bits) verbatim.
     #[inline]
-    pub(crate) fn trunc(self, len: usize) -> Self {
+    pub fn trunc(self, len: usize) -> Self {
         Self::from_tagged_ptr(self.tagged_ptr(), self.len.min(len))
     }
     /// Borrowed-or-owned UTF-8: borrows when UTF-8-tagged or all-ASCII 8-bit,
@@ -1679,7 +1678,6 @@ pub use crate::{WStr, ZStr};
 
 pub use crate::StringPointer;
 
-pub use hashed_string::HashedString;
 pub use mutable_string::MutableString;
 pub use string_builder::StringBuilder;
 
@@ -2100,18 +2098,27 @@ pub mod printer {
 
     const MALFORMED: i32 = -1;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum StringSyntax {
+        Json,
+        Js { quote_char: u8 },
+    }
+
     /// Same algorithm as `bun_js_printer::write_pre_quoted_string`, except malformed UTF-8 becomes U+FFFD.
-    /// PERF: (quote_char, ascii_only, json, encoding) are runtime params —
+    /// PERF: (syntax, ascii_only, encoding) are runtime params —
     /// profile if it shows up on a hot path.
     pub fn write_pre_quoted_string<W: PrinterWriter + ?Sized>(
         text_in: &[u8],
         writer: &mut W,
-        quote_char: u8,
+        syntax: StringSyntax,
         ascii_only: bool,
-        json: bool,
         encoding: StrEncoding,
     ) -> crate::CrateResult<()> {
-        debug_assert!(!json || quote_char == b'"');
+        let json = syntax == StringSyntax::Json;
+        let quote_char = match syntax {
+            StringSyntax::Json => b'"',
+            StringSyntax::Js { quote_char } => quote_char,
+        };
         // utf16 view over the same bytes (only used when encoding == Utf16).
         // Callers pass 2-byte-aligned even-length input for Utf16; `cast_slice`
         // panics (rather than UB) if that contract is violated.
@@ -2335,7 +2342,13 @@ pub mod printer {
     ) -> crate::CrateResult<()> {
         // PERF: consider pre-growing via an estimated UTF-8 length — profile if it shows up on a hot path.
         bytes.append_char(b'"')?;
-        write_pre_quoted_string(text, bytes, b'"', ascii_only, true, StrEncoding::Utf8)?;
+        write_pre_quoted_string(
+            text,
+            bytes,
+            StringSyntax::Json,
+            ascii_only,
+            StrEncoding::Utf8,
+        )?;
         bytes.append_char(b'"').expect("unreachable");
         Ok(())
     }

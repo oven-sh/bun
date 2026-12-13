@@ -73,14 +73,29 @@ pub(crate) enum WriterTag {
 // Flags / Writer queue entry
 // ──────────────────────────────────────────────────────────────────────────
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Polling {
+    #[default]
+    Off,
+    /// Anything pollable that is not known to be a socket.
+    Fifo,
+    #[cfg(not(windows))]
+    Socket,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Flags {
-    pub(crate) pollable: bool,
+    pub(crate) polling: Polling,
     #[cfg(not(windows))]
     pub(crate) nonblock: bool,
-    #[cfg(not(windows))]
-    pub(crate) is_socket: bool,
     pub(crate) broken_pipe: bool,
+}
+
+impl Flags {
+    #[inline]
+    fn is_pollable(self) -> bool {
+        self.polling != Polling::Off
+    }
 }
 
 /// One queued chunk: which child enqueued it, how many bytes (in `buf`), how
@@ -152,12 +167,11 @@ pub(crate) struct IOWriter {
 }
 
 impl IOWriter {
-    /// Read-only accessor for the `is_socket` flag (used by
-    /// `ShellSubprocess::spawn` to decide `no_sigpipe`).
+    /// Used by `ShellSubprocess::spawn` to decide `no_sigpipe`.
     #[inline]
     #[cfg(not(windows))]
     pub(crate) fn is_socket(&self) -> bool {
-        self.flags.get().is_socket
+        self.flags.get().polling == Polling::Socket
     }
 
     /// `interp` must outlive this writer (it owns the IO struct that holds this `Rc`).
@@ -234,7 +248,7 @@ impl IOWriter {
     // ── start ────────────────────────────────────────────────────────────
 
     fn __start(self: &Rc<Self>) -> sys::Result<()> {
-        let (fd, pollable) = (self.fd(), self.flags.get().pollable);
+        let (fd, pollable) = (self.fd(), self.flags.get().is_pollable());
         crate::shell_log!("IOWriter(fd={}) __start()", fd);
         let file = MaybeOwnedFile::Borrowed(fd);
         let started = self
@@ -277,9 +291,9 @@ impl IOWriter {
             }
             // On macOS `sendto` with MSG_DONTWAIT can still block, unless the fd is O_NONBLOCK.
             let sendto_msg_nowait_blocks = cfg!(target_os = "macos");
-            if flags.is_socket && (!sendto_msg_nowait_blocks || flags.nonblock) {
+            if flags.polling == Polling::Socket && (!sendto_msg_nowait_blocks || flags.nonblock) {
                 self.writer.set_poll_flag(FilePollFlag::Socket);
-            } else if flags.pollable {
+            } else if flags.is_pollable() {
                 self.writer.set_poll_flag(FilePollFlag::Fifo);
             }
         }
@@ -293,7 +307,7 @@ impl IOWriter {
     /// error completion has to bounce off it (`on_sync_error`) instead of
     /// re-entering `Yield::run` (see `DbgDepthGuard`).
     fn write(self: &Rc<Self>) -> WriteOutcome {
-        debug_assert!(self.flags.get().pollable);
+        debug_assert!(self.flags.get().is_pollable());
 
         if !self.started.get() {
             crate::shell_log!("IOWriter(fd={}) starting", self.fd());
@@ -308,7 +322,7 @@ impl IOWriter {
                 // no poll means it's a file which does not
                 // support polling for writeability and we should just write to it
                 if !self.writer.has_poll() {
-                    debug_assert!(!self.flags.get().pollable);
+                    debug_assert!(!self.flags.get().is_pollable());
                     return WriteOutcome::IsActuallyFile;
                 }
                 return WriteOutcome::Suspended;
@@ -340,7 +354,7 @@ impl IOWriter {
             }
             let (file, pollable) = (
                 MaybeOwnedFile::Borrowed(self.fd()),
-                self.flags.get().pollable,
+                self.flags.get().is_pollable(),
             );
             if let Err(e) =
                 self.writer
@@ -477,7 +491,7 @@ impl IOWriter {
     /// `child` is the writer being enqueued (see `on_sync_error`).
     fn do_file_write(self: &Rc<Self>, child: ChildPtr) -> Yield {
         let mut s = self.queue.borrow_mut();
-        debug_assert!(!self.flags.get().pollable);
+        debug_assert!(!self.flags.get().is_pollable());
         debug_assert!(s.writer_idx < s.writers.len());
 
         scopeguard::defer! { self.set_writing(false); }
@@ -505,7 +519,10 @@ impl IOWriter {
                 self.record_write_progress(&mut s, idx, amt);
                 drop(s);
                 self.flags.update(|f| Flags {
-                    pollable: true,
+                    polling: match f.polling {
+                        Polling::Off | Polling::Fifo => Polling::Fifo,
+                        Polling::Socket => Polling::Socket,
+                    },
                     nonblock: true,
                     ..f
                 });
@@ -559,7 +576,7 @@ impl IOWriter {
     ) {
         self.set_writing(false);
         let mut s = self.queue.borrow_mut();
-        debug_assert!(self.flags.get().pollable);
+        debug_assert!(self.flags.get().is_pollable());
 
         if s.writer_idx >= s.writers.len() {
             return;
@@ -729,7 +746,7 @@ impl IOWriter {
     fn enqueue_internal(self: &Rc<Self>, child: ChildPtr) -> Yield {
         debug_assert!(!self.flags.get().broken_pipe);
         debug_assert!(self.err.is_none());
-        if !self.flags.get().pollable {
+        if !self.flags.get().is_pollable() {
             return self.enqueue_file(child);
         }
         let outcome = self.write();

@@ -15,6 +15,7 @@ use crate::common::utypes::{U_INTERNAL_PROGRAM_ERROR, UErrorCode};
 use crate::i18n::gregoimp::UDate;
 use crate::i18n::locale_cache::LocaleCache;
 use crate::i18n::timezone::{ZID_KEY_MAX, invariant_c_string, preloaded_zone_id, zone_key};
+use crate::i18n::tzrule::TimeType;
 use crate::i18n::zonemeta;
 use std::sync::Arc;
 
@@ -27,6 +28,31 @@ pub(crate) enum NameType {
     ShortGeneric,
     ShortStandard,
     ShortDaylight,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub(crate) enum NameLength {
+    Short,
+    Long,
+}
+
+impl NameType {
+    pub(crate) fn generic(length: NameLength) -> Self {
+        match length {
+            NameLength::Short => Self::ShortGeneric,
+            NameLength::Long => Self::LongGeneric,
+        }
+    }
+
+    pub(crate) fn specific(length: NameLength, time_type: TimeType) -> Self {
+        match (length, time_type) {
+            (NameLength::Short, TimeType::Standard) => Self::ShortStandard,
+            (NameLength::Short, TimeType::Daylight) => Self::ShortDaylight,
+            (NameLength::Long, TimeType::Standard) => Self::LongStandard,
+            (NameLength::Long, TimeType::Daylight) => Self::LongDaylight,
+        }
+    }
 }
 
 /// In the order of `NameType`.

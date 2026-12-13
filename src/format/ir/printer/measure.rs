@@ -85,34 +85,33 @@ impl FitsEndPredicate for AllPredicate {
 }
 
 /// Measures from a [`Tag::StartEntry`] to its [`Tag::EndEntry`].
-#[derive(Default)]
-struct SingleEntryPredicate {
-    depth: usize,
-    is_done: bool,
+enum SingleEntryPredicate {
+    Entry { depth: usize },
+    Done,
 }
 
 impl FitsEndPredicate for SingleEntryPredicate {
     fn is_end(&mut self, element: &FormatElement) -> PrintResult<bool> {
-        if self.is_done {
+        let SingleEntryPredicate::Entry { depth } = self else {
             return Ok(true);
-        }
+        };
         match element {
-            FormatElement::Tag(Tag::StartEntry) => self.depth += 1,
+            FormatElement::Tag(Tag::StartEntry) => *depth += 1,
             FormatElement::Tag(Tag::EndEntry) => {
-                self.depth = self
-                    .depth
-                    .checked_sub(1)
-                    .ok_or(PrintError::InvalidDocument)?;
-                self.is_done = self.depth == 0;
+                *depth = depth.checked_sub(1).ok_or(PrintError::InvalidDocument)?;
+                if *depth == 0 {
+                    *self = SingleEntryPredicate::Done;
+                    return Ok(true);
+                }
             }
             FormatElement::Interned(_)
             | FormatElement::Skip(_)
             | FormatElement::Nop
             | FormatElement::Cursor(_) => {}
-            _ if self.depth == 0 => return Err(PrintError::InvalidDocument),
+            _ if *depth == 0 => return Err(PrintError::InvalidDocument),
             _ => {}
         }
-        Ok(self.is_done)
+        Ok(false)
     }
 }
 
@@ -198,9 +197,9 @@ impl<'d> Printer<'d> {
             return Err(PrintError::InvalidDocument);
         }
         self.measure_push(measure, FrameKind::Fill, PrintMode::Flat);
-        let mut predicate = SingleEntryPredicate::default();
+        let mut predicate = SingleEntryPredicate::Entry { depth: 0 };
         let fits = self.fits(measure, &mut predicate)?;
-        if predicate.is_done {
+        if matches!(predicate, SingleEntryPredicate::Done) {
             self.measure_pop(measure, FrameKind::Fill)?;
         }
         Ok(fits)

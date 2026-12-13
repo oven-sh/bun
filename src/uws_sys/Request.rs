@@ -29,6 +29,12 @@ impl AnyRequest<'_> {
             Self::H3(r) => r.url(),
         }
     }
+    pub fn parameter(&self, index: u16) -> &[u8] {
+        match self {
+            Self::H1(r) => r.parameter(index),
+            Self::H3(r) => r.parameter(index),
+        }
+    }
     pub fn set_yield(&self, y: bool) {
         match self {
             Self::H1(r) => r.set_yield(y),

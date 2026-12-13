@@ -246,7 +246,7 @@ fn unclosed_syntax() {
 #[test]
 fn jsx() {
     let options = Options {
-        is_jsx: true,
+        language: Language::Tsx,
         ..typescript()
     };
     let text = "<a b=\"&amp;\">x &lt; y{\"s\"}</a>";

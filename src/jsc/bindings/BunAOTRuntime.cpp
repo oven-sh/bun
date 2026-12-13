@@ -34,6 +34,9 @@
 #if ENABLE(AOT) && OS(LINUX)
 #include <unistd.h>
 #endif
+#if OS(DARWIN)
+#include <mach/mach.h>
+#endif
 
 #if ENABLE(AOT)
 static_assert(sizeof(JSC::AOT::Wire::ImageVerdict) == sizeof(uint32_t));
@@ -120,6 +123,17 @@ void leaveCellCage()
 {
     heapInCage = nullptr;
 }
+
+#if OS(DARWIN)
+// All of the range at once: macOS also ignores MADV_FREE_REUSABLE in a mapping that was split.
+void setCellCageIsInherited(bool isInherited)
+{
+    if (!heapInCage || !JSC::MarkedBlockCage::isRequired())
+        return;
+    auto& cage = heapInCage->cage();
+    vm_inherit(mach_task_self(), cage.start(), cage.size(), isInherited ? VM_INHERIT_COPY : VM_INHERIT_NONE);
+}
+#endif
 
 void requireCellCage(JSC::VM& vm)
 {

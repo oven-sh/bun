@@ -71,6 +71,12 @@ pub(crate) struct Widths<T> {
     pub(crate) narrow: T,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum DtContextType {
+    Format,
+    Standalone,
+}
+
 #[derive(Default)]
 pub(crate) struct Contexts<T> {
     pub(crate) format: T,
@@ -78,11 +84,10 @@ pub(crate) struct Contexts<T> {
 }
 
 impl<T> Contexts<T> {
-    pub(crate) fn get(&self, is_standalone: bool) -> &T {
-        if is_standalone {
-            &self.standalone
-        } else {
-            &self.format
+    pub(crate) fn get(&self, context: DtContextType) -> &T {
+        match context {
+            DtContextType::Format => &self.format,
+            DtContextType::Standalone => &self.standalone,
         }
     }
 }

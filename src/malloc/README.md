@@ -56,7 +56,8 @@ since their last sweep. So a remote free in such a page always moves or posts it
 
 On Linux and Windows, purged memory reads as zeros without being resident, so `calloc` does not touch it. macOS keeps
 the contents until it needs the memory, so there a purge first clears what is resident. A huge zeroed block that is mostly not
-resident gets a mapping of its own there. On Linux only its pages that do not read as zeros are cleared.
+resident gets a mapping of its own there, unless such mappings turned out to be filled. On Linux its untouched end is
+discarded, and of the rest only the pages that do not read as zeros are cleared. On Windows it is committed anew from 16 MiB on.
 Mapping over part of an arena is no substitute: the old pages stay in their VM object, and
 `MADV_FREE_REUSABLE` silently does nothing for an object that two map entries share.
 
@@ -66,11 +67,32 @@ zeros. The records of heaps and threads are only kept for reuse.
 ## Running out of address space
 
 A block of 4 KiB or more that finds no slice goes in a gap between larger ones. An allocation that still fails is tried once
-more after a collection.
+more after a collection. Once no arena fits, the first block of 64 KiB to 16 MiB to fail does so 16 MiB early, for threads' stacks.
 
 4 MiB of the first arena are kept for slabs, and used when nothing else is left. JavaScript can catch the failure of a large
 buffer, and the garbage collector then needs small blocks that it cannot do without. They stay committed, so that a
 commit limit cannot refuse them. Another 4 MiB are kept for records, which are never put in an arena.
+
+## Domains
+
+With `--cfg=bun_hardened_malloc` (64-bit Linux), what is allocated for one purpose never gets an address that another purpose
+had. `domain.rs` has 12 domains, each with a window of 2 TiB. The main heap and ordinary heaps are domain 0.
+`mi_heap_new_in_domain` makes a heap of another one, and `mi_realloc` leaves a block in its domain.
+
+Whatever would take memory from somewhere else is off or stays in domain 0: spares, the 4 MiB of last resort, guarded
+samples, and mappings outside the arenas. An allocation that does not fit in its window fails. The windows end at 74 TiB, or
+64 TiB on arm64: a kernel with addresses of 39 or 42 bits does not have them.
+
+A domain's arenas are _sparse_. Nothing of them is mapped at first. `Arena::map` maps 256 KiB at a time, and a purge
+unmaps what is free, so that a limit on address space (`RLIMIT_AS`) counts only what is in use. The system then may put
+another mapping there: `MAP_FIXED_NOREPLACE` fails, and those slices are not used again. A quarter of
+`vm.max_map_count` is the most stretches that unmapping may leave.
+
+Under a limit the allocator stops before the system would, and leaves the rest to stacks and files. Who plans by what a
+limit leaves (the start of a Worker, the growth of the range of cells) asks `mi_domain_room`.
+
+`mi_heap_new_typed` makes a heap that also never gives an address to a block of another size. Its domain's arenas are
+divided into groups of 4 MiB, and a group belongs to one heap and size for good. `free` still unmaps the memory.
 
 ## Locks
 
@@ -120,7 +142,7 @@ annotations and the many aliases. `MIMALLOC_PROFILE` writes the text format of `
 ## Testing
 
 ```sh
-cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug or --cfg=bun_hardened
+cargo test -p bun_malloc                             # also with RUSTFLAGS=--cfg=bun_debug, --cfg=bun_hardened or --cfg=bun_hardened_malloc
 STRESS=100 cargo test -p bun_malloc --release
 bun run rust:miri -p bun_malloc                      # without aliasing checks
 bun bench/malloc/run.ts <checkout of oven-sh/mimalloc>

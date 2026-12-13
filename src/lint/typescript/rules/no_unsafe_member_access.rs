@@ -76,16 +76,16 @@ fn is_in_class_extends(node: Expr) -> bool {
 
 /// True if the accesses inside `object` aren't checked. ESLint has a `ChainExpression` there, and tsgolint has a
 /// `ParenthesizedExpression`, which isn't an access expression.
-fn ends_member_chain(object: Expr, is_oxlint: bool) -> bool {
-    match is_oxlint {
-        true => object.is_parenthesized(),
-        false => object.is_chain_root(),
+fn ends_member_chain(object: Expr, tool: Tool) -> bool {
+    match tool {
+        Tool::Oxlint => object.is_parenthesized(),
+        Tool::Eslint => object.is_chain_root(),
     }
 }
 
 impl NoUnsafeMemberAccess {
     /// True if the member expression `node`, or one nested in its object, reads from an `any`.
-    fn is_unsafe(&self, mut node: Expr, is_oxlint: bool) -> bool {
+    fn is_unsafe(&self, mut node: Expr, tool: Tool) -> bool {
         loop {
             let Some(object) = object_of(node) else {
                 return false;
@@ -96,7 +96,7 @@ impl NoUnsafeMemberAccess {
             if is_type_any_type(object.ty()) {
                 return true;
             }
-            if ends_member_chain(object, is_oxlint) {
+            if ends_member_chain(object, tool) {
                 return false;
             }
             node = object;
@@ -104,11 +104,11 @@ impl NoUnsafeMemberAccess {
     }
 
     fn check_member_expression<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let (object, property, computed) = match node.kind() {
             ExprKind::Dot { obj, name, .. } => (obj, name.span(), false),
             // tsgolint reports the `ArgumentExpression`, which includes its parentheses.
-            ExprKind::Index { obj, index, .. } if is_oxlint => (obj, index.outer_span(), true),
+            ExprKind::Index { obj, index, .. } if tool == Tool::Oxlint => (obj, index.outer_span(), true),
             ExprKind::Index { obj, index, .. } => (obj, index.span(), true),
             _ => return,
         };
@@ -116,7 +116,7 @@ impl NoUnsafeMemberAccess {
             return;
         }
         // For tsgolint the `a.b` in `<a.b>` and `</a.b>` is a member expression like any other.
-        if !computed && (node.is_in_type_query() || node.is_jsx_tag_name() && !cx.language().is_oxlint) {
+        if !computed && (node.is_in_type_query() || node.is_jsx_tag_name() && !cx.language().is_oxlint()) {
             return;
         }
         let ty = object.ty();
@@ -124,10 +124,10 @@ impl NoUnsafeMemberAccess {
             return;
         }
         // Only the innermost unsafe access is reported.
-        if !ends_member_chain(object, is_oxlint) && self.is_unsafe(object, is_oxlint) {
+        if !ends_member_chain(object, tool) && self.is_unsafe(object, tool) {
             return;
         }
-        if is_in_implements_or_interface_heritage(node) || is_oxlint && is_in_class_extends(node) {
+        if is_in_implements_or_interface_heritage(node) || tool == Tool::Oxlint && is_in_class_extends(node) {
             return;
         }
 
@@ -182,7 +182,7 @@ impl NoUnsafeMemberAccess {
             false => UNSAFE_COMPUTED_MEMBER_ACCESS,
         };
         // tsgolint reports the `ArgumentExpression`, which includes its parentheses.
-        match cx.language().is_oxlint && node.is_parenthesized() {
+        match cx.language().is_oxlint() && node.is_parenthesized() {
             true => {
                 let span = node.outer_span();
                 cx.report(span, message).data("property", [&b"["[..], cx.slice(span), b"]"].concat());

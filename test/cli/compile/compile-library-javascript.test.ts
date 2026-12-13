@@ -70,7 +70,7 @@ describe.concurrent("bun build --library with JavaScript sources", () => {
     expect(built.stderr).toBe("");
     expect(built.exitCode).toBe(0);
     const dist = join(String(dir), "dist");
-    expect(readdirSync(dist).sort()).toEqual(["clamp.d.ts", "index.d.ts", "index.js", "package.json"]);
+    expect(readdirSync(dist).sort()).toEqual(["index.d.ts", "index.js", "package.json"]);
     const declarations = readFileSync(join(dist, "index.d.ts"), "utf8");
     expect(declarations).toContain("export type Point = {\n    x: number;\n    y: number;\n};");
     expect(declarations).toContain("export declare function distance(a: Point, b: Point): number;");
@@ -112,7 +112,7 @@ describe.concurrent("bun build --library with JavaScript sources", () => {
       main: "./index.js",
       types: "./index.d.ts",
       exports: { ".": { types: "./index.d.ts", default: "./index.js" }, "./package.json": "./package.json" },
-      files: ["index.d.ts", "index.js", "same.d.ts"],
+      files: ["index.d.ts", "index.js"],
     });
     expect(readFileSync(join(installed, "index.d.ts"), "utf8")).toContain("export = twice;");
     expect(await bun(join(String(dir), "app"), "run.cjs")).toEqual({ stdout: "42\n", stderr: "", exitCode: 0 });

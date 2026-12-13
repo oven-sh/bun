@@ -36,7 +36,7 @@ impl HmrSocket {
         let mut header = [0u8; 1 + DevServer::CONFIGURATION_HASH_KEY_LEN];
         header[0] = MessageId::Version.char();
         header[1..].copy_from_slice(&dev.configuration_hash_key);
-        let send_status = ws.send(&header, Opcode::Binary, false, true);
+        let send_status = ws.send(&header, Opcode::Binary, false);
         self.underlying = Some(ws.us_socket());
 
         if send_status != SendStatus::Dropped {
@@ -166,7 +166,7 @@ impl HmrSocket {
                 response[0] = MessageId::SetUrlResponse.char();
                 response[1..].copy_from_slice(&rbi.get().to_ne_bytes());
 
-                let _ = ws.send(&response, Opcode::Binary, false, true);
+                let _ = ws.send(&response, Opcode::Binary, false);
             }
             x if x == IncomingMessageId::TestingBatchEvents as u8 => {
                 match &dev.testing_batch_events {

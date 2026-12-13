@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 // Every kind of function JavaScriptCore compiles, each one run: see "what an order file calls code" and
-// "every function JavaScriptCore runs has a name" in bun-build-compile.test.ts.
+// "every function JavaScriptCore runs has a name" in bun-build-compile-bytecode-order.test.ts.
 import { bytecodeOrderStats } from "bun:jsc";
 var hoisted = 1,
   { a: renamed = 2, ...others } = { a: undefined, b: 3 },

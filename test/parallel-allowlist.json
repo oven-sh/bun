@@ -307,6 +307,7 @@
     "bake/dev/react-spa.test.ts",
     "bake/dev/ssg-pages-router.test.ts",
     "bake/dev/stress.test.ts",
+    "bundler/bun-build-compile-bytecode-order.test.ts",
     "bundler/bun-build-compile.test.ts",
     "bundler/bundler_compile.test.ts",
     "bundler/bundler_compile_autoload.test.ts",

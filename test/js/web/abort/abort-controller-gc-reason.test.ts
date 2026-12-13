@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
+import fs from "node:fs";
+import { join } from "node:path";
 
 // https://bugs.webkit.org/show_bug.cgi?id=293319
 // AbortController.signal.reason is lost after garbage collection
@@ -287,6 +290,29 @@ describe("AbortController GC", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
 
     expect({ stdout: stdout.trim(), exitCode, stderr }).toEqual({ stdout: "PASS", exitCode: 0, stderr });
+  });
+
+  // The dependent signal has no JS object to keep the reason when the read ends and asks for it.
+  test.skipIf(isWindows)("a dependent signal keeps the reason of the timeout that aborted it", async () => {
+    using dir = tempDir("abort-any-timeout", {});
+    const causes: unknown[] = [];
+    for (let i = 0; i < 5; i++) {
+      const fifo = join(String(dir), "fifo" + i);
+      mkfifo(fifo);
+      // The read waits for a writer.
+      const read = (() => fs.promises.readFile(fifo, { signal: AbortSignal.any([AbortSignal.timeout(1)]) }))();
+      const failed = read.then(
+        () => "resolved",
+        error => error.cause?.name,
+      );
+      await new Promise(resolve => AbortSignal.timeout(20).addEventListener("abort", resolve));
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+      fs.writeFileSync(fifo, "x");
+      causes.push(await failed);
+    }
+    expect(causes).toEqual(Array(5).fill("TimeoutError"));
   });
 
   // https://dom.spec.whatwg.org/#abort-signal-garbage-collection

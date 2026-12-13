@@ -373,6 +373,31 @@ describe("Request signal", () => {
     expect(calls).toBe(40);
   });
 
+  test.concurrent("removes the listeners and aborts the pipes that it was given to, after its Request is gone", async () => {
+    const result = await run(`
+      const controller = new AbortController();
+      const target = new EventTarget();
+      const reasons = [];
+      let calls = 0;
+      (() => {
+        for (let i = 0; i < 20; i++) {
+          const request = new Request(url, { signal: controller.signal });
+          target.addEventListener("x", () => calls++, { signal: request.signal });
+          new ReadableStream({ cancel: reason => void reasons.push(reason) })
+            .pipeTo(new WritableStream(), { signal: request.clone().signal })
+            .catch(() => {});
+        }
+      })();
+      await collect();
+      target.dispatchEvent(new Event("x"));
+      controller.abort("stop");
+      target.dispatchEvent(new Event("x"));
+      await turn();
+      console.log(JSON.stringify({ calls, canceled: reasons.filter(it => it === "stop").length }));
+    `);
+    expect(result).toEqual({ calls: 20, canceled: 20 });
+  });
+
   test.concurrent("is collected with its Request and its controller, which a listener reaches", async () => {
     const left = await run(`
       await collect();

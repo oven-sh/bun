@@ -3,7 +3,6 @@
 
 use core::ops::Range;
 use std::borrow::Cow;
-use std::collections::VecDeque;
 
 use bun_core::{String, StringView};
 use bun_jsc::bindgen::{JsLocal, JsScope};
@@ -144,6 +143,7 @@ impl Arg {
         }
     }
 
+    #[inline]
     fn text(&self, global: &JSGlobalObject) -> JsResult<Cow<'_, String>> {
         Ok(match self {
             Self::String(_, text) | Self::OfGroup(text) => Cow::Borrowed(text),
@@ -152,6 +152,7 @@ impl Arg {
     }
 
     /// `arg.length === expected`
+    #[inline]
     fn length_is(&self, global: &JSGlobalObject, expected: usize) -> JsResult<bool> {
         Ok(match self {
             Self::String(_, text) | Self::OfGroup(text) => text.length() == expected,
@@ -160,6 +161,7 @@ impl Arg {
     }
 
     /// `+arg.length`, as `<`, `>` and `-` take it
+    #[inline]
     fn length(&self, global: &JSGlobalObject) -> JsResult<f64> {
         match self {
             Self::String(_, text) | Self::OfGroup(text) => Ok(text.length() as f64),
@@ -167,11 +169,13 @@ impl Arg {
         }
     }
 
+    #[inline]
     fn has_dash_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<bool> {
         let text = self.text(global)?;
         Ok(index < text.length() && text.char_at(index) == DASH)
     }
 
+    #[inline]
     fn slice(&self, global: &JSGlobalObject, start: usize, end: End) -> JsResult<Slice> {
         let of = self.text(global)?.into_owned();
         let length = of.length();
@@ -185,6 +189,7 @@ impl Arg {
         Ok(Slice { of, range })
     }
 
+    #[inline]
     fn char_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<Slice> {
         self.slice(global, index, End::At(index + 1))
     }
@@ -402,15 +407,37 @@ impl OptionType {
     }
 }
 
-fn get_own(global: &JSGlobalObject, of: JSValue, name: &'static str) -> JsResult<Option<JSValue>> {
-    of.get_own(global, &String::static_(name))
+/// Atoms, which are not hashed again for each option.
+struct PropertyNames {
+    r#type: String,
+    short: String,
+    multiple: String,
+    default: String,
+}
+
+impl PropertyNames {
+    fn new() -> Self {
+        Self {
+            r#type: String::create_atom(b"type"),
+            short: String::create_atom(b"short"),
+            multiple: String::create_atom(b"multiple"),
+            default: String::create_atom(b"default"),
+        }
+    }
 }
 
 impl<'a> OptionDefinition<'a> {
-    fn from_js(global: &JSGlobalObject, long: StringView<'a>, config: JSValue) -> JsResult<Self> {
+    fn from_js(
+        global: &JSGlobalObject,
+        names: &PropertyNames,
+        long: StringView<'a>,
+        config: JSValue,
+    ) -> JsResult<Self> {
         validate_object(global, config, Subject::Option(&long))?;
 
-        let value = get_own(global, config, "type")?.unwrap_or(JSValue::UNDEFINED);
+        let value = config
+            .get_own(global, &names.r#type)?
+            .unwrap_or(JSValue::UNDEFINED);
         let r#type = match Arg::new(global, value)? {
             Arg::String(_, name) if name.eq_ascii(b"string") => OptionType::String,
             Arg::String(_, name) if name.eq_ascii(b"boolean") => OptionType::Boolean,
@@ -420,7 +447,7 @@ impl<'a> OptionDefinition<'a> {
             }
         };
 
-        let short = match get_own(global, config, "short")? {
+        let short = match config.get_own(global, &names.short)? {
             Some(value) => {
                 let subject = Subject::Property(&long, "short");
                 OptionType::String.validate(global, value, subject)?;
@@ -436,12 +463,14 @@ impl<'a> OptionDefinition<'a> {
             None => None,
         };
 
-        let multiple = match get_own(global, config, "multiple")? {
+        let multiple = match config.get_own(global, &names.multiple)? {
             Some(value) => validate_boolean(global, value, Subject::Property(&long, "multiple"))?,
             None => false,
         };
 
-        let default = get_own(global, config, "default")?.filter(|it| !it.is_undefined());
+        let default = config
+            .get_own(global, &names.default)?
+            .filter(|it| !it.is_undefined());
         match default {
             Some(list) if multiple => {
                 validate_array(global, list, Subject::Property(&long, "default"))?;
@@ -498,21 +527,21 @@ fn copy_args(
     args: JSValue,
     start: u32,
     roots: &mut MarkedArgumentBuffer,
-) -> JsResult<VecDeque<Arg>> {
+) -> JsResult<Vec<Arg>> {
     let mut elements = args.array_iterator(global)?;
     elements.i = start;
-    let mut copy = VecDeque::new();
+    let mut copy = Vec::new();
     if elements.is_fast() {
         copy.reserve(elements.len as usize);
     }
     while let Some(element) = elements.next()? {
         // A hole throws wherever it is, and a sparse array can have 2^32 - 1 of them.
-        let index = JSValue::js_number(f64::from(elements.i - 1));
+        let index = JSValue::js_number_from_uint64((elements.i - 1).into());
         if element.is_undefined() && !args.has_own_property_value(global, index)? {
             return Err(has_no_length(global, "undefined"));
         }
         roots.append(element);
-        copy.push_back(Arg::new(global, element)?);
+        copy.push(Arg::new(global, element)?);
     }
     Ok(copy)
 }
@@ -575,17 +604,17 @@ fn unknown_option(global: &JSGlobalObject, config: &Config, token: &OptionToken)
 }
 
 #[cold]
-fn unexpected_positional<T>(global: &JSGlobalObject, arg: Arg) -> JsResult<T> {
+fn unexpected_positional<T>(global: &JSGlobalObject, arg: &Arg) -> JsResult<T> {
     let text = match arg {
         Arg::String(_, text) | Arg::OfGroup(text) => text,
-        Arg::Other(value) => global.format_as_string(value)?,
+        Arg::Other(value) => &global.format_as_string(*value)?,
     };
     throw(
         global,
         ErrorCode::PARSE_ARGS_UNEXPECTED_POSITIONAL,
         &[
             &"Unexpected argument '",
-            &text,
+            text,
             &"'. This command does not take positional arguments",
         ],
     )
@@ -668,14 +697,15 @@ fn store_option<'n>(
 
 fn args_to_tokens<'a>(
     global: &JSGlobalObject,
-    mut remaining: VecDeque<Arg>,
+    mut remaining: Vec<Arg>,
     options: &'a Options,
 ) -> JsResult<Vec<(u32, Token<'a>)>> {
     let mut tokens = Vec::with_capacity(remaining.len());
     let mut seen = 0;
     let mut group_count = 0;
 
-    while let Some(arg) = remaining.pop_front() {
+    remaining.reverse();
+    while let Some(arg) = remaining.pop() {
         if group_count > 0 {
             group_count -= 1;
         } else {
@@ -687,15 +717,23 @@ fn args_to_tokens<'a>(
             && text.eq_ascii(b"--")
         {
             tokens.push((index, Token::OptionTerminator));
-            tokens.extend((seen..).zip(remaining.into_iter().map(Token::Positional)));
+            tokens.extend((seen..).zip(remaining.into_iter().rev().map(Token::Positional)));
             break;
+        }
+
+        // What the tests below come to for the most frequent argument.
+        if let Arg::String(_, text) = &arg
+            && !text.starts_with_ascii(b"-")
+        {
+            tokens.push((index, Token::Positional(arg)));
+            continue;
         }
 
         let mut take_value = |name: &Name| {
             let is_value = |next: &mut Arg| {
                 name.takes_string() && !matches!(next, Arg::Other(it) if it.is_undefined_or_null())
             };
-            remaining.pop_front_if(is_value).map(Value::NextArg)
+            remaining.pop_if(is_value).map(Value::NextArg)
         };
 
         let (name, raw_name, value) = if arg.is_lone_short_option(global)? {
@@ -707,9 +745,7 @@ fn args_to_tokens<'a>(
         {
             let expanded = expand_group(global, &arg, options)?;
             group_count = expanded.len();
-            for option in expanded.into_iter().rev() {
-                remaining.push_front(option);
-            }
+            remaining.extend(expanded.into_iter().rev());
             continue;
         } else if let Some(first) = arg.first_short_option(global)?
             && options.by_short(first).takes_string()
@@ -801,11 +837,12 @@ fn parse_args_impl(
     config: JSValue,
     roots: &mut MarkedArgumentBuffer,
 ) -> JsResult<JSValue> {
-    let get = |name| -> JsResult<Option<JSValue>> {
+    let get = |name: &'static str| -> JsResult<Option<JSValue>> {
         if config.is_undefined() {
             return Ok(None);
         }
-        Ok(get_own(global, config, name)?.filter(|it| !it.is_undefined_or_null()))
+        let value = config.get_own(global, &String::static_(name))?;
+        Ok(value.filter(|it| !it.is_undefined_or_null()))
     };
     let args = match get("args")? {
         Some(args) => Some((args, 0)),
@@ -836,15 +873,17 @@ fn parse_args_impl(
         }
         None => None,
     };
-    let mut definitions = Vec::with_capacity(entries.as_ref().map_or(0, |it| it.len));
-    while let Some(entries) = &entries
-        && let Some((long, config)) = entries.next()?
-    {
-        let option = OptionDefinition::from_js(global, long, config)?;
-        if let Some(default) = option.default {
-            roots.append(default);
+    let mut definitions = Vec::new();
+    if let Some(entries) = &entries {
+        let names = PropertyNames::new();
+        definitions.reserve(entries.len);
+        while let Some((long, config)) = entries.next()? {
+            let option = OptionDefinition::from_js(global, &names, long, config)?;
+            if let Some(default) = option.default {
+                roots.append(default);
+            }
+            definitions.push(option);
         }
-        definitions.push(option);
     }
     let config = Config {
         options: Options(definitions),
@@ -855,7 +894,7 @@ fn parse_args_impl(
 
     let remaining = match args {
         Some((args, start)) => copy_args(global, args, start, roots)?,
-        None => VecDeque::new(),
+        None => Vec::new(),
     };
 
     let values = JSValue::create_empty_object_with_null_prototype(global);
@@ -870,13 +909,13 @@ fn parse_args_impl(
         None
     };
 
-    for (index, token) in args_to_tokens(global, remaining, &config.options)? {
-        let index = ("index", JSValue::js_number(f64::from(index)));
+    for (index, token) in &args_to_tokens(global, remaining, &config.options)? {
+        let index = ("index", JSValue::js_number_from_uint64((*index).into()));
         match token {
             Token::Option(token) => {
                 if config.strict {
-                    check_option_usage(global, &config, &token)?;
-                    check_option_like_value(global, &token)?;
+                    check_option_usage(global, &config, token)?;
+                    check_option_like_value(global, token)?;
                 }
                 let value = match &token.value {
                     Some(Value::Inline(value)) => Some(value.view().to_js(global)?),

@@ -120,7 +120,8 @@ struct OptionToken<'a> {
     optgroup_idx: Option<u32>,
     option_idx: Option<usize>,
 
-    /// The raw name (e.g. "--arg" for "--arg=1"), or the group that `optgroup_idx` is an index of.
+    /// The full raw arg string (e.g. "--arg=1").
+    /// If the value existed as-is in the input "args" list, it is stored as so, otherwise is null
     raw: ValueRef<'a>,
 }
 
@@ -136,9 +137,22 @@ impl fmt::Display for RawNameFormatter<'_> {
         let raw: &String = &self.raw;
         if let Some(optgroup_idx) = token.optgroup_idx {
             let i = optgroup_idx as usize;
-            write!(f, "-{}", raw.substring_with_len(i, i + 1))
+            raw.substring_with_len(i, i + 1).fmt(f)
         } else {
-            raw.fmt(f)
+            match token.form {
+                OptionForm::Lone | OptionForm::Negated | OptionForm::ValueInNextArg(_) => {
+                    raw.fmt(f)
+                }
+                OptionForm::ShortAndValue(_) => {
+                    let substr = raw.substring_with_len(0, 2);
+                    substr.fmt(f)
+                }
+                OptionForm::LongAndValue(_) => {
+                    let equal_index = raw.index_of_ascii_char(b'=').unwrap();
+                    let substr = raw.substring_with_len(0, equal_index);
+                    substr.fmt(f)
+                }
+            }
         }
     }
 }
@@ -159,7 +173,22 @@ impl OptionToken<'_> {
             };
             bun_string_jsc::create_utf8_for_js(global, str)
         } else {
-            self.raw.as_js_value(global)
+            match self.form {
+                OptionForm::Lone | OptionForm::Negated | OptionForm::ValueInNextArg(_) => {
+                    self.raw.as_js_value(global)
+                }
+                OptionForm::ShortAndValue(_) => {
+                    let raw = self.raw.as_bun_string(global)?;
+                    let substr = raw.substring_with_len(0, 2);
+                    substr.to_js(global)
+                }
+                OptionForm::LongAndValue(_) => {
+                    let raw = self.raw.as_bun_string(global)?;
+                    let equal_index = raw.index_of_ascii_char(b'=').unwrap();
+                    let substr = raw.substring_with_len(0, equal_index);
+                    substr.to_js(global)
+                }
+            }
         }
     }
 }
@@ -615,7 +644,7 @@ fn tokenize_args(
                                 Some(i) => &options[i].long_name,
                                 None => &short_option,
                             }),
-                            raw: ValueRef::Bunstr(&arg),
+                            raw: arg_ref,
                             option_idx,
                         }))?;
 
@@ -636,7 +665,7 @@ fn tokenize_args(
                                 Some(i) => &options[i].long_name,
                                 None => &short_option,
                             }),
-                            raw: ValueRef::Bunstr(&arg),
+                            raw: arg_ref,
                             option_idx,
                         }))?;
 
@@ -707,13 +736,12 @@ fn tokenize_args(
                 // e.g. --foo=barconst
                 let long_option = arg.substring_with_len(2, equal_index);
                 let value = arg.substring(equal_index + 1);
-                let raw = arg.substring_with_len(0, equal_index);
 
                 ctx.handle_token(&Token::Option(OptionToken {
                     index,
                     form: OptionForm::LongAndValue(&value),
                     name: ValueRef::Bunstr(&long_option),
-                    raw: ValueRef::Bunstr(&raw),
+                    raw: arg_ref,
                     option_idx: find_option_by_long_name(&long_option, options),
                     optgroup_idx: None,
                 }))?;

@@ -2,14 +2,14 @@
 
 use bun_boringssl_sys::{
     CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, EC_KEY, EVP_PKEY, OwnedEvpPkey, RSA,
-    RsaPrivateParts,
+    RsaPrivateComponents,
 };
 use bun_core::{RacyBytes, SensitiveBytes};
 
 use super::error::{INVALID_KEY_DATA, NAMED_CURVE_MISMATCH, check};
 use super::{
     Algorithm, Cause, CryptoKey, Error, ErrorKind, Family, HashAlgorithm, JsonWebKey, KeyFormat,
-    KeyUsages, NormalizedAlgorithm, Params, Result, curve_of, public_key_of,
+    KeyUsages, NormalizedAlgorithm, Params, Result, extract_public_key, named_curve,
 };
 use crate::ec::{self, NamedCurve};
 use crate::key::{AsymmetricAlgorithm, Key, KeyType, OKP_PRIVATE_KEY_LENGTH};
@@ -73,7 +73,7 @@ fn reject_pkcs8_without_seed(algorithm: Algorithm, der: &[u8]) -> Result<()> {
     if der.len() != len {
         return Ok(());
     }
-    Err(ErrorKind::NotSupportedError.with(format!(
+    Err(ErrorKind::NotSupportedError.with_message(format!(
         "Importing an {scheme} PKCS#8 key without a seed is not supported"
     )))
 }
@@ -101,13 +101,13 @@ fn check_curve(key: &EVP_PKEY, normalized: &NormalizedAlgorithm) -> Result<()> {
         INVALID_KEY_DATA,
     )?;
     check(
-        curve_of(key) == curve,
+        named_curve(key) == curve,
         ErrorKind::DataError,
         NAMED_CURVE_MISMATCH,
     )
 }
 
-fn check_parsed(key: OwnedEvpPkey, normalized: &NormalizedAlgorithm) -> Result<OwnedEvpPkey> {
+fn check_parsed_key(key: OwnedEvpPkey, normalized: &NormalizedAlgorithm) -> Result<OwnedEvpPkey> {
     check_key_type(&key, normalized)?;
     check_curve(&key, normalized)?;
     Ok(key)
@@ -120,7 +120,7 @@ fn import_asymmetric(
     is_extractable: bool,
     usages: KeyUsages,
 ) -> Result<Option<Key>> {
-    const SPKI_NOT_READ: &str = "Failed to read asymmetric key";
+    const READ_SPKI_FAILED: &str = "Failed to read asymmetric key";
     let (algorithm, family) = (normalized.algorithm, normalized.algorithm.family());
     let is_private = match (data, family) {
         (KeyData::Key(key), _) => key.key_type() == KeyType::Private,
@@ -154,10 +154,10 @@ fn import_asymmetric(
             let copy = if is_private {
                 Some(pkey.clone())
             } else {
-                public_key_of(pkey)
+                extract_public_key(pkey)
             };
             let copy = (copy.filter(|it| it.rsa().is_none_or(RSA::check_key)))
-                .ok_or_else(|| ErrorKind::DataError.with(INVALID_KEY_DATA))?;
+                .ok_or_else(|| ErrorKind::DataError.with_message(INVALID_KEY_DATA))?;
             check_curve(&copy, normalized)?;
             if is_private {
                 Key::Private(copy)
@@ -171,7 +171,7 @@ fn import_asymmetric(
         }
         (KeyData::Bytes(KeyFormat::Pkcs8, _), ..) => {
             reject_pkcs8_without_seed(algorithm, &bytes)?;
-            Key::Private(check_parsed(parse_pkcs8(&bytes, family)?, normalized)?)
+            Key::Private(check_parsed_key(parse_pkcs8(&bytes, family)?, normalized)?)
         }
         (KeyData::Bytes(KeyFormat::Spki, _), _, &Params::NamedCurve(Some(curve)))
             if let Some((oid, point)) = parse_ec_spki(&bytes, algorithm) =>
@@ -181,15 +181,13 @@ fn import_asymmetric(
                 ErrorKind::DataError,
                 NAMED_CURVE_MISMATCH,
             )?;
-            Key::Public(
-                ec::import_raw_public(curve.nid(), point).ok_or_else(|| {
-                    Error::invalid_key_data(Cause::take_error_queue(SPKI_NOT_READ))
-                })?,
-            )
+            Key::Public(ec::import_raw_public(curve.nid(), point).ok_or_else(|| {
+                Error::invalid_key_data(Cause::take_error_queue(READ_SPKI_FAILED))
+            })?)
         }
         (KeyData::Bytes(KeyFormat::Spki, _), ..) => {
-            let key = parse_der(&bytes, OwnedEvpPkey::parse_spki, SPKI_NOT_READ)?;
-            Key::Public(check_parsed(key, normalized)?)
+            let key = parse_der(&bytes, OwnedEvpPkey::parse_spki, READ_SPKI_FAILED)?;
+            Key::Public(check_parsed_key(key, normalized)?)
         }
         (KeyData::Bytes(..), _, &Params::NamedCurve(Some(curve))) => {
             Key::Public(ec::import_raw_public(curve.nid(), &bytes).ok_or_else(invalid_raw)?)
@@ -222,9 +220,9 @@ fn import_secret(
 ) -> Result<Option<Key>> {
     use ErrorKind::{DataError, SyntaxError};
     let (algorithm, family) = (normalized.algorithm, normalized.algorithm.family());
-    if is_extractable && matches!(family, Family::Derivation) {
+    if is_extractable && matches!(family, Family::Kdf) {
         let name = algorithm.name();
-        return Err(SyntaxError.with(format!("{name} keys are not extractable")));
+        return Err(SyntaxError.with_message(format!("{name} keys are not extractable")));
     }
     algorithm.check_acceptable_usages(usages, algorithm.allowed_usages().private)?;
     let check_key_length = |len| {
@@ -247,7 +245,7 @@ fn import_secret(
             Ok(Some(key.clone()))
         }
         (KeyData::Bytes(KeyFormat::Raw, _), Family::ChaCha20Poly1305)
-        | (KeyData::Jwk(_), Family::Derivation) => Ok(None),
+        | (KeyData::Jwk(_), Family::Kdf) => Ok(None),
         (KeyData::Bytes(KeyFormat::Raw | KeyFormat::RawSecret, bytes), _) => {
             check_key_length(bytes.len())?;
             Ok(Some(Key::secret(SensitiveBytes::try_copy(bytes)?)))
@@ -301,11 +299,11 @@ pub fn import_key(
         };
         let (name, format) = (algorithm.name(), format.name());
         return Err(ErrorKind::NotSupportedError
-            .with(format!("Unable to import {name} using {format} format")));
+            .with_message(format!("Unable to import {name} using {format} format")));
     };
     if usages.is_empty() && key.key_type() != KeyType::Public {
         let key_type = key.key_type().name();
-        return Err(ErrorKind::SyntaxError.with(format!(
+        return Err(ErrorKind::SyntaxError.with_message(format!(
             "Usages cannot be empty when importing a {key_type} key."
         )));
     }
@@ -322,10 +320,10 @@ pub fn get_public_key(key: &CryptoKey, usages: KeyUsages) -> Result<CryptoKey> {
     let private = match &key.key {
         Key::Private(private) => private,
         Key::Public(_) => {
-            return Err(ErrorKind::InvalidAccessError.with("key must be a private key"));
+            return Err(ErrorKind::InvalidAccessError.with_message("key must be a private key"));
         }
         Key::Secret(_) => {
-            return Err(ErrorKind::NotSupportedError.with("key must be a private key"));
+            return Err(ErrorKind::NotSupportedError.with_message("key must be a private key"));
         }
     };
     (key.algorithm).check_acceptable_usages(usages, key.algorithm.allowed_usages().public)?;
@@ -334,7 +332,8 @@ pub fn get_public_key(key: &CryptoKey, usages: KeyUsages) -> Result<CryptoKey> {
         is_extractable: true,
         usages,
         key: Key::Public(
-            public_key_of(private).ok_or_else(|| ErrorKind::DataError.with(INVALID_KEY_DATA))?,
+            extract_public_key(private)
+                .ok_or_else(|| ErrorKind::DataError.with_message(INVALID_KEY_DATA))?,
         ),
         ..*key
     })
@@ -346,7 +345,7 @@ pub enum ClonedKey<'a> {
     Rsa {
         n: &'a [u8],
         e: &'a [u8],
-        private: Option<RsaPrivateParts<&'a [u8]>>,
+        private: Option<RsaPrivateComponents<&'a [u8]>>,
     },
     EcPoint(NamedCurve, &'a [u8]),
     EcPkcs8(NamedCurve, &'a [u8]),
@@ -371,8 +370,9 @@ pub fn import_cloned_key(
             Key::secret(SensitiveBytes::try_copy(bytes).ok()?)
         }
         (ClonedKey::Rsa { n, e, private }, Family::Rsa) => {
-            let parts = (private.iter()).flat_map(|it| [it.d, it.p, it.q, it.dp, it.dq, it.qi]);
-            if parts.chain([n, e]).any(<[u8]>::is_empty) {
+            let components =
+                (private.iter()).flat_map(|it| [it.d, it.p, it.q, it.dp, it.dq, it.qi]);
+            if components.chain([n, e]).any(<[u8]>::is_empty) {
                 return None;
             }
             jwk::import_rsa(n, e, private)?
@@ -382,7 +382,7 @@ pub fn import_cloned_key(
         }
         (ClonedKey::EcPkcs8(curve, der), Family::Ec) => {
             let key = parse_pkcs8(der, family).ok()?;
-            let is_valid = curve_of(&key) == Some(curve) && key.ec_key()?.check_key();
+            let is_valid = named_curve(&key) == Some(curve) && key.ec_key()?.check_key();
             Key::Private(is_valid.then_some(key)?)
         }
         (ClonedKey::RawPublic(raw), Family::Okp(it) | Family::Akp(it)) => {

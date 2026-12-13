@@ -9,7 +9,7 @@ use bun_crypto::key::{AsymmetricAlgorithm, EncodingType, InputFormat, KeyType};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject};
 
-use super::arguments::{cipher_by_name, look_up_keyword};
+use super::arguments::{cipher_by_name, lookup_keyword};
 use super::byte_source::ByteSource;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -23,7 +23,7 @@ pub(super) enum FormatType {
 }
 
 impl FormatType {
-    pub(super) fn of<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, Option<Self>> {
+    pub(super) fn from_js<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<'a, Option<Self>> {
         const NAMES: [(&str, FormatType); 6] = [
             ("pem", FormatType::Pem),
             ("der", FormatType::Der),
@@ -32,7 +32,7 @@ impl FormatType {
             ("raw-private", FormatType::RawPrivate),
             ("raw-seed", FormatType::RawSeed),
         ];
-        look_up_keyword(heap, value, &NAMES)
+        lookup_keyword(heap, value, &NAMES)
     }
 }
 
@@ -80,8 +80,8 @@ enum Direction {
 }
 
 #[cold]
-fn incompatible_key_options<'a>(heap: &JsHeap<'a>, encoding: &str, why: &str) -> Error<'a> {
-    let message = format_args!("The selected key encoding {encoding} {why}.");
+fn incompatible_key_options<'a>(heap: &JsHeap<'a>, encoding: &str, reason: &str) -> Error<'a> {
+    let message = format_args!("The selected key encoding {encoding} {reason}.");
     heap.error_with_code(ErrorCode::CRYPTO_INCOMPATIBLE_KEY_OPTIONS, message)
 }
 
@@ -110,7 +110,7 @@ fn parse_format_and_type<'a>(
     let is_input = matches!(direction, Direction::Input);
     let is_public = key_type == Some(KeyType::Public);
     let is_private = key_type == Some(KeyType::Private);
-    let format_type = match FormatType::of(&cx.heap, format)? {
+    let format_type = match FormatType::from_js(&cx.heap, format)? {
         None if format.is_undefined() && is_input => Some(FormatType::Pem),
         Some(FormatType::RawPublic) if is_private => None,
         Some(FormatType::RawPrivate | FormatType::RawSeed) if is_public => None,
@@ -123,7 +123,7 @@ fn parse_format_and_type<'a>(
     let has_type = !r#type.is_undefined();
     let format = match format_type {
         FormatType::RawPublic if has_type => {
-            look_up_keyword(heap, r#type, &POINT_FORMS)?.map(FormatAndType::RawPublic)
+            lookup_keyword(heap, r#type, &POINT_FORMS)?.map(FormatAndType::RawPublic)
         }
         FormatType::RawPublic => Some(FormatAndType::RawPublic(PointForm::Uncompressed)),
         FormatType::RawPrivate => (!has_type).then_some(FormatAndType::RawPrivate),
@@ -131,9 +131,10 @@ fn parse_format_and_type<'a>(
         FormatType::Jwk if !has_type => Some(FormatAndType::Jwk),
         FormatType::Pem if !has_type && is_input => Some(FormatAndType::UntypedPem),
         FormatType::Pem | FormatType::Der | FormatType::Jwk => {
-            let is_not = |it| matches!(direction, Direction::Output(of_key) if of_key != Some(it));
-            let encoding = match look_up_keyword(heap, r#type, &ENCODING_TYPES)? {
-                Some(EncodingType::Pkcs1) if is_not(AsymmetricAlgorithm::Rsa) => {
+            let algorithm_is_not =
+                |it| matches!(direction, Direction::Output(actual) if actual != Some(it));
+            let encoding = match lookup_keyword(heap, r#type, &ENCODING_TYPES)? {
+                Some(EncodingType::Pkcs1) if algorithm_is_not(AsymmetricAlgorithm::Rsa) => {
                     return Err(incompatible_key_options(
                         heap,
                         "pkcs1",
@@ -142,7 +143,7 @@ fn parse_format_and_type<'a>(
                 }
                 Some(EncodingType::Spki) if is_private => None,
                 Some(EncodingType::Pkcs8 | EncodingType::Sec1) if is_public => None,
-                Some(EncodingType::Sec1) if is_not(AsymmetricAlgorithm::Ec) => {
+                Some(EncodingType::Sec1) if algorithm_is_not(AsymmetricAlgorithm::Ec) => {
                     return Err(incompatible_key_options(
                         heap,
                         "sec1",
@@ -168,7 +169,7 @@ struct EncryptionOptions<'a> {
 }
 
 impl<'a> EncryptionOptions<'a> {
-    fn read(
+    fn from_js(
         cx: &mut JsScope<'a>,
         options: JsLocal<'a, JSObject>,
         format: FormatAndType,
@@ -181,8 +182,8 @@ impl<'a> EncryptionOptions<'a> {
         if matches!(format, FormatAndType::RawPrivate | FormatAndType::RawSeed)
             && !(this.cipher.is_undefined_or_null() && this.passphrase.is_undefined())
         {
-            let why = "does not support encryption";
-            return Err(incompatible_key_options(&cx.heap, "raw format", why));
+            let reason = "does not support encryption";
+            return Err(incompatible_key_options(&cx.heap, "raw format", reason));
         }
         Ok(this)
     }
@@ -193,7 +194,7 @@ impl<'a> EncryptionOptions<'a> {
             let name = format_args!("{prefix}.passphrase");
             return Err(cx.invalid_arg_value(&name, self.passphrase));
         };
-        (passphrase.unless_detached(&cx.heap)?).copy_checked(&cx.heap, "passphrase")
+        (passphrase.require_attached(&cx.heap)?).copy_checked(&cx.heap, "passphrase")
     }
 }
 
@@ -205,7 +206,7 @@ pub(super) fn parse_input_encoding_options<'a>(
 ) -> Result<'a, (InputFormat, Option<SensitiveBytes>)> {
     let options = cx.validate_object(options, &"options")?;
     let format = parse_format_and_type(cx, options, Direction::Input, key_type, prefix)?;
-    let encryption = EncryptionOptions::read(cx, options, format)?;
+    let encryption = EncryptionOptions::from_js(cx, options, format)?;
     let passphrase = if encryption.passphrase.is_undefined() {
         None
     } else {
@@ -241,7 +242,7 @@ pub(super) fn parse_output_encoding_options<'a>(
     if key_type == KeyType::Public {
         return Ok(format.into());
     }
-    let encryption = EncryptionOptions::read(cx, options, format)?;
+    let encryption = EncryptionOptions::from_js(cx, options, format)?;
     let cipher = encryption.cipher;
     let name = format_args!("{prefix}.cipher");
     if cipher.is_undefined_or_null() {
@@ -254,14 +255,14 @@ pub(super) fn parse_output_encoding_options<'a>(
     let Some(cipher) = cipher.as_string() else {
         return Err(cx.invalid_arg_value(&name, cipher));
     };
-    let cannot_be_encrypted = match format {
+    let unencryptable_encoding = match format {
         FormatAndType::Asn1(Asn1Format::Der, EncodingType::Pkcs1) => Some("pkcs1"),
         FormatAndType::Asn1(Asn1Format::Der, EncodingType::Sec1) => Some("sec1"),
         _ => None,
     };
-    if let Some(encoding) = cannot_be_encrypted {
-        let why = "does not support encryption";
-        return Err(incompatible_key_options(&cx.heap, encoding, why));
+    if let Some(encoding) = unencryptable_encoding {
+        let reason = "does not support encryption";
+        return Err(incompatible_key_options(&cx.heap, encoding, reason));
     }
     let passphrase = encryption.passphrase(cx, prefix)?;
     let cipher = cipher_by_name(&cx.heap, cipher)?;

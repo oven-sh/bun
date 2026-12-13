@@ -55,8 +55,8 @@ pub fn check_public_key(dh: &DH, key: &BIGNUM) -> Result<(), DhPublicKeyError> {
 }
 
 /// For DH, EC and X25519 keys. It has the leading zeros that `EVP_PKEY_derive` drops.
-pub fn shared_secret(ours: &EVP_PKEY, theirs: &EVP_PKEY) -> Option<SensitiveBytes> {
-    let (secret, len) = ours.derive(theirs)?;
+pub fn shared_secret(private_key: &EVP_PKEY, public_key: &EVP_PKEY) -> Option<SensitiveBytes> {
+    let (secret, len) = private_key.derive(public_key)?;
     let padding = len - secret.len();
     if padding == 0 {
         return Some(secret);

@@ -2,15 +2,15 @@
 
 use bun_boringssl_sys::{CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, OPENSSL_EC_NAMED_CURVE};
 
-use super::algorithm::exponent_as_u32;
+use super::algorithm::exponent_to_u32;
 use super::error::check;
 use super::{
     Algorithm, CryptoKey, Error, ErrorKind, Family, HashAlgorithm, KeyUsages, NormalizedAlgorithm,
-    Params, Result, public_key_of,
+    Params, Result, extract_public_key,
 };
 use crate::key::{Key, KeyGenParams};
 
-enum Material {
+enum KeySpec {
     Secret(usize),
     Pair(KeyGenParams),
 }
@@ -20,7 +20,7 @@ pub struct GenerateKeyOperation {
     hash: Option<HashAlgorithm>,
     is_extractable: bool,
     usages: KeyUsages,
-    material: Material,
+    spec: KeySpec,
 }
 
 pub enum GeneratedKey {
@@ -47,7 +47,7 @@ impl GenerateKeyOperation {
             ErrorKind::SyntaxError,
             message,
         )?;
-        let material = match (&normalized.params, algorithm.family()) {
+        let spec = match (&normalized.params, algorithm.family()) {
             (
                 Params::RsaKeyGen {
                     modulus_length,
@@ -55,20 +55,20 @@ impl GenerateKeyOperation {
                     ..
                 },
                 _,
-            ) => Material::Pair(KeyGenParams::Rsa {
+            ) => KeySpec::Pair(KeyGenParams::Rsa {
                 bits: (*modulus_length).try_into().unwrap_or(i32::MAX),
-                exponent: exponent_as_u32(public_exponent)?,
+                exponent: exponent_to_u32(public_exponent)?,
             }),
-            (Params::NamedCurve(Some(curve)), _) => Material::Pair(KeyGenParams::Ec {
+            (Params::NamedCurve(Some(curve)), _) => KeySpec::Pair(KeyGenParams::Ec {
                 nid: curve.nid(),
                 param_encoding: OPENSSL_EC_NAMED_CURVE,
             }),
-            (_, Family::Okp(it) | Family::Akp(it)) => Material::Pair(KeyGenParams::Other(it)),
-            (Params::AesLength(length), _) => Material::Secret(usize::from(length / 8)),
+            (_, Family::Okp(it) | Family::Akp(it)) => KeySpec::Pair(KeyGenParams::Other(it)),
+            (Params::AesLength(length), _) => KeySpec::Secret(usize::from(length / 8)),
             (Params::HmacKeyGen { hash, length }, _) => {
-                Material::Secret(length.unwrap_or_else(|| hash.block_bits()) as usize / 8)
+                KeySpec::Secret(length.unwrap_or_else(|| hash.block_bits()) as usize / 8)
             }
-            (_, Family::ChaCha20Poly1305) => Material::Secret(CHACHA20_POLY1305_KEY_LENGTH),
+            (_, Family::ChaCha20Poly1305) => KeySpec::Secret(CHACHA20_POLY1305_KEY_LENGTH),
             _ => return Err(Error::operation_failed()),
         };
         Ok(Self {
@@ -76,13 +76,13 @@ impl GenerateKeyOperation {
             hash: normalized.hash(),
             is_extractable,
             usages,
-            material,
+            spec,
         })
     }
 
     /// An RSA key takes a search for primes.
-    pub fn runs_off_thread(&self) -> bool {
-        matches!(self.material, Material::Pair(KeyGenParams::Rsa { .. }))
+    pub fn should_run_off_thread(&self) -> bool {
+        matches!(self.spec, KeySpec::Pair(KeyGenParams::Rsa { .. }))
     }
 
     pub fn run(self) -> Result<GeneratedKey> {
@@ -95,14 +95,14 @@ impl GenerateKeyOperation {
             key,
         };
         let allowed = self.algorithm.allowed_usages();
-        let generated = match self.material {
-            Material::Secret(len) => (Key::random_secret(len).ok())
+        let generated = match self.spec {
+            KeySpec::Secret(len) => (Key::random_secret(len).ok())
                 .map(|secret| GeneratedKey::Key(new_key(secret, allowed.private))),
-            Material::Pair(params) => params.generate_key().and_then(|private| {
+            KeySpec::Pair(params) => params.generate_key().and_then(|private| {
                 Some(GeneratedKey::Pair {
                     public: CryptoKey {
                         is_extractable: true,
-                        ..new_key(Key::Public(public_key_of(&private)?), allowed.public)
+                        ..new_key(Key::Public(extract_public_key(&private)?), allowed.public)
                     },
                     private: new_key(Key::Private(private), allowed.private),
                 })

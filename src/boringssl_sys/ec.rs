@@ -7,7 +7,7 @@ use core::ptr::{NonNull, null, null_mut};
 use bun_core::vec::BorrowedBuf;
 use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
 
-use crate::asn1::unless_undefined;
+use crate::asn1::checked_nid;
 use crate::bio::{write_bio, write_encrypted};
 use crate::{
     BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, output,
@@ -185,7 +185,7 @@ pub fn builtin_curves() -> impl Iterator<Item = c_int> {
 
 /// `EC_curve_nist2nid`
 pub fn nid_by_nist_name(name: CStrRef<'_>) -> Option<c_int> {
-    unless_undefined(EC_curve_nist2nid(name))
+    checked_nid(EC_curve_nist2nid(name))
 }
 
 impl EC_GROUP {
@@ -208,8 +208,8 @@ impl EC_GROUP {
 
     pub fn decode_point(&self, bytes: RacyBytes<'_>) -> Option<OwnedEcPoint> {
         // Anything longer is invalid, so one more byte is enough to copy.
-        let mut room = [MaybeUninit::uninit(); EC_MAX_UNCOMPRESSED + 1];
-        let mut copy = BorrowedBuf::from(&mut room[..]);
+        let mut buf = [MaybeUninit::uninit(); EC_MAX_UNCOMPRESSED + 1];
+        let mut copy = BorrowedBuf::from(&mut buf[..]);
         bytes.copy_to_buf(copy.unfilled());
         let bytes = copy.filled();
         // SAFETY: nothing else has the point. BoringSSL reads `bytes.len()` bytes at most.
@@ -229,14 +229,14 @@ impl EC_GROUP {
         encoded.map(SensitiveBytes::into_vec)
     }
 
-    pub fn point_at(&self, x: &BIGNUM, y: &BIGNUM) -> Option<OwnedEcPoint> {
+    pub fn point_from_coordinates(&self, x: &BIGNUM, y: &BIGNUM) -> Option<OwnedEcPoint> {
         // SAFETY: nothing else has the point.
         EC_POINT_new(self).filter(|point| unsafe {
             EC_POINT_set_affine_coordinates(self, point, x, y, null_mut()) == 1
         })
     }
 
-    pub fn coordinates_of(&self, point: &EC_POINT) -> Option<(OwnedBignum, OwnedBignum)> {
+    pub fn affine_coordinates(&self, point: &EC_POINT) -> Option<(OwnedBignum, OwnedBignum)> {
         let (x, y) = (OwnedBignum::zero()?, OwnedBignum::zero()?);
         // SAFETY: nothing else has the numbers.
         let ok = unsafe { EC_POINT_get_affine_coordinates(self, point, &x, &y, null_mut()) };
@@ -314,9 +314,9 @@ impl EC_KEY {
     pub fn compute_key(&self, peer: &EC_POINT) -> Option<SensitiveBytes> {
         // SAFETY: it is told the room.
         unsafe {
-            output::collect(self.group().field_size(), |out, room| {
-                let written = ECDH_compute_key(out.cast(), room, peer, self, null());
-                usize::try_from(written).ok().filter(|&len| len == room)
+            output::collect(self.group().field_size(), |out, capacity| {
+                let written = ECDH_compute_key(out.cast(), capacity, peer, self, null());
+                usize::try_from(written).ok().filter(|&len| len == capacity)
             })
         }
     }
@@ -324,9 +324,10 @@ impl EC_KEY {
     pub fn sign_p1363(&self, digest: &[u8]) -> Option<Vec<u8>> {
         // SAFETY: each pointer is valid for the length next to it.
         let signature = unsafe {
-            output::collect(ECDSA_size_p1363(self), |out, room| {
+            output::collect(ECDSA_size_p1363(self), |out, capacity| {
                 let mut len = 0;
-                let ok = ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, room, self);
+                let ok =
+                    ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, capacity, self);
                 (ok == 1).then_some(len)
             })
         };
@@ -353,7 +354,8 @@ impl OwnedEcdsaSig {
     pub fn new(r: OwnedBignum, s: OwnedBignum) -> Option<Self> {
         let sig = ECDSA_SIG_new()?;
         // SAFETY: nothing else has the signature, which takes them over.
-        let ok = OwnedBignum::hand_over_all([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
+        let ok =
+            OwnedBignum::transfer_ownership([r, s], |[r, s]| unsafe { ECDSA_SIG_set0(&sig, r, s) });
         ok.then_some(sig)
     }
 

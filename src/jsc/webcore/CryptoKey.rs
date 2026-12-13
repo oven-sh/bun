@@ -5,7 +5,7 @@ use bun_crypto::jwk;
 use bun_crypto::key::{self, Key};
 use bun_crypto::web::{self, Family, KeyData, Operation};
 
-use super::crypto_webidl::{IdlValue, OrError as _};
+use super::crypto_webidl::{IdlValue, MapJsError as _};
 use super::inspect;
 use crate::JSArray;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
@@ -148,7 +148,7 @@ impl CryptoKey {
         let usages = IdlValue::for_key_object(usages).usages(cx)?;
         let is_extractable = extractable.to_boolean();
         let key = web::import_key(KeyData::Key(key), &algorithm, is_extractable, usages);
-        let key = key.or_error(cx)?;
+        let key = key.map_js_err(cx)?;
         Ok(Self::create(&cx.heap, key))
     }
 

@@ -11,7 +11,7 @@ use crate::digest::EVP_MD_CTX_cleanse;
 use crate::{
     Asn1Format, BIGNUM, BIO, BioBytes, DH, DSA, EC_KEY, ENGINE, EVP_CIPHER, EVP_MD, EVP_MD_CTX,
     EVP_PKEY_CTX, KeyEncryption, MemBio, OpensslBytes, OwnedBignum, OwnedDh, OwnedEcKey, OwnedRsa,
-    RSA, hand_over, output, pem_password_cb,
+    RSA, output, pem_password_cb, transfer_ownership,
 };
 
 pub const EVP_PKEY_RSA: c_int = 6;
@@ -322,7 +322,7 @@ impl OwnedEvpPkey {
 
     /// `assign` takes over what `key` owns if it returns 1.
     fn adopt<K>(key: K, assign: impl FnOnce(&EVP_PKEY, &K) -> c_int) -> Option<Self> {
-        EVP_PKEY_new().filter(|pkey| hand_over(key, |key| assign(pkey, key)))
+        EVP_PKEY_new().filter(|pkey| transfer_ownership(key, |key| assign(pkey, key)))
     }
 
     pub fn from_rsa(rsa: OwnedRsa) -> Option<Self> {
@@ -448,7 +448,7 @@ impl EVP_PKEY {
         EVP_PKEY_size(self) as usize
     }
 
-    pub fn has_same_public_key(&self, other: &Self) -> bool {
+    pub fn public_eq(&self, other: &Self) -> bool {
         EVP_PKEY_eq(self, other) == 1
     }
 
@@ -502,12 +502,12 @@ impl EVP_PKEY {
 
     /// As [`to_pkcs8`](Self::to_pkcs8), without a `BIO`.
     pub fn to_pkcs8_der(&self) -> Option<OpensslBytes> {
-        const ENOUGH_FOR_P256: usize = 144;
+        const P256_PKCS8_CAPACITY: usize = 144;
         let mut cbb = CBB([MaybeUninit::uninit(); _]);
         let (mut der, mut len) = (null_mut(), 0);
         // SAFETY: `CBB_init` zeroes it first. `CBB_finish` gives up `len` bytes from `OPENSSL_malloc`, and cleans up.
         unsafe {
-            if CBB_init(&mut cbb, ENOUGH_FOR_P256) != 1
+            if CBB_init(&mut cbb, P256_PKCS8_CAPACITY) != 1
                 || EVP_marshal_private_key(&mut cbb, self) != 1
                 || CBB_finish(&mut cbb, &mut der, &mut len) != 1
             {
@@ -559,7 +559,7 @@ impl EVP_PKEY {
 
     /// The ciphertext and the shared secret.
     pub fn encapsulate(&self) -> Option<(Vec<u8>, SensitiveBytes)> {
-        let (mut ciphertext_room, mut secret_room) = (0, 0);
+        let (mut ciphertext_capacity, mut secret_capacity) = (0, 0);
         let mut secret = None;
         // SAFETY: given null, it sets the lengths to the room it needs. Otherwise, it is told the room.
         unsafe {
@@ -569,18 +569,20 @@ impl EVP_PKEY {
             };
             if !encapsulate(
                 null_mut(),
-                &mut ciphertext_room,
+                &mut ciphertext_capacity,
                 null_mut(),
-                &mut secret_room,
+                &mut secret_capacity,
             ) {
                 return None;
             }
-            let ciphertext = output::collect(ciphertext_room, |ciphertext_out, mut written| {
-                secret = Some(output::collect(secret_room, |secret_out, mut len| {
-                    encapsulate(ciphertext_out, &mut written, secret_out, &mut len).then_some(len)
-                })?);
-                Some(written)
-            })?;
+            let ciphertext =
+                output::collect(ciphertext_capacity, |ciphertext_out, mut written| {
+                    secret = Some(output::collect(secret_capacity, |secret_out, mut len| {
+                        encapsulate(ciphertext_out, &mut written, secret_out, &mut len)
+                            .then_some(len)
+                    })?);
+                    Some(written)
+                })?;
             Some((ciphertext.into_vec(), secret?))
         }
     }
@@ -633,7 +635,7 @@ impl EVP_PKEY_CTX {
         unsafe {
             let copy = OPENSSL_memdup(label.as_ptr().cast(), label.len()).cast();
             OpensslBytes::from_raw(copy, label.len()).is_some_and(|owner| {
-                hand_over(owner, |_| {
+                transfer_ownership(owner, |_| {
                     EVP_PKEY_CTX_set0_rsa_oaep_label(self, copy, label.len())
                 })
             })
@@ -811,7 +813,7 @@ impl KeyGenerator {
 
     pub fn set_rsa_keygen_pubexp(&mut self, e: OwnedBignum) -> bool {
         // SAFETY: the context takes it over if it returns 1.
-        OwnedBignum::hand_over_all([e], |[e]| unsafe {
+        OwnedBignum::transfer_ownership([e], |[e]| unsafe {
             EVP_PKEY_CTX_set_rsa_keygen_pubexp(&self.0, e)
         })
     }

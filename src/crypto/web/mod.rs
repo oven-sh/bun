@@ -117,30 +117,30 @@ impl CryptoKey {
     }
 
     pub fn curve(&self) -> Option<NamedCurve> {
-        curve_of(self.key.as_asymmetric()?)
+        named_curve(self.key.as_asymmetric()?)
     }
 
     fn require_public(&self, message: &'static str) -> Result<&OwnedEvpPkey> {
         match &self.key {
             Key::Public(key) => Ok(key),
-            _ => Err(ErrorKind::InvalidAccessError.with(message)),
+            _ => Err(ErrorKind::InvalidAccessError.with_message(message)),
         }
     }
 
     fn require_private(&self, message: &'static str) -> Result<&OwnedEvpPkey> {
         match &self.key {
             Key::Private(key) => Ok(key),
-            _ => Err(ErrorKind::InvalidAccessError.with(message)),
+            _ => Err(ErrorKind::InvalidAccessError.with_message(message)),
         }
     }
 }
 
-fn curve_of(key: &EVP_PKEY) -> Option<NamedCurve> {
-    NamedCurve::of(key.ec_key()?.group())
+fn named_curve(key: &EVP_PKEY) -> Option<NamedCurve> {
+    NamedCurve::from_group(key.ec_key()?.group())
 }
 
 /// One that shares nothing with the private key, and is not compressed when it is encoded.
-fn public_key_of(key: &EVP_PKEY) -> Option<OwnedEvpPkey> {
+fn extract_public_key(key: &EVP_PKEY) -> Option<OwnedEvpPkey> {
     let Some(ec) = key.ec_key() else {
         return key.copy_public_key();
     };

@@ -98,7 +98,7 @@ impl Key {
     }
 
     pub fn asymmetric_algorithm(&self) -> Option<AsymmetricAlgorithm> {
-        AsymmetricAlgorithm::of(self.as_asymmetric()?)
+        AsymmetricAlgorithm::from_pkey(self.as_asymmetric()?)
     }
 }
 
@@ -108,7 +108,7 @@ impl PartialEq for Key {
         match (self, other) {
             (Self::Secret(a), Self::Secret(b)) => constant_time_eq(a, b),
             (Self::Public(a), Self::Public(b)) | (Self::Private(a), Self::Private(b)) => {
-                a.has_same_public_key(b)
+                a.public_eq(b)
             }
             _ => false,
         }
@@ -146,11 +146,11 @@ pub enum AsymmetricAlgorithm {
 }
 
 impl AsymmetricAlgorithm {
-    fn find(is_it: impl Fn(Self) -> bool) -> Option<Self> {
-        Self::VARIANTS.iter().copied().find(|&it| is_it(it))
+    fn find(predicate: impl Fn(Self) -> bool) -> Option<Self> {
+        Self::VARIANTS.iter().copied().find(|&it| predicate(it))
     }
 
-    pub fn of(key: &EVP_PKEY) -> Option<Self> {
+    pub fn from_pkey(key: &EVP_PKEY) -> Option<Self> {
         let id = key.id();
         Self::find(|it| it.id() == id)
     }
@@ -242,13 +242,13 @@ pub enum InputFormat {
 
 /// An encrypted one starts with an algorithm, the other with a version.
 fn is_encrypted_pkcs8(data: RacyBytes<'_>) -> bool {
-    matches!(der::start_of_first_sequence(data), Some([tag]) if tag != der::INTEGER)
+    matches!(der::first_sequence_prefix(data), Some([tag]) if tag != der::INTEGER)
 }
 
 /// A private key starts with a version, a public key with a modulus.
 fn is_pkcs1_private_key(data: RacyBytes<'_>) -> bool {
     matches!(
-        der::start_of_first_sequence(data),
+        der::first_sequence_prefix(data),
         Some([der::INTEGER, 1, 0 | 1])
     )
 }
@@ -292,7 +292,9 @@ pub fn parse_private(
         {
             Err(ParseKeyError::NeedsPassphrase)
         }
-        _ => Err((ErrorQueue::take_peeked().with_fallback("Failed to read private key")).into()),
+        _ => Err(
+            (ErrorQueue::take_with_full_stack().with_fallback("Failed to read private key")).into(),
+        ),
     }
 }
 
@@ -328,14 +330,14 @@ pub fn parse_public_or_private(
             if let Some(key) = parse_public_pem(data) {
                 return Ok(key);
             }
-            let of_public_key = ErrorQueue::take_peeked();
+            let public_key_error = ErrorQueue::take_with_full_stack();
             return match parse_private(data, format, passphrase) {
                 // It is no private key, so what is wrong with the public key says more.
                 Err(ParseKeyError::Library(error))
-                    if error.queue.reports(ERR_LIB_PEM, PEM_R_NO_START_LINE)
-                        && !of_public_key.is_empty() =>
+                    if error.queue.matches(ERR_LIB_PEM, PEM_R_NO_START_LINE)
+                        && !public_key_error.is_empty() =>
                 {
-                    Err(of_public_key.with_fallback(error.fallback).into())
+                    Err(public_key_error.with_fallback(error.fallback).into())
                 }
                 result => result,
             };
@@ -349,14 +351,14 @@ pub fn parse_public_or_private(
         InputFormat::Der(_) => return parse_private(data, format, passphrase),
     };
     key.ok_or_else(|| {
-        (ErrorQueue::take_unreported().with_fallback("Failed to read asymmetric key")).into()
+        (ErrorQueue::take_stack_only().with_fallback("Failed to read asymmetric key")).into()
     })
 }
 
 /// Only the oldest error is reported.
-fn write_or_error(write: impl FnOnce() -> Option<BioBytes>) -> Result<BioBytes, ErrorQueue> {
+fn try_write(write: impl FnOnce() -> Option<BioBytes>) -> Result<BioBytes, ErrorQueue> {
     let _clear = ClearErrorOnReturn::enter();
-    write().ok_or_else(|| ErrorQueue::take_only(ERR_get_error()))
+    write().ok_or_else(|| ErrorQueue::take_without_stack(ERR_get_error()))
 }
 
 pub fn write_public(
@@ -364,7 +366,7 @@ pub fn write_public(
     format: Asn1Format,
     encoding: EncodingType,
 ) -> Result<BioBytes, ErrorQueue> {
-    write_or_error(|| match encoding {
+    try_write(|| match encoding {
         EncodingType::Pkcs1 => key.rsa()?.to_pkcs1_public_key(format),
         _ => key.to_spki(format),
     })
@@ -376,7 +378,7 @@ pub fn write_private(
     encoding: EncodingType,
     encryption: Option<KeyEncryption<'_>>,
 ) -> Result<BioBytes, ErrorQueue> {
-    write_or_error(|| match (encoding, format) {
+    try_write(|| match (encoding, format) {
         (EncodingType::Pkcs1, Asn1Format::Der) => key.rsa()?.to_pkcs1_private_key_der(),
         (EncodingType::Pkcs1, Asn1Format::Pem) => key.rsa()?.to_pkcs1_private_key_pem(encryption),
         (EncodingType::Pkcs8, _) => key.to_pkcs8(format, encryption),
@@ -388,7 +390,7 @@ pub fn write_private(
 
 pub fn export_raw_public(key: &EVP_PKEY, form: PointForm) -> Result<Vec<u8>, RawExportError> {
     let _pop = MarkPopErrorOnReturn::enter();
-    let raw = match AsymmetricAlgorithm::of(key) {
+    let raw = match AsymmetricAlgorithm::from_pkey(key) {
         Some(AsymmetricAlgorithm::Ec) => {
             (key.ec_key()).and_then(|ec| ec.group().encode_point(ec.public_key()?, form))
         }
@@ -400,7 +402,7 @@ pub fn export_raw_public(key: &EVP_PKEY, form: PointForm) -> Result<Vec<u8>, Raw
 
 pub fn export_raw_private(key: &EVP_PKEY) -> Result<SensitiveBytes, RawExportError> {
     let _pop = MarkPopErrorOnReturn::enter();
-    match AsymmetricAlgorithm::of(key) {
+    match AsymmetricAlgorithm::from_pkey(key) {
         Some(AsymmetricAlgorithm::Ec) => (key.ec_key())
             .and_then(|ec| (ec.private_key()?).to_be_bytes_padded(ec.group().order().num_bytes()))
             .ok_or(RawExportError::Failed("Failed to export EC private key")),
@@ -413,7 +415,7 @@ pub fn export_raw_private(key: &EVP_PKEY) -> Result<SensitiveBytes, RawExportErr
 
 pub fn export_raw_seed(key: &EVP_PKEY) -> Result<SensitiveBytes, RawExportError> {
     let _pop = MarkPopErrorOnReturn::enter();
-    match AsymmetricAlgorithm::of(key) {
+    match AsymmetricAlgorithm::from_pkey(key) {
         Some(it) if it.is_pqc() => {
             (key.private_seed()).ok_or(RawExportError::Failed("Failed to get raw seed"))
         }

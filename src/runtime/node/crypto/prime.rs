@@ -10,11 +10,11 @@ use bun_jsc::{ErrorCode, JSValue};
 
 use super::arguments::{
     bignum_from_js, bignum_to_big_int, crypto_error_or_operation_failed, error_with_code,
-    get_if_some, operation_failed, optional_object, take_callback, take_crypto_error_or,
+    get_option, operation_failed, take_callback, take_crypto_error_or, validate_optional_object,
 };
 use super::crypto_job::{CallbackArgs, CryptoJob};
 
-const NOT_GENERATED: &str = "could not generate prime";
+const GENERATE_FAILED: &str = "could not generate prime";
 
 struct CheckPrimeJob {
     candidate: OwnedBignum,
@@ -34,8 +34,8 @@ impl CheckPrimeJob {
         candidate: OwnedBignum,
         options: JsLocal<'a>,
     ) -> Result<'a, Self> {
-        let options = optional_object(cx, options)?;
-        let checks = get_if_some(cx, options, "checks")?;
+        let options = validate_optional_object(cx, options)?;
+        let checks = get_option(cx, options, "checks")?;
         let checks = if checks.is_undefined() {
             0
         } else {
@@ -103,11 +103,11 @@ struct GeneratePrimeJob {
 
 impl GeneratePrimeJob {
     fn new<'a>(cx: &mut JsScope<'a>, bits: i32, options: JsLocal<'a>) -> Result<'a, Self> {
-        let options = optional_object(cx, options)?;
-        let safe = get_if_some(cx, options, "safe")?;
-        let bigint = get_if_some(cx, options, "bigint")?;
-        let add = get_if_some(cx, options, "add")?;
-        let rem = get_if_some(cx, options, "rem")?;
+        let options = validate_optional_object(cx, options)?;
+        let safe = get_option(cx, options, "safe")?;
+        let bigint = get_option(cx, options, "bigint")?;
+        let add = get_option(cx, options, "add")?;
+        let rem = get_option(cx, options, "rem")?;
         let kind = if !safe.is_undefined() && cx.validate_boolean(safe, &"options.safe")? {
             PrimeKind::Safe
         } else {
@@ -124,7 +124,7 @@ impl GeneratePrimeJob {
                 return Ok(None);
             }
             (bignum_from_js(cx, value, name)?.map(Some))
-                .ok_or_else(|| operation_failed(&cx.heap, NOT_GENERATED))
+                .ok_or_else(|| operation_failed(&cx.heap, GENERATE_FAILED))
         };
         let add = optional_bignum(add, "options.add")?;
         let rem = optional_bignum(rem, "options.rem")?;
@@ -168,12 +168,16 @@ impl CryptoJob for GeneratePrimeJob {
         match outcome {
             Ok((prime, PrimeFormat::BigInt)) => (bignum_to_big_int(heap, &prime)
                 .map(CallbackArgs::from))
-            .ok_or_else(|| operation_failed(heap, NOT_GENERATED)),
+            .ok_or_else(|| operation_failed(heap, GENERATE_FAILED)),
             Ok((prime, PrimeFormat::ArrayBuffer)) => {
                 let bytes = prime.to_be_bytes().ok_or(AllocError)?;
                 Ok(heap.create_array_buffer_from_vec(bytes.into_vec())?.into())
             }
-            Err(queue) => Err(crypto_error_or_operation_failed(cx, &queue, NOT_GENERATED)),
+            Err(queue) => Err(crypto_error_or_operation_failed(
+                cx,
+                &queue,
+                GENERATE_FAILED,
+            )),
         }
     }
 }

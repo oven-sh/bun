@@ -38,19 +38,19 @@ unsafe extern "C" {
     safe fn OBJ_length(obj: &ASN1_OBJECT) -> usize;
 }
 
-pub(crate) fn unless_undefined(nid: c_int) -> Option<c_int> {
+pub(crate) fn checked_nid(nid: c_int) -> Option<c_int> {
     (nid != NID_undef).then_some(nid)
 }
 
 /// `OBJ_sn2nid`
 pub fn nid_by_short_name(name: CStrRef<'_>) -> Option<c_int> {
-    unless_undefined(OBJ_sn2nid(name))
+    checked_nid(OBJ_sn2nid(name))
 }
 
 impl ASN1_OBJECT {
     pub fn nid(&self) -> Option<c_int> {
         // SAFETY: it only reads the object.
-        unless_undefined(unsafe { OBJ_obj2nid(self) })
+        checked_nid(unsafe { OBJ_obj2nid(self) })
     }
 
     /// Of the DER, without the tag and the length.

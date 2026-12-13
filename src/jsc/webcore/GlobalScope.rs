@@ -17,7 +17,7 @@ use crate::{JSObject, JSValue, JsResult, Stopped, WeakDomContext};
 #[derive(Default)]
 pub struct GlobalScope {
     has_entry_settled: Cell<bool>,
-    has_warned_of: [Cell<bool>; CryptoDeprecation::VARIANTS.len()],
+    emitted_deprecations: [Cell<bool>; CryptoDeprecation::VARIANTS.len()],
 }
 
 #[derive(Clone, Copy, strum::VariantArray)]
@@ -58,12 +58,12 @@ impl GlobalScope {
 
     /// Once for each realm.
     #[cold]
-    pub fn warn_of_deprecation(
+    pub fn emit_deprecation_warning(
         cx: &mut JsScope<'_>,
         deprecation: CryptoDeprecation,
     ) -> JsResult<()> {
         let this = Self::of(cx.heap.default_realm()).payload_guard();
-        if this.has_warned_of[deprecation as usize].replace(true) {
+        if this.emitted_deprecations[deprecation as usize].replace(true) {
             return Ok(());
         }
         let (code, message) = match deprecation {

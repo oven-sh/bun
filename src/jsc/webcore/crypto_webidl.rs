@@ -37,7 +37,7 @@ fn dom_exception_with_cause<'a>(
 }
 
 #[cold]
-fn into_error<'a>(cx: &mut JsScope<'a>, error: web::Error) -> Error<'a> {
+fn to_js_error<'a>(cx: &mut JsScope<'a>, error: web::Error) -> Error<'a> {
     let (heap, message) = (&cx.heap, &*error.message);
     let with_code = |code, message: &str| heap.error_with_code(code, format_args!("{message}"));
     let code = match error.kind {
@@ -51,26 +51,31 @@ fn into_error<'a>(cx: &mut JsScope<'a>, error: web::Error) -> Error<'a> {
     let cause = match error.cause {
         None => return heap.dom_exception(code, format_args!("{message}")),
         Some(Cause::Library(error)) => cx.crypto_error(&error.queue, error.fallback),
-        Some(Cause::OperationFailed(why)) => with_code(ErrorCode::CRYPTO_OPERATION_FAILED, why),
-        Some(Cause::InvalidJwk(why)) => with_code(ErrorCode::CRYPTO_INVALID_JWK, why),
+        Some(Cause::OperationFailed(reason)) => {
+            with_code(ErrorCode::CRYPTO_OPERATION_FAILED, reason)
+        }
+        Some(Cause::InvalidJwk(reason)) => with_code(ErrorCode::CRYPTO_INVALID_JWK, reason),
         Some(Cause::InvalidKeyData) => with_code(ErrorCode::INVALID_ARG_VALUE, "Invalid key data"),
     };
     dom_exception_with_cause(cx, code, message, cause)
 }
 
-pub(super) trait OrError<T> {
-    fn or_error<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T>;
+pub(super) trait MapJsError<T> {
+    fn map_js_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T>;
 }
 
-impl<T> OrError<T> for web::Result<T> {
+impl<T> MapJsError<T> for web::Result<T> {
     #[inline]
-    fn or_error<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T> {
-        self.map_err(|error| into_error(cx, error))
+    fn map_js_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T> {
+        self.map_err(|error| to_js_error(cx, error))
     }
 }
 
 /// What `try { .. } catch {}` leaves.
-pub(super) fn caught<'a, T>(cx: &mut JsScope<'a>, result: Result<'a, T>) -> Result<'a, Option<T>> {
+pub(super) fn catch_exception<'a, T>(
+    cx: &mut JsScope<'a>,
+    result: Result<'a, T>,
+) -> Result<'a, Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(error) => Ok(error.into_value(cx).map(|_| None)?),
@@ -135,12 +140,12 @@ pub(super) enum AlgorithmIdentifier<'a> {
     Name(JsLocal<'a, JSString>),
 }
 
-pub(super) fn check_size<'a>(heap: &JsHeap<'a>, len: usize, what: &str) -> Result<'a, ()> {
+pub(super) fn check_size<'a>(heap: &JsHeap<'a>, len: usize, name: &str) -> Result<'a, ()> {
     if len <= synthetic_allocation_limit().min(i32::MAX as usize) {
         return Ok(());
     }
     let code = DOMExceptionCode::OperationError;
-    Err(heap.dom_exception(code, format_args!("{what} data is too large")))
+    Err(heap.dom_exception(code, format_args!("{name} data is too large")))
 }
 
 pub(super) fn with_input_bytes<'a, R>(
@@ -183,14 +188,19 @@ impl<'a> IdlValue<'a, '_> {
     }
 
     #[cold]
-    fn error_with_code(self, heap: &JsHeap<'a>, code: ErrorCode, what: &dyn Display) -> Error<'a> {
+    fn error_with_code(
+        self,
+        heap: &JsHeap<'a>,
+        code: ErrorCode,
+        reason: &dyn Display,
+    ) -> Error<'a> {
         let (origin, context) = (self.origin, self.context);
-        heap.error_with_code(code, format_args!("{origin}{context} {what}"))
+        heap.error_with_code(code, format_args!("{origin}{context} {reason}"))
     }
 
     #[cold]
-    fn error(self, heap: &JsHeap<'a>, what: &str) -> Error<'a> {
-        self.error_with_code(heap, ErrorCode::INVALID_ARG_TYPE, &what)
+    fn error(self, heap: &JsHeap<'a>, reason: &str) -> Error<'a> {
+        self.error_with_code(heap, ErrorCode::INVALID_ARG_TYPE, &reason)
     }
 
     pub(super) fn boolean(self) -> bool {
@@ -263,14 +273,14 @@ impl<'a> IdlValue<'a, '_> {
     ) -> Result<'a, T> {
         let text = self.string(cx)?.view(&cx.heap)?;
         from_name(&text).ok_or_else(|| {
-            let before = format!("{}{} '", self.origin, self.context);
-            let after = format!("' is not a valid enum value of type {name}.");
+            let prefix = format!("{}{} '", self.origin, self.context);
+            let suffix = format!("' is not a valid enum value of type {name}.");
             cx.heap.error_with_code_of_parts(
                 ErrorCode::INVALID_ARG_VALUE,
                 [
-                    EncodedSlice::latin1(before.as_bytes()),
+                    EncodedSlice::latin1(prefix.as_bytes()),
                     text.to_encoded_slice(),
-                    EncodedSlice::latin1(after.as_bytes()),
+                    EncodedSlice::latin1(suffix.as_bytes()),
                 ],
             )
         })
@@ -344,8 +354,8 @@ impl<'a> IdlValue<'a, '_> {
         let (buffer, is_resizable) = if let Some(view) = self.value.downcast::<JSArrayBufferView>()
         {
             if view.is_shared() {
-                let what = "is a view on a SharedArrayBuffer, which is not allowed.";
-                return Err(self.error(heap, what));
+                let reason = "is a view on a SharedArrayBuffer, which is not allowed.";
+                return Err(self.error(heap, reason));
             }
             (view.upcast(), view.is_resizable())
         } else if let Some(buffer) = self.value.downcast::<JSArrayBuffer>()
@@ -353,12 +363,12 @@ impl<'a> IdlValue<'a, '_> {
         {
             (buffer.upcast(), buffer.max_byte_length().is_some())
         } else {
-            let what = "is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.";
-            return Err(self.error(heap, what));
+            let reason = "is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.";
+            return Err(self.error(heap, reason));
         };
         if is_resizable {
-            let what = "is backed by a resizable ArrayBuffer, which is not allowed.";
-            return Err(self.error(heap, what));
+            let reason = "is backed by a resizable ArrayBuffer, which is not allowed.";
+            return Err(self.error(heap, reason));
         }
         Ok(buffer)
     }
@@ -397,7 +407,7 @@ impl<'a> IdlValue<'a, '_> {
     }
 
     #[cold]
-    fn missing(self, heap: &JsHeap<'a>, dictionary: Dictionary, key: &str) -> Error<'a> {
+    fn missing_member(self, heap: &JsHeap<'a>, dictionary: Dictionary, key: &str) -> Error<'a> {
         let name = dictionary.name();
         self.error_with_code(
             heap,
@@ -408,7 +418,7 @@ impl<'a> IdlValue<'a, '_> {
         )
     }
 
-    fn check_is_dictionary(self, heap: &JsHeap<'a>) -> Result<'a, ()> {
+    fn check_dictionary(self, heap: &JsHeap<'a>) -> Result<'a, ()> {
         if self.value.is_undefined_or_null() || self.value.to_js().is_object() {
             return Ok(());
         }
@@ -424,7 +434,7 @@ impl<'a> IdlValue<'a, '_> {
     }
 
     pub(super) fn json_web_key(self, cx: &mut JsScope<'a>) -> Result<'a, JsonWebKey> {
-        self.check_is_dictionary(&cx.heap)?;
+        self.check_dictionary(&cx.heap)?;
         Ok(JsonWebKey {
             alg: self.string_member(cx, "alg")?,
             crv: self.string_member(cx, "crv")?,
@@ -451,7 +461,7 @@ impl<'a> IdlValue<'a, '_> {
                 None => false,
                 Some(primes) => {
                     primes.sequence(cx, &mut |cx, prime| {
-                        prime.check_is_dictionary(&cx.heap)?;
+                        prime.check_dictionary(&cx.heap)?;
                         for key in ["d", "r", "t"] {
                             prime.string_member(cx, key)?;
                         }
@@ -485,7 +495,7 @@ pub(super) fn parse_jwk<'a>(cx: &mut JsScope<'a>, utf8: &[u8]) -> Result<'a, Jso
         let value = json.to_js_by_parse_json(cx.global());
         let value = value.map(|it| JsLocal::new(&cx.heap, it));
         // The message of the parser quotes the text.
-        let Some(value) = caught(cx, value.map_err(Error::from))? else {
+        let Some(value) = catch_exception(cx, value.map_err(Error::from))? else {
             return Err(cx.heap.syntax_error(format_args!("Failed to parse JSON")));
         };
         IdlValue {
@@ -507,7 +517,7 @@ pub(super) fn parse_jwk<'a>(cx: &mut JsScope<'a>, utf8: &[u8]) -> Result<'a, Jso
 pub(super) struct Arguments<'a> {
     method: &'static str,
     args: &'a [JsLocal<'a>],
-    taken: usize,
+    index: usize,
 }
 
 impl<'a> Arguments<'a> {
@@ -521,7 +531,7 @@ impl<'a> Arguments<'a> {
             return Ok(Self {
                 method,
                 args,
-                taken: 0,
+                index: 0,
             });
         }
         let (origin, present) = (Origin::Method(method), args.len());
@@ -531,9 +541,9 @@ impl<'a> Arguments<'a> {
         ))
     }
 
-    pub(super) fn take(&mut self) -> IdlValue<'a, 'static> {
-        let index = self.taken;
-        self.taken += 1;
+    pub(super) fn next(&mut self) -> IdlValue<'a, 'static> {
+        let index = self.index;
+        self.index += 1;
         IdlValue {
             value: (self.args.get(index).copied()).unwrap_or(JsLocal::UNDEFINED),
             origin: Origin::Method(self.method),
@@ -545,7 +555,7 @@ impl<'a> Arguments<'a> {
 // https://w3c.github.io/webcrypto/#algorithm-normalization
 
 struct IdlDictionary<'a> {
-    of: IdlValue<'a, 'static>,
+    value: IdlValue<'a, 'static>,
     dictionary: Dictionary,
 }
 
@@ -555,11 +565,12 @@ impl<'a> IdlDictionary<'a> {
         cx: &mut JsScope<'a>,
         key: &'static str,
     ) -> Result<'a, Option<IdlValue<'a, '_>>> {
-        self.of.member(cx, key)
+        self.value.member(cx, key)
     }
 
     fn required(&self, cx: &mut JsScope<'a>, key: &'static str) -> Result<'a, IdlValue<'a, '_>> {
-        (self.of.member(cx, key)?).ok_or_else(|| self.of.missing(&cx.heap, self.dictionary, key))
+        (self.value.member(cx, key)?)
+            .ok_or_else(|| self.value.missing_member(&cx.heap, self.dictionary, key))
     }
 
     fn buffer_source(
@@ -685,8 +696,8 @@ impl<'a> IdlDictionary<'a> {
 }
 
 impl<'a> AlgorithmIdentifier<'a> {
-    fn members(self, dictionary: Dictionary) -> IdlDictionary<'a> {
-        let of = IdlValue {
+    fn to_dictionary(self, dictionary: Dictionary) -> IdlDictionary<'a> {
+        let value = IdlValue {
             value: match self {
                 Self::Object(object) => object.as_value(),
                 Self::Name(_) => JsLocal::UNDEFINED,
@@ -694,14 +705,14 @@ impl<'a> AlgorithmIdentifier<'a> {
             origin: Origin::Normalizing,
             context: Context::PassedAlgorithm,
         };
-        IdlDictionary { of, dictionary }
+        IdlDictionary { value, dictionary }
     }
 
     fn name(self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a, JSString>> {
         match self {
             Self::Name(name) => Ok(name),
             Self::Object(_) => {
-                let members = self.members(Dictionary::Algorithm);
+                let members = self.to_dictionary(Dictionary::Algorithm);
                 members.required(cx, "name")?.string(cx)
             }
         }
@@ -711,11 +722,11 @@ impl<'a> AlgorithmIdentifier<'a> {
         self,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, web::Result<HashAlgorithm>> {
-        self.name(cx)?.look_up(&cx.heap, HashAlgorithm::from_name)
+        self.name(cx)?.lookup(&cx.heap, HashAlgorithm::from_name)
     }
 
     pub(super) fn normalize_hash(self, cx: &mut JsScope<'a>) -> Result<'a, HashAlgorithm> {
-        self.try_normalize_hash(cx)?.or_error(cx)
+        self.try_normalize_hash(cx)?.map_js_err(cx)
     }
 
     fn try_normalize(
@@ -724,9 +735,9 @@ impl<'a> AlgorithmIdentifier<'a> {
         operation: Operation,
     ) -> Result<'a, web::Result<NormalizedAlgorithm>> {
         let name = self.name(cx)?;
-        match name.look_up(&cx.heap, |name| Algorithm::from_name(name, operation))? {
+        match name.lookup(&cx.heap, |name| Algorithm::from_name(name, operation))? {
             Ok((algorithm, dictionary)) => {
-                let params = self.members(dictionary).to_params(cx)?;
+                let params = self.to_dictionary(dictionary).to_params(cx)?;
                 Ok(Ok(NormalizedAlgorithm { algorithm, params }))
             }
             Err(error) => Ok(Err(error)),
@@ -738,7 +749,7 @@ impl<'a> AlgorithmIdentifier<'a> {
         cx: &mut JsScope<'a>,
         operation: Operation,
     ) -> Result<'a, NormalizedAlgorithm> {
-        self.try_normalize(cx, operation)?.or_error(cx)
+        self.try_normalize(cx, operation)?.map_js_err(cx)
     }
 
     /// `None` where [`normalize`](Self::normalize) throws.
@@ -748,6 +759,6 @@ impl<'a> AlgorithmIdentifier<'a> {
         operation: Operation,
     ) -> Result<'a, Option<NormalizedAlgorithm>> {
         let normalized = self.try_normalize(cx, operation);
-        Ok(caught(cx, normalized)?.and_then(|it| it.ok()))
+        Ok(catch_exception(cx, normalized)?.and_then(|it| it.ok()))
     }
 }

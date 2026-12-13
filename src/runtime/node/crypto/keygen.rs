@@ -13,8 +13,9 @@ use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSObject};
 
 use super::arguments::{
-    Text, VIEW, curve_by_name, digest_by_name, error_with_code, get_if_some,
-    incompatible_option_pair, look_up_keyword, optional_object, optional_string, take_callback,
+    EXPECTED_VIEW, Text, curve_by_name, digest_by_name, error_with_code, get_option,
+    incompatible_option_pair, lookup_keyword, take_callback, validate_optional_object,
+    validate_optional_string,
 };
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::diffie_hellman::prime_by_group_name;
@@ -50,7 +51,7 @@ impl SecretKeyGenJob {
         let length = cx
             .validate_object(options, &"options")?
             .get_named(cx, "length")?;
-        let bits = match look_up_keyword(&cx.heap, r#type.as_value(), &TYPES)? {
+        let bits = match lookup_keyword(&cx.heap, r#type.as_value(), &TYPES)? {
             Some(SecretKeyType::Hmac) => {
                 cx.validate_integer(length, &NAME, 8..=i32::MAX.into())? as usize
             }
@@ -103,7 +104,7 @@ pub(crate) fn generate_key_sync<'a>(
         .value)
 }
 
-fn rsa_parameters<'a>(
+fn parse_rsa_params<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
@@ -120,23 +121,23 @@ fn rsa_parameters<'a>(
 }
 
 /// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/keygen.js#L197-L230
-fn rsa_pss_parameters<'a>(
+fn parse_rsa_pss_params<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
-    rsa_parameters(cx, options)?;
+    parse_rsa_params(cx, options)?;
     let hash = options.get_named(cx, "hashAlgorithm")?;
     let mgf1_hash = options.get_named(cx, "mgf1HashAlgorithm")?;
     let salt_length = options.get_named(cx, "saltLength")?;
     if !salt_length.is_undefined() {
         cx.validate_int32(salt_length, &"options.saltLength", 0..)?;
     }
-    let hash = optional_string(cx, hash, "options.hashAlgorithm")?;
-    let mgf1_hash = optional_string(cx, mgf1_hash, "options.mgf1HashAlgorithm")?;
-    for removed in ["hash", "mgf1Hash"] {
-        let value = options.get_named(cx, removed)?;
+    let hash = validate_optional_string(cx, hash, "options.hashAlgorithm")?;
+    let mgf1_hash = validate_optional_string(cx, mgf1_hash, "options.mgf1HashAlgorithm")?;
+    for key in ["hash", "mgf1Hash"] {
+        let value = options.get_named(cx, key)?;
         if !value.is_undefined() {
-            let name = format_args!("options.{removed}");
+            let name = format_args!("options.{key}");
             return Err(cx.invalid_arg_value_with_reason(&name, value, &"is no longer supported"));
         }
     }
@@ -144,17 +145,17 @@ fn rsa_pss_parameters<'a>(
         digest_by_name(&cx.heap, name)?;
     }
     if let Some(name) = mgf1_hash
-        && name.look_up(&cx.heap, digest::by_name)?.is_none()
+        && name.lookup(&cx.heap, digest::by_name)?.is_none()
     {
         let code = ErrorCode::CRYPTO_INVALID_DIGEST;
         return Err(cx
             .heap
-            .error_naming(code, "Invalid MGF1 digest: ", name, ""));
+            .error_with_name(code, "Invalid MGF1 digest: ", name, ""));
     }
     Ok(KeyGenParams::Unsupported)
 }
 
-fn dsa_parameters<'a>(
+fn parse_dsa_params<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
@@ -167,7 +168,7 @@ fn dsa_parameters<'a>(
     Ok(KeyGenParams::Unsupported)
 }
 
-fn ec_parameters<'a>(
+fn parse_ec_params<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
@@ -178,7 +179,7 @@ fn ec_parameters<'a>(
     let curve = options.get_named(cx, "namedCurve")?;
     let curve = cx.validate_string(curve, &"options.namedCurve")?;
     let param_encoding = options.get_named(cx, "paramEncoding")?;
-    let param_encoding = match look_up_keyword(&cx.heap, param_encoding, &PARAM_ENCODINGS)? {
+    let param_encoding = match lookup_keyword(&cx.heap, param_encoding, &PARAM_ENCODINGS)? {
         Some(param_encoding) => param_encoding,
         None if param_encoding.is_undefined_or_null() => OPENSSL_EC_NAMED_CURVE,
         None => return Err(cx.invalid_arg_value(&"options.paramEncoding", param_encoding)),
@@ -195,7 +196,7 @@ fn ec_parameters<'a>(
     })
 }
 
-fn check_excludes<'a>(
+fn check_incompatible_options<'a>(
     heap: &JsHeap<'a>,
     name: &str,
     others: &[(&str, JsLocal<'a>)],
@@ -208,7 +209,7 @@ fn check_excludes<'a>(
     Ok(())
 }
 
-fn dh_parameters<'a>(
+fn parse_dh_params<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
@@ -222,7 +223,7 @@ fn dh_parameters<'a>(
             ("primeLength", prime_length),
             ("generator", generator),
         ];
-        check_excludes(&cx.heap, "group", &others)?;
+        check_incompatible_options(&cx.heap, "group", &others)?;
         let group = cx.validate_string(group, &"options.group")?;
         return Ok(KeyGenParams::Dh {
             prime: prime_by_group_name(&cx.heap, group)?,
@@ -230,9 +231,9 @@ fn dh_parameters<'a>(
         });
     }
     let prime = if !prime.is_undefined_or_null() {
-        check_excludes(&cx.heap, "prime", &[("primeLength", prime_length)])?;
+        check_incompatible_options(&cx.heap, "prime", &[("primeLength", prime_length)])?;
         let buffer = prime.as_buffer_source();
-        Some(buffer.ok_or_else(|| cx.invalid_arg_type(&"options.prime", VIEW, prime))?)
+        Some(buffer.ok_or_else(|| cx.invalid_arg_type(&"options.prime", EXPECTED_VIEW, prime))?)
     } else if !prime_length.is_undefined_or_null() {
         cx.validate_int32(prime_length, &"options.primeLength", 0..)?;
         None
@@ -281,19 +282,20 @@ impl KeyPairGenJob {
         r#type: JsLocal<'a>,
         options: JsLocal<'a>,
     ) -> Result<'a, Self> {
-        type Read = for<'a> fn(&mut JsScope<'a>, JsLocal<'a, JSObject>) -> Result<'a, KeyGenParams>;
-        const WITH_OPTIONS: [(&str, Read); 5] = [
-            ("rsa", rsa_parameters),
-            ("rsa-pss", rsa_pss_parameters),
-            ("dsa", dsa_parameters),
-            ("ec", ec_parameters),
-            ("dh", dh_parameters),
+        type ParseFn =
+            for<'a> fn(&mut JsScope<'a>, JsLocal<'a, JSObject>) -> Result<'a, KeyGenParams>;
+        const PARSERS: [(&str, ParseFn); 5] = [
+            ("rsa", parse_rsa_params),
+            ("rsa-pss", parse_rsa_pss_params),
+            ("dsa", parse_dsa_params),
+            ("ec", parse_ec_params),
+            ("dh", parse_dh_params),
         ];
         let r#type = cx.validate_string(r#type, &"type")?;
-        let object = optional_object(cx, options)?;
-        let algorithm = r#type.look_up(&cx.heap, AsymmetricAlgorithm::from_key_type_name)?;
-        let public = get_if_some(cx, object, "publicKeyEncoding")?;
-        let private = get_if_some(cx, object, "privateKeyEncoding")?;
+        let object = validate_optional_object(cx, options)?;
+        let algorithm = r#type.lookup(&cx.heap, AsymmetricAlgorithm::from_key_type_name)?;
+        let public = get_option(cx, object, "publicKeyEncoding")?;
+        let private = get_option(cx, object, "privateKeyEncoding")?;
         let mut parse = |value: JsLocal<'a>, key_type, name: &str| {
             if value.is_undefined_or_null() {
                 Ok(None)
@@ -307,7 +309,7 @@ impl KeyPairGenJob {
             public: parse(public, KeyType::Public, "options.publicKeyEncoding")?,
             private: parse(private, KeyType::Private, "options.privateKeyEncoding")?,
         };
-        let read = look_up_keyword(&cx.heap, r#type.as_value(), &WITH_OPTIONS)?;
+        let read = lookup_keyword(&cx.heap, r#type.as_value(), &PARSERS)?;
         let params = match (read, algorithm) {
             (Some(read), _) => {
                 let options = cx.validate_object(options, &"options")?;

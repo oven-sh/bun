@@ -88,7 +88,7 @@ fn __bun_read_blob(
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_key_of_key_object(value: JSValue) -> Option<Key> {
+fn __bun_key_from_key_object(value: JSValue) -> Option<Key> {
     Some(js_KeyObject::from_js(&value)?.key().clone())
 }
 
@@ -98,7 +98,7 @@ fn __bun_create_key_object(heap: &JsHeap<'_>, key: Key) -> JSValue {
 }
 
 #[bun_core::define_linked(bun_jsc)]
-fn __bun_x509_of_x509_certificate(value: JSValue) -> Option<OwnedX509> {
+fn __bun_x509_from_x509_certificate(value: JSValue) -> Option<OwnedX509> {
     Some(OwnedX509::retain(
         js_X509Certificate::from_js(&value)?.x509(),
     ))

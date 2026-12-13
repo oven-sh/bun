@@ -54,7 +54,7 @@ impl OwnedDh {
     pub fn new(p: OwnedBignum, g: OwnedBignum) -> Option<Self> {
         let dh = DH_new()?;
         // SAFETY: nothing else has `dh`, which takes them over.
-        let ok = OwnedBignum::hand_over_all([p, g], |[p, g]| unsafe {
+        let ok = OwnedBignum::transfer_ownership([p, g], |[p, g]| unsafe {
             DH_set0_pqg(&dh, Some(p), None, Some(g))
         });
         ok.then_some(dh)
@@ -75,12 +75,16 @@ impl OwnedDh {
 
     pub fn set_public_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: nothing borrows the key that it replaces, and it takes this one over.
-        OwnedBignum::hand_over_all([key], |[key]| unsafe { DH_set0_key(self, Some(key), None) })
+        OwnedBignum::transfer_ownership([key], |[key]| unsafe {
+            DH_set0_key(self, Some(key), None)
+        })
     }
 
     pub fn set_private_key(&mut self, key: OwnedBignum) -> bool {
         // SAFETY: as in `set_public_key`.
-        OwnedBignum::hand_over_all([key], |[key]| unsafe { DH_set0_key(self, None, Some(key)) })
+        OwnedBignum::transfer_ownership([key], |[key]| unsafe {
+            DH_set0_key(self, None, Some(key))
+        })
     }
 }
 

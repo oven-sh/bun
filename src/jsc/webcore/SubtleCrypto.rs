@@ -14,8 +14,8 @@ use bun_crypto::web::{
 };
 
 use super::crypto_webidl::{
-    AlgorithmIdentifier, Arguments, OrError as _, caught, check_size, copy_bytes, copy_sensitive,
-    parse_jwk, with_input_bytes,
+    AlgorithmIdentifier, Arguments, MapJsError as _, catch_exception, check_size, copy_bytes,
+    copy_sensitive, parse_jwk, with_input_bytes,
 };
 use super::{CryptoKey, DomContext};
 use crate::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result};
@@ -31,20 +31,20 @@ type Args<'a> = &'a [JsLocal<'a>];
 type Promise<'a> = Result<'a, JsLocal<'a>>;
 
 /// The arguments of `importKey()`, but for the key data.
-struct Import {
+struct ImportParams {
     format: KeyFormat,
     algorithm: NormalizedAlgorithm,
     is_extractable: bool,
     usages: KeyUsages,
 }
 
-impl Import {
-    fn run(&self, data: KeyData<'_>) -> web::Result<web::CryptoKey> {
+impl ImportParams {
+    fn import(&self, data: KeyData<'_>) -> web::Result<web::CryptoKey> {
         web::import_key(data, &self.algorithm, self.is_extractable, self.usages)
     }
 
-    fn run_on_bytes(&self, bytes: RacyBytes<'_>) -> web::Result<web::CryptoKey> {
-        self.run(KeyData::Bytes(self.format, bytes))
+    fn import_bytes(&self, bytes: RacyBytes<'_>) -> web::Result<web::CryptoKey> {
+        self.import(KeyData::Bytes(self.format, bytes))
     }
 }
 
@@ -56,7 +56,7 @@ enum Outcome {
         public: web::CryptoKey,
         private: web::CryptoKey,
     },
-    WrappedJwk(SensitiveBytes, Import),
+    WrappedJwk(SensitiveBytes, ImportParams),
 }
 
 impl From<GeneratedKey> for Outcome {
@@ -69,11 +69,11 @@ impl From<GeneratedKey> for Outcome {
 }
 
 impl Outcome {
-    fn from_bytes(bytes: SensitiveBytes, import: Option<Import>) -> web::Result<Self> {
+    fn from_bytes(bytes: SensitiveBytes, import: Option<ImportParams>) -> web::Result<Self> {
         Ok(match import {
             None => Self::Bytes(bytes),
             Some(import) if import.format == KeyFormat::Jwk => Self::WrappedJwk(bytes, import),
-            Some(import) => Self::Key(import.run_on_bytes(bytes[..].into())?),
+            Some(import) => Self::Key(import.import_bytes(bytes[..].into())?),
         })
     }
 
@@ -89,7 +89,7 @@ impl Outcome {
                 (heap.create_array_buffer_from_vec(bytes.into_vec())?).as_value()
             }
             Self::Boolean(value) => JsLocal::boolean(value),
-            Self::Key(key) => key_value(heap, key),
+            Self::Key(key) => key_to_js(heap, key),
             Self::KeyPair { public, private } => CryptoKeyPair {
                 private_key: CryptoKey::create(heap, private),
                 public_key: CryptoKey::create(heap, public),
@@ -97,8 +97,8 @@ impl Outcome {
             .into_js(heap)?,
             Self::WrappedJwk(json, import) => {
                 let jwk = parse_jwk(cx, &json)?;
-                let key = import.run(KeyData::Jwk(&jwk)).or_error(cx)?;
-                key_value(&cx.heap, key)
+                let key = import.import(KeyData::Jwk(&jwk)).map_js_err(cx)?;
+                key_to_js(&cx.heap, key)
             }
         })
     }
@@ -107,14 +107,14 @@ impl Outcome {
 enum SubtleJob {
     Digest(HashAlgorithm, SensitiveBytes),
     GenerateKey(GenerateKeyOperation),
-    Cipher(CipherOperation, SensitiveBytes, Option<Import>),
+    Cipher(CipherOperation, SensitiveBytes, Option<ImportParams>),
     Sign(SignOperation, SensitiveBytes),
     Verify {
         operation: SignOperation,
         signature: Vec<u8>,
         data: SensitiveBytes,
     },
-    DeriveBits(DeriveBitsOperation, Option<Import>),
+    DeriveBits(DeriveBitsOperation, Option<ImportParams>),
     Done(web::Result<Outcome>),
 }
 
@@ -167,7 +167,7 @@ impl JobContext for SubtleJob {
             let promise = promise.swap();
             let object = JsLocal::new(&cx.heap, promise.to_js()).downcast::<JSObject>();
             let cx = (object.and_then(|it| cx.in_realm_of(it))).expect("a promise has a realm");
-            match outcome.or_error(cx).and_then(|it| it.into_js(cx)) {
+            match outcome.map_js_err(cx).and_then(|it| it.into_js(cx)) {
                 Ok(value) => {
                     promise.fulfill(cx.global(), value.to_js());
                     Ok(())
@@ -181,14 +181,11 @@ impl JobContext for SubtleJob {
     }
 }
 
-fn key_value<'a>(heap: &JsHeap<'a>, key: web::CryptoKey) -> JsLocal<'a> {
+fn key_to_js<'a>(heap: &JsHeap<'a>, key: web::CryptoKey) -> JsLocal<'a> {
     CryptoKey::create(heap, key).as_value().as_value()
 }
 
-fn fulfilled_unless_context_is_stopped<'a>(
-    cx: &mut JsScope<'a>,
-    value: JsLocal<'a>,
-) -> Promise<'a> {
+fn fulfilled_or_pending_promise<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Promise<'a> {
     let context = DomContext::current(&cx.heap);
     let promise = if context.is_stopped() || context.is_js_execution_forbidden() {
         JSPromise::create(cx.global()).to_js()
@@ -199,8 +196,8 @@ fn fulfilled_unless_context_is_stopped<'a>(
 }
 
 fn settled_promise<'a>(cx: &mut JsScope<'a>, outcome: web::Result<Outcome>) -> Promise<'a> {
-    let value = outcome.or_error(cx)?.into_js(cx)?;
-    fulfilled_unless_context_is_stopped(cx, value)
+    let value = outcome.map_js_err(cx)?.into_js(cx)?;
+    fulfilled_or_pending_promise(cx, value)
 }
 
 /// It shows nothing of the key.
@@ -220,23 +217,27 @@ enum KeyDataArgument<'a, 'k> {
 }
 
 /// The last three arguments of a method that makes a key.
-struct KeyToMake<'a> {
+struct NewKeyArgs<'a> {
     algorithm: AlgorithmIdentifier<'a>,
     is_extractable: bool,
     usages: KeyUsages,
 }
 
-impl<'a> KeyToMake<'a> {
-    fn take(cx: &mut JsScope<'a>, args: &mut Arguments<'a>) -> Result<'a, Self> {
+impl<'a> NewKeyArgs<'a> {
+    fn parse(cx: &mut JsScope<'a>, args: &mut Arguments<'a>) -> Result<'a, Self> {
         Ok(Self {
-            algorithm: args.take().algorithm(cx)?,
-            is_extractable: args.take().boolean(),
-            usages: args.take().usages(cx)?,
+            algorithm: args.next().algorithm(cx)?,
+            is_extractable: args.next().boolean(),
+            usages: args.next().usages(cx)?,
         })
     }
 
-    fn to_import(&self, cx: &mut JsScope<'a>, format: KeyFormat) -> Result<'a, Import> {
-        Ok(Import {
+    fn to_import_params(
+        &self,
+        cx: &mut JsScope<'a>,
+        format: KeyFormat,
+    ) -> Result<'a, ImportParams> {
+        Ok(ImportParams {
             format,
             algorithm: self.algorithm.normalize(cx, Operation::ImportKey)?,
             is_extractable: self.is_extractable,
@@ -259,11 +260,11 @@ fn run_cipher<'a>(
     cx: &mut JsScope<'a>,
     cipher: CipherOperation,
     data: SensitiveBytes,
-    import: Option<Import>,
+    import: Option<ImportParams>,
 ) -> Promise<'a> {
-    let runs_off_thread = cipher.runs_off_thread();
+    let should_run_off_thread = cipher.should_run_off_thread();
     let job = SubtleJob::Cipher(cipher, data, import);
-    if runs_off_thread {
+    if should_run_off_thread {
         return job.schedule(cx);
     }
     settled_promise(cx, job.compute())
@@ -275,10 +276,10 @@ fn run_cipher_on_buffer<'a>(
     algorithm: NormalizedAlgorithm,
     key: &web::CryptoKey,
     data: JsLocal<'a, BufferSource>,
-    import: Option<Import>,
+    import: Option<ImportParams>,
 ) -> Promise<'a> {
     let len = data.with_racy_bytes(&cx.heap, |it| it.len());
-    let cipher = CipherOperation::new(direction, algorithm, key, len).or_error(cx)?;
+    let cipher = CipherOperation::new(direction, algorithm, key, len).map_js_err(cx)?;
     let data = copy_sensitive(&cx.heap, data)?;
     run_cipher(cx, cipher, data, import)
 }
@@ -293,12 +294,12 @@ fn encrypt_or_decrypt<'a>(
         CipherDirection::Decrypt => ("decrypt", KeyUsage::Decrypt),
     };
     let mut args = Arguments::new(&cx.heap, method, args, 3)?;
-    let algorithm = args.take().algorithm(cx)?;
-    let key = args.take().key(&cx.heap)?;
-    let data = args.take().buffer_source(&cx.heap)?;
+    let algorithm = args.next().algorithm(cx)?;
+    let key = args.next().key(&cx.heap)?;
+    let data = args.next().buffer_source(&cx.heap)?;
     let algorithm = algorithm.normalize(cx, Operation::Encrypt)?;
     key.check_algorithm_and_usage(algorithm.algorithm, usage)
-        .or_error(cx)?;
+        .map_js_err(cx)?;
     run_cipher_on_buffer(cx, direction, algorithm, &key, data, None)
 }
 
@@ -313,23 +314,23 @@ impl SubtleCrypto {
 
     pub(crate) fn sign<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "sign", args, 3)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let key = args.take().key(&cx.heap)?;
-        let data = args.take().buffer_source(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let key = args.next().key(&cx.heap)?;
+        let data = args.next().buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Sign)?;
-        let operation = SignOperation::new(SignMode::Sign, algorithm, &key).or_error(cx)?;
+        let operation = SignOperation::new(SignMode::Sign, algorithm, &key).map_js_err(cx)?;
         SubtleJob::Sign(operation, copy_sensitive(&cx.heap, data)?).schedule(cx)
     }
 
     pub(crate) fn verify<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "verify", args, 4)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let key = args.take().key(&cx.heap)?;
-        let signature = args.take().buffer_source(&cx.heap)?;
-        let data = args.take().buffer_source(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let key = args.next().key(&cx.heap)?;
+        let signature = args.next().buffer_source(&cx.heap)?;
+        let data = args.next().buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Sign)?;
         SubtleJob::Verify {
-            operation: SignOperation::new(SignMode::Verify, algorithm, &key).or_error(cx)?,
+            operation: SignOperation::new(SignMode::Verify, algorithm, &key).map_js_err(cx)?,
             signature: copy_bytes(&cx.heap, signature)?,
             data: copy_sensitive(&cx.heap, data)?,
         }
@@ -337,16 +338,16 @@ impl SubtleCrypto {
     }
 
     pub(crate) fn digest<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
-        const WORTH_A_THREAD: usize = 64;
+        const OFF_THREAD_THRESHOLD: usize = 64;
         let mut args = Arguments::new(&cx.heap, "digest", args, 2)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let data = args.take().buffer_source(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let data = args.next().buffer_source(&cx.heap)?;
         let hash = algorithm.normalize_hash(cx)?;
         let digest = data.with_racy_bytes(&cx.heap, |data| {
             web::check_digest_input(data.len())?;
-            Ok((data.len() < WORTH_A_THREAD).then(|| Outcome::digest(hash, data)))
+            Ok((data.len() < OFF_THREAD_THRESHOLD).then(|| Outcome::digest(hash, data)))
         });
-        match digest.or_error(cx)? {
+        match digest.map_js_err(cx)? {
             // It settles in a task of its own, however short the input is.
             Some(digest) => SubtleJob::Done(Ok(digest)),
             None => SubtleJob::Digest(hash, copy_sensitive(&cx.heap, data)?),
@@ -356,11 +357,11 @@ impl SubtleCrypto {
 
     pub(crate) fn generate_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "generateKey", args, 3)?;
-        let key = KeyToMake::take(cx, &mut args)?;
+        let key = NewKeyArgs::parse(cx, &mut args)?;
         let algorithm = key.algorithm.normalize(cx, Operation::GenerateKey)?;
         let generate =
-            GenerateKeyOperation::new(&algorithm, key.is_extractable, key.usages).or_error(cx)?;
-        if generate.runs_off_thread() {
+            GenerateKeyOperation::new(&algorithm, key.is_extractable, key.usages).map_js_err(cx)?;
+        if generate.should_run_off_thread() {
             return SubtleJob::GenerateKey(generate).schedule(cx);
         }
         settled_promise(cx, generate.run().map(Outcome::from))
@@ -368,26 +369,28 @@ impl SubtleCrypto {
 
     pub(crate) fn derive_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "deriveKey", args, 5)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let base_key = args.take().key(&cx.heap)?;
-        let derived = KeyToMake::take(cx, &mut args)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let base_key = args.next().key(&cx.heap)?;
+        let derived = NewKeyArgs::parse(cx, &mut args)?;
         let algorithm = algorithm.normalize(cx, Operation::DeriveBits)?;
-        let import = derived.to_import(cx, KeyFormat::RawSecret)?;
-        let for_length = derived.algorithm.normalize(cx, Operation::GetKeyLength)?;
+        let import = derived.to_import_params(cx, KeyFormat::RawSecret)?;
+        let length_algorithm = derived.algorithm.normalize(cx, Operation::GetKeyLength)?;
         let derive = DeriveBitsOperation::check_base_key(
             &base_key,
             algorithm.algorithm,
             KeyUsage::DeriveKey,
         )
-        .and_then(|()| DeriveBitsOperation::new(algorithm, &base_key, for_length.key_length()?));
-        SubtleJob::DeriveBits(derive.or_error(cx)?, Some(import)).schedule(cx)
+        .and_then(|()| {
+            DeriveBitsOperation::new(algorithm, &base_key, length_algorithm.key_length()?)
+        });
+        SubtleJob::DeriveBits(derive.map_js_err(cx)?, Some(import)).schedule(cx)
     }
 
     pub(crate) fn derive_bits<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "deriveBits", args, 2)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let base_key = args.take().key(&cx.heap)?;
-        let length = Some(args.take()).filter(|it| !it.value.is_undefined_or_null());
+        let algorithm = args.next().algorithm(cx)?;
+        let base_key = args.next().key(&cx.heap)?;
+        let length = Some(args.next()).filter(|it| !it.value.is_undefined_or_null());
         let length = length.map(|it| it.unsigned_long(cx)).transpose()?;
         let algorithm = algorithm.normalize(cx, Operation::DeriveBits)?;
         let derive = DeriveBitsOperation::check_base_key(
@@ -396,13 +399,13 @@ impl SubtleCrypto {
             KeyUsage::DeriveBits,
         )
         .and_then(|()| DeriveBitsOperation::new(algorithm, &base_key, length));
-        SubtleJob::DeriveBits(derive.or_error(cx)?, None).schedule(cx)
+        SubtleJob::DeriveBits(derive.map_js_err(cx)?, None).schedule(cx)
     }
 
     pub(crate) fn import_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "importKey", args, 5)?;
-        let format = args.take().format(cx)?;
-        let key_data = args.take();
+        let format = args.next().format(cx)?;
+        let key_data = args.next();
         let jwk;
         let key_data = if key_data.is_buffer_source() {
             KeyDataArgument::Bytes(key_data.buffer_source(&cx.heap)?)
@@ -410,9 +413,9 @@ impl SubtleCrypto {
             jwk = key_data.json_web_key(cx)?;
             KeyDataArgument::Jwk(&jwk)
         };
-        let import = KeyToMake::take(cx, &mut args)?.to_import(cx, format)?;
+        let import = NewKeyArgs::parse(cx, &mut args)?.to_import_params(cx, format)?;
         let key = match (format, key_data) {
-            (KeyFormat::Jwk, KeyDataArgument::Jwk(jwk)) => import.run(KeyData::Jwk(jwk)),
+            (KeyFormat::Jwk, KeyDataArgument::Jwk(jwk)) => import.import(KeyData::Jwk(jwk)),
             (KeyFormat::Jwk, KeyDataArgument::Bytes(buffer)) => {
                 let class = BStr::new(if buffer.to_js().is_buffer(cx.global()) {
                     &b"Buffer"[..]
@@ -423,7 +426,7 @@ impl SubtleCrypto {
                 return Err(invalid_key_data(&cx.heap, "JsonWebKey", &received));
             }
             (_, KeyDataArgument::Bytes(buffer)) => {
-                with_input_bytes(&cx.heap, buffer, |bytes| import.run_on_bytes(bytes))?
+                with_input_bytes(&cx.heap, buffer, |bytes| import.import_bytes(bytes))?
             }
             (_, KeyDataArgument::Jwk(_)) => {
                 let received = "[Object: null prototype]";
@@ -435,9 +438,9 @@ impl SubtleCrypto {
 
     pub(crate) fn export_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "exportKey", args, 2)?;
-        let format = args.take().format(cx)?;
-        let key = args.take().key(&cx.heap)?;
-        let exported = match web::export_key(format, &key).or_error(cx)? {
+        let format = args.next().format(cx)?;
+        let key = args.next().key(&cx.heap)?;
+        let exported = match web::export_key(format, &key).map_js_err(cx)? {
             ExportedKey::Bytes(bytes) => Outcome::Bytes(bytes).into_js(cx)?,
             ExportedKey::Jwk(jwk) => {
                 for bytes in jwk.iter().filter_map(|it| it.1.bytes()) {
@@ -446,19 +449,19 @@ impl SubtleCrypto {
                 cx.heap.create_jwk(&jwk)?
             }
         };
-        fulfilled_unless_context_is_stopped(cx, exported)
+        fulfilled_or_pending_promise(cx, exported)
     }
 
     pub(crate) fn wrap_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "wrapKey", args, 4)?;
-        let format = args.take().format(cx)?;
-        let key = args.take().key(&cx.heap)?;
-        let wrapping_key = args.take().key(&cx.heap)?;
-        let algorithm = args.take().algorithm(cx)?;
+        let format = args.next().format(cx)?;
+        let key = args.next().key(&cx.heap)?;
+        let wrapping_key = args.next().key(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
         let algorithm = normalize_wrap_algorithm(cx, algorithm)?;
         (wrapping_key.check_algorithm_and_usage(algorithm.algorithm, KeyUsage::WrapKey))
-            .or_error(cx)?;
-        let data = match web::export_key(format, &key).or_error(cx)? {
+            .map_js_err(cx)?;
+        let data = match web::export_key(format, &key).map_js_err(cx)? {
             ExportedKey::Bytes(bytes) => bytes,
             ExportedKey::Jwk(jwk) => {
                 // The note in step 13 of https://w3c.github.io/webcrypto/#SubtleCrypto-method-wrapKey
@@ -466,7 +469,7 @@ impl SubtleCrypto {
                     Algorithm::AesKw => AES_KEY_WRAP_BLOCK_SIZE,
                     _ => 1,
                 };
-                web::jwk_to_json(&jwk, block).or_error(cx)?
+                web::jwk_to_json(&jwk, block).map_js_err(cx)?
             }
         };
         let cipher = CipherOperation::new(
@@ -475,21 +478,21 @@ impl SubtleCrypto {
             &wrapping_key,
             data.len(),
         );
-        let cipher = cipher.or_error(cx)?;
+        let cipher = cipher.map_js_err(cx)?;
         run_cipher(cx, cipher, data, None)
     }
 
     pub(crate) fn unwrap_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "unwrapKey", args, 7)?;
-        let format = args.take().format(cx)?;
-        let wrapped_key = args.take().buffer_source(&cx.heap)?;
-        let unwrapping_key = args.take().key(&cx.heap)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let unwrapped = KeyToMake::take(cx, &mut args)?;
+        let format = args.next().format(cx)?;
+        let wrapped_key = args.next().buffer_source(&cx.heap)?;
+        let unwrapping_key = args.next().key(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let unwrapped = NewKeyArgs::parse(cx, &mut args)?;
         let algorithm = normalize_wrap_algorithm(cx, algorithm)?;
-        let import = unwrapped.to_import(cx, format)?;
+        let import = unwrapped.to_import_params(cx, format)?;
         (unwrapping_key.check_algorithm_and_usage(algorithm.algorithm, KeyUsage::UnwrapKey))
-            .or_error(cx)?;
+            .map_js_err(cx)?;
         run_cipher_on_buffer(
             cx,
             CipherDirection::Decrypt,
@@ -502,52 +505,52 @@ impl SubtleCrypto {
 
     pub(crate) fn get_public_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "getPublicKey", args, 2)?;
-        let key = args.take().key(&cx.heap)?;
-        let usages = args.take().usages(cx)?;
+        let key = args.next().key(&cx.heap)?;
+        let usages = args.next().usages(cx)?;
         let public = web::get_public_key(&key, usages);
         settled_promise(cx, public.map(Outcome::Key))
     }
 
     pub(crate) fn encapsulate_bits<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "encapsulateBits", args, 2)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let encapsulation_key = args.take().key(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let encapsulation_key = args.next().key(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Encapsulate)?.algorithm;
         let (ciphertext, shared_key) =
             web::encapsulate(algorithm, &encapsulation_key, KeyUsage::EncapsulateBits)
-                .or_error(cx)?;
+                .map_js_err(cx)?;
         let bits = EncapsulatedBits {
             shared_key: (cx.heap).create_array_buffer_from_vec(shared_key.into_vec())?,
             ciphertext: cx.heap.create_array_buffer_from_vec(ciphertext)?,
         }
         .into_js(&cx.heap)?;
-        fulfilled_unless_context_is_stopped(cx, bits)
+        fulfilled_or_pending_promise(cx, bits)
     }
 
     pub(crate) fn encapsulate_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "encapsulateKey", args, 5)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let encapsulation_key = args.take().key(&cx.heap)?;
-        let shared = KeyToMake::take(cx, &mut args)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let encapsulation_key = args.next().key(&cx.heap)?;
+        let shared = NewKeyArgs::parse(cx, &mut args)?;
         let algorithm = algorithm.normalize(cx, Operation::Encapsulate)?.algorithm;
-        let import = shared.to_import(cx, KeyFormat::RawSecret)?;
+        let import = shared.to_import_params(cx, KeyFormat::RawSecret)?;
         let (ciphertext, shared_key) =
             web::encapsulate(algorithm, &encapsulation_key, KeyUsage::EncapsulateKey)
-                .or_error(cx)?;
-        let shared_key = import.run_on_bytes(shared_key[..].into()).or_error(cx)?;
+                .map_js_err(cx)?;
+        let shared_key = import.import_bytes(shared_key[..].into()).map_js_err(cx)?;
         let encapsulated = EncapsulatedKey {
             ciphertext: cx.heap.create_array_buffer_from_vec(ciphertext)?,
             shared_key: CryptoKey::create(&cx.heap, shared_key),
         }
         .into_js(&cx.heap)?;
-        fulfilled_unless_context_is_stopped(cx, encapsulated)
+        fulfilled_or_pending_promise(cx, encapsulated)
     }
 
     pub(crate) fn decapsulate_bits<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "decapsulateBits", args, 3)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let decapsulation_key = args.take().key(&cx.heap)?;
-        let ciphertext = args.take().buffer_source(&cx.heap)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let decapsulation_key = args.next().key(&cx.heap)?;
+        let ciphertext = args.next().buffer_source(&cx.heap)?;
         let algorithm = algorithm.normalize(cx, Operation::Encapsulate)?.algorithm;
         let shared_key = with_input_bytes(&cx.heap, ciphertext, |ciphertext| {
             let usage = KeyUsage::DecapsulateBits;
@@ -558,12 +561,12 @@ impl SubtleCrypto {
 
     pub(crate) fn decapsulate_key<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
         let mut args = Arguments::new(&cx.heap, "decapsulateKey", args, 6)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let decapsulation_key = args.take().key(&cx.heap)?;
-        let ciphertext = args.take().buffer_source(&cx.heap)?;
-        let shared = KeyToMake::take(cx, &mut args)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let decapsulation_key = args.next().key(&cx.heap)?;
+        let ciphertext = args.next().buffer_source(&cx.heap)?;
+        let shared = NewKeyArgs::parse(cx, &mut args)?;
         let algorithm = algorithm.normalize(cx, Operation::Encapsulate)?.algorithm;
-        let import = shared.to_import(cx, KeyFormat::RawSecret)?;
+        let import = shared.to_import_params(cx, KeyFormat::RawSecret)?;
         let shared_key = with_input_bytes(&cx.heap, ciphertext, |ciphertext| {
             let usage = KeyUsage::DecapsulateKey;
             web::decapsulate(algorithm, &decapsulation_key, usage, ciphertext)
@@ -577,29 +580,29 @@ impl SubtleCrypto {
     /// https://wicg.github.io/webcrypto-modern-algos/#SubtleCrypto-method-supports
     pub(crate) fn supports<'a>(cx: &mut JsScope<'a>, args: Args<'a>) -> Result<'a, bool> {
         let mut args = Arguments::new(&cx.heap, "supports", args, 2)?;
-        let operation = args.take().string(cx)?;
-        let algorithm = args.take().algorithm(cx)?;
-        let (length, additional_algorithm) = match args.take() {
+        let operation = args.next().string(cx)?;
+        let algorithm = args.next().algorithm(cx)?;
+        let (length, additional_algorithm) = match args.next() {
             last if last.value.is_undefined_or_null() => (None, None),
             last if last.value.to_js().is_number() => (Some(last.unsigned_long(cx)?), None),
             last => (None, Some(last.algorithm(cx)?)),
         };
-        let Some(method) = operation.look_up(&cx.heap, Method::from_name)? else {
+        let Some(method) = operation.lookup(&cx.heap, Method::from_name)? else {
             return Ok(false);
         };
         let supports = |cx: &mut JsScope<'a>, algorithm, operation| -> Result<'a, bool> {
-            Ok(normalize_if_valid(cx, algorithm, operation)?.is_some())
+            Ok(normalize_and_validate(cx, algorithm, operation)?.is_some())
         };
         match (method, additional_algorithm) {
             (Method::Digest, _) => {
                 let hash = algorithm.try_normalize_hash(cx);
-                Ok(caught(cx, hash)?.is_some_and(|it| it.is_ok()))
+                Ok(catch_exception(cx, hash)?.is_some_and(|it| it.is_ok()))
             }
             (Method::GetPublicKey, _) => {
                 let algorithm = algorithm.normalize_or_none(cx, Operation::ExportKey)?;
                 Ok(algorithm.is_some_and(|it| it.algorithm.is_asymmetric()))
             }
-            (Method::DeriveBits, _) => supports_deriving(cx, algorithm, length),
+            (Method::DeriveBits, _) => supports_derive_bits(cx, algorithm, length),
             (Method::DeriveKey, None) => Ok(false),
             (Method::DeriveKey, Some(derived)) => {
                 if !supports(cx, derived, Operation::ImportKey)? {
@@ -609,11 +612,11 @@ impl SubtleCrypto {
                 let Some(Ok(length)) = derived.map(|it| it.key_length()) else {
                     return Ok(false);
                 };
-                supports_deriving(cx, algorithm, length)
+                supports_derive_bits(cx, algorithm, length)
             }
-            (Method::WrapOrUnwrapKey(on_wrapped), wrapped) => {
+            (Method::WrapOrUnwrapKey(key_operation), wrapped) => {
                 if let Some(wrapped) = wrapped
-                    && !supports(cx, wrapped, on_wrapped)?
+                    && !supports(cx, wrapped, key_operation)?
                 {
                     return Ok(false);
                 }
@@ -625,7 +628,7 @@ impl SubtleCrypto {
                     && !(algorithm
                         .normalize_or_none(cx, Operation::Encapsulate)?
                         .is_some()
-                        && normalize_if_valid(cx, shared, Operation::ImportKey)?
+                        && normalize_and_validate(cx, shared, Operation::ImportKey)?
                             .is_some_and(|it| it.can_import_raw_secret()))
                 {
                     return Ok(false);
@@ -670,16 +673,16 @@ impl Method {
     }
 }
 
-fn supports_deriving<'a>(
+fn supports_derive_bits<'a>(
     cx: &mut JsScope<'a>,
     algorithm: AlgorithmIdentifier<'a>,
     length: Option<u32>,
 ) -> Result<'a, bool> {
-    let algorithm = normalize_if_valid(cx, algorithm, Operation::DeriveBits)?;
+    let algorithm = normalize_and_validate(cx, algorithm, Operation::DeriveBits)?;
     Ok(algorithm.is_some_and(|it| web::can_derive(&it.params, length)))
 }
 
-fn normalize_if_valid<'a>(
+fn normalize_and_validate<'a>(
     cx: &mut JsScope<'a>,
     algorithm: AlgorithmIdentifier<'a>,
     operation: Operation,

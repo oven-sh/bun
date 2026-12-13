@@ -88,7 +88,7 @@ impl DigestBytes {
 
     /// For a function that writes nothing if it fails.
     #[inline]
-    pub(crate) fn unless_empty(self) -> Option<Self> {
+    pub(crate) fn non_empty(self) -> Option<Self> {
         (!self.is_empty()).then_some(self)
     }
 }
@@ -131,7 +131,7 @@ impl EVP_MD {
                 HMAC(self, key, key_len, data.as_ptr(), data.len(), out, len);
             })
         };
-        hmac.unless_empty()
+        hmac.non_empty()
     }
 
     /// Fills all of `out`.

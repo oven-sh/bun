@@ -229,17 +229,17 @@ impl<'a> JsHeap<'a> {
         length: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>),
     ) -> Result<'a, JsLocal<'a, JSString>> {
-        let fill = |room: &mut [core::mem::MaybeUninit<u8>]| {
-            let mut characters = BorrowedBuf::from(room);
+        let fill = |buf: &mut [core::mem::MaybeUninit<u8>]| {
+            let mut characters = BorrowedBuf::from(buf);
             fill(characters.unfilled());
             assert!(characters.len() == length);
         };
         // The engine shares the strings of no and of one character.
         if length < 2 {
-            let mut room = [core::mem::MaybeUninit::new(0)];
-            fill(&mut room[..length]);
+            let mut buf = [core::mem::MaybeUninit::new(0)];
+            fill(&mut buf[..length]);
             // SAFETY: it has been initialized from the start.
-            let character = unsafe { room[0].assume_init() };
+            let character = unsafe { buf[0].assume_init() };
             return Ok(self.create_latin1_string(&[character][..length]));
         }
         if length > bun_core::String::max_length() {
@@ -1081,17 +1081,17 @@ impl<'a> JsLocal<'a, JSString> {
 
     /// `find` of the first 64 characters. It must only find ASCII that is shorter than that.
     #[inline]
-    pub fn look_up<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
-        const LONGER_THAN_ANY: usize = 64;
+    pub fn lookup<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
+        const PREFIX_LENGTH: usize = 64;
         let copy;
         let name = match self.flat_latin1() {
             Some(name) => name.characters(),
             None => {
-                copy = self.utf8_prefix(heap, LONGER_THAN_ANY)?;
+                copy = self.utf8_prefix(heap, PREFIX_LENGTH)?;
                 &copy
             }
         };
-        let found = find(&name[..name.len().min(LONGER_THAN_ANY)]);
+        let found = find(&name[..name.len().min(PREFIX_LENGTH)]);
         self.keep_alive();
         Ok(found)
     }

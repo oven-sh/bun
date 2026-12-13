@@ -34,7 +34,7 @@ pub(crate) fn first_sequence(der: RacyBytes<'_>) -> Option<RacyBytes<'_>> {
     Some(der.split_at(header.checked_add(contents)?)?.0)
 }
 
-pub(crate) fn start_of_first_sequence<const N: usize>(der: RacyBytes<'_>) -> Option<[u8; N]> {
+pub(crate) fn first_sequence_prefix<const N: usize>(der: RacyBytes<'_>) -> Option<[u8; N]> {
     let (header, _) = sequence_lengths(der).filter(|&(_, contents)| contents >= N)?;
     der.split_at(header)?.1.first()
 }

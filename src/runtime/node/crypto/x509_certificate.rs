@@ -20,8 +20,8 @@ use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrappe
 use bun_jsc::js_object::Identifier;
 
 use super::arguments::{
-    Buffer, STRING_OR_VIEW, Text, error_with_code, look_up_keyword, no_error_string,
-    operation_failed, optional_object, take_crypto_error,
+    Buffer, EXPECTED_STRING_OR_VIEW, Text, error_with_code, lookup_keyword, no_error_string,
+    operation_failed, take_crypto_error, validate_optional_object,
 };
 use super::byte_source::{ByteSource, Bytes};
 use super::key_object::KeyObject;
@@ -33,7 +33,7 @@ pub(crate) struct X509Certificate {
 }
 
 #[cold]
-fn failed<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+fn x509_operation_failed<'a>(heap: &JsHeap<'a>) -> Error<'a> {
     operation_failed(heap, "Operation failed")
 }
 
@@ -42,11 +42,11 @@ fn invalid_name<'a>(heap: &JsHeap<'a>) -> Error<'a> {
     error_with_code(heap, ErrorCode::INVALID_ARG_VALUE, "Invalid name")
 }
 
-fn create_ascii<'a>(heap: &JsHeap<'a>, text: Option<&[u8]>) -> Result<'a, Text<'a>> {
-    heap.try_create_latin1_string(text.ok_or_else(|| failed(heap))?)
+fn create_ascii_string<'a>(heap: &JsHeap<'a>, text: Option<&[u8]>) -> Result<'a, Text<'a>> {
+    heap.try_create_latin1_string(text.ok_or_else(|| x509_operation_failed(heap))?)
 }
 
-fn create_optional_text<'a>(
+fn create_optional_string<'a>(
     heap: &JsHeap<'a>,
     text: Option<&[u8]>,
 ) -> Result<'a, Option<Text<'a>>> {
@@ -54,27 +54,27 @@ fn create_optional_text<'a>(
 }
 
 fn create_multiline_name<'a>(heap: &JsHeap<'a>, name: &X509_NAME) -> Result<'a, Option<Text<'a>>> {
-    create_optional_text(heap, x509::print_name_multiline(name).as_deref())
+    create_optional_string(heap, x509::print_name_multiline(name).as_deref())
 }
 
-fn match_or_error<'a, T>(heap: &JsHeap<'a>, result: CheckMatch<T>) -> Result<'a, Option<T>> {
+fn match_to_result<'a, T>(heap: &JsHeap<'a>, result: CheckMatch<T>) -> Result<'a, Option<T>> {
     match result {
         CheckMatch::Match(found) => Ok(Some(found)),
         CheckMatch::NoMatch => Ok(None),
         CheckMatch::InvalidName => Err(invalid_name(heap)),
-        CheckMatch::OperationFailed => Err(failed(heap)),
+        CheckMatch::OperationFailed => Err(x509_operation_failed(heap)),
     }
 }
 
 /// https://github.com/nodejs/node/blob/v26.12.1/lib/internal/crypto/x509.js#L59-L86
 fn parse_check_flags<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> Result<'a, u32> {
-    const SUBJECT: [(&str, u32); 3] = [
+    const SUBJECT_FLAGS: [(&str, u32); 3] = [
         ("default", 0),
         ("always", host_check::ALWAYS_CHECK_SUBJECT),
         ("never", host_check::NEVER_CHECK_SUBJECT),
     ];
     /// The option, the value that sets the flag, and the flag.
-    const SWITCHES: [(&str, bool, u32); 4] = [
+    const BOOLEAN_FLAGS: [(&str, bool, u32); 4] = [
         ("wildcards", false, host_check::NO_WILDCARDS),
         ("partialWildcards", false, host_check::NO_PARTIAL_WILDCARDS),
         (
@@ -88,32 +88,32 @@ fn parse_check_flags<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> Result<'
             host_check::SINGLE_LABEL_SUBDOMAINS,
         ),
     ];
-    let Some(options) = optional_object(cx, options)? else {
+    let Some(options) = validate_optional_object(cx, options)? else {
         return Ok(0);
     };
     // What `{ ...options }` has.
-    let mut own = |name: &str| {
+    let mut get_own = |name: &str| {
         let name = Identifier::new(&cx.heap, EncodedSlice::latin1(name.as_bytes()));
         let value = options.get_if_own_enumerable(cx, &name);
         value.map(|it| it.unwrap_or(JsLocal::UNDEFINED))
     };
-    let subject = own("subject")?;
-    let mut values = [JsLocal::UNDEFINED; SWITCHES.len()];
-    for (value, (name, ..)) in values.iter_mut().zip(SWITCHES) {
-        *value = own(name)?;
+    let subject = get_own("subject")?;
+    let mut values = [JsLocal::UNDEFINED; BOOLEAN_FLAGS.len()];
+    for (value, (name, ..)) in values.iter_mut().zip(BOOLEAN_FLAGS) {
+        *value = get_own(name)?;
     }
     if !subject.is_undefined() {
         cx.validate_string(subject, &"options.subject")?;
     }
     let mut flags = 0;
-    for (value, (name, sets_flag_if, flag)) in values.into_iter().zip(SWITCHES) {
+    for (value, (name, enabling_value, flag)) in values.into_iter().zip(BOOLEAN_FLAGS) {
         if !value.is_undefined()
-            && cx.validate_boolean(value, &format_args!("options.{name}"))? == sets_flag_if
+            && cx.validate_boolean(value, &format_args!("options.{name}"))? == enabling_value
         {
             flags |= flag;
         }
     }
-    match look_up_keyword(&cx.heap, subject, &SUBJECT)? {
+    match lookup_keyword(&cx.heap, subject, &SUBJECT_FLAGS)? {
         Some(flag) => Ok(flags | flag),
         None if subject.is_undefined() => Ok(flags),
         None => Err(cx.invalid_arg_value(&"options.subject", subject)),
@@ -142,9 +142,9 @@ impl X509Certificate {
 
     pub(crate) fn constructor<'a>(cx: &mut JsScope<'a>, buffer: JsLocal<'a>) -> Result<'a, Self> {
         let Some(input) = ByteSource::from_js(&cx.heap, buffer, JsLocal::UNDEFINED)? else {
-            return Err(cx.invalid_arg_type(&"buffer", STRING_OR_VIEW, buffer));
+            return Err(cx.invalid_arg_type(&"buffer", EXPECTED_STRING_OR_VIEW, buffer));
         };
-        let parsed = x509::parse(input.read_utf8_within_string_limit(&cx.heap)?.racy());
+        let parsed = x509::parse(input.read_utf8_bounded(&cx.heap)?.racy());
         match parsed {
             Ok(x509) => Ok(Self::new(x509)),
             Err(queue) => Err(cx.crypto_error(&queue, &no_error_string())),
@@ -166,11 +166,11 @@ impl X509Certificate {
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
         // What is too long to convert is not in the certificate.
-        let Ok(mut utf8) = Bytes::utf8_within_string_limit(email.view(heap)?) else {
+        let Ok(mut utf8) = Bytes::from_text_bounded(email.view(heap)?) else {
             return Ok(None);
         };
         let result = self.x509.check_email(utf8.make_stable()?, flags);
-        Ok(match_or_error(heap, result)?.map(|()| email))
+        Ok(match_to_result(heap, result)?.map(|()| email))
     }
 
     pub(crate) fn check_host<'a>(
@@ -187,11 +187,11 @@ impl X509Certificate {
         }
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
-        let Ok(mut utf8) = Bytes::utf8_within_string_limit(name.view(heap)?) else {
+        let Ok(mut utf8) = Bytes::from_text_bounded(name.view(heap)?) else {
             return Ok(None);
         };
         let result = check_x509_host(&self.x509, utf8.make_stable()?, flags);
-        create_optional_text(heap, match_or_error(heap, result)?.as_deref())
+        create_optional_string(heap, match_to_result(heap, result)?.as_deref())
     }
 
     pub(crate) fn check_ip<'a>(
@@ -205,12 +205,12 @@ impl X509Certificate {
         parse_check_flags(cx, options)?;
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
-        let result = match ip.look_up(heap, bun_core::ip_address::parse_strict)? {
+        let result = match ip.lookup(heap, bun_core::ip_address::parse_strict)? {
             Some(IpAddr::V4(address)) => self.x509.check_ip(&address.octets()),
             Some(IpAddr::V6(address)) => self.x509.check_ip(&address.octets()),
             None => return Err(invalid_name(heap)),
         };
-        Ok(match_or_error(heap, result)?.map(|()| ip))
+        Ok(match_to_result(heap, result)?.map(|()| ip))
     }
 
     pub(crate) fn check_issued<'a>(
@@ -258,7 +258,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_info_access<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Option<Text<'a>>> {
-        create_optional_text(heap, x509::print_info_access(&self.x509)?.as_deref())
+        create_optional_string(heap, x509::print_info_access(&self.x509)?.as_deref())
     }
 
     pub(crate) fn get_issuer<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Option<Text<'a>>> {
@@ -291,7 +291,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_serial_number<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
-        create_ascii(heap, x509::serial_number_hex(&self.x509).as_deref())
+        create_ascii_string(heap, x509::serial_number_hex(&self.x509).as_deref())
     }
 
     pub(crate) fn get_signature_algorithm<'a>(&self, heap: &JsHeap<'a>) -> Option<Text<'a>> {
@@ -311,7 +311,7 @@ impl X509Certificate {
         heap: &JsHeap<'a>,
     ) -> Result<'a, Option<Text<'a>>> {
         match x509::print_subject_alt_name(&self.x509) {
-            Ok(names) => create_optional_text(heap, names.as_deref()),
+            Ok(names) => create_optional_string(heap, names.as_deref()),
             Err(error) => {
                 let code = ErrorCode::CRYPTO_OPERATION_FAILED;
                 Err(heap.error_with_code(code, format_args!("{error}")))
@@ -327,13 +327,13 @@ impl X509Certificate {
         heap.create_legacy_certificate(&self.x509)
     }
 
-    fn create_time<'a>(&self, heap: &JsHeap<'a>, which: ValidityBound) -> Result<'a, Text<'a>> {
+    fn create_time<'a>(&self, heap: &JsHeap<'a>, bound: ValidityBound) -> Result<'a, Text<'a>> {
         let _clear = ClearErrorOnReturn::enter();
-        create_ascii(heap, self.x509.print_time(which).as_deref())
+        create_ascii_string(heap, self.x509.print_time(bound).as_deref())
     }
 
-    fn time_value(&self, which: ValidityBound) -> f64 {
-        (self.x509.posix_time(which)).map_or(f64::NAN, |seconds| seconds as f64 * MS_PER_S as f64)
+    fn time_ms(&self, bound: ValidityBound) -> f64 {
+        (self.x509.posix_time(bound)).map_or(f64::NAN, |seconds| seconds as f64 * MS_PER_S as f64)
     }
 
     pub(crate) fn get_valid_from<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -341,7 +341,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_valid_from_date(&self) -> f64 {
-        self.time_value(ValidityBound::NotBefore)
+        self.time_ms(ValidityBound::NotBefore)
     }
 
     pub(crate) fn get_valid_to<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
@@ -349,7 +349,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_valid_to_date(&self) -> f64 {
-        self.time_value(ValidityBound::NotAfter)
+        self.time_ms(ValidityBound::NotAfter)
     }
 }
 

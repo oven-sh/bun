@@ -13,9 +13,9 @@ use crate::LibraryError;
 #[derive(Debug)]
 pub struct ErrorQueue {
     /// 0 if there is none.
-    reported: u32,
+    packed_error: u32,
     /// The oldest is first.
-    others: Vec<u32>,
+    stack: Vec<u32>,
 }
 
 pub struct ErrorDetails {
@@ -63,38 +63,41 @@ pub fn library_prefix(library: c_int) -> &'static str {
 
 impl ErrorQueue {
     /// https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/src/crypto/crypto_util.cc#L998
-    pub const MESSAGE_ROOM: usize = 128;
+    pub const MESSAGE_BUFFER_SIZE: usize = 128;
     /// https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/src/crypto/crypto_util.cc#L584
-    const STACK_ENTRY_ROOM: usize = 256;
+    const STACK_ENTRY_BUFFER_SIZE: usize = 256;
 
-    fn take_with(reported: u32) -> Self {
+    fn capture(packed_error: u32) -> Self {
         let next = || Some(ERR_get_error()).filter(|&error| error != 0);
         Self {
-            reported,
-            others: core::iter::from_fn(next).collect(),
+            packed_error,
+            stack: core::iter::from_fn(next).collect(),
         }
     }
 
     /// The oldest error is the one to report.
     pub fn take() -> Self {
-        Self::take_with(ERR_get_error())
+        Self::capture(ERR_get_error())
     }
 
     /// As [`take`](Self::take), and the stack repeats the error.
-    pub fn take_peeked() -> Self {
-        Self::take_with(ERR_peek_error())
+    pub fn take_with_full_stack() -> Self {
+        Self::capture(ERR_peek_error())
     }
 
     /// All the errors go to the stack.
-    pub fn take_unreported() -> Self {
-        Self::take_with(0)
+    pub fn take_stack_only() -> Self {
+        Self::capture(0)
     }
 
     /// Drops what is in the queue.
-    pub(crate) fn take_only(reported: u32) -> Self {
+    pub(crate) fn take_without_stack(packed_error: u32) -> Self {
         ERR_clear_error();
-        let others = Vec::new();
-        Self { reported, others }
+        let stack = Vec::new();
+        Self {
+            packed_error,
+            stack,
+        }
     }
 
     pub fn with_fallback(self, fallback: &'static str) -> LibraryError {
@@ -103,28 +106,28 @@ impl ErrorQueue {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.reported == 0 && self.others.is_empty()
+        self.packed_error == 0 && self.stack.is_empty()
     }
 
-    pub(crate) fn reports(&self, library: c_int, reason: c_int) -> bool {
-        self.reported == ERR_PACK(library, reason)
+    pub(crate) fn matches(&self, library: c_int, reason: c_int) -> bool {
+        self.packed_error == ERR_PACK(library, reason)
     }
 
     pub fn message(&self) -> Option<Vec<u8>> {
-        (self.reported != 0)
-            .then(|| error_string(self.reported, &mut [0; Self::MESSAGE_ROOM]).to_vec())
+        (self.packed_error != 0)
+            .then(|| error_string(self.packed_error, &mut [0; Self::MESSAGE_BUFFER_SIZE]).to_vec())
     }
 
     /// The newest is first.
     pub fn stack(&self) -> impl ExactSizeIterator<Item = Vec<u8>> {
-        let others = self.others.iter().rev();
-        others.map(|&error| error_string(error, &mut [0; Self::STACK_ENTRY_ROOM]).to_vec())
+        let stack = self.stack.iter().rev();
+        stack.map(|&error| error_string(error, &mut [0; Self::STACK_ENTRY_BUFFER_SIZE]).to_vec())
     }
 
     pub fn details(&self) -> Option<ErrorDetails> {
-        let error = match self.reported {
-            0 => *self.others.first()?,
-            reported => reported,
+        let error = match self.packed_error {
+            0 => *self.stack.first()?,
+            packed_error => packed_error,
         };
         let library = ERR_GET_LIB(error);
         let reason = reason_error_string(error);

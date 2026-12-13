@@ -1,8 +1,8 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 
 const js = { capability: "js", throws: true } as const;
-const ofKey = { invalidThis: "throwAsNode" } as const;
-const madeOnce = { cache: true, passThis: true, capability: "heap", throws: true, ...ofKey } as const;
+const member = { invalidThis: "throwAsNode" } as const;
+const cached = { cache: true, passThis: true, capability: "heap", throws: true, ...member } as const;
 
 export const KeyType = b.enumeration(["public", "private", "secret"]);
 const toJS = { toJS: true } as const;
@@ -39,10 +39,10 @@ export const CryptoKey = b.class({
   estimatedSize: true,
   construct: "illegal",
   proto: {
-    type: { getter: KeyType, ...ofKey },
-    extractable: { getter: b.bool, ...ofKey },
-    algorithm: { getter: b.any, ...madeOnce },
-    usages: { getter: b.jsArray, ...madeOnce },
+    type: { getter: KeyType, ...member },
+    extractable: { getter: b.bool, ...member },
+    algorithm: { getter: b.any, ...cached },
+    usages: { getter: b.jsArray, ...cached },
     "@@inspectCustom": {
       args: { depth: b.any, options: b.any },
       returns: b.any,

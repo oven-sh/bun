@@ -6,8 +6,8 @@ const method = { enumerable: false, invalidThis: "throwAsNode", ...js } as const
 const accessor = { invalidThis: "accept", capability: "heap", throws: true } as const;
 /** https://github.com/nodejs/node/blob/95b0f9d448832eeb75586c89fab0777a1a4b0610/lib/internal/crypto/keys.js#L146 */
 const subclass = { configurable: true, inheritsToStringTag: true } as const;
-const construct = { args: { handle: b.any }, rustName: "reject_handle", ...js } as const;
-const exportAs = (rustName: string) =>
+const construct = { args: { handle: b.any }, rustName: "construct_subclass", ...js } as const;
+const exportMethod = (rustName: string) =>
   ({ args: { options: b.any }, returns: b.any.returning("string", "object"), rustName, ...method }) as const;
 
 export const KeyObjectType = b.enumeration(["public", "private", "secret"]);
@@ -58,7 +58,7 @@ export const SecretKeyObject = b.class({
   ...subclass,
   construct,
   proto: {
-    export: { ...exportAs("export_secret"), invalidThis: "accept" },
+    export: { ...exportMethod("export_secret"), invalidThis: "accept" },
     symmetricKeySize: { getter: b.u32, ...accessor },
   },
 });
@@ -78,12 +78,12 @@ export const PublicKeyObject = b.class({
   extends: AsymmetricKeyObject,
   ...subclass,
   construct,
-  proto: { export: exportAs("export_public") },
+  proto: { export: exportMethod("export_public") },
 });
 
 export const PrivateKeyObject = b.class({
   extends: AsymmetricKeyObject,
   ...subclass,
   construct,
-  proto: { export: exportAs("export_private") },
+  proto: { export: exportMethod("export_private") },
 });

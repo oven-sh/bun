@@ -459,7 +459,7 @@ const eventTargetSources = [
   ...workerConstructors,
 ];
 
-const usersOfCryptoKeys = [
+const cryptoKeyUsers = [
   "native:Bindgen:node_crypto_binding.bind.ts:crypto",
   "%KeyObject%.from",
   "%Hmac%",
@@ -671,7 +671,7 @@ const nativeCalls = [
         onBehalfOf: environmentObjects,
       },
       { file: inBindings("ProcessBindingUV.cpp"), caller: "jsErrname", onBehalfOf: ["process.binding"] },
-      { file: "src/jsc/webcore/GlobalScope.rs", caller: "warn_of_deprecation", onBehalfOf: usersOfCryptoKeys },
+      { file: "src/jsc/webcore/GlobalScope.rs", caller: "emit_deprecation_warning", onBehalfOf: cryptoKeyUsers },
       {
         file: "src/jsc/webcore/EventTarget.rs",
         caller: "warn_of_missing_listener",

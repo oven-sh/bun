@@ -78,9 +78,9 @@ pub enum SignatureError {
 /// Whatever the reason, so that no host is checked against a part of the names.
 #[derive(Debug, Clone, Copy, thiserror::Error)]
 #[error("Failed to format subject alternative name")]
-pub struct Unprintable;
+pub struct PrintError;
 
-impl From<AllocError> for Unprintable {
+impl From<AllocError> for PrintError {
     fn from(_: AllocError) -> Self {
         Self
     }

@@ -29,7 +29,7 @@ fn small_odd_primes() -> Vec<NonZeroU16> {
 struct Residues(Vec<u16>);
 
 impl Residues {
-    fn of(number: &BIGNUM, primes: &[NonZeroU16]) -> Self {
+    fn new(number: &BIGNUM, primes: &[NonZeroU16]) -> Self {
         Self(primes.iter().map(|&it| number.rem_u16(it)).collect())
     }
 }
@@ -42,7 +42,7 @@ impl Drop for Residues {
 }
 
 /// Whether all the candidates, or all their halves, share a factor, so that only the factor itself can be prime.
-fn all_share_a_factor(kind: PrimeKind, add: &BIGNUM, rem: &BIGNUM) -> Option<bool> {
+fn candidates_share_factor(kind: PrimeKind, add: &BIGNUM, rem: &BIGNUM) -> Option<bool> {
     if add.gcd(rem)?.to_word() != Some(1) {
         return Some(true);
     }
@@ -70,26 +70,26 @@ fn generate_congruent(
     let zero = OwnedBignum::from_word(0)?;
     let (add, rem) = (&*add.add(&zero)?, &*rem.add(&zero)?);
     // A short candidate can be one of the small primes.
-    let is_long = bits > 32;
-    let primes = if is_long { small_odd_primes() } else { vec![] };
-    let round_to_class = |number: OwnedBignum| number.sub(&*number.rem(add)?)?.add(rem);
+    let is_large = bits > 32;
+    let primes = if is_large { small_odd_primes() } else { vec![] };
+    let round_to_congruent = |number: OwnedBignum| number.sub(&*number.rem(add)?)?.add(rem);
     let advance =
         |first: &BIGNUM, steps: u32| add.mul(&*OwnedBignum::from_word(steps.into())?)?.add(first);
 
-    let mut first = round_to_class(OwnedBignum::random(bits)?)?;
-    let share_a_factor = all_share_a_factor(kind, add, rem)?;
-    if share_a_factor {
+    let mut first = round_to_congruent(OwnedBignum::random(bits)?)?;
+    let share_factor = candidates_share_factor(kind, add, rem)?;
+    if share_factor {
         first = rem.try_clone()?;
     }
-    let steps = if share_a_factor {
+    let steps = if share_factor {
         STEPS_TO_SHARED_FACTOR
     } else {
         STEPS_PER_ROUND
     };
-    let mut started_at_lowest = share_a_factor;
-    let strides = Residues::of(add, &primes);
+    let mut started_at_lowest = share_factor;
+    let strides = Residues::new(add, &primes);
     while should_continue() {
-        let starts = Residues::of(&first, &primes);
+        let starts = Residues::new(&first, &primes);
         for step in 0..steps {
             // With a residue of 0 the prime divides the candidate, and with 1 it divides `(candidate - 1) / 2`.
             if (primes.iter().zip(&starts.0).zip(&strides.0)).any(|((&prime, &start), &stride)| {
@@ -105,7 +105,7 @@ fn generate_congruent(
                 // A longer one only if none is as long as asked for.
                 Ordering::Equal | Ordering::Greater => {}
             }
-            if is_safe && is_long && candidate.rem_u16(FOUR) != 3 {
+            if is_safe && is_large && candidate.rem_u16(FOUR) != 3 {
                 continue;
             }
             if !should_continue() {
@@ -117,12 +117,12 @@ fn generate_congruent(
                 return Some(candidate);
             }
         }
-        if share_a_factor {
+        if share_factor {
             return None;
         }
         first = advance(&first, steps)?;
         if !started_at_lowest && first.num_bits() > bits.cast_unsigned() {
-            first = round_to_class(OwnedBignum::power_of_two(bits - 1)?)?;
+            first = round_to_congruent(OwnedBignum::power_of_two(bits - 1)?)?;
             started_at_lowest = true;
         }
     }

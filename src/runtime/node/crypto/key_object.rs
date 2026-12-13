@@ -13,8 +13,8 @@ use bun_jsc::webcore::{CryptoDeprecation, CryptoKey, GlobalScope};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject, WrapperGuard};
 
 use super::arguments::{
-    BUFFER, bignum_to_big_int, get_if_some, look_up_keyword, operation_failed, optional_object,
-    optional_one_of,
+    EXPECTED_BUFFER, bignum_to_big_int, get_option, lookup_keyword, operation_failed,
+    validate_optional_object, validate_optional_one_of,
 };
 use super::byte_source::ByteSource;
 use super::key_encoding::{
@@ -42,7 +42,10 @@ fn invalid_this<'a>(heap: &JsHeap<'a>, class: &str) -> Error<'a> {
 }
 
 #[inline]
-fn this_key<'a>(heap: &JsHeap<'a>, this: JsLocal<'a>) -> Result<'a, WrapperGuard<'a, KeyObject>> {
+fn validate_this<'a>(
+    heap: &JsHeap<'a>,
+    this: JsLocal<'a>,
+) -> Result<'a, WrapperGuard<'a, KeyObject>> {
     (this.as_class_ref()).ok_or_else(|| invalid_this(heap, "KeyObject"))
 }
 
@@ -115,15 +118,18 @@ impl KeyObject {
         handle: JsLocal<'a>,
     ) -> Result<'a, Self> {
         const TYPES: [(&str, ()); 3] = [("secret", ()), ("public", ()), ("private", ())];
-        match look_up_keyword(&cx.heap, r#type, &TYPES)? {
-            Some(()) => Self::reject_handle(cx, handle),
+        match lookup_keyword(&cx.heap, r#type, &TYPES)? {
+            Some(()) => Self::construct_subclass(cx, handle),
             // https://github.com/nodejs/node/blob/e1fabe4f58722af265d11081b91ce287f90738f4/lib/internal/crypto/keys.js#L108
             None => Err(cx.invalid_arg_value(&"type", r#type)),
         }
     }
 
     /// User code cannot get a `KeyObjectHandle`, so every constructor throws.
-    pub(crate) fn reject_handle<'a>(cx: &mut JsScope<'a>, handle: JsLocal<'a>) -> Result<'a, Self> {
+    pub(crate) fn construct_subclass<'a>(
+        cx: &mut JsScope<'a>,
+        handle: JsLocal<'a>,
+    ) -> Result<'a, Self> {
         Err(cx.invalid_arg_type(&"handle", "of type object", handle))
     }
 
@@ -132,7 +138,7 @@ impl KeyObject {
             return Err(cx.invalid_arg_type(&"key", "an instance of CryptoKey", key));
         };
         if !key.is_extractable() {
-            GlobalScope::warn_of_deprecation(
+            GlobalScope::emit_deprecation_warning(
                 cx,
                 CryptoDeprecation::KeyObjectFromNonExtractableKey,
             )?;
@@ -146,7 +152,7 @@ impl KeyObject {
         other: JsLocal<'a>,
     ) -> Result<'a, bool> {
         let other = Self::validate(cx, other, &"otherKeyObject")?;
-        Ok(this_key(&cx.heap, this)?.key == other.key)
+        Ok(validate_this(&cx.heap, this)?.key == other.key)
     }
 
     pub(crate) fn get_type(&self) -> KeyObjectType {
@@ -168,7 +174,7 @@ impl KeyObject {
         this: JsLocal<'a>,
         heap: &JsHeap<'a>,
     ) -> Result<'a, u32> {
-        match this_key(heap, this)?.key() {
+        match validate_this(heap, this)?.key() {
             Key::Secret(secret) => Ok(secret.len() as u32),
             _ => Err(invalid_this(heap, "SecretKeyObject")),
         }
@@ -178,8 +184,8 @@ impl KeyObject {
         this: JsLocal<'a>,
         heap: &JsHeap<'a>,
     ) -> Result<'a, Option<AsymmetricKeyType>> {
-        match this_key(heap, this)?.key.as_asymmetric() {
-            Some(key) => Ok(AsymmetricAlgorithm::of(key).map(Into::into)),
+        match validate_this(heap, this)?.key.as_asymmetric() {
+            Some(key) => Ok(AsymmetricAlgorithm::from_pkey(key).map(Into::into)),
             None => Err(invalid_this(heap, "AsymmetricKeyObject")),
         }
     }
@@ -188,7 +194,7 @@ impl KeyObject {
         this: JsLocal<'a>,
         heap: &JsHeap<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let this = this_key(heap, this)?;
+        let this = validate_this(heap, this)?;
         let Some(key) = this.key.as_asymmetric() else {
             return Err(invalid_this(heap, "AsymmetricKeyObject"));
         };
@@ -227,20 +233,20 @@ impl KeyObject {
         }
         const FORMATS: [(&str, SecretFormat); 2] =
             [("buffer", SecretFormat::Buffer), ("jwk", SecretFormat::Jwk)];
-        let this = this_key(&cx.heap, this)?;
+        let this = validate_this(&cx.heap, this)?;
         let Key::Secret(secret) = this.key() else {
             return Err(invalid_this(&cx.heap, "SecretKeyObject"));
         };
-        let options = optional_object(cx, options)?;
-        let format = get_if_some(cx, options, "format")?;
-        match look_up_keyword(&cx.heap, format, &FORMATS)? {
+        let options = validate_optional_object(cx, options)?;
+        let format = get_option(cx, options, "format")?;
+        match lookup_keyword(&cx.heap, format, &FORMATS)? {
             Some(SecretFormat::Jwk) => export_jwk(&cx.heap, this.key()),
             None if !format.is_undefined() => {
                 let reason = "must be one of: undefined, 'buffer', 'jwk'";
                 Err(cx.invalid_arg_value_with_reason(&"options.format", format, &reason))
             }
             Some(SecretFormat::Buffer) | None => {
-                Ok(cx.heap.create_buffer_for_secret(secret)?.as_value())
+                Ok(cx.heap.create_sensitive_buffer(secret)?.as_value())
             }
         }
     }
@@ -251,9 +257,9 @@ impl KeyObject {
         options: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
         let algorithm = self.key.asymmetric_algorithm();
-        let format = get_if_some(cx, options.downcast(), "format")?;
+        let format = get_option(cx, options.downcast(), "format")?;
         let format = match (
-            FormatType::of(&cx.heap, format)?,
+            FormatType::from_js(&cx.heap, format)?,
             options.downcast::<JSObject>(),
         ) {
             (Some(FormatType::Jwk), _) => FormatAndType::Jwk,
@@ -261,7 +267,7 @@ impl KeyObject {
                 if algorithm == Some(AsymmetricAlgorithm::Ec) =>
             {
                 let form = options.get(cx, BuiltinName::type_)?;
-                let form = optional_one_of(cx, form, &"options.type", &POINT_FORMS)?;
+                let form = validate_optional_one_of(cx, form, &"options.type", &POINT_FORMS)?;
                 FormatAndType::RawPublic(form.unwrap_or(PointForm::Uncompressed))
             }
             (Some(FormatType::RawPublic), _) => FormatAndType::RawPublic(PointForm::Uncompressed),
@@ -278,14 +284,14 @@ impl KeyObject {
         cx: &mut JsScope<'a>,
         options: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let passphrase = get_if_some(cx, options.downcast(), "passphrase")?;
-        let format = get_if_some(cx, options.downcast(), "format")?;
-        let format_type = FormatType::of(&cx.heap, format)?;
+        let passphrase = get_option(cx, options.downcast(), "passphrase")?;
+        let format = get_option(cx, options.downcast(), "format")?;
+        let format_type = FormatType::from_js(&cx.heap, format)?;
         if !passphrase.is_undefined()
             && !matches!(format_type, Some(FormatType::Pem | FormatType::Der))
         {
             let format = format.call_string_constructor(cx)?;
-            return Err(cx.heap.error_naming(
+            return Err(cx.heap.error_with_name(
                 ErrorCode::CRYPTO_INCOMPATIBLE_KEY_OPTIONS,
                 "The selected key encoding ",
                 format,
@@ -324,7 +330,7 @@ pub(super) fn export<'a>(
 ) -> Result<'a, JsLocal<'a>> {
     let heap = &cx.heap;
     let raw = |raw: core::result::Result<&[u8], &RawExportError>| match raw {
-        Ok(raw) => Ok(heap.create_buffer_for_secret(raw)?.as_value()),
+        Ok(raw) => Ok(heap.create_sensitive_buffer(raw)?.as_value()),
         Err(RawExportError::Incompatible) => Err(incompatible_with_key_type(heap)),
         Err(RawExportError::Failed(message)) => Err(operation_failed(heap, message)),
     };
@@ -357,7 +363,7 @@ pub(super) fn export<'a>(
     };
     match format {
         Asn1Format::Pem => Ok(cx.heap.try_create_latin1_string(&written)?.as_value()),
-        Asn1Format::Der => Ok(cx.heap.create_buffer_for_secret(&written)?.as_value()),
+        Asn1Format::Der => Ok(cx.heap.create_sensitive_buffer(&written)?.as_value()),
     }
 }
 
@@ -367,7 +373,7 @@ pub(crate) fn create_secret_key<'a>(
     encoding: JsLocal<'a>,
 ) -> Result<'a, Object<'a>> {
     let Some(bytes) = ByteSource::from_js(&cx.heap, key, encoding)? else {
-        return Err(cx.invalid_arg_type(&"key", BUFFER, key));
+        return Err(cx.invalid_arg_type(&"key", EXPECTED_BUFFER, key));
     };
     let key = Key::secret(bytes.copy_checked(&cx.heap, "key")?);
     Ok(KeyObject::create(&cx.heap, key))

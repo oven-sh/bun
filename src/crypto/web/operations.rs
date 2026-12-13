@@ -27,8 +27,8 @@ impl CryptoKey {
         algorithm: Algorithm,
         message: &'static str,
     ) -> Result<()> {
-        let is_same = self.algorithm == algorithm;
-        check(is_same, ErrorKind::InvalidAccessError, message)
+        let matches = self.algorithm == algorithm;
+        check(matches, ErrorKind::InvalidAccessError, message)
     }
 
     pub fn check_algorithm_and_usage(&self, algorithm: Algorithm, usage: KeyUsage) -> Result<()> {
@@ -37,25 +37,27 @@ impl CryptoKey {
             return Ok(());
         }
         let usage = usage.name();
-        Err(ErrorKind::InvalidAccessError.with(format!("Unable to use this key to {usage}")))
+        Err(ErrorKind::InvalidAccessError
+            .with_message(format!("Unable to use this key to {usage}")))
     }
 
-    fn require_usage(&self, argument: &str, usage: KeyUsage) -> Result<()> {
+    fn check_usage(&self, argument: &str, usage: KeyUsage) -> Result<()> {
         if self.usages.contains(usage) {
             return Ok(());
         }
         let usage = usage.name();
-        Err(ErrorKind::InvalidAccessError.with(format!("{argument} does not have {usage} usage")))
+        Err(ErrorKind::InvalidAccessError
+            .with_message(format!("{argument} does not have {usage} usage")))
     }
 }
 
-fn aes(
+fn aes_ctx(
     key: &[u8],
-    by_length: [extern "C" fn() -> &'static EVP_CIPHER; 3],
+    ciphers: [extern "C" fn() -> &'static EVP_CIPHER; 3],
     direction: CipherDirection,
     iv: &[u8],
 ) -> Option<CipherCtx> {
-    let cipher = by_length.get(aes_key_index(key.len())?)?();
+    let cipher = ciphers.get(aes_key_index(key.len())?)?();
     CipherCtx::new(cipher, direction, key.into(), iv.into()).ok()
 }
 
@@ -65,9 +67,9 @@ fn aes_cbc(
     iv: &[u8],
     data: &[u8],
 ) -> Option<SensitiveBytes> {
-    let by_length = [EVP_aes_128_cbc, EVP_aes_192_cbc, EVP_aes_256_cbc];
-    let mut ctx = aes(key, by_length, direction, iv)?;
-    SensitiveBytes::try_filled_by(data.len() + AES_BLOCK_SIZE, |mut out| {
+    let ciphers = [EVP_aes_128_cbc, EVP_aes_192_cbc, EVP_aes_256_cbc];
+    let mut ctx = aes_ctx(key, ciphers, direction, iv)?;
+    SensitiveBytes::try_new_with(data.len() + AES_BLOCK_SIZE, |mut out| {
         ctx.update(data.into(), out.reborrow()) && ctx.finish(out)
     })
 }
@@ -100,26 +102,19 @@ fn aes_cfb8(
 fn aes_ctr(key: &[u8], counter: &[u8], bits: u8, data: &[u8]) -> Option<SensitiveBytes> {
     let block = u128::from_be_bytes(counter.try_into().ok()?);
     let mask = u128::MAX.checked_shr(128u32.checked_sub(bits.into())?)?;
-    let more_blocks = data.len().div_ceil(AES_BLOCK_SIZE).saturating_sub(1) as u128;
-    if more_blocks > mask {
+    let increments = data.len().div_ceil(AES_BLOCK_SIZE).saturating_sub(1) as u128;
+    if increments > mask {
         return None;
     }
     let (head, tail) = match mask - (block & mask) {
-        left if left < more_blocks => {
-            data.split_at_checked((left as usize + 1) * AES_BLOCK_SIZE)?
-        }
+        left if left < increments => data.split_at_checked((left as usize + 1) * AES_BLOCK_SIZE)?,
         _ => (data, &[][..]),
     };
-    let by_length = [EVP_aes_128_ctr, EVP_aes_192_ctr, EVP_aes_256_ctr];
-    SensitiveBytes::try_filled_by(data.len(), |mut out| {
+    let ciphers = [EVP_aes_128_ctr, EVP_aes_192_ctr, EVP_aes_256_ctr];
+    SensitiveBytes::try_new_with(data.len(), |mut out| {
         let mut run = |block: u128, data: &[u8]| {
-            aes(
-                key,
-                by_length,
-                CipherDirection::Encrypt,
-                &block.to_be_bytes(),
-            )
-            .is_some_and(|mut ctx| ctx.update(data.into(), out.reborrow()))
+            aes_ctx(key, ciphers, CipherDirection::Encrypt, &block.to_be_bytes())
+                .is_some_and(|mut ctx| ctx.update(data.into(), out.reborrow()))
         };
         run(block, head) && (tail.is_empty() || run(block & !mask, tail))
     })
@@ -133,8 +128,8 @@ fn aes_gcm(
     tag_length: usize,
     data: &[u8],
 ) -> Option<SensitiveBytes> {
-    let by_length = [EVP_aes_128_gcm, EVP_aes_192_gcm, EVP_aes_256_gcm];
-    let mut ctx = aes(key, by_length, direction, iv)?;
+    let ciphers = [EVP_aes_128_gcm, EVP_aes_192_gcm, EVP_aes_256_gcm];
+    let mut ctx = aes_ctx(key, ciphers, direction, iv)?;
     if !ctx.update_aad(additional_data.into()) {
         return None;
     }
@@ -148,7 +143,7 @@ fn aes_gcm(
         }
         CipherDirection::Decrypt => {
             let (data, tag) = data.split_at(data.len().checked_sub(tag_length)?);
-            SensitiveBytes::try_filled_by(data.len(), |mut out| {
+            SensitiveBytes::try_new_with(data.len(), |mut out| {
                 ctx.set_tag(tag.into())
                     && ctx.update(data.into(), out.reborrow())
                     && ctx.finish(out)
@@ -161,11 +156,11 @@ fn aes_kw(key: &[u8], direction: CipherDirection, data: &[u8]) -> Option<Sensiti
     AesKey::with(direction, key, |key| match direction {
         CipherDirection::Encrypt => {
             let len = data.len() + AES_KEY_WRAP_BLOCK_SIZE;
-            SensitiveBytes::try_filled_by(len, |out| key.wrap_key(data, out))
+            SensitiveBytes::try_new_with(len, |out| key.wrap_key(data, out))
         }
         CipherDirection::Decrypt => {
             let len = data.len().checked_sub(AES_KEY_WRAP_BLOCK_SIZE)?;
-            SensitiveBytes::try_filled_by(len, |out| key.unwrap_key(data, out))
+            SensitiveBytes::try_new_with(len, |out| key.unwrap_key(data, out))
         }
     })?
 }
@@ -222,7 +217,7 @@ impl CipherOperation {
     }
 
     /// AES-KW is meant for keys, which are short.
-    pub fn runs_off_thread(&self) -> bool {
+    pub fn should_run_off_thread(&self) -> bool {
         self.key.algorithm != Algorithm::AesKw
     }
 
@@ -255,10 +250,11 @@ impl CipherOperation {
                     let tag_length = tag_length.map_or(AES_BLOCK_SIZE, |bits| (bits / 8).into());
                     aes_gcm(key, direction, iv, additional_data, tag_length, data)
                 }
-                _ => SensitiveBytes::try_filled_by(
-                    data.len() + CHACHA20_POLY1305_TAG_LENGTH,
-                    |out| chacha20_poly1305(direction, key, iv, data, additional_data, out),
-                ),
+                _ => {
+                    SensitiveBytes::try_new_with(data.len() + CHACHA20_POLY1305_TAG_LENGTH, |out| {
+                        chacha20_poly1305(direction, key, iv, data, additional_data, out)
+                    })
+                }
             },
             (Key::Secret(key), Params::None, _) => aes_kw(key, direction, data),
             _ => None,
@@ -353,8 +349,9 @@ impl SignOperation {
     }
 }
 
-fn check_whole_bytes(length: Option<u32>) -> Result<u32> {
-    let length = length.ok_or_else(|| ErrorKind::OperationError.with("length cannot be null"))?;
+fn check_multiple_of_8(length: Option<u32>) -> Result<u32> {
+    let length =
+        length.ok_or_else(|| ErrorKind::OperationError.with_message("length cannot be null"))?;
     check(
         length % 8 == 0,
         ErrorKind::OperationError,
@@ -367,12 +364,12 @@ fn check_derived_length(params: &Params, length: Option<u32>) -> Result<()> {
     use ErrorKind::OperationError;
     match *params {
         Params::Hkdf { hash, .. } => check(
-            check_whole_bytes(length)? as usize / 8 <= crate::digest::max_hkdf_length(hash.md()),
+            check_multiple_of_8(length)? as usize / 8 <= crate::digest::max_hkdf_length(hash.md()),
             OperationError,
             "length exceeds the maximum derived bit length",
         ),
         Params::Pbkdf2 { iterations, .. } => {
-            let length = check_whole_bytes(length)?;
+            let length = check_multiple_of_8(length)?;
             check(iterations != 0, OperationError, "iterations cannot be zero")?;
             check(
                 length == 0 || i32::try_from(iterations).is_ok(),
@@ -407,7 +404,7 @@ pub struct DeriveBitsOperation {
 
 impl DeriveBitsOperation {
     pub fn check_base_key(key: &CryptoKey, algorithm: Algorithm, usage: KeyUsage) -> Result<()> {
-        key.require_usage("baseKey", usage)?;
+        key.check_usage("baseKey", usage)?;
         key.check_algorithm(algorithm, "Key algorithm mismatch")
     }
 
@@ -454,7 +451,7 @@ impl DeriveBitsOperation {
                 Some(secret)
             }
             (Key::Secret(key), Params::Hkdf { hash, info, salt }, Some(len)) => {
-                SensitiveBytes::try_filled_by(len, |out| hash.md().hkdf(key, salt, info, out))
+                SensitiveBytes::try_new_with(len, |out| hash.md().hkdf(key, salt, info, out))
             }
             (
                 Key::Secret(key),
@@ -464,7 +461,7 @@ impl DeriveBitsOperation {
                     salt,
                 },
                 Some(len),
-            ) => SensitiveBytes::try_filled_by(len, |out| {
+            ) => SensitiveBytes::try_new_with(len, |out| {
                 hash.md().pbkdf2(key, salt, *iterations, out)
             }),
             _ => None,
@@ -480,7 +477,7 @@ pub fn encapsulate(
     usage: KeyUsage,
 ) -> Result<(Vec<u8>, SensitiveBytes)> {
     key.check_algorithm(algorithm, "key algorithm mismatch")?;
-    key.require_usage("encapsulationKey", usage)?;
+    key.check_usage("encapsulationKey", usage)?;
     let key = key.require_public(MUST_BE_PUBLIC)?;
     let _clear = ClearErrorOnReturn::enter();
     (key.encapsulate()).ok_or_else(|| Error::job_failed("Encapsulation failed"))
@@ -493,7 +490,7 @@ pub fn decapsulate(
     ciphertext: RacyBytes<'_>,
 ) -> Result<SensitiveBytes> {
     key.check_algorithm(algorithm, "key algorithm mismatch")?;
-    key.require_usage("decapsulationKey", usage)?;
+    key.check_usage("decapsulationKey", usage)?;
     let key = key.require_private(MUST_BE_PRIVATE)?;
     let _clear = ClearErrorOnReturn::enter();
     // Anything longer is invalid, so one more byte is enough to copy.

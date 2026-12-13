@@ -27,10 +27,9 @@ pub fn export_pkcs8(key: &EVP_PKEY) -> Option<OpensslBytes> {
 
 pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>> {
     let (name, family) = (key.algorithm.name(), key.algorithm.family());
-    if matches!(family, Family::Derivation) {
-        return Err(
-            ErrorKind::NotSupportedError.with(format!("{name} key export is not supported"))
-        );
+    if matches!(family, Family::Kdf) {
+        return Err(ErrorKind::NotSupportedError
+            .with_message(format!("{name} key export is not supported")));
     }
     check(
         key.is_extractable,
@@ -74,7 +73,7 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>>
         }
         _ => {
             let (key_type, format) = (key.key_type().name(), format.name());
-            return Err(ErrorKind::NotSupportedError.with(format!(
+            return Err(ErrorKind::NotSupportedError.with_message(format!(
                 "Unable to export {name} {key_type} key using {format} format"
             )));
         }

@@ -66,13 +66,13 @@ enum JobState<T: CryptoJob> {
 }
 
 /// An object, so that all the jobs share one instantiation of `Job`.
-trait AnyJob: Send {
+trait DynJob: Send {
     fn run(&mut self, should_continue: &dyn Fn() -> bool);
     fn no_error(&self) -> JSValue;
     fn into_js<'a>(self: Box<Self>, cx: &mut JsScope<'a>) -> Option<Result<'a, CallbackArgs<'a>>>;
 }
 
-impl<T: CryptoJob> AnyJob for JobState<T> {
+impl<T: CryptoJob> DynJob for JobState<T> {
     fn run(&mut self, should_continue: &dyn Fn() -> bool) {
         if let Self::Waiting(job) = core::mem::replace(self, Self::Running) {
             *self = Self::Done(job.run(should_continue));
@@ -91,7 +91,7 @@ impl<T: CryptoJob> AnyJob for JobState<T> {
     }
 }
 
-struct ErasedJob(Box<dyn AnyJob>);
+struct BoxedJob(Box<dyn DynJob>);
 
 #[derive(bun_jsc::JsAffine)]
 struct CryptoJobJs {
@@ -100,17 +100,17 @@ struct CryptoJobJs {
     realm: Strong,
 }
 
-fn schedule<'a>(cx: &mut JsScope<'a>, state: Box<dyn AnyJob>, callback: JsLocal<'a, Callable>) {
+fn schedule<'a>(cx: &mut JsScope<'a>, state: Box<dyn DynJob>, callback: JsLocal<'a, Callable>) {
     let global = cx.global();
     let callback = callback.to_js().with_async_context_if_needed(global);
     let js = CryptoJobJs {
         callback: Strong::create(callback, global),
         realm: Strong::create(global.to_js_value(), global),
     };
-    Job::<ErasedJob>::schedule(&cx.js_thread(), ErasedJob(state), js);
+    Job::<BoxedJob>::schedule(&cx.js_thread(), BoxedJob(state), js);
 }
 
-impl JobContext for ErasedJob {
+impl JobContext for BoxedJob {
     type OffThread = Self;
     type Js = CryptoJobJs;
 

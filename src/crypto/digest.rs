@@ -6,11 +6,11 @@ use bun_boringssl_sys::{
     EVP_sha256, EVP_sha384, EVP_sha512, EVP_sha512_224, EVP_sha512_256,
 };
 
-type Getter = extern "C" fn() -> &'static EVP_MD;
+type DigestFn = extern "C" fn() -> &'static EVP_MD;
 
 bun_core::comptime_string_map! {
     /// At most 64, so that it is a tree of comparisons. The rest is in `LONG_NAMES`.
-    static DIGESTS: Getter = {
+    static DIGESTS: DigestFn = {
         b"blake2b256" => EVP_blake2b256,
         b"blake2b-512" => EVP_blake2b512,
         b"blake2b512" => EVP_blake2b512,
@@ -70,7 +70,7 @@ bun_core::comptime_string_map! {
 }
 
 bun_core::comptime_string_map! {
-    static LONG_NAMES: Getter = {
+    static LONG_NAMES: DigestFn = {
         b"md5withrsaencryption" => EVP_md5,
         b"ripemd160withrsa" => EVP_ripemd160,
         b"sha1withrsaencryption" => EVP_sha1,
@@ -164,7 +164,7 @@ pub fn by_name(name: &[u8]) -> Option<&'static EVP_MD> {
     match name {
         // DSA's names for SHA-1, which Node takes in these two spellings.
         b"dss1" | b"DSS1" => Some(EVP_sha1()),
-        _ => crate::with_c_name(name, EVP_get_digestbyname),
+        _ => crate::with_cstr(name, EVP_get_digestbyname),
     }
 }
 

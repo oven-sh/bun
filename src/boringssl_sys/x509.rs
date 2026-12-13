@@ -5,7 +5,7 @@ use core::ptr::{NonNull, null, null_mut};
 
 use bun_core::RacyBytes;
 
-use crate::asn1::unless_undefined;
+use crate::asn1::checked_nid;
 use crate::bio::{read_with_passphrase, write_bio};
 use crate::boringssl::{
     ASN1_STRING, X509_ALGOR_get0, X509_digest, X509_get_signature_nid, X509_get0_signature,
@@ -214,7 +214,7 @@ impl OwnedX509 {
     }
 
     /// The error queue tells why it ends.
-    pub fn all_from_pem(pems: MemBio<'_>) -> impl Iterator<Item = Self> {
+    pub fn iter_from_pem(pems: MemBio<'_>) -> impl Iterator<Item = Self> {
         core::iter::from_fn(move || {
             // SAFETY: it is a function of that kind.
             unsafe { read_with_passphrase(&pems, EMPTY_PASSPHRASE, PEM_read_bio_X509) }
@@ -261,26 +261,26 @@ impl X509 {
         X509_get_issuer_name(self)
     }
 
-    fn time(&self, which: ValidityBound) -> *const ASN1_STRING {
-        match which {
+    fn time(&self, bound: ValidityBound) -> *const ASN1_STRING {
+        match bound {
             ValidityBound::NotBefore => X509_get0_notBefore(self),
             ValidityBound::NotAfter => X509_get0_notAfter(self),
         }
     }
 
     /// `ASN1_TIME_print`, which prints `Bad time value` if it fails.
-    pub fn print_time(&self, which: ValidityBound) -> Option<BioBytes> {
-        BioBytes::collect(|bio| {
+    pub fn print_time(&self, bound: ValidityBound) -> Option<BioBytes> {
+        BioBytes::new_with(|bio| {
             // SAFETY: the time is a member of the certificate.
-            unsafe { ASN1_TIME_print(bio, self.time(which)) };
+            unsafe { ASN1_TIME_print(bio, self.time(bound)) };
             true
         })
     }
 
-    pub fn posix_time(&self, which: ValidityBound) -> Option<i64> {
+    pub fn posix_time(&self, bound: ValidityBound) -> Option<i64> {
         let mut time = 0;
         // SAFETY: the time is a member of the certificate.
-        (unsafe { ASN1_TIME_to_posix(self.time(which), &mut time) } == 1).then_some(time)
+        (unsafe { ASN1_TIME_to_posix(self.time(bound), &mut time) } == 1).then_some(time)
     }
 
     pub fn serial_number(&self) -> Option<OwnedBignum> {
@@ -294,7 +294,7 @@ impl X509 {
 
     pub fn signature_nid(&self) -> Option<c_int> {
         // SAFETY: it only reads the certificate.
-        unless_undefined(unsafe { X509_get_signature_nid(self) })
+        checked_nid(unsafe { X509_get_signature_nid(self) })
     }
 
     pub fn signature_algorithm(&self) -> &ASN1_OBJECT {
@@ -314,7 +314,7 @@ impl X509 {
                 X509_digest(self, md, out, len);
             })
         };
-        digest.unless_empty()
+        digest.non_empty()
     }
 
     /// The first, if there are several.

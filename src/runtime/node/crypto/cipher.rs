@@ -19,11 +19,12 @@ use bun_jsc::{BuiltinName, ErrorCode, JSArray, JSObject, JSValue};
 
 use super::arguments::{
     Buffer, Text, check_not_too_big, check_not_too_long, cipher_by_name, create_name_list,
-    error_with_code, get_if_some, invalid_key_length, optional_object, optional_one_of,
-    optional_string, string_option, take_crypto_error, take_crypto_error_or, uint_option,
+    error_with_code, get_option, get_string_option, get_uint_option, invalid_key_length,
+    take_crypto_error, take_crypto_error_or, validate_optional_object, validate_optional_one_of,
+    validate_optional_string,
 };
-use super::byte_source::{ByteSource, Bytes, CalledBy, feed_copies};
-use super::cell::Consumable;
+use super::byte_source::{ByteSource, Bytes, Caller, for_each_copied_chunk};
+use super::cell::TakeCell;
 use super::key_input::{KeyInputContext, PreparedAsymmetricKey, PreparedSecretKey};
 use crate::generated_bindgen::node_crypto_binding::CipherInfo;
 
@@ -40,7 +41,7 @@ enum AuthTagState {
 }
 
 pub(crate) struct Cipher {
-    context: Consumable<CipherCtx>,
+    context: TakeCell<CipherCtx>,
     auth_tag: Cell<AuthTagState>,
     /// Neither checked nor read unless the mode has a tag.
     auth_tag_length: u8,
@@ -61,7 +62,7 @@ fn invalid_auth_tag_length<'a>(heap: &JsHeap<'a>, length: usize) -> Error<'a> {
 
 #[cold]
 fn unsupported_state<'a>(cx: &mut JsScope<'a>, fallback: &str) -> Error<'a> {
-    cx.crypto_error(&ErrorQueue::take_peeked(), fallback)
+    cx.crypto_error(&ErrorQueue::take_with_full_stack(), fallback)
 }
 
 /// NIST SP 800-38D, 5.2.1.2
@@ -90,7 +91,7 @@ impl Cipher {
             CipherDirection::Encrypt
         };
         let name = cx.validate_string(name, &"cipher")?;
-        let encoding = string_option(cx, options, "encoding")?;
+        let encoding = get_string_option(cx, options, "encoding")?;
         let key = PreparedSecretKey::new(cx, key, encoding)?;
         let iv = if iv.to_js().is_null() {
             None
@@ -98,37 +99,37 @@ impl Cipher {
             let encoding = JsLocal::UNDEFINED;
             Some(ByteSource::from_js_attached(cx, iv, &"iv", encoding)?)
         };
-        let auth_tag_length = uint_option(cx, options, "authTagLength")?;
-        let cts_mode = string_option(cx, options, "ctsMode")?;
-        let xts_standard = string_option(cx, options, "xtsStandard")?;
-        let cts_mode = optional_one_of(cx, cts_mode, &"options.ctsMode", &CTS_MODES)?;
+        let auth_tag_length = get_uint_option(cx, options, "authTagLength")?;
+        let cts_mode = get_string_option(cx, options, "ctsMode")?;
+        let xts_standard = get_string_option(cx, options, "xtsStandard")?;
+        let cts_mode = validate_optional_one_of(cx, cts_mode, &"options.ctsMode", &CTS_MODES)?;
         let xts_standard =
-            optional_one_of(cx, xts_standard, &"options.xtsStandard", &XTS_STANDARDS)?;
+            validate_optional_one_of(cx, xts_standard, &"options.xtsStandard", &XTS_STANDARDS)?;
 
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
         let key = key.read(heap)?;
-        let given_iv = ByteSource::read_or_empty(iv, heap)?;
-        check_not_too_big(heap, given_iv.len(), "iv")?;
+        let iv_bytes = ByteSource::read_or_empty(iv, heap)?;
+        check_not_too_big(heap, iv_bytes.len(), "iv")?;
         let cipher = cipher_by_name(heap, name)?;
 
         // For a cipher that wants an IV and ignores it.
-        let ignored_iv = [0; EVP_MAX_BLOCK_LENGTH];
-        let iv = if given_iv.is_empty() && cipher::expected_iv_length(cipher) == 0 {
-            RacyBytes::from(&ignored_iv[..cipher.iv_length()])
+        let zero_iv = [0; EVP_MAX_BLOCK_LENGTH];
+        let iv = if iv_bytes.is_empty() && cipher::expected_iv_length(cipher) == 0 {
+            RacyBytes::from(&zero_iv[..cipher.iv_length()])
         } else {
-            given_iv.racy()
+            iv_bytes.racy()
         };
         let context = if iv.len() > MAX_GCM_IV_LENGTH {
             Err(CipherInitError::IvLength)
         } else {
             CipherCtx::new(cipher, direction, key.racy(), iv)
         };
-        drop((key, given_iv));
+        drop((key, iv_bytes));
         let is_gcm = cipher.mode() == EVP_CIPH_GCM_MODE;
         let auth_tag_length = auth_tag_length.unwrap_or(MAX_AUTH_TAG_LENGTH as u32);
         let unsupported_option =
-            |text| heap.error_naming(ErrorCode::CRYPTO_UNSUPPORTED_OPERATION, "", name, text);
+            |text| heap.error_with_name(ErrorCode::CRYPTO_UNSUPPORTED_OPERATION, "", name, text);
         // In the order of Node's checks.
         match context {
             Err(CipherInitError::IvLength) => {
@@ -149,7 +150,7 @@ impl Cipher {
                 Err(take_crypto_error_or(cx, "Failed to initialize cipher"))
             }
             Ok(context) => Ok(Self {
-                context: Consumable::new(context),
+                context: TakeCell::new(context),
                 auth_tag: Cell::new(if is_gcm {
                     AuthTagState::Pending
                 } else {
@@ -162,7 +163,7 @@ impl Cipher {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.context.size_if_held(CipherCtx::HEAP_SIZE)
+        self.context.estimated_size(CipherCtx::HEAP_SIZE)
     }
 
     fn update_context(
@@ -178,7 +179,7 @@ impl Cipher {
         };
         // GCM reads each byte twice: for the tag, and to decrypt it.
         let mut ok = true;
-        feed_copies(data, |it| {
+        for_each_copied_chunk(data, |it| {
             ok &= context.update(it.into(), out.reborrow());
         });
         ok
@@ -196,7 +197,7 @@ impl Cipher {
         else {
             return Ok(None);
         };
-        heap.create_buffer_for_secret_with(capacity, |out| {
+        heap.create_sensitive_buffer_with(capacity, |out| {
             let ok = (self.context).with_mut(heap, |it| self.update_context(it, data, out));
             ok == Some(true)
         })
@@ -209,11 +210,11 @@ impl Cipher {
         encoding: JsLocal<'a>,
         is_from_stream: bool,
     ) -> Result<'a, Buffer<'a>> {
-        let called_by = CalledBy::new(is_from_stream);
-        let data = ByteSource::from_update_args(cx, data, encoding, called_by)?;
+        let caller = Caller::new(is_from_stream);
+        let data = ByteSource::from_update_args(cx, data, encoding, caller)?;
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
-        let data = data.unless_detached(heap)?;
+        let data = data.require_attached(heap)?;
         let output = data.with_racy_bytes(heap, |data| self.update_with(heap, data))??;
         output.ok_or_else(|| unsupported_state(cx, "Trying to add data in unsupported state"))
     }
@@ -247,7 +248,7 @@ impl Cipher {
             (true, _) => {
                 let buffer = match self.direction {
                     CipherDirection::Encrypt => heap.create_buffer(output.filled()),
-                    CipherDirection::Decrypt => heap.create_buffer_for_secret(output.filled()),
+                    CipherDirection::Decrypt => heap.create_sensitive_buffer(output.filled()),
                 };
                 bun_core::secure_zero(output.filled_mut());
                 buffer
@@ -280,7 +281,7 @@ impl Cipher {
     ) -> Result<'a, ()> {
         let tag = ByteSource::from_js_attached(cx, tag, &"buffer", encoding)?;
         let heap = &cx.heap;
-        if !self.context.is_held()
+        if !self.context.is_some()
             || !matches!(
                 (self.auth_tag.get(), self.direction),
                 (AuthTagState::Pending, CipherDirection::Decrypt)
@@ -307,8 +308,8 @@ impl Cipher {
         aad: JsLocal<'a>,
         options: JsLocal<'a>,
     ) -> Result<'a, ()> {
-        let encoding = string_option(cx, options, "encoding")?;
-        uint_option(cx, options, "plaintextLength")?;
+        let encoding = get_string_option(cx, options, "encoding")?;
+        get_uint_option(cx, options, "plaintextLength")?;
         let aad = ByteSource::from_js_attached(cx, aad, &"aadbuf", encoding)?;
         let heap = &cx.heap;
         let _pop = MarkPopErrorOnReturn::enter();
@@ -333,9 +334,9 @@ pub(crate) fn get_cipher_info<'a>(
     name_or_nid: JsLocal<'a>,
     options: JsLocal<'a>,
 ) -> Result<'a, Option<CipherInfo<'a>>> {
-    let options = optional_object(cx, options)?;
-    let key_length = get_if_some(cx, options, "keyLength")?;
-    let iv_length = get_if_some(cx, options, "ivLength")?;
+    let options = validate_optional_object(cx, options)?;
+    let key_length = get_option(cx, options, "keyLength")?;
+    let iv_length = get_option(cx, options, "ivLength")?;
     let mut optional_uint32 = |value: JsLocal<'a>, name: &str| {
         if value.is_undefined() {
             return Ok(None);
@@ -345,7 +346,7 @@ pub(crate) fn get_cipher_info<'a>(
     let key_length = optional_uint32(key_length, "options.keyLength")?;
     let iv_length = optional_uint32(iv_length, "options.ivLength")?;
     let cipher: Option<&'static EVP_CIPHER> = if let Some(name) = name_or_nid.as_string() {
-        name.look_up(&cx.heap, cipher::by_name)?
+        name.lookup(&cx.heap, cipher::by_name)?
     } else if let Some(nid) = name_or_nid.to_js().get_number() {
         EVP_get_cipherbynid(nid as i32).filter(|_| f64::from(nid as i32) == nid)
     } else {
@@ -358,7 +359,7 @@ pub(crate) fn get_cipher_info<'a>(
     let _clear = ClearErrorOnReturn::enter();
     let default_iv_length = cipher::expected_iv_length(cipher) as u32;
     let iv_length = iv_length.unwrap_or(default_iv_length);
-    if key_length.is_some_and(|it| !cipher.takes_key_length(it as usize))
+    if key_length.is_some_and(|it| !cipher.supports_key_length(it as usize))
         || (iv_length != default_iv_length && cipher.mode() != EVP_CIPH_GCM_MODE)
     {
         return Ok(None);
@@ -366,7 +367,7 @@ pub(crate) fn get_cipher_info<'a>(
     let or_undefined =
         |number: Option<u32>| number.map_or(Ok(JsLocal::UNDEFINED), |it| to_js::u32(heap, it));
     let name = OBJ_nid2sn(cipher.nid()).map_or(&[][..], |it| it.to_cstr().to_bytes());
-    let has_blocks = cipher.mode() != EVP_CIPH_STREAM_CIPHER;
+    let is_block_cipher = cipher.mode() != EVP_CIPH_STREAM_CIPHER;
     Ok(Some(CipherInfo {
         mode: heap
             .create_latin1_atom_string(cipher::mode_label(cipher).as_bytes())
@@ -374,7 +375,7 @@ pub(crate) fn get_cipher_info<'a>(
         name: heap.create_latin1_string(&name.to_ascii_lowercase()),
         nid: cipher.nid(),
         key_length: key_length.unwrap_or_else(|| cipher.key_length() as u32),
-        block_size: or_undefined(has_blocks.then(|| cipher.block_size() as u32))?,
+        block_size: or_undefined(is_block_cipher.then(|| cipher.block_size() as u32))?,
         iv_length: or_undefined(Some(iv_length).filter(|&it| it != 0))?,
     }))
 }
@@ -389,14 +390,14 @@ struct RsaCipherOptions<'a> {
 }
 
 impl<'a> RsaCipherOptions<'a> {
-    fn read(cx: &mut JsScope<'a>, key: JsLocal<'a, JSObject>) -> Result<'a, Self> {
+    fn from_js(cx: &mut JsScope<'a>, key: JsLocal<'a, JSObject>) -> Result<'a, Self> {
         let padding = key.get_named(cx, "padding")?;
         let oaep_hash = key.get_named(cx, "oaepHash")?;
         let mgf1_hash = key.get_named(cx, "mgf1Hash")?;
         let encoding = key.get(cx, BuiltinName::encoding)?;
         let oaep_label = key.get_named(cx, "oaepLabel")?;
-        let oaep_hash = optional_string(cx, oaep_hash, "key.oaepHash")?;
-        let mgf1_hash = optional_string(cx, mgf1_hash, "key.mgf1Hash")?;
+        let oaep_hash = validate_optional_string(cx, oaep_hash, "key.oaepHash")?;
+        let mgf1_hash = validate_optional_string(cx, mgf1_hash, "key.mgf1Hash")?;
         let oaep_label = if oaep_label.is_undefined() {
             None
         } else {
@@ -430,7 +431,7 @@ fn optional_digest_by_name<'a>(
     let Some(name) = name else {
         return Ok(None);
     };
-    match name.look_up(heap, digest::by_name)? {
+    match name.lookup(heap, digest::by_name)? {
         Some(md) => Ok(Some(md)),
         None => Err(error_with_code(
             heap,
@@ -454,10 +455,10 @@ fn rsa_cipher<'a>(
             (KeyInputContext::ConsumePrivate, "privateKey")
         }
     };
-    let takes_oaep = matches!(operation, PkeyOperation::Encrypt | PkeyOperation::Decrypt);
+    let supports_oaep = matches!(operation, PkeyOperation::Encrypt | PkeyOperation::Decrypt);
     let prepared = PreparedAsymmetricKey::new(cx, key, context, name)?;
     let options = match key.downcast::<JSObject>() {
-        Some(key) => RsaCipherOptions::read(cx, key)?,
+        Some(key) => RsaCipherOptions::from_js(cx, key)?,
         None => RsaCipherOptions::default(),
     };
     let encoding = options.encoding.unwrap_or(JsLocal::UNDEFINED);
@@ -466,7 +467,7 @@ fn rsa_cipher<'a>(
     let mut oaep_md = optional_digest_by_name(&cx.heap, options.oaep_hash)?;
     let mut mgf1_md = optional_digest_by_name(&cx.heap, options.mgf1_hash)?;
     let key = prepared.load(cx)?;
-    let padding = options.padding.unwrap_or(if takes_oaep {
+    let padding = options.padding.unwrap_or(if supports_oaep {
         RSA_PKCS1_OAEP_PADDING
     } else {
         RSA_PKCS1_PADDING
@@ -480,7 +481,7 @@ fn rsa_cipher<'a>(
         let mut label = ByteSource::read_or_empty(options.oaep_label, heap)?;
         check_not_too_big(heap, label.len(), "oaepLabel")?;
         // OpenSSL ignores the options of OAEP for another padding, and BoringSSL fails.
-        if takes_oaep && padding != RSA_PKCS1_OAEP_PADDING {
+        if supports_oaep && padding != RSA_PKCS1_OAEP_PADDING {
             (oaep_md, mgf1_md, label) = (None, None, Bytes::Borrowed(&[]));
         }
         let transform = KeyTransform::new(&key, operation);
@@ -490,7 +491,7 @@ fn rsa_cipher<'a>(
             let message = "RSA_PKCS1_PADDING is no longer supported for private decryption";
             return Err(error_with_code(heap, ErrorCode::INVALID_ARG_VALUE, message));
         }
-        let buffer = buffer.make_stable_within(key.size())?;
+        let buffer = buffer.make_stable_prefix(key.size())?;
         transform.and_then(|transform| {
             let ctx = transform.pkey_ctx();
             let ok = ctx.set_rsa_padding(padding)
@@ -501,7 +502,7 @@ fn rsa_cipher<'a>(
         })
     };
     let output = output.ok_or_else(|| take_crypto_error(cx))?;
-    cx.heap.create_buffer_for_secret(&output)
+    cx.heap.create_sensitive_buffer(&output)
 }
 
 pub(crate) fn public_encrypt<'a>(

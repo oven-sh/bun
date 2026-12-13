@@ -38,28 +38,28 @@ impl<T> HeapBoundCell<T> {
 }
 
 /// What an object lets go of once it has given its result.
-pub(super) struct Consumable<T> {
+pub(super) struct TakeCell<T> {
     value: HeapBoundCell<Option<T>>,
     /// The collector's threads read it too. To them it is a hint, so it is relaxed.
-    is_held: AtomicBool,
+    is_some: AtomicBool,
 }
 
-impl<T> Consumable<T> {
+impl<T> TakeCell<T> {
     #[inline]
     pub(super) fn new(value: T) -> Self {
         Self {
             value: HeapBoundCell::new(Some(value)),
-            is_held: AtomicBool::new(true),
+            is_some: AtomicBool::new(true),
         }
     }
 
     #[inline]
-    pub(super) fn is_held(&self) -> bool {
-        self.is_held.load(Ordering::Relaxed)
+    pub(super) fn is_some(&self) -> bool {
+        self.is_some.load(Ordering::Relaxed)
     }
 
-    pub(super) fn size_if_held(&self, size: usize) -> usize {
-        usize::from(self.is_held()) * size
+    pub(super) fn estimated_size(&self, size: usize) -> usize {
+        usize::from(self.is_some()) * size
     }
 
     #[inline]
@@ -74,7 +74,7 @@ impl<T> Consumable<T> {
 
     #[inline]
     pub(super) fn take(&self) -> Option<T> {
-        self.is_held.store(false, Ordering::Relaxed);
+        self.is_some.store(false, Ordering::Relaxed);
         self.value.replace(None)
     }
 }

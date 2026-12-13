@@ -21,15 +21,15 @@ pub enum NamedCurve {
 }
 
 impl NamedCurve {
-    fn find(is_it: impl Fn(Self) -> bool) -> Option<Self> {
-        Self::VARIANTS.iter().copied().find(|&it| is_it(it))
+    fn find(predicate: impl Fn(Self) -> bool) -> Option<Self> {
+        Self::VARIANTS.iter().copied().find(|&it| predicate(it))
     }
 
     pub fn from_name(name: EncodedSlice<'_>) -> Option<Self> {
         Self::find(|it| name.eq_ascii(it.name().as_bytes()))
     }
 
-    pub(crate) fn of(group: &EC_GROUP) -> Option<Self> {
+    pub(crate) fn from_group(group: &EC_GROUP) -> Option<Self> {
         let nid = group.curve_nid();
         Self::find(|it| it.nid() == nid)
     }
@@ -66,14 +66,14 @@ impl NamedCurve {
 
 /// It may be the NID of something that is not a curve.
 pub fn nid_by_name(name: &[u8]) -> Option<c_int> {
-    crate::with_c_name(name, |name| {
+    crate::with_cstr(name, |name| {
         nid_by_nist_name(name).or_else(|| bun_boringssl_sys::nid_by_short_name(name))
     })
 }
 
 /// As [`nid_by_name`], without the names that NIST has given.
 pub fn nid_by_short_name(name: &[u8]) -> Option<c_int> {
-    crate::with_c_name(name, bun_boringssl_sys::nid_by_short_name)
+    crate::with_cstr(name, bun_boringssl_sys::nid_by_short_name)
 }
 
 pub fn short_name(group: &EC_GROUP) -> Option<&'static [u8]> {

@@ -11,13 +11,13 @@ pub(crate) unsafe fn fill(
     mut out: BorrowedCursor<'_, u8>,
     write: impl FnOnce(*mut u8, usize) -> Option<usize>,
 ) -> bool {
-    let room = out.capacity();
+    let capacity = out.capacity();
     // SAFETY: forwarded.
     unsafe {
-        let Some(written) = write(out.as_mut().as_mut_ptr().cast(), room) else {
+        let Some(written) = write(out.as_mut().as_mut_ptr().cast(), capacity) else {
             return false;
         };
-        assert!(written <= room);
+        assert!(written <= capacity);
         out.advance(written);
     }
     true
@@ -25,11 +25,11 @@ pub(crate) unsafe fn fill(
 
 /// SAFETY: As [`fill`].
 pub(crate) unsafe fn collect(
-    room: usize,
+    capacity: usize,
     write: impl FnOnce(*mut u8, usize) -> Option<usize>,
 ) -> Option<SensitiveBytes> {
     // SAFETY: forwarded.
-    SensitiveBytes::try_filled_by(room, |out| unsafe { fill(out, write) })
+    SensitiveBytes::try_new_with(capacity, |out| unsafe { fill(out, write) })
 }
 
 /// SAFETY: `call` returns 1 if it succeeds. Given null, it sets the length to the room it needs. Otherwise, it takes the length for
@@ -37,13 +37,13 @@ pub(crate) unsafe fn collect(
 pub(crate) unsafe fn measure_and_collect(
     mut call: impl FnMut(*mut u8, &mut usize) -> c_int,
 ) -> Option<SensitiveBytes> {
-    let mut room = 0;
-    if call(null_mut(), &mut room) != 1 {
+    let mut capacity = 0;
+    if call(null_mut(), &mut capacity) != 1 {
         return None;
     }
     // SAFETY: forwarded.
     unsafe {
-        collect(room, |out, mut len| {
+        collect(capacity, |out, mut len| {
             (call(out, &mut len) == 1).then_some(len)
         })
     }

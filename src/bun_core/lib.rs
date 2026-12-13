@@ -1490,25 +1490,25 @@ pub(crate) mod strings_impl {
 
     #[cold]
     fn write_ill_formed_utf16_as_utf8(mut to: BorrowedCursor<'_, u8>, mut rest: &[u16]) {
-        const UNITS_AT_ONCE: usize = 2048;
-        let mut room = [core::mem::MaybeUninit::uninit(); UNITS_AT_ONCE];
-        let used = rest.len().min(UNITS_AT_ONCE);
+        const CHUNK_UNITS: usize = 2048;
+        let mut buf = [core::mem::MaybeUninit::uninit(); CHUNK_UNITS];
+        let used = rest.len().min(CHUNK_UNITS);
         while !rest.is_empty() {
             let ill_formed;
-            (ill_formed, rest) = split_utf16_at_most(rest, UNITS_AT_ONCE);
-            let mut piece = BorrowedBuf::from(&mut room[..]);
-            simdutf::convert::utf16::to::well_formed_le(ill_formed, piece.unfilled());
-            let piece = WithUtf8Len::utf16_worst_case(piece.filled(), to.capacity())
-                .unwrap_or_else(|| WithUtf8Len::utf16(piece.filled()));
-            simdutf::convert::utf16::to::utf8::with_errors::le(piece, to.reborrow());
+            (ill_formed, rest) = split_utf16_at_char_boundary(rest, CHUNK_UNITS);
+            let mut chunk = BorrowedBuf::from(&mut buf[..]);
+            simdutf::convert::utf16::to::well_formed_le(ill_formed, chunk.unfilled());
+            let chunk = WithUtf8Len::utf16_worst_case(chunk.filled(), to.capacity())
+                .unwrap_or_else(|| WithUtf8Len::utf16(chunk.filled()));
+            simdutf::convert::utf16::to::utf8::with_errors::le(chunk, to.reborrow());
         }
         // The text can be a secret.
-        bun_alloc::secure_zero_uninit(&mut room[..used]);
+        bun_alloc::secure_zero_uninit(&mut buf[..used]);
     }
 
     /// After `max` units, or one earlier if the last is a lead surrogate.
     #[inline]
-    pub fn split_utf16_at_most(text: &[u16], max: usize) -> (&[u16], &[u16]) {
+    pub fn split_utf16_at_char_boundary(text: &[u16], max: usize) -> (&[u16], &[u16]) {
         debug_assert!(max >= 2, "the first part can be empty");
         match text.split_at_checked(max) {
             Some(([.., last], [_, ..])) if u16_is_lead(*last) => text.split_at(max - 1),

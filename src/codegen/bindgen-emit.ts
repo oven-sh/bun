@@ -1303,7 +1303,7 @@ const cppThrowThisTypeError = (type: ClassType, member: string) =>
     : `(scope.release(), WebCore::throwThisTypeError(*globalObject, ${asciiLiteral(type.className)}, ${asciiLiteral(member)}))`;
 
 /** The same, in an accessor. */
-const cppThrowThisTypeErrorOfAccessor = (type: ClassType, getter: Getter) =>
+const cppThrowAccessorThisTypeError = (type: ClassType, getter: Getter) =>
   getter.invalidThis === "throwAsNode"
     ? `Bun::ERR::INVALID_THIS(scope, globalObject, ${asciiLiteral(type.className)})`
     : type.webIDL
@@ -1510,7 +1510,7 @@ const cppGetterLinkage = (type: ClassType) => (type.forBind ? "static " : "");
 const cppSetterPrologue = (type: ClassType, getter?: Getter) => `${cppPrologue}
     auto* thisObject = dynamicDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]] {
-        ${getter?.invalidThis ? cppThrowThisTypeErrorOfAccessor(type, getter) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
+        ${getter?.invalidThis ? cppThrowAccessorThisTypeError(type, getter) : `(scope.release(), WebCore::throwSetterTypeError(*globalObject, ${type.cpp}::info(), attributeName))`};
         return false;
     }`;
 
@@ -1592,7 +1592,7 @@ ${
       : getter.invalidThis
         ? `    auto* thisObject = ${cppCastThisValue(type, "JSC::JSValue::decode(thisValue)")};
     if (!thisObject) [[unlikely]] {
-        ${getter.invalidThis === "undefined" ? "return JSC::JSValue::encode(JSC::jsUndefined());" : `${cppThrowThisTypeErrorOfAccessor(type, getter)};\n        return {};`}
+        ${getter.invalidThis === "undefined" ? "return JSC::JSValue::encode(JSC::jsUndefined());" : `${cppThrowAccessorThisTypeError(type, getter)};\n        return {};`}
     }`
         : `    // DOMAttribute: JSC has checked the receiver's ClassInfo.
     auto* thisObject = uncheckedDowncast<${type.cpp}>(JSC::JSValue::decode(thisValue));`
@@ -2047,7 +2047,7 @@ ${defineHostFunction}
 ${record}${cppPrologue}
     auto result = ${throwing}(globalObject, callFrame);
     if (scope.exception()) [[unlikely]]
-        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedPromiseUnlessContextIsStopped(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
+        return ${fn.signatures[0].webIDL ? "Bun::Bindgen::rejectedOrPendingPromise(globalObject, scope)" : "JSC::JSValue::encode(JSC::JSPromise::rejectedPromiseWithCaughtException(globalObject, scope))"};
     return result;
 }`;
   }
@@ -3427,7 +3427,7 @@ const rustTraitImports = (file: SchemaFile) =>
     .join("");
 
 /** Such a file never names `JSGlobalObject`, and an unused import is an error. */
-const onlyReturnsDictionaries = (file: SchemaFile) =>
+const hasOnlyReturnedDictionaries = (file: SchemaFile) =>
   file.types.length > 0 &&
   file.functions.length === 0 &&
   file.types.every(type => type instanceof DictionaryType && !type.accepted);
@@ -3460,7 +3460,7 @@ export function rustForCrate(files: readonly SchemaFile[]): string {
     clippy::redundant_closure
 )]
 pub mod ${file.origin.rustModule} {
-    use bun_jsc::${onlyReturnsDictionaries(file) ? "{JSValue, bindgen}" : convertsValues(file) ? "{JSGlobalObject, JSValue, bindgen}" : "bindgen"};${rustTraitImports(file)}
+    use bun_jsc::${hasOnlyReturnedDictionaries(file) ? "{JSValue, bindgen}" : convertsValues(file) ? "{JSGlobalObject, JSValue, bindgen}" : "bindgen"};${rustTraitImports(file)}
 ${indent(
   file.types
     .map(type =>

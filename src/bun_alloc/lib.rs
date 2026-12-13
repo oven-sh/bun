@@ -822,14 +822,14 @@ pub fn secure_zero(bytes: &mut [u8]) {
 
 /// [`secure_zero`] for memory that can be uninitialized.
 #[inline]
-pub fn secure_zero_uninit<T>(room: &mut [MaybeUninit<T>]) {
+pub fn secure_zero_uninit<T>(buf: &mut [MaybeUninit<T>]) {
     // A `memset` of nothing is slow at an address that is not mapped.
-    if room.is_empty() {
+    if buf.is_empty() {
         return;
     }
     // SAFETY: any bytes make a `MaybeUninit`.
-    unsafe { room.as_mut_ptr().write_bytes(0, room.len()) };
-    core::hint::black_box(room.as_mut_ptr());
+    unsafe { buf.as_mut_ptr().write_bytes(0, buf.len()) };
+    core::hint::black_box(buf.as_mut_ptr());
     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 

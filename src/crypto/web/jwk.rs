@@ -3,7 +3,7 @@
 use core::cmp::Ordering;
 use std::collections::BTreeSet;
 
-use bun_boringssl_sys::RsaPrivateParts;
+use bun_boringssl_sys::RsaPrivateComponents;
 use bun_core::{SensitiveBytes, String, WTFString};
 use bun_sort::SortByNumber as _;
 
@@ -82,7 +82,7 @@ impl KeyOps {
     }
 }
 
-fn member_is(member: Option<&String>, expected: &str) -> bool {
+fn member_equals(member: Option<&String>, expected: &str) -> bool {
     member.is_some_and(|it| it.eq_ascii(expected.as_bytes()))
 }
 
@@ -121,7 +121,7 @@ impl JsonWebKey {
         };
         check(self.kty.is_some(), DataError, INVALID_KEY_DATA)?;
         check(
-            member_is(self.kty.as_ref(), kty),
+            member_equals(self.kty.as_ref(), kty),
             DataError,
             "Invalid JWK \"kty\" Parameter",
         )?;
@@ -138,7 +138,7 @@ impl JsonWebKey {
         check(
             usages.is_empty()
                 || self.r#use.is_none()
-                || member_is(self.r#use.as_ref(), expected_use),
+                || member_equals(self.r#use.as_ref(), expected_use),
             DataError,
             "Invalid JWK \"use\" Parameter",
         )?;
@@ -163,7 +163,7 @@ impl JsonWebKey {
 
     pub(super) fn check_alg(&self, expected: Option<&str>) -> Result<()> {
         let matches =
-            self.alg.is_none() || expected.is_some_and(|it| member_is(self.alg.as_ref(), it));
+            self.alg.is_none() || expected.is_some_and(|it| member_equals(self.alg.as_ref(), it));
         let message = "JWK \"alg\" does not match the requested algorithm";
         check(matches, ErrorKind::DataError, message)
     }
@@ -194,7 +194,7 @@ impl JsonWebKey {
             part(self.dq.as_ref())?,
             part(self.qi.as_ref())?,
         );
-        let parts = RsaPrivateParts {
+        let components = RsaPrivateComponents {
             d: &*d,
             p: &p,
             q: &q,
@@ -202,7 +202,7 @@ impl JsonWebKey {
             dq: &dq,
             qi: &qi,
         };
-        jwk::import_rsa(n, &e, Some(parts))
+        jwk::import_rsa(n, &e, Some(components))
     }
 
     pub(super) fn to_asymmetric_key(&self, normalized: &NormalizedAlgorithm) -> Result<Key> {
@@ -212,11 +212,11 @@ impl JsonWebKey {
             (Family::Okp(key_algorithm), _) => {
                 let message = "JWK \"crv\" Parameter and algorithm name mismatch";
                 check(
-                    member_is(self.crv.as_ref(), algorithm.name()),
+                    member_equals(self.crv.as_ref(), algorithm.name()),
                     DataError,
                     message,
                 )?;
-                if algorithm == Algorithm::Ed25519 && !member_is(self.alg.as_ref(), "EdDSA") {
+                if algorithm == Algorithm::Ed25519 && !member_equals(self.alg.as_ref(), "EdDSA") {
                     self.check_alg(Some("Ed25519"))?;
                 }
                 let import = || {
@@ -233,7 +233,7 @@ impl JsonWebKey {
             (Family::Akp(key_algorithm), _) => {
                 let message = "JWK \"alg\" Parameter and algorithm name mismatch";
                 check(
-                    member_is(self.alg.as_ref(), algorithm.name()),
+                    member_equals(self.alg.as_ref(), algorithm.name()),
                     DataError,
                     message,
                 )?;
@@ -249,7 +249,7 @@ impl JsonWebKey {
             (_, &Params::NamedCurve(Some(curve))) => {
                 let message = "JWK \"crv\" does not match the requested algorithm";
                 check(
-                    member_is(self.crv.as_ref(), curve.name()),
+                    member_equals(self.crv.as_ref(), curve.name()),
                     DataError,
                     message,
                 )?;
@@ -292,15 +292,15 @@ pub(super) fn export_jwk(key: &CryptoKey) -> Option<Members<'_>> {
 
 /// With spaces up to a multiple of `block` bytes.
 pub fn jwk_to_json(members: &Members<'_>, block: usize) -> Result<SensitiveBytes> {
-    const ROOM_FOR_USAGES: usize = 192;
-    const ROOM_FOR_MEMBER: usize = 32;
+    const MAX_USAGES_LENGTH: usize = 192;
+    const MAX_MEMBER_OVERHEAD: usize = 32;
     let bytes = members.iter().filter_map(|it| it.1.bytes());
-    let room = bytes.map(jwk::encoded_len).sum::<usize>()
-        + members.len() * ROOM_FOR_MEMBER
-        + ROOM_FOR_USAGES
+    let capacity = bytes.map(jwk::encoded_len).sum::<usize>()
+        + members.len() * MAX_MEMBER_OVERHEAD
+        + MAX_USAGES_LENGTH
         + block;
-    let mut json = SensitiveBytes::try_with_capacity(room)?;
-    json.append_with(room, |mut to| {
+    let mut json = SensitiveBytes::try_with_capacity(capacity)?;
+    json.append_with(capacity, |mut to| {
         for (index, (member, value)) in members.iter().enumerate() {
             to.append(if index == 0 { b"{\"" } else { b",\"" });
             to.append(member.name().as_bytes());
@@ -329,7 +329,7 @@ pub fn jwk_to_json(members: &Members<'_>, block: usize) -> Result<SensitiveBytes
             }
         }
         to.append(b"}");
-        while !(room - to.capacity()).is_multiple_of(block) {
+        while !(capacity - to.capacity()).is_multiple_of(block) {
             to.append(b" ");
         }
     });

@@ -6,7 +6,7 @@ use bun_alloc::AllocError;
 use bun_base64::Alphabet;
 use bun_boringssl_sys::{
     BIGNUM, EC_KEY, EVP_PKEY, MarkPopErrorOnReturn, OwnedBignum, OwnedEcKey, OwnedEvpPkey,
-    OwnedRsa, RSA, RsaPrivateParts, constant_time_eq,
+    OwnedRsa, RSA, RsaPrivateComponents, constant_time_eq,
 };
 use bun_core::vec::BorrowedCursor;
 use bun_core::{EncodedSlice, SensitiveBytes};
@@ -70,43 +70,43 @@ impl Value<'_> {
 pub type Members<'k> = Vec<(Member, Value<'k>)>;
 
 /// `alg`, `ext` and `key_ops`
-const ADDED_BY_WEB_CRYPTO: usize = 3;
+const WEB_CRYPTO_MEMBER_COUNT: usize = 3;
 
-fn number(value: &BIGNUM, len: usize) -> Option<Value<'static>> {
+fn bignum_value(value: &BIGNUM, len: usize) -> Option<Value<'static>> {
     value.to_be_bytes_padded(len).map(Value::Bytes)
 }
 
 fn export_rsa(rsa: &RSA, key_type: KeyType) -> Option<Members<'static>> {
-    let mut members = Members::with_capacity(9 + ADDED_BY_WEB_CRYPTO);
+    let mut members = Members::with_capacity(9 + WEB_CRYPTO_MEMBER_COUNT);
     members.push((Member::Kty, Value::Text("RSA")));
-    members.push((Member::N, number(rsa.n(), 0)?));
-    members.push((Member::E, number(rsa.e(), 0)?));
+    members.push((Member::N, bignum_value(rsa.n(), 0)?));
+    members.push((Member::E, bignum_value(rsa.e(), 0)?));
     if key_type == KeyType::Private {
-        let parts = rsa.private_parts()?;
+        let components = rsa.private_components()?;
         for (name, part) in [
-            (Member::D, parts.d),
-            (Member::P, parts.p),
-            (Member::Q, parts.q),
-            (Member::Dp, parts.dp),
-            (Member::Dq, parts.dq),
-            (Member::Qi, parts.qi),
+            (Member::D, components.d),
+            (Member::P, components.p),
+            (Member::Q, components.q),
+            (Member::Dp, components.dp),
+            (Member::Dq, components.dq),
+            (Member::Qi, components.qi),
         ] {
-            members.push((name, number(part, 0)?));
+            members.push((name, bignum_value(part, 0)?));
         }
     }
     Some(members)
 }
 
 fn export_ec(ec: &EC_KEY, curve: NamedCurve, key_type: KeyType) -> Option<Members<'static>> {
-    let (x, y) = ec.group().coordinates_of(ec.public_key()?)?;
+    let (x, y) = ec.group().affine_coordinates(ec.public_key()?)?;
     let len = ec.group().field_size();
-    let mut members = Members::with_capacity(5 + ADDED_BY_WEB_CRYPTO);
+    let mut members = Members::with_capacity(5 + WEB_CRYPTO_MEMBER_COUNT);
     members.push((Member::Kty, Value::Text("EC")));
-    members.push((Member::X, number(&x, len)?));
-    members.push((Member::Y, number(&y, len)?));
+    members.push((Member::X, bignum_value(&x, len)?));
+    members.push((Member::Y, bignum_value(&y, len)?));
     members.push((Member::Crv, Value::Text(curve.name())));
     if key_type == KeyType::Private {
-        members.push((Member::D, number(ec.private_key()?, len)?));
+        members.push((Member::D, bignum_value(ec.private_key()?, len)?));
     }
     Some(members)
 }
@@ -121,7 +121,7 @@ fn export_raw(
     } else {
         ("OKP", [Member::Crv, Member::X, Member::D])
     };
-    let mut members = Members::with_capacity(4 + ADDED_BY_WEB_CRYPTO);
+    let mut members = Members::with_capacity(4 + WEB_CRYPTO_MEMBER_COUNT);
     members.push((Member::Kty, Value::Text(kty)));
     members.push((name, Value::Text(algorithm.jwk_name()?)));
     members.push((public, Value::Bytes(key.raw_public_key()?.into())));
@@ -142,7 +142,7 @@ pub fn export(key: &Key) -> Result<Members<'_>, JwkExportError> {
     let key = match key {
         Key::Public(key) | Key::Private(key) => key,
         Key::Secret(secret) => {
-            let mut members = Members::with_capacity(2 + ADDED_BY_WEB_CRYPTO);
+            let mut members = Members::with_capacity(2 + WEB_CRYPTO_MEMBER_COUNT);
             members.push((Member::Kty, Value::Text("oct")));
             members.push((Member::K, Value::Secret(secret)));
             return Ok(members);
@@ -152,12 +152,12 @@ pub fn export(key: &Key) -> Result<Members<'_>, JwkExportError> {
     let members = if let Some(rsa) = key.rsa() {
         export_rsa(rsa, key_type)
     } else if let Some(ec) = key.ec_key() {
-        let curve = NamedCurve::of(ec.group()).ok_or_else(|| {
+        let curve = NamedCurve::from_group(ec.group()).ok_or_else(|| {
             JwkExportError::UnsupportedCurve(ec::short_name(ec.group()).unwrap_or_default())
         })?;
         export_ec(ec, curve, key_type)
     } else {
-        let algorithm = AsymmetricAlgorithm::of(key)
+        let algorithm = AsymmetricAlgorithm::from_pkey(key)
             .filter(|it| it.is_okp() || it.is_pqc())
             .ok_or(JwkExportError::UnsupportedKeyType)?;
         export_raw(key, algorithm, key_type)
@@ -165,31 +165,33 @@ pub fn export(key: &Key) -> Result<Members<'_>, JwkExportError> {
     members.ok_or(JwkExportError::Failed)
 }
 
-pub fn import_rsa(n: &[u8], e: &[u8], private: Option<RsaPrivateParts<&[u8]>>) -> Option<Key> {
+pub fn import_rsa(n: &[u8], e: &[u8], private: Option<RsaPrivateComponents<&[u8]>>) -> Option<Key> {
     let _pop = MarkPopErrorOnReturn::enter();
-    let number = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
-    let (n, e) = (number(n)?, number(e)?);
-    let Some(parts) = private else {
-        return OwnedEvpPkey::from_rsa(OwnedRsa::new_public(n, e)?).map(Key::Public);
+    let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
+    let (n, e) = (bignum(n)?, bignum(e)?);
+    let Some(components) = private else {
+        return OwnedEvpPkey::from_rsa(OwnedRsa::from_public_components(n, e)?).map(Key::Public);
     };
-    let parts = RsaPrivateParts {
-        d: number(parts.d)?,
-        p: number(parts.p)?,
-        q: number(parts.q)?,
-        dp: number(parts.dp)?,
-        dq: number(parts.dq)?,
-        qi: number(parts.qi)?,
+    let components = RsaPrivateComponents {
+        d: bignum(components.d)?,
+        p: bignum(components.p)?,
+        q: bignum(components.q)?,
+        dp: bignum(components.dp)?,
+        dq: bignum(components.dq)?,
+        qi: bignum(components.qi)?,
     };
-    OwnedEvpPkey::from_rsa(OwnedRsa::new_private(n, e, parts)?).map(Key::Private)
+    OwnedEvpPkey::from_rsa(OwnedRsa::from_private_components(n, e, components)?).map(Key::Private)
 }
 
 pub fn import_ec(nid: c_int, x: &[u8], y: &[u8], d: Option<&[u8]>) -> Option<Key> {
     let _pop = MarkPopErrorOnReturn::enter();
-    let number = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
+    let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
     let mut key = OwnedEcKey::new_by_curve_name(nid)?;
-    let point = key.group().point_at(&*number(x)?, &*number(y)?)?;
+    let point = key
+        .group()
+        .point_from_coordinates(&*bignum(x)?, &*bignum(y)?)?;
     let ok = key.set_public_key(&point)
-        && d.is_none_or(|d| number(d).is_some_and(|d| key.set_private_key(&d)))
+        && d.is_none_or(|d| bignum(d).is_some_and(|d| key.set_private_key(&d)))
         && key.check_key();
     let key = ok.then(|| OwnedEvpPkey::from_ec_key(key))??;
     Some(match d {

@@ -12,7 +12,7 @@ use bun_core::EncodedSlice;
 use bun_core::fmt::hex_byte_upper;
 use bun_core::vec::try_concat;
 use bun_crypto::x509::{self, Charset};
-use bun_crypto::{Unprintable, ec};
+use bun_crypto::{PrintError, ec};
 
 use crate::bindgen::{JsHeap, JsLocal, JsScope, Result};
 use crate::generated_bindgen::legacy_certificate::LegacyCertificate;
@@ -107,7 +107,7 @@ impl<'a> JsHeap<'a> {
     pub fn create_legacy_certificate(&self, cert: &X509) -> Result<'a, JsLocal<'a>> {
         let _pop = MarkPopErrorOnReturn::enter();
         let ascii = |text: Option<&[u8]>| self.try_create_latin1_string(text.ok_or(AllocError)?);
-        let time = |which| ascii(cert.print_time(which).as_deref());
+        let time = |bound| ascii(cert.print_time(bound).as_deref());
         let fingerprint = |md| self.create_x509_fingerprint(cert, md);
         let mut object = LegacyCertificate {
             subject: create_name(self, cert.subject())?,
@@ -115,7 +115,7 @@ impl<'a> JsHeap<'a> {
             subjectaltname: match x509::print_subject_alt_name(cert) {
                 Ok(None) => JsLocal::UNDEFINED,
                 Ok(Some(names)) => self.create_utf8_string(&names)?.as_value(),
-                Err(Unprintable) => ascii(Some(MALFORMED_SUBJECT_ALT_NAME))?.as_value(),
+                Err(PrintError) => ascii(Some(MALFORMED_SUBJECT_ALT_NAME))?.as_value(),
             },
             info_access: create_info_access(self, cert)?,
             modulus: None,
@@ -138,8 +138,8 @@ impl<'a> JsHeap<'a> {
             return object.into_js(self);
         };
         if let Some(rsa) = key.rsa() {
-            let exponent = x509::hex_digits(rsa.e()).map(|it| [b"0x", &*it].concat());
-            object.modulus = Some(ascii(x509::hex_digits(rsa.n()).as_deref())?);
+            let exponent = x509::to_minimal_hex(rsa.e()).map(|it| [b"0x", &*it].concat());
+            object.modulus = Some(ascii(x509::to_minimal_hex(rsa.n()).as_deref())?);
             object.exponent = Some(ascii(exponent.as_deref())?);
             object.bits = Some(rsa.bits());
             object.pubkey = Some(self.create_buffer(&key.to_spki_der().ok_or(AllocError)?)?);

@@ -259,7 +259,7 @@ impl EVP_CIPHER {
         EVP_CIPHER_mode(self)
     }
 
-    pub fn takes_key_length(&'static self, len: usize) -> bool {
+    pub fn supports_key_length(&'static self, len: usize) -> bool {
         OwnedEvpCipherCtx::new(self, CipherDirection::Encrypt)
             .is_some_and(|ctx| ctx.set_key_length(len))
     }
@@ -292,7 +292,7 @@ impl OwnedEvpCipherCtx {
     }
 
     /// SAFETY: `ptr` is what the command takes, for `len` bytes.
-    unsafe fn control(&self, command: c_int, len: usize, ptr: *mut u8) -> bool {
+    unsafe fn ctrl(&self, command: c_int, len: usize, ptr: *mut u8) -> bool {
         c_int::try_from(len).is_ok_and(|len| {
             // SAFETY: forwarded.
             unsafe { EVP_CIPHER_CTX_ctrl(self, command, len, ptr.cast()) > 0 }
@@ -319,24 +319,24 @@ impl CipherCtx {
         iv: RacyBytes<'_>,
     ) -> Result<Self, CipherInitError> {
         /// RC4's. It takes a longer key, and ignores the rest.
-        const MAX_KEY_LENGTH_READ: usize = 256;
+        const MAX_KEY_LENGTH: usize = 256;
         const KEEP_DIRECTION: c_int = -1;
         // Some ciphers read a byte of the key twice, so they get a copy.
-        let mut room = [MaybeUninit::uninit(); MAX_KEY_LENGTH_READ];
+        let mut buf = [MaybeUninit::uninit(); MAX_KEY_LENGTH];
         let ctx = OwnedEvpCipherCtx::new(cipher, direction).ok_or(CipherInitError::Other)?;
         // SAFETY: the command has no pointer. The key and the IV are only read if the context takes their lengths.
         unsafe {
             if cipher.mode() == EVP_CIPH_GCM_MODE {
                 // The next check tells if it has failed.
-                ctx.control(EVP_CTRL_AEAD_SET_IVLEN, iv.len(), null_mut());
+                ctx.ctrl(EVP_CTRL_AEAD_SET_IVLEN, iv.len(), null_mut());
             }
             if EVP_CIPHER_CTX_iv_length(&ctx) as usize != iv.len() {
                 return Err(CipherInitError::IvLength);
             }
-            if !ctx.set_key_length(key.len().min(MAX_KEY_LENGTH_READ)) {
+            if !ctx.set_key_length(key.len().min(MAX_KEY_LENGTH)) {
                 return Err(CipherInitError::KeyLength);
             }
-            let mut copy = BorrowedBuf::from(&mut room[..]);
+            let mut copy = BorrowedBuf::from(&mut buf[..]);
             key.copy_to_buf(copy.unfilled());
             let key = copy.filled_mut();
             let ok = EVP_CipherInit_ex(
@@ -378,7 +378,7 @@ impl CipherCtx {
         &fields.r#final[..fields.cipher.block_size()]
     }
 
-    fn release_held_back_block(&mut self, out: &mut BorrowedCursor<'_, u8>) {
+    fn flush_held_back_block(&mut self, out: &mut BorrowedCursor<'_, u8>) {
         let block = self.held_back_block();
         if !block.is_empty() {
             out.append(block);
@@ -395,13 +395,13 @@ impl CipherCtx {
     }
 
     pub fn update(&mut self, input: RacyBytes<'_>, mut out: BorrowedCursor<'_, u8>) -> bool {
-        self.release_held_back_block(&mut out);
+        self.flush_held_back_block(&mut out);
         let mut written = 0;
         // SAFETY: BoringSSL reads `input.len()` bytes, whatever they are. What `out` borrows is not racy, so it is elsewhere.
         unsafe {
-            output::fill(out, |out, room| {
+            output::fill(out, |out, capacity| {
                 let (input, len) = (input.as_ptr(), input.len());
-                let ok = EVP_CipherUpdate_ex(&self.0, out, &mut written, room, input, len);
+                let ok = EVP_CipherUpdate_ex(&self.0, out, &mut written, capacity, input, len);
                 (ok == 1).then_some(written)
             })
         }
@@ -414,12 +414,12 @@ impl CipherCtx {
 
     /// Two blocks are enough room.
     pub fn finish(&mut self, mut out: BorrowedCursor<'_, u8>) -> bool {
-        self.release_held_back_block(&mut out);
+        self.flush_held_back_block(&mut out);
         let mut written = 0;
         // SAFETY: it is told the room.
         unsafe {
-            output::fill(out, |out, room| {
-                (EVP_CipherFinal_ex2(&self.0, out, &mut written, room) == 1).then_some(written)
+            output::fill(out, |out, capacity| {
+                (EVP_CipherFinal_ex2(&self.0, out, &mut written, capacity) == 1).then_some(written)
             })
         }
     }
@@ -427,7 +427,7 @@ impl CipherCtx {
     pub fn set_tag(&mut self, tag: RacyBytes<'_>) -> bool {
         let (len, tag) = (tag.len(), tag.as_ptr().cast_mut());
         // SAFETY: it copies the tag.
-        unsafe { self.0.control(EVP_CTRL_AEAD_SET_TAG, len, tag) }
+        unsafe { self.0.ctrl(EVP_CTRL_AEAD_SET_TAG, len, tag) }
     }
 
     /// Fills all of `out`.
@@ -435,7 +435,7 @@ impl CipherCtx {
         // SAFETY: it writes `len` bytes, or fails.
         unsafe {
             output::fill(out, |out, len| {
-                let ok = self.0.control(EVP_CTRL_AEAD_GET_TAG, len, out);
+                let ok = self.0.ctrl(EVP_CTRL_AEAD_GET_TAG, len, out);
                 ok.then_some(len)
             })
         }
@@ -520,8 +520,8 @@ impl AesKey {
     pub fn wrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {
-            output::fill(out, |out, room| {
-                assert!(room >= data.len() + AES_KEY_WRAP_BLOCK_SIZE);
+            output::fill(out, |out, capacity| {
+                assert!(capacity >= data.len() + AES_KEY_WRAP_BLOCK_SIZE);
                 let len = AES_wrap_key(self.0.as_ptr(), null(), out, data.as_ptr(), data.len());
                 len.try_into().ok()
             })
@@ -532,8 +532,8 @@ impl AesKey {
     pub fn unwrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {
-            output::fill(out, |out, room| {
-                assert!(room + AES_KEY_WRAP_BLOCK_SIZE >= data.len());
+            output::fill(out, |out, capacity| {
+                assert!(capacity + AES_KEY_WRAP_BLOCK_SIZE >= data.len());
                 let len = AES_unwrap_key(self.0.as_ptr(), null(), out, data.as_ptr(), data.len());
                 len.try_into().ok()
             })
@@ -564,14 +564,14 @@ pub fn chacha20_poly1305(
     let mut written = 0;
     // SAFETY: each pointer is valid for the length next to it.
     unsafe {
-        output::fill(out, |out, room| {
+        output::fill(out, |out, capacity| {
             let ctx =
                 EVP_AEAD_CTX_new(aead, key.as_ptr(), key.len(), CHACHA20_POLY1305_TAG_LENGTH)?;
             let ok = operation(
                 &ctx,
                 out,
                 &mut written,
-                room,
+                capacity,
                 nonce.as_ptr(),
                 nonce.len(),
                 input.as_ptr(),

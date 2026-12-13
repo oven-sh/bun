@@ -10,12 +10,12 @@ use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result, to
 use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject};
 
 use super::arguments::{
-    VIEW, check_not_too_big, check_not_too_long, digest_by_name, encode_as, error_with_code,
-    get_if_some, int_option, look_up_keyword, operation_failed, optional_callback,
-    take_crypto_error_or,
+    EXPECTED_VIEW, check_not_too_big, check_not_too_long, digest_by_name, encode_as,
+    error_with_code, get_int_option, get_option, lookup_keyword, operation_failed,
+    take_crypto_error_or, validate_optional_callback,
 };
-use super::byte_source::{ByteSource, CalledBy};
-use super::cell::Consumable;
+use super::byte_source::{ByteSource, Caller};
+use super::cell::TakeCell;
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::{self, KeyInputContext, PreparedAsymmetricKey};
 
@@ -26,7 +26,7 @@ fn key_required<'a>(heap: &JsHeap<'a>) -> Error<'a> {
 }
 
 #[cold]
-fn not_initialised<'a>(heap: &JsHeap<'a>) -> Error<'a> {
+fn not_initialized<'a>(heap: &JsHeap<'a>) -> Error<'a> {
     error_with_code(heap, ErrorCode::CRYPTO_INVALID_STATE, "Not initialised")
 }
 
@@ -50,7 +50,7 @@ struct SignOptions {
 }
 
 impl SignOptions {
-    fn read<'a>(cx: &mut JsScope<'a>, key: JsLocal<'a>) -> Result<'a, Self> {
+    fn from_js<'a>(cx: &mut JsScope<'a>, key: JsLocal<'a>) -> Result<'a, Self> {
         const DSA_ENCODINGS: [(&str, DsaEncoding); 2] = [
             ("der", DsaEncoding::Der),
             ("ieee-p1363", DsaEncoding::P1363),
@@ -59,11 +59,11 @@ impl SignOptions {
             return Ok(Self::default());
         };
         let rsa = RsaSignOptions {
-            padding: int_option(cx, key, "padding")?,
-            salt_length: int_option(cx, key, "saltLength")?,
+            padding: get_int_option(cx, key, "padding")?,
+            salt_length: get_int_option(cx, key, "saltLength")?,
         };
         let dsa_encoding = key.get_named(cx, "dsaEncoding")?;
-        let dsa_encoding = match look_up_keyword(&cx.heap, dsa_encoding, &DSA_ENCODINGS)? {
+        let dsa_encoding = match lookup_keyword(&cx.heap, dsa_encoding, &DSA_ENCODINGS)? {
             Some(dsa_encoding) => dsa_encoding,
             None if dsa_encoding.is_undefined() => DsaEncoding::Der,
             None => return Err(cx.invalid_arg_value(&"options.dsaEncoding", dsa_encoding)),
@@ -98,13 +98,13 @@ fn load_streaming_key<'a>(
 }
 
 /// What `Sign` and `Verify` have in common.
-pub(crate) struct SignBase(Consumable<DigestCtx>);
+pub(crate) struct SignBase(TakeCell<DigestCtx>);
 
 impl SignBase {
     fn new<'a>(cx: &mut JsScope<'a>, algorithm: JsLocal<'a>) -> Result<'a, Self> {
         let algorithm = cx.validate_string(algorithm, &"algorithm")?;
-        match algorithm.look_up(&cx.heap, digest::by_name)? {
-            Some(md) => Ok(Self(Consumable::new(DigestCtx::new(md)))),
+        match algorithm.lookup(&cx.heap, digest::by_name)? {
+            Some(md) => Ok(Self(TakeCell::new(DigestCtx::new(md)))),
             None => {
                 let code = ErrorCode::CRYPTO_INVALID_DIGEST;
                 Err(error_with_code(&cx.heap, code, "Invalid digest"))
@@ -113,7 +113,7 @@ impl SignBase {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.0.size_if_held(DigestCtx::HEAP_SIZE)
+        self.0.estimated_size(DigestCtx::HEAP_SIZE)
     }
 
     pub(crate) fn update<'a>(
@@ -122,21 +122,21 @@ impl SignBase {
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
     ) -> Result<'a, ()> {
-        let data = ByteSource::from_update_args(cx, data, encoding, CalledBy::Method)?;
-        if !self.0.is_held() {
-            return Err(not_initialised(&cx.heap));
+        let data = ByteSource::from_update_args(cx, data, encoding, Caller::Method)?;
+        if !self.0.is_some() {
+            return Err(not_initialized(&cx.heap));
         }
         let mut result = Ok(());
-        data.feed(&cx.heap, |piece| {
-            result = check_not_too_long(&cx.heap, piece.len(), "data").map(|()| {
-                self.0.with_mut(&cx.heap, |context| context.update(piece));
+        data.for_each_chunk(&cx.heap, |chunk| {
+            result = check_not_too_long(&cx.heap, chunk.len(), "data").map(|()| {
+                self.0.with_mut(&cx.heap, |context| context.update(chunk));
             });
         })?;
         result
     }
 
-    fn take<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, DigestCtx> {
-        self.0.take().ok_or_else(|| not_initialised(heap))
+    fn take_context<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, DigestCtx> {
+        self.0.take().ok_or_else(|| not_initialized(heap))
     }
 }
 
@@ -169,11 +169,11 @@ impl SignBase {
         }
         let context = KeyInputContext::ConsumePrivate;
         let prepared = PreparedAsymmetricKey::new(cx, key, context, "privateKey")?;
-        let options = SignOptions::read(cx, key)?;
+        let options = SignOptions::from_js(cx, key)?;
         let key = load_streaming_key(cx, prepared)?;
         let signature = {
             let _clear = ClearErrorOnReturn::enter();
-            let signature = sign::sign_digest(&key, options.rsa, self.take(&cx.heap)?)
+            let signature = sign::sign_digest(&key, options.rsa, self.take_context(&cx.heap)?)
                 .map_err(|error| signature_error(cx, error))?;
             match options.bytes_of_rs(&key) {
                 Some(len) => sign::der_to_p1363(&signature, len).ok_or_else(|| {
@@ -212,7 +212,7 @@ impl SignBase {
         encoding: JsLocal<'a>,
     ) -> Result<'a, bool> {
         let prepared = PreparedAsymmetricKey::new(cx, key, KeyInputContext::ConsumePublic, "key")?;
-        let options = SignOptions::read(cx, key)?;
+        let options = SignOptions::from_js(cx, key)?;
         let signature = ByteSource::from_js_attached(cx, signature, &"signature", encoding)?;
         let key = load_streaming_key(cx, prepared)?;
 
@@ -220,14 +220,14 @@ impl SignBase {
         let is_valid = {
             let heap = &cx.heap;
             let mut signature = signature.read(heap)?;
-            let mut signature = signature.make_stable_within(key.size())?;
+            let mut signature = signature.make_stable_prefix(key.size())?;
             let der;
             if let Some(len) = options.bytes_of_rs(&key) {
                 der = sign::p1363_to_der(signature, len)
                     .ok_or_else(|| operation_failed(heap, "Malformed signature"))?;
                 signature = &der;
             }
-            sign::verify_digest(&key, options.rsa, signature, self.take(heap)?)
+            sign::verify_digest(&key, options.rsa, signature, self.take_context(heap)?)
         };
         is_valid.map_err(|error| signature_error(cx, error))
     }
@@ -324,18 +324,18 @@ fn one_shot<'a>(
     } else {
         Some(cx.validate_string(algorithm, &"algorithm")?)
     };
-    let callback = optional_callback(cx, callback)?;
+    let callback = validate_optional_callback(cx, callback)?;
     let data = ByteSource::from_js_required(cx, data, &"data", JsLocal::UNDEFINED)?;
     if matches!(mode, SignMode::Sign) && !key.to_boolean() {
         return Err(key_required(&cx.heap));
     }
-    let mut options = SignOptions::read(cx, key)?;
+    let mut options = SignOptions::from_js(cx, key)?;
     // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/src/crypto/crypto_sig.cc#L679
     options.rsa.padding = options.rsa.padding.filter(|&it| it >= 0);
-    let context = get_if_some(cx, key.downcast(), "context")?;
+    let context = get_option(cx, key.downcast(), "context")?;
     let context = match context.downcast::<JSArrayBufferView>() {
         None if !context.is_undefined() => {
-            return Err(cx.invalid_arg_type(&"options.context", VIEW, context));
+            return Err(cx.invalid_arg_type(&"options.context", EXPECTED_VIEW, context));
         }
         view => view.map(|it| ByteSource::from(it.upcast::<BufferSource>())),
     };

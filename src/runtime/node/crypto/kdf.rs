@@ -23,7 +23,7 @@ use super::arguments::{
     Buffer, Text, check_not_too_big, check_not_too_large, digest_by_name, error_with_code,
     incompatible_option_pair, invalid_key_length,
 };
-use super::byte_source::{ByteSource, utf8_of};
+use super::byte_source::{ByteSource, to_utf8};
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::prepare_hkdf_key;
 use crate::generated_bindgen::node_crypto_binding::ScryptOptions;
@@ -33,7 +33,7 @@ type Outcome = core::result::Result<SensitiveBytes, LibraryError>;
 /// The message is always this one.
 #[cold]
 fn derivation_failed(message: &'static str) -> LibraryError {
-    ErrorQueue::take_unreported().with_fallback(message)
+    ErrorQueue::take_stack_only().with_fallback(message)
 }
 
 fn derive_bytes(
@@ -113,7 +113,7 @@ fn run_hkdf<'a>(
     let salt = validate_byte_source(cx, salt, "salt")?;
     let info = validate_byte_source(cx, info, "info")?;
     let length = cx.validate_integer(length, &"length", 0..=ArrayBuffer::MAX_SIZE as i64)? as usize;
-    let info_length = info.read_utf8_within_string_limit(&cx.heap)?.len();
+    let info_length = info.read_utf8_bounded(&cx.heap)?.len();
     if info_length > MAX_HKDF_INFO_LENGTH {
         let received = to_js::f64(&cx.heap, info_length as f64)?;
         let range = format_args!("must not contain more than {MAX_HKDF_INFO_LENGTH} bytes");
@@ -124,7 +124,7 @@ fn run_hkdf<'a>(
 
     let heap = &cx.heap;
     let md = digest_by_name(heap, digest)?;
-    let mut salt = salt.read_utf8_within_string_limit(heap)?;
+    let mut salt = salt.read_utf8_bounded(heap)?;
     let mut info = info.read(heap)?;
     check_not_too_big(heap, salt.len(), "salt")?;
     if length > max_hkdf_length(md) {
@@ -193,7 +193,7 @@ fn copy_for_job<'a>(
 ) -> Result<'a, SensitiveBytes> {
     match input {
         StringOrJsBytes::String(text) => {
-            let utf8 = utf8_of(text.to_encoded_slice())?;
+            let utf8 = to_utf8(text.to_encoded_slice())?;
             check_not_too_large(heap, utf8.len(), name)?;
             Ok(utf8)
         }
@@ -235,8 +235,8 @@ impl PasswordKdf {
         check_not_too_large(heap, password.len(), "pass")?;
         check_not_too_large(heap, salt.len(), "salt")?;
         let _clear = ClearErrorOnReturn::enter();
-        heap.create_buffer_for_secret_with(keylen as usize, |out| self.derive(password, salt, out))?
-            .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_unreported(), self.failure_message()))
+        heap.create_sensitive_buffer_with(keylen as usize, |out| self.derive(password, salt, out))?
+            .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
 
     fn schedule<'a>(
@@ -321,11 +321,11 @@ pub(crate) fn pbkdf2_sync<'a>(
     kdf.run_sync(cx, password, salt, keylen)
 }
 
-fn scrypt_parameters<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result<'a, PasswordKdf> {
-    const N_DEFAULT: u32 = 16384;
-    const R_DEFAULT: u32 = 8;
-    const P_DEFAULT: u32 = 1;
-    const MAXMEM_DEFAULT: u64 = 32 << 20;
+fn parse_scrypt_params<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result<'a, PasswordKdf> {
+    const DEFAULT_N: u32 = 16384;
+    const DEFAULT_R: u32 = 8;
+    const DEFAULT_P: u32 = 1;
+    const DEFAULT_MAXMEM: u64 = 32 << 20;
     if options.n.is_some() && options.cost.is_some() {
         return Err(incompatible_option_pair(heap, "N", "cost"));
     }
@@ -337,17 +337,17 @@ fn scrypt_parameters<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result<'
     }
     let or_default = |value: Option<u32>, default| value.filter(|&it| it != 0).unwrap_or(default);
     let scrypt = ScryptParams {
-        n: or_default(options.n.or(options.cost), N_DEFAULT).into(),
-        r: or_default(options.r.or(options.block_size), R_DEFAULT).into(),
-        p: or_default(options.p.or(options.parallelization), P_DEFAULT).into(),
-        max_mem: (options.maxmem.filter(|&it| it != 0)).unwrap_or(MAXMEM_DEFAULT) as usize,
+        n: or_default(options.n.or(options.cost), DEFAULT_N).into(),
+        r: or_default(options.r.or(options.block_size), DEFAULT_R).into(),
+        p: or_default(options.p.or(options.parallelization), DEFAULT_P).into(),
+        max_mem: (options.maxmem.filter(|&it| it != 0)).unwrap_or(DEFAULT_MAXMEM) as usize,
     };
     let _clear = ClearErrorOnReturn::enter();
     if scrypt.is_valid() {
         return Ok(PasswordKdf::Scrypt(scrypt));
     }
     // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/src/crypto/crypto_scrypt.cc#L95
-    let mut room = [0; 256];
+    let mut buf = [0; 256];
     let code = ErrorCode::CRYPTO_INVALID_SCRYPT_PARAMS;
     Err(match ERR_peek_last_error() {
         0 => error_with_code(heap, code, "Invalid scrypt params"),
@@ -355,7 +355,7 @@ fn scrypt_parameters<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result<'
             code,
             format_args!(
                 "Invalid scrypt params: {}",
-                bstr::BStr::new(error_string(reason, &mut room))
+                bstr::BStr::new(error_string(reason, &mut buf))
             ),
         ),
     })
@@ -369,7 +369,7 @@ pub(crate) fn scrypt<'a>(
     options: &ScryptOptions,
     callback: JsLocal<'a, Callable>,
 ) -> Result<'a, ()> {
-    let kdf = scrypt_parameters(&cx.heap, options)?;
+    let kdf = parse_scrypt_params(&cx.heap, options)?;
     if keylen as usize > synthetic_allocation_limit() {
         return Err(AllocError.into());
     }
@@ -394,11 +394,11 @@ pub(crate) fn scrypt_sync<'a>(
     keylen: u32,
     options: &ScryptOptions,
 ) -> Result<'a, Buffer<'a>> {
-    scrypt_parameters(&cx.heap, options)?.run_sync(cx, password, salt, keylen)
+    parse_scrypt_params(&cx.heap, options)?.run_sync(cx, password, salt, keylen)
 }
 
 #[derive(Clone, Copy)]
-struct Argon2Parameters {
+struct Argon2Params {
     parallelism: u32,
     tag_length: u32,
     memory: u32,
@@ -406,7 +406,7 @@ struct Argon2Parameters {
     variant: rust_argon2::Variant,
 }
 
-impl Argon2Parameters {
+impl Argon2Params {
     /// `variant` is a value of `kArgon2Types` of `crypto.ts`.
     fn new(parallelism: u32, tag_length: u32, memory: u32, passes: u32, variant: u8) -> Self {
         Self {
@@ -460,7 +460,7 @@ impl Argon2Parameters {
 }
 
 struct Argon2Job {
-    parameters: Argon2Parameters,
+    params: Argon2Params,
     message: SensitiveBytes,
     nonce: SensitiveBytes,
     secret: SensitiveBytes,
@@ -473,7 +473,7 @@ impl CryptoJob for Argon2Job {
 
     fn run(self, _: &dyn Fn() -> bool) -> Outcome {
         let (message, nonce) = (&self.message, &self.nonce);
-        (self.parameters).derive(message, nonce, &self.secret, &self.associated_data)
+        (self.params).derive(message, nonce, &self.secret, &self.associated_data)
     }
 
     fn outcome_into_js<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
@@ -496,7 +496,7 @@ pub(crate) fn argon2<'a>(
 ) -> Result<'a, ()> {
     let heap = &cx.heap;
     let job = Argon2Job {
-        parameters: Argon2Parameters::new(parallelism, tag_length, memory, passes, variant),
+        params: Argon2Params::new(parallelism, tag_length, memory, passes, variant),
         message: SensitiveBytes::try_copy(message.get(heap))?,
         nonce: SensitiveBytes::try_copy(nonce.get(heap))?,
         secret: SensitiveBytes::try_copy(secret.get(heap))?,
@@ -518,10 +518,10 @@ pub(crate) fn argon2_sync<'a>(
     associated_data: JsBytes<'a>,
     variant: u8,
 ) -> Result<'a, Buffer<'a>> {
-    let parameters = Argon2Parameters::new(parallelism, tag_length, memory, passes, variant);
+    let params = Argon2Params::new(parallelism, tag_length, memory, passes, variant);
     let heap = &cx.heap;
     let _clear = ClearErrorOnReturn::enter();
-    let outcome = parameters.derive(
+    let outcome = params.derive(
         message.get(heap),
         nonce.get(heap),
         secret.get(heap),

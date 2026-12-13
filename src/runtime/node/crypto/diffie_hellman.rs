@@ -17,8 +17,8 @@ use bun_sort::SharedSort as _;
 
 use super::arguments::{
     Text, check_not_too_big, create_name_list, crypto_error_or_operation_failed,
-    curve_by_short_name, encode_as, encoding_by_name, error_with_code, is_keyword, look_up_keyword,
-    operation_failed, optional_callback, read_bignum, take_crypto_error_or,
+    curve_by_short_name, encode_as, encoding_by_name, error_with_code, is_keyword, lookup_keyword,
+    operation_failed, read_bignum, take_crypto_error_or, validate_optional_callback,
 };
 use super::byte_source::ByteSource;
 use super::cell::HeapBoundCell;
@@ -35,7 +35,7 @@ pub(super) fn prime_by_group_name<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
 ) -> Result<'a, OwnedBignum> {
-    match name.look_up(heap, dh::find_group)? {
+    match name.lookup(heap, dh::find_group)? {
         Some(group) => Ok(OwnedBignum::rfc3526_prime(group).ok_or(AllocError)?),
         None => Err(error_with_code(
             heap,
@@ -275,12 +275,12 @@ impl DiffieHellmanBase {
                 OwnedDh::generate_parameters(bits, generator)
             }
             (Prime::Bytes(prime), generator) => {
-                let prime = read_bignum(heap, prime.unless_detached(heap)?, "prime")?;
+                let prime = read_bignum(heap, prime.require_attached(heap)?, "prime")?;
                 let prime = prime.ok_or_else(|| invalid_value(heap, "Invalid prime"))?;
                 let generator = match generator {
                     Generator::Number(number) => OwnedBignum::from_word(number.max(0) as u64),
                     Generator::Bytes(bytes) => {
-                        read_bignum(heap, bytes.unless_detached(heap)?, "generator")?
+                        read_bignum(heap, bytes.require_attached(heap)?, "generator")?
                     }
                 };
                 let generator =
@@ -382,7 +382,7 @@ pub(crate) struct ECDH {
     estimated_size: usize,
 }
 
-fn point_form<'a>(cx: &mut JsScope<'a>, format: JsLocal<'a>) -> Result<'a, PointForm> {
+fn parse_point_form<'a>(cx: &mut JsScope<'a>, format: JsLocal<'a>) -> Result<'a, PointForm> {
     const FORMS: [(&str, PointForm); 3] = [
         ("compressed", PointForm::Compressed),
         ("hybrid", PointForm::Hybrid),
@@ -391,14 +391,14 @@ fn point_form<'a>(cx: &mut JsScope<'a>, format: JsLocal<'a>) -> Result<'a, Point
     if !format.to_boolean() {
         return Ok(PointForm::Uncompressed);
     }
-    look_up_keyword(&cx.heap, format, &FORMS)?.ok_or_else(|| {
+    lookup_keyword(&cx.heap, format, &FORMS)?.ok_or_else(|| {
         let code = ErrorCode::CRYPTO_ECDH_INVALID_FORMAT;
         cx.error_with_value(code, "Invalid ECDH format: ", format)
     })
 }
 
-const POINT_NOT_DECODED: &str = "Failed to convert Buffer to EC_POINT";
-const POINT_NOT_ENCODED: &str = "Failed to get public key length";
+const DECODE_POINT_FAILED: &str = "Failed to convert Buffer to EC_POINT";
+const ENCODE_POINT_FAILED: &str = "Failed to get public key length";
 
 impl ECDH {
     pub(crate) fn constructor<'a>(cx: &mut JsScope<'a>, curve: JsLocal<'a>) -> Result<'a, Self> {
@@ -438,7 +438,7 @@ impl ECDH {
     ) -> Result<'a, JsLocal<'a>> {
         let curve = cx.validate_string(curve, &"curve")?;
         let key = ByteSource::from_js_attached(cx, key, &"key", input_encoding)?;
-        let form = point_form(cx, format)?;
+        let form = parse_point_form(cx, format)?;
         let converted = {
             let heap = &cx.heap;
             let _clear = ClearErrorOnReturn::enter();
@@ -450,9 +450,9 @@ impl ECDH {
             let group = EC_GROUP::by_curve_name(curve_by_short_name(heap, curve)?)
                 .ok_or_else(|| operation_failed(heap, "Failed to get EC_GROUP"))?;
             let point = group.decode_point(key.racy());
-            let point = point.ok_or_else(|| operation_failed(heap, POINT_NOT_DECODED))?;
+            let point = point.ok_or_else(|| operation_failed(heap, DECODE_POINT_FAILED))?;
             (group.encode_point(&point, form))
-                .ok_or_else(|| operation_failed(heap, POINT_NOT_ENCODED))?
+                .ok_or_else(|| operation_failed(heap, ENCODE_POINT_FAILED))?
         };
         encode_as(cx, &converted, output_encoding)
     }
@@ -484,8 +484,8 @@ impl ECDH {
         let secret = {
             let heap = &cx.heap;
             let _clear = ClearErrorOnReturn::enter();
-            let ours = self.key.get(heap);
-            if !ours.check_key() {
+            let private_key = self.key.get(heap);
+            if !private_key.check_key() {
                 return Err(error_with_code(
                     heap,
                     ErrorCode::CRYPTO_INVALID_KEYPAIR,
@@ -494,7 +494,7 @@ impl ECDH {
             }
             let key = key.read(heap)?;
             check_not_too_big(heap, key.len(), "buffer")?;
-            let Some(theirs) = ours.group().decode_point(key.racy()) else {
+            let Some(public_key) = private_key.group().decode_point(key.racy()) else {
                 let message = "Public key is not valid for specified curve";
                 return Err(error_with_code(
                     heap,
@@ -502,7 +502,7 @@ impl ECDH {
                     message,
                 ));
             };
-            (ours.compute_key(&theirs))
+            (private_key.compute_key(&public_key))
                 .ok_or_else(|| operation_failed(heap, "Failed to compute ECDH key"))?
         };
         encode_as(cx, &secret, output_encoding)
@@ -514,7 +514,7 @@ impl ECDH {
         encoding: JsLocal<'a>,
         format: JsLocal<'a>,
     ) -> Result<'a, JsLocal<'a>> {
-        let form = point_form(cx, format)?;
+        let form = parse_point_form(cx, format)?;
         let encoded = {
             let heap = &cx.heap;
             let _clear = ClearErrorOnReturn::enter();
@@ -522,7 +522,7 @@ impl ECDH {
             let point = (key.public_key())
                 .ok_or_else(|| operation_failed(heap, "Failed to get ECDH public key"))?;
             (key.group().encode_point(point, form))
-                .ok_or_else(|| operation_failed(heap, POINT_NOT_ENCODED))?
+                .ok_or_else(|| operation_failed(heap, ENCODE_POINT_FAILED))?
         };
         encode_as(cx, &encoded, encoding)
     }
@@ -554,7 +554,7 @@ impl ECDH {
             .get(heap)
             .group()
             .decode_point(key.read(heap)?.racy());
-        let point = point.ok_or_else(|| operation_failed(heap, POINT_NOT_DECODED))?;
+        let point = point.ok_or_else(|| operation_failed(heap, DECODE_POINT_FAILED))?;
         if !self.key.with_mut(heap, |key| key.set_public_key(&point)) {
             let message = "Failed to set EC_POINT as the public key";
             return Err(operation_failed(heap, message));
@@ -598,15 +598,15 @@ pub(crate) fn get_curves<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArra
 }
 
 struct DhJob {
-    ours: OwnedEvpPkey,
-    theirs: OwnedEvpPkey,
+    private_key: OwnedEvpPkey,
+    public_key: OwnedEvpPkey,
 }
 
 impl CryptoJob for DhJob {
     type Outcome = core::result::Result<SensitiveBytes, ErrorQueue>;
 
     fn run(self, _: &dyn Fn() -> bool) -> Self::Outcome {
-        dh::shared_secret(&self.ours, &self.theirs).ok_or_else(ErrorQueue::take)
+        dh::shared_secret(&self.private_key, &self.public_key).ok_or_else(ErrorQueue::take)
     }
 
     fn outcome_into_js<'a>(
@@ -616,7 +616,7 @@ impl CryptoJob for DhJob {
         let secret = outcome.map_err(|queue| {
             crypto_error_or_operation_failed(cx, &queue, "diffieHellman operation failed")
         })?;
-        Ok(cx.heap.create_buffer_for_secret(&secret)?.into())
+        Ok(cx.heap.create_sensitive_buffer(&secret)?.into())
     }
 }
 
@@ -629,7 +629,7 @@ pub(crate) fn diffie_hellman<'a>(
     const PRIVATE_KEY: &str = "options.privateKey";
     const PUBLIC_KEY: &str = "options.publicKey";
     let options = cx.validate_object(options, &"options")?;
-    let callback = optional_callback(cx, callback)?;
+    let callback = validate_optional_callback(cx, callback)?;
     let private_key = options.get_named(cx, "privateKey")?;
     let public_key = options.get_named(cx, "publicKey")?;
     for (key, name) in [(private_key, PRIVATE_KEY), (public_key, PUBLIC_KEY)] {
@@ -637,41 +637,41 @@ pub(crate) fn diffie_hellman<'a>(
             return Err(cx.invalid_arg_value(&name, key));
         }
     }
-    let ours = private_key.as_class_ref::<KeyObject>();
-    let theirs = public_key.as_class_ref::<KeyObject>();
+    let private_object = private_key.as_class_ref::<KeyObject>();
+    let public_object = public_key.as_class_ref::<KeyObject>();
     if let Some(key_type @ (KeyType::Public | KeyType::Secret)) =
-        ours.as_ref().map(|it| it.key().key_type())
+        private_object.as_ref().map(|it| it.key().key_type())
     {
         return Err(invalid_key_object_type(&cx.heap, key_type, "private"));
     }
-    if let Some(key_type @ KeyType::Secret) = theirs.as_ref().map(|it| it.key().key_type()) {
+    if let Some(key_type @ KeyType::Secret) = public_object.as_ref().map(|it| it.key().key_type()) {
         let expected = "private or public";
         return Err(invalid_key_object_type(&cx.heap, key_type, expected));
     }
-    if let (Some(ours), Some(theirs)) = (&ours, &theirs) {
+    if let (Some(private), Some(public)) = (&private_object, &public_object) {
         use AsymmetricAlgorithm::{Dh, Ec, X25519};
-        let ours = ours.key().asymmetric_algorithm();
-        let theirs = theirs.key().asymmetric_algorithm();
-        if ours != theirs || !matches!(ours, Some(Dh | Ec | X25519)) {
-            let [ours, theirs] =
-                [ours, theirs].map(|it| it.map_or("undefined", AsymmetricAlgorithm::key_type_name));
+        let private = private.key().asymmetric_algorithm();
+        let public = public.key().asymmetric_algorithm();
+        if private != public || !matches!(private, Some(Dh | Ec | X25519)) {
+            let [private, public] = [private, public]
+                .map(|it| it.map_or("undefined", AsymmetricAlgorithm::key_type_name));
             return Err(cx.heap.error_with_code(
                 ErrorCode::CRYPTO_INCOMPATIBLE_KEY,
-                format_args!("Incompatible key types for Diffie-Hellman: {ours} and {theirs}"),
+                format_args!("Incompatible key types for Diffie-Hellman: {private} and {public}"),
             ));
         }
     }
-    let theirs =
+    let public_key =
         PreparedAsymmetricKey::new(cx, public_key, KeyInputContext::ConsumePublic, PUBLIC_KEY)?;
-    let ours = PreparedAsymmetricKey::new(
+    let private_key = PreparedAsymmetricKey::new(
         cx,
         private_key,
         KeyInputContext::ConsumePrivate,
         PRIVATE_KEY,
     )?;
     let job = DhJob {
-        theirs: theirs.load(cx)?,
-        ours: ours.load(cx)?,
+        public_key: public_key.load(cx)?,
+        private_key: private_key.load(cx)?,
     };
     job.run_or_schedule(cx, callback)
 }

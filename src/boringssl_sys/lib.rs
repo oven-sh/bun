@@ -64,8 +64,8 @@ pub fn rand_bytes_buf(mut buf: BorrowedCursor<'_, u8>) {
 }
 
 /// For a function that takes over what `owner` owns if it returns 1.
-fn hand_over<T>(owner: T, take: impl FnOnce(&T) -> core::ffi::c_int) -> bool {
-    let ok = take(&owner) == 1;
+fn transfer_ownership<T>(owner: T, set0: impl FnOnce(&T) -> core::ffi::c_int) -> bool {
+    let ok = set0(&owner) == 1;
     if ok {
         let _ = core::mem::ManuallyDrop::new(owner);
     }

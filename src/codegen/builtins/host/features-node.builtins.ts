@@ -7,7 +7,7 @@ const extendAll = (uses: readonly b.FeatureUseSpec[], ...paths: readonly b.Built
 const nativeBindings = (kind: b.NativeCallKind, file: string, ...symbols: readonly string[]) =>
   symbols.map(symbol => pathOfNativeBinding(kind, file, symbol));
 
-const classesOfNodeCrypto = ["Cipher", "DiffieHellman", "DiffieHellmanGroup", "ECDH", "Hash", "Hmac", "Sign", "Verify"];
+const nodeCryptoClasses = ["Cipher", "DiffieHellman", "DiffieHellmanGroup", "ECDH", "Hash", "Hmac", "Sign", "Verify"];
 
 export default b.declarations(
   extendAll(
@@ -80,9 +80,9 @@ export default b.declarations(
 
   extendAll(
     ["NodeCrypto", "X509", "Buffer"],
-    ...nativeBindings("Bindgen", "node_crypto_binding.bind.ts", "crypto", ...classesOfNodeCrypto),
+    ...nativeBindings("Bindgen", "node_crypto_binding.bind.ts", "crypto", ...nodeCryptoClasses),
   ),
-  extendAll(["NodeCrypto"], "node:crypto", ...classesOfNodeCrypto.map(name => `%${name}%`)),
+  extendAll(["NodeCrypto"], "node:crypto", ...nodeCryptoClasses.map(name => `%${name}%`)),
   extendAll(
     ["X509", "Buffer"],
     "%KeyObject%",

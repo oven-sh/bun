@@ -47,7 +47,7 @@ pub fn is_one_shot(key: &EVP_PKEY) -> bool {
 }
 
 pub fn supports_context(key: &EVP_PKEY) -> bool {
-    AsymmetricAlgorithm::of(key).is_some_and(AsymmetricAlgorithm::is_ml_dsa)
+    AsymmetricAlgorithm::from_pkey(key).is_some_and(AsymmetricAlgorithm::is_ml_dsa)
 }
 
 /// What OpenSSL falls back to.

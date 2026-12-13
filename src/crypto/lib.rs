@@ -28,7 +28,7 @@ pub mod x509;
 
 pub use error::{
     DhPublicKeyError, JwkExportError, LibraryError, ParseCertificatesError, ParseKeyError,
-    RawExportError, SignatureError, Unprintable,
+    PrintError, RawExportError, SignatureError,
 };
 pub use error_queue::{ErrorDetails, ErrorQueue, library_prefix};
 
@@ -57,11 +57,11 @@ pub fn decode_base64(
 }
 
 /// As in Node, the name ends at a NUL. `None` if it is longer than any in BoringSSL's tables.
-fn with_c_name<T>(name: &[u8], find: impl FnOnce(CStrRef<'_>) -> Option<T>) -> Option<T> {
+fn with_cstr<T>(name: &[u8], find: impl FnOnce(CStrRef<'_>) -> Option<T>) -> Option<T> {
     let name = bun_core::slice_to_nul(name);
     let mut buffer = [0u8; 64];
-    let [room @ .., _nul] = &mut buffer;
-    room.get_mut(..name.len())?.copy_from_slice(name);
+    let [chars @ .., _nul] = &mut buffer;
+    chars.get_mut(..name.len())?.copy_from_slice(name);
     find(CStrRef::from_slice_with_nul(&buffer))
 }
 

@@ -21,11 +21,12 @@ use crate::webcore::encoding::to_bun_string;
 pub(super) type Buffer<'a> = JsLocal<'a, BufferSource>;
 pub(super) type Text<'a> = JsLocal<'a, JSString>;
 
-pub(super) const BUFFER: &str = "an instance of ArrayBuffer, Buffer, TypedArray, or DataView";
-pub(super) const STRING_OR_BUFFER: &str =
+pub(super) const EXPECTED_BUFFER: &str =
+    "an instance of ArrayBuffer, Buffer, TypedArray, or DataView";
+pub(super) const EXPECTED_STRING_OR_BUFFER: &str =
     "of type string or an instance of ArrayBuffer, Buffer, TypedArray, or DataView";
-pub(super) const VIEW: &str = "an instance of Buffer, TypedArray, or DataView";
-pub(super) const STRING_OR_VIEW: &str =
+pub(super) const EXPECTED_VIEW: &str = "an instance of Buffer, TypedArray, or DataView";
+pub(super) const EXPECTED_STRING_OR_VIEW: &str =
     "of type string or an instance of Buffer, TypedArray, or DataView";
 
 #[cold]
@@ -59,7 +60,7 @@ pub(super) fn take_crypto_error_or<'a>(cx: &mut JsScope<'a>, fallback: &str) -> 
 /// What Node's `ThrowCryptoError` says if it has neither an error nor a message.
 #[cold]
 pub(super) fn no_error_string() -> String {
-    bstr::BStr::new(error_string(0, &mut [0; ErrorQueue::MESSAGE_ROOM])).to_string()
+    bstr::BStr::new(error_string(0, &mut [0; ErrorQueue::MESSAGE_BUFFER_SIZE])).to_string()
 }
 
 #[cold]
@@ -126,7 +127,7 @@ pub(super) fn create_name_list<'a>(
 }
 
 /// What goes with the keyword that `value` is.
-pub(super) fn look_up_keyword<'a, T: Copy>(
+pub(super) fn lookup_keyword<'a, T: Copy>(
     heap: &JsHeap<'a>,
     value: JsLocal<'a>,
     keywords: &[(&str, T)],
@@ -134,7 +135,7 @@ pub(super) fn look_up_keyword<'a, T: Copy>(
     let Some(text) = value.as_string() else {
         return Ok(None);
     };
-    text.look_up(heap, |text| {
+    text.lookup(heap, |text| {
         let found = keywords.iter().find(|it| it.0.as_bytes() == text);
         found.map(|it| it.1)
     })
@@ -145,11 +146,11 @@ pub(super) fn is_keyword<'a>(
     value: JsLocal<'a>,
     word: &str,
 ) -> Result<'a, bool> {
-    Ok(look_up_keyword(heap, value, &[(word, ())])?.is_some())
+    Ok(lookup_keyword(heap, value, &[(word, ())])?.is_some())
 }
 
 #[cold]
-fn not_one_of<'a>(
+fn invalid_keyword<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     name: &dyn Display,
@@ -162,7 +163,7 @@ fn not_one_of<'a>(
 
 /// `None` for `undefined`.
 #[inline]
-pub(super) fn optional_one_of<'a, T: Copy>(
+pub(super) fn validate_optional_one_of<'a, T: Copy>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     name: &dyn Display,
@@ -171,15 +172,15 @@ pub(super) fn optional_one_of<'a, T: Copy>(
     if value.is_undefined() {
         return Ok(None);
     }
-    let found = look_up_keyword(&cx.heap, value, keywords)?;
+    let found = lookup_keyword(&cx.heap, value, keywords)?;
     let mut words = keywords.iter().map(|it| it.0);
-    (found.map(Some)).ok_or_else(|| not_one_of(cx, value, name, &mut words))
+    (found.map(Some)).ok_or_else(|| invalid_keyword(cx, value, name, &mut words))
 }
 
 pub(super) fn digest_by_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, &'static EVP_MD> {
-    name.look_up(heap, digest::by_name)?.ok_or_else(|| {
+    name.lookup(heap, digest::by_name)?.ok_or_else(|| {
         let code = ErrorCode::CRYPTO_INVALID_DIGEST;
-        heap.error_naming(code, "Invalid digest: ", name, "")
+        heap.error_with_name(code, "Invalid digest: ", name, "")
     })
 }
 
@@ -188,7 +189,7 @@ pub(super) fn cipher_by_name<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
 ) -> Result<'a, &'static EVP_CIPHER> {
-    name.look_up(heap, cipher::by_name)?
+    name.lookup(heap, cipher::by_name)?
         .ok_or_else(|| error_with_code(heap, ErrorCode::CRYPTO_UNKNOWN_CIPHER, "Unknown cipher"))
 }
 
@@ -199,15 +200,15 @@ fn invalid_curve<'a>(heap: &JsHeap<'a>) -> Error<'a> {
 }
 
 pub(super) fn curve_by_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, i32> {
-    (name.look_up(heap, ec::nid_by_name)?).ok_or_else(|| invalid_curve(heap))
+    (name.lookup(heap, ec::nid_by_name)?).ok_or_else(|| invalid_curve(heap))
 }
 
 pub(super) fn curve_by_short_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, i32> {
-    (name.look_up(heap, ec::nid_by_short_name)?).ok_or_else(|| invalid_curve(heap))
+    (name.lookup(heap, ec::nid_by_short_name)?).ok_or_else(|| invalid_curve(heap))
 }
 
 /// `options && options[key]`
-fn get_if_truthy<'a>(
+fn get_option_loose<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     key: &'static str,
@@ -220,7 +221,7 @@ fn get_if_truthy<'a>(
 
 /// `undefined` or a string.
 #[inline]
-pub(super) fn string_option<'a>(
+pub(super) fn get_string_option<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     key: &'static str,
@@ -228,15 +229,15 @@ pub(super) fn string_option<'a>(
     if options.is_undefined() {
         return Ok(options);
     }
-    string_option_slow(cx, options, key)
+    get_string_option_slow(cx, options, key)
 }
 
-fn string_option_slow<'a>(
+fn get_string_option_slow<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     key: &'static str,
 ) -> Result<'a, JsLocal<'a>> {
-    let value = get_if_truthy(cx, options, key)?;
+    let value = get_option_loose(cx, options, key)?;
     if value.is_undefined_or_null() {
         return Ok(JsLocal::UNDEFINED);
     }
@@ -245,7 +246,7 @@ fn string_option_slow<'a>(
 }
 
 #[inline]
-pub(super) fn uint_option<'a>(
+pub(super) fn get_uint_option<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     key: &'static str,
@@ -253,15 +254,15 @@ pub(super) fn uint_option<'a>(
     if options.is_undefined() {
         return Ok(None);
     }
-    uint_option_slow(cx, options, key)
+    get_uint_option_slow(cx, options, key)
 }
 
-fn uint_option_slow<'a>(
+fn get_uint_option_slow<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
     key: &'static str,
 ) -> Result<'a, Option<u32>> {
-    let value = get_if_truthy(cx, options, key)?;
+    let value = get_option_loose(cx, options, key)?;
     if value.is_undefined_or_null() {
         return Ok(None);
     }
@@ -271,7 +272,7 @@ fn uint_option_slow<'a>(
     }
 }
 
-pub(super) fn int_option<'a>(
+pub(super) fn get_int_option<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a, JSObject>,
     key: &'static str,
@@ -300,7 +301,7 @@ pub(super) fn take_callback<'a>(
 }
 
 /// `None` for `undefined`.
-pub(super) fn optional_callback<'a>(
+pub(super) fn validate_optional_callback<'a>(
     cx: &mut JsScope<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, Option<JsLocal<'a, Callable>>> {
@@ -311,7 +312,7 @@ pub(super) fn optional_callback<'a>(
 }
 
 /// `None` for `undefined`.
-pub(super) fn optional_object<'a>(
+pub(super) fn validate_optional_object<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
 ) -> Result<'a, Option<JsLocal<'a, JSObject>>> {
@@ -322,7 +323,7 @@ pub(super) fn optional_object<'a>(
 }
 
 /// `None` for `undefined`.
-pub(super) fn optional_string<'a>(
+pub(super) fn validate_optional_string<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     name: &str,
@@ -334,7 +335,7 @@ pub(super) fn optional_string<'a>(
 }
 
 /// `options?.[key]`
-pub(super) fn get_if_some<'a>(
+pub(super) fn get_option<'a>(
     cx: &mut JsScope<'a>,
     options: Option<JsLocal<'a, JSObject>>,
     key: &'static str,
@@ -351,7 +352,7 @@ pub(super) fn encoding_by_name<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,
 ) -> Result<'a, Option<Encoding>> {
-    name.look_up(heap, |name| match Encoding::from(name)? {
+    name.lookup(heap, |name| match Encoding::from(name)? {
         Encoding::Buffer => None,
         // Only Bun has this spelling.
         Encoding::Utf16le if name.eq_ignore_ascii_case(b"utf16-le") => None,
@@ -380,7 +381,7 @@ pub(super) fn parse_input_encoding<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Res
     match encoding_by_name(heap, name)? {
         Some(encoding) => Ok(encoding),
         None if name.is_empty() || name.view(heap)?.eq_ascii(b"buffer") => Ok(Encoding::Utf8),
-        None => Err(heap.error_naming(ErrorCode::UNKNOWN_ENCODING, UNKNOWN_ENCODING, name, "")),
+        None => Err(heap.error_with_name(ErrorCode::UNKNOWN_ENCODING, UNKNOWN_ENCODING, name, "")),
     }
 }
 
@@ -389,17 +390,17 @@ pub(super) fn encode<'a>(
     bytes: &[u8],
     encoding: Encoding,
 ) -> Result<'a, JsLocal<'a>> {
-    const SHORT: usize = EVP_MAX_MD_SIZE as usize;
+    const FAST_PATH_MAX_LENGTH: usize = EVP_MAX_MD_SIZE as usize;
     let text = match encoding {
-        Encoding::Buffer => return Ok(heap.create_buffer_for_secret(bytes)?.as_value()),
-        Encoding::Hex if bytes.len() <= SHORT => {
+        Encoding::Buffer => return Ok(heap.create_sensitive_buffer(bytes)?.as_value()),
+        Encoding::Hex if bytes.len() <= FAST_PATH_MAX_LENGTH => {
             // Padded to the 64 bytes from which `encode_bytes_to_hex` uses SIMD.
-            let (mut padded, mut hex) = ([0; SHORT], [0; 2 * SHORT]);
+            let (mut padded, mut hex) = ([0; FAST_PATH_MAX_LENGTH], [0; 2 * FAST_PATH_MAX_LENGTH]);
             padded[..bytes.len()].copy_from_slice(bytes);
             strings::encode_bytes_to_hex(&mut hex, &padded);
             heap.create_latin1_string(&hex[..2 * bytes.len()])
         }
-        Encoding::Base64 | Encoding::Base64url if bytes.len() <= SHORT => {
+        Encoding::Base64 | Encoding::Base64url if bytes.len() <= FAST_PATH_MAX_LENGTH => {
             let alphabet = match encoding {
                 Encoding::Base64url => Alphabet::UrlSafe,
                 _ => Alphabet::Standard,
@@ -409,7 +410,7 @@ pub(super) fn encode<'a>(
                 simdutf::base64::encode(bytes, to, alphabet);
             })?
         }
-        Encoding::Latin1 if bytes.len() <= SHORT => heap.create_latin1_string(bytes),
+        Encoding::Latin1 if bytes.len() <= FAST_PATH_MAX_LENGTH => heap.create_latin1_string(bytes),
         _ => heap.create_string(to_bun_string(bytes, encoding))?,
     };
     Ok(text.as_value())

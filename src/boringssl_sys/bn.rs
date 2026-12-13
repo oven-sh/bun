@@ -8,7 +8,7 @@ use core::ptr::{NonNull, null, null_mut};
 use bun_core::vec::BorrowedCursor;
 use bun_core::{RacyBytes, SensitiveBytes};
 
-use crate::{OpensslBytes, hand_over, output};
+use crate::{OpensslBytes, output, transfer_ownership};
 
 bun_opaque::opaque_handle! {
     /// `struct bignum_st`. Nothing changes it once it leaves this crate.
@@ -85,7 +85,7 @@ unsafe extern "C" {
 }
 
 /// `call` must not keep the callback.
-fn with_progress<F: FnMut() -> bool, R>(
+fn with_gencb<F: FnMut() -> bool, R>(
     mut should_continue: F,
     call: impl FnOnce(&mut BN_GENCB) -> R,
 ) -> R {
@@ -163,7 +163,7 @@ impl OwnedBignum {
         let prime = BN_new()?;
         let safe = kind == PrimeKind::Safe;
         // SAFETY: nothing else has `prime`, and the callback is not kept.
-        let ok = with_progress(should_continue, |cb| unsafe {
+        let ok = with_gencb(should_continue, |cb| unsafe {
             BN_generate_prime_ex(&prime, bits, safe.into(), null(), null(), cb)
         });
         (ok == 1).then_some(prime)
@@ -178,12 +178,12 @@ impl OwnedBignum {
     }
 
     /// For a function that takes the numbers over if it returns 1.
-    pub(crate) fn hand_over_all<const N: usize>(
+    pub(crate) fn transfer_ownership<const N: usize>(
         numbers: [Self; N],
-        take: impl FnOnce([NonNull<BIGNUM>; N]) -> c_int,
+        set0: impl FnOnce([NonNull<BIGNUM>; N]) -> c_int,
     ) -> bool {
-        hand_over(numbers, |numbers| {
-            take(numbers.each_ref().map(|number| number.0))
+        transfer_ownership(numbers, |numbers| {
+            set0(numbers.each_ref().map(|number| number.0))
         })
     }
 }
@@ -268,7 +268,7 @@ impl BIGNUM {
     /// At least `len` bytes.
     pub fn to_be_bytes_padded(&self, len: usize) -> Option<SensitiveBytes> {
         let len = len.max(self.num_bytes());
-        SensitiveBytes::try_filled_by(len, |out| self.write_be_bytes(out))
+        SensitiveBytes::try_new_with(len, |out| self.write_be_bytes(out))
     }
 
     /// Two digits for each byte. Zero is `0`.
@@ -282,7 +282,7 @@ impl BIGNUM {
     pub fn is_prime(&self, checks: c_int, should_continue: impl FnMut() -> bool) -> Option<bool> {
         let ctx = BN_CTX_new()?;
         // SAFETY: the callback is not kept.
-        let result = with_progress(should_continue, |cb| unsafe {
+        let result = with_gencb(should_continue, |cb| unsafe {
             BN_is_prime_ex(self, checks, &ctx, cb)
         });
         (result >= 0).then_some(result > 0)

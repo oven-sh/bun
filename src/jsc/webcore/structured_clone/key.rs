@@ -1,7 +1,7 @@
 //! The records of a `CryptoKey` and of a `KeyObject`. What makes a valid key is for `bun_crypto` to say.
 
 use bun_boringssl_sys::{
-    Asn1Format, BIGNUM, ClearErrorOnReturn, OwnedEvpPkey, PointForm, RsaPrivateParts,
+    Asn1Format, BIGNUM, ClearErrorOnReturn, OwnedEvpPkey, PointForm, RsaPrivateComponents,
 };
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes};
 use bun_crypto::ec::NamedCurve;
@@ -42,13 +42,13 @@ enum KeyObjectTypeTag {
 }
 
 impl KeyClassTag {
-    fn of(algorithm: Algorithm) -> Self {
+    fn from_algorithm(algorithm: Algorithm) -> Self {
         match algorithm.family() {
             Family::Hmac => Self::Hmac,
             Family::Aes => Self::Aes,
             Family::Rsa => Self::Rsa,
             Family::Ec => Self::Ec,
-            Family::ChaCha20Poly1305 | Family::Derivation => Self::Raw,
+            Family::ChaCha20Poly1305 | Family::Kdf => Self::Raw,
             Family::Okp(_) => Self::Okp,
             Family::Akp(_) => Self::Akp,
         }
@@ -110,26 +110,29 @@ const CURVE_ED25519: u8 = 1;
 
 const RSA_PRIME_COUNT: u32 = 2;
 
-fn tag_in<T: PartialEq>(tags: &[(u8, T)], item: &T) -> Option<u8> {
+fn to_tag<T: PartialEq>(tags: &[(u8, T)], item: &T) -> Option<u8> {
     tags.iter().find(|it| it.1 == *item).map(|it| it.0)
 }
 
-fn item_in<T: Copy>(tags: &[(u8, T)], tag: u8) -> Result<T> {
+fn from_tag<T: Copy>(tags: &[(u8, T)], tag: u8) -> Result<T> {
     let found = tags.iter().find(|it| it.0 == tag);
     found.map(|it| it.1).ok_or(Failure::Invalid)
 }
 
-fn write_numbers(writer: &mut Writer, numbers: &[&BIGNUM]) -> Option<()> {
+fn write_bignums(writer: &mut Writer, numbers: &[&BIGNUM]) -> Option<()> {
     for number in numbers {
         writer.counted(&number.to_be_bytes()?);
     }
     Some(())
 }
 
-fn write_material(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
-    let (algorithm, class) = (key.algorithm(), KeyClassTag::of(key.algorithm()));
-    let tag = tag_in(&ALGORITHMS, &algorithm)?;
-    let hash = key.hash().and_then(|it| tag_in(&HASHES, &it));
+fn write_key_data(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
+    let (algorithm, class) = (
+        key.algorithm(),
+        KeyClassTag::from_algorithm(key.algorithm()),
+    );
+    let tag = to_tag(&ALGORITHMS, &algorithm)?;
+    let hash = key.hash().and_then(|it| to_tag(&HASHES, &it));
     writer.u8(class as u8);
     let (pkey, key_type) = match key.key() {
         Key::Public(pkey) => (pkey, AsymmetricTypeTag::Public),
@@ -150,12 +153,12 @@ fn write_material(writer: &mut Writer, key: &web::CryptoKey) -> Option<()> {
         // It has a hash.
         writer.boolean(true);
         writer.slice(&[hash?, key_type as u8]);
-        write_numbers(writer, &[rsa.n(), rsa.e()])?;
+        write_bignums(writer, &[rsa.n(), rsa.e()])?;
         if key_type == AsymmetricTypeTag::Private {
-            let parts = rsa.private_parts()?;
-            write_numbers(writer, &[parts.d])?;
+            let parts = rsa.private_components()?;
+            write_bignums(writer, &[parts.d])?;
             writer.u32(RSA_PRIME_COUNT);
-            write_numbers(writer, &[parts.p, parts.dp, parts.q, parts.dq, parts.qi])?;
+            write_bignums(writer, &[parts.p, parts.dp, parts.q, parts.dq, parts.qi])?;
         }
         return Some(());
     }
@@ -189,7 +192,7 @@ pub(super) fn write_crypto_key(writer: &mut Writer, key: &web::CryptoKey) -> Res
     let usages = key.usages();
     writer.holds_secret = true;
     writer.u8(tag::CRYPTO_KEY);
-    let length_at = writer.len();
+    let length_offset = writer.len();
     writer.u32(0);
     writer.u32(format::VERSION);
     writer.u32(KEY_FORMAT_VERSION);
@@ -198,11 +201,11 @@ pub(super) fn write_crypto_key(writer: &mut Writer, key: &web::CryptoKey) -> Res
     for (tag, _) in USAGES.iter().filter(|it| usages.contains(it.1)) {
         writer.u8(*tag);
     }
-    write_material(writer, key).ok_or(Failure::DataClone)?;
+    write_key_data(writer, key).ok_or(Failure::DataClone)?;
     if !writer.has_failed {
         writer.patch_u32(
-            length_at,
-            (writer.len() - length_at - size_of::<u32>()) as u32,
+            length_offset,
+            (writer.len() - length_offset - size_of::<u32>()) as u32,
         );
     }
     Ok(())
@@ -217,13 +220,13 @@ fn read_counted(input: &mut Reader<'_>) -> Result<SensitiveBytes> {
 }
 
 fn read_curve(input: &mut Reader<'_>) -> Result<NamedCurve> {
-    const LONGER_THAN_ANY: usize = "P-256".len() + 1;
+    const PREFIX_LENGTH: usize = "P-256".len() + 1;
     let text = input.inline_text()?;
     let name: Vec<u16> = match text.encoding {
-        TextEncoding::Latin1 => (text.bytes.chunks::<u8>().take(LONGER_THAN_ANY))
+        TextEncoding::Latin1 => (text.bytes.chunks::<u8>().take(PREFIX_LENGTH))
             .map(u16::from)
             .collect(),
-        TextEncoding::Utf16 => text.bytes.chunks().take(LONGER_THAN_ANY).collect(),
+        TextEncoding::Utf16 => text.bytes.chunks().take(PREFIX_LENGTH).collect(),
     };
     NamedCurve::from_name(EncodedSlice::utf16(&name)).ok_or(Failure::Invalid)
 }
@@ -238,16 +241,16 @@ pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
     let is_extractable = input.u32()? != 0;
     let mut usages = KeyUsages::empty();
     for tag in input.counted()?.chunks::<u8>() {
-        usages |= item_in(&USAGES, tag)?;
+        usages |= from_tag(&USAGES, tag)?;
     }
-    let tag_of_class = input.u8()?;
-    let algorithm = if tag_of_class == KeyClassTag::Hmac as u8 {
+    let class_tag = input.u8()?;
+    let algorithm = if class_tag == KeyClassTag::Hmac as u8 {
         Algorithm::Hmac
     } else {
-        item_in(&ALGORITHMS, input.u8()?)?
+        from_tag(&ALGORITHMS, input.u8()?)?
     };
-    let class = KeyClassTag::of(algorithm);
-    if class as u8 != tag_of_class {
+    let class = KeyClassTag::from_algorithm(algorithm);
+    if class as u8 != class_tag {
         return Err(Failure::Invalid);
     }
     let import = |hash, cloned: ClonedKey<'_>| {
@@ -258,7 +261,7 @@ pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
         KeyClassTag::Hmac => {
             let secret = read_counted(input)?;
             import(
-                Some(item_in(&HASHES, input.u8()?)?),
+                Some(from_tag(&HASHES, input.u8()?)?),
                 ClonedKey::Secret(&secret),
             )
         }
@@ -291,7 +294,7 @@ pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
             if input.u32()? == 0 {
                 return Err(Failure::Invalid);
             }
-            let hash = Some(item_in(&HASHES, input.u8()?)?);
+            let hash = Some(from_tag(&HASHES, input.u8()?)?);
             let key_type = read_key_type(input)?;
             let (n, e) = (&read_counted(input)?, &read_counted(input)?);
             if key_type == Public {
@@ -309,7 +312,7 @@ pub(super) fn read_crypto_key(record: RacyBytes<'_>) -> Result<web::CryptoKey> {
                 &read_counted(input)?,
             );
             let [d, p, q, dp, dq, qi] = [d, p, q, dp, dq, qi].map(|it| &it[..]);
-            let private = Some(RsaPrivateParts {
+            let private = Some(RsaPrivateComponents {
                 d,
                 p,
                 q,

@@ -61,7 +61,7 @@ unsafe extern "C" {
 }
 
 /// What only a private key has, by the names of RFC 7518.
-pub struct RsaPrivateParts<T> {
+pub struct RsaPrivateComponents<T> {
     pub d: T,
     pub p: T,
     pub q: T,
@@ -71,29 +71,29 @@ pub struct RsaPrivateParts<T> {
 }
 
 impl OwnedRsa {
-    pub fn new_public(n: OwnedBignum, e: OwnedBignum) -> Option<Self> {
+    pub fn from_public_components(n: OwnedBignum, e: OwnedBignum) -> Option<Self> {
         let rsa = RSA_new()?;
         // SAFETY: nothing else has the key, which takes them over.
-        let ok = OwnedBignum::hand_over_all([n, e], |[n, e]| unsafe {
+        let ok = OwnedBignum::transfer_ownership([n, e], |[n, e]| unsafe {
             RSA_set0_key(&rsa, Some(n), Some(e), None)
         });
         ok.then_some(rsa)
     }
 
     /// `None` unless `n` is the product of `p` and `q`, which is what the operations rely on.
-    pub fn new_private(
+    pub fn from_private_components(
         n: OwnedBignum,
         e: OwnedBignum,
-        parts: RsaPrivateParts<OwnedBignum>,
+        components: RsaPrivateComponents<OwnedBignum>,
     ) -> Option<Self> {
-        let RsaPrivateParts {
+        let RsaPrivateComponents {
             d,
             p,
             q,
             dp,
             dq,
             qi,
-        } = parts;
+        } = components;
         let bits = n.num_bits();
         if bits > OPENSSL_RSA_MAX_MODULUS_BITS
             || p.num_bits().max(q.num_bits()) > bits
@@ -101,12 +101,12 @@ impl OwnedRsa {
         {
             return None;
         }
-        let rsa = Self::new_public(n, e)?;
-        // SAFETY: as in `new_public`.
+        let rsa = Self::from_public_components(n, e)?;
+        // SAFETY: as in `from_public_components`.
         let ok = unsafe {
-            OwnedBignum::hand_over_all([d], |[d]| RSA_set0_key(&rsa, None, None, Some(d)))
-                && OwnedBignum::hand_over_all([p, q], |[p, q]| RSA_set0_factors(&rsa, p, q))
-                && OwnedBignum::hand_over_all([dp, dq, qi], |[dp, dq, qi]| {
+            OwnedBignum::transfer_ownership([d], |[d]| RSA_set0_key(&rsa, None, None, Some(d)))
+                && OwnedBignum::transfer_ownership([p, q], |[p, q]| RSA_set0_factors(&rsa, p, q))
+                && OwnedBignum::transfer_ownership([dp, dq, qi], |[dp, dq, qi]| {
                     RSA_set0_crt_params(&rsa, dp, dq, qi)
                 })
         };
@@ -131,8 +131,8 @@ impl RSA {
         RSA_get0_e(self)
     }
 
-    pub fn private_parts(&self) -> Option<RsaPrivateParts<&BIGNUM>> {
-        Some(RsaPrivateParts {
+    pub fn private_components(&self) -> Option<RsaPrivateComponents<&BIGNUM>> {
+        Some(RsaPrivateComponents {
             d: RSA_get0_d(self)?,
             p: RSA_get0_p(self)?,
             q: RSA_get0_q(self)?,

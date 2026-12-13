@@ -20,17 +20,17 @@ fn argument_or_property(name: &str) -> &'static str {
 impl<'a> JsHeap<'a> {
     /// `name` can be as long as a string gets.
     #[cold]
-    pub fn error_naming(
+    pub fn error_with_name(
         &self,
         code: ErrorCode,
-        before: &str,
+        prefix: &str,
         name: JsLocal<'a, JSString>,
-        after: &str,
+        suffix: &str,
     ) -> Error<'a> {
-        let [before, after] = [before, after].map(|it| EncodedSlice::latin1(it.as_bytes()));
+        let [prefix, suffix] = [prefix, suffix].map(|it| EncodedSlice::latin1(it.as_bytes()));
         match name.view(self) {
             Ok(name) => {
-                self.error_with_code_of_parts(code, [before, name.to_encoded_slice(), after])
+                self.error_with_code_of_parts(code, [prefix, name.to_encoded_slice(), suffix])
             }
             Err(error) => error,
         }
@@ -67,7 +67,7 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
     ) -> Error<'a> {
         if let Some(text) = value.as_string() {
-            return self.heap.error_naming(code, message, text, "");
+            return self.heap.error_with_name(code, message, text, "");
         }
         let message = EncodedSlice::latin1(message.as_bytes());
         match JSGlobalObject::inspect_for_error_message(self.global(), value.to_js()) {

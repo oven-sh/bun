@@ -125,7 +125,7 @@ pub enum Family {
     Hmac,
     ChaCha20Poly1305,
     /// HKDF and PBKDF2
-    Derivation,
+    Kdf,
 }
 
 /// `Encrypt`, `Sign`, `WrapKey` and `Encapsulate` also stand for their inverse, which takes the same.
@@ -195,7 +195,8 @@ impl Algorithm {
             None if matches!(operation, Encrypt | GenerateKey | ImportKey)
                 && name.eq_ignore_ascii_case(b"RSAES-PKCS1-v1_5") =>
             {
-                Err(ErrorKind::NotSupportedError.with("RSAES-PKCS1-v1_5 support is deprecated"))
+                Err(ErrorKind::NotSupportedError
+                    .with_message("RSAES-PKCS1-v1_5 support is deprecated"))
             }
             None => Err(Error::unrecognized_name()),
         }
@@ -211,7 +212,7 @@ impl Algorithm {
             Self::Ecdsa | Self::Ecdh => Family::Ec,
             Self::AesCtr | Self::AesCbc | Self::AesGcm | Self::AesCfb | Self::AesKw => Family::Aes,
             Self::Hmac => Family::Hmac,
-            Self::Hkdf | Self::Pbkdf2 => Family::Derivation,
+            Self::Hkdf | Self::Pbkdf2 => Family::Kdf,
             Self::Ed25519 => Family::Okp(AsymmetricAlgorithm::Ed25519),
             Self::X25519 => Family::Okp(AsymmetricAlgorithm::X25519),
             Self::ChaCha20Poly1305 => Family::ChaCha20Poly1305,
@@ -258,7 +259,7 @@ impl Algorithm {
                 Dictionary::Algorithm
             }
             (Operation::WrapKey | Operation::Encapsulate, _) => return None,
-            (Operation::GenerateKey | Operation::ExportKey, Family::Derivation) => return None,
+            (Operation::GenerateKey | Operation::ExportKey, Family::Kdf) => return None,
             (Operation::GenerateKey, Family::Rsa) => Dictionary::RsaHashedKeyGenParams,
             (Operation::GenerateKey, Family::Ec) => Dictionary::EcKeyGenParams,
             (Operation::GenerateKey, Family::Aes) => Dictionary::AesKeyGenParams,
@@ -307,11 +308,12 @@ impl Algorithm {
             return Ok(());
         }
         let article = match self.family() {
-            Family::Derivation => "a ",
+            Family::Kdf => "a ",
             _ => "",
         };
         let name = self.name();
-        Err(ErrorKind::SyntaxError.with(format!("Unsupported key usage for {article}{name} key")))
+        Err(ErrorKind::SyntaxError
+            .with_message(format!("Unsupported key usage for {article}{name} key")))
     }
 
     /// `alg` of a JWK. That of ECDSA goes by the curve, and that of an algorithm key pair is part of the key.
@@ -408,19 +410,19 @@ pub(super) fn check_max_length(len: usize, name: &str, max: usize) -> Result<()>
     if len <= max {
         return Ok(());
     }
-    Err(ErrorKind::OperationError.with(format!("{name} must be at most {max} bytes")))
+    Err(ErrorKind::OperationError.with_message(format!("{name} must be at most {max} bytes")))
 }
 
 fn check_exact_length(bytes: &[u8], name: &str, len: usize) -> Result<()> {
     if bytes.len() == len {
         return Ok(());
     }
-    Err(ErrorKind::OperationError.with(format!("{name} must contain exactly {len} bytes")))
+    Err(ErrorKind::OperationError.with_message(format!("{name} must contain exactly {len} bytes")))
 }
 
 pub(super) const MAX_BUFFER_LENGTH: usize = i32::MAX as usize;
 
-pub(super) fn exponent_as_u32(big_endian: &[u8]) -> Result<u32> {
+pub(super) fn exponent_to_u32(big_endian: &[u8]) -> Result<u32> {
     let (high, low) = big_endian.split_at(big_endian.len().saturating_sub(4));
     check(
         bun_core::strings::index_of_not_char(high, 0).is_none(),
@@ -442,7 +444,7 @@ impl NormalizedAlgorithm {
             } => {
                 let message = "algorithm.modulusLength must be at least 512";
                 check(*modulus_length >= 512, OperationError, message)?;
-                let exponent = exponent_as_u32(public_exponent)?;
+                let exponent = exponent_to_u32(public_exponent)?;
                 let message = "algorithm.publicExponent must be at least 3";
                 check(exponent >= 3, OperationError, message)?;
                 let message = "algorithm.publicExponent must be odd";
@@ -492,19 +494,19 @@ impl NormalizedAlgorithm {
                     Some(length) => {
                         let name = self.algorithm.name();
                         Err(OperationError
-                            .with(format!("{length} is not a valid {name} tag length")))
+                            .with_message(format!("{length} is not a valid {name} tag length")))
                     }
                 }
             }
             Params::HmacKeyGen { length, .. } => match length {
-                Some(0) => Err(OperationError.with("HmacKeyGenParams.length cannot be 0")),
+                Some(0) => Err(OperationError.with_message("HmacKeyGenParams.length cannot be 0")),
                 Some(length) if length % 8 != 0 => Err(Error::operation_failed()),
                 _ => Ok(()),
             },
             Params::HmacImport { length, .. } => match length {
-                Some(0) => Err(DataError.with("HmacImportParams.length cannot be 0")),
+                Some(0) => Err(DataError.with_message("HmacImportParams.length cannot be 0")),
                 Some(length) if length % 8 != 0 => {
-                    Err(NotSupportedError.with("Unsupported HmacImportParams.length"))
+                    Err(NotSupportedError.with_message("Unsupported HmacImportParams.length"))
                 }
                 _ => Ok(()),
             },
@@ -539,7 +541,7 @@ impl NormalizedAlgorithm {
             Params::HmacImport {
                 length: Some(0), ..
             } => Err(ErrorKind::InvalidArgValue
-                .with("The property 'algorithm.length' must not be zero. Received 0")),
+                .with_message("The property 'algorithm.length' must not be zero. Received 0")),
             Params::HmacImport { hash, length } => {
                 Ok(Some(length.unwrap_or_else(|| hash.block_bits())))
             }

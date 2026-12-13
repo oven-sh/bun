@@ -37,7 +37,7 @@ impl BioBytes {
     }
 
     /// `None` unless `write` returns `true`.
-    pub(crate) fn collect(write: impl FnOnce(&BIO) -> bool) -> Option<Self> {
+    pub(crate) fn new_with(write: impl FnOnce(&BIO) -> bool) -> Option<Self> {
         let this = Self::new()?;
         // SAFETY: it is alive, and nothing borrows the bytes yet.
         write(unsafe { this.0.as_ref() }).then_some(this)
@@ -87,7 +87,7 @@ pub struct KeyEncryption<'a> {
 }
 
 pub(crate) fn write_bio<T>(value: &T, write: extern "C" fn(&BIO, &T) -> c_int) -> Option<BioBytes> {
-    BioBytes::collect(|bio| write(bio, value) == 1)
+    BioBytes::new_with(|bio| write(bio, value) == 1)
 }
 
 /// SAFETY: `write` takes its arguments as `PEM_write_bio_PrivateKey` does.
@@ -101,7 +101,7 @@ pub(crate) unsafe fn write_encrypted<T>(
     let pass = passphrase.as_ptr();
     let len = c_int::try_from(passphrase.len()).ok()?;
     // SAFETY: it writes to `bio`, and reads `len` bytes of the passphrase.
-    BioBytes::collect(|bio| unsafe { write(bio, key, cipher, pass, len, None, null_mut()) == 1 })
+    BioBytes::new_with(|bio| unsafe { write(bio, key, cipher, pass, len, None, null_mut()) == 1 })
 }
 
 unsafe extern "C" fn copy_passphrase(

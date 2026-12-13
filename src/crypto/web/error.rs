@@ -44,7 +44,7 @@ pub(super) const NAMED_CURVE_MISMATCH: &str = "Named curve mismatch";
 
 impl ErrorKind {
     #[cold]
-    pub(super) fn with(self, message: impl Into<Cow<'static, str>>) -> Error {
+    pub(super) fn with_message(self, message: impl Into<Cow<'static, str>>) -> Error {
         Error {
             kind: self,
             message: message.into(),
@@ -61,7 +61,8 @@ impl Cause {
 
 impl Error {
     pub fn operation_failed() -> Self {
-        ErrorKind::OperationError.with("The operation failed for an operation-specific reason")
+        ErrorKind::OperationError
+            .with_message("The operation failed for an operation-specific reason")
     }
 
     #[cold]
@@ -94,12 +95,12 @@ impl Error {
     pub(super) fn invalid_key_data(cause: Cause) -> Self {
         Self {
             cause: Some(cause),
-            ..ErrorKind::DataError.with(INVALID_KEY_DATA)
+            ..ErrorKind::DataError.with_message(INVALID_KEY_DATA)
         }
     }
 
     pub(super) fn unrecognized_name() -> Self {
-        ErrorKind::NotSupportedError.with("Unrecognized algorithm name")
+        ErrorKind::NotSupportedError.with_message("Unrecognized algorithm name")
     }
 }
 
@@ -113,5 +114,5 @@ pub(super) fn check(is_ok: bool, kind: ErrorKind, message: &'static str) -> Resu
     if is_ok {
         return Ok(());
     }
-    Err(kind.with(message))
+    Err(kind.with_message(message))
 }

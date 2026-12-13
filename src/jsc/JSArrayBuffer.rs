@@ -471,9 +471,9 @@ impl<'a> JsHeap<'a> {
         Ok(array)
     }
 
-    /// As [`create_buffer_for_secret`](Self::create_buffer_for_secret), of what `fill` writes. `None` if it returns `false`.
+    /// As [`create_sensitive_buffer`](Self::create_sensitive_buffer), of what `fill` writes. `None` if it returns `false`.
     #[inline]
-    pub fn create_buffer_for_secret_with(
+    pub fn create_sensitive_buffer_with(
         &self,
         capacity: usize,
         fill: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
@@ -492,7 +492,7 @@ impl<'a> JsHeap<'a> {
         let result = if is_filled && bytes.len() == capacity {
             Ok(Some(buffer))
         } else {
-            let shorter = is_filled.then(|| self.create_buffer_for_secret(bytes.filled()));
+            let shorter = is_filled.then(|| self.create_sensitive_buffer(bytes.filled()));
             bun_core::secure_zero(bytes.filled_mut());
             shorter.transpose()
         };
@@ -501,11 +501,11 @@ impl<'a> JsHeap<'a> {
     }
 
     /// Unlike those of [`create_buffer`](Self::create_buffer), its bytes never move, so a later `fill(0)` reaches them.
-    pub fn create_buffer_for_secret(
+    pub fn create_sensitive_buffer(
         &self,
         bytes: &[u8],
     ) -> bindgen::Result<'a, JsLocal<'a, BufferSource>> {
-        let buffer = self.create_buffer_for_secret_with(bytes.len(), |mut to| {
+        let buffer = self.create_sensitive_buffer_with(bytes.len(), |mut to| {
             to.append(bytes);
             true
         });

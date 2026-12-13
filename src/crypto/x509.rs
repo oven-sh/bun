@@ -18,7 +18,7 @@ use bun_boringssl_sys::{
 use bun_core::RacyBytes;
 use bun_core::vec::{try_concat, try_extend};
 
-use crate::{ErrorQueue, ParseCertificatesError, Unprintable};
+use crate::{ErrorQueue, ParseCertificatesError, PrintError};
 
 const UNSUPPORTED: &[u8] = b"<unsupported>";
 
@@ -38,7 +38,7 @@ pub fn parse(data: RacyBytes<'_>) -> Result<OwnedX509, ErrorQueue> {
         None => (OwnedX509::from_pem(data).or_else(|| OwnedX509::from_der(der?)))
             .ok_or_else(ERR_get_error),
     };
-    cert.map_err(ErrorQueue::take_only)
+    cert.map_err(ErrorQueue::take_without_stack)
 }
 
 /// For all the certificates in `pems`, skipping what is something else.
@@ -47,18 +47,18 @@ pub fn parse_all(
     each: impl FnMut(OwnedX509) -> Result<(), AllocError>,
 ) -> Result<(), ParseCertificatesError> {
     let _clear = ClearErrorOnReturn::enter();
-    OwnedX509::all_from_pem(MemBio::new(pems).ok_or(AllocError)?).try_for_each(each)?;
+    OwnedX509::iter_from_pem(MemBio::new(pems).ok_or(AllocError)?).try_for_each(each)?;
     let error = ERR_peek_last_error();
     if error == 0 || error == ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE) {
         return Ok(());
     }
-    Err(ParseCertificatesError::Library(ErrorQueue::take_only(
-        error,
-    )))
+    Err(ParseCertificatesError::Library(
+        ErrorQueue::take_without_stack(error),
+    ))
 }
 
 /// `digits` are those of base 128. It takes quadratic time.
-fn write_large_component(digits: &[u8], mut less: u64, text: &mut Vec<u8>) {
+fn write_large_component(digits: &[u8], mut offset: u64, text: &mut Vec<u8>) {
     /// The largest power of 10 of which 128 fit in 64 bits.
     const BASE: u64 = 10u64.pow(17);
     let mut limbs = Vec::new();
@@ -73,9 +73,9 @@ fn write_large_component(digits: &[u8], mut less: u64, text: &mut Vec<u8>) {
         }
     }
     for limb in &mut limbs {
-        let borrows = *limb < less;
-        *limb = *limb + if borrows { BASE } else { 0 } - less;
-        less = borrows.into();
+        let borrow = *limb < offset;
+        *limb = *limb + if borrow { BASE } else { 0 } - offset;
+        offset = borrow.into();
     }
     let mut limbs = limbs.iter().rev().skip_while(|&&it| it == 0);
     _ = write!(text, ".{}", limbs.next().unwrap_or(&0));
@@ -92,18 +92,18 @@ pub fn oid_to_text(object: &ASN1_OBJECT) -> Cow<'static, [u8]> {
     }
     let mut text = Vec::new();
     for digits in object.contents().split_inclusive(|&it| it < 0x80) {
-        let small = (digits.len() <= MAX_DIGITS_IN_U64)
-            .then(|| (digits.iter()).fold(0, |value, &it| value << 7 | u64::from(it & 0x7f)));
-        let mut less = 0;
+        let value = (digits.len() <= MAX_DIGITS_IN_U64)
+            .then(|| (digits.iter()).fold(0, |acc, &it| acc << 7 | u64::from(it & 0x7f)));
+        let mut offset = 0;
         // The first two components share their digits (X.690, 8.19.4).
         if text.is_empty() {
-            let first = small.map_or(2, |it| (it / 40).min(2));
+            let first = value.map_or(2, |it| (it / 40).min(2));
             text.push(b'0' + first as u8);
-            less = first * 40;
+            offset = first * 40;
         }
-        match small {
-            Some(component) => _ = write!(text, ".{}", component - less),
-            None => write_large_component(digits, less, &mut text),
+        match value {
+            Some(component) => _ = write!(text, ".{}", component - offset),
+            None => write_large_component(digits, offset, &mut text),
         }
     }
     text.into()
@@ -163,8 +163,8 @@ pub fn attribute_value(
 /// `X509_NAME_print_ex`, but for the object identifiers that it cuts or leaves out.
 fn print_name<'a>(
     entries: impl Iterator<Item = &'a X509_NAME_ENTRY>,
-    within_rdn: &[u8],
-    between_rdns: &[u8],
+    multi_value_separator: &[u8],
+    rdn_separator: &[u8],
     flags: impl Fn(&X509_NAME_ENTRY) -> c_ulong,
 ) -> Option<BioBytes> {
     let mut out = BioBytes::new()?;
@@ -173,8 +173,8 @@ fn print_name<'a>(
         let rdn = entry.rdn_index();
         match previous.replace(rdn) {
             None => {}
-            Some(previous) if previous == rdn => out.append(within_rdn)?,
-            Some(_) => out.append(between_rdns)?,
+            Some(previous) if previous == rdn => out.append(multi_value_separator)?,
+            Some(_) => out.append(rdn_separator)?,
         }
         out.append(&attribute_key(entry))?;
         out.append(b"=")?;
@@ -211,7 +211,7 @@ pub struct AltName<'a> {
 
 impl<'a> AltName<'a> {
     /// `None` if it cannot be spelled out.
-    fn of(name: &'a GENERAL_NAME) -> Result<Option<Self>, AllocError> {
+    fn from_general_name(name: &'a GENERAL_NAME) -> Result<Option<Self>, AllocError> {
         let unsupported = Cow::from(UNSUPPORTED);
         let (prefix, text) = match name.value() {
             GeneralName::Dns(name) => ("DNS", name.into()),
@@ -278,11 +278,11 @@ fn print_ip_address(octets: &[u8]) -> Cow<'static, [u8]> {
     text.into()
 }
 
-pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, Unprintable> {
+pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, PrintError> {
     let _pop = MarkPopErrorOnReturn::enter();
     let names = match cert.subject_alt_names() {
         SanLookup::Absent => return Ok(None),
-        SanLookup::Invalid => return Err(Unprintable),
+        SanLookup::Invalid => return Err(PrintError),
         SanLookup::Names(names) => names,
     };
     let mut text = Vec::new();
@@ -290,7 +290,9 @@ pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, Unprintabl
         if !text.is_empty() {
             try_extend(&mut text, &[b", "])?;
         }
-        AltName::of(name)?.ok_or(Unprintable)?.print(&mut text)?;
+        AltName::from_general_name(name)?
+            .ok_or(PrintError)?
+            .print(&mut text)?;
     }
     Ok(Some(text))
 }
@@ -304,7 +306,7 @@ pub fn for_each_access_method(
     let methods = cert.info_access();
     let mut has_any = false;
     for (method, location) in methods.iter().flat_map(|it| it.iter()) {
-        let Some(location) = AltName::of(location)? else {
+        let Some(location) = AltName::from_general_name(location)? else {
             return Ok(false);
         };
         let name = |nid| OBJ_nid2ln(nid).or_else(|| OBJ_nid2sn(nid));
@@ -334,7 +336,7 @@ pub fn serial_number_hex(cert: &X509) -> Option<OpensslBytes> {
 }
 
 /// Without a leading zero.
-pub fn hex_digits(number: &BIGNUM) -> Option<Vec<u8>> {
+pub fn to_minimal_hex(number: &BIGNUM) -> Option<Vec<u8>> {
     let hex = number.to_hex()?;
     let digits = match &*hex {
         [b'0', rest @ ..] if !rest.is_empty() => rest,

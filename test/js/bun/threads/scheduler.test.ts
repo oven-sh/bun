@@ -27,6 +27,7 @@ const cases = [
   "many blocked Threads",
   "each Thread ends its own holds",
   "a bound function with many arguments blocks",
+  "a getter waits under the lock of an emitter",
   "a child does not wait for its parent's timer",
   "an event loop lets a blocked Thread of its VM go on",
   "each Thread gets its own events",

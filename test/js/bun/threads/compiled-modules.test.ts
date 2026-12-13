@@ -283,6 +283,65 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     true,
   ],
   [
+    "a module joins a cycle whose member a sibling thread has required meanwhile",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("p ends"), signal("asks"), require("./p.cjs").b.a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        new Thread(() => (require("./p.cjs"), signal("p ends")));
+        new Thread(() => (until("p runs"), require("./b.cjs"), signal("b")));
+        until("asks");
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+      "p.cjs": `signal("p runs"); until("b"); exports.b = require("./b.cjs");`,
+    },
+    true,
+  ],
+  [
+    "a thread that has given up on a cycle waits once that has grown",
+    {
+      "main.mjs": `
+        const older = new Thread(() => {
+          until("b runs");
+          require("./c.cjs");
+          signal("gave up");
+          until("b ends");
+          signal("asks");
+          return require("./c.cjs").b.a.isDone;
+        });
+        require("./a.cjs");
+        export default older.join() ?? null;`,
+      "a.cjs": `require("./b.cjs"); signal("b ends"); until("asks"); letOthersBlock(); exports.isDone = true;`,
+      "b.cjs": `require("./c.cjs"); signal("b runs"); until("gave up"); exports.a = require("./a.cjs");`,
+      "c.cjs": `exports.b = require("./b.cjs");`,
+    },
+    true,
+  ],
+  [
+    "an older thread waits for a cycle of the main thread that has joined another",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone));
+        globalThis.joined = new Thread(() => (until("a runs"), require("./b.cjs")));
+        require("./a.cjs");
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        signal("a runs");
+        joined.join();
+        new Thread(() => require("./b.cjs")).join();
+        signal("b");
+        until("asks");
+        letOthersBlock();
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
+  ],
+  [
     "threads get a large cycle of modules when all of it has run",
     {
       "main.mjs": `
@@ -515,6 +574,8 @@ test.concurrent.each([
   "a thread waits for the rest of a cycle",
   "an older thread waits for a cycle that has started a thread",
   "an older thread waits for a cycle that a started thread has added to",
+  "a module joins a cycle whose member a sibling thread has required meanwhile",
+  "an older thread waits for a cycle of the main thread that has joined another",
 ])("on one carrier, %s", async name => {
   await using proc = Bun.spawn({
     cmd: [executable, name],

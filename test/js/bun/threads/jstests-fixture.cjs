@@ -30,6 +30,7 @@ Object.assign(globalThis, {
   is8BitString: string => describe(string).includes("8Bit:(1)"),
   asyncTestStart: count => (unfinished += count),
   asyncTestPassed: finish,
+  testLoopCount: 100,
   ensureArrayStorage(array) {
     // Without a name it would become contiguous again.
     Object.assign(array, { name: 0, length: 2 ** 31 }, { length: array.length });

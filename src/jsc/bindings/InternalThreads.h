@@ -5,22 +5,22 @@
 // The native half of src/js/internal/threads.ts.
 namespace Bun {
 
-JSC_DECLARE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionIsOfAnotherThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionTakeOwnership);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionMarkAsOfThisThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionCallOnThreadOf);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionBecomeOwner);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionIsAnyThreadExiting);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionShareOutputOfWorker);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionSendOutputOfWorker);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionSourceOfOpenedStream);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionUnrefStreamWhenOpened);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionCreateTickQueue);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionAsyncContextOfThisThread);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionLockForBuiltinModule);
-JSC_DECLARE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule);
+JSC_DECLARE_HOST_FUNCTION(jsIsOnSpawnedThread);
+JSC_DECLARE_HOST_FUNCTION(jsIsOfAnotherThread);
+JSC_DECLARE_HOST_FUNCTION(jsTakeOwnership);
+JSC_DECLARE_HOST_FUNCTION(jsMarkAsOfThisThread);
+JSC_DECLARE_HOST_FUNCTION(jsCallOnThreadOf);
+JSC_DECLARE_HOST_FUNCTION(jsThrowConcurrentAccessError);
+JSC_DECLARE_HOST_FUNCTION(jsBecomeOwner);
+JSC_DECLARE_HOST_FUNCTION(jsIsAnyThreadExiting);
+JSC_DECLARE_HOST_FUNCTION(jsShareOutputOfWorker);
+JSC_DECLARE_HOST_FUNCTION(jsSendOutputOfWorker);
+JSC_DECLARE_HOST_FUNCTION(jsSourceOfOpenedStream);
+JSC_DECLARE_HOST_FUNCTION(jsUnrefStreamWhenOpened);
+JSC_DECLARE_HOST_FUNCTION(jsCreateTickQueue);
+JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfMainThread);
+JSC_DECLARE_HOST_FUNCTION(jsAsyncContextOfThisThread);
+JSC_DECLARE_HOST_FUNCTION(jsLockForBuiltinModule);
+JSC_DECLARE_HOST_FUNCTION(jsUnlockForBuiltinModule);
 
 }

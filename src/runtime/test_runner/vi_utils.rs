@@ -55,7 +55,7 @@ pub(crate) fn before_each_attempt(global: &JSGlobalObject, calling: Calling) {
     let configured = runner.resets_before_each_test;
     for (index, &reset) in RESETS.iter().enumerate() {
         // Vitest 5 clears mocks by default.
-        if set[index].or(configured[index]).unwrap_or(calling.is_vitest() && index == CLEAR_MOCKS) {
+        if set[index].or(configured[index]).unwrap_or_else(|| calling.is_vitest() && index == CLEAR_MOCKS) {
             run(global, reset);
         }
     }

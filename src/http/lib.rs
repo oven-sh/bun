@@ -1345,10 +1345,9 @@ fn write_to_socket<const IS_SSL: bool>(
         if send_error != 0 && !IS_SSL {
             stop_sending(socket, send_error);
         }
-        if amount < 0 {
+        let Ok(wrote) = usize::try_from(amount) else {
             return Err(crate::Error::WriteFailed);
-        }
-        let wrote = usize::try_from(amount).expect("int cast");
+        };
         total_written += wrote;
         remaining = &remaining[wrote..];
         if wrote == 0 {

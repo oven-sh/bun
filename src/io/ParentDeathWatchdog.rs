@@ -575,10 +575,10 @@ fn list_child_pids(parent: libc::pid_t, out: &mut [libc::pid_t]) -> Option<usize
                 c_int::try_from(std::mem::size_of_val(out)).expect("int cast"),
             )
         };
-        if rc <= 0 {
+        let Ok(count @ 1..) = usize::try_from(rc) else {
             return None;
-        }
-        return Some((usize::try_from(rc).expect("int cast")).min(out.len()));
+        };
+        return Some(count.min(out.len()));
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {

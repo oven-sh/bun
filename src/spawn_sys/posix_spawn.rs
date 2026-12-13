@@ -128,7 +128,7 @@ pub mod bun_spawn {
             &mut self,
             fd: Fd,
             path: &[u8],
-            flags: u32,
+            flags: c_int,
             mode: i32,
         ) -> Result<(), Error> {
             let posix_path = to_posix_path(path)?;
@@ -139,7 +139,7 @@ pub mod bun_spawn {
             &mut self,
             fd: Fd,
             path: &CStr,
-            flags: u32,
+            flags: c_int,
             mode: i32,
         ) -> Result<(), Error> {
             self.paths.push(path.to_owned());
@@ -149,7 +149,7 @@ pub mod bun_spawn {
             self.actions.push(Action {
                 kind: FileActionType::Open,
                 path: path_ptr,
-                flags: i32::try_from(flags).expect("int cast"),
+                flags,
                 mode,
                 fds: [fd.native(), 0],
             });
@@ -359,15 +359,14 @@ pub mod posix_spawn {
             })
         }
 
-        fn open_z(&mut self, fd: Fd, path: &CStr, flags: u32, mode: mode_t) -> sys::Result<()> {
-            let flags_c: c_int = flags as c_int;
+        fn open_z(&mut self, fd: Fd, path: &CStr, flags: c_int, mode: mode_t) -> sys::Result<()> {
             // SAFETY: self.actions is live; path is NUL-terminated
             spawn_errno(errno_from_posix_spawn(unsafe {
                 system::posix_spawn_file_actions_addopen(
                     &raw mut self.actions,
                     fd.native(),
                     path.as_ptr(),
-                    flags_c,
+                    flags,
                     mode,
                 )
             }))
@@ -434,7 +433,7 @@ pub mod posix_spawn {
         argv: CStrList<'_>,
         envp: Option<CStrList<'_>>,
     ) -> sys::Result<pid_t> {
-        let mut pid: c_int = 0;
+        let mut pid: pid_t = 0;
         let envp = envp.map_or_else(bun_core::c_environ, CStrList::as_ptr);
 
         let rc = sys::close_on_fork::with_pending_fork(|fork| {
@@ -457,7 +456,7 @@ pub mod posix_spawn {
         }
 
         if rc == 0 {
-            return sys::Result::Ok(pid_t::try_from(pid).expect("int cast"));
+            return sys::Result::Ok(pid);
         }
 
         // Negative: the child could not be placed in `cgroup_fd`. The caller
@@ -526,7 +525,7 @@ pub mod posix_spawn {
                         posix_actions.open_z(
                             Fd::from_native(action.fds[0]),
                             p,
-                            u32::try_from(action.flags).expect("int cast"),
+                            action.flags,
                             mode_t::try_from(action.mode).unwrap(),
                         )?;
                     }
@@ -661,7 +660,7 @@ pub mod posix_spawn {
     /// Same as waitpid, but also returns resource usage information.
     pub fn wait4(
         pid: pid_t,
-        flags: u32,
+        flags: c_int,
         mut usage: Option<&mut process::Rusage>,
     ) -> sys::Result<WaitPidResult> {
         type PidStatus = c_int;
@@ -669,14 +668,7 @@ pub mod posix_spawn {
         loop {
             let usage_ptr = usage.as_deref_mut().map_or(ptr::null_mut(), ptr::from_mut);
             // SAFETY: status is a valid out-pointer; usage_ptr is either null or a valid *mut Rusage
-            let rc = unsafe {
-                system::wait4(
-                    pid,
-                    &raw mut status,
-                    c_int::try_from(flags).expect("int cast"),
-                    usage_ptr,
-                )
-            };
+            let rc = unsafe { system::wait4(pid, &raw mut status, flags, usage_ptr) };
             match errno(rc) {
                 Errno::SUCCESS => {
                     if rc > 0
@@ -688,7 +680,7 @@ pub mod posix_spawn {
                         );
                     }
                     return sys::Result::Ok(WaitPidResult {
-                        pid: pid_t::try_from(rc).expect("int cast"),
+                        pid: rc,
                         status: status as u32,
                     });
                 }

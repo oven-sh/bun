@@ -802,8 +802,8 @@ pub mod ssl_wrapper {
                         chunk.len() as c_int,
                     )
                 };
-                if written > 0 {
-                    total += usize::try_from(written).expect("int cast");
+                if let Ok(written @ 1..) = usize::try_from(written) {
+                    total += written;
                     continue;
                 }
                 // SAFETY: ssl is still valid.

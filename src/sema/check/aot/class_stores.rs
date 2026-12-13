@@ -1088,10 +1088,16 @@ fn find_statement_always_evaluating(
             Parent::Expr(parent) => parent.some()?,
             Parent::Stmt(statement) => {
                 let statement = statement.some()?;
-                let is_evaluated =
-                    matches!(hir[statement].kind, StmtKind::Expr(_) | StmtKind::Return(_));
+                let is_evaluated = matches!(
+                    hir[statement].kind,
+                    StmtKind::Expr(_)
+                        | StmtKind::Return(_)
+                        | StmtKind::If { .. }
+                        | StmtKind::Switch { .. }
+                );
                 return is_evaluated.then_some(statement);
             }
+            Parent::VarInit(declaration) => return bound.var_stmt[declaration.idx()].some(),
             _ => return None,
         };
         let is_stored_value = matches!(

@@ -1806,6 +1806,10 @@ describe("bun pm licenses", () => {
         .map(([version]) => [name as string, version] as const);
     });
 
+  test("the registry has packages with bundleDependencies", () => {
+    expect(bundlingPackages.map(([name]) => name)).toContain("bundled-1");
+  });
+
   // The two linkers unpack the same tarballs, so they list the same packages.
   test.concurrent.each(bundlingPackages)(
     "the linkers agree on what a dependency of a workspace bundles: %s@%s",
@@ -1822,6 +1826,7 @@ describe("bun pm licenses", () => {
         }),
       );
       expect(entriesOf(hoisted.listing).map(entry => entry.name)).toContain(name);
+      expect({ stderr: hoisted.stderr, exitCode: hoisted.exitCode }).toEqual({ stderr: "", exitCode: 0 });
       // bun.lock has no-deps@1.0.0 in the `node_modules` of bundled-nested-host, and the tarball has it one package
       // deeper. `bun pm ls` lists it there for the isolated linker, which has a store entry for another no-deps@1.0.0.
       if (name === "bundled-nested-host") {

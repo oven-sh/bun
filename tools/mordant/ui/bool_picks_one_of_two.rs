@@ -59,12 +59,12 @@ fn dock(is_starboard: bool) {
     if is_starboard { println!("a") }
 }
 
-// Fine: only a part of a condition.
+// Flagged: a part of a condition is still one of two.
 fn gate(is_request: bool, n: usize) -> bool {
     is_request && n > 1
 }
 
-// Fine: a const parameter cannot be an enum.
+// Flagged: a const parameter can be turned into the enum.
 fn dial(is_client: bool) {
     if is_client { println!("a") }
 }
@@ -77,7 +77,7 @@ fn is_upper(n: usize) -> bool {
     n > 2
 }
 
-// Fine: the code that picks shares nothing with it but the function.
+// Flagged: other code picks with the result of the same function.
 fn moor(is_upper: bool) -> bool {
     is_upper
 }
@@ -86,7 +86,7 @@ fn deck(n: usize) -> &'static str {
     if is_upper(n) { "upper" } else { "lower" }
 }
 
-// Fine: the name is neither of the two.
+// Flagged: it picks between opposites, whatever its name.
 fn scheme(is_safe: bool) -> &'static str {
     if is_safe { "high" } else { "low" }
 }
@@ -126,7 +126,7 @@ fn make_coffee() -> Brew {
     Brew { is_tea: false, is_hot: true }
 }
 
-// Fine: the callers differ in one word, but it is only a part of a condition.
+// Flagged: the callers differ in one word.
 fn pour(is_milk: bool, is_full: bool) -> bool {
     is_milk || is_full
 }
@@ -204,4 +204,20 @@ fn main() {
     let access = Access { is_reader: many, is_writer: many };
     let _ = access.is_reader && access.is_writer;
     toggle(&mut Vec::new(), many);
+    let _ = (label(many), side(many));
+}
+
+// Flagged: an `Option` is not what the flag is converted to.
+fn label(is_server: bool) -> Option<&'static str> {
+    if is_server { Some("server") } else { Some("client") }
+}
+
+// Flagged: the pick is in a function whose signature is given.
+fn side(is_port: bool) -> usize {
+    draw(is_port)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn draw(is_port: bool) -> usize {
+    (if is_port { "port" } else { "starboard" }).len()
 }

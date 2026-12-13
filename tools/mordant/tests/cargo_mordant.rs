@@ -2106,3 +2106,15 @@ fn the_old_name_disables_a_lint_and_a_write_keeps_its_entries() {
     let written = fs::read_to_string(root.join("mordant-baseline.toml")).expect("read it");
     assert_eq!(written, old);
 }
+
+#[test]
+fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
+    let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
+                fn side(is_server: bool) -> &'static str {\n    \
+                if is_server { \"server\" } else { \"client\" }\n}\n\
+                fn main() {\n    side(std::env::args().count() > 1);\n}\n";
+    let root = workspace("world_allow_one_target", &[("src/main.rs", main)]);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert!(out.contains("stands for one of two things"), "{out}");
+}

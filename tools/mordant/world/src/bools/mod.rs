@@ -44,8 +44,6 @@ pub enum Source {
     },
     /// `&&`, `||` and what amounts to them.
     Logic,
-    /// A const parameter, which cannot be an enum.
-    Generic,
     Computed,
 }
 
@@ -195,7 +193,7 @@ impl Ends {
 
 impl World {
     /// `include!` brought it in from outside the source tree.
-    pub(crate) fn is_generated(&self, def: Def) -> bool {
+    fn is_generated(&self, def: Def) -> bool {
         let info = self.def(def);
         info.flags.has(DefFlags::INCLUDED)
             && std::path::Path::new(self.str(info.span.file)).is_absolute()
@@ -337,7 +335,7 @@ impl Bools {
                 Source::Default => all.join(literal, false),
                 Source::Test(test, at) => all.join(Ends::test(test, at), false),
                 Source::Slot { .. } => all,
-                Source::Logic | Source::Generic | Source::Computed => all.join(Ends::OTHER, false),
+                Source::Logic | Source::Computed => all.join(Ends::OTHER, false),
             })
         };
         self.spread(own, |facts| facts.copies.clone())
@@ -442,17 +440,10 @@ impl Bools {
             }
             at
         };
-        // What a function computes is another value at each call.
-        let is_declared = |it: Slot| matches!(it, Slot::Field(_) | Slot::Param(..));
-        let joins = crate::parallel(&slots, |&(slot, facts)| match slot {
-            Slot::Return(_) => (self.upstream(slot, |it| !is_declared(it)).iter())
-                .any(|it| is_declared(it.0) && !it.1.is_dictated),
-            _ => !facts.is_dictated,
-        });
-        for (from, (_, facts)) in slots.iter().enumerate().filter(|it| joins[it.0]) {
+        for (from, (_, facts)) in slots.iter().enumerate() {
             for (to, _) in facts.copies.iter().filter(|it| !it.1) {
                 let Some(&to) = index.get(to) else { continue };
-                if joins[to] && terms[from] == terms[to] && !terms[to].is_empty() {
+                if terms[from] == terms[to] && !terms[to].is_empty() {
                     let (a, b) = (root(&mut parent, from), root(&mut parent, to));
                     parent[a] = b;
                 }

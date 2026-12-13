@@ -788,7 +788,6 @@ fn constant(value: &Value, item: Option<u32>) -> Vec<Source> {
         (Value::Adt(_, _, fields), _) => {
             (fields.first()).map_or(Vec::new(), |it| constant(it, item))
         }
-        (Value::Param(_), None) => vec![Source::Generic],
         _ => vec![Source::Computed],
     }
 }

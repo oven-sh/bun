@@ -11,7 +11,7 @@ use crate::{FastMap, Lint};
 ///
 /// Stays quiet when the other variant only says "not" (`Yes` / `No`, `Tls` / `Plain`), when the
 /// other variant has a `bool` of its own beside this one, when a branch on the value names
-/// another opposite, when the value changes, when the enum is generated, and on words that
+/// another opposite, when the value changes, and on words that
 /// describe too many things, such as `first` or `done`.
 pub const LINT: Lint = Lint {
     name: "bool_named_like_variant",
@@ -32,22 +32,20 @@ pub(super) fn check(cx: &mut Cx<'_>, clusters: &[Vec<(Slot, &Facts)>], opposites
             let claim = Claim::of(world.str(facts.name));
             (claim.is_identity && !claim.is_quality()).then_some(())?;
             let enums = bools.enums_in.get(&facts.span.file).into_iter().flatten();
-            let like = enums
-                .filter(|&&it| !world.is_generated(it))
-                .filter_map(|&adt| {
-                    let [a, b] = world.two_variants(adt)?.map(|it| world.str(it.name));
-                    let mut rest = claim.words.clone();
-                    rest.retain(|it| !terms(world.name(adt)).iter().any(|term| alike(it, term)));
-                    let is_claimed = |variant| {
-                        let spellings = [terms(variant).concat(), words(variant).concat()];
-                        spellings.contains(&claim.joined())
-                            || !rest.is_empty() && spellings.contains(&rest.concat())
-                    };
-                    let [yes, no] = if is_claimed(a) { [a, b] } else { [b, a] };
-                    let has_own = claims.get(&slot.owner())?.contains(&terms(no).concat());
-                    (is_claimed(yes) && !has_own).then_some(())?;
-                    contrast(&terms(yes), &terms(no)).map(|_| (world.path(adt), adt, yes, no))
-                });
+            let like = enums.filter_map(|&adt| {
+                let [a, b] = world.two_variants(adt)?.map(|it| world.str(it.name));
+                let mut rest = claim.words.clone();
+                rest.retain(|it| !terms(world.name(adt)).iter().any(|term| alike(it, term)));
+                let is_claimed = |variant| {
+                    let spellings = [terms(variant).concat(), words(variant).concat()];
+                    spellings.contains(&claim.joined())
+                        || !rest.is_empty() && spellings.contains(&rest.concat())
+                };
+                let [yes, no] = if is_claimed(a) { [a, b] } else { [b, a] };
+                let has_own = claims.get(&slot.owner())?.contains(&terms(no).concat());
+                (is_claimed(yes) && !has_own).then_some(())?;
+                contrast(&terms(yes), &terms(no)).map(|_| (world.path(adt), adt, yes, no))
+            });
             like.min()
         };
         let Some((_, adt, yes, no)) = flags.iter().find_map(named_like) else {

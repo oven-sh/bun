@@ -1,7 +1,7 @@
 //! Runs the lints about `bool`s on one analysis. A declaration gets the finding of the first
 //! lint that has one and is not silenced there, if it has one on every target that compiles it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     bare_bool_args, bool_named_like_variant, bool_picks_one_of_two, bool_tags_result,
@@ -35,6 +35,8 @@ pub(super) struct Cx<'a> {
     pub(super) bools: &'a Bools,
     on: &'a [&'static str],
     found: BTreeMap<Location, Finding>,
+    /// What this target silences, which another target may not.
+    allowed: BTreeSet<Location>,
 }
 
 impl Cx<'_> {
@@ -47,9 +49,11 @@ impl Cx<'_> {
         help: String,
     ) {
         let at = self.world.location(facts.span);
-        let is_allowed =
-            || (self.world.levels(lint.name, &at).iter()).all(|it| it.2 == Level::Allow);
-        if !self.on.contains(&lint.name) || is_allowed() {
+        if !self.on.contains(&lint.name) {
+            return;
+        }
+        if (self.world.levels(lint.name, &at).iter()).all(|it| it.2 == Level::Allow) {
+            self.allowed.insert(at);
             return;
         }
         let note = |(span, text): &(Span, String)| (self.world.location(*span), text.clone());
@@ -82,8 +86,11 @@ impl Cx<'_> {
         let held = self.world.first_arg(facts.ty).filter(|_| is_cell(facts.ty));
         let converts = |func: &Func| {
             let made = self.world.as_adt(func.output).map(|it| it.0);
-            let made = made.filter(|&it| self.world.def(it).kind == DefKind::Enum);
-            let is_made = |it: &Atom| matches!(it, Atom::Variant(of, _) if Some(*of) == made);
+            let made = made
+                .filter(|&it| self.world.def(it).kind == DefKind::Enum && self.world.is_member(it));
+            let is_plain = |it: &Adt| it.variants.iter().all(|it| it.fields.is_empty());
+            let plain = made.filter(|&it| self.world.adt(it).is_some_and(is_plain));
+            let is_made = |it: &Atom| matches!(it, Atom::Variant(of, _) if Some(*of) == plain);
             let picks_it = |it: &(Use, Span)| match &it.0 {
                 Use::Picks(all) => all.iter().any(|it| it.iter().all(is_made)),
                 _ => false,
@@ -99,7 +106,6 @@ impl Cx<'_> {
         matches!(slot, Slot::Field(_) | Slot::Param(..))
             && !facts.is_dictated
             && !facts.sources.is_empty()
-            && !(facts.sources.iter()).any(|it| matches!(it.0, Source::Generic))
             && is_bool(held.unwrap_or(facts.ty))
     }
 }
@@ -119,12 +125,12 @@ impl Pass for BoolLints<'_> {
     fn check(&mut self, world: &World, _found: &mut Vec<Finding>) {
         let bools = &Bools::new(world, &self.config.cell_types);
         let clusters = bools.clusters(world);
-        let found = BTreeMap::new();
         let mut cx = Cx {
             world,
             bools,
             on: &self.on,
-            found,
+            found: BTreeMap::new(),
+            allowed: BTreeSet::new(),
         };
         bare_bool_args::check(&cx, &mut self.about_calls);
         let origins = bools.origins();
@@ -139,7 +145,7 @@ impl Pass for BoolLints<'_> {
         };
         for (_, facts) in bools.slots.iter().filter(|it| !is_plain(*it.0, it.1.ty)) {
             let at = world.location(facts.span);
-            if !cx.found.contains_key(&at) {
+            if !cx.found.contains_key(&at) && !cx.allowed.contains(&at) {
                 self.verdicts.insert(at, None);
             }
         }

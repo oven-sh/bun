@@ -5,7 +5,7 @@ use crate::{FastMap, FastSet};
 /// Whatever is not the one is the other, so the word is evidence enough. The words in
 /// parentheses are too common for that.
 const CLOSED: &str = "client/server (file)/(directory) (file)/dir (file)/folder always/never \
-    ascending/descending asc/desc (getter)/setter posix/windows (unix)/windows (ipv4)/(ipv6) (v4)/(v6) \
+    ascending/descending asc/desc (getter)/setter posix/windows (unix)/windows ipv4/ipv6 v4/v6 \
     tcp/udp prefix/postfix lookahead/lookbehind opener/closer leading/trailing \
     forward/backward static/(instance) request/response uppercase/lowercase \
     horizontal/vertical incoming/outgoing inbound/outbound preceding/following reader/writer \

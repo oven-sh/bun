@@ -92,7 +92,12 @@ fn arguments(call: &str) -> Vec<&'static str> {
                 .map_or(rest.len(), |it| it + 1 + end.len())
         };
         let is_comment = rest.starts_with("//") || rest.starts_with("/*");
+        let so_far = (args.last()).map(|it| it.trim_start_matches(['(', ',', '&']));
+        let starts = depth == 1 && matches!(so_far, Some("" | "mut" | "move" | "mutmove"));
         let len = match rest.as_bytes() {
+            [b'|', ..] if starts => through("|"),
+            [b'<', ..] if starts => generics_len(rest),
+            [b':', b':', b'<', ..] => generics_len(rest),
             [b'/', b'/', ..] => through("\n"),
             [b'/', b'*', ..] => through("*/"),
             [b'\\', next, ..] | [b'\'', next, b'\'', ..] if next.is_ascii() => 2,
@@ -131,6 +136,17 @@ fn arguments(call: &str) -> Vec<&'static str> {
         _ => Some(".."),
     };
     args.iter().filter_map(word).collect()
+}
+
+/// Through the `>` that closes the first `<`.
+fn generics_len(text: &str) -> usize {
+    let mut depth = 0;
+    let closes = |&(at, it): &(usize, char)| {
+        let is_close = it == '>' && !text[..at].ends_with('-');
+        depth += i32::from(it == '<') - i32::from(is_close);
+        is_close && depth == 0
+    };
+    (text.char_indices().find(closes)).map_or(text.len(), |it| it.0 + 1)
 }
 
 /// The length of the string literal that starts the text, after its `b` or `c`.
@@ -186,4 +202,17 @@ fn comments_name_literals() {
         arguments("f(g(true, false), true /* a */, false)"),
         ["..", "..", "false"]
     );
+}
+
+#[test]
+fn only_a_comma_between_arguments_separates_them() {
+    let three = ["..", "true", "false"];
+    assert_eq!(arguments("f(|a, b| a | b, true, false)"), three);
+    assert_eq!(arguments("f(&mut move |a, b| a, true, false)"), three);
+    assert_eq!(
+        arguments("f(M::<fn() -> K, V<A, B>>::new(), true, false)"),
+        three
+    );
+    assert_eq!(arguments("f(<M<K, V>>::new(), true, false)"), three);
+    assert_eq!(arguments("x.f::<A, B>(a < b, true, false)"), three);
 }

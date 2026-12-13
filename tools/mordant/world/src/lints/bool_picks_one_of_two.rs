@@ -16,12 +16,9 @@ use crate::{FastMap, Lint, World};
 /// - its name is a word with one opposite only, or `is_<word>` only gets literals, always has two
 ///   arms, and the word has an opposite. The message then says that it goes by the name.
 ///
-/// What other code does with the result of a function that computes the value does not count.
-///
 /// Stays quiet when the other thing has a `bool` of its own beside this one, on names that ask
 /// for or describe something (`should_`, `has_`), on what a function turns into the enum that
-/// it returns, on what is only a part of larger conditions, and on signatures and
-/// layouts that the workspace does not choose.
+/// it returns, and on signatures and layouts that the workspace does not choose.
 pub const LINT: Lint = Lint {
     name: "bool_picks_one_of_two",
     group: "naming",
@@ -67,9 +64,6 @@ pub(super) fn check(
             is_set_once && origins.get(&it.0).is_some_and(|it| it.are_both_literals())
         };
         let is_literal = flags.iter().all(is_literal);
-        let is_branch = |it: &Use| matches!(it, Use::Picks(_) | Use::Forks | Use::Skips);
-        let is_operand =
-            uses().any(|it| matches!(it.0, Use::Logic)) && !uses().any(|it| is_branch(&it.0));
         let by_name = || {
             let (yes, no, note) = (claim.joined(), others.first()?.clone(), None);
             (opposites.is_decisive(&claim) && (claim.is_identity || is_two_way)
@@ -78,8 +72,8 @@ pub(super) fn check(
         };
         let evidence = (picked(world, cluster, &claim, opposites, is_two_way))
             .or_else(|| named(world, cluster, &claim, others, is_two_way))
-            .or_else(|| mirrored(world, cluster, &claim).filter(|_| is_literal && !is_operand))
-            .or_else(|| by_name().filter(|_| !is_operand));
+            .or_else(|| mirrored(world, cluster, &claim).filter(|_| is_literal))
+            .or_else(by_name);
         let Some(Evidence { yes, no, note }) = evidence else {
             continue;
         };
@@ -135,10 +129,8 @@ fn picked(
         let are_opposites = opposites.between(&only_yes, &only_no);
         (pick[0].is_sibling_of(&pick[1], world)
             && all.iter().all(|it| it.len() <= MAX_TERMS_PICKED)
-            && (is_two_way && is_echo
-                || are_opposites
-                    && (has_opposite || is_two_way && share_a_term(&claimed, &all[0]))))
-        .then_some((yes, no))
+            && (is_two_way && is_echo || are_opposites && (is_two_way || has_opposite)))
+            .then_some((yes, no))
     };
     (cluster.iter().flat_map(|it| &it.1.uses)).find_map(|(how, at)| match how {
         Use::Picks(picks) => picks.iter().find_map(tells).map(|(yes, no)| Evidence {

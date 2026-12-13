@@ -29,7 +29,7 @@ impl LinkerContext<'_, '_> {
     /// # Safety
     ///
     /// Until this returns, nothing else touches the rows that it takes from `split_raw()`.
-    pub(crate) unsafe fn do_step5(&self, source_index_: Index, _: usize) {
+    pub(crate) unsafe fn do_step5(&self, source_index_: Index) {
         let source_index = source_index_.get();
         let _trace = perf::trace("Bundler.CreateNamespaceExports");
 

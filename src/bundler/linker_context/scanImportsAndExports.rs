@@ -647,13 +647,17 @@ pub(crate) fn scan_imports_and_exports(
             let mut files = reachable.clone();
             files.retain(|file| !ctx.is_css_without_exports(file.get()));
             let worker_pool = this.worker_pool();
-            worker_pool.each(
+            let batches = files.chunks(crate::thread_pool::files_per_task(files.len()));
+            worker_pool.each_iter(
                 ctx,
-                |ctx: &&LinkerContext<'_, '_>, source_index: Index, i: usize| {
-                    // SAFETY: `reachable` names each file once, so each call has its own rows.
-                    unsafe { ctx.do_step5(source_index, i) };
+                |ctx, batch| {
+                    for &source_index in *batch {
+                        // SAFETY: `reachable` names each file once, so each call has its own rows.
+                        unsafe { ctx.do_step5(source_index) };
+                    }
                 },
-                &files,
+                batches.len(),
+                batches.rev(),
             );
         }
 

@@ -146,18 +146,21 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             }
 
             debug!(" START {} compiling part ranges", total_count);
+            let per_task = crate::thread_pool::files_per_task(total_count);
             c.worker_pool().each_iter(
                 (&*c, &*chunks),
-                |&(c, chunks), (chunk, i, result)| {
-                    **result = generate_compile_result(c, chunks, chunk, *i);
+                |&(c, chunks), (chunk, first, results)| {
+                    for (i, result) in results.iter_mut().enumerate() {
+                        *result = generate_compile_result(c, chunks, chunk, *first + i);
+                    }
                 },
                 total_count,
                 chunks
                     .iter()
                     .zip(&mut compile_results)
                     .flat_map(|(chunk, results)| {
-                        let results = results.iter_mut().enumerate();
-                        results.map(move |(i, result)| (chunk, i, result))
+                        let results = results.chunks_mut(per_task).enumerate();
+                        results.map(move |(i, results)| (chunk, i * per_task, results))
                     }),
             );
             for (chunk, results) in chunks.iter_mut().zip(compile_results) {

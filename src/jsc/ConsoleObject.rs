@@ -137,14 +137,12 @@ impl ConsoleObject {
     }
 
     fn begin_message(&self, destination: Destination) -> Message<'_> {
-        let use_stderr = destination == Destination::Stderr;
         Message {
-            stream: if use_stderr {
-                &self.error_writer
-            } else {
-                &self.writer
+            stream: match destination {
+                Destination::Stderr => &self.error_writer,
+                Destination::Stdout => &self.writer,
             },
-            use_stderr,
+            destination,
             lock: (!js_threads::enabled()).then(|| ConsoleStreamLock::acquire(destination)),
             collected: Vec::new(),
         }
@@ -154,7 +152,7 @@ impl ConsoleObject {
 /// What one call prints. No other thread's message gets in between.
 struct Message<'a> {
     stream: &'a bun_core::io::Writer,
-    use_stderr: bool,
+    destination: Destination,
     /// `None` with `Thread`s, where formatting can wait for a thread that prints, if only for a collection.
     lock: Option<ConsoleStreamLock>,
     /// The text so far, if there is no `lock`.
@@ -175,7 +173,7 @@ impl Drop for Message<'_> {
         if !self.collected.is_empty() {
             // SAFETY: `stream` is only used under the lock of its descriptor.
             unsafe {
-                js_threads::with_standard_stream(self.use_stderr, &mut || {
+                js_threads::with_standard_stream(self.destination, &mut || {
                     let _ = self.stream.write_all(&self.collected);
                     let _ = self.stream.flush();
                 });
@@ -551,8 +549,9 @@ fn print_message(
         if js_threads::shares_vm() {
             let is_stderr = Output::enable_ansi_colors_stderr();
             if is_stderr || Output::enable_ansi_colors_stdout() {
+                let stream = destination_of(is_stderr);
                 // SAFETY: each native thread has its own unbuffered writers.
-                unsafe { js_threads::with_standard_stream(is_stderr, &mut Output::reset_terminal) };
+                unsafe { js_threads::with_standard_stream(stream, &mut Output::reset_terminal) };
             }
             return Ok(());
         }

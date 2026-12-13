@@ -1968,17 +1968,11 @@ impl<'a> Repl<'a> {
         // Check if code looks like an object literal that would be misinterpreted as a block
         // If code starts with { (after whitespace) and doesn't end with ;
         let is_object_literal = is_likely_object_literal(code);
-        let processed_buf: Option<Vec<u8>>;
+        let processed_buf: Vec<u8>;
         let processed_code: &[u8] = if is_object_literal {
-            let mut v = Vec::with_capacity(code.len() + 2);
-            v.push(b'(');
-            v.extend_from_slice(code);
-            v.push(b')');
-            processed_buf = Some(v);
-            processed_buf.as_deref().unwrap()
+            processed_buf = [b"(".as_slice(), code, b")"].concat();
+            &processed_buf
         } else {
-            processed_buf = None;
-            let _ = &processed_buf;
             code
         };
 

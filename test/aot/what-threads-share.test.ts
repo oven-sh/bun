@@ -529,3 +529,134 @@ test.concurrent("no object hides among the elements of a typed array or a built-
     console.log(new Thread(() => stores.findIndex(store => succeeds(store, false) || succeeds(store, true))).join());`;
   expect((await analyze(program)).run).toEqual({ ...passed, stdout: "-1\n" });
 });
+
+test.concurrent("nothing is shared if the only thread is behind an option that no caller turns on", async () => {
+  const program = `
+    function alone(n) { const list = []; for (let i = 0; i < n; i++) list.push({ i }); return list.length; }
+    function inParallel(n) { const threads = [0, 1].map(() => new Thread(() => n / 2)); return threads[0].join() + threads[1].join(); }
+    function run(n, isParallel) { if (isParallel) return inParallel(n); return alone(n); }
+    console.log(run(process.argv.length * 5, false));`;
+  expect(await analyze(program)).toEqual({
+    missed: [],
+    needless: [],
+    untracked: [],
+    run: { ...passed, stdout: "10\n" },
+  });
+});
+
+describe.concurrent("threads that are started out of sight", () => {
+  const program = (inSight: string, start: string) => `
+    function fill(list) {
+      for (let i = 0; i < 20000; i++) list.push(i); // shared
+    }
+    ${inSight}
+    const name = String.fromCharCode(84, 104, 114, 101, 97, 100).slice(Date.now() < 0), event = new Event("any");
+    dispatchEvent(event);
+    const list = [];
+    try {
+      for (const thread of [0, 1, 2, 3].map(() => ${start})) thread.join();
+      console.log(list.length);
+    } catch (error) {
+      console.log(error.name, error.message.split(",")[0], list.length);
+    }`;
+  const byEvent = "new (Atomics.load(event.target, name))";
+  const asksForThreads = ["--compile-exec-argv=--useJSThreads"];
+
+  test.each([
+    ["the build asks for threads", "", `${byEvent}(fill, list)`, asksForThreads],
+    ["they come by a computed read of an event's target", "", "new event.target[name](fill, list)", asksForThreads],
+    [
+      "the function in sight comes from a table",
+      "new Thread({ one: () => 1 }[process.argv[9] ?? 'one']).join();",
+      `${byEvent}(fill, list)`,
+      [],
+    ],
+    ["the program names only Lock", "new Lock().hold(() => {});", `${byEvent}(fill, list)`, []],
+    ["another function is started in sight", "new Thread(() => 1).join();", `${byEvent}(fill.bind(null, list))`, []],
+    ["another bound function is", "new Thread((() => 1).bind(null)).join();", `${byEvent}(fill, list)`, []],
+  ])("are refused if %s", async (_, inSight, start, flags) => {
+    const { run, untracked } = await analyze(program(inSight, start), ...flags);
+    expect(run).toEqual({ ...passed, stdout: "TypeError Cannot start a thread here 0\n" });
+    expect(untracked).toEqual([]);
+  });
+
+  test.each([
+    ["they come by a computed global", "", "new globalThis[name](fill, list)", asksForThreads],
+    ["their function is started in sight too", "new Thread(fill, []).join();", `${byEvent}(fill, list)`, []],
+    ...["Thread", "Thread.current"].map(holder => [
+      `their function is stored on ${holder}`,
+      `function work(list) { if (list) fill(list); } new Thread(work).join(); ${holder}.job = work;`,
+      `${byEvent}(${holder.replace("Thread", "Atomics.load(event.target, name)")}.job, list)`,
+      [],
+    ]),
+    ["it is bound here", "new Thread(fill, []).join();", `${byEvent}(fill.bind(null).bind(null, list))`, []],
+    [
+      "untracked code binds its receiver",
+      "function work() { if (this) fill(this.list); } new Thread(work).join();",
+      `${byEvent}(new CustomEvent("any", { detail: work }).detail.bind({ list }))`,
+      [],
+    ],
+    ["a built-in is started in sight", "new Thread(Math.abs, 1).join();", `${byEvent}(fill, list)`, []],
+  ])("lose no write if %s", async (_, inSight, start, flags) => {
+    expect(await analyze(program(inSight, start), ...flags)).toMatchObject({
+      missed: [],
+      run: { ...passed, stdout: "80000\n" },
+    });
+  });
+});
+
+test.concurrent.each([
+  ["a subclass", "new (class extends Thread {})(double, 21)"],
+  ["a subclass with a constructor", "new (class extends Thread { constructor(n) { super(() => double(n)); } })(21)"],
+  ["Reflect.construct()", "Reflect.construct(Thread, [double, 21])"],
+  ["a bound constructor", "new (Thread.bind(null, double))(21)"],
+  ["a function that is bound twice", "new Thread(double.bind(null).bind(null, 21))"],
+  [
+    "a bound method",
+    "new (class { n = 21; run() { return double(this.n); } start() { return new Thread(this.run.bind(this)); } })().start()",
+  ],
+  ["a bound built-in", "new Thread(Math.abs.bind(null, -42))"],
+  [
+    "a method of Object.prototype",
+    "(new Thread(Object.prototype.toString.bind([])).join(), new Thread({ double }[process.argv[9] ?? 'double'], 21))",
+  ],
+  ["the release of a lock", "(new Thread(await new Lock().asyncHold()).join(), [42])"],
+  ["a function from a table", "new Thread({ double }[process.argv[9] ?? 'double'], 21)"],
+  ["a proxy", "new Thread(new Proxy(double, {}), 21)"],
+  [
+    "a pool",
+    "new (class { jobs = [() => double(21)]; threads = Array.from(this.jobs, job => new Thread(job)); })().threads[0]",
+  ],
+])("a start in sight is not refused: %s", async (_, start) => {
+  const { run } = await analyze(`function double(n) { return 2 * n; } console.log(${start}.join());`);
+  expect(run).toEqual({ ...passed, stdout: "42\n" });
+});
+
+test.concurrent("what a Thread holds is shared with a thread that finds itself out of sight", async () => {
+  const program = `
+    const name = String.fromCharCode(84, 104, 114, 101, 97, 100).slice(Date.now() < 0), event = new Event("any");
+    dispatchEvent(event);
+    const Found = event.target[name], gate = new Int32Array(new SharedArrayBuffer(4)), list = [];
+    const thread = new Thread(() => { Atomics.wait(gate, 0, 0); for (let i = 0; i < 20000; i++) Found.current.list.push(i); });
+    thread.list = list;
+    Atomics.store(gate, 0, 1);
+    Atomics.notify(gate, 0);
+    for (let i = 0; i < 20000; i++) list.push(i); // shared
+    thread.join();
+    console.log(list.length);`;
+  expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: "40000\n" } });
+});
+
+test.concurrent("what a thread returns is not shared because the thread has called the library", async () => {
+  const program = `
+    import { readFileSync } from "node:fs";
+    function work() {
+      try { readFileSync("missing"); } catch {} // either
+      const result = { list: [] };
+      for (let i = 0; i < 100; i++) result.list.push(i);
+      return result;
+    }
+    const results = await Promise.all([0, 1].map(() => new Thread(work).asyncJoin())); // either
+    console.log(results[0].list.length); // either`;
+  expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: { ...passed, stdout: "100\n" } });
+});

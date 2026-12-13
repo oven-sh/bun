@@ -23,24 +23,15 @@ pub(crate) use crate::ipc::InternalMsgHolder;
 bun_output::declare_scope!(IPC, visible);
 
 // ArrayHashMap::new() is not const, so the global is lazily seeded on first
-// access via `child_singleton()`.
+// access via `with_child_singleton()`.
 // One for each JS thread: a `Strong` belongs to the VM that made it.
 #[thread_local]
-pub(crate) static CHILD_SINGLETON: bun_core::RacyCell<Option<InternalMsgHolder>> =
-    bun_core::RacyCell::new(None);
+pub(crate) static CHILD_SINGLETON: bun_ptr::JsCell<Option<InternalMsgHolder>> =
+    bun_ptr::JsCell::new(None);
 
-/// `&mut` to the (lazily-initialized) JS-thread singleton.
-///
-/// Centralises the `RacyCell<Option<_>> → &mut InternalMsgHolder` deref so the
-/// three host-fn callers stay safe at the call site (PORTING.md §Global mutable
-/// state). Callers must be on the JS thread and
-/// must not hold the borrow across a re-entrant `child_singleton()` call.
 #[inline]
-fn child_singleton<'a>() -> &'a mut InternalMsgHolder {
-    // SAFETY: `RacyCell::get` returns `*mut Option<_>` into this thread's
-    // storage, which outlives every caller on this thread. Aliasing: no caller uses its borrow after a call that
-    // can get here again.
-    unsafe { (*CHILD_SINGLETON.get()).get_or_insert_with(Default::default) }
+fn with_child_singleton<R>(f: impl FnOnce(&mut InternalMsgHolder) -> R) -> R {
+    CHILD_SINGLETON.with_mut(|singleton| f(singleton.get_or_insert_default()))
 }
 
 pub(crate) fn on_internal_message_child<'a>(
@@ -50,11 +41,13 @@ pub(crate) fn on_internal_message_child<'a>(
 ) -> JsResult<()> {
     bun_output::scoped_log!(IPC, "onInternalMessageChild");
     let global = cx.global();
-    let singleton = child_singleton();
-    // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
-    singleton.worker = StrongOptional::create(worker.to_js(), global);
-    singleton.cb = StrongOptional::create(callback.to_js(), global);
-    for message in core::mem::take(&mut singleton.messages) {
+    let messages = with_child_singleton(|singleton| {
+        // TODO: we should not create two jsc.Strong.Optional here. If absolutely necessary, a single Array. should be all we use.
+        singleton.worker = StrongOptional::create(worker.to_js(), global);
+        singleton.cb = StrongOptional::create(callback.to_js(), global);
+        core::mem::take(&mut singleton.messages)
+    });
+    for message in messages {
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
         }
@@ -63,7 +56,7 @@ pub(crate) fn on_internal_message_child<'a>(
 }
 
 pub(crate) fn is_child_listening() -> bool {
-    child_singleton().is_ready()
+    with_child_singleton(|singleton| singleton.is_ready())
 }
 
 pub(crate) fn handle_internal_message_child(
@@ -83,11 +76,11 @@ pub(crate) fn handle_internal_message_child(
         crate::hw_exports::close_child_ipc(global);
     }
 
-    let singleton = child_singleton();
-    let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
+    let listener = with_child_singleton(|it| it.cb.get().zip(it.worker.get()));
+    let Some((cb, worker)) = listener else {
         // Queued messages drop their handle; the cluster listener is
         // installed before any handle-bearing reply can arrive.
-        singleton.enqueue(message, global);
+        with_child_singleton(|singleton| singleton.enqueue(message, global));
         return Ok(());
     };
     global.bun_vm().event_loop().run_callback(

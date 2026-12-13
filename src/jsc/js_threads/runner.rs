@@ -69,6 +69,10 @@ pub struct Group {
     exiting: AtomicU64,
     /// The exit code for the main thread's fatal error, or zero.
     failure_of_root: AtomicU8,
+    /// The same for an error with which a Thread is to end the process.
+    failure_of_thread: AtomicU8,
+    /// The Threads that have had one. `None` once an `exit` listener on one of them has chosen 0.
+    failed_threads: Guarded<Option<Vec<u64>>>,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -115,9 +119,16 @@ impl Group {
             loader: SharedLoaderSettings::of(root),
             exiting: AtomicU64::new(NO_THREAD),
             failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
+            failure_of_thread: AtomicU8::new(0),
+            failed_threads: Guarded::new(Some(Vec::new())),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
+    }
+
+    fn failure(&self) -> u8 {
+        let of_root = self.failure_of_root.load(Ordering::SeqCst);
+        of_root.max(self.failure_of_thread.load(Ordering::SeqCst))
     }
 
     pub fn root_is_main_thread(&self) -> bool {
@@ -203,35 +214,54 @@ impl VirtualMachine {
             fence(Ordering::SeqCst);
             let exiting = group.exiting.load(Ordering::SeqCst);
             if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
-                self.keep_failure_of_root();
+                self.keep_failure();
             }
         }
     }
 
-    /// Only the main thread can turn its fatal error into success.
+    /// Another thread's exit no longer ends with 0. It does not wait for the message.
+    fn note_failure_of_js_thread(&self, exit_code: u8) {
+        if let Some(group) = self.js_thread_group()
+            && self.is_js_thread()
+            && group.root_is_main_thread
+            && self.script_allowed()
+            && !self.is_js_thread_being_ended()
+            // The main thread unwinds first, and can leave things half done.
+            && !group.is_exit_requested.load(Ordering::Acquire)
+            && let Some(failed) = &mut *group.failed_threads.lock()
+        {
+            failed.push(Bun__JSThreads__currentID(self.jsc_vm()));
+            (group.failure_of_thread).fetch_max(exit_code, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            self.exit_handler.exit_code.set_if_zero(exit_code);
+        }
+    }
+
+    /// Only a thread that has failed can turn its fatal error into success.
     pub(crate) fn store_exit_code(&self, code: u8) {
-        match self.js_thread_group() {
-            Some(group) if code == 0 && self.is_js_thread() => {
-                (self.exit_handler.exit_code).set(group.failure_of_root.load(Ordering::SeqCst));
-                fence(Ordering::SeqCst);
-                self.keep_failure_of_root();
-            }
-            group => {
-                if code == 0
-                    && self.code_of_fatal_error.replace(0) != 0
-                    && let Some(group) = group
-                {
-                    group.failure_of_root.store(0, Ordering::SeqCst);
-                }
-                self.exit_handler.exit_code.set(code);
+        if code == 0 {
+            self.code_of_fatal_error.set(0);
+        }
+        let Some(group) = self.js_thread_group().filter(|_| code == 0) else {
+            return self.exit_handler.exit_code.set(code);
+        };
+        let this = Bun__JSThreads__currentID(self.jsc_vm());
+        if !self.is_js_thread() {
+            group.failure_of_root.store(0, Ordering::SeqCst);
+        } else {
+            let mut failed = group.failed_threads.lock();
+            if failed.take_if(|all| all.contains(&this)).is_some() {
+                group.failure_of_thread.store(0, Ordering::SeqCst);
             }
         }
+        self.exit_handler.exit_code.set(group.failure());
+        fence(Ordering::SeqCst);
+        self.keep_failure();
     }
 
-    fn keep_failure_of_root(&self) {
+    fn keep_failure(&self) {
         if let Some(group) = self.js_thread_group() {
-            let code = group.failure_of_root.load(Ordering::SeqCst);
-            self.exit_handler.exit_code.set_if_zero(code);
+            self.exit_handler.exit_code.set_if_zero(group.failure());
         }
     }
 
@@ -239,6 +269,7 @@ impl VirtualMachine {
     pub fn print_fatal_error(&self, error: JSValue, exit_code: u8) {
         let _fatal = (!self.is_js_thread()).then(|| self.is_printing_fatal_error.raise_for_scope());
         self.will_format_error(exit_code);
+        self.note_failure_of_js_thread(exit_code);
         self.run_error_handler(error, None);
     }
 
@@ -367,9 +398,14 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     }
     if vm.is_js_thread() && vm.script_allowed() {
         fence(Ordering::SeqCst);
-        vm.keep_failure_of_root();
+        vm.keep_failure();
     }
     true
+}
+
+// HOST_EXPORT(Bun__JSThreads__isAnyExiting, c)
+pub fn is_any_exiting(vm: &VirtualMachine) -> bool {
+    (vm.js_thread_group()).is_some_and(|group| group.exiting.load(Ordering::Acquire) != NO_THREAD)
 }
 
 /// `process.exit()` is returning. Script goes on if it threw, or if `process.reallyExit` was replaced.
@@ -461,9 +497,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         env_loader: Some(NonNull::from(&mut env_loader)),
         graph: crate::virtual_machine::standalone_module_graph(),
         thread: VmThread::JsThreads {
+            group: Arc::clone(group),
             context_id: DomContext::generate_identifier().cast_signed(),
         },
-        js_thread_of: Some(Arc::clone(group)),
         ..Default::default()
     };
     drop(seed);
@@ -841,6 +877,10 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     // Where it is not fatal, it does not stop this event loop either.
     vm.unhandled_error_counter.set(0);
     if let Some(worker) = vm.worker_ref() {
+        take_turn_to_exit(vm);
+        if vm.script_allowed() {
+            vm.exit_handler.exit_code.set(1);
+        }
         crate::web_worker::on_unhandled_rejection(vm, global, error);
         return worker.exit();
     }
@@ -853,10 +893,10 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
             Ok(())
         });
     }
-    vm.run_error_handler(error, None);
     if group.root_outlives_errors {
-        return;
+        return vm.run_error_handler(error, None);
     }
+    vm.print_fatal_error(error, 1);
     take_turn_to_exit(vm);
     if vm.script_allowed() {
         vm.exit_handler.exit_code.set(1);

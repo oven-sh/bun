@@ -104,4 +104,4 @@ pub use worker_mailbox::{ToParentTask, ToWorkerTask};
 #[path = "webcore/worker_options.rs"]
 mod worker_options;
 #[path = "webcore/worker_threads.rs"]
-pub(crate) mod worker_threads;
+pub mod worker_threads;

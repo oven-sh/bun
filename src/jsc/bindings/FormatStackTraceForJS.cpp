@@ -4,6 +4,7 @@
 #include "ZigGlobalObject.h"
 #include "helpers.h"
 
+#include "JavaScriptCore/ErrorSettings.h"
 #include "JavaScriptCore/ArgList.h"
 #include "JavaScriptCore/CallData.h"
 #include "JavaScriptCore/DeferTermination.h"
@@ -197,11 +198,18 @@ static JSValue formatStackTraceToJSValue(JSC::VM& vm, Zig::GlobalObject* globalO
     return stackStringValue;
 }
 
+static JSValue storedPrepareStackTrace(Zig::GlobalObject* globalObject)
+{
+    if (globalObject->m_errorSettings) [[unlikely]]
+        return JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ErrorSettings::peek>(globalObject, JSC::ErrorSettings::PrepareStackTrace);
+    return globalObject->m_errorConstructorPrepareStackTraceValue.get();
+}
+
 static JSValue formatStackTraceToJSValueWithoutPrepareStackTrace(JSC::VM& vm, Zig::GlobalObject* globalObject, JSC::JSGlobalObject* lexicalGlobalObject, JSC::JSObject* errorObject, JSC::JSArray* callSites)
 {
     JSValue prepareStackTrace = {};
     if (lexicalGlobalObject->inherits<Zig::GlobalObject>()) {
-        if (auto prepare = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
+        if (auto prepare = storedPrepareStackTrace(globalObject)) {
             prepareStackTrace = prepare;
         }
     } else {
@@ -637,7 +645,7 @@ static JSValue computeErrorInfoToJSValueWithoutSkipping(JSC::VM& vm, Vector<Stac
             }
         }
     } else if (!isInsideCallback()) {
-        if (JSValue prepareStackTrace = globalObject->m_errorConstructorPrepareStackTraceValue.get()) {
+        if (JSValue prepareStackTrace = storedPrepareStackTrace(globalObject)) {
             if (prepareStackTrace) {
                 if (prepareStackTrace.isCallable()) {
                     SetForScope insideCallback(isInsideCallback(), true);
@@ -886,7 +894,7 @@ JSC_DEFINE_CUSTOM_SETTER(errorInstanceLazyStackCustomSetter, (JSGlobalObject * g
 
 bool isImportMetaEnvForTests(JSC::JSObject*);
 
-// (limit, below): what Error.prepareStackTrace is handed, without a change to it or to Error.stackTraceLimit that other threads would see.
+// (limit, below): what Error.prepareStackTrace is handed, without a change to it or to Error.stackTraceLimit, which all threads share once they are redefined.
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCaptureCallSites, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
 {
     auto& vm = JSC::getVM(lexicalGlobalObject);

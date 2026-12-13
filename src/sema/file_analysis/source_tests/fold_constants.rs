@@ -1,5 +1,6 @@
 mod support;
 use bun_sema::fold::MadeByCall;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 use Data::{Boolean, Number, String as Text};
@@ -1131,8 +1132,7 @@ fn check_specifiers(rows: &[SpecifierRow]) {
 
 fn nested_arrays<'s>(w: &Workspace<'s>, depth: usize) -> (File<'s>, ExprId) {
     let mut file = FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         ..FileBuilder::default()
     };
     let mut root = file.expr(ExprKind::Array(IdList::EMPTY), 0, 0);

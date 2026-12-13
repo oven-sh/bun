@@ -2,6 +2,7 @@
 
 use super::*;
 use bun_bundler::output_file::Value as OutputFileValue;
+use std::sync::Arc;
 
 /// Data used on each rendering thread. Contains all information in the bundle needed to render.
 /// This is referred to as `pt` in variable/field naming, and Bake::ProductionPerThread in C++
@@ -18,19 +19,15 @@ pub(crate) struct PerThread {
     /// Unordered
     /// Each source owns its chunk's bytes, moved out of `bundled_outputs`: JavaScriptCore keeps it longer than `PerThread` lives.
     pub(crate) module_map: StringArrayHashMap<BunString>,
-    pub(crate) source_maps: StringArrayHashMap<OutputFileIndex>,
+    /// The JSON of each module of `module_map` that has a source map, moved out of `bundled_outputs` like the module.
+    pub(crate) source_maps: StringArrayHashMap<Arc<[u8]>>,
 
     // Thread-local
     pub(crate) vm: &'static VirtualMachine,
     /// Indexed by entry point index (OpaqueFileId)
     pub(crate) loaded_files: AutoBitSet,
     /// JSArray of JSString, indexed by entry point index (OpaqueFileId)
-    // Strong is required for JSValue struct fields. `None` is the pre-init
-    // state; `PerThread::init` fills it. Strong's Drop releases the GC root.
-    pub(crate) all_server_files: Option<bun_jsc::Strong>,
-    /// `attach()` was called and Drop should detach. The placeholder created in
-    /// `build_command` before `init` must not call into C++ on drop.
-    attached: bool,
+    pub(crate) all_server_files: bun_jsc::Strong,
 }
 
 // C++ treats `PerThread` as an opaque pointer (Bake::ProductionPerThread*); the Rust
@@ -50,21 +47,6 @@ impl PerThread {
         self.vm.global()
     }
 
-    /// Empty placeholder used in `build_command` before `build_with_vm` fills it.
-    pub(super) fn placeholder(vm: &'static VirtualMachine) -> PerThread {
-        PerThread {
-            entry_points: EntryPointMap::default(),
-            bundled_outputs: Vec::new(),
-            module_keys: Vec::new(),
-            module_map: StringArrayHashMap::default(),
-            source_maps: StringArrayHashMap::default(),
-            vm,
-            loaded_files: AutoBitSet::init_empty(0).expect("unreachable"),
-            all_server_files: None,
-            attached: false,
-        }
-    }
-
     /// After initializing, call `attach`
     pub(crate) fn init(
         vm: &'static VirtualMachine,
@@ -72,17 +54,17 @@ impl PerThread {
         mut bundled_outputs: Vec<OutputFile>,
         module_keys: Vec<BunString>,
         module_indexes: &StringArrayHashMap<OutputFileIndex>,
-        source_maps: StringArrayHashMap<OutputFileIndex>,
+        source_map_indexes: &StringArrayHashMap<OutputFileIndex>,
     ) -> crate::Result<PerThread> {
         let n = entry_points.files.count();
         let loaded_files = AutoBitSet::init_empty(n)?;
         // errdefer loaded_files.deinit() — handled by Drop on error path
 
         let global = vm.global();
-        let all_server_files = Some(bun_jsc::Strong::create(
+        let all_server_files = bun_jsc::Strong::create(
             JSValue::create_empty_array(global, n).map_err(js_err)?,
             global,
-        ));
+        );
 
         let mut module_map = StringArrayHashMap::with_capacity(module_indexes.count());
         for (key, index) in module_indexes.keys().iter().zip(module_indexes.values()) {
@@ -96,6 +78,16 @@ impl PerThread {
             module_map.put_assume_capacity(key, source);
         }
 
+        let mut source_maps = StringArrayHashMap::with_capacity(source_map_indexes.count());
+        for (key, index) in (source_map_indexes.keys().iter()).zip(source_map_indexes.values()) {
+            let value = &mut bundled_outputs[index.get() as usize].value;
+            let json = match core::mem::replace(value, OutputFileValue::Noop) {
+                OutputFileValue::Buffer { bytes } => Arc::from(bytes),
+                _ => Arc::default(),
+            };
+            source_maps.put_assume_capacity(key, json);
+        }
+
         Ok(PerThread {
             entry_points,
             bundled_outputs,
@@ -105,7 +97,6 @@ impl PerThread {
             vm,
             loaded_files,
             all_server_files,
-            attached: false,
         })
     }
 
@@ -116,7 +107,6 @@ impl PerThread {
         // detached in Drop.
         let global = self.global();
         BakeGlobalObject__attachPerThreadData(global, std::ptr::from_mut::<PerThread>(self));
-        self.attached = true;
     }
 
     pub(crate) fn output_index(&self, id: OpaqueFileId) -> OutputFileIndex {
@@ -154,7 +144,7 @@ impl PerThread {
         let global = self.global();
         if !self.loaded_files.is_set(id.get() as usize) {
             self.loaded_files.set(id.get() as usize);
-            self.all_server_files.as_ref().unwrap().get().put_index(
+            self.all_server_files.get().put_index(
                 global,
                 id.get(),
                 self.module_keys[id.get() as usize].to_js(global)?,
@@ -169,11 +159,9 @@ impl PerThread {
 
 impl Drop for PerThread {
     fn drop(&mut self) {
-        if self.attached {
-            // Passing null detaches the previously-attached pointer; `global()`
-            // goes through the safe `vm()` accessor (VM outlives PerThread).
-            BakeGlobalObject__attachPerThreadData(self.global(), core::ptr::null_mut());
-        }
+        // Passing null detaches the previously-attached pointer; `global()`
+        // goes through the safe `vm()` accessor (VM outlives PerThread).
+        BakeGlobalObject__attachPerThreadData(self.global(), core::ptr::null_mut());
         // `all_server_files: Strong` is dropped automatically, releasing the GC root.
     }
 }

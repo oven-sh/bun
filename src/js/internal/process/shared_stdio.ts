@@ -28,28 +28,180 @@ function createSinkOfConsole(): any {
   return { write, flush() {} };
 }
 
-/** The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks. */
-function forwardWrites(stream: $Node.Writable): void {
+/**
+ * The stream of a node:worker_threads Worker writes to a MessagePort, so its threads hand it their chunks.
+ * During an exit the Worker may never get to them. Then a thread reads what is unsent and sends it ahead.
+ */
+function createStreamOfWorker(
+  port: MessagePort,
+  isStderr: boolean,
+  makePortWritable: (port: any) => $Node.Writable,
+  kFlushSync: symbol,
+): $Node.Writable {
   const { takeOwnership, isOfAnotherThread, callOnThreadOf, lock, unlock } = require("internal/threads");
-  takeOwnership(stream);
-  const write: Function = stream.write;
+  const send = $newCppFunction("InternalThreads.cpp", "jsSendOutputOfWorker", 2);
+  $newCppFunction("InternalThreads.cpp", "jsShareOutputOfWorker", 2)(isStderr, port);
+  const BufferFrom: Function = Buffer.from;
+  const getLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!.get!;
+  const lengthOf = (chunk: any): number => ($isTypedArrayView(chunk) ? getLength.$call(chunk) : chunk.length);
+  const SafeSet = Set;
+  const SafeMap = Map;
+  const kIsPosted = Symbol("kIsPosted");
+
+  // A thread's chunk goes from `pending` through `flushing` to the stream, which posts it or buffers it.
   let pending: Uint8Array[] = [];
+  let flushing: Uint8Array[] = [];
+  let sentOfFlushing = 0;
+  let sentOfBuffer = 0;
+  let sentOutsideBuffer: Set<Uint8Array> | undefined;
+  // The stream posts its whole buffer at once. It takes a single entry out before that, and drops the array after.
+  let firstEntry: unknown;
+
+  function postMessage(chunks: Uint8Array[] | null) {
+    lock(stream);
+    try {
+      if (chunks === null) return send(isStderr, null);
+      state.buffered[kIsPosted] = true;
+      firstEntry = undefined;
+      if (sentOfFlushing < flushing.length && flushing[sentOfFlushing] === chunks[0]) sentOfFlushing++;
+      if (sentOutsideBuffer === undefined) return send(isStderr, chunks);
+      const rest: Uint8Array[] = [];
+      for (let i = sentOfBuffer; i < chunks.length; i++) {
+        if (!sentOutsideBuffer.$has(chunks[i])) $arrayPush(rest, chunks[i]);
+      }
+      sentOfBuffer = 0;
+      // The parent does not acknowledge an empty array.
+      send(isStderr, rest.length !== 0 ? rest : [BufferFrom("")]);
+    } finally {
+      unlock(stream);
+    }
+  }
+
+  // A hook of the program may be there to filter the output, and is not for another thread to call.
+  function maySendAhead(): boolean {
+    try {
+      return stream._write === _write && stream._writev === _writev && !state.destroyed;
+    } catch {
+      // Thread.restrict()
+      return false;
+    }
+  }
+
+  // A message has a size limit.
+  function sendInParts(chunks: Uint8Array[]) {
+    const maxSizeOfPart = 1 << 24;
+    for (let i = 0; i < chunks.length;) {
+      const part: Uint8Array[] = [];
+      // A view would take its whole ArrayBuffer into each part.
+      const copies = new SafeMap<Uint8Array, Uint8Array>();
+      for (let size = 0; i < chunks.length; i++) {
+        const chunk = chunks[i];
+        let copy = copies.$get(chunk);
+        if (copy === undefined) {
+          size += lengthOf(chunk);
+          if (size > maxSizeOfPart && part.length !== 0) break;
+          copies.$set(chunk, (copy = BufferFrom(chunk)));
+        }
+        $arrayPush(part, copy);
+      }
+      send(isStderr, part);
+    }
+  }
+
+  function sendAhead() {
+    if (!maySendAhead()) return;
+    const hasEnded = state.ending;
+    const chunks: Uint8Array[] = [];
+    const inBuffer = new SafeSet<unknown>();
+    lock(stream);
+    try {
+      const sent = (sentOutsideBuffer ??= new SafeSet<Uint8Array>());
+      const buffer = state.buffered ?? [];
+      for (const count = buffer[kIsPosted] ? 0 : buffer.length; sentOfBuffer < count; sentOfBuffer++) {
+        const entry = buffer[sentOfBuffer] ?? firstEntry;
+        if (entry === undefined) break;
+        const { chunk, encoding } = entry;
+        if (sentOfFlushing < flushing.length) inBuffer.$add(chunk);
+        if (lengthOf(chunk) === 0 || sent.$has(chunk)) continue;
+        $arrayPush(chunks, typeof chunk === "string" ? BufferFrom(chunk, encoding) : chunk);
+      }
+      if (!hasEnded) {
+        for (; sentOfFlushing < flushing.length; sentOfFlushing++) {
+          const chunk = flushing[sentOfFlushing];
+          if (inBuffer.$has(chunk)) continue;
+          sent.$add(chunk);
+          $arrayPush(chunks, chunk);
+        }
+        for (let i = 0; i < pending.length; i++) $arrayPush(chunks, pending[i]);
+        pending = [];
+      }
+      sendInParts(chunks);
+    } finally {
+      unlock(stream);
+    }
+  }
+
+  function onAck() {
+    firstEntry = state.buffered[0];
+    completeWrite();
+  }
+
+  const stream = makePortWritable({
+    postMessage,
+    ref: () => port.ref(),
+    unref: () => port.unref(),
+    addEventListener: () => port.addEventListener("message", onAck),
+    removeEventListener: () => port.removeEventListener("message", onAck),
+  });
+  takeOwnership(stream);
+  const prototype = Object.getPrototypeOf(stream);
+  const { write, _write, _writev, _writableState: state, [kFlushSync]: completeWrite } = stream as any;
 
   function flush() {
     const none: Uint8Array[] = [];
     lock(stream);
-    const chunks = pending;
+    const chunks = (flushing = pending);
+    sentOfFlushing = 0;
     pending = none;
     unlock(stream);
-    for (let i = 0; i < chunks.length; i++) write.$call(stream, chunks[i]);
+    try {
+      for (let i = 0; i < chunks.length; i++) write.$call(stream, chunks[i]);
+    } finally {
+      const done: Uint8Array[] = [];
+      lock(stream);
+      flushing = done;
+      unlock(stream);
+    }
   }
-  process.on("exit", flush);
 
-  stream.write = function (this: unknown, chunk: any, encoding?: any, callback?: any) {
+  process.on("exit", () => {
     if (!isOfAnotherThread(stream)) {
       flush();
-      return write.$call(this, chunk, encoding, callback);
+      onAck();
+    } else if (process._exiting) {
+      sendAhead();
     }
+  });
+
+  function add(method: Function, receiver: unknown, chunk: unknown, encoding: unknown, callback: unknown) {
+    if (pending.length !== 0) flush();
+    const result = method.$call(receiver, chunk, encoding, callback);
+    if (sentOutsideBuffer !== undefined && process._exiting) sendAhead();
+    return result;
+  }
+
+  stream.uncork = function (this: unknown) {
+    if (!isOfAnotherThread(stream)) firstEntry = state.buffered[0];
+    prototype.uncork.$call(this);
+  };
+
+  stream.end = function (this: unknown, chunk?: any, encoding?: any, callback?: any) {
+    if (isOfAnotherThread(stream)) return prototype.end.$call(this, chunk, encoding, callback);
+    return add(prototype.end, this, chunk, encoding, callback);
+  };
+
+  stream.write = function (this: unknown, chunk: any, encoding?: any, callback?: any) {
+    if (!isOfAnotherThread(stream)) return add(write, this, chunk, encoding, callback);
     if (typeof encoding === "function") {
       callback = encoding;
       encoding = undefined;
@@ -66,9 +218,11 @@ function forwardWrites(stream: $Node.Writable): void {
     } finally {
       unlock(stream);
     }
+    if (process._exiting) sendAhead();
     if (typeof callback === "function") process.nextTick(callback, null);
     return true;
   };
+  return stream;
 }
 
-export default { writeForConsole, createSink, createSinkOfConsole, forwardWrites };
+export default { writeForConsole, createSink, createSinkOfConsole, createStreamOfWorker };

@@ -19,12 +19,6 @@ function inParallel<T>(fn: (thread: number) => T): T[] {
 function whileFormatting<T>(fn: (error: Error) => T) {
   const error = new Error("message");
   const state = { formatting: false, arrived: false };
-  const other = new Thread(() => {
-    Atomics.wait(state, "formatting", false);
-    Atomics.store(state, "arrived", true);
-    Atomics.notify(state, "arrived");
-    return fn(error);
-  });
   let calls = 0;
   Error.prepareStackTrace = () => {
     const call = ++calls;
@@ -34,6 +28,12 @@ function whileFormatting<T>(fn: (error: Error) => T) {
     Bun.gc(true);
     return "prepared " + call;
   };
+  const other = new Thread(() => {
+    Atomics.wait(state, "formatting", false);
+    Atomics.store(state, "arrived", true);
+    Atomics.notify(state, "arrived");
+    return fn(error);
+  });
   error.stack;
   return { result: other.join(), error };
 }

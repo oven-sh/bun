@@ -827,7 +827,10 @@ impl RareData {
         &self,
         vm: &VirtualMachine,
     ) -> Option<std::rc::Rc<SpawnSyncEventLoop>> {
-        if self.spawn_sync_event_loop_.get().is_none() {
+        // Another Thread of this VM can have it while its child opens a FIFO.
+        let is_taken = |it| crate::js_threads::shares_vm() && std::rc::Rc::strong_count(it) > 1;
+        let existing = self.spawn_sync_event_loop_.get().as_ref();
+        if existing.is_none_or(is_taken) {
             // SAFETY: only `self`, which is dropped with the VM, and a running call keep it.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
             self.spawn_sync_event_loop_.set(Some(el));

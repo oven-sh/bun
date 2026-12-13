@@ -359,38 +359,38 @@ export default b.declarations(
   }),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardOutputWithoutSink"), writesToStandardDescriptor),
   b.static(cpp("BunProcess.cpp", "Process_functionWriteToStandardErrorWithoutSink"), writesToStandardDescriptor),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionCreateTickQueue"), {
+  b.static(cpp("InternalThreads.cpp", "jsCreateTickQueue"), {
     returns: b.object,
     capability: "heap",
     uses: { this: [b.returnedFrom(tickQueueOfThreadCell)] },
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionAsyncContextOfMainThread"), {
+  b.static(cpp("InternalThreads.cpp", "jsAsyncContextOfMainThread"), {
     returns: b.object,
     capability: "heap",
     uses: { this: [b.returnedFrom(asyncContextCell)] },
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread"), {
+  b.static(cpp("InternalThreads.cpp", "jsIsOnSpawnedThread"), {
     returns: b.bool,
     capability: "none",
     reads: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionIsOfAnotherThread"), {
+  b.static(cpp("InternalThreads.cpp", "jsIsOfAnotherThread"), {
     ...testsKindOfCell,
     args: { value: b.any.optional, owningThread: b.any.optional },
     uses: { value: b.inspected, owningThread: b.inspected },
     reads: externalState,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionBecomeOwner"), {
+  b.static(cpp("InternalThreads.cpp", "jsBecomeOwner"), {
     returns: b.f64,
     capability: "heap",
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionTakeOwnership"), {
+  b.static(cpp("InternalThreads.cpp", "jsTakeOwnership"), {
     args: { object: b.any },
     returns: b.undefined,
     capability: "heap",
@@ -398,7 +398,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionMarkAsOfThisThread"), {
+  b.static(cpp("InternalThreads.cpp", "jsMarkAsOfThisThread"), {
     args: { object: b.any },
     returns: b.undefined,
     capability: "heap",
@@ -406,7 +406,7 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionCallOnThreadOf"), {
+  b.static(cpp("InternalThreads.cpp", "jsCallOnThreadOf"), {
     args: { object: b.any, callback: b.any },
     returns: b.undefined,
     capability: "heap",
@@ -426,9 +426,48 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionLockForBuiltinModule"), locksOrUnlocks),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule"), locksOrUnlocks),
-  b.static(cpp("InternalThreads.cpp", "jsFunctionThrowConcurrentAccessError"), {
+  b.static(cpp("InternalThreads.cpp", "jsIsAnyThreadExiting"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsShareOutputOfWorker"), {
+    args: { isStderr: b.any, port: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { isStderr: b.inspected, port: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsSendOutputOfWorker"), {
+    args: { isStderr: b.any, chunks: b.any },
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    uses: { isStderr: b.inspected, chunks: [b.everything] },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsSourceOfOpenedStream"), {
+    args: { blob: b.any },
+    returns: b.any,
+    capability: "heap",
+    uses: { blob: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsUnrefStreamWhenOpened"), {
+    args: { blob: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { blob: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsLockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsUnlockForBuiltinModule"), locksOrUnlocks),
+  b.static(cpp("InternalThreads.cpp", "jsThrowConcurrentAccessError"), {
     args: { message: b.any },
     returns: b.never,
     ...operandCodeOnly,

@@ -37,6 +37,21 @@ function repeat(fn: (thread: number, step: number) => unknown) {
   });
 }
 
+/** All threads make the first `read` of each object at the same moment, and have to get what a later one does. */
+function agreeOnFirstReads<T>(objects: T[], read: (object: T) => unknown) {
+  const gate = { arrived: 0 };
+  const lists = race(() =>
+    objects.map((object, round) => {
+      Atomics.add(gate, "arrived", 1);
+      for (let spins = 0, seen; (seen = Atomics.load(gate, "arrived")) < THREADS * (round + 1); spins++) {
+        if (spins > 20_000) Atomics.wait(gate, "arrived", seen, 0.1);
+      }
+      return read(object);
+    }),
+  );
+  assert.equal(objects.filter((object, i) => lists.some(list => list[i] !== read(object))).length, 0);
+}
+
 /** One thread calls `change` for as long as the others call `read`. */
 function whileChanging(change: (step: number) => unknown, read: () => unknown) {
   const readers = { left: THREADS - 1 };
@@ -297,6 +312,27 @@ const cases: Record<string, () => unknown> = {
     repeat(() => assert.equal(new Error().stack, "prepared"));
   },
 
+  async "garbage is collected while Error.prepareStackTrace waits"() {
+    const objects: (object | null)[] = Array.from({ length: 100 }, () => ({}));
+    const references = objects.map(it => new WeakRef(it!));
+    await new Promise(setImmediate);
+    const lock = new Lock();
+    const state = { isInside: 0 };
+    Error.prepareStackTrace = () => {
+      Atomics.store(state, "isInside", 1);
+      Atomics.notify(state, "isInside");
+      return lock.hold(() => "prepared");
+    };
+    const [thread, collected] = lock.hold(() => {
+      const thread = new Thread(() => new Error().stack);
+      Atomics.wait(state, "isInside", 0);
+      objects.fill(null);
+      Bun.gc(true);
+      return [thread, references.some(it => !it.deref())] as const;
+    });
+    assert.deepEqual([thread.join(), collected], ["prepared", true]);
+  },
+
   "mocks"() {
     const double = mock((it: number) => it * 2);
     repeat((_, step) => assert.equal(double(step), step * 2));
@@ -305,6 +341,11 @@ const cases: Record<string, () => unknown> = {
       double.mock.results.map(it => it.value),
       double.mock.calls.map(([it]) => it * 2),
     );
+  },
+
+  "the prototype of a mock is made once"() {
+    const mocks = Array.from({ length: 3 * STEPS }, () => mock(function () {}));
+    agreeOnFirstReads(mocks, it => Object.getOwnPropertyDescriptors(it).prototype.value);
   },
 
   "SQLite connections belong to their thread"() {
@@ -383,6 +424,25 @@ const cases: Record<string, () => unknown> = {
     new Thread(() => externals.forEach(it => it.transfer(0))).join();
     externals.length = 0;
     await collectUntil(() => counter() >= 4 * objects.length);
+  },
+
+  async "the metafile of a build is parsed once"() {
+    writeFileSync("exports.js", Array.from({ length: 300 }, (_, i) => `export const name${i} = ${i};`).join(""));
+    const builds = Array.from({ length: 10 }, () => Bun.build({ entrypoints: ["./exports.js"], metafile: true }));
+    agreeOnFirstReads(await Promise.all(builds), it => it.metafile);
+  },
+
+  async "the metafile of a build stays deleted"() {
+    writeFileSync("empty.js", "");
+    const builds = Array.from({ length: 200 }, () => Bun.build({ entrypoints: ["./empty.js"], metafile: true }));
+    const results = await Promise.all(builds);
+    const calls = { count: 0 };
+    agreeOnFirstReads(results, it => {
+      const call = Atomics.add(calls, "count", 1);
+      if (call < THREADS * results.length && call % THREADS === 1) delete it.metafile;
+      else Reflect.get(it, "metafile");
+    });
+    assert.equal(results.filter(it => "metafile" in it).length, 0);
   },
 
   async "a bundler plugin's promise is settled by another thread"() {

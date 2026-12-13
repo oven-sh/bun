@@ -1,5 +1,6 @@
 //! Which function can run which. The graph has a node for each instance of a generic function,
 //! so what a caller gets to through one depends on the types that it passes.
+//! Inline assembly, specialization and `Fn` impls that are written by hand are not followed.
 
 mod build;
 mod consts;
@@ -146,14 +147,17 @@ impl Calls {
             let drops = world.flags(ty).has(TyFlags::NEEDS_DROP);
             (calls.glue_of_ty).push(drops.then(|| built.node(build::Node::Glue(ty))));
         }
-        let mut handed_over = Vec::new();
+        let mut handed_over;
         loop {
             built.settle();
-            let before = std::mem::replace(&mut handed_over, built.handed_over());
-            if before.len() == handed_over.len() {
+            let before = (built.nodes.len(), built.flow.size());
+            built.fall_back();
+            handed_over = built.handed_over();
+            if before == (built.nodes.len(), built.flow.size()) {
                 break;
             }
         }
+        built.hoist();
         for (callee, node) in handed_over {
             (calls.given_to.entry(callee).or_default()).push(Instance(node));
         }
@@ -190,7 +194,8 @@ impl Calls {
                     is_passed_in: step.is_passed_in,
                 }
             };
-            let steps = sorted(steps[node as usize].iter().copied());
+            let steps = steps[node as usize].iter();
+            let steps = sorted(steps.map(|&it| build::Step { by: None, ..it }));
             Node {
                 item,
                 out: steps.into_iter().map(link).collect(),

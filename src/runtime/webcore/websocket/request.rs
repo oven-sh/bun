@@ -7,8 +7,8 @@ use bun_core::{EncodedSlice, String as BunString, strings};
 use bun_http::Headers;
 use bun_http::ssl_config::SSLConfig;
 use bun_jsc::virtual_machine::VirtualMachine;
-use bun_url::PercentEncoding;
 use bun_url::whatwg::{Parsed, URL};
+use bun_url::{HttpScheme, PercentEncoding};
 
 use super::options::TlsOptions;
 
@@ -94,8 +94,8 @@ fn basic_authorization(url: &URL) -> Option<Vec<u8>> {
     Some(authorization)
 }
 
-fn port_or_default(url: &URL, is_secure: bool) -> u16 {
-    u16::try_from(url.port()).unwrap_or(if is_secure { 443 } else { 80 })
+fn port_or_default(url: &URL, scheme: HttpScheme) -> u16 {
+    u16::try_from(url.port()).unwrap_or_else(|_| scheme.default_port())
 }
 
 /// One byte for each code unit, as in `fetch()`.
@@ -110,7 +110,7 @@ pub(super) fn isomorphic_encode(text: &BunString) -> Vec<u8> {
 pub(super) struct Proxy {
     pub host: Vec<u8>,
     pub port: u16,
-    pub is_secure: bool,
+    pub scheme: HttpScheme,
     pub authorization: Option<Vec<u8>>,
     pub headers: Headers,
     /// With it, the options of the target are for the target alone.
@@ -123,16 +123,19 @@ impl Proxy {
             return Err(format!("Invalid proxy URL: {}", Shortened(url)));
         };
         let protocol = url.protocol();
-        let is_secure = protocol.eq_ascii(b"https");
-        if !is_secure && !protocol.eq_ascii(b"http") {
+        let scheme = if protocol.eq_ascii(b"https") {
+            HttpScheme::Https
+        } else if protocol.eq_ascii(b"http") {
+            HttpScheme::Http
+        } else {
             return Err(format!(
                 "Unsupported proxy protocol \"{protocol}\" (expected \"http\" or \"https\")"
             ));
-        }
+        };
         Ok(Self {
             host: url.host().to_owned_slice(),
-            port: port_or_default(&url, is_secure),
-            is_secure,
+            port: port_or_default(&url, scheme),
+            scheme,
             authorization: basic_authorization(&url),
             headers: Headers::default(),
             tls,
@@ -143,7 +146,8 @@ impl Proxy {
 /// The URL and the protocols, validated.
 pub(super) struct Target {
     url: Parsed,
-    is_secure: bool,
+    /// Of the opening handshake.
+    scheme: HttpScheme,
     resource: Vec<u8>,
     unix_socket_path: Option<Vec<u8>>,
     protocols: Vec<u8>,
@@ -167,11 +171,11 @@ impl Target {
             let url = without_credentials(&url);
             Err(format!("{before} {}{after}", Shortened(&url)))
         };
-        let (is_secure, is_unix) = match &*url.protocol().to_utf8() {
-            b"ws" => (false, false),
-            b"wss" => (true, false),
-            b"ws+unix" => (false, true),
-            b"wss+unix" => (true, true),
+        let (scheme, is_unix) = match &*url.protocol().to_utf8() {
+            b"ws" => (HttpScheme::Http, false),
+            b"wss" => (HttpScheme::Https, false),
+            b"ws+unix" => (HttpScheme::Http, true),
+            b"wss+unix" => (HttpScheme::Https, true),
             _ => return refuse("Wrong url scheme for WebSocket", ""),
         };
         if url.has_fragment_identifier() {
@@ -201,7 +205,7 @@ impl Target {
             joined.extend_from_slice(&protocol.to_utf8());
         }
         Ok(Self {
-            is_secure,
+            scheme,
             resource,
             unix_socket_path,
             protocols: joined,
@@ -214,7 +218,7 @@ pub(super) struct Request {
     pub url_without_credentials: BunString,
     pub host: Vec<u8>,
     pub port: u16,
-    pub is_secure: bool,
+    pub scheme: HttpScheme,
     pub resource: Vec<u8>,
     pub unix_socket_path: Option<Vec<u8>>,
     pub protocols: Vec<u8>,
@@ -243,8 +247,8 @@ impl Request {
         let request = Self {
             url_without_credentials: without_credentials(&url),
             host,
-            port: port_or_default(&url, target.is_secure),
-            is_secure: target.is_secure,
+            port: port_or_default(&url, target.scheme),
+            scheme: target.scheme,
             resource: target.resource,
             unix_socket_path: target.unix_socket_path,
             protocols: target.protocols,

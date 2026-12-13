@@ -5,8 +5,7 @@ use crate::virtual_machine::ErrorOrigin;
 use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
-use bun_sourcemap::parsed_source_map::AnySourceProvider;
-use bun_sourcemap::{BundledSource, SourceProviderMap};
+use bun_sourcemap::{ExternalMap, RegisteredSource};
 
 // `#[unsafe(no_mangle)] extern "C"` thunks for everything below are emitted by
 // `src/codegen/generate-host-exports.ts` from the `// HOST_EXPORT(Sym, c)`
@@ -181,12 +180,11 @@ pub fn add_source_provider_source_map(
     vm: &VirtualMachine,
     opaque_source_provider: *mut c_void,
     specifier: &BunString,
+    text: &BunString,
 ) {
     let slice = specifier.to_utf8();
-    // SAFETY: the C++ caller has just made the provider.
-    let provider = unsafe { &*opaque_source_provider.cast::<SourceProviderMap>() };
     vm.source_mappings.put_source_provider(
-        AnySourceProvider::Bundled(BundledSource::new(provider)),
+        RegisteredSource::new(opaque_source_provider, text, ExternalMap::OnDisk),
         slice.slice(),
     );
 }

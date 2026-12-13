@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 81885dc9fba5b3cb0a9d85c59b774fd1121ad5dd68b27a7d7250edc096193ad7.
+// Written against that file with the SHA-256 ac7509d04cf5f69a34fb9cd7097dd203d2322097b7748edefe5a384ddc799a10.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -143,8 +143,12 @@ export function getNodeWorkerStdioStream(process: NodeJS.Process, fd: number, po
   if (fd === 0) {
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
-  const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
-  if (USES_THREADS) require("internal/process/shared_stdio").forwardWrites(stream);
+  const port = fd === 1 ? ports.stdout : ports.stderr;
+  if (USES_THREADS) {
+    const { createStreamOfWorker } = require("internal/process/shared_stdio");
+    return createStreamOfWorker(port, fd === 2, stdio.makePortWritable, stdio.kFlushSync);
+  }
+  const stream = stdio.makePortWritable(port);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);
@@ -156,8 +160,42 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // The source belongs to the thread that opens it: the first that reads, not the first that asks for `isTTY`.
   let native: ReadableStream<Uint8Array> = USES_THREADS ? undefined! : Bun.stdin.stream();
   let source: $Bindgen.FileInternalReadableStreamSource = USES_THREADS ? undefined! : native.$bunNativePtr;
+  // The program can replace it before the source is opened.
+  const blob = USES_THREADS ? Bun.stdin : undefined!;
+  function openStream() {
+    return (native ??= blob.stream());
+  }
   function openSource() {
-    source = (native ??= Bun.stdin.stream()).$bunNativePtr;
+    source = openStream().$bunNativePtr;
+  }
+  let wasUsedUnopened = false;
+  let wasDestroyedUnopened = false;
+  function sourceOfOpenedStream(): any {
+    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsSourceOfOpenedStream", 1)(blob);
+  }
+  function isOpen(): boolean {
+    return native !== undefined || sourceOfOpenedStream() !== undefined;
+  }
+  function isOpenOnThisThread(): boolean {
+    return !USES_THREADS || (isOpen() && !require("internal/threads").isOfAnotherThread(openStream()));
+  }
+  // For what does not read, so does not open the source.
+  function findSource(): boolean {
+    if (source !== undefined) return true;
+    if (!isOpen()) {
+      wasUsedUnopened = true;
+      return false;
+    }
+    openSource();
+    // $bunNativePtr hides a source that Readable.fromWeb() has taken since.
+    if (wasUsedUnopened) source = sourceOfOpenedStream() ?? source;
+    return true;
+  }
+  // The source refuses another thread too, but only after that has changed the stream or taken what it has buffered.
+  function checkIsReader() {
+    if (stream.destroyed || stream.readableEnded) return;
+    if (!findSource()) openSource();
+    if (USES_THREADS) require("internal/threads").checkOwner(native, "The reader of process.stdin");
   }
 
   var reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
@@ -170,7 +208,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // After EOF there is nothing left to read: no acquisition path ('readable'
     // listeners, resume(), ref(), an explicit read()) may take the reader back.
     if (stream_reachedEof) return;
-    if (USES_THREADS && source === undefined) openSource();
+    if (USES_THREADS && !findSource()) openSource();
     $debug("ref();", reader ? "already has reader" : "getting reader");
     // Attaching a reader also undoes the pause that disown() left on the source.
     reader ??= native.getReader();
@@ -180,6 +218,16 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       needsInternalReadRefresh = false;
       internalRead(stream);
     }
+  }
+
+  // The thread that has destroyed it cannot release a reader of this one. own() refuses a source of another thread.
+  function staysReleased(): boolean {
+    return stream.destroyed && (!isOpen() || isOpenOnThisThread());
+  }
+
+  // process._exiting stays true after a process.exit() that has returned.
+  function isExiting(): boolean {
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsIsAnyThreadExiting", 0)();
   }
 
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
@@ -208,6 +256,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (this: StdinStream, event: $Node.EventName, listener: $Node.Listener) {
+    if (USES_THREADS && (event === "data" || event === "readable")) checkIsReader();
     // Streams don't generally required to present any data when only
     // `readable` events are present, i.e. `readableFlowing === false`
     //
@@ -218,7 +267,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // Therefore the following hack is only specific to `process.stdin`
     // and does not apply to the underlying Stream implementation.
     if (event === "readable") {
-      own();
+      if (!USES_THREADS || !staysReleased()) own();
     }
     return originalOn.$call(this, event, listener);
   };
@@ -228,6 +277,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // The descriptor belongs to the process and children inherit it. Destroying
   // stdin, which the 'end' handler below does, must not close it.
   stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
+    if (USES_THREADS && !isOpen()) wasDestroyedUnopened = true;
     cb(err);
   };
 
@@ -235,14 +285,19 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     stream.ref = function (this: StdinStream) {
+      if (USES_THREADS) checkIsReader();
       forceUnref = false;
       own();
       return this;
     };
 
     stream.unref = function (this: StdinStream) {
+      if (USES_THREADS && isOpen()) checkIsReader();
       forceUnref = true;
-      if (USES_THREADS && source === undefined) openSource();
+      if (USES_THREADS && source === undefined) {
+        $newCppFunction("InternalThreads.cpp", "jsUnrefStreamWhenOpened", 1)(blob);
+        if (!findSource()) return this;
+      }
       source?.updateRef?.(false);
       return this;
     };
@@ -250,23 +305,30 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   const originalPause = stream.pause;
   stream.pause = function (this: StdinStream) {
+    // "exit" listeners run on whichever thread exits.
+    if (USES_THREADS && stream.readableFlowing && !isExiting()) checkIsReader();
     return originalPause.$call(this);
   };
 
   const originalResume = stream.resume;
   stream.resume = function (this: StdinStream) {
+    if (USES_THREADS) checkIsReader();
     own();
     return originalResume.$call(this);
   };
 
   const originalRead = stream.read;
   stream.read = function (this: StdinStream, size?: number) {
+    if (USES_THREADS && size !== 0) checkIsReader();
     const ret = originalRead.$call(this, size);
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a
     // throwing size never refs stdin; read(0) kicks never own (pause() relies on it).
     if (size !== 0 && reader === undefined && !stream_destroyed) {
+      // Another thread that destroys it, before own() or meanwhile, cannot release this thread's reader.
+      if (USES_THREADS && stream.destroyed) return ret;
       own();
+      if (USES_THREADS && stream.destroyed && reader) disown();
     }
     return ret;
   };
@@ -343,9 +405,11 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
-    if (USES_THREADS && source === undefined) openSource();
-    const wasHeldByAnotherReader = !reader && native.locked;
+    if (USES_THREADS && (isExiting() || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
+    const wasUnopened = USES_THREADS && !findSource();
+    const wasHeldByAnotherReader = !wasUnopened && !reader && native.locked;
     process.nextTick(() => {
+      if (wasUnopened && !(isOpenOnThisThread() && findSource())) return;
       // Only disown if the stream is still paused (not resumed in the meantime)
       if (!stream.readableFlowing) {
         stream._readableState.reading = false;
@@ -370,7 +434,15 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       stream_destroyed = true;
       process.nextTick(() => {
         stream.destroy();
-        if (USES_THREADS && source === undefined) openSource();
+        if (USES_THREADS) {
+          const wasUnopened = wasDestroyedUnopened;
+          wasDestroyedUnopened = false;
+          if (wasUnopened && !isOpenOnThisThread()) {
+            wasUsedUnopened = true;
+            return;
+          }
+          if (!findSource()) return;
+        }
         disown();
       });
     }

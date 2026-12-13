@@ -6386,6 +6386,7 @@ CPP_DECL [[ZIG_EXPORT(nothrow)]] uint32_t JSC__JSMap__size(JSC::JSMap* map)
 // so it lives as long as the VM (see JSInspectorProfiler.cpp).
 CPP_DECL void JSC__VM__enableControlFlowProfiler(JSC::VM* vm)
 {
+    JSC::JSLockHolder locker(vm);
     if (!vm->controlFlowProfiler())
         vm->enableControlFlowProfiler();
 }

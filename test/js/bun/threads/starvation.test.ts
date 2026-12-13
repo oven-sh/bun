@@ -10,6 +10,8 @@ const dir = tempDir("threads-starvation", {});
 const executable = join(String(dir), isWindows ? "program.exe" : "program");
 
 async function run(cmd: string[], env = {}) {
+  // See getStuck() in the fixture.
+  env = { ...env, BUN_JSC_useWasmFastMemory: "0" };
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, LIBRARY: library, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };
@@ -189,6 +191,8 @@ test.concurrent("Threads that want no Lock come to run side by side while others
   expect(await run([bunExe(), "--useJSThreads", "-e", source], env)).toEqual(done);
 });
 
+const slice = isDebug || isASAN ? 25 : 10;
+
 describe.each([1, 2, 8])("with %d cores and every VM behind a Lock", cores => {
   async function medianTimeOfTurns(timeSlice: number, ...args: string[]) {
     const env = {
@@ -226,11 +230,75 @@ describe.each([1, 2, 8])("with %d cores and every VM behind a Lock", cores => {
     },
   );
 
-  // A turn that is held up takes at least 50 slices. On one core so does any start beside a Thread that forks, Lock or not.
-  if (cores > 1) {
-    test("the holder is not held up in each turn", async () => {
-      const slice = isDebug || isASAN ? 25 : 10;
-      expect(await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks")).toBeLessThan(45 * slice);
-    });
+  // A turn that is held up takes at least 50 slices.
+  test("the holder is not held up in each turn", async () => {
+    expect(await medianTimeOfTurns(slice, "a Thread", "waits for", "computes", "forks")).toBeLessThan(45 * slice);
+  });
+});
+
+// One at a time, since they keep cores busy.
+describe.each([1, 2])("with %d cores that never run out of short Threads", cores => {
+  const env = {
+    WTF_numberOfProcessorCores: `${cores}`,
+    BUN_JSC_jsThreadsKeptApart: "512",
+    BUN_JSC_jsThreadTimeSlice: `${slice * 1000}`,
+  };
+
+  test.each([
+    ["fork and join", "a Thread"],
+    ["fork and join", "main"],
+    ["start a successor", "a Thread"],
+    ["start a successor", "main"],
+  ])("which %s, a child that %s waits for starts before it is overdue", async (load, parent) => {
+    const result = await run(
+      [bunExe(), "--useJSThreads", join(import.meta.dir, "starvation-child-fixture.js"), load, parent],
+      env,
+    );
+    expect(result).toEqual({ stdout: expect.stringContaining(`"join":`), stderr: "", exitCode: 0 });
+    expect(Object.entries<number>(JSON.parse(result.stdout)).filter(([, time]) => time >= 45 * slice)).toEqual([]);
+  });
+
+  async function numberFrom(body: string) {
+    const source = `
+      const state = { started: 0, isOver: 0 };
+      // Shorter ones make for many collections, and a VM that waits long for one is replaced.
+      function spin() {
+        for (const end = performance.now() + 1; performance.now() < end; );
+      }
+      function job() {
+        Atomics.add(state, "started", 1);
+        while (!Atomics.load(state, "isOver")) new Thread(spin).join();
+      }
+      function startJobs(count, untilStarted) {
+        while (count--) new Thread(job);
+        while (Atomics.load(state, "started") < untilStarted) Bun.sleepSync(1);
+      }
+      ${body}
+      Atomics.store(state, "isOver", 1);`;
+    const result = await run([bunExe(), "--useJSThreads", "-e", source], env);
+    expect(result).toEqual({ stdout: expect.stringMatching(/^[\d.]+\n$/), stderr: "", exitCode: 0 });
+    return Number(result.stdout);
   }
+
+  test("children that a busy parent passes over do not each wait until they are overdue", async () => {
+    const time = await numberFrom(`
+      startJobs(${cores - 1}, ${cores - 1});
+      const start = performance.now();
+      new Thread(() => {
+        for (let i = 0; i < 40; i++) new Thread(() => Atomics.add(state, "started", 1));
+        job();
+      });
+      startJobs(0, ${cores + 40});
+      console.log(performance.now() - start);`);
+    expect(time).toBeLessThan(400 * slice);
+  });
+
+  // Three take 15 slices if nothing holds them back, and 55 if they come in pairs.
+  test("more Threads that fork and join are held back", async () => {
+    const time = await numberFrom(`
+      const start = performance.now();
+      startJobs(40, ${cores + 3});
+      console.log(performance.now() - start);`);
+    expect(time).toBeGreaterThan(90 * slice);
+  });
 });

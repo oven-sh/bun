@@ -79,7 +79,30 @@ async function serveAndAskFromEveryThread(http, tls) {
   shared.close();
 }
 
+// Takes the first chunk, and leaves a read pending.
+async function readOn(stream) {
+  const keepAlive = setInterval(() => {}, 1e6);
+  const chunks = stream[Symbol.asyncIterator]();
+  assert.strictEqual(Buffer.from((await chunks.next()).value).toString(), "x");
+  chunks.next();
+  clearInterval(keepAlive);
+}
+
 const cases = {
+  async "threads that are the first to read console.Console get one class"() {
+    assert.strictEqual(new Set(await race(() => console.Console)).size, 1);
+  },
+
+  async "the first read of a stream of console keeps what another thread has done to it meanwhile"() {
+    const whileItIsRead = change => ({ get: () => (new Thread(change).join(), "made"), configurable: true });
+    Object.defineProperties(process, {
+      stdout: whileItIsRead(() => (console._stdout = "stored")),
+      stderr: whileItIsRead(() => delete console._stderr),
+    });
+    assert(console._stdout && console._stderr);
+    assert.deepStrictEqual([console._stdout, console._stderr], ["stored", undefined]);
+  },
+
   async "of the threads that call listen() on one server, one listens"() {
     const tls = JSON.parse(process.env.TLS_OPTIONS);
     const modules = [
@@ -374,13 +397,187 @@ const cases = {
     });
   },
 
+  async "finished() calls back once when threads emit an error of the standard output together"() {
+    const { finished } = require("node:stream");
+    const error = new Error("of stdout");
+    process.stdout.setMaxListeners(0);
+    for (let round = 0; round < 20; round++) {
+      const arrived = new Int32Array(new SharedArrayBuffer(4));
+      const counts = { calls: 0 };
+      const cleanups = [];
+      for (let i = 1; i <= 50; i++) {
+        // Lines the threads up before each listener.
+        process.stdout.on("error", () => {
+          Atomics.add(arrived, 0, 1);
+          for (let spins = 0; spins < 500 && Atomics.load(arrived, 0) < i * 4; spins++);
+        });
+        const options = i % 2 ? {} : { signal: new AbortController().signal };
+        cleanups.push(finished(process.stdout, options, () => Atomics.add(counts, "calls", 1)));
+      }
+      await race(() => process.stdout.emit("error", error));
+      assert.strictEqual(counts.calls, 50);
+      for (const cleanup of cleanups) cleanup();
+      process.stdout.removeAllListeners("error");
+    }
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
   },
 
+  async "a thread that pauses stdin does not take it"() {
+    await new Thread(() => void process.stdin.pause()).asyncJoin();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a thread that destroys stdin does not take it"() {
+    await new Thread(() => void process.stdin.destroy()).asyncJoin();
+    assert.strictEqual(await text(Bun.stdin.stream()), "input");
+  },
+
+  async "a thread reads stdin in the tick in which another pauses it"() {
+    process.stdin.pause();
+    assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+  },
+
+  async "open stdin: unref() does not take it, and holds for the thread that reads it"() {
+    process.stdin.unref();
+    await new Thread(() => readOn(process.stdin)).asyncJoin();
+  },
+
+  async "open stdin: unref() holds for a later Bun.stdin.stream()"() {
+    await new Thread(() => void process.stdin.unref()).asyncJoin();
+    await readOn(Bun.stdin.stream());
+    // There a reader forgets what came before its start, also without threads.
+    if (process.platform === "win32") process.stdin.unref();
+  },
+
+  async "open stdin: unref() reaches a source that Readable.fromWeb() has taken"() {
+    const stdin = process.stdin.pause();
+    await new Promise(setImmediate);
+    await readOn(require("node:stream").Readable.fromWeb(Bun.stdin.stream()));
+    stdin.unref();
+  },
+
+  async "open stdin: pause() releases a reader that is older than process.stdin"() {
+    await readOn(Bun.stdin.stream());
+    process.stdin.pause();
+  },
+
+  async "open stdin: pause() releases a read() of the same tick"() {
+    process.stdin.pause().read();
+  },
+
+  async "open stdin: a thread unrefs and reads it in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.unref().read()).join();
+  },
+
+  async "open stdin: a thread does not keep it in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.on("readable", () => {})).join();
+  },
+
+  async "open stdin: a thread cannot listen to what its reader has destroyed"() {
+    await require("node:events").once(process.stdin.ref().destroy(), "close");
+    new Thread(() => assert.throws(() => process.stdin.on("readable", assert.fail), ConcurrentAccessError)).join();
+  },
+
+  async "open stdin: a thread takes it by ref() in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.ref().unref()).join();
+  },
+
+  async "open stdin: a thread destroys it while read() opens it"() {
+    const { stdin } = process;
+    Bun.stdin.stream = function () {
+      new Thread(() => void stdin.destroy()).join();
+      return Blob.prototype.stream.call(this);
+    };
+    stdin.read();
+  },
+
+  async "open stdin: another thread's read() does not take it in the tick of destroy()"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.read()).join();
+    assert.strictEqual(process.stdin.read(), null);
+  },
+
+  async "open stdin: pause() releases a reader after threads have raced to look at it"() {
+    await race(() => process.stdin.isTTY);
+    await readOn(Bun.stdin.stream());
+    process.stdin.pause();
+  },
+
+  async "open stdin: a listener of another thread's exit can pause it"() {
+    process.stdin.resume();
+    process.on("exit", () => (process.exitCode = process.stdin.pause().isPaused() ? 0 : 2));
+    setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: a thread can pause it during its reader's exit"() {
+    new Thread(() => {}).join();
+    process.stdin.resume();
+    process.on("exit", () => (new Thread(() => void process.stdin.pause()).join(), (process.exitCode = 0)));
+    setImmediate(() => process.exit(3));
+  },
+
+  async "any thread can read stdin once it has ended"() {
+    const read = () => new Thread(() => process.stdin.resume().pause().read()).join();
+    assert.strictEqual(await new Promise(resolve => process.stdin.on("end", () => resolve(read())).resume()), null);
+  },
+
+  async "open stdin: a listener does not keep what a thread has destroyed"() {
+    const { stdin } = process;
+    await new Promise(setImmediate);
+    new Thread(() => void stdin.destroy()).join();
+    stdin.on("readable", () => {});
+    await assert.rejects(text(stdin), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+  },
+
+  async "a thread cannot pause stdin after an exit that has returned"() {
+    process.stdin.resume();
+    process.reallyExit = () => {};
+    new Thread(() => process.exit()).join();
+    new Thread(() => assert.throws(() => process.stdin.pause(), ConcurrentAccessError)).join();
+  },
+
   async "a thread reads stdin"() {
     assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+    process.stdin.pause().destroy();
+  },
+
+  async "stdin can be tidied up after its reader has destroyed it"() {
+    await new Thread(async () => {
+      for await (const _ of process.stdin) break;
+    }).join();
+    process.stdin.pause().destroy();
+  },
+
+  async "a thread that is refused stdin does not take it"() {
+    Bun.stdin.stream();
+    new Thread(() => assert.throws(() => process.stdin.on("data", assert.fail), ConcurrentAccessError)).join();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a second thread cannot read stdin or pause its reader"() {
+    const { stdin } = process;
+    const expectRefusal = use => new Thread(() => assert.throws(use, ConcurrentAccessError)).join();
+    await require("node:events").once(stdin, "readable");
+    expectRefusal(() => stdin.read());
+    expectRefusal(() => stdin.on("data", assert.fail));
+    expectRefusal(() => stdin.resume());
+    await new Promise(resolve => setImmediate(resolve));
+    const data = require("node:events").once(stdin, "data");
+    expectRefusal(() => stdin.pause());
+    assert.strictEqual(String(await data), "input");
+  },
+
+  async "process.stdin keeps its input when Bun.stdin is replaced"() {
+    const { stdin } = process;
+    Bun.stdin = new Blob(["replaced"]);
+    assert.strictEqual(await text(stdin), "input");
   },
 
   async "an emitter loses no listener"() {
@@ -596,6 +793,9 @@ const cases = {
   },
 
   async "no built-in module changes the stack traces of other threads"() {
+    // Or each thread would have its own copies.
+    for (const writable of [false, true])
+      Object.defineProperties(Error, { stackTraceLimit: { writable }, prepareStackTrace: { writable } });
     const { stackTraceLimit, prepareStackTrace } = Error;
     await race(function caller() {
       for (let i = 0; i < 100; i++) {

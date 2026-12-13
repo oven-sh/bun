@@ -131,7 +131,10 @@ fn require_of_an_es_module_is_an_import_at_that_point() {
         assert_eq!(member("c"), Some(plan.exported("m.mjs", "c")));
         assert_eq!(member("f"), Some(plan.exported("m.mjs", "f")));
         assert_eq!(member("missing"), Some(Member::Undefined));
-        assert_eq!(member("__esModule"), Some(Member::Marker(true)));
+        assert_eq!(
+            member("__esModule"),
+            Some(Member::Marker(KnownMarker::Present))
+        );
         assert_eq!(plan.reads_as_value("main.mjs"), [false]);
         assert_eq!(plan.shape("m.mjs"), Shape::EsModule);
     });

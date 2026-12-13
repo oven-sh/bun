@@ -1211,8 +1211,7 @@ impl<const SSL: bool> NewServer<SSL> {
             cx.global(),
             fd.to_js(),
             "fd",
-            Some(0),
-            None,
+            0..=i32::MAX,
         )?;
         let Some(listener) = self.listener() else {
             // The server owns `fd` once adopt() is called, so close it rather than leak it.

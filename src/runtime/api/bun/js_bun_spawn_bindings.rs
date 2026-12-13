@@ -157,7 +157,8 @@ fn get_argv(
         return Err(global_this.throw_invalid_arguments(format_args!("cmd array is too large")));
     }
 
-    let mut argv = Vec::with_capacity(cmds_array.len as usize);
+    let mut argv = Vec::new();
+    cmds_array.reserve_in(&mut argv)?;
 
     let argv0_result = get_argv0(
         global_this,

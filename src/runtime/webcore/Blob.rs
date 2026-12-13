@@ -2117,7 +2117,7 @@ impl BlobExt for Blob {
 
                 jsc::JSType::Array | jsc::JSType::DerivedArray => {
                     let mut iter = jsc::JSArrayIterator::init(current, global)?;
-                    stack.reserve(iter.len as usize);
+                    iter.reserve_in(&mut stack)?;
 
                     // Decide up front whether processing any part (or any entry
                     // still pending on `stack`) can re-enter user JS (toString /

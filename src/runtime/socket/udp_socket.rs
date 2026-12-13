@@ -1050,13 +1050,8 @@ impl UDPSocket {
                 .throw_invalid_arguments(format_args!("Expected 3 arguments for each packet")));
         }
 
-        let len = if connected { array_len } else { array_len / 3 };
-
-        let mut payload_vals: Vec<JSValue> = Vec::with_capacity(len);
-        payload_vals.resize(len, JSValue::ZERO);
-        // `sockaddr_storage` is POD (`Zeroable + Copy`); zero-init so phase 1/2
-        // can index safely (no `set_len` over uninit memory).
-        let mut addrs: Vec<sockaddr_storage> = vec![bun_core::ffi::zeroed(); len];
+        let mut payload_vals: Vec<JSValue> = Vec::new();
+        let mut addrs: Vec<sockaddr_storage> = Vec::new();
 
         let mut iter = packets.array_iterator(global_this)?;
 
@@ -1098,7 +1093,8 @@ impl UDPSocket {
                     )));
                 };
                 payload_roots.append(payload_val);
-                payload_vals[slice_idx] = payload_val;
+                payload_vals.push(payload_val);
+                addrs.push(bun_core::ffi::zeroed());
             }
             if connected {
                 i += 1;
@@ -1136,6 +1132,7 @@ impl UDPSocket {
         let empty: &'static [u8] = b"";
         // Collect the strings' UTF-8 bytes into a Vec so they live until
         // `socket.send()` (a ref for 8-bit ASCII strings, a transcode otherwise).
+        let len = payload_vals.len();
         let mut string_slices: Vec<Utf8Bytes<'static>> = Vec::with_capacity(len);
         let mut datagrams = Vec::with_capacity(len);
         for (val, addr) in payload_vals.iter().zip(&addrs) {

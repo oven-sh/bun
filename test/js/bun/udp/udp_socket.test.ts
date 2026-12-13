@@ -4,6 +4,7 @@ import { describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  isASAN,
   compileFixture,
   disableAggressiveGCScope,
   expectRssDeltaBelow,
@@ -925,4 +926,22 @@ test.skipIf(!isLinux || !Bun.which("cc"))("udpSocket() closes a socket that refu
     stderr: "",
     exitCode: 0,
   });
+});
+
+// ASAN builds can't start under an address-space limit.
+test.skipIf(isASAN || !isLinux)("sendMany(): a sparse array with a huge length throws", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      "/bin/sh",
+      "-c",
+      `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
+      bunExe(),
+      "-e",
+      `const socket = await Bun.udpSocket({}); try { socket.sendMany(new Array(2 ** 32 - 1)); } catch { console.log("threw"); } socket.close();`,
+    ],
+    env: bunEnv,
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "threw\n", stderr: "", exitCode: 0 });
 });

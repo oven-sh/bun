@@ -1198,8 +1198,7 @@ fn parse_pattern_arg(
             return Ok(None);
         }
 
-        let mut patterns: Vec<GlobPattern> =
-            Vec::with_capacity(usize::try_from(len).expect("int cast"));
+        let mut patterns: Vec<GlobPattern> = Vec::new();
 
         // Use index-based iteration for safety (avoids issues if array mutates)
         let mut i: u32 = 0;

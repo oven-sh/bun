@@ -216,6 +216,7 @@ impl TrimFlags<'_> {
 
 #[derive(Default)]
 pub(crate) struct CompileFlags<'a> {
+    /// `--compile`, whatever the `output`.
     pub is_executable: bool,
     pub aot: bool,
     pub no_aot: bool,
@@ -223,7 +224,7 @@ pub(crate) struct CompileFlags<'a> {
     pub has_huge_heap: bool,
     pub is_in_place: bool,
     pub omits_function_source: bool,
-    pub omits_runtime: bool,
+    pub output: CompiledOutput,
     pub has_executable_path: bool,
     pub has_windows_options: bool,
     pub obfuscates: bool,
@@ -519,11 +520,7 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
         });
     }
     let mut options = AotOptions {
-        output: if flags.omits_runtime {
-            CompiledOutput::ProgramFile
-        } else {
-            CompiledOutput::Executable
-        },
+        output: flags.output,
         heap: if flags.has_huge_heap {
             HeapSize::Huge
         } else {
@@ -594,7 +591,7 @@ fn check_requires_aot<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a
         OptionName::InPlace
     } else if flags.omits_function_source {
         OptionName::FunctionSource
-    } else if flags.omits_runtime {
+    } else if flags.output == CompiledOutput::ProgramFile {
         OptionName::NoRuntime
     } else if flags.obfuscates {
         OptionName::Obfuscate
@@ -621,7 +618,7 @@ fn check_aot_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError
         let option = OptionName::CodeFromDisk;
         return Err(OptionError::HardenedBunRunsOnlyCompiledCode { option });
     }
-    if flags.omits_runtime {
+    if flags.output == CompiledOutput::ProgramFile {
         check_needs_no_runtime(flags)?;
     }
     Ok(())
@@ -1083,7 +1080,11 @@ fn read_build_flags<'c>(
         has_huge_heap: args.flag(b"--aot-huge-heap"),
         is_in_place: args.flag(b"--compile-in-place"),
         omits_function_source: args.flag(b"--no-compile-function-source"),
-        omits_runtime: args.flag(b"--no-compile-runtime"),
+        output: if args.flag(b"--no-compile-runtime") {
+            CompiledOutput::ProgramFile
+        } else {
+            CompiledOutput::WithRuntime
+        },
         has_executable_path: options.compile_executable_path.is_some(),
         has_windows_options: options.windows != WindowsOptions::default(),
         obfuscates: args.flag(b"--obfuscate"),

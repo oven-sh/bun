@@ -530,7 +530,7 @@ pub(crate) mod js_bundler {
         order: Vec<Vec<u8>>,
         record_order: Vec<Vec<u8>>,
         omits_function_source: bool,
-        omits_runtime: bool,
+        output: CompiledOutput,
         obfuscates: bool,
         admits_inspector: bool,
         allows_code_from_disk: bool,
@@ -549,8 +549,12 @@ pub(crate) mod js_bundler {
                     .unwrap_or(false),
                 omits_function_source: (compile.get(global_this, "functionSource")?)
                     .is_some_and(|value| !value.is_null() && !value.to_boolean()),
-                omits_runtime: (compile.get(global_this, "runtime")?)
-                    .is_some_and(|value| !value.is_null() && !value.to_boolean()),
+                output: match compile.get(global_this, "runtime")? {
+                    Some(value) if !value.is_null() && !value.to_boolean() => {
+                        CompiledOutput::ProgramFile
+                    }
+                    _ => CompiledOutput::WithRuntime,
+                },
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
@@ -650,7 +654,7 @@ pub(crate) mod js_bundler {
                 has_huge_heap: false,
                 is_in_place: false,
                 omits_function_source: self.omits_function_source,
-                omits_runtime: self.omits_runtime,
+                output: self.output,
                 has_executable_path: !compile.executable_path.list.is_empty(),
                 has_windows_options: compile.has_windows_options(),
                 obfuscates: self.obfuscates,
@@ -1811,7 +1815,7 @@ pub(crate) mod js_bundler {
                             name => name,
                         };
                         let outfile: &[u8] = match compile.output() {
-                            CompiledOutput::Executable => outfile,
+                            CompiledOutput::WithRuntime => outfile,
                             CompiledOutput::ProgramFile => &name_of_program_file(outfile),
                         };
 

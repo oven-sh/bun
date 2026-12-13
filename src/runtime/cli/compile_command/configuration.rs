@@ -487,7 +487,7 @@ fn name_executable(
         was_renamed_from_index = false;
     }
 
-    if output == CompiledOutput::Executable && (outfile == b"bun" || outfile == b"bunx") {
+    if output == CompiledOutput::WithRuntime && (outfile == b"bun" || outfile == b"bunx") {
         bun_core::pretty_errorln!(
             "<r><red>error<r><d>:<r> cannot use --compile with an output file named 'bun' because bun won't realize it's a standalone executable. Please choose a different name for --outfile"
         );

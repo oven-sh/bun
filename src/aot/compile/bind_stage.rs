@@ -714,7 +714,7 @@ fn names_paths(analysis: &FileAnalysis<'_>) -> bool {
 /// How `Code::NamedPathNotEmbedded` and `Code::PathNeededOnDisk` go on behind "ship it".
 fn way_to_ship_file(output: CompiledOutput) -> &'static [u8] {
     match output {
-        CompiledOutput::Executable => {
+        CompiledOutput::WithRuntime => {
             b"next to the executable and find it through process.execPath"
         }
         CompiledOutput::ProgramFile => {

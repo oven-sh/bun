@@ -346,7 +346,7 @@ fn write_product(
         && product.untrimmed.is_none()
         && !options.obfuscates
         && !options.emits_symbols;
-    let has_launcher = options.output == CompiledOutput::Executable
+    let has_launcher = options.output == CompiledOutput::WithRuntime
         && asks_for_this_bun_as_it_is
         && run_compiled::writes_program_alone();
     let mut details = if has_launcher || options.output == CompiledOutput::ProgramFile {

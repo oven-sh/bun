@@ -156,7 +156,7 @@ pub(super) fn decide_trimming(
     let (settings, template) = find_settings_and_template(request)?;
 
     let plan = match request.product {
-        CompileProduct::Executable { .. } if options.output == CompiledOutput::Executable => {
+        CompileProduct::Executable { .. } if options.output == CompiledOutput::WithRuntime => {
             plan_trimming(used, &settings, trim, &template)?
         }
         _ => None,

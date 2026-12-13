@@ -1477,10 +1477,10 @@ impl Run<'_> {
         let path = paths::resolve(&self.environment.cwd, &paths::from_native(name));
         let is_read_only = self.options.check || self.options.list_different;
         // Prettier's `listDifferent` prints the `error.message` of what `check` throws and does nothing else.
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         // An ignored file's config isn't even read.
         let is_inside_package =
-            configs.flavor == Flavor::Prettier && ignored.is_in_node_modules(&path);
+            configs.flavor() == Flavor::Prettier && ignored.is_in_node_modules(&path);
         if is_inside_package || ignored.ignores_file(&path, &None) {
             self.out.stdout = text;
             return self.out;
@@ -1488,7 +1488,7 @@ impl Run<'_> {
         configs.name(paths::dirname(&path));
         let scope = match configs.for_directory(paths::dirname(&path)) {
             Ok(scope) => scope,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         let language = language_of(configs, &scope, &path);
         let is_ignored = ignored.ignores_file(&path, configs.config_ignores(&scope));
@@ -1507,7 +1507,7 @@ impl Run<'_> {
         }
         let mut options = match configs.options_for(&scope, &path) {
             Ok(options) => options,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         // oxfmt echoes a Svelte component that it isn't set up to format.
         let is_skipped_by_oxfmt = language == Language::Unknown
@@ -1534,10 +1534,11 @@ impl Run<'_> {
         }
         if Kind::with_options(&path, &options.options).is_none() {
             // `handleError` stays silent with `--ignore-unknown`. `listDifferent` runs before it and prints the error.
-            if configs.flavor == Flavor::Prettier && self.options.ignore_unknown && !is_read_only {
+            if configs.flavor() == Flavor::Prettier && self.options.ignore_unknown && !is_read_only
+            {
                 return self.out;
             }
-            let mut out = self.fail_to_start(configs.flavor, &has_no_parser(configs, path));
+            let mut out = self.fail_to_start(configs.flavor(), &has_no_parser(configs, path));
             if exits_zero_on_error {
                 out.exit_code = 0;
             }
@@ -1567,16 +1568,17 @@ impl Run<'_> {
             Err(error) => return self.fail(&error),
         };
         let is_read_only = self.options.check || self.options.list_different;
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         let scope = configs.for_directory(&self.environment.cwd);
         let found = scope.and_then(|scope| Ok((configs.options_without_name(&scope)?, scope)));
         let (mut options, scope) = match found {
             Ok(found) => found,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         // `--config-precedence` can make a config file without `parser` win over the flag.
         let Some(parser) = options.options.parser.clone() else {
-            if configs.flavor == Flavor::Prettier && self.options.ignore_unknown && !is_read_only {
+            if configs.flavor() == Flavor::Prettier && self.options.ignore_unknown && !is_read_only
+            {
                 return self.out;
             }
             self.error(b"No parser and no file path given, couldn't infer a parser.");
@@ -1690,7 +1692,7 @@ impl Run<'_> {
             paths,
         } = piped;
         let is_read_only = self.options.check || self.options.list_different;
-        let exits_zero_on_error = configs.flavor == Flavor::Prettier && is_read_only;
+        let exits_zero_on_error = configs.flavor() == Flavor::Prettier && is_read_only;
         for warning in std::mem::take(&mut *configs.warnings.lock()) {
             self.warn(&warning);
         }
@@ -1974,7 +1976,7 @@ impl Run<'_> {
         let needs_all_files =
             only.is_some() || self.modules.is_some() || options.list_files || options.debug_check;
         let started = Instant::now();
-        let expand = match configs.flavor {
+        let expand = match configs.flavor() {
             Flavor::Prettier => files::expand,
             Flavor::Oxfmt => files::expand_as_oxfmt,
         };
@@ -1987,7 +1989,7 @@ impl Run<'_> {
             (!needs_all_files).then_some(&meanwhile),
         ) {
             Ok(expanded) => expanded,
-            Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+            Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
         };
         if let Some(only) = &only {
             expanded.retain(|it| match it {
@@ -2113,7 +2115,7 @@ impl Run<'_> {
                     self.out.stdout = report;
                     self.out
                 }
-                Err(Fatal(error)) => self.fail_to_start(configs.flavor, &error),
+                Err(Fatal(error)) => self.fail_to_start(configs.flavor(), &error),
             };
         }
         if options.list_files {
@@ -2530,8 +2532,8 @@ impl Run<'_> {
                 let other = other.map(|it| &it.path[..]);
                 crate::init::FORMAT.add(other, self.options.bunfig_above(), self.environment)
             }
-            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor, &error),
-            Err(Fatal(error)) => self.fail_to_start(configs.flavor, error),
+            Ok(Err(Fatal(error))) => self.fail_to_start(configs.flavor(), &error),
+            Err(Fatal(error)) => self.fail_to_start(configs.flavor(), error),
         }
     }
 
@@ -2579,7 +2581,7 @@ impl Run<'_> {
             return self.fail(&only.stdin_conflict_error("--parser without files"));
         }
         // Prettier and oxfmt both report this before they look at files, patterns or config.
-        if let Some(conflict) = options.mode_conflict_error(configs.flavor) {
+        if let Some(conflict) = options.mode_conflict_error(configs.flavor()) {
             let mut out = self.fail(&conflict);
             out.exit_code = 1;
             return out;
@@ -2609,7 +2611,7 @@ impl Run<'_> {
             };
         }
         if let Err(Fatal(error)) = configs.check() {
-            return self.fail_to_start(configs.flavor, &error);
+            return self.fail_to_start(configs.flavor(), &error);
         }
         let from_flag = options.format.iter().rfind(|it| it.0 == b"parser");
         let is_unknown = |it: &&(&[u8], Vec<u8>)| Kind::from_parser(&it.1).is_none();
@@ -2641,7 +2643,7 @@ impl Run<'_> {
         } else {
             let mut ignored = match Ignored::new(options, &environment.cwd, conventions) {
                 Ok(ignored) => ignored,
-                Err(Fatal(error)) => return self.fail_to_start(configs.flavor, &error),
+                Err(Fatal(error)) => return self.fail_to_start(configs.flavor(), &error),
             };
             match &options.stdin_filepath {
                 Some(name) => self.format_stdin(&configs, &ignored, name),
@@ -2671,7 +2673,7 @@ fn run_in(options: &Options, environment: &Environment, modules: Option<&Modules
     let mut loaded = options.load_pipes(&environment.cwd);
     let as_oxfmt = options
         .reparsed_for_oxfmt()
-        .filter(|_| Configs::new(&options, environment).flavor == Flavor::Oxfmt);
+        .filter(|_| Configs::new(&options, environment).flavor() == Flavor::Oxfmt);
     if let Some(as_oxfmt) = as_oxfmt {
         options = as_oxfmt;
         loaded = loaded.and_then(|()| options.load_pipes(&environment.cwd));

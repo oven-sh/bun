@@ -6,7 +6,7 @@ use core::ffi::c_uint;
 
 use bun_uws as uws;
 
-use crate::webcore::CookieMap;
+use crate::webcore::CookieMapRef;
 
 use super::request_context::RequestContext;
 
@@ -173,7 +173,7 @@ impl AnyRequestContext {
         dispatch!(self, false, |ctx| ctx.set_timeout(seconds))
     }
 
-    pub(crate) fn set_cookies(self, cookie_map: Option<&CookieMap>) {
+    pub(crate) fn set_cookies(self, cookie_map: CookieMapRef) {
         dispatch!(self, (), |ctx| ctx.set_cookies(cookie_map))
     }
 

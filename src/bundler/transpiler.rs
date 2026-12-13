@@ -315,7 +315,10 @@ impl<'a> Transpiler<'a> {
         self.run_env_loader(self.options.env.disable_default_env_files)?;
 
         let env_loader = self.env_mut();
-        let mut is_production = env_loader.is_production();
+        let mut mode = match env_loader.is_production() {
+            true => options::ForceNodeEnv::Production,
+            false => options::ForceNodeEnv::Unspecified,
+        };
 
         // `load_defines` injects a default `process.env.NODE_ENV`; sample the
         // explicit sources first so that default isn't mistaken for user intent
@@ -347,29 +350,32 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        let mut is_development = false;
         if had_explicit_node_env {
             if let Some(node_env) = self.options.define.dots.get(b"NODE_ENV".as_slice()) {
                 if !node_env.is_empty() {
                     if let Some(s) = node_env[0].data.value.e_string() {
                         if s.eql_comptime(b"production") {
-                            is_production = true;
+                            mode = options::ForceNodeEnv::Production;
                         } else if s.eql_comptime(b"development") {
-                            is_development = true;
+                            mode = options::ForceNodeEnv::Development;
                         }
                     }
                 }
             }
         }
 
-        if is_development {
-            self.options.set_production(false);
-            self.resolver.opts.set_production(false);
-            self.options.force_node_env = options::ForceNodeEnv::Development;
-            self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
-        } else if is_production {
-            self.options.set_production(true);
-            self.resolver.opts.set_production(true);
+        match mode {
+            options::ForceNodeEnv::Development => {
+                self.options.set_production(false);
+                self.resolver.opts.set_production(false);
+                self.options.force_node_env = options::ForceNodeEnv::Development;
+                self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
+            }
+            options::ForceNodeEnv::Production => {
+                self.options.set_production(true);
+                self.resolver.opts.set_production(true);
+            }
+            options::ForceNodeEnv::Unspecified => {}
         }
         Ok(())
     }
@@ -659,8 +665,7 @@ pub struct ParseOptions<'a, 'b> {
     /// Owns the decoded body if `path` is a `data:` URL. Not needed with a `virtual_source`.
     pub data_url_body: Option<&'a mut Vec<u8>>,
     pub replace_exports: bun_collections::StringArrayHashMap<bun_ast::runtime::ReplaceableExport>,
-    pub inject_jest_globals: bool,
-    pub is_test_entry_point: bool,
+    pub test_role: bun_ast::runtime::TestRunRole,
     pub set_breakpoint_on_first_line: bool,
     pub emit_decorator_metadata: bool,
     pub experimental_decorators: bool,
@@ -847,7 +852,6 @@ pub(crate) fn resolver_bundle_options_subset(
         compile: src.compile_mode.is_executable(),
         supports_multiple_outputs: src.supports_multiple_outputs,
         tree_shaking: src.tree_shaking,
-        allow_runtime: src.allow_runtime,
     }
 }
 
@@ -1188,9 +1192,8 @@ impl<'a> Transpiler<'a> {
                 opts.features.lower_using = !target.is_bun();
                 opts.features.ascii_only = target.is_bun();
 
-                opts.features.inject_jest_globals = this_parse.inject_jest_globals;
-                opts.features.is_test_entry_point = this_parse.is_test_entry_point;
-                if !this_parse.is_test_entry_point
+                opts.features.test_role = this_parse.test_role;
+                if this_parse.test_role != bun_ast::runtime::TestRunRole::EntryPoint
                     && !source.path.is_node_module()
                     && self
                         .options
@@ -1560,7 +1563,7 @@ fn parse_data_loader<'a>(
                         ..Default::default()
                     };
 
-                    let ref_ = bun_ast::Ref::init(count as u32, 0, false);
+                    let ref_ = bun_ast::Ref::new(count as u32, 0, bun_ast::RefTag::AllocatedName);
                     decls[count] = bun_ast::G::Decl {
                         binding: bun_ast::Binding::alloc(
                             arena,
@@ -2373,8 +2376,7 @@ impl<'a> Transpiler<'a> {
                     virtual_source: None,
                     data_url_body: Some(&mut data_url_body),
                     replace_exports: Default::default(),
-                    inject_jest_globals: false,
-                    is_test_entry_point: false,
+                    test_role: bun_ast::runtime::TestRunRole::None,
                     set_breakpoint_on_first_line: false,
                     remove_cjs_module_wrapper: false,
                     dont_bundle_twice: false,

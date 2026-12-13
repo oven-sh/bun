@@ -120,22 +120,18 @@ fn get_body_stream_or_bytes_for_wasm_streaming(
         _ => body.use_as_any_blob(),
     };
 
-    // `Any::store()` only yields `Some` for the `Blob` variant; non-`Bytes` data means
-    // a file/S3-backed store that must go through a ReadableStream.
-    if any_blob
-        .store()
-        .is_some_and(|store| !matches!(store.data, blob::store::Data::Bytes(_)))
+    if let AnyBlob::Blob(blob) = &any_blob
+        && blob
+            .store()
+            .is_some_and(|store| !matches!(store.data, blob::store::Data::Bytes(_)))
     {
         // This is a file or an S3 object, which aren't accessible synchronously.
         // (using any_blob.slice() would return a bogus empty slice)
 
         // Logic from JSC.WebCore.Body.Value.toReadableStream
-        let AnyBlob::Blob(blob) = any_blob else {
-            unreachable!("Any::store() returned Some, so this is the Blob variant");
-        };
         blob.resolve_size();
         let size = blob.size.get();
-        return ReadableStream::from_blob_copy_ref(&this.js_thread(context), &blob, size);
+        return ReadableStream::from_blob_copy_ref(&this.js_thread(context), blob, size);
     }
 
     // Push the blob contents into the streaming compiler by passing a pointer and

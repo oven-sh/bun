@@ -2,6 +2,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
 #[cfg(windows)]
@@ -246,11 +247,17 @@ pub(crate) enum Staging {
 
 /// A `flock` on the root `node_modules`. It also covers the workspaces' `node_modules`.
 pub(crate) struct StagingLock {
-    pub(crate) mode: Staging,
-    /// True if another install holds the lock. If this is false and the install is `Unlocked`,
-    /// directories can't be locked here (Windows, NFS).
-    pub(crate) is_busy: bool,
+    state: LockState,
     _node_modules: Option<Dir>,
+}
+
+/// The number is the seed of [`Staging::Unlocked`].
+enum LockState {
+    Held,
+    /// Another install holds the lock.
+    Busy(u64),
+    /// Directories can't be locked here (Windows, NFS).
+    Unavailable(u64),
 }
 
 impl StagingLock {
@@ -265,14 +272,24 @@ impl StagingLock {
             .as_ref()
             .and_then(|dir| sys::flock(dir.fd(), sys::FileLockMode::Exclusive, true).ok());
         StagingLock {
-            mode: if locked == Some(true) {
-                Staging::Locked
-            } else {
-                Staging::Unlocked(bun_core::fast_random())
+            state: match locked {
+                Some(true) => LockState::Held,
+                Some(false) => LockState::Busy(bun_core::fast_random()),
+                None => LockState::Unavailable(bun_core::fast_random()),
             },
-            is_busy: locked == Some(false),
             _node_modules: node_modules,
         }
+    }
+
+    pub(crate) fn mode(&self) -> Staging {
+        match self.state {
+            LockState::Held => Staging::Locked,
+            LockState::Busy(seed) | LockState::Unavailable(seed) => Staging::Unlocked(seed),
+        }
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        matches!(self.state, LockState::Busy(_))
     }
 }
 
@@ -399,7 +416,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
             let name = entry.name.slice_u8();
-            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind) {
+            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind()) {
                 EntryKind::File if cfg!(windows) => {
                     sys::fstatat(dir, entry.name.as_zstr()).ok()?.st_ino
                 }
@@ -543,7 +560,7 @@ fn lay_links_below(
         }
         rel.truncate(dir_len);
         rel.extend_from_slice(name);
-        match crate::prune::entry_kind(src, name, entry.kind) {
+        match crate::prune::entry_kind(src, name, entry.kind()) {
             EntryKind::Directory => {
                 if let (Ok(src), Ok(dest)) = (
                     src.open_at_with(name, flags),
@@ -1168,11 +1185,12 @@ impl<'a> PackageInstall<'a> {
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }
-        if !package_json_checker.has_found_name || !package_json_checker.has_found_version {
+        let (Some(found_name), Some(found_version)) = (
+            package_json_checker.found_name(),
+            package_json_checker.found_version(),
+        ) else {
             return Some(false);
-        }
-
-        let found_version = package_json_checker.found_version();
+        };
 
         // exclude build tags from comparsion
         // https://github.com/oven-sh/bun/issues/13563
@@ -1206,10 +1224,7 @@ impl<'a> PackageInstall<'a> {
         }
 
         // lastly, check the name.
-        Some(
-            package_json_checker.found_name()
-                == self.package_name.slice(&self.lockfile.buffers.string_bytes),
-        )
+        Some(found_name == self.package_name.slice(&self.lockfile.buffers.string_bytes))
     }
 }
 
@@ -1422,13 +1437,10 @@ impl PackageFiles<'_> {
 
         #[cold]
         fn copy_failed(err: crate::Error, path: &OSPathSlice, file: &mut Vec<u8>) -> crate::Error {
-            use std::io::Write;
-            write!(
-                file,
+            file.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::fmt_os_path(path, Default::default())
-            )
-            .expect("infallible: in-memory write");
+            ));
             err
         }
         let mut failed_file = Vec::new();

@@ -18,9 +18,10 @@ use bun_archive::input::{FilePath, FileRange, Input, Location, SharedBytes, View
 use bun_archive::pack::{self, NewFile, Origin, Recipe};
 use bun_archive::{Failure, extract, tar, zip};
 use bun_collections::index_sort::try_sort_slice_unstable_by;
-use bun_core::{self, Utf8Bytes, ZStr, strings};
+use bun_core::{self, LosslessFrom, Utf8Bytes, ZStr, strings};
 use bun_glob as glob;
 use bun_jsc::bindgen::{JsLocal, JsScope};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_jsc::{
     self as jsc, ErrorCode, JSGlobalObject, JSMap, JSPromiseStrong, JSType, JSValue, JsResult,
     JsThread, Strong,
@@ -31,7 +32,7 @@ use bun_paths::{Path, portable};
 #[cfg(unix)]
 use bun_sys::beneath::{self, Symlinks};
 use bun_sys::{Dir, E, Fd, File, MaybeOwnedFile, Mode, O, S, Tmpfile};
-use bun_zip::{CodePage, Compression, DosTime, Problem, Source as _};
+use bun_zip::{CodePage, Compression, DosTime, EntryKind, Problem, Source as _};
 use bun_zlib::deflate::Container;
 use bun_zlib::one_shot::{self, Level};
 
@@ -824,7 +825,7 @@ impl Contents {
                 },
                 permissions: permissions.or_else(|| (is_zip && is_directory).then_some(0o755)),
                 modified: match &blob {
-                    Some(blob) if is_zip && blob.is_jsdom_file.get() => {
+                    Some(blob) if is_zip && blob.interface.get() == BlobInterface::File => {
                         blob.last_modified.get() as i64
                     }
                     _ => now,
@@ -1274,7 +1275,6 @@ impl Archive {
 // Generic Async Task Infrastructure
 // ============================================================================
 
-#[expect(clippy::large_enum_variant, reason = "there is one for each task")]
 enum Operation {
     Extract {
         path: Box<[u8]>,
@@ -1455,7 +1455,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
         let path = bun_archive::display_path(entry)?;
         if let Some(globs) = globs {
             // All that `extract()` selects, and what is asked for by its key.
-            let destination = extract::destination_of(&path, false)?;
+            let destination = extract::destination_of(&path, EntryKind::File)?;
             let verdict = match destination.map(|it| judge(globs, &it)) {
                 None | Some(extract::Verdict::NotSelected) => judge(globs, &path),
                 Some(verdict) => verdict,
@@ -1465,7 +1465,7 @@ fn read_files_of_tar(data: &[u8], globs: Option<&[GlobPattern]>) -> Fallible<Vec
             }
         }
         let path = Box::from(path);
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let modified = Modified::Ms(entry.mtime() as f64 * 1000.0);
 
         let mut data = Vec::new();
@@ -1753,15 +1753,21 @@ impl Task {
             }
         };
         let may_match = |globs: &[GlobPattern], name: &[u8]| match format {
-            Format::Zip => match extract::destination_of(name, pack::is_directory(name)) {
-                Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
-                _ => true,
-            },
+            Format::Zip => {
+                let kind = match pack::is_directory(name) {
+                    true => EntryKind::Directory,
+                    false => EntryKind::File,
+                };
+                match extract::destination_of(name, kind) {
+                    Ok(Some(file)) if !file.ends_with(b"/") => match_glob_patterns(globs, &file),
+                    _ => true,
+                }
+            }
             Format::Tar => {
                 // Any other name can read back in another form.
                 let is_plain = name.is_ascii()
                     && !strings::contains_char(name, 0)
-                    && extract::destination_of(name, false)
+                    && extract::destination_of(name, EntryKind::File)
                         .is_ok_and(|it| it.as_deref() == Some(name));
                 !is_plain || match_glob_patterns(globs, name)
             }
@@ -2105,7 +2111,7 @@ fn files_to_js(global: &JSGlobalObject, files: Vec<FileEntry>) -> JsResult<JSVal
     let map_ref = JSMap::from_js(&map).expect("a Map was just made");
     for entry in files {
         let blob = Blob::create_with_bytes_and_allocator(entry.data, global, false);
-        blob.is_jsdom_file.set(true);
+        blob.interface.set(BlobInterface::File);
         blob.name.set(bun_core::String::clone_utf8(&entry.path));
         blob.last_modified.set(match entry.modified {
             Modified::Ms(ms) => ms,
@@ -2158,11 +2164,17 @@ pub(crate) fn error_to_js(global: &JSGlobalObject, error: &Failure) -> JSValue {
 
 /// One pattern of the `glob` option.
 pub(crate) struct GlobPattern {
-    /// It started with `!`, which isn't part of `glob`.
-    is_negative: bool,
     glob: glob::Prepared<Box<[u8]>>,
-    /// For what is [`extract::folded`]. Only of a negative one, where file systems usually ignore case.
-    folded: Option<glob::Prepared<Box<[u8]>>>,
+    effect: Effect,
+}
+
+enum Effect {
+    Includes,
+    /// It started with `!`, which isn't part of `glob`.
+    Excludes {
+        /// For what is [`extract::folded`]. Only where file systems usually ignore case.
+        folded: Option<glob::Prepared<Box<[u8]>>>,
+    },
 }
 
 const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
@@ -2170,29 +2182,38 @@ const USUALLY_IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 impl GlobPattern {
     fn new(pattern: &[u8]) -> GlobPattern {
         let positive = pattern.strip_prefix(b"!");
-        let (is_negative, mut pattern) = (positive.is_some(), positive.unwrap_or(pattern));
+        let mut pattern = positive.unwrap_or(pattern);
         while let Some(rest @ [_, ..]) = pattern.strip_prefix(b"./") {
             pattern = rest;
         }
         GlobPattern {
-            is_negative,
             glob: glob::Prepared::new(pattern.into()),
-            // `[A-Z]` is there to tell case apart.
-            folded: Some(pattern)
-                .filter(|it| USUALLY_IGNORES_CASE && is_negative && !it.is_empty())
-                .filter(|it| !strings::contains_char(it, b'['))
-                .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+            effect: match positive {
+                None => Effect::Includes,
+                Some(_) => Effect::Excludes {
+                    // `[A-Z]` is there to tell case apart.
+                    folded: Some(pattern)
+                        .filter(|it| USUALLY_IGNORES_CASE && !it.is_empty())
+                        .filter(|it| !strings::contains_char(it, b'['))
+                        .map(|it| glob::Prepared::new(extract::folded(it).as_bytes().into())),
+                },
+            },
         }
     }
 
     fn excludes(&self, pathname: &[u8]) -> bool {
-        self.is_negative && !self.glob.pattern().is_empty() && self.glob.r#match(pathname).matches()
+        matches!(self.effect, Effect::Excludes { .. })
+            && !self.glob.pattern().is_empty()
+            && self.glob.r#match(pathname).matches()
     }
 }
 
 fn judge(patterns: &[GlobPattern], pathname: &[u8]) -> extract::Verdict {
     let mut folded = None;
-    let mut folded_patterns = patterns.iter().filter_map(|it| it.folded.as_ref());
+    let mut folded_patterns = patterns.iter().filter_map(|it| match &it.effect {
+        Effect::Includes => None,
+        Effect::Excludes { folded } => folded.as_ref(),
+    });
     if USUALLY_IGNORES_CASE
         && folded_patterns.any(|pattern| {
             let folded = folded.get_or_insert_with(|| extract::folded(pathname));
@@ -2218,7 +2239,7 @@ pub(crate) fn match_glob_patterns(patterns: &[GlobPattern], pathname: &[u8]) -> 
     let mut matches_positive = false;
 
     for pattern in patterns {
-        if pattern.is_negative {
+        if let Effect::Excludes { .. } = pattern.effect {
             // Negative pattern - if it matches, exclude the file
             if pattern.excludes(pathname) {
                 return false;

@@ -23,14 +23,14 @@ use crate::lower::hoist_test_mocks::{MockApi, is_test_module};
 use crate::parse::parse_entry::Options as ParserOptions;
 use crate::renamer;
 use crate::{
-    ARGUMENTS_STR as arguments_str, DeferredArrowArgErrors, DeferredErrors,
+    ARGUMENTS_STR as arguments_str, Consumer, DeferredArrowArgErrors, DeferredErrors,
     DeferredImportNamespace, EXPORTS_STRING_NAME as exports_string_name, ExprBindingTuple,
-    FindLabelSymbolResult, FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit,
-    ImportItemForNamespaceMap, InvalidLoc, JSXImport, JSXTransformType, Jest,
-    LOC_MODULE_SCOPE as loc_module_scope, LocList, MacroState, ParseStatementOptions, ParsedPath,
-    PrependTempRefsOpts, ReactRefresh, Ref, RefMap, RefRefMap, RuntimeImports, StrictModeFeature,
-    StringBoolMap, Substitution, TempRef, ThenCatchChain, TransposeState, UsedAs, WrapMode, fs,
-    is_eval_or_arguments, options, statement_cares_about_scope,
+    FnOnlyDataVisit, FnOrArrowDataParse, FnOrArrowDataVisit, FoundLabel, ImportItemForNamespaceMap,
+    InvalidLoc, JSXImport, JSXTransformType, Jest, LOC_MODULE_SCOPE as loc_module_scope, LocList,
+    MacroState, ParseStatementOptions, ParsedPath, PrependTempRefsOpts, ReactRefresh, Ref, RefMap,
+    RefRefMap, RuntimeImports, StrictModeFeature, StringBoolMap, Substitution, TempRef,
+    ThenCatchChain, TransposeState, UsedAs, WrapMode, fs, is_eval_or_arguments, options,
+    statement_cares_about_scope,
 };
 use bun_ast as js_ast;
 use bun_ast::DeclaredSymbol;
@@ -150,13 +150,19 @@ impl<'a> ImportRecordList<'a> {
     }
 }
 
+/// See [`P::log_position`].
+#[derive(Clone, Copy)]
+pub(crate) struct LogPosition {
+    msgs_len: usize,
+    errors: u32,
+    warnings: u32,
+}
+
 /// See [`P::parser_snapshot`].
 pub(crate) struct ParserSnapshot<'a> {
     lexer: js_lexer::LexerSnapshot<'a>,
     comments_to_preserve_before: Vec<js_ast::G::Comment>,
-    log_msgs_len: usize,
-    log_errors: u32,
-    log_warnings: u32,
+    log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
     has_classic_runtime_warned: bool,
@@ -269,6 +275,8 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     pub(crate) filename_ref: Ref,
     pub(crate) dirname_ref: Ref,
     pub(crate) import_meta_ref: Ref,
+    /// Those that the output format doesn't have, and the property that is read from each, which can be empty.
+    pub(crate) import_metas: Vec<(bun_ast::Loc, &'a [u8])>,
     pub(crate) hmr_api_ref: Ref,
 
     /// Used to track the `feature` function from `import { feature } from "bun:bundle"`.
@@ -369,7 +377,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// for deeply nested `infer X extends` constraints inside template literal types
     /// (found by fuzzing). Kept sorted for binary search; stays empty (no allocation)
     /// until a constraint attempt actually backtracks, which is rare in real code.
-    pub(crate) ts_infer_constraint_backtracks: Vec<u32>,
+    pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
     /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
@@ -379,7 +387,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<u32>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -1390,8 +1398,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 .flags
                 .set(
                     bun_ast::ImportRecordFlags::HANDLES_IMPORT_ERRORS,
-                    (state.is_await_target && self.fn_or_arrow_data_visit.try_body_count != 0)
-                        || state.is_then_catch_target,
+                    match state.consumer {
+                        Consumer::Await => self.fn_or_arrow_data_visit.try_body_count != 0,
+                        Consumer::CatchChain => true,
+                        Consumer::Declaration | Consumer::Other => false,
+                    },
                 );
             self.import_records_for_current_part
                 .push(import_record_index);
@@ -1626,7 +1637,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         .insert(namespace_ref, ImportItemForNamespaceMap::default());
                     self.record_usage(namespace_ref);
 
-                    if !state.is_require_immediately_assigned_to_decl {
+                    if state.consumer != Consumer::Declaration {
                         return self.new_expr(
                             E::Identifier {
                                 ref_: namespace_ref,
@@ -2366,10 +2377,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         parts: &mut ListManaged<'a, js_ast::Part>,
         additional_stmt: Option<Stmt>,
         prefix: &'static [u8],
-        is_internal: bool,
         tag: bun_ast::PartTag,
     ) -> Result<(), crate::Error> {
         let arena = self.arena;
+        let is_internal = tag == bun_ast::PartTag::Runtime;
         let import_record_i =
             self.add_import_record_by_range(ImportKind::Stmt, bun_ast::Range::NONE, import_path);
         {
@@ -4178,7 +4189,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let alias: &'a [u8] = item.alias.slice();
             self.check_for_non_bmp_code_point(item.alias_loc, alias);
 
-            if self.options.features.inject_jest_globals
+            if self.options.features.test_role.injects_globals()
                 && path.text == b"vitest"
                 && let Some(name) = crate::parser::ChaiImports::name(alias)
             {
@@ -4279,7 +4290,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.validate_and_set_import_type(&path, &mut stmt)?;
         }
 
-        if self.options.features.inject_jest_globals && is_test_module(path.text) {
+        if self.options.features.test_role.injects_globals() && is_test_module(path.text) {
             for item in stmt.items.iter() {
                 if let Some(api) = MockApi::from_export_name(item.alias.slice()) {
                     self.imported_mock_apis.insert(item.name.ref_, api);
@@ -4900,7 +4911,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         match &mut binding.data {
             js_ast::b::B::BMissing(_) => {}
             js_ast::b::B::BIdentifier(bind) => {
-                if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export) {
+                if !opts.is_typescript_declare || (opts.scope.is_namespace() && opts.is_export()) {
                     bind.r#ref = self.declare_symbol(
                         kind,
                         binding.loc,
@@ -4961,7 +4972,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let inner_index = self.allocated_names.len();
             debug_assert!(inner_index <= u32::MAX as usize);
             self.allocated_names.push(name);
-            Ref::init(inner_index as u32, self.source.index.0, false)
+            Ref::new(
+                inner_index as u32,
+                self.source.index.0,
+                js_ast::base::RefTag::AllocatedName,
+            )
         }
     }
 
@@ -7795,13 +7810,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         loc: bun_ast::Loc,
         name: &[u8],
-    ) -> FindLabelSymbolResult {
-        let mut res = FindLabelSymbolResult {
-            r#ref: Ref::NONE,
-            is_loop: false,
-            found: false,
-        };
-
+    ) -> Option<FoundLabel> {
         for scope in self.open_scopes() {
             if scope.kind_stops_hoisting() {
                 break;
@@ -7813,12 +7822,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         self.symbols[label_ref.inner_index() as usize].original_name,
                     )
                 {
-                    res.is_loop = scope.label_stmt_is_loop;
+                    let is_loop = scope.label_stmt_is_loop;
                     // Track how many times we've referenced this symbol
                     self.record_usage(label_ref);
-                    res.r#ref = label_ref;
-                    res.found = true;
-                    return res;
+                    return Some(FoundLabel {
+                        r#ref: label_ref,
+                        is_loop,
+                    });
                 }
             }
         }
@@ -7842,7 +7852,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Track how many times we've referenced this symbol
         self.record_usage(r#ref);
 
-        res
+        None
     }
 
     pub(crate) fn extract_decls_for_binding(
@@ -7909,13 +7919,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parser_snapshot(&mut self) -> ParserSnapshot<'a> {
         let comments_to_preserve_before =
             core::mem::take(&mut self.lexer.comments_to_preserve_before);
-        let log = self.log();
+        let log = self.log_position();
         ParserSnapshot {
             lexer: self.lexer.snapshot(),
             comments_to_preserve_before,
-            log_msgs_len: log.msgs.len(),
-            log_errors: log.errors.get(),
-            log_warnings: log.warnings.get(),
+            log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
             has_classic_runtime_warned: self.has_classic_runtime_warned,
@@ -7938,15 +7946,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn log_position(&self) -> LogPosition {
+        let log = self.log();
+        LogPosition {
+            msgs_len: log.msgs.len(),
+            errors: log.errors.get(),
+            warnings: log.warnings.get(),
+        }
+    }
+
+    /// Drop what was logged since [`Self::log_position`].
+    pub(crate) fn restore_log(&self, position: LogPosition) {
+        let log = self.log();
+        log.msgs.truncate(position.msgs_len);
+        log.errors.set(position.errors);
+        log.warnings.set(position.warnings);
+    }
+
     /// Undo every parse-pass mutation made since [`Self::parser_snapshot`].
     pub(crate) fn restore_parser_snapshot(&mut self, snapshot: ParserSnapshot<'a>) {
         self.lexer.restore(&snapshot.lexer);
         self.lexer.comments_to_preserve_before = snapshot.comments_to_preserve_before;
 
-        let log = self.log();
-        log.msgs.truncate(snapshot.log_msgs_len);
-        log.errors.set(snapshot.log_errors);
-        log.warnings.set(snapshot.log_warnings);
+        self.restore_log(snapshot.log);
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;
@@ -9303,6 +9325,7 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             filename_ref: Ref::NONE,
             dirname_ref: Ref::NONE,
             import_meta_ref: Ref::NONE,
+            import_metas: Vec::new(),
             hmr_api_ref: Ref::NONE,
             bundler_feature_flag_ref: Ref::NONE,
             in_branch_condition: false,

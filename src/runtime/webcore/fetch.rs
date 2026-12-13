@@ -41,7 +41,7 @@ pub(crate) use self::fetch_session::FetchSession;
 
 #[path = "fetch/RequestInit.rs"]
 pub(crate) mod request_init;
-use self::request_init::{HeadersInit, InitSources, flag};
+use self::request_init::{HeadersInit, InitSources, Input, flag};
 
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
@@ -130,7 +130,7 @@ pub(crate) fn s3_credentials_from_env(
         env.endpoint.clone(),
         env.bucket.clone(),
         env.session_token.clone(),
-        env.insecure_http,
+        env.scheme,
     )
 }
 
@@ -162,7 +162,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     };
 
     // Set `Content-Type` now. The lazy copy from the body's Blob is lost once the body is consumed.
-    let mut headers = HeadersRef::create_empty();
+    let headers = HeadersRef::create_empty();
     headers.put(
         HTTPHeaderName::ContentType,
         &StringView::borrow_utf8(&mime_type),
@@ -172,9 +172,7 @@ fn data_url_response(url: BunString, global_this: &JSGlobalObject) -> JsResult<J
     let blob = Blob::init(body, global_this);
     // `Blob.type` is lowercase.
     blob.content_type
-        .set(BlobContentType::Owned(std::sync::Arc::from(
-            mime_type.to_ascii_lowercase(),
-        )));
+        .set(BlobContentType::owned(mime_type.to_ascii_lowercase()));
 
     let response = RefPtr::new(Response::init(
         response::Init {
@@ -201,12 +199,14 @@ fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSVa
 
 /// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
 fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
-    if cfg!(windows) || !body.needs_to_read_file() || body.blob().size.get() != blob::MAX_SIZE {
+    let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) else {
+        return false;
+    };
+    if cfg!(windows) || body.blob().size.get() != blob::MAX_SIZE {
         return false;
     }
-    let store = body.store().expect("needs_to_read_file implies store");
     // `stat`, not `open`: opening a FIFO blocks until it has a writer.
-    let stat = match &store.data.as_file().pathlike {
+    let stat = match &file.pathlike {
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
@@ -447,15 +447,15 @@ fn fetch_impl(
         None
     };
 
-    let request_init_object: Option<JSValue> = 'brk: {
-        if request.is_some() {
-            break 'brk None;
+    let input: Option<Input<'_>> = 'brk: {
+        if let Some(request) = request {
+            break 'brk Some(Input::Request(request));
         }
         if url_str_optional.is_some() {
             break 'brk None;
         }
         if first_arg.is_object() {
-            break 'brk Some(first_arg);
+            break 'brk Some(Input::Object(first_arg));
         }
         break 'brk None;
     };
@@ -470,7 +470,7 @@ fn fetch_impl(
             break 'extract_url req.url.get().clone();
         }
 
-        if let Some(request_init) = request_init_object {
+        if let Some(Input::Object(request_init)) = input {
             if let Some(url_) = request_init.fast_get(global_this, jsc::BuiltinName::Url)? {
                 if !url_.is_undefined() {
                     break 'extract_url BunString::from_js(url_, global_this)?;
@@ -524,8 +524,7 @@ fn fetch_impl(
 
     let sources = InitSources {
         init: options_object,
-        request,
-        object: request_init_object,
+        input,
     };
 
     // "method"
@@ -838,15 +837,12 @@ fn fetch_impl(
                     let readable =
                         body_value.to_readable_stream(&global_this.js_thread(context))?;
                     if !readable.is_empty_or_undefined_or_null() {
-                        if let BodyValue::Locked(locked) = body_value {
-                            if locked.readable.has() {
-                                return Ok(Some(HTTPRequestBody::ReadableStream(
-                                    readable_stream::Strong::init(
-                                        locked.readable.get().unwrap(),
-                                        global_this,
-                                    ),
-                                )));
-                            }
+                        if let BodyValue::Locked(locked) = body_value
+                            && let Some(readable) = locked.readable.get()
+                        {
+                            return Ok(Some(HTTPRequestBody::ReadableStream(
+                                readable_stream::Strong::init(readable, global_this),
+                            )));
                         }
                     }
                 }
@@ -862,23 +858,23 @@ fn fetch_impl(
     let headers_value =
         sources.object_member(|object| object.fast_get(global_this, jsc::BuiltinName::Headers))?;
     let mut headers_init = None;
-    let fetch_headers = match &headers_value {
+    let fetch_headers = match headers_value {
         Some(headers) => {
             headers_init = HeadersInit::from_js(global_this, headers)?;
             headers_init.as_ref().map(HeadersInit::get)
         }
-        None => (sources.request).and_then(Request::get_fetch_headers_unless_empty),
+        None => request.and_then(Request::get_fetch_headers_unless_empty),
     };
     let mut headers: Option<Headers> = match fetch_headers {
         Some(fetch_headers) => {
             if url.is_s3() {
                 if let Some(range_) = fetch_headers.fast_get(HTTPHeaderName::Range) {
-                    range = Some(range_.to_owned_slice_z());
+                    range = Some(bun_core::ZBox::from_bytes(range_.slice()));
                 }
             }
 
             if let Some(upgrade_) = fetch_headers.fast_get(HTTPHeaderName::Upgrade) {
-                if http::upgrade_header_is_not_h2(upgrade_.to_utf8().slice()) {
+                if http::upgrade_header_is_not_h2(upgrade_.slice()) {
                     upgraded_connection = true;
                 }
             }
@@ -904,7 +900,12 @@ fn fetch_impl(
     // This is not 100% correct.
     // We don't pass along headers, we ignore method, we ignore status code...
     // But it's better than status quo.
-    if url_type != URLType::Remote {
+    let local_path = match url_type {
+        URLType::File => Some(url.path),
+        URLType::Blob => Some(&url.href[b"blob:".len()..]),
+        URLType::Remote => None,
+    };
+    if let Some(local_path) = local_path {
         // https://url.spec.whatwg.org/#file-host: a file: URL names a local file
         // only when its host is empty or "localhost".
         if url_type == URLType::File
@@ -960,14 +961,7 @@ fn fetch_impl(
             }
         }
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
-        let decoded_len = match PercentEncoding::decode_into(
-            &mut path_buf2[..],
-            match url_type {
-                URLType::File => url.path,
-                URLType::Blob => &url.href[b"blob:".len()..],
-                URLType::Remote => unreachable!(),
-            },
-        ) {
+        let decoded_len = match PercentEncoding::decode_into(&mut path_buf2[..], local_path) {
             Ok(n) => n,
             Err(err) => {
                 return Err(
@@ -1140,19 +1134,16 @@ fn fetch_impl(
             return Ok(rejected_value);
         }
     }
-    if body.needs_to_read_file() {
+    if let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) {
         'prepare_body: {
             let mut open_path_buf = bun_paths::Path::new();
-            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
-                let store = body.store().expect("needs_to_read_file implies store");
-                match &store.data.as_file().pathlike {
-                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
-                    PathOrFileDescriptor::Path(path) => {
-                        let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
-                        // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
-                        bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
-                    }
+            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = match &file.pathlike {
+                PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
+                PathOrFileDescriptor::Path(path) => {
+                    let zpath = path.slice_z(&mut open_path_buf);
+                    let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
+                    // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
+                    bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                 }
             };
 
@@ -1191,12 +1182,12 @@ fn fetch_impl(
                     }
 
                     // if it's < 32 KB, it's not worth it
-                    if stat.st_size < 32 * 1024 {
+                    const MIN_SIZE: blob::SizeType = 32 * 1024;
+                    let Ok(stat_size @ MIN_SIZE..) = blob::SizeType::try_from(stat.st_size) else {
                         break 'use_sendfile;
-                    }
+                    };
 
                     let original_size = body.blob().size.get();
-                    let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
                     let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets
@@ -1467,34 +1458,11 @@ fn fetch_impl(
 
     let promise_val = promise.value();
 
-    // `FetchOptions.{url,proxy}` are `ZigURL<'static>` borrowing the
-    // `url_proxy_buffer: Box<[u8]>` stored alongside them — a self-referential
-    // struct. `Vec::into_boxed_slice` may realloc when `cap > len` (the
-    // proxy-string path above triggers this), so the existing `url`/`proxy`
-    // slices may dangle after the conversion. Convert to `Box<[u8]>` first
-    // (stable heap address), then re-parse the URLs from the boxed buffer.
-    let url_len = url.href.len(); // fat-pointer len read; no deref
-    let url_proxy_boxed: Box<[u8]> = core::mem::take(&mut url_proxy_buffer).into_boxed_slice();
-    // SAFETY: `url_proxy_boxed` is moved into `FetchOptions` alongside the URLs
-    // that borrow it; `FetchTasklet` keeps the buffer alive for as long as the
-    // URLs are read. Erase the borrow to a raw slice so borrowck doesn't tie
-    // `url_static` to the local `url_proxy_boxed` binding.
-    let buf_ptr: *const [u8] = &raw const *url_proxy_boxed;
-    // SAFETY: `buf_ptr` points into `url_proxy_boxed` which the FetchTasklet
-    // keeps alive for the lifetime of the parsed URLs (see comment above).
-    // Explicit `&*` first to satisfy `dangerous_implicit_autorefs` — the
-    // `Index` call would otherwise create an implicit `&` to `*buf_ptr`.
-    let buf: &'static [u8] = unsafe { &*buf_ptr };
-    let url_static: ZigURL<'static> = ZigURL::parse(&buf[..url_len]);
-    let proxy_static: Option<&'static [u8]> = if has_proxy {
-        Some(&buf[url_len..])
-    } else {
-        None
-    };
+    let url_len = url.href.len();
     let mut request_headers = headers.take().unwrap_or_default();
     let fetch_options = FetchOptions {
         method: method.to_ref(&mut request_headers),
-        url: url_static,
+        url_len,
         headers: request_headers,
         body,
         stream_framing,
@@ -1506,16 +1474,17 @@ fn fetch_impl(
         reject_unauthorized,
         redirect_type,
         verbose,
-        proxy: match proxy_static {
-            Some(href) => fetch_tasklet::ProxyPolicy::Explicit {
-                href,
+        proxy: if has_proxy {
+            fetch_tasklet::ProxyPolicy::Explicit {
                 respect_no_proxy: proxy_respects_no_proxy,
-            },
-            None if proxy_direct => fetch_tasklet::ProxyPolicy::Direct,
-            None => fetch_tasklet::ProxyPolicy::Env,
+            }
+        } else if proxy_direct {
+            fetch_tasklet::ProxyPolicy::Direct
+        } else {
+            fetch_tasklet::ProxyPolicy::Env
         },
         proxy_headers: proxy_headers.take(),
-        url_proxy_buffer: url_proxy_boxed,
+        url_proxy_buffer: url_proxy_buffer.into_boxed_slice(),
         signal,
         ssl_config: ssl_config.take(),
         upgraded_connection,

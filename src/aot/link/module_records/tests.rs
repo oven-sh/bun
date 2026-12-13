@@ -50,7 +50,7 @@ fn ask_walks_of(files: &[(String, String)], mocked: &[&str]) -> [Vec<String>; 2]
                 for export in graph
                     .exports(file)
                     .iter()
-                    .filter(|it| it.is_from_star_export)
+                    .filter(|it| it.origin != ExportOrigin::Own)
                 {
                     let comes_from = match export.binding {
                         ExportBinding::Variable(declared) => declared.file,

@@ -262,13 +262,7 @@ struct PackageExtension {
 /// The first value found wins: `YARN_*` variables, then the rc file of the project, of each parent
 /// folder, and of the home folder.
 fn read_yarnrc(log: &bun_ast::Log, manager: &PackageManager) -> Result<YarnRc, Error> {
-    let env = |key: &[u8]| -> Option<&[u8]> {
-        manager
-            .env
-            .as_ref()
-            .and_then(|env| env.get().get(key))
-            .filter(|v| !v.is_empty())
-    };
+    let env = |key: &[u8]| -> Option<&[u8]> { manager.env().get(key).filter(|v| !v.is_empty()) };
     let mut out = YarnRc {
         registry: env(b"YARN_NPM_REGISTRY_SERVER").map(Box::from),
         transparent_workspaces: env(b"YARN_ENABLE_TRANSPARENT_WORKSPACES").and_then(yarn_bool),
@@ -904,7 +898,7 @@ pub(crate) fn migrate_yarn_berry_lockfile(
             // `resolution` always has the real package's name, never an alias.
             let version_str = sbuf!(this).append(version)?;
             let parsed = semver::Version::parse(version_str.sliced(string_bytes!(this)));
-            if !parsed.valid || parsed.wildcard != semver::query::token::Wildcard::None {
+            if !parsed.is_valid() || parsed.wildcard != semver::query::token::Wildcard::None {
                 bail!(
                     log,
                     "yarn.lock entry \"{}\" has an invalid version",
@@ -1803,7 +1797,7 @@ fn extensions_of<'a>(
         return extended;
     };
     let parsed = semver::Version::parse(semver::SlicedString::init(version, version));
-    if !parsed.valid {
+    if !parsed.is_valid() {
         return extended;
     }
     let matches =
@@ -1930,8 +1924,7 @@ fn append_manifest_dependencies(
             }
             append_dependency(this, log, name, spec, behavior)?;
             if let Some(existing) = replaces {
-                let dep = this.buffers.dependencies.pop().expect("just appended");
-                this.buffers.dependencies[existing] = dep;
+                this.buffers.dependencies.swap_remove(existing);
             }
         }
     }
@@ -2200,12 +2193,12 @@ fn edit_package_json(
 
     if let Some(catalogs) = catalogs {
         let default = catalogs.get(b"").filter(|m| m.count() > 0);
-        let mut named: Vec<&[u8]> = catalogs
+        let mut named: Vec<(&[u8], _)> = catalogs
             .iter()
             .filter(|(k, m)| !k.is_empty() && m.count() > 0)
-            .map(|(k, _)| &**k)
+            .map(|(k, m)| (&**k, m))
             .collect();
-        named.shared_sort();
+        named.shared_sort_by_key(|&(group, _)| group);
         let has_key = |json: &Expr, key: &[u8]| {
             json.get(key).is_some()
                 || json
@@ -2229,10 +2222,8 @@ fn edit_package_json(
                 ws_obj.put(&bump, b"catalog", sorted_object(default))?;
             }
             if want_named {
-                let groups = named.into_iter().map(|group| {
-                    let ranges = catalogs.get(group).expect("listed above");
-                    (group, sorted_object(ranges))
-                });
+                let groups =
+                    (named.into_iter()).map(|(group, ranges)| (group, sorted_object(ranges)));
                 ws_obj.put(&bump, b"catalogs", object_expr(groups))?;
             }
             e_object_mut(&mut json).put(&bump, b"workspaces", workspaces)?;

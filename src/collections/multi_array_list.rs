@@ -1,6 +1,5 @@
 //! A struct-of-arrays `MultiArrayList` with the following Bun-specific additions:
 //!
-//! * `reset_to_zeroed` method to zero-initialize memory.
 //! * `memory_cost` method, which returns the memory usage in bytes.
 //!
 //! A MultiArrayList stores a list of a struct type. Instead of storing a
@@ -32,7 +31,6 @@
 //! | [`ColMut::as_mut_slice`]        | `slice::from_raw_parts_mut` |
 //! | [`Columns::scatter`], [`Columns::gather`] | per-field byte copy, `assume_init` |
 //! | [`MultiArrayList::free_allocated_bytes`] | `Allocator::deallocate` |
-//! | [`MultiArrayList::reset_to_zeroed`] | `ptr::write_bytes` |
 //! | [`__mal_split_mut_impl`] macro  | N-way disjoint `from_raw_parts_mut` |
 //!
 //! plus `unsafe impl Send` and the `pub unsafe fn` caller-contract
@@ -239,7 +237,7 @@ const MAX_FIELDS: usize = 32;
 
 // ──────────────────────── const-eval reflection helpers ───────────────────
 
-use crate::const_str_eq;
+use crate::{const_str_eq, index_sort};
 
 // The reflection methods on `TypeId` are compile-time-only functions: they can
 // be called from a `const` item or an inline `const { }` block, not from a
@@ -974,18 +972,27 @@ impl<T, A: Allocator> MultiArrayList<T, A> {
         Ok(result)
     }
 
-    /// Stable insertion sort by field `NAME`.
+    /// Stable sort by field `NAME`.
     pub fn sort_by_column<const NAME: &'static str, F>(
         &mut self,
         cmp: impl Fn(&F, &F) -> Ordering,
     ) {
+        let column = self.items::<NAME, F>();
+        let mut order = index_sort::identity(self.len);
+        // Little more than one pass over what is nearly sorted.
+        index_sort::merge_sort_indices(&mut order, &mut |a, b| {
+            cmp(&column[a as usize], &column[b as usize])
+        });
         let mut columns = self.columns();
-        for i in 1..self.len {
-            let mut j = i;
-            while j > 0 && cmp(&self.items::<NAME, F>()[j], &self.items::<NAME, F>()[j - 1]).is_lt()
-            {
-                columns.swap_rows(j, j - 1);
-                j -= 1;
+        for start in 0..order.len() {
+            let mut place = start;
+            loop {
+                let from = core::mem::replace(&mut order[place], place as u32) as usize;
+                if from == start {
+                    break;
+                }
+                columns.swap_rows(place, from);
+                place = from;
             }
         }
     }
@@ -997,24 +1004,6 @@ impl<T, A: Allocator> MultiArrayList<T, A> {
     /// Returns the amount of memory used by this list, in bytes.
     pub fn memory_cost(&self) -> usize {
         Self::capacity_in_bytes(self.capacity)
-    }
-
-    /// Replaces the elements with `len` zeroed ones.
-    pub fn reset_to_zeroed(&mut self, len: usize) -> Result<(), AllocError>
-    where
-        T: bun_core::Zeroable,
-    {
-        self.ensure_total_capacity(len)?;
-        let n = Self::capacity_in_bytes(self.capacity);
-        if n != 0 {
-            // SAFETY: `bytes` is the start of an allocation of `n` bytes
-            // (`INVARIANT:column_base`, with `capacity > 0` implied by `n > 0`).
-            // Kept as `write_bytes`: `[MaybeUninit<u8>]::fill` is not
-            // memset-specialized.
-            unsafe { ptr::write_bytes(self.bytes.as_ptr(), 0, n) };
-        }
-        self.len = len;
-        Ok(())
     }
 
     /// Free the current backing allocation (if any) and reset `capacity` so a
@@ -1267,5 +1256,39 @@ mod tests {
         list.sort_by_column::<"a", u32>(u32::cmp);
         assert_eq!(list.items::<"a", u32>(), &[0, 1, 2, 3, 4]);
         assert_eq!(list.items::<"c", u64>(), &[0, 10, 20, 30, 40]);
+    }
+
+    #[test]
+    fn sort_is_stable() {
+        for len in [0, 1, 2, 21, 300u32] {
+            let mut list = MultiArrayList::<Foo>::default();
+            let mut expected: Vec<(u32, u64)> =
+                (0..len).map(|i| (i * 7919 % 31, i.into())).collect();
+            for &(a, c) in &expected {
+                list.push(Foo { a, b: a as u8, c }).unwrap();
+            }
+            list.sort_by_column::<"a", u32>(u32::cmp);
+            expected.sort_by_key(|it| it.0);
+            for (i, &(a, c)) in expected.iter().enumerate() {
+                let row = list.get(i);
+                assert_eq!((row.a, row.b, row.c), (a, a as u8, c));
+            }
+        }
+    }
+
+    #[test]
+    fn sort_of_reversed_rows_asks_few_questions() {
+        let mut list = MultiArrayList::<Foo>::default();
+        for a in (0..1000u32).rev() {
+            list.push(Foo { a, b: 0, c: 0 }).unwrap();
+        }
+        let asked = core::cell::Cell::new(0);
+        list.sort_by_column::<"a", u32>(|a, b| {
+            asked.set(asked.get() + 1);
+            a.cmp(b)
+        });
+        assert!(list.items::<"a", u32>().is_sorted());
+        // An insertion sort asks 499,500.
+        assert!(asked.get() < 25_000, "{}", asked.get());
     }
 }

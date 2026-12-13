@@ -1,6 +1,7 @@
 use core::cmp::Ordering;
 
 use bun_collections::index_sort;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{Output, strings};
 use bun_paths::Path;
 use bun_semver::{ExternalString, String as SemverString};
@@ -205,7 +206,7 @@ impl PackageManager {
             if data.integrity.tag.is_supported() {
                 package.meta.integrity = data.integrity;
             }
-            package = self.lockfile.append_package(&package).expect("unreachable");
+            package = self.lockfile.append_package(&package).unwrap_or_oom();
             *package_id = package.meta.id;
         }
 
@@ -613,7 +614,11 @@ impl PackageManager {
         match *item {
             TaskCallbackContext::Dependency(dependency_id)
             | TaskCallbackContext::RootDependency(dependency_id) => {
-                let is_root = matches!(item, TaskCallbackContext::RootDependency(_));
+                let asked_by = if matches!(item, TaskCallbackContext::RootDependency(_)) {
+                    enqueue::AskedBy::RuntimeImport
+                } else {
+                    enqueue::AskedBy::PackageJson
+                };
                 // Cloned out of the buffer, which the enqueue can grow.
                 let dependency = self.lockfile.buffers.dependencies[dependency_id as usize].clone();
                 let resolution = self.lockfile.buffers.resolutions[dependency_id as usize];
@@ -624,15 +629,10 @@ impl PackageManager {
                     &dependency,
                     resolution,
                     install_peer,
-                    if is_root {
-                        PackageManager::assign_root_resolution
-                    } else {
-                        PackageManager::assign_resolution
-                    },
-                    is_root,
+                    asked_by,
                 )?;
                 // An import of the runtime has put itself on the list of the task it waits for.
-                if row != enqueue::Row::Done && !is_root {
+                if row != enqueue::Row::Done && asked_by == enqueue::AskedBy::PackageJson {
                     (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
                         rows: DependencySlice::new(dependency_id, 1),
                         install_peer,

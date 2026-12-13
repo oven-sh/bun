@@ -5,8 +5,8 @@ use core::ptr::NonNull;
 
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::jsc::{
-    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, DOMFormData, JSGlobalObject,
-    JSPromise, JSValue, JsResult, SystemError, URLSearchParams, VirtualMachine,
+    self as jsc, CommonAbortReason, CommonAbortReasonExt as _, JSGlobalObject, JSPromise, JSValue,
+    JsResult, SystemError, VirtualMachine, webcore::URLSearchParams,
 };
 use crate::webcore::{
     self, AnyBlob, Blob, BlobExt as _, ByteStream, DrainResult, FetchHeaders, Lifetime,
@@ -23,6 +23,7 @@ use bun_jsc::StringJsc as _;
 use bun_jsc::SysErrorJsc as _;
 use bun_jsc::bindgen::JsScope;
 use bun_jsc::bun_string_jsc;
+use bun_jsc::webcore_types::BlobInterface;
 
 bun_core::declare_scope!(BodyValue, visible);
 
@@ -90,26 +91,20 @@ impl Body {
             )
             .map_err(|_| core::fmt::Error)?;
 
+        let mut write_size = |size: usize| {
+            formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
+            writer.write_str("\n")?;
+            formatter.write_indent(writer)?;
+            blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(BlobInterface::Blob, size, writer)
+        };
         match self.value_mut() {
+            Value::InternalBlob(b) => write_size(b.slice_const().len())?,
+            Value::WTFStringImpl(s) => write_size(s.utf8_byte_length())?,
             Value::Blob(blob) => {
                 formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
                 writer.write_str("\n")?;
                 formatter.write_indent(writer)?;
                 blob.write_format::<F, W, ENABLE_ANSI_COLORS>(formatter, writer)?;
-            }
-            v @ (Value::InternalBlob(_) | Value::WTFStringImpl(_)) => {
-                // Do not hoist a generic `self.value.size()` call out of this arm:
-                // for `.Blob` it would stat the file, for `.Locked` it would deref the
-                // global. Compute the size from the matched payload directly.
-                let size = match v {
-                    Value::InternalBlob(b) => b.slice_const().len(),
-                    Value::WTFStringImpl(s) => s.utf8_byte_length(),
-                    _ => unreachable!(),
-                };
-                formatter.print_comma::<W, ENABLE_ANSI_COLORS>(writer)?;
-                writer.write_str("\n")?;
-                formatter.write_indent(writer)?;
-                blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(false, size, writer)?;
             }
             Value::Locked(locked) => {
                 if let Some(stream) = locked.readable.get() {
@@ -381,7 +376,7 @@ pub(crate) extern "C" fn Body__finishBlobOfStream(
     // What comes out of the program's own stream has no type unless the program gave it one.
     set_type_of_body_blob(
         &blob,
-        blob::BlobContentType::Owned(content_type.slice().into()),
+        blob::BlobContentType::owned(content_type.slice()),
         facts.contains(BodyFacts::NATIVE_STREAM),
     );
 }
@@ -610,7 +605,7 @@ impl Value {
     /// Fetch's "extract a body": the type goes in the header list unless the list has one.
     pub(crate) fn put_content_type_default(
         &self,
-        headers: &mut FetchHeaders,
+        headers: &FetchHeaders,
         global_this: &JSGlobalObject,
     ) -> JsResult<()> {
         let content_type = self.content_type();
@@ -888,18 +883,16 @@ impl Value {
             }
         }
 
-        if let Some(form_data) = DOMFormData::from_js(&value) {
+        if let Some(form_data) = value.as_class_ref::<crate::webcore::DOMFormData>() {
             return match Blob::from_dom_form_data(global_this, &form_data) {
                 Ok(blob) => Ok(Value::Blob(blob)),
                 Err(err) => Err(err.throw(global_this)),
             };
         }
 
-        if let Some(params) = URLSearchParams::from_js(&value) {
-            return Ok(Value::Blob(Blob::from_url_search_params(
-                global_this,
-                &params,
-            )));
+        if let Some(params) = value.as_class_ref::<URLSearchParams>() {
+            let bytes = params.serialize_to_vec()?;
+            return Ok(Value::Blob(Blob::from_url_encoded_form(global_this, bytes)));
         }
 
         if js_type == jsc::JSType::DOMWrapper {
@@ -1355,11 +1348,15 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
         &self,
         global_this: &JSGlobalObject,
         action: Action,
-        owned_readable: Option<ReadableStream>,
+        content_type: blob::BlobContentType,
     ) -> JsResult<JSValue> {
+        let owned_readable = self.get_body_readable_stream();
         let Value::Locked(locked) = self.get_body_value() else {
             unreachable!("read_locked_body on non-Locked Value");
         };
+        if matches!(action, Action::GetBlob) {
+            locked.set_content_type(content_type);
+        }
         locked.action = action;
         let Some(readable) = owned_readable.or_else(|| locked.readable.get()) else {
             let promise = JSPromise::create(global_this).to_js();
@@ -1466,14 +1463,7 @@ pub(crate) trait BodyMixin: BodyOwnerJs + Sized {
             self.ensure_headers(global_object)?;
         }
         if matches!(self.get_body_value(), Value::Locked(_)) {
-            let readable = self.get_body_readable_stream();
-            let Value::Locked(locked) = self.get_body_value() else {
-                unreachable!()
-            };
-            if matches!(action, Action::GetBlob) {
-                locked.set_content_type(content_type);
-            }
-            return self.read_locked_body(global_object, action, readable);
+            return self.read_locked_body(global_object, action, content_type);
         }
         JSPromise::wrap(global_object, |_| {
             action.convert(self.get_body_value(), content_type, cx)

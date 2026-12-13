@@ -22,7 +22,7 @@ use crate::lockfile_real::package::PackageColumns as _;
 use crate::lockfile_real::{Printer, printer as LockfilePrinter};
 use crate::package_install::Summary as PackageInstallSummary;
 use crate::package_manager::Options::Enable;
-use crate::package_manager::{Options, WorkspaceFilter};
+use crate::package_manager::{Importer, Options, WorkspaceFilter};
 use crate::resolution::Tag as ResolutionTag;
 use crate::resolvers::folder_resolver::FolderResolution;
 use crate::update_transitive::{
@@ -731,11 +731,11 @@ pub fn install_with_manager(
             let (first_index, _, entries) =
                 scripts.get_script_entries(string_bytes, ResolutionTag::Workspace, add_node_gyp);
 
-            // -1: its only scripts are preprepare or postprepare, which do not run for a workspace.
-            if first_index != -1 {
-                for (i, maybe_entry) in entries.into_iter().enumerate() {
+            // None: its only scripts are preprepare or postprepare, which do not run for a workspace.
+            if first_index.is_some() {
+                for (maybe_entry, hook) in entries.into_iter().zip(lockfile_scripts.hooks_mut()) {
                     if let Some(entry) = maybe_entry {
-                        lockfile_scripts.hook_mut(i).push(entry);
+                        hook.push(entry);
                     }
                 }
             }
@@ -1263,17 +1263,15 @@ fn print_summary_tree(
     log_level: Options::LogLevel,
 ) -> crate::Result<()> {
     // `Tree::print` reads `manager.{subcommand, workspace_name_hash, update_target_workspaces, updating_packages}` and writes `manager.{track_installed_bin, kept_patched_text, manifests}`, none overlapping the `Printer`'s `lockfile` / `options` / `update_requests` borrows.
-    let mgr: *mut PackageManager = this;
+    let this = core::ptr::NonNull::from(this);
+    let mgr: *mut PackageManager = this.as_ptr();
     // `mgr` is the sole provenance root from here through the `Tree::print`
     // call; the `Printer` reborrows shared `lockfile` / `options` /
     // `update_requests`, and the `&mut *mgr` passed to `Tree::print` only
     // touches disjoint `PackageManager` fields. Wrapped once as `ParentRef`
     // so the three read-only field reborrows go through safe `Deref`
-    // instead of three per-site raw projections. Safe `From<NonNull>`
-    // construction — `mgr` was just derived from `&mut *this`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(mgr).expect("derived from &mut, non-null"),
-    );
+    // instead of three per-site raw projections.
+    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(this);
     let printer = Printer {
         lockfile: &mgr_ref.lockfile,
         options: &mgr_ref.options,
@@ -1885,7 +1883,7 @@ fn workspaces_reaching_request<'a>(
         }
         let name = names[importer].slice(buf);
         if name.is_empty()
-            || scope.contains_workspace(tag == ResolutionTag::Root, name_hashes[importer], name)
+            || scope.contains_workspace(Importer::new(tag, name_hashes[importer], name))
         {
             continue;
         }
@@ -1893,7 +1891,7 @@ fn workspaces_reaching_request<'a>(
             lockfile,
             all_resolutions,
             &[importer as PackageID],
-            false,
+            reachable::Skip::WorkspaceEdges,
             reachable::Options::all(0),
         );
         if (0..packages.len()).any(|pkg_id| owners.is_set(pkg_id) && reached.is_set(pkg_id)) {
@@ -1933,10 +1931,10 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
             let names = packages.items_name();
             let name_hashes = packages.items_name_hash();
             for (id, resolution) in resolutions.iter().enumerate() {
-                let is_root = resolution.tag == ResolutionTag::Root;
-                if (is_root || resolution.tag == ResolutionTag::Workspace)
+                let tag = resolution.tag;
+                if matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
                     && targets.iter().any(|target| {
-                        target.matches(is_root, name_hashes[id], names[id].slice(buf))
+                        target.matches(Importer::new(tag, name_hashes[id], names[id].slice(buf)))
                     })
                 {
                     workspaces.set(id);

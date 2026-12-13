@@ -1079,7 +1079,7 @@ impl<'a> Visitor<'a> {
                 data: EntryData::Null,
             },
             js_ast::ExprData::EString(str) => {
-                debug_assert!(!str.is_utf16);
+                debug_assert!(!str.is_utf16());
                 Entry {
                     data: EntryData::String(Box::from(str.data.slice())),
                 }
@@ -1579,6 +1579,15 @@ fn module_bufs() -> *mut ModuleBufs {
     })
 }
 
+/// The field of `package.json` whose map is being resolved.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubpathField {
+    /// `"exports"`
+    Exports,
+    /// `"imports"`
+    Imports,
+}
+
 impl<'a> ESModule<'a> {
     pub(crate) fn resolve(
         &mut self,
@@ -1598,7 +1607,7 @@ impl<'a> ESModule<'a> {
             };
         }
 
-        let result = self.resolve_imports_exports(specifier, imports, true, b"/");
+        let result = self.resolve_imports_exports(specifier, imports, SubpathField::Imports, b"/");
 
         match result.status {
             Status::Undefined | Status::Null => Resolution {
@@ -1700,14 +1709,20 @@ impl<'a> ESModule<'a> {
 
             if let Some(main_export) = main_export {
                 if !matches!(main_export.data, EntryData::Null) {
-                    let result = self.resolve_target::<false>(package_url, main_export, b"", false);
+                    let result = self.resolve_target::<false>(
+                        package_url,
+                        main_export,
+                        b"",
+                        SubpathField::Exports,
+                    );
                     if result.status != Status::Null && result.status != Status::Undefined {
                         return result;
                     }
                 }
             }
         } else if matches!(exports.data, EntryData::Map(_)) && exports.keys_start_with_dot() {
-            let result = self.resolve_imports_exports(subpath, exports, false, package_url);
+            let result =
+                self.resolve_imports_exports(subpath, exports, SubpathField::Exports, package_url);
             if result.status != Status::Null && result.status != Status::Undefined {
                 return result;
             }
@@ -1737,7 +1752,7 @@ impl<'a> ESModule<'a> {
         &mut self,
         match_key: &[u8],
         match_obj: &Entry,
-        is_imports: bool,
+        field: SubpathField,
         package_url: &[u8],
     ) -> Resolution {
         if let Some(logs) = self.debug_logs.as_deref_mut() {
@@ -1754,7 +1769,7 @@ impl<'a> ESModule<'a> {
                     log.add_note_fmt(format_args!("Found \"{}\"", bstr::BStr::new(match_key)));
                 }
 
-                return self.resolve_target::<false>(package_url, target, b"", is_imports);
+                return self.resolve_target::<false>(package_url, target, b"", field);
             }
         }
 
@@ -1794,7 +1809,7 @@ impl<'a> ESModule<'a> {
                                 package_url,
                                 target,
                                 subpath,
-                                is_imports,
+                                field,
                             );
                         }
                     }
@@ -1812,7 +1827,7 @@ impl<'a> ESModule<'a> {
                             ));
                         }
                         let mut result =
-                            self.resolve_target::<false>(package_url, target, subpath, is_imports);
+                            self.resolve_target::<false>(package_url, target, subpath, field);
                         if result.status == Status::Exact
                             || result.status == Status::ExactEndsWithStar
                         {
@@ -1850,7 +1865,7 @@ impl<'a> ESModule<'a> {
         package_url: &[u8],
         target: &Entry,
         subpath: &[u8],
-        internal: bool,
+        field: SubpathField,
     ) -> Resolution {
         if !self.stack_check.is_safe_to_recurse() {
             if let Some(logs) = self.debug_logs.as_deref_mut() {
@@ -1957,7 +1972,7 @@ impl<'a> ESModule<'a> {
                         ));
                     }
 
-                    if internal
+                    if field == SubpathField::Imports
                         && !strings::has_prefix(str, b"../")
                         && !strings::has_prefix(str, b"/")
                     {
@@ -2114,7 +2129,7 @@ impl<'a> ESModule<'a> {
                             package_url,
                             &entry.value,
                             subpath,
-                            internal,
+                            field,
                         );
                         if result.status.is_undefined() {
                             continue;
@@ -2159,12 +2174,8 @@ impl<'a> ESModule<'a> {
 
                 for target_value in array.iter() {
                     // Let resolved be the result, continuing the loop on any Invalid Package Target error.
-                    let result = self.resolve_target::<PATTERN>(
-                        package_url,
-                        target_value,
-                        subpath,
-                        internal,
-                    );
+                    let result =
+                        self.resolve_target::<PATTERN>(package_url, target_value, subpath, field);
                     if result.status == Status::InvalidPackageTarget
                         || result.status == Status::Null
                     {

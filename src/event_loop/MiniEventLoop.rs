@@ -26,6 +26,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
+use bun_core::UnwrapOrOom as _;
 use bun_dotenv::{self as dotenv, Loader as DotEnvLoader};
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
@@ -61,6 +62,8 @@ pub struct MiniEventLoop {
     file_polls: OnceCell<Box<FilePollStore>>,
     /// `NonNull` so that [`EventLoopHandle::env`] can hand out a `*mut` with mutable provenance.
     env: Option<NonNull<DotEnvLoader>>,
+    /// `init_global` allocated `env`.
+    owns_env: bool,
     #[cfg(not(windows))]
     has_file_polls_to_free: Cell<bool>,
     #[cfg(not(windows))]
@@ -68,13 +71,15 @@ pub struct MiniEventLoop {
 }
 
 thread_local! {
-    static GLOBAL: Cell<Option<&'static MiniEventLoop>> = const { Cell::new(None) };
+    /// What `init_global` allocated on this thread, until `free_global`.
+    static GLOBAL: Cell<Option<NonNull<MiniEventLoop>>> = const { Cell::new(None) };
 }
 
 /// Returns this thread's loop. `env` only counts for the call that makes it.
 pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEventLoop {
     if let Some(global) = GLOBAL.get() {
-        return global;
+        // SAFETY: only `free_global` frees it, and its caller does not use the loop again.
+        return unsafe { global.as_ref() };
     }
     let mut global = MiniEventLoop::init();
 
@@ -83,15 +88,33 @@ pub fn init_global(env: Option<&'static mut DotEnvLoader>) -> &'static MiniEvent
         .map(NonNull::from)
         .or_else(|| NonNull::new(dotenv::INSTANCE.load(Ordering::Acquire)));
     if global.env.is_none() {
-        // Thread-lifetime singleton.
         global.env = Some(bun_core::heap::into_raw_nn(Box::new(DotEnvLoader::init())));
+        global.owns_env = true;
     }
 
-    let global: &'static MiniEventLoop = Box::leak(Box::new(global));
+    let allocation = bun_core::heap::into_raw_nn(Box::new(global));
+    // SAFETY: as above.
+    let global: &'static MiniEventLoop = unsafe { allocation.as_ref() };
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);
 
-    GLOBAL.set(Some(global));
+    GLOBAL.set(Some(allocation));
     global
+}
+
+/// Frees what `init_global` created on this thread: the loop it returned, and the thread's uSockets loop. For a thread
+/// that ends before the process does. Nothing else frees them then, and nothing refers to them anymore.
+///
+/// # Safety
+/// Whatever was registered on the loop is closed, and neither the loop nor its uSockets loop is used afterwards.
+pub unsafe fn free_global() {
+    let Some(global) = GLOBAL.take() else {
+        return;
+    };
+    // SAFETY: the caller's contract. `init_global` allocated `global`.
+    unsafe {
+        bun_uws::free_thread_loop();
+        bun_core::heap::destroy(global.as_ptr());
+    }
 }
 
 impl MiniEventLoop {
@@ -143,6 +166,7 @@ impl MiniEventLoop {
             #[cfg(not(windows))]
             file_polls: OnceCell::new(),
             env: None,
+            owns_env: false,
             #[cfg(not(windows))]
             has_file_polls_to_free: Cell::new(false),
             #[cfg(not(windows))]
@@ -156,9 +180,9 @@ impl MiniEventLoop {
         let concurrent = self.inbox.tasks.pop_batch();
         tasks
             .ensure_unused_capacity(concurrent.len())
-            .expect("unreachable");
+            .unwrap_or_oom();
         for task in concurrent {
-            tasks.write_item(task).expect("unreachable");
+            tasks.write_item(task).unwrap_or_oom();
         }
         tasks.readable_length()
     }
@@ -295,5 +319,9 @@ impl Drop for MiniEventLoop {
     fn drop(&mut self) {
         // `tasks.deinit()` is implicit via Queue's Drop.
         debug_assert!(self.inbox.tasks.is_empty());
+        if let Some(env) = self.env.take().filter(|_| self.owns_env) {
+            // SAFETY: `init_global` allocated it, and only this loop hands it out.
+            unsafe { bun_core::heap::destroy(env.as_ptr()) };
+        }
     }
 }

@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
+use super::connection::Role;
 use bun_collections::HashMap;
 use bun_http_types::h2::flow_control::{RecvWindow, SendWindow};
 use bun_http_types::h2::frame::ErrorCode;
@@ -69,11 +70,18 @@ impl PendingFrame {
     }
 }
 
+/// The endpoint whose id space the stream is in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OpenedBy {
+    Peer,
+    /// A client's request or a server's push.
+    Us,
+}
+
 /// Both halves of a stream. Fields are cells, because JS run by a callback or a write can reach the same stream again.
 pub(crate) struct Stream {
     pub id: u32,
-    /// We opened it: a client's request or a server's push.
-    pub is_local: bool,
+    pub opened_by: OpenedBy,
     /// Only the table changes it, because it counts the open streams.
     state: Cell<State>,
     /// An RST_STREAM closed the stream. `Peer` once the peer has sent one, even after ours.
@@ -121,14 +129,14 @@ pub(crate) struct Stream {
 impl Stream {
     pub(crate) fn new(
         id: u32,
-        is_local: bool,
+        opened_by: OpenedBy,
         state: State,
         initial_send: u32,
         initial_recv: u32,
     ) -> Self {
         Stream {
             id,
-            is_local,
+            opened_by,
             state: Cell::new(state),
             reset: Cell::new(None),
             js_context: JsCell::new(StrongOptional::empty()),
@@ -202,12 +210,12 @@ impl Stream {
     }
 
     /// The stream error that answers an inbound DATA frame, if the stream has to refuse it.
-    pub(crate) fn data_refusal(&self, is_server: bool) -> Option<ErrorCode> {
+    pub(crate) fn data_refusal(&self, role: Role) -> Option<ErrorCode> {
         if !self.inbound_state().can_receive() {
             return Some(ErrorCode::STREAM_CLOSED);
         }
         // RFC 9113 §8.1: a response starts with HEADERS. nghttp2 ends the session here, fetch() resets the stream.
-        if !is_server && !self.recv_final_headers.get() {
+        if role == Role::Client && !self.recv_final_headers.get() {
             return Some(ErrorCode::PROTOCOL_ERROR);
         }
         None
@@ -297,10 +305,9 @@ impl StreamTable {
     }
 
     fn open_count(&self, stream: &Stream) -> &Cell<u32> {
-        if stream.is_local {
-            &self.open_local
-        } else {
-            &self.open_peer
+        match stream.opened_by {
+            OpenedBy::Us => &self.open_local,
+            OpenedBy::Peer => &self.open_peer,
         }
     }
 

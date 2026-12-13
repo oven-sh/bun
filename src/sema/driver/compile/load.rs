@@ -146,7 +146,7 @@ pub fn load_program<'s>(
         EntryPoints::WrittenAndFound(_, find) => {
             let found = find(code);
             let sure = found.named_by.iter();
-            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out));
+            let sure = sure.filter(|(_, load)| !load.is_some_and(|load| load.may_be_left_out()));
             let sure: FxHashSet<&[u8]> = sure.map(|(path, _)| &path[..]).collect();
             let named: FxHashSet<&[u8]> = found.named_by.iter().map(|it| &it.0[..]).collect();
             let mut paths = found_entry_paths.lock();
@@ -296,8 +296,8 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
 fn free_unread_leaves(files: &Files<'_>, host: &dyn CodeHost) {
     let is_unread = |&file: &FileId| {
         let module = files.module(file);
-        let is_source = matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx);
-        module.is_leaf && is_source && !files.is_compiled(file)
+        let is_source = matches!(module.facts.kind, FileKind::Code(_));
+        module.is_leaf() && is_source && !files.is_compiled(file)
     };
     let file_ids: Vec<FileId> = (0..files.modules.len())
         .map(|index| FileId(index as u32))
@@ -604,7 +604,7 @@ fn find_project_of_first_entry_point(
     else {
         return nearest;
     };
-    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.is_case_sensitive());
+    let is_entry_point = |path: &Vec<u8>| is_same_path(path, entry_path, host.case_sensitivity());
     let referenced = config::load_referenced_projects_for_build(host, &nearest);
     let mut referenced = referenced.into_iter();
     referenced

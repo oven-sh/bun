@@ -1,8 +1,8 @@
 use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
     Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
-    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, Span, Stmt, StmtId, StmtKind, Storage,
-    VarDeclId, has_body, is_nested_namespace,
+    PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId,
+    StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;
@@ -11,7 +11,7 @@ use std::ops::Range;
 impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn has_typescript_semantics(&self) -> bool {
-        !self.is_js
+        !self.is_js()
     }
 
     fn runtime_key(&self, key: PropKey, name_pos: u32) -> PropKey {
@@ -25,12 +25,12 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_property_key(&self, p: PropId) -> PropKey {
         self.runtime_key(self[p].key, self[p].pos)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_member_key(&self, m: MemberId) -> PropKey {
         self.runtime_key(self[m].key, self[m].name_pos)
     }
@@ -189,11 +189,14 @@ impl<S: Storage> FileIn<S> {
             && statements.all(|statement| self.is_erased_statement(statement))
     }
 
-    pub fn declares_beside_code(&self) -> bool {
-        self.has_typescript_semantics()
-            && self
-                .ids(self.body)
-                .any(|statement| self.is_erased_statement(statement))
+    pub fn script_content(&self) -> ScriptContent {
+        if self.has_typescript_semantics()
+            && (self.ids(self.body)).any(|statement| self.is_erased_statement(statement))
+        {
+            ScriptContent::CodeAndDeclarations
+        } else {
+            ScriptContent::Code
+        }
     }
 
     /// `IsExternalModule`, asked for a `declare module "m"` or a `declare global` at the top of the file. A script for its
@@ -203,15 +206,34 @@ impl<S: Storage> FileIn<S> {
     }
 
     pub fn declares_as_script(&self, name: ModuleName) -> bool {
-        self.is_script_for_project && matches!(name, ModuleName::String(_))
+        self.script_for_project.is_some() && matches!(name, ModuleName::String(_))
+    }
+
+    #[inline]
+    pub fn is_strict(&self) -> bool {
+        self.strictness != Strictness::Sloppy
     }
 
     pub fn set_strict_by_syntax(&mut self) {
-        self.is_strict = true;
-        self.is_strict_by_syntax = true;
+        self.strictness = Strictness::BySyntax;
         for function in self.fns.iter_mut() {
-            function.is_strict = true;
-            function.is_strict_by_syntax = true;
+            function.strictness = Strictness::BySyntax;
+        }
+    }
+}
+
+impl Strictness {
+    fn in_module(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::ByModuleFormat,
+            Strictness::BySyntax => Strictness::BySyntax,
+        }
+    }
+
+    fn as_written(self) -> Strictness {
+        match self {
+            Strictness::Sloppy | Strictness::ByModuleFormat => Strictness::Sloppy,
+            Strictness::BySyntax => Strictness::BySyntax,
         }
     }
 }
@@ -221,26 +243,28 @@ impl File<'_> {
     pub fn makes_sloppy_functions(&self) -> bool {
         self.known_evaluations
             .iter()
-            .any(|it| it.is_in_global_scope)
+            .any(|it| it.is_in_global_scope())
     }
 
     pub fn set_strict(&mut self) {
-        self.is_strict = true;
+        self.strictness = self.strictness.in_module();
         let evaluations = &self.known_evaluations[..];
         let is_made_by_function = |start: u32| {
             let count = evaluations.partition_point(|it| it.start <= start);
             let evaluation = evaluations[..count].last();
-            evaluation.is_some_and(|it| it.is_in_global_scope && start < it.end)
+            evaluation.is_some_and(|it| it.is_in_global_scope() && start < it.end)
         };
         for function in self.fns.iter_mut() {
-            function.is_strict |= !is_made_by_function(function.start);
+            if !is_made_by_function(function.start) {
+                function.strictness = function.strictness.in_module();
+            }
         }
     }
 
     pub fn reset_strict(&mut self) {
-        self.is_strict = self.is_strict_by_syntax;
+        self.strictness = self.strictness.as_written();
         for function in self.fns.iter_mut() {
-            function.is_strict = function.is_strict_by_syntax;
+            function.strictness = function.strictness.as_written();
         }
     }
 }

@@ -231,15 +231,13 @@ pub mod debug {
         fn lookup_module_dl(&mut self, address: usize) -> Result<&mut Module, Error> {
             let m =
                 bun_sys::elf::find_loaded_module(address).ok_or(crate::Error::MissingDebugInfo)?;
-            if !self.address_map.contains_key(&m.base_address) {
-                let obj_di = Box::new(Module {
+            Ok(self.address_map.entry(m.base_address).or_insert_with(|| {
+                Box::new(Module {
                     base_address: m.base_address,
                     // SAFETY: an object with a frame on the stack is loaded.
                     name: unsafe { m.name() }.into(),
-                });
-                self.address_map.insert(m.base_address, obj_di);
-            }
-            Ok(self.address_map.get_mut(&m.base_address).unwrap())
+                })
+            }))
         }
 
         #[cfg(target_vendor = "apple")]
@@ -252,15 +250,13 @@ pub mod debug {
                 return Err(crate::Error::MissingDebugInfo);
             }
             let base_address = info.dli_fbase as usize;
-            if !self.address_map.contains_key(&base_address) {
+            Ok(self.address_map.entry(base_address).or_insert_with(|| {
                 let name = match info.dli_fname {
                     None => Box::default(),
                     Some(name) => name.to_cstr().to_bytes().to_vec().into_boxed_slice(),
                 };
-                self.address_map
-                    .insert(base_address, Box::new(Module { base_address, name }));
-            }
-            Ok(self.address_map.get_mut(&base_address).unwrap())
+                Box::new(Module { base_address, name })
+            }))
         }
     }
 
@@ -1224,7 +1220,7 @@ mod draft {
 
                     bun_removable_features::removable_body!(HotReload, Abort, {
                         IS_RELOADING_PROCESS.store(true, Ordering::Relaxed);
-                        bun_core::reload_process(false, true);
+                        bun_core::reload_process(false, bun_core::OnReloadFailure::Return);
                     });
                 }
             }

@@ -1,10 +1,8 @@
 // One parser reads BUN_OPTIONS and --compile-exec-argv, and compile-trim-bun-options.test.ts takes every form of every option through it.
 // Here is what the build alone does: it reads --compile-exec-argv, keeps what each option needs, and refuses what no executable can do.
-import { afterAll, describe, expect, test } from "bun:test";
-import { tempDirWithBunTypes as tempDir } from "harness";
-import { realpathSync } from "node:fs";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { unsupported } from "../aot/harness/compiler";
+import { inFolderOfItsOwn } from "../aot/harness/shared-builds";
 import { canTrim } from "./compile-trim-features";
 import {
   built,
@@ -51,37 +49,38 @@ test("every part of Bun that an option is declared to need has an option here", 
   expect(Object.keys(optionThatNeeds)).toEqual([...declared].sort());
 });
 
-(!canTrim || unsupported ? describe.skip : describe.concurrent)("--compile-exec-argv with --trim", () => {
-  const dir = tempDir("compile-trim-exec-argv", {});
-  afterAll(() => dir[Symbol.dispose]());
-  const root = realpathSync(String(dir));
-  let folders = 0;
+// One after the other: each case has two executables, and the disk of a machine may have room for few.
+(!canTrim || unsupported ? describe.skip : describe)("--compile-exec-argv with --trim", () => {
+  const inRoot = <T>(work: (root: string) => Promise<T>) => inFolderOfItsOwn("compile-trim-exec-argv", work);
 
-  async function builtWith(side: Side, form: string, program?: string) {
-    const folder = laidOut(join(root, String(folders++)), side);
+  async function builtWith(root: string, side: Side, form: string, program?: string) {
+    const folder = laidOut(root, side);
     return { folder, build: await built(folder, side, form ? ["--compile-exec-argv=" + form] : [], program) };
   }
-  const builtBothWaysWith = (form: string, program?: string) =>
-    Promise.all([builtWith("whole", form, program), builtWith("trimmed", form, program)]);
+  const builtBothWaysWith = (root: string, form: string, program?: string) =>
+    Promise.all([builtWith(root, "whole", form, program), builtWith(root, "trimmed", form, program)]);
 
-  async function worksLikeInTheUntrimmedExecutable(name: string, form: string, program?: string) {
-    const [whole, trimmed] = await builtBothWaysWith(form, program);
-    expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
-    const ran = await started(whole.folder, name);
-    expect(ran.stderr).not.toMatch(wasLeftOut);
-    expect(await started(trimmed.folder, name)).toEqual(ran);
-    return ran;
-  }
+  const worksLikeInTheUntrimmedExecutable = (name: string, form: string, program?: string) =>
+    inRoot(async root => {
+      const [whole, trimmed] = await builtBothWaysWith(root, form, program);
+      expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
+      const [ran, ranTrimmed] = await Promise.all([started(whole.folder, name), started(trimmed.folder, name)]);
+      expect(ran.stderr).not.toMatch(wasLeftOut);
+      expect(ranTrimmed).toEqual(ran);
+      return ran;
+    });
 
   test("the options that change nothing in what a program prints work together", async () => {
-    const plain = await builtWith("whole", "");
-    expect(plain.build).toMatchObject({ exitCode: 0 });
     const quiet: (readonly [string, string])[] = [];
-    await Promise.all(
-      formsOf(obeyed).map(async ([name, form]) => {
-        if (Bun.deepEquals(await started(plain.folder, name, form), hello)) quiet.push([name, form]);
-      }),
-    );
+    await inRoot(async root => {
+      const plain = await builtWith(root, "whole", "");
+      expect(plain.build).toMatchObject({ exitCode: 0 });
+      await Promise.all(
+        formsOf(obeyed).map(async ([name, form]) => {
+          if (Bun.deepEquals(await started(plain.folder, name, form), hello)) quiet.push([name, form]);
+        }),
+      );
+    });
     expect(quiet.length).toBeGreaterThan(80);
     // An option is written once in a list, and so is one of several that exclude each other: the second goes into the second list.
     const lists: string[][] = [];
@@ -131,38 +130,39 @@ test("every part of Bun that an option is declared to need has an option here", 
 
   test.each(firstOfEachName(formsByAllowing))(
     "%s works where compile.trim.allow lists that feature: %s, %s",
-    async (name, form, allow) => {
-      const whole = await builtWith("whole", form);
-      expect(whole.build).toMatchObject({ exitCode: 0 });
-      const folder = laidOut(join(root, String(folders++)), "trimmed");
-      await builtAllowing(folder, allow, [form]);
-      expect(await started(folder, name)).toEqual(await started(whole.folder, name));
-    },
+    (name, form, allow) =>
+      inRoot(async root => {
+        const whole = await builtWith(root, "whole", form);
+        expect(whole.build).toMatchObject({ exitCode: 0 });
+        const folder = laidOut(root, "trimmed");
+        await builtAllowing(folder, allow, [form]);
+        expect(await started(folder, name)).toEqual(await started(whole.folder, name));
+      }),
   );
 
-  test.each(formsOf(nameTheExecutable))(
-    "%s prints what the build of that executable printed: %s",
-    async (name, form) => {
-      const [whole, trimmed] = await builtBothWaysWith(form);
+  test.each(formsOf(nameTheExecutable))("%s prints what the build of that executable printed: %s", (name, form) =>
+    inRoot(async root => {
+      const [whole, trimmed] = await builtBothWaysWith(root, form);
       expect([whole.build, trimmed.build]).toMatchObject([{ exitCode: 0 }, { exitCode: 0 }]);
       expect([await started(whole.folder, name), await started(trimmed.folder, name)]).toEqual([
         printsTheIdOf(whole.build),
         printsTheIdOf(trimmed.build),
       ]);
-    },
+    }),
   );
 
   test.each(firstOfEachName([ignoredWithAWarning, loadCode].flatMap(formsOf)))(
     "%s fails the build, with and without --trim, because the executable only runs code that was compiled into it: %s",
-    async (name, form) => {
-      const [whole, trimmed] = await builtBothWaysWith(form);
-      const failure = {
-        stderr: expect.stringContaining(
-          `error: --aot does not support ${longNames[name] ?? name} in --compile-exec-argv because the executable only runs code that was compiled into it`,
-        ),
-        exitCode: 1,
-      };
-      expect([whole.build, trimmed.build]).toMatchObject([failure, failure]);
-    },
+    (name, form) =>
+      inRoot(async root => {
+        const [whole, trimmed] = await builtBothWaysWith(root, form);
+        const failure = {
+          stderr: expect.stringContaining(
+            `error: --aot does not support ${longNames[name] ?? name} in --compile-exec-argv because the executable only runs code that was compiled into it`,
+          ),
+          exitCode: 1,
+        };
+        expect([whole.build, trimmed.build]).toMatchObject([failure, failure]);
+      }),
   );
 });

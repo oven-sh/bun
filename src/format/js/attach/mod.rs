@@ -60,15 +60,31 @@ pub(crate) enum Owner<'a> {
     CastParens(Expr<'a>, u32),
 }
 
+/// What a `prettier-ignore` comment does to its owner.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IgnoreEffect {
+    None,
+    IgnoresOwner,
+    /// Prettier's `comment.unignore`: it doesn't apply to its owner.
+    Unignored,
+}
+
+impl IgnoreEffect {
+    fn of(is_unignored: bool, is_ignore_comment: bool) -> IgnoreEffect {
+        match (is_unignored, is_ignore_comment) {
+            (true, _) => IgnoreEffect::Unignored,
+            (false, true) => IgnoreEffect::IgnoresOwner,
+            (false, false) => IgnoreEffect::None,
+        }
+    }
+}
+
 #[derive(Copy, Clone, Debug)]
 pub(crate) struct Attachment<'a> {
     pub(crate) owner: Owner<'a>,
     pub(crate) placement: Placement,
     pub(crate) marker: Marker,
-    /// Prettier's `comment.unignore`: a `prettier-ignore` comment that doesn't apply to its owner.
-    pub(crate) is_unignored: bool,
-    /// A `prettier-ignore` comment that applies to its owner.
-    pub(crate) ignores_owner: bool,
+    pub(crate) ignore: IgnoreEffect,
 }
 
 impl<'a> Attachment<'a> {
@@ -77,8 +93,7 @@ impl<'a> Attachment<'a> {
             owner,
             placement,
             marker: Marker::None,
-            is_unignored: false,
-            ignores_owner: false,
+            ignore: IgnoreEffect::None,
         }
     }
 
@@ -314,10 +329,10 @@ pub(crate) fn attach<'a>(
             && comment.has_newline_before()
             && let Some(following_node) = nodes[id].following_node
         {
-            let ignores_owner = comment.is_ignore_comment(options.flavor);
-            attached.has_ignore_comments |= ignores_owner;
+            let is_ignore_comment = comment.is_ignore_comment(options.flavor);
+            attached.has_ignore_comments |= is_ignore_comment;
             attached.attachments[id] = Attachment {
-                ignores_owner,
+                ignore: IgnoreEffect::of(false, is_ignore_comment),
                 ..Attachment::leading(following_node)
             };
             continue;
@@ -340,9 +355,8 @@ pub(crate) fn attach<'a>(
             false => rules::handle_comment(&cx, &context, &mut ignored_node),
         }
         .or_else(|| attach_by_text_position(context.text_position, &context.nodes, program));
-        attached.attachments[id].is_unignored = ignored_node.is_some();
-        attached.attachments[id].ignores_owner =
-            context.is_ignore_comment && ignored_node.is_none();
+        attached.attachments[id].ignore =
+            IgnoreEffect::of(ignored_node.is_some(), context.is_ignore_comment);
         attached.ignored_nodes.extend(ignored_node);
         let Some(attachment) = attachment else {
             let starts_new_run = (ties.last())
@@ -373,11 +387,10 @@ pub(crate) fn attach<'a>(
         }
         // `interface A {⏎ // prettier-ignore ⏎}`: for oxfmt a comment in an empty node ignores nothing.
         let is_unignored = ignored_node.is_some()
-            || attachment.is_unignored
+            || attachment.ignore == IgnoreEffect::Unignored
             || (options.flavor.is_oxfmt() && attachment.placement == Placement::Dangling);
         attached.attachments[id] = Attachment {
-            is_unignored,
-            ignores_owner: context.is_ignore_comment && !is_unignored,
+            ignore: IgnoreEffect::of(is_unignored, context.is_ignore_comment),
             ..attachment
         };
     }
@@ -385,7 +398,7 @@ pub(crate) fn attach<'a>(
     if options.flavor.is_oxfmt() && attached.has_ignore_comments {
         for (id, comment) in file.comments_by_id().enumerate() {
             let attachment = &mut attached.attachments[id];
-            if attachment.ignores_owner
+            if attachment.ignore == IgnoreEffect::IgnoresOwner
                 && attachment.placement == Placement::Trailing
                 && !trailing_ignore_comment_counts_for_oxfmt(
                     &cx,
@@ -394,8 +407,7 @@ pub(crate) fn attach<'a>(
                     text_positions.of(file, &nodes, id),
                 )
             {
-                attachment.ignores_owner = false;
-                attachment.is_unignored = true;
+                attachment.ignore = IgnoreEffect::Unignored;
             }
         }
     }

@@ -338,6 +338,7 @@ impl<'a> Transpiler<'a> {
         let env_loader = self.env_mut();
         let mut mode = match build_mode {
             Some(DotEnvFileSuffix::Development) => ForceNodeEnv::Development,
+            Some(DotEnvFileSuffix::Test) => self.options.env.node_env,
             _ if env_loader.is_production() => ForceNodeEnv::Production,
             _ => ForceNodeEnv::Unspecified,
         };
@@ -362,7 +363,7 @@ impl<'a> Transpiler<'a> {
         self.options
             .load_defines(self.resolver.log, self.arena, Some(env_loader))?;
 
-        if build_mode == Some(DotEnvFileSuffix::Development) {
+        if build_mode.is_some() && mode == ForceNodeEnv::Development {
             // The compiler and the type checker only take the conditions that were asked for.
             (self.options.custom_conditions).push(Box::from(&b"development"[..]));
         }

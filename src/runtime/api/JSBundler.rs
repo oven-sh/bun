@@ -1180,9 +1180,6 @@ pub(crate) mod js_bundler {
                         bun_core::copy_lowercase(&slice.slice()[0..len], &mut str_lower[0..len]);
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
-                        if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
-                        }
                     } else {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "Invalid jsx.runtime: '{}'. Must be one of: 'classic', 'automatic', 'react', 'react-jsx', or 'react-jsxdev'",

@@ -24,6 +24,7 @@ test.each(["browser", "bun"] as const)("Bun.build reactFastRefresh works with ta
   const buildEnabled = await Bun.build({
     entrypoints: [join(dir, "component.tsx")],
     reactFastRefresh: true,
+    development: true,
     target,
     external: ["react"],
   });

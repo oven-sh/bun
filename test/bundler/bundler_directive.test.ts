@@ -427,6 +427,7 @@ describe("bundler", () => {
       `,
     },
     reactFastRefresh: true,
+    development: true,
     external: ["react", "react-refresh/runtime"],
     onAfterBundle(api) {
       const out = api.readFile("/out.js");

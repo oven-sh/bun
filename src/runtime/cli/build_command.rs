@@ -554,6 +554,10 @@ impl BuildCommand {
         this_transpiler.options.env.node_env = ctx.bundler_options.node_env;
         this_transpiler.configure_defines()?;
         this_transpiler.configure_from_tsconfig();
+        if this_transpiler.options.react_fast_refresh && this_transpiler.options.production {
+            Output::err_generic("--react-fast-refresh requires --development", ());
+            Global::exit(1);
+        }
 
         // After configure_defines(): downloading the target reads proxy/TLS settings from the loaded env.
         this_transpiler.options.compile_target_builtins = if ctx.bundler_options.compile
@@ -640,7 +644,7 @@ impl BuildCommand {
         let opt_output_format = this_transpiler.options.output_format;
         let opt_source_map = this_transpiler.options.source_map;
         let opt_transform_only = this_transpiler.options.transform_only;
-        let builds_for_production = this_transpiler.builds_for_production();
+        let builds_for_production = this_transpiler.env().is_production();
         let env_ptr = this_transpiler.env;
 
         let _watcher;

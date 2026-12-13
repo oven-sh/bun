@@ -3872,7 +3872,7 @@ declare module "bun" {
      *
      * This adds the necessary code transformations for React Fast Refresh (hot module
      * replacement for React components), but does not emit hot-module code itself.
-     * Use it with `development: true`.
+     * Requires `development: true`.
      *
      * @default false
      */

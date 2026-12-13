@@ -177,12 +177,22 @@ test("Bun.build inlines the env values from when it was called", async () => {
   expect(exitCode).toBe(0);
 });
 
+const cli = ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*"];
+const cliDefine = (value: string) => `--define=process.env.NODE_ENV="${value}"`;
+const apiDefine = (value: string) => `"define": { "process.env.NODE_ENV": "'${value}'" }`;
 test.concurrent.each([
-  ["production", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*", "--development"], "development jsxDEV"],
-  ["development", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*", "--production"], "production jsx"],
-  ["", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*"], "production jsx"],
-  ["development", ["build", "entry.tsx", "--outdir=out", "--env=PUBLIC_*"], "production jsx"],
-  ["test", ["build", "entry.tsx", "--outdir=out", "--env=inline"], "production jsx"],
+  ["production", [...cli, "--development"], "development jsxDEV"],
+  ["development", [...cli, "--production"], "production jsx"],
+  ["", cli, "production jsx"],
+  ["development", cli, "production jsx"],
+  ["test", [...cli, "--env=inline"], "production jsx"],
+  ["", [...cli, cliDefine("development")], "development jsxDEV"],
+  ["", [...cli, cliDefine("test")], "test jsx test test production"],
+  ["", [...cli, cliDefine("test"), "--development"], "test jsxDEV test test development"],
+  ["", [...cli, cliDefine("staging")], "staging jsx production production production"],
+  ["", ["api.ts", `{ ${apiDefine("test")} }`], "test jsx test test production"],
+  ["", ["api.ts", `{ ${apiDefine("test")}, "development": true }`], "test jsxDEV test test development"],
+  ["", ["api.ts", `{ ${apiDefine("staging")} }`], "staging jsx production production production"],
   ["production", ["api.ts", `{ "development": true }`], "development jsxDEV"],
   ["development", ["api.ts", `{ "development": false }`], "production jsx"],
   ["", ["api.ts", "{}"], "production jsx"],
@@ -190,6 +200,7 @@ test.concurrent.each([
   ["test", ["api.ts", "{}"], "production jsx"],
   ["", ["api.ts", `{ "jsx": { "development": true } }`], "production jsx"],
   ["", ["api.ts", `{ "jsx": { "development": false }, "development": true }`], "development jsx"],
+  ["", ["api.ts", `{ "jsx": { "runtime": "react-jsx" }, "development": true }`], "development jsxDEV"],
 ])("NODE_ENV=%s bun %j builds for %s", async (ambient, args, expected) => {
   using dir = tempDir("bun-build-mode", {
     "entry.tsx": `import condition from "conditional";
@@ -197,6 +208,7 @@ console.log(process.env.NODE_ENV, <a />, process.env.BUN_ENV, process.env.PUBLIC
     "api.ts": `await Bun.build({ entrypoints: ["entry.tsx"], outdir: "out", env: "PUBLIC_*", ...JSON.parse(process.argv[2]) });`,
     ".env.development": "PUBLIC_MODE=development\n",
     ".env.production": "PUBLIC_MODE=production\n",
+    ".env.test": "PUBLIC_MODE=test\n",
     "node_modules/conditional/package.json": `{ "exports": { "development": "./development.js", "default": "./production.js" } }`,
     "node_modules/conditional/development.js": `export default "development";`,
     "node_modules/conditional/production.js": `export default "production";`,
@@ -215,9 +227,23 @@ console.log(process.env.NODE_ENV, <a />, process.env.BUN_ENV, process.env.PUBLIC
 
   await using run = Bun.spawn({ cmd: [bunExe(), "out/entry.js"], env, cwd: String(dir), stderr: "inherit" });
   const [stdout, exitCode] = await Promise.all([run.stdout.text(), run.exited]);
-  const mode = expected.split(" ")[0];
-  expect(stdout.trim()).toBe(`${expected} ${mode} ${mode} ${mode}`);
+  const [mode, runtime, ...others] = expected.split(" ");
+  expect(stdout.trim().split(" ")).toEqual([mode, runtime, ...(others.length ? others : [mode, mode, mode])]);
   expect(exitCode).toBe(0);
+});
+
+test.concurrent.each([
+  [["build", "entry.tsx", "--react-fast-refresh"], "error: --react-fast-refresh requires --development"],
+  [["api.ts"], "error: reactFastRefresh requires development: true"],
+])("bun %j is refused", async (args, expected) => {
+  using dir = tempDir("bun-build-fast-refresh", {
+    "entry.tsx": `export default () => 1;`,
+    "api.ts": `await Bun.build({ entrypoints: ["entry.tsx"], reactFastRefresh: true });`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), ...args], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(expected);
+  expect(exitCode).toBe(1);
 });
 
 test.concurrent.each([

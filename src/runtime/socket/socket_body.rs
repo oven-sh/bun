@@ -19,7 +19,7 @@ use bun_ptr::{AsCtxPtr as _, RefPtr};
 // `const SSL: bool` generic param in `NewSocket<SSL>` below, making rustc
 // resolve `<SSL>` as a type arg (E0747). Use the qualified path instead.
 use bun_boringssl_sys::SSL_CTX;
-use bun_core::{self, fmt as bun_fmt};
+use bun_core::{self, LosslessFrom, fmt as bun_fmt};
 use bun_jsc::SysErrorJsc;
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsRef, JsResult, SystemError};
 // `bun_jsc::VirtualMachine` is the *module* (alias of `virtual_machine`); name the
@@ -918,7 +918,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         let global = cx.global();
 
         // `initialDelay` is documented in milliseconds; TCP_KEEPIDLE is seconds.
-        let initial_delay_ms = u32::try_from(global.validate_integer_range(
+        let initial_delay_ms = global.validate_integer_range(
             initial_delay.to_js(),
             0i32,
             bun_sql_jsc::jsc::IntegerRange {
@@ -926,9 +926,8 @@ impl<const SSL: bool> NewSocket<SSL> {
                 field_name: b"initialDelay",
                 ..Default::default()
             },
-        )?)
-        .unwrap();
-        let initial_delay = initial_delay_ms / 1000;
+        )?;
+        let initial_delay = initial_delay_ms.unsigned_abs() / 1000;
         log!("setKeepAlive({}, {})", enable, initial_delay);
 
         Ok(self.socket.get().set_keep_alive(enable, initial_delay))
@@ -2394,13 +2393,11 @@ impl<const SSL: bool> NewSocket<SSL> {
         if self.socket.get().is_detached() {
             return Ok(());
         }
-        let t = seconds.to_js().coerce::<i32>(global)?;
-        if t < 0 {
+        let Ok(seconds) = c_uint::try_from(seconds.to_js().coerce::<i32>(global)?) else {
             return Err(global.throw(format_args!("Timeout must be a positive integer")));
-        }
-        log!("timeout({})", t);
+        };
+        log!("timeout({})", seconds);
 
-        let seconds = c_uint::try_from(t).expect("int cast");
         self.timeout_seconds.set(seconds);
         self.socket.get().set_timeout(seconds);
 
@@ -2535,7 +2532,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return -1;
         }
         let res = self.socket.get().raw_writev(iov);
-        self.count_written(usize::try_from(res.max(0)).expect("int cast"));
+        self.count_written(usize::lossless_from(res.max(0).unsigned_abs()));
         res
     }
 
@@ -2570,7 +2567,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         };
         log!("write({}) = {}", buffer.len(), res);
         match fatal_errno {
-            0 => Ok(usize::try_from(res.max(0)).expect("int cast")),
+            0 => Ok(usize::lossless_from(res.max(0).unsigned_abs())),
             errno => Err(errno),
         }
     }
@@ -2672,9 +2669,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             }
             WriteResult::Success { wrote, total } => (wrote, total),
         };
-        if usize::try_from(wrote.max(0)).expect("int cast") == total
-            && !self.holds_unsent_tls_records()
-        {
+        if wrote.max(0).unsigned_abs() == total && !self.holds_unsent_tls_records() {
             return Ok(JSValue::TRUE);
         }
         if self.socket.get().is_detached() {
@@ -2829,7 +2824,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 return WriteResult::Fail;
             }
             let i = offset_value.to_int64();
-            if i < 0 {
+            let Ok(offset) = usize::try_from(i) else {
                 let _ = global.throw_range_error(
                     i,
                     jsc::RangeErrorOptions {
@@ -2840,8 +2835,8 @@ impl<const SSL: bool> NewSocket<SSL> {
                     },
                 );
                 return WriteResult::Fail;
-            }
-            usize::try_from(i).expect("int cast")
+            };
+            offset
         };
 
         let byte_length: usize = 'brk: {
@@ -2855,7 +2850,7 @@ impl<const SSL: bool> NewSocket<SSL> {
 
             let l = length_value.to_int64();
 
-            if l < 0 {
+            let Ok(length) = usize::try_from(l) else {
                 let _ = global.throw_range_error(
                     l,
                     jsc::RangeErrorOptions {
@@ -2866,8 +2861,8 @@ impl<const SSL: bool> NewSocket<SSL> {
                     },
                 );
                 return WriteResult::Fail;
-            }
-            usize::try_from(l).expect("int cast")
+            };
+            length
         };
 
         let mut bytes = buffer.slice();
@@ -3105,7 +3100,7 @@ impl<const SSL: bool> NewSocket<SSL> {
                 JSValue::js_number(-1.0)
             }
             WriteResult::Success { wrote, total } => {
-                if wrote >= 0 && usize::try_from(wrote).expect("int cast") == total {
+                if usize::try_from(wrote) == Ok(total) {
                     if total > 0 && self.holds_unsent_tls_records() {
                         self.update_flags(|f| f.insert(Flags::QUEUED_TAIL));
                     }

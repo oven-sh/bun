@@ -86,11 +86,7 @@ impl Options {
             if !(p.is_number() && p.as_number().is_finite()) {
                 return Err(Self::throw_bad_port(global, p));
             }
-            let port32 = p.to_int32();
-            if port32 < 0 || port32 > i32::from(u16::MAX) {
-                return Err(Self::throw_bad_port(global, p));
-            }
-            u16::try_from(port32).expect("int cast")
+            u16::try_from(p.to_int32()).map_err(|_| Self::throw_bad_port(global, p))?
         } else {
             0
         };
@@ -176,14 +172,7 @@ impl SocketAddress {
 
         let url = bun_jsc::url::Parsed::from_string(&url_str)?;
         let host = url.host().to_utf8();
-        let port_: u16 = {
-            let port32 = url.port();
-            if port32 > u32::from(u16::MAX) {
-                0
-            } else {
-                u16::try_from(port32).expect("int cast")
-            }
-        };
+        let port_ = u16::try_from(url.port()).unwrap_or(0);
 
         // NOTE: parsed host cannot be used as presentation string. e.g.
         // - "[::1]" -> "::1"
@@ -315,18 +304,12 @@ impl SocketAddress {
     /// ## Errors
     /// - If `addr` is not 4 or 16 bytes long.
     pub(crate) fn init(addr: &[u8], port_: u16) -> Result<SocketAddress, AddressError> {
-        match addr.len() {
-            4 => Ok(Self::init_ipv4(
-                <[u8; 4]>::try_from(&addr[..4]).unwrap(),
-                port_,
-            )),
-            16 => Ok(Self::init_ipv6(
-                <[u8; 16]>::try_from(&addr[..16]).unwrap(),
-                port_,
-                0,
-                0,
-            )),
-            _ => Err(AddressError::InvalidLength),
+        if let Some(&v4) = addr.as_array() {
+            Ok(Self::init_ipv4(v4, port_))
+        } else if let Some(&v6) = addr.as_array() {
+            Ok(Self::init_ipv6(v6, port_, 0, 0))
+        } else {
+            Err(AddressError::InvalidLength)
         }
     }
 
@@ -744,9 +727,7 @@ impl sockaddr {
             if sin6_addr[11] != 255 {
                 return None;
             }
-            return Some(u32::from_ne_bytes(
-                <[u8; 4]>::try_from(&sin6_addr[12..16]).unwrap(),
-            ));
+            return Some(u32::from_ne_bytes(bun_core::bytes_at(sin6_addr, 12)));
         }
         None
     }

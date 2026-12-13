@@ -2,6 +2,7 @@ use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_collections::VecExt;
+use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
 use bun_jsc::{self as jsc, JSValue, JsCell, JsCellRefExt as _};
@@ -310,8 +311,7 @@ impl readable_stream::SourceContext for ByteStream {
         // #define LIBUS_RECV_BUFFER_LENGTH 524288
         // For HTTPS, the size is probably quite a bit lower like 64 KB due to TLS transmission.
         // We add 1 extra page size so that if there's a little bit of excess buffered data, we avoid extra allocations.
-        let page_size: blob::SizeType =
-            blob::SizeType::try_from(bun_sys::page_size()).expect("int cast");
+        let page_size = blob::SizeType::lossless_from(bun_sys::page_size());
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 

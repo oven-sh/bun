@@ -1188,12 +1188,12 @@ fn fetch_impl(
                     }
 
                     // if it's < 32 KB, it's not worth it
-                    if stat.st_size < 32 * 1024 {
+                    const MIN_SIZE: blob::SizeType = 32 * 1024;
+                    let Ok(stat_size @ MIN_SIZE..) = blob::SizeType::try_from(stat.st_size) else {
                         break 'use_sendfile;
-                    }
+                    };
 
                     let original_size = body.blob().size.get();
-                    let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
                     let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets

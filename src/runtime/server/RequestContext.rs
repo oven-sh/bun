@@ -1757,8 +1757,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                 RangeRequest::Result::None => {}
                 RangeRequest::Result::Satisfiable { start, end } => {
                     let mut sendfile = self.sendfile.get();
-                    sendfile.offset = BlobSizeType::try_from(start).unwrap();
-                    sendfile.remain = BlobSizeType::try_from(end - start + 1).unwrap();
+                    sendfile.offset = start;
+                    sendfile.remain = end - start + 1;
                     sendfile.total = stat_size;
                     self.sendfile.set(sendfile);
                     self.flags.set_needs_content_range(true);
@@ -4117,7 +4117,7 @@ impl BodyFile {
             opened,
             file_type,
             regular_size: bun_sys::S::ISREG(mode)
-                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
+                .then(|| BlobSizeType::try_from(stat.st_size).unwrap_or(0)),
         })
     }
 }

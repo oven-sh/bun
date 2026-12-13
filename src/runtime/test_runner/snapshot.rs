@@ -782,9 +782,7 @@ impl Snapshots {
                     if !strings::eql(&ils.value, last_value) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(uncommitted_segment_end).unwrap(),
-                            },
+                            bun_ast::usize2loc(uncommitted_segment_end),
                             format_args!(
                                 "Failed to update inline snapshot: Multiple inline snapshots on the same line must all have the same value:\n{}",
                                 DiffFormatter::from_strings(&ils.value, last_value, false),
@@ -807,9 +805,7 @@ impl Snapshots {
                     bun_core::scoped_log!(inline_snapshot, "-> Could not find byte");
                     log.add_error_fmt(
                         &source,
-                        bun_ast::Loc {
-                            start: i32::try_from(uncommitted_segment_end).unwrap(),
-                        },
+                        bun_ast::usize2loc(uncommitted_segment_end),
                         format_args!(
                             "Failed to update inline snapshot: Ln {}, Col {} not found",
                             ils.line, ils.col
@@ -832,9 +828,7 @@ impl Snapshots {
                     if !strings::starts_with(&file_text[next_start..], fn_name) {
                         log.add_error_fmt(
                             &source,
-                            bun_ast::Loc {
-                                start: i32::try_from(next_start).unwrap(),
-                            },
+                            bun_ast::usize2loc(next_start),
                             format_args!(
                                 "Failed to update inline snapshot: Could not find '{}' here",
                                 bstr::BStr::new(fn_name)

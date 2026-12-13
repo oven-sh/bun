@@ -2,6 +2,8 @@
 //!
 //! `HashObject.rs` exposes `hash(seed: u64, input: &[u8]) -> u64`.
 
+use bun_pod::bytes_at;
+
 pub struct RapidHash;
 
 impl RapidHash {
@@ -89,12 +91,12 @@ impl RapidHash {
 
     #[inline(always)]
     fn r64(p: &[u8]) -> u64 {
-        u64::from_le_bytes(p[0..8].try_into().expect("infallible: size matches"))
+        u64::from_le_bytes(bytes_at(p, 0))
     }
 
     #[inline(always)]
     fn r32(p: &[u8]) -> u64 {
-        u32::from_le_bytes(p[0..4].try_into().expect("infallible: size matches")) as u64
+        u32::from_le_bytes(bytes_at(p, 0)) as u64
     }
 }
 

@@ -257,20 +257,15 @@ mod advanced {
         data: &[u8],
         global: &JSGlobalObject,
     ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
-        if data.len() < HEADER_LENGTH {
+        let Some(&[message_type_raw, message_len @ ..]) = data.first_chunk::<HEADER_LENGTH>()
+        else {
             log!(
                 "Not enough bytes to decode IPC message header, have {} bytes",
                 data.len()
             );
             return Err(IPCDecodeError::NotEnoughBytes);
-        }
-
-        let message_type_raw: u8 = data[0];
-        let message_len = u32::from_le_bytes(
-            data[1..1 + size_of::<u32>()]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        };
+        let message_len = u32::from_le_bytes(message_len);
 
         log!(
             "Received IPC message type {} ({}) len {}",

@@ -252,6 +252,35 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     [four(2), { dep: 1, lib: 1 }],
   ],
   [
+    "an older thread waits for a cycle that has started a thread",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        new Thread(() => (require("./b.cjs"), signal("b")));
+        until("asks");
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
+  ],
+  [
+    "an older thread waits for a cycle that a started thread has added to",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("q"), signal("asks"), require("./q.cjs").p.a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `new Thread(() => (require("./p.cjs"), signal("q"))); until("asks"); exports.isDone = true;`,
+      "p.cjs": `require("./q.cjs"); exports.a = require("./a.cjs");`,
+      "q.cjs": `exports.p = require("./p.cjs");`,
+    },
+    true,
+  ],
+  [
     "threads get a large cycle of modules when all of it has run",
     {
       "main.mjs": `
@@ -480,9 +509,13 @@ test.concurrent.each(cases)("%s", async (name, _, expected) => {
   expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
 });
 
-test.concurrent("a thread waits for the rest of a cycle that is running on its own carrier", async () => {
+test.concurrent.each([
+  "a thread waits for the rest of a cycle",
+  "an older thread waits for a cycle that has started a thread",
+  "an older thread waits for a cycle that a started thread has added to",
+])("on one carrier, %s", async name => {
   await using proc = Bun.spawn({
-    cmd: [executable, "a thread waits for the rest of a cycle"],
+    cmd: [executable, name],
     env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
     stderr: "pipe",
   });

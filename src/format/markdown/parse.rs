@@ -4,7 +4,7 @@
 //! ends in mdast: micromark and mdast-util-from-markdown have their own rules for line breaks and whitespace at the
 //! ends of containers.
 
-use super::ast::{Align, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
+use super::ast::{Align, Checkbox, Kind, NONE, Node, NodeId, ReferenceType, Str, Tree};
 use super::spans::{self, push_without_nul};
 use super::strings::{normalize_identifier, push_lowercase, unescape};
 use bun_md::root::{Options, Strikethrough, render_with_extensions};
@@ -2119,11 +2119,10 @@ impl RendererImpl for Builder<'_> {
             tag::CHECK => {
                 let item = self.parent();
                 if let Some(item) = self.tree.get_mut(item) {
-                    item.checked = if matches!(content.get(1), Some(b'x' | b'X')) {
-                        2
-                    } else {
-                        1
-                    };
+                    item.checkbox = Some(match content.get(1) {
+                        Some(b'x' | b'X') => Checkbox::Checked,
+                        _ => Checkbox::Unchecked,
+                    });
                 }
                 self.starts_with_check = true;
                 return Ok(());

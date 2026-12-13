@@ -517,6 +517,40 @@ console.log(new Square(2).area() * unit, new Cross(2).name, new Cross(2).area() 
     errors: [],
     stdout: "4 cross 20\n",
   },
+  // The type that `new F(..)` constructs resolves other calls, between the failure of the call and the end of its resolution.
+  "a `new` on a function that no candidate accepts, in a file whose import lacks its extension": {
+    files: {
+      ...underNode16,
+      "main.ts": `import { unit } from "./unit";
+export const v = {
+  c: new F({
+    get self() { return v.c; },
+    // @ts-expect-error
+    bad: "x",
+  }) satisfies object,
+};
+function F<T extends { self: object | number; bad: number }>(this: T extends { bad: number } ? A : B, x: T) {}
+interface Base<X> { b: X }
+interface B { bb: number }
+interface A extends Base<typeof w3> { aa: number }
+function g<X>(x: X) { return { v: x }; }
+const w3 = g(1);
+console.log("built", unit, typeof v.c);
+`,
+      "tsconfig.json": JSON.stringify({
+        compilerOptions: {
+          strict: false,
+          module: "node16",
+          target: "esnext",
+          moduleResolution: "node16",
+          noEmit: true,
+        },
+        files: ["main.ts"],
+      }),
+    },
+    errors: [],
+    stdout: "built 1 object\n",
+  },
 };
 
 // The plainest folder there is: a package.json and one file. What Bun itself provides is no error there.

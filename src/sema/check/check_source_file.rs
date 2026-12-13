@@ -697,10 +697,31 @@ impl<'s> Checker<'_, 's> {
         if p != hir[func].this_param {
             // `checkExpressionCached(initializer)`: a loop that's being analyzed is hidden from it.
             let check = |c: &mut Self| {
-                let (exits, _) =
+                // Only the type of a default depends on which request computes it.
+                let is_typed_by_default =
+                    node.ty.is_none() && node.default.is_some() && has_body && name != Atom::NONE;
+                let type_of_property =
+                    if is_typed_by_default && node.flags.contains(Flags::PARAMETER_PROPERTY) {
+                        c.type_of_property_of_parameter(file, p)
+                    } else {
+                        None
+                    };
+                let (exits, type_of_name) =
                     c.check_name_and_initializer(file, node.pat, node.default, !has_body);
-                if !exits {
-                    c.check_parameter_initializer(file, p);
+                if !exits && node.default.is_some() {
+                    let type_of_name = if type_of_property.is_some() {
+                        type_of_property
+                    } else if is_typed_by_default
+                        && matches!(c.bound(file).fns[func.idx()].owner, FnOwner::Expr(_))
+                        && !c.is_parameter_of_context_sensitive_signature(file, p)
+                    {
+                        // `precheck_signature` made the request of `checkVariableLikeDeclaration`.
+                        let at_precheck = &c.p.unassigned_types_of_names;
+                        (at_precheck.get(&c.task, &(file, node.pat))).or(type_of_name)
+                    } else {
+                        type_of_name
+                    };
+                    c.check_parameter_initializer(file, p, type_of_name);
                 }
                 exits
             };
@@ -751,6 +772,20 @@ impl<'s> Checker<'_, 's> {
         if node.flags.contains(Flags::REST) && !is_pattern {
             self.check_rest_parameter_type(file, func, p);
         }
+    }
+
+    /// `getTypeOfSymbol(getSymbolOfDeclaration(node))` of `checkVariableLikeDeclaration` for the parameter property `p`:
+    /// `bindParameter` declares the property after the parameter, so the symbol of the node is the property.
+    #[cold]
+    #[inline(never)]
+    fn type_of_property_of_parameter(&mut self, file: FileId, p: ParamId) -> Option<TypeId> {
+        let property = (self.bound(file)).symbol_of_declaration(Decl::ParameterProperty(p));
+        if property.is_none() {
+            return None;
+        }
+        let cuts = self.cuts_of_requested_type();
+        let ty = self.type_of_symbol(self.files().sym(file, property));
+        (cuts == self.cuts_of_requested_type()).then_some(ty)
     }
 
     /// True if `assignParameterType` adds `undefined` for the `?` of `func`'s parameter `p`. It
@@ -891,9 +926,9 @@ impl<'s> Checker<'_, 's> {
         match hir[pat].kind {
             PatKind::Missing => {}
             PatKind::Ident(name) => {
-                let cuts = self.interruptions();
+                let cuts = self.cuts_of_requested_type();
                 let ty = self.type_of_pat(file, pat);
-                let is_complete = cuts == self.interruptions();
+                let is_complete = cuts == self.cuts_of_requested_type();
                 self.report_on_circular_pat(file, pat);
                 self.check_collisions_for_declaration_name(file, pat, name);
                 return is_complete.then_some(ty);
@@ -1280,16 +1315,21 @@ impl<'s> Checker<'_, 's> {
             }
             // `checkVariableLikeDeclaration`: `getTypeOfSymbol` comes before
             // `checkExpressionCached(initializer)`, unless the name is computed.
+            let mut type_of_name = None;
             if member.kind == MemberKind::Property
                 && !matches!(member.key, PropKey::Computed(_))
                 && !is_resolved_by_check_source_element(hir, member.ty)
                 && self.bound(file).member_symbol[m.idx()].is_some()
             {
                 let symbol = self.symbol_of_member(file, m);
-                self.type_of_symbol(symbol);
+                let is_compared = member.init.is_some() && member.ty.is_none();
+                let cuts = is_compared.then(|| self.cuts_of_requested_type());
+                let ty = self.type_of_symbol(symbol);
+                let is_complete = |cuts| cuts == self.cuts_of_requested_type();
+                type_of_name = cuts.and_then(|cuts| is_complete(cuts).then_some(ty));
             }
             self.check_expression(file, member.init);
-            self.check_property_initializer(file, m);
+            self.check_property_initializer(file, m, type_of_name);
             if member.kind == MemberKind::Property {
                 self.check_variable_like_declaration(file, Decl::Member(m));
             }

@@ -206,17 +206,18 @@ impl Terms {
 
     #[inline(never)]
     pub(super) fn all(&mut self, parts: &[Term]) -> Term {
-        self.joined(Op::And, parts, false)
+        self.joined(Op::And, parts)
     }
 
     #[inline(never)]
     pub(super) fn any(&mut self, parts: &[Term]) -> Term {
-        self.joined(Op::Or, parts, true)
+        self.joined(Op::Or, parts)
     }
 
-    /// `decides`: the part that decides about the whole.
     #[optimize(size)]
-    fn joined(&mut self, op: Op, parts: &[Term], decides: bool) -> Term {
+    fn joined(&mut self, op: Op, parts: &[Term]) -> Term {
+        // The part that decides about the whole.
+        let decides = op == Op::Or;
         let mut all: Vec<Term> = Vec::new();
         for &part in parts {
             match self.as_boolean(part) {

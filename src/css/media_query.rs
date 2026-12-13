@@ -23,10 +23,6 @@ type CSSInteger = i32;
 
 /// Any type that can appear as a node in a query-condition tree.
 pub trait QueryCondition<'bump>: Sized + ToCss {
-    /// Leaf payload: `QueryFeature<_>` for media/container, `Property` for
-    /// `StyleQuery`.
-    type Feature;
-
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self>;
     /// `parse_feature` with `ParserOptions` threaded — needed for the
     /// `env()` arm of `MediaFeatureValue::parse_unknown`. Default impl
@@ -75,41 +71,6 @@ pub trait QueryCondition<'bump>: Sized + ToCss {
 
     /// Makes a `<general-enclosed>` condition from its source text. `None`: no such variant.
     const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = None;
-
-    // ─── variant-walk accessors (drive `condition_to_css`) ───
-    fn as_feature(&self) -> Option<&Self::Feature>;
-    fn as_not(&self) -> Option<&Self>;
-    fn as_operation(&self) -> Option<(Operator, &[Self])>;
-
-    /// Serialize the leaf feature. Not defaulted: `Property::to_css` takes an
-    /// extra `important` flag, and `QueryFeature::to_css` is inherent
-    /// (not the `ToCss` trait), so callers must spell the dispatch.
-    fn feature_to_css(f: &Self::Feature, dest: &mut Printer) -> core::result::Result<(), PrintErr>;
-
-    /// Serialize a variant that isn't `Feature`/`Not`/`Operation`
-    /// (e.g. `ContainerCondition::Style`). Implementors with no extra
-    /// variants leave the default.
-    fn extra_to_css(&self, _dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        unreachable!("QueryCondition: no extra variants")
-    }
-
-    /// Provided: shared `ToCss` body for the `Feature`/`Not`/`Operation`
-    /// lattice (+ `extra_to_css` fallback). Mirrors the three hand-rolled
-    /// `match`es this replaced.
-    fn condition_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        if let Some(f) = self.as_feature() {
-            return Self::feature_to_css(f, dest);
-        }
-        if let Some(c) = self.as_not() {
-            dest.write_str("not ")?;
-            let needs = c.needs_parens(None, &dest.targets);
-            return to_css_with_parens_if_needed(c, dest, needs);
-        }
-        if let Some((op, conds)) = self.as_operation() {
-            return operation_to_css(op, conds, dest);
-        }
-        self.extra_to_css(dest)
-    }
 }
 
 /// `to_css` protocol used by the generic query-condition serializers.
@@ -727,8 +688,17 @@ fn to_css_with_parens_if_needed<T: ToCss + ?Sized>(
     Ok(())
 }
 
+pub(crate) fn negation_to_css<'bump, C: QueryCondition<'bump>>(
+    condition: &C,
+    dest: &mut Printer,
+) -> core::result::Result<(), PrintErr> {
+    dest.write_str("not ")?;
+    let needs_parens = condition.needs_parens(None, &dest.targets);
+    to_css_with_parens_if_needed(condition, dest, needs_parens)
+}
+
 /// Serialize `a OP b OP c ...` with per-child parens.
-fn operation_to_css<'bump, C: QueryCondition<'bump>>(
+pub(crate) fn operation_to_css<'bump, C: QueryCondition<'bump>>(
     operator: Operator,
     conditions: &[C],
     dest: &mut Printer,
@@ -753,48 +723,20 @@ fn operation_to_css<'bump, C: QueryCondition<'bump>>(
 
 impl ToCss for MediaCondition<'_> {
     fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        self.condition_to_css(dest)
+        match self {
+            Self::Feature(feature) => feature.to_css(dest),
+            Self::Not(condition) => negation_to_css(&**condition, dest),
+            Self::Operation {
+                operator,
+                conditions,
+            } => operation_to_css(*operator, conditions, dest),
+            Self::Unknown(raw) => dest.write_bytes(raw),
+        }
     }
 }
 
 impl<'bump> QueryCondition<'bump> for MediaCondition<'bump> {
-    type Feature = MediaFeature<'bump>;
-
-    fn as_feature(&self) -> Option<&MediaFeature<'bump>> {
-        if let Self::Feature(f) = self {
-            Some(&**f)
-        } else {
-            None
-        }
-    }
-    fn as_not(&self) -> Option<&Self> {
-        if let Self::Not(c) = self {
-            Some(c)
-        } else {
-            None
-        }
-    }
-    fn as_operation(&self) -> Option<(Operator, &[Self])> {
-        if let Self::Operation {
-            operator,
-            conditions,
-        } = self
-        {
-            Some((*operator, conditions))
-        } else {
-            None
-        }
-    }
-    fn feature_to_css(f: &MediaFeature, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        f.to_css(dest)
-    }
     const GENERAL_ENCLOSED: Option<fn(&'bump [u8]) -> Self> = Some(MediaCondition::Unknown);
-    fn extra_to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        let Self::Unknown(raw) = self else {
-            unreachable!()
-        };
-        dest.write_bytes(raw)
-    }
 
     fn parse_feature(input: &mut Parser<'_, 'bump>) -> Result<'bump, Self> {
         let feature = MediaFeature::parse(input)?;

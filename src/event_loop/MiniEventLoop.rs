@@ -25,6 +25,7 @@ use core::ptr::NonNull;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use bun_collections::linear_fifo::{DynamicBuffer, LinearFifo};
+use bun_core::UnwrapOrOom as _;
 #[cfg(not(windows))]
 use bun_io::file_poll::Store as FilePollStore;
 use bun_ptr::Unique;
@@ -141,9 +142,9 @@ impl MiniEventLoop {
         let concurrent = self.inbox.tasks.pop_batch();
         tasks
             .ensure_unused_capacity(concurrent.len())
-            .expect("unreachable");
+            .unwrap_or_oom();
         for task in concurrent {
-            tasks.write_item(task).expect("unreachable");
+            tasks.write_item(task).unwrap_or_oom();
         }
         tasks.readable_length()
     }

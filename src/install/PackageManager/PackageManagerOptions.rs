@@ -830,11 +830,6 @@ impl Options {
                 self.enable.set(Enable::MANIFEST_CACHE, false);
             }
 
-            if config.force.unwrap_or(false) {
-                self.enable.set(Enable::MANIFEST_CACHE_CONTROL, false);
-                self.enable.set(Enable::FORCE_INSTALL, true);
-            }
-
             if config.save_yarn_lockfile.unwrap_or(false) {
                 self.do_.set(Do::SAVE_YARN_LOCK, true);
             }

@@ -2694,9 +2694,9 @@ impl<H: core::hash::Hasher> Hasher for H {
 
 // ─── plain-old-data casts ─────────────────────────────────────────────────────
 pub use bun_pod::{
-    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_of, bytes_of_mut, cast_slice, cast_slice_mut,
-    impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix, slice_as_bytes,
-    slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
 };
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
@@ -2937,6 +2937,23 @@ macro_rules! impl_integer {
     )* };
 }
 impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
 
 /// Primitive integers transcodable as native-endian raw bytes.
 ///

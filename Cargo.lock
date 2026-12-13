@@ -740,6 +740,7 @@ name = "bun_hash"
 version = "0.0.0"
 dependencies = [
  "bun_highway",
+ "bun_pod",
  "rustc-hash",
 ]
 
@@ -1228,6 +1229,7 @@ name = "bun_lint_eslint"
 version = "0.0.0"
 dependencies = [
  "bstr",
+ "bun_collections",
  "bun_core",
  "bun_glob",
  "bun_hash",

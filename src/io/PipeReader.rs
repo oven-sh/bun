@@ -22,7 +22,7 @@ use crate::pipes::{FileType, PipeHandle};
 use crate::source::{Pipe, ReadSource};
 use crate::{EventLoopHandle, IoEvent, Owner};
 #[cfg(unix)]
-use crate::{FilePoll, FilePollFlag, PipeReadScratchGuard};
+use crate::{FilePoll, PipeReadScratchGuard, PollKind};
 #[cfg(windows)]
 use bun_ptr::OptionCellExt as _;
 use bun_ptr::{CellExt as _, RefPtr};
@@ -489,7 +489,7 @@ impl PosixBufferedReader {
                 .with_poll(FilePoll::enable_keeping_process_alive);
         }
 
-        match self.handle.register(FilePollFlag::Readable) {
+        match self.handle.register(PollKind::Readable) {
             sys::Result::Err(err) => ReadResult::Err(err),
             sys::Result::Ok(()) => ReadResult::Pending,
         }

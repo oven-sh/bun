@@ -1,5 +1,8 @@
 use bun_core::strings;
 use bun_lint::prelude::*;
+use rustc_hash::FxHashMap;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 /// Disallow assignments where both sides are exactly the same.
 pub struct NoSelfAssign {
@@ -50,6 +53,21 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
                 if value.kind() == PropKind::Spread {
                     start = i + 1;
                 }
+            }
+            if values.len() - start > utils::LINEAR_SEARCH_MAX {
+                let mut by_name: FxHashMap<Cow<'a, [u8]>, SmallVec<[Prop<'a>; 1]>> = FxHashMap::default();
+                for value in values.iter().skip(start) {
+                    if let Some(name) = ast_utils::get_static_property_name(value) {
+                        by_name.entry(name).or_default().push(value);
+                    }
+                }
+                for target in targets {
+                    let values = ast_utils::get_static_property_name(target).and_then(|it| by_name.get(&it));
+                    for &value in values.into_iter().flatten() {
+                        each_self_assigned_property(target, value, props, report);
+                    }
+                }
+                return;
             }
             for target in targets {
                 for value in values.iter().skip(start) {

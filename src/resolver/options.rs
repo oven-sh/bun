@@ -229,7 +229,6 @@ pub struct BundleOptions {
     pub compile: bool,
     pub supports_multiple_outputs: bool,
     pub tree_shaking: bool,
-    pub allow_runtime: bool,
 }
 
 impl BundleOptions {

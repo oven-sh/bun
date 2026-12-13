@@ -23,19 +23,6 @@ pub(crate) enum BreakTargetKind {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum CleanupLanding {
-    KeepsException,
-    TakesValue,
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub(crate) enum CleanupPath {
-    Normal,
-    Rethrow,
-    Throw { thrown: ValueId },
-}
-
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 enum Exit {
     FallThrough,
     Break(StmtId),

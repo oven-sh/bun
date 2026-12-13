@@ -711,15 +711,23 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
           console.log((await results)[1]);`;
         expect(await runScript(script, { env })).toEqual(prints("a\n"));
       });
+    });
 
-      test("the main thread prints what the function of a Thread has thrown", async () => {
-        const script = `${setupWithFifo()}
-          const error = new Error(String(line(200_000)).trim());
-          process.on("exit", () => until(1));
-          all(() => (read(pipe[0], 1), pauseAll(), read(pipe[0], 190_000), console.log("read"), go(1)));
-          new Thread(() => { throw error; });`;
-        expect(await runScript(script, { env })).toEqual({ stdout: "read\n", stderr: "", exitCode: 1 });
-      });
+    test.each(["fail()", "all(fail)"])("an exit waits for the error of a listener of process: %s", async start => {
+      // Nothing shows that an exit waits, so the reader stalls for longer than the second that the main thread gets.
+      const script = `${setup()}
+        Bun.spawn(["sh", "-c", "dd bs=1 count=1 2>/dev/null >&3; sleep 1.5; grep -c 'x[!]'"], { stdio: [pipe[0], "inherit", "ignore", sockets[0]] });
+        closeSync(pipe[1]);
+        process.on("uncaughtException", () => { throw new Error(String(line(2_000_000)).trim() + "!"); });
+        const fail = () => void setTimeout(() => { throw 1; });
+        all(() => (go(1), read(sockets[1], 1), process.exit(7)));
+        until(1), ${start};`;
+      const env = {
+        BUN_JSC_jsThreadCarriers: "2",
+        BUN_JSC_jsThreadsKeptApart: "16",
+        BUN_FEATURE_FLAG_NO_ORPHANS: undefined,
+      };
+      expect(await runScript(script, { env })).toEqual({ stdout: "1\n", stderr: "", exitCode: 7 });
     });
 
     test("spawnSync() at both ends of a FIFO", async () => {

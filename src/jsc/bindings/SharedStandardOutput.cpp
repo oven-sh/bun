@@ -8,6 +8,7 @@
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/StrongInlines.h>
+#include <JavaScriptCore/ThreadLocks.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
 #include <wtf/Box.h>
@@ -213,6 +214,9 @@ extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, vo
 // The other Threads of the VM could exit ahead of the error, so they are held back for longer.
 extern "C" void Bun__SharedStandardOutput__runWriteOfError(void* function, void (*call)(void*))
 {
+    // An exit waits for the error of a listener of `process` by the emitter's lock, which blocking would let go.
+    if (JSC::ThreadLocks::holdsAny())
+        return call(function);
     runWrite(1_s, [&] {
         // Or a later, shorter error would end the process first.
         static Lock lock;

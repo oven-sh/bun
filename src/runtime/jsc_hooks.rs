@@ -961,7 +961,7 @@ fn print_exception(
     vm_ref.will_format_error(1);
     // Formatting runs getters, in which another Thread can get this native thread and its buffer.
     let mut collected = Vec::new();
-    let writer: &mut dyn bun_io::Write = if bun_jsc::js_threads::enabled() {
+    let writer: &mut dyn bun_io::Write = if vm_ref.is_js_thread() {
         &mut collected
     } else {
         &mut stderr

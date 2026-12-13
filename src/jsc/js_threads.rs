@@ -158,7 +158,7 @@ pub unsafe fn blocking_elsewhere_with_hint<R>(is_likely_brief: bool, f: impl FnO
 
 unsafe extern "C" fn call_on_any_thread<R>(function: *mut c_void) -> R {
     bun_core::output::Source::configure_thread();
-    // SAFETY: it is passed along with this function.
+    // SAFETY: it is passed along with this function, and returns `R`.
     unsafe { (*function.cast::<&mut dyn FnMut() -> R>())() }
 }
 
@@ -174,7 +174,7 @@ pub(crate) unsafe fn with_standard_stream(is_stderr: bool, mut f: &mut dyn FnMut
 }
 
 /// Writes to stderr, whose reader may be waiting for another thread. Unlike
-/// [`with_standard_stream`] it queues behind nothing, and also writes for a terminated Thread.
+/// [`with_standard_stream`] it only queues behind errors, and also writes for a terminated Thread.
 #[cold]
 pub fn write_error(vm: &VirtualMachine, text: &[u8]) {
     let mut write: &mut dyn FnMut() = &mut || {

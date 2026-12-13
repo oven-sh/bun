@@ -76,11 +76,13 @@ if (isTest) {
   // Outside the repository: the tests write workspaces under the target directory, and
   // mordant looks for a baseline upward from there, where it would find this repository's.
   const env = { CARGO_TARGET_DIR: join(homedir(), ".cache/bun-mordant-test"), CARGO_BUILD_TARGET: host };
-  must(run("cargo", ["fmt", "--check"], env, source));
-  must(run("cargo", ["test", "--locked"], env, source));
-  must(run("cargo", ["clippy", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
+  must(run("cargo", ["fmt", "--all", "--check"], env, source));
+  must(run("cargo", ["test", "--workspace", "--locked"], env, source));
+  must(run("cargo", ["clippy", "--workspace", "--locked", "--all-targets", "--", "-D", "warnings"], env, source));
   const itself = join(env.CARGO_TARGET_DIR, host, "debug/cargo-mordant");
-  process.exit(run(itself, ["mordant", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source));
+  process.exit(
+    run(itself, ["mordant", "--workspace", "--all-targets"], { ...env, MORDANT_RUSTFLAGS: "-D warnings" }, source),
+  );
 }
 
 // CI caches the two binaries and names their directory.
@@ -98,9 +100,15 @@ if (!args.includes("--baseline")) {
 // over several targets has one process per crate per target: the last one to
 // finish wins, and an entry only another target has is lost. So each target
 // writes a baseline of its own, and a count is the largest any target
-// recorded, which is what every process of a later run is held to. `unused_pub`
-// is the other way round: only a run over all the targets sees every use, and
-// `cargo mordant` writes its entries itself, once, after the build.
+// recorded, which is what every process of a later run is held to. The workspace
+// lints are the other way round: only a run over all the targets sees everything,
+// and `cargo mordant` writes their entries itself, once, after the build.
+const listed = spawnSync(join(bin, "cargo-mordant"), ["--list-workspace-lints"], { encoding: "utf8" });
+if (listed.status !== 0) {
+  console.error(`rust-mordant: --list-workspace-lints failed: ${listed.error?.message ?? listed.stderr}`);
+  process.exit(1);
+}
+const isOfWorkspace = (key: string) => listed.stdout.split("\n").includes(key.split(":")[0]);
 type Doc = Record<string, Record<string, number>>;
 const config = readFileSync(join(repo, "mordant.toml"), "utf8");
 const scratch = "target/mordant/baseline";
@@ -126,13 +134,13 @@ const record = (section: string, key: string, count: number) => {
 for (const target of TARGETS) {
   for (const [section, entries] of Object.entries(write(target, [target]))) {
     for (const [key, count] of Object.entries(entries)) {
-      if (!key.startsWith("unused_pub:")) record(section, key, count);
+      if (!isOfWorkspace(key)) record(section, key, count);
     }
   }
 }
 for (const [section, entries] of Object.entries(write("all", TARGETS))) {
   for (const [key, count] of Object.entries(entries)) {
-    if (key.startsWith("unused_pub:")) record(section, key, count);
+    if (isOfWorkspace(key)) record(section, key, count);
   }
 }
 

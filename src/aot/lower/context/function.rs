@@ -19,6 +19,14 @@ use crate::lower::scope::ScopeState;
 use crate::lower::self_tail_calls::SelfTailLoop;
 use crate::lower::super_calls::CheckOfClass;
 
+#[derive(Clone, Copy)]
+pub(in crate::lower) struct TypeofVariable {
+    pub(in crate::lower) symbol: bun_sema::bind::SymbolId,
+    /// The local after `typeof` and its value there, if the local is assigned somewhere.
+    pub(in crate::lower) assigned_operand: Option<(bun_sema::bind::SymbolId, ValueId)>,
+    pub(in crate::lower) is_operand_unchanged: bool,
+}
+
 /// The `require` of a site that a call of createRequire made. It requires the module, not the module object of the file.
 #[derive(Clone, Copy)]
 pub(in crate::lower) enum CreatedRequire {
@@ -58,7 +66,7 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
     pub(in crate::lower) suspending_arm: Option<super::super::statement::SuspendingArm>,
     pub(in crate::lower) check_of_class: Option<CheckOfClass>,
     /// Variables declared by `var type = typeof value` in the statement lists around the current statement, and before it.
-    pub(in crate::lower) typeof_variables: smallvec::SmallVec<[bun_sema::bind::SymbolId; 4]>,
+    pub(in crate::lower) typeof_variables: smallvec::SmallVec<[TypeofVariable; 4]>,
     pub(in crate::lower) appended_pieces: smallvec::SmallVec<[AppendedPiece; 1]>,
     handler: Option<Handler>,
     position: u32,

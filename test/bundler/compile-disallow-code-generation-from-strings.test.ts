@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunExe, isWindows, tempDir } from "harness";
+import { bunExe, isMacOS, isWindows, tempDir, testsAtOnce } from "harness";
 import { join } from "node:path";
 import { unsupported } from "../aot/harness/commands";
 import { run } from "../aot/harness/run";
@@ -48,8 +48,12 @@ if (!unsupported && !isWindows) kinds.push(["--compile --aot", ["--aot"]]);
 if (!unsupported && !isWindows && canTrim) kinds.push(["--compile --aot --trim", ["--aot", "--trim"]]);
 
 describe.concurrent("bun build --compile --disallow-code-generation-from-strings", () => {
+  // macOS scans new executables one at a time, so the files beside this one wait behind all that it has started.
+  if (isMacOS) testsAtOnce(1);
+
   describe.each(kinds)("%s", (_, more) => {
-    test.each([
+    // What builds an executable is serial: seven copies of Bun at once held up the files beside this one for half a minute.
+    test.serial.each([
       [flag, { ...everyConstructor, "node:vm": "2" }],
       [flag + "=strict", { ...everyConstructor, "node:vm": refused }],
     ])("%s", async (given, seen) => {
@@ -70,7 +74,7 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
       });
     });
 
-    test("without the flag nothing is refused", async () => {
+    test.serial("without the flag nothing is refused", async () => {
       using dir = tempDir("compile-disallow-code-generation", { "app.ts": program });
       const built = await run([bunExe(), "build", "--compile", ...more, "app.ts", "--outfile", "app"], String(dir));
       expect(built.exitCode).toBe(0);
@@ -79,7 +83,7 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
     });
   });
 
-  test("it stands in front of what --compile-exec-argv gives", async () => {
+  test.serial("it stands in front of what --compile-exec-argv gives", async () => {
     using dir = tempDir("compile-disallow-code-generation", {
       "app.ts": `console.log(JSON.stringify(process.execArgv));`,
     });
@@ -91,7 +95,7 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
     expect((await run([join(String(dir), "app")], String(dir))).stdout).toBe(JSON.stringify([flag, "--smol"]) + "\n");
   });
 
-  test.each([
+  test.serial.each([
     [true, flag],
     ["strict", flag + "=strict"],
   ] as const)("Bun.build({ compile: { disallowCodeGenerationFromStrings: %j } })", async (level, given) => {
@@ -108,7 +112,7 @@ describe.concurrent("bun build --compile --disallow-code-generation-from-strings
     expect({ eval: said.seen.eval, execArgv: said.execArgv }).toEqual({ eval: refused, execArgv: [given] });
   });
 
-  test("in Bun.build too it stands in front of execArgv", async () => {
+  test.serial("in Bun.build too it stands in front of execArgv", async () => {
     using dir = tempDir("compile-disallow-code-generation", {
       "app.ts": `console.log(JSON.stringify(process.execArgv));`,
       "build.ts": `

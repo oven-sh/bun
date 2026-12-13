@@ -27852,6 +27852,48 @@ export const r5: never = c ? call(named.s.m) : call(named.n.m);
       expect(exitCode).toBe(1);
     });
 
+    test("explains an error about a union of generic methods by the one that is first called", async () => {
+      using dir = project({
+        "a.ts": `interface Called<U> { m<T>(x: T): [T, U] }
+declare function call<A, R>(f: (x: A) => R): (x: A) => R;
+declare const c: boolean;
+declare const called: { s: Called<string>; n: Called<number> };
+called.n.m(1);
+let either = c ? call(called.s.m) : call(called.n.m);
+either = (x: string) => x;
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,1): error TS2322: Type '(x: string) => string' is not assignable to type '(<T>(x: T) => [T, number]) | (<T>(x: T) => [T, string])'.
+          Type '(x: string) => string' is not assignable to type '<T>(x: T) => [T, number]'.
+            Types of parameters 'x' and 'x' are incompatible.
+              Type 'T' is not assignable to type 'string'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
+    test("explains that a union of generic methods isn't comparable by the one that is called last", async () => {
+      using dir = project({
+        "a.ts": `interface Called<U> { m<T>(x: T): [T, U] }
+declare function call<A, R>(f: (x: A) => R): (x: A) => R;
+declare const c: boolean;
+declare const called: { s: Called<string>; n: Called<number> };
+called.n.m(1);
+const either = c ? call(called.s.m) : call(called.n.m);
+either as { p: number };
+export {};
+`,
+      });
+      const { stdout, exitCode } = await check(dir);
+      expect(stdout).toMatchInlineSnapshot(`
+        "a.ts(7,1): error TS2352: Conversion of type '(<T>(x: T) => [T, number]) | (<T>(x: T) => [T, string])' to type '{ p: number; }' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
+          Type '<T>(x: T) => [T, string]' is not comparable to type '{ p: number; }'."
+      `);
+      expect(exitCode).toBe(1);
+    });
+
     test("checks a class that extends a union of constructors, and reports TS2507 if the union includes null", async () => {
       using dir = project({
         "a.ts": `declare class C { p: number } declare class E { q: string }

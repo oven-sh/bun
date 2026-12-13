@@ -453,7 +453,7 @@ impl<'s> Decisions<'s> {
             expr = hir.skip_type_assertions(expr);
             match self.find_operand_alone_in_bun_run(hir, expr) {
                 Some(operand) => expr = operand,
-                None => return hir.decimal_literal(expr).is_some(),
+                None => return hir.is_decimal_literal(expr),
             }
         }
     }

@@ -1277,7 +1277,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 _ => {}
             }
         }
-        self.finish_expr(ExprKind::Unary { op, operand }, start)
+        let unary = self.finish_expr(ExprKind::Unary { op, operand }, start);
+        if op == UnOp::Minus && self.f.is_decimal_literal(operand) {
+            self.f.add_flags(unary, ExprFlags::SIGN_OF_DECIMAL_LITERAL);
+        }
+        unary
     }
 
     /// `parseTypeAssertion`

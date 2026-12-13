@@ -6712,7 +6712,7 @@ impl<'p, 's> Checker<'p, 's> {
                         let negative = !digits.iter().all(|&c| c == b'0' || c == b'n');
                         self.fresh_bigint_literal(text, negative)
                     }
-                    _ if hir.decimal_literal(e).is_some() => TypeId::ANY,
+                    _ if hir.is_decimal_literal(e) => TypeId::ANY,
                     _ => {
                         self.check_non_null_type(file, operand, ty);
                         let (is_symbol, is_bigint) = (tf::ES_SYMBOL_LIKE, tf::BIGINT_LIKE);

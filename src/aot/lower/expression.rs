@@ -730,6 +730,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 {
                     self.lower_expression_for_effect(operand);
                 }
+                UnOp::Minus if self.file.hir.is_decimal_literal(expression) => {}
                 UnOp::Plus | UnOp::Minus | UnOp::BitNot | UnOp::Typeof | UnOp::Delete => {
                     self.lower_by_decision(expression, Evaluation::PLAIN);
                 }
@@ -746,6 +747,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | ExprKind::Number(_)
             | ExprKind::String(_)
             | ExprKind::BigInt(_)
+            | ExprKind::Decimal(_)
             | ExprKind::JsxText(_) => {}
             _ => {
                 self.lower_by_decision(expression, Evaluation::PLAIN);
@@ -922,6 +924,10 @@ impl FileLowering<'_, '_, '_, '_> {
                         && names_below_top_level =>
                 {
                     reads_member = true
+                }
+                ExprKind::Decimal(_) => {}
+                ExprKind::Unary { operand, .. } if hir.is_decimal_literal(part) => {
+                    parts.push((operand, is_below_void));
                 }
                 _ if self.is_read_left_out_by_bun_run(part) => reads_member = true,
                 _ => return false,

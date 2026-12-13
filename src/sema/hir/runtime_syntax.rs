@@ -2,7 +2,7 @@ use super::{
     ClassId, Expr, ExprFlags, ExprId, ExprKind, File, FileIn, Flags, FnBody, FnId, FnKind, IdList,
     Items, MemberId, MemberKind, ModifierId, ModifierKind, ModuleId, ModuleName, NameKind, ParamId,
     PatKind, PatPropId, Prop, PropId, PropKey, PropKind, ScriptContent, Span, Stmt, StmtId,
-    StmtKind, Storage, Strictness, UnOp, VarDeclId, has_body, is_nested_namespace,
+    StmtKind, Storage, Strictness, VarDeclId, has_body, is_nested_namespace,
 };
 use crate::atom::{Atom, known};
 use bun_core::strings;
@@ -14,17 +14,28 @@ impl<S: Storage> FileIn<S> {
         !self.is_js()
     }
 
-    /// The text of `1.5m` behind any number of `-`, which the engine takes as a literal, and whether it's negative.
+    /// `1.5m` behind any number of `-`, which the engine takes as a literal.
+    pub fn is_decimal_literal(&self, e: ExprId) -> bool {
+        let e = self.skip_type_assertions(e);
+        match self.exprs.item(e.idx()).map(|expr| expr.kind) {
+            Some(ExprKind::Decimal(_)) => true,
+            Some(ExprKind::Unary { .. }) => {
+                (self.expr_flags(e)).contains(ExprFlags::SIGN_OF_DECIMAL_LITERAL)
+            }
+            _ => false,
+        }
+    }
+
+    /// The text of such a literal, and whether it's negative.
     pub fn decimal_literal(&self, mut e: ExprId) -> Option<(Atom, bool)> {
         let mut is_negative = false;
         loop {
             e = self.skip_type_assertions(e);
             match self[e].kind {
                 ExprKind::Decimal(text) => return Some((text, is_negative)),
-                ExprKind::Unary {
-                    op: UnOp::Minus,
-                    operand,
-                } => (e, is_negative) = (operand, !is_negative),
+                ExprKind::Unary { operand, .. } if self.is_decimal_literal(e) => {
+                    (e, is_negative) = (operand, !is_negative);
+                }
                 _ => return None,
             }
         }

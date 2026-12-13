@@ -127,7 +127,7 @@ pub(super) fn is_literal_expression_of_object(hir: &File, e: ExprId) -> bool {
         | ExprKind::Decimal(_)
         | ExprKind::Class(_) => true,
         ExprKind::Fn(f) => hir[f].kind == FnKind::Expr,
-        ExprKind::Unary { .. } => hir.decimal_literal(e).is_some(),
+        ExprKind::Unary { .. } => hir.is_decimal_literal(e),
         _ => false,
     };
     is_literal && !is_parenthesized(hir, e)

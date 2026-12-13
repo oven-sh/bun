@@ -1005,7 +1005,8 @@ pub fn equal_literal_value<'a>(left: Expr<'a>, right: Expr<'a>) -> bool {
         (ExprKind::BigInt(_), ExprKind::BigInt(_)) => {
             get_bigint_text(left) == get_bigint_text(right)
         }
-        (ExprKind::String(l), ExprKind::String(r)) => l == r,
+        (ExprKind::String(l), ExprKind::String(r))
+        | (ExprKind::Decimal(l), ExprKind::Decimal(r)) => l == r,
         (ExprKind::Number(l), ExprKind::Number(r)) => l == r,
         (ExprKind::True, ExprKind::True)
         | (ExprKind::False, ExprKind::False)

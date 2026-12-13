@@ -12,6 +12,8 @@ bitflags::bitflags! {
         const RESOLVED_AT_RUNTIME = 1 << 5;
         /// A literal that the copy of a factory has where the source reads a parameter.
         const PASSED_LITERAL = 1 << 6;
+        /// The `-` of `-1.5m`.
+        const SIGN_OF_DECIMAL_LITERAL = 1 << 7;
     }
 }
 

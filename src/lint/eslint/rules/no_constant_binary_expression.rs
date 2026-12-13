@@ -218,6 +218,16 @@ fn has_constant_strict_boolean_comparison(mut e: Expr<'_>) -> bool {
     }
 }
 
+/// `1.5m`, behind any number of `-`.
+fn is_decimal_literal(mut e: Expr<'_>) -> bool {
+    while e.unary_op() == Some(UnOp::Minus)
+        && let Some(operand) = e.operand()
+    {
+        e = operand;
+    }
+    e.tag() == ExprTag::Decimal
+}
+
 /// ESLint's `isAlwaysNew`: `e` always results in a newly constructed object.
 fn is_always_new(e: Expr<'_>) -> bool {
     if matches!(
@@ -226,7 +236,6 @@ fn is_always_new(e: Expr<'_>) -> bool {
             | ExprTag::Dot
             | ExprTag::Index
             | ExprTag::Call
-            | ExprTag::Unary
             | ExprTag::String
             | ExprTag::Number
             | ExprTag::Null
@@ -240,7 +249,8 @@ fn is_always_new(e: Expr<'_>) -> bool {
     open.push(e);
     while let Some(e) = open.pop() {
         match e.kind() {
-            ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Fn(_) | ExprKind::Class(_) | ExprKind::Regex(_) | ExprKind::Decimal(_) => {}
+            ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Fn(_) | ExprKind::Class(_) | ExprKind::Regex(_) => {}
+            _ if is_decimal_literal(e) => {}
             // A constructor that isn't built in could return a sentinel object.
             ExprKind::New(call) => {
                 let callee = call.callee();
@@ -394,7 +404,7 @@ fn may_be_always_new(e: Expr<'_>) -> bool {
             | ExprTag::Null
             | ExprTag::True
             | ExprTag::False
-    )
+    ) || is_decimal_literal(e)
 }
 
 /// Same for [`is_static_literal`].

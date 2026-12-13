@@ -540,6 +540,10 @@ describe.concurrent("literals", () => {
       console.log(1m.divide(new Account().balance).toString(), Account.limit.toString(), { [1.50m]: 1 }[1.5]);
       console.log(typeof 1m, typeof -1m, !0m, !-0m, -0m ? 1 : 2, 1m === 1m, literal() === literal(), price === price);
       console.log(-1m instanceof Decimal, -1m instanceof globalThis.Decimal, new Array(-1m).length);
+      // --aot compiles a copy of the function for each call.
+      function makeLedger(name) { return class { static floor = -2.5m; name = name; }; }
+      const Sales = makeLedger("sales"), Costs = makeLedger("costs");
+      console.log(String(Sales.floor), new Costs().name);
       for (const f of [() => -1m.abs(), () => +1m, () => 1m + 1m, () => "a" + -1m, () => -price, () => 1m.nothing()]) {
         try {
           console.log(f());
@@ -554,6 +558,7 @@ describe.concurrent("literals", () => {
     "-Infinity 1000 1",
     "object object false false 1 false false true",
     "false true 1",
+    "-2.5 costs",
     ...Array(6).fill("TypeError"),
     "",
   ].join("\n");
@@ -671,6 +676,52 @@ describe.concurrent("literals", () => {
 
     test.skipIf(!!unsupported)("--aot", async () => {
       expect(await runCompiled(sources, literals)).toEqual(expected);
+    });
+  });
+
+  test.skipIf(!!unsupported)("--aot leaves out the reads beside one that nothing uses, as bun run does", async () => {
+    const sources = {
+      "main.js": `
+        console.log(...[
+          () => { [late, 1m]; let late = 1; return late; },
+          () => { if (late === -1m) {} let late = 2; return late; },
+          () => { late ? 1m : - -1m; let late = 3; return late; },
+          // What has an effect stays.
+          () => { let calls = 2; ++calls === -1m; 1m, -1m, calls++; return calls; },
+          () => { const price = 1m; try { -price; } catch { return 5; } },
+        ].map(f => f()));
+      `,
+    };
+    const expected = { stdout: "1 2 3 4 5\n", stderr: "", exitCode: 0 };
+    using dir = tempDir("decimal-literal", sources);
+    expect(await spawn([bunExe(), "main.js"], String(dir), literals)).toEqual(expected);
+    expect(await runCompiled(sources, literals)).toEqual(expected);
+  });
+
+  test.skipIf(!!unsupported)("--aot: the React Compiler leaves alone a function that has one", async () => {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "paths": { "react/compiler-runtime": ["./runtime.js"] } } }`,
+      "runtime.js": `
+        export let caches = 0;
+        export const c = size => (caches++, Array(size).fill(Symbol.for("react.memo_cache_sentinel")));
+      `,
+      "main.js": `
+        import { caches } from "./runtime.js";
+        function useNone() { "use memo"; return [0]; }
+        function useInBody() { "use memo"; return [-1m]; }
+        function useAsDefault(rate = -2m) { "use memo"; return [rate]; }
+        for (const f of [useNone, useInBody, useAsDefault]) console.log(String(f()), caches);
+      `,
+      "build.js": `
+        const compile = { outfile: ${JSON.stringify(executable)}, aot: true };
+        await Bun.build({ entrypoints: ["main.js"], reactCompiler: true, reactCompilerOutputMode: "client", compile });
+      `,
+    });
+    expect(await spawn([bunExe(), "build.js"], String(dir), literals)).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+    expect(await spawn([path.join(String(dir), executable)], String(dir), off)).toEqual({
+      stdout: "0 1\n-1 1\n-2 1\n",
+      stderr: "",
+      exitCode: 0,
     });
   });
 

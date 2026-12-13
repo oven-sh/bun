@@ -2,7 +2,7 @@
 // own properties, so code that walks the properties of an object takes every Decimal for {}.
 // The tests that build executables are in test/bundler/compile-aot-decimal.test.ts.
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, tempDir } from "harness";
 import path from "node:path";
 
 const env = { ...bunEnv, BUN_JSC_useDecimal: "1", NO_COLOR: "1" };
@@ -783,12 +783,33 @@ describe.concurrent("literals, in the front ends", () => {
 
   test("bun lint", async () => {
     using dir = tempDir("decimal-literal", {
-      "a.js": `export const a = 1m.add(-2m);\nif (0m) a === 1m.abs();\nexport const b = a === 1m;\n`,
+      "a.js": `export const a = 1m.add(-2m);\nif (0m) a === 1m.abs();\nexport const b = a === 1m, c = a !== - -1m, d = a === -b;\n`,
     });
     const { stdout, stderr } = await spawn([bunExe(), "lint", "a.js"], String(dir), literals);
     expect((stdout + stderr).match(/no-constant-[a-z-]+/g)).toEqual([
       "no-constant-condition",
       "no-constant-binary-expression",
+      "no-constant-binary-expression",
+    ]);
+  });
+
+  test("bun lint takes two for the same by their text", async () => {
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `export default [{ rules: { "no-self-assign": "error", "no-dupe-else-if": "error" } }];`,
+      "a.js": [
+        "a[1m] = a[1m];",
+        "a[1m] = a[2m];",
+        "if (a.equals(1m)) {}",
+        "else if (a.equals(2m)) {}",
+        "else if (a.equals(3m)) {}",
+        "else if (a.equals(4m)) {}",
+        "else if (a.equals(2m)) {}",
+      ].join("\n"),
+    });
+    const { stdout } = await spawn([bunExe(), "lint", "--format=json", "a.js"], String(dir), literals);
+    expect(JSON.parse(stdout)[0].messages.map(({ line, ruleId }) => [line, ruleId])).toEqual([
+      [1, "no-self-assign"],
+      [7, "no-dupe-else-if"],
     ]);
   });
 
@@ -816,6 +837,48 @@ describe.concurrent("literals, in the front ends", () => {
       expect(stderr).toContain("error: ");
       expect(exitCode).not.toBe(0);
     }
+  });
+});
+
+// A debug build gives up on the depth.
+describe.skipIf(isDebug || isASAN).concurrent("literals don't take quadratic time", () => {
+  async function cpu(command: string, name: string, source: string, variables: typeof off) {
+    using dir = tempDir("decimal-literal", {
+      "tsconfig.json": `{ "compilerOptions": { "skipLibCheck": true, "types": [], "lib": ["es5"] } }`,
+      "eslint.config.js": `export default [{ rules: { "no-dupe-else-if": "error" } }];`,
+      [name]: source,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), command, name],
+      cwd: String(dir),
+      env: variables,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ output: exitCode ? stdout + stderr : "", exitCode }).toEqual({ output: "", exitCode: 0 });
+    // Windows counts in 64ths of a second.
+    return Math.max(Number(proc.resourceUsage()!.cpuTime.total) / 1e6, 4 / 64);
+  }
+  const list = (length: number, item: (i: number) => string) => Array.from({ length }, (_, i) => item(i)).join("");
+
+  test.each([
+    ["without the option", off, "a", ""],
+    ["beside one", literals, "a", "export const b = 1m;"],
+    ["in front of one", literals, "1m", ""],
+  ])("bun check, many signs %s", async (_, variables, operand, rest) => {
+    const signs = (sign: string) => {
+      const chain = Buffer.alloc(8_000, sign + " ").toString();
+      return `declare const a: number;\n${list(100, i => `export const a${i} = ${chain}${operand};\n`)}${rest}`;
+    };
+    const plain = await cpu("check", "a.ts", signs("~"), variables);
+    expect((await cpu("check", "a.ts", signs("-"), variables)) / plain).toBeLessThan(5);
+  });
+
+  test("bun lint, many `else if`", async () => {
+    const chain = (suffix: string) => list(4_000, i => `if (a.equals(${i}${suffix})) {} else `) + "{}";
+    const plain = await cpu("lint", "a.js", chain(""), literals);
+    expect((await cpu("lint", "a.js", chain("m"), literals)) / plain).toBeLessThan(5);
   });
 });
 

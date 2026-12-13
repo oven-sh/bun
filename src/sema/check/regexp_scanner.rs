@@ -1648,47 +1648,6 @@ fn runes_of(text: &[u8]) -> Vec<char> {
         .collect()
 }
 
-/// How far `candidate_name` is from `name`, unless it's farther away than `best_distance` or isn't compared at all.
-#[inline(never)]
-fn distance_of_candidate(
-    (name, name_runes): (&[u8], &[char]),
-    candidate_name: &[u8],
-    best_distance: f64,
-) -> Option<f64> {
-    let maximum_length_difference = 2.max((name_runes.len() as f64 * 0.34) as usize);
-    if candidate_name.is_empty()
-        || candidate_name.len().abs_diff(name_runes.len()) > maximum_length_difference
-        || candidate_name == name
-    {
-        return None;
-    }
-    // FOR SPEED: a character that only one of the two names holds, whatever its case, is inserted or deleted on the way from
-    // one to the other, which costs 1. Most names of a like length hold too many of them.
-    let characters_of = |name: &[u8]| {
-        let bit_of = |byte: &u8| 1u64 << (byte.to_ascii_lowercase() & 63);
-        name.iter().map(bit_of).fold(0, |set, bit| set | bit)
-    };
-    if name.is_ascii()
-        && candidate_name.is_ascii()
-        && f64::from((characters_of(name) ^ characters_of(candidate_name)).count_ones())
-            > best_distance
-    {
-        return None;
-    }
-    let candidate_runes = runes_of(candidate_name);
-    // Two-letter names are easy to distinguish, unless they differ only by case.
-    let lower = |runes: &[char]| {
-        runes
-            .iter()
-            .flat_map(|c| c.to_lowercase())
-            .collect::<Vec<_>>()
-    };
-    if candidate_name.len() < 3 && lower(&candidate_runes) != lower(name_runes) {
-        return None;
-    }
-    levenshtein_with_max(name_runes, &candidate_runes, best_distance)
-}
-
 /// `GetSpellingSuggestion`
 pub fn get_spelling_suggestion<'c, T: Copy>(
     name: &[u8],
@@ -1711,10 +1670,18 @@ pub fn get_spelling_suggestion<'c, T: Copy>(
     best
 }
 
+/// The same for both cases of a letter.
+fn class_of(byte: u8) -> usize {
+    usize::from(byte.to_ascii_lowercase() & 63)
+}
+
 /// The part of `GetSpellingSuggestion` that only looks at the names.
 struct Closest<'n> {
     name: &'n [u8],
     name_runes: Vec<char>,
+    maximum_length_difference: usize,
+    /// For each [`class_of`] a character, the positions in the name that hold one. Only for up to 64 ASCII characters.
+    positions: Option<[u64; 64]>,
     /// The distance of the closest candidate so far. Candidates farther away than this aren't suggested.
     best_distance: f64,
 }
@@ -1722,18 +1689,64 @@ struct Closest<'n> {
 impl<'n> Closest<'n> {
     fn to(name: &'n [u8]) -> Self {
         let name_runes = runes_of(name);
+        let positions = (name.len() <= 64 && name.is_ascii()).then(|| {
+            let mut positions = [0; 64];
+            for (at, &byte) in name.iter().enumerate() {
+                positions[class_of(byte)] |= 1 << at;
+            }
+            positions
+        });
         Closest {
             name,
+            maximum_length_difference: 2.max((name_runes.len() as f64 * 0.34) as usize),
+            positions,
             best_distance: (name_runes.len() as f64 * 0.4).floor() + 0.9,
             name_runes,
         }
     }
 
+    /// How far `candidate_name` is from the name, unless it's farther away than `best_distance` or isn't compared at all.
+    #[inline(never)]
+    fn distance_of(&self, candidate_name: &[u8]) -> Option<f64> {
+        let name_runes = &self.name_runes[..];
+        if candidate_name.is_empty()
+            || candidate_name.len().abs_diff(name_runes.len()) > self.maximum_length_difference
+            || candidate_name == self.name
+        {
+            return None;
+        }
+        // FOR SPEED: a character outside the longest common subsequence, whatever its case, is inserted or deleted on the
+        // way from one name to the other, which costs 1. Most names of a like length hold too many of them.
+        if let Some(positions) = &self.positions
+            && candidate_name.is_ascii()
+        {
+            let unmatched = candidate_name.iter().fold(u64::MAX, |unmatched, &byte| {
+                let matched = unmatched & positions[class_of(byte)];
+                unmatched.wrapping_add(matched) | (unmatched - matched)
+            });
+            let common = unmatched.count_zeros() as usize;
+            if (name_runes.len() + candidate_name.len() - 2 * common) as f64 > self.best_distance {
+                return None;
+            }
+        }
+        let candidate_runes = runes_of(candidate_name);
+        // Two-letter names are easy to distinguish, unless they differ only by case.
+        let lower = |runes: &[char]| {
+            runes
+                .iter()
+                .flat_map(|c| c.to_lowercase())
+                .collect::<Vec<_>>()
+        };
+        if candidate_name.len() < 3 && lower(&candidate_runes) != lower(name_runes) {
+            return None;
+        }
+        levenshtein_with_max(name_runes, &candidate_runes, self.best_distance)
+    }
+
     /// Returns `Less` if `candidate_name` is closer to the name than every candidate before it, and `None` if it can't
     /// be suggested.
     fn compare_with(&mut self, candidate_name: &[u8]) -> Option<std::cmp::Ordering> {
-        let named = (self.name, &self.name_runes[..]);
-        let distance = distance_of_candidate(named, candidate_name, self.best_distance)?;
+        let distance = self.distance_of(candidate_name)?;
         if distance < self.best_distance {
             self.best_distance = distance;
             return Some(std::cmp::Ordering::Less);
@@ -1889,7 +1902,7 @@ bun_core::comptime_string_set! {
 
 #[cfg(test)]
 mod spelling_tests {
-    use super::{distance_of_candidate, levenshtein_with_max, runes_of};
+    use super::{Closest, levenshtein_with_max, runes_of};
 
     fn names() -> Vec<Vec<u8>> {
         let written: [&[u8]; 12] = [
@@ -1943,7 +1956,11 @@ mod spelling_tests {
                     let distance =
                         || levenshtein_with_max(&runes, &runes_of(candidate), best_distance);
                     let expected = is_compared.then(distance).flatten();
-                    let found = distance_of_candidate((name, &runes), candidate, best_distance);
+                    let closest = Closest {
+                        best_distance,
+                        ..Closest::to(name)
+                    };
+                    let found = closest.distance_of(candidate);
                     assert_eq!(found, expected, "{name:?} {candidate:?} {best_distance}");
                     accepted += usize::from(found.is_some());
                 }

@@ -2980,3 +2980,25 @@ console.log(JSON.stringify({ status, later, pendingRequests: server.pendingReque
     expect(exitCode).toBe(0);
   },
 );
+
+test.each([
+  ["application/json", "Application/JSON"],
+  ["text/html", "Text/HTML"],
+])("the case of Content-Type %s does not change Content-Disposition", async (...types) => {
+  using dir = tempDir("serve-file-content-type-case", { "file.bin": "x" });
+  await using server = Bun.serve({
+    port: 0,
+    fetch: req =>
+      new Response(Bun.file(join(String(dir), "file.bin")), {
+        headers: { "Content-Type": req.headers.get("x-type")! },
+      }),
+  });
+  const [lower, mixed] = await Promise.all(
+    types.map(async type => {
+      const response = await fetch(server.url, { headers: { "x-type": type } });
+      await response.bytes();
+      return response.headers.get("content-disposition");
+    }),
+  );
+  expect(mixed).toBe(lower);
+});

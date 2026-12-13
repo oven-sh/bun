@@ -320,17 +320,19 @@ impl MimeType {
 
             match category_.len() {
                 len if len == b"application".len() => {
-                    if category_ == b"application" {
-                        if str == b"json" || str == b"geo+json" {
+                    if category_.eq_ignore_ascii_case(b"application") {
+                        if str.eq_ignore_ascii_case(b"json")
+                            || str.eq_ignore_ascii_case(b"geo+json")
+                        {
                             return JSON;
                         }
                     }
 
-                    if str == b"octet-stream" {
+                    if str.eq_ignore_ascii_case(b"octet-stream") {
                         return OTHER;
                     }
 
-                    if str == b"wasm" {
+                    if str.eq_ignore_ascii_case(b"wasm") {
                         return WASM;
                     }
 
@@ -340,27 +342,27 @@ impl MimeType {
                     };
                 }
                 len if len == b"font".len() => {
-                    if category_ == b"font" {
+                    if category_.eq_ignore_ascii_case(b"font") {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Font,
                         };
                     }
 
-                    if category_ == b"text" {
-                        if str == b"css" {
+                    if category_.eq_ignore_ascii_case(b"text") {
+                        if str.eq_ignore_ascii_case(b"css") {
                             return CSS;
                         }
 
-                        if str == b"html" {
+                        if str.eq_ignore_ascii_case(b"html") {
                             return HTML;
                         }
 
-                        if str == b"javascript" {
+                        if str.eq_ignore_ascii_case(b"javascript") {
                             return JAVASCRIPT;
                         }
 
-                        if str == b"plain" {
+                        if str.eq_ignore_ascii_case(b"plain") {
                             return TEXT;
                         }
 
@@ -371,21 +373,21 @@ impl MimeType {
                     }
                 }
                 len if len == b"image".len() => {
-                    if category_ == b"image" {
+                    if category_.eq_ignore_ascii_case(b"image") {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Image,
                         };
                     }
 
-                    if category_ == b"audio" {
+                    if category_.eq_ignore_ascii_case(b"audio") {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Audio,
                         };
                     }
 
-                    if category_ == b"video" {
+                    if category_.eq_ignore_ascii_case(b"video") {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Video,

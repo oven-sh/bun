@@ -619,3 +619,21 @@ describe("method", () => {
     expect(await fetch("s3://bucket/key", { method: "LIST", s3 }).catch(e => e.code)).toBe("ERR_S3_INVALID_METHOD");
   });
 });
+
+test.concurrent.each(["text/plain", "Text/Plain", "Application/JSON"])(
+  "the curl command of a verbose fetch has the body for Content-Type %s",
+  async type => {
+    const script = `
+      using server = Bun.serve({ port: 0, fetch: () => new Response() });
+      await fetch(server.url, { method: "POST", body: "hello", headers: { "Content-Type": ${JSON.stringify(type)} } });
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: { ...bunEnv, BUN_CONFIG_VERBOSE_FETCH: "curl" },
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(stdout + stderr).toContain('--data-raw "hello"');
+    expect(exitCode).toBe(0);
+  },
+);

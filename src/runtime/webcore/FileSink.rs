@@ -169,7 +169,8 @@ pub(crate) extern "C" fn Bun__ForceFileSinkToBeSynchronousForProcessObjectStdio(
     #[cfg(not(windows))]
     {
         this.writer.set_force_sync(true);
-        if this.fd.get() != Fd::INVALID {
+        // A backpressured socket or pipe still needs to drain through the poller.
+        if !this.writer.has_poll() && this.fd.get() != Fd::INVALID {
             let _ = sys::update_nonblocking(this.fd.get(), false);
         }
     }

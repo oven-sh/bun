@@ -149,7 +149,7 @@ test("a thread that never waits sweeps a large heap in pieces", async () => {
   expect(log).toContain("START");
   expect(log).not.toContain("Full sweep");
   expect(exitCode).toBe(0);
-}}, 60_000);
+}, 60_000);
 
 test("threads run while a full collection that their allocations have started is marking", async () => {
   // One long list, which more markers do not make shorter.

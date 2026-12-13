@@ -271,7 +271,7 @@ If the line that throws is in a package, look for the package in [Libraries](/co
 
 ## Code from strings
 
-`eval`, `new Function` and `node:vm` work.
+`eval`, `new Function` and `node:vm` work. If the only way your program reaches `Function` is through a value the build knows nothing about, as in `JSON.parse(text).constructor.constructor(code)`, the call throws an `EvalError`.
 
 ```ts strings.ts icon="/icons/typescript.svg"
 const add = new Function("a", "b", "return a + b");

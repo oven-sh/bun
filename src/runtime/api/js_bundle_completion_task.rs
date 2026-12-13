@@ -100,9 +100,17 @@ enum Delivery {
 
 struct DeclarationOutputs {
     loaders: bun_ast::LoaderHashTable,
-    typed_files_skipped_for: Option<&'static str>,
-    writes_typed_files: bool,
-    drops_source_maps: bool,
+    typed_files: TypedFiles,
+}
+
+enum TypedFiles {
+    /// No entry point is a TypeScript file.
+    None,
+    /// Not written, because of this option.
+    SkippedFor(&'static str),
+    Written {
+        drops_source_maps: bool,
+    },
 }
 
 /// The build's tie to the script that called `Bun.build`. When that script's context stops (its
@@ -317,10 +325,10 @@ impl JSBundleCompletionTask {
                 &self.log,
                 output_files,
             );
-            if let Some(option) = declarations.typed_files_skipped_for {
+            if let TypedFiles::SkippedFor(option) = declarations.typed_files {
                 check_command::warn_about_skipped_typed_files(option, &self.log);
             }
-            if declarations.writes_typed_files {
+            if let TypedFiles::Written { drops_source_maps } = declarations.typed_files {
                 let tsconfig = &config.tsconfig_override.list;
                 let request = compile_command::TypedOutputs {
                     working_directory,
@@ -329,7 +337,7 @@ impl JSBundleCompletionTask {
                     tsconfig: (!tsconfig.is_empty()).then_some(&tsconfig[..]),
                     conditions: config.conditions.keys(),
                     loaders: &declarations.loaders,
-                    drops_source_maps: declarations.drops_source_maps,
+                    drops_source_maps,
                     writes_package_json: false,
                 };
                 compile_command::add_typed_files(&request, &self.log, output_files);
@@ -1015,21 +1023,20 @@ impl JSBundleCompletionTask {
             let has_typescript_entry_point = (config.entry_points.keys().iter()).any(|path| {
                 !matches!(paths::extension(path), b".js" | b".mjs" | b".cjs" | b".jsx")
             });
-            let typed_files_skipped_for = (unsupported.iter())
-                .find(|it| it.0 && has_typescript_entry_point)
-                .map(|it| it.1);
-            let writes_typed_files =
-                has_typescript_entry_point && typed_files_skipped_for.is_none();
-            let drops_source_maps =
-                writes_typed_files && config.source_map == options::SourceMapOption::None;
-            if drops_source_maps {
-                transpiler.options.source_map = options::SourceMapOption::External;
-            }
+            let typed_files = if !has_typescript_entry_point {
+                TypedFiles::None
+            } else if let Some(&(_, option)) = unsupported.iter().find(|it| it.0) {
+                TypedFiles::SkippedFor(option)
+            } else {
+                let drops_source_maps = config.source_map == options::SourceMapOption::None;
+                if drops_source_maps {
+                    transpiler.options.source_map = options::SourceMapOption::External;
+                }
+                TypedFiles::Written { drops_source_maps }
+            };
             *declarations = Some(DeclarationOutputs {
                 loaders: bun_core::UnwrapOrOom::unwrap_or_oom(transpiler.options.loaders.clone()),
-                typed_files_skipped_for,
-                writes_typed_files,
-                drops_source_maps,
+                typed_files,
             });
         }
         let compile_to_standalone_html = 'brk: {

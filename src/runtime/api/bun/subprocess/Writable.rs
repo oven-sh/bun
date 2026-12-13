@@ -1,6 +1,6 @@
 use bun_io::{Owner, PollTag};
 use bun_jsc::SysErrorJsc as _;
-use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult, event_loop::EventLoop};
+use bun_jsc::{JSGlobalObject, JSValue, JsResult, event_loop::EventLoop};
 use bun_ptr::{OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd};
 
@@ -256,19 +256,6 @@ impl Writable {
             Writable::Inherit => {
                 subprocess.stdin.set(Writable::Inherit);
             }
-        }
-    }
-
-    pub(crate) fn close(this: &JsCell<Self>) {
-        match this.get() {
-            Writable::Pipe(pipe) => {
-                let _ = pipe.clone().end(None);
-            }
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            Writable::Memfd { .. } => this.set(Writable::Ignore),
-            Writable::Fd(_) | Writable::Buffer(_) => this.set(Writable::Ignore),
-            Writable::Ignore => {}
-            Writable::Inherit => {}
         }
     }
 }

@@ -1554,6 +1554,41 @@ it.each([
   timeout,
 );
 
+it.skipIf(isWindows)(
+  "should keep a Bun.listen() on a port apart from one on a path that looks like its address",
+  async () => {
+    const port = await reservedPort();
+    using dir = tempDir("hot-listen-path", {
+      "index.ts": `
+        globalThis.first = Bun.listen({ unix: "127.0.0.1:${port}", socket: { data() {} } });
+        console.log("first run");
+      `,
+    });
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "--no-clear-screen", "index.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "inherit",
+      stdin: "ignore",
+    });
+    const runs = lines(runner.stdout);
+    expect((await runs.next()).value).toBe("first run");
+
+    writeFileSync(
+      join(String(dir), "index.ts"),
+      `
+        const listener = Bun.listen({ hostname: "127.0.0.1", port: ${port}, socket: { data() {} } });
+        console.log(listener === first, listener.port);
+        process.exit(0);
+      `,
+    );
+    expect((await runs.next()).value).toBe(`false ${port}`);
+    expect(await runner.exited).toBe(0);
+  },
+  timeout,
+);
+
 it.each(["{ listener: listen(), server: serve() }", "{ server: serve(), listener: listen() }"])(
   "should keep a Bun.listen() apart from a Bun.serve() whose id names its address: %s",
   async both => {

@@ -234,7 +234,7 @@ impl UpgradedDuplex {
         }
         self.release_connection();
         // closes the underlying duplex
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
         // Left paused, a net.Socket transport never reads its peer's FIN and stays open.
         if self.paused_origin.get() {
             self.resume_stream();
@@ -267,7 +267,8 @@ impl UpgradedDuplex {
         }
     }
 
-    fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
+    /// `duplex.write(data)`, or `duplex.end()` without data.
+    fn call_write_or_end(&self, data: Option<&[u8]>) {
         self.debug_assert_kept_alive();
         // No JS duplex to talk to: `teardown` ran, or the owning socket's finalizer abandoned it (`abandon_js_side`).
         let duplex = self.origin.get();
@@ -309,7 +310,7 @@ impl UpgradedDuplex {
             }
         }
 
-        let name = if msg_more { "write" } else { "end" };
+        let name = if data.is_some() { "write" } else { "end" };
         let write_or_end = match duplex.get(&global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
@@ -354,7 +355,7 @@ impl UpgradedDuplex {
         // Scenario 2: will not write if a exception is thrown (will be handled by onError)
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
-        self.call_write_or_end(Some(encoded_data), true);
+        self.call_write_or_end(Some(encoded_data));
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -619,7 +620,7 @@ impl Transport for UpgradedDuplex {
             return;
         };
         let _ = w.shutdown(&mut &*self, false);
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
     }
 
     fn close(&self) {

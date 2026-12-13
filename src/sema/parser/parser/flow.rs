@@ -838,8 +838,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             member_type: TupleMemberType::Plain,
             name,
             optional,
-            rest: has_dots,
-            has_dots,
+            dots: match has_dots {
+                true => TupleDots::Rest,
+                false => TupleDots::None,
+            },
             start,
             end: self.prev_end(),
         });

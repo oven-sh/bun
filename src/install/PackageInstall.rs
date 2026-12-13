@@ -1184,11 +1184,12 @@ impl<'a> PackageInstall<'a> {
         if package_json_checker.parse().is_err() || package_json_checker.has_errors() {
             return None;
         }
-        if !package_json_checker.has_found_name || !package_json_checker.has_found_version {
+        let (Some(found_name), Some(found_version)) = (
+            package_json_checker.found_name(),
+            package_json_checker.found_version(),
+        ) else {
             return Some(false);
-        }
-
-        let found_version = package_json_checker.found_version();
+        };
 
         // exclude build tags from comparsion
         // https://github.com/oven-sh/bun/issues/13563
@@ -1222,10 +1223,7 @@ impl<'a> PackageInstall<'a> {
         }
 
         // lastly, check the name.
-        Some(
-            package_json_checker.found_name()
-                == self.package_name.slice(&self.lockfile.buffers.string_bytes),
-        )
+        Some(found_name == self.package_name.slice(&self.lockfile.buffers.string_bytes))
     }
 }
 

@@ -1055,6 +1055,15 @@ pub(crate) enum May {
     Warn,
 }
 
+/// The [`Flavor`] of a run.
+enum Emulated {
+    Prettier,
+    Oxfmt {
+        /// The only `.editorconfig` that applies: the one nearest to the working directory.
+        editorconfig: Option<Arc<editorconfig::File>>,
+    },
+}
+
 pub(crate) struct Configs<'c> {
     options: Cow<'c, Options>,
     environment: &'c Environment<'c>,
@@ -1075,7 +1084,7 @@ pub(crate) struct Configs<'c> {
     note: OnceLock<Vec<u8>>,
     /// True if the caller has already made sure that a file's configuration files apply.
     applies_everywhere: bool,
-    pub(crate) flavor: Flavor,
+    emulated: Emulated,
     /// Keyed by directory. See [`Configs::tsconfig_of`].
     tsconfigs: Guarded<FxHashMap<Vec<u8>, Arc<Settings>>>,
     /// [`PackageJsonPlugin::has_yarn_or_pnpm_files`]
@@ -1085,8 +1094,6 @@ pub(crate) struct Configs<'c> {
     sort_imports: Guarded<Vec<(SortSettings, Option<Arc<SortImports>>)>>,
     /// The first of `sort_imports`, which is that of most files.
     first_sort_imports: OnceLock<(SortSettings, Option<Arc<SortImports>>)>,
-    /// With oxfmt, the only `.editorconfig` that applies: the one nearest to the working directory.
-    oxfmt_editorconfig: Option<Arc<editorconfig::File>>,
     /// Warnings for the user.
     pub(crate) warnings: Guarded<Vec<Vec<u8>>>,
     /// Options that are set and change the original tool's output, but have no effect here.
@@ -1149,12 +1156,11 @@ impl<'c> Configs<'c> {
             lacks_file: OnceLock::new(),
             note: OnceLock::new(),
             applies_everywhere,
-            flavor: Flavor::Prettier,
+            emulated: Emulated::Prettier,
             tsconfigs: Guarded::new(FxHashMap::default()),
             has_yarn_or_pnpm_files: OnceLock::new(),
             first_sort_imports: OnceLock::new(),
             sort_imports: Guarded::new(Vec::new()),
-            oxfmt_editorconfig: None,
             warnings: Guarded::new(Vec::new()),
             unsupported_options: Guarded::new(Vec::new()),
             classes: Arc::default(),
@@ -1222,16 +1228,25 @@ impl<'c> Configs<'c> {
                 .find_map(|path| configs.load(&path, Flavor::Oxfmt).transpose());
         }
         if chosen == Flavor::Oxfmt {
-            configs.flavor = Flavor::Oxfmt;
             // Everything cached so far was looked up the way Prettier does it.
             configs.by_directory.get_mut().clear();
-            if reads_editorconfig {
-                configs.oxfmt_editorconfig = paths::ancestors(&environment.cwd)
-                    .find_map(editorconfig::File::read_as_oxfmt)
-                    .map(Arc::new);
-            }
+            configs.emulated = Emulated::Oxfmt {
+                editorconfig: match reads_editorconfig {
+                    true => paths::ancestors(&environment.cwd)
+                        .find_map(editorconfig::File::read_as_oxfmt)
+                        .map(Arc::new),
+                    false => None,
+                },
+            };
         }
         configs
+    }
+
+    pub(crate) fn flavor(&self) -> Flavor {
+        match self.emulated {
+            Emulated::Prettier => Flavor::Prettier,
+            Emulated::Oxfmt { .. } => Flavor::Oxfmt,
+        }
     }
 
     /// Validates the configuration the run starts with. oxfmt stops if it's invalid.
@@ -1239,7 +1254,7 @@ impl<'c> Configs<'c> {
         if let Some(Err(error)) = &self.named {
             return Err(Fatal(error.0.clone()));
         }
-        if self.flavor == Flavor::Oxfmt {
+        if self.flavor() == Flavor::Oxfmt {
             // `build_and_validate`: the configuration, plus the first `[*]` section of the `.editorconfig` for options
             // it doesn't set.
             let scope = self.for_directory(&self.environment.cwd)?;
@@ -1480,7 +1495,7 @@ impl<'c> Configs<'c> {
         above: Option<&Scope>,
         await_turn: AwaitTurn<'_>,
     ) -> Found {
-        let count = if self.flavor == Flavor::Oxfmt {
+        let count = if self.flavor() == Flavor::Oxfmt {
             OXFMT_NAME_COUNT
         } else {
             NAMES.len()
@@ -1563,8 +1578,8 @@ impl<'c> Configs<'c> {
                 }
             }
         }
-        if self.flavor == Flavor::Oxfmt {
-            let editorconfigs = self.oxfmt_editorconfig.iter().map(Arc::clone).collect();
+        if let Emulated::Oxfmt { editorconfig } = &self.emulated {
+            let editorconfigs = editorconfig.iter().map(Arc::clone).collect();
             return Ok(Arc::new(Scope {
                 config,
                 editorconfigs,
@@ -1613,7 +1628,7 @@ impl<'c> Configs<'c> {
     }
 
     pub(crate) fn conventions(&self) -> Conventions {
-        match self.flavor {
+        match self.flavor() {
             Flavor::Oxfmt => Conventions::Oxfmt,
             Flavor::Prettier
                 if self.options.flavor.is_none()
@@ -1733,7 +1748,7 @@ impl<'c> Configs<'c> {
         path: Option<&[u8]>,
         use_tabs: Option<bool>,
     ) -> editorconfig::Found {
-        match (self.options.config_lookup, self.flavor, path) {
+        match (self.options.config_lookup, self.flavor(), path) {
             (false, ..) | (true, Flavor::Prettier, None) => Vec::new(),
             (true, Flavor::Prettier, Some(path)) => {
                 editorconfig::options_for(scope.editorconfigs.iter().map(|it| &**it), path)
@@ -1757,7 +1772,7 @@ impl<'c> Configs<'c> {
     /// True if files in `scope` are formatted the way oxfmt does: either the run emulates oxfmt, or their configuration
     /// file is oxfmt's, in a subdirectory of where the run started.
     pub(crate) fn is_oxfmt_for(&self, scope: &Scope) -> bool {
-        self.flavor == Flavor::Oxfmt
+        self.flavor() == Flavor::Oxfmt
             || (self.config_of(scope).ok().flatten())
                 .is_some_and(|config| config.flavor == Flavor::Oxfmt)
     }

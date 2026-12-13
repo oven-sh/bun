@@ -713,7 +713,7 @@ impl Services<'_, '_, '_> {
             // `getTypeFromNamedTupleTypeNode`
             NodeData::TupleElem(element) => {
                 let element = &hir[element];
-                if element.has_dots {
+                if element.has_dots() {
                     let of = rest_element_type_node(hir, element).unwrap_or(element.written);
                     return self.c.type_from_node(file, of);
                 }

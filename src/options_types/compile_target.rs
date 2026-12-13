@@ -283,7 +283,7 @@ impl CompileTarget {
                 continue;
             } else if strings::has_prefix(token, b"v1.") || strings::has_prefix(token, b"v0.") {
                 let version = Version::parse(SlicedString::init(&token[1..], &token[1..]));
-                if version.valid {
+                if version.is_valid() {
                     if version.version.major.is_none()
                         || version.version.minor.is_none()
                         || version.version.patch.is_none()

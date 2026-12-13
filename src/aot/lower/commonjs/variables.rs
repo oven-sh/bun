@@ -109,12 +109,19 @@ pub(in crate::lower) enum BodyForm {
     Wrapped,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
+enum SourcePathUse {
+    #[default]
+    HasNone,
+    Unnamed,
+    Named,
+}
+
 #[derive(Copy, Clone, Default, Debug)]
 pub(in crate::lower) struct CommonJsState {
     form: BodyForm,
     keeps_first_exports: bool,
-    has_source_path: bool,
-    names_source_path: bool,
+    source_path: SourcePathUse,
     is_seen_by_direct_eval: [bool; 3],
 }
 
@@ -151,14 +158,20 @@ impl FileLowering<'_, '_, '_, '_> {
                 .atom_bytes(it.path)
                 .starts_with(WHERE_FILE_LIES)
         });
-        let names_source_path = has_source_path
-            && (knows_where_files_lie
-                || bound.ident_bindings().iter().any(|&(name, binding)| {
-                    matches!(
-                        binding,
-                        Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
-                    ) && !self.decisions().is_dead_expr(name)
-                }));
+        let source_path = if !has_source_path {
+            SourcePathUse::HasNone
+        } else if knows_where_files_lie
+            || bound.ident_bindings().iter().any(|&(name, binding)| {
+                matches!(
+                    binding,
+                    Binding::CommonJs(CommonJsVariable::Filename | CommonJsVariable::Dirname)
+                ) && !self.decisions().is_dead_expr(name)
+            })
+        {
+            SourcePathUse::Named
+        } else {
+            SourcePathUse::Unnamed
+        };
         if !self.is_commonjs_module() {
             let mut evals = bound.runtime.eval_scopes().iter();
             let has_direct_eval = evals.any(|&(call, _)| !self.decisions().is_dead_expr(call));
@@ -170,8 +183,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     })
             });
             return CommonJsState {
-                has_source_path,
-                names_source_path,
+                source_path,
                 is_seen_by_direct_eval,
                 ..CommonJsState::default()
             };
@@ -182,9 +194,14 @@ impl FileLowering<'_, '_, '_, '_> {
             return CommonJsState {
                 form: BodyForm::Wrapped,
                 keeps_first_exports: false,
-                has_source_path,
-                names_source_path: names_source_path
-                    || (has_source_path && reads_paths_out_of_sight(bound, self.decisions())),
+                source_path: match source_path {
+                    SourcePathUse::Unnamed if reads_paths_out_of_sight(bound, self.decisions()) => {
+                        SourcePathUse::Named
+                    }
+                    SourcePathUse::HasNone | SourcePathUse::Unnamed | SourcePathUse::Named => {
+                        source_path
+                    }
+                },
                 ..CommonJsState::default()
             };
         }
@@ -198,8 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
                 self.inputs.modules,
                 self.builtins,
             ),
-            has_source_path,
-            names_source_path,
+            source_path,
             ..CommonJsState::default()
         }
     }
@@ -383,7 +399,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn has_source_path(&self) -> bool {
-        self.modules.commonjs.has_source_path
+        self.modules.commonjs.source_path != SourcePathUse::HasNone
     }
 
     fn find_source_path_text(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
@@ -548,9 +564,9 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn find_source_path_text_if_named(&self, variable: CommonJsVariable) -> Option<Vec<u8>> {
-        match self.modules.commonjs.names_source_path {
-            true => self.find_source_path_text(variable),
-            false => None,
+        match self.modules.commonjs.source_path {
+            SourcePathUse::Named => self.find_source_path_text(variable),
+            SourcePathUse::HasNone | SourcePathUse::Unnamed => None,
         }
     }
 
@@ -752,7 +768,7 @@ impl SharedState {
 
 pub(in crate::lower) fn prepare(file: &mut FileLowering<'_, '_, '_, '_>) {
     file.modules.commonjs = file.compute_state();
-    if file.modules.commonjs.names_source_path {
+    if file.modules.commonjs.source_path == SourcePathUse::Named {
         file.modules.path_comparisons = file.find_path_comparisons();
     }
 }

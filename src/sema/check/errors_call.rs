@@ -9,6 +9,7 @@
 //! nothing is reported.
 
 use super::call::{Arg, CallLike, CallState};
+use super::decorators::head_message_for_decorator_resolution;
 use super::explain::{Line, NOWHERE};
 use super::relate::Relation;
 use super::sink::{held, number_text};
@@ -832,14 +833,14 @@ impl Checker<'_, '_> {
     }
 
     /// `reportCallResolutionErrors`
-    pub(super) fn report_call_resolution_errors(
-        &mut self,
-        s: &CallState<'_>,
-        sigs: &[SigId],
-        head: Option<u32>,
-    ) {
+    pub(super) fn report_call_resolution_errors(&mut self, s: &CallState<'_>, sigs: &[SigId]) {
         let (file, node, type_args) = (s.file, s.node, s.type_args);
         let hir = self.hir(file);
+        let head = match node {
+            CallLike::InstanceOf { .. } => Some(2860),
+            CallLike::Decorator(owner) => Some(head_message_for_decorator_resolution(hir, owner)),
+            CallLike::Call(_) | CallLike::Jsx(_) => None,
+        };
         let type_argument_list = match node {
             CallLike::Call(c) => Some(hir.list_at(hir[c].type_args)),
             CallLike::Jsx(j) if hir[j].tag.is_some() => Some(hir[j].type_args),

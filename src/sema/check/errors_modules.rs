@@ -56,8 +56,6 @@ struct Cx<'a> {
     is_global_source_file: bool,
     /// `!hasParseDiagnostics`: `grammarErrorOnNode` only reports in a file that parses.
     grammar: bool,
-    /// `IsInJSFile`
-    is_js: bool,
     verbatim_module_syntax: VerbatimModuleSyntax,
     /// `getVerbatimModuleSyntaxErrorMessage`
     esm_syntax_code: u32,
@@ -156,7 +154,6 @@ impl Checker<'_, '_> {
             is_global_source_file: !module.is_module(),
             // `tryParseImportAttributes`, `parseImportType`: `assert` in place of `with` is a parse error.
             grammar: !has_parse_diagnostics(hir) && !hir.diagnostics.iter().any(|d| d.code == 2880),
-            is_js: hir.is_js,
             verbatim_module_syntax: match self.module_options(file).verbatim_module_syntax {
                 false => VerbatimModuleSyntax::Off,
                 true if self.modules_emits_commonjs(file) => VerbatimModuleSyntax::InCommonJs,
@@ -1093,7 +1090,7 @@ impl Checker<'_, '_> {
     fn modules_import(&mut self, cx: &Cx<'_>, s: StmtId, i: ImportId, container: StatementParent) {
         let (hir, files) = (self.hir(cx.file), self.files());
         let (import, pos) = (hir[i], hir[s].start);
-        let context_error = if cx.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js { 1473 } else { 1232 };
         // An `@import` tag is a comment.
         let class = DiagnosticClass::early_error_if(
             !hir.is_in_jsdoc(pos),
@@ -1272,7 +1269,7 @@ impl Checker<'_, '_> {
     ) {
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let (import, decl) = (hir[i], Decl::ImportEquals(i));
-        let context_error = if cx.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js { 1473 } else { 1232 };
         let class = DiagnosticClass::TypeScriptGrammar;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             let spec = import.target.spec();
@@ -1495,7 +1492,7 @@ impl Checker<'_, '_> {
     ) {
         let hir = self.hir(cx.file);
         let export = hir[x];
-        let context_error = if cx.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             self.check_external_module_name_in_global_scope(cx, s, export.spec, container);
@@ -1614,8 +1611,8 @@ impl Checker<'_, '_> {
 
     /// `checkExportDeclaration` for `export * from` and `export * as alias from`
     fn modules_export_star(&mut self, cx: &Cx<'_>, s: StmtId, container: StatementParent) {
-        let files = self.files();
-        let statement = self.hir(cx.file)[s];
+        let (hir, files) = (self.hir(cx.file), self.files());
+        let statement = hir[s];
         let pos = statement.start;
         let StmtKind::ExportStar {
             spec,
@@ -1634,7 +1631,7 @@ impl Checker<'_, '_> {
         let is_resolved_for_file = alias.is_none()
             && bound.export_stars.iter().any(is_of_file)
             && (files.export(files.file_symbol(cx.file), known::export_equals)).is_none();
-        let context_error = if cx.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             if is_resolved_for_file {

@@ -96,6 +96,7 @@ pub(super) fn build_analysis(context: &Context<'_, '_>, parts: Parts) -> ScopeAn
         initial_functions: parts.placements.initial_functions,
         lexical_owners: parts.lexical_owners,
         arguments_objects: parts.arguments_objects,
+        functions_that_name_arguments_once: walk.functions_that_name_arguments_once.clone(),
         initialized_holders,
         registries: parts.registries,
         has_wrapper_parameters: walk.has_wrapper_parameters,

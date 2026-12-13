@@ -252,7 +252,7 @@ impl Parser<'_> {
                 }
                 self.semicolon()?;
                 let may_continue_line = !token.is_word() || self.kind(e) == K::Arrow;
-                self.odd_if(!self.style.has_semicolons && may_continue_line);
+                self.odd_if(self.style.semicolons.is_as_needed() && may_continue_line);
                 Some(self.add1(K::ExprStmt, start, e))
             }
         }

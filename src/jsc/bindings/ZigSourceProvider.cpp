@@ -414,9 +414,9 @@ unsigned SourceProvider::hash() const
     return m_source->hash();
 }
 
-extern "C" BunString ZigSourceProvider__getSourceSlice(SourceProvider* provider)
+extern "C" BunString ZigSourceProvider__getSource(SourceProvider* provider)
 {
-    return Bun::toStringView(provider->source());
+    return Bun::toStringRef(provider->sourceString()).leak();
 }
 
 }; // namespace Zig

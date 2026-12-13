@@ -700,7 +700,19 @@ impl AnyWebSocket {
         drops
     }
 
-    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool, fin: bool) -> SendStatus {
+    /// Sends a whole message.
+    #[inline]
+    pub fn send(&self, message: &[u8], opcode: Opcode, compress: bool) -> SendStatus {
+        self.send_frame(message, opcode, compress, true)
+    }
+
+    pub fn send_frame(
+        &self,
+        message: &[u8],
+        opcode: Opcode,
+        compress: bool,
+        fin: bool,
+    ) -> SendStatus {
         if self.drops_message() {
             return SendStatus::Dropped;
         }
@@ -1011,7 +1023,7 @@ impl AnyWebSocket {
                     && !self.state().is_close_frame_sent.get()
                     && self.get_buffered_amount() <= AUTO_PONG_BACKPRESSURE_LIMIT
                 {
-                    self.send(payload, Opcode::Pong, false, true);
+                    self.send(payload, Opcode::Pong, false);
                 }
                 self.emit(Event::Ping(payload));
             }

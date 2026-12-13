@@ -149,7 +149,7 @@ fn implicit_reference_path(
 
 impl Resolver<'_, '_> {
     pub(super) fn collect_exported_symbols(&mut self) {
-        if self.facts.is_some() {
+        if self.facts().is_some() {
             return;
         }
         let input = self.input;

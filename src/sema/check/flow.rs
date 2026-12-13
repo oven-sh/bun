@@ -3,7 +3,6 @@
 
 use super::decl::Predicate;
 use super::errors::Container;
-use super::expr::TargetKind;
 use super::related::FileSpan;
 use super::shape::UntypedProperty;
 use super::unions::Growth;
@@ -6635,9 +6634,9 @@ impl<'p, 's> Checker<'p, 's> {
         prop: Option<&Prop>,
         prop_type: TypeId,
         error_node: FileSpan,
-        target: TargetKind,
+        target: AssignmentKind,
     ) -> TypeId {
-        if target.definite {
+        if target == AssignmentKind::Definite {
             cold_path();
             let is_optional = prop.is_some_and(|prop| prop.flags.contains(PropFlags::OPTIONAL));
             return self.remove_missing_type(prop_type, is_optional);
@@ -6668,7 +6667,7 @@ impl<'p, 's> Checker<'p, 's> {
             // "Return the declared type to reduce follow-on errors"
             return prop_type;
         }
-        if target.written {
+        if target != AssignmentKind::None {
             self.base_of_literal(flow_type)
         } else {
             flow_type

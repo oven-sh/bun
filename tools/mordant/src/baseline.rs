@@ -241,7 +241,7 @@ pub fn emit_with_note(
 /// root, where only a crate-level attribute is seen. Then the node is the
 /// smallest one whose source contains `span`, so an attribute on the item,
 /// field or statement around the finding applies.
-fn level_node(cx: &LateContext<'_>, span: Span) -> HirId {
+pub(crate) fn level_node(cx: &LateContext<'_>, span: Span) -> HirId {
     let last = cx.last_node_with_lint_attrs;
     if last != CRATE_HIR_ID {
         return last;
@@ -325,12 +325,16 @@ rustc_lint::declare_lint_pass!(BaselineWriter => []);
 
 impl<'tcx> LateLintPass<'tcx> for BaselineWriter {
     fn check_crate_post(&mut self, cx: &LateContext<'tcx>) {
+        let mut counts = BTreeMap::new();
         let over = match state() {
             Some(Baseline {
                 mode: Mode::Ratchet { recorded, held },
                 ..
             }) => {
                 let held = std::mem::take(&mut *held.lock().unwrap());
+                for ((lint, file), _) in &held {
+                    *counts.entry(baseline_file::entry(lint, file)).or_default() += 1;
+                }
                 print_over(cx, recorded, held)
             }
             // A test build runs no lint that records, so it leaves the
@@ -344,7 +348,7 @@ impl<'tcx> LateLintPass<'tcx> for BaselineWriter {
             }
             _ => 0,
         };
-        summarize(cx, over);
+        summarize(cx, over, counts);
     }
 }
 
@@ -386,14 +390,16 @@ fn print_over(
 
 /// One line for the reader when `over` is not 0, and under `cargo mordant`
 /// this unit's `.over` file, which `cargo mordant` reads whether cargo
-/// compiled the unit again or not. It is empty when `over` is 0.
-fn summarize(cx: &LateContext<'_>, over: usize) {
+/// compiled the unit again or not. It is empty when `over` is 0. The `.found` file has all `counts`.
+fn summarize(cx: &LateContext<'_>, over: usize, counts: BTreeMap<String, u64>) {
     let name = section_name(cx);
     if let Some((dir, unit)) = crate::unused_pub::this_unit(cx) {
-        crate::unused_pub::records::write_over(
-            &unit.over(&dir),
-            (over > 0).then_some((name.as_str(), over)),
-        );
+        let count = (over > 0).then_some((name.as_str(), over));
+        let result = crate::unused_pub::records::write_over(&unit.over(&dir), count);
+        crate::unused_pub::written(cx, result);
+        let section = name.clone();
+        let found = crate::unused_pub::records::Found { section, counts };
+        crate::unused_pub::written(cx, found.write(&unit.found(&dir)));
     }
     if over == 0 {
         return;
@@ -412,14 +418,18 @@ fn write_section(cx: &LateContext<'_>, path: &Path, recorded: &Mutex<Vec<Key>>) 
             .or_default() += 1;
     }
     let name = section_name(cx);
+    let is_alone = crate::facts::file_of_facts(cx).is_none();
+    let is_ours = |lint: &str| is_alone && mordant_world::LINTS.iter().any(|it| it.name == lint);
     baseline_file::update(path, |doc| {
-        // `unused_pub`'s entries are `cargo mordant`'s to write, once the
-        // run is built; this compilation never reports that lint.
+        // The entries that are `cargo mordant`'s to write, once the run is built.
         let theirs: BTreeMap<String, u64> = doc
             .get(&name)
             .into_iter()
             .flatten()
-            .filter(|(key, _)| key.starts_with("unused_pub:"))
+            .filter(|(key, _)| {
+                let lint = baseline_file::lint_of(key);
+                baseline_file::workspace_lints().any(|it| it == lint) && !is_ours(lint)
+            })
             .map(|(key, n)| (key.clone(), *n))
             .collect();
         section.extend(theirs);

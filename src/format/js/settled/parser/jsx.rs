@@ -60,7 +60,10 @@ impl Parser<'_> {
                 let attribute = self.jsx_attribute()?;
                 self.push(attribute);
             }
-            self.odd_if(self.style.has_one_attribute_per_line && self.list_base() > base + 1);
+            self.odd_if(
+                self.style.attribute_position == AttributePosition::Multiline
+                    && self.list_base() > base + 1,
+            );
             if self.eat_between(Gap::Space, T::Slash, Gap::None) {
                 flags = flag::SELF_CLOSING;
                 require(self.token() == T::Gt)?;

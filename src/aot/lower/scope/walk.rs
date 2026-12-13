@@ -159,6 +159,7 @@ pub(super) struct ScopeWalk {
     pub(super) is_looked_at: Vec<bool>,
     pub(super) names_handed_to_declarations: Vec<(SymbolId, FnId, u32)>,
     pub(super) functions_that_name_arguments: Vec<FnId>,
+    pub(super) functions_that_name_arguments_once: Vec<FnId>,
     pub(super) functions_created_before_loops: Vec<(StmtId, SymbolId)>,
     pub(super) declaration_reads: Vec<DeclarationRead>,
     pub(super) declarations_read_by_every_run: Vec<SymbolId>,

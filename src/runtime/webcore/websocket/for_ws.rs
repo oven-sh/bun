@@ -124,12 +124,18 @@ pub(crate) fn send_frame<'a>(
     fin: bool,
     compress: bool,
 ) -> Result<'a, bool> {
+    let Some(opcode) = Opcode::from_raw(opcode) else {
+        return Err((cx
+            .global()
+            .throw_invalid_arguments(format_args!("Invalid opcode")))
+        .into());
+    };
     let payload = Payload::from_js(cx, data, "send", Accept::AnyBuffer)?;
     if socket.state.get() != State::Open {
         return Ok(false);
     }
     let frame = Frame {
-        opcode: Opcode::from_raw(opcode),
+        opcode,
         fin,
         deflate: match compress {
             true => Deflate::Always,

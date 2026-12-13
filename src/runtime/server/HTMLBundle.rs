@@ -41,7 +41,6 @@ use debug_scope::HTMLBundle as debug;
 // hence the ref count alongside the JS wrapper.
 /// `HTMLBundle`, declared in `HTMLBundle.bind.ts`.
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(debug_name = "HTMLBundle")]
 pub(crate) struct HTMLBundle {
     ref_count: RefCount<HTMLBundle>,
     pub global: bun_ptr::BackRef<JSGlobalObject>,
@@ -95,7 +94,6 @@ pub(crate) type HTMLBundleRoute = Route;
 // `JSBundleCompletionTask` while a prior `&Route` may still be on the
 // stack — `&mut self` would alias (UB); `&self` + `UnsafeCell` is sound.
 #[derive(bun_ptr::RefCounted)]
-#[ref_count(debug_name = "HTMLBundleRoute")]
 pub(crate) struct Route {
     pub(crate) bundle: RefPtr<HTMLBundle>,
     /// One HTMLBundle.Route can be specified multiple times
@@ -342,7 +340,19 @@ impl Route {
         let development = server.config().development;
         let vm = global.bun_vm();
 
-        let mut config = JSBundlerConfig::default();
+        let is_development = development.is_development();
+        let xform = &vm.transpiler.get().options.transform_options;
+        let args = vm.transpiler.get().options.cli_args();
+
+        // Production defaults to no sourcemaps so original sources are not served publicly.
+        let source_map = if let Some(mode) = args.serve_sourcemap {
+            bundler_options::SourceMapOption::from_api(Some(mode))
+        } else if is_development {
+            bundler_options::SourceMapOption::Linked
+        } else {
+            bundler_options::SourceMapOption::None
+        };
+        let mut config = JSBundlerConfig::for_html_route(xform.serve_splitting, source_map);
         // `Config` owns its fields and
         // drops on early-return.
         config.entry_points.insert(&this.bundle.path)?;
@@ -353,7 +363,6 @@ impl Route {
             )],
             loaders: vec![bun_options_types::schema::api::Loader::html],
         });
-        let xform = &vm.transpiler.get().options.transform_options;
         if let Some(public_path) = xform.serve_public_path.as_deref() {
             if !public_path.is_empty() {
                 config.public_path.append_slice(public_path)?;
@@ -373,14 +382,6 @@ impl Route {
             }
         }
 
-        if xform.serve_splitting {
-            config.code_splitting = xform.serve_splitting;
-        }
-
-        config.target = bun_ast::Target::Browser;
-        let is_development = development.is_development();
-
-        let args = vm.transpiler.get().options.cli_args();
         if let Some(minify_identifiers) = args.serve_minify_identifiers {
             config.minify.identifiers = minify_identifiers;
         } else if !is_development {
@@ -431,14 +432,6 @@ impl Route {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;
             config.jsx.development = true;
         }
-        // Production defaults to no sourcemaps so original sources are not served publicly.
-        config.source_map = if let Some(mode) = args.serve_sourcemap {
-            bundler_options::SourceMapOption::from_api(Some(mode))
-        } else if is_development {
-            bundler_options::SourceMapOption::Linked
-        } else {
-            bundler_options::SourceMapOption::None
-        };
 
         this.state.set(State::Building);
         let owner = BuildOwner::Route {

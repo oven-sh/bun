@@ -2087,7 +2087,7 @@ impl<'a> Resolver<'a> {
                 } else if self.opts.external.package_of(import_path).is_none()
                     || kind.is_entry_point()
                     // The polyfills are written against each other.
-                    || source_dir.starts_with(NodeFallbackModules::IMPORT_PATH)
+                    || NodeFallbackModules::is_polyfill_dir(source_dir)
                 {
                     result.jsx = self.opts.jsx.clone();
 

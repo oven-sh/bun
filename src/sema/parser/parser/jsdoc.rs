@@ -5,7 +5,7 @@
 //! where it ends and what's wrong with it, and those nodes are dropped. Where reparser.go clones it (`reparse`), it's
 //! parsed a second time, into the file.
 //!
-//! All of this only runs with `Options::reads_jsdoc`. Without it, a node that can have comments costs one flag test.
+//! All of this only runs with `JsDocComments::Read`. Without it, a node that can have comments costs one flag test.
 
 use super::module::ImportOrExport;
 use super::reparse::Host;
@@ -72,7 +72,7 @@ impl State {
         let is_script = options.language.is_javascript_code();
         let is_other_dialect =
             is_script && (options.dialect.ecmascript && !options.compiles || options.dialect.flow);
-        let reads = options.reads_jsdoc
+        let reads = options.jsdoc == crate::JsDocComments::Read
             && has_interner
             && options.language != Language::Json
             && !is_other_dialect;

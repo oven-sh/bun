@@ -62,7 +62,6 @@ impl<'s> FoldInputs<'s> {
             minifies_syntax: options.minifies_syntax,
             runs_in_place: false,
             is_read_left_out_where_unused: options.is_read_left_out_where_unused,
-            has_names_for_brackets: options.minifies_syntax,
             max_string_bytes: options.max_string_bytes,
             max_pattern_bytes: options.max_pattern_bytes,
             stored_by_mocks: StoredByMocks::Nothing,
@@ -72,7 +71,6 @@ impl<'s> FoldInputs<'s> {
     pub fn for_program_that_runs_in_place(self) -> FoldInputs<'s> {
         FoldInputs {
             runs_in_place: true,
-            has_names_for_brackets: true,
             names_in_place: self.names_in_place_for_bun_run,
             ..self
         }
@@ -121,7 +119,7 @@ impl<'s> FoldInputs<'s> {
         let has_optional_link = state.has_optional_link || form.is_in_optional_chain;
         let ends_dropped_path = !has_optional_link
             && node.is_some_and(|node| self.nodes[node as usize].ends_dropped_path);
-        let last_link = if form.is_index && !self.has_names_for_brackets {
+        let last_link = if form.is_index && !self.is_held_to_minified_syntax() {
             LastLink::Index
         } else if state.is_dropped() || ends_dropped_path {
             LastLink::DroppedName
@@ -174,7 +172,7 @@ impl<'s> FoldInputs<'s> {
     }
 
     pub(super) fn is_held_to_minified_syntax(&self) -> bool {
-        self.has_names_for_brackets
+        self.minifies_syntax || self.runs_in_place
     }
 
     pub(super) fn is_read_left_out_where_unused(&self, path: &[&[u8]]) -> bool {

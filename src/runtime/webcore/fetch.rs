@@ -41,7 +41,7 @@ pub(crate) use self::fetch_session::FetchSession;
 
 #[path = "fetch/RequestInit.rs"]
 pub(crate) mod request_init;
-use self::request_init::{HeadersInit, InitSources, flag};
+use self::request_init::{HeadersInit, InitSources, Input, flag};
 
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
@@ -448,15 +448,15 @@ fn fetch_impl(
         None
     };
 
-    let request_init_object: Option<JSValue> = 'brk: {
-        if request.is_some() {
-            break 'brk None;
+    let input: Option<Input<'_>> = 'brk: {
+        if let Some(request) = request {
+            break 'brk Some(Input::Request(request));
         }
         if url_str_optional.is_some() {
             break 'brk None;
         }
         if first_arg.is_object() {
-            break 'brk Some(first_arg);
+            break 'brk Some(Input::Object(first_arg));
         }
         break 'brk None;
     };
@@ -471,7 +471,7 @@ fn fetch_impl(
             break 'extract_url req.url.get().clone();
         }
 
-        if let Some(request_init) = request_init_object {
+        if let Some(Input::Object(request_init)) = input {
             if let Some(url_) = request_init.fast_get(global_this, jsc::BuiltinName::Url)? {
                 if !url_.is_undefined() {
                     break 'extract_url BunString::from_js(url_, global_this)?;
@@ -525,8 +525,7 @@ fn fetch_impl(
 
     let sources = InitSources {
         init: options_object,
-        request,
-        object: request_init_object,
+        input,
     };
 
     // "method"
@@ -868,7 +867,7 @@ fn fetch_impl(
             headers_init = HeadersInit::from_js(global_this, headers)?;
             headers_init.as_ref().map(HeadersInit::get)
         }
-        None => (sources.request).and_then(Request::get_fetch_headers_unless_empty),
+        None => request.and_then(Request::get_fetch_headers_unless_empty),
     };
     let mut headers: Option<Headers> = match fetch_headers {
         Some(fetch_headers) => {

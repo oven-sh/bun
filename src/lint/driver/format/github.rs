@@ -5,6 +5,7 @@ use super::Meta;
 use super::info::{Level, Source};
 use super::stylish::plural;
 use crate::results::FileResult;
+use crate::suppressions::Saved;
 use std::io::Write;
 
 /// The part of a workflow command that a text goes into.
@@ -55,11 +56,11 @@ fn write_found(out: &mut Vec<u8>, meta: &Meta) {
 
 /// `LintCommandInfo::format_execution_summary`
 fn write_finished(out: &mut Vec<u8>, meta: &Meta) {
-    match meta.updated_suppressions {
-        Some(false) => {
+    match meta.saved_suppressions {
+        Some(Saved::Created) => {
             out.extend_from_slice(b"Created 'oxlint-suppressions.json' in the root folder.\n");
         }
-        Some(true) => out.extend_from_slice(b"Updated 'oxlint-suppressions.json'.\n"),
+        Some(Saved::Updated) => out.extend_from_slice(b"Updated 'oxlint-suppressions.json'.\n"),
         None => {}
     }
     let run = &meta.run;

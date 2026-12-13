@@ -169,7 +169,9 @@ pub(crate) fn send_helper_primary<'a>(
     }
     let this_seq = ipc_data.internal_msg_queue.with_mut(|q| {
         let seq = q.seq;
-        if let Some(callback) = callback {
+        if let Some(callback) = callback
+            && !ipc_data.close_event_sent.get()
+        {
             let _ = q
                 .callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));

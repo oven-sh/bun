@@ -9,8 +9,8 @@ use super::{Arguments, CallOptions, Callee, Inlining, emit_call};
 use crate::builtins::PromiseStatus;
 use crate::builtins::id::{BuiltinId, BuiltinName, RuntimeFunction};
 use crate::builtins::table::{self, Conversion, ErrorKind};
-use crate::ir::generated::{self, BlockRole, RuntimeErrorKind};
-use crate::ir::{BlockId, FunctionId, FunctionKey, ValueId};
+use crate::ir::generated::{self, RuntimeErrorKind};
+use crate::ir::{BlockId, FunctionId, FunctionKey, HandlerRole, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::control::{CleanupLanding, CleanupPath};
 use crate::lower::expression::find_constant;
@@ -190,7 +190,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.builder.require_object(result, error);
             }
             CleanupPath::Rethrow | CleanupPath::Throw { .. } => {
-                let handler = self.begin_handler(BlockRole::CatchHandler, None);
+                let handler = self.begin_handler();
                 self.emit_return_method_call(iterator, closed);
                 self.end_handler(handler);
                 self.jump(closed);
@@ -273,7 +273,7 @@ pub(super) fn lower_if_abrupt_close_iterator(
     let iterator = lowering.lower_expression(iterator);
     let after = lowering.create_block();
 
-    lowering.begin_cleanup(BlockRole::CleanupHandler, None);
+    lowering.begin_cleanup(HandlerRole::Cleanup);
     lowering.lower_expression_for_effect(expression);
     lowering.jump(after);
 

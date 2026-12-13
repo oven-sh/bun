@@ -125,6 +125,81 @@ test.concurrent(
   120_000,
 );
 
+// The first read of `crypto` adds to Crypto.prototype. While one thread lists that, a second is held up in this read, and the loop waits for the second.
+// While a list is held, a build with assertions needs none of that timing: it refuses to make any built-in.
+test.concurrent(
+  "a loop that is the first to use a built-in does not store to a buffer that is transferred meanwhile",
+  async () => {
+    const uses = {
+      inVariable: "if (i === n) found = crypto;",
+      inLocal: "if (i === n) local = crypto;",
+      inField: "if (i === n) box.value = crypto;",
+      compared: "if (i === n && kind === crypto) local = 1;",
+      testedWithListHeld: "if (list[i] === 3 && type === WeakRef) count++;",
+    };
+    const loops = Object.entries(uses).map(
+      ([name, use]) => `function ${name}(n) {
+        const box = new Box();
+        let local, count = 0;
+        for (let round = 0; round < n; round++) for (let i = 0; i < view.length; i++) { ${use} view[i] = 1; }
+        return [found, local, box, count];
+      }`,
+    );
+    const text = `
+      class Box { value = null; }
+      let found, kind = Math, type = Float64Array;
+      if (process.argv.length > 9) { kind = crypto; type = WeakRef; }
+      for (let i = 0; i < 20000; i++) Crypto.prototype["p" + i] = i;
+      const buffer = new ArrayBuffer(4096), view = new Int32Array(buffer), list = [], arrived = new Int32Array(new SharedArrayBuffer(4));
+      for (let i = 0; i < view.length; i++) list.push(i);
+      function beginAfter(milliseconds) {
+        for (Atomics.add(arrived, 0, 1); Atomics.load(arrived, 0) < 4; );
+        for (const end = performance.now() + milliseconds; performance.now() < end; );
+      }
+      ${loops.join("\n")}
+      const name = process.argv[2], n = process.argv.length;
+      const threads = [
+        new Thread(() => { beginAfter(0); return Object.getOwnPropertyDescriptors(Crypto.prototype); }),
+        new Thread(() => { beginAfter(0.5); return crypto; }),
+        new Thread(() => { beginAfter(1); ${Object.keys(uses)
+          .map(name => `if (name === "${name}") return ${name}(n);`)
+          .join(" ")} }),
+      ];
+      beginAfter(2);
+      const moved = new Int32Array(buffer.transfer()), before = Atomics.load(moved, 1000);
+      list.push(0);
+      for (const thread of threads) thread.join();
+      console.log(name, moved[1000] - before);`;
+    using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
+    const executable = join(String(dir), isWindows ? "main.exe" : "main");
+    expect(await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable])).toMatchObject({
+      exitCode: 0,
+    });
+    const names = Object.keys(uses).flatMap(name => [name, name, name]);
+    const results = [];
+    for (const name of names) results.push(await run([executable, name]));
+    expect(results).toEqual(names.map(name => ({ stdout: name + " 0\n", stderr: "", exitCode: 0 })));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a loop runs no code of the library for a built-in that it never gets to compare with",
+  () =>
+    expectTrue(`
+      const one = process.argv.length - 1, buffer = new ArrayBuffer(4096), view = new Int32Array(buffer);
+      let lazy = null, kind = Reflect;
+      function load() { kind = lazy = Bun.$; return lazy; }
+      if (one > 9) load();
+      function loop(at) { let count = 0; for (let i = 0; i < view.length; i++) { const held = lazy; if (i === at && held !== null && kind === held) count++; view[i] = 1; } return count; }
+      new Thread(() => { if (one > 5) buffer.transfer(); }).join();
+      const count = loop(-one);
+      // The shell takes the environment when it is made.
+      process.env = { WHEN: "late" };
+      console.log(count + (await load()\`echo $WHEN\`.text()).trim() === "0late");`),
+  120_000,
+);
+
 test.concurrent.each([
   ["[{ round }]", "concat(3)", `Object.defineProperty(object, "constructor", { value: odd })`],
   ["[{ round }]", "concat(3)", `Object.defineProperty(object, key, { get: () => odd })`],

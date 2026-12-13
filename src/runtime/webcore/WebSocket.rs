@@ -196,6 +196,11 @@ struct Handlers<'a> {
     table: JsLocal<'a, JSObject>,
 }
 
+enum CreatedBy<'a> {
+    Constructor(JsStructure<'a, WebSocketRef>),
+    Ws(Handlers<'a>),
+}
+
 fn saturating_add(sum: u32, more: usize) -> u32 {
     sum.saturating_add(u32::try_from(more).unwrap_or(u32::MAX))
 }
@@ -253,14 +258,13 @@ impl WebSocket {
     fn create_object<'a>(
         self: &Rc<Self>,
         cx: &mut JsScope<'a>,
-        structure: Option<JsStructure<'a, WebSocketRef>>,
-        handlers: Option<Handlers<'a>>,
+        created_by: CreatedBy<'a>,
     ) -> Object<'a> {
         let target = EventTarget::new(WeakDomContext::clone(&self.context), &Overrides::NONE);
         let (heap, socket) = (&cx.heap, WebSocketRef(Rc::clone(self)));
-        let this = match structure {
-            Some(structure) => structure.create(heap, (target, socket)),
-            None => js::create(heap, target, socket),
+        let (this, handlers) = match created_by {
+            CreatedBy::Constructor(structure) => (structure.create(heap, (target, socket)), None),
+            CreatedBy::Ws(handlers) => (js::create(heap, target, socket), Some(handlers)),
         };
         this.set_js_ref_weak();
         self.keep_object_if_needed();
@@ -279,14 +283,13 @@ impl WebSocket {
     fn open<'a>(
         cx: &mut JsScope<'a>,
         context: &WeakDomContext,
-        structure: Option<JsStructure<'a, WebSocketRef>>,
+        created_by: CreatedBy<'a>,
         url: &BunString,
         options: Options<'a>,
         tracer: Option<JsLocal<'a, Callable>>,
-        handlers: Option<Handlers<'a>>,
     ) -> Result<'a, Object<'a>> {
         if context.has_stopped_active_objects() {
-            return Ok(Self::new_closed(context).create_object(cx, structure, handlers));
+            return Ok(Self::new_closed(context).create_object(cx, created_by));
         }
         let proxy = options.proxy.map(|it| it.validate(cx)).transpose()?;
         let validates_protocols = !options.connected.ws_mode;
@@ -302,7 +305,7 @@ impl WebSocket {
         let href = cx.heap.create_string(url.href())?;
         let origin = cx.heap.create_string(url.protocol_host_and_port())?;
         let socket = Self::new_for(context, &request, options.connected);
-        let this = socket.create_object(cx, structure, handlers);
+        let this = socket.create_object(cx, created_by);
         let heap = &cx.heap;
         js::set_url(this, heap, href);
         js::set_origin(this, heap, origin);
@@ -568,9 +571,9 @@ impl WebSocket {
     ) -> Result<'a, Object<'a>> {
         let context = WeakDomContext::current(&cx.heap);
         let options = Options::from_argument(cx, options)?;
-        let structure = new_target.structure(cx)?;
+        let created_by = CreatedBy::Constructor(new_target.structure(cx)?);
         let tracer = diagnostics::create_request_tracer(cx, &context)?;
-        Self::open(cx, &context, Some(structure), url, options, tracer, None)
+        Self::open(cx, &context, created_by, url, options, tracer)
     }
 
     pub(crate) fn get_ready_state(&self) -> u16 {

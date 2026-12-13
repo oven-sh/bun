@@ -47,11 +47,7 @@ impl<'a> IntoError<'a> for ScanError<'a> {
 
 struct ScanOpts {
     cwd: Option<Box<[u8]>>,
-    dot: bool,
-    absolute: bool,
-    only_files: bool,
-    follow_symlinks: bool,
-    error_on_broken_symlinks: bool,
+    walk: walk::Options,
 }
 
 impl ScanOpts {
@@ -105,11 +101,13 @@ impl ScanOpts {
                 None => None,
             }
             .or_else(|| bun_core::working_directory_in_executable().map(Box::from)),
-            dot: options.dot,
-            absolute: options.absolute,
-            only_files: options.only_files,
-            follow_symlinks: options.follow_symlinks,
-            error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            walk: walk::Options {
+                dot: options.dot,
+                absolute: options.absolute,
+                only_files: options.only_files,
+                follow_symlinks: options.follow_symlinks,
+                error_on_broken_symlinks: options.throw_error_on_broken_symlink,
+            },
         })
     }
 }
@@ -334,25 +332,10 @@ impl Glob {
             opts: &ScanOpts,
         ) -> Result<Box<walk::GlobWalker<A, false>>, ScanError<'a>> {
             let result = match &opts.cwd {
-                Some(cwd) => walk::GlobWalker::<A, false>::init_with_cwd(
-                    pattern,
-                    cwd,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
-                None => walk::GlobWalker::<A, false>::init(
-                    pattern,
-                    opts.dot,
-                    opts.absolute,
-                    opts.follow_symlinks,
-                    opts.error_on_broken_symlinks,
-                    opts.only_files,
-                    None,
-                ),
+                Some(cwd) => {
+                    walk::GlobWalker::<A, false>::init_with_cwd(pattern, cwd, opts.walk, None)
+                }
+                None => walk::GlobWalker::<A, false>::init(pattern, opts.walk, None),
             };
             result
                 .map_err(|err| ScanError::Runtime(err.into()))?

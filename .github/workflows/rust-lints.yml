@@ -159,7 +159,7 @@ jobs:
           path: |
             ${{ env.BIN }}/cargo-mordant
             ${{ env.BIN }}/mordant-driver
-          key: mordant-bin-${{ runner.os }}-${{ hashFiles('tools/mordant/**') }}
+          key: mordant-bin-${{ runner.os }}-${{ hashFiles('tools/mordant/**', 'scripts/rust-mordant.ts') }}
 
       - name: Build the mordant binaries
         if: steps.mordant-bin.outputs.cache-hit != 'true'
@@ -181,5 +181,5 @@ jobs:
         # scripts/rust-mordant.ts names the targets (Linux, Windows and macOS
         # in one run) and installs mordant's nightly, so that the job and `bun
         # run rust:mordant` cannot drift apart. `cargo mordant` exits with 101 when
-        # any crate has more findings than mordant-baseline.toml allows.
+        # any crate has more findings than mordant-baseline.toml allows, or fewer.
         run: MORDANT_BIN_DIR="$BIN" bun scripts/rust-mordant.ts

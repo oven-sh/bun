@@ -320,9 +320,9 @@ fn directive_kind(name: &[u8]) -> Option<std::result::Result<DirectiveKind, ()>>
         b"style" => return Some(Err(())),
         b"on" => DirectiveKind::On,
         b"let" => DirectiveKind::Let,
-        b"in" => DirectiveKind::Transition(true, false),
-        b"out" => DirectiveKind::Transition(false, true),
-        b"transition" => DirectiveKind::Transition(true, true),
+        b"in" => DirectiveKind::In,
+        b"out" => DirectiveKind::Out,
+        b"transition" => DirectiveKind::Transition,
         _ => return None,
     }))
 }

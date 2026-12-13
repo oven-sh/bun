@@ -489,7 +489,6 @@ impl Checker<'_, '_> {
             &args,
             None,
             ExpectsReturn::Yes,
-            None,
         )
     }
 

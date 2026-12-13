@@ -1233,6 +1233,37 @@ console.log(require_x().a);
 }
 
 #[test]
+fn a_wrapped_module_of_a_chunk_that_is_imported_late_is_never_found_half_done() {
+    let chunk = format!(
+        "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ module.exports = {{ a: globalThis.f() }}; }});
+export const x = require_x();
+"
+    );
+    let loads = [
+        ("import('./chunk.mjs');", false),
+        (
+            "export const f = () => import('./chunk.mjs').catch(() => {});",
+            false,
+        ),
+        (
+            "export const f = () => import.meta.require('./chunk.mjs');",
+            true,
+        ),
+    ];
+    for (main, expected) in loads {
+        with_plan(
+            &[("main.mjs", main), ("chunk.mjs", chunk.as_str())],
+            |plan| {
+                let file = plan.file("chunk.mjs");
+                let callback = plan.graph.inner_modules(file)[0];
+                let x = ModuleRef::Inner { file, callback };
+                assert_eq!(plan.graph.half(x), expected, "{main}");
+            },
+        );
+    }
+}
+
+#[test]
 fn a_wrapped_module_that_is_left_out_is_asked_for_by_nobody() {
     let main = format!(
         "{WRAPPERS}var require_x = __commonJS((exports) => {{ exports.n = 1; }});

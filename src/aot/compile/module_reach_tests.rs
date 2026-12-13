@@ -1077,7 +1077,7 @@ const NAME_OF_A_CLASS_BEHIND_A_REMOVED_IMPORT: [(&str, &str); 7] = [
     ("main.mjs", "import './page.mjs';"),
     (
         "page.mjs",
-        "import { C } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m);",
+        "import { C } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m); globalThis.late = () => require('./p/c.cjs');",
     ),
     ("p/package.json", r#"{ "name": "p", "sideEffects": false }"#),
     (
@@ -1132,7 +1132,7 @@ fn root_does_not_check_an_importer_behind_an_import_that_is_removed() {
 #[test]
 fn root_does_not_check_a_name_that_it_takes_through_a_file_that_is_left_out() {
     let mut files = NAME_OF_A_CLASS_BEHIND_A_REMOVED_IMPORT.to_vec();
-    files[1].1 = "import { C, K1 } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m);";
+    files[1].1 = "import { C, K1 } from './p/index.mjs'; console.log(C); const m = await import('./p/b.mjs'); console.log(m); globalThis.late = () => require('./p/c.cjs');";
     files[3].1 = "export { C } from './c2.mjs'; export { K1 } from './a2.mjs';";
     files.push(("p/a2.mjs", "export { K1 } from './b.mjs';"));
     assert_eq!(
@@ -1203,8 +1203,14 @@ const UNREAD_NAME_OF_AN_INDEX: [(&str, &str); 5] = [
 
 #[test]
 fn unread_import_stays_where_the_link_looks_its_name_up() {
+    let mut files = UNREAD_NAME_OF_AN_INDEX;
+    let page = format!(
+        "{} globalThis.late = () => require('./p/owner.cjs');",
+        files[1].1
+    );
+    files[1].1 = &page;
     assert_eq!(
-        describe_imports(&UNREAD_NAME_OF_AN_INDEX),
+        describe_imports(&files),
         [
             "main.mjs: page.mjs",
             "p/index.mjs: p/owner.cjs",

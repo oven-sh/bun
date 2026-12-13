@@ -28,7 +28,7 @@ fn classify(kind: ImportSiteKind, bodies_may_drain_jobs: bool) -> Load {
     }
 }
 
-fn imports_drain_microtasks(files: &Files<'_>) -> bool {
+pub(crate) fn imports_drain_microtasks(files: &Files<'_>) -> bool {
     let compiled = files.compiled_files().iter();
     let mut answers = compiled
         .filter_map(|&file| files.compiled(file))

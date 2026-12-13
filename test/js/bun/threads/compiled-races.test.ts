@@ -519,6 +519,38 @@ test("a built-in that another thread is making refuses changes", async () => {
   }
 }, 120_000);
 
+// The delays suit a build with assertions, which alone sleeps around locks.
+test("a class of streams that another thread is making refuses changes", async () => {
+  const text = `
+    const hide = value => JSON.parse("0", () => value), gate = { arrived: 0 }, span = +process.argv[2];
+    if (process.argv.length > 9) { new ReadableStream().getReader().releaseLock(); new WritableStream().getWriter().releaseLock(); }
+    const deletes = hide((object, key) => { try { return Reflect.deleteProperty(object, key); } catch { return false; } });
+    const prototypeOfResult = hide((object, key) => Object.getPrototypeOf(object[key]()));
+    Bun.nanoseconds();
+    const threads = [0, 1, 2, 3, 4].map(id => new Thread(() => {
+      deletes({ a: 1 }, "a");
+      prototypeOfResult({ f: () => ({}) }, "f");
+      let count = +deletes(Object.getPrototypeOf([]), "push");
+      [[hide(new ReadableStream()), "getReader"], [hide(new WritableStream()), "getWriter"]].forEach(([stream, key], round) => {
+        for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 5 * (round + 1); );
+        const start = Bun.nanoseconds(), delay = id && span * (id - 1 + (start % 97) / 97) / 4;
+        while (Bun.nanoseconds() < start + delay);
+        count += deletes(prototypeOfResult(stream, key), "releaseLock");
+      });
+      return count;
+    }));
+    console.log(threads.map(thread => thread.join()).join());
+  `;
+  using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
+  const executable = join(String(dir), isWindows ? "races.exe" : "races");
+  const source = join(String(dir), "races.js");
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  for (let i = 0; i < 39; i++) {
+    const result = await runWith({ BUN_JSC_sleepAroundThreadLocks: "16" }, executable, String(320_000 << (i % 3)));
+    expect(result).toEqual({ stdout: "0,0,0,0,0\n", stderr: "", exitCode: 0 });
+  }
+}, 120_000);
+
 test.concurrent(
   "the check of sharing lets pass what a locked built-in refuses",
   async () => {

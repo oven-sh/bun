@@ -157,10 +157,6 @@ struct Summary {
       kCleanOnly; // for Transparent: states at exit when entered clean
   std::string why;
 
-  bool mayThrow() const {
-    return kind == MayThrow || kind == Thrower || kind == Transparent;
-  }
-
   static const char *kindName(Kind k) {
     switch (k) {
     case Nothrow:

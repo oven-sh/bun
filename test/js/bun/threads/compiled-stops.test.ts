@@ -3,12 +3,16 @@ import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { run } from "./schedules";
 
-async function expectTrue(text: string) {
+async function runCompiled(text: string, env = {}) {
   using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
-  expect(await run([executable])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  return await run([executable], { env });
+}
+
+async function expectTrue(text: string) {
+  expect(await runCompiled(text)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 }
 
 // One thread stops the others to make a change. It finds the main thread at the poll of a loop over what only that one uses.
@@ -287,6 +291,8 @@ test.concurrent.each([
   ["[{ round }]", "concat(3)", `new Proxy(object, {}).constructor = odd`],
   ["[{ round }]", "concat(3)", `new Stamp(object)`],
   ["[{ round }]", "concat(3)", `Object.assign(object, { other: 1 }, { [key]: odd })`],
+  ["[{ round }]", "concat(3)", `require("bun:test").spyOn(object, key).mockImplementation(makeOdd)`],
+  ["[{ round }]", "concat(3)", `require("bun:test").spyOn(object, key, "get").mockReturnValue(odd)`],
   ["[{ round }]", "toString()", `object.join = makeOdd`],
   ["new Date(NaN)", "toJSON() ?? 1", `Object.setPrototypeOf(object, OddDate.prototype)`],
   ["Promise.resolve(round)", "finally()", `object.then = makeOdd`],
@@ -340,18 +346,75 @@ test.concurrent.each([true, false])(
   120_000,
 );
 
+describe("a store that gives an array its constructor", () => {
+  const lists = `
+    const lists = Array.from({ length: 200 }, (_, i) => [i]), arrived = new Int32Array(lists.length);
+    function forEachList(change) {
+      return lists.map((list, i) => { for (Atomics.add(arrived, i, 1); Atomics.load(arrived, i) < 2; ); return change(list); });
+    }`;
+
+  test.concurrent.each([
+    "list",
+    "new Proxy(new Proxy(list, {}), {})",
+    `new Proxy(list, JSON.parse("{}"))`,
+    `new Proxy(list, JSON.parse('{ "defineProperty": null }'))`,
+  ])(
+    "to %s does not undo a definition by another thread",
+    receiver =>
+      expectTrue(`${lists}
+        const thread = new Thread(forEachList, list => Reflect.set(${receiver}, "constructor", 1));
+        forEachList(list => Reflect.defineProperty(list, "constructor", { value: 2, writable: false, configurable: true }));
+        thread.join();
+        console.log(lists.every(list => list.constructor === 2));`),
+    120_000,
+  );
+
+  test.concurrent(
+    "stops no thread, unlike a new prototype",
+    async () => {
+      const text = `${lists}
+        const thread = new Thread(forEachList, list => list.slice());
+        forEachList(list => list[0] === 100 ? Object.setPrototypeOf(list, Object.create(Array.prototype)) : (list.constructor = Object));
+        thread.join();`;
+      const { stderr, exitCode } = await runCompiled(text, { BUN_JSC_logGC: "1" });
+      expect(stderr.split("one stopped the others").length - 1).toBeWithin(1, 50);
+      expect(exitCode).toBe(0);
+    },
+    120_000,
+  );
+
+  test.concurrent(
+    "comes before a setter that another thread defines, or calls it",
+    () =>
+      expectTrue(`${lists}
+        const thread = new Thread(forEachList, list => Reflect.set(list, "constructor", 1));
+        forEachList(list => Reflect.defineProperty(list, "constructor", { set(value) { list.push(value); } }));
+        console.log(thread.join().every(Boolean) && lists.every(list => list.propertyIsEnumerable("constructor") === (list.length === 1)));`),
+    120_000,
+  );
+});
+
 test.concurrent(
-  "a store that gives an array its constructor does not undo a definition by another thread",
+  "search() throws only where it would write a read-only lastIndex",
   () =>
     expectTrue(`
-      const lists = Array.from({ length: 200 }, (_, i) => [i]), arrived = new Int32Array(lists.length);
-      function forEachList(change) {
-        lists.forEach((list, i) => { for (Atomics.add(arrived, i, 1); Atomics.load(arrived, i) < 2; ); change(list); });
-      }
-      const thread = new Thread(forEachList, list => Reflect.set(list, "constructor", 1));
-      forEachList(list => Reflect.defineProperty(list, "constructor", { value: 2, writable: false, configurable: true }));
+      function search(regExp) { try { let at; for (const _ of process.argv) at = "abc".search(regExp); return at; } catch (error) { return error.name; } }
+      console.log(new Thread(() => ["", "g", "y"].every(flags => [0, -0, 1, "0"].every(value => [true, false].every(writable => {
+        const regExp = Object.defineProperty(new RegExp("a", flags), "lastIndex", { value, writable });
+        return search(regExp) === (writable || (!flags && Object.is(value, 0)) ? 0 : "TypeError") && Object.is(regExp.lastIndex, value);
+      })))).join());`),
+  120_000,
+);
+
+test.concurrent(
+  "toJSON() of a shared Date gives its text, or null",
+  () =>
+    expectTrue(`
+      const dates = [0, NaN, 8.64e15].map(time => new Date(time)), texts = [];
+      const thread = new Thread(() => { for (const date of dates) texts.push(date.toJSON()); });
+      if (process.argv[2]) for (const date of dates) Object.setPrototypeOf(date, JSON.parse(process.argv[2]));
       thread.join();
-      console.log(lists.every(list => list.constructor === 2));`),
+      console.log(Bun.deepEquals(texts, ["1970-01-01T00:00:00.000Z", null, "+275760-09-13T00:00:00.000Z"], true));`),
   120_000,
 );
 

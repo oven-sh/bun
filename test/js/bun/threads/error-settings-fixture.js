@@ -179,6 +179,44 @@ const cases = {
     }
   },
 
+  async "a wait does not pass a swap on"() {
+    const array = new Int32Array(new SharedArrayBuffer(4));
+    const finished = new Thread(() => {});
+    finished.join();
+    for (const wait of [
+      () => Atomics.wait(array, 0, 1),
+      () => Atomics.wait(array, 0, 0, 1),
+      () => Atomics.wait({ a: 0 }, "a", 0, 1),
+      () => finished.join(),
+    ])
+      await overlap((limit, hook) => (wait(), assign(limit, hook), wait()));
+  },
+
+  "a wait on a Condition does not pass nested swaps on"() {
+    const [lock, condition] = [new Lock(), new Condition()];
+    const thread = new Thread(() => (until(1), lock.hold(() => (condition.notify(), has(10)))));
+    swap(3, toFrames, () => (swap(10, original, () => {}), lock.hold(() => (go(1), condition.wait(lock)))));
+    thread.join();
+  },
+
+  async "a swap to the same value around join() undoes nothing"() {
+    const thread = new Thread(() => (until(1), assign(20, toCount)));
+    swap(10, original, () => (go(1), thread.join()));
+    (await nextTurn(), await allHave(20, toCount));
+  },
+
+  "a descriptor restores the hook"() {
+    const descriptor = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    (Object.defineProperty(Error, "prepareStackTrace", { enumerable: true }), assign(10, toFrames));
+    (Object.defineProperty(Error, "prepareStackTrace", descriptor), has(10));
+  },
+
+  async "a thread that has only read them freezes the latest settings"() {
+    const thread = start(() => (has(10), go(1), until(2), Object.freeze(Error), has(20, toCount)));
+    (until(1), assign(20, toCount), await nextTurn(), go(2));
+    (await thread, await allHave(20, toCount));
+  },
+
   async "a wait passes a restore on"() {
     const [lock, condition, array] = [new Lock(), new Condition(), new Int32Array(new SharedArrayBuffer(4))];
     const flag = { isSet: 0 };
@@ -215,7 +253,7 @@ const cases = {
       const holder = start(() =>
         lock.hold(() => {
           (go(1), until(2));
-          for (let i = 0; i < 10; i++) (Atomics.wait(state, "step", 2, 1), has(10));
+          for (let i = 0; i < 10; i++) (Bun.sleepSync(1), new Thread(() => {}), has(10));
         }),
       );
       (until(1), assign(3, toFrames), go(2));

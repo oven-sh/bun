@@ -67,7 +67,14 @@ struct Options {
     code_generation_flag: Option<&'static [u8]>,
     defines: Vec<&'static [u8]>,
     trim: bool,
-    development: bool,
+    mode: Mode,
+}
+
+#[derive(Default, PartialEq)]
+enum Mode {
+    #[default]
+    Production,
+    Development,
 }
 
 fn usage_error(args: core::fmt::Arguments<'_>) -> ! {
@@ -198,7 +205,10 @@ fn parse(args: &[&ZStr]) -> Options {
         code_generation_flag: parsed.option(b"--disallow-code-generation-from-strings"),
         defines: parsed.options(b"--define").to_vec(),
         trim: parsed.flag(b"--trim"),
-        development: parsed.flag(b"--development"),
+        mode: match parsed.flag(b"--development") {
+            true => Mode::Development,
+            false => Mode::Production,
+        },
         ..Default::default()
     };
     if !options.aot {

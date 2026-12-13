@@ -169,6 +169,45 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("with --isolate, require.extensions counts for a specifier with a query", async () => {
+    const file = (setup: string, expected: string) => `
+      const { test, expect } = require("bun:test");
+      ${setup}
+      test("loads", () => expect(require("./data.custom?v=1")).toBe("${expected}"));
+    `;
+    using dir = tempDir("isolate-require-extension-query", {
+      "a.test.js": file("", "script"),
+      "b.test.js": file(`require.extensions[".custom"] = module => (module.exports = "handler");`, "handler"),
+      "data.custom": `module.exports = "script";`,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.js", "./b.test.js"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("with --isolate, a loader in require.extensions that a file calls does not decide for the next file", async () => {
+    const source = `module.exports = "script";`;
+    using dir = tempDir("isolate-called-require-extension", {
+      "a.test.js": `
+        const { test, expect } = require("bun:test");
+        const Module = require("node:module");
+        test("loads", () => {
+          const module = new Module(require.resolve("./data.txt"));
+          require.extensions[".js"](module, module.id);
+          expect(module.exports).toBe("script");
+        });
+      `,
+      "b.test.js": `
+        const { test, expect } = require("bun:test");
+        test("loads", () => expect(require("./data.txt").default).toBe(${JSON.stringify(source)}));
+      `,
+      "data.txt": source,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.js", "./b.test.js"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, what a preload puts in require.extensions runs in every file", async () => {
     const file = `
       const { test, expect } = require("bun:test");

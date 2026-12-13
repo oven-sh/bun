@@ -1004,6 +1004,9 @@ JSValue fetchCommonJSModuleNonBuiltin(
         JSC::callRemovable<Bun::Feature::RuntimeTranspiler, JSC::RemovedFeatureStub::Abort, Bun__transpileVirtualModule>(globalObject, specifier, referrer, &pluginContents->string, pluginContents->loader, res);
     } else {
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
+        // The caller chose the loader, so this is not what another require() of the file gets.
+        if (isExtension && res->success)
+            res->result.value.depends_on_more_than_source = true;
     }
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {

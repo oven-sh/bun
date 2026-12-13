@@ -77,8 +77,7 @@ public:
 
     // For callers that run some time after their lookup, or without one: the
     // answer of the transpiler's thread, which another fetch of the key may
-    // have preceded, and Module._extensions[".js"] called by a program. The
-    // provider that is cached for the key stays.
+    // have preceded. The provider that is cached for the key stays.
     static void insertIfAbsent(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr);
 
     static void evict(JSC::VM&, const WTF::String& key);

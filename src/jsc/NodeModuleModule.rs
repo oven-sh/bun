@@ -218,8 +218,15 @@ extern "C" fn NodeModuleModule__hasRequireExtensionFor(
     filename: &BunString,
 ) -> bool {
     let vm = global.bun_vm();
-    vm.commonjs_custom_extensions.get().len() > 0
-        && find_longest_registered_extension(vm, filename.to_utf8().slice()).is_some()
+    if vm.commonjs_custom_extensions.get().len() == 0 {
+        return false;
+    }
+    let filename = filename.to_utf8();
+    let filename = filename.slice();
+    let query = strings::index_of_char_usize(filename, b'?').unwrap_or(filename.len());
+    [filename, &filename[..query]]
+        .iter()
+        .any(|it| find_longest_registered_extension(vm, it).is_some())
 }
 
 #[unsafe(no_mangle)]

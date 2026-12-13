@@ -675,6 +675,8 @@ name = "bun_executable"
 version = "0.0.0"
 dependencies = [
  "bun_aot",
+ "bun_icu",
+ "bun_icu_data",
  "bun_runtime",
 ]
 
@@ -1688,8 +1690,6 @@ dependencies = [
  "bun_http1",
  "bun_http_jsc",
  "bun_http_types",
- "bun_icu",
- "bun_icu_data",
  "bun_install",
  "bun_install_jsc",
  "bun_install_types",

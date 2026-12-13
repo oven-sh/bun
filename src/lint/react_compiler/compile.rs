@@ -12,7 +12,7 @@ use bun_react_compiler::diagnostics::{
     CompilerSuggestion, CompilerSuggestionOperation, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
-use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
+use bun_react_compiler::hir::environment_config::ExhaustiveDepsReportMode;
 use bun_react_compiler::lowering::FunctionNode;
 use bun_react_compiler::{Categories, EnvironmentConfig};
 
@@ -67,10 +67,8 @@ fn config_of(flavor: Flavor, has_no_foreign_config: bool) -> EnvironmentConfig {
         validate_no_derived_computations_in_effects: true,
         validate_exhaustive_memoization_dependencies: true,
         // The plugin keeps this behind a flag that's off, so its `exhaustive-effect-dependencies` never reports.
-        validate_exhaustive_effect_dependencies: match is_oxlint || has_no_foreign_config {
-            true => ExhaustiveEffectDepsMode::All,
-            false => ExhaustiveEffectDepsMode::Off,
-        },
+        validate_exhaustive_effect_dependencies: (is_oxlint || has_no_foreign_config)
+            .then_some(ExhaustiveDepsReportMode::All),
         ..EnvironmentConfig::default()
     }
 }

@@ -301,6 +301,10 @@ In a compiled program and under `bun test --aot`, threads share the loading of c
 
 To avoid both, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough.
 
+### `require()` in a cycle that is still loading
+
+In a compiled program, a thread's `require()` of a file whose cycle is still loading on another thread can take a lock on every call, and be up to 100 times slower. Keep the result in a variable instead of calling `require()` in a loop or in each short thread.
+
 ### Async module mocks
 
 Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.

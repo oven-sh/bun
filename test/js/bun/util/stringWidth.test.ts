@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import "harness";
 import npmStringWidth from "string-width";
 
 declare module "bun:test" {

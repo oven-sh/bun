@@ -99,7 +99,7 @@ impl Side {
     }
 }
 
-/// One port at a time has it, or one [`TransferredPort`].
+/// One port at a time has it, or one [`TransferredPort`]. The threads of a worker also send on those of its output.
 #[derive(Clone)]
 pub(super) struct End {
     sides: Arc<[Side; 2]>,

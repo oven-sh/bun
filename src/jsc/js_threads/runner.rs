@@ -872,6 +872,10 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     // Where it is not fatal, it does not stop this event loop either.
     vm.unhandled_error_counter.set(0);
     if let Some(worker) = vm.worker_ref() {
+        take_turn_to_exit(vm);
+        if vm.script_allowed() {
+            vm.exit_handler.exit_code.set(1);
+        }
         crate::web_worker::on_unhandled_rejection(vm, global, error);
         return worker.exit();
     }

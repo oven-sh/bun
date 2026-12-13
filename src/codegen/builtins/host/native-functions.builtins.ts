@@ -426,6 +426,23 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionShareOutputOfWorker"), {
+    args: { isStderr: b.any, port: b.any },
+    returns: b.undefined,
+    capability: "heap",
+    uses: { isStderr: b.inspected, port: b.retainedByNativeCode },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionSendOutputOfWorker"), {
+    args: { isStderr: b.any, chunks: b.any },
+    returns: b.undefined,
+    capability: "js",
+    throws: true,
+    uses: { isStderr: b.inspected, chunks: [b.everything] },
+    writes: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionSourceOfOpenedStream"), {
     args: { blob: b.any },
     returns: b.any,

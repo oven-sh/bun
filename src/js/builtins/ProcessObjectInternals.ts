@@ -119,8 +119,12 @@ export function getNodeWorkerStdioStream(process: typeof globalThis.process, fd:
   if (fd === 0) {
     return ports.stdin ? stdio.makePortReadable(ports.stdin, true) : stdio.makeEndedReadable();
   }
-  const stream = stdio.makePortWritable(fd === 1 ? ports.stdout : ports.stderr);
-  if (USES_THREADS) require("internal/process/shared_stdio").forwardWrites(stream);
+  const port = fd === 1 ? ports.stdout : ports.stderr;
+  if (USES_THREADS) {
+    const { createStreamOfWorker } = require("internal/process/shared_stdio");
+    return createStreamOfWorker(port, fd === 2, stdio.makePortWritable, stdio.kFlushSync);
+  }
+  const stream = stdio.makePortWritable(port);
   // A synchronous exit leaves no loop turn for the reader's ack; complete the parked
   // writev so buffered chunks are posted before the thread goes away (node's flushSync).
   process.on("exit", stream[stdio.kFlushSync]);
@@ -236,7 +240,7 @@ export function getStdinStream(
 
   // The descriptor belongs to the process and children inherit it. Destroying
   // stdin, which the 'end' handler below does, must not close it.
-  stream._destroy = function (this: StdinStream, err: Error | null, cb: $Node.ErrorCallback) {
+  stream._destroy = function (err: Error | null, cb: $Node.ErrorCallback) {
     if (USES_THREADS && !isOpen()) wasDestroyedUnopened = true;
     cb(err);
   };

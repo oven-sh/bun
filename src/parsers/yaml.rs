@@ -282,7 +282,7 @@ impl IndentIndicator {
         self as u8
     }
 
-    pub(crate) const fn from_raw(n: u8) -> Self {
+    pub(crate) const fn from_raw(n: u32) -> Self {
         match n {
             0 => IndentIndicator::Auto,
             1 => IndentIndicator::N1,
@@ -321,9 +321,7 @@ impl Pos {
     }
 
     pub(crate) fn loc(self) -> bun_ast::Loc {
-        bun_ast::Loc {
-            start: i32::try_from(self.0).expect("int cast"),
-        }
+        bun_ast::usize2loc(self.0)
     }
 
     pub(crate) fn add(self, n: usize) -> Pos {
@@ -4824,7 +4822,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     if indent_indicator.is_some() {
                         return Err(ParseError::UnexpectedCharacter);
                     }
-                    indent_indicator = Some(IndentIndicator::from_raw(u8::try_from(__c - 0x30).expect("int cast")));
+                    indent_indicator = Some(IndentIndicator::from_raw(__c - 0x30));
                     self.inc(1);
                     __c = Enc::wide(self.next());
                     continue;

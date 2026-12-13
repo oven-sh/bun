@@ -411,8 +411,13 @@ impl ZipMember {
         schedule_on_bytes(cx, work, bytes)
     }
 
-    fn content_sync<'a>(&self, heap: &JsHeap<'a>, source: View<'_>, verify: bool) -> Buffer<'a> {
-        let content = (self.read_all(source, checksum(verify))).map_err(|it| thrown(heap, it))?;
+    fn content_sync<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        source: View<'_>,
+        checksum: Checksum,
+    ) -> Buffer<'a> {
+        let content = (self.read_all(source, checksum)).map_err(|it| thrown(heap, it))?;
         heap.create_buffer_from_box(content.into_boxed_slice())
     }
 
@@ -422,7 +427,7 @@ impl ZipMember {
         fd: i32,
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), verify)
+        self.content_sync(heap, view_of_file(&Fd::from_crt(fd)), checksum(verify))
     }
 
     pub(crate) fn content_of_bytes_sync<'a>(
@@ -431,7 +436,7 @@ impl ZipMember {
         bytes: &[u8],
         verify: bool,
     ) -> Buffer<'a> {
-        self.content_sync(heap, View::Memory(bytes), verify)
+        self.content_sync(heap, View::Memory(bytes), checksum(verify))
     }
 
     pub(crate) fn reader<'a>(

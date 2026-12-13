@@ -28,7 +28,7 @@ impl File {
     }
 }
 
-// Fine: exported, so its signature is not the crate's alone to change.
+// Flagged: a binary exports nothing.
 pub fn spawn(cmd: &str, inherit_stdout: bool, inherit_stderr: bool) -> usize {
     cmd.len() + usize::from(inherit_stdout) + usize::from(inherit_stderr)
 }

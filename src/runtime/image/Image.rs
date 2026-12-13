@@ -1445,7 +1445,7 @@ pub(crate) enum TaskResult {
 impl PipelineTask {
     /// Runs on a `WorkPool` thread. No JSC access.
     pub(crate) fn run(&mut self, input: Input<'_>) {
-        let owned_file: Option<Vec<u8>>;
+        let owned_file: Vec<u8>;
         let input: &[u8] = 'input: {
             let p = match input {
                 Input::Bytes(bytes) => break 'input bytes,
@@ -1491,13 +1491,13 @@ impl PipelineTask {
                 return;
             }
             match file.read_to_end() {
-                Ok(bytes) => owned_file = Some(bytes),
+                Ok(bytes) => owned_file = bytes,
                 Err(e) => {
                     self.result = TaskResult::IoErr(e.with_path(p.as_bytes()));
                     return;
                 }
             }
-            owned_file.as_deref().unwrap()
+            &owned_file
         };
 
         // Header-only fast path for `.metadata()` — Sharp parses just the
@@ -1780,11 +1780,11 @@ impl PipelineTask {
             d.height = next.height;
         }
         if p.flip {
-            let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Vertical)?;
             d.rgba = next;
         }
         if p.flop {
-            let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Horizontal)?;
             d.rgba = next;
         }
         if let Some(r) = p.resize {
@@ -1887,12 +1887,8 @@ fn apply_orientation(
     orient: exif::Orientation,
 ) -> Result<(), codecs::Error> {
     let t = orient.transform();
-    if t.flip {
-        let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
-        d.rgba = next;
-    }
-    if t.flop {
-        let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+    if let Some(mirror) = t.mirror {
+        let next = codecs::flip(&d.rgba, d.width, d.height, mirror)?;
         d.rgba = next;
     }
     if t.rotate != 0 {

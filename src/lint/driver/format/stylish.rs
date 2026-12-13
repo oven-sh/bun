@@ -137,6 +137,7 @@ pub(super) fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
+#[inline(never)]
 pub(super) fn write(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
     let color = meta.color;
     let with_messages = || results.iter().filter(|it| !it.messages.is_empty());

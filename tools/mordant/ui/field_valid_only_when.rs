@@ -1,3 +1,4 @@
+// compile-flags: --crate-type=lib
 // A field read only under a test of a sibling, and filled with a placeholder otherwise.
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -122,8 +123,7 @@ fn finished(j: &Job) -> Option<u64> {
     }
 }
 
-// Flagged: depth 1 is only ever reached through `+= 1`, never spelled out,
-// and `href` is set and read only there.
+// Missed: a test of an integer is not followed.
 struct Nest {
     depth: u32,
     href: Option<u8>,
@@ -248,8 +248,7 @@ fn port_again(a: &Addr) -> u16 {
     a.port
 }
 
-// Fine: the test is on a copy of the sibling, which proves nothing about the
-// place the read goes through.
+// Flagged: the test is on a copy of the sibling, which has not changed since.
 struct Slot {
     live: bool,
     value: u64,
@@ -300,8 +299,7 @@ fn extra(o: &Opts) -> u32 {
     *extra
 }
 
-// Fine: the reads sit under tests of `tag` against different variants, so no
-// single case owns `count`.
+// Flagged: read under two variants, of which only `Pipe` is ever built.
 struct Tally {
     tag: Tag,
     count: u32,
@@ -388,7 +386,7 @@ fn last_line(c: &Cursor) -> u32 {
 }
 
 // Fine: `..h` hands `raw` on from a `Subproc` handle to a `Cmd` one, a real
-// value beside another tag.
+// value beside another tag. `node` is flagged.
 struct Handle {
     node: u32,
     tag: Tag,
@@ -435,42 +433,6 @@ pub fn public(d: u32) -> [Public; 2] {
 
 pub fn public_data(p: &Public) -> u32 {
     if p.on { p.data } else { 0 }
-}
-
-fn main() {
-    let c = cmd(1);
-    let s = subproc(core::ptr::null_mut());
-    let _ = (dispatch(&c), dispatch(&s), captured(&c), format!("{c:?}"));
-    let _ = (apply(&no_request()), apply(&with_request(true)));
-    let mut j = job();
-    run(&mut j, 3);
-    let _ = finished(&j);
-    let mut ne = nest();
-    open(&mut ne, 6);
-    let _ = close(&mut ne);
-    let mut f = folder();
-    scan(&mut f, vec![1], true);
-    let _ = sweep(&f);
-    let [a, b] = bufs(9);
-    let _ = (a.len(), b.heap_len());
-    let [x, y, z] = addrs(3);
-    let _ = (port(&x), port_again(&y), port(&z));
-    let [p, q] = slots(5);
-    let _ = (slot_value(&p), slot_value(&q));
-    let [m, n] = opts(2);
-    let _ = (extra(&m), extra(&n));
-    let [t, w] = tallies(7);
-    let _ = (tally(&t), tally(&w));
-    let mut pr = printer();
-    reminify(&mut pr);
-    newline(&mut pr);
-    let _ = cursors(4).iter().map(last_line).sum::<u32>();
-    let _ = (
-        handle_raw(&cmd_handle(1)),
-        handle_raw(&demote(sub_handle(8))),
-    );
-    let [u, v] = public(1);
-    let _ = (public_data(&u), public_data(&v));
 }
 
 // Flagged: `Job` again with the common derives. The derived `Default` is one

@@ -2284,6 +2284,13 @@ impl<'a> HTTPClient<'a> {
             .unwrap_or_else(|| self.prev_url.as_ref().unwrap_or(&self.url).get())
     }
 
+    /// The port of the CONNECT target and the hash of the proxy's credentials.
+    pub(crate) fn tunnel_key(&self) -> Option<(u16, u64)> {
+        let url = self.url.get();
+        (self.http_proxy().is_some() && url.is_https())
+            .then(|| (url.get_port_auto(), self.proxy_auth_hash()))
+    }
+
     /// What HTTP/2 connections are shared by.
     pub(crate) fn h2_peer(&self) -> (&[u8], u16, Transport) {
         let url = self.connected_url();
@@ -2451,8 +2458,8 @@ impl<'a> HTTPClient<'a> {
             path: self.url.get().pathname,
             headers: if fits_inline { inline } else { overflow },
         };
-        let is_https = self.url.get().is_https();
-        Self::trace_head(&mut self.tracing, &request, self.flags.protocol, is_https);
+        let url = self.url.get();
+        Self::trace_head(&mut self.tracing, &request, self.flags.protocol, url);
         (request, self)
     }
 

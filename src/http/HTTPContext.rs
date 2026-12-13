@@ -1109,14 +1109,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
-            let url = client.url.get();
-            let want_tunnel = client.http_proxy().is_some() && url.is_https();
-            let target_port: u16 = if want_tunnel { url.get_port_auto() } else { 0 };
-            let proxy_auth_hash: u64 = if want_tunnel {
-                client.proxy_auth_hash()
-            } else {
-                0
-            };
+            let tunnel = client.tunnel_key();
+            let want_tunnel = tunnel.is_some();
+            let (target_port, proxy_auth_hash) = tunnel.unwrap_or_default();
             while let Some(mut found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),

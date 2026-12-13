@@ -27,7 +27,7 @@ use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, ModuleName, Resolution, ResolveRequest,
     SourceOrigin, WithoutServices,
 };
-use crate::options::{LoadOptions, PathOptions, RemovableOptions};
+use crate::options::{LoadOptions, PathOptions, RemovableOptions, TestRunOptions};
 
 const MAIN: &[u8] = b"/project/main.ts";
 const TEMPLATE: &[u8] = b"/project/hello.tmpl";
@@ -316,7 +316,7 @@ fn with_host_under<R>(
 ) -> R {
     let mut load = LoadOptions::new(root.to_vec());
     load.in_memory_files = in_memory_files;
-    load.runs_tests = aot.runs_tests;
+    load.test_run = aot.runs_tests.then(TestRunOptions::default);
     load.externals.packages = vec![b"claimed-package".to_vec(), b"react".to_vec()];
     load.loaders.push((b".vue".to_vec(), Loader::Tsx));
     load.loaders.sort_by(|a, b| a.0.cmp(&b.0));

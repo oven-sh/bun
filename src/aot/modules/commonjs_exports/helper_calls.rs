@@ -4,7 +4,9 @@ use crate::builtins::{Mutability, Resolved, ResolvedBuiltins};
 use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Shape};
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{BindInput, DescribedPart, InnerModule, WrappedModules, WrittenDescriptor};
+use crate::modules::{
+    BindInput, DescribedPart, InnerModule, KnownMarker, WrappedModules, WrittenDescriptor,
+};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
     Binding, BindingInitializer, Bound, CommonJsVariable, FnOwner, Parent, SymbolId,
@@ -35,7 +37,7 @@ struct CallReader<'a, 's> {
     inner: Option<&'a InnerModule>,
     statement: StmtId,
     names: &'a mut Vec<StoredName>,
-    marker: &'a mut Option<bool>,
+    marker: &'a mut Option<KnownMarker>,
 }
 
 impl SummaryWalk<'_, '_, '_> {
@@ -373,7 +375,7 @@ impl<'a> CallReader<'a, '_> {
             DescribedPart::Data {
                 value: Some(value), ..
             } if name == known::__esModule => {
-                *self.marker = self.is_true_constant(value).then_some(true);
+                *self.marker = self.is_true_constant(value).then_some(KnownMarker::Present);
                 Some(())
             }
             DescribedPart::Data {
@@ -427,7 +429,7 @@ impl<'a> CallReader<'a, '_> {
             }
         }
         if shape == Shape::ExportMarksModuleAndDefinesGetters {
-            *self.marker = Some(true);
+            *self.marker = Some(KnownMarker::Present);
         }
         Some(())
     }
@@ -482,7 +484,7 @@ impl<'a> CallReader<'a, '_> {
         if !self.is_exports_object(object) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 
@@ -586,7 +588,7 @@ impl<'a> CallReader<'a, '_> {
         if copies.any(|stored| stored.name() == Some(known::__esModule)) {
             return None;
         }
-        *self.marker = Some(true);
+        *self.marker = Some(KnownMarker::Present);
         Some(())
     }
 }

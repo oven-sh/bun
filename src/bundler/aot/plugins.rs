@@ -22,10 +22,17 @@ use crate::options::Target;
 const FILE_NAMESPACE: &[u8] = b"file";
 
 #[derive(Default)]
-struct WaiterState {
-    has_deferred: bool,
+enum Pending {
+    #[default]
+    Nothing,
     /// Of the thread that has lent the turn until it is woken.
-    sleeper: Option<CompletionHandle<'static>>,
+    Sleeper(CompletionHandle<'static>),
+    DeferNotice,
+}
+
+#[derive(Default)]
+struct WaiterState {
+    pending: Pending,
     answer: Option<Answer>,
 }
 
@@ -51,8 +58,8 @@ pub struct PluginWaiter {
 impl PluginWaiter {
     pub fn defer(&self) {
         let mut state = self.state.lock();
-        state.has_deferred = true;
         self.wake(&mut state);
+        state.pending = Pending::DeferNotice;
     }
 
     pub(crate) fn answer_load(&self, value: LoadValue) {
@@ -76,7 +83,8 @@ impl PluginWaiter {
     }
 
     fn wake(&self, state: &mut WaiterState) {
-        if let Some(sleeper) = state.sleeper.take() {
+        if let Pending::Sleeper(sleeper) = state.pending {
+            state.pending = Pending::Nothing;
             sleeper.turn.answer_sent();
         }
         self.changed.broadcast();
@@ -84,11 +92,11 @@ impl PluginWaiter {
 
     fn lend_turn<R>(&self, completion: CompletionHandle<'static>, wait: fn(&Self) -> R) -> R {
         let mut state = self.state.lock();
-        if state.answer.is_some() || state.has_deferred {
+        if state.answer.is_some() || matches!(state.pending, Pending::DeferNotice) {
             drop(state);
             return wait(self);
         }
-        state.sleeper = Some(completion);
+        state.pending = Pending::Sleeper(completion);
         drop(state);
         let result = completion.wait_for_plugins(|| wait(self));
         completion.turn.answer_taken();
@@ -101,7 +109,8 @@ impl PluginWaiter {
             if let Some(answer) = state.answer.take() {
                 return WakeReason::Answered(answer);
             }
-            if core::mem::take(&mut state.has_deferred) {
+            if let Pending::DeferNotice = state.pending {
+                state.pending = Pending::Nothing;
                 return WakeReason::Deferred;
             }
             self.changed.wait_guarded(&mut state);
@@ -594,7 +603,7 @@ mod tests {
         assert_eq!(pool.all.len(), 1);
         // SAFETY: the pool is alive.
         let state = unsafe { second.as_ref() }.state.lock();
-        assert!(!state.has_deferred);
+        assert!(matches!(state.pending, Pending::Nothing));
         assert!(state.answer.is_none());
     }
 

@@ -282,7 +282,7 @@ fn parse_module(
     if info.flags.contains_import_meta {
         flags |= module_flags::HAS_IMPORT_META;
     }
-    if info.flags.is_typescript {
+    if info.flags.loader.is_typescript() {
         flags |= module_flags::IS_TYPESCRIPT;
     }
     if info.flags.has_tla {

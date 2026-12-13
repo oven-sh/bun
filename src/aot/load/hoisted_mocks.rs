@@ -13,7 +13,7 @@ use bun_sema::util::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::builtins::{RuntimeModule, table};
-use crate::load::test_runner_names::Runner;
+use crate::load::test_runner_names::{FileOfTestRun, Runner};
 
 const NAMESPACE_PREFIX: &str = "%import:";
 
@@ -388,14 +388,14 @@ pub(crate) fn plan<'s>(
     request: &TransformRequest<'_, 's>,
     atoms: &Interner<'s>,
     runner: Runner,
-    is_entry_point: bool,
+    file_of_run: FileOfTestRun,
 ) -> Option<Plan> {
     let planner = Planner::new(request, atoms, runner);
     let hir = planner.hir;
     let paths_written_as_imports = planner.find_paths_written_as_imports();
     let body: Vec<StmtId> = hir.ids(hir.body).collect();
     let moves = body.iter().any(|&it| planner.is_hoisted(it))
-        || (is_entry_point && planner.runs_imports_in_turn(&body));
+        || (file_of_run.is_entry_point() && planner.runs_imports_in_turn(&body));
     if !moves {
         return (!paths_written_as_imports.is_empty()).then_some(Plan {
             places: Vec::new(),

@@ -447,7 +447,7 @@ impl Build<'_> {
         reached: &ReachedRuntimeCode,
     ) -> LoweredApplication {
         self.clock.start(Stage::Check);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         let mut decided = loaded.projects.as_ref().map(|id, project| {
             let all_compiled_files = project.loaded.files().compiled_files();
             let left_out = &bound.projects.get(id).left_out;
@@ -548,7 +548,7 @@ impl Build<'_> {
                 names: loaded.builtin_names,
                 platform: self.platform,
                 replaced: &loaded.contents.replaced_builtins,
-                runs_tests: self.options.load.runs_tests,
+                runs_tests: self.options.load.runs_tests(),
             }),
             false => None,
         };
@@ -1087,7 +1087,7 @@ impl Build<'_> {
             obfuscates: self.options.aot.hides_names(),
             lists_names_in_map: self.options.aot.obfuscates,
             counts_executions: self.options.aot.counts_executions,
-            runs_tests: self.options.load.runs_tests,
+            runs_tests: self.options.load.runs_tests(),
             divides_small_files: self.options.aot.lowers_small_files_in_parts,
         }
     }
@@ -1143,7 +1143,7 @@ impl Build<'_> {
         let bound_project = bound.projects.get(project);
         let (files, sources) = (loaded_project.loaded.files(), &loaded_project.sources);
         let mut file_inputs = collect_file_inputs(files, sources);
-        let runs_tests = self.options.load.runs_tests;
+        let runs_tests = self.options.load.runs_tests();
         for demotion in &roles.demoted {
             let file = demotion.file;
             if roles.has_early_error(file)
@@ -1215,7 +1215,7 @@ impl Build<'_> {
         let reads_source_paths =
             project == ProjectId::Application && reads_source_paths(files, sources, &in_parallel);
         let may_have_plugins = project == ProjectId::Application
-            && !self.options.load.runs_tests
+            && !self.options.load.runs_tests()
             && crate::load::contents::load_names::names_plugin(files);
         if reads_source_paths {
             sources.note_source_paths_at_run_time();

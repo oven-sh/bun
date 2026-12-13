@@ -21,6 +21,7 @@ use crate::load::hoisted_mocks;
 use crate::load::react_compiler::module_items::{
     POSITION, finish_file, put_around_body, write_constant, write_import,
 };
+use crate::options::TestRunOptions;
 
 const MODULE: &[u8] = b"bun:test";
 const MODULE_OF_VITEST: &[u8] = b"vitest";
@@ -531,12 +532,34 @@ impl NamesOfChai {
     }
 }
 
-#[derive(Copy, Clone, Default)]
-pub(crate) struct FileOfTestRun {
-    pub has_globals_of_vitest: bool,
-    pub is_entry_point: bool,
-    pub may_load_below_vitest: bool,
-    pub may_load_in_worker: bool,
+#[derive(Copy, Clone)]
+pub(crate) enum FileOfTestRun {
+    EntryPoint(TestRunOptions),
+    Imported(TestRunOptions),
+    TextReadAsCode,
+}
+
+impl FileOfTestRun {
+    pub(crate) fn is_entry_point(self) -> bool {
+        matches!(self, FileOfTestRun::EntryPoint(_))
+    }
+
+    fn has_globals_of_vitest(self) -> bool {
+        match self {
+            FileOfTestRun::EntryPoint(run) | FileOfTestRun::Imported(run) => {
+                run.has_globals_of_vitest
+            }
+            FileOfTestRun::TextReadAsCode => false,
+        }
+    }
+
+    fn may_load_below_vitest(self) -> bool {
+        matches!(self, FileOfTestRun::Imported(run) if run.entry_point_imports_vitest)
+    }
+
+    fn may_load_in_worker(self) -> bool {
+        !matches!(self, FileOfTestRun::TextReadAsCode)
+    }
 }
 
 pub(crate) fn import_used_names<'s>(
@@ -545,7 +568,7 @@ pub(crate) fn import_used_names<'s>(
     request: &mut TransformRequest<'_, 's>,
     file_of_run: FileOfTestRun,
 ) -> TreeChange {
-    let runner = if file_of_run.has_globals_of_vitest
+    let runner = if file_of_run.has_globals_of_vitest()
         || imports(request, atoms, |module| module == MODULE_OF_VITEST)
         || writes_import_of_values(request.hir, atoms.intern(MODULE_OF_VITEST))
     {
@@ -558,7 +581,7 @@ pub(crate) fn import_used_names<'s>(
         Runner::Bun => MODULE,
     };
     let given = (0u32..).zip(Jest::GLOBALS);
-    let asks_flavor_of_run = file_of_run.may_load_below_vitest && runner == Runner::Bun;
+    let asks_flavor_of_run = file_of_run.may_load_below_vitest() && runner == Runner::Bun;
     let given = given.filter(|(_, name)| match runner {
         Runner::Vitest => !Jest::is_of_bun_only(name),
         Runner::Bun => asks_flavor_of_run || !Jest::is_of_vitest_only(name),
@@ -568,8 +591,7 @@ pub(crate) fn import_used_names<'s>(
         .unzip();
     let names: Vec<Atom> = given.iter().map(|name| atoms.intern(name)).collect();
     let uses = find_uses(request, &names);
-    let is_entry_point = file_of_run.is_entry_point;
-    let hoisting = hoisted_mocks::plan(request, atoms, runner, is_entry_point);
+    let hoisting = hoisted_mocks::plan(request, atoms, runner, file_of_run);
     let names_of_chai = NamesOfChai::new(atoms);
     if uses.is_empty() && hoisting.is_none() && !names_of_chai.are_imported_in(request.hir) {
         return TreeChange::Unchanged;
@@ -597,7 +619,7 @@ pub(crate) fn import_used_names<'s>(
         lacks_name: Runner::Vitest,
     });
     let left_alone = atoms.intern(GLOBALS_LEFT_ALONE);
-    let by_worker = (file_of_run.may_load_in_worker).then(|| atoms.intern(LOADED_BY_WORKER));
+    let by_worker = (file_of_run.may_load_in_worker()).then(|| atoms.intern(LOADED_BY_WORKER));
     let mut asks_flavor = false;
     let mut asks_realm = false;
     let mut asks_for_own_globals = false;

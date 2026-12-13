@@ -668,7 +668,7 @@ struct RuntimeLoadInputs<'c, 's> {
 
 fn create_runtime_modules(archive: &'static Archive, options: &Options<'_>) -> RuntimeModules {
     let runtime_modules = RuntimeModules::new(archive, options.load.omits_builtin_modules)
-        .with_test_aliases(options.load.runs_tests)
+        .with_test_aliases(options.load.runs_tests())
         .with_first_texts(options.aot.takes_first_texts);
     #[cfg(test)]
     let runtime_modules = runtime_modules.with_replaced_sources(&options.load.in_memory_files);
@@ -738,7 +738,7 @@ impl<'a> Build<'a> {
             application_session.arena(),
             &atoms,
             self.platform,
-            options.aot.runs_in_place || options.load.runs_tests,
+            options.aot.runs_in_place || options.load.runs_tests(),
         );
         let shared = SharedLoadInputs {
             disk: &disk,
@@ -764,8 +764,8 @@ impl<'a> Build<'a> {
     ) -> Result<R, Stage> {
         let options = self.options;
         let code = CodeOptions {
-            mocks_any_file: options.load.runs_tests,
-            follows_paths_to_functions_of_other_files: options.load.runs_tests,
+            mocks_any_file: options.load.runs_tests(),
+            follows_paths_to_functions_of_other_files: options.load.runs_tests(),
             looks_for_type_errors: options.aot.looks_for_type_errors,
             checks_dependency_sources: options.aot.dependency_type_errors
                 != DependencyTypeErrors::NotChecked,
@@ -935,7 +935,7 @@ impl<'a> Build<'a> {
             in_parallel: &in_parallel,
         });
         steps.end("contents of the program");
-        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests {
+        self.files_of_guesses = match options.aot.checks_only || options.load.runs_tests() {
             true => Vec::new(),
             false => {
                 let written_count = options.entry_points.len();
@@ -982,7 +982,7 @@ impl<'a> Build<'a> {
         let session = shared.sessions.runtime;
         // A string can import code from disk, and that code any built-in module.
         let evaluates_text = options.aot.loads_code_from_disk
-            && !options.load.runs_tests
+            && !options.load.runs_tests()
             && may_evaluate_text(files);
         let inputs =
             self.create_runtime_load_inputs(shared, session, &roots, &contents, evaluates_text);
@@ -1027,7 +1027,7 @@ impl<'a> Build<'a> {
             loaded: application,
             sources: &sources.application,
         };
-        if !options.load.runs_tests {
+        if !options.load.runs_tests() {
             let project_root = &options.load.project_root;
             self.started_workers.names_left_out =
                 describe_excluded_names(view, project_root, &found.names_left_out);
@@ -1130,7 +1130,7 @@ impl<'a> Build<'a> {
         let is_told_of_code = options.can_load_code_at_run_time() || roots.imports_uncompiled_code;
         let makes_names = evaluates_text
             || contents.loads_by_unknown_path
-            || (contents.loads_by_unknown_name && !options.load.runs_tests);
+            || (contents.loads_by_unknown_name && !options.load.runs_tests());
         let code_loaded_at_run_time = if is_told_of_code {
             CodeLoadedAtRunTime::Announced
         } else if makes_names && options.aot.loads_code_from_disk {

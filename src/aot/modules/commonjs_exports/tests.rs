@@ -3,6 +3,7 @@ use super::{
     AliasTarget, CommonJsExports, CommonJsInput, ModuleEntries, NameEntry, scan_commonjs_modules,
 };
 use crate::compile::testing::{default_settings, with_bind_input};
+use crate::modules::KnownMarker::{self, Absent, Present};
 use crate::modules::module_set::collect_modules;
 use crate::modules::order::compute_order;
 use crate::modules::requests::{ScannedSite, scan_files};
@@ -182,8 +183,8 @@ fn describe_summary(input: &CommonJsInput<'_, '_, '_>, file: FileId) -> String {
         }
     }
     match summary.marker {
-        Some(true) => lines.push("marker true".to_owned()),
-        Some(false) => {}
+        Some(Present) => lines.push("marker true".to_owned()),
+        Some(Absent) => {}
         None => lines.push("marker unknown".to_owned()),
     }
     lines.join(", ")
@@ -311,7 +312,7 @@ impl Program<'_, '_, '_> {
         self.exports().settled(module, name)
     }
 
-    fn marker(&self, module: &str) -> Option<bool> {
+    fn marker(&self, module: &str) -> Option<KnownMarker> {
         self.graph.marker(self.module(module))
     }
 
@@ -331,7 +332,7 @@ impl Program<'_, '_, '_> {
                 format!("{module}#{}", text_of(self.input, name))
             }
             Some(Member::Undefined) => "undefined".to_owned(),
-            Some(Member::Marker(flag)) => format!("marker {flag}"),
+            Some(Member::Marker(marker)) => format!("marker {}", marker == Present),
             Some(Member::OnObject) => "object".to_owned(),
         }
     }
@@ -573,7 +574,7 @@ fn the_copy_esbuild_makes_gives_names_only_if_nothing_else_uses_the_copied_objec
     assert_eq!(summarize(&module), "get a, marker true");
     with_required(&module, |program| {
         assert!(program.keeps_names("m.cjs"));
-        assert_eq!(program.marker("m.cjs"), Some(true));
+        assert_eq!(program.marker("m.cjs"), Some(Present));
         assert_eq!(program.member("m.cjs", "a"), "m.cjs#a");
     });
     for names in [
@@ -1164,7 +1165,7 @@ exports.Thing = Thing;
         let m = program.module("m.cjs");
         assert!(program.keeps_names("m.cjs"));
         assert!(!program.keeps_names("main.cjs"));
-        assert_eq!(program.marker("m.cjs"), Some(true));
+        assert_eq!(program.marker("m.cjs"), Some(Present));
         assert_eq!(program.member("m.cjs", "__esModule"), "marker true");
         assert_eq!(program.member("m.cjs", "b"), "k.cjs b");
         for name in ["add", "a", "Thing"] {
@@ -1190,7 +1191,7 @@ fn text_as_swc_emits_it() {
             program.exports().is_exported_binding(file, symbol)
         };
         assert!(program.keeps_names("m.cjs"));
-        assert_eq!(program.marker("m.cjs"), Some(true));
+        assert_eq!(program.marker("m.cjs"), Some(Present));
         for name in ["a", "b"] {
             assert_eq!(program.member("m.cjs", name), format!("m.cjs#{name}"));
             assert!(is_exported(name), "{name}");
@@ -1354,8 +1355,8 @@ fn an_importer_that_sees_the_namespace_sees_the_object() {
 #[test]
 fn a_marker_that_the_text_does_not_settle_is_unknown() {
     for (module, marker) in [
-        ("exports.a = 1;", Some(false)),
-        ("exports.__esModule = true; exports.a = 1;", Some(true)),
+        ("exports.a = 1;", Some(Absent)),
+        ("exports.__esModule = true; exports.a = 1;", Some(Present)),
         ("exports.mark = () => { exports.__esModule = true; };", None),
         ("require('./main.cjs'); exports.__esModule = true;", None),
         ("exports.a = 1; console.log(exports);", None),
@@ -1424,7 +1425,7 @@ fn whoever_has_the_object_may_change_the_marker() {
     let marked = "exports.__esModule = true; exports.default = 'inner'; exports.a = 1;";
     let defined = format!("{MARKER} exports.default = 'inner'; exports.a = 1;");
     let texts = [unmarked, marked, defined.as_str()];
-    let markers_with = |main: &str, uses: &[&str]| -> Vec<[Option<bool>; 3]> {
+    let markers_with = |main: &str, uses: &[&str]| -> Vec<[Option<KnownMarker>; 3]> {
         let name_of = |use_number: usize, text: usize| format!("m{use_number}-{text}.cjs");
         let numbers = (0..uses.len()).flat_map(|number| (0..3).map(move |text| (number, text)));
         let written = numbers.clone().map(|(number, text)| {
@@ -1474,10 +1475,13 @@ fn whoever_has_the_object_may_change_the_marker() {
         "{ const m = require('K'); m.late = process.argv.pop; m.late(); }",
     ];
     for (markers, taken) in markers_with("main.cjs", &takes).iter().zip(takes) {
-        assert_eq!(*markers, [None, None, Some(true)], "{taken}");
+        assert_eq!(*markers, [None, None, Some(Present)], "{taken}");
     }
     let way = ["require('K'); module.children[0].exports.__esModule = 1;"];
-    assert_eq!(markers_with("main.cjs", &way), [[None, None, Some(true)]]);
+    assert_eq!(
+        markers_with("main.cjs", &way),
+        [[None, None, Some(Present)]]
+    );
     let defaults = [
         "import N from 'K'; globalThis.held = N;",
         "import { default as N } from 'K'; globalThis.held = N;",
@@ -1485,9 +1489,9 @@ fn whoever_has_the_object_may_change_the_marker() {
         "export { default as N } from 'K';",
     ];
     for (markers, taken) in markers_with("main.mjs", &defaults).iter().zip(defaults) {
-        assert_eq!(*markers, [None, Some(true), Some(true)], "{taken}");
+        assert_eq!(*markers, [None, Some(Present), Some(Present)], "{taken}");
     }
-    let known = [Some(false), Some(true), Some(true)];
+    let known = [Some(Absent), Some(Present), Some(Present)];
     let off_answers = [
         "function N(e) { return e && e.__esModule ? e : { default: e }; } const { default: oN } = N(require('K')); globalThis.held = oN;",
         "function N(e) { return e && e.__esModule ? e : { default: e }; } const { ...oN } = N(require('K')); globalThis.held = oN;",
@@ -1499,7 +1503,7 @@ fn whoever_has_the_object_may_change_the_marker() {
         .iter()
         .zip(off_answers)
     {
-        assert_eq!(*markers, [None, Some(true), Some(true)], "{taken}");
+        assert_eq!(*markers, [None, Some(Present), Some(Present)], "{taken}");
     }
     let off_holders = [
         "function N(e) { return e && e.__esModule ? e : { default: e }; } const mN = require('K'); const { default: oN } = N(mN); globalThis.held = oN;",
@@ -1516,7 +1520,7 @@ fn whoever_has_the_object_may_change_the_marker() {
         .iter()
         .zip(off_namespaces)
     {
-        assert_eq!(*markers, [None, Some(true), Some(true)], "{taken}");
+        assert_eq!(*markers, [None, Some(Present), Some(Present)], "{taken}");
     }
     let reads = [
         "function N(e) { return e && e.__esModule ? e : { default: e }; } const { a: oN } = N(require('K')); globalThis.held = oN;",
@@ -1559,8 +1563,8 @@ fn whoever_has_the_object_may_change_the_marker() {
     with_program(&files, |program| {
         assert_eq!(program.marker("stores.cjs"), None);
         assert_eq!(program.marker("returns.cjs"), None);
-        assert_eq!(program.marker("ignores.cjs"), Some(false));
-        assert_eq!(program.marker("read.cjs"), Some(false));
+        assert_eq!(program.marker("ignores.cjs"), Some(Absent));
+        assert_eq!(program.marker("read.cjs"), Some(Absent));
     });
 }
 
@@ -1574,9 +1578,9 @@ fn importers_ignore_the_marker_in_a_package_of_type_module() {
             (exports.marker(m), exports.marker_for_imports(m))
         })
     };
-    assert_eq!(markers_in("{}"), (Some(true), Some(true)));
+    assert_eq!(markers_in("{}"), (Some(Present), Some(Present)));
     let markers = markers_in(r#"{ "type": "module" }"#);
-    assert_eq!(markers, (Some(true), Some(false)));
+    assert_eq!(markers, (Some(Present), Some(Absent)));
 }
 
 #[test]
@@ -1787,7 +1791,7 @@ fn a_marker_that_other_code_stores_on_an_inner_module_is_unknown() {
         "var require_a = __commonJS((exports) => { exports.__esModule = true; exports.x = 1; });\n";
     assert_eq!(
         marker_of_first(&format!("{own}console.log(require_a().x);")),
-        Some(true)
+        Some(Present)
     );
     assert_eq!(
         marker_of_first(&format!("{own}require_a().__esModule = false;")),
@@ -1804,7 +1808,7 @@ fn a_marker_that_other_code_stores_on_an_inner_module_is_unknown() {
     ] {
         assert_eq!(
             marker_of_first(&format!("{own}{body}")),
-            Some(true),
+            Some(Present),
             "{body}"
         );
     }

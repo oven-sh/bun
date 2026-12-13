@@ -791,9 +791,7 @@ impl TranspilerJob {
                 && system == ModuleSystem::Esm
                 && loader.is_java_script_like()
             {
-                Some(analyze_transpiled_module::ModuleInfo::create(
-                    loader.is_type_script(),
-                ))
+                Some(analyze_transpiled_module::ModuleInfo::create(loader))
             } else {
                 None
             };

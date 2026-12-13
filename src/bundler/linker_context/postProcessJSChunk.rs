@@ -302,7 +302,7 @@ pub(crate) fn post_process_js_chunk(
     let mut module_info: Option<Box<ModuleInfo>> = c.options.generates_module_info().then(|| {
         let loader =
             c.parse_graph().input_files.items_loader()[chunk.entry_point.source_index() as usize];
-        ModuleInfo::create(loader.is_type_script())
+        ModuleInfo::create(loader)
     });
 
     let worker_arena: &Arena = worker.arena();

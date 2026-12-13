@@ -179,7 +179,7 @@ fn the_names_other_than_exports_are_slots_only_where_the_wrapper_is_kept() {
     let plain = "exports.a = __filename; \
         module.exports.b = function () { return [require, module, exports, __dirname]; };";
     with_walk(&[("main.cjs", plain)], |_, _, walk| {
-        assert!(!walk.has_wrapper_parameters);
+        assert!(!walk.wrapper.has_parameters());
         let mut slots = used_slots(walk)
             .into_iter()
             .filter(|&slot| is_commonjs_slot(slot));
@@ -187,7 +187,7 @@ fn the_names_other_than_exports_are_slots_only_where_the_wrapper_is_kept() {
     });
     let kept = format!("{HOLDS_EVERY_NAME} {plain}");
     with_walk(&[("main.cjs", kept.as_str())], |hir, bound, walk| {
-        assert!(walk.has_wrapper_parameters);
+        assert!(walk.wrapper.has_parameters());
         let function = walked(walk, only_function(hir, FnKind::Expr));
         for slot in [REQUIRE, MODULE, EXPORTS] {
             let binding = BindingRef::Slot(file_scope(hir, bound), slot);
@@ -203,7 +203,7 @@ fn unstored_name_gets_no_slot() {
          return [require, module, exports, __dirname, __filename]; }};"
     );
     with_walk(&[("main.cjs", source.as_str())], |hir, bound, walk| {
-        assert!(walk.has_wrapper_parameters);
+        assert!(walk.wrapper.has_parameters());
         let function = walked(walk, only_function(hir, FnKind::Expr));
         let scope = file_scope(hir, bound);
         let uses = |slot: ScopeSlot| has_use(walk, function, BindingRef::Slot(scope, slot));
@@ -218,7 +218,7 @@ fn unstored_name_gets_no_slot() {
 fn exports_is_a_slot_only_where_the_file_may_replace_its_exports() {
     let replaced = "exports.a = 1; module.exports = function () { return exports; };";
     with_walk(&[("main.cjs", replaced)], |hir, bound, walk| {
-        assert!(!walk.has_wrapper_parameters);
+        assert!(!walk.wrapper.has_parameters());
         let exports = BindingRef::Slot(file_scope(hir, bound), EXPORTS);
         let function = walked(walk, only_function(hir, FnKind::Expr));
         assert!(has_use(walk, WalkedFunctionId::MODULE_BODY, exports));

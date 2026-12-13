@@ -10,7 +10,7 @@ use crate::load::source_provider::{SourceProvider, WithoutServices};
 use crate::lower::LeftOutDeclarations;
 use crate::lower::{LoweredFile, LoweringInputs, LoweringOptions, lower_file};
 use crate::modules::{BindInput, DeferredExports, bind_modules};
-use crate::options::{LoadOptions, Options, PathOptions, RemovableOptions};
+use crate::options::{LoadOptions, Options, PathOptions, RemovableOptions, TestRunOptions};
 use crate::statistics::{LimitValues, Stage};
 use bstr::BStr;
 use bun_ast::Log;
@@ -488,7 +488,7 @@ fn with_loaded_bind_input<R>(
         let library = loaded.project(ProjectId::Runtime).view();
         let deferred_exports = DeferredExports::collect(library.files(), library.sources);
         let contents = loaded.contents;
-        let runs_tests = build.options.load.runs_tests;
+        let runs_tests = build.options.load.runs_tests();
         let known_helpers = KnownHelpers::compute_below_added_names(
             application.files(),
             &contents.names_added_to_builtins,
@@ -778,8 +778,10 @@ impl TestProject {
             typescript_libs: libs,
             load: LoadOptions {
                 react_compiler: self.react_compiler,
-                runs_tests: self.runs_tests,
-                entry_point_imports_vitest: self.entry_point_imports_vitest,
+                test_run: self.runs_tests.then_some(TestRunOptions {
+                    has_globals_of_vitest: false,
+                    entry_point_imports_vitest: self.entry_point_imports_vitest,
+                }),
                 test_files,
                 paths_of_preloads,
                 in_memory_files: self.in_memory_files.clone(),

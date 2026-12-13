@@ -1324,6 +1324,7 @@ describe("functions", () => {
     expect(options({ size: 1, callback() {} })).toEqual(["options", "options.size", "options.callback"]);
     expect(options({ size: "1", callback: {} })).toEqual(["options"]);
     expect(options([])).toEqual(["options"]);
+    expect(options({ strict: 1 })).toEqual(["options", "options.strict"]);
     expect(() => options({ strict: "1" })).toThrow("TestOtherAsNullOptions.strict must be a number");
     expect(presentArguments.length).toBe(0);
   });

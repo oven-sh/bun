@@ -48,15 +48,11 @@ impl AlgorithmExt for Algorithm {
             Algorithm::Sha3_512 => c"sha3-512",
             Algorithm::Shake128 => c"shake128",
             Algorithm::Shake256 => c"shake256",
-            // upstream enum is `#[non_exhaustive]`; the variant set is closed in
-            // practice.
-            _ => unreachable!("unhandled EVP algorithm variant"),
         }
     }
 }
 
-/// Stable iteration order over every `Algorithm` variant — the lowered enum is
-/// foreign + `#[non_exhaustive]`, so we can't derive an iterator for it.
+/// Stable iteration order over every `Algorithm` variant.
 pub(crate) const ALL: [Algorithm; 19] = [
     Algorithm::Blake2b256,
     Algorithm::Blake2b512,

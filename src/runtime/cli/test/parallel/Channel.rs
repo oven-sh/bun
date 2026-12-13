@@ -209,11 +209,7 @@ impl Channel {
                 return;
             }
             let wrote = self.backend.socket.get().write(frame_bytes);
-            let w: usize = if wrote > 0 {
-                usize::try_from(wrote).unwrap()
-            } else {
-                0
-            };
+            let w = usize::try_from(wrote).unwrap_or(0);
             if w < frame_bytes.len() {
                 self.out
                     .with_mut(|out| out.extend_from_slice(&frame_bytes[w..]));

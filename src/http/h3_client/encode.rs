@@ -166,11 +166,10 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         let data_len = buffer.slice().len();
         let mut written: usize = 0;
         while written < data_len {
-            let w = qs.write(&buffer.slice()[written..]);
-            if w <= 0 {
+            let Ok(w @ 1..) = usize::try_from(qs.write(&buffer.slice()[written..])) else {
                 break;
-            }
-            written += usize::try_from(w).expect("int cast");
+            };
+            written += w;
         }
         buffer.cursor += written;
         let drained = buffer.is_empty();
@@ -195,12 +194,10 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
     };
 
     while !remaining.is_empty() {
-        let w = qs.write(remaining.slice());
-        if w <= 0 {
+        let Ok(w @ 1..) = usize::try_from(qs.write(remaining.slice())) else {
             break;
-        }
-        remaining =
-            bun_ptr::RawSlice::new(&remaining.slice()[usize::try_from(w).expect("int cast")..]);
+        };
+        remaining = bun_ptr::RawSlice::new(&remaining.slice()[w..]);
     }
     stream.request_body = RequestBody::Bytes(remaining);
     if remaining.is_empty() {

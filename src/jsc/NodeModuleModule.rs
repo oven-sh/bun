@@ -198,9 +198,11 @@ pub(crate) fn replace_extensions<'a>(
 }
 
 pub(crate) fn forget_require_extensions(vm: &VirtualMachine) {
-    drop(vm.commonjs_custom_extensions.take());
-    vm.has_mutated_built_in_extensions.set(0);
-    tell_resolver_the_extensions(vm);
+    vm.change_require_extensions(|| {
+        drop(vm.commonjs_custom_extensions.take());
+        vm.has_mutated_built_in_extensions.set(0);
+        tell_resolver_the_extensions(vm);
+    });
 }
 
 fn tell_resolver_the_extensions(vm: &VirtualMachine) {

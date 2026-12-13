@@ -724,3 +724,33 @@ test.concurrent(
   },
   60_000,
 );
+
+test.concurrent.each([
+  ["the main thread", "install()"],
+  ["another thread", "new Thread(install).join()"],
+])("bun test --isolate forgets the require.extensions that %s has set", async (_, install) => {
+  const file = `
+    import { expect, test } from "bun:test";
+    test("finds the defaults", () => {
+      expect([require("./here.custom"), new Thread(() => require("./there.custom")).join()]).toEqual(["file", "file"]);
+      const install = () => { require.extensions[".custom"] = module => (module.exports = "handler"); };
+      ${install};
+    });`;
+  const text = `module.exports = "file";`;
+  using dir = tempDir("threads-isolate-extensions", {
+    "a.test.js": file,
+    "b.test.js": file,
+    "here.custom": text,
+    "there.custom": text,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate", "./a.test.js", "./b.test.js"],
+    env: { ...bunEnv, BUN_JSC_useJSThreads: "1" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(" 2 pass\n 0 fail\n");
+  expect(exitCode).toBe(0);
+});

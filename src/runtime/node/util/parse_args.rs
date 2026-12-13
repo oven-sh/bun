@@ -128,10 +128,12 @@ static DASH_AND: [[u8; 2]; 128] = {
 
 impl Arg {
     fn new(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-        Ok(if !value.is_string_literal() {
-            Self::Other(value)
-        } else if value.to_js_string_view(global)?.starts_with_ascii(b"-") {
-            Self::Dashed(value, value.to_bun_string(global)?)
+        if !value.is_string_literal() {
+            return Ok(Self::Other(value));
+        }
+        let text = value.to_bun_string(global)?;
+        Ok(if text.starts_with_ascii(b"-") {
+            Self::Dashed(value, text)
         } else {
             Self::Plain(value)
         })
@@ -206,7 +208,8 @@ impl Arg {
     #[inline]
     fn char_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<Short> {
         let text = self.text(global)?;
-        Ok(Short((index < text.length()).then(|| text.char_at(index))))
+        let units = text.to_encoded_slice();
+        Ok(Short((index < units.len).then(|| units.char_at(index))))
     }
 
     #[inline]
@@ -566,10 +569,11 @@ fn copy_args(
 ) -> JsResult<Vec<Arg>> {
     let mut elements = args.array_iterator(global)?;
     elements.i = start;
-    let mut copy = Vec::new();
-    if elements.is_fast() {
-        copy.reserve(elements.len as usize);
-    }
+    let mut copy = Vec::with_capacity(if elements.is_fast() {
+        elements.len as usize
+    } else {
+        0
+    });
     while let Some(element) = elements.next()? {
         // A hole throws wherever it is, and a sparse array can have 2^32 - 1 of them.
         let index = JSValue::js_number_from_uint64((elements.i - 1).into());
@@ -919,10 +923,9 @@ fn parse_args_impl(
         }
         None => None,
     };
-    let mut definitions = Vec::new();
+    let mut definitions = Vec::with_capacity(entries.as_ref().map_or(0, |it| it.len));
     if let Some(entries) = &entries {
         let names = PropertyNames::new();
-        definitions.reserve(entries.len);
         while let Some((long, config)) = entries.next()? {
             let option = OptionDefinition::from_js(global, &names, long, config)?;
             if let Some(default) = option.default {
@@ -944,7 +947,7 @@ fn parse_args_impl(
     };
 
     let values = JSValue::create_empty_object_with_null_prototype(global);
-    let positionals = JSValue::create_empty_array(global, 0)?;
+    let mut positionals = Vec::with_capacity(remaining.len());
     let token_list = if return_tokens {
         Some(TokenList {
             array: JSValue::create_empty_array(global, 0)?,
@@ -990,7 +993,7 @@ fn parse_args_impl(
                 if !config.allow_positionals {
                     return unexpected_positional(global, value);
                 }
-                positionals.push(global, value)?;
+                positionals.push(value);
                 if let Some(list) = &token_list {
                     list.push(global, list.positional, &[index, ("value", value)])?;
                 }
@@ -1015,6 +1018,7 @@ fn parse_args_impl(
 
     let result = JSValue::create_empty_object(global, if return_tokens { 3 } else { 2 });
     result.put(global, b"values", values);
+    let positionals = JSValue::create_array_from_slice(global, &positionals)?;
     result.put(global, b"positionals", positionals);
     if let Some(list) = token_list {
         result.put(global, b"tokens", list.array);

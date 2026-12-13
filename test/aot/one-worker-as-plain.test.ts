@@ -33,7 +33,8 @@ test("behind", () => { console.log("ROW behind the failure"); });
     const command = [bunExe(), "test", ...flags, "--parallel=1", "--update-snapshots", "--bail"];
     const { stdout, stderr, exitCode } = await run(command, String(dir), env);
     return {
-      form: stderr.match(/^AOT test run \| (one program|layers \d+)/m)?.[1],
+      // It can begin in the middle of a line that a thread of the engine is writing.
+      form: stderr.match(/AOT test run \| (one program|layers \d+)/)?.[1],
       exitCode,
       snap: readFileSync(join(String(dir), "__snapshots__/a.test.ts.snap"), "utf8"),
       ranBehindTheFailure: (stdout + stderr).includes("ROW behind the failure"),

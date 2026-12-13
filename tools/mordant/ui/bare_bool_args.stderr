@@ -25,5 +25,24 @@ LL |     let _ = f.open(true, false, append);
    |             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = help: give `create`, `truncate` and `append` a two-variant enum each, or an options struct, so every call names what it sets
 
-warning: 2 warnings emitted
+warning: `flush` and `sync` in every call of `write` hold one state: `flush` and `sync` are always `true` together
+  --> $DIR/bare_bool_args.rs:42:25
+   |
+LL |     fn write(&mut self, flush: bool, sync: bool) -> usize {
+   |                         ^^^^^
+   |
+note: `flush` can be `true` from here
+  --> $DIR/bare_bool_args.rs:84:13
+   |
+LL |     let _ = f.write(true, true);
+   |             ^^^^^^^^^^^^^^^^^^^
+note: `sync` can be `true` from here
+  --> $DIR/bare_bool_args.rs:84:13
+   |
+LL |     let _ = f.write(true, true);
+   |             ^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: none, `flush` + `sync`
+   = note: `#[warn(bool_cluster)]` on by default
+
+warning: 3 warnings emitted
 

@@ -1,11 +1,9 @@
-use core::cell::Cell;
 use std::io::Write as _;
 
 use bun_collections::{ByteVecExt, VecExt};
 use bun_core::MutableString;
-use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{GlobalRef, JSValue, JsResult};
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::RefPtr;
 
 // Re-exports (thin aliases)
 pub(crate) use crate::webcore::s3::download_stream::S3HttpDownloadStreamingTask;
@@ -32,7 +30,6 @@ use bun_s3_signing::credentials::encode_uri_component;
 pub(crate) use crate::webcore::s3::list_objects::S3ListObjectsOptions;
 pub(crate) use crate::webcore::s3::list_objects::get_list_objects_options_from_js;
 pub(crate) use crate::webcore::s3::simple_request::S3DeleteResult;
-pub(crate) use crate::webcore::s3::simple_request::S3HttpSimpleTask;
 pub(crate) use crate::webcore::s3::simple_request::S3ListObjectsResult;
 pub(crate) use crate::webcore::s3::simple_request::S3StatResult;
 pub(crate) use crate::webcore::s3::simple_request::S3UploadResult;
@@ -49,7 +46,6 @@ use crate::webcore::readable_stream::Strong as ReadableStreamStrong;
 use crate::webcore::s3::multipart::{NetworkSink, NetworkSinkWrapperRef, Owed, Target};
 use crate::webcore::sink::{JSSink, ReadableSinkController};
 use crate::webcore::streams::{SourceHandle, StreamResult, Writable};
-use bun_io::JsKeepAlive;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 
 #[inline(never)]
@@ -277,74 +273,15 @@ pub(crate) fn list_objects(
     drop(search_params);
 
     let headers = result.headers(None, None);
-    let proxy_url = s3_simple_request::resolve_proxy(None, &result.url);
-
-    let task_ptr = bun_core::heap::into_raw(Box::new(S3HttpSimpleTask {
-        async_http_id: 0,
-        sign_result: result,
-        callback: Some(s3_simple_request::Callback::ListObjects(callback)),
-        headers,
-        http_ticket: None,
-        response_buffer: MutableString::default(),
-        result: bun_http::HTTPClientResult::default(),
-        concurrent_task: Default::default(),
-        proxy_url,
-        body: Box::default(),
-        _keep_alive: JsKeepAlive::active(),
-        signal_store: Default::default(),
-        abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpSimpleTask>(),
-        context: Default::default(),
-    }));
-    // SAFETY: just allocated, non-null, and `task` is not used once `task_ptr` is dereferenced.
-    // `'static`: `url`, `headers_buf` and `http_proxy` borrow heap buffers that `*task` owns and
-    // never writes again. They are stored in an `AsyncHTTP<'static>` that the HTTP
-    // thread reads, and remain valid until `task` is dropped in `on_response`.
-    let task: &'static mut S3HttpSimpleTask = unsafe { &mut *task_ptr };
-
-    let url = bun_url::URL::parse(&task.sign_result.url);
-    let headers_buf: &'static [u8] = task.headers.buf.as_slice();
-    let http_proxy = if !task.proxy_url.is_empty() {
-        Some(bun_url::URL::parse(&task.proxy_url))
-    } else {
-        None
-    };
-    // JS thread (request setup): read options from the current VM.
-    let vm = VirtualMachine::get();
-
-    let http = bun_http::AsyncHTTP::init(
+    s3_simple_request::send(
+        context,
         bun_http::Method::GET,
-        url,
-        task.headers.entries.clone().expect("OOM"),
-        headers_buf,
-        b"",
-        bun_http::HTTPClientResultCallback::new_with_release::<S3HttpSimpleTask>(
-            task_ptr,
-            // SAFETY: `task_ptr` is the heap-allocated task registered above; the
-            // HTTP thread invokes this with that exact pointer.
-            S3HttpSimpleTask::http_callback,
-            S3HttpSimpleTask::release_at_shutdown,
-        ),
-        bun_http::FetchRedirect::Follow,
-        bun_http::async_http::Options {
-            http_proxy,
-            verbose: Some(vm.get_verbose_fetch()),
-            reject_unauthorized: Some(vm.get_tls_reject_unauthorized()),
-            tls_props: crate::socket::http_client_defaults(vm),
-            signals: Some(task.signal_store.to()),
-            ..Default::default()
-        },
+        result,
+        headers,
+        None,
+        Box::default(),
+        s3_simple_request::Callback::ListObjects(callback),
     );
-    task.async_http_id = http.client.async_http_id;
-
-    // queue http request
-    bun_http::http_thread::init(&Default::default());
-    // Out on the HTTP thread until its final callback: its context aborts it
-    // when it stops, and the VM waits for it (the ticket).
-    task.http_ticket = Some(VirtualMachine::get().ticket());
-    task.context = context.id();
-    // SAFETY: the task is heap-allocated and drops its handle with itself.
-    unsafe { bun_jsc::AbortHandle::arm_owner(task_ptr, context) };
-    bun_http::HTTPThread::schedule([http]);
     Ok(())
 }
 
@@ -571,7 +508,7 @@ fn download_stream(
     offset: usize,
     size: Option<usize>,
     request_payer: bool,
-    wrapper: AliasableBox<S3DownloadStreamWrapper>,
+    wrapper: S3DownloadStreamWrapper,
 ) {
     bun_removable_features::removable_definition!(S3Client, download_stream);
     if s3_simple_request::nothing_new_leaves(context) {
@@ -623,90 +560,14 @@ fn download_stream(
     };
 
     let headers = result.headers(range.as_deref(), None);
-    let owned_proxy = s3_simple_request::resolve_proxy(None, &result.url);
-    let owner = AliasableBox::new(S3HttpDownloadStreamingTask {
-        sign_result: result,
-        proxy_url: owned_proxy,
-        wrapper,
-        headers,
-        http_ticket: None,
-        self_box: None,
-        signal_store: Default::default(),
-        poll_ref: JsKeepAlive::active(),
-        mutex: Default::default(),
-        request_error: None,
-        reported_response_buffer: MutableString::default(),
-        is_out_of_memory: false,
-        // Not 0: `has_more` starts out true.
-        state: core::sync::atomic::AtomicU64::new(
-            crate::webcore::s3::download_stream::State::default().0,
-        ),
-        concurrent_task: Default::default(),
-        async_http_id: 0,
-        abort_handle: bun_jsc::AbortHandle::for_owner::<S3HttpDownloadStreamingTask>(),
-    });
-    let task_ptr = owner.as_ptr();
-    // SAFETY: just allocated, `owner` is not dereferenced, and `task` is not used once `task_ptr` is.
-    // `'static`: `url`, `headers_buf` and `http_proxy` borrow heap buffers that `*task` owns and
-    // never writes again, for the HTTP thread. They remain valid until `task` is dropped in
-    // `S3HttpDownloadStreamingTask::on_response`. See `execute_simple_s3_request`.
-    let task: &'static mut S3HttpDownloadStreamingTask = unsafe { &mut *task_ptr };
-    let url = bun_url::URL::parse(&task.sign_result.url);
-    let headers_buf: &'static [u8] = task.headers.buf.as_slice();
-    let http_proxy = if !task.proxy_url.is_empty() {
-        Some(bun_url::URL::parse(&task.proxy_url))
-    } else {
-        None
-    };
-
-    let vm = VirtualMachine::get();
-    let verbose = vm.get_verbose_fetch();
-    let reject_unauthorized = vm.get_tls_reject_unauthorized();
-
-    let http = bun_http::AsyncHTTP::init(
-        bun_http::Method::GET,
-        url,
-        task.headers.entries.clone().expect("OOM"),
-        headers_buf,
-        b"",
-        bun_http::HTTPClientResultCallback::new_with_release::<S3HttpDownloadStreamingTask>(
-            task_ptr,
-            // SAFETY: `task_ptr` is the heap-allocated task registered above; the
-            // HTTP thread invokes this with that exact pointer.
-            S3HttpDownloadStreamingTask::http_callback,
-            S3HttpDownloadStreamingTask::release_at_shutdown,
-        ),
-        bun_http::FetchRedirect::Follow,
-        bun_http::async_http::Options {
-            http_proxy,
-            verbose: Some(verbose),
-            signals: Some(task.signal_store.to_with_backpressure()),
-            reject_unauthorized: Some(reject_unauthorized),
-            tls_props: crate::socket::http_client_defaults(vm),
-            ..Default::default()
-        },
-    );
-    task.async_http_id = http.client.async_http_id;
-    task.wrapper.task.set(task_ptr);
-    task.self_box = Some(owner);
-    // enable streaming
-    http.enable_response_body_streaming();
-    // queue http request
-    bun_http::http_thread::init(&Default::default());
-    // Out on the HTTP thread until its final callback: its context aborts it
-    // when it stops, and the VM waits for it (the ticket).
-    task.http_ticket = Some(VirtualMachine::get().ticket());
-    // SAFETY: the task is heap-allocated and drops its handle with itself.
-    unsafe { bun_jsc::AbortHandle::arm_owner(task_ptr, context) };
-    bun_http::HTTPThread::schedule([http]);
+    let request = s3_simple_request::SignedRequest::new(result, headers.buf, None);
+    S3HttpDownloadStreamingTask::send(context, request, headers.entries, wrapper);
 }
 
-pub struct S3DownloadStreamWrapper {
-    stream: crate::webcore::byte_stream::ProducerHold,
+pub(crate) struct S3DownloadStreamWrapper {
+    pub(crate) stream: crate::webcore::byte_stream::ProducerHold,
     pub path: Box<[u8]>,
     pub global: GlobalRef, // JSC_BORROW
-    /// Owns `self`, so it is live. Null until `download_stream` sets it and once the stream is cancelled.
-    pub task: Cell<*mut S3HttpDownloadStreamingTask>,
 }
 
 impl S3DownloadStreamWrapper {
@@ -729,70 +590,63 @@ impl S3DownloadStreamWrapper {
             )),
         ));
     }
+}
 
+impl S3HttpDownloadStreamingTask {
     pub(crate) fn on_chunk(&self, chunk: &MutableString, has_more: bool) {
+        let wrapper = &self.wrapper;
         if has_more {
-            let Some(bytes) = self.stream.bytes() else {
+            let Some(bytes) = wrapper.stream.bytes() else {
                 return;
             };
             let chunk = crate::webcore::streams::StreamResult::Temporary(chunk.list.as_slice());
             if bytes.try_on_data(chunk).is_err() {
                 self.on_stream_cancelled();
-                return self.fail(&bytes, &Self::OUT_OF_MEMORY);
+                return wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
             }
             // `on_data` can cancel us, which releases the hold.
-            if self.stream.is_held() {
+            if wrapper.stream.is_held() {
                 self.after_chunk_delivered(&bytes);
             }
             return;
         }
-        let Some(bytes) = self.stream.take() else {
+        let Some(bytes) = wrapper.stream.take() else {
             return;
         };
         let chunk = crate::webcore::streams::StreamResult::TemporaryAndDone(chunk.list.as_slice());
         if bytes.try_on_data(chunk).is_err() {
-            self.fail(&bytes, &Self::OUT_OF_MEMORY);
+            wrapper.fail(&bytes, &S3DownloadStreamWrapper::OUT_OF_MEMORY);
         }
     }
 
-    /// The other half of this rule is in `S3HttpDownloadStreamingTask::process_http_callback`
-    /// (HTTP thread).
+    /// The other half of this rule is in `HttpThreadState::store` (HTTP thread).
     fn after_chunk_delivered(&self, bytes: &ByteStream) {
         use crate::webcore::byte_stream::AfterDelivery;
-        let task = self.task.get();
-        if task.is_null() {
+        if self.is_cancelled.get() {
             return;
         }
-        match self.stream.after_delivery(bytes) {
-            // SAFETY: see `task`.
-            AfterDelivery::Resume => unsafe { (*task).resume_receive() },
-            // SAFETY: see `task`.
-            AfterDelivery::Pause => unsafe { (*task).signal_store.pause_receive() },
+        match self.wrapper.stream.after_delivery(bytes) {
+            AfterDelivery::Resume => self.resume_receive(),
+            AfterDelivery::Pause => self.signal_store.pause_receive(),
             AfterDelivery::Park => {
-                // SAFETY: see `task`.
-                unsafe { (*task).signal_store.pause_receive() };
-                if self.stream.park() {
-                    // SAFETY: see `task`.
-                    unsafe { (*task).poll_ref.unref(bun_io::js_vm_ctx()) };
+                self.signal_store.pause_receive();
+                if self.wrapper.stream.park() {
+                    self.poll_ref.unref(bun_io::js_vm_ctx());
                 }
             }
         }
     }
 
     fn unpark(&self) {
-        let task = self.task.get();
-        if self.stream.unpark() && !task.is_null() {
-            // SAFETY: see `task`; reached from a consumer, so the task is still live.
-            unsafe { (*task).poll_ref.ref_(bun_io::js_vm_ctx()) };
+        if self.wrapper.stream.unpark() && !self.is_cancelled.get() {
+            self.poll_ref.ref_(bun_io::js_vm_ctx());
         }
     }
 
     pub(crate) fn on_stream_drained(&self) {
         self.unpark();
-        let task = self.task.get();
-        if !task.is_null() {
-            // SAFETY: see `task`.
-            unsafe { (*task).resume_receive() };
+        if !self.is_cancelled.get() {
+            self.resume_receive();
         }
     }
 
@@ -808,25 +662,12 @@ impl S3DownloadStreamWrapper {
 
     pub(crate) fn on_stream_cancelled(&self) {
         // The download may still be in progress, but `on_chunk` will see no stream and skip
-        // delivery. When the download finishes (has_more == false) the task frees this wrapper.
-        self.stream.release();
-        // Abort the in-flight HTTP request so the HTTP thread delivers a final
-        // callback with `has_more == false`, which frees the task and this wrapper.
-        // Without this, a server that never sends the terminal chunk would leak both.
-        let task = self.task.replace(core::ptr::null_mut());
-        if !task.is_null() {
-            // SAFETY: see `task`.
-            unsafe {
-                (*task)
-                    .signal_store
-                    .aborted
-                    .store(true, core::sync::atomic::Ordering::Relaxed);
-                (*task).poll_ref.unref(bun_io::js_vm_ctx());
-                // Wake the HTTP thread so it observes the abort even when the
-                // socket is idle; otherwise the final `has_more == false`
-                // callback never fires and both the task and wrapper leak.
-                bun_http::HTTPThread::schedule_shutdown((*task).async_http_id);
-            }
+        // delivery.
+        self.wrapper.stream.release();
+        // The final callback frees the task, and the server may never send the last chunk.
+        if !self.is_cancelled.replace(true) {
+            self.poll_ref.unref(bun_io::js_vm_ctx());
+            self.abort();
         }
     }
 }
@@ -851,20 +692,12 @@ pub(crate) fn readable_stream(
     let reader = crate::webcore::byte_stream::Source::wrap(reader, cx);
     let readable_value = ReadableStream::from_native(cx.global(), reader.to_js())?;
 
-    let wrapper = AliasableBox::new(S3DownloadStreamWrapper {
+    let wrapper = S3DownloadStreamWrapper {
         stream: Default::default(),
         path: Box::<[u8]>::from(path),
         global: global_static,
-        task: Cell::new(core::ptr::null_mut()),
-    });
+    };
     wrapper.stream.hold(&reader);
-
-    reader
-        .producer
-        .set(crate::webcore::streams::SourceHandle::S3DownloadBody(
-            // Cleared before `wrapper` is freed (`ProducerHold::take`).
-            bun_ptr::BackRef::from(wrapper.as_non_null()),
-        ));
 
     download_stream(this, cx.context(), offset, size, request_payer, wrapper);
     Ok(readable_value)

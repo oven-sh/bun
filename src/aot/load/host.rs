@@ -2079,18 +2079,17 @@ impl CodeHost for LoadHost<'_> {
         match source.kind == SourceKind::Program && !self.input.options.aot.counts_executions {
             true => {
                 let runs_tests = self.input.options.load.runs_tests();
-                let declared = match runs_tests {
-                    true => TreeChange::Unchanged,
-                    false => declare_constants(hir, bound),
-                };
-                match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
+                let declared = declare_constants(hir, bound);
+                let copied = copied_factories::copy_factories(arena, atoms, hir, bound, decisions);
+                let change = match copied {
                     // A test may replace the functions of `Object`.
                     TreeChange::Unchanged if !runs_tests => {
-                        match construct_objects_created_below(arena, atoms, hir, bound) {
-                            TreeChange::Unchanged => declared,
-                            change => change,
-                        }
+                        construct_objects_created_below(arena, atoms, hir, bound)
                     }
+                    change => change,
+                };
+                match change {
+                    TreeChange::Unchanged => declared,
                     change => change,
                 }
             }

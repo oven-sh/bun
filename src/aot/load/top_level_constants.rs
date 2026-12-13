@@ -296,10 +296,7 @@ impl Finder<'_, '_> {
     }
 }
 
-pub(crate) fn declare_constants<'s>(
-    hir: &mut File<'s>,
-    bound: &Bound<'s>,
-) -> TreeChange {
+pub(crate) fn declare_constants<'s>(hir: &mut File<'s>, bound: &Bound<'s>) -> TreeChange {
     if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack

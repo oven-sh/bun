@@ -195,6 +195,12 @@ describe("FFI error messages", () => {
   });
 });
 
+test.skipIf(isWindows)("a library name with a null byte is rejected", () => {
+  expect(() => dlopen(libcPathForDlopen() + "\0ignored", { getpid: { args: [], returns: "int" } })).toThrow(
+    "Invalid library name",
+  );
+});
+
 test.skipIf(isWindows)("a symbol name with a null byte is rejected", () => {
   expect(() => dlopen(libcPathForDlopen(), { "getpid\0ignored": { args: [], returns: "int" } })).toThrow(
     "A symbol name must not contain null bytes",

@@ -318,22 +318,33 @@ impl MimeType {
                 str = &str[0..semicolon];
             }
 
+            // A constant's text has a charset of its own. Only the lowercase spelling is replaced by it.
+            let is_lowercase = !category_.iter().chain(str).any(u8::is_ascii_uppercase);
+            let known = |known: MimeType| MimeType {
+                value: if is_lowercase {
+                    known.value
+                } else {
+                    Cow::Owned(str_.to_vec())
+                },
+                category: known.category,
+            };
+
             match category_.len() {
                 len if len == b"application".len() => {
                     if category_.eq_ignore_ascii_case(b"application") {
                         if str.eq_ignore_ascii_case(b"json")
                             || str.eq_ignore_ascii_case(b"geo+json")
                         {
-                            return JSON;
+                            return known(JSON);
                         }
                     }
 
                     if str.eq_ignore_ascii_case(b"octet-stream") {
-                        return OTHER;
+                        return known(OTHER);
                     }
 
                     if str.eq_ignore_ascii_case(b"wasm") {
-                        return WASM;
+                        return known(WASM);
                     }
 
                     return MimeType {
@@ -351,19 +362,19 @@ impl MimeType {
 
                     if category_.eq_ignore_ascii_case(b"text") {
                         if str.eq_ignore_ascii_case(b"css") {
-                            return CSS;
+                            return known(CSS);
                         }
 
                         if str.eq_ignore_ascii_case(b"html") {
-                            return HTML;
+                            return known(HTML);
                         }
 
                         if str.eq_ignore_ascii_case(b"javascript") {
-                            return JAVASCRIPT;
+                            return known(JAVASCRIPT);
                         }
 
                         if str.eq_ignore_ascii_case(b"plain") {
-                            return TEXT;
+                            return known(TEXT);
                         }
 
                         return MimeType {

@@ -529,8 +529,11 @@ impl FrameworkRouter {
         arena_state: &mut Arena,
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
-        // Skipped like a directory whose path is too long.
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
+            bun_core::warn!(
+                "Routes in {} are nested too deeply and were skipped",
+                bun_core::fmt::quote(dir_info.abs_path)
+            );
             return Ok(());
         }
         let fs_ref = bun_resolver::fs::FileSystem::get();

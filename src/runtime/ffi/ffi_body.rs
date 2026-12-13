@@ -1123,13 +1123,13 @@ impl FFI {
                     },
                 )?;
                 while let Some((entry, prop_value)) = iter.next()? {
-                    let key = entry.to_owned_slice_z();
+                    let key = to_c_string(global_this, "define", &entry)?;
                     let mut owned_value: ZBox = ZBox::from_bytes(b"");
                     if !prop_value.is_undefined_or_null() {
                         if prop_value.is_string() {
                             let value = prop_value.to_bun_string(global_this)?;
                             if !value.is_empty() {
-                                owned_value = value.to_owned_slice_z();
+                                owned_value = to_c_string(global_this, "define", &value)?;
                             }
                         }
                     }
@@ -1543,7 +1543,7 @@ impl FFI {
             break 'brk name_slice;
         };
 
-        if name.is_empty() {
+        if name.is_empty() || bun_core::strings::contains_char(name, 0) {
             return Ok(global.to_invalid_arguments(format_args!("Invalid library name")));
         }
 

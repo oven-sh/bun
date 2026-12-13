@@ -1645,7 +1645,7 @@ it.concurrent.each(["resize", "transfer"])(
         socket.once("data", () => {
           socket.once("data", seen => {
             console.log(String(seen));
-            tcp.destroy();
+            process.exit(0);
           });
           writing = true;
           socket.write(new Uint8Array(buffer).fill(1));

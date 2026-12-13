@@ -99,7 +99,7 @@ pub(in crate::modules) fn collect_export_entries(
             own: Vec::new(),
             stars: Vec::new(),
             commonjs_imports: Vec::new(),
-            drops_absent_exports: input.typescript_drops_absent_exports && !files.hir(file).is_js,
+            drops_absent_exports: input.typescript_drops_absent_exports && !files.hir(file).is_js(),
         })
     };
     let record_files = modules.record_files.iter();

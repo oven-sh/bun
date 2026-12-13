@@ -148,7 +148,7 @@ impl Checker<'_, '_> {
                 ExprKind::As { ty, .. } | ExprKind::Satisfies { ty, .. } => {
                     ty.is_some() && hir.is_in_jsdoc(hir[ty].pos)
                 }
-                ExprKind::AsConst(_) => hir.is_js,
+                ExprKind::AsConst(_) => hir.is_js(),
                 _ => false,
             },
             // `GetMeaningFromDeclaration(node.Parent)` lacks `SemanticMeaningValue`. A type alias's

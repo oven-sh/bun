@@ -568,7 +568,7 @@ impl GrpcCall {
         let response = stream.map(|it| it.response.get());
         let response = response.filter(|it| !it.is_closed());
         match response.and_then(AnyResponse::get_remote_socket_info) {
-            Some(it) => SocketAddress::create_dto(cx.global(), it.ip(), it.port as u16, it.is_ipv6),
+            Some(it) => SocketAddress::create_dto(cx.global(), it.ip(), it.port as u16, it.family),
             None => Ok(JSValue::NULL),
         }
     }

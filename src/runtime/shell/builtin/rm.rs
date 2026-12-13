@@ -376,7 +376,7 @@ impl ShellRmTask {
             }
             i += 1;
             let name = current.name.slice_u8();
-            if current.kind == bun_sys::EntryKind::Directory {
+            if current.kind() == bun_sys::EntryKind::Directory {
                 self.enqueue(dir_task, Self::join(path, name));
                 continue;
             }

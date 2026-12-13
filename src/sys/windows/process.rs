@@ -140,6 +140,7 @@ pub enum Console<'a> {
 /// Inheritable handles that the child gets besides its descriptors. They have the same values in the child.
 #[derive(Copy, Clone)]
 pub enum InheritedHandles {
+    /// The caller tells the child the value.
     Explicit(Option<HANDLE>),
     /// For a child that replaces this process, as with `exec`.
     All,

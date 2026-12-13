@@ -3,6 +3,7 @@
 
 use crate::hir::ResolutionMode;
 use crate::json::Json;
+use crate::module_format::ModuleFormat;
 use crate::session::{Arena, Session};
 use crate::util::SharedSort;
 use crate::util::{AppendVec, FxHashMap, FxHashSet, ShardedMap};
@@ -2211,9 +2212,9 @@ enum Rules {
 #[derive(Copy, Clone)]
 struct Look<'a> {
     tracer: Option<&'a Tracer>,
-    /// `esmMode`: Node's rules for `import`. No extension is added, and a directory doesn't
+    /// `esmMode`. `Esm`: Node's rules for `import`. No extension is added, and a directory doesn't
     /// resolve.
-    esm: bool,
+    mode: ModuleFormat,
     condition: ModeCondition,
     /// `extensionsTypeScript`: `.ts`, `.tsx`, `.mts` and `.cts` files that aren't declaration files.
     typescript: bool,
@@ -3390,7 +3391,10 @@ impl<'h> Resolver<'h> {
             conditions.extend(self.options.custom_conditions.iter().map(Vec::as_slice));
             let quoted = conditions.iter().map(|it| [b"'", *it, b"'"].concat());
             let quoted: Vec<Vec<u8>> = quoted.collect();
-            let mode: &[u8] = if look.esm { b"ESM" } else { b"CJS" };
+            let mode: &[u8] = match look.mode {
+                ModuleFormat::Esm => b"ESM",
+                ModuleFormat::CommonJs => b"CJS",
+            };
             let conditions = quoted.join(&b", "[..]);
             look.trace(6402, &[Arg::Bytes(mode), Arg::Bytes(&conditions)]);
         }
@@ -3439,9 +3443,14 @@ impl<'h> Resolver<'h> {
         let like_node = self.options.resolves_like_node();
         Look {
             tracer: None,
-            esm: like_node
-                && mode == ResolutionMode::Import
-                && !self.options.imports_need_no_extension,
+            mode: match mode {
+                ResolutionMode::Import if like_node && !self.options.imports_need_no_extension => {
+                    ModuleFormat::Esm
+                }
+                ResolutionMode::Import | ResolutionMode::Require | ResolutionMode::None => {
+                    ModuleFormat::CommonJs
+                }
+            },
             // `GetConditions`: under bundler resolution, a mode that isn't explicitly `require` is
             // `import`.
             condition: match mode {
@@ -3494,7 +3503,7 @@ impl<'h> Resolver<'h> {
         };
         let through_paths = !matches!(how.like, LinterResolver::EslintNode);
         let look = Look {
-            esm: false,
+            mode: ModuleFormat::CommonJs,
             condition,
             // This also skips the lookup in `@types`.
             typescript: false,
@@ -4118,11 +4127,11 @@ impl<'h> Resolver<'h> {
             }
         }
         // Under Node's rules for `import` a directory doesn't resolve, whether it exists or not.
-        if (is_traced || !look.esm) && !self.is_dir(path) {
+        if (is_traced || look.mode == ModuleFormat::CommonJs) && !self.is_dir(path) {
             look.trace(6148, &[Arg::Path(candidate)]);
             return None;
         }
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             return None;
         }
         if !consider_package_json {
@@ -4298,7 +4307,7 @@ impl<'h> Resolver<'h> {
             return Some(found);
         }
         // Under Node's rules for `import` no extension is added.
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             return None;
         }
         self.with_extensions(path, b"", look)
@@ -4548,8 +4557,14 @@ impl<'h> Resolver<'h> {
             let inner = Look {
                 // An entry named by a package that is not `"type": "module"` may omit its
                 // extension, for any importer.
-                esm: look.esm
-                    && package.json.get(b"type").and_then(Json::as_str) == Some(b"module"),
+                mode: match look.mode {
+                    ModuleFormat::Esm
+                        if package.json.get(b"type").and_then(Json::as_str) == Some(b"module") =>
+                    {
+                        ModuleFormat::Esm
+                    }
+                    ModuleFormat::Esm | ModuleFormat::CommonJs => ModuleFormat::CommonJs,
+                },
                 // `expandedExtensions`: `types` may name a `.ts` file even when only declaration
                 // files are requested.
                 typescript: look.typescript || look.declarations && !look.js,
@@ -4593,7 +4608,7 @@ impl<'h> Resolver<'h> {
                 return Some(found);
             }
         }
-        if look.esm {
+        if look.mode == ModuleFormat::Esm {
             None
         } else {
             self.file(&inside(candidate, index), look)
@@ -4723,11 +4738,12 @@ impl<'h> Resolver<'h> {
                 ending_from_config: look.ending_from_config || has_extension_from_config,
                 ..look
             };
-            let from_file = if (!rest.is_empty() || !look.esm) && !is_directory {
-                self.file(candidate, look)
-            } else {
-                None
-            };
+            let from_file =
+                if (!rest.is_empty() || look.mode == ModuleFormat::CommonJs) && !is_directory {
+                    self.file(candidate, look)
+                } else {
+                    None
+                };
             // The `package.json` of the package also applies to the directories inside the package.
             let directory = strings::without_trailing_slash(candidate);
             let package_of = package.map(|it| match directory == package_dir {
@@ -4743,7 +4759,7 @@ impl<'h> Resolver<'h> {
                         && package.is_some_and(|p| {
                             matches!(p.json.get(b"exports"), None | Some(Json::Null))
                         });
-                    if look.esm && is_silent {
+                    if look.mode == ModuleFormat::Esm && is_silent {
                         self.file(&inside(directory, b"index.js"), look)
                     } else {
                         None

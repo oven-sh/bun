@@ -12,7 +12,7 @@ use bun_wyhash::Wyhash;
 
 use bun_http_types::Method as http_method;
 use bun_removable_features::{Feature, is_removed};
-use bun_url::URL;
+use bun_url::{HttpScheme, URL};
 pub(crate) use http_method::{Method, Optional as MethodOptional};
 
 use super::grpc_call::{GrpcMethod, GrpcRoute};
@@ -43,6 +43,13 @@ pub(crate) enum ServerTls {
 impl ServerTls {
     pub(crate) fn is_on(&self) -> bool {
         !matches!(self, Self::Off)
+    }
+
+    fn scheme(&self) -> HttpScheme {
+        match self {
+            Self::Off => HttpScheme::Http,
+            Self::Options { .. } | Self::Context(_) => HttpScheme::Https,
+        }
     }
 }
 
@@ -546,8 +553,8 @@ fn get_routes_object(global: &JSGlobalObject, arg: JSValue) -> JsResult<Option<J
 }
 
 /// `protocol://hostname[:port]/pathname`, without the protocol's default port.
-fn format_base_uri(tls: bool, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
-    let (protocol, default_port) = if tls { ("https", 443) } else { ("http", 80) };
+fn format_base_uri(scheme: HttpScheme, hostname: &[u8], port: u16, pathname: &[u8]) -> Box<[u8]> {
+    let (protocol, default_port) = (scheme.as_str(), scheme.default_port());
     let (open, close) = if bun_core::ip_address::is_ipv6_address(hostname) && hostname[0] != b'[' {
         ("[", "]")
     } else {
@@ -1313,7 +1320,7 @@ impl ServerConfig {
             if base_url.protocol.is_empty() {
                 let pathname = strings::trim_leading_char(base_url.pathname, b'/');
                 args.base_uri =
-                    format_base_uri(args.tls.is_on(), base_url.hostname, port, pathname);
+                    format_base_uri(args.tls.scheme(), base_url.hostname, port, pathname);
             }
         } else {
             let hostname: &[u8] = match &args.address {
@@ -1323,7 +1330,7 @@ impl ServerConfig {
                 } => hostname.as_bytes(),
                 Address::Tcp { hostname: None, .. } | Address::Unix(_) => b"0.0.0.0",
             };
-            args.base_uri = format_base_uri(args.tls.is_on(), hostname, port, b"");
+            args.base_uri = format_base_uri(args.tls.scheme(), hostname, port, b"");
 
             if !strings::is_all_ascii(hostname) {
                 args.base_uri = Box::default();

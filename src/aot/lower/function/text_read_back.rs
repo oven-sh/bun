@@ -96,10 +96,16 @@ impl ChangesOfText {
             _ => None,
         });
         let folded = decisions.decided().iter().map(|&(it, _)| it);
+        let goes_on = decisions.operators_that_go_on_to_the_right().iter();
+        let operands_passed = goes_on.filter_map(|&it| match hir[it].kind {
+            ExprKind::Binary { left, .. } => Some(left),
+            _ => None,
+        });
         ChangesOfText {
             dead: statements.chain(expressions).collect(),
             decided: folded
                 .chain(tests_with_dead_branch)
+                .chain(operands_passed)
                 .map(|it| (start_of(hir, it), end_of_expr(hir, it)))
                 .collect(),
             ..ChangesOfText::of_replaced(replaced)

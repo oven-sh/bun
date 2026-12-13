@@ -7,7 +7,7 @@ use bun_archive::{Archiver, archiver};
 use bun_clap as clap;
 use bun_core::Progress::{NodeId, Progress};
 use bun_core::{Global, Output, pretty_error, pretty_errorln};
-use bun_core::{MutableString, strings};
+use bun_core::{LosslessFrom, MutableString, strings};
 use bun_dotenv as DotEnv;
 use bun_http as HTTP;
 use bun_js_printer as JSPrinter;
@@ -655,8 +655,7 @@ impl CreateCommand {
                             }
                         };
 
-                        package_json_contents =
-                            MutableString::init(usize::try_from(size).expect("int cast"))?;
+                        package_json_contents = MutableString::init(usize::lossless_from(size))?;
                         // Set len to capacity so the buffer is readable.
                         let cap = package_json_contents.list.capacity();
                         package_json_contents.list.resize(cap, 0);

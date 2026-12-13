@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use bstr::BStr;
 
 use crate::api::bun::process::Status as ProcStatus;
@@ -174,7 +172,7 @@ impl Version {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = fmt_bytes(format_args!("{}.{}.{}", self.major, self.minor, self.patch));
+        let mut bytes = format!("{}.{}.{}", self.major, self.minor, self.patch).into_bytes();
         if !self.prerelease.is_empty() {
             bytes.push(b'-');
             bytes.extend_from_slice(&self.prerelease.join(&b'.'));
@@ -637,7 +635,7 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        let tag_name = fmt_bytes(format_args!("v{}", BStr::new(version)));
+        let tag_name = format!("v{}", BStr::new(version)).into_bytes();
         let commit_message: Vec<u8> = match custom_message {
             Some(msg) => strings::replace_owned(msg, b"%s", version),
             None => tag_name.clone(),
@@ -655,10 +653,4 @@ impl PmVersionCommand {
             Global::exit(1);
         }
     }
-}
-
-fn fmt_bytes(args: core::fmt::Arguments<'_>) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.write_fmt(args).expect("unreachable");
-    v
 }

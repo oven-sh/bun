@@ -12,7 +12,7 @@ use bun_collections::VecExt as _;
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
 use bun_core::strings;
-use bun_core::{Global, Output, StackCheck, pretty, prettyln};
+use bun_core::{Global, LosslessFrom, Output, StackCheck, pretty, prettyln};
 use bun_http as http;
 use bun_install::dependency::{self, TagExt as _};
 use bun_install::lockfile::LoadResult;
@@ -593,7 +593,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
             continue;
         }
         let perm = (entry.perm() & 0o777) as bun_sys::Mode;
-        let size = usize::try_from(entry.size().max(0)).expect("int cast");
+        let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
         let rel = bun_paths::Path::from(&bun_archive::normalize_npm_entry_path(entry));
         if rel.is_empty() {
             continue;

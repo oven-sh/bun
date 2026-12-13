@@ -7,7 +7,7 @@ use bun_archive::tar;
 use bun_ast::{E, Expr, G};
 use bun_core::MutableString;
 use bun_core::fmt as bun_fmt;
-use bun_core::{Environment, Global, Output};
+use bun_core::{Environment, Global, LosslessFrom, Output};
 use bun_core::{ZStr, strings};
 use bun_http as http;
 use bun_install::package_manager::options::PublishTarget;
@@ -175,7 +175,7 @@ impl Context {
                 .map_err(|_| PackError::OutOfMemory)?;
             let kind = entry.kind();
 
-            let size = usize::try_from(entry.size().max(0)).expect("int cast");
+            let size = usize::lossless_from(entry.size().max(0).unsigned_abs());
 
             unpacked_size += size;
             total_files += usize::from(kind == FileKind::File);

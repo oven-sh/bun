@@ -5,7 +5,7 @@ use crate::Error;
 use bun_ast::StoreRef;
 use bun_collections::IntegerBitSet;
 use bun_core::{self as bun, Environment, Global, Output, env_var, fmt as bun_fmt};
-use bun_core::{MutableString, ZStr, strings};
+use bun_core::{LosslessFrom, MutableString, ZStr, strings};
 use bun_js_printer as js_printer;
 use bun_parsers::json;
 use bun_resolver::fs as Fs;
@@ -420,11 +420,10 @@ impl InitCommand {
                     }
                 };
 
-                package_json_contents =
-                    MutableString::init(usize::try_from(size).expect("int cast"))?;
+                package_json_contents = MutableString::init(usize::lossless_from(size))?;
                 package_json_contents
                     .list
-                    .resize(usize::try_from(size).expect("int cast"), 0);
+                    .resize(usize::lossless_from(size), 0);
 
                 #[cfg(windows)]
                 let prev_file_pos = pkg.get_pos()?;

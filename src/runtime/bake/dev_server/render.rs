@@ -1,6 +1,7 @@
 //! Rendering responses: framework pages, HTML pages, and their client scripts and CSS.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 struct FrameworkRequestArgs {
     router_type_main: JSValue,
@@ -218,7 +219,7 @@ impl DevServer {
                     route_bundle_index,
                     route_bundle,
                 )
-                .expect("oom");
+                .unwrap_or_oom();
 
                 let response = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
@@ -471,7 +472,7 @@ impl DevServer {
                 };
                 let payload = self
                     .generate_client_bundle(root, source_map_id)
-                    .expect("oom");
+                    .unwrap_or_oom();
                 let bundle = StaticRoute::init_from_any_blob(
                     crate::webcore::AnyBlob::from_owned_slice(payload),
                     crate::server::static_route::InitFromBytesOptions {

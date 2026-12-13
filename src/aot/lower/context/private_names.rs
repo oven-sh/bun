@@ -66,7 +66,11 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
             }
     }
 
-    fn written_private_name(&self, home: FileId, name: PrivateNameId) -> &'p [u8] {
+    pub(in crate::lower) fn written_private_name(
+        &self,
+        home: FileId,
+        name: PrivateNameId,
+    ) -> &'p [u8] {
         let bound = self.queries.files().bound(home);
         written_name(self.queries.atom_bytes(bound.private_name(name).name))
     }

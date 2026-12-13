@@ -1,8 +1,6 @@
 //! What `--minify-syntax` does to a list of rules, after esbuild's `mangleRules`.
 
-use bun_collections::HashMap;
 use bun_core::StackCheck;
-use bun_wyhash::Wyhash;
 
 use crate::css_rules::layer::LayerStatementRule;
 use crate::css_rules::style::StyleRule;
@@ -189,27 +187,16 @@ fn is_dead<R>(rule: &StyleRule<R>) -> bool {
         && (rule.selectors.v.slice().iter()).all(|one| one.components.iter().any(matches_nothing))
 }
 
-fn remove_duplicate_selectors(list: &mut SelectorList) {
-    // A few selectors are compared faster than they are hashed.
-    let mut unchecked: &[Selector] = list.v.slice();
-    while let [first, rest @ ..] = unchecked
-        && rest.len() < 16
-        && !rest.iter().any(|other| first.eql(other))
-    {
-        unchecked = rest;
-    }
-    if unchecked.is_empty() {
+fn remove_duplicate_selectors<'bump>(list: &mut SelectorList<'bump>) {
+    const MAX_SELECTORS: usize = 16;
+    let contains =
+        |list: &[Selector<'bump>], one: &Selector<'bump>| list.iter().any(|other| other.eql(one));
+    let all = list.v.slice();
+    if all.len() > MAX_SELECTORS || !(1..all.len()).any(|i| contains(&all[..i], &all[i])) {
         return;
     }
-    let mut first_with_hash: HashMap<u64, usize> = HashMap::default();
     for selector in core::mem::take(&mut list.v) {
-        let mut hasher = Wyhash::init(0);
-        selector.hash(&mut hasher);
-        let kept: &[Selector] = list.v.slice();
-        let first = *first_with_hash
-            .entry(hasher.final_())
-            .or_insert_with(|| kept.len());
-        if !kept.get(first).is_some_and(|first| first.eql(&selector)) {
+        if !contains(list.v.slice(), &selector) {
             list.v.append(selector);
         }
     }

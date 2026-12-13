@@ -154,13 +154,11 @@ pub fn get_temporary_directory(this: &mut PackageManager) -> &'static TemporaryD
 pub fn try_get_temporary_directory(
     this: &mut PackageManager,
 ) -> Result<&'static TemporaryDirectory, DirectoryError> {
-    // Split get/set so the closure doesn't need to capture `this`.
     if let Some(td) = GET_TEMPORARY_DIRECTORY_ONCE.get() {
         return Ok(td);
     }
     let td = get_temporary_directory_run(this)?;
-    let _ = GET_TEMPORARY_DIRECTORY_ONCE.set(td);
-    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get().expect("just set"))
+    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get_or_init(|| td))
 }
 
 pub struct TemporaryDirectory {

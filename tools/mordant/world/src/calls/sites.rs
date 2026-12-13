@@ -1,6 +1,6 @@
 //! What a body does that runs other code, and where it moves function pointers and `dyn` values.
 
-use super::types::parts;
+use super::types::{parts, tys_in};
 use crate::ir::*;
 use crate::{FastMap, FieldId, World};
 
@@ -12,6 +12,8 @@ pub(super) enum Cell {
     Local(Def, Local),
     Field(FieldId),
     Capture(Def, u32),
+    /// What the callbacks of a call pass to each other, by node and site.
+    Site(u32, u32),
 }
 
 pub(super) type Held = (Ty, Option<Cell>);
@@ -63,6 +65,8 @@ pub(super) struct Sites {
     pub flows: Vec<(Cell, Cell)>,
     /// Functions in the values of constants.
     pub stored: Vec<(Def, Cell)>,
+    /// The temporaries that only a function pointer is cast to.
+    pub addresses: Vec<Cell>,
     /// The blocks that branch on a constant which depends on a parameter.
     pub decided: Vec<(Block, BlockData)>,
     /// Of each block, if `decided` has any.
@@ -70,36 +74,66 @@ pub(super) struct Sites {
 }
 
 pub(super) struct Carriers {
-    /// For each type, whether a value of it can be or hold a function pointer or a `dyn` value.
-    carries: Vec<bool>,
+    /// For each type, a bit for each kind of function pointer or `dyn` value that a value of it
+    /// can be or hold. Kinds can share a bit.
+    kinds: Vec<u64>,
     /// For each type, whether code that is given it can get to code of the workspace.
     is_ours: Vec<bool>,
-    /// The parameters that have to be callable, for each function.
-    callable: FastMap<Def, Vec<Ty>>,
+    /// For each type, whether what it holds can change behind a shared reference.
+    is_shared: Vec<bool>,
+    /// For each function, the parameters that a bound names. It only moves and drops the others.
+    bounded: FastMap<Def, Vec<Ty>>,
 }
 
-pub(super) fn is_fn_trait(path: &str) -> bool {
+pub(crate) fn is_fn_trait(path: &str) -> bool {
     path.starts_with("core::ops::function::Fn") || path.starts_with("core::ops::async_function::")
+}
+
+pub(super) fn is_pointer(world: &World, kind: &TyKind) -> bool {
+    match kind {
+        TyKind::Adt(def, args) => {
+            matches!(world.name(*def), "AtomicPtr" | "NonNull") && crate::first_ty(args).is_some()
+        }
+        kind => matches!(kind, TyKind::Ptr(..)),
+    }
+}
+
+pub(super) fn is_void(world: &World, kind: &TyKind) -> bool {
+    match kind {
+        TyKind::Adt(def, _) => world.path(*def) == "core::ffi::c_void",
+        kind => matches!(kind, TyKind::Tuple(items) if items.is_empty()),
+    }
+}
+
+pub(super) fn is_address(world: &World, ty: Ty) -> bool {
+    match world.ty(ty) {
+        TyKind::Adt(def, args) if world.name(*def) == "Option" => {
+            crate::first_ty(args).is_some_and(|it| is_address(world, it))
+        }
+        kind => matches!(kind, TyKind::FnPtr(..)),
+    }
 }
 
 impl Carriers {
     pub fn new(world: &World) -> Self {
-        let (mut carries, mut is_ours) = (Vec::<bool>::new(), Vec::<bool>::new());
-        let is_void = |ty| {
-            matches!(world.ty(ty), TyKind::Tuple(items) if items.is_empty())
-                || world.adt_path(ty) == "core::ffi::c_void"
-        };
+        let (mut kinds, mut is_ours) = (Vec::<u64>::new(), Vec::<bool>::new());
+        let mut is_shared = Vec::<bool>::new();
         for ty in world.tys() {
             let (kind, parts) = (world.ty(ty), parts(world.ty(ty)));
             let any = |known: &[bool]| parts.iter().any(|it| known[it.0 as usize]);
-            carries.push(match kind {
-                TyKind::FnPtr(..) | TyKind::Dyn(_) => true,
-                TyKind::Ptr(_, to) if is_void(*to) => true,
-                TyKind::Adt(def, _) if matches!(world.name(*def), "AtomicPtr" | "NonNull") => {
-                    parts.iter().any(|&it| is_void(it)) || any(&carries)
+            kinds.push(match kind {
+                TyKind::FnPtr(inputs, _) => 1 << inputs.len().min(15),
+                TyKind::Dyn(Some(it)) if world.path(*it) == "core::any::Any" => u64::MAX,
+                TyKind::Dyn(Some(it)) if !is_fn_trait(world.path(*it)) => 1 << (17 + it.0 % 47),
+                TyKind::Dyn(_) => 1 << 16,
+                _ if is_pointer(world, kind) && is_void(world, world.ty(parts[0])) => u64::MAX,
+                TyKind::Closure(..) | TyKind::FnDef(..) => 0,
+                _ => {
+                    let has_init =
+                        matches!(kind, TyKind::Adt(it, _) if world.name(*it) == "LocalKey");
+                    let own = u64::from(has_init) << 1;
+                    (parts.iter()).fold(own, |all, it| all | kinds[it.0 as usize])
                 }
-                TyKind::Closure(..) | TyKind::FnDef(..) => false,
-                _ => any(&carries),
             });
             is_ours.push(match kind {
                 TyKind::Adt(def, _) | TyKind::Foreign(def) => {
@@ -110,27 +144,43 @@ impl Carriers {
                 }
                 _ => world.flags(ty).has(TyFlags::GENERIC) || any(&is_ours),
             });
+            is_shared.push(match kind {
+                TyKind::Dyn(_) => false,
+                TyKind::Ptr(Mutability::Mut, _) => true,
+                TyKind::Adt(def, _) if matches!(world.name(*def), "NonNull" | "Sender") => true,
+                _ => !world.flags(ty).has(TyFlags::FREEZE) || any(&is_shared),
+            });
         }
-        let mut callable: FastMap<Def, Vec<Ty>> = FastMap::default();
+        let mut bounded: FastMap<Def, Vec<Ty>> = FastMap::default();
         for func in world.funcs() {
-            let bounds = world.generics(func.def).map_or(&[][..], |it| &it.bounds);
-            let bounds = bounds.iter().filter(|it| is_fn_trait(world.path(it.0)));
-            let mut own: Vec<Ty> = bounds.filter_map(|it| crate::first_ty(&it.1)).collect();
-            let mut around = func.parent;
-            while let Some(parent) = around {
-                let bounds = world.generics(parent).map_or(&[][..], |it| &it.bounds);
-                let bounds = bounds.iter().filter(|it| is_fn_trait(world.path(it.0)));
-                own.extend(bounds.filter_map(|it| crate::first_ty(&it.1)));
-                around = world.func(parent).and_then(|it| it.parent);
+            let generics = world.generics(world.root(func.def));
+            let mut own = Vec::new();
+            for (of_trait, args) in generics.map_or(&[][..], |it| &it.bounds) {
+                if !world.path(*of_trait).starts_with("core::marker::") {
+                    own.extend(tys_in(args));
+                    let mut on = Vec::from_iter(crate::first_ty(args));
+                    while let Some(ty) = on.pop() {
+                        own.push(ty);
+                        if !matches!(world.ty(ty), TyKind::Alias(..)) {
+                            on.extend(parts(world.ty(ty)));
+                        }
+                    }
+                }
             }
+            // A `drop` gives what it holds to the callable that it holds.
+            if world.name(world.root(func.def)) == "drop" {
+                (own.clone().into_iter()).for_each(|it| own.extend(parts(world.ty(it))));
+            }
+            own.retain(|&it| matches!(world.ty(it), TyKind::Param(_) | TyKind::Alias(..)));
             if !own.is_empty() {
-                callable.insert(func.def, own);
+                bounded.insert(func.def, own);
             }
         }
         Carriers {
-            carries,
+            kinds,
             is_ours,
-            callable,
+            is_shared,
+            bounded,
         }
     }
 
@@ -142,26 +192,45 @@ impl Carriers {
     pub fn has_in(&self, world: &World, func: Def, ty: Ty) -> bool {
         self.has(ty)
             || world.flags(ty).has(TyFlags::GENERIC)
-                && (self.callable.get(&func)).is_some_and(|callable| {
-                    let held = world
-                        .first_arg(ty)
-                        .filter(|_| world.adt_path(ty) == "core::option::Option");
-                    callable.contains(&world.peel_refs(held.unwrap_or(ty)))
-                })
+                && (self.bounded.get(&func))
+                    .is_some_and(|all| world.mentions(ty, &|it| all.contains(&it)))
+    }
+
+    pub fn is_bounded(&self, func: Def, param: Ty) -> bool {
+        (self.bounded.get(&func)).is_some_and(|it| it.contains(&param))
+    }
+
+    /// Whether a field that is declared so has a cell of its own.
+    pub fn has_field(&self, world: &World, adt: Def, ty: Ty) -> bool {
+        let is_alias = |it| matches!(world.ty(it), TyKind::Alias(..));
+        self.has(ty) || world.is_member(adt) && world.mentions(ty, &is_alias)
     }
 
     pub fn has(&self, ty: Ty) -> bool {
-        self.carries.get(ty.0 as usize).is_some_and(|&it| it)
+        self.kinds.get(ty.0 as usize).is_some_and(|&it| it != 0)
     }
 
-    /// Whether writing through a value of the type changes what another cell holds.
+    /// Whether what a cell of one type holds can get to a cell of the other without a cast.
+    pub fn agree(&self, world: &World, a: Ty, b: Ty) -> bool {
+        let kinds = |ty: Ty| match self.kinds[ty.0 as usize] {
+            kinds if kinds != 0 && !world.flags(ty).has(TyFlags::GENERIC) => kinds,
+            _ => u64::MAX,
+        };
+        kinds(a) & kinds(b) != 0
+    }
+
+    /// Whether writing through a value of the type changes what another cell holds. What is
+    /// written through a `void` pointer is not followed back.
     pub fn is_alias(&self, world: &World, ty: Ty) -> bool {
         match *world.ty(ty) {
-            TyKind::Ref(m, to) | TyKind::Ptr(m, to) => {
-                let is_fixed = m == Mutability::Not && world.flags(to).has(TyFlags::FREEZE);
-                self.has(to) && !is_fixed && !matches!(world.ty(to), TyKind::Dyn(_))
+            TyKind::Ref(Mutability::Not, to) if !self.is_shared[to.0 as usize] => false,
+            TyKind::Ref(_, to) | TyKind::Ptr(_, to) => {
+                self.has(to) && !matches!(world.ty(to), TyKind::Dyn(_))
             }
             TyKind::Adt(def, _) if matches!(world.name(def), "Option" | "Result" | "Box") => {
+                (parts(world.ty(ty)).iter()).any(|&it| self.is_alias(world, it))
+            }
+            TyKind::Tuple(_) | TyKind::Array(..) => {
                 (parts(world.ty(ty)).iter()).any(|&it| self.is_alias(world, it))
             }
             // A guard, an entry or a shared pointer.
@@ -180,7 +249,8 @@ struct Scan<'a> {
     /// The locals of borrowed constants are numbered after those of the body.
     first_local: Local,
     promoted: Vec<Local>,
-    /// The integers that are function pointers.
+    /// The integers and pointers to bytes that the body casts to or from a function pointer.
+    /// They are not followed through code out of sight, such as `AtomicUsize`.
     erased: Vec<bool>,
     out: &'a mut Sites,
 }
@@ -270,19 +340,8 @@ fn doomed(body: &Body) -> Vec<bool> {
 impl Scan<'_> {
     fn run(&mut self) {
         let (world, body) = (self.world, self.body);
-        for stmt in body.blocks.iter().flat_map(|it| &it.stmts) {
-            if let StmtKind::Assign(to, Rvalue::Cast(Cast::PtrToInt | Cast::Transmute, from, ty)) =
-                &stmt.kind
-            {
-                let is_int = |ty| matches!(world.ty(ty), TyKind::Int(_, 0));
-                let from_ty = world.operand_ty(body, from);
-                if is_int(*ty) && self.carriers.has(from_ty) {
-                    self.erased[to.local as usize] = true;
-                } else if let Some(from) = from.as_local().filter(|_| is_int(from_ty)) {
-                    self.erased[from as usize] |= self.carriers.has(*ty);
-                }
-            }
-        }
+        while self.find_erased() {}
+        self.find_addresses();
         let (returns, doomed) = (can_return(body, |_| true), doomed(body));
         let succeeds = match world.adt_path(body.locals[0].ty) {
             "core::result::Result" => self.can_succeed(),
@@ -339,6 +398,55 @@ impl Scan<'_> {
         }
     }
 
+    /// False if there are no more.
+    fn find_erased(&mut self) -> bool {
+        let (world, body, mut found) = (self.world, self.body, false);
+        for stmt in body.blocks.iter().flat_map(|it| &it.stmts) {
+            let StmtKind::Assign(to, Rvalue::Cast(_, from, _) | Rvalue::Use(from)) = &stmt.kind
+            else {
+                continue;
+            };
+            let from = (world.operand_ty(body, from), from.as_local());
+            let to = (world.place_ty(body, to), to.as_local());
+            for ((ty, local), (other, other_local)) in [(from, to), (to, from)] {
+                let hides = match *world.ty(ty) {
+                    TyKind::Int(_, 0 | 64) => self.carriers.has(other),
+                    TyKind::Ptr(_, it) if world.is_bytes(it) => {
+                        matches!(world.ty(other), TyKind::FnPtr(..))
+                    }
+                    _ => continue,
+                };
+                let is_erased = other_local.is_some_and(|it| self.erased[it as usize]);
+                if let Some(local) = local.filter(|_| hides || is_erased) {
+                    found |= !std::mem::replace(&mut self.erased[local as usize], true);
+                }
+            }
+        }
+        found
+    }
+
+    fn find_addresses(&mut self) {
+        let (world, body) = (self.world, self.body);
+        let mut is_address = vec![None; body.locals.len()];
+        for data in &body.blocks {
+            for stmt in &data.stmts {
+                if let StmtKind::Assign(to, value) = &stmt.kind {
+                    let is_cast = matches!(value, Rvalue::Cast(_, from, _)
+                        if self::is_address(world, world.operand_ty(body, from)));
+                    *is_address[to.local as usize].get_or_insert(true) &= is_cast;
+                }
+            }
+            if let Term::Call { dest, .. } = &data.term {
+                is_address[dest.local as usize] = Some(false);
+            }
+        }
+        for (local, (decl, is_address)) in (0..).zip(body.locals.iter().zip(is_address)) {
+            if is_address == Some(true) && decl.name.is_none() && !body.is_arg(local) {
+                self.out.addresses.push(self.local(local));
+            }
+        }
+    }
+
     /// For each block, whether it is on a way to a `return` that makes no `Err`.
     fn can_succeed(&self) -> Vec<bool> {
         let (world, body) = (self.world, self.body);
@@ -365,7 +473,8 @@ impl Scan<'_> {
     fn is_plain(&self, callee: Def, args: &[Arg]) -> bool {
         let is_ours = |it: &Arg| matches!(it, Arg::Ty(ty) if self.carriers.is_ours[ty.0 as usize]);
         match self.world.is_member(callee) {
-            true => args.is_empty() && !self.world.def(callee).flags.has(DefFlags::FOREIGN),
+            _ if self.world.def(callee).flags.has(DefFlags::FOREIGN) => false,
+            true => args.is_empty(),
             false => !args.iter().any(is_ours),
         }
     }
@@ -400,8 +509,8 @@ impl Scan<'_> {
         for &proj in &place.proj {
             match (proj, self.world.ty(ty)) {
                 (Proj::Downcast(it), _) => variant = it,
-                (Proj::Field(index, _), &TyKind::Closure(def, _)) => {
-                    cell = Cell::Capture(def, index)
+                (Proj::Field(index, _), &TyKind::Closure(def, ..)) => {
+                    (cell, variant) = (Cell::Capture(def, index), 0);
                 }
                 (Proj::Field(index, _), TyKind::Adt(def, _)) => {
                     cell = self.field(*def, variant, index).unwrap_or(cell);
@@ -416,13 +525,16 @@ impl Scan<'_> {
 
     /// None if what the field holds is up to an argument of the type.
     fn field(&self, adt: Def, variant: u32, index: u32) -> Option<Cell> {
+        let is_union = self.world.def(adt).kind == DefKind::Union;
         let id = FieldId {
             adt,
             variant,
-            index,
+            index: if is_union { 0 } else { index },
         };
         let is_fixed = self.world.generics(adt).is_none();
-        let carries = || (self.world.field(id)).is_some_and(|it| self.carriers.has(it.ty));
+        let carries = || {
+            (self.world.field(id)).is_some_and(|it| self.carriers.has_field(self.world, adt, it.ty))
+        };
         (is_fixed || carries()).then_some(Cell::Field(id))
     }
 
@@ -504,7 +616,7 @@ impl Scan<'_> {
             }
             Rvalue::Cast(Cast::Unsize, from, ty) if self.carriers.has(*ty) => {
                 let ((from, cell), into) = (self.held(from), self.cell(to));
-                self.out.flows.extend(cell.map(|it| (it, into)));
+                cell.inspect(|&it| self.flow(it, into, from));
                 self.add(Action::Unsize {
                     from,
                     to: *ty,
@@ -512,7 +624,7 @@ impl Scan<'_> {
                 });
             }
             Rvalue::Use(from) | Rvalue::Repeat(from) | Rvalue::Cast(_, from, _) => {
-                let is_copy = matches!(value, Rvalue::Use(_));
+                let is_copy = matches!(value, Rvalue::Use(_) | Rvalue::Cast(Cast::PtrToInt, ..));
                 match (self.held(from), self.place(to), from.place()) {
                     ((ty, Some(from)), Some(to), _) => self.flow(from, to, ty),
                     ((ty, Some(from)), None, _) if is_copy => self.flow(from, self.cell(to), ty),

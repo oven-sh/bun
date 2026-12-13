@@ -556,8 +556,6 @@ fn package_of_inherited_script(command: &[u8]) -> Option<Vec<u8>> {
 pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir: &[u8]) {
     use std::io::Write;
     let key = b"BUN_INTERNAL_SCRIPTS_OF_COMMANDS";
-    // As `runs` finds it, wherever in the package the script is started.
-    let dir = without_trailing_slash(nearest_package_json(dir).map_or(dir, |it| it.0));
     let mut running = env.get(key).unwrap_or_default().to_vec();
     let mut note = |command: &[u8], dir: &[u8]| {
         if !running_package_scripts(&running).any(|it| it == (command, dir)) {
@@ -573,6 +571,8 @@ pub(crate) fn note_package_script(env: &mut bun_dotenv::Loader, name: &[u8], dir
         }
     }
     if let Some(command) = command_of_script(name) {
+        // As `runs` finds it, wherever in the package the script is started.
+        let dir = without_trailing_slash(nearest_package_json(dir).map_or(dir, |it| it.0));
         note(command, dir);
     }
     if !running.is_empty() {

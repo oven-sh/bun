@@ -1466,8 +1466,8 @@ impl Lockfile {
             );
         }
 
-        if log_level.is_verbose() {
-            clean_verbose_report_cold(old, &new, timer.as_ref());
+        if let Some(timer) = &timer {
+            clean_verbose_report_cold(old, &new, timer);
         }
 
         Ok(new)
@@ -1489,13 +1489,12 @@ fn clean_verbose_timer_start() -> Result<Timer, BunError> {
 
 #[cold]
 #[inline(never)]
-fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: Option<&Timer>) {
+fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: &Timer) {
     bun_core::pretty_errorln!(
         "Clean lockfile: {} packages -> {} packages in {}\n",
         old.packages.len(),
         new.packages.len(),
-        // SAFETY: only entered when `log_level.is_verbose()`, which set `timer = Some(..)`.
-        bun_core::fmt::fmt_duration_one_decimal(timer.unwrap().read()),
+        bun_core::fmt::fmt_duration_one_decimal(timer.read()),
     );
 }
 

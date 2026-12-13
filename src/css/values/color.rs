@@ -2426,12 +2426,11 @@ pub(crate) fn parse_color_mix<'bump>(
         return Err(input.new_custom_error(css::ParserError::invalid_value));
     }
 
-    let (p1, p2): (f32, f32) = if first_percent.is_none() && second_percent.is_none() {
-        (0.5, 0.5)
-    } else {
-        let p2 = second_percent.unwrap_or_else(|| 1.0 - first_percent.unwrap());
-        let p1 = first_percent.unwrap_or_else(|| 1.0 - second_percent.unwrap());
-        (p1, p2)
+    let (p1, p2): (f32, f32) = match (first_percent, second_percent) {
+        (None, None) => (0.5, 0.5),
+        (Some(p1), None) => (p1, 1.0 - p1),
+        (None, Some(p2)) => (1.0 - p2, p2),
+        (Some(p1), Some(p2)) => (p1, p2),
     };
 
     if (p1 + p2) == 0.0 {

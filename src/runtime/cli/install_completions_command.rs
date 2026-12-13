@@ -200,8 +200,8 @@ impl InstallCompletionsCommand {
                 let argv = bun_core::argv();
                 for (i, arg) in argv.iter().enumerate() {
                     if arg == b"completions" {
-                        if argv.len() > i + 1 {
-                            let input: &[u8] = argv.get(i + 1).expect("len checked").as_bytes();
+                        if let Some(input) = argv.get(i + 1) {
+                            let input: &[u8] = input.as_bytes();
 
                             if !bun_paths::is_absolute(input) {
                                 resolved = Path::resolve(&[cwd, input]);

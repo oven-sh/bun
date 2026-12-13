@@ -722,7 +722,7 @@ fn read_dir_tree(
             rel.extend_from_slice(name);
             // Some filesystems leave d_type blank: ask lstat what the entry itself is first.
             #[cfg(not(windows))]
-            let own_kind = match entry.kind {
+            let own_kind = match entry.kind() {
                 bun_sys::FileKind::Unknown => match bun_sys::lstatat(dir, entry.name.as_zstr()) {
                     Ok(st) => bun_sys::kind_from_mode(st.st_mode as bun_sys::Mode),
                     Err(err) => fail(err, &rel),
@@ -730,7 +730,7 @@ fn read_dir_tree(
                 k => k,
             };
             #[cfg(windows)]
-            let own_kind = entry.kind;
+            let own_kind = entry.kind();
             // A symlink is read through to a file; a dangling one has nothing to show and a linked folder could loop.
             #[cfg(not(windows))]
             let kind = if own_kind == bun_sys::FileKind::SymLink {
@@ -3793,7 +3793,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }

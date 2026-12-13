@@ -55,6 +55,7 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    Yarr__RegularExpression__deinit
     highway_byte_set_prefix_length
     highway_classify_c
     highway_cpuid

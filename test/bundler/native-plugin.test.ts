@@ -3,8 +3,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test
 import { readdirSync, readlinkSync } from "fs";
 import { bunEnv, bunExe, isASAN, isLinux, isMusl, makeTree, tempDirWithFiles } from "harness";
 import path from "path";
-import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import bundlerPluginHeader from "../../packages/bun-native-bundler-plugin-api/bundler_plugin.h" with { type: "file" };
+import { npmAtOneMoment } from "../_util/npm-at-one-moment";
 import source from "./native_plugin.cc" with { type: "file" };
 import notAPlugin from "./not_native_plugin.cc" with { type: "file" };
 

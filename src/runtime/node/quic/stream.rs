@@ -996,7 +996,7 @@ impl QuicStream {
             return Ok(());
         }
         let arg = error.to_js();
-        let cascading = arg.is_boolean() && arg.to_boolean();
+        let cascading = arg.get_boolean() == Some(true);
         let code = if arg.is_object() {
             arg.get(global, "code")?.map(error_code_arg).unwrap_or(0)
         } else if arg.is_boolean() {
@@ -1231,8 +1231,8 @@ impl QuicStream {
 }
 
 fn error_code_arg(value: JSValue) -> u64 {
-    if value.is_number() {
-        value.as_number().max(0.0) as u64
+    if let Some(number) = value.get_number() {
+        number.max(0.0) as u64
     } else if value.is_big_int() {
         value.to_uint64_no_truncate()
     } else {

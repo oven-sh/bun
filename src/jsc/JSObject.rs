@@ -45,6 +45,16 @@ impl JSObject {
         JSValue::from_cell(self)
     }
 
+    /// [`JSValue::fast_get`], which is only for objects.
+    #[inline]
+    pub fn fast_get(
+        &self,
+        global: &JSGlobalObject,
+        builtin_name: BuiltinName,
+    ) -> JsResult<Option<JSValue>> {
+        self.to_js().fast_get(global, builtin_name)
+    }
+
     /// Marshall a struct instance into a JSObject, copying its properties.
     ///
     /// Each field will be encoded with `jsc::to_js`. Fields whose types have a

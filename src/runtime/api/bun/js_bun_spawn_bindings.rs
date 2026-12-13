@@ -44,7 +44,7 @@ trait JSValueSpawnExt {
 impl JSValueSpawnExt for JSValue {
     #[inline]
     fn is_finite(self) -> bool {
-        self.is_number() && self.as_number().is_finite()
+        self.get_number().is_some_and(f64::is_finite)
     }
 }
 
@@ -601,15 +601,15 @@ fn spawn_maybe_sync(
 
             if flavor == Flavor::Async {
                 if let Some(lazy_val) = args.get(cx.global(), "lazy")? {
-                    if lazy_val.is_boolean() {
-                        lazy = lazy_val.to_boolean();
+                    if let Some(lazy_val) = lazy_val.get_boolean() {
+                        lazy = lazy_val;
                     }
                 }
             }
 
             if let Some(detached_val) = args.get(cx.global(), "detached")? {
-                if detached_val.is_boolean() {
-                    detached = detached_val.to_boolean();
+                if let Some(detached_val) = detached_val.get_boolean() {
+                    detached = detached_val;
                 }
             }
 
@@ -658,14 +658,14 @@ fn spawn_maybe_sync(
             #[cfg(windows)]
             {
                 if let Some(val) = args.get(cx.global(), "windowsHide")? {
-                    if val.is_boolean() {
-                        windows_hide = val.as_boolean();
+                    if let Some(val) = val.get_boolean() {
+                        windows_hide = val;
                     }
                 }
 
                 if let Some(val) = args.get(cx.global(), "windowsVerbatimArguments")? {
-                    if val.is_boolean() {
-                        windows_verbatim_arguments = val.as_boolean();
+                    if let Some(val) = val.get_boolean() {
+                        windows_verbatim_arguments = val;
                     }
                 }
             }
@@ -673,8 +673,7 @@ fn spawn_maybe_sync(
             if let Some(timeout_value) = args.get(cx.global(), "timeout")? {
                 'brk: {
                     if timeout_value != JSValue::NULL {
-                        if timeout_value.is_number() {
-                            let n = timeout_value.as_number();
+                        if let Some(n) = timeout_value.get_number() {
                             // +Infinity is accepted as "no timeout"; NaN is always a
                             // caller-side bug (validate_integer_range would map it to 0).
                             if n.is_nan() {
@@ -1662,7 +1661,7 @@ fn spawn_maybe_sync(
     sync_value.put(
         cx.global(),
         b"success",
-        JSValue::from(exit_code.is_int32() && exit_code.as_int32() == 0),
+        JSValue::from(exit_code.get_int32() == Some(0)),
     );
     sync_value.put(cx.global(), b"resourceUsage", resource_usage);
     if timeout.is_some() {
@@ -1846,7 +1845,7 @@ impl CgroupTarget {
     }
 
     fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-        if value.is_number() {
+        if let Some(number) = value.get_number() {
             // `validate_integer_range` maps NaN to the default; there is no default fd.
             let fd = global.validate_integer_range::<i32>(
                 value,
@@ -1860,7 +1859,7 @@ impl CgroupTarget {
             )?;
             if fd < 0 {
                 return Err(global.throw_range_error(
-                    value.as_number(),
+                    number,
                     bun_fmt::OutOfRangeOptions {
                         field_name: b"cgroup",
                         msg: b"an integer",

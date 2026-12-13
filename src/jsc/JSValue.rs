@@ -251,8 +251,7 @@ impl JSValue {
         if self.is_int32() {
             return true;
         }
-        if self.is_double() {
-            let num = self.as_double();
+        if let Some(num) = self.get_double() {
             if num.is_finite() && num.trunc() == num {
                 return true;
             }
@@ -662,21 +661,21 @@ impl JSValue {
         (self.0 & 0xffff_ffff) as u32 as i32
     }
     #[inline]
-    pub fn as_double(self) -> f64 {
+    fn as_double(self) -> f64 {
         debug_assert!(self.is_double());
         // Subtract DoubleEncodeOffset, bitcast to f64.
         f64::from_bits((self.0 as i64).wrapping_sub(DOUBLE_ENCODE_OFFSET) as u64)
     }
     /// Asserts this is a number, undefined, null, or a boolean.
     pub fn as_number(self) -> f64 {
-        if self.is_int32() {
-            self.as_int32() as f64
-        } else if self.is_number() {
-            self.as_double()
+        if let Some(int) = self.get_int32() {
+            int as f64
+        } else if let Some(double) = self.get_double() {
+            double
         } else if self.is_undefined_or_null() {
             0.0
-        } else if self.is_boolean() {
-            if self.as_boolean() { 1.0 } else { 0.0 }
+        } else if let Some(boolean) = self.get_boolean() {
+            if boolean { 1.0 } else { 0.0 }
         } else {
             f64::NAN
         }
@@ -689,9 +688,24 @@ impl JSValue {
             None
         }
     }
+    /// `None` unless it is `true` or `false`.
+    #[inline]
+    pub fn get_boolean(self) -> Option<bool> {
+        self.is_boolean().then(|| self.as_boolean())
+    }
+    /// `None` unless it is encoded as an int32.
+    #[inline]
+    pub fn get_int32(self) -> Option<i32> {
+        self.is_int32().then(|| self.as_int32())
+    }
+    /// `None` unless it is encoded as a double.
+    #[inline]
+    pub fn get_double(self) -> Option<f64> {
+        self.is_double().then(|| self.as_double())
+    }
     pub fn to_int32(self) -> i32 {
-        if self.is_int32() {
-            return (self.0 & 0xffff_ffff) as u32 as i32;
+        if let Some(int) = self.get_int32() {
+            return int;
         }
         if let Some(num) = self.get_number() {
             // coerceJSValueDoubleTruncatingT(i32, num):
@@ -704,8 +718,8 @@ impl JSValue {
         JSC__JSValue__toInt32(self)
     }
     pub fn to_int64(self) -> i64 {
-        if self.is_int32() {
-            return self.as_int32() as i64;
+        if let Some(int) = self.get_int32() {
+            return int as i64;
         }
         if let Some(num) = self.get_number() {
             if num.is_nan() {
@@ -986,10 +1000,10 @@ impl JSValue {
     /// Safe to use on any JSValue.
     /// Returns true iff the value is an object whose `toString` property is a callable cell.
     pub fn implements_to_string(self, global: &JSGlobalObject) -> JsResult<bool> {
-        if !self.is_object() {
+        let Some(object) = self.get_object() else {
             return Ok(false);
-        }
-        let function = match self.fast_get(global, BuiltinName::toString)? {
+        };
+        let function = match object.fast_get(global, BuiltinName::toString)? {
             Some(f) => f,
             None => return Ok(false),
         };
@@ -1155,8 +1169,8 @@ impl JSValue {
         if prop.is_undefined() {
             return Ok(None);
         }
-        if prop.is_boolean() {
-            return Ok(Some(prop == JSValue::TRUE));
+        if let Some(boolean) = prop.get_boolean() {
+            return Ok(Some(boolean));
         }
         Err(global.throw_invalid_property_type(property, "boolean", prop))
     }
@@ -1827,8 +1841,8 @@ impl CoerceTo for i32 {
         // `coerceJSValueDoubleTruncatingT(i32, num)` (NaN→0, out-of-range
         // saturates to i32 MIN/MAX) BEFORE falling through to the C++
         // `coerceToInt32` (ECMAScript ToInt32 modular wrap) for non-numbers.
-        if v.is_int32() {
-            return Ok(v.as_int32());
+        if let Some(int) = v.get_int32() {
+            return Ok(int);
         }
         if let Some(num) = v.get_number() {
             // Rust `f64 as i32` saturates on overflow and yields 0 for NaN —
@@ -1840,8 +1854,8 @@ impl CoerceTo for i32 {
 }
 impl CoerceTo for i64 {
     fn coerce_from(v: JSValue, global: &JSGlobalObject) -> JsResult<i64> {
-        if v.is_int32() {
-            return Ok(v.as_int32() as i64);
+        if let Some(int) = v.get_int32() {
+            return Ok(int as i64);
         }
         if let Some(num) = v.get_number() {
             return Ok(if num.is_nan() { 0 } else { num as i64 });
@@ -2164,8 +2178,8 @@ impl JSValue {
 
     /// `JSValue.coerce(f64)` — fast-path doubles, else `ToNumber`.
     pub fn coerce_f64(self, global: &JSGlobalObject) -> JsResult<f64> {
-        if self.is_double() {
-            return Ok(self.as_double());
+        if let Some(double) = self.get_double() {
+            return Ok(double);
         }
         self.to_number(global)
     }

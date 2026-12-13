@@ -144,8 +144,8 @@ pub(crate) mod reader {
         };
         let mut addr = base;
         if let Some(off_value) = arguments.get(1) {
-            if off_value.is_number() {
-                if !off_value.as_number().is_finite() {
+            if let Some(number) = off_value.get_number() {
+                if !number.is_finite() {
                     return Err(global_object.throw_invalid_arguments(format_args!(
                         "byteOffset must be a finite number"
                     )));
@@ -392,7 +392,7 @@ fn get_ptr_slice(
         }
         value.to_uint64_no_truncate() as usize
     } else {
-        if !value.is_number() || value.as_number() < 0.0 || value.as_number() > usize::MAX as f64 {
+        if (value.get_number()).is_none_or(|it| it < 0.0 || it > usize::MAX as f64) {
             return Err(global_this.throw_invalid_arguments(format_args!("ptr must be a number.")));
         }
         value.as_ptr_address()
@@ -406,7 +406,7 @@ fn get_ptr_slice(
     let mut addr: usize = num;
 
     if let Some(byte_off) = byte_offset {
-        if byte_off.is_number() {
+        if let Some(number) = byte_off.get_number() {
             let off = byte_off.to_int64();
             if off < 0 {
                 addr =
@@ -421,7 +421,7 @@ fn get_ptr_slice(
                 )));
             }
 
-            if !byte_off.as_number().is_finite() {
+            if !number.is_finite() {
                 return Err(global_this
                     .throw_invalid_arguments(format_args!("ptr must be a finite number.")));
             }

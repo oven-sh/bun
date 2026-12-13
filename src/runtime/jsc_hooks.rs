@@ -4369,6 +4369,15 @@ impl<'a> MirrorSet<'a> {
         }
     }
 
+    /// Seed for this process's scratch names. `self.hash` is the same in every
+    /// process of one executable, so on its own two processes that read the
+    /// same clock value would pick the same name, and the second one's
+    /// exclusive create (or `mkdirat`) would fail. Mixing in a per-process
+    /// random value keeps the names apart.
+    fn scratch_seed(&self) -> u64 {
+        self.hash ^ bun_core::fast_random()
+    }
+
     /// `file` written into `dir` at its relative path through a temp name and
     /// a rename in the same directory, so a reader never sees a partial file.
     fn write_member(&self, dir: &bun_sys::Dir, file: &bun_standalone_graph::File) -> bool {
@@ -4385,7 +4394,8 @@ impl<'a> MirrorSet<'a> {
         };
         let parent = parent_dir.as_ref().map_or(dir.fd, |d| d.fd);
         let mut tmp_buf = bun_paths::path_buffer_pool::get();
-        let Ok(tmp_name) = Fs::FileSystem::tmpname(b"tmp", &mut tmp_buf[..], self.hash) else {
+        let Ok(tmp_name) = Fs::FileSystem::tmpname(b"tmp", &mut tmp_buf[..], self.scratch_seed())
+        else {
             return false;
         };
         let name = bun_paths::Path::from(bun_paths::basename(rel));
@@ -4461,7 +4471,8 @@ impl<'a> MirrorSet<'a> {
         // place. A directory rename never replaces a non-empty directory, so
         // the first process to finish owns the name.
         let mut scratch_buf = bun_paths::path_buffer_pool::get();
-        let scratch_name = Fs::FileSystem::tmpname(b"tmp", &mut scratch_buf[..], self.hash).ok()?;
+        let scratch_name =
+            Fs::FileSystem::tmpname(b"tmp", &mut scratch_buf[..], self.scratch_seed()).ok()?;
         bun_sys::mkdirat(tmpdir, scratch_name, 0o700).ok()?;
         let discard_scratch = || {
             let _ = tmpdir.delete_tree(scratch_name.as_bytes());

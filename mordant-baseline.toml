@@ -221,52 +221,19 @@
 "unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
 
 [bun_lint]
-"bare_bool_args:src/lint/types/utils/contains_all_types_by_name.rs" = 1
-"bool_cluster:src/lint/code_path/state.rs" = 1
 "bool_cluster:src/lint/ignore.rs" = 1
 "bool_picks_one_of_two:src/lint/ast/mod.rs" = 1
 "bool_picks_one_of_two:src/lint/linter/config/oxlint_options.rs" = 1
 "bool_picks_one_of_two:src/lint/linter/syntax/oxc/names.rs" = 2
-"bool_picks_one_of_two:src/lint/regex/ast.rs" = 1
-"bool_picks_one_of_two:src/lint/regex/parser.rs" = 1
-"bool_picks_one_of_two:src/lint/selector/mod.rs" = 1
-"derived_field:src/lint/linter/syntax/oxc/targets.rs" = 1
 "derived_field:src/lint/selector/parse.rs" = 1
 "derived_field:src/lint/semantic/scopes.rs" = 1
-"field_valid_only_when:src/lint/code_path/state.rs" = 1
-"field_valid_only_when:src/lint/linter/config/mod.rs" = 1
-"field_valid_only_when:src/lint/linter/message.rs" = 1
 "field_valid_only_when:src/lint/linter/syntax/oxc/keywords.rs" = 1
-"field_valid_only_when:src/lint/regex/validator.rs" = 1
-"field_valid_only_when:src/lint/rule.rs" = 2
 "field_valid_only_when:src/lint/semantic/scopes.rs" = 1
-"options_as_enum:src/lint/code_path/mod.rs" = 1
-"options_as_enum:src/lint/linter/config/eslintrc.rs" = 1
-"options_as_enum:src/lint/linter/mod.rs" = 1
-"options_as_enum:src/lint/rule.rs" = 1
 
 [bun_lint_driver]
 "bool_cluster:src/lint/driver/fmt/config.rs" = 1
-"bool_tags_result:src/lint/driver/configs.rs" = 1
 "enum_collapsed_to_bool:src/lint/driver/fmt/mod.rs" = 1
-"field_valid_only_when:src/lint/driver/fmt/config.rs" = 2
-"field_valid_only_when:src/lint/driver/results.rs" = 1
-"field_valid_only_when:src/lint/driver/typed.rs" = 1
-"option_bool_as_enum:src/lint/driver/configs.rs" = 1
-"option_bool_as_enum:src/lint/driver/eslintrc.rs" = 1
-"option_bool_as_enum:src/lint/driver/format/mod.rs" = 1
-"option_bool_as_enum:src/lint/driver/native.rs" = 2
-"option_bool_as_enum:src/lint/driver/run.rs" = 1
-
-[bun_lint_eslint]
-"bool_picks_one_of_two:src/lint/eslint/rules/operator_assignment.rs" = 1
-"bool_tags_result:src/lint/eslint/rules/callback_return.rs" = 1
-
-[bun_lint_jest]
-"options_as_enum:src/lint/jest/jest.rs" = 2
-
-[bun_lint_markdown]
-"field_valid_only_when:src/lint/markdown/document.rs" = 1
+"field_valid_only_when:src/lint/driver/fmt/config.rs" = 1
 
 [bun_lint_oxlint]
 "bool_named_like_variant:src/lint/oxlint/module_record.rs" = 1
@@ -274,31 +241,21 @@
 [bun_lint_plugins]
 "bool_named_like_variant:src/lint/plugins/rules/import_extensions.rs" = 2
 "bool_picks_one_of_two:src/lint/plugins/rules/import_order.rs" = 1
-"bool_tags_result:src/lint/plugins/import_export_map.rs" = 1
 
 [bun_lint_react]
 "bool_cluster:src/lint/react/util_components_list.rs" = 1
 "bool_cluster:src/lint/react/util_prop_types_declaration.rs" = 1
-"bool_picks_one_of_two:src/lint/react/rules/react_display_name.rs" = 3
-"bool_picks_one_of_two:src/lint/react/rules/react_jsx_equals_spacing.rs" = 1
 "bool_picks_one_of_two:src/lint/react/rules/react_no_typos.rs" = 1
 "bool_picks_one_of_two:src/lint/react/rules/react_sort_prop_types.rs" = 1
 "bool_picks_one_of_two:src/lint/react/rules/react_static_property_placement.rs" = 1
-"field_valid_only_when:src/lint/react/util_components_list.rs" = 1
-
-[bun_lint_react_compiler]
-"field_valid_only_when:src/lint/react_compiler/finding.rs" = 1
 
 [bun_lint_typescript]
 "bool_picks_one_of_two:src/lint/typescript/rules/naming_convention.rs" = 1
 "bool_picks_one_of_two:src/lint/typescript/rules/prefer_optional_chain.rs" = 2
 "bool_picks_one_of_two:src/lint/typescript/rules/unified_signatures.rs" = 1
-"option_bool_as_enum:src/lint/typescript/rules/no_unnecessary_type_assertion.rs" = 1
 
 [bun_lint_unicorn]
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_import_style.rs" = 1
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_no_useless_spread.rs" = 1
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_relative_url_style.rs" = 2
+"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_relative_url_style.rs" = 1
 
 [bun_lsquic_sys]
 "bool_picks_one_of_two:src/lsquic_sys/lib.rs" = 2

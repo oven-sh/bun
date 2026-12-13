@@ -675,6 +675,13 @@ fn find_files_that_lead_to(
     leads_there
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum PlanStage {
+    Open,
+    HoldersSettled,
+    Finished,
+}
+
 pub(super) struct Plan {
     order: OrderParts,
     inner_callbacks: Vec<FnId>,
@@ -731,8 +738,7 @@ pub(super) struct Plan {
     final_requests: Vec<ModuleRequest>,
     final_ranges: FxHashMap<ModuleRef, Range<u32>>,
     final_checks: FxHashMap<FileId, Vec<(SyntheticExportId, ModuleFailureId)>>,
-    pub is_finished: bool,
-    pub(super) are_holders_settled: bool,
+    pub(super) stage: PlanStage,
     pub(super) test_run: crate::test_runs::TestRunPlan,
 }
 
@@ -773,7 +779,7 @@ impl Plan {
             is_imported_with_other_extension: vec![false; order.numbers.len()],
             is_imported_as_directory: vec![false; order.numbers.len()],
             may_evict_every_module: false,
-            named_by_copies: NamedByCopies::default(),
+            named_by_copies: NamedByCopies::Files(Vec::new()),
             reaches_entries_of_cache: None,
             library_modules_stored_in_cache: Vec::new(),
             asks_loader_functions: false,
@@ -794,15 +800,13 @@ impl Plan {
             final_requests: Vec::new(),
             final_ranges: FxHashMap::default(),
             final_checks: FxHashMap::default(),
-            is_finished: false,
-            are_holders_settled: false,
+            stage: PlanStage::Open,
             test_run: crate::test_runs::TestRunPlan::default(),
         }
     }
 
     pub(super) fn reopen(&mut self) {
-        self.is_finished = false;
-        self.are_holders_settled = false;
+        self.stage = PlanStage::Open;
     }
 
     fn has(&self, set: &[bool], module: ModuleRef) -> bool {
@@ -1216,7 +1220,7 @@ impl ModuleGraph {
             };
         };
         let accessed = find(&row.accessed, access)?;
-        self.finish_member(accessed.module, binding, accessed.is_imported)
+        self.finish_member(accessed.module, binding, accessed.request_kind)
     }
 
     pub fn member_behind_getters(
@@ -1226,7 +1230,7 @@ impl ModuleGraph {
     ) -> Option<MemberBehindGetters> {
         let accessed = find(&self.row(file).accessed, access)?;
         let (mut module, mut name) = (accessed.module, accessed.name);
-        if accessed.is_imported
+        if accessed.request_kind == ModuleRequestKind::Import
             || self.shape(module) != Shape::Value
             || !self.runs_body_once(ModuleRef::File(file))
         {
@@ -1245,11 +1249,11 @@ impl ModuleGraph {
             }
             let getter = self.commonjs().read_getter(module, name)?;
             let (source, name_there) = match getter.target {
-                AliasTarget::Binding(symbol) => {
+                AliasTarget::Binding { symbol, .. } => {
                     let member = Member::Binding(symbol);
                     return Some(MemberBehindGetters { holders, member });
                 }
-                AliasTarget::Member { module, name } => (module, name),
+                AliasTarget::Member { module, name, .. } => (module, name),
             };
             holders.push(Sym {
                 file,
@@ -1302,7 +1306,9 @@ impl ModuleGraph {
     pub fn member_named(&self, module: ModuleRef, name: Atom) -> Option<Member> {
         match self.plan.named_members.get(&(module, name)) {
             Some(&NamedMember::Fixed(member)) => Some(self.finish_fixed_member(module, member)),
-            Some(&NamedMember::Binding(binding)) => self.finish_member(module, binding, false),
+            Some(&NamedMember::Binding(binding)) => {
+                self.finish_member(module, binding, ModuleRequestKind::Require)
+            }
             None => {
                 let variable = self.variable_of(module, name)?;
                 Some(self.commonjs().required_member(module, variable))
@@ -1337,7 +1343,7 @@ impl ModuleGraph {
         &self,
         accessed: ModuleRef,
         binding: ImportBinding,
-        is_imported: bool,
+        request_kind: ModuleRequestKind,
     ) -> Option<Member> {
         let is_es_module = match self.shape(accessed) {
             Shape::EsModule => true,
@@ -1352,9 +1358,9 @@ impl ModuleGraph {
                 }
             }
             ImportBinding::Synthetic(_) if is_es_module => None,
-            ImportBinding::Synthetic(variable) => Some(match is_imported {
-                true => self.commonjs().imported_member(variable),
-                false => self.commonjs().required_member(accessed, variable),
+            ImportBinding::Synthetic(variable) => Some(match request_kind {
+                ModuleRequestKind::Import => self.commonjs().imported_member(variable),
+                ModuleRequestKind::Require => self.commonjs().required_member(accessed, variable),
             }),
             _ => None,
         }
@@ -1847,7 +1853,7 @@ impl ModuleGraph {
     }
 
     pub fn finish_plan(&mut self, in_parallel: InParallel<'_>) {
-        if self.plan.is_finished {
+        if self.plan.stage == PlanStage::Finished {
             return;
         }
         let mut steps = StepClock::new(Stage::BindModules);
@@ -1869,7 +1875,7 @@ impl ModuleGraph {
             || self.plan.exposes_global_object.contains(&true)
             || self.plan.may_mock_every_module
             || self.plan.may_be_mocked.contains(&true);
-        self.plan.is_finished = true;
+        self.plan.stage = PlanStage::Finished;
     }
 
     pub(super) fn settle_holders(&mut self) {
@@ -1884,7 +1890,7 @@ impl ModuleGraph {
         for (holder, needs_object) in holders.zip(needs_object) {
             holder.is_needed_as_value |= needs_object;
         }
-        self.plan.are_holders_settled = true;
+        self.plan.stage = self.plan.stage.max(PlanStage::HoldersSettled);
     }
 
     fn settle_checks(
@@ -1980,7 +1986,7 @@ impl ModuleGraph {
         let ModuleRef::File(target) = request.target else {
             return None;
         };
-        let is_followed = request.kind == ModuleRequestKind::Import
+        let is_followed = request.kind() == ModuleRequestKind::Import
             && (self.is_code_of_program(request.target)
                 || self.plan.order.makes_values_at_load[target.idx()])
             && (!self.is_left_out(request.target) || self.is_placeholder(target));
@@ -2206,12 +2212,12 @@ impl ModuleGraph {
             }
             let written = self.requests(file);
             let has_facade = |request: &ModuleRequest| {
-                request.kind == ModuleRequestKind::Import && self.facade(request.target).is_some()
+                request.kind() == ModuleRequestKind::Import && self.facade(request.target).is_some()
             };
             if requests.len() == start && !written.iter().any(has_facade) {
                 continue;
             }
-            requests.extend(written.iter().map(|&written| match written.kind {
+            requests.extend(written.iter().map(|&written| match written.kind() {
                 ModuleRequestKind::Import => ModuleRequest {
                     target: self.facade(written.target).unwrap_or(written.target),
                     ..written

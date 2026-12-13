@@ -15,7 +15,9 @@
 //! upstream throws a `TypeError`, nothing is declared.
 
 use crate::util_ast::{find_return_statement, get_key_value, get_property_name, name_of_key};
-use crate::util_components_list::{Children, DeclaredPropType, DeclaredPropTypes, PropTypeKind};
+use crate::util_components_list::{
+    Children, DeclaredPropType, DeclaredPropTypes, PropTypeKind, Requirement,
+};
 use crate::util_props::is_required_prop_type;
 use bun_lint::prelude::*;
 use bun_lint::types::IdSet;
@@ -561,7 +563,7 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
             full_name: key.clone(),
             name: key.clone(),
             node: Some(Node::Prop(prop_node)),
-            is_required: Some(is_required_prop_type(value)),
+            requirement: Requirement::of(value),
             ..built
         };
         self.declared_prop_types
@@ -573,7 +575,7 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
         let types = DeclaredPropType {
             full_name: Some(Cow::Borrowed(name)),
             name: Some(Cow::Borrowed(name)),
-            is_required: Some(false),
+            requirement: Requirement::Optional,
             ..DeclaredPropType::default()
         };
         self.declared_prop_types.insert(Cow::Borrowed(name), types);
@@ -601,7 +603,10 @@ impl<'a> DeclarePropTypesForTsTypeAnnotation<'a, '_> {
                 full_name: key.clone(),
                 name: key.clone(),
                 node: Some(Node::Member(ts_interface_body)),
-                is_required: Some(!ts_interface_body.flags().contains(Flags::OPTIONAL)),
+                requirement: match ts_interface_body.flags().contains(Flags::OPTIONAL) {
+                    true => Requirement::Optional,
+                    false => Requirement::Required,
+                },
                 ..DeclaredPropType::default()
             };
             self.declared_prop_types

@@ -9,10 +9,12 @@ use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{Binding, CodeUnit};
 use bun_sema::hir::{ExprId, ExprKind, Flags, StmtKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, ResolvedForm};
-use bun_sema::program::{CodeAnswer, CodeView, EntryPointsFound, FileId, Files, NamingLoad};
+use bun_sema::program::{
+    CodeAnswer, CodeView, EntryPointsFound, FileId, Files, Naming, NamingLoad,
+};
 use bun_sema::resolve::{
-    CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted, may_load_computed,
-    normalize_slashes, to_path,
+    CaseSensitivity, CodeHost, CodeOptions, Host, is_declaration_file_name, join_unrooted,
+    may_load_computed, normalize_slashes, to_path,
 };
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_native, to_native};
@@ -27,6 +29,7 @@ use crate::builtins::ResolvedBuiltins;
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, Origin};
 use crate::compile::EntryPointPaths;
 use crate::ir::filter_each;
+use crate::ir::generated::ModuleRequestKind;
 use crate::load::externals::contains;
 use crate::load::host::{LoadHost, ResolveWhoseFoldersBringNothing};
 use crate::load::loaders::{gives_data, loader_named_by_path, script_kind_of};
@@ -110,16 +113,22 @@ enum ReadAs {
 
 type NameKnownInPart = (Vec<u8>, Option<Vec<u8>>);
 
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+enum NameSource {
+    Written,
+    Guessed,
+    /// Nothing says that a Worker starts from the file.
+    WrittenElsewhere,
+    /// The program makes the name when it runs.
+    Computed,
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct Question {
     file_name: Vec<u8>,
     read_as: ReadAs,
     names: Vec<NameKnownInPart>,
-    is_guess: bool,
-    /// Nothing says that a Worker starts from the file.
-    is_written_elsewhere: bool,
-    /// The program makes the name when it runs.
-    is_computed: bool,
+    source: NameSource,
 }
 
 impl Question {
@@ -136,7 +145,7 @@ impl Question {
 struct NameAsked {
     file_name: Vec<u8>,
     name: Vec<u8>,
-    is_require: bool,
+    kind: ModuleRequestKind,
     keys_of_answer: Vec<Vec<u8>>,
 }
 
@@ -144,7 +153,7 @@ struct NameAsked {
 pub(crate) struct NameOfLoad {
     pub asked_in: FileId,
     pub name: Vec<u8>,
-    pub is_require: bool,
+    pub kind: ModuleRequestKind,
     pub leads_to: FileId,
 }
 
@@ -466,13 +475,15 @@ fn collect_named_workers(
         let loses_paths =
             stores_path_of_parameter && files.bound(file).import_meta_may_be_modified();
         let starts = contents.worker_starts.iter();
-        let starts = starts.filter(|start| start.place == PlaceOfName::Constructor);
         let followed = starts.filter(|start| {
+            let PlaceOfName::Constructor { is_on_trust } = start.place else {
+                return false;
+            };
             let mut names = files.analysis(file).alternatives_of(&start.name).iter();
             let has_unknown_name = start.form != WorkerNameForm::OwnFile
                 && names.any(|name| *name == ImportSpecifier::Unknown);
             !has_unknown_name
-                && !(start.is_on_trust && loses_paths)
+                && !(is_on_trust && loses_paths)
                 && Mention::of_start(files, file, start)
                     .is_some_and(|mention| is_followed(mention.named))
         });
@@ -497,9 +508,12 @@ impl Mention {
                     file_name: code.file_name(file).to_vec(),
                     read_as,
                     names,
-                    is_guess: false,
-                    is_written_elsewhere: start.place == PlaceOfName::Elsewhere,
-                    is_computed: false,
+                    source: match start.place {
+                        PlaceOfName::Elsewhere => NameSource::WrittenElsewhere,
+                        PlaceOfName::Constructor { .. }
+                        | PlaceOfName::Preload
+                        | PlaceOfName::ForkedProcess => NameSource::Written,
+                    },
                 })
             })
         };
@@ -519,7 +533,7 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor | PlaceOfName::Preload => FoundBecause::StartsWorker,
+                PlaceOfName::Constructor { .. } | PlaceOfName::Preload => FoundBecause::StartsWorker,
                 PlaceOfName::ForkedProcess => FoundBecause::StartsProcess,
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },
@@ -561,7 +575,7 @@ pub(crate) struct EntryPointFinder<'a, 'h> {
     input: FinderInput<'a, 'h>,
     code_from_root: CodeOptions,
     real_root: OnceLock<Vec<u8>>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
     found: Guarded<FoundSoFar>,
 }
 
@@ -578,14 +592,14 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 ..input.code.clone()
             },
             real_root: OnceLock::new(),
-            is_case_sensitive: input.host.is_case_sensitive(),
+            case_sensitivity: input.host.case_sensitivity(),
             found: Guarded::new(FoundSoFar::default()),
             input,
         }
     }
 
     fn key_of(&self, path: &[u8]) -> Vec<u8> {
-        to_path(path, self.is_case_sensitive).into_owned()
+        to_path(path, self.case_sensitivity).into_owned()
     }
 
     fn note_files_that_worker_may_start(&self, found: &FoundSoFar) {
@@ -635,6 +649,10 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                     (Some(false), _) => &[Some(false)],
                     (None, false) => &[None],
                 };
+                let (source, naming) = match is_guess {
+                    true => (NameSource::Guessed, Naming::GuessThatMayBeLeftOut),
+                    false => (NameSource::Written, Naming::Sure),
+                };
                 mentions.extend(ways.iter().map(|&requires| Mention {
                     named: Named::ByName(Question {
                         file_name: code.file_name(file).to_vec(),
@@ -643,9 +661,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             Some(false) | None => ReadAs::Import,
                         },
                         names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                        is_guess,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source,
                     }),
                     because: FoundBecause::NamedByData,
                     started_at: None,
@@ -653,8 +669,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file,
                         written_in: file,
                         requires,
-                        is_guess,
-                        may_be_left_out: is_guess,
+                        naming,
                     }),
                 }));
             }
@@ -706,9 +721,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file_name: [&folder[..], b"/asker"].concat(),
                         read_as: ReadAs::Require,
                         names: vec![(name.to_vec(), None)],
-                        is_guess: false,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source: NameSource::Written,
                     }),
                     because: FoundBecause::NamedByData,
                     started_at: None,
@@ -730,39 +743,35 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 (held.texts).extend_from_slice(&contents.texts_behind_object_urls);
                 sought.extend(contents.names.sought_from_unknown_folders.iter().copied());
                 let arms = contents.names.written_arms_of_unknown_names.iter();
-                let arms = arms.map(|&(name, requires)| (name, requires, false, false));
-                let guessed = contents.names.guessed_arms.iter();
-                let arms = arms.chain(guessed.map(|&name| (name, true, true, false)));
+                let arms = arms.map(|&it| (it, NameSource::Written, Naming::Sure));
+                let guessed = contents.names.guessed_arms.iter().map(|&name| (name, true));
+                let arms = arms.chain(
+                    guessed.map(|it| (it, NameSource::Guessed, Naming::GuessThatMayBeLeftOut)),
+                );
                 let held = contents.names.names_for_held_require.iter();
-                let arms = arms.chain(held.map(|&name| (name, true, false, true)));
-                let arms = arms.map(|it| (it, false));
+                let arms = arms
+                    .chain(held.map(|&name| ((name, true), NameSource::Written, Naming::Guess)));
                 let followed = contents.names.followed_names.iter();
-                let followed = followed.map(|&(name, requires)| (name, requires, false, true));
-                let arms = arms.chain(followed.map(|it| (it, true)));
-                mentions.extend(arms.map(|(arm, is_computed)| {
-                    let (name, requires, is_guess, yields_to_imports) = arm;
-                    Mention {
-                        named: Named::ByName(Question {
-                            file_name: code.file_name(file).to_vec(),
-                            read_as: match requires {
-                                true => ReadAs::Require,
-                                false => ReadAs::Import,
-                            },
-                            names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                            is_guess,
-                            is_written_elsewhere: false,
-                            is_computed,
-                        }),
-                        because: FoundBecause::WrittenInArm,
-                        started_at: None,
-                        named_by: Some(NamingLoad {
-                            file,
-                            written_in: file,
-                            requires,
-                            is_guess: is_guess || yields_to_imports,
-                            may_be_left_out: is_guess,
-                        }),
-                    }
+                let arms =
+                    arms.chain(followed.map(|&it| (it, NameSource::Computed, Naming::Guess)));
+                mentions.extend(arms.map(|((name, requires), source, naming)| Mention {
+                    named: Named::ByName(Question {
+                        file_name: code.file_name(file).to_vec(),
+                        read_as: match requires {
+                            true => ReadAs::Require,
+                            false => ReadAs::Import,
+                        },
+                        names: vec![(code.atoms().bytes(name).to_vec(), None)],
+                        source,
+                    }),
+                    because: FoundBecause::WrittenInArm,
+                    started_at: None,
+                    named_by: Some(NamingLoad {
+                        file,
+                        written_in: file,
+                        requires,
+                        naming,
+                    }),
                 }));
                 for load in &contents.names.under_parameters {
                     let under_name = loads.entry((load.property, load.place)).or_default();
@@ -816,10 +825,13 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 let site = source.and_then(|it| it.contents.names.whole_exports_at);
                 next = site.and_then(|site| find_loaded_file(code, file, site));
             }
-            let is_guess = found.is_empty() && !is_whole;
-            if is_guess {
-                found.extend(loads.get(&(property, place)).into_iter().flatten());
-            }
+            let (source, naming) = match found.is_empty() && !is_whole {
+                true => {
+                    found.extend(loads.get(&(property, place)).into_iter().flatten());
+                    (NameSource::Guessed, Naming::Guess)
+                }
+                false => (NameSource::Written, Naming::Sure),
+            };
             found.shared_sort_unstable();
             found.dedup();
             for (file, requires) in found {
@@ -831,9 +843,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                             false => ReadAs::Import,
                         },
                         names: vec![(code.atoms().bytes(passed.text).to_vec(), None)],
-                        is_guess,
-                        is_written_elsewhere: false,
-                        is_computed: false,
+                        source,
                     }),
                     because: FoundBecause::PassedForParameter,
                     started_at: None,
@@ -841,8 +851,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         file,
                         written_in: caller,
                         requires,
-                        is_guess,
-                        may_be_left_out: false,
+                        naming,
                     }),
                 });
             }
@@ -866,9 +875,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         false => ReadAs::Import,
                     },
                     names: vec![(code.atoms().bytes(name).to_vec(), None)],
-                    is_guess: false,
-                    is_written_elsewhere: false,
-                    is_computed: false,
+                    source: NameSource::Written,
                 }),
                 because: FoundBecause::PassedForParameter,
                 started_at: None,
@@ -1355,7 +1362,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let found = found.filter(|path| {
             let mut names = question.names.iter();
             let is_allowed = |name: &[u8]| may_load_computed(&question.file_name, name, path);
-            !question.is_computed || names.all(|(name, _)| is_allowed(name))
+            question.source != NameSource::Computed || names.all(|(name, _)| is_allowed(name))
         });
         found.into_iter().map(NamedFile::at).collect()
     }
@@ -1523,7 +1530,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             let (paths, path_of_copy, question) = match named {
                 Named::ByName(question) if found.asked.contains_key(&question) => continue,
                 Named::ByName(question) => {
-                    let stays_in_root = question.is_written_elsewhere
+                    let stays_in_root = question.source == NameSource::WrittenElsewhere
                         && question.read_as == ReadAs::EntryPoint
                         && !self.input.options.aot.runs_in_place;
                     let files: Vec<NamedFile> = match stays_in_root {
@@ -1546,8 +1553,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         false => self.answer(&finders, &question),
                     };
                     let is_whole = question.names.iter().all(|name| name.1.is_none());
-                    starts_worker_by_whole_name =
-                        because.is_sure_start() && is_whole && !question.is_guess;
+                    starts_worker_by_whole_name = because.is_sure_start()
+                        && is_whole
+                        && question.source != NameSource::Guessed;
                     let whole = starts_worker_by_whole_name;
                     let written = &mut found.names_written;
                     let paths = self.write_down_names(files, because, whole, written);
@@ -1672,7 +1680,11 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                         found.names_asked.push(NameAsked {
                             file_name: asked_in,
                             name: name.to_vec(),
-                            is_require: question.read_as == ReadAs::Require,
+                            kind: if question.read_as == ReadAs::Require {
+                                ModuleRequestKind::Require
+                            } else {
+                                ModuleRequestKind::Import
+                            },
                             keys_of_answer: keys_of_answer.clone(),
                         });
                     }
@@ -1683,7 +1695,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let guessed_before = found.merely_guessed.len();
         (found.merely_guessed).extend(further.iter().map(|it| it.0.clone()));
         for (path, load) in &loads {
-            if !load.is_some_and(|load| load.may_be_left_out) {
+            if !load.is_some_and(|load| load.may_be_left_out()) {
                 found.merely_guessed.remove(&self.key_of(path));
             }
         }
@@ -1794,7 +1806,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 asked_in: *compiled.get(&asked.file_name)?,
                 leads_to: answers.find_map(|key| compiled.get(key).copied())?,
                 name: asked.name,
-                is_require: asked.is_require,
+                kind: asked.kind,
             })
         });
         asked.collect()
@@ -1839,7 +1851,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             };
             let starts = source.contents.worker_starts.iter();
             let is_asked = |start: &&WorkerStart| match start.place {
-                PlaceOfName::Constructor => true,
+                PlaceOfName::Constructor { .. } => true,
                 PlaceOfName::Preload => false,
                 PlaceOfName::ForkedProcess => self.forks_run_program(),
                 PlaceOfName::Elsewhere => starts_out_of_sight,

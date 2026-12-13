@@ -193,7 +193,7 @@ impl Rule for NoRegexSpaces {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(e, cx);
         }
         match e.tag() {

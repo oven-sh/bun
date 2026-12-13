@@ -78,7 +78,7 @@ impl NamesLookedUp<'_> {
             .code
             .targets
             .iter()
-            .any(|it| it.has_type_of_shared_kind)
+            .any(|it| it.shared_type.is_some())
         {
             self.with_shared_types_since.push(file);
         }
@@ -605,7 +605,7 @@ fn find_forms_that_share_a_module(
     for &importer in parsed {
         let importer = &files[importer as usize];
         for (target, &form) in importer.code_targets().iter().zip(&importer.targets) {
-            if !target.has_type_of_shared_kind || form == NOT_LOADED {
+            if target.shared_type.is_none() || form == NOT_LOADED {
                 continue;
             }
             let forms = match forms_of_shared_types.get_mut(target.key.path) {

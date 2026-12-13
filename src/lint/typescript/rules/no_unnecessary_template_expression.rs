@@ -2,7 +2,7 @@ use bun_core::strings;
 use bun_lint::ast::Regex as RegexLiteral;
 use bun_lint::prelude::*;
 use bun_lint::types::tsutils::{is_union_or_intersection_type, type_constituents};
-use bun_lint::types::utils::{get_constraint_info, is_string_like};
+use bun_lint::types::utils::{ConstraintTypeInfo, get_constraint_info, is_string_like};
 use bun_lint::types::{SyntaxKind, Type};
 use bun_lint::utils::text::number_to_string;
 use bun_lint::utils::ts_utils::{
@@ -128,19 +128,19 @@ fn interpolation_of_type(node: TypeNode<'_>) -> Option<Interpolation<'_>> {
 }
 
 /// For tsgolint a line ends with `\n` or `\r\n`.
-fn starts_with_new_line(x: &[u8], is_oxlint: bool) -> bool {
-    match is_oxlint {
-        true => x.starts_with(b"\n") || x.starts_with(b"\r\n"),
-        false => strings::js_line_break_len(x) > 0,
+fn starts_with_new_line(x: &[u8], tool: Tool) -> bool {
+    match tool {
+        Tool::Oxlint => x.starts_with(b"\n") || x.starts_with(b"\r\n"),
+        Tool::Eslint => strings::js_line_break_len(x) > 0,
     }
 }
 
 /// Whitespace at the end of a line is clearer as `${' '}`.
-fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], is_oxlint: bool) -> bool {
+fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], tool: Tool) -> bool {
     let is_whitespace = match kind {
         Interpolation::String(value) => strings::is_all_js_whitespace(value.bytes()),
         // tsgolint tests the value of a template without substitutions.
-        Interpolation::Template { value, .. } if is_oxlint => {
+        Interpolation::Template { value, .. } if tool == Tool::Oxlint => {
             value.is_some_and(|it| strings::is_all_js_whitespace(it.bytes()))
         }
         Interpolation::Template { quasi_count, first_raw, .. } => {
@@ -148,7 +148,7 @@ fn is_trailing_whitespace(kind: Interpolation, next_raw: &[u8], is_oxlint: bool)
         }
         _ => false,
     };
-    is_whitespace && starts_with_new_line(next_raw, is_oxlint)
+    is_whitespace && starts_with_new_line(next_raw, tool)
 }
 
 fn backslashes_at_end(text: &[u8]) -> usize {
@@ -196,11 +196,11 @@ fn remove(span: Span) -> Fix {
     }
 }
 
-fn is_enum_member_type(ty: Type, is_oxlint: bool) -> bool {
+fn is_enum_member_type(ty: Type, tool: Tool) -> bool {
     type_constituents(ty).iter().any(|t| {
         // tsgolint's `TypeRecurser` descends into nested unions and intersections.
-        if is_oxlint && is_union_or_intersection_type(t) {
-            return is_enum_member_type(t, is_oxlint);
+        if tool == Tool::Oxlint && is_union_or_intersection_type(t) {
+            return is_enum_member_type(t, tool);
         }
         t.get_symbol()
             .and_then(|symbol| symbol.value_declaration())
@@ -222,7 +222,7 @@ fn is_trivial_interpolation<'a>(
     }
     let (head, tail) = (template.span_of_quasi(0), template.span_of_quasi(1));
     // tsgolint compares the cooked texts, and looks for comments before and after the interpolation, not inside it.
-    if cx.language().is_oxlint {
+    if cx.language().is_oxlint() {
         let is_empty = |i: usize| template.cooked_of_quasi(i).is_some_and(|it| it.bytes().is_empty());
         return is_empty(0)
             && is_empty(1)
@@ -357,7 +357,7 @@ fn report_single_interpolation<'a>(
     outer: Span,
     cx: &Context<'a>,
 ) {
-    if !cx.language().is_oxlint {
+    if !cx.language().is_oxlint() {
         let span = interpolation.span();
         let reported = match cx.state {
             true => span,
@@ -401,17 +401,17 @@ fn report_interpolations<'a>(
             continue;
         };
         let next_raw = template.raw_of_quasi(index + 1);
-        if is_trailing_whitespace(kind, next_raw, cx.language().is_oxlint) {
+        if is_trailing_whitespace(kind, next_raw, cx.language().tool()) {
             continue;
         }
         let (prev_quasi, next_quasi) = (template.span_of_quasi(index), template.span_of_quasi(index + 1));
         // tsgolint looks for comments before and after the interpolation, not inside it.
-        let has_comments = match cx.language().is_oxlint {
-            true => {
+        let has_comments = match cx.language().tool() {
+            Tool::Oxlint => {
                 cx.file().comments_exist_between(prev_quasi, interpolation)
                     || cx.file().comments_exist_between(interpolation, next_quasi)
             }
-            false => !cx.state && cx.file().comments_exist_between(prev_quasi, next_quasi),
+            Tool::Eslint => !cx.state && cx.file().comments_exist_between(prev_quasi, next_quasi),
         };
         if has_comments {
             continue;
@@ -458,7 +458,7 @@ fn report_infos<'a>(infos: &[InterpolationInfo<'a>], cx: &Context<'a>) {
                     });
                 }
                 // tsgolint also looks at the head of a template with substitutions.
-                if (quasi_count == 1 || cx.language().is_oxlint) && !first_raw.is_empty() {
+                if (quasi_count == 1 || cx.language().is_oxlint()) && !first_raw.is_empty() {
                     next_character_is_opening_curly_brace = first_raw.starts_with(b"{");
                 }
                 fixes.push(remove(Span::new(interpolation.start, interpolation.start + 1)));
@@ -516,7 +516,7 @@ impl NoUnnecessaryTemplateExpression {
         }
         let outer = first.outer_span();
         if is_trivial_interpolation(template, expressions.len(), outer, cx)
-            && get_constraint_info(first.ty()).constraint_type.is_some_and(is_string_like)
+            && get_constraint_info(first.ty()).constraint_type().is_some_and(is_string_like)
         {
             report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
             return;
@@ -533,12 +533,12 @@ impl NoUnnecessaryTemplateExpression {
         let Some(first) = types.first() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let outer = first.outer_span();
         if is_trivial_interpolation(template, types.len(), outer, cx) {
-            let info = get_constraint_info(first.ty());
-            if !info.is_type_parameter
-                && info.constraint_type.is_some_and(|it| is_string_like(it) && !is_enum_member_type(it, is_oxlint))
+            if let ConstraintTypeInfo::NonGeneric(ty) = get_constraint_info(first.ty())
+                && is_string_like(ty)
+                && !is_enum_member_type(ty, tool)
             {
                 report_single_interpolation(node.into(), first.into(), template.quasi_span(0), outer, cx);
                 return;

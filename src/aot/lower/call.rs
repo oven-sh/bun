@@ -63,11 +63,17 @@ impl Callee {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum Inlining {
+    Allowed,
+    Never,
+    InPlace,
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct CallOptions<'t> {
     pub(in crate::lower) tail: Tail<'t>,
-    pub(in crate::lower) is_never_inlined: bool,
-    pub(in crate::lower) is_done_in_place: bool,
+    pub(in crate::lower) inlining: Inlining,
     pub(in crate::lower) call_number: Option<u32>,
 }
 
@@ -182,13 +188,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if let Some(value) = self.try_lower_call_of_new_function(call, site, evaluation.tail) {
             return value;
         }
-        let (is_resolved, named) = match builtins.of_expr(inner) {
+        let resolved = builtins.of_expr(inner);
+        let named = match resolved {
             Some(Resolved::Intrinsic(intrinsic)) => {
                 return intrinsic::lower_intrinsic_call(self, call, intrinsic, evaluation);
             }
-            Some(Resolved::Builtin(path)) => (true, Some(path.id)),
-            Some(Resolved::DynamicGlobal(_)) => (true, None),
-            None => (false, None),
+            Some(Resolved::Builtin(path)) => Some(path.id),
+            Some(Resolved::DynamicGlobal(_)) | None => None,
         };
         if let Some(text) = builtins.evaluated_text(call) {
             return self.lower_evaluated_text_call(call, text, exit, evaluation.tail);
@@ -197,9 +203,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return value;
         }
 
-        let expected = match is_resolved {
-            true => None,
-            false => self.file.find_callee_by_signature(call),
+        let expected = match resolved {
+            Some(_) => None,
+            None => self.file.find_callee_by_signature(call),
         };
         let mut callee = self.lower_callee(site.callee, exit, expected);
         if let Some((_, MemberKey::PrivateName(_))) = hir.member_key(inner) {
@@ -306,8 +312,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let options = CallOptions {
             tail: Tail::No,
-            is_never_inlined: false,
-            is_done_in_place: false,
+            inlining: Inlining::Allowed,
             call_number: None,
         };
         let expected = self.find_expected_result(call);
@@ -523,8 +528,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 expected_result,
                 called_builtin,
                 options.call_number,
-                options.is_never_inlined,
-                options.is_done_in_place,
+                options.inlining == Inlining::Never,
+                options.inlining == Inlining::InPlace,
             ),
             Arguments::List(list) => self.builder.call_list(
                 callee.function,
@@ -607,8 +612,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.file.intern_keys_passed_to_callback(site);
         let options = CallOptions {
             tail: Tail::No,
-            is_never_inlined: false,
-            is_done_in_place: false,
+            inlining: Inlining::Allowed,
             call_number: self.file.number_symbol_call(call, named),
         };
         let expected = self.find_expected_result(call);
@@ -719,8 +723,7 @@ pub(in crate::lower) fn emit_call_of(
 ) -> ValueId {
     let options = CallOptions {
         tail: Tail::No,
-        is_never_inlined: false,
-        is_done_in_place: false,
+        inlining: Inlining::Allowed,
         call_number: None,
     };
     lowering.emit_call_at(callee, arguments, options)

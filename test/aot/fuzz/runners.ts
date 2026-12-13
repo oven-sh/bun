@@ -625,7 +625,7 @@ export class ProductRunner implements Runner {
         "build",
         "--compile",
         ...(flags.includes(withoutCompilerFlag)
-          ? all.filter(flag => !flag.startsWith("--aot"))
+          ? all.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag))
           : ["--aot", `--aot-threads=${this.options.threads}`, ...all]),
         entry,
         ...further,

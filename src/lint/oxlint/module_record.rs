@@ -10,7 +10,7 @@ use crate::import::{
     has_module_syntax, import_entries, is_export_declaration, is_type_export_declaration,
 };
 use bun_core::strings;
-use bun_lint::modules::{self, Flavor, ModuleId, Modules, Record, requests_of};
+use bun_lint::modules::{self, Flavor, ModuleId, ModuleSystem, Modules, Record, requests_of};
 use bun_lint::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -457,8 +457,8 @@ pub fn get_loaded_module<'a>(file: &'a File<'a>, specifier: &[u8]) -> Option<Loa
 fn load<'m>(modules: &'m dyn Modules, from: &[u8], specifier: &[u8]) -> Option<Loaded<'m>> {
     let (first, second) = paths_of(specifier);
     let module = modules
-        .resolve(from, first, false)
-        .or_else(|| modules.resolve(from, second?, false))?
+        .resolve(from, first, ModuleSystem::Import)
+        .or_else(|| modules.resolve(from, second?, ModuleSystem::Import))?
         .module;
     Some(Loaded {
         modules,

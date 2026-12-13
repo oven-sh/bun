@@ -46,7 +46,7 @@ pub(in crate::lower) use self::plan::is_let_declaration;
 pub(in crate::lower) use self::registries::holds_registry;
 pub(crate) use self::state::ScopeState;
 pub(in crate::lower) use self::state::{DeadZone, LocalBinding};
-pub(in crate::lower) use self::walk::{Initialization, WalkedFunction, WalkedFunctionId};
+pub(in crate::lower) use self::walk::{Initialization, Made, WalkedFunction, WalkedFunctionId};
 
 pub(crate) struct ScopeInput<'x, 's> {
     pub(crate) file: FileId,

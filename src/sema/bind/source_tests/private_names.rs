@@ -1,4 +1,5 @@
 mod support;
+use bun_sema::hir::ClassSide;
 use support::*;
 
 const PRIVATE_REFERENCES: &[(&str, Option<&str>)] = &[
@@ -129,7 +130,7 @@ fn kinds_of_private_members() {
         let names = names_of(s, "C");
         let described: Vec<(PrivateMembers, bool)> = names
             .iter()
-            .map(|(_, name)| (name.members, name.is_static))
+            .map(|(_, name)| (name.members, name.side == ClassSide::Static))
             .collect();
         let accessor = |getter, setter| PrivateMembers::Accessor { getter, setter };
         assert_eq!(

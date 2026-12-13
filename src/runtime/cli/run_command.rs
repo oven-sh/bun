@@ -14,7 +14,9 @@ use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_jsc::virtual_machine::{InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine};
+use bun_jsc::virtual_machine::{
+    ErrorOrigin, InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine, VmThread,
+};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
@@ -988,7 +990,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             smol: ctx.runtime_options.smol,
             mini_mode: ctx.runtime_options.smol,
             eval_mode: ctx.runtime_options.eval.eval_and_print,
-            is_main_thread: true,
+            thread: VmThread::Main,
             graph: crate::cli::run_compiled::graph(),
             ..Default::default()
         };
@@ -1172,7 +1174,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
-            is_main_thread: true,
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1492,8 +1493,12 @@ impl Run<'_> {
                     // A CJS entry runs synchronously in Node, so its top-level
                     // throw is an uncaughtException; only an ESM entry
                     // rejection reports origin "unhandledRejection".
-                    let is_rejection = !vm.entry_point_is_commonjs();
-                    let handled = vm.uncaught_exception(global, result, is_rejection);
+                    let origin = if vm.entry_point_is_commonjs() {
+                        ErrorOrigin::UncaughtException
+                    } else {
+                        ErrorOrigin::UnhandledRejection
+                    };
+                    let handled = vm.uncaught_exception(global, result, origin);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -3030,7 +3035,6 @@ impl RunCommand {
                 Default::default(),
                 b"",
                 b"",
-                None,
                 None,
                 bun_http::FetchRedirect::Follow,
             )

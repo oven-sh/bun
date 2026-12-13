@@ -50,26 +50,46 @@ pub struct ResolvedSource {
     pub origin_path: BunString,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModuleSystem {
+    Esm,
+    CommonJs,
+}
+
+impl From<ModuleSystem> for bun_options_types::Format {
+    fn from(system: ModuleSystem) -> Self {
+        match system {
+            ModuleSystem::Esm => Self::Esm,
+            ModuleSystem::CommonJs => Self::Cjs,
+        }
+    }
+}
+
 /// The AST fields a `ResolvedSource` needs, copied out before the printer consumes the AST.
 #[derive(Clone, Copy)]
 pub struct PrintedAst {
-    pub is_commonjs_module: bool,
+    pub system: ModuleSystem,
     depends_on_more_than_source: bool,
 }
 
 impl PrintedAst {
     pub fn new(ast: &bun_ast::Ast) -> Self {
         Self {
-            is_commonjs_module: ast.has_commonjs_export_names
-                || ast.exports_kind == bun_ast::ExportsKind::Cjs,
+            system: if ast.has_commonjs_export_names
+                || ast.exports_kind == bun_ast::ExportsKind::Cjs
+            {
+                ModuleSystem::CommonJs
+            } else {
+                ModuleSystem::Esm
+            },
             depends_on_more_than_source: ast.depends_on_more_than_source,
         }
     }
 
     /// For an entry of the transpiler's cache
-    pub fn cached(is_commonjs_module: bool) -> Self {
+    pub fn cached(system: ModuleSystem) -> Self {
         Self {
-            is_commonjs_module,
+            system,
             depends_on_more_than_source: false,
         }
     }
@@ -84,7 +104,7 @@ impl ResolvedSource {
     pub fn printed(ast: PrintedAst, source_code: BunString) -> Self {
         Self {
             source_code,
-            is_commonjs_module: ast.is_commonjs_module,
+            is_commonjs_module: ast.system == ModuleSystem::CommonJs,
             depends_on_more_than_source: ast.depends_on_more_than_source,
             ..Default::default()
         }

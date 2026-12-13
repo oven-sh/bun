@@ -9,7 +9,7 @@ use crate::js::format::{ExprOptions, write_expression};
 use crate::js::parentheses::expression::needs_parentheses;
 use crate::js::print::function::{FormatFunctionOptions, write_function};
 use crate::js::print::parameters::should_hug_function_parameters;
-use crate::options::{Flavor, HtmlRoot, InHtml};
+use crate::options::{Flavor, HtmlRoot, InHtml, ScriptLanguage};
 use crate::prelude::*;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
@@ -22,7 +22,7 @@ use std::cmp::Reverse;
 pub(crate) struct CodeSettings<'o> {
     pub(crate) options: &'o FormatOptions,
     /// `_svelte_ts`
-    pub(crate) is_typescript: bool,
+    pub(crate) language: ScriptLanguage,
     /// `svelteIndentScriptAndStyle`
     pub(crate) indents_script_and_style: bool,
     /// Which formatter's output the scripts must match.
@@ -134,16 +134,16 @@ fn write_js_expression(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> Option<bool> {
     if !js.is_on_one_line && js::write_path(f, &js.text, Hug::Bare) {
         return Some(false);
     }
     let mut ends_with_line_comment = false;
     let wrapped = [b"(", &js.text[..], b"\n)"].concat();
-    let paths: &[&[u8]] = match is_typescript {
-        true => &[js::EXPRESSION_TSX, js::EXPRESSION_TS],
-        false => &[js::EXPRESSION_JSX],
+    let paths: &[&[u8]] = match language {
+        ScriptLanguage::TypeScript => &[js::EXPRESSION_TSX, js::EXPRESSION_TS],
+        ScriptLanguage::JavaScript => &[js::EXPRESSION_JSX],
     };
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     let is_written = js::with_file(
@@ -205,10 +205,10 @@ fn write_js_function(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> bool {
     let program = [b"function ", &js.text[..], b" {}"].concat();
-    let paths = js::paths_of(syntax_of(is_typescript), &program);
+    let paths = js::paths_of(Syntax::babel_for(language), &program);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -311,9 +311,9 @@ fn write_js_statement(
     f: &mut Formatter<'_>,
     js: &Js<'_>,
     in_html: InHtml,
-    is_typescript: bool,
+    language: ScriptLanguage,
 ) -> bool {
-    let paths = js::paths_of(syntax_of(is_typescript), &js.text);
+    let paths = js::paths_of(Syntax::babel_for(language), &js.text);
     let (source_type, piece) = (SourceType::Unknown, Piece::Other);
     js::with_file(
         f,
@@ -337,14 +337,6 @@ fn write_js_statement(
     )
 }
 
-/// `babel` or `babel-ts`
-fn syntax_of(is_typescript: bool) -> Syntax {
-    match is_typescript {
-        true => Syntax::BabelTs,
-        false => Syntax::Babel,
-    }
-}
-
 fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) {
     let in_html = InHtml {
         root: match js.kind {
@@ -356,13 +348,9 @@ fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) 
         ..InHtml::default()
     };
     let ends_with_line_comment = out.foreign(|f| match js.kind {
-        JsKind::Expression => write_js_expression(f, js, in_html, settings.is_typescript),
-        JsKind::Function => {
-            write_js_function(f, js, in_html, settings.is_typescript).then_some(false)
-        }
-        JsKind::Statement => {
-            write_js_statement(f, js, in_html, settings.is_typescript).then_some(false)
-        }
+        JsKind::Expression => write_js_expression(f, js, in_html, settings.language),
+        JsKind::Function => write_js_function(f, js, in_html, settings.language).then_some(false),
+        JsKind::Statement => write_js_statement(f, js, in_html, settings.language).then_some(false),
     });
     match ends_with_line_comment {
         // The plugin prints whatever follows the code before the comment: `{@const a = b} // c`.
@@ -426,7 +414,7 @@ fn write_printed_text(
 #[cold]
 fn error_in_script(content: &[u8], parse: Parse<'_>) -> (Vec<u8>, u32) {
     let mut error = None;
-    parse.call(b"dummy.ts", content, false, &mut |file| {
+    parse.module(b"dummy.ts", content, &mut |file| {
         error = prettier_rejection(file, TypesInJavaScript::Rejected);
     });
     error.map_or_else(

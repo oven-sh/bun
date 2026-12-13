@@ -1,6 +1,6 @@
 //! Analysis done once on a selector, after it's parsed.
 
-use super::program::{Bound, Id, Op, Program, Run, TypeSet};
+use super::program::{Bound, Id, Op, Program, Reach, Run, TypeSet};
 use crate::estree::NodeType;
 
 /// The results of ESLint's `analyzeParsedSelector`.
@@ -203,14 +203,15 @@ pub(super) fn optimize(program: &mut Program) {
                 }
             }
             Op::Has { selectors, .. } => {
-                let is_about_children = selectors.of(&program.lists).iter().all(|&it| {
+                let starts_with_child = |&it: &Id| {
                     matches!(program.ops.get(it as usize), Some(&Op::Child(left, _))
                         if matches!(program.ops.get(left as usize), Some(Op::ExactNode)))
-                });
-                program.ops[id] = Op::Has {
-                    selectors,
-                    is_about_children,
                 };
+                let reach = match selectors.of(&program.lists).iter().all(starts_with_child) {
+                    true => Reach::Children,
+                    false => Reach::Descendants,
+                };
+                program.ops[id] = Op::Has { selectors, reach };
             }
             _ => {}
         }

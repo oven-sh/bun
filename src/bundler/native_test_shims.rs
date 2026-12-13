@@ -55,6 +55,7 @@ not_called_by_tests! {
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyLoadMatches
     JSBundlerPlugin__anyResolveMatches
+    Yarr__RegularExpression__deinit
 }
 
 #[unsafe(no_mangle)]

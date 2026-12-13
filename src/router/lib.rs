@@ -461,18 +461,18 @@ impl<'a> RouteLoader<'a> {
     ) {
         let fs = self.fs;
 
-        // Snapshot the cached `DirEntry`'s entries under `entries_mutex`:
+        // Snapshot the cached `DirEntry`'s entries under the `entries` lock:
         // another thread (e.g. the bundler's resolver) rewrites this map in place
         // under that lock, so iterating it live would walk freed buckets.
         let entries: Vec<&Fs::Entry> = {
-            let _entries_lock = fs.fs.entries_mutex.lock_guard();
-            match root_dir_info.get_entries_const() {
+            let mut entries_map = fs.fs.entries.lock();
+            match root_dir_info.get_cached_entries(&mut entries_map) {
                 Some(entries) => entries.data.values().copied().collect(),
                 None => return,
             }
         };
         // NOTE: the guard is dropped before this loop on purpose — the
-        // `read_dir_info_ignore_error` recursion below re-acquires `entries_mutex`.
+        // `read_dir_info_ignore_error` recursion below re-acquires the `entries` lock.
         'outer: for entry in entries {
             if entry.base()[0] == b'.' {
                 continue 'outer;

@@ -266,6 +266,8 @@ During a `require()` of an ES module, a CommonJS file can throw, have its error 
 
 In a compiled program, `import()` changes on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. An import of a CommonJS file that threw can reject with the same error instead of running the file again, and `module.id` and `module.parent` can differ around such a file.
 
+In a compiled program, a thread loads a cycle of ES modules and CommonJS files as the main thread does. Later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. One thread is enough, and loading the cycle on the main thread first gives the same faults. A thread's `import()` of such a cycle can also reject with the `Deadlock` error if the main thread calls `join()` while it has such an import pending. Await that import first, or use `asyncJoin()`.
+
 Loading has these other limits. To avoid them, load the modules before you start the threads.
 
 - In a compiled program, threads that load a cycle of ES modules and CommonJS files at once can disturb each other. A `require()` that never runs is enough to make such a cycle. A `require()` can then throw `require() async module`, a module can run before one that it imports has finished, and a CommonJS file can get two namespace objects. A package from disk that throws in such a cycle can run twice.

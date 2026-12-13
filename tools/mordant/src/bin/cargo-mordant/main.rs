@@ -26,7 +26,9 @@ use serde_json::Value as Json;
 
 mod over_baseline;
 mod printer;
+mod report;
 mod unused_pub;
+mod world;
 
 #[path = "../../baseline_file.rs"]
 mod baseline_file;
@@ -45,6 +47,8 @@ Options:
       --fix      Run `cargo fix` instead of `cargo check`, applying the fixes
                  the lints suggest
       --list     Print every lint, with its default level and description
+      --list-workspace-lints
+                 Print the names of the lints that judge all crates together
   -V, --version  Print the version and its rustc
   -h, --help     Print this help
 
@@ -72,6 +76,17 @@ struct Package {
     name: String,
     manifest_path: PathBuf,
     dependencies: Vec<Dependency>,
+    targets: Vec<Target>,
+    /// The registries that it may go to: any if unset, and none under `publish = false`.
+    publish: Option<Vec<String>>,
+}
+
+#[derive(serde::Deserialize)]
+struct Target {
+    kind: Vec<String>,
+    src_path: PathBuf,
+    #[serde(rename = "required-features", default)]
+    required_features: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -80,6 +95,8 @@ struct Dependency {
     name: String,
     /// Set for a path dependency, which is how one member names another.
     path: Option<PathBuf>,
+    /// `dev`, `build`, or unset.
+    kind: Option<String>,
 }
 
 impl Metadata {
@@ -93,20 +110,15 @@ impl Metadata {
     /// path, a dependency of the member's name: one more edge than there is
     /// only keeps an item from being judged, and one fewer would call it
     /// unused.
-    fn judged(&self, args: &[OsString], units: &[unused_pub::RunUnit]) -> HashSet<&str> {
+    fn judged(&self, left_out: &HashSet<&str>) -> HashSet<&str> {
         let mut direct: HashMap<&str, Vec<&str>> = HashMap::new();
         for package in &self.packages {
             for dep in &package.dependencies {
-                let on = self.packages.iter().find(|p| match &dep.path {
-                    Some(path) => p.manifest_path.parent() == Some(path.as_path()),
-                    None => p.name == dep.name,
-                });
-                if let Some(on) = on {
+                if let Some(on) = self.member(dep) {
                     direct.entry(&on.id).or_default().push(&package.id);
                 }
             }
         }
-        let left_out = self.left_out(args, units);
         let judged = |package: &&Package| {
             let mut seen: HashSet<&str> = HashSet::new();
             let mut queue = vec![package.id.as_str()];
@@ -129,13 +141,48 @@ impl Metadata {
             .collect()
     }
 
+    fn member(&self, dep: &Dependency) -> Option<&Package> {
+        self.packages.iter().find(|p| match &dep.path {
+            Some(path) => p.manifest_path.parent() == Some(path.as_path()),
+            None => p.name == dep.name,
+        })
+    }
+
+    /// [`Metadata::judged`], and none of `incomplete` itself.
+    fn unaffected_by<'a>(&'a self, incomplete: &HashSet<&str>) -> HashSet<&'a str> {
+        let mut unaffected = self.judged(incomplete);
+        unaffected.retain(|it| !incomplete.contains(it));
+        unaffected
+    }
+
+    /// The members with a library or a binary that the run does not build, as under `--lib`.
+    fn partly_built(&self, units: &[report::RunUnit]) -> impl Iterator<Item = &str> {
+        let is_missing = |target: &Target| {
+            let is_extra =
+                |it: &String| ["test", "bench", "example", "custom-build"].contains(&&**it);
+            !target.kind.iter().any(is_extra)
+                && target.required_features.is_empty()
+                && !(units.iter()).any(|it| !it.unit.test && it.unit.src == target.src_path)
+        };
+        (self.packages.iter())
+            .filter(move |it| it.targets.iter().any(is_missing))
+            .map(|it| it.id.as_str())
+    }
+
+    /// The members that a build script uses.
+    fn build_dependencies(&self) -> impl Iterator<Item = &str> {
+        (self.packages.iter().flat_map(|it| &it.dependencies))
+            .filter(|it| it.kind.as_deref() == Some("build"))
+            .filter_map(|it| Some(self.member(it)?.id.as_str()))
+    }
+
     /// The members the run does not select. Under `--workspace` they are
     /// the ones `--exclude` names. A member the run selects and builds
     /// nothing of (its only target wants a feature that is off) is not left
     /// out: there is no use in it to miss. Any other selection is read off
     /// the units cargo built, which is every member the run selected and a
     /// few it only depends on.
-    fn left_out(&self, args: &[OsString], units: &[unused_pub::RunUnit]) -> HashSet<&str> {
+    fn left_out(&self, args: &[OsString], units: &[report::RunUnit]) -> HashSet<&str> {
         let excluded = option_values(args, "--exclude");
         let named = |spec: &&OsStr| {
             spec.to_str().is_some_and(|s| {
@@ -166,6 +213,8 @@ impl Metadata {
 struct MordantTable {
     baseline: Option<String>,
     disabled: Vec<String>,
+    #[serde(skip)]
+    world: mordant_world::Config,
 }
 
 impl MordantTable {
@@ -201,6 +250,10 @@ fn main() -> ExitCode {
             env!("CARGO_PKG_VERSION"),
             env!("MORDANT_RUSTC_VERSION")
         );
+        return ExitCode::SUCCESS;
+    }
+    if args.iter().any(|a| a == "--list-workspace-lints") {
+        baseline_file::workspace_lints().for_each(|it| println!("{it}"));
         return ExitCode::SUCCESS;
     }
     let before = args.len();
@@ -308,19 +361,58 @@ fn main() -> ExitCode {
             return exit_code(status, "cargo");
         }
     }
-    let (errors, mut over_baseline_lines) = if mordant_config.unused_pub_off() {
-        (false, Vec::new())
-    } else {
-        unused_pub::report(
-            &meta.workspace_root,
-            &facts,
-            &units,
-            &meta.judged(&args, &units),
-            &output,
-            styled,
-            mordant_config.baseline.as_deref(),
-        )
-    };
+    let mut left_out = meta.left_out(&args, &units);
+    let judged = meta.judged(&left_out);
+    let MordantTable {
+        baseline,
+        disabled,
+        world,
+    } = &mordant_config;
+    let world_lints = mordant_world::LINTS.iter().filter(|it| !it.is_in(disabled));
+    let world_lints: Vec<&str> = world_lints.map(|it| it.name).collect();
+    let mut analyses = Vec::new();
+    if !mordant_config.unused_pub_off() {
+        analyses.push(report::Analysis {
+            name: "`unused_pub`",
+            lints: &[unused_pub::LINT],
+            merges_crates: false,
+            records: unused_pub::judge(&facts, &units, &judged),
+        });
+    }
+    if !world_lints.is_empty() {
+        left_out.extend(meta.partly_built(&units));
+        let judged = meta.unaffected_by(&left_out);
+        left_out.extend(meta.build_dependencies());
+        let seen = meta.unaffected_by(&left_out);
+        let is_closed = |it: &&Package| {
+            seen.contains(it.id.as_str())
+                && (world.closed_workspace || it.publish.as_ref().is_some_and(Vec::is_empty))
+        };
+        let closed = meta.packages.iter().filter(is_closed);
+        let closed = closed.map(|it| it.id.as_str()).collect();
+        analyses.push(report::Analysis {
+            name: "the workspace lints",
+            lints: &world_lints,
+            merges_crates: true,
+            records: world::judge(
+                &meta.workspace_root,
+                &facts,
+                &units,
+                &judged,
+                &closed,
+                world,
+                disabled,
+            ),
+        });
+    }
+    let (mut errors, mut over_baseline_lines) = (false, Vec::new());
+    for analysis in analyses {
+        let (root, baseline) = (&meta.workspace_root, baseline.as_deref());
+        let (failed, over) =
+            report::report(root, &facts, &units, analysis, &output, styled, baseline);
+        errors |= failed;
+        over_baseline_lines.extend(over);
+    }
     match over_baseline::read_counts(&facts, &units, &build_scripts) {
         Ok(lines) => over_baseline_lines.extend(lines),
         Err(missing) => {
@@ -399,10 +491,18 @@ fn print_finished(output: &Output, finished: Option<Json>) {
 /// Parses the configuration table for the mordant linting tool.
 fn mordant_config_table(config: &str) -> MordantTable {
     let mut table: toml::Table = toml::from_str(config).unwrap_or_default();
-    table
-        .remove("mordant")
-        .and_then(|value| value.try_into().ok())
-        .unwrap_or_default()
+    let Some(toml::Value::Table(mut table)) = table.remove("mordant") else {
+        return MordantTable::default();
+    };
+    let mut parsed: MordantTable = table.clone().try_into().unwrap_or_default();
+    for lint in &mut parsed.disabled {
+        *lint = baseline_file::current_name(lint).to_string();
+    }
+    table.retain(|key, _| mordant_world::Config::has_key(key));
+    MordantTable {
+        world: table.try_into().unwrap_or_default(),
+        ..parsed
+    }
 }
 
 /// Whether findings are printed in colour: as `--color` says, or as cargo's
@@ -461,7 +561,7 @@ impl Output {
 /// workspace member other than a build script. One arrives for every unit the
 /// run builds, a fresh one included. [`build_script_of`] reads a build
 /// script's message.
-fn unit_of(message: &Json, members: &[String]) -> Option<unused_pub::RunUnit> {
+fn unit_of(message: &Json, members: &[String]) -> Option<report::RunUnit> {
     if message["reason"] != "compiler-artifact" {
         return None;
     }
@@ -471,7 +571,7 @@ fn unit_of(message: &Json, members: &[String]) -> Option<unused_pub::RunUnit> {
     if !members.iter().any(|m| m == package_id) || kinds.iter().any(|k| k == "custom-build") {
         return None;
     }
-    Some(unused_pub::RunUnit {
+    Some(report::RunUnit {
         unit: records::Unit {
             src: PathBuf::from(target["src_path"].as_str()?),
             test: message["profile"]["test"].as_bool()?,

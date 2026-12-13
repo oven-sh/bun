@@ -228,6 +228,12 @@ impl<'a> std::ops::Index<Id> for Tree<'a> {
 /// The properties of a node: tokens that are a comment, a tag or an anchor.
 type Props = smallvec::SmallVec<[SourceToken; 4]>;
 
+#[derive(Copy, Clone)]
+enum FlowCollection {
+    Mapping,
+    Sequence,
+}
+
 struct Context<'c, 'a> {
     text: &'a [u8],
     tokens: &'c [SourceToken],
@@ -692,12 +698,15 @@ impl<'a> Context<'_, 'a> {
     /// the index in `self.pending` where its items start.
     fn finish_flow_collection(
         &mut self,
-        kind: Kind,
-        end_kind: TokenKind,
+        collection: FlowCollection,
         start: SourceToken,
         children: usize,
         props: &[SourceToken],
     ) -> Result<Id> {
+        let (kind, end_kind) = match collection {
+            FlowCollection::Mapping => (Kind::FlowMapping, TokenKind::MappingEnd),
+            FlowCollection::Sequence => (Kind::FlowSequence, TokenKind::SequenceEnd),
+        };
         self.take_comments();
         while self.take(TokenKind::CollectEntry).is_some() {
             self.take_comments();
@@ -716,13 +725,7 @@ impl<'a> Context<'_, 'a> {
             let child = self.transform_pair(property, Kind::FlowMappingItem, Props::new())?;
             self.pending.push(child);
         }
-        self.finish_flow_collection(
-            Kind::FlowMapping,
-            TokenKind::MappingEnd,
-            start,
-            children,
-            props,
-        )
+        self.finish_flow_collection(FlowCollection::Mapping, start, children, props)
     }
 
     fn transform_flow_seq(&mut self, sequence: &E::Array, props: &[SourceToken]) -> Result<Id> {
@@ -750,13 +753,7 @@ impl<'a> Context<'_, 'a> {
             };
             self.pending.push(child);
         }
-        self.finish_flow_collection(
-            Kind::FlowSequence,
-            TokenKind::SequenceEnd,
-            start,
-            children,
-            props,
-        )
+        self.finish_flow_collection(FlowCollection::Sequence, start, children, props)
     }
 
     /// Creates a node of `kind` that spans `self.pending[children..]` and takes them as its children.

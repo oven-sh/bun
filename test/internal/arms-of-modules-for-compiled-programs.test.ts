@@ -69,6 +69,7 @@ const witnessed: Record<string, [line: string, witness: string][]> = {
     ],
   ],
   "ahead-of-time/internal/streams/end-of-stream.ts": [
+    ["if (IS_COMPILED_AHEAD_OF_TIME && USES_THREADS) {", "../js/bun/threads/nodejs.test.ts"],
     ["IS_COMPILED_AHEAD_OF_TIME &&", arm("plain-streams-and-their-sides.cjs")],
     ["IS_COMPILED_AHEAD_OF_TIME && sides !== Sides.Unknown", arm("plain-streams-and-their-sides.cjs")],
     [

@@ -12,7 +12,8 @@ export async function analyze(program: Program, ...flags: string[]) {
   const files = typeof program === "string" ? { "main.mjs": program } : program;
   using dir = tempDir("what-threads-share", files);
   const spawn = (...cmd: string[]) => slot(() => spawned(cmd, String(dir), bunEnv));
-  const compile = (...more: string[]) => spawn(bunExe(), "compile", "main.mjs", ...flags, ...more);
+  const entry = "main.mjs" in files ? "main.mjs" : "main.cjs";
+  const compile = (...more: string[]) => spawn(bunExe(), "compile", entry, ...flags, ...more);
   const build = await compile("--explain=sharing", "--outfile=main.exe");
   expect(build).toMatchObject({ exitCode: 0 });
   const report = build.stdout + build.stderr;

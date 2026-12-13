@@ -991,8 +991,9 @@ pub(crate) mod js_bundler {
                     function,
                     config,
                     onstart_promise_array,
-                    iter.i == iter.len,
-                    false,
+                    PluginHost::Build {
+                        is_last_plugin: iter.i == iter.len,
+                    },
                 )?;
                 if plugin_result.as_promise().is_some() {
                     return Ok(Some(plugin_result));
@@ -2385,6 +2386,12 @@ pub(crate) mod js_bundler {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum PluginHost {
+        Build { is_last_plugin: bool },
+        Bake,
+    }
+
     /// JSC-aware methods on the C++ `JSBundlerPlugin` opaque. The opaque type
     /// itself is owned by `bun_bundler` (lower tier, no JSC dep), so these are
     /// added as an extension trait rather than an inherent `impl`.
@@ -2407,8 +2414,7 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue>;
         /// Thin FFI forward; the host-call wrapper / exception check is the
         /// caller's responsibility (`jsc::host_fn::from_js_host_call`).
@@ -2475,11 +2481,14 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue> {
             jsc::mark_binding();
             let _tracer = bun_core::perf::trace("JSBundler.addPlugin");
+            let (is_last, is_bake) = match host {
+                PluginHost::Build { is_last_plugin } => (is_last_plugin, false),
+                PluginHost::Bake => (false, true),
+            };
             jsc::from_js_host_call(self.global_object(), || {
                 JSBundlerPlugin__runSetupFunction(
                     self,

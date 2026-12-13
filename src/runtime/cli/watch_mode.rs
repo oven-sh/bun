@@ -946,7 +946,15 @@ impl Supervisor {
             while let Ok(Some(entry)) = entries.next() {
                 let name = entry.name.slice_u8();
                 let path = Path::from_parts(&[&directory, name]);
-                if entry.kind != bun_sys::EntryKind::Directory {
+                let kind = match entry.kind() {
+                    // Some file systems (FUSE, NFS) list no kinds.
+                    unknown @ bun_sys::EntryKind::Unknown => bun_sys::lstat(&path)
+                        .map_or(unknown, |it| {
+                            bun_sys::kind_from_mode(it.st_mode as bun_sys::Mode)
+                        }),
+                    kind => kind,
+                };
+                if kind != bun_sys::EntryKind::Directory {
                     if !NAMES_CHANGED_FILES {
                         self.watch_file(&path);
                         let stamp = Stamp::of(&path);

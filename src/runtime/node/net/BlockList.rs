@@ -7,9 +7,9 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
 use bun_ptr::RefPtr;
 use bun_threading::Guarded;
+use bun_uws::AddressFamily;
 
 use crate::node::util::validators;
-use crate::socket::socket_address::AF;
 use crate::socket::socket_address::{SocketAddress, inet, sockaddr};
 
 fn validate_string(global: &JSGlobalObject, value: JSValue, name: &str) -> JsResult<()> {
@@ -61,17 +61,17 @@ fn validate_primitive_string(global: &JSGlobalObject, value: JSValue, name: &str
     Err(validators::invalid_arg_type(global, name, expected, value))
 }
 
-fn family_to_js(global: &JSGlobalObject, family: AF) -> JSValue {
+fn family_to_js(global: &JSGlobalObject, family: AddressFamily) -> JSValue {
     match family {
-        AF::INET6 => global.common_strings().ipv6_lower(),
-        AF::INET => global.common_strings().ipv4_lower(),
+        AddressFamily::Ipv6 => global.common_strings().ipv6_lower(),
+        AddressFamily::Ipv4 => global.common_strings().ipv4_lower(),
     }
 }
 
 struct Cidr {
     address: BunString,
     prefix: i64,
-    family: AF,
+    family: AddressFamily,
 }
 
 impl Cidr {
@@ -94,9 +94,9 @@ impl Cidr {
             address: BunString::clone_utf8(address),
             prefix,
             family: if strings::contains_char(address, b':') {
-                AF::INET6
+                AddressFamily::Ipv6
             } else {
-                AF::INET
+                AddressFamily::Ipv4
             },
         })
     }
@@ -115,8 +115,8 @@ fn length_of_run(text: &[u8], most: usize, allowed: fn(&u8) -> bool) -> Option<u
 }
 
 /// `\d{1,3}(?:\.\d{1,3}){3}` or `[0-9a-f:.]{1,45}`, and what follows.
-fn split_address(text: &[u8], family: AF) -> Option<(&[u8], &[u8])> {
-    if family == AF::INET6 {
+fn split_address(text: &[u8], family: AddressFamily) -> Option<(&[u8], &[u8])> {
+    if family == AddressFamily::Ipv6 {
         let allowed = |byte: &u8| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.');
         return Some(text.split_at(length_of_run(text, 45, allowed)?));
     }
@@ -136,16 +136,16 @@ enum WrittenRule<'a> {
 
 impl<'a> WrittenRule<'a> {
     /// The regular expressions of `fromJSON()` in lib/internal/blocklist.js, which match anywhere in the text.
-    fn find(text: &'a [u8], family: AF) -> Option<Self> {
+    fn find(text: &'a [u8], family: AddressFamily) -> Option<Self> {
         let (name, prefix_digits): (&[u8], usize) = match family {
-            AF::INET6 => (b": IPv6 ", 3),
-            AF::INET => (b": IPv4 ", 2),
+            AddressFamily::Ipv6 => (b": IPv6 ", 3),
+            AddressFamily::Ipv4 => (b": IPv4 ", 2),
         };
         let behind = |label: &'static [u8]| {
             (0..text.len()).filter_map(move |start| {
                 let (head, rest) = text[start..].split_at_checked(label.len() + name.len())?;
                 let (first, second) = head.split_at(label.len());
-                let matches = if family == AF::INET6 {
+                let matches = if family == AddressFamily::Ipv6 {
                     first.eq_ignore_ascii_case(label) && second.eq_ignore_ascii_case(name)
                 } else {
                     first == label && second == name
@@ -324,8 +324,8 @@ impl BlockList {
         for text in &texts {
             let find = |family| Some((WrittenRule::find(text, family)?, family));
             let names_ipv6 = || strings::contains(text, b"IPv6");
-            let Some((rule, family)) =
-                find(AF::INET).or_else(|| find(names_ipv6().then_some(AF::INET6)?))
+            let Some((rule, family)) = find(AddressFamily::Ipv4)
+                .or_else(|| find(names_ipv6().then_some(AddressFamily::Ipv6)?))
             else {
                 continue;
             };

@@ -589,7 +589,7 @@ fn append_texts<'s>(
                 return_last_value(&mut file, function);
             }
         }
-        if !file.is_js {
+        if !file.is_js() {
             let (pos, end) = (file[function].pos, file[function].end);
             let ty = file.ty(TypeNodeKind::Keyword(Keyword::Any), pos, end);
             let kind = ExprKind::As { expr: function, ty };

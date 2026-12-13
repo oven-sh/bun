@@ -9,6 +9,7 @@ use bun_sema::program::FileId;
 use bun_sema::util::SharedSort;
 
 use super::ScopeSlot;
+use super::walk::Wrapper;
 use crate::ir::generated::FunctionFlags;
 use crate::ir::{FunctionKey, VariableKey};
 use crate::lower::captures::Capture;
@@ -225,8 +226,7 @@ pub(crate) struct ScopeAnalysis {
     pub(super) field_initializers: Vec<(MemberId, FunctionKey)>,
     pub(super) initialized_holders: Vec<(FunctionKey, SymbolId)>,
     pub(super) registries: Vec<(ScopeId, BindingRef)>,
-    pub(super) has_wrapper_parameters: bool,
-    pub(super) wrapper_slots: WrapperSlots,
+    pub(super) wrapper: Wrapper,
 }
 
 #[optimize(speed)]
@@ -408,12 +408,12 @@ impl ScopeAnalysis {
 
     #[inline]
     pub(in crate::lower) fn has_wrapper_parameters(&self) -> bool {
-        self.has_wrapper_parameters
+        self.wrapper.has_parameters()
     }
 
     #[inline]
     pub(in crate::lower) fn wrapper_slots(&self) -> WrapperSlots {
-        self.wrapper_slots
+        self.wrapper.slots()
     }
 
     pub(in crate::lower) fn arguments_object(&self, unit: CodeUnit) -> ArgumentsObject {

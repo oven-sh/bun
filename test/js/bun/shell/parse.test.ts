@@ -1,5 +1,5 @@
 import { shellInternals } from "bun:internal-for-testing";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { createTestBuilder, redirect } from "./util";
 const { parse } = shellInternals;
 const TestBuilder = createTestBuilder(import.meta.path);
@@ -1095,5 +1095,28 @@ describe("parse shell invalid input", () => {
     expect(stdout).toBe("error: Nesting depth exceeded\n");
     expect(stderr).toBe("");
     expect(exitCode).toBe(0);
+  });
+
+  test("printing a long chain of && throws a RangeError", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const { parse } = require("bun:internal-for-testing").shellInternals;
+        try {
+          parse\`\${{ raw: Buffer.alloc(${isDebug || isASAN ? 200_000 : 1_000_000} * 5, "a && ").toString() + "a" }}\`;
+          console.log("printed");
+        } catch (e) {
+          console.log(e.name);
+        }
+        `,
+      ],
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError\n", stderr: "", exitCode: 0 });
   });
 });

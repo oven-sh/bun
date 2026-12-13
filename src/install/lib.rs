@@ -240,7 +240,9 @@ pub mod windows_shim {
     #[cfg(windows)]
     pub use crate::_bun_shim_impl as bun_shim_impl;
     #[cfg(windows)]
-    pub(crate) use bin_linking_shim::{BinLinkingShim, Shebang, embedded_executable_data};
+    pub(crate) use bin_linking_shim::{
+        BinLinkingShim, BinPathKind, Shebang, embedded_executable_data,
+    };
 }
 
 #[path = "resolvers/folder_resolver.rs"]

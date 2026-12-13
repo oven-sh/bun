@@ -10,6 +10,31 @@ use bun_core::strings::CodeUnits;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_paths::PathChar;
 
+/// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Style {
+    Posix,
+    Windows,
+}
+
+impl Style {
+    pub const HOST: Style = if cfg!(windows) {
+        Style::Windows
+    } else {
+        Style::Posix
+    };
+
+    /// The style of the absolute path `path`. It's detected from the path itself, like `getPathImpl` in
+    /// `@eslint/config-array`, not from the host platform. That way Windows paths can be tested on every platform.
+    pub fn of(path: &[u8]) -> Style {
+        match path {
+            [b'/', b'/', ..] => Style::Windows,
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => Style::Windows,
+            _ => Style::Posix,
+        }
+    }
+}
+
 /// Evaluates `$body` with `$units` bound to the `&[u8]` or `&[u16]` in `$text`.
 macro_rules! match_code_units {
     ($text:expr, |$units:ident| $body:expr) => {

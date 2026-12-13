@@ -472,3 +472,29 @@ describe.concurrent("above 50 problems", () => {
     expect(stdout).toContain("\n  and 19 more problems of 19 other kinds\n");
   });
 });
+
+// A long report is printed in parts, and `-o` writes it in one piece.
+test.concurrent.each(["unix", "stylish", "json", "json-with-metadata", "pretty", "agent"])(
+  "a report of several megabytes is the same on stdout as in a file: %s",
+  async format => {
+    const text = Buffer.alloc(10 * 40, "debugger;\n").toString();
+    const files: Files = { "eslint.config.js": `export default [{ rules: { "no-debugger": "error" } }];` };
+    for (let i = 0; i < 600; i++) files[`${i}.js`] = text;
+    using dir = tempDir("bun-lint-long-report", files);
+    const run = async (...more: string[]) => {
+      await using proc = spawn({
+        cmd: [bunExe(), "lint", "--all", "-f", format, ...more],
+        env,
+        cwd: String(dir),
+        stdout: "pipe",
+        stderr: "ignore",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      return { stdout, exitCode };
+    };
+    const [printed, written] = await Promise.all([run(), run("-o", "report.txt")]);
+    expect(printed.stdout.length).toBeGreaterThan(1 << 20);
+    expect(printed.stdout === (await Bun.file(`${dir}/report.txt`).text()) + "\n").toBe(true);
+    expect([printed.exitCode, written.exitCode]).toEqual([1, 1]);
+  },
+);

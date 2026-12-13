@@ -144,11 +144,47 @@ impl Level {
 }
 
 #[derive(Copy, Clone, Default)]
+enum Within {
+    #[default]
+    Other,
+    ExpressionWithoutIn,
+    /// With where the `new` starts.
+    CalleeOfNew(usize),
+    /// The tag of a template in such a callee.
+    TagInNew(usize),
+}
+
+#[derive(Copy, Clone, Default)]
 struct Around {
-    forbids_call: bool,
-    start_of_new: Option<usize>,
-    forbids_in: bool,
+    within: Within,
     has_parent_outside_chain: bool,
+}
+
+impl Around {
+    fn forbidding_in(forbids_in: bool) -> Around {
+        Around {
+            within: match forbids_in {
+                true => Within::ExpressionWithoutIn,
+                false => Within::Other,
+            },
+            has_parent_outside_chain: false,
+        }
+    }
+
+    fn forbids_in(self) -> bool {
+        matches!(self.within, Within::ExpressionWithoutIn)
+    }
+
+    fn forbids_call(self) -> bool {
+        matches!(self.within, Within::CalleeOfNew(_))
+    }
+
+    fn start_of_new(self) -> Option<usize> {
+        match self.within {
+            Within::CalleeOfNew(start) | Within::TagInNew(start) => Some(start),
+            Within::Other | Within::ExpressionWithoutIn => None,
+        }
+    }
 }
 
 fn level_and_text_of(op: BinOp) -> (Level, &'static [u8]) {
@@ -652,10 +688,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.parameters(function);
         self.text.extend_from_slice(b" => ");
         self.start_of_arrow_body = self.text.len();
-        let around = Around {
-            forbids_in,
-            ..Around::default()
-        };
+        let around = Around::forbidding_in(forbids_in);
         self.expression(body, Level::Comma, around);
     }
 
@@ -693,15 +726,15 @@ impl Printer<'_, '_, '_, '_, '_> {
     fn begin_link(&mut self, chain: Chain, around: &mut Around) -> bool {
         let wraps = is_link_in_brackets(
             chain,
-            around.has_parent_outside_chain || around.forbids_call,
+            around.has_parent_outside_chain || around.forbids_call(),
         );
         if wraps {
             self.text.push(b'(');
-            around.forbids_call = false;
-            around.start_of_new = None;
+        }
+        if wraps || around.forbids_in() {
+            around.within = Within::Other;
         }
         around.has_parent_outside_chain = chain == Chain::No;
-        around.forbids_in = false;
         wraps
     }
 
@@ -804,7 +837,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn call(&mut self, site: Call, mut around: Around, level: Level) -> (usize, bool) {
-        let mut wraps = level >= Level::New || around.forbids_call;
+        let mut wraps = level >= Level::New || around.forbids_call();
         wraps |= is_link_in_brackets(site.chain, around.has_parent_outside_chain);
         if wraps {
             self.text.push(b'(');
@@ -936,7 +969,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     ExprKind::Object(_)
                 );
             let wraps =
-                level >= own || (op == BinOp::In && around.forbids_in) || begins_with_literal;
+                level >= own || (op == BinOp::In && around.forbids_in()) || begins_with_literal;
             if wraps {
                 self.text.push(b'(');
             }
@@ -986,10 +1019,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     left_level = Level::Call;
                 }
             }
-            let beside = Around {
-                forbids_in: around.forbids_in || wraps,
-                ..Around::default()
-            };
+            let beside = Around::forbidding_in(around.forbids_in() || wraps);
             open.push(OpenOperator {
                 expression,
                 op,
@@ -1173,7 +1203,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 obj, name, chain, ..
             } => {
                 let wraps = self.begin_link(chain, &mut around);
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
                 let shown = self.file.name_shown_at(expression, name);
                 let name = &*shown;
@@ -1200,7 +1230,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             ExprKind::Index { obj, index, chain } => {
                 let wraps = self.begin_link(chain, &mut around);
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 self.expression(obj, Level::Postfix, around);
                 let name = match self.constant_of(self.file.skip_type_syntax(index)) {
                     Some(Constant::String(text)) => Some(self.file.queries.atom_bytes(text)),
@@ -1222,7 +1252,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             }
             ExprKind::Call(site) => self.call(hir[site], around, level),
             ExprKind::New(site) if is_created_below(hir, expression) => {
-                let wraps = level >= Level::New || around.forbids_call;
+                let wraps = level >= Level::New || around.forbids_call();
                 if wraps {
                     self.text.push(b'(');
                 }
@@ -1240,15 +1270,13 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 self.space_before_name();
                 let start = around
-                    .start_of_new
+                    .start_of_new()
                     .filter(|_| !wraps)
                     .unwrap_or(self.text.len());
                 self.word_before_operand(b"new");
                 let callee = Around {
-                    forbids_call: true,
-                    start_of_new: Some(start),
+                    within: Within::CalleeOfNew(start),
                     has_parent_outside_chain: self.prints_functions(),
-                    ..Around::default()
                 };
                 self.expression(site.callee, Level::New, callee);
                 if !site.args.is_empty() || level >= Level::Postfix {
@@ -1269,10 +1297,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     self.text.push(b'(');
                 }
                 let start = self.text.len();
-                let beside = Around {
-                    forbids_in: around.forbids_in || wraps,
-                    ..Around::default()
-                };
+                let beside = Around::forbidding_in(around.forbids_in() || wraps);
                 self.expression(target, Level::Assign, beside);
                 self.print(b" ");
                 if let Some(op) = op {
@@ -1303,10 +1328,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     self.text.push(b'(');
                 }
                 let start = self.text.len();
-                let beside = Around {
-                    forbids_in: around.forbids_in && !wraps,
-                    ..Around::default()
-                };
+                let beside = Around::forbidding_in(around.forbids_in() && !wraps);
                 let test = match self.prints_functions() {
                     true => self.simplify_test(test),
                     false => test,
@@ -1360,11 +1382,12 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .iter()
                     .all(|part| self.file.queries.atom_bytes(part.raw).is_ascii()) =>
             {
-                let start = around.start_of_new.unwrap_or(self.text.len());
+                let start = around.start_of_new().unwrap_or(self.text.len());
                 let tag = Around {
-                    start_of_new: around.start_of_new,
+                    within: around
+                        .start_of_new()
+                        .map_or(Within::Other, Within::TagInNew),
                     has_parent_outside_chain: self.prints_functions(),
-                    ..Around::default()
                 };
                 self.expression(hir[site].callee, Level::Postfix, tag);
                 self.text.push(b'`');
@@ -1397,10 +1420,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     .extend_from_slice(if star { b"yield*" } else { b"yield" });
                 if let Some(value) = value.some() {
                     self.print(b" ");
-                    let beside = Around {
-                        forbids_in: around.forbids_in && !wraps,
-                        ..Around::default()
-                    };
+                    let beside = Around::forbidding_in(around.forbids_in() && !wraps);
                     self.expression(value, Level::Yield, beside);
                 }
                 (start, wraps)
@@ -1415,7 +1435,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 }
                 let start = self.text.len();
                 match hir[function].body {
-                    FnBody::Expr(body) => self.arrow(function, body, around.forbids_in && !wraps),
+                    FnBody::Expr(body) => self.arrow(function, body, around.forbids_in() && !wraps),
                     FnBody::Block(statements) if statements.is_empty() => {
                         self.function_without_statements(function)
                     }

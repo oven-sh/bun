@@ -2866,7 +2866,8 @@ pub mod bv2_impl {
 
             // Bake forbids tree-shaking since every export must always exist in
             // case a future module starts depending on it.
-            let tree_shaking = this.transpiler.options.tree_shaking_override != Some(false)
+            let tree_shaking = this.transpiler.options.tree_shaking_override
+                != options::TreeShaking::Never
                 && this.transpiler.options.output_format != options::Format::InternalBakeDev;
             this.transpiler.options.tree_shaking = tree_shaking;
             this.transpiler.resolver.opts.tree_shaking = tree_shaking;
@@ -7671,10 +7672,8 @@ pub mod bv2_impl {
             module_info: Option<Box<crate::analyze_transpiled_module::ModuleInfo>>,
         },
         Css {
-            result: crate::Result<Box<[u8]>>,
+            result: crate::Result<crate::linker_context::find_duplicate_css_rules::PrintedCss>,
             source_index: IndexInt,
-            source_map: Option<bun_sourcemap::Chunk>,
-            removable: Option<Box<crate::linker_context::find_duplicate_css_rules::RemovableRules>>,
         },
         Html {
             source_index: IndexInt,
@@ -7699,7 +7698,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Err(_) => b"",
                 },
                 CompileResult::Css { result, .. } => match result {
-                    Ok(v) => v,
+                    Ok(css) => &css.code,
                     Err(_) => b"",
                 },
                 CompileResult::Html { code, .. } => code,
@@ -7712,7 +7711,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Result(r) => r.code,
                     bun_js_printer::PrintResult::Err(_) => Box::default(),
                 },
-                CompileResult::Css { result, .. } => result.unwrap_or_default(),
+                CompileResult::Css { result, .. } => result.map(|css| css.code).unwrap_or_default(),
                 CompileResult::Html { code, .. } => code,
             }
         }
@@ -7723,7 +7722,7 @@ pub mod bv2_impl {
                     bun_js_printer::PrintResult::Result(r) => r.source_map.as_ref(),
                     bun_js_printer::PrintResult::Err(_) => None,
                 },
-                CompileResult::Css { source_map, .. } => source_map.as_ref(),
+                CompileResult::Css { result, .. } => result.as_ref().ok()?.source_map.as_ref(),
                 CompileResult::Html { .. } => None,
             }
         }

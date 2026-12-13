@@ -43,13 +43,18 @@ pub(in crate::lower) enum ClassTransform {
     Legacy,
 }
 
-#[derive(Default)]
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum PrintedConstructor {
+    Absent,
+    Written(FnId),
+    Made,
+}
+
 pub(in crate::lower) struct PrintedForEachObject {
-    pub(in crate::lower) written_constructor: Option<FnId>,
-    pub(in crate::lower) makes_constructor: bool,
+    pub(in crate::lower) constructor: PrintedConstructor,
     pub(in crate::lower) stands_at_statement: bool,
     pub(in crate::lower) fields_given_a_value: SmallVec<[MemberId; 2]>,
-    pub(in crate::lower) assigns_fields: bool,
+    pub(in crate::lower) field_semantics: FieldSemantics,
 }
 
 pub(in crate::lower) struct KeyThatHoldsDecorators {

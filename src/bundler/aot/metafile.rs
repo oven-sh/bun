@@ -116,9 +116,11 @@ fn write_input(json: &mut Vec<u8>, modules: &ModuleList, input: &ModuleInput) {
 }
 
 fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport) {
-    let path = match &import.target {
-        ImportTarget::Input(input) => &modules.inputs[*input as usize].path,
-        ImportTarget::External(path) => path,
+    let (path, loader) = match &import.target {
+        ImportTarget::Input(input, loader) => {
+            (&modules.inputs[*input as usize].path, Some(*loader))
+        }
+        ImportTarget::External(path) => (path, None),
     };
     json.extend_from_slice(b"\n        {\n          \"path\": ");
     write_string(json, path);
@@ -132,11 +134,7 @@ fn write_import(json: &mut Vec<u8>, modules: &ModuleList, import: &ModuleImport)
     if matches!(import.target, ImportTarget::External(_)) {
         json.extend_from_slice(b",\n          \"external\": true");
     }
-    let _ = crate::linker_context::metafile_builder::write_with(
-        json,
-        &import.attributes,
-        import.loader,
-    );
+    let _ = crate::linker_context::metafile_builder::write_with(json, &import.attributes, loader);
     json.extend_from_slice(b"\n        }");
 }
 
@@ -199,16 +197,16 @@ pub(super) fn list_inputs_of_pages(
                 .is_valid()
                 .then(|| record.source_index.get()),
         };
-        let loader = file.map(|file| loaders[file as usize]);
         Some(ModuleImport {
             target: match file {
-                Some(file) => ImportTarget::Input(*places.get(&input_of(file))?),
+                Some(file) => {
+                    ImportTarget::Input(*places.get(&input_of(file))?, loaders[file as usize])
+                }
                 None => ImportTarget::External(record.path.text.to_vec()),
             },
             kind: record.kind,
             original: record.original_path.to_vec(),
             attributes: crate::bundle_v2::api::JSBundler::with_of(record.attributes),
-            loader,
         })
     };
     let described = files.iter().map(|&(file, code_byte_count)| {
@@ -270,7 +268,7 @@ pub(super) fn add_inputs_of_pages(modules: &mut ModuleList, pages: Vec<ModuleInp
         let input = &mut inputs[place as usize];
         input.code_byte_count += page.code_byte_count;
         for mut import in page.imports {
-            if let ImportTarget::Input(target) = &mut import.target {
+            if let ImportTarget::Input(target, _) = &mut import.target {
                 *target = places[*target as usize];
             }
             if !input.imports.contains(&import) {
@@ -364,11 +362,10 @@ mod tests {
 
     fn import_of(place: u32, kind: ImportKind) -> ModuleImport {
         ModuleImport {
-            target: ImportTarget::Input(place),
+            target: ImportTarget::Input(place, Loader::Js),
             kind,
             original: Vec::new(),
             attributes: Vec::new(),
-            loader: None,
         }
     }
 
@@ -422,18 +419,16 @@ mod tests {
     fn members_of_an_import() {
         let imports = vec![
             ModuleImport {
-                target: ImportTarget::Input(1),
+                target: ImportTarget::Input(1, Loader::Json),
                 kind: ImportKind::Stmt,
                 original: b"./\"b\".json".to_vec(),
                 attributes: Vec::new(),
-                loader: Some(Loader::Json),
             },
             ModuleImport {
                 target: ImportTarget::External(b"fs".to_vec()),
                 kind: ImportKind::Require,
                 original: b"fs".to_vec(),
                 attributes: Vec::new(),
-                loader: None,
             },
         ];
         let modules = ModuleList {

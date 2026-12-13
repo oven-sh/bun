@@ -18,8 +18,14 @@ pub(crate) struct PrintedRule {
     pub(crate) hash: u64,
 }
 
+pub struct PrintedCss {
+    pub(crate) code: Box<[u8]>,
+    pub(crate) source_map: Option<bun_sourcemap::Chunk>,
+    pub(crate) removable: Option<Box<RemovableRules>>,
+}
+
 /// Goes with code that is not final yet: it has duplicate rules, no line limit and no source map.
-pub struct RemovableRules {
+pub(crate) struct RemovableRules {
     pub(crate) rules: Vec<PrintedRule>,
     pub(crate) mappings: Vec<Mapping>,
 }
@@ -29,8 +35,12 @@ fn find_duplicates(order: &[CssImportOrder], results: &mut [CompileResult]) {
     let mut unconditional: HashMap<u64, &[u8]> = HashMap::default();
     for (entry, result) in order.iter().zip(results).rev() {
         let CompileResult::Css {
-            result: Ok(code),
-            removable: Some(removable),
+            result:
+                Ok(PrintedCss {
+                    code,
+                    removable: Some(removable),
+                    ..
+                }),
             ..
         } = result
         else {
@@ -97,10 +107,13 @@ pub(crate) fn remove_duplicate_css_rules(
 
     for (i, result) in chunk.compile_results_for_chunk.iter_mut().enumerate() {
         let CompileResult::Css {
-            result: Ok(code),
+            result:
+                Ok(PrintedCss {
+                    code,
+                    source_map,
+                    removable,
+                }),
             source_index,
-            source_map,
-            removable,
         } = result
         else {
             continue;

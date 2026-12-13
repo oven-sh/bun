@@ -1053,7 +1053,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             class,
             name_scope_loc,
             default_name_ref,
-            form == Form::Expression,
+            form,
             name_from_context,
         );
         let inner_class_name_ref = lowering.as_ref().and_then(|it| it.inner_class_name_ref);

@@ -7,7 +7,7 @@ use bun_ast::ImportRecord;
 use bun_ast::trivia::LegalComments;
 use bun_core::strings;
 
-use crate::comments::LegalComment;
+use crate::comments::{CommentPosition, LegalComment};
 use crate::css_parser as css;
 use crate::values as css_values;
 
@@ -412,7 +412,7 @@ impl<'a> Printer<'a> {
         comments: &'a [LegalComment<'a>],
     ) -> PrintResult<()> {
         self.unprinted_legal_comments = comments;
-        self.print_legal_comments(|comment| comment.is_leading)
+        self.print_legal_comments(|comment| comment.position == CommentPosition::Leading)
     }
 
     pub(crate) fn print_legal_comments_before(&mut self, rule: Location) -> PrintResult<()> {

@@ -34,11 +34,7 @@ impl Writer<'_, '_> {
     }
 
     /// The program was checked against the type of the key, so the value must not add errors.
-    fn cast(&mut self, at: ExprId, kind: ExprKind, ty: TypeNodeKind) -> ExprKind {
-        if self.file.is_js {
-            return kind;
-        }
-        let expr = self.expression(at, kind);
+    fn cast(&mut self, at: ExprId, expr: ExprId, ty: TypeNodeKind) -> ExprKind {
         let ty = self.file.ty(ty, self.file[at].pos, self.file[at].end);
         ExprKind::As { expr, ty }
     }
@@ -113,7 +109,10 @@ impl Writer<'_, '_> {
         } else if root == known::this {
             kind = ExprKind::This;
         }
-        kind = self.cast(key, kind, TypeNodeKind::Keyword(Keyword::Any));
+        if !self.file.is_js {
+            let value = self.expression(key, kind);
+            kind = self.cast(key, value, TypeNodeKind::Keyword(Keyword::Any));
+        }
         for &member in members {
             let object = self.expression(key, kind);
             kind = self.file.dot((object, Chain::No), (member, pos), end);
@@ -129,7 +128,8 @@ impl Writer<'_, '_> {
                 has_type_arguments: false,
                 expr: self.expression(key, written),
             };
-            kind = self.cast(key, kind, type_of_key);
+            let value = self.expression(key, kind);
+            kind = self.cast(key, value, type_of_key);
         }
 
         // A tag that is a lowercase name would be a string.

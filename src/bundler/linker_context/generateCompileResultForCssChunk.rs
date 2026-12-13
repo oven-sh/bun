@@ -11,7 +11,7 @@ use crate::bun_css::css_parser::{BundlerCssRule, BundlerCssRuleList};
 use crate::bun_css::css_rules::{PreviousRule, import, layer};
 use crate::bun_css::{BundlerStyleSheet, ImportInfo, PrintErr, Printer, PrinterOptions, Targets};
 
-use super::find_duplicate_css_rules::{PrintedRule, RemovableRules};
+use super::find_duplicate_css_rules::{PrintedCss, PrintedRule, RemovableRules};
 use crate::bun_fs::Path;
 use crate::chunk::{CssImportOrder, CssImportOrderKind, ImportConditionsRef};
 use crate::linker_context_mod::LinkerContext;
@@ -39,8 +39,6 @@ pub(crate) fn generate_compile_result_for_css_chunk(
     let print_error = |source_index| CompileResult::Css {
         result: Err(crate::Error::PrintError),
         source_index,
-        source_map: None,
-        removable: None,
     };
 
     let shared = shared_anonymous_conditions(order, imports_in_chunk_index);
@@ -162,13 +160,15 @@ pub(crate) fn generate_compile_result_for_css_chunk(
         Box::new(RemovableRules { rules, mappings })
     });
     CompileResult::Css {
-        removable,
-        source_map: css_source_map_chunk(
-            &output,
-            &mappings,
-            c.input_source_map(source_index.get()),
-        ),
-        result: Ok(output),
+        result: Ok(PrintedCss {
+            removable,
+            source_map: css_source_map_chunk(
+                &output,
+                &mappings,
+                c.input_source_map(source_index.get()),
+            ),
+            code: output,
+        }),
         source_index: source_index.get(),
     }
 }

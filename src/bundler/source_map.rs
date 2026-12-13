@@ -239,7 +239,7 @@ pub(crate) fn escape_contents(
                 let end = strings::index_of_char_usize(text, b'\n').unwrap_or(text.len());
                 let (line, rest) = text.split_at(end);
                 write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
-                    line, out, b'"', false, true,
+                    line, out, b'"', /* ascii_only */ false, /* json */ true,
                 )?;
                 text = rest;
                 continue;
@@ -323,6 +323,12 @@ impl SidecarLink {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum CommentSyntax {
+    Js,
+    Css,
+}
+
 /// Appends the comments that lead from an output file to `source_map`. Returns the contents of the
 /// `.map` file, if there is one.
 pub(crate) fn link_source_map(
@@ -331,7 +337,7 @@ pub(crate) fn link_source_map(
     option: SourceMapOption,
     link: &SidecarLink,
     debug_id: Option<u64>,
-    is_css: bool,
+    syntax: CommentSyntax,
 ) -> Option<Box<[u8]>> {
     // This comment must go before the sourceMappingURL comment
     if let Some(id) = debug_id {
@@ -339,7 +345,10 @@ pub(crate) fn link_source_map(
     }
 
     if matches!(option, SourceMapOption::Linked | SourceMapOption::Inline) {
-        comments.extend_from_slice(if is_css { b"/*" } else { b"//" });
+        comments.extend_from_slice(match syntax {
+            CommentSyntax::Js => b"//",
+            CommentSyntax::Css => b"/*",
+        });
         comments.extend_from_slice(b"# sourceMappingURL=");
         if option == SourceMapOption::Linked {
             comments.extend_from_slice(link.url());
@@ -348,7 +357,10 @@ pub(crate) fn link_source_map(
             comments.extend_from_slice(b"data:application/json;base64,");
             bun_base64::encode_append(comments, &source_map);
         }
-        comments.extend_from_slice(if is_css { b" */\n" } else { b"\n" });
+        comments.extend_from_slice(match syntax {
+            CommentSyntax::Js => b"\n",
+            CommentSyntax::Css => b" */\n",
+        });
     }
 
     option.has_external_files().then_some(source_map)
@@ -400,7 +412,10 @@ impl crate::Chunk<'_> {
                 option,
                 link,
                 self.debug_id(),
-                !self.content.is_javascript(),
+                match self.content.is_javascript() {
+                    true => CommentSyntax::Js,
+                    false => CommentSyntax::Css,
+                },
             ),
         };
 

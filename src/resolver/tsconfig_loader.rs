@@ -18,6 +18,14 @@ use bun_sys::{ExistsAtType, Fd};
 /// A base is read once for each way that leads to it, and "extends" arrays multiply the ways.
 const MAX_BASE_CONFIGS: usize = 256;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FollowedExtends {
+    None,
+    /// For a dependency. Most packages publish their tsconfig.json by accident.
+    PlainChain,
+    All,
+}
+
 pub struct TSConfigLoader<'a> {
     /// Moved to `callers_log` after each file: a log knows a source by its address, and these are freed.
     pub(crate) log: Log,
@@ -27,9 +35,7 @@ pub struct TSConfigLoader<'a> {
     pub(crate) config_dir: &'a [u8],
     /// What is wrong with the latest "paths" unless a file that is still to come sets "baseUrl".
     pub(crate) warnings_without_base_url: Log,
-    pub(crate) follows_extends: bool,
-    /// Only a plain chain is followed. Most packages publish their tsconfig.json by accident.
-    pub(crate) is_of_dependency: bool,
+    pub(crate) follows: FollowedExtends,
     /// `Resolver::warns_about_tsconfig`
     pub(crate) warns: bool,
     /// The files that are being parsed, each extending the next.
@@ -56,8 +62,7 @@ impl<'a> TSConfigLoader<'a> {
             json_cache,
             config_dir: b"",
             warnings_without_base_url: new_log(),
-            follows_extends: false,
-            is_of_dependency: false,
+            follows: FollowedExtends::None,
             warns: false,
             visited: Vec::new(),
             is_in_package: false,
@@ -114,7 +119,7 @@ impl<'a> TSConfigLoader<'a> {
         let extends = &*bun_sys::converted_spelling(extends, from_portable_rooted);
         let exact_path = (!is_in_array && !source.path.is_node_module())
             .then(|| resolve_keeping_sep(&[file_dir, extends]));
-        let (file, is_in_package) = if self.is_of_dependency {
+        let (file, is_in_package) = if self.follows == FollowedExtends::PlainChain {
             (Path::from(exact_path.as_ref()?.as_bytes()), false)
         } else if let Some(file) = find_base_config_by_name(file_dir, extends) {
             (file, true)

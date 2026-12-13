@@ -1277,7 +1277,9 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
     writer: &mut W,
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
-    write_pre_quoted_string_inner::<_, ENCODING>(input, writer, b'"', false, true)?;
+    write_pre_quoted_string_inner::<_, ENCODING>(
+        input, writer, b'"', /* ascii_only */ false, /* json */ true,
+    )?;
     writer.write_all(b"\"")?;
     Ok(())
 }

@@ -510,10 +510,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         self.pattern(declaration.pat);
         if declaration.init.is_some() {
             self.text.push(b'=');
-            let around = Around {
-                forbids_in,
-                ..Around::default()
-            };
+            let around = Around::forbidding_in(forbids_in);
             self.expression(declaration.init, Level::Comma, around);
         }
     }
@@ -621,10 +618,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         match self.file.hir[statement].kind {
             StmtKind::Var(_) => self.declarations(statement, true),
             StmtKind::Expr(expression) => {
-                let around = Around {
-                    forbids_in: true,
-                    ..Around::default()
-                };
+                let around = Around::forbidding_in(true);
                 self.expression(expression, Level::Lowest, around);
             }
             StmtKind::Empty => {}
@@ -1291,10 +1285,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         }
         match hir[expression].kind {
             ExprKind::Fn(function) => {
-                let around = Around {
-                    forbids_in: around.forbids_in && !wraps,
-                    ..Around::default()
-                };
+                let around = Around::forbidding_in(around.forbids_in() && !wraps);
                 self.function(function, true, around);
             }
             ExprKind::Class(class) => self.class(class, Some(end)),

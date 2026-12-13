@@ -14,7 +14,8 @@ use crate::options::{
     SourceMapOption,
 };
 use crate::source_map::{
-    CompileResultsForSourceMap, DataForSourceMap, SidecarLink, SourceMapOptions, link_source_map,
+    CommentSyntax, CompileResultsForSourceMap, DataForSourceMap, SidecarLink, SourceMapOptions,
+    link_source_map,
 };
 
 /// What outlives the syntax tree of a file.
@@ -221,8 +222,12 @@ pub(crate) fn post_process(
             },
         )?;
         let source_map = pieces.finalize(&[])?;
+        let syntax = match is_css {
+            true => CommentSyntax::Css,
+            false => CommentSyntax::Js,
+        };
         if let Some(data) =
-            link_source_map(&mut comments, source_map, option, &link, debug_id, is_css)
+            link_source_map(&mut comments, source_map, option, &link, debug_id, syntax)
         {
             others.files.push(OutputFile::init(OutputFileInit {
                 input_path: strings::concat(&[&file.src_path, b".map"]),

@@ -9,17 +9,23 @@ use bun_ast::{Loc, Range};
 use crate::SourceLocation;
 use crate::css_parser::ParserFlags;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommentPosition {
+    /// Only comments are before it.
+    Leading,
+    AmongRules,
+}
+
 pub(crate) struct LegalComment<'bump> {
     pub(crate) text: &'bump [u8],
     /// Where it ends.
     pub(crate) loc: SourceLocation,
-    /// Only comments are before it.
-    pub(crate) is_leading: bool,
+    pub(crate) position: CommentPosition,
 }
 
 impl LegalComment<'_> {
     pub(crate) fn is_marked(&self) -> bool {
-        self.is_leading && is_marked_comment(self.text)
+        self.position == CommentPosition::Leading && is_marked_comment(self.text)
     }
 }
 
@@ -73,7 +79,10 @@ impl<'bump> Comments<'bump> {
             self.legal_comments.push(LegalComment {
                 text: comment_text_without_indent(arena, before, text),
                 loc: end_loc,
-                is_leading: !self.has_seen_rule,
+                position: match self.has_seen_rule {
+                    true => CommentPosition::AmongRules,
+                    false => CommentPosition::Leading,
+                },
             });
         }
     }

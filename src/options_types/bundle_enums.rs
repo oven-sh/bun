@@ -100,6 +100,13 @@ pub enum ForceNodeEnv {
     Production,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub enum TreeShaking {
+    WhenBundling,
+    Always,
+    Never,
+}
+
 /// package.json `"type"` field.
 #[repr(u8)]
 #[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]

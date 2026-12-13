@@ -1,5 +1,5 @@
 use crate::resolve_keeping_sep;
-use crate::tsconfig_loader::TSConfigLoader;
+use crate::tsconfig_loader::{FollowedExtends, TSConfigLoader};
 use bun_ast::E::{JsonValue, ObjectJSON, PropertyJSON};
 use bun_collections::ArrayHashMap;
 use bun_core::strings;
@@ -286,7 +286,7 @@ impl TSConfigJSON {
             return Some(result);
         };
 
-        if loader.follows_extends
+        if loader.follows != FollowedExtends::None
             && let Some(extends) = get_property(json, b"extends")
         {
             let is_array = extends.value.as_str().is_none();

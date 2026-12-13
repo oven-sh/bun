@@ -12,7 +12,7 @@ use super::constructor::find_initial_fields;
 use super::{
     ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
     FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
-    PrintedForEachObject,
+    PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -542,7 +542,9 @@ pub(in crate::lower) fn find_keys_that_hold_decorators(
         let is_decorated = has_decorators(hir, node.modifiers);
         let is_private = matches!(hir.runtime_member_key(member), PropKey::Private(_));
         let is_accessor = is_auto_accessor(hir, member) && (is_decorated || !is_private);
-        let is_moved = printed.assigns_fields && kind == MemberKind::Property && !is_accessor;
+        let is_moved = printed.field_semantics == FieldSemantics::Assign
+            && kind == MemberKind::Property
+            && !is_accessor;
         if is_private || is_moved {
             waiting.extend(is_decorated.then_some(member));
         } else if !matches!(kind, MemberKind::Constructor | MemberKind::StaticBlock) {
@@ -583,11 +585,7 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     class: ClassId,
 ) -> PrintedForEachObject {
     let plan = plan_class(hir, bound, compiled, class);
-    let mut printed = PrintedForEachObject {
-        written_constructor: plan.constructor,
-        assigns_fields: plan.field_semantics == FieldSemantics::Assign,
-        ..PrintedForEachObject::default()
-    };
+    let mut fields_given_a_value = SmallVec::new();
     let mut waits_for_field = plan.decorations.iter().any(|decoration| {
         decoration.side == ClassSide::Instance
             && hir[decoration.member].kind != MemberKind::Property
@@ -599,7 +597,7 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
                 waits_for_field |= plan.instance_method_initializers != Some(initializers);
             }
             ClassElement::AssignedField { .. } => waits_for_field = true,
-            _ if printed.assigns_fields => {}
+            _ if plan.field_semantics == FieldSemantics::Assign => {}
             ClassElement::ParameterPropertyField(_) => waits_for_field = false,
             ClassElement::Field { member, value }
             | ClassElement::AccessorStorage { member, value } => {
@@ -607,19 +605,28 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
                     && value == FieldValue::Undefined
                     && !is_printed_as_getter_and_setter(hir, member)
                 {
-                    printed.fields_given_a_value.push(member);
+                    fields_given_a_value.push(member);
                 }
             }
         }
     }
-    printed.makes_constructor = waits_for_field && plan.constructor.is_none();
-    printed.stands_at_statement = printed.makes_constructor
-        || !printed.fields_given_a_value.is_empty()
+    let constructor = match plan.constructor {
+        Some(written) => PrintedConstructor::Written(written),
+        None if waits_for_field => PrintedConstructor::Made,
+        None => PrintedConstructor::Absent,
+    };
+    let stands_at_statement = constructor == PrintedConstructor::Made
+        || !fields_given_a_value.is_empty()
         || plan
             .decorations
             .iter()
             .any(|it| it.side == ClassSide::Instance);
-    printed
+    PrintedForEachObject {
+        constructor,
+        stands_at_statement,
+        fields_given_a_value,
+        field_semantics: plan.field_semantics,
+    }
 }
 
 pub(in crate::lower) fn class_slots(

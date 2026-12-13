@@ -139,7 +139,7 @@ use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
 use crate::package_json::{ESModule, Package, PackageJSON};
 use crate::tsconfig_json::TSConfigJSON;
-use crate::tsconfig_loader::TSConfigLoader;
+use crate::tsconfig_loader::{FollowedExtends, TSConfigLoader};
 
 pub use crate::data_url::DataURL;
 pub use crate::dir_info as DirInfo;
@@ -5531,7 +5531,11 @@ impl<'a> Resolver<'a> {
                 let _ignored = is_ignored.then(|| self.log.set_for_scope(bun_ast::Log::init()));
                 // Behind a symlink, "../base.json" leads elsewhere. The real directory is read too.
                 let warns = self.warns_about_tsconfig && info.abs_real_path.is_empty();
-                let tsconfig = self.parse_tsconfig(tsconfigpath, fd, is_of_dependency, warns);
+                let follows = match is_of_dependency {
+                    true => FollowedExtends::PlainChain,
+                    false => FollowedExtends::All,
+                };
+                let tsconfig = self.parse_tsconfig(tsconfigpath, fd, follows, warns);
                 // A leaked Box, interned into DirInfo: it outlives the resolver.
                 info.tsconfig_json = tsconfig.map(|it| &*Box::leak(it));
                 info.enclosing_tsconfig_json = info.tsconfig_json;
@@ -5560,15 +5564,14 @@ impl<'a> Resolver<'a> {
         &mut self,
         file: &[u8],
         dirname_fd: FD,
-        is_of_dependency: bool,
+        follows: FollowedExtends,
         warns: bool,
     ) -> Option<Box<TSConfigJSON>> {
         let pretty = bun_core::fmt::quote(file);
         match crate::cache::Fs::read_file_and_close(file, dirname_fd) {
             Ok(contents) => {
                 let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
-                loader.follows_extends = true;
-                loader.is_of_dependency = is_of_dependency;
+                loader.follows = follows;
                 loader.warns = warns;
                 return loader.load(file, &contents);
             }
@@ -5605,7 +5608,7 @@ impl<'a> Resolver<'a> {
             let path =
                 bun_paths::Path::from_parts(&[bun_core::top_level_dir(), b"<tsconfig.json>"]);
             let mut loader = TSConfigLoader::new(self.log, &mut self.caches.json);
-            loader.follows_extends = true;
+            loader.follows = FollowedExtends::All;
             loader.warns = self.warns_about_tsconfig;
             return loader.load(&path, raw);
         }
@@ -5614,7 +5617,12 @@ impl<'a> Resolver<'a> {
         if bun_sys::directory_exists_at(FD::cwd(), &path).unwrap_or(false) {
             path.resolve_in_place(&[b"tsconfig.json"]);
         }
-        self.parse_tsconfig(&path, FD::INVALID, false, self.warns_about_tsconfig)
+        self.parse_tsconfig(
+            &path,
+            FD::INVALID,
+            FollowedExtends::All,
+            self.warns_about_tsconfig,
+        )
     }
 
     /// The `compilerOptions` that decide how the TypeScript file at `path` becomes JavaScript, if it is in a package with

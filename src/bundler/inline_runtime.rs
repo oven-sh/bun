@@ -114,8 +114,8 @@ fn print_helpers(
         bun_ast::symbol::Map::init_with_one_list(symbols.into_iter().collect()),
         &source,
         print_options,
-        false,
-        false,
+        /* is_bun_platform */ false,
+        /* generate_source_map */ false,
     )?;
 
     let format = |pieces: &[&[u8]]| {

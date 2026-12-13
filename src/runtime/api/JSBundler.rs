@@ -124,7 +124,7 @@ pub(crate) mod js_bundler {
         pub(crate) preserve_symlinks: bool,
         pub(crate) emit_dce_annotations: Option<bool>,
         pub(crate) deprecated_namespace_object_setters: bool,
-        pub(crate) tree_shaking: Option<bool>,
+        pub(crate) tree_shaking: options::TreeShaking,
         pub(crate) names: Names,
         pub(crate) external: StringSet,
         pub(crate) allow_unresolved: Option<StringSet>,
@@ -206,7 +206,7 @@ pub(crate) mod js_bundler {
                 preserve_symlinks: false,
                 emit_dce_annotations: None,
                 deprecated_namespace_object_setters: true,
-                tree_shaking: None,
+                tree_shaking: options::TreeShaking::WhenBundling,
                 names: Names::default(),
                 external: StringSet::default(),
                 allow_unresolved: None,
@@ -1437,7 +1437,10 @@ pub(crate) mod js_bundler {
             }
 
             if let Some(flag) = config.get_boolean_loose(global_this, "treeShaking")? {
-                this.tree_shaking = Some(flag);
+                this.tree_shaking = match flag {
+                    true => options::TreeShaking::Always,
+                    false => options::TreeShaking::Never,
+                };
             }
 
             if let Some(conditions_value) = config.get_truthy(global_this, "conditions")? {

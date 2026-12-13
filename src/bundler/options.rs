@@ -785,8 +785,8 @@ pub(crate) fn defines_from_transform_options(
 ) -> Result<Box<defines::Define>, crate::Error> {
     use defines::{DefineData, DefineFlags, insert_define, parse_define_expr};
 
-    let mut define =
-        Define::with_pure_globals(drop.contains(&&b"debugger"[..]), omit_unused_global_calls);
+    let mut define = Define::with_pure_globals(omit_unused_global_calls);
+    define.drop_debugger = drop.contains(&&b"debugger"[..]);
     if target.is_bun() {
         // Not a known global here: reading it throws
         define.insert(&[b"window"], DefineData::default());
@@ -1271,7 +1271,7 @@ pub struct BundleOptions<'a> {
 
     pub conditions: ESMConditions,
     pub tree_shaking: bool,
-    pub tree_shaking_override: Option<bool>,
+    pub tree_shaking_override: TreeShaking,
     pub code_splitting: bool,
     /// With `code_splitting`, target bun: `require()` of a bundled ESM file
     /// becomes a chunk of its own, loaded synchronously at the call. On by
@@ -1399,6 +1399,7 @@ pub struct BundleOptions<'a> {
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
 pub use bun_options_types::ForceNodeEnv;
+pub use bun_options_types::bundle_enums::TreeShaking;
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
 /// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
@@ -1828,7 +1829,7 @@ impl<'a> BundleOptions<'a> {
                 style: Default::default(),
             }, // filled below
             tree_shaking: false,
-            tree_shaking_override: None,
+            tree_shaking_override: TreeShaking::WhenBundling,
             code_splitting: false,
             split_require: true,
             source_map: SourceMapOption::None,

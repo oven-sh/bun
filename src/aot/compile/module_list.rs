@@ -371,14 +371,13 @@ impl Collector<'_, '_> {
         };
         let loader = self.sources.loader(target);
         Some(ModuleImport {
-            target: ImportTarget::Input(self.input_of_file[target.idx()]?),
+            target: ImportTarget::Input(self.input_of_file[target.idx()]?, loader),
             kind: match loader {
                 Loader::Html => ImportKind::HtmlManifest,
                 _ => kind,
             },
             original: original.to_vec(),
             attributes: Vec::new(),
-            loader: Some(loader),
         })
     }
 }
@@ -389,7 +388,6 @@ fn external_import(kind: ImportKind, path: Vec<u8>, original: &[u8]) -> ModuleIm
         kind,
         original: original.to_vec(),
         attributes: Vec::new(),
-        loader: None,
     }
 }
 

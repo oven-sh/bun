@@ -33,12 +33,10 @@ pub struct ModuleImport {
     pub original: Vec<u8>,
     /// Only of the imports of a page: the trees of the program are freed before the list is made.
     pub attributes: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Of the imported file.
-    pub loader: Option<bun_ast::Loader>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ImportTarget {
-    Input(u32),
+    Input(u32, bun_ast::Loader),
     External(Vec<u8>),
 }

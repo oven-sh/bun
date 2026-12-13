@@ -2691,17 +2691,18 @@ fn parse_build_command_options(
 
     ctx.bundler_options.css_chunking = args.flag(b"--css-chunking");
 
-    ctx.bundler_options.tree_shaking = args.option(b"--tree-shaking").map(|value| match value {
-        b"" | b"true" => true,
-        b"false" => false,
-        _ => {
+    ctx.bundler_options.tree_shaking = match args.option(b"--tree-shaking") {
+        None => options::TreeShaking::WhenBundling,
+        Some(b"" | b"true") => options::TreeShaking::Always,
+        Some(b"false") => options::TreeShaking::Never,
+        Some(value) => {
             bun_core::pretty_errorln!(
                 "<r><red>error<r>: Invalid --tree-shaking: \"{}\". Must be \"true\" or \"false\"",
                 BStr::new(value)
             );
             Global::crash();
         }
-    });
+    };
 
     ctx.bundler_options.drop_labels = (args.options(b"--drop-labels").iter())
         .flat_map(|labels| strings::split(labels, b","))

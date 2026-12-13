@@ -1188,7 +1188,7 @@ impl<'a> Transpiler<'a> {
                     opts.features.lists_loads && is_in_known_package(source.path.text);
 
                 opts.features.inlining = self.options.inlining;
-                if self.options.tree_shaking_override == Some(true) {
+                if self.options.tree_shaking_override == options::TreeShaking::Always {
                     opts.tree_shaking = true;
                     opts.features.remove_unused_parts = true;
                 }

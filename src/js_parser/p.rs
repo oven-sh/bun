@@ -2298,12 +2298,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         import_path: &'a [u8],
         imports: &[(&'static [u8], Ref)],
         parts: &mut ListManaged<'a, js_ast::Part>,
-        is_internal: bool,
         tag: bun_ast::PartTag,
     ) -> Result<(), crate::Error> {
         let import_record_id =
             self.add_import_record_by_range(ImportKind::Require, bun_ast::Range::NONE, import_path);
-        if is_internal {
+        if tag == bun_ast::PartTag::Runtime {
             let record = &mut self.import_records.items_mut()[import_record_id as usize];
             record.path.namespace = b"runtime";
             record.flags.insert(bun_ast::ImportRecordFlags::IS_INTERNAL);
@@ -2373,12 +2372,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         prefix: &'static [u8],
         tag: bun_ast::PartTag,
     ) -> Result<(), crate::Error> {
-        let is_internal = tag == bun_ast::PartTag::Runtime;
         if kind == ImportKind::Require {
-            return self.generate_require_stmt(import_path, imports, parts, is_internal, tag);
+            return self.generate_require_stmt(import_path, imports, parts, tag);
         }
 
         let arena = self.arena;
+        let is_internal = tag == bun_ast::PartTag::Runtime;
         let import_record_i =
             self.add_import_record_by_range(ImportKind::Stmt, bun_ast::Range::NONE, import_path);
         {

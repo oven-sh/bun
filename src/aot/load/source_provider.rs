@@ -426,7 +426,7 @@ fn parse_without_bundler(
     let define = match define {
         Some(define) => define,
         None => {
-            default_define = Define::with_pure_globals(false, true);
+            default_define = Define::with_pure_globals(/* omit_unused_global_calls */ true);
             &*default_define
         }
     };

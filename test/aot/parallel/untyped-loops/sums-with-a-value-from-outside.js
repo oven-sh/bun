@@ -1,3 +1,4 @@
+// STATISTIC: LoopsVersionedForPlainObjects >= 8
 // Characters beside characters, and sums with a value from outside.
 const said = []; let digest = 0, cases = 0, calls = 0;
 const tells = process.argv[2] === "all";

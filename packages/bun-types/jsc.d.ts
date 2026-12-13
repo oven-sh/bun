@@ -259,7 +259,9 @@ declare module "bun:jsc" {
   /**
    * Returns how many times a function has been optimized: `1` if the function
    * currently has DFG- or FTL-compiled code, plus one for each time its
-   * optimized code has been thrown away ({@link reoptimizationRetryCount}).
+   * optimized code has been thrown away and the function had to be optimized
+   * again. That includes the times that {@link reoptimizationRetryCount}
+   * leaves out, so this number can be more than one above that count.
    * Returns `0` while the function is still running in the interpreter or the
    * baseline JIT, and `1000000` when the JIT is disabled.
    *
@@ -322,6 +324,13 @@ declare module "bun:jsc" {
    * is called with a string), forcing the function to be optimized again. Each
    * retry doubles how long the function has to run before it is optimized
    * again, so a function with a high count is being deoptimized repeatedly.
+   *
+   * JavaScriptCore leaves a few of those times out of the count, because the
+   * next compile is not expected to fail the same way: the function reached
+   * code that had never run before it was compiled, or something that the
+   * compiled code relied on changed (for example, a getter on a prototype was
+   * redefined). They do not lengthen the wait, and
+   * {@link numberOfDFGCompiles} counts them.
    *
    * Returns `0` for functions that have not been compiled by the baseline JIT
    * yet.

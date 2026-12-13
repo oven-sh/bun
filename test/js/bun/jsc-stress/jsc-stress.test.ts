@@ -104,6 +104,7 @@ const jsFixtures = [
   "ftl-library-inlining-loops.js",
   "ftl-new-negative-array-size.js",
   "ftl-in-overflow.js",
+  "ftl-repatching-ic-stub-call-and-return.js",
   // DFG
   "dfg-ssa-swap.js",
   "dfg-to-primitive-pass-symbol.js",
@@ -120,6 +121,8 @@ const jsFixtures = [
   "dfg-call-class-constructor.js",
   "dfg-osr-entry-should-not-use-callframe-argument.js",
   "dfg-get-by-val-constant-symbol-key.js",
+  "integer-range-optimization-constant-index-bounds.js",
+  "phi-of-double-and-int32-used-only-by-bit-ops.js",
   // Comparison
   "loose-equality-boolean-fast-path.js",
   "loose-equality-boolean-literal.js",
@@ -146,6 +149,19 @@ const jsFixtures = [
   "generator-save-restore-locals-varying-live-sets.js",
   "generator-save-restore-locals-tier-up.js",
   "generator-save-restore-locals-tdz.js",
+  // Generators: the frame slots of the generator that the locals are saved in
+  "generator-frame-slots-double.js",
+  "generator-frame-slots-large-frame.js",
+  "generator-frame-slots-sinking.js",
+  "generator-frame-slots-tier-up.js",
+  "generator-frame-slots-zero-and-subclass.js",
+  "async-function-throwing-default-parameter-frame-slots.js",
+  // Iteration of a Map or Set that never had an entry
+  "for-of-map-without-storage-in-generator.js",
+  "for-of-set-without-storage-in-generator.js",
+  "for-of-map-or-set-without-storage-across-suspensions.js",
+  "destructuring-map-or-set-without-storage.js",
+  "spread-map-or-set-without-storage.js",
   // Allocation sinking / OSR / LICM
   "varargs-inlined-simple-exit.js",
   "loop-unrolling.js",
@@ -160,8 +176,17 @@ const jsFixtures = [
   "regexp-tail-loop-with-many-alternatives.js",
   "regexp-repeated-group-with-many-alternatives.js",
   "regexp-many-single-character-alternatives.js",
+  "regexp-split-atom-subject-without-match.js",
+  "regexp-substring-global-atom-cache-shared-result.js",
+  "string-replace-leading-or-trailing-spaces-regexp.js",
+  "string-split-rope-and-substring-subject.js",
   // Builtins
   "function-prototype-call-not-called-as-a-method.js",
+  "array-prototype-flat-trailing-holes-and-empty-arrays.js",
+  "big-int-to-string-small.js",
+  "typedarray-constructor-iterator-before-length.js",
+  // Parser
+  "class-field-named-static-or-async-before-close-brace.js",
 ];
 
 const wasmFixtures = [

@@ -187,7 +187,7 @@ pub enum TinyString {
 }
 
 impl TinyString {
-    fn init(input: &[u8], arena: &Bump) -> Result<TinyString, bun_alloc::AllocError> {
+    fn init(input: &[u8], arena: &LazyArena) -> Result<TinyString, bun_alloc::AllocError> {
         if input.len() <= 15 {
             Ok(TinyString::InlineString(InlineString::init(input)))
         } else {
@@ -211,7 +211,7 @@ pub struct MinifyRenamer {
     pub(crate) slots: SymbolSlotList,
     pub(crate) top_level_symbol_to_slot: TopLevelSymbolSlotMap,
     /// Backs `TinyString::String` slot-name allocations.
-    pub(crate) arena: Bump,
+    pub(crate) arena: LazyArena,
     /// Set once use counts are in; `finish` names the slots with it. Kept
     /// here so the bundler can pin cross-chunk names between the two steps.
     pub name_minifier: Option<js_ast::NameMinifier>,
@@ -240,7 +240,7 @@ impl MinifyRenamer {
             reserved_names,
             slots,
             top_level_symbol_to_slot: TopLevelSymbolSlotMap::default(),
-            arena: Bump::new(),
+            arena: LazyArena::new(Bump::new),
             name_minifier: None,
         }))
     }
@@ -524,12 +524,17 @@ pub struct NumberRenamer<'a> {
     /// By file of the chunk, then inner index.
     pub(crate) names: Box<[Vec<NameStr>]>,
     /// Backs top-level renamed-name slices in `names` and interned keys.
-    pub(crate) arena: Bump,
+    pub(crate) arena: LazyArena,
+    /// Backs the interned keys of the reserved names. Never changes after `init`.
+    reserved_names: Vec<u8>,
     /// Every name seen in the chunk's root scope → index into `slots`.
     ids: NameIds,
     /// By name id: who holds that name in the root scope.
     slots: Vec<NameSlot>,
 }
+
+/// An arena takes several pages, and most chunks of a split bundle make up no name.
+type LazyArena = std::sync::LazyLock<Bump>;
 
 type NameIds = bun_collections::hashbrown::HashMap<NameKey, u32, bun_wyhash::BuildHasher>;
 /// Name id -> index into `NestedRenamer::slots`, for the names the file's
@@ -813,17 +818,25 @@ impl<'a> NumberRenamer<'a> {
             .sum();
         let capacity = root_names.len() + symbols_in_chunk / 4;
 
+        // `root_names` owns its keys and is dropped by the caller; copy them.
+        let mut reserved_names = Vec::with_capacity(root_names.len() * 8);
+        for (key, _) in root_names.iter() {
+            reserved_names.extend_from_slice(key);
+        }
+
         let mut r = Box::new(NumberRenamer {
             row_of_source,
             first_row,
             names: vec![Vec::new(); files_in_chunk.len()].into_boxed_slice(),
-            arena: Bump::new(),
+            arena: LazyArena::new(Bump::new),
+            reserved_names,
             ids: NameIds::with_capacity_and_hasher(capacity, Default::default()),
             slots: Vec::with_capacity(capacity),
         });
-        // `root_names` owns its keys and is dropped by the caller; copy them.
+        let mut start = 0;
         for (key, &count) in root_names.iter() {
-            let duped = NameStr::new(r.arena.alloc_slice_copy(&**key));
+            let duped = NameStr::new(&r.reserved_names[start..start + key.len()]);
+            start += key.len();
             let id = r.intern(duped);
             r.slots[id as usize] = NameSlot {
                 scope: ROOT_SCOPE,

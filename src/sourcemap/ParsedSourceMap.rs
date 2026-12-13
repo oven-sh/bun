@@ -53,34 +53,28 @@ impl Default for ParsedSourceMap {
 }
 
 /// A source and a load hint.
-pub struct SourceContentPtr {
-    provider: Option<Arc<RegisteredSource>>,
-    load_hint: SourceMapLoadHint,
-}
+pub struct SourceContentPtr(Option<(Arc<RegisteredSource>, SourceMapLoadHint)>);
 
 impl SourceContentPtr {
-    pub(crate) const NONE: SourceContentPtr = SourceContentPtr {
-        provider: None,
-        load_hint: SourceMapLoadHint::None,
-    };
+    pub(crate) const NONE: SourceContentPtr = SourceContentPtr(None);
 
     pub(crate) fn new(
         provider: Arc<RegisteredSource>,
         load_hint: SourceMapLoadHint,
     ) -> SourceContentPtr {
-        SourceContentPtr {
-            provider: Some(provider),
-            load_hint,
-        }
+        SourceContentPtr(Some((provider, load_hint)))
     }
 
     #[inline]
     pub(crate) fn load_hint(&self) -> SourceMapLoadHint {
-        self.load_hint
+        match self.0 {
+            Some((_, load_hint)) => load_hint,
+            None => SourceMapLoadHint::None,
+        }
     }
 
     pub fn provider(&self) -> Option<&Arc<RegisteredSource>> {
-        self.provider.as_ref()
+        self.0.as_ref().map(|(provider, _)| provider)
     }
 }
 

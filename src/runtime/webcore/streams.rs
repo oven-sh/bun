@@ -1274,7 +1274,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     pub(crate) fn start(&mut self, stream_start: &Start) -> bun_sys::Result<()> {
-        if self.is_aborted() || self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.is_aborted() || self.any_res().is_none_or(|res| res.has_responded()) {
             self.mark_done();
             self.source.close(None);
             return bun_sys::Result::Ok(());
@@ -1431,7 +1431,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return Writable::Owned(0);
         }
 
-        if self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.any_res().is_none_or(|res| res.has_responded()) {
             self.source.close(None);
             self.mark_done();
             return Writable::Done;
@@ -1489,7 +1489,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return Writable::Owned(0);
         }
 
-        if self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.any_res().is_none_or(|res| res.has_responded()) {
             self.source.close(None);
             self.mark_done();
             return Writable::Done;
@@ -1552,7 +1552,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return bun_sys::Result::Ok(JSValue::from(0i32));
         }
 
-        if self.is_done() || self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.is_done() || self.any_res().is_none_or(|res| res.has_responded()) {
             self.response_end = ResponseEnd::Requested;
             self.source.close(None);
             self.mark_done();

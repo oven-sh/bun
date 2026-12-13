@@ -18,6 +18,7 @@ use super::body::{Body, BodyMixin, Value as BodyValue, ValueError as BodyValueEr
 use super::request::Pristine;
 use super::{FetchHeaders, ReadableStream};
 
+use super::blob::store::Data as StoreData;
 use super::blob::{Blob, BodyFacts};
 use super::fetch::request_init::HeadersInit;
 use bun_ptr::weak_ptr::WeakPtrData;
@@ -916,13 +917,12 @@ impl Response {
     ) -> JsResult<RefPtr<Response>> {
         if body.is_object() {
             if let Some(blob) = body.as_class_ref::<Blob>() {
-                if blob.is_s3() {
+                if let Some(StoreData::S3(s3)) = blob.store().map(|store| &store.data) {
                     if !init.is_undefined_or_null() {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "new Response(s3File) does not support ResponseInit options",
                         )));
                     }
-                    let s3 = blob.store.get().as_ref().unwrap().data.as_s3();
                     let credentials = s3.get_credentials();
 
                     let result = match credentials.sign_request::<false>(
@@ -978,8 +978,8 @@ impl Response {
                     ..Default::default()
                 };
             }
-            if init_value.is_object() {
-                break 'brk Init::init(global_this, init_value)?.expect("unreachable");
+            if let Some(init) = Init::init(global_this, init_value)? {
+                break 'brk init;
             }
             return Err(global_this.throw_invalid_arguments(format_args!(
                 "Failed to construct 'Response': The provided body value is not of type 'ResponseInit'",

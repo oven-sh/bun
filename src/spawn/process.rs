@@ -2386,8 +2386,7 @@ mod spawn_process_body {
                 -1
             };
 
-            let mut child_status: Option<Status> = None;
-            loop {
+            let child_status = loop {
                 // Reap *before* poll(). Covers (a) the SIGCHLD-before-block race —
                 // child may have exited between spawnProcessPosix and the
                 // sigprocmask above, in which case the kernel discarded SIGCHLD
@@ -2409,6 +2408,7 @@ mod spawn_process_body {
                 let wopts: u32 =
                     (libc::WNOHANG | if jc.is_active() { libc::WUNTRACED } else { 0 }) as u32;
                 let wait_target: libc::pid_t = if drain_orphans { -1 } else { child };
+                let mut child_status: Option<Status> = None;
                 loop {
                     let r = posix_spawn::wait4(wait_target, wopts, None);
                     let w = match &r {
@@ -2427,8 +2427,8 @@ mod spawn_process_body {
                         child_status = Status::from(child, &r);
                     }
                 }
-                if child_status.is_some() {
-                    break;
+                if let Some(status) = child_status {
+                    break status;
                 }
 
                 for i in 0..2 {
@@ -2490,11 +2490,11 @@ mod spawn_process_body {
                     let mut si_bytes = [0u8; core::mem::size_of::<libc::signalfd_siginfo>()];
                     while chld_fd.read(&mut si_bytes).unwrap_or(0) == si_bytes.len() {}
                 }
-            }
+            };
             for i in 0..2 {
                 let _ = drain_fd(&mut out_fds_to_wait_for[i], &mut out_files[i], &mut out[i]);
             }
-            Some(Ok(child_status.unwrap()))
+            Some(Ok(child_status))
         }
 
         /// Non-blocking drain of `fd` into `bytes`. Closes and invalidates both

@@ -1045,8 +1045,6 @@ pub mod O {
     pub const PATH: i32 = 0o10000000;
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
     pub const PATH: i32 = 0;
-    // Defined for every platform; Darwin-only flags map to 0
-    // elsewhere so `flags & O.EVTONLY` etc. compile and are no-ops.
     #[cfg(unix)]
     pub const NOFOLLOW: i32 = libc::O_NOFOLLOW;
     #[cfg(windows)]
@@ -1063,10 +1061,6 @@ pub mod O {
     pub const NOCTTY: i32 = 0;
     #[cfg(windows)]
     pub const ACCMODE: i32 = 3;
-    #[cfg(target_os = "macos")]
-    pub const EVTONLY: i32 = libc::O_EVTONLY;
-    #[cfg(not(target_os = "macos"))]
-    pub const EVTONLY: i32 = 0;
     // Darwin-only: fail with ELOOP if *any* path component is a symlink, not
     // just the final one like O_NOFOLLOW.
     #[cfg(target_os = "macos")]

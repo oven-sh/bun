@@ -680,8 +680,9 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if nodes.len() == 1 {
-            let single = nodes.into_iter().next().unwrap();
+        if nodes.len() == 1
+            && let Some(single) = nodes.pop()
+        {
             Ok(ast::Group {
                 bubble_up: Cell::new(None),
                 atoms: ast::GroupAtoms::Single(single),
@@ -725,8 +726,9 @@ impl<'a> Parser<'a> {
                     None => break true,
                 }
             };
-            if group.len() == 1 {
-                let single = group.into_iter().next().unwrap();
+            if group.len() == 1
+                && let Some(single) = group.pop()
+            {
                 variants.push(ast::Group {
                     bubble_up: Cell::new(None),
                     atoms: ast::GroupAtoms::Single(single),
@@ -820,8 +822,7 @@ pub fn calculate_expanded_amount(tokens: &[Token]) -> u32 {
             Token::Close => {
                 let entry = nested_brace_stack.pop().unwrap();
                 let total = entry.accumulator.saturating_add(entry.segment_product);
-                if nested_brace_stack.len() > 0 {
-                    let parent = nested_brace_stack.last_mut().unwrap();
+                if let Some(parent) = nested_brace_stack.last_mut() {
                     parent.segment_product = parent.segment_product.saturating_mul(total);
                 } else if variant_count == 0 {
                     variant_count = total;

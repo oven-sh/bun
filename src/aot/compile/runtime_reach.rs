@@ -1341,13 +1341,11 @@ impl<'a, 's> Walk<'a, 's> {
     }
 
     fn units_of(&mut self, file: FileId) -> &mut FileUnits {
-        if self.files[file.idx()].is_none() {
-            let units = self.scan(file);
-            self.files[file.idx()] = Some(Box::new(units));
+        if let Some(units) = &mut self.files[file.idx()] {
+            return units;
         }
-        self.files[file.idx()]
-            .as_mut()
-            .expect("the file was scanned")
+        let units = self.scan(file);
+        self.files[file.idx()].insert(Box::new(units))
     }
 
     fn note_import(&mut self, imported: Option<FileId>) {

@@ -350,17 +350,16 @@ impl Scripts {
         "postprepare",
     ];
 
-    /// Indexed mutable access matching `NAMES` order.
-    pub(crate) fn hook_mut(&mut self, i: usize) -> &mut Vec<Box<[u8]>> {
-        match i {
-            0 => &mut self.preinstall,
-            1 => &mut self.install,
-            2 => &mut self.postinstall,
-            3 => &mut self.preprepare,
-            4 => &mut self.prepare,
-            5 => &mut self.postprepare,
-            _ => unreachable!(),
-        }
+    /// In `NAMES` order.
+    pub(crate) fn hooks_mut(&mut self) -> [&mut Vec<Box<[u8]>>; Self::NAMES.len()] {
+        [
+            &mut self.preinstall,
+            &mut self.install,
+            &mut self.postinstall,
+            &mut self.preprepare,
+            &mut self.prepare,
+            &mut self.postprepare,
+        ]
     }
 
     /// (name, &entries) in `NAMES` order — single source of truth for the name half.
@@ -1466,8 +1465,8 @@ impl Lockfile {
             );
         }
 
-        if log_level.is_verbose() {
-            clean_verbose_report_cold(old, &new, timer.as_ref());
+        if let Some(timer) = &timer {
+            clean_verbose_report_cold(old, &new, timer);
         }
 
         Ok(new)
@@ -1489,13 +1488,12 @@ fn clean_verbose_timer_start() -> Result<Timer, BunError> {
 
 #[cold]
 #[inline(never)]
-fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: Option<&Timer>) {
+fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: &Timer) {
     bun_core::pretty_errorln!(
         "Clean lockfile: {} packages -> {} packages in {}\n",
         old.packages.len(),
         new.packages.len(),
-        // SAFETY: only entered when `log_level.is_verbose()`, which set `timer = Some(..)`.
-        bun_core::fmt::fmt_duration_one_decimal(timer.unwrap().read()),
+        bun_core::fmt::fmt_duration_one_decimal(timer.read()),
     );
 }
 
@@ -1652,9 +1650,7 @@ impl Lockfile {
     /// after a reload of the lockfile, where those peers are bound before the first pass.
     pub(crate) fn resolve(&mut self, log: &bun_ast::Log) -> Result<(), tree::SubtreeError> {
         const METHOD: tree::BuilderMethod = tree::BuilderMethod::Resolvable;
-        while (self.hoist::<METHOD>(log, None, true, &[], None, tree::Layout::Locked)?)
-            .late_bound_peer
-        {}
+        while (self.hoist::<METHOD>(log, None, tree::Layout::Locked)?).late_bound_peer {}
         TextLockfile::rebind_peers_to_printed_packages(self)?;
         Ok(())
     }
@@ -1669,24 +1665,23 @@ impl Lockfile {
     ) -> Result<tree::Hoisted, tree::SubtreeError> {
         self.hoist::<{ tree::BuilderMethod::Filter }>(
             log,
-            Some(manager),
-            install_root_dependencies,
-            workspace_filters,
-            packages_to_install,
+            Some(tree::InstallFilter {
+                manager,
+                workspace_filters,
+                install_root_dependencies,
+                packages_to_install,
+            }),
             tree::Layout::Locked,
         )
     }
 
     /// Sets `buffers.trees`/`hoisted_dependencies`.
-    /// `Filter` without a `manager` gives the install tree for every dependency type, workspace and
+    /// `Filter` without a `filter` gives the install tree for every dependency type, workspace and
     /// platform.
     pub(crate) fn hoist<const METHOD: tree::BuilderMethod>(
         &mut self,
         log: &bun_ast::Log,
-        manager: Option<&PackageManager>,
-        install_root_dependencies: bool,
-        workspace_filters: &[WorkspaceFilter],
-        packages_to_install: Option<&[PackageID]>,
+        filter: Option<tree::InstallFilter<'_>>,
         layout: tree::Layout,
     ) -> Result<tree::Hoisted, tree::SubtreeError> {
         // Only the install applies the barrier, so the saved tree does not depend on it.
@@ -1706,10 +1701,7 @@ impl Lockfile {
             dependencies: self.buffers.dependencies.as_slice(),
             log,
             lockfile: lockfile_ref,
-            manager,
-            install_root_dependencies,
-            workspace_filters,
-            packages_to_install,
+            filter,
             pending_peers: Default::default(),
             late_bound_peer: false,
             bundle_placed: false,
@@ -1726,7 +1718,7 @@ impl Lockfile {
             contested: Default::default(),
             contested_rows: Default::default(),
             kept: None,
-            older_layout: layout == tree::Layout::Older,
+            layout,
             places: Vec::new(),
             linked: Default::default(),
         };

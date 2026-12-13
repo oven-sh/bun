@@ -51,7 +51,7 @@ pub(crate) enum NodeMode {
     GUNZIP = 4,
     DEFLATERAW = 5,
     INFLATERAW = 6,
-    UNZIP = 7,
+    UNZIP { gzip_id_bytes_read: u8 } = 7,
     BROTLI_DECODE = 8,
     BROTLI_ENCODE = 9,
     ZSTD_COMPRESS = 10,
@@ -69,7 +69,9 @@ impl NodeMode {
             4 => Self::GUNZIP,
             5 => Self::DEFLATERAW,
             6 => Self::INFLATERAW,
-            7 => Self::UNZIP,
+            7 => Self::UNZIP {
+                gzip_id_bytes_read: 0,
+            },
             8 => Self::BROTLI_DECODE,
             9 => Self::BROTLI_ENCODE,
             10 => Self::ZSTD_COMPRESS,
@@ -300,6 +302,11 @@ impl InputCopy {
     }
 }
 
+enum Phase {
+    NotBegun,
+    Begun(Option<Loan>),
+}
+
 /// The part of a handle that an async `write()` moves to the thread pool.
 pub(crate) struct Stream<C> {
     pub(crate) context: C,
@@ -310,8 +317,7 @@ pub(crate) struct Stream<C> {
     /// The output since a write last left room.
     unbroken: usize,
     /// Since `init()`.
-    has_begun: bool,
-    loan: Option<Loan>,
+    phase: Phase,
     is_set_up: bool,
 }
 
@@ -323,8 +329,7 @@ impl<C> Stream<C> {
             ahead: WorkAhead::default(),
             unflushed: 0,
             unbroken: 0,
-            has_begun: false,
-            loan: None,
+            phase: Phase::NotBegun,
             is_set_up: false,
         })
     }
@@ -336,7 +341,7 @@ impl<C> Stream<C> {
 
     pub(crate) fn context_to_init(&mut self) -> &mut C {
         self.forget_writes();
-        (self.has_begun, self.loan) = (false, None);
+        self.phase = Phase::NotBegun;
         &mut self.context
     }
 }
@@ -348,16 +353,22 @@ impl<C: CompressionContext> Stream<C> {
 
     /// Returns whether it had not.
     fn begin(&mut self) -> bool {
-        let is_first = !core::mem::replace(&mut self.has_begun, true);
-        if is_first && C::SWAPS_MEMORY {
-            self.loan = SpareCodecMemory::lend(|spare| self.context.swap_memory(spare));
-            self.is_set_up = self.loan.is_some();
+        if let Phase::Begun(_) = self.phase {
+            return false;
         }
-        is_first
+        let mut loan = None;
+        if C::SWAPS_MEMORY {
+            loan = SpareCodecMemory::lend(|spare| self.context.swap_memory(spare));
+            self.is_set_up = loan.is_some();
+        }
+        self.phase = Phase::Begun(loan);
+        true
     }
 
     fn end_loan(&mut self) {
-        if self.loan.take().is_some() {
+        if let Phase::Begun(loan) = &mut self.phase
+            && loan.take().is_some()
+        {
             self.swap_memory();
         }
     }
@@ -1162,7 +1173,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         let global_this = unsafe { heap.global() };
         let max = (max_output_length as usize).min(ArrayBuffer::MAX_SIZE);
         let mut stream = self.borrow_idle_stream(global_this)?;
-        if stream.has_begun {
+        if let Phase::Begun(_) = stream.phase {
             return Ok(None);
         }
         Self::write_callback_set_cached(this_value.to_js(), global_this, JSValue::ZERO);

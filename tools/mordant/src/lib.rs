@@ -23,27 +23,21 @@ use rustc_structures::LintName;
 mod adt_facts;
 mod always_unwrapped_option;
 mod arg_named_like_other_param;
-mod bare_bool_args;
 mod baseline;
 mod baseline_file;
-mod bool_beside_option;
-mod bool_cluster;
 mod bound_checked_only_in_debug;
 mod call_graph;
 mod cast_bypasses_from;
 mod claims;
 mod ctor_flow;
 mod defaulted_failure;
-mod derived_field;
 mod discarded_error;
 mod enum_facts;
 mod error_collapsed_to_bool;
-mod field_valid_only_when;
-mod field_writes;
+mod facts;
 mod forbidden_reach;
 mod freed_while_borrowed;
 mod frees;
-mod generic_body_not_generic;
 mod guard_blind_to_action;
 mod hir_clone;
 mod hir_shapes;
@@ -56,14 +50,11 @@ mod lock_order;
 mod mir_flow;
 mod names;
 mod narrowed_two_ways;
-mod options_as_enum;
-mod parallel_bools;
 mod parallel_params;
 mod parallel_vecs;
 mod param_wider_than_callers;
 mod pointer_origin;
 pub mod protocol;
-mod reimplemented_helper;
 mod return_wider_than_body;
 mod runtime_typestate;
 mod safe_fn_returns_shared_mut;
@@ -120,18 +111,8 @@ pub struct MordantConfig {
     /// syscall), added to the built-in std list. A constructor exit failing
     /// with one of these is never treated as validating a field.
     pub validator_resource_errors: Vec<String>,
-    /// Minimum Option fields for `options_as_enum` to consider a struct.
-    pub options_as_enum_min_fields: usize = 2,
     /// `wildcard_over_own_enum` stays silent above this many variants.
     pub wildcard_over_own_enum_max_variants: usize = 12,
-    /// Bool fields at which `bool_cluster` fires.
-    pub bool_cluster_min_bools: usize = 3,
-    /// Construction sites at which `derived_field` will read a
-    /// correspondence between two fields.
-    pub derived_field_min_sites: usize = 2,
-    /// Expression nodes below which `reimplemented_helper` does not compare
-    /// a body, so one-line accessors and constructors never pair up.
-    pub reimplemented_helper_min_nodes: usize = 12,
     /// Ratchet file name, resolved upward from each crate's manifest dir. Runs
     /// suppress up to the recorded count per (lint, file) and surface only new
     /// findings. Regenerate with `MORDANT_BASELINE_WRITE=1`.
@@ -164,10 +145,6 @@ pub struct MordantConfig {
     /// name). Empty by default; the lint then reports only callees whose
     /// body it can see the check in.
     pub defaulted_failure_callees: Vec<String>,
-    /// No longer needed: `bool_cluster` is on by default now that it fires
-    /// only on proof. The key is still accepted so that older files parse,
-    /// and its value is not read.
-    pub bool_cluster_enabled: bool,
     /// Opt-in: run `stale_safety_comment`. Off by default because a name a
     /// crate cannot see is usually defined in C++, a script, or a downstream
     /// crate; the stale ones are found by running it once.
@@ -197,32 +174,6 @@ pub struct MordantConfig {
     /// Functions a parameter group must pass between, unchanged, before
     /// `parallel_params` names it.
     pub parallel_params_min_fns: usize = 3,
-    /// Opt-in: run `generic_body_not_generic`. Off by default because its
-    /// counts are exact but the bytes a fix saves are not. They depend on
-    /// whether the compiler inlines the new function back and on whether the
-    /// linker already folds identical copies. For small parts the saving
-    /// measured near zero. It is a survey to run once over a size-sensitive
-    /// crate, largest findings first.
-    pub generic_body_not_generic_enabled: bool,
-    /// The smallest number of statements the shared part of a generic fn's
-    /// body needs before `generic_body_not_generic` names the fn. The shared
-    /// part is one set of the body's blocks with a single entry and a single
-    /// exit that mentions no type or const parameter, and whose values in and
-    /// out have types free of those parameters. The count is of MIR statements
-    /// and terminators; storage markers and plain jumps are not counted, so
-    /// a fn that only forwards its arguments stays under it.
-    ///
-    /// There is no second threshold on how much of the body the shared part
-    /// covers. A part that passes moves into a separate non-generic fn the
-    /// same way however large the rest of the body is, and saves the same
-    /// bytes: its own, and only if the compiler keeps that fn out of line.
-    /// A threshold on its share of the body would only stop the lint from
-    /// reporting fns whose fix is the same.
-    pub generic_body_not_generic_min_statements: usize = 24,
-    /// Distinct concrete generic-argument sets this crate must instantiate
-    /// the fn at before its body counts as duplicated. One instantiation
-    /// duplicates nothing.
-    pub generic_body_not_generic_min_instantiations: usize = 2,
     /// Types that must stay on the thread that made them, for
     /// `unsafe_send_covers_more_than_pointers`: a handle a runtime ties to
     /// one thread although its fields are only pointers. Spelled like
@@ -236,6 +187,12 @@ pub struct MordantConfig {
     /// Like `freed-while-borrowed-frees`, for fns that free only on some
     /// paths, such as a reference count release that frees on the last one.
     pub freed_while_borrowed_releases: Vec<String>,
+    /// The keys that the lints of `mordant_world` read.
+    #[serde(skip)]
+    pub world: mordant_world::Config,
+    /// The keys of [`RETIRED_KEYS`] that the file has.
+    #[serde(skip)]
+    pub retired: Vec<&'static str>,
 }
 
 /// Called by `mordant-driver` once per compiler session, before any lint
@@ -250,6 +207,18 @@ pub fn register_lints(sess: &rustc_session::Session, s: &mut rustc_lint::LintSto
     };
     let config: &'static MordantConfig = Box::leak(Box::new(config));
     baseline::setup(&config.baseline);
+    for (old, new) in baseline_file::RENAMED {
+        if config.disabled.iter().any(|it| it == old) {
+            sess.dcx().warn(format!(
+                "mordant: `disabled` in mordant.toml names `{old}`, which was renamed to `{new}`"
+            ));
+        }
+    }
+    for key in &config.retired {
+        sess.dcx().warn(format!(
+            "mordant: `{key}` in mordant.toml has no effect any more; remove it"
+        ));
+    }
     let unknown = register(config, s, sess.is_test_crate());
     if !unknown.is_empty() {
         sess.dcx().warn(format!(
@@ -286,10 +255,33 @@ pub fn lints() -> Vec<&'static rustc_lint::Lint> {
     })
 }
 
+/// Keys that no lint reads any more, and that older files may have.
+const RETIRED_KEYS: &[&str] = &[
+    "bool-cluster-enabled",
+    "bool-cluster-min-bools",
+    "derived-field-min-sites",
+    "generic-body-not-generic-enabled",
+    "generic-body-not-generic-min-instantiations",
+    "generic-body-not-generic-min-statements",
+    "options-as-enum-min-fields",
+    "reimplemented-helper-min-nodes",
+];
+
 /// The `[mordant]` table of `mordant.toml`. Any other table is not read.
 fn parse_config(text: &str) -> Result<MordantConfig, toml::de::Error> {
     let mut table: toml::Table = toml::from_str(text)?;
     match table.remove(env!("CARGO_PKG_NAME")) {
+        Some(toml::Value::Table(mut table)) => {
+            let retired = (RETIRED_KEYS.iter().copied()).filter(|it| table.remove(*it).is_some());
+            let retired = retired.collect();
+            let (world, rest): (Vec<_>, Vec<_>) =
+                (table.into_iter()).partition(|it| mordant_world::Config::has_key(&it.0));
+            Ok(MordantConfig {
+                world: toml::Table::from_iter(world).try_into()?,
+                retired,
+                ..toml::Table::from_iter(rest).try_into()?
+            })
+        }
         Some(value) => value.try_into(),
         None => Ok(MordantConfig::default()),
     }
@@ -309,16 +301,13 @@ fn register(
 ) -> Vec<String> {
     use {
         always_unwrapped_option::AlwaysUnwrappedOption,
-        arg_named_like_other_param::ArgNamedLikeOtherParam, bare_bool_args::BareBoolArgs,
-        baseline::BaselineWriter, bool_cluster::BoolCluster, cast_bypasses_from::CastBypassesFrom,
-        defaulted_failure::DefaultedFailure, derived_field::DerivedField,
+        arg_named_like_other_param::ArgNamedLikeOtherParam, baseline::BaselineWriter,
+        cast_bypasses_from::CastBypassesFrom, defaulted_failure::DefaultedFailure,
         discarded_error::DiscardedError, error_collapsed_to_bool::ErrorCollapsedToBool,
-        field_valid_only_when::FieldValidOnlyWhen, forbidden_reach::ForbiddenReach,
-        generic_body_not_generic::GenericBodyNotGeneric, guard_blind_to_action::GuardBlindToAction,
+        forbidden_reach::ForbiddenReach, guard_blind_to_action::GuardBlindToAction,
         index_of_other_kind::IndexOfOtherKind, insert_then_unwrap::InsertThenUnwrap,
         interchangeable_aliases::InterchangeableAliases, key_not_identity::KeyNotIdentity,
-        lock_order::LockOrder, narrowed_two_ways::NarrowedTwoWays, options_as_enum::OptionsAsEnum,
-        parallel_bools::ParallelBools, parallel_params::ParallelParams,
+        lock_order::LockOrder, narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
         parallel_vecs::ParallelVecs, param_wider_than_callers::ParamWiderThanCallers,
         return_wider_than_body::ReturnWiderThanBody, runtime_typestate::RuntimeTypestate,
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
@@ -329,26 +318,16 @@ fn register(
         unit_mismatch::UnitMismatch, unread_error_variant::UnreadErrorVariant,
         wildcard_over_own_enum::WildcardOverOwnEnum,
     };
-    let disabled = resolve_disabled(&config.disabled);
+    let disabled: &'static [String] = resolve_disabled(&config.disabled).leak();
     let mut r = Registrar {
         store: s,
-        disabled: &disabled,
+        disabled,
         known: Vec::new(),
         test_build,
     };
-    // Before the lints that read its facts, so it has seen every node and
-    // published them by the time their `check_crate_post` runs.
-    let needed = !test_build
-        && field_writes::READERS
-            .iter()
-            .any(|l| !disabled.iter().any(|d| d == l));
-    r.add_pass(needed, Vec::new(), field_writes::FieldWritesPass::default);
     r.add(true, move || StringlyError { config });
     r.add(true, move || KeyNotIdentity::new(config));
     r.add(true, || StringifiedError);
-    r.add(true, move || OptionsAsEnum::new(config));
-    r.add(true, ParallelBools::default);
-    r.add(true, move || BoolCluster { config });
     r.add(true, move || UncheckedConstruction::new(config));
     r.add(true, UnreadErrorVariant::default);
     r.add(true, GuardBlindToAction::default);
@@ -367,22 +346,16 @@ fn register(
     r.add(true, ReturnWiderThanBody::default);
     r.add(true, move || WildcardOverOwnEnum { config });
     r.add(true, || DiscardedError);
-    r.add(true, move || DerivedField::new(config));
     r.add(true, move || StaleAcrossReentry { config });
     r.add(true, move || DefaultedFailure::new(config));
     r.add(config.unchecked_input_len_enabled, || UncheckedInputLen);
     r.add(true, || ArgNamedLikeOtherParam);
     r.add(true, move || CastBypassesFrom::new(config));
     r.add(true, same_match_twice::SameMatchTwice::default);
-    r.add(true, move || {
-        reimplemented_helper::ReimplementedHelper::new(config)
-    });
-    r.add(true, FieldValidOnlyWhen::default);
     r.add(true, ErrorCollapsedToBool::default);
     r.add(true, NarrowedTwoWays::default);
     r.add(true, || IndexOfOtherKind);
     r.add(true, ParallelVecs::default);
-    r.add(true, bool_beside_option::BoolBesideOption::default);
     r.add(true, SentinelInteger::default);
     r.add(
         true,
@@ -392,7 +365,6 @@ fn register(
     r.add(config.parallel_params_enabled, move || {
         ParallelParams::new(config)
     });
-    r.add(true, BareBoolArgs::default);
     r.add(true, move || freed_while_borrowed::FreedWhileBorrowed {
         config,
     });
@@ -404,9 +376,6 @@ fn register(
     r.add(config.some_still_unchecked_enabled, || {
         some_still_unchecked::SomeStillUnchecked
     });
-    r.add(config.generic_body_not_generic_enabled, move || {
-        GenericBodyNotGeneric::new(config)
-    });
     r.add(
         true,
         safe_fn_returns_shared_mut::SafeFnReturnsSharedMut::default,
@@ -416,11 +385,19 @@ fn register(
         vec![unused_pub::UNUSED_PUB],
         unused_pub::UnusedPub::default,
     );
+    let records = !test_build && !mordant_world::LINTS.iter().all(|it| it.is_in(disabled));
+    r.add_recorder(records, facts::lints().to_vec(), move || facts::Facts {
+        config: &config.world,
+        disabled,
+    });
     // Last, so its check_crate_post flushes after every lint has recorded.
     // In a test build too, where it writes only the `.over` file.
     r.add_pass(true, Vec::new(), || BaselineWriter);
-    r.groups(names::GROUPS);
-    unknown_names(&disabled, &r.known)
+    r.groups();
+    for (old, new) in baseline_file::RENAMED {
+        r.store.register_renamed(old, new);
+    }
+    unknown_names(disabled, &r.known)
 }
 
 /// Registers lints and passes through one seam, so a pass that is off (an
@@ -476,8 +453,8 @@ impl Registrar<'_> {
 
     /// After every `add`: each family becomes a lint group, so one `-A` /
     /// `#![allow(..)]` of `names::group_id` covers its members.
-    fn groups(&mut self, table: &[(&str, &[&str])]) {
-        for (group, members) in table {
+    fn groups(&mut self) {
+        for (group, members) in names::groups() {
             let ids = members
                 .iter()
                 .flat_map(|m| match self.store.find_lints(LintName::from_str(m)) {
@@ -499,7 +476,7 @@ fn resolve_disabled(written: &[String]) -> Vec<String> {
     for entry in written {
         match names::group_members(entry) {
             Some(members) => disabled.extend(members.iter().map(|m| m.to_string())),
-            None => disabled.push(entry.clone()),
+            None => disabled.push(baseline_file::current_name(entry).to_string()),
         }
     }
     disabled
@@ -521,25 +498,16 @@ fn unknown_names(disabled: &[String], known: &[String]) -> Vec<String> {
 
 /// `register_lints` uses `Default` when the linted workspace has no
 /// `mordant.toml`. A threshold that lost its `= N` would default to 0, which
-/// turns `wildcard_over_own_enum` off (`n > 0` for every enum) and makes
-/// `options_as_enum` consider every struct.
+/// turns `wildcard_over_own_enum` off (`n > 0` for every enum).
 #[test]
 fn config_default_thresholds_match_docs() {
     let c = MordantConfig::default();
-    assert_eq!(c.options_as_enum_min_fields, 2);
     assert_eq!(c.wildcard_over_own_enum_max_variants, 12);
-    assert_eq!(c.bool_cluster_min_bools, 3);
-    assert_eq!(c.derived_field_min_sites, 2);
-    assert_eq!(c.reimplemented_helper_min_nodes, 12);
-    assert!(!c.bool_cluster_enabled);
     assert!(!c.stale_safety_comment_enabled);
     assert!(!c.unchecked_input_len_enabled);
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
-    assert!(!c.generic_body_not_generic_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
-    assert_eq!(c.generic_body_not_generic_min_statements, 24);
-    assert_eq!(c.generic_body_not_generic_min_instantiations, 2);
 }
 
 /// An empty table (file present, keys omitted) must not drift from
@@ -553,14 +521,12 @@ fn config_omitted_toml_keys_use_the_same_thresholds() {
 #[test]
 fn config_explicit_zero_thresholds_are_honored() {
     let parsed: MordantConfig = toml::from_str(
-        "options-as-enum-min-fields = 0\n\
-         wildcard-over-own-enum-max-variants = 0\n\
-         bool-cluster-min-bools = 0\n",
+        "wildcard-over-own-enum-max-variants = 0\n\
+         parallel-params-min-fns = 0\n",
     )
     .expect("explicit zeros parse");
-    assert_eq!(parsed.options_as_enum_min_fields, 0);
     assert_eq!(parsed.wildcard_over_own_enum_max_variants, 0);
-    assert_eq!(parsed.bool_cluster_min_bools, 0);
+    assert_eq!(parsed.parallel_params_min_fns, 0);
 }
 
 /// A misspelled key must not vanish into `default`: `key_not_identity_types`'s real spelling
@@ -578,13 +544,28 @@ fn unknown_key_is_an_error_naming_it() {
     );
 }
 
-/// `bool_cluster` is on by default now, and files written when it was an
-/// opt-in still parse.
 #[test]
-fn bool_cluster_enabled_is_still_accepted() {
-    let parsed: MordantConfig =
-        toml::from_str("bool-cluster-enabled = true\n").expect("the old key parses");
-    assert!(parsed.bool_cluster_enabled);
+fn malformed_pair_of_opposites_is_an_error_quoting_it() {
+    let parse = |entry| parse_config(&format!("[mordant]\nopposite-names = [\"{entry}\"]\n"));
+    assert!(parse("port/(starboard)").is_ok() && parse("read_only/readWrite").is_ok());
+    for entry in ["port", "port/", "a/b/c", "port /starboard", "(a/b)"] {
+        let err = parse(entry).expect_err("not a pair").to_string();
+        assert!(err.contains(&format!("`{entry}`")), "{err}");
+    }
+}
+
+#[test]
+fn retired_keys_are_still_accepted() {
+    for key in RETIRED_KEYS {
+        let parsed = parse_config(&format!("[mordant]\n{key} = 1\n")).expect("the old key parses");
+        assert_eq!(parsed.retired, [*key]);
+    }
+}
+
+#[test]
+fn keys_of_the_workspace_lints_are_read() {
+    let parsed = parse_config("[mordant]\nclosed-workspace = true\n").expect("the key parses");
+    assert!(parsed.world.closed_workspace);
 }
 
 #[test]
@@ -601,9 +582,9 @@ fn config_disabled_parses_and_defaults_empty() {
 #[test]
 fn parse_config_reads_only_the_mordant_table() {
     let parsed =
-        parse_config("[other_tool]\nanything = 1\n\n[mordant]\nbool-cluster-min-bools = 5\n")
+        parse_config("[other_tool]\nanything = 1\n\n[mordant]\nparallel-params-min-fns = 5\n")
             .expect("a file with a valid [mordant] table parses");
-    assert_eq!(parsed.bool_cluster_min_bools, 5);
+    assert_eq!(parsed.parallel_params_min_fns, 5);
     let absent = parse_config("[other_tool]\nanything = 1\n").expect("no [mordant] table parses");
     assert_eq!(absent, MordantConfig::default());
     let err = parse_config("[mordant]\nwildcard-local-enum-max-variants = 64\n")
@@ -654,10 +635,9 @@ fn every_lint_is_in_exactly_one_group_and_the_group_resolves_to_it() {
         let (store, _) = registered_store(MordantConfig::default());
         for lint in store.get_lints() {
             let name = lint.name_lower();
-            let homes: Vec<&str> = names::GROUPS
-                .iter()
+            let homes: Vec<&str> = names::groups()
                 .filter(|(_, members)| members.contains(&name.as_str()))
-                .map(|(g, _)| *g)
+                .map(|(g, _)| g)
                 .collect();
             assert_eq!(homes.len(), 1, "{name} is in {homes:?}");
             let group = store
@@ -665,7 +645,7 @@ fn every_lint_is_in_exactly_one_group_and_the_group_resolves_to_it() {
                 .expect("group is registered");
             assert!(group.contains(&rustc_lint::LintId::of(lint)), "{name}");
         }
-        let grouped: usize = names::GROUPS.iter().map(|(_, m)| m.len()).sum();
+        let grouped: usize = names::groups().map(|(_, m)| m.len()).sum();
         assert_eq!(grouped, store.get_lints().len());
     });
 }
@@ -679,8 +659,10 @@ fn disabled_expands_a_group_to_its_members() {
             disabled,
             [
                 "same_match_twice",
-                "reimplemented_helper",
+                "const_param_copies_code",
+                "duplicate_body",
                 "generic_body_not_generic",
+                "reimplemented_helper",
                 "group:nope"
             ]
         );

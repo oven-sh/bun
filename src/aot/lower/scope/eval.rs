@@ -35,8 +35,8 @@ struct JoinedText {
 #[derive(Copy, Clone)]
 pub(super) struct EvalContext {
     pub(super) flags: EvalScopeFlags,
+    /// None where the file owns `this`.
     pub(super) this_scope: Option<ScopeId>,
-    pub(super) owner: CodeUnit,
     pub(super) class: Option<ClassId>,
 }
 
@@ -215,8 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
             }
         };
         let this_scope = self.scopes.lexical_owner(scope);
-        let owner = bound.code_unit(this_scope);
-        let (flags, this_scope, class) = match owner {
+        let (flags, this_scope, class) = match bound.code_unit(this_scope) {
             CodeUnit::File => match self.inputs.modules.kind(self.file) {
                 ModuleKind::CommonJs => (compute_function_flags(FnKind::Expr, false), None, None),
                 _ => (EvalScopeFlags::default(), None, None),
@@ -243,7 +242,6 @@ impl FileLowering<'_, '_, '_, '_> {
         EvalContext {
             flags: arrow_flags | flags,
             this_scope,
-            owner,
             class,
         }
     }

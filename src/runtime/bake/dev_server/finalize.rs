@@ -124,16 +124,11 @@ fn finalize_bundle_cleanup(dev: &mut DevServer, had_sent_hmr_event: bool) {
     dev.start_next_bundle_if_present();
 
     // If the call above started another bundle, its cleanup releases the batch.
-    if matches!(
-        dev.testing_batch_events,
-        TestingBatchEvents::ReleaseAfterBundle(_)
-    ) && dev.current_bundle.is_none()
+    if let TestingBatchEvents::ReleaseAfterBundle(batch) = &mut dev.testing_batch_events
+        && dev.current_bundle.is_none()
     {
-        let TestingBatchEvents::ReleaseAfterBundle(batch) =
-            core::mem::replace(&mut dev.testing_batch_events, TestingBatchEvents::Disabled)
-        else {
-            unreachable!()
-        };
+        let batch = core::mem::take(batch);
+        dev.testing_batch_events = TestingBatchEvents::Disabled;
         dev.release_testing_batch(batch);
     }
 }
@@ -552,15 +547,14 @@ fn finalize_bundle_inner(
         {
             route_bundle.invalidate_client_bundle(&mut dev.source_maps);
         }
-        let html = match &mut route_bundle.data {
-            route_bundle::Data::Html(h) => h,
-            _ => unreachable!(),
-        };
+        let html = route_bundle.data.html_mut();
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
         // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point
@@ -1019,10 +1013,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }

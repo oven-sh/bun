@@ -90,7 +90,7 @@ impl Walker {
                         #[cfg(not(windows))]
                         let kind: sys::EntryKind = if self.resolve_unknown_entry_types
                             && matches!(
-                                base.kind,
+                                base.kind(),
                                 sys::EntryKind::Unknown | sys::EntryKind::SymLink
                             ) {
                             match sys::lstatat(dir_fd, base.name.as_zstr()) {
@@ -98,10 +98,10 @@ impl Walker {
                                 Err(_) => continue, // skip entries we can't stat
                             }
                         } else {
-                            base.kind
+                            base.kind()
                         };
                         #[cfg(windows)]
-                        let kind: sys::EntryKind = base.kind;
+                        let kind: sys::EntryKind = base.kind();
 
                         match kind {
                             sys::EntryKind::Directory => {
@@ -205,7 +205,8 @@ fn walk_root(
 ) -> Result<Walker, AllocError> {
     let name_buffer = OSPath::new();
 
-    let mut stack: Vec<StackItem> = Vec::new();
+    // An item holds the buffer of its iterator, so moving one is slow.
+    let mut stack: Vec<StackItem> = Vec::with_capacity(4);
 
     let mut skip_names = vec![0u64; skip_filenames.len() + skip_dirnames.len()].into_boxed_slice();
     let seed = (skip_filenames.len() + skip_dirnames.len()) as u64;

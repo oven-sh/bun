@@ -409,7 +409,7 @@ impl WorkspaceManifests {
                 let parsed = Semver::Version::parse(
                     version.sliced(lockfile.buffers.string_bytes.as_slice()),
                 );
-                if parsed.valid && parsed.wildcard == Semver::query::token::Wildcard::None {
+                if parsed.is_valid() && parsed.wildcard == Semver::query::token::Wildcard::None {
                     lockfile
                         .workspace_versions
                         .put(root_name_hash, parsed.version.min())

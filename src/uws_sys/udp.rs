@@ -139,6 +139,12 @@ pub enum SocketBuffer {
     Receive,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Membership {
+    Add,
+    Drop,
+}
+
 impl Socket {
     pub fn send(&self, datagrams: &[Datagram<'_>]) -> c_int {
         let num = c_int::try_from(datagrams.len()).expect("int cast");
@@ -215,9 +221,9 @@ impl Socket {
         &self,
         address: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
-        drop: bool,
+        change: Membership,
     ) -> c_int {
-        us_udp_socket_set_membership(self, address, iface, drop as c_int)
+        us_udp_socket_set_membership(self, address, iface, (change == Membership::Drop) as c_int)
     }
 
     pub fn set_source_specific_membership(
@@ -225,9 +231,10 @@ impl Socket {
         source: &sockaddr_storage,
         group: &sockaddr_storage,
         iface: Option<&sockaddr_storage>,
-        drop: bool,
+        change: Membership,
     ) -> c_int {
-        us_udp_socket_set_source_specific_membership(self, source, group, iface, drop as c_int)
+        let drop = (change == Membership::Drop) as c_int;
+        us_udp_socket_set_source_specific_membership(self, source, group, iface, drop)
     }
 }
 

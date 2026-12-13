@@ -541,35 +541,41 @@ fn should_hug_js_expression(e: Expr<'_>, root: HtmlRoot) -> bool {
     }
 }
 
+/// What a [`Hug`] comes to for a given root.
+#[derive(Copy, Clone)]
+pub(crate) enum Wrapper {
+    /// `group(doc)`
+    Group,
+    /// `printExpand(doc)`
+    Expand,
+    Nothing,
+}
+
 impl Hug {
-    /// Returns whether `formatAttributeValue` hugs a root that contains `e`, or `None` if it isn't called.
-    fn should_hug_expression(self, e: Expr<'_>, root: HtmlRoot) -> Option<bool> {
-        match self {
-            Hug::Expression => Some(should_hug_js_expression(e, root)),
-            _ => self.should_hug_non_expression(),
+    /// For a root that contains `e`.
+    fn around_expression(self, e: Expr<'_>, root: HtmlRoot) -> Wrapper {
+        match self == Hug::Expression && should_hug_js_expression(e, root) {
+            true => Wrapper::Group,
+            false => self.around_non_expression(),
         }
     }
 
-    /// The same, for a root that `shouldHugJsExpression` rejects.
-    pub(crate) fn should_hug_non_expression(self) -> Option<bool> {
+    /// For a root that `shouldHugJsExpression` rejects.
+    pub(crate) fn around_non_expression(self) -> Wrapper {
         match self {
-            Hug::Always => Some(true),
-            Hug::Never | Hug::Expression => Some(false),
-            Hug::Bare => None,
+            Hug::Always => Wrapper::Group,
+            Hug::Never | Hug::Expression => Wrapper::Expand,
+            Hug::Bare => Wrapper::Nothing,
         }
     }
 }
 
 /// Writes `content` wrapped the way `formatAttributeValue` does.
-pub(crate) fn write_hugged<'b>(
-    should_hug: Option<bool>,
-    content: &impl Format<'b>,
-    f: &mut Formatter<'b>,
-) {
-    match should_hug {
-        None => write!(f, content),
-        Some(true) => write!(f, group(content)),
-        Some(false) => write!(
+pub(crate) fn write_hugged<'b>(wrapper: Wrapper, content: &impl Format<'b>, f: &mut Formatter<'b>) {
+    match wrapper {
+        Wrapper::Nothing => write!(f, content),
+        Wrapper::Group => write!(f, group(content)),
+        Wrapper::Expand => write!(
             f,
             [
                 indent(&format_args!(soft_line_break(), content)),
@@ -684,7 +690,7 @@ pub(crate) fn write_path(f: &mut Formatter<'_>, code: &[u8], hug: Hug) -> bool {
             }
         }
     });
-    write_hugged(hug.should_hug_non_expression(), &content, f);
+    write_hugged(hug.around_non_expression(), &content, f);
     true
 }
 
@@ -716,11 +722,11 @@ pub(crate) fn write_expression(
             let Some(e) = expression_of(file) else {
                 return false;
             };
-            let should_hug = hug.should_hug_expression(e, in_html.root);
+            let wrapper = hug.around_expression(e, in_html.root);
             let content = format_with(|f| {
                 write!(f, e);
             });
-            write_hugged(should_hug, &content, f);
+            write_hugged(wrapper, &content, f);
             true
         },
     )
@@ -777,7 +783,7 @@ pub(crate) fn write_angular_expression(
                 None => return,
             },
         };
-        let should_hug = hug.should_hug_expression(e, in_html.root);
+        let wrapper = hug.around_expression(e, in_html.root);
         // An assignment only goes without parentheses in an `NGChainedExpression`.
         let needs_parentheses = e.tag() == ExprTag::Assign && in_html.root != HtmlRoot::NgAction;
         let content = format_with(|f| {
@@ -795,7 +801,7 @@ pub(crate) fn write_angular_expression(
             write_rest(f);
         });
         let context = JsFormatContext::new(file, options.clone(), &NO_COMMENTS);
-        f.write_embedded(context, source, |f| write_hugged(should_hug, &content, f));
+        f.write_embedded(context, source, |f| write_hugged(wrapper, &content, f));
         is_written = true;
     });
     is_written
@@ -818,7 +824,7 @@ pub(crate) fn write_program_in_attribute(
         Piece::Other,
         &mut |file, f| {
             let content = format_with(|f| write_statements(file, f));
-            write_hugged(hug.should_hug_non_expression(), &content, f);
+            write_hugged(hug.around_non_expression(), &content, f);
             true
         },
     )
@@ -868,7 +874,7 @@ pub(crate) fn write_binding(
                         f.join_with(&separator).entries(alias.type_params().iter());
                     });
                     // The root is a `File`, which `shouldHugJsExpression` doesn't hug.
-                    write_hugged(Some(false), &content, f);
+                    write_hugged(Wrapper::Expand, &content, f);
                 }
                 (Binding::Parameters | Binding::ForLeft, StmtKind::Fn(func)) => {
                     // Only TypeScript has a `this` parameter.

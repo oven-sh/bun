@@ -1,6 +1,7 @@
 //! Making sure a route is bundled before it is served, and queueing requests while it builds.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 pub(super) struct RequestEnsureRouteBundledCtx<'a> {
     pub(super) req: &'a Request,
@@ -70,6 +71,7 @@ pub(super) fn ensure_route_is_bundled(
     debug_assert!(dev.magic == Magic::Valid);
     debug_assert!(dev.server.is_some());
     let mut state = dev.route_bundle_ptr(route_bundle_index).server_state;
+    let mut _pending = None;
     'sw: loop {
         match state {
             route_bundle::State::Unqueued => {
@@ -111,6 +113,8 @@ pub(super) fn ensure_route_is_bundled(
                                     .map(|_| Default::default());
                                 dev.has_tailwind_plugin_hack = has_tailwind;
 
+                                // A plugin can stop the server, which frees `dev` with its last request.
+                                _pending = dev.server.map(PendingRequest::new);
                                 let load_result: crate::server::GetOrStartLoadResult = dev
                                     .server
                                     .as_ref()
@@ -187,7 +191,7 @@ pub(super) fn ensure_route_is_bundled(
                     route_bundle::State::Bundling;
 
                 dev.start_async_bundle(entry_points, false, Instant::now())
-                    .expect("oom");
+                    .unwrap_or_oom();
                 return Ok(());
             }
             route_bundle::State::DeferredToNextBundle => {
@@ -433,9 +437,8 @@ impl DevServer {
                     break 'brk route_bundle::Data::Html(route_bundle::Html {
                         html_bundle: html.clone(),
                         bundled_file: incremental_graph_index,
-                        script_injection_offset: None,
+                        bundled_html: None,
                         cached_response: None,
-                        bundled_html_text: None,
                     });
                 }
             },
@@ -462,13 +465,13 @@ impl DevServer {
         if let Some(route_index) = matched {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-                    .expect("oom"),
+                    .unwrap_or_oom(),
             );
         }
         if let Some(html) = self.html_router.get(pattern) {
             return Some(
                 self.get_or_put_route_bundle(route_bundle::UnresolvedIndex::Html(&html))
-                    .expect("oom"),
+                    .unwrap_or_oom(),
             );
         }
         None

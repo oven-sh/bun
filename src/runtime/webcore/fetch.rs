@@ -41,7 +41,7 @@ pub(crate) use self::fetch_session::FetchSession;
 
 #[path = "fetch/RequestInit.rs"]
 pub(crate) mod request_init;
-use self::request_init::{HeadersInit, InitSources, flag};
+use self::request_init::{HeadersInit, InitSources, Input, flag};
 
 #[path = "fetch/proxy_testing.rs"]
 pub(crate) mod proxy_testing;
@@ -199,12 +199,14 @@ fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSVa
 
 /// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
 fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
-    if cfg!(windows) || !body.needs_to_read_file() || body.blob().size.get() != blob::MAX_SIZE {
+    let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) else {
+        return false;
+    };
+    if cfg!(windows) || body.blob().size.get() != blob::MAX_SIZE {
         return false;
     }
-    let store = body.store().expect("needs_to_read_file implies store");
     // `stat`, not `open`: opening a FIFO blocks until it has a writer.
-    let stat = match &store.data.as_file().pathlike {
+    let stat = match &file.pathlike {
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
@@ -445,15 +447,15 @@ fn fetch_impl(
         None
     };
 
-    let request_init_object: Option<JSValue> = 'brk: {
-        if request.is_some() {
-            break 'brk None;
+    let input: Option<Input<'_>> = 'brk: {
+        if let Some(request) = request {
+            break 'brk Some(Input::Request(request));
         }
         if url_str_optional.is_some() {
             break 'brk None;
         }
         if first_arg.is_object() {
-            break 'brk Some(first_arg);
+            break 'brk Some(Input::Object(first_arg));
         }
         break 'brk None;
     };
@@ -468,7 +470,7 @@ fn fetch_impl(
             break 'extract_url req.url.get().clone();
         }
 
-        if let Some(request_init) = request_init_object {
+        if let Some(Input::Object(request_init)) = input {
             if let Some(url_) = request_init.fast_get(global_this, jsc::BuiltinName::Url)? {
                 if !url_.is_undefined() {
                     break 'extract_url BunString::from_js(url_, global_this)?;
@@ -522,8 +524,7 @@ fn fetch_impl(
 
     let sources = InitSources {
         init: options_object,
-        request,
-        object: request_init_object,
+        input,
     };
 
     // "method"
@@ -836,15 +837,12 @@ fn fetch_impl(
                     let readable =
                         body_value.to_readable_stream(&global_this.js_thread(context))?;
                     if !readable.is_empty_or_undefined_or_null() {
-                        if let BodyValue::Locked(locked) = body_value {
-                            if locked.readable.has() {
-                                return Ok(Some(HTTPRequestBody::ReadableStream(
-                                    readable_stream::Strong::init(
-                                        locked.readable.get().unwrap(),
-                                        global_this,
-                                    ),
-                                )));
-                            }
+                        if let BodyValue::Locked(locked) = body_value
+                            && let Some(readable) = locked.readable.get()
+                        {
+                            return Ok(Some(HTTPRequestBody::ReadableStream(
+                                readable_stream::Strong::init(readable, global_this),
+                            )));
                         }
                     }
                 }
@@ -865,7 +863,7 @@ fn fetch_impl(
             headers_init = HeadersInit::from_js(global_this, headers)?;
             headers_init.as_ref().map(HeadersInit::get)
         }
-        None => (sources.request).and_then(Request::get_fetch_headers_unless_empty),
+        None => request.and_then(Request::get_fetch_headers_unless_empty),
     };
     let mut headers: Option<Headers> = match fetch_headers {
         Some(fetch_headers) => {
@@ -902,7 +900,12 @@ fn fetch_impl(
     // This is not 100% correct.
     // We don't pass along headers, we ignore method, we ignore status code...
     // But it's better than status quo.
-    if url_type != URLType::Remote {
+    let local_path = match url_type {
+        URLType::File => Some(url.path),
+        URLType::Blob => Some(&url.href[b"blob:".len()..]),
+        URLType::Remote => None,
+    };
+    if let Some(local_path) = local_path {
         // https://url.spec.whatwg.org/#file-host: a file: URL names a local file
         // only when its host is empty or "localhost".
         if url_type == URLType::File
@@ -958,14 +961,7 @@ fn fetch_impl(
             }
         }
         let mut path_buf2 = bun_paths::path_buffer_pool::get();
-        let decoded_len = match PercentEncoding::decode_into(
-            &mut path_buf2[..],
-            match url_type {
-                URLType::File => url.path,
-                URLType::Blob => &url.href[b"blob:".len()..],
-                URLType::Remote => unreachable!(),
-            },
-        ) {
+        let decoded_len = match PercentEncoding::decode_into(&mut path_buf2[..], local_path) {
             Ok(n) => n,
             Err(err) => {
                 return Err(
@@ -1138,19 +1134,16 @@ fn fetch_impl(
             return Ok(rejected_value);
         }
     }
-    if body.needs_to_read_file() {
+    if let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) {
         'prepare_body: {
             let mut open_path_buf = bun_paths::Path::new();
-            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
-                let store = body.store().expect("needs_to_read_file implies store");
-                match &store.data.as_file().pathlike {
-                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
-                    PathOrFileDescriptor::Path(path) => {
-                        let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
-                        // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
-                        bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
-                    }
+            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = match &file.pathlike {
+                PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
+                PathOrFileDescriptor::Path(path) => {
+                    let zpath = path.slice_z(&mut open_path_buf);
+                    let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
+                    // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
+                    bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                 }
             };
 
@@ -1189,12 +1182,12 @@ fn fetch_impl(
                     }
 
                     // if it's < 32 KB, it's not worth it
-                    if stat.st_size < 32 * 1024 {
+                    const MIN_SIZE: blob::SizeType = 32 * 1024;
+                    let Ok(stat_size @ MIN_SIZE..) = blob::SizeType::try_from(stat.st_size) else {
                         break 'use_sendfile;
-                    }
+                    };
 
                     let original_size = body.blob().size.get();
-                    let stat_size = blob::SizeType::try_from(stat.st_size).expect("int cast");
                     let blob_offset = body.blob().offset.get();
 
                     // `http::SendFile` fields are `usize`; blob sizes/offsets

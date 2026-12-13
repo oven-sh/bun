@@ -13,7 +13,7 @@ use bun_sema::config::find_config_of_package;
 use bun_sema::hir::*;
 use bun_sema::json::Json;
 use bun_sema::program::FileId;
-use bun_sema::resolve::{CaseSensitivity, Dialect, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_sema::types::TypeId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
@@ -170,16 +170,12 @@ fn parse_as<'s>(
     path: &[u8],
     text: &[u8],
 ) -> Result<File<'s>, TypedFilesError> {
-    let file = bun_sema_parser::summarize_as(
-        Dialect::default(),
-        session.arena(),
-        path,
-        Some(kind),
-        text,
-        atoms,
-        false,
-        true,
-    );
+    let options = SummaryOptions {
+        script_kind: Some(kind),
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    };
+    let file = bun_sema_parser::summarize_as(options, session.arena(), path, text, atoms);
     match file.has_errors || file.has_parse_diagnostics || file.ran_out_of_stack {
         true => Err(TypedFilesError::NotTypeScript {
             path: path.to_vec(),
@@ -4252,9 +4248,9 @@ impl ModuleTypes {
 
 fn is_project_source(checker: &Checker<'_, '_>, file: FileId) -> bool {
     let module = checker.p.files.module(file);
-    (matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx)
-        || module.facts.kind == FileKind::Declaration && !module.is_lib && module.is_module())
-        && !module.facts.is_js
+    (matches!(module.facts.kind, FileKind::Code(_))
+        || module.facts.kind == FileKind::Declaration && !module.is_lib() && module.is_module())
+        && !module.facts.kind.is_js()
         && !module.is_from_external_library
 }
 

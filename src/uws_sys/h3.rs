@@ -36,10 +36,10 @@ impl ListenSocket {
     }
     pub fn get_local_address<'a>(&self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
         let n = c::uws_h3_listen_socket_local_address(self, buf);
-        if n <= 0 {
+        let Ok(n @ 1..) = usize::try_from(n) else {
             return None;
-        }
-        Some(&buf[..usize::try_from(n).expect("int cast")])
+        };
+        Some(&buf[..n])
     }
 }
 

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::server::server_config::AllowedHosts;
+use bun_core::UnwrapOrOom as _;
 
 /// Handler dispatch for `on_dev_route`. A fn pointer cannot be a const
 /// generic, so use a `ConstParamTy` enum instead and
@@ -308,7 +309,7 @@ fn on_request(dev: &mut DevServer, req: &Request, resp: AnyResponse) -> JsResult
     if let Some(route_index) = matched {
         let route_bundle_index = dev
             .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-            .expect("oom");
+            .unwrap_or_oom();
         let mut ctx = RequestEnsureRouteBundledCtx {
             req,
             resp,

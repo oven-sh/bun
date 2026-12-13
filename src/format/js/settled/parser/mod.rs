@@ -11,6 +11,7 @@ mod types;
 
 use super::lexer::{Gap, Lexer, Position, T, trait_of};
 use super::tree::{Id, K, NONE, Node, Tree, flag};
+use crate::options::{ArrowParentheses, AttributePosition, Semicolons};
 use crate::tailwind::Tailwind;
 use bun_core::strings;
 
@@ -114,10 +115,10 @@ impl Language {
 pub(super) struct Style {
     pub(super) quote: u8,
     pub(super) jsx_quote: u8,
-    pub(super) has_semicolons: bool,
+    pub(super) semicolons: Semicolons,
     pub(super) inside_braces: Gap,
-    pub(super) avoids_arrow_parentheses: bool,
-    pub(super) has_one_attribute_per_line: bool,
+    pub(super) arrow_parentheses: ArrowParentheses,
+    pub(super) attribute_position: AttributePosition,
     pub(super) has_consistent_keys: bool,
 }
 
@@ -157,13 +158,19 @@ pub(super) struct Parser<'a> {
     stack: bun_core::StackCheck,
     tailwind: Option<&'a Tailwind>,
     has_default_export: bool,
-    /// A statement was skipped. See [`Parser::skip_statement`].
-    pub(super) has_skipped: bool,
-    is_after_skipped: bool,
+    skipped: Skipped,
     has_module_syntax: bool,
     has_skipped_export: bool,
     /// An `await` or `import.meta` is the first sign that the file is a module.
     is_module_without_module_syntax: bool,
+}
+
+/// Where the last skipped statement is. See [`Parser::skip_statement`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    Nothing,
+    JustBefore,
+    FurtherBack,
 }
 
 struct Snapshot {
@@ -211,8 +218,7 @@ impl<'a> Parser<'a> {
             stack: bun_core::StackCheck::init(),
             tailwind,
             has_default_export: false,
-            has_skipped: false,
-            is_after_skipped: false,
+            skipped: Skipped::Nothing,
             has_module_syntax: false,
             has_skipped_export: false,
             is_module_without_module_syntax: false,
@@ -609,7 +615,7 @@ impl<'a> Parser<'a> {
 
     fn semicolon(&mut self) -> P<()> {
         let has_semicolon = self.eat_suffix(T::Semicolon);
-        self.odd_if(has_semicolon != self.style.has_semicolons);
+        self.odd_if(has_semicolon != self.style.semicolons.is_always());
         require(
             has_semicolon
                 || matches!(self.token(), T::CloseBrace | T::Eof)
@@ -642,6 +648,10 @@ impl<'a> Parser<'a> {
             self.odd_if(!has_preferred_quotes(self.text(id), self.style.quote));
         }
         Some(id)
+    }
+
+    pub(super) fn has_skipped(&self) -> bool {
+        self.skipped != Skipped::Nothing
     }
 
     /// True if leaving out a statement may change how another one is parsed, or hide an error.

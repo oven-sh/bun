@@ -1557,7 +1557,6 @@ pub mod formatter {
         /// Set for `bun:test` matcher messages. Returns true if the value was a DOM node or collection and it printed it.
         pub dom_printer:
             Option<fn(&mut Formatter<'_>, &mut dyn bun_io::Write, JSValue) -> JsResult<bool>>,
-        pub call_own_getters: bool,
     }
 
     impl<'a> Formatter<'a> {
@@ -1586,7 +1585,6 @@ pub mod formatter {
                 error_display_level: ErrorDisplayLevel::Full,
                 format_buffer_as_text: false,
                 dom_printer: None,
-                call_own_getters: false,
             }
         }
 
@@ -1623,7 +1621,6 @@ pub mod formatter {
                 error_display_level: self.error_display_level,
                 format_buffer_as_text: self.format_buffer_as_text,
                 dom_printer: self.dom_printer,
-                call_own_getters: self.call_own_getters,
             }
         }
 
@@ -1662,6 +1659,20 @@ pub mod formatter {
     }
 
     impl Formatter<'_> {
+        fn prints_matcher_message(&self) -> bool {
+            self.dom_printer.is_some()
+        }
+
+        fn property_layout(&mut self) -> PropertyLayout {
+            if self.single_line {
+                PropertyLayout::SingleLine
+            } else if self.always_newline_scope || self.good_time_for_a_new_line() {
+                PropertyLayout::OnePerLine
+            } else {
+                PropertyLayout::Wrapped
+            }
+        }
+
         pub(crate) fn good_time_for_a_new_line(&mut self) -> bool {
             if self.estimated_line_length > 80 {
                 self.reset_line();
@@ -2856,12 +2867,19 @@ pub mod formatter {
         PrivateSymbol,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum PropertyLayout {
+        SingleLine,
+        /// A new line starts when the line is full.
+        Wrapped,
+        OnePerLine,
+    }
+
     pub(crate) struct PropertyIteratorCtx<'a, 'b, const C: bool> {
         pub(crate) formatter: &'a mut Formatter<'b>,
         pub(crate) writer: &'a mut dyn bun_io::Write,
         pub(crate) i: usize,
-        pub(crate) single_line: bool,
-        pub(crate) always_newline: bool,
+        pub(crate) layout: PropertyLayout,
         pub(crate) parent: JSValue,
     }
 
@@ -2883,15 +2901,13 @@ pub mod formatter {
                 }
             }
 
-            if !self.single_line {
-                self.always_newline = true;
-            }
             self.formatter.estimated_line_length = (self.formatter.indent as usize) * 2 + 1;
             self.formatter.indent += 1;
             self.formatter.depth += 1;
-            if self.single_line {
+            if self.layout == PropertyLayout::SingleLine {
                 let _ = self.writer.write_all(b"{ ");
             } else {
+                self.layout = PropertyLayout::OnePerLine;
                 let _ = self.writer.write_all(b"{\n");
                 let _ = self.formatter.write_indent(self.writer);
             }
@@ -3041,7 +3057,7 @@ pub mod formatter {
 
             if i_before > 0 {
                 if !single_line
-                    && (ctx.always_newline
+                    && (ctx.layout == PropertyLayout::OnePerLine
                         || always_newline_scope
                         || writer.good_time_for_a_new_line(indent))
                 {
@@ -3810,7 +3826,7 @@ pub mod formatter {
             writer_: &mut dyn bun_io::Write,
             value: JSValue,
         ) -> JsResult<()> {
-            if self.single_line && self.dom_printer.is_some() {
+            if self.single_line && self.prints_matcher_message() {
                 let _ = write!(writer_, "[{}]", value.to_bun_string(self.global_this)?);
                 return Ok(());
             }
@@ -4402,15 +4418,12 @@ pub mod formatter {
                     // Hoist field reads before `formatter: self` reborrows the
                     // whole `*self` (struct-literal field order is not eval
                     // order in the borrow checker's eyes once `self` is moved).
-                    let always_newline = !self.single_line
-                        && (self.always_newline_scope || self.good_time_for_a_new_line());
-                    let single_line = self.single_line;
+                    let layout = self.property_layout();
                     let global_this = self.global_this;
                     let mut iter = PropertyIteratorCtx::<C> {
                         formatter: self,
                         writer: writer_,
-                        always_newline,
-                        single_line,
+                        layout,
                         parent: value,
                         i: i as usize,
                     };
@@ -4702,6 +4715,10 @@ pub mod formatter {
                     pfmt!($s, C)
                 };
             }
+            enum Printed {
+                Message,
+                Error,
+            }
 
             let event_type_value: JSValue = 'brk: {
                 let Some(value_) = value.get(self.global_this, "type")? else {
@@ -4715,11 +4732,12 @@ pub mod formatter {
 
             // `event_type_value` is a JS string or `undefined` (see break-block
             // above); UNDEFINED → "undefined" → not in MAP → `unknown`.
-            let event_type = match EventType::MAP
+            let event_type = EventType::MAP
                 .from_js(self.global_this, event_type_value)?
-                .unwrap_or(EventType::unknown)
-            {
-                evt @ (EventType::MessageEvent | EventType::ErrorEvent) => evt,
+                .unwrap_or(EventType::unknown);
+            let (printed, event_tag_name) = match event_type {
+                EventType::MessageEvent => (Printed::Message, "MessageEvent"),
+                EventType::ErrorEvent => (Printed::Error, "ErrorEvent"),
                 _ => {
                     if *remove_before_recurse {
                         self.visited_remove(value);
@@ -4730,14 +4748,6 @@ pub mod formatter {
                 }
             };
 
-            // `EventType` is a transparent
-            // u8 newtype (non-exhaustive enum), so there is no derived `From<EventType>
-            // for &str`; only the two arms above can reach here.
-            let event_tag_name: &'static str = match event_type {
-                EventType::MessageEvent => "MessageEvent",
-                EventType::ErrorEvent => "ErrorEvent",
-                _ => unreachable!(),
-            };
             if self.depth > self.max_depth {
                 return self.print_depth_exceeded_marker::<C>(writer_, event_tag_name);
             }
@@ -4809,8 +4819,8 @@ pub mod formatter {
                     }
                 }
 
-                match event_type {
-                    EventType::MessageEvent => {
+                match printed {
+                    Printed::Message => {
                         if !self.single_line {
                             self.write_indent(writer_).expect("unreachable");
                         }
@@ -4834,7 +4844,7 @@ pub mod formatter {
                             let _ = writer_.write_all(b"\n");
                         }
                     }
-                    EventType::ErrorEvent => {
+                    Printed::Error => {
                         if let Some(error_value) =
                             value.fast_get(self.global_this, jsc::BuiltinName::Error)?
                         {
@@ -4860,7 +4870,6 @@ pub mod formatter {
                             }
                         }
                     }
-                    _ => unreachable!(),
                 }
             }
 
@@ -5251,20 +5260,17 @@ pub mod formatter {
             // `formatter: self` is a `&mut Self` reborrow, so once it's moved
             // into the struct literal we can no longer touch `self` until
             // `iter` is dropped (or via `iter.formatter`).
-            let single_line = self.single_line;
-            let always_newline =
-                !single_line && (self.always_newline_scope || self.good_time_for_a_new_line());
+            let layout = self.property_layout();
             if self.depth > self.max_depth {
                 return self.print_object_depth_exceeded::<C>(writer_, value);
             }
             let ordered_properties = self.ordered_properties;
-            let call_own_getters = self.call_own_getters;
+            let call_own_getters = self.prints_matcher_message();
             let global_this = self.global_this;
             let mut iter = PropertyIteratorCtx::<C> {
                 formatter: self,
                 writer: writer_,
-                always_newline,
-                single_line,
+                layout,
                 parent: value,
                 i: 0,
             };
@@ -5288,13 +5294,13 @@ pub mod formatter {
             // Extract what we need from `iter` so its `&mut self` / `&mut writer_`
             // reborrows end here (NLL) and the tail can use `self`/`writer_` again.
             let iter_i = iter.i;
-            let iter_always_newline = iter.always_newline;
+            let layout = iter.layout;
 
             if self.failed {
                 return Ok(());
             }
 
-            self.print_object_tail::<C>(writer_, value, js_type, iter_i, iter_always_newline)
+            self.print_object_tail::<C>(writer_, value, js_type, iter_i, layout)
         }
 
         #[inline(never)]
@@ -5352,7 +5358,7 @@ pub mod formatter {
             value: JSValue,
             js_type: jsc::JSType,
             iter_i: usize,
-            iter_always_newline: bool,
+            layout: PropertyLayout,
         ) -> JsResult<()> {
             if iter_i == 0 {
                 if value.is_callable() {
@@ -5377,7 +5383,7 @@ pub mod formatter {
             } else {
                 self.depth -= 1;
 
-                if iter_always_newline {
+                if layout == PropertyLayout::OnePerLine {
                     self.indent = self.indent.saturating_sub(1);
                     self.print_comma::<C>(writer_).expect("unreachable");
                     let _ = writer_.write_all(b"\n");

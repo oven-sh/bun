@@ -687,8 +687,8 @@ fn note_invalid_tsconfig(context: &Context, rejected: &RejectedProgram) {
             rule_id: Some(RuleId::Unknown(b"typescript/tsconfig-error"[..].into())),
             severity: Severity::Error,
             message: match tool {
-                Tool::Oxlint => b"Invalid tsconfig".to_vec(),
-                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat(),
+                Tool::Oxlint => b"Invalid tsconfig"[..].into(),
+                Tool::Eslint => [&b"Invalid tsconfig: "[..], text].concat().into(),
             },
             line: diagnostic.line,
             column: diagnostic.column,
@@ -752,7 +752,7 @@ fn type_error(diagnostic: &Diagnostic) -> LintMessage {
                 .into_bytes()
                 .into(),
         )),
-        message: text[..end].to_vec(),
+        message: text[..end].to_vec().into(),
         line: diagnostic.line,
         column: column(diagnostic.line, diagnostic.column),
         end: Some((
@@ -873,7 +873,7 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
     let mut by_path: FxHashMap<&[u8], Vec<LintMessage>> = FxHashMap::default();
     for it in &noted {
         by_path.entry(&it.path).or_default().push(LintMessage {
-            message: it.why.error().to_vec(),
+            message: it.why.error().to_vec().into(),
             line: 1,
             column: 1,
             ..LintMessage::default()
@@ -896,8 +896,8 @@ pub(crate) fn report_not_type_checked(context: &Context, results: &mut [FileResu
 fn too_large_for_flow_analysis() -> LintMessage {
     LintMessage {
         severity: Severity::Warn,
-        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."
-            .to_vec(),
+        message: b"This file is too large for control flow analysis. Reports from rules that need type information may be wrong or incomplete."[..]
+            .into(),
         line: 1,
         column: 1,
         ..LintMessage::default()
@@ -909,16 +909,28 @@ fn too_large_for_flow_analysis() -> LintMessage {
 struct Fixing {
     /// `None` means the text on disk.
     current: Option<Vec<u8>>,
-    previous: Option<Vec<u8>>,
     passes: usize,
-    is_fixed: bool,
-    /// Number of fixes applied to get `current`.
-    fixes: usize,
+    /// Set if fixes produced `current`.
+    history: Option<FixHistory>,
     /// No more fixes are applied. Only the messages for `current` are still needed.
     is_done: bool,
-    /// The rules whose fixes the last pass applied, then `is_fixed` and `fixes` as they were before that pass.
-    last_pass: Option<(Vec<RuleId>, bool, usize)>,
-    /// [`LintResult::tolerated_errors`] of `previous`.
+}
+
+struct FixHistory {
+    /// Number of fixes applied, over all passes.
+    fixes: usize,
+    /// `None` after a later pass was reverted.
+    last_pass: Option<FixPass>,
+}
+
+/// What it takes to revert a pass.
+struct FixPass {
+    /// The rules whose fixes it applied.
+    rules: Vec<RuleId>,
+    text_before: Vec<u8>,
+    /// [`FixHistory::fixes`] of `text_before`.
+    fixes_before: Option<usize>,
+    /// [`LintResult::tolerated_errors`] of `text_before`.
     tolerated_before: usize,
 }
 
@@ -972,41 +984,47 @@ pub(crate) fn lint(
             let (mut result, text) = match (linted, &state.current) {
                 (Some(linted), _) => linted,
                 // It was in a program before it was fixed.
-                (None, Some(current)) => (
-                    context.verify_pass(file.path, current, file.config, state.previous.is_some()),
-                    Some(current.clone()),
-                ),
+                (None, Some(current)) => {
+                    let was_just_fixed =
+                        (state.history.as_ref()).is_some_and(|it| it.last_pass.is_some());
+                    (
+                        context.verify_pass(file.path, current, file.config, was_just_fixed),
+                        Some(current.clone()),
+                    )
+                }
                 (None, None) => continue,
             };
             // Revert the last pass's fixes.
-            if breaks_syntax(&result, state.tolerated_before)
-                && let (Some(before), Some((rules, was_fixed, fixes))) =
-                    (state.previous.take(), state.last_pass.take())
+            if let Some(FixHistory { last_pass, .. }) = &mut state.history
+                && let Some(pass) =
+                    last_pass.take_if(|it| breaks_syntax(&result, it.tolerated_before))
             {
-                context.note_broken_fixes(file.path, rules);
+                context.note_broken_fixes(file.path, pass.rules);
                 *state = Fixing {
-                    current: Some(before),
-                    is_fixed: was_fixed,
-                    fixes,
+                    current: Some(pass.text_before),
+                    history: pass.fixes_before.map(|fixes| FixHistory {
+                        fixes,
+                        last_pass: None,
+                    }),
                     is_done: true,
                     ..Fixing::default()
                 };
                 next.push(index);
                 continue;
             }
-            let mut finish = |result: LintResult, text: Option<Vec<u8>>, fixed: (bool, usize)| {
-                let (is_fixed, fixes) = fixed;
+            let fixes_before = state.history.as_ref().map(|it| it.fixes);
+            let mut finish = |result: LintResult, text: Option<Vec<u8>>, fixes: Option<usize>| {
                 // Without a text there's nothing to write.
-                let is_fixed = is_fixed && text.is_some();
+                let fixes = fixes.filter(|_| text.is_some());
                 let mut result = context.result(
                     crate::paths::to_native(file.path.to_vec()),
                     result,
                     text.unwrap_or_default(),
-                    is_fixed,
+                    fixes.is_some(),
                     file.config,
                 );
                 result.had_types = true;
-                result.fixes = if is_fixed { fixes } else { 0 };
+                result.fixes = fixes.unwrap_or(0);
                 done[index] = Some(result);
             };
             let has_fixes = context.fixes_file(file.path)
@@ -1014,7 +1032,7 @@ pub(crate) fn lint(
                 && result.messages.iter().any(|it| it.fix.is_some());
             let (true, Some(text)) = (has_fixes, &text) else {
                 let text = state.current.take().or(text);
-                finish(result, text, (state.is_fixed, state.fixes));
+                finish(result, text, fixes_before);
                 continue;
             };
             state.passes += 1;
@@ -1032,7 +1050,7 @@ pub(crate) fn lint(
             }
             if !fixed.is_fixed {
                 let text = state.current.take().or(Some(fixed.output));
-                finish(result, text, (state.is_fixed, state.fixes));
+                finish(result, text, fixes_before);
                 continue;
             }
             // oxlint only runs one fix pass.
@@ -1051,18 +1069,24 @@ pub(crate) fn lint(
                     next.push(index);
                     continue;
                 }
-                finish(result, Some(text.clone()), (true, fixed.count));
+                finish(result, Some(text.clone()), Some(fixed.count));
                 if let Some(done) = &mut done[index] {
                     done.fixed_text = Some(fixed.output);
                 }
                 continue;
             }
-            state.last_pass = Some((fixed.applied, state.is_fixed, state.fixes));
-            state.is_fixed = true;
-            state.fixes += fixed.count;
-            let two_passes_ago = state.previous.replace(text.clone());
-            state.tolerated_before = result.tolerated_errors;
-            let is_circular = state.passes > 1 && two_passes_ago.as_ref() == Some(&fixed.output);
+            let before = state.history.replace(FixHistory {
+                fixes: fixes_before.unwrap_or(0) + fixed.count,
+                last_pass: Some(FixPass {
+                    rules: fixed.applied,
+                    text_before: text.clone(),
+                    fixes_before,
+                    tolerated_before: result.tolerated_errors,
+                }),
+            });
+            let earlier_pass = before.and_then(|it| it.last_pass);
+            let is_circular =
+                state.passes > 1 && earlier_pass.is_some_and(|it| it.text_before == fixed.output);
             if is_circular {
                 on_circular_fixes(file.path);
             }

@@ -33,6 +33,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use bits::{Bits, Level, Pass, STRIP};
+use bun_core::bytes_at;
 use bun_core::strings::{
     count_char, index_of, index_of_char_usize as index_of_char, last_index_of_char,
 };
@@ -198,8 +199,7 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[i..i + 8].try_into().unwrap())
-                ^ u64::from_le_bytes(b[i..i + 8].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, i)) ^ u64::from_le_bytes(bytes_at(b, i));
             if x != 0 {
                 return i + (x.trailing_zeros() / 8) as usize;
             }
@@ -219,8 +219,8 @@ impl Elem for u8 {
             i += 64;
         }
         while i + 8 <= n {
-            let x = u64::from_le_bytes(a[n - i - 8..n - i].try_into().unwrap())
-                ^ u64::from_le_bytes(b[n - i - 8..n - i].try_into().unwrap());
+            let x = u64::from_le_bytes(bytes_at(a, n - i - 8))
+                ^ u64::from_le_bytes(bytes_at(b, n - i - 8));
             if x != 0 {
                 return i + (x.leading_zeros() / 8) as usize;
             }
@@ -1942,9 +1942,8 @@ impl CharDiff {
         };
         if ma.is_empty() || mb.is_empty() {
             hunks.push(whole);
-        } else if let Some((long_is_a, at)) = contains(ma, mb) {
+        } else if let Some((ga, gb)) = contains(ma, mb) {
             // The shorter side appears verbatim inside the longer one.
-            let (ga, gb) = if long_is_a { (at, 0) } else { (0, at) };
             let common = ma.len().min(mb.len());
             push_nonempty(
                 hunks,
@@ -2001,12 +2000,12 @@ fn push_nonempty(hunks: &mut Vec<Hunk>, h: Hunk) {
     }
 }
 
-/// If the shorter of `a`/`b` occurs inside the longer: (longer is a, offset).
-fn contains(a: &[u8], b: &[u8]) -> Option<(bool, usize)> {
+/// If the shorter of `a`/`b` occurs inside the longer: where it starts in `a` and in `b`.
+fn contains(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
     if a.len() >= b.len() {
-        index_of_by_start(a, b).map(|i| (true, i))
+        index_of_by_start(a, b).map(|i| (i, 0))
     } else {
-        index_of_by_start(b, a).map(|i| (false, i))
+        index_of_by_start(b, a).map(|i| (0, i))
     }
 }
 

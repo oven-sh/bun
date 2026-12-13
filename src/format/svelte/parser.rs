@@ -320,9 +320,9 @@ fn directive_kind(name: &[u8]) -> Option<std::result::Result<DirectiveKind, ()>>
         b"style" => return Some(Err(())),
         b"on" => DirectiveKind::On,
         b"let" => DirectiveKind::Let,
-        b"in" => DirectiveKind::Transition(true, false),
-        b"out" => DirectiveKind::Transition(false, true),
-        b"transition" => DirectiveKind::Transition(true, true),
+        b"in" => DirectiveKind::In,
+        b"out" => DirectiveKind::Out,
+        b"transition" => DirectiveKind::Transition,
         _ => return None,
     }))
 }
@@ -336,6 +336,12 @@ enum SequenceEnd {
     Unquoted,
     /// `regex_closing_textarea_tag`
     Textarea,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum NameKind {
+    Element,
+    Attribute,
 }
 
 struct Parser<'a, 'j> {
@@ -707,7 +713,7 @@ impl<'a> Parser<'a, '_> {
     // ───────────── state/element.js ─────────────
 
     /// `read_tag_name`
-    fn read_tag_name(&mut self, is_attribute: bool) -> Result<&'a [u8]> {
+    fn read_tag_name(&mut self, kind: NameKind) -> Result<&'a [u8]> {
         if self.index >= self.len {
             return fail(Message::UnexpectedEnd, self.len);
         }
@@ -716,7 +722,7 @@ impl<'a> Parser<'a, '_> {
         while len < rest.len() {
             let byte = rest[len];
             if matches!(byte, b'/' | b'>')
-                || (is_attribute && matches!(byte, b'"' | b'\'' | b'='))
+                || (kind == NameKind::Attribute && matches!(byte, b'"' | b'\'' | b'='))
                 || strings::js_whitespace_len(&rest[len..]) > 0
             {
                 break;
@@ -739,7 +745,7 @@ impl<'a> Parser<'a, '_> {
 
     /// Reads `</name>`, starting just after the `/`. `start` is the offset of the `<`.
     fn close_element(&mut self, start: usize) -> Result<()> {
-        let name = self.read_tag_name(false)?;
+        let name = self.read_tag_name(NameKind::Element)?;
         self.allow_whitespace();
         self.expect(b">")?;
         if is_void(name) {
@@ -788,7 +794,7 @@ impl<'a> Parser<'a, '_> {
         if self.eat(b"/") {
             return self.close_element(start);
         }
-        let name = self.read_tag_name(false)?;
+        let name = self.read_tag_name(NameKind::Element)?;
         let meta = meta_tag(name);
         if name.starts_with(b"svelte:") && meta.is_none() {
             return fail(Message::UnknownSvelteElement, start + 1);
@@ -1011,7 +1017,7 @@ impl<'a> Parser<'a, '_> {
     /// `read_static_attribute`
     fn read_static_attribute(&mut self) -> Result<Option<Id>> {
         let start = self.index;
-        let name = self.read_tag_name(true)?;
+        let name = self.read_tag_name(NameKind::Attribute)?;
         if name.is_empty() {
             return Ok(None);
         }
@@ -1117,7 +1123,7 @@ impl<'a> Parser<'a, '_> {
             };
             return Ok(Some(self.tree.add(kind, start, self.index)));
         }
-        let name = self.read_tag_name(true)?;
+        let name = self.read_tag_name(NameKind::Attribute)?;
         if name.is_empty() {
             return Ok(None);
         }

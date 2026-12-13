@@ -1157,7 +1157,7 @@ struct Task {
 
 pub(crate) struct Printer<'o> {
     pub(crate) width: usize,
-    use_tabs: bool,
+    indent_style: IndentStyle,
     tab_width: usize,
     new_line: &'static [u8],
     /// Printed for a line break inside a text and for a literal line. See `FormatOptions::is_in_markdown`.
@@ -1196,7 +1196,7 @@ impl<'o> Printer<'o> {
         let start = out.len();
         Printer {
             width: options.line_width.value() as usize,
-            use_tabs: matches!(options.indent_style, IndentStyle::Tab),
+            indent_style: options.indent_style,
             tab_width: options.indent_width.value() as usize,
             new_line: match options.line_ending.resolve(text) {
                 LineEnding::Crlf => b"\r\n",
@@ -1286,7 +1286,7 @@ impl<'o> Printer<'o> {
         };
         let same = &self.indents[same_queue as usize];
         let (after, last, bytes, width) = match command {
-            IndentCommand::Indent if self.use_tabs => {
+            IndentCommand::Indent if self.indent_style.is_tab() => {
                 (same_queue, IndentPart::Tab, 1, self.tab_width)
             }
             IndentCommand::Indent => {
@@ -1390,16 +1390,17 @@ impl<'o> Printer<'o> {
     }
 
     /// Prettier's `fits` for `elements[start..end]` in flat mode. `rest` is the range that follows, with the mode it's
-    /// printed in, and `self.tasks` come after that. With `None`, only the elements themselves are measured.
+    /// printed in, and `self.tasks` come after that. With `None`, only the elements themselves are measured, and they
+    /// must be flat.
     fn fits(
         &mut self,
         elements: &Elements,
         (start, end): (usize, usize),
         rest: Option<(usize, usize, Mode)>,
         mut remaining_width: isize,
-        must_be_flat: bool,
     ) -> bool {
         let list = &elements.list[..];
+        let must_be_flat = rest.is_none();
         let mut has_line_suffix = !self.line_suffixes.is_empty();
         let mut has_pending_space = false;
         let (mut at, mut end, mut mode) = (start, end, Mode::Flat);
@@ -1601,7 +1602,6 @@ impl<'o> Printer<'o> {
                                 (at, group_end as usize),
                                 Some(rest),
                                 remaining_width,
-                                false,
                             ) {
                             true => Mode::Flat,
                             false => Mode::Break,
@@ -1732,7 +1732,7 @@ impl<'o> Printer<'o> {
     ) -> (Mode, Mode) {
         let remaining_width = self.width as isize - position as isize;
         let mode_of = |fits: bool| if fits { Mode::Flat } else { Mode::Break };
-        let contents_fit = self.fits(elements, (start, end), None, remaining_width, true);
+        let contents_fit = self.fits(elements, (start, end), None, remaining_width);
         let Some(&Element::StartItem { end: separator_end }) = elements.list.get(end + 1) else {
             return (mode_of(contents_fit), Mode::Break);
         };
@@ -1746,7 +1746,6 @@ impl<'o> Printer<'o> {
             (start - 1, second_end as usize + 1),
             None,
             remaining_width,
-            true,
         );
         (
             mode_of(first_and_second_fit || contents_fit),

@@ -23,11 +23,9 @@ impl FdJsc for Fd {
         if !value.is_any_int() {
             return None;
         }
-        let fd64 = value.to_int64();
-        if fd64 < 0 || fd64 > i64::from(i32::MAX) {
+        let Ok(fd @ 0..) = i32::try_from(value.to_int64()) else {
             return None;
-        }
-        let fd: i32 = i32::try_from(fd64).expect("int cast");
+        };
         // On Windows, JS-visible fds are CRT descriptors (see `to_js`); 0/1/2 already map to stdio.
         Some(Fd::from_crt(fd))
     }
@@ -62,8 +60,7 @@ impl FdJsc for Fd {
                 },
             ));
         }
-        let int: i64 = float as i64;
-        let fd: c_int = c_int::try_from(int).expect("int cast");
+        let fd = float as c_int;
         // See `from_js` above for why stdio fds are not remapped to the cached
         // `.system` HANDLE on Windows.
         Ok(Some(Fd::from_crt(fd)))

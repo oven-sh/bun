@@ -1,5 +1,5 @@
 // An argument named as one parameter must not be bound to another of the same type.
-
+#![allow(bool_picks_one_of_two)]
 fn resize(width: u32, height: u32) -> u32 {
     width * 2 + height
 }

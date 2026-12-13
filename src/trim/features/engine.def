@@ -250,6 +250,7 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function AllThreads (^|\s)JSC::(Symbol::findOrCreateForAllThreads|AOT::tellAllThreadsOfChangeOfChainObject)\(
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(
+  cxx-function EntryPoint (^|\s)JSC::(ModuleEntryPoint::(willLoad|didStartLoad|didResolve|is|willEvaluate|withholds|whenBegun|tryMoveEvaluationToMainThread)|AOT::Modules::importsWithheldEntryPoint)\(
   cxx-function HandedOver (^|\s)JSC::(executeHandedOverImports|tryQueueBehindHandedOverModules)\(
   cxx-function ModuleDirectly (^|\s)JSC::(import|require)ModuleDirectly\(
   cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished(OnOtherThread)?|involvesWaitingThread|isSeenByOtherThread)\(

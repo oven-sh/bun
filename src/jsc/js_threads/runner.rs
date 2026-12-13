@@ -45,6 +45,11 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
     fn Bun__JSThreads__releasePages(start: *mut c_void, length: usize);
+    safe fn Bun__JSThreads__willLoadEntryPoint(global: &JSGlobalObject, key: &bun_core::String);
+    safe fn Bun__JSThreads__didStartLoadOfEntryPoint(
+        global: &JSGlobalObject,
+        load: Option<&crate::JSPromise>,
+    );
     safe fn Bun__JSThreads__wakeWhenSettled(global: &JSGlobalObject, promise: JSValue);
     safe fn Bun__JSThreads__createTask(
         global: &JSGlobalObject,
@@ -289,6 +294,27 @@ impl VirtualMachine {
             Bun__JSThreads__waitUntilNoneRuns(self.jsc_vm());
             self.send_last_messages_of_threads();
             self.take_realm_settings();
+        }
+    }
+
+    /// Keeps Threads from running the entry point, until this thread has begun to.
+    #[inline]
+    pub(crate) fn will_load_entry_point(&self) {
+        if super::enabled()
+            && let Some(main) = self.main()
+        {
+            Bun__JSThreads__willLoadEntryPoint(
+                self.global(),
+                &bun_core::StringView::from_bytes(main),
+            );
+        }
+    }
+
+    /// `None` if the load has failed already.
+    #[inline]
+    pub(crate) fn did_start_load_of_entry_point(&self, load: Option<&crate::JSPromise>) {
+        if super::enabled() && self.main().is_some() {
+            Bun__JSThreads__didStartLoadOfEntryPoint(self.global(), load);
         }
     }
 

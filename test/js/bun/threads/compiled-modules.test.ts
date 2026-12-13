@@ -1138,6 +1138,22 @@ describe.concurrent("when a top-level await ends on a Thread", () => {
       ["a", "entry"],
     ],
     [
+      "that waits for the entry point, that and its imports run on the main thread",
+      ["a"],
+      {
+        "start.mjs": `onThread(() => (setImmediate(gates[0].resolve), import("./main.mjs").then(() => log("imported"))));`,
+      },
+      ["a", "entry", "imported on a Thread"],
+    ],
+    [
+      "that then requires the entry point, it is refused",
+      ["a"],
+      {
+        "start.mjs": whileJoined(`await open(0); try { require("./main.mjs"); } catch (error) { log(error.name); }`),
+      },
+      ["TypeError on a Thread", "a", "entry"],
+    ],
+    [
       "the modules of an import() by the main thread run there",
       [],
       {
@@ -1209,6 +1225,118 @@ describe.concurrent("when a top-level await ends on a Thread", () => {
         mode === "compiled" ? 120_000 : undefined,
       );
     }
+  });
+});
+
+describe.concurrent("before the entry point has begun", () => {
+  const head = `const { signal, until, letOthersBlock, log } = require("./helpers.cjs");`;
+  const common = {
+    "helpers.cjs": `${helpers}
+      const main = Thread.current;
+      exports.log = text => console.log(String(text).split(/[:"]/)[0].trim() + (Thread.current === main ? "" : " on a Thread"));`,
+    "main.mjs": `import "./start.cjs"; import "./later.cjs"; ${head} log("entry"); export const value = String("value");`,
+    "later.cjs": `${head} log("later");`,
+    "above.mjs": `export { value } from "./main.mjs";`,
+  };
+  const start = (load: string, then = `until("asks"); letOthersBlock();`) => `${head}
+    const thread = (exports.thread = new Thread(async () => {
+      signal("asks");
+      try { log(${load}); } catch (error) { log(error.message); }
+    }));
+    ${then}`;
+  const imports = (name: string) => `(await import("./${name}")).value`;
+  const refusal = "require() async module on a Thread";
+
+  const cases: [name: string, files: Record<string, string>, lines: string[]][] = [
+    ["an import() of it waits", { "start.cjs": start(imports("main.mjs")) }, ["later", "entry", "value on a Thread"]],
+    [
+      "an import() of its importer waits",
+      { "start.cjs": start(imports("above.mjs")) },
+      ["later", "entry", "value on a Thread"],
+    ],
+    [
+      "a require() of it throws",
+      { "start.cjs": start(`require("./main.mjs")`, "thread.join();") },
+      [refusal, "later", "entry"],
+    ],
+    [
+      "a require() of its importer throws",
+      { "start.cjs": start(`require("./above.mjs")`, "thread.join();") },
+      [refusal, "later", "entry"],
+    ],
+    [
+      "an import() of it is rejected if a dependency joins the thread",
+      { "start.cjs": start(imports("main.mjs"), "thread.join();") },
+      ["Deadlock on a Thread", "later", "entry"],
+    ],
+    [
+      "an import() of it settles when it joins the thread, while another has a timer",
+      {
+        "start.cjs": start(imports("main.mjs")),
+        "main.mjs": `
+          import { thread } from "./start.cjs"; ${head}
+          export const value = String("value");
+          new Thread(() => void setInterval(() => {}, 1));
+          thread.join();
+          log("entry");
+          process.exit();`,
+      },
+      ["value on a Thread", "entry"],
+    ],
+    [
+      "an import() of it is rejected if its load fails",
+      {
+        "start.cjs": start(imports("main.mjs")),
+        "later.cjs": `exports.ran = true; process.on("uncaughtException", () => {}); throw new Error("thrown");`,
+      },
+      ["Cannot import the entry point on a Thread"],
+    ],
+  ];
+
+  test.each(cases)("from source, %s", async (_, files, lines) => {
+    using dir = tempDir("threads-entry-point", { ...common, ...files });
+    const result = await run(bunExe(), "--useJSThreads", join(String(dir), "main.mjs"));
+    expect(result).toEqual({ stdout: lines.join("\n"), stderr: "", exitCode: 0 });
+  });
+
+  test.each(cases)(
+    "compiled, %s",
+    async (_, files, lines) => {
+      using dir = tempDir("threads-entry-point", { ...common, ...files });
+      const program = join(String(dir), isWindows ? "program.exe" : "program");
+      const flags = ["--aot-testing=CheckSharingAtRunTime", "--outfile", program];
+      expect(await run(bunExe(), "compile", join(String(dir), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
+      expect(await run(program)).toEqual({ stdout: lines.join("\n"), stderr: "", exitCode: 0 });
+    },
+    120_000,
+  );
+
+  test("an import() of it as text does not wait", async () => {
+    const load = `typeof (await import("./main.mjs", { with: { type: "text" } })).default`;
+    using dir = tempDir("threads-entry-point", { ...common, "start.cjs": start(load, "thread.join();") });
+    const result = await run(bunExe(), "--useJSThreads", join(String(dir), "main.mjs"));
+    expect(result).toEqual({ stdout: "string on a Thread\nlater\nentry", stderr: "", exitCode: 0 });
+  });
+
+  test("an import() of it waits if it was started by another name", async () => {
+    using dir = tempDir("threads-entry-point", { ...common, "start.cjs": start(imports("main.mjs")) });
+    const cmd = [bunExe(), "--useJSThreads", "./main"];
+    await using proc = Bun.spawn({ cmd, argv0: "node", cwd: String(dir), env: bunEnv, stderr: "pipe" });
+    const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect(result).toEqual(["later\nentry\nvalue on a Thread\n", "", 0]);
+  });
+
+  test.each([
+    ["import()", start(imports("main.cjs")), ["entry", "value on a Thread"]],
+    ["require()", start(`require("./main.cjs")`, "thread.join();"), [refusal, "entry"]],
+  ])("%s on the thread of a preload does not run a CommonJS one", async (_, preload, lines) => {
+    using dir = tempDir("threads-entry-point", {
+      ...common,
+      "preload.cjs": preload,
+      "main.cjs": `${head} log("entry"); exports.value = "value"; new Thread(() => require("./main.cjs")).join();`,
+    });
+    const result = await run(bunExe(), "--useJSThreads", `--cwd=${dir}`, "--preload=./preload.cjs", "main.cjs");
+    expect(result).toEqual({ stdout: lines.join("\n"), stderr: "", exitCode: 0 });
   });
 });
 

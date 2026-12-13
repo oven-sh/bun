@@ -489,6 +489,16 @@ extern "C" void Bun__JSThreads__resume(VM* vm)
     vm->group()->scheduler().resumeThread(*vm);
 }
 
+extern "C" void Bun__JSThreads__willLoadEntryPoint(JSGlobalObject* globalObject, const BunString* key)
+{
+    ModuleEntryPoint::willLoad(globalObject, Identifier::fromString(globalObject->vm(), key->toWTFString()));
+}
+
+extern "C" void Bun__JSThreads__didStartLoadOfEntryPoint(JSGlobalObject* globalObject, JSPromise* load)
+{
+    ModuleEntryPoint::didStartLoad(globalObject, load);
+}
+
 extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, EncodedJSValue promise)
 {
     VM& vm = globalObject->vm();

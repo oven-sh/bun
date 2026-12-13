@@ -3379,12 +3379,15 @@ impl VirtualMachine {
                 .map_err(|_| crate::CrateError::ServerEntryPointGenerate)?;
         }
 
-        if !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty() {
-            if let Some(hooks) = hooks {
-                return (hooks.load_preloads)(self, AfterPreloads::Main);
-            }
-        }
-        self.load_main()
+        self.will_load_entry_point();
+        let has_preloads =
+            !self.transpiler.get().options.disable_transpilation && !self.preload.get().is_empty();
+        let load = match hooks {
+            Some(hooks) if has_preloads => (hooks.load_preloads)(self, AfterPreloads::Main),
+            _ => self.load_main(),
+        };
+        self.did_start_load_of_entry_point(load.as_ref().ok().copied());
+        load
     }
 
     pub fn load_after_preloads(
@@ -4429,6 +4432,7 @@ impl VirtualMachine {
             // the old global so the new global can re-register them post-reload.
             (hooks.cron_clear_all_reload)();
         }
+        self.will_load_entry_point();
         // `JSGlobalObject::reload` drains microtasks + collects async + clears
         // the JSC module loader registry.
         self.global().reload().expect("Failed to reload");

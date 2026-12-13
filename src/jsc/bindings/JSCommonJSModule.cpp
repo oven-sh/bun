@@ -240,6 +240,11 @@ void noteModuleLoadedForLint(JSGlobalObject*, JSValue file, JSObject* module);
 static bool evaluateCommonJSModuleOnce(JSC::VM& vm, Zig::GlobalObject* globalObject, JSCommonJSModule* moduleObject, JSString* dirname, JSValue filename)
 {
     auto scope = DECLARE_THROW_SCOPE(vm);
+    if (threadsEnabled() && !moduleObject->moduleGraph() && filename.isString()) [[unlikely]] {
+        Identifier key = asString(filename)->toIdentifier(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        ModuleEntryPoint::willEvaluate(globalObject->moduleLoader(), key);
+    }
     CellLocker threadLocker { moduleObject };
     SourceCode code = WTF::move(moduleObject->sourceCode);
     threadLocker.unlockEarly();
@@ -1758,6 +1763,13 @@ static NEVER_INLINE EncodedJSValue requireCommonJSWithThreads(Zig::GlobalObject*
     auto& vm = JSC::getVM(globalObject);
     auto throwScope = DECLARE_THROW_SCOPE(vm);
     JSValue specifierValue = callframe->uncheckedArgument(0);
+    if (ModuleEntryPoint::isWithheld(vm, globalObject->moduleLoader())) [[unlikely]] {
+        auto* required = dynamicDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));
+        Identifier key = specifierValue.toPropertyKey(globalObject);
+        RETURN_IF_EXCEPTION(throwScope, {});
+        if (required && !required->moduleGraph() && ModuleEntryPoint::withholds(vm, globalObject->moduleLoader(), key))
+            return throwVMError(globalObject, throwScope, createAsyncModuleRequiredError(globalObject, key.string()));
+    }
     if (callframe->argumentCount() == 2)
         RELEASE_AND_RETURN(throwScope, JSValue::encode(waitForRequireMapEntry(globalObject, specifierValue, callframe->uncheckedArgument(1))));
     auto* child = uncheckedDowncast<JSCommonJSModule>(callframe->uncheckedArgument(1));

@@ -1,6 +1,7 @@
 use crate::copies::{Copies, Size, in_loops, params};
 use crate::ir::*;
-use crate::{FastMap, FastSet, Finding, Lint, Pass, Patterns, World};
+use crate::{FastMap, FastSet, Finding, Lint, Location, Pass, Patterns, World};
+use std::collections::BTreeSet;
 
 /// A `const` parameter of type `bool` or of an enum, for whose values much code is compiled
 /// again although little of it reads the parameter. It spreads: every function that is handed a
@@ -180,6 +181,8 @@ fn split_by_impls(world: &World) -> Vec<Slot> {
 pub struct ConstParamCopiesCode<'a> {
     pub min: Size,
     pub debug_only: &'a Patterns,
+    /// The owners of the parameters that an earlier target has reported.
+    pub known: BTreeSet<(Location, String)>,
 }
 
 impl Pass for ConstParamCopiesCode<'_> {
@@ -241,10 +244,16 @@ impl Pass for ConstParamCopiesCode<'_> {
                 && it.repeated >= self.min.max(MIN_FOR_EACH_READ * it.reads.len() as Size)
                 && 2 * it.reads_in_loops.len() <= it.reads.len()
         };
+        let mut reported = Vec::new();
         found.extend(spreads.values().filter(is_costly).filter_map(|spread| {
             let mut owners: Vec<(&Slot, &Size)> = spread.by_owner.iter().collect();
             owners.sort_by_key(|it| (std::cmp::Reverse(*it.1), world.path(it.0.0)));
             let at = |def| world.location(world.def(def).span);
+            let key = |it: &(&Slot, &Size)| (at(it.0.0), world.str(it.0.1).to_string());
+            if owners.iter().any(|it| self.known.contains(&key(it))) {
+                return None;
+            }
+            reported.extend(owners.iter().map(key));
             let (&(&(first, name), _), rest) = owners.split_first()?;
             let note = |&(slot, size): &(&Slot, &Size)| {
                 (at(slot.0), format!("{size} of these statements are here"))
@@ -265,5 +274,6 @@ impl Pass for ConstParamCopiesCode<'_> {
                 help: format!("make `{name}` a field or an argument, and measure the code that branches on it"),
             })
         }));
+        self.known.extend(reported);
     }
 }

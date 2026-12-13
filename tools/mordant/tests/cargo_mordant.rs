@@ -2287,6 +2287,25 @@ fn copied_code_that_differs_between_targets_is_reported_once() {
 }
 
 #[test]
+fn copied_code_whose_largest_owner_differs_between_targets_is_reported_once() {
+    let step = "    n = n.rotate_left(3) ^ std::hint::black_box(n);\n";
+    let (steps, more) = (step.repeat(60), step.repeat(20));
+    let main = format!(
+        "fn mix<const ON: bool>(mut n: u32) -> u32 {{\n    if ON {{\n        n = 1;\n    }}\n\
+         {steps}    #[cfg(windows)]\n    {{\n{more}}}\n    end::<ON>(n)\n}}\n\
+         fn end<const ON: bool>(mut n: u32) -> u32 {{\n\
+         {steps}    #[cfg(unix)]\n    {{\n{more}}}\n    n\n}}\n\
+         fn main() {{\n    mix::<true>(1);\n    mix::<false>(1);\n}}\n"
+    );
+    let config = "[mordant]\ncopied-code-min-statements = 100\n";
+    let files = [("src/main.rs", &main[..]), ("mordant.toml", config)];
+    let root = workspace("world_copies_owner_once", &files);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert_eq!(out.matches("`ON` makes the compiler").count(), 1, "{out}");
+}
+
+#[test]
 fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
     let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
                 fn side(is_server: bool) -> &'static str {\n    \

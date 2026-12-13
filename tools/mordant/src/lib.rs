@@ -260,7 +260,11 @@ const RETIRED_KEYS: &[&str] = &[
     "bool-cluster-enabled",
     "bool-cluster-min-bools",
     "derived-field-min-sites",
+    "generic-body-not-generic-enabled",
+    "generic-body-not-generic-min-instantiations",
+    "generic-body-not-generic-min-statements",
     "options-as-enum-min-fields",
+    "reimplemented-helper-min-nodes",
 ];
 
 /// The `[mordant]` table of `mordant.toml`. Any other table is not read.

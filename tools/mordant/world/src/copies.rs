@@ -16,7 +16,15 @@ pub(crate) struct Copies<'a> {
 /// Without what a release build leaves out.
 pub(crate) fn size(world: &World, debug_only: &Patterns, data: &BlockData) -> u32 {
     let is_debug = |it: &str| it.starts_with("debug_assert") || debug_only.matches(it);
-    let is_kept = |span| !world.macros(span).any(is_debug);
+    let is_debug_call = match &data.term {
+        Term::Call { callee, .. } => callee
+            .named()
+            .is_some_and(|it| debug_only.matches(world.path(it))),
+        _ => false,
+    };
+    let is_in_call =
+        |it: Span| it.file == data.span.file && data.span.lo <= it.lo && it.hi <= data.span.hi;
+    let is_kept = |span| !(is_debug_call && is_in_call(span) || world.macros(span).any(is_debug));
     let is_code = |it: &&Stmt| !matches!(it.kind, StmtKind::StorageDead(_)) && is_kept(it.span);
     let ends = !matches!(data.term, Term::Goto(_) | Term::Unreachable) && is_kept(data.span);
     data.stmts.iter().filter(is_code).count() as u32 + u32::from(ends)
@@ -40,7 +48,9 @@ impl<'a> Copies<'a> {
         let blocks = world.each_body(|func, body| {
             let kind = world.def(func.def).kind;
             let is_code = matches!(kind, DefKind::Fn | DefKind::Method | DefKind::Closure);
-            let is_generic = is_code && !params(world, func.def).is_empty();
+            let is_generic = is_code
+                && !params(world, func.def).is_empty()
+                && !debug_only.matches(world.path(func.def));
             let sizes = body.blocks.iter().map(|it| size(world, debug_only, it));
             is_generic.then(|| (func.def, sizes.collect()))
         });

@@ -1,7 +1,8 @@
 use crate::calls::{Edge, Instance, is_fn_trait};
 use crate::copies::{Copies, Size, in_loops, params, size};
 use crate::ir::*;
-use crate::{FastMap, FastSet, Finding, Lint, Pass, Patterns, World};
+use crate::{FastMap, FastSet, Finding, Lint, Location, Pass, Patterns, World};
+use std::collections::BTreeSet;
 
 /// A generic function whose instances repeat much code that is the same in all of them. The cost
 /// is the size of that code times the copies after the first, over all crates. It has to be
@@ -56,6 +57,11 @@ fn names_param(world: &World, ty: Ty, name: Sym) -> bool {
             let is_named = |arg: &Arg| matches!(*arg, Arg::Ty(ty) if names_param(world, ty, name));
             args.iter().any(is_named)
         }
+        TyKind::FnPtr(inputs, output) => {
+            (inputs.iter().chain([output])).any(|&it| names_param(world, it, name))
+        }
+        // Its arguments are not recorded.
+        TyKind::Dyn(_) => world.flags(it).has(TyFlags::GENERIC),
         kind => *kind == TyKind::Param(name),
     })
 }
@@ -225,8 +231,11 @@ fn largest_part(
         let is_entered = |inside: &FastSet<Block>, block: Block| {
             block != start && before[block as usize].iter().any(|it| !inside.contains(it))
         };
-        while let Some(&entered) = inside.iter().find(|&&it| is_entered(&inside, it)) {
-            inside.remove(&entered);
+        queue.extend(&inside);
+        while let Some(block) = queue.pop() {
+            if is_entered(&inside, block) && inside.remove(&block) {
+                queue.extend(after(block));
+            }
         }
         let exits = inside.iter().flat_map(|&it| after(it));
         let exits: FastSet<Block> = exits.filter(|it| !inside.contains(it)).collect();
@@ -346,6 +355,8 @@ impl Cx<'_> {
 pub struct GenericBodyNotGeneric<'a> {
     pub min: Size,
     pub debug_only: &'a Patterns,
+    /// The functions that an earlier target has reported.
+    pub known: BTreeSet<Location>,
 }
 
 impl GenericBodyNotGeneric<'_> {
@@ -410,6 +421,7 @@ impl Pass for GenericBodyNotGeneric<'_> {
         let shapes = world.each_body(|func, body| shape(world, self.debug_only, func, body));
         let shapes: Vec<Shape> = shapes.into_iter().flatten().collect();
         let judged = crate::parallel(&shapes, |it| self.judge(&cx, it));
-        found.extend(judged.into_iter().flatten());
+        let judged = judged.into_iter().flatten();
+        found.extend(judged.filter(|it| self.known.insert(it.at.clone())));
     }
 }

@@ -140,6 +140,7 @@ fn main() {
     padded_by::<2>(&mut log);
     padded_by::<3>(&mut log);
     padded_by::<4>(&mut log);
+    hooks(&mut log);
 }
 
 // Fine: there is one closure, and its copies are the cost of the generic caller.
@@ -157,4 +158,42 @@ fn padded(log: &mut Log, id: u32, write: impl FnOnce(&mut Log)) {
 
 fn padded_by<const N: u32>(log: &mut Log) {
     padded(log, N, |log| log.0.push(N));
+}
+
+// Fine: the signature needs the parameter.
+fn framed_hook<W: Fn(&mut Log)>(log: &mut Log, id: u32, write: &W) -> fn(&W) {
+    let start = log.0.len() as u32;
+    log.0.push(id.rotate_left(9) ^ start);
+    log.0.push(id.wrapping_mul(37).wrapping_add(start >> 2));
+    log.0.push((id & 0x7f) | (start << 8));
+    write(log);
+    let end = log.0.len() as u32;
+    log.0.push(end.wrapping_sub(start).rotate_right(11));
+    log.0.push((end ^ id).wrapping_mul(19));
+    log.0.push(end.count_ones() + id.leading_zeros());
+    |_| ()
+}
+
+fn framed_boxed<W: Fn(&mut Log)>(log: &mut Log, id: u32, write: &W) -> Box<dyn Fn(&W)> {
+    let start = log.0.len() as u32;
+    log.0.push(id.rotate_left(13) ^ start);
+    log.0.push(id.wrapping_mul(43).wrapping_add(start >> 2));
+    log.0.push((id & 0x1f) | (start << 8));
+    write(log);
+    let end = log.0.len() as u32;
+    log.0.push(end.wrapping_sub(start).rotate_right(15));
+    log.0.push((end ^ id).wrapping_mul(29));
+    log.0.push(end.count_ones() + id.leading_zeros());
+    Box::new(|_| ())
+}
+
+fn hooks(log: &mut Log) {
+    let _ = framed_hook(log, 1, &|log: &mut Log| log.0.push(1));
+    let _ = framed_hook(log, 2, &|log: &mut Log| log.0.push(2));
+    let _ = framed_hook(log, 3, &|log: &mut Log| log.0.push(3));
+    let _ = framed_hook(log, 4, &|log: &mut Log| log.0.push(4));
+    let _ = framed_boxed(log, 1, &|log: &mut Log| log.0.push(1));
+    let _ = framed_boxed(log, 2, &|log: &mut Log| log.0.push(2));
+    let _ = framed_boxed(log, 3, &|log: &mut Log| log.0.push(3));
+    let _ = framed_boxed(log, 4, &|log: &mut Log| log.0.push(4));
 }

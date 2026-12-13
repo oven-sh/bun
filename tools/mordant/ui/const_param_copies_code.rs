@@ -113,6 +113,8 @@ fn main() {
     Port::<false> { acc: 0 }.send(1);
     traced::<true>(0);
     traced::<false>(0);
+    checked::<true>(0);
+    checked::<false>(0);
 }
 
 macro_rules! trace {
@@ -130,5 +132,22 @@ fn traced<const RESET: bool>(mut acc: u32) -> u32 {
     }
     trace!();
     trace!();
+    acc
+}
+
+fn check_owner(_: &u32, _: u32) {}
+
+macro_rules! check {
+    ($acc:expr; $($n:literal)*) => {
+        $(check_owner(&$acc, $n); check_owner(&$acc, $n); check_owner(&$acc, $n); check_owner(&$acc, $n);)*
+    };
+}
+
+// Fine: the same for calls of a function.
+fn checked<const RESET: bool>(mut acc: u32) -> u32 {
+    if RESET {
+        acc = 2;
+    }
+    check!(acc; 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
     acc
 }

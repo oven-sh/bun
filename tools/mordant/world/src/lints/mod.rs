@@ -113,11 +113,19 @@ pub(crate) fn passes<'a>(
     let debug_only = &config.debug_only_code;
     add(
         &[const_param_copies_code::LINT],
-        Box::new(const_param_copies_code::ConstParamCopiesCode { min, debug_only }),
+        Box::new(const_param_copies_code::ConstParamCopiesCode {
+            min,
+            debug_only,
+            known: Default::default(),
+        }),
     );
     add(
         &[generic_body_not_generic::LINT],
-        Box::new(generic_body_not_generic::GenericBodyNotGeneric { min, debug_only }),
+        Box::new(generic_body_not_generic::GenericBodyNotGeneric {
+            min,
+            debug_only,
+            known: Default::default(),
+        }),
     );
     add(
         duplicate_body::LINTS,

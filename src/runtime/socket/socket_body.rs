@@ -622,17 +622,6 @@ impl<const SSL: bool> Drop for CloseTeardown<'_, SSL> {
     }
 }
 
-/// The extra `SystemError` ref taken for the promise. `to_error_instance*`
-/// consumes one ref of every string, so the promise needs its own copy; this
-/// releases that copy on the paths that never build an error out of it.
-struct PendingSystemError(Option<jsc::SystemError>);
-
-impl PendingSystemError {
-    fn take(&mut self) -> jsc::SystemError {
-        self.0.take().expect("PendingSystemError consumed twice")
-    }
-}
-
 /// The idle teardown is gated on the socket still holding the `Handlers` we entered with:
 /// `onConnectError` can reconnect, and we must not tear that connection down.
 struct ConnectErrorTeardown<'a, const SSL: bool> {
@@ -1361,7 +1350,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         // callback returns. The on-stack `this_value` keeps it alive for the call.
         self.this_value.with_mut(|r| r.downgrade());
 
-        let mut err_for_promise = PendingSystemError(Some(err.clone()));
+        let err_for_promise = err.clone();
         let err_value = err.to_error_instance(&global);
         // What the handler throws is treated as the error it reports (below);
         // what it leaves pending beyond that (a termination) is the `Err`.
@@ -1384,9 +1373,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             // They've defined a `connectError` callback
             // The error is effectively handled, but we should still reject the promise.
             let promise = val.as_promise().unwrap();
-            let err_ = err_for_promise
-                .take()
-                .to_error_instance_with_async_stack(&global, promise);
+            let err_ = err_for_promise.to_error_instance_with_async_stack(&global, promise);
             promise.reject_as_handled(&global, err_)?;
         }
 

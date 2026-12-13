@@ -929,11 +929,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     #[optimize(size)]
     fn handle_reject(&self, value: JSValue) {
-        if self.is_aborted_or_ended() {
+        let Some(resp) = self.resp_unless_aborted_or_ended() else {
             return;
-        }
-
-        let resp = self.resp.get().expect("infallible: resp bound");
+        };
         let has_responded = resp.has_responded();
 
         // The status line is already committed (a direct stream's pull() threw
@@ -1670,19 +1668,20 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     pub(crate) fn do_sendfile(&self, blob: Blob) {
-        if self.is_aborted_or_ended() {
+        let Some(resp) = self.resp_unless_aborted_or_ended() else {
             return;
-        }
+        };
         if self.flags.has_sendfile_ctx() {
             return;
         }
 
         let global_this = self.server().global_this();
-        let resp = self.resp.get().expect("infallible: resp bound");
 
         self.blob.set(AnyBlob::Blob(blob));
         let blob_ref = self.blob.get();
-        let crate::webcore::blob::store::Data::File(file) = &blob_ref.store().unwrap().data else {
+        let Some(crate::webcore::blob::store::Data::File(file)) =
+            blob_ref.store().map(|store| &store.data)
+        else {
             unreachable!("do_sendfile called with non-file blob");
         };
         let BodyFile {
@@ -1926,14 +1925,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // Armed here, not in `to_async()`: `stop(true)` inside `pull()` must reach `on_abort`; see `end_already_responded_stream`.
         this.set_abort_handler();
-        if this.is_aborted_or_ended() {
+        let Some(resp) = this.resp_unless_aborted_or_ended() else {
             // No reader yet: `cancel()` would skip the stream.
             crate::dispatch::fold(stream.cancel_with_reason(global_this, JSValue::UNDEFINED));
             this.response_body_readable_stream_ref
                 .set(readable_stream::Strong::Empty);
             return;
-        }
-        let resp = this.resp.get().expect("infallible: resp bound");
+        };
 
         stream.value().ensure_still_alive();
 
@@ -2242,17 +2240,20 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             || self.server().terminated()
     }
 
+    fn resp_unless_aborted_or_ended(&self) -> Option<uws::AnyResponse<'_>> {
+        self.resp.get().filter(|_| !self.is_aborted_or_ended())
+    }
+
     fn do_render_head_response(pair: &HeaderResponsePair<'_, SSL_ENABLED, MUX>) {
         let this = pair.this;
         let response = &pair.response;
-        if this.resp.get().is_none() {
+        let Some(resp) = this.resp.get() else {
             return;
-        }
+        };
         // we will render the content-length header later manually so we set this to false
         this.flags.set_needs_content_length(false);
         // Always this.renderMetadata() before sending the content-length or transfer-encoding header so status is sent first
 
-        let resp = this.resp.get().expect("infallible: resp bound");
         this.set_response(response);
 
         // `render` drops the body for a null-body status on GET, so HEAD must
@@ -2860,14 +2861,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
                         readable_stream::Source::Bytes(byte_stream) => {
                             debug_assert!(byte_stream.sink.get().is_none());
                             debug_assert!(this.byte_stream.get().is_none());
-                            if this.resp.get().is_none() {
+                            let Some(resp) = this.resp.get() else {
                                 // we don't have a response, so we can discard the stream
                                 stream.done();
                                 this.response_body_readable_stream_ref
                                     .set(readable_stream::Strong::Empty);
                                 return;
-                            }
-                            let resp = this.resp.get().expect("infallible: resp bound");
+                            };
                             // If we've received the complete body by the time this function is called
                             // we can avoid streaming it and just send it all at once.
                             // (A stored error goes through the attach path below instead.)
@@ -2974,10 +2974,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         stream: &WebCore::streams::Result<'_>,
     ) -> WebCore::streams::Writable<'static> {
         let this = self;
-        if this.is_aborted_or_ended() {
+        let Some(resp) = this.resp_unless_aborted_or_ended() else {
             return WebCore::streams::Writable::Done;
-        }
-        let resp = this.resp.get().expect("infallible: resp bound");
+        };
 
         // A rewriter or S3 `Source::Bytes` body defers metadata until the
         // first chunk so a pre-first-byte failure can still reach the

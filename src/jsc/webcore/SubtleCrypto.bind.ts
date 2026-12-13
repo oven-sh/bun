@@ -51,7 +51,7 @@ export const CryptoKey = b.class({
       ...js,
     },
   },
-  calledFromCpp: { isSameKeyAs: { args: { other: b.any }, returns: b.bool } },
+  calledFromCpp: { equals: { args: { other: b.any }, returns: b.bool } },
 });
 
 const name = b.string.local;

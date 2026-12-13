@@ -724,9 +724,9 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
     }
 
     if (auto* key = dynamicDowncast<Bun::Bindgen::Generated::JSKeyObject>(actual))
-        return key->isSameKeyAs(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+        return key->equals(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     if (auto* key = dynamicDowncast<Bun::Bindgen::Generated::JSCryptoKey>(actual))
-        return key->isSameKeyAs(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
+        return key->equals(expected) && withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     if (expected.inherits<Bun::Bindgen::Generated::JSKeyObject>() || expected.inherits<Bun::Bindgen::Generated::JSCryptoKey>())
         return false;
 

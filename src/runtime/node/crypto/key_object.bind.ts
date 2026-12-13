@@ -40,11 +40,17 @@ export const KeyObject = b.class({
   static: { from: { args: { key: b.any }, returns: b.self, enumerable: false, ...js } },
   proto: {
     /** The argument is checked first: https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/lib/internal/crypto/keys.js#L225-L228 */
-    equals: { args: { otherKeyObject: b.any }, returns: b.bool, ...method, invalidThis: "accept" },
+    equals: {
+      rustName: "do_equals",
+      args: { otherKeyObject: b.any },
+      returns: b.bool,
+      ...method,
+      invalidThis: "accept",
+    },
     type: { getter: KeyObjectType, invalidThis: "throwAsNode" },
     toCryptoKey: { args: { algorithm: b.any, extractable: b.any, keyUsages: b.any }, returns: b.object, ...method },
   },
-  calledFromCpp: { isSameKeyAs: { args: { other: b.any }, returns: b.bool } },
+  calledFromCpp: { equals: { args: { other: b.any }, returns: b.bool } },
 });
 
 export const SecretKeyObject = b.class({

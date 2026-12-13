@@ -1695,9 +1695,9 @@ static bool keyObjectsDequal(JSC::JSObject* o1, JSC::JSObject* o2)
 {
     using namespace Bun::Bindgen::Generated;
     if (auto* key = dynamicDowncast<JSKeyObject>(o1))
-        return key->isSameKeyAs(o2);
+        return key->equals(o2);
     if (auto* key = dynamicDowncast<JSCryptoKey>(o1))
-        return key->isSameKeyAs(o2);
+        return key->equals(o2);
     return !o2->inherits<JSKeyObject>() && !o2->inherits<JSCryptoKey>();
 }
 

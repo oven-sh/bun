@@ -156,7 +156,7 @@ impl CryptoKey {
         self.key().estimated_size()
     }
 
-    pub(crate) fn is_same_key_as(&self, other: JsLocal<'_>) -> bool {
+    pub(crate) fn equals(&self, other: JsLocal<'_>) -> bool {
         (other.as_class_ref::<Self>()).is_some_and(|other| self.0 == other.0)
     }
 

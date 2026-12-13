@@ -105,7 +105,7 @@ impl KeyObject {
         self.estimated_size
     }
 
-    pub(crate) fn is_same_key_as(&self, other: JsLocal<'_>) -> bool {
+    pub(crate) fn equals(&self, other: JsLocal<'_>) -> bool {
         (other.as_class_ref::<Self>()).is_some_and(|other| self.key == other.key)
     }
 
@@ -140,7 +140,7 @@ impl KeyObject {
         Ok(Self::create(&cx.heap, key.key().clone()))
     }
 
-    pub(crate) fn equals<'a>(
+    pub(crate) fn do_equals<'a>(
         this: JsLocal<'a>,
         cx: &mut JsScope<'a>,
         other: JsLocal<'a>,

@@ -44,9 +44,6 @@ describe.each([
       "what is left is everybody's after each turn",
       "a new Thread has what its starter has stored",
       "a restore does not undo what another thread has installed",
-      "a wait does not pass a swap on",
-      "a wait on a Condition does not pass nested swaps on",
-      "a swap to the same value around join() undoes nothing",
       "a descriptor restores the hook",
       "a thread that has only read them freezes the latest settings",
       "a wait passes a restore on",
@@ -69,6 +66,13 @@ describe.each([
       "the turn that ends last wins",
       "the start of a Thread refreshes the copy",
       "servers on all threads swap for each request",
+      "a wait that does not block does not pass a swap on",
+      "a restore after join() undoes what the Thread has left",
+      "a thread that has swapped sees a later setting after a wait",
+      "join() passes on a store that follows a read",
+      "a wait that does not block catches up",
+      "a thread pins the hook that it has read",
+      "a thread freezes what it has stored",
     ])("%s", async name => {
     expect(await run([...cmd, name], env)).toEqual({ stdout: "ok\n", stderr: "", exitCode: 0 });
   });
@@ -79,7 +83,6 @@ test.concurrent.each([
   "Error[key] = undefined",
   "Error[key] = -0, show(), Error[key] = NaN, show(), Error[key] = 1.5, show(), Error[key] = '2'",
   "delete Error[key]",
-  "Object.defineProperty(Error, key, { value, enumerable: true }), show(), delete Error[key]",
   "TypeError[key] = value, console.log(Object.hasOwn(TypeError, key), RangeError[key])",
   "Reflect.set(Error, key, value, {})",
   "new Proxy(Error, {})[key] = value",

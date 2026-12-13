@@ -18,7 +18,7 @@ use bun_options_types::Format;
 use bun_options_types::aot_options::AotOptions;
 use bun_paths::{Path, to_portable};
 use bun_resolver::compiled_program::{
-    PathForFileSystemAlone, encode_files_for_file_system_alone, folders_up_to,
+    PathForFileSystemAlone, PathKind, encode_files_for_file_system_alone, folders_up_to,
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
@@ -258,7 +258,7 @@ fn write_product(
             folder: &alias.folder,
             key: &alias.key,
             target: &alias.target,
-            is_base_url: alias.is_base_url,
+            kind: alias.kind,
         })
         .collect();
     let knows_places = options.loads_code_from_disk && !options.runs_in_place;
@@ -761,7 +761,7 @@ fn emit_not_embedded_warnings(
     log: &bun_ast::Log,
 ) {
     let root = to_portable(trim_trailing_separators(root_directory));
-    let fs_only_paths = fs_only_paths.iter().filter(|it| !it.is_folder);
+    let fs_only_paths = fs_only_paths.iter().filter(|it| it.kind == PathKind::File);
     let fs_only_paths = fs_only_paths.map(|it| &it.path_below_root[..]);
     let is_file = |file: &&OutputFile| file.output_kind.is_file_in_standalone_mode();
     let with_text = output_files.iter().filter(is_file);
@@ -815,7 +815,7 @@ fn list_in(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     while let Some(entry) = entries.next().ok()? {
         let name = entry.name.slice_u8().to_vec();
-        match entry.kind {
+        match entry.kind() {
             bun_sys::EntryKind::File => files.push(name),
             bun_sys::EntryKind::Directory => folders.push(name),
             _ => return None,
@@ -971,7 +971,7 @@ fn add_data_files_under_root(
         fs_only_paths.push(PathForFileSystemAlone {
             path_below_root: under_root.clone(),
             modified_at: modified_at(&spelled).unwrap_or(0),
-            is_folder: false,
+            kind: PathKind::File,
             is_asset: false,
         });
         file.dest_path = under_root.into_boxed_slice();
@@ -992,7 +992,7 @@ fn add_data_files_under_root(
     fs_only_paths.extend(folders.into_iter().map(|folder| PathForFileSystemAlone {
         path_below_root: folder,
         modified_at: 0,
-        is_folder: true,
+        kind: PathKind::Folder,
         is_asset: false,
     }));
     fs_only_paths
@@ -1070,10 +1070,9 @@ fn add_assets_under_root(
     let explicit = assets.iter().map(|asset| (asset, AssetOrigin::Explicit));
     let implicit = implicit.iter().map(|path| (path, AssetOrigin::Implicit));
     for (asset, origin) in explicit.chain(implicit) {
-        let is_explicit = origin == AssetOrigin::Explicit;
         let mut files = Vec::new();
         match collect_compile_assets(core::slice::from_ref(asset), b"", &mut files) {
-            Err(_) if !is_explicit => continue,
+            Err(_) if origin == AssetOrigin::Implicit => continue,
             collected => collected.map_err(AssetError::NotCollected)?,
         }
 
@@ -1085,7 +1084,7 @@ fn add_assets_under_root(
             .unwrap_or(embedded_path.len());
         let is_at_entry_point =
             &embedded_path[..first_name_length] == bun_paths::basename(entry_name);
-        if is_at_entry_point && !is_explicit {
+        if is_at_entry_point && origin == AssetOrigin::Implicit {
             continue;
         }
         if is_at_entry_point {
@@ -1118,10 +1117,10 @@ fn add_assets_under_root(
                     .expect("collect_compile_assets names files under the asset's name");
                 file.dest_path = graph_path(from_root, path_in_asset).into_boxed_slice();
             }
-            if !is_explicit && taken.contains_key(&file.dest_path) {
+            if origin == AssetOrigin::Implicit && taken.contains_key(&file.dest_path) {
                 continue;
             }
-            if !is_explicit && file.size > LARGE_FILE_SIZE {
+            if origin == AssetOrigin::Implicit && file.size > LARGE_FILE_SIZE {
                 log.add_warning_fmt(
                     None,
                     bun_ast::Loc::EMPTY,
@@ -1132,10 +1131,10 @@ fn add_assets_under_root(
                     ),
                 );
             }
-            if is_file_given && is_explicit {
+            if is_file_given && origin == AssetOrigin::Explicit {
                 paths_of_files_given.push(file.dest_path.clone());
             }
-            push_asset_paths(&file.dest_path, &path_on_disk, is_explicit, &mut paths);
+            push_asset_paths(&file.dest_path, &path_on_disk, origin, &mut paths);
             let Some(earlier) = taken.insert(file.dest_path.clone(), None) else {
                 add_asset(file, &mut modules_without_text, output_files);
                 continue;
@@ -1160,7 +1159,7 @@ fn add_assets_under_root(
 fn push_asset_paths(
     path_below_root: &[u8],
     path_on_disk: &[u8],
-    is_explicit: bool,
+    origin: AssetOrigin,
     paths: &mut Vec<PathForFileSystemAlone>,
 ) {
     let path_below_root = bun_paths::without_leading_dot_slash(path_below_root);
@@ -1171,9 +1170,9 @@ fn push_asset_paths(
             .then(|| modified_at(path_on_disk))
             .flatten()
             .unwrap_or(0),
-        is_folder: false,
+        kind: PathKind::File,
         // `Bun.embeddedFiles` lists only explicit assets.
-        is_asset: is_explicit,
+        is_asset: origin == AssetOrigin::Explicit,
     });
     if is_above_root {
         return;
@@ -1182,7 +1181,7 @@ fn push_asset_paths(
         folders_up_to(path_below_root, 1).map(|folder| PathForFileSystemAlone {
             path_below_root: folder.to_vec(),
             modified_at: 0,
-            is_folder: true,
+            kind: PathKind::Folder,
             is_asset: true,
         }),
     );
@@ -1191,13 +1190,13 @@ fn push_asset_paths(
 /// The time that the disk has for a folder also moves with files that are no part of the program.
 fn set_times_of_folders(paths: &mut [PathForFileSystemAlone]) {
     let mut newest: std::collections::BTreeMap<Vec<u8>, i64> = Default::default();
-    for file in paths.iter().filter(|it| !it.is_folder) {
+    for file in paths.iter().filter(|it| it.kind == PathKind::File) {
         for folder in folders_up_to(&file.path_below_root, 1) {
             let time = newest.entry(folder.to_vec()).or_insert(file.modified_at);
             *time = file.modified_at.max(*time);
         }
     }
-    for folder in paths.iter_mut().filter(|it| it.is_folder) {
+    for folder in paths.iter_mut().filter(|it| it.kind == PathKind::Folder) {
         folder.modified_at = newest.get(&folder.path_below_root).copied().unwrap_or(0);
     }
 }
@@ -1436,7 +1435,8 @@ pub(super) fn pair_embedded_copies<'b>(
         if !is_first || !is_held || !is_copy {
             continue;
         }
-        let is_source = |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, cfg!(windows));
+        let is_source =
+            |entry_point: &AotEntryPoint| entry_point.is_source_of(copy, bun_core::env::OS);
         let Some(position) = entry_points.iter().position(is_source) else {
             continue;
         };

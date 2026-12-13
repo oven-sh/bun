@@ -1,3 +1,4 @@
+use crate::rules::no_shadow::Dialect;
 use bun_lint::prelude::*;
 use std::borrow::Cow;
 
@@ -213,11 +214,11 @@ pub struct Checker {
     ignore_numeric_literal_types: bool,
     ignore_readonly_class_properties: bool,
     ignore_type_indexes: bool,
-    is_typescript_eslint: bool,
+    dialect: Dialect,
 }
 
 impl Checker {
-    pub fn new(options: &Options, is_typescript_eslint: bool) -> Self {
+    pub fn new(options: &Options, dialect: Dialect) -> Self {
         let object = options.object(0);
         let (mut ignore, mut ignore_bigints) = (Vec::new(), Vec::new());
         for item in object.array("ignore") {
@@ -248,7 +249,7 @@ impl Checker {
             ignore_readonly_class_properties: object
                 .bool_or("ignoreReadonlyClassProperties", false),
             ignore_type_indexes: object.bool_or("ignoreTypeIndexes", false),
-            is_typescript_eslint,
+            dialect,
         }
     }
 
@@ -270,7 +271,7 @@ impl Checker {
             .enum_members();
         // Otherwise nothing in a `Property` is reported, except by oxlint, where a pattern's property isn't a
         // `Property`.
-        if self.detect_objects || file.language().is_oxlint {
+        if self.detect_objects || file.language().is_oxlint() {
             on = on.props().pats(&[PatTag::Object]);
         }
         on
@@ -315,7 +316,7 @@ impl Checker {
         }
         let is_in_pattern =
             || matches!(property.parent(), Node::Expr(it) if it.is_assignment_target());
-        let parent_kind = match cx.language().is_oxlint && is_in_pattern() {
+        let parent_kind = match cx.language().is_oxlint() && is_in_pattern() {
             true => ParentKind::Other,
             false => ParentKind::Property,
         };
@@ -323,9 +324,9 @@ impl Checker {
     }
 
     pub fn pat<'a, R: Rule>(&self, pattern: Pat<'a>, cx: &mut Cx<'a, R>) {
-        let parent_kind = match cx.language().is_oxlint {
-            true => ParentKind::Other,
-            false => ParentKind::Property,
+        let parent_kind = match cx.language().tool() {
+            Tool::Oxlint => ParentKind::Other,
+            Tool::Eslint => ParentKind::Property,
         };
         if let PatKind::Object(properties) = pattern.kind() {
             for property in properties {
@@ -360,7 +361,7 @@ impl Checker {
                 None => return,
             },
         };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let (full, sign, value, parent) = match parent.as_expr().map(|it| (it, it.unary_op())) {
             // For oxc the operand is the parentheses.
             Some(_) if is_oxlint && e.is_parenthesized() => (e, None, value, parent),
@@ -377,7 +378,10 @@ impl Checker {
                     | UnOp::Delete,
                 ),
             )) if is_oxlint => (full, None, value, full.parent()),
-            Some((full, Some(UnOp::Plus))) => (full, Some(b'+'), value, full.parent()),
+            // ESLint 8 reports the number after the `+`.
+            Some((full, Some(UnOp::Plus))) if cx.language().eslint_major >= 9 => {
+                (full, Some(b'+'), value, full.parent())
+            }
             _ => (e, None, value, parent),
         };
         if self.is_ignored_value(value) {
@@ -461,7 +465,7 @@ impl Checker {
         parent_kind: ParentKind<'a>,
         cx: &Cx<'a, R>,
     ) {
-        if self.is_typescript_eslint {
+        if self.dialect == Dialect::TypeScriptEslint {
             // If the number is in a position covered by one of typescript-eslint's added options, whether that option
             // allows it.
             let is_allowed = match parent_kind {
@@ -553,7 +557,7 @@ impl Rule for NoMagicNumbers {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        NoMagicNumbers(Checker::new(options, false))
+        NoMagicNumbers(Checker::new(options, Dialect::Eslint))
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {

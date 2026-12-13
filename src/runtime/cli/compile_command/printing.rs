@@ -5,6 +5,7 @@ use bun_aot::report;
 use bun_aot::report::build_rows::{
     BuildRows, ExecutableSize, format_executable_size, write_build_rows,
 };
+use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output, strings};
 use bun_options_types::compile_target::CompileTarget;
 use bun_standalone_graph::StandaloneModuleGraph::ExecutableDetails;
@@ -131,12 +132,16 @@ pub(super) fn print_outcome(
     Output::flush();
 
     let mut json_reports = Vec::new();
-    report::write_lines(&outcome.report_messages, true, &mut json_reports);
+    report::write_lines(
+        &outcome.report_messages,
+        LineFormat::Json,
+        &mut json_reports,
+    );
     let _ = Output::writer().write_all(&json_reports);
     Output::flush();
 
     let mut lines = Vec::new();
-    report::write_lines(&outcome.report_messages, false, &mut lines);
+    report::write_lines(&outcome.report_messages, LineFormat::Text, &mut lines);
     print_report_messages(outcome.report_messages);
 
     for line in &outcome.trim_log_lines {

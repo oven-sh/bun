@@ -18,8 +18,8 @@ pub use self::published::{Helper, Shape};
 pub use self::quiet::Quiet;
 pub use self::resolve::{
     KnownCallee, PrivateFieldAccess, PrivateFieldCall, PrivateMemberKind, PrivateStateKind,
-    PrivateStateRole, PrivateStateSite, PublicFieldAnswer, ResolveInput, ResolvedReference,
-    calls_only_published_helpers, resolve_callee, resolve_loaded_reference,
+    PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,
+    ResolvedReference, calls_only_published_helpers, resolve_callee, resolve_loaded_reference,
     resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use self::table::{Signature, Signatures, Table};
@@ -267,6 +267,41 @@ impl KnownHelpers {
         };
         let known = self.function(file, held.definition)?;
         (values.holds_from_the_start && known.relies_on_facts).then_some(known)
+    }
+
+    /// The function that `name` holds for good once its file has run, if all that it calls is known by then.
+    pub fn callee_after_load(
+        &self,
+        files: &Files<'_>,
+        file: FileId,
+        name: ExprId,
+    ) -> Option<&KnownFunction> {
+        let settled_values = |symbol: SymbolId| {
+            let values = self.binding(file, symbol)?;
+            (values.certainty != Certainty::MayHoldOtherValues
+                && !files.bound(file).is_visible_to_eval(symbol))
+            .then_some(values)
+        };
+        let symbol = KnownHelpers::find_called_symbol(files, file, name)?;
+        let [held] = settled_values(symbol)?.functions[..] else {
+            return None;
+        };
+        let known = self.function(file, held.definition)?;
+        let calls_nothing_else = known.references.iter().all(|reference| match *reference {
+            KnownReference::Helper { symbol, .. } => settled_values(symbol).is_some_and(|values| {
+                let mut called = values.functions.iter();
+                !values.functions.is_empty()
+                    && called.all(|held| {
+                        self.function(file, held.definition).is_some_and(|called| {
+                            called.names_locked_globals && called.references.is_empty()
+                        })
+                    })
+            }),
+            KnownReference::Global { .. }
+            | KnownReference::Loaded { .. }
+            | KnownReference::Holder { .. } => false,
+        });
+        (known.names_locked_globals && calls_nothing_else).then_some(known)
     }
 
     /// The only function that `callee` ever holds. A call before its initialization throws.

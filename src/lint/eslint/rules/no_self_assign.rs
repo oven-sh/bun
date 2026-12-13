@@ -40,7 +40,7 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
             }
         }
         // oxlint doesn't check the operand of `...`.
-        (ExprKind::Spread(l), ExprKind::Spread(r)) if !left.file().language().is_oxlint => {
+        (ExprKind::Spread(l), ExprKind::Spread(r)) if !left.file().language().is_oxlint() => {
             each_self_assignment(l, r, props, report);
         }
         (ExprKind::Object(targets), ExprKind::Object(values)) => {

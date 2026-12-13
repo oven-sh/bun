@@ -26,7 +26,7 @@ use core::cell::{Cell, OnceCell};
 
 use bun_ptr::{CellExt, RefCount, RefPtr, RefPtrCellExt as _};
 use bun_uws::ssl_wrapper::{self, SSLWrapper as SslWrapper};
-use bun_uws::{ClientTls, SocketTCP, us_bun_verify_error_t};
+use bun_uws::{ClientTls, SocketTCP, TlsRole, us_bun_verify_error_t};
 use bun_uws_sys::us_socket_t;
 
 use super::client::{CloseMode, ErrorCode};
@@ -194,7 +194,7 @@ impl WebSocketProxyTunnel {
         reject_unauthorized: bool,
         initial_data: &[u8],
     ) {
-        let wrapper = SslWrapper::init_with_ctx(ctx, true);
+        let wrapper = SslWrapper::init_with_ctx(ctx, TlsRole::Client);
 
         debug_assert!(self.wrapper.get().is_none(), "start() called twice");
         let wrapper = self.wrapper.get_or_init(|| wrapper);

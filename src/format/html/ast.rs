@@ -7,6 +7,7 @@
 
 use super::data::{Display, TagDefinition};
 pub(crate) use super::lexer::Span;
+use crate::text::CommentKind;
 use std::borrow::Cow;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -113,8 +114,7 @@ pub(crate) struct Attribute<'a> {
 pub(crate) struct StartTagComment<'a> {
     pub(crate) span: Span,
     pub(crate) value: &'a [u8],
-    /// It ends at the end of the line.
-    pub(crate) is_single_line: bool,
+    pub(crate) kind: CommentKind,
 }
 
 /// `fullName === name`

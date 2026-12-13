@@ -22,7 +22,7 @@ use crate::lockfile_real::package::PackageColumns as _;
 use crate::lockfile_real::{Printer, printer as LockfilePrinter};
 use crate::package_install::Summary as PackageInstallSummary;
 use crate::package_manager::Options::Enable;
-use crate::package_manager::{Options, WorkspaceFilter};
+use crate::package_manager::{Importer, Options, WorkspaceFilter};
 use crate::resolution::Tag as ResolutionTag;
 use crate::resolvers::folder_resolver::FolderResolution;
 use crate::update_transitive::{
@@ -1885,7 +1885,7 @@ fn workspaces_reaching_request<'a>(
         }
         let name = names[importer].slice(buf);
         if name.is_empty()
-            || scope.contains_workspace(tag == ResolutionTag::Root, name_hashes[importer], name)
+            || scope.contains_workspace(Importer::new(tag, name_hashes[importer], name))
         {
             continue;
         }
@@ -1893,7 +1893,7 @@ fn workspaces_reaching_request<'a>(
             lockfile,
             all_resolutions,
             &[importer as PackageID],
-            false,
+            reachable::Skip::WorkspaceEdges,
             reachable::Options::all(0),
         );
         if (0..packages.len()).any(|pkg_id| owners.is_set(pkg_id) && reached.is_set(pkg_id)) {
@@ -1933,10 +1933,10 @@ fn record_updating_package_versions(manager: &mut PackageManager) {
             let names = packages.items_name();
             let name_hashes = packages.items_name_hash();
             for (id, resolution) in resolutions.iter().enumerate() {
-                let is_root = resolution.tag == ResolutionTag::Root;
-                if (is_root || resolution.tag == ResolutionTag::Workspace)
+                let tag = resolution.tag;
+                if matches!(tag, ResolutionTag::Root | ResolutionTag::Workspace)
                     && targets.iter().any(|target| {
-                        target.matches(is_root, name_hashes[id], names[id].slice(buf))
+                        target.matches(Importer::new(tag, name_hashes[id], names[id].slice(buf)))
                     })
                 {
                     workspaces.set(id);

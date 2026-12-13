@@ -72,7 +72,7 @@ fn fix_comparison<'a>(fixer: Fixer<'a>, e: Expr<'a>, compared: Expr<'a>, negates
 
 /// [`is_nan_identifier`] for an operand of a comparison, where oxlint doesn't look at the end of a sequence.
 fn is_compared_nan(e: Expr) -> bool {
-    is_nan_identifier(e) && !(is_sequence(e) && e.file().language().is_oxlint)
+    is_nan_identifier(e) && !(is_sequence(e) && e.file().language().is_oxlint())
 }
 
 impl UseIsnan {
@@ -81,7 +81,7 @@ impl UseIsnan {
             return;
         };
         // ESLint reports `NaN == NaN` once. oxlint reports each side.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if is_compared_nan(left) {
             Self::report_comparison(e, op, left, right, cx);
         }
@@ -92,11 +92,11 @@ impl UseIsnan {
 
     fn report_comparison<'a>(e: Expr<'a>, op: BinOp, nan: Expr<'a>, compared: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // oxlint points at the `NaN`, with its parentheses.
-        let report = match (cx.language().is_oxlint, op) {
-            (false, _) => cx.report(e, COMPARISON_WITH_NAN).hint("Nothing equals NaN, not even NaN."),
-            (true, BinOp::NotEq | BinOp::NotEqEq) => cx.report(nan.outer_span(), INEQUALITY_WITH_NAN),
-            (true, BinOp::EqEq | BinOp::EqEqEq) => cx.report(nan.outer_span(), EQUALITY_WITH_NAN),
-            (true, _) => cx.report(nan.outer_span(), ORDER_WITH_NAN),
+        let report = match (cx.language().tool(), op) {
+            (Tool::Eslint, _) => cx.report(e, COMPARISON_WITH_NAN).hint("Nothing equals NaN, not even NaN."),
+            (Tool::Oxlint, BinOp::NotEq | BinOp::NotEqEq) => cx.report(nan.outer_span(), INEQUALITY_WITH_NAN),
+            (Tool::Oxlint, BinOp::EqEq | BinOp::EqEqEq) => cx.report(nan.outer_span(), EQUALITY_WITH_NAN),
+            (Tool::Oxlint, _) => cx.report(nan.outer_span(), ORDER_WITH_NAN),
         };
         let is_fixable = matches!(op, BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq);
         if !is_fixable || is_sequence(nan) {
@@ -104,7 +104,7 @@ impl UseIsnan {
         }
         let negates = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
         // oxlint has a fix instead of suggestions.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             report.fix(|fixer| {
                 let call: &[u8] = if negates { b"!isNaN(" } else { b"isNaN(" };
                 fixer.replace(e, [call, fixer.file().slice(compared.outer_span()), b")"].concat())
@@ -124,11 +124,11 @@ impl UseIsnan {
             return;
         };
         if is_compared_nan(expr) {
-            cx.report(if cx.language().is_oxlint { expr.outer_span() } else { statement.span() }, SWITCH_NAN);
+            cx.report(if cx.language().is_oxlint() { expr.outer_span() } else { statement.span() }, SWITCH_NAN);
         }
         for case in cases {
             if let Some(test) = case.test().filter(|&it| is_compared_nan(it)) {
-                cx.report(if cx.language().is_oxlint { test.outer_span() } else { case.span() }, CASE_NAN);
+                cx.report(if cx.language().is_oxlint() { test.outer_span() } else { case.span() }, CASE_NAN);
             }
         }
     }
@@ -157,13 +157,13 @@ impl UseIsnan {
         }
         // oxlint points at the `NaN`, without parentheses.
         let location = match first.kind() {
-            _ if !cx.language().is_oxlint => e.span(),
+            _ if !cx.language().is_oxlint() => e.span(),
             ExprKind::Binary { op: BinOp::Comma, right, .. } => right.span(),
             _ => first.span(),
         };
         let report = cx.report(location, INDEX_OF_NAN).data("methodName", method_name);
         // `arr.findIndex(Number.isNaN)` would lose the side effects of what comes before the `NaN`.
-        if is_sequence(first) || args.len() > 1 || cx.language().is_oxlint {
+        if is_sequence(first) || args.len() > 1 || cx.language().is_oxlint() {
             return;
         }
         report.suggest_with(

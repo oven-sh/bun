@@ -38,9 +38,13 @@ pub(super) struct Position {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Kind {
-    Group,
+    Group {
+        is_expanded: bool,
+    },
     /// A group that isn't measured, because it's in a [`Kind::FlatVariant`].
-    GroupInFlatVariant,
+    GroupInFlatVariant {
+        is_expanded: bool,
+    },
     /// A variant of a `BestFitting` that's printed flat, except for its groups with forced breaks.
     FlatVariant,
     /// Whoever starts it checks that it's expanded.
@@ -49,7 +53,6 @@ enum Kind {
 
 pub(super) struct Open {
     kind: Kind,
-    is_expanded: bool,
     id: Option<GroupId>,
     start: Position,
     forced_breaks: u32,
@@ -63,14 +66,24 @@ struct Measurement {
     must_fit: bool,
 }
 
-#[derive(Copy, Clone, Default)]
-struct Watch {
-    is_on: bool,
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Watched {
     /// It's measured in flat mode.
-    is_flat: bool,
-    /// The function whose signature can't break.
-    function: Id,
-    first_line: Option<i32>,
+    Flat,
+    Expanded {
+        /// The function whose signature can't break.
+        function: Id,
+    },
+}
+
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Watch {
+    #[default]
+    Off,
+    On(Watched),
+    Stopped {
+        first_line: i32,
+    },
 }
 
 #[derive(Default)]
@@ -95,14 +108,14 @@ pub(in super::super) struct Follow {
     not_flat: i32,
     line_width: i32,
     indent_width: u16,
-    uses_tabs: bool,
+    indent_style: IndentStyle,
 }
 
 impl Follow {
     pub(in super::super) fn set_options(&mut self, options: &FormatOptions) {
         self.line_width = options.line_width.value() as i32;
         self.indent_width = options.indent_width.value() as u16;
-        self.uses_tabs = options.indent_style.is_tab();
+        self.indent_style = options.indent_style;
     }
 
     #[inline]
@@ -119,12 +132,12 @@ impl Follow {
     #[inline]
     pub(super) fn indent(&mut self) -> Indentation {
         let current = self.indentation.current;
-        self.push(match self.uses_tabs {
-            true => Indention {
+        self.push(match self.indent_style {
+            IndentStyle::Tab => Indention {
                 tabs: current.tabs.wrapping_add(current.aligns).wrapping_add(1),
                 ..Indention::default()
             },
-            false => Indention {
+            IndentStyle::Space => Indention {
                 spaces: current.spaces.wrapping_add(self.indent_width),
                 ..current
             },
@@ -165,9 +178,12 @@ impl Follow {
     /// True if a measurement ends at the next possible line break, so that it sees what's printed in expanded groups.
     pub(super) fn is_measuring_as_expanded(&self) -> bool {
         let kind = self.open.last().map(|it| it.kind);
-        let may_be_flat = matches!(kind, Some(Kind::FlatVariant | Kind::GroupInFlatVariant));
+        let may_be_flat = matches!(
+            kind,
+            Some(Kind::FlatVariant | Kind::GroupInFlatVariant { .. })
+        );
         (self.measurements.iter()).any(|it| !it.must_fit || !may_be_flat)
-            || (self.watch.is_on && !self.watch.is_flat)
+            || matches!(self.watch, Watch::On(Watched::Expanded { .. }))
     }
 
     pub(super) fn is_in_flat_variant(&self) -> bool {
@@ -189,8 +205,11 @@ impl Emitter<'_, '_> {
         follow.open.clear();
         follow.measurements.clear();
         follow.expanded.clear();
-        (follow.watch, follow.is_waiting) = (Watch::default(), false);
-        let (tabs, spaces) = if follow.uses_tabs { (len, 0) } else { (0, len) };
+        (follow.watch, follow.is_waiting) = (Watch::Off, false);
+        let (tabs, spaces) = match follow.indent_style {
+            IndentStyle::Tab => (len, 0),
+            IndentStyle::Space => (0, len),
+        };
         let current = Indention {
             tabs,
             spaces,
@@ -204,8 +223,7 @@ impl Emitter<'_, '_> {
         (follow.not_on_line, follow.not_flat) = (0, 0);
         self.has_given_up = false;
         self.flat = sink::Flat {
-            is_on: true,
-            is_following: true,
+            comparison: sink::Comparison::Following,
             skips: true,
             cursor: node.start,
             ..sink::Flat::OFF
@@ -289,13 +307,12 @@ impl Emitter<'_, '_> {
 
     pub(super) fn force_break(&mut self) {
         self.follow.forced_breaks += 1;
-        self.flat.matches &= self.flat.is_following && self.flat.depth < self.flat.flat_from;
+        self.flat.matches &= self.flat.is_following() && self.flat.depth < self.flat.flat_from;
     }
 
-    fn push_open(&mut self, kind: Kind, is_expanded: bool, id: Option<GroupId>) {
+    fn push_open(&mut self, kind: Kind, id: Option<GroupId>) {
         let open = Open {
             kind,
-            is_expanded,
             id,
             start: self.position(),
             forced_breaks: self.follow.forced_breaks,
@@ -305,24 +322,25 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn open_group(&mut self, mode: GroupMode, id: Option<GroupId>) {
+        let is_expanded = !mode.is_flat();
         let kind = match self.follow.is_in_flat_variant() {
-            true => Kind::GroupInFlatVariant,
-            false => Kind::Group,
+            true => Kind::GroupInFlatVariant { is_expanded },
+            false => Kind::Group { is_expanded },
         };
-        self.push_open(kind, !mode.is_flat(), id);
-        self.follow.forced_breaks += u32::from(!mode.is_flat());
+        self.push_open(kind, id);
+        self.follow.forced_breaks += u32::from(is_expanded);
     }
 
     /// Ends with [`Emitter::end_group`].
     pub(super) fn start_flat_variant(&mut self) {
         (self.flat.depth, self.flat.has_group) = (self.flat.depth + 1, true);
-        self.push_open(Kind::FlatVariant, false, None);
+        self.push_open(Kind::FlatVariant, None);
     }
 
     /// Ends with [`Emitter::end_group`].
     pub(super) fn start_expanded_variant(&mut self) {
         (self.flat.depth, self.flat.has_group) = (self.flat.depth + 1, true);
-        self.push_open(Kind::ExpandedVariant, true, None);
+        self.push_open(Kind::ExpandedVariant, None);
     }
 
     pub(super) fn close_group(&mut self) {
@@ -331,7 +349,7 @@ impl Emitter<'_, '_> {
         };
         if self.flat.flat_from == self.flat.depth {
             self.flat.flat_from = u32::MAX;
-            if open.kind == Kind::Group {
+            if let Kind::Group { .. } = open.kind {
                 self.must_fit();
             }
             return;
@@ -339,10 +357,10 @@ impl Emitter<'_, '_> {
         let is_forced = open.forced_breaks != self.follow.forced_breaks;
         let has_line_break = open.lines != self.follow.lines;
         match open.kind {
-            Kind::Group if is_forced => {}
-            Kind::Group if open.is_expanded => self.must_not_fit(open.start, None),
-            Kind::Group if open.id.is_some() && !has_line_break => self.must_fit(),
-            Kind::GroupInFlatVariant => self.flat.matches &= is_forced || !has_line_break,
+            Kind::Group { .. } if is_forced => {}
+            Kind::Group { is_expanded: true } => self.must_not_fit(open.start, None),
+            Kind::Group { .. } if open.id.is_some() && !has_line_break => self.must_fit(),
+            Kind::GroupInFlatVariant { .. } => self.flat.matches &= is_forced || !has_line_break,
             _ => {}
         }
         if let Some(id) = open.id
@@ -359,9 +377,11 @@ impl Emitter<'_, '_> {
         }
         let follow = &*self.follow;
         self.flat.matches &= follow.open.last().is_some_and(|it| {
-            matches!(it.kind, Kind::Group | Kind::GroupInFlatVariant)
-                && !it.is_expanded
-                && (it.forced_breaks, it.lines) == (follow.forced_breaks, follow.lines)
+            matches!(
+                it.kind,
+                Kind::Group { is_expanded: false }
+                    | Kind::GroupInFlatVariant { is_expanded: false }
+            ) && (it.forced_breaks, it.lines) == (follow.forced_breaks, follow.lines)
         });
         self.flat.flat_from = self.flat.depth;
     }
@@ -369,7 +389,7 @@ impl Emitter<'_, '_> {
     /// The mode of the innermost group, which isn't known to be flat. If it's expanded, the source continues with a
     /// line break, or with `token` and then a line break.
     pub(super) fn is_expanded(&mut self, token: &str) -> bool {
-        if !self.flat.is_following {
+        if !self.flat.is_following() {
             self.not_flat();
             return false;
         }
@@ -377,10 +397,12 @@ impl Emitter<'_, '_> {
         let Some(open) = follow.open.last_mut() else {
             return true;
         };
-        if open.kind == Kind::FlatVariant {
-            return false;
-        }
-        if !open.is_expanded {
+        let is_expanded = match &mut open.kind {
+            Kind::FlatVariant => return false,
+            Kind::ExpandedVariant => return true,
+            Kind::Group { is_expanded } | Kind::GroupInFlatVariant { is_expanded } => is_expanded,
+        };
+        if !*is_expanded {
             let rest = self
                 .src
                 .get(self.flat.cursor as usize..)
@@ -389,15 +411,14 @@ impl Emitter<'_, '_> {
                 (rest.strip_prefix(token.as_bytes()))
                     .is_some_and(|it| token == "| " || it.first() == Some(&b'\n'))
             };
-            open.is_expanded = (open.forced_breaks, open.lines)
-                != (follow.forced_breaks, follow.lines)
+            *is_expanded = (open.forced_breaks, open.lines) != (follow.forced_breaks, follow.lines)
                 || rest.first() == Some(&b'\n')
                 || (!token.is_empty() && is_before_token(rest.trim_ascii_start()));
-            if !open.is_expanded {
+            if !*is_expanded {
                 self.flat.flat_from = self.flat.depth;
             }
         }
-        open.is_expanded
+        *is_expanded
     }
 
     pub(super) fn only_if_expanded(&mut self, write: impl FnOnce(&mut Self)) {
@@ -483,8 +504,11 @@ impl Emitter<'_, '_> {
         let space = i32::from(self.flat.pending == Pending::Space);
         let follow = &mut *self.follow;
         let kind = follow.open.last().map(|it| it.kind);
-        let may_be_flat =
-            !is_certain && matches!(kind, Some(Kind::FlatVariant | Kind::GroupInFlatVariant));
+        let may_be_flat = !is_certain
+            && matches!(
+                kind,
+                Some(Kind::FlatVariant | Kind::GroupInFlatVariant { .. })
+            );
         let mut matches = true;
         follow.measurements.retain(|it| {
             let goes_on = it.must_fit && may_be_flat;
@@ -492,18 +516,21 @@ impl Emitter<'_, '_> {
             goes_on
         });
         self.flat.matches &= matches;
-        let watch = &mut follow.watch;
-        if watch.is_on && !(watch.is_flat && may_be_flat && kind == Some(Kind::FlatVariant)) {
-            (watch.is_on, watch.first_line) = (false, Some(flat_offset));
+        if let Watch::On(watched) = follow.watch
+            && !(watched == Watched::Flat && may_be_flat && kind == Some(Kind::FlatVariant))
+        {
+            follow.watch = Watch::Stopped {
+                first_line: flat_offset,
+            };
         }
-        follow.is_waiting = watch.is_on || !follow.measurements.is_empty();
+        follow.is_waiting = matches!(follow.watch, Watch::On(_)) || !follow.measurements.is_empty();
     }
 
     /// Only the most expanded variant has a line break here.
     pub(super) fn may_break_in_expanded_variant(&mut self) {
         let watch = self.follow.watch;
         self.may_break();
-        if watch.is_on && watch.is_flat {
+        if watch == Watch::On(Watched::Flat) {
             (self.follow.watch, self.follow.is_waiting) = (watch, true);
         }
     }
@@ -511,21 +538,17 @@ impl Emitter<'_, '_> {
     /// Calls `write`. Returns a lower bound for the flat offset of the first line break that a measurement stops at.
     pub(super) fn find_first_line(
         &mut self,
-        function: Id,
-        is_flat: bool,
+        watched: Watched,
         write: impl FnOnce(&mut Self),
     ) -> Option<i32> {
-        debug_assert!(!self.follow.watch.is_on || !self.flat.matches);
-        let watch = Watch {
-            is_on: true,
-            is_flat,
-            function,
-            first_line: None,
-        };
-        let outer = std::mem::replace(&mut self.follow.watch, watch);
+        debug_assert!(!matches!(self.follow.watch, Watch::On(_)) || !self.flat.matches);
+        let outer = std::mem::replace(&mut self.follow.watch, Watch::On(watched));
         self.follow.is_waiting = true;
         write(self);
-        std::mem::replace(&mut self.follow.watch, outer).first_line
+        match std::mem::replace(&mut self.follow.watch, outer) {
+            Watch::Stopped { first_line } => Some(first_line),
+            Watch::Off | Watch::On(_) => None,
+        }
     }
 
     /// Calls `write`, which writes the signature of `function`.
@@ -533,7 +556,7 @@ impl Emitter<'_, '_> {
     pub(super) fn watched_signature(&mut self, function: Id, write: impl FnOnce(&mut Self)) {
         let watch = self.follow.watch;
         write(self);
-        if watch.is_on && watch.function == function {
+        if watch == Watch::On(Watched::Expanded { function }) {
             (self.follow.watch, self.follow.is_waiting) = (watch, true);
         }
     }

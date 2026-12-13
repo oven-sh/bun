@@ -250,8 +250,8 @@ fn parsed_source(source: &Source<'_>, test: impl for<'s> FnOnce(&Workspace<'s>, 
         test(w, &hir);
         let (path, text) = (source.path, source_text(&hir));
         assert_eq!(hir.exprs.len(), hir.expr_flags.len(), "{path}: {text}");
-        assert_eq!(hir.is_strict, hir.is_strict_by_syntax, "{path}: {text}");
-        let is_as_parsed = |func: &Func| func.is_strict == func.is_strict_by_syntax;
+        assert_ne!(hir.strictness, Strictness::ByModuleFormat, "{path}: {text}");
+        let is_as_parsed = |func: &Func| func.strictness != Strictness::ByModuleFormat;
         assert!(hir.fns.iter().all(is_as_parsed), "{path}: {text}");
     });
 }
@@ -393,7 +393,7 @@ fn property_value(hir: &File<'_>, props: Span<PropId>, key: Atom) -> ExprId {
 
 #[track_caller]
 fn import_call_attributes(hir: &File<'_>, call: ExprId) -> ExprId {
-    let ExprKind::ImportCall { args } = hir[call].kind else {
+    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
         panic!("{:?} is not an import call", hir[call].kind);
     };
     let options = hir[hir.id_at(args, 1)].kind;
@@ -784,7 +784,7 @@ fn legacy_octal_forms() {
 fn legacy_octal_forms_without_an_extension() {
     for &text in LEGACY_OCTAL_FORMS {
         parsed("bin/tool", text, |_, hir| {
-            assert!(!hir.is_js);
+            assert!(!hir.is_js());
             assert!(hir.diagnostics.is_empty(), "{text}: {:?}", hir.diagnostics);
             assert_ne!(hir.rare_syntax & rare::LEGACY_OCTAL, 0, "{text}");
         });

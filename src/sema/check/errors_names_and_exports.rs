@@ -1,14 +1,15 @@
 //! Property names, names in namespaces, and type-only names used as values: 2464, 2694 2713 2724 2749, 1361 1362.
 //!
 //! Mirrors `checkComputedPropertyName`, `resolveQualifiedName`, `getTypeOnlyAliasDeclarationEx` and the end of
-//! `onSuccessfullyResolvedSymbol` in TypeScript 7.0.2's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
+//! `onSuccessfullyResolvedSymbol` in TypeScript 7.1's checker.go, and `IsValidTypeOnlyAliasUseSite` in its
 //! ast/utilities.go. Also has the position where `declareSymbolEx` in its binder.go reports a conflicting default
 //! export or `export =`.
 
 use super::enclosing_declaration::Enclosing;
 use super::errors::{SpellingSuggestion, get_spelling_suggestion_for_name, is_close};
 use super::*;
-use crate::bind::{Parent, PatParent, ScopeId, SymbolId};
+use crate::bind::{PatParent, ScopeId, SymbolId};
+use crate::program::TransientKind;
 
 impl Checker<'_, '_> {
     pub(super) fn check_names_and_exports(&mut self, file: FileId) {
@@ -36,7 +37,6 @@ impl Checker<'_, '_> {
         for (e, start) in keys {
             if bound.is_unchecked(e.idx())
                 || unchecked.contain(start)
-                || self.cached_by_emit.contains(&e)
                 || self.is_never_checked(start)
                 || self.is_computed_name_never_checked(file, e)
             {
@@ -107,7 +107,9 @@ impl Checker<'_, '_> {
                 }
                 // The target of a circular alias is `unknownSymbol`, which has no exports.
                 let links = files.alias_links(resolved);
-                let target = links.immediate_target.filter(|_| !links.is_circular)?;
+                let target = links
+                    .immediate_target
+                    .filter(|_| links.circularity.is_none())?;
                 let target = files.resolve_alias_as(
                     files.canonical(target),
                     SymFlags::VALUE | SymFlags::TYPE | SymFlags::NAMESPACE,
@@ -152,8 +154,7 @@ impl Checker<'_, '_> {
                 }
                 return;
             }
-            // After `implements`, and after an interface's `extends`, the names form a property access, not a
-            // `QualifiedName`.
+            // In a heritage clause, names with a `?.` between them form a property access, not a `QualifiedName`.
             if hir.kind(hir.node(names)) == Kind::QualifiedName {
                 if expected.intersects(SymFlags::TYPE) {
                     let texts: smallvec::SmallVec<[Atom; 8]> = hir.texts(names).collect();
@@ -197,8 +198,7 @@ impl Checker<'_, '_> {
             return b"(Missing)".to_vec();
         }
         let (start, end) = (hir.start(name), self.end_of_node(file, name));
-        let start = super::spans::start_of_error_range(hir, start, end);
-        let raw_text = self.source_text(file, start, end);
+        let raw_text = super::spans::text_of_node_at(hir, start, end).into_owned();
         // The default library's text isn't stored.
         match hir.text(name) {
             text if raw_text.is_empty() && text.is_some() => self.atoms().bytes(text).to_vec(),
@@ -267,7 +267,7 @@ impl Checker<'_, '_> {
     pub(super) fn type_only_declaration_related(&self, sym: Sym, name: Vec<u8>) -> Vec<Reported> {
         let type_only = self.files().type_only_alias_declaration_ex(sym);
         type_only.map_or_else(Vec::new, |type_only| {
-            self.aliases_type_only_related(type_only, type_only.is_export(), name)
+            self.aliases_type_only_related(type_only, type_only.kind(), name)
         })
     }
 
@@ -325,36 +325,19 @@ impl Checker<'_, '_> {
             };
             if is_valid_type_only_alias_use_site(hir, hir.node(e))
                 || self.is_never_checked(hir[e].pos)
-                || self.is_left_of_misplaced_export(file, e, sym)
             {
                 continue;
             }
-            let is_export = type_only.is_export();
+            let kind = type_only.kind();
             let at = self.span_of_token(file, hir[e].pos);
             self.aliases_error_about_type_only(
                 at,
-                if is_export { 1362 } else { 1361 },
+                kind.code_of_use_as_value(),
                 &[Arg::Atom(symbol.name)],
-                Some((type_only, is_export)),
+                Some((type_only, kind)),
                 symbol.name,
             );
         }
-    }
-
-    /// True if `e` is `a` in `export = a.b` or `export default a.b` in a function or block, and the alias `a` is
-    /// `unknownSymbol`. `resolveEntityName` returns that for `a.b`, so `a.b` isn't checked.
-    fn is_left_of_misplaced_export(&mut self, file: FileId, e: ExprId, alias: Sym) -> bool {
-        let (hir, bound) = (self.hir(file), self.bound(file));
-        let mut whole = e;
-        while let Parent::Expr(parent) = bound.parent_of_expr(whole)
-            && matches!(hir[parent].kind, ExprKind::Dot { obj, .. } if obj == whole)
-        {
-            whole = parent;
-        }
-        let is_misplaced = matches!(bound.parent_of_expr(whole), Parent::Stmt(s)
-            if matches!(hir[s].kind, StmtKind::ExportDefault(_) | StmtKind::ExportAssign(_))
-                && !matches!(bound.parent_of_stmt(s), Parent::File | Parent::Module(_)));
-        whole != e && is_misplaced && self.flags_of_alias_target(alias).is_none()
     }
 }
 
@@ -420,7 +403,7 @@ pub(super) fn fully_qualified_name(
     containing_location: Option<Enclosing>,
 ) -> Vec<u8> {
     // `combineValueAndTypeSymbols`: `result.Parent` is that of the value symbol, if it has one.
-    if let Some((alias, true)) = c.files().alias_of_transient_symbol(sym)
+    if let Some((alias, TransientKind::Combined)) = c.files().alias_of_transient_symbol(sym)
         && let Some((object, name)) = c.symbol_from_variable(alias)
         && let (qualified, true) = fully_qualified_name_of_property(c, object, name)
     {

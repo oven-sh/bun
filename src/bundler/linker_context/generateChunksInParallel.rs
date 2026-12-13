@@ -31,6 +31,7 @@ use crate::linker_context::static_route_visitor::StaticRouteVisitor;
 use crate::linker_context::write_output_files_to_disk::write_output_files_to_disk;
 use crate::linker_context_mod::GenerateChunkCtx;
 
+use crate::bytecode_order::Goal;
 use crate::bytecode_sidecar::EXTENSION as BYTECODE_EXTENSION;
 
 // `Chunk.final_rel_path` is an owned `Box<[u8]>`; assignments
@@ -1256,7 +1257,11 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
         linked_bytecode_chunks.sort_by_number(|&(chunk_index, _, _)| {
             output_files.output_files[chunk_index].load_order
         });
-        let is_esm = c.options.output_format == options::Format::Esm;
+        let goal = if c.options.output_format == options::Format::Esm {
+            Goal::Module
+        } else {
+            Goal::Script
+        };
         // What `IntermediateOutput::code` wrote where a text imports a chunk.
         let mut chunk_paths: Vec<Vec<u8>> = chunks
             .iter()
@@ -1272,7 +1277,7 @@ pub(crate) fn generate_chunks_in_parallel<'a, const IS_DEV_SERVER: bool>(
             .iter()
             .map(|&(chunk_index, _, _)| crate::bytecode_order::Named::Chunk {
                 text: output_files.output_files[chunk_index].value.as_slice(),
-                is_esm,
+                goal,
                 chunk_paths: &chunk_paths,
             })
             .collect();

@@ -347,7 +347,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
     if let Some(group) = manager.options.add_catalog {
         for request in updates {
             if local_relative_path(request).is_some() {
-                if request.is_aliased {
+                if request.is_aliased() {
                     Output::err_generic(
                         "--catalog cannot add \"{s}@{s}\": a local path in the catalog would resolve from the workspace root, not from the package that added it",
                         (BStr::new(request.name), BStr::new(request_literal(request))),
@@ -369,7 +369,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
             }
         }
         let ws = load_workspace_members(manager);
-        for request in updates.iter().filter(|request| request.is_aliased) {
+        for request in updates.iter().filter(|request| request.is_aliased()) {
             if *ws.root_name == *request.name {
                 Output::err_generic(
                     "--catalog cannot add a workspace package, but \"{s}\" is the workspace root",
@@ -410,7 +410,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
         return;
     }
     manager.catalog_add.enabled = true;
-    for request in updates.iter().filter(|request| request.is_aliased) {
+    for request in updates.iter().filter(|request| request.is_aliased()) {
         let Some(entries) = entries_object(&root, b"", request.name, None) else {
             continue;
         };
@@ -558,7 +558,7 @@ fn drop_already_cataloged(
     let mut i = 0;
     while i < updates.len() {
         let request = &updates[i];
-        let already = !request.is_aliased
+        let already = !request.is_aliased()
             && root_entries.iter().any(|(entry_name, text)| {
                 &text[..] == request_literal(request)
                     && existing_slot(package_json, entry_name)
@@ -611,7 +611,7 @@ pub(crate) fn refuse_declared_positionals(manager: &PackageManager) {
     for request in manager
         .update_requests
         .iter()
-        .filter(|request| !request.is_aliased)
+        .filter(|request| !request.is_aliased())
     {
         let literal = request_literal(request);
         for (pkg_id, list) in dependency_lists.iter().enumerate() {
@@ -729,7 +729,7 @@ pub(crate) fn edit_target(
 
     let captured: Vec<(PackageNameHash, StoreStr)> = updates
         .iter()
-        .filter(|request| request.is_aliased)
+        .filter(|request| request.is_aliased())
         .filter_map(|request| {
             existing_slot(package_json, request.name).map(|slot| (request.name_hash, slot))
         })
@@ -746,7 +746,7 @@ pub(crate) fn edit_target(
         let Some(mut e_string) = request.e_string else {
             continue;
         };
-        if !request.is_aliased {
+        if !request.is_aliased() {
             let Some(flag) = flag else {
                 continue;
             };

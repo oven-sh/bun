@@ -5,6 +5,7 @@
 use bstr::BStr;
 
 use bun_core::{Global, Output, ZStr};
+use bun_lint_driver::bunfig::{BunfigError, BunfigOrigin};
 use bun_lint_driver::cli::{Options, UsageError};
 use bun_lint_driver::{Environment, Outcome, Script, Stream, bunfig, git};
 use bun_sys::{Fd, File};
@@ -63,7 +64,7 @@ fn bunfig_before(command: &[u8]) -> Option<&'static [u8]> {
 }
 
 /// Calls `read` with each bunfig.toml that can apply to `command`, its path relative to the working directory, and
-/// whether `--config` specified it. It starts with the file in the working directory and continues with the parent
+/// how it was found. It starts with the file in the working directory and continues with the parent
 /// directories, nearest first, until `read` doesn't want the next one. With `--config` it only reads that file. Call
 /// this after applying `--cwd`.
 pub(crate) fn read_bunfigs(
@@ -71,12 +72,15 @@ pub(crate) fn read_bunfigs(
     js_engine: &Engines,
     tag: Tag,
     command: &[u8],
-    read: &mut dyn FnMut(&bun_ast::Expr, &[u8], bool) -> Result<Above, bunfig::BunfigError>,
+    read: &mut dyn FnMut(&bun_ast::Expr, &[u8], BunfigOrigin) -> Result<Above, BunfigError>,
 ) {
     let config_path = bunfig_before(command);
+    let origin = match config_path {
+        Some(_) => BunfigOrigin::Flag,
+        None => BunfigOrigin::Lookup,
+    };
     let mut read = |file: &bun_ast::Expr, path: &[u8]| {
-        read(file, path, config_path.is_some())
-            .map_err(|rejection| (rejection.at, rejection.message))
+        read(file, path, origin).map_err(|rejection| (rejection.at, rejection.message))
     };
     let mut above = Above::Needed;
     let here = &mut |file: &bun_ast::Expr| {
@@ -406,14 +410,14 @@ impl LintCommand {
                 js_engine,
                 Tag::LintCommand,
                 b"lint",
-                &mut |file, path, is_named| {
+                &mut |file, path, origin| {
                     if defaults.is_none() {
                         defaults = bunfig::lint(file)?
-                            .map(|it| it.from_bunfig_at(path, is_named, &environment.cwd));
+                            .map(|it| it.from_bunfig_at(path, origin, &environment.cwd));
                     }
                     if bun_format_defaults.is_none() {
                         bun_format_defaults =
-                            bunfig::format(file)?.map(|it| it.from_bunfig_at(path, is_named));
+                            bunfig::format(file)?.map(|it| it.from_bunfig_at(path, origin));
                     }
                     Ok(match (&defaults, &bun_format_defaults) {
                         (Some(_), Some(_)) => Above::Unwanted,

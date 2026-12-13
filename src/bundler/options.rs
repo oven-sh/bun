@@ -1148,12 +1148,16 @@ pub struct TypeChecked<'a, 'i> {
     /// The path, the text and the loader of each JavaScript, TypeScript and JSON file of the
     /// bundle, which the type checker takes instead of reading the file again.
     pub sources: &'i mut dyn Iterator<Item = (&'a [u8], &'a [u8], Loader)>,
+    /// With `is_library`: the path of each entry point that is data, and JSON that has the type of its value.
+    pub values: &'i [(&'a [u8], Vec<u8>)],
+    /// The `Bun.build` that this is for, which its VM may cancel during the check.
+    pub completion: Option<crate::bundle_v2::dispatch::CompletionHandle<'a>>,
     /// `output_dir`
     pub outdir: &'a [u8],
     /// `None`: nothing is bundled.
     pub root_dir: Option<&'a [u8]>,
-    /// Whether a module specifier stays an import. `None`: only types are imported, and no option names it.
-    pub is_external: &'i (dyn Fn(&[u8]) -> Option<bool> + Sync),
+    /// Of a module specifier. `None`: only types are imported, and no option names it.
+    pub linkage_of: &'i (dyn Fn(&[u8]) -> Option<bun_sema::check::Linkage> + Sync),
     /// For the check to fill, if it emits declaration files.
     pub declared_exports: &'i mut Vec<DeclaredExports>,
 }

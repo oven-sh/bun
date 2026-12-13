@@ -118,14 +118,19 @@ impl<'a> Dependency<'a> {
 struct Path {
     /// The path it's a property of. 0 for a variable.
     base: u32,
-    /// True if it's read in the function.
-    is_found: bool,
-    /// True if it or one of its properties is read in the function.
-    is_found_within: bool,
+    usage: Usage,
     /// Its index in the dependency array plus 1, or 0 if it isn't there.
     declared: u32,
-    /// True if it's read in the function but missing from the array.
-    is_undeclared: bool,
+}
+
+#[derive(Copy, Clone, Default, PartialEq, Eq)]
+enum Usage {
+    #[default]
+    Unread,
+    /// It or one of its properties is read in the function.
+    Read,
+    /// It's read in the function but missing from the array.
+    Undeclared,
 }
 
 /// One function's dependencies as a tree, where a property's parent is the path it's a property of.
@@ -358,12 +363,11 @@ impl<'a> Found<'a> {
     fn insert(&mut self, dependency: Dependency<'a>) {
         let number = self
             .paths
-            .number_of(&dependency, |it| it.is_found_within = true);
+            .number_of(&dependency, |it| it.usage = Usage::Read);
         let at = *self
             .positions
             .entry((number, dependency.symbol))
             .or_insert_with(|| {
-                self.paths.get_mut(number).is_found = true;
                 self.dependencies.push((dependency, number));
                 self.dependencies.len() as u32 - 1
             });
@@ -1290,13 +1294,13 @@ pub(crate) fn run<'a, R: Rule>(
         .iter()
         .filter_map(|at| found.dependencies.get(*at))
     {
-        found.paths.get_mut(*number).is_undeclared = true;
+        found.paths.get_mut(*number).usage = Usage::Undeclared;
     }
     let paths = &found.paths;
     if !undeclared.is_empty() {
-        let mutable = declared
-            .iter()
-            .find(|(it, number)| it.ends_in_current() && paths.base(*number).is_undeclared);
+        let mutable = declared.iter().find(|(it, number)| {
+            it.ends_in_current() && paths.base(*number).usage == Usage::Undeclared
+        });
         let missing: Vec<(Span, Vec<u8>)> = undeclared
             .iter()
             .filter_map(|at| found.dependencies.get(*at))
@@ -1360,12 +1364,10 @@ pub(crate) fn run<'a, R: Rule>(
             unnecessary(dependency);
         }
         let is_needed = |number: u32| {
-            paths.get(number).is_found
-                || paths.get(number).is_found_within
-                || paths.get(number).is_undeclared
+            paths.get(number).usage != Usage::Unread
                 || paths
                     .above(number)
-                    .any(|it| it.is_undeclared || it.declared != 0)
+                    .any(|it| it.usage == Usage::Undeclared || it.declared != 0)
         };
         let mut not_needed: Vec<usize> = (declared.iter().enumerate())
             .filter(|(_, it)| !is_needed(it.1))

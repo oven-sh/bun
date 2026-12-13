@@ -131,7 +131,10 @@ fn require_of_an_es_module_is_an_import_at_that_point() {
         assert_eq!(member("c"), Some(plan.exported("m.mjs", "c")));
         assert_eq!(member("f"), Some(plan.exported("m.mjs", "f")));
         assert_eq!(member("missing"), Some(Member::Undefined));
-        assert_eq!(member("__esModule"), Some(Member::Marker(true)));
+        assert_eq!(
+            member("__esModule"),
+            Some(Member::Marker(KnownMarker::Present))
+        );
         assert_eq!(plan.reads_as_value("main.mjs"), [false]);
         assert_eq!(plan.shape("m.mjs"), Shape::EsModule);
     });
@@ -476,7 +479,10 @@ fn a_pattern_evaluates_the_es_modules_that_a_written_name_evaluates() {
 #[test]
 fn a_site_in_a_function_is_not_bare_and_still_binds() {
     let main = "require('./m.cjs'); exports.f = function () { const a = require('./m.cjs'); return a.c; };";
-    let files = [("main.cjs", main), ("m.cjs", "exports.c = 1;")];
+    let files = [
+        ("main.cjs", main),
+        ("m.cjs", "exports.c = globalThis.run();"),
+    ];
     with_plan(&files, |plan| {
         let sites = [
             plan.evaluates("m.cjs", true),
@@ -961,7 +967,7 @@ fn the_run_time_answers_a_require_of_a_file_that_a_module_it_requires_imports() 
         ),
         ("k.cjs", "exports.one = 1; require('./other.mjs');"),
         ("other.mjs", "import './k.cjs';"),
-        ("beside.cjs", "exports.two = 2;"),
+        ("beside.cjs", "exports.two = globalThis.run();"),
         (
             "late.cjs",
             "exports.f = () => require('./k.cjs').one + require('./beside.cjs').two;",

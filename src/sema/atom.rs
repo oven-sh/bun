@@ -9,6 +9,7 @@ use crate::util::memory::Cells;
 use crate::util::{AppendVec, GrowingSlots, SHARDS, out_of_bounds, spread_hash};
 use smallvec::SmallVec;
 use std::alloc::Global;
+use std::hint::cold_path;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// An interned name. Its number is its index in a list that every parser thread appends to, so it
@@ -350,6 +351,7 @@ known_atoms! {
     IArguments = "IArguments",
     TemplateStringsArray = "TemplateStringsArray",
     ImportMeta = "ImportMeta",
+    AbstractModuleSource = "AbstractModuleSource",
     Error = "Error",
     Map = "Map",
     Set = "Set",
@@ -434,11 +436,14 @@ known_atoms! {
     async_ = "async",
     AsyncDisposable = "AsyncDisposable",
     tslib = "tslib",
+    with = "with",
     // Names that lint rules look for.
     callee = "callee",
     caller = "caller",
     __proto__ = "__proto__",
     __iterator__ = "__iterator__",
+    __defineGetter__ = "__defineGetter__",
+    __defineSetter__ = "__defineSetter__",
     hasOwnProperty = "hasOwnProperty",
     isPrototypeOf = "isPrototypeOf",
     propertyIsEnumerable = "propertyIsEnumerable",
@@ -471,7 +476,6 @@ known_atoms! {
     main = "main",
     r#type = "type",
     r#macro = "macro",
-    with = "with",
     parse = "parse",
     getBuiltinModule = "getBuiltinModule",
     join = "join",
@@ -564,6 +568,15 @@ pub fn written_name(name: &[u8]) -> &[u8] {
     let private_name = &name[1..];
     &private_name
         [..bun_core::strings::index_of_char_usize(private_name, b'@').unwrap_or(private_name.len())]
+}
+
+/// The name under which the binder declares a private name: `\xFE#x`, without the class that a name stored as
+/// `\xFE#x@<class>` has. Returns any other name unchanged.
+pub fn private_name_without_class(name: &[u8]) -> &[u8] {
+    if !matches!(name, [0xFE, b'#', ..]) {
+        return name;
+    }
+    &name[..bun_core::strings::index_of_char_usize(name, b'@').unwrap_or(name.len())]
 }
 
 /// Per-thread cache of recently seen names, with the text stored inline. A file repeats the same
@@ -1046,6 +1059,7 @@ impl<'p, 's> Atoms<'p, 's> {
     #[inline(never)]
     fn class(&self, atom: Atom) -> u32 {
         if atom.is_own() {
+            cold_path();
             return self.own_class(atom);
         }
         self.published.class(atom)

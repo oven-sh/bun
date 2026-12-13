@@ -7665,7 +7665,7 @@ impl core::ops::Deref for CloseOnDrop {
     }
 }
 impl Drop for CloseOnDrop {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         let _ = close(self.0);
     }

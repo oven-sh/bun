@@ -285,6 +285,7 @@ pub fn emit_hir_then(
     msg: impl Into<String>,
     decorate: impl FnOnce(&mut Diag<'_>),
 ) {
+    let decorate: Box<dyn FnOnce(&mut Diag<'_>) + '_> = Box::new(decorate);
     match weigh(cx, lint, span, hir_id) {
         Verdict::Silent => {}
         Verdict::Lint => span_lint_hir_and_then(cx, lint, hir_id, span, msg.into(), decorate),

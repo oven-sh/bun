@@ -3394,7 +3394,7 @@ impl<'p, 's> Checker<'p, 's> {
         Self::function_or_class_of(hir, container)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(super) fn class_sym(&self, file: FileId, c: ClassId) -> Sym {
         self.files()
             .sym(file, self.bound(file).class_symbol[c.idx()])

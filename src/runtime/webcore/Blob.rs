@@ -19,7 +19,8 @@ use crate::webcore::jsc::{
 use bun_core as bun;
 use bun_core::Output;
 use bun_core::{
-    CStrRef, EncodedSlice, String as BunString, Utf8Bytes, WTFStringImplExt as _, strings,
+    CStrRef, EncodedSlice, LosslessFrom, String as BunString, Utf8Bytes, WTFStringImplExt as _,
+    strings,
 };
 use bun_http_types::MimeType::MimeType;
 use bun_jsc::{EncodedSliceJsc as _, StringJsc as _, bun_string_jsc};
@@ -1213,7 +1214,10 @@ impl BlobExt for Blob {
             .offset
             .get()
             .saturating_add(SizeType::try_from(relative_start).expect("int cast"));
-        let len = SizeType::try_from((relative_end.saturating_sub(relative_start)).max(0)).unwrap();
+        let len: SizeType = relative_end
+            .saturating_sub(relative_start)
+            .max(0)
+            .unsigned_abs();
 
         // This copies over the charset field
         // which is okay because this will only be a <= slice
@@ -4249,11 +4253,11 @@ impl S3BlobDownloadTask {
 
         if blob.offset.get() > 0 {
             let len: Option<usize> = if blob.size.get() != MAX_SIZE {
-                Some(usize::try_from(blob.size.get()).expect("int cast"))
+                Some(usize::lossless_from(blob.size.get()))
             } else {
                 None
             };
-            let offset: usize = usize::try_from(blob.offset.get()).expect("int cast");
+            let offset: usize = usize::lossless_from(blob.offset.get());
             crate::webcore::__s3_client::download_slice(
                 credentials,
                 cx.context(),
@@ -4272,8 +4276,8 @@ impl S3BlobDownloadTask {
                 s3_store.request_payer,
             )?;
         } else {
-            let len: usize = usize::try_from(blob.size.get()).expect("int cast");
-            let offset: usize = usize::try_from(blob.offset.get()).expect("int cast");
+            let len: usize = usize::lossless_from(blob.size.get());
+            let offset: usize = usize::lossless_from(blob.offset.get());
             crate::webcore::__s3_client::download_slice(
                 credentials,
                 cx.context(),

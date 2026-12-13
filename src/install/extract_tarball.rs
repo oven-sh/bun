@@ -1,6 +1,7 @@
 use core::cell::RefCell;
 use core::fmt;
 
+use bun_core::UnwrapOrOom as _;
 use bun_core::fmt::s;
 use bun_core::strings;
 use bun_core::{Output, fmt as bun_fmt};
@@ -122,38 +123,33 @@ pub fn build_url_with_printer<R, E>(
     let full_name = s(full_name);
     let name = s(name);
 
-    if !version.tag.has_pre() && !version.tag.has_build() {
-        print(format_args!(
+    match (version.tag.has_pre(), version.tag.has_build()) {
+        (false, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}.tgz",
             version.major, version.minor, version.patch,
-        ))
-    } else if version.tag.has_pre() && version.tag.has_build() {
-        print(format_args!(
+        )),
+        (true, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else if version.tag.has_pre() {
-        print(format_args!(
+        )),
+        (true, false) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}-{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.pre.slice(string_buf)),
-        ))
-    } else if version.tag.has_build() {
-        print(format_args!(
+        )),
+        (false, true) => print(format_args!(
             "{registry}/{full_name}/-/{name}-{}.{}.{}+{}.tgz",
             version.major,
             version.minor,
             version.patch,
             s(version.tag.build.slice(string_buf)),
-        ))
-    } else {
-        unreachable!()
+        )),
     }
 }
 
@@ -326,7 +322,7 @@ impl ExtractTarball {
                             *self.outdirname = FileSystem::get()
                                 .dirname_store()
                                 .append(first_dirname)
-                                .expect("unreachable");
+                                .unwrap_or_oom();
                         }
                     }
                     let mut dirname_reader = DirnameReader {

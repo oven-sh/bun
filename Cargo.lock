@@ -741,6 +741,7 @@ name = "bun_hash"
 version = "0.0.0"
 dependencies = [
  "bun_highway",
+ "bun_pod",
  "rustc-hash",
 ]
 

@@ -2551,7 +2551,7 @@ pub fn init(
             }
         }
 
-        (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32 // @truncate
+        bun_core::time::timestamp().max(0) as u32 // @truncate
     };
 
     Ok((manager, original_cwd_clone))
@@ -2745,11 +2745,10 @@ fn init_with_runtime_once(
         Subcommand::Install,
     )?;
 
-    manager.timestamp_for_manifest_cache_control =
-        ((u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32)
-            // When using "bun install", we check for updates with a 300 second cache.
-            // When using bun, we only do staleness checks once per day
-            .saturating_sub(bun_core::time::S_PER_DAY);
+    manager.timestamp_for_manifest_cache_control = (bun_core::time::timestamp().max(0) as u32)
+        // When using "bun install", we check for updates with a 300 second cache.
+        // When using bun, we only do staleness checks once per day
+        .saturating_sub(bun_core::time::S_PER_DAY);
 
     // Gate the disk load on the cached dir listing so the runtime auto-install
     // path doesn't open()/read() a lockfile that isn't there.

@@ -95,7 +95,7 @@ impl ContextParameter {
         if !matches!(shown, ContextParameter::Other(_) | ContextParameter::Absent) {
             return Ok(shown);
         }
-        // The text can be a label. lodash's `partial` shows a function whose parameters it fills in itself.
+        // The text destructures nothing, so it can be a label, or a function whose parameters the wrapper fills in itself.
         let own = Self::of_source(function, index, CustomToString::Ignored);
         if global.has_exception() {
             return Err(JsError::Thrown);
@@ -121,12 +121,13 @@ impl ContextParameter {
         if let Some(parameter) = Self::of_whole(text.slice(), index, || None) {
             return Ok(parameter);
         }
+        // What the wrapped function's `toString()` returns in a build that holds no function source.
         if text.slice().ends_with(b"{ [native code] }")
             && bun_jsc::compiled_program::compiled_program().is_some_and(bun_jsc::compiled_program::omits_function_source)
         {
             return Ok(ContextParameter::TextLeftOut);
         }
-        // Not one function: chai-spies puts a line in front. Vitest takes what follows the first parenthesis as the parameters.
+        // Not one function. Vitest's `getUsedProps` doesn't parse the text: what follows the first parenthesis is the parameters.
         let Some(parameters) = Self::first_parenthesized(text.slice()) else {
             return Ok(ContextParameter::Absent);
         };
@@ -148,8 +149,13 @@ impl ContextParameter {
                 b'/' if rest.starts_with(b"/*") => at += strings::index_of(&rest[2..], b"*/").map_or(rest.len(), |end| end + 3),
                 quote @ (b'"' | b'\'' | b'`') if start.is_some() => {
                     at += 1;
-                    while at < text.len() && text[at] != quote {
-                        at += 1 + usize::from(text[at] == b'\\');
+                    loop {
+                        let rest = text.get(at..).unwrap_or_default();
+                        at += strings::index_of_any(rest, &[quote, b'\\']).unwrap_or(rest.len());
+                        if text.get(at) != Some(&b'\\') {
+                            break;
+                        }
+                        at += 2;
                     }
                 }
                 b'(' => {

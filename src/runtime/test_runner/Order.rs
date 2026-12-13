@@ -53,7 +53,8 @@ impl<'a> Order<'a> {
         let mut open: Vec<OpenDescribe<'a>> = Vec::new();
         open.extend(self.enter_describe(root));
         while let Some(frame) = open.last_mut() {
-            let Some(&entry) = frame.children.get(frame.next_child) else {
+            let children = frame.shuffled.as_ref().unwrap_or(&frame.registered);
+            let Some(&entry) = children.get(frame.next_child) else {
                 let frame = open.pop().expect("non-empty");
                 self.exit_describe(frame);
                 continue;
@@ -113,18 +114,11 @@ impl<'a> Order<'a> {
                 self.shuffled = true;
             }
         }
-        let (children, children_are_entries) = match shuffled {
-            Some(shuffled) => {
-                current.entries.set(registered);
-                (shuffled, false)
-            }
-            None => (registered, true),
-        };
 
         Some(OpenDescribe {
             scope: current,
-            children,
-            children_are_entries,
+            registered,
+            shuffled,
             next_child: 0,
             hooks,
             use_hooks,
@@ -155,9 +149,7 @@ impl<'a> Order<'a> {
             self.generate_all_order(&frame.hooks.around_all_teardown, has_callback);
         }
 
-        if frame.children_are_entries {
-            frame.scope.entries.set(frame.children);
-        }
+        frame.scope.entries.set(frame.registered);
     }
 
     /// `open` is the scopes around the test, outermost first.
@@ -255,9 +247,9 @@ impl<'a> Order<'a> {
 /// Tracks a describe scope whose children `generate_order_describe` is still scheduling.
 struct OpenDescribe<'a> {
     scope: &'a DescribeScope,
-    /// `scope.entries`, until `exit_describe` puts them back. If they are shuffled, a copy.
-    children: Vec<TestScheduleEntry>,
-    children_are_entries: bool,
+    /// `scope.entries`, until `exit_describe` puts them back.
+    registered: Vec<TestScheduleEntry>,
+    shuffled: Option<Vec<TestScheduleEntry>>,
     next_child: usize,
     hooks: Hooks,
     use_hooks: bool,

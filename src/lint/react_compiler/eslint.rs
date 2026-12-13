@@ -18,7 +18,9 @@ use bun_lint::ast::{BinOp, File};
 use bun_lint::span::{Position, Span};
 use bun_lint::utils::code_frame::{self, Frame, LineColumn};
 use bun_lint::utils::sort;
-use bun_react_compiler::diagnostics::{ErrorCategory, format_category_heading};
+use bun_react_compiler::diagnostics::{
+    CompilerSuggestionKind, ErrorCategory, format_category_heading,
+};
 use std::cmp::Ordering;
 use std::io::Write;
 
@@ -126,7 +128,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     }
 
     let suggestions = (finding.suggestions.iter())
-        .filter(|it| has_list || it.description != UPDATE_DEPENDENCIES)
+        .filter(|it| has_list || it.kind != CompilerSuggestionKind::UpdateDependencies)
         .map(suggested);
     let mut suggestions: Vec<Suggested> = suggestions.collect();
     if finding.category == ErrorCategory::Syntax
@@ -153,9 +155,9 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
 fn suggested(suggestion: &Suggestion) -> Suggested {
     let sorted = |text: &str| {
         let mut sorted = Vec::new();
-        match suggestion.description == UPDATE_DEPENDENCIES {
-            true => write_dependencies(&mut sorted, text),
-            false => sorted.extend_from_slice(text.as_bytes()),
+        match suggestion.kind {
+            CompilerSuggestionKind::UpdateDependencies => write_dependencies(&mut sorted, text),
+            CompilerSuggestionKind::RemoveSuppression => sorted.extend_from_slice(text.as_bytes()),
         }
         sorted
     };
@@ -166,7 +168,7 @@ fn suggested(suggestion: &Suggestion) -> Suggested {
         Edit::Remove => (suggestion.range, Vec::new()),
     };
     Suggested {
-        description: suggestion.description.as_bytes().to_vec(),
+        description: suggestion.kind.description().as_bytes().to_vec(),
         range,
         text,
     }
@@ -238,7 +240,6 @@ fn is_error_detail(finding: &Finding, reason: &str) -> bool {
 // ──────────────────────────────── dependency lists ───────────────────────────────
 
 const INFERRED_DEPENDENCIES: &str = "Inferred dependencies: `";
-const UPDATE_DEPENDENCIES: &str = "Update dependencies";
 
 /// The `[a, b.c]` in the hint that lists the inferred dependencies.
 fn inferred_dependencies(detail: &Detail) -> Option<&str> {

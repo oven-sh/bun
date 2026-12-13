@@ -8,7 +8,7 @@ use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
 use bun_core::strings;
 use bun_lint::ast::File;
 use bun_lint::tokens::{Token, TokenKind};
-use bun_react_compiler::diagnostics::ErrorCategory;
+use bun_react_compiler::diagnostics::{CompilerSuggestionKind, ErrorCategory};
 
 /// From the comment that disables a rule to the one that enables it again. For `eslint-disable-next-line` both are the
 /// same comment. For `eslint-disable` there's no `enable_comment`: see [`find_program_suppressions`].
@@ -159,7 +159,7 @@ pub(crate) fn suppressions_to_diagnostics(suppressions: &[SuppressionRange]) -> 
             suggestions: vec![Suggestion {
                 edit: Edit::Remove,
                 range: comment.span(),
-                description: "Remove the ESLint suppression and address the React error".to_owned(),
+                kind: CompilerSuggestionKind::RemoveSuppression,
             }],
             kind: FindingKind::Diagnostic,
             function_span: None,

@@ -1,7 +1,7 @@
 use crate::collections::{FxHashSet as HashSet, IdBitSet, IdMap, sort_slice_by};
 use crate::diagnostics::{
-    CompilerDiagnostic, CompilerDiagnosticDetail, CompilerSuggestion, CompilerSuggestionOperation,
-    ErrorCategory, SourceLocation,
+    CompilerDiagnostic, CompilerDiagnosticDetail, CompilerSuggestion, CompilerSuggestionKind,
+    CompilerSuggestionOperation, ErrorCategory, SourceLocation,
 };
 use crate::hir::environment::Environment;
 use crate::hir::environment_config::ExhaustiveEffectDepsMode;
@@ -1444,7 +1444,7 @@ fn validate_dependencies(
         Some(CompilerSuggestion {
             op: CompilerSuggestionOperation::Replace,
             range: (start_index as usize, end_index as usize),
-            description: "Update dependencies".to_string(),
+            kind: CompilerSuggestionKind::UpdateDependencies,
             text: Some(text),
         })
     });

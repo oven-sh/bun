@@ -84,12 +84,30 @@ pub enum CompilerSuggestionOperation {
     Replace,
 }
 
+/// The purpose of a suggestion, which upstream only has as its `description`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompilerSuggestionKind {
+    UpdateDependencies,
+    RemoveSuppression,
+}
+
+impl CompilerSuggestionKind {
+    pub fn description(self) -> &'static str {
+        match self {
+            CompilerSuggestionKind::UpdateDependencies => "Update dependencies",
+            CompilerSuggestionKind::RemoveSuppression => {
+                "Remove the ESLint suppression and address the React error"
+            }
+        }
+    }
+}
+
 /// A compiler suggestion for fixing an error
 #[derive(Debug, Clone)]
 pub struct CompilerSuggestion {
     pub op: CompilerSuggestionOperation,
     pub range: (usize, usize),
-    pub description: String,
+    pub kind: CompilerSuggestionKind,
     pub text: Option<String>, // None for Remove operations
 }
 

@@ -297,7 +297,7 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
                 CompilerSuggestionOperation::Replace => Edit::Replace(text),
             },
             range: Span::new(start.start, end.end.max(start.start)),
-            description: it.description,
+            kind: it.kind,
         })
     };
     all.into_iter().flatten().filter_map(converted).collect()

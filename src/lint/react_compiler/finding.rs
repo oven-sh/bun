@@ -1,7 +1,7 @@
 //! The React Compiler's diagnostics for a function, with spans into the file's text.
 
 use bun_lint::span::Span;
-use bun_react_compiler::diagnostics::ErrorCategory;
+use bun_react_compiler::diagnostics::{CompilerSuggestionKind, ErrorCategory};
 
 /// Which of the compiler's two types a [`Finding`] was.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +43,7 @@ pub enum Detail {
 pub struct Suggestion {
     pub edit: Edit,
     pub range: Span,
-    pub description: String,
+    pub kind: CompilerSuggestionKind,
 }
 
 /// `CompilerSuggestionOperation`, with the text to write.

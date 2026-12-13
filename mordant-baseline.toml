@@ -46,9 +46,6 @@
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
-[bun_collections]
-"unused_pub:src/collections/StaticHashMap.rs" = 4
-
 [bun_core]
 "bool_picks_one_of_two:src/bun_core/fmt.rs" = 1
 "defaulted_failure:src/bun_core/string/immutable.rs" = 1

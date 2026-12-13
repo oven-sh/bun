@@ -112,8 +112,12 @@ impl Values {
         self.cells[cell as usize].is_source = true;
     }
 
-    pub fn uses(&self) -> usize {
-        self.has_use.len()
+    pub fn size(&self) -> [usize; 3] {
+        [
+            self.has_use.len(),
+            self.has_flow.len(),
+            self.has_value.len(),
+        ]
     }
 
     pub fn each(&self) -> impl Iterator<Item = (Cell, Value)> {
@@ -127,7 +131,7 @@ impl Values {
 
 impl Builder<'_> {
     fn root(&self, (def, args): Instance) -> Instance {
-        (self.world.root(def), args)
+        (self.world.root(def), self.types.alike(args))
     }
 
     /// The instances of a function share its cells, and each uses what it has made itself, unless

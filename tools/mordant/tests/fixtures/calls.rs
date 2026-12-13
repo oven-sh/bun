@@ -415,6 +415,10 @@ fn yes_drop_after_the_call(guard: Guard) { let it = move || _ = &guard; once(it)
 fn yes_drop_of_a_hidden_closure(guard: Guard) { consume::<Box<dyn FnOnce()>>(Box::new(|| drop(guard))) }
 fn no_end_of_a_borrow(it: &RefCell<Guard>) { it.borrow_mut(); }
 
+fn yes_capture_without_a_caller<T>(_: T) { let hook: fn() = run_script; let run = move || hook(); run() }
+fn yes_dyn_capture_without_a_caller<T>(_: T) { let it: Box<dyn Fn()> = Box::new(|| run_script()); let run = move || it(); run() }
+fn no_capture_without_a_caller<T>(_: T) { let hook: fn() = quiet; let run = move || hook(); run() }
+
 // Constants.
 trait Ratio { const RATIO: f32; }
 impl Ratio for Quiet { const RATIO: f32 = 0.0; }

@@ -150,10 +150,10 @@ impl Calls {
         let mut handed_over;
         loop {
             built.settle();
-            let before = (built.nodes.len(), built.flow.uses());
+            let before = (built.nodes.len(), built.flow.size());
             built.fall_back();
             handed_over = built.handed_over();
-            if before == (built.nodes.len(), built.flow.uses()) {
+            if before == (built.nodes.len(), built.flow.size()) {
                 break;
             }
         }

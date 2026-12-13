@@ -16,7 +16,7 @@ pub(super) struct Types<'a> {
     first_own: u32,
     own: Vec<(TyKind, u8)>,
     numbers: FastMap<TyKind, Ty>,
-    lists: Vec<Box<[Arg]>>,
+    lists: Vec<(Box<[Arg]>, Args)>,
     list_numbers: FastMap<Box<[Arg]>, Args>,
     filled: FastMap<(Ty, Instance), Ty>,
     /// What filling in could not work out. Only the workspace's traits are followed on it.
@@ -120,14 +120,24 @@ impl<'a> Types<'a> {
         if let Some(&known) = self.list_numbers.get(args) {
             return known;
         }
+        let unknown = Arg::Ty(self.unknown);
+        let alike = args.contains(&unknown).then(|| {
+            let open = |&it| if it == unknown { Arg::Unknown } else { it };
+            self.list(&args.iter().map(open).collect::<Vec<_>>())
+        });
         let number = Args(self.lists.len() as u32);
         self.list_numbers.insert(args.into(), number);
-        self.lists.push(args.into());
+        self.lists.push((args.into(), alike.unwrap_or(number)));
         number
     }
 
     pub fn args(&self, args: Args) -> &[Arg] {
-        &self.lists[args.0 as usize]
+        &self.lists[args.0 as usize].0
+    }
+
+    /// With unknown types as `open` writes them.
+    pub fn alike(&self, args: Args) -> Args {
+        self.lists[args.0 as usize].1
     }
 
     pub fn params(&self, def: Def) -> &'a [Sym] {

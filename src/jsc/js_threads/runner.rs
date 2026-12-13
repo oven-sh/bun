@@ -33,6 +33,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
+    fn Bun__JSThreads__abandonLocks();
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
     safe fn Bun__JSThreads__willUseEventLoop();
@@ -273,6 +274,17 @@ impl VirtualMachine {
         match Bun__JSThreads__countAwaitedImports(self.jsc_vm()) {
             count if count > 0 && !self.has_work_left_besides(count) => count,
             _ => 0,
+        }
+    }
+
+    /// A thread that holds a lock does not wait for the collector, which destroying the VM must.
+    ///
+    /// # Safety
+    /// No frame that holds a lock resumes.
+    pub(crate) unsafe fn abandon_thread_locks() {
+        if super::enabled() {
+            // SAFETY: fn contract.
+            unsafe { Bun__JSThreads__abandonLocks() };
         }
     }
 

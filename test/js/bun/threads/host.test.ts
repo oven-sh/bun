@@ -426,6 +426,24 @@ describe.each([
     exitCode,
   });
 
+  for (const event of ["uncaughtException", "uncaughtExceptionMonitor", "beforeExit", "exit"]) {
+    const isOfError = event.startsWith("uncaught");
+    for (const [when, start] of Object.entries({
+      "before any thread": "",
+      "after a thread": "new Thread(() => {}).join();",
+      ...(isOfError && { "beside threads": busyThreads }),
+    })) {
+      check(
+        `a listener of ${event} throws ${when}`,
+        `${start}
+         process.on("${event}", () => { throw new Error("boom"); });
+         if (${isOfError}) setTimeout(() => { throw 1; });`,
+        failed([""], isOfError ? 7 : 1),
+        { env },
+      );
+    }
+  }
+
   for (const [state, wait] of Object.entries({
     "is idle": "isReady.open();",
     "is in join()": "isReady.open(), thread.join();",

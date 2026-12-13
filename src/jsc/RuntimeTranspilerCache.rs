@@ -149,6 +149,7 @@ pub struct Metadata {
 
     pub(crate) sourcemap_byte_offset: u64,
     pub(crate) sourcemap_byte_length: u64,
+    pub(crate) sourcemap_hash: u64,
 
     pub(crate) esm_record_byte_offset: u64,
     pub(crate) esm_record_byte_length: u64,
@@ -169,6 +170,7 @@ impl Default for Metadata {
             output_hash: 0,
             sourcemap_byte_offset: 0,
             sourcemap_byte_length: 0,
+            sourcemap_hash: 0,
             esm_record_byte_offset: 0,
             esm_record_byte_length: 0,
             esm_record_hash: 0,
@@ -196,8 +198,7 @@ impl Metadata {
 
         writer.write_int_le::<u64>(self.sourcemap_byte_offset)?;
         writer.write_int_le::<u64>(self.sourcemap_byte_length)?;
-        // Unused: a hit does not hash the source map.
-        writer.write_int_le::<u64>(0)?;
+        writer.write_int_le::<u64>(self.sourcemap_hash)?;
 
         writer.write_int_le::<u64>(self.esm_record_byte_offset)?;
         writer.write_int_le::<u64>(self.esm_record_byte_length)?;
@@ -233,7 +234,7 @@ impl Metadata {
 
         self.sourcemap_byte_offset = reader.read_int_le::<u64>()?;
         self.sourcemap_byte_length = reader.read_int_le::<u64>()?;
-        reader.read_int_le::<u64>()?;
+        self.sourcemap_hash = reader.read_int_le::<u64>()?;
 
         self.esm_record_byte_offset = reader.read_int_le::<u64>()?;
         self.esm_record_byte_length = reader.read_int_le::<u64>()?;
@@ -320,6 +321,7 @@ impl Entry {
                 };
 
                 metadata.output_hash = hash(output_bytes);
+                metadata.sourcemap_hash = hash(sourcemap);
                 if !esm_record.is_empty() {
                     metadata.esm_record_hash = hash(esm_record);
                 }

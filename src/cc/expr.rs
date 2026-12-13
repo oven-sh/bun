@@ -1021,6 +1021,7 @@ impl Tu {
         let bits = i128::from_le_bytes(bytes) as i64;
         if has_addresses {
             l.note_use_in_initializer(d.a);
+            l.give_away(d.a);
             let in_program = bits.wrapping_sub(l.base as i64);
             let was_noted = l.runs_here() && mt == I64 && area_near(in_program).is_some();
             let found = l.address_among(d.a, at, size as u32);

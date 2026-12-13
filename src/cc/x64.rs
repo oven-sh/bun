@@ -372,6 +372,20 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
     l.write(slot, &(l.base + at as u64 + 6).to_le_bytes());
     at
 }
+/// In place of an instruction of five bytes or more. There is no way back.
+pub(crate) fn divert_to_compiler(l: &mut Link, from: u32, number: u32) -> bool {
+    let at = l.bump(CODE, 15, 1);
+    // and rsp, -16; push rax; push number; jmp
+    let mut code = [
+        0x48, 0x83, 0xe4, 0xf0, 0x50, 0x68, 0, 0, 0, 0, 0xe9, 0, 0, 0, 0,
+    ];
+    code[6..10].copy_from_slice(&number.to_le_bytes());
+    code[11..].copy_from_slice(&l.first_call.wrapping_sub(at + 15).to_le_bytes());
+    l.write(at, &code);
+    let jump = 0xe9 | (at.wrapping_sub(from + 5) as u64) << 8;
+    l.write(from, &jump.to_le_bytes()[..5]);
+    true
+}
 /// `jmp [slot]`
 pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 8, 8);
@@ -1107,13 +1121,17 @@ impl<'a> Gen<'a> {
             && inside
             && let Some(place) = self.link.place_beside(d.a, off)
         {
+            if s.may_lack {
+                self.link.uses_of_doubted.push([d.a, self.here()]);
+                // nop
+                self.bytes(0x00_0044_1f0f, 5);
+            }
             return mem(RIP, place as i32);
         }
         let t = self.dst(I64, hint);
-        let l = &mut *self.link;
+        let (here, l) = (self.here(), &mut *self.link);
         if l.runs_here() && l.has_address_to_come(d.a) {
-            let slot = l.bump(SLOTS, 8, 8);
-            l.pending.push([slot, d.a]);
+            let slot = l.word_for_address_to_come(d.a, here);
             self.load(I64, t, mem(RIP, slot as i32));
         } else if l.runs_here() {
             let a = l.final_address(d.a);
@@ -2079,7 +2097,8 @@ impl<'a> Gen<'a> {
         let early = c.fl & (F_SIDE | F_CALL) != 0
             || c.need() > 1
             || self.spare(I64) < 4
-            || (c.op == CMP && self.n(c.a).ty > I64 && c.x <= C_NE);
+            || (c.op == CMP && self.n(c.a).ty > I64 && c.x <= C_NE)
+            || self.link.may_end_in_arm(d, self.nodes, self.extra);
         let y = self.n(d.c);
         let in_place = y.op == VAR && self.var(y.a).reg == hint;
         if early {

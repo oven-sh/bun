@@ -79,10 +79,15 @@ pub(crate) struct GSym {
     pub(crate) returns_twice: bool,
     pub(crate) is_common: bool,
     pub(crate) is_constexpr: bool,
+    /// By its definition.
+    pub(crate) is_thread_local: bool,
+    is_undefined_thread_local: bool,
     /// By something that belongs to the program. It is only noted if there are archives.
     pub(crate) is_used: bool,
     has_filled_slot: bool,
     pub(crate) is_named_by_code: bool,
+    /// An address in its value.
+    pub(crate) may_lack: bool,
     /// Not by a statement in a function.
     pub(crate) is_named_by_object: bool,
     /// Its value.
@@ -137,6 +142,8 @@ pub const VARIABLES: [core::ops::Range<usize>; 3] = [
 /// Those that hold constants.
 pub const UNCHANGING: core::ops::Range<usize> = 0..AREAS[DATA] as usize;
 pub const START_OF_SEALED: usize = AREAS[SEALED] as usize;
+/// In the number with which code asks for a function.
+const IS_MISSING: u32 = 1 << 31;
 /// In place of a place that is not to be written to after all.
 pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
@@ -383,6 +390,8 @@ pub(crate) struct Link {
     /// By ascending symbol.
     thread_locals: Vec<[u32; 2]>,
     thread_locals_without_size: Vec<[u32; 2]>,
+    pub(crate) spares_thread_locals: bool,
+    undefined_thread_locals: Vec<[u32; 2]>,
     pub(crate) sets: object::Sets,
     pub(crate) provisional: Vec<Provisional>,
     pub(crate) inline_definitions: Vec<InlineDefinition>,
@@ -416,6 +425,23 @@ pub(crate) struct Link {
     pub(crate) strbuf: Vec<u8>,
     spare: Vec<u8>,
     pub(crate) sealed: bool,
+    /// It is too late for another attempt.
+    pub(crate) is_linked: bool,
+    /// The word, and the instruction of the baseline that reads it.
+    loads_of_addresses: Vec<[u32; 2]>,
+    /// From where to where in `pending`, and the variable.
+    in_doubt: Vec<[u32; 3]>,
+    /// The place, and the variable that may lack an address.
+    pointers_to_doubted: Vec<[u32; 2]>,
+    /// The first variable has the address of the second.
+    leads_to_doubted: Vec<[u32; 2]>,
+    /// The variable, and the instruction of the baseline that comes ahead of the use.
+    pub(crate) uses_of_doubted: Vec<[u32; 2]>,
+    /// By variable: the missing symbol.
+    lacks: BTreeMap<u32, u32>,
+    given_away: Vec<u32>,
+    /// By place in the code: the missing symbol.
+    diversions: BTreeMap<u32, u32>,
     /// Of those that have been called ahead of any definition.
     is_unknown_to_host: BTreeMap<u32, bool>,
     pub(crate) imports: UVec<[u32; 2]>,
@@ -787,11 +813,19 @@ impl Link {
         self.thread_locals_without_size.push([g, words]);
         words
     }
+    fn is_firm_thread_local(&self, g: u32) -> bool {
+        self.syms[g].is_undefined_thread_local && !self.may_be_null(g)
+    }
     fn write_sizes_of_thread_locals(&mut self) {
         while let Some([g, words]) = self.thread_locals_without_size.pop() {
-            if !self.defines(g) && !self.may_be_null(g) {
-                let name = lossy(self.name(g));
-                self.fail(format!("undefined thread-local variable \"{name}\""));
+            self.syms[g].is_undefined_thread_local = !self.defines(g) && !self.may_be_null(g);
+            if self.syms[g].is_undefined_thread_local {
+                if !self.spares_thread_locals && !self.is_linked {
+                    let name = lossy(self.name(g));
+                    self.fail(format!("undefined thread-local variable \"{name}\""));
+                }
+                self.undefined_thread_locals.push([g, words]);
+                continue;
             }
             let (to, GSym { size, align, .. }) = (self.aliased(g), self.syms[g]);
             let [size, align] = match to == g {
@@ -800,6 +834,23 @@ impl Link {
             };
             self.store(words + 8, size as u64 | (align as u64) << 32);
         }
+    }
+    /// Only C can define them.
+    fn look_again_for_thread_locals(&mut self) {
+        for [g, words] in core::mem::take(&mut self.undefined_thread_locals) {
+            let to = self.aliased(g);
+            let is_amiss = match self.defines(to) {
+                true => !self.syms[to].is_thread_local,
+                false => {
+                    self.syms[to].fl & G_IMPORT != 0 && !self.may_be_null(g) && !self.is_spared(to)
+                }
+            };
+            if is_amiss {
+                self.fail_for_want_of(g);
+            }
+            self.thread_locals_without_size.push([g, words]);
+        }
+        self.write_sizes_of_thread_locals();
     }
     pub(crate) fn name(&self, g: u32) -> &[u8] {
         &self.names[self.syms[g].name as usize..][..self.syms[g].len as usize]
@@ -832,9 +883,12 @@ impl Link {
             returns_twice: false,
             is_common: false,
             is_constexpr: false,
+            is_thread_local: false,
+            is_undefined_thread_local: false,
             is_used: false,
             has_filled_slot: false,
             is_named_by_code: false,
+            may_lack: false,
             is_named_by_object: false,
             is_known_to_initializers: false,
             firmly_named_by: NamedBy::Nobody,
@@ -1331,6 +1385,9 @@ impl Link {
         self.syms[g].fl |= G_POINTED_TO;
         self.note_use_in_initializer(g);
         let s = self.syms[g];
+        if s.may_lack {
+            self.pointers_to_doubted.push([at, g]);
+        }
         let known = s.addr != 0
             && s.fl & G_IMPORT == 0
             && !s.may_move
@@ -1464,7 +1521,9 @@ impl Link {
             return None;
         }
         let a = self.ask_host_for(g);
-        if a == 0 && self.define_as_last_resort(g) {
+        if a != 0 && self.is_firm_thread_local(g) {
+            return Some(0);
+        } else if a == 0 && self.define_as_last_resort(g) {
             self.link_with_what_objects_name();
             return (!self.needs_no_host(g)).then(|| self.ask_host_for(g));
         }
@@ -1482,8 +1541,12 @@ impl Link {
         let Some(a) = self.search_for(g) else {
             return self.final_address(g);
         };
-        self.syms[g].fl |= self.rules.tolerates_missing as u16 * G_WEAK;
-        if a == 0 && self.knows_what_is_missing() && self.syms[g].fl & G_WEAK == 0 {
+        let is_out_of_reach = self.is_firm_thread_local(g);
+        self.syms[g].fl |= (self.rules.tolerates_missing && !is_out_of_reach) as u16 * G_WEAK;
+        if a == 0
+            && (self.knows_what_is_missing() || is_out_of_reach)
+            && self.syms[g].fl & G_WEAK == 0
+        {
             match &mut self.reach {
                 Some(it) => it.missing.push(g),
                 None => self.fail_for_want_of(g),
@@ -1496,7 +1559,11 @@ impl Link {
         a
     }
     pub(crate) fn fail_for_want_of(&mut self, g: u32) {
-        let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
+        let name = lossy(self.name(g));
+        let missing = match self.is_firm_thread_local(g) {
+            true => ", which is thread-local",
+            false => &self.missing_libraries,
+        };
         self.fail(format!("undefined symbol \"{name}\"{missing}"));
     }
     /// It makes no difference among functions that are compiled here.
@@ -1510,6 +1577,126 @@ impl Link {
     pub(crate) fn has_address_to_come(&self, g: u32) -> bool {
         !self.sealed || (!self.defines(g) && self.syms[self.aliased(g)].fl & G_IMPORT == 0)
     }
+    /// A missing address, unless something keeps track of what is needed.
+    #[inline(always)]
+    pub(crate) fn reports_at_use(&self) -> bool {
+        self.is_linked && self.reach.is_none()
+    }
+    /// Returns the word from which the instruction at `load` gets it.
+    pub(crate) fn word_for_address_to_come(&mut self, g: u32, load: u32) -> u32 {
+        let word = self.bump(SLOTS, 8, 8);
+        self.pending.push([word, g]);
+        if self.reports_at_use() {
+            self.loads_of_addresses.push([word, load]);
+        }
+        word
+    }
+    /// Whether the code that the baseline makes for an arm of a choice may end the program.
+    #[inline(always)]
+    pub(crate) fn may_end_in_arm(&self, d: &Node, nodes: &[Node], extra: &UVec<u32>) -> bool {
+        self.reports_at_use()
+            && (self.may_end_in(d.b, nodes, extra) || self.may_end_in(d.c, nodes, extra))
+    }
+    fn may_end_in(&self, n: u32, nodes: &[Node], extra: &UVec<u32>) -> bool {
+        let d = &nodes[n as usize];
+        let mut may = d.op == GADDR && (self.has_address_to_come(d.a) || self.syms[d.a].may_lack);
+        if d.need() == 1 {
+            each_child!(d, extra, |c| may |= self.may_end_in(c, nodes, extra));
+        }
+        may
+    }
+    /// The code from there on is going to be made again.
+    pub(crate) fn forget_code_from(&mut self, start: u32) {
+        let all = self.loads_of_addresses.iter_mut().rev();
+        all.take_while(|it| it[1] >= start)
+            .for_each(|it| it[1] = u32::MAX);
+        while self.uses_of_doubted.pop_if(|it| it[1] >= start).is_some() {}
+    }
+    /// Of a variable that only code can name.
+    #[cold]
+    pub(crate) fn doubt_addresses_in(&mut self, variable: u32, since: Noted) {
+        let GSym { addr, size, .. } = self.syms[variable];
+        let start = (addr - self.base) as u32;
+        let is_inside = |at: u32| at.wrapping_sub(start) < size;
+        for i in since[1]..self.pending.n() {
+            let [at, g] = self.pending[i];
+            let g = self.aliased(g);
+            if is_inside(at) && self.syms[g].fl & (G_IMPORT | G_WEAK) == 0 && !self.defines(g) {
+                match self.in_doubt.last_mut() {
+                    Some([_, end, of]) if (*end, *of) == (i, variable) => *end += 1,
+                    _ => self.in_doubt.push([i, i + 1, variable]),
+                }
+                self.syms[variable].may_lack = true;
+            }
+        }
+        while let Some([_, g]) = self.pointers_to_doubted.pop_if(|it| is_inside(it[0])) {
+            self.leads_to_doubted.push([variable, g]);
+            self.syms[variable].may_lack = true;
+        }
+    }
+    /// To what does not ask whether it lacks an address.
+    pub(crate) fn give_away(&mut self, g: u32) {
+        self.given_away.extend(self.syms[g].may_lack.then_some(g));
+    }
+    /// The symbol for want of which there is no address, or no use for it.
+    pub(crate) fn missing_for(&mut self, g: u32) -> Option<u32> {
+        let to = self.aliased(g);
+        let is_firm = !self.rules.tolerates_missing
+            && !self.may_be_null(to)
+            && (self.syms[to].fl & G_IMPORT == 0 || self.is_spared(to));
+        (self.lacks.get(&g).copied()).or_else(|| (is_firm && self.is_missing(g)).then_some(g))
+    }
+    fn divert_to_compiler(&mut self, from: u32, missing: u32) -> bool {
+        self.diversions.insert(from, missing);
+        match self.target.arch {
+            Arch::X64 => x64::divert_to_compiler(self, from, missing | IS_MISSING),
+            Arch::Arm64 => arm64::divert_to_compiler(self, from, missing | IS_MISSING),
+        }
+    }
+    /// A program that is running may never get there.
+    #[inline(always)]
+    fn leave_to_be_reported(&mut self, pending: u32) -> bool {
+        let [word, g] = self.pending[pending];
+        let at = self.in_doubt.partition_point(|it| it[1] <= pending);
+        if let Some(&[first, _, variable]) = self.in_doubt.get(at)
+            && first <= pending
+        {
+            let known = self.lacks.get(&variable).copied().filter(|&it| it == g);
+            let missing = known.or_else(|| self.missing_for(g));
+            self.lacks.extend(missing.map(|it| (variable, it)));
+            return missing.is_some();
+        }
+        let Ok(at) = (self.loads_of_addresses).binary_search_by_key(&word, |it| it[0]) else {
+            return false;
+        };
+        let load = self.loads_of_addresses[at][1];
+        (self.missing_for(g))
+            .is_some_and(|it| load == u32::MAX || self.divert_to_compiler(load, it))
+    }
+    fn settle_doubts(&mut self) {
+        let leads = core::mem::take(&mut self.leads_to_doubted);
+        for &[variable, g] in &leads {
+            let missing = self.lacks.get(&g).copied();
+            self.lacks.extend(missing.map(|it| (variable, it)));
+        }
+        for [g, at] in core::mem::take(&mut self.uses_of_doubted) {
+            let missing = self.lacks.get(&g).copied();
+            if missing.is_some_and(|it| !self.divert_to_compiler(at, it)) {
+                self.given_away.push(g);
+            }
+        }
+        let pointed_to = self.pointers_to_doubted.drain(..).map(|it| it[1]);
+        self.given_away.extend(pointed_to);
+        for g in core::mem::take(&mut self.given_away) {
+            if let Some(&missing) = self.lacks.get(&g) {
+                self.fail_for_want_of(missing);
+            }
+        }
+        let doubted = self.in_doubt.drain(..).map(|it| it[2]);
+        for g in doubted.chain(leads.iter().map(|it| it[0])) {
+            self.syms[g].may_lack = self.lacks.contains_key(&g);
+        }
+    }
     /// The address that a program sees.
     pub(crate) fn final_address(&mut self, g: u32) -> u64 {
         let g = self.aliased(g);
@@ -1521,6 +1708,7 @@ impl Link {
             return self.base + self.stub(g) as u64;
         }
         if s.addr != 0 || s.fl & G_IMPORT != 0 {
+            self.give_away(g);
             s.addr
         } else if self.defines(g) {
             self.fail(format!("undefined symbol \"{}\"", lossy(self.name(g))));
@@ -1594,7 +1782,7 @@ impl Link {
             while pending < self.pending.n() {
                 let [at, g] = self.pending[pending];
                 pending += 1;
-                if at == UNUSED {
+                if at == UNUSED || self.leave_to_be_reported(pending - 1) {
                     continue;
                 }
                 let a = self.final_address(g);
@@ -1608,7 +1796,10 @@ impl Link {
         }
         self.describe_functions_of_objects();
         self.require_what_is_needed();
+        self.look_again_for_thread_locals();
         self.pending.clear();
+        self.loads_of_addresses.clear();
+        self.settle_doubts();
         self.notes_of_objects.clear();
         for &g in self.wanted.all() {
             self.syms[g].fl &= !G_WANTED;
@@ -1718,13 +1909,23 @@ impl Tu {
             if self.g.lazy && self.has_address_of_what_is_missing() {
                 self.compile_what_has_asm_from_macros(|it| &mut it.to_check)?;
             }
-            self.optimize_ahead_of_first_call(g)?;
-            self.compile_if_skipped(g)?;
+            let missing = self.optimize_ahead_of_first_call(g)?;
+            let result = self.compile_if_skipped(g);
+            if let (Err(Failed), Some(it)) = (&result, missing) {
+                self.g.link.origin_of_error = 0;
+                self.g.link.fail_for_want_of(it);
+                self.check_linking()?;
+            }
+            result?;
         }
         Ok(())
     }
     /// Makes the slot of a function lead to its code.
     pub(crate) fn settle(&mut self, g: u32) -> Res<u64> {
+        if g & IS_MISSING != 0 {
+            self.g.link.fail_for_want_of(g & !IS_MISSING);
+            self.check_linking()?;
+        }
         let to = self.g.link.aliased(g);
         self.compile_for_call(to)?;
         if self.g.lazy && self.g.link.is_missing(to) {
@@ -1928,8 +2129,19 @@ impl Tu {
         let Some(&handler) = l.stubbed.all().iter().find(is_there) else {
             return Ok(address.wrapping_sub(l.base) >= BYTES_OF_PROGRAM as u64);
         };
-        let state = self.g.bodies[l.syms[l.aliased(handler)].body].state;
-        if state & B_SERVES_HANDLER != 0 {
+        self.settle_if_found(handler)?;
+        let l = &mut self.g.link;
+        let it = l.syms[l.aliased(handler)];
+        let start = it.addr.wrapping_sub(l.base) as u32;
+        // It is there to be called, and no place from which to end the program.
+        if let Some((&at, &missing)) = l.diversions.range(start..).next()
+            && at - start < it.size
+            && it.fl & G_OPTIMIZED == 0
+        {
+            l.fail_for_want_of(missing);
+            self.check_linking()?;
+        }
+        if self.g.bodies[it.body].state & B_SERVES_HANDLER != 0 {
             return Ok(true);
         }
         let library = self.library().into_iter().filter(|&it| it != 0);

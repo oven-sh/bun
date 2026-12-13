@@ -878,6 +878,7 @@ impl Link {
     }
 
     fn note_use_from_outside(&mut self, g: u32) {
+        self.give_away(g);
         let s = &mut self.syms[g];
         s.may_move = false;
         if s.called != Called::AsUsual && s.fl & G_OF_OBJECT == 0 && self.defines(g) {

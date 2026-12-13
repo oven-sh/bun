@@ -52,6 +52,7 @@ pub(crate) struct Param {
 const MOST_IDENTIFIERS: usize = 1 << 24;
 const MOST_SYMBOLS: usize = 1 << 24;
 const MOST_NODES: usize = 1 << 23;
+const MOST_VARIABLES: usize = 1 << 22;
 const MOST_EXPANSIONS: u32 = 1 << 26;
 pub(crate) const MOST_BYTES_OF_TEXT: usize = 1 << 30;
 pub(crate) const MOST_TOKENS: usize = 1 << 24;
@@ -573,6 +574,7 @@ impl Tu {
             || self.idents.len() > MOST_IDENTIFIERS
             || self.syms.len() > MOST_SYMBOLS - BATCH
             || self.ir.nodes.len() + self.ir.stmts.len() > MOST_NODES
+            || self.ir.vars.len() > MOST_VARIABLES
         {
             return self.err("the program is too large");
         }

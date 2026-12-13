@@ -2505,6 +2505,7 @@ impl Tu {
         let g = self.gsym_of(s);
         self.syms[s].fl |= SF_HAS_STORAGE;
         self.g.link.syms[g].is_constexpr = at.fl & A_CONSTEXPR != 0;
+        self.g.link.syms[g].is_thread_local = self.syms[s].kind == SY_TLS;
         let ty = self.syms[s].ty;
         let t = *self.t(ty);
         if t.kind == KVOID {
@@ -3027,9 +3028,18 @@ impl Tu {
             let declared = [it.named.n(), it.syms.n(), it.members.n(), it.labels.n()];
             (declared, it.f.last_static, it.f.loops)
         };
-        let before = (labels(self), traces(self));
+        let (before, noted) = ((labels(self), traces(self)), self.g.link.noted());
         self.define_object(s, at, initializer)?;
         let (g, leads_to_labels) = (self.syms[s].v, before.0 != labels(self));
+        if self.g.link.reports_at_use()
+            && !leads_to_labels
+            && before.1.1 == self.f.last_static
+            && (at.fl & A_USED, at.asm_name, at.section) == (0, 0, None)
+            && self.sections == [Section::Other; 2]
+            && self.syms[s].kind != SY_TLS
+        {
+            self.g.link.doubt_addresses_in(g, noted);
+        }
         self.g.link.syms[g].fl |= leads_to_labels as u16 * G_LABELS;
         let again = match leads_to_labels {
             true if at.section.is_some() || at.asm_name != 0 => Again::Overwrite,
@@ -3061,10 +3071,14 @@ impl Tu {
                 },
                 Some(Section::Other),
             );
+            let noted = self.g.link.noted();
             self.define_object(s, &Attr { section, ..at }, initializer)?;
             if matches!(again, Again::Define) {
                 self.g.link.syms[self.syms[s].v].fl |= G_LABELS;
             } else {
+                if self.g.link.syms[g].may_lack {
+                    self.g.link.doubt_addresses_in(self.syms[s].v, noted);
+                }
                 self.syms[s].v = g;
             }
             return Ok(());

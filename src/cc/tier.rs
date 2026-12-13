@@ -70,6 +70,12 @@ impl Work {
     }
 }
 
+fn missing_for_address_in(code: &Output, l: &mut Link) -> Option<u32> {
+    (code.references.iter())
+        .filter(|it| matches!(it.target, T_SYMBOL | T_WORD_WITH_ADDRESS))
+        .find_map(|it| l.missing_for(it.symbol))
+}
+
 /// What the code at `Machine::counter_ran_out` has found.
 pub struct Interrupted<'a> {
     pub gprs: &'a mut [u64],
@@ -201,7 +207,7 @@ impl Link {
         let is_known = s.fl & G_IMPORT != 0 && !self.is_spared(d.a);
         if !self.defines(d.a) && !(self.runs_here() && is_known) {
             d.x = THROUGH_WORD;
-        } else if !self.runs_here() {
+        } else if !self.runs_here() || s.may_lack {
             self.consider(d.a);
         } else {
             self.consider(d.a);
@@ -849,7 +855,8 @@ impl Tu {
         Ok(())
     }
     /// The function remains without code if it cannot be done.
-    pub(crate) fn optimize_ahead_of_first_call(&mut self, g: u32) -> Res {
+    /// Returns the symbol for want of which the code is of no use.
+    pub(crate) fn optimize_ahead_of_first_call(&mut self, g: u32) -> Res<Option<u32>> {
         self.g.tier.is_ahead_of_first_call = true;
         let mut jobs = Vec::from_iter(self.read_to_optimize(g, 0)?);
         if let [job] = &mut jobs[..] {
@@ -863,6 +870,12 @@ impl Tu {
         let (l, kept) = (&mut self.g.link, &mut self.g.tier.kept);
         let outcomes = opt::compile_all(&inputs, l, kept, &library, false);
         if let Some((job, Outcome::Code(code))) = jobs.into_iter().zip(outcomes).next() {
+            if l.reports_at_use()
+                && !l.sets.room_left.contains_key(&g)
+                && let Some(missing) = missing_for_address_in(&code, l)
+            {
+                return Ok(Some(missing));
+            }
             let start = l.base + l.place_code(job, &code) as u64;
             l.syms[g].addr = start;
             l.syms[g].fl |= G_DEFINED | G_OPTIMIZED;
@@ -870,7 +883,7 @@ impl Tu {
             let file = self.g.bodies[l.syms[g].body].file;
             self.g.generated.push((start, g, file));
         }
-        self.check_linking()
+        self.check_linking().map(|()| None)
     }
     pub(crate) fn take_work(&mut self) -> Res<Option<Work>> {
         let (mut jobs, mut nodes) = (Vec::new(), 0);
@@ -905,7 +918,6 @@ impl Tu {
         let stand_in = core::mem::replace(&mut tier.kept, work.kept);
         (tier.kept).take_over_from(&stand_in, &tier.optimized_out_of_turn);
         tier.handed_in = tier.taken;
-        let tolerates_missing = l.rules.tolerates_missing;
         for (job, outcome) in work.jobs.into_iter().zip(work.outcomes) {
             let Outcome::Code(mut code) = outcome else {
                 continue;
@@ -914,9 +926,7 @@ impl Tu {
             let mut links = |code: &Output| {
                 let all = code.references.iter().filter(|it| it.target != T_LITERAL);
                 !l.may_lead_to_what_is_missing(all.map(|it| it.symbol))
-                    && !(code.references.iter())
-                        .filter(|it| it.target == T_WORD_WITH_ADDRESS && !tolerates_missing)
-                        .any(|it| l.is_missing(it.symbol) && !l.may_be_null(l.aliased(it.symbol)))
+                    && missing_for_address_in(code, l).is_none()
             };
             let otherwise = match &mut code.answers {
                 Answers::OfBaseline => None,

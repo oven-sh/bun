@@ -2364,7 +2364,9 @@ impl Tu {
             true => self.g.link.sealed,
             // Its assembly may define it.
             false => {
-                self.g.is_linked && fir.flags & FN_ASM == 0 && !self.g.link.rules.tolerates_missing
+                self.g.link.is_linked
+                    && fir.flags & FN_ASM == 0
+                    && !self.g.link.rules.tolerates_missing
             }
         };
         if self.g.tuning.counts && has_to_look {

@@ -244,6 +244,7 @@ impl Tu {
         let mut notes = Notes::between(from..from + size as u32, noted);
         l.replicate(from, to, size as usize, &mut notes);
         l.note_use_in_initializer(d.a);
+        l.give_away(d.a);
         Ok(())
     }
     #[inline(always)]

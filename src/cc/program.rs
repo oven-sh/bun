@@ -145,6 +145,7 @@ pub(crate) enum Remedy {
     OptimizeToLink,
     SpareWhatIsUnused,
     ReadAssemblyFirst,
+    SpareThreadLocals,
     ExpandWhatIsSkipped,
     KeepVariablesFromLibrary,
 }
@@ -277,6 +278,8 @@ pub struct Options {
     pub(crate) spares_what_is_unused: bool,
     /// To see which functions can be left to the optimizer.
     pub(crate) reads_assembly_first: bool,
+    /// Those that are undefined count where code is made for them, and not where they are named.
+    pub(crate) spares_thread_locals: bool,
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
@@ -336,6 +339,10 @@ impl Options {
             Some(Remedy::SpareWhatIsUnused) => self.spares_what_is_unused = true,
             Some(Remedy::ReadAssemblyFirst) => {
                 self.reads_assembly_first = true;
+                self.keeps_variables_from_library = false;
+            }
+            Some(Remedy::SpareThreadLocals) => {
+                self.spares_thread_locals = true;
                 self.keeps_variables_from_library = false;
             }
             Some(Remedy::ExpandWhatIsSkipped) => {
@@ -506,8 +513,6 @@ pub(crate) struct Global {
     pub(crate) bytes_searched: usize,
     pub(crate) files_searched: usize,
     pub(crate) may_define_labels: Vec<u32>,
-    /// It is too late for another attempt.
-    pub(crate) is_linked: bool,
     pub(crate) statements_read: u32,
     pub(crate) spare: Vec<Ir>,
     pub(crate) statics: UVec<crate::decl::Static>,
@@ -797,6 +802,7 @@ impl Compiler {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
             }
         }
+        g.link.spares_thread_locals = g.options.spares_thread_locals;
         if g.options.spares_what_is_unused || g.optimizes_ahead() {
             g.link.reach = Some(Box::default());
         }
@@ -1038,6 +1044,12 @@ impl Tu {
                     && g.mentions_asm() =>
                 {
                     Some(Remedy::ReadAssemblyFirst)
+                }
+                _ if !g.options.spares_thread_locals
+                    && !shares
+                    && error.message.starts_with("undefined thread-local") =>
+                {
+                    Some(Remedy::SpareThreadLocals)
                 }
                 false if !g.options.expands_what_is_skipped && !error.path.is_empty() => {
                     Some(Remedy::ExpandWhatIsSkipped)
@@ -1319,7 +1331,7 @@ impl Tu {
         self.g.link.refuse_addresses_in_code();
         self.g.link.make_unused_imports_optional();
         self.require_to_have_known()?;
-        self.g.is_linked = true;
+        self.g.link.is_linked = true;
         Ok(interface)
     }
 }

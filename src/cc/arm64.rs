@@ -135,6 +135,21 @@ pub(crate) fn write_stub(l: &mut Link, slot: u32, g: u32) -> u32 {
     l.write(slot, &(l.base + at as u64 + 12).to_le_bytes());
     at
 }
+/// There is no way back.
+pub(crate) fn divert_to_compiler(l: &mut Link, from: u32, number: u32) -> bool {
+    let at = l.bump(CODE, 20, 4);
+    let [page, add] = address_in(X16, at, l.first_call);
+    let code = [
+        page,
+        add,
+        MOVZ | (number & 0xffff) << 5 | X17 as u32,
+        MOVK | 1 << 21 | number >> 16 << 5 | X17 as u32,
+        rrr(BR_REG, 0, X16, 0),
+    ];
+    write_code(l, at, &code);
+    let jump = aimed(B_IMM, from, at);
+    jump.inspect(|&it| write_code(l, from, &[it])).is_some()
+}
 pub(crate) fn write_jump_through(l: &mut Link, area: usize, slot: u32) -> u32 {
     let at = l.bump(area, 12, 4);
     let [page, load] = word_in(X16, at, slot);
@@ -809,13 +824,15 @@ impl<'a> Gen<'a> {
             && inside
             && let Some(place) = self.link.place_beside(d.a, off)
         {
+            if s.may_lack {
+                self.link.uses_of_doubted.push([d.a, self.here()]);
+            }
             return self.page_of(t, place as i64);
         }
-        let l = &mut *self.link;
+        let (here, l) = (self.here(), &mut *self.link);
         let (mut slot, mut address) = (0, s.addr);
         if l.runs_here() && l.has_address_to_come(d.a) {
-            slot = l.bump(SLOTS, 8, 8);
-            l.pending.push([slot, d.a]);
+            slot = l.word_for_address_to_come(d.a, here);
         } else if l.runs_here() {
             address = l.final_address(d.a);
         } else if (!inside && s.fl & (G_FUNC | G_LOCAL) != G_FUNC | G_LOCAL)
@@ -1607,7 +1624,26 @@ impl<'a> Gen<'a> {
             }
         }
     }
+    #[cold]
+    fn select_by_branch(&mut self, d: &Node, hint: u8) -> u8 {
+        let cc = self.condition(d.a);
+        let other = self.forward(B_COND | (cc ^ 1) as u32);
+        let r = self.dst(d.ty, hint);
+        self.release(r);
+        self.into(d.b, r);
+        self.release(r);
+        let done = self.forward(B_IMM);
+        self.aim(other, self.here());
+        self.into(d.c, r);
+        self.aim(done, self.here());
+        // A variable may have been there already.
+        self.mov(d.ty, r, r);
+        r
+    }
     fn select(&mut self, d: &Node, hint: u8) -> u8 {
+        if self.link.may_end_in_arm(d, self.nodes, self.extra) {
+            return self.select_by_branch(d, hint);
+        }
         let (mut a, mut b, mut swapped) = (self.low(d.b), self.low(d.c), 0);
         if matches!(self.constant(a), Some(1 | -1)) {
             (a, b, swapped) = (b, a, 1);
@@ -2619,6 +2655,7 @@ impl<'a> Gen<'a> {
         while take(&mut self.failed) {
             self.pc = (start - self.origin) as usize;
             self.distances.clear();
+            self.link.forget_code_from(start);
             self.emit(stmts, back, f, bytes as i32);
         }
         if self.link.error.is_some() {

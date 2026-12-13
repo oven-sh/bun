@@ -7633,7 +7633,7 @@ int puts(const char *);
 void is_missing(void);
 static int is_on(void) { return 0; }
 int main(void) { unsigned a = 0, b, c, d; if (is_on()) is_missing(); __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); puts("ok"); }
-//// all small: an instruction from a macro beside the dead address of what is missing
+//// all: an instruction from a macro beside the dead address of what is missing
 //// ok
 int puts(const char *);
 void is_missing(void);
@@ -7643,7 +7643,7 @@ int *volatile seen;
 #define PAUSE __asm__ volatile("nop")
 static void f(void) { PAUSE; if (is_on()) seen = &absent; }
 int main(void) { f(); puts("ok"); }
-//// all small: nothing calls a function with assembly from a macro that names what is missing
+//// all: nothing calls a function with assembly from a macro that names what is missing
 //// ok
 int puts(const char *);
 void is_missing(void);
@@ -7943,7 +7943,7 @@ int puts(const char *); void missing(void);
 __asm__("acc = %rax");
 static void unused(void) { __asm__ volatile("movq $1, acc" ::: "rax"); missing(); }
 int main(void) { puts("ok"); }
-//// posix small: an address that cannot be reached is no reason either
+//// posix: an address that cannot be reached is no reason either
 //// 300000
 int printf(const char *, ...); extern int absent; int *volatile p; volatile int v; static int off(void) { return 0; }
 static inline void never(void) { static int *q = &absent; p = q; }
@@ -8013,7 +8013,7 @@ int printf(const char *, ...); extern int absent, made; int *volatile p; static 
 #define NI __attribute__((noinline))
 #define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
 static void never(void) { static int *q = &absent; p = q; } NI int f(void) { N; p = &made; if (0) p = &absent; if (off()) never(); return *p; } void g(void) { MAKE; } int main(void) { if (off()) p = &absent; printf("%d\n", f()); }
-//// all small: assembly from a macro above a dead loop of `goto`
+//// all: assembly from a macro above a dead loop of `goto`
 //// 3
 int printf(const char *, ...); extern int absent; int *volatile p; static int off(void) { return 0; } 
 #define N __asm__ volatile("nop")
@@ -8058,10 +8058,174 @@ static void never(void) { static int *t = &absent; p = t; }
 int a(void) { N; p = &made; if (off()) never(); return *p; }
 void c(void) { MAKE; }
 int main(void) { printf("%d\n", a()); }
-//// linux small: what only optimized code calls has the address of its own label
+//// linux: what only optimized code calls has the address of its own label
 //// 300000
 int printf(const char *, ...); extern int absent, made; int *volatile p; volatile int v; static int off(void) { return 0; }
 #define NI __attribute__((noinline))
 #define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
 static inline void never(void) { static int *t = &absent; p = t; } NI static inline void fast(void) { MAKE; p = &made; if (off()) never(); v++; }
 static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else v++; } int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// all: an argument keeps what only optimized code calls from the address of what is missing
+//// 300000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+static inline void fast(int k) { if (k > 64) p = &absent; v++; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// all: what only optimized code calls never calls what has it in a static variable
+//// 300000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+static inline void never(void) { static int *t = &absent; p = t; }
+__attribute__((noinline)) static inline void fast(int k) { int i = v; (void)absents[i++]; if (off()) never(); v = i; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// all: nor what has a missing function in one
+//// 300000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+static inline void table(void) { static void (*t)(void) = missing; t(); }
+__attribute__((noinline)) static inline void fast(int k) { if (off()) { missing(); table(); } v++; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// all: dead code reads a static variable that leads to another that lacks an address
+//// 1200000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+int f(void) { static int *q = &absent; static int **r = &q; if (off()) return **r; return 4; }
+int main(void) { int s = 0; for (int i = 0; i < 300000; i++) s += f(); printf("%d\n", s); }
+//// all: dead code reads a table that lacks addresses
+//// 8
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+struct o { void (*f)(void); int *d; };
+int f(void) { static const struct o t[] = { { missing, &absent }, { 0, absents + 2 } }; if (off()) t[v].f(); return 4; }
+int main(void) { printf("%d\n", f() + f()); }
+//// all: a static variable that lacks an address declares its type
+//// 1200000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+int f(void) { static struct own { int *p; } q = { &absent }; if (off()) p = q.p; return 4; }
+int main(void) { int s = 0; for (int i = 0; i < 300000; i++) s += f(); printf("%d\n", s); }
+//// all: an arm of a choice that is not taken names what is missing
+//// 300000
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+static inline void fast(int k) { v += k > 64 ? absent : 1; p = k > 64 ? &absent : 0; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// all: an arm of a choice that is not taken reads a variable that lacks an address
+//// 2
+int printf(const char *, ...); extern int absent, absents[]; int *volatile p; volatile int v; static int off(void) { return 0; } void missing(void);
+int f(void) { static int *q = &absent; int k = off(); return (k ? q : 0) == 0; }
+int main(void) { printf("%d\n", f() + f()); }
+//// linux: a static variable has the address of a label further down in its function
+//// 20
+int printf(const char *, ...); extern int made;
+#define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
+int f(void) { static int *q = &made; static int **r = &q; MAKE; return **r + *q; }
+int (*volatile g)(void) = f;
+int main(void) { printf("%d\n", g() + g()); }
+//// all: a missing thread-local variable in what is not evaluated
+//// ok
+int puts(const char *); extern _Thread_local int absent; volatile int v; static int off(void) { return 0; }
+int main(void) { __typeof__(absent) x = sizeof absent; v = _Generic(absent, int: x) + (0 && absent); if (0) v = absent; puts("ok"); return 0; v = absent; }
+//// all: a missing thread-local variable in a function that nothing uses
+//// ok
+int puts(const char *); extern _Thread_local int absent; volatile int v; static int off(void) { return 0; }
+static int unused(void) { return absent; }
+int main(void) { puts("ok"); }
+//// all: a missing thread-local variable in code that takes inlining to be found dead
+//// ok
+int puts(const char *); extern _Thread_local int absent; volatile int v; static int off(void) { return 0; }
+static inline int get(void) { return absent; }
+int main(void) { if (off()) v = absent + get(); puts("ok"); }
+//// all: a missing thread-local variable behind a table that nothing uses
+//// ok
+int puts(const char *); extern _Thread_local int absent; volatile int v; static int off(void) { return 0; }
+static int f(void) { return absent; }
+static int (*table[])(void) = { f };
+int main(void) { puts("ok"); }
+//// posix: a choice between a variable of the library and a parameter is widened
+//// 7 7
+int printf(const char *, ...); extern int optind, opterr; volatile unsigned long long big = 0x500000007;
+__attribute__((noinline)) unsigned long long f(unsigned n, int c) { return c ? optind : n; }
+__attribute__((noinline)) unsigned long long g(unsigned n, int c) { return c ? n : opterr; }
+int main(void) { printf("%llu %llu\n", f(big, 0), g(big, 1)); }
+//// linux x64: what is left needs constants and names what is missing, but nothing needs it
+//// 300000
+#include <stdio.h>
+#include <sys/mman.h>
+extern int absent, other; int *volatile p; volatile int v; void (*volatile to)(void); static int off(void) { return 0; }
+static int *unused = &other;
+static int three(void) { int s = 0; for (int i = 0; i < 3; i++) s++; return s; }
+static inline __attribute__((always_inline)) void a(int c) { __asm__ volatile("addl %0, %%eax" : : "i"(c) : "eax"); }
+static inline void never(void) { a(three()); p = &absent; }
+static inline void pick(int k) { if (__builtin_constant_p(k) && off()) to = never; else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); mprotect((void *)((unsigned long)main & -4096ul), 4096, PROT_READ | PROT_WRITE | PROT_EXEC); printf("%d\n", v); }
+//// linux x64: what is left has a table of labels that leads to what is missing, but nothing needs it
+//// 300000
+#include <stdio.h>
+#include <sys/mman.h>
+extern int absent, other; int *volatile p; volatile int v; void (*volatile to)(void); static int off(void) { return 0; }
+static int *unused = &other;
+static inline void never(void) { static int *q = &absent; static void *t[] = { &&a, &q }; goto *t[v]; a: v++; }
+static inline void pick(int k) { if (__builtin_constant_p(k) && off()) to = never; else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); mprotect((void *)((unsigned long)main & -4096ul), 4096, PROT_READ | PROT_WRITE | PROT_EXEC); printf("%d\n", v); }
+//// linux: a function with a pack gets back to itself by way of another
+//// 1
+int printf(const char *, ...);
+#define ALWAYS static inline __attribute__((always_inline))
+ALWAYS void *put(int k, ...);
+ALWAYS void *helper(void) { return put(7); }
+ALWAYS void *put(int k, ...) { if (__builtin_va_arg_pack_len() > 0) return helper(); return __builtin_return_address(0); }
+__attribute__((noinline)) int f(void) { return put(1, 2) == __builtin_return_address(0); }
+int main(void) { printf("%d\n", f()); }
+//// linux: it does so in dead code
+//// 1 1
+int printf(const char *, ...);
+#define ALWAYS static inline __attribute__((always_inline))
+ALWAYS void *put(int k, ...);
+ALWAYS void *helper(void) { return put(7); }
+ALWAYS void *put(int k, ...) { if (__builtin_va_arg_pack_len() > 5) return helper(); return __builtin_return_address(0); }
+__attribute__((noinline)) int f(void) { return put(1, 2) == __builtin_return_address(0); }
+__attribute__((noinline)) int g(void) { return helper() == __builtin_return_address(0); }
+int main(void) { int first = f(); printf("%d %d\n", first, g()); }
+//// linux x64: assembly keeps a register across a variable whose value has a name of the linker
+//// 7
+int printf(const char *, ...);
+#define LOAD __asm__ volatile("mov $7, %%eax" ::: "memory")
+#define FETCH(r) __asm__ volatile("mov %%rax, %0" : "=r"(r))
+extern char etext;
+__attribute__((noinline)) long f(void) { static struct { char *p; long saved; } s = { &etext }; long r; LOAD; s.saved = 1; FETCH(r); return r; }
+int main(void) { printf("%ld\n", f()); }
+//// linux: a thread-local variable has an alternate name
+//// 6
+int printf(const char *, ...);
+#pragma comment(linker, "/alternatename:hook=fallback")
+_Thread_local int fallback = 5; extern _Thread_local int hook;
+int main(void) { hook++; printf("%d\n", fallback); }
+//// linux: assembly in a function gives a thread-local variable another name
+//// 5
+int printf(const char *, ...); __thread int a = 4; extern __thread int b;
+#define SET __asm__(".globl b; .set b, a")
+int f(void) { SET; return ++b; }
+int main(void) { f(); printf("%d\n", a); }
+//// linux: it does so after the name has been read
+//// 5 5
+int printf(const char *, ...); __thread int a = 4; extern __thread int b; volatile int v;
+#define SET __asm__(".globl b; .set b, a")
+void k(void) { SET; }
+int f(void) { return ++b; }
+int main(void) { v = sizeof b; k(); v = f(); printf("%d %d\n", v, a); }
+//// all: dead code reads a range of pointers to a variable that lacks an address
+//// 8
+int printf(const char *, ...); extern int absent; static int off(void) { return 0; }
+int f(int i) { static int *q = &absent; static int **t[64] = { [0 ... 63] = &q }; if (off()) return **t[i]; return 4; }
+int main(void) { printf("%d\n", f(1) + f(2)); }
+//// linux: what nothing calls gives a thread-local variable another name
+//// 5 5
+int printf(const char *, ...); __thread volatile int a = 4; extern __thread volatile int b;
+_Static_assert(sizeof b == 4, "");
+#define SET __asm__(".globl b; .set b, a")
+__attribute__((used)) static void k(void) { SET; }
+int f(void) { return ++b; }
+int main(void) { int v = f(); printf("%d %d\n", v, a); }
+//// all: static variables of a function have addresses from the library
+//// 300000
+int printf(const char *, ...); int abs(int); int atoi(const char *); volatile int v;
+int f(int i) { static int (*const t[])() = { abs, atoi }; static int (*const *all)() = t; return (i ? t[1] : all[0]) == (i ? (int (*)())atoi : (int (*)())abs); }
+int main(void) { int s = 0; for (int i = 0; i < 300000; i++) s += f(i & 1); printf("%d\n", s); }

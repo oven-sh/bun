@@ -1372,6 +1372,26 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       'undefined symbol "__builtin_va_arg_pack"',
     ],
     [
+      "undefined thread-local variable",
+      "extern _Thread_local int nowhere; int main(void) { return nowhere; }",
+      'undefined symbol "nowhere", which is thread-local',
+    ],
+    [
+      "thread-local variable of a library",
+      "extern _Thread_local int errno; int main(void) { return errno; }",
+      'undefined symbol "errno", which is thread-local',
+    ],
+    [
+      "thread-local variable with the name of a function of the library, and another name",
+      '#pragma comment(linker, "/alternatename:puts=other")\nint other; extern _Thread_local int puts; int main(void) { return puts; }',
+      'undefined symbol "puts", which is thread-local',
+    ],
+    [
+      "message like that of the linker",
+      '__asm__(".error \\"undefined thread-local storage\\"");',
+      "undefined thread-local storage",
+    ],
+    [
       "missing library",
       '#pragma comment(lib, "nothing")\nint nowhere(void); int main(void) { return nowhere(); }',
       'undefined symbol "nowhere"; could not load the library "nothing"',
@@ -2351,6 +2371,226 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       int main(void) { pthread_t thread; pthread_create(&thread, 0, start, 0); pthread_join(thread, 0); }`;
     const { stderr, exitCode } = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
     expect({ stderr, exitCode }).toEqual({ stderr: 'error: undefined symbol "missing"', exitCode: 1 });
+  });
+
+  test
+    .skipIf(isWindows)
+    .each([
+      "static void f(void) { seen = &absent; }",
+      "static void f(void) { static void (*table)(void) = missing; table(); }",
+      "static void g(void) { seen = &absent; } static void f(void) { g(); }",
+      "static inline void f(void) { static int *one = &absent, **other = &one; seen = other; }",
+    ])("all that is left is compiled for a handler, and nothing calls %s", async never => {
+    const source = `#include <pthread.h>
+      #include <signal.h>
+      void missing(void); extern int absent; const void *volatile seen; volatile int count;
+      static int off(void) { return 0; }
+      ${never}
+      static inline void pick(int k) { if (__builtin_constant_p(k) && off()) f(); else count++; }
+      static void handler(int number) { ((void (*)(void))seen)(); }
+      static void raised(int number) { if (off()) f(); count++; }
+      static void *start(void *it) { return it; }
+      int main(void) {
+        for (int i = 0; i < 100; i++) pick(3);
+        signal(SIGUSR2, raised), raise(SIGUSR2);
+        pthread_t thread;
+        signal(SIGUSR1, handler), pthread_create(&thread, 0, start, 0), pthread_join(thread, 0);
+        for (int i = 0; i < 100; i++) pick(3);
+        return count;
+      }`;
+    using dir = tempDir("c-all-that-is-left", { "main.c": source + Buffer.alloc(1 << 20, "\n") });
+    const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" });
+    expect(result).toMatchObject({ stderr: "", exitCode: 201 });
+  });
+
+  test.each([
+    ["0 1 2", "if (i == 3) seen = &absent;"],
+    ["0 1 2", "count += i == 3 ? absent : 1;"],
+    ["0 1 2", "seen = i == 3 ? &absent : 0;"],
+    ["0 1 2", "static int *one = &absent; if (i == 3) seen = one;"],
+    ["0 1 2", "static int *one = &absent; seen = i == 3 ? one : 0;"],
+    ["0 1 2", "static int *one = &absent, **other = &one; if (i == 3) seen = other;"],
+    ["0 1 2", "static struct own one = { &one, &absent }; if (i == 3) seen = one.it;"],
+    ["0 1 2", "if (i == 3) seen = &absent; count = count ? i + 1 : i + 2;"],
+    ["0 1 2", "static int *one = &absent; if (i == 3) seen = one; count = count ? i + 1 : i + 2;"],
+    ["", "static int *one = &absent; static __attribute__((used)) int **other = &one;"],
+    ["", "static __attribute__((used)) int *one = &absent;"],
+    ["", "static int *one LABEL = &absent;"],
+    ["", "static void *all[2] = { (void *)sizeof(({ static void *inner LABEL = all; 1; })), &absent };"],
+    ["", "static int *one = &absent; static _Thread_local int **other = &one; seen = other;"],
+    ["", "static int *one = &absent; static void *all[] = { &&here, &one }; goto *all[0]; here:;"],
+    ["", "static const struct own one = { &one, &absent }; static const void *other = one.it; seen = other;"],
+    [
+      "",
+      "static const struct own all[2] = { { &all[1] }, { 0, &absent } }; static struct own one = all[0]; seen = &one;",
+    ],
+    ...(isLinux
+      ? [
+          ["", 'static int *one __attribute__((section("own"))) = &absent;'],
+          ["", "static int *one = &absent; NAME(one);"],
+          ["", "static int *all[2] = { 0, &absent }; SET(all);"],
+        ]
+      : []),
+    ...(isArm64 ? [] : [["", "needs_constant(three()); seen = &absent;"]]),
+  ])("a large program prints %p before it misses a symbol in %s", async (prints, body) => {
+    const source = `#include <stdio.h>
+      #define NAME(it) __asm__ volatile(".pushsection .data; .quad %c0; .popsection" : : "X"(&it))
+      #define SET(it) __asm__(".globl other; .set other, %c0 + 8" : : "X"(it))
+      #define LABEL __asm__("label")
+      extern int absent; const void *volatile seen; volatile int count;
+      struct own { const struct own *it; int *to; };
+      static int three(void) { int sum = 0; for (int i = 0; i < 3; i++) sum++; return sum; }
+      static inline void needs_constant(int it) { __asm__ volatile("addl %0, %%eax" : : "i"(it) : "eax"); }
+      void f(int i) { ${body} }
+      int main(void) { for (int i = 0; i < 5; i++) f(i), printf("%d ", i), fflush(stdout); }`;
+    for (const after of ["1", "1000"]) {
+      using dir = tempDir("c-misses-late", { "main.c": source + Buffer.alloc(1 << 20, "\n") });
+      const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: after });
+      expect(result).toMatchObject({ stdout: prints, stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+    }
+  });
+
+  test.skipIf(!isLinux).each(["hook __attribute__((weak))", "end"])(
+    "a static variable with the address of %s is the same one in all that is inlined",
+    async declarator => {
+      const source = `extern int ${declarator};
+        static inline __attribute__((always_inline)) int *count(void) {
+          static struct { int *to, count; } it = { &${declarator.split(" ")[0]} };
+          return &it.count;
+        }
+        static void add(int times) { for (int i = 0; i < times; i++) *count() += 2; }
+        void *volatile to; volatile int two = 2;
+        void first(void) { to = &&here; goto *to; here: add(two); }
+        __attribute__((noinline)) int hot(int times) { *count() = 1; add(times); return *count(); }
+        int main(void) { first(); int sum = 0; for (int i = 0; i < 40; i++) sum += hot(two); return sum; }`;
+      using dir = tempDir("c-same-variable", { "main.c": source + Buffer.alloc(1 << 20, "\n") });
+      const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "1" });
+      expect(result).toMatchObject({ stderr: "", exitCode: 200 });
+    },
+  );
+
+  test.skipIf(!isLinux || isArm64)("a weak address stays zero when assembly names the symbol later", async () => {
+    const source = `#define NAME __asm__(".pushsection .data; .quad hook; .popsection")
+      extern int hook __attribute__((weak)); int *volatile seen; void *volatile to;
+      static int *get(void) { return &hook; }
+      int first(void) { to = &&here; goto *to; here: return get() == 0; }
+      void name(void) { NAME; }
+      static int three(void) { int sum = 0; for (int i = 0; i < 3; i++) sum++; return sum; }
+      static inline int add(int x, int more) { __asm__("addl %1, %0" : "+r"(x) : "i"(more)); return x; }
+      int last(void) { seen = get(); return add(seen == 0, three()); }
+      int main(void) { int sum = first(); name(); return sum + last(); }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux || isDebug || isASAN)("variables that multiply by inlining come to an end", async () => {
+    using dir = tempDir("c-more-and-more", {
+      "main.c": `#define MORE return f(n, 1, 2, 3, 4, 5, 6, 7, 8, __builtin_va_arg_pack());
+        static inline __attribute__((always_inline)) int f(int n, ...) { ${Buffer.alloc(50, "MORE ")} }
+        int main(void) { return f(1); }`,
+    });
+    const script = `ulimit -d 2000000 && exec "$0" build --target=bun main.c --outdir=out`;
+    const { stderr, exitCode } = await spawn(["sh", "-c", script, bunExe()], String(dir));
+    expect(stderr).toContain("the program is too large");
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isWindows).each([
+    ["if (number) seen = &absent;", ""],
+    ["if (number) seen = &absent;", "handle(0);"],
+    ["static int *it = &absent; if (number) seen = it;", ""],
+  ])("an address that a handler misses is reported when it is set: %s %s", async (body, first) => {
+    const source = `#include <signal.h>
+      #include <stdio.h>
+      extern int absent; int *volatile seen;
+      __attribute__((noinline)) static void handle(int number) { ${body} }
+      int main(void) { ${first} puts("before"); fflush(stdout); signal(SIGUSR2, handle); puts("after"); }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stdout: "before", stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+  });
+
+  test.skipIf(!isLinux)("a handler does not answer for what is compiled along with it", async () => {
+    const source = `#include <signal.h>
+      #define NOP __asm__ volatile("nop")
+      #define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
+      extern int absent, made; int *volatile seen;
+      static void never(void) { NOP; seen = &absent; }
+      void make(void) { MAKE; }
+      static void handle(int number) { seen = &made; }
+      int main(void) { signal(SIGUSR2, handle); raise(SIGUSR2); return *seen; }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(isWindows)("nor for what lies behind its optimized code", async () => {
+    const source = `#include <signal.h>
+      #define TEN(it) it it it it it it it it it it
+      extern int absent; int *volatile seen;
+      __attribute__((noinline)) static void handle(int unused) { TEN(TEN(unused = unused * unused + 1;)) }
+      __attribute__((noinline)) static int late(int never) { if (never) seen = &absent; return 3; }
+      int main(void) { TEN(handle(0);) int result = late(0); signal(SIGUSR2, handle); return result; }`;
+    using dir = tempDir("c-optimized-handler", { "main.c": source + Buffer.alloc(1 << 20, "\n") });
+    const result = await spawn([bunExe(), "main.c"], String(dir), { BUN_DEBUG_C_OPTIMIZE_AFTER: "20" });
+    expect(result).toMatchObject({ stderr: "", exitCode: 3 });
+  });
+
+  test.skipIf(!isLinux)("a variable is shared with the library beside a missing thread-local one", async () => {
+    const source = `int getopt(int, char *const *, const char *); extern _Thread_local int absent;
+      int optind = 1;
+      int main(void) { getopt(2, (char *[]){ "main", "-a", 0 }, "a"); return optind + sizeof absent; }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 6 });
+  });
+
+  test.skipIf(!isLinux)("a label does not do for a thread-local variable that has a name of the library", async () => {
+    const source = `#define MAKE __asm__(".pushsection .data; .globl optind; optind: .long 42; .popsection")
+      extern __thread int optind;
+      void make(void) { MAKE; }
+      int main(void) { return optind; }`;
+    const { stderr, exitCode } = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(stderr).toBe('error: undefined symbol "optind", which is thread-local');
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux || isArm64)("a weak thread-local declaration hides no variable of the library", async () => {
+    const source = `#define GET(it) __asm__("movq optind@GOTPCREL(%%rip), %0" : "=r"(it))
+      extern int optind; extern __thread int each __asm__("optind") __attribute__((weak));
+      int first(void) { return sizeof each; }
+      int last(void) { int *it; GET(it); return *it; }
+      int main(void) { int size = first(); return size + last(); }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test.skipIf(!isLinux).each([
+    [
+      "an ordinary label",
+      ".globl it; it: .long 42",
+      `extern __thread int each __asm__("it");
+      int first(void) { return sizeof each; }
+      __attribute__((noinline)) static inline void make(void) { MAKE; }`,
+    ],
+    [
+      "an alias of an ordinary variable",
+      ".globl it; .set it, plain",
+      `int plain = 42; extern __thread int each __asm__("it");
+      int first(void) { return sizeof each; }
+      __attribute__((noinline)) static inline void make(void) { MAKE; }`,
+    ],
+    [
+      "a name that has been weak",
+      ".quad it",
+      `extern int it, weak __asm__("it") __attribute__((weak)); extern __thread int each __asm__("it");
+      int *first(void) { return &weak; }
+      void make(void) { MAKE; }`,
+    ],
+  ])("%s does not do for a thread-local variable", async (_, assembly, before) => {
+    const source = `#define MAKE __asm__(".pushsection .data; ${assembly}; .popsection")
+      ${before}
+      int last(void) { return each; }
+      int main(void) { first(); make(); return last(); }`;
+    const { stderr, exitCode } = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(stderr).toBe('error: undefined symbol "it", which is thread-local');
+    expect(exitCode).toBe(1);
   });
 
   test.skipIf(isWindows)("--hot starts the program afresh", async () => {

@@ -2041,4 +2041,31 @@ describe.concurrent("ESLint and oxlint configs keep their own behavior", () => {
     ]);
     expect(exitCode).toBe(1);
   });
+
+  test("no-dupe-else-if and accessor-pairs answer the same for short and for long lists", async () => {
+    const lengths = Array.from({ length: 24 }, (_, i) => i + 1);
+    const list = (length: number, item: (i: number) => string) => Array.from({ length }, (_, i) => item(i)).join("");
+    const { stdout, exitCode } = await lint(
+      {
+        "a.ts": lengths
+          .map(
+            length =>
+              `${list(length, i => `if (a${i}) {x} else `)}if (a0) {x} else if (a${length - 1} && b) {x}` +
+              ` class C${length} { ${list(length, i => `m${i}() {} `)}get #a() { return 1 } set [#a](v) {} }\n`,
+          )
+          .join(""),
+        "eslint.config.mjs": `export default [{
+          files: ["*.ts"],
+          languageOptions: { parser: { meta: { name: "typescript-eslint/parser" } } },
+          rules: { "no-dupe-else-if": 2, "accessor-pairs": 2 },
+        }];`,
+      },
+      ["-f", "json"],
+    );
+    const messages = JSON.parse(stdout).flatMap((it: any) => it.messages);
+    expect(messages.map((it: any) => `${it.line} ${it.ruleId}`)).toEqual(
+      lengths.flatMap(line => Array(2).fill(`${line} no-dupe-else-if`)),
+    );
+    expect(exitCode).toBe(1);
+  });
 });

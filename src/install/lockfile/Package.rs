@@ -1933,6 +1933,14 @@ impl Diff {
     }
 }
 
+/// Where package.json names a dependency.
+#[derive(Clone, Copy)]
+enum Listed {
+    /// A directory that "workspaces" leads to, with the version in its own package.json.
+    Member(Option<SemverVersion>),
+    In(DependencyGroup),
+}
+
 impl Package<u64> {
     pub fn parse<R: ResolverContext>(
         &mut self,
@@ -1985,16 +1993,21 @@ impl Package<u64> {
         pm: &mut PackageManager,
         log: &bun_ast::Log,
         source: &bun_ast::Source,
-        group: DependencyGroup,
+        listed: Listed,
         string_builder: &mut StringBuilder<'_>,
         features: Features,
         package_dependencies: &mut [Dependency],
-        tag: Option<dependency::version::Tag>,
-        workspace_ver: Option<SemverVersion>,
         external_alias: ExternalString,
         version: &[u8],
         key_loc: bun_ast::Loc,
     ) -> crate::Result<Option<Dependency>> {
+        let (group, tag) = match listed {
+            Listed::Member(_) => (
+                DependencyGroup::Workspaces,
+                Some(dependency::version::Tag::Workspace),
+            ),
+            Listed::In(group) => (group, None),
+        };
         let nameless_alias = dependency::nameless_npm_alias(version);
         if external_alias.value.is_empty() || nameless_alias.is_some() {
             // Packages that others publish do have these, and that is not this project's error.
@@ -2125,14 +2138,15 @@ impl Package<u64> {
             _ => external_alias.hash,
         };
 
-        let mut workspace_path: Option<String> = None;
-        let mut workspace_version = workspace_ver;
-        if tag.is_none() {
-            workspace_path = workspace_paths.get(&name_hash).copied();
-            workspace_version = workspace_versions.get(&name_hash).copied();
-        }
+        let (mut workspace_path, mut workspace_version) = match listed {
+            Listed::Member(version) => (None, version),
+            Listed::In(_) => (
+                workspace_paths.get(&name_hash).copied(),
+                workspace_versions.get(&name_hash).copied(),
+            ),
+        };
 
-        if tag.is_some() {
+        if let Listed::Member(_) = listed {
             debug_assert!(
                 dependency_version.tag() != dependency::version::Tag::Npm
                     && dependency_version.tag() != dependency::version::Tag::DistTag
@@ -2224,7 +2238,7 @@ impl Package<u64> {
                 let mut version_buf: &[u8] = buf;
                 if workspace_path.is_none()
                     && features.kind.is_project()
-                    && tag.is_none()
+                    && matches!(listed, Listed::In(_))
                     && name_hash != 0
                     && name_hash == pm.workspace_root_name_hash
                 {
@@ -2284,7 +2298,7 @@ impl Package<u64> {
                     } else {
                         let dir = workspace_map::package_json_dir(source);
                         // `.` for `workspace:.` in the root package.json
-                        let Some(path) = (if tag.is_some() {
+                        let Some(path) = (if let Listed::Member(_) = listed {
                             // The path of a directory that "workspaces" led to, not a spelling.
                             let member_dir = path::Path::resolve(&[dir, workspace]);
                             folder_relative_to_top_level_dir(&member_dir, b".")
@@ -2307,9 +2321,8 @@ impl Package<u64> {
                         break 'workspace;
                     }
 
-                    // With a `tag`, the path comes from "workspaces", and the caller has already
-                    // checked whether that path goes through a symlink.
-                    if tag.is_none() && relative != b"*" {
+                    // The caller has already checked whether the path of a member goes through a symlink.
+                    if matches!(listed, Listed::In(_)) && relative != b"*" {
                         linked_members.look_at(relative);
                     }
 
@@ -3063,12 +3076,10 @@ impl Package<u64> {
                         pm,
                         log,
                         source,
-                        group,
+                        Listed::Member(workspace_version),
                         &mut string_builder,
                         FEATURES,
                         package_dependencies.as_mut_slice(),
-                        Some(dependency::version::Tag::Workspace),
-                        workspace_version,
                         external_name,
                         path_,
                         bun_ast::Loc::EMPTY,
@@ -3102,12 +3113,10 @@ impl Package<u64> {
                             pm,
                             log,
                             source,
-                            group,
+                            Listed::In(group),
                             &mut string_builder,
                             FEATURES,
                             package_dependencies.as_mut_slice(),
-                            None,
-                            None,
                             external_name,
                             version,
                             key_loc,
@@ -3152,12 +3161,10 @@ impl Package<u64> {
                 pm,
                 log,
                 source,
-                DependencyGroup::Peer,
+                Listed::In(DependencyGroup::Peer),
                 &mut string_builder,
                 FEATURES,
                 package_dependencies.as_mut_slice(),
-                None,
-                None,
                 external_name,
                 b"*",
                 bun_ast::Loc::EMPTY,

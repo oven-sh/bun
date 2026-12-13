@@ -501,6 +501,30 @@ const cases = {
   },
 
   // The parser gives an object no owner, so the first store of its maker meets the lock of the other thread.
+  // Each structure is new, so the readers keep filling their caches. The long chain makes that slow.
+  convertedWhileItGetsProperties() {
+    let above = {};
+    for (let i = 0; i < 40; i++) above = Object.create(above);
+    const progress = { converted: {}, isOver: 0, conversions: 0 };
+    function convert() {
+      while (!Atomics.load(progress, "isOver")) {
+        check(`${progress.converted}`, "[object Object]");
+        Atomics.add(progress, "conversions", 1);
+      }
+    }
+    const readers = [0, 1, 2].map(() => new Thread(convert));
+    for (let round = 0, end = performance.now() + 2000; round < 1000 && performance.now() < end; round++) {
+      const object = (progress.converted = { __proto__: above, round });
+      for (const key of ["a" + (round & 63), "b" + (round >> 6), ..."cdefghij"]) {
+        Object.defineProperty(object, key, { value: 0 });
+        const enough = progress.conversions + (round % 16);
+        for (let spins = 0; Atomics.load(progress, "conversions") < enough && spins < 1e5;) spins++;
+      }
+    }
+    Atomics.store(progress, "isOver", 1);
+    for (const reader of readers) reader.join();
+  },
+
   bothAddProperties() {
     const own = names.slice(0, 8);
     const foreign = names.slice(8, 16);

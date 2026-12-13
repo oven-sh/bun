@@ -476,7 +476,10 @@ describe("compile/aot/private names", () => {
 
     test("a decorator is told the written name unless the build is obfuscated", () => {
       const told = (names: string[]) =>
-        names.find(line => line.startsWith("names of contexts "))!.split(" ")[3]!.split(",");
+        names
+          .find(line => line.startsWith("names of contexts "))!
+          .split(" ")[3]!
+          .split(",");
       if (shown === "short") {
         expect(told(short.names)).toEqual(told(plain.names));
       } else {

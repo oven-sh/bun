@@ -18,6 +18,7 @@ use bun_jsc::debugger::AsyncTaskTracker;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{ArrayBuffer, JSGlobalObject, JSValue, JsResult, PinnedArrayBuffer, StringJsc as _};
 use bun_paths::{self as paths, OSPath, OSPathChar, OSPathSliceZ, Path};
+use bun_standalone_graph::compiled_program::SourcePathKind;
 use bun_sys::FdExt as _;
 use bun_sys::{self as sys, E, Fd as FD, Maybe, Mode, SystemErrno};
 use bun_threading::UnboundedQueue;
@@ -2286,7 +2287,7 @@ mod _async_tasks {
             let state = this.state.get_mut();
             state.done = Some(done);
             state.root_dir = Some(sys::File::from_fd(this.root_fd));
-            this.perform_work(&this.root_path, true);
+            this.perform_work(None);
             (this.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1).then(|| this.finish_scan())
         }
 
@@ -2348,7 +2349,7 @@ mod _async_tasks {
         #[allow(clippy::boxed_local)]
         fn run_owned(self: Box<Self>) {
             let scan = self.readdir_task;
-            scan.perform_work(&self.basename, false);
+            scan.perform_work(Some(&self.basename));
             // No `&self` here: another thread can free `scan` after this. `AcqRel` publishes every subtask's results to the last.
             if scan.subtask_count.fetch_sub(1, Ordering::AcqRel) == 1 {
                 scan.finish_scan().finish();
@@ -2418,7 +2419,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(&self, basename: &ZStr, is_root: bool) {
+        fn perform_work(&self, subdir: Option<&ZStr>) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -2435,9 +2436,8 @@ mod _async_tasks {
                         Vec::with_capacity(8192usize / core::mem::size_of::<$T>());
                     let res = NodeFS::readdir_with_entries_recursive_async::<$T>(
                         self,
-                        basename,
+                        subdir,
                         &mut entries,
-                        is_root,
                     );
                     match res {
                         Err(err) => {
@@ -2608,7 +2608,13 @@ pub(crate) mod args {
             let len: u64 = if len_value.is_undefined() {
                 0
             } else {
-                validators::validate_integer(ctx, len_value, "len", None, None)?.max(0) as u64
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    bun_jsc::MIN_SAFE_INTEGER..=bun_jsc::MAX_SAFE_INTEGER,
+                )?
+                .max(0) as u64
             };
             Ok(Truncate {
                 path,
@@ -2674,8 +2680,7 @@ pub(crate) mod args {
                         ctx,
                         len_value,
                         "len",
-                        Some(i52::MIN),
-                        Some(BLOB_SIZE_MAX as i64),
+                        i52::MIN..=BLOB_SIZE_MAX as i64,
                     )?
                     .max(0),
                 )
@@ -2707,8 +2712,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2720,8 +2724,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Chown { path, uid, gid })
@@ -2748,8 +2751,7 @@ pub(crate) mod args {
                     ctx,
                     uid_value,
                     "uid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             let gid: u32 = 'brk: {
@@ -2761,8 +2763,7 @@ pub(crate) mod args {
                     ctx,
                     gid_value,
                     "gid",
-                    Some(-1),
-                    Some(u32::MAX as i64),
+                    -1..=u32::MAX as i64,
                 )? as u32;
             };
             Ok(Fchown { fd, uid, gid })
@@ -3263,8 +3264,7 @@ pub(crate) mod args {
                             ctx,
                             delay,
                             "options.retryDelay",
-                            Some(0),
-                            Some(c_uint::MAX as i64),
+                            0..=c_uint::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3273,8 +3273,7 @@ pub(crate) mod args {
                             ctx,
                             retries,
                             "options.maxRetries",
-                            Some(0),
-                            Some(u32::MAX as i64),
+                            0..=u32::MAX as i64,
                         )?)
                         .expect("infallible: validated range");
                     }
@@ -3633,8 +3632,7 @@ pub(crate) mod args {
                             ctx,
                             current,
                             "offset",
-                            Some(0),
-                            Some(9007199254740991),
+                            0..=9007199254740991,
                         )?)
                         .expect("infallible: validated range");
                         arguments.eat();
@@ -3792,8 +3790,7 @@ pub(crate) mod args {
                     ctx,
                     offset_value,
                     "offset",
-                    Some(0),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    0..=bun_jsc::MAX_SAFE_INTEGER,
                 )?)
                 .expect("infallible: validated range")
             };
@@ -3905,8 +3902,7 @@ pub(crate) mod args {
                     ctx,
                     position_value,
                     "position",
-                    Some(-1),
-                    Some(bun_jsc::MAX_SAFE_INTEGER),
+                    -1..=bun_jsc::MAX_SAFE_INTEGER,
                 )?
             } else if let Some(position) = bun_jsc::JSBigInt::from_js(&position_value) {
                 // const maxPosition = 2n ** 63n - 1n - BigInt(length)
@@ -5922,11 +5918,11 @@ impl NodeFS {
         matches!(errno, E::ENOENT | E::ENOTDIR | E::EPERM)
     }
 
-    /// `basename` is the path below the root of the directory that failed, unless that is the root itself.
-    fn readdir_error(root: &[u8], basename: &ZStr, is_root: bool, err: &sys::Error) -> sys::Error {
-        match is_root {
-            true => err.with_path(root),
-            false => err.with_path(&Path::join(&[root, basename])),
+    /// `subdir` is the path below the root of the directory that failed, unless that is the root itself.
+    fn readdir_error(root: &[u8], subdir: Option<&ZStr>, err: &sys::Error) -> sys::Error {
+        match subdir {
+            None => err.with_path(root),
+            Some(subdir) => err.with_path(&Path::join(&[root, subdir])),
         }
     }
 
@@ -5948,29 +5944,25 @@ impl NodeFS {
 
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
         async_task: &AsyncReaddirRecursiveTask,
-        basename: &ZStr,
+        subdir: Option<&ZStr>,
         entries: &mut Vec<T>,
-        is_root: bool,
     ) -> Maybe<()> {
         let root_basename = async_task.root_path.as_bytes();
-        let subdir;
-        let dir: &sys::File = if is_root {
-            sys::File::borrow(&async_task.root_fd)
-        } else {
-            match Self::readdir_open(async_task.root_fd, basename) {
+        let opened;
+        let dir: &sys::File = match subdir {
+            None => sys::File::borrow(&async_task.root_fd),
+            Some(basename) => match Self::readdir_open(async_task.root_fd, basename) {
                 Err(err) if Self::readdir_skips_subdir(err.get_errno()) => return Ok(()),
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, false, &err));
-                }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
                 Ok(fd) => {
-                    subdir = sys::File::from_fd(fd);
-                    &subdir
+                    opened = sys::File::from_fd(fd);
+                    &opened
                 }
-            }
+            },
         };
 
         let mut iterator = DirIterator::iterate(dir.fd());
-        let below_root = if is_root { b"" } else { basename.as_bytes() };
+        let below_root = subdir.map_or(&b""[..], ZStr::as_bytes);
         let mut dirent_path = BunString::EMPTY;
         let mut entry_path = Path::from(below_root);
 
@@ -5978,10 +5970,10 @@ impl NodeFS {
             let current = match iterator.next() {
                 Ok(Some(ent)) => ent,
                 Ok(None) => break,
-                Err(err) if !is_root && Self::readdir_skips_subdir(err.get_errno()) => break,
-                Err(err) => {
-                    return Err(Self::readdir_error(root_basename, basename, is_root, &err));
+                Err(err) if subdir.is_some() && Self::readdir_skips_subdir(err.get_errno()) => {
+                    break;
                 }
+                Err(err) => return Err(Self::readdir_error(root_basename, subdir, &err)),
             };
             let utf8_name = current.name.slice_u8();
 
@@ -6261,7 +6253,7 @@ impl NodeFS {
     }
 
     fn append_embedded_entries<T: ReaddirEntry>(
-        list: Vec<(Box<[u8]>, bool)>,
+        list: Vec<(Box<[u8]>, SourcePathKind)>,
         args: &args::Readdir,
         recursive: bool,
         flavor: Flavor,
@@ -6274,12 +6266,8 @@ impl NodeFS {
             BunString::EMPTY
         };
         let mut joined = Path::from(input_path);
-        for (mut name, is_dir) in list {
-            let kind = if is_dir {
-                sys::FileKind::Directory
-            } else {
-                sys::FileKind::File
-            };
+        for (mut name, kind) in list {
+            let kind = sys::FileKind::from(kind);
             if recursive {
                 paths::to_native_in_place(&mut name);
                 let (base, parent) = (paths::basename(&name), paths::dirname_or_root(&name));
@@ -6463,8 +6451,7 @@ impl NodeFS {
                                 Some(buffer) => Ok(ret::ReadFileWithOptions::Buffer(
                                     bun_jsc::MarkedArrayBuffer {
                                         buffer,
-                                        owns_buffer: false,
-                                        is_private_copy: false,
+                                        backing: bun_jsc::array_buffer::Backing::Borrowed,
                                     },
                                 )),
                                 // This case shouldn't really happen.

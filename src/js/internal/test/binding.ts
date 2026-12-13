@@ -119,18 +119,19 @@ function internalBinding(name: string) {
     // The icu-era binding node exposed until nodejs/node#55156; vendored
     // tests like test-icu-punycode still consume it.
     case "icu": {
-      const icu = $cpp("NodeURL.cpp", "Bun::createNodeICUBinding");
-      // Node asked ICU's converter registry; answer from the runtime's
-      // encoding registry instead.
-      icu.hasConverter = function hasConverter(label: string) {
-        try {
-          new TextDecoder(label);
-          return true;
-        } catch {
-          return false;
-        }
+      return {
+        toASCII: $bindgen("node_url_binding.bind.ts", "icuToASCII"),
+        toUnicode: $bindgen("node_url_binding.bind.ts", "icuToUnicode"),
+        // Node asked ICU's converter registry; answer from the runtime's encoding registry instead.
+        hasConverter(label: string) {
+          try {
+            new TextDecoder(label);
+            return true;
+          } catch {
+            return false;
+          }
+        },
       };
-      return icu;
     }
     default: {
       const err = new Error(`internalBinding("${name}") is not implemented in Bun`);

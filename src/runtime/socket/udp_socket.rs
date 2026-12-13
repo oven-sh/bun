@@ -8,7 +8,7 @@ use bun_io::JsKeepAlive;
 use bun_jsc::JsCell;
 use bun_jsc::array_buffer::BinaryType;
 use bun_jsc::bindgen::{self, IntoError as _, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{
     JSGlobalObject, JSValue, JsRef, JsResult, MarkedArgumentBuffer, StringJsc, SysErrorJsc,
     SystemError,
@@ -20,6 +20,7 @@ use crate::node::validators;
 use bun_sys::posix::sockaddr_storage;
 use bun_sys::{self, SystemErrno};
 use bun_uws as uws;
+use bun_uws_sys::udp::SocketBuffer;
 #[cfg(not(windows))]
 use libc::sockaddr_storage;
 
@@ -306,7 +307,7 @@ impl UDPSocketConfig {
         };
 
         let flags: i32 = if let Some(value) = options.get_truthy(global_this, "flags")? {
-            validators::validate_int32(global_this, value, "flags", None, None)?
+            validators::validate_int32(global_this, value, "flags", i32::MIN..=i32::MAX)?
         } else {
             0
         };
@@ -315,7 +316,8 @@ impl UDPSocketConfig {
         // values are rejected instead of coercing to 0.
         let fd: Option<i32> = match options.get(global_this, "fd")? {
             Some(value) if !value.is_undefined_or_null() => {
-                let number = validators::validate_int32(global_this, value, "fd", None, None)?;
+                let number =
+                    validators::validate_int32(global_this, value, "fd", i32::MIN..=i32::MAX)?;
                 if number < 0 {
                     return Err(global_this.throw_invalid_arguments(format_args!(
                         "Expected \"fd\" to be a non-negative integer"
@@ -690,7 +692,7 @@ impl UDPSocket {
             return;
         }
         if callback.is_empty_or_undefined_or_null() {
-            let _ = vm.uncaught_exception(global_this, err, false);
+            let _ = vm.uncaught_exception(global_this, err, ErrorOrigin::UncaughtException);
             return;
         }
 
@@ -1552,7 +1554,11 @@ pub(crate) fn buffer_size(this: &UDPSocket, size: i32, is_recv: bool) -> bun_sys
     };
 
     let mut value: c_int = 0;
-    let res = socket.buffer_size(is_recv, size, &mut value);
+    let buffer = match is_recv {
+        true => SocketBuffer::Receive,
+        false => SocketBuffer::Send,
+    };
+    let res = socket.buffer_size(buffer, size, &mut value);
     if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
         return Err(err);
     }

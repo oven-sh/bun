@@ -241,11 +241,7 @@ pub(crate) fn write_directive<'a>(statement: Stmt<'a>, f: &mut Formatter<'a>) {
     write!(
         f,
         [
-            FormatLiteralStringToken::new(
-                expression.text(),
-                false,
-                StringLiteralParentKind::Directive
-            ),
+            FormatLiteralStringToken::new(expression.text(), StringLiteralParentKind::Directive),
             OptionalSemicolon
         ]
     );

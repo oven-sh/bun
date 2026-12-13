@@ -217,4 +217,40 @@ console.log(JSON.stringify([
       }),
     buildLimit,
   );
+
+  test(
+    "code that means the same where a variable hides a constant or is named like a keyword",
+    () =>
+      slot(async () => {
+        for (const minifies of ["--minify-whitespace", "--minify"]) {
+          const { plain, aot } = await textsIn(
+            {
+              "main.ts": `// @ts-nocheck
+function constants(undefined, NaN, Infinity) { return [void 0, 0 / 0, 1 / 0, -1 / 0, 2 * (1 / 0), (0 / 0) ** 2, typeof (void 0)?.x].map(String) }
+function nested(undefined) { return () => [void 0].map(String) }
+function loop(async) { for ((async) of [1, 2]); return async }
+const evaluated = it => (0, eval)("(" + it + ")");
+console.log(JSON.stringify([
+  ...evaluated(constants)(7, 8, 9), ...evaluated(nested)(7)(), String(evaluated(loop)()),
+]));
+`,
+            },
+            minifies,
+          );
+          expect(plain).toEqual([
+            "undefined",
+            "NaN",
+            "Infinity",
+            "-Infinity",
+            "Infinity",
+            "NaN",
+            "undefined",
+            "undefined",
+            "2",
+          ]);
+          expect(aot).toEqual(plain);
+        }
+      }),
+    buildLimit * 2,
+  );
 });

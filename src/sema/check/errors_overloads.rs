@@ -592,9 +592,12 @@ impl Checker<'_, '_> {
                 }
                 return;
             }
+            // "Abstract methods can't have an implementation in the same class, so the next method can't be a misnamed
+            // one."
             if self
                 .function_of_declaration((file, subsequent))
                 .is_some_and(|next| has_body(&hir[next]))
+                && !self.is_abstract_declaration(node)
             {
                 // `DeclarationNameToString`
                 let has_name = match decl {

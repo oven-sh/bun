@@ -11,7 +11,8 @@ mod keywords;
 mod names;
 mod targets;
 
-use super::{Stage, SyntaxError, espree, oxc_typescript};
+use super::espree::{self, CommonJsExtension, OxcPasses};
+use super::{Stage, SyntaxError, oxc_typescript};
 use crate::ast::{
     Class, Expr, ExprTag, File, FnBody, Func, Handle, ImportAttributes, KeyKind, Name, Node, Param,
     Pat, PropKind, Stmt, StmtTag,
@@ -22,8 +23,8 @@ use crate::utils::oxlint::{can_be_script_or_module, has_module_syntax};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{ClassOwner, Parent};
 use bun_sema::hir::{
-    Diagnostic, DiagnosticKind, ExprKind, Flags, FnKind, Modifier, ModifierKind, ParamId, PatKind,
-    StmtId, StmtKind, VarDecl, VarKind, rare,
+    Diagnostic, DiagnosticKind, ExprKind, Flags, FnKind, Import, ImportPhase, Modifier,
+    ModifierKind, ParamId, PatKind, StmtId, StmtKind, VarDecl, VarKind, rare,
 };
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -372,19 +373,18 @@ fn import_phase_without_call<'a>(file: &'a File<'a>, recorded: &[Diagnostic]) ->
 
 /// `import defer a from "b"`, `import defer { a } from "b"`: only a namespace can be deferred.
 fn deferred_imports<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
-    let deferred = file.hir.imports.iter().filter(|it| it.is_deferred);
+    let is_deferred = |it: &&Import| it.phase == ImportPhase::Defer;
+    let deferred = file.hir.imports.iter().filter(is_deferred);
     let rejected = deferred.filter_map(|it| {
-        // `import source a from "b"` also has `is_deferred` set.
-        let clause = file.text().get(it.clause_start as usize..)?;
-        let (message, code) = match clause.starts_with(b"defer") {
-            true if it.default.is_some() => (
+        let (message, code) = if it.default.is_some() {
+            (
                 "Default imports are not allowed in a deferred import.",
                 18058,
-            ),
-            true if it.has_named_imports => {
-                ("Named imports are not allowed in a deferred import.", 18059)
-            }
-            _ => return None,
+            )
+        } else if it.has_named_imports {
+            ("Named imports are not allowed in a deferred import.", 18059)
+        } else {
+            return None;
         };
         let keyword = Span::new(it.clause_start, it.clause_start + "defer".len() as u32);
         Some(
@@ -748,7 +748,10 @@ fn translate_jsx_error<'a>(
     Some(match it.code {
         17002 => mismatch(label, opened_before(label.start.checked_sub(2)?)?).stage(Stage::Parser),
         17015 => {
-            let fragment = hir.jsx.iter().find(|it| it.close_pos + 2 == label.start)?;
+            let fragment = hir
+                .jsx
+                .iter()
+                .find(|it| it.close_pos.checked_add(2) == Some(label.start))?;
             let opening = Span::new(fragment.opening_end.checked_sub(2)?, fragment.opening_end);
             SyntaxError::oxc_error(
                 label,
@@ -1894,11 +1897,16 @@ fn reparse_like_oxc<'a>(file: &'a File<'a>, all: &mut Vec<SyntaxError>) {
     }
 }
 
-/// The errors oxlint rejects a file for, in the order it prints them.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum OxcTool {
+    Oxlint,
+    /// It only runs oxc's parser, and doesn't have it parse regular expressions. Such a file has no symbols.
+    Oxfmt,
+}
+
+/// The errors `tool` rejects a file for, in the order oxlint prints them.
 ///
 /// - `typescript_errors`: the errors from TypeScript's parser, in oxc's wording.
-/// - `is_oxfmt`: return the errors oxfmt rejects the file for instead. oxfmt only runs oxc's parser, and doesn't have
-///   it parse regular expressions. Such a file has no symbols.
 /// - `stop`: the index in the file's diagnostics of the one where oxc's parser gives up. Diagnostics are in the order
 ///   our parser found them, and oxc's parser never reaches the code behind the later ones.
 ///
@@ -1907,16 +1915,20 @@ pub(super) fn errors<'a>(
     file: &'a File<'a>,
     typescript_errors: Vec<SyntaxError>,
     stop: Option<usize>,
-    is_oxfmt: bool,
+    tool: OxcTool,
 ) -> Vec<SyntaxError> {
     // If TypeScript's parser has an error, the tree has holes. oxc's parser has an error too, so the semantic pass's
     // errors aren't printed. We don't compute them, and never use the scopes of such a tree.
     let has_holes = !typescript_errors.is_empty();
-    let is_whole = !has_holes && !is_oxfmt;
+    let passes = match (tool, has_holes) {
+        (OxcTool::Oxlint, false) => OxcPasses::ParserAndSemantic,
+        (OxcTool::Oxlint, true) => OxcPasses::Parser,
+        (OxcTool::Oxfmt, _) => OxcPasses::ParserOfOxfmt,
+    };
     // A diagnostic the parser recorded in oxc's wording comes before a TypeScript parser error at the same offset.
     let mut all = match has_holes {
         true => oxc_typescript::recorded_errors(file, stop),
-        false => oxc_typescript::errors(file, !is_oxfmt),
+        false => oxc_typescript::errors(file, tool == OxcTool::Oxlint),
     };
     all.extend(typescript_errors);
     all.extend(module_attributes(file));
@@ -1924,12 +1936,18 @@ pub(super) fn errors<'a>(
     if !file.is_javascript() {
         all.extend(declare_in_ambient_context(file));
     }
-    if is_whole {
+    if passes == OxcPasses::ParserAndSemantic {
         all.extend(class_without_name(file));
     }
     match file.path() {
-        [.., b'.', b'c', b'j', b's'] => all.extend(espree::module_syntax_in_commonjs(file, false)),
-        [.., b'.', b'c', b't', b's'] => all.extend(espree::module_syntax_in_commonjs(file, true)),
+        [.., b'.', b'c', b'j', b's'] => all.extend(espree::module_syntax_in_commonjs(
+            file,
+            CommonJsExtension::Cjs,
+        )),
+        [.., b'.', b'c', b't', b's'] => all.extend(espree::module_syntax_in_commonjs(
+            file,
+            CommonJsExtension::Cts,
+        )),
         _ => {}
     }
     let recorded = file.hir.diagnostics;
@@ -1938,10 +1956,10 @@ pub(super) fn errors<'a>(
         .unwrap_or(recorded);
     all.extend(misplaced_await_and_yield(file, recorded));
     all.extend(import_phase_without_call(file, recorded));
-    all.extend(espree::oxc_errors(file, !is_whole, is_oxfmt));
+    all.extend(espree::oxc_errors(file, passes));
     all.extend(targets::errors(file));
     // oxc reports the first four after it has finished the file, in this order.
-    if is_whole {
+    if passes == OxcPasses::ParserAndSemantic {
         all.extend(names::class_members(file));
         all.extend(names::exports(file));
         all.extend(names::redeclarations(file));
@@ -1951,7 +1969,7 @@ pub(super) fn errors<'a>(
         all.extend(duplicate_parameters(file));
     }
     // The parser doesn't set the `ODD_EXPORT` bit for a file it fails on.
-    if has_holes || is_oxfmt && file.has_rare_syntax(rare::ODD_EXPORT) {
+    if has_holes || tool == OxcTool::Oxfmt && file.has_rare_syntax(rare::ODD_EXPORT) {
         all.extend(names::duplicate_exports(file));
     }
     all.extend(deferred_imports(file));
@@ -1965,7 +1983,9 @@ pub(super) fn errors<'a>(
     // The sort is stable, so errors with the same key stay in the order of the checks above.
     crate::utils::sort::sort_by_key(&mut all, SyntaxError::order);
     discard_errors_like_oxc(file, &mut all);
-    if !is_whole || all.iter().any(|it| it.oxc_details.stage != Stage::Semantic) {
+    if passes != OxcPasses::ParserAndSemantic
+        || all.iter().any(|it| it.oxc_details.stage != Stage::Semantic)
+    {
         all.retain(|it| it.oxc_details.stage != Stage::Semantic);
     }
     all.dedup_by(|a, b| a.at == b.at && a.order() == b.order() && a.message == b.message);

@@ -67,7 +67,7 @@ impl Rule for DisplayName {
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let may_have_context_objects = self.check_context_objects && file.mentions("createContext");
         // oxlint iterates over the file's variables, upstream over its list of components.
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return (may_have_context_objects || Components::may_have_any(file)).then_some(());
         }
         if file.has_exprs([ExprTag::Jsx]) || !component_wrapper_functions(file).is_empty() {
@@ -96,7 +96,7 @@ impl Rule for DisplayName {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if cx.language().is_oxlint { run_once(self, cx) } else { self.program_exit(cx) }
+        if cx.language().is_oxlint() { run_once(self, cx) } else { self.program_exit(cx) }
     }
 }
 

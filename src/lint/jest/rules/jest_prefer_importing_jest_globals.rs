@@ -4,6 +4,7 @@ use crate::jest::{
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 use bun_lint::utils::oxlint::source_type;
+use bun_lint::modules::ModuleSystem;
 use bun_lint_oxlint::import::{ImportImportName, import_entries, import_entries_of};
 use std::collections::BTreeSet;
 
@@ -107,8 +108,8 @@ fn is_module<'a>(file: &'a File<'a>) -> bool {
     source_type(file) == SourceType::Module
 }
 
-fn create_import_text(is_module: bool, functions: &Names) -> Vec<u8> {
-    let (start, end) = if is_module {
+fn create_import_text(module_system: ModuleSystem, functions: &Names) -> Vec<u8> {
+    let (start, end) = if module_system == ModuleSystem::Import {
         ("import { ", " } from '@jest/globals';")
     } else {
         ("const { ", " } = require('@jest/globals');")
@@ -117,7 +118,7 @@ fn create_import_text(is_module: bool, functions: &Names) -> Vec<u8> {
 }
 
 fn build_fix<'a>(file: &'a File<'a>, fixer: Fixer<'a>, mut functions_to_import: Names) -> Fix {
-    let is_module = is_module(file);
+    let module_system = if is_module(file) { ModuleSystem::Import } else { ModuleSystem::Require };
     // Merge into the first `import .. from "@jest/globals"`.
     if let Some(first) =
         import_entries(file).find(|it| it.declaration.spec().is(IMPORT_SOURCE) && !it.is_type())
@@ -140,7 +141,7 @@ fn build_fix<'a>(file: &'a File<'a>, fixer: Fixer<'a>, mut functions_to_import: 
         }
         return fixer.replace(
             first.declaration.stmt(),
-            create_import_text(true, &functions_to_import),
+            create_import_text(ModuleSystem::Import, &functions_to_import),
         );
     }
     // Merge into the first `const { .. } = require("@jest/globals")`.
@@ -184,7 +185,7 @@ fn build_fix<'a>(file: &'a File<'a>, fixer: Fixer<'a>, mut functions_to_import: 
                     .and_then(|it| it.name())
                     && let Some(value_name) = prop.value().as_ident()
                 {
-                    let alias_sep = if is_module { " as " } else { ": " };
+                    let alias_sep = if module_system == ModuleSystem::Import { " as " } else { ": " };
                     functions_to_import.insert(match key_name == value_name {
                         true => key_name.bytes().to_vec(),
                         false => {
@@ -200,9 +201,9 @@ fn build_fix<'a>(file: &'a File<'a>, fixer: Fixer<'a>, mut functions_to_import: 
         };
         return fixer.replace(
             declaration,
-            create_import_text(is_module, &functions_to_import),
+            create_import_text(module_system, &functions_to_import),
         );
     }
     // oxlint only skips the `#!` line and the directives, so it inserts the import above `// @ts-nocheck`.
-    fixer.insert_first_statement(&create_import_text(is_module, &functions_to_import))
+    fixer.insert_first_statement(&create_import_text(module_system, &functions_to_import))
 }

@@ -117,7 +117,7 @@ fn get_array_method_name<'a>(func: Func<'a>, state: &mut State<'a>) -> Option<(&
                 let (callee, args) = (call.callee(), call.args());
                 let is_second = args.get(1) == Some(current);
                 // oxlint only checks calls without extra arguments, and no `from` other than `Array.from`.
-                if current.file().language().is_oxlint
+                if current.file().language().is_oxlint()
                     && (args.len() != if is_second { 2 } else { 1 }
                         || is_second
                             && !matches!(callee.kind(), ExprKind::Dot { obj, .. } | ExprKind::Index { obj, .. }
@@ -159,13 +159,26 @@ pub(crate) fn is_expression_void(e: Expr) -> bool {
     e.unary_op() == Some(UnOp::Void)
 }
 
+/// How a function gives its value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ReturnForm {
+    /// `=> value`
+    Arrow,
+    /// `return value`
+    Statement,
+}
+
 /// ESLint's `voidPrependFixer`. `return_or_arrow` is the `return` or the `=>` before `node`.
-pub(crate) fn void_prepend_fixer<'a>(fixer: Fixer<'a>, node: Expr<'a>, return_or_arrow: Span, is_return: bool) -> [Fix; 2] {
-    let requires_parens =
-        ast_utils::get_precedence(node) < PRECEDENCE_OF_VOID && !ast_utils::is_parenthesised(node);
+pub(crate) fn void_prepend_fixer<'a>(
+    fixer: Fixer<'a>,
+    node: Expr<'a>,
+    return_or_arrow: Span,
+    form: ReturnForm,
+) -> [Fix; 2] {
+    let requires_parens = ast_utils::get_precedence(node) < PRECEDENCE_OF_VOID && !ast_utils::is_parenthesised(node);
     let first_token = skip_trivia(fixer.file().text(), return_or_arrow.end);
     // `=>` allows `void` to be adjacent.
-    let prepend_space = is_return && return_or_arrow.end == first_token;
+    let prepend_space = form == ReturnForm::Statement && return_or_arrow.end == first_token;
     let before = [
         if prepend_space { " " } else { "" },
         "void ",
@@ -256,7 +269,7 @@ impl ArrayCallbackReturn {
     fn check_for_each_callback<'a>(&self, func: Func<'a>, callee: Expr<'a>, cx: &Cx<'a, Self>) {
         let is_allowed = |value: Expr<'a>| self.allow_void && is_expression_void(value);
         // oxlint reports a callback once, at the method's name.
-        let oxlint_span = method_label_span(callee, "forEach").filter(|_| cx.language().is_oxlint);
+        let oxlint_span = method_label_span(callee, "forEach").filter(|_| cx.language().is_oxlint());
         let label = |labels: &mut Details, value: Expr<'a>| {
             labels.first("\"Array.prototype.forEach\" is called here.");
             labels.push(value.outer_span(), match self.allow_void {
@@ -280,7 +293,8 @@ impl ArrayCallbackReturn {
             if self.allow_void {
                 let start = statement.span().start;
                 let keyword = Span::new(start, start + "return".len() as u32);
-                report.suggest(PREPEND_VOID, |fixer| void_prepend_fixer(fixer, argument, keyword, true));
+                report
+                    .suggest(PREPEND_VOID, |fixer| void_prepend_fixer(fixer, argument, keyword, ReturnForm::Statement));
             }
             if oxlint_span.is_some() {
                 return;
@@ -301,7 +315,7 @@ impl ArrayCallbackReturn {
         }
         if self.allow_void {
             report.suggest(PREPEND_VOID, |fixer| {
-                Some(void_prepend_fixer(fixer, body, func.arrow_span()?, false))
+                Some(void_prepend_fixer(fixer, body, func.arrow_span()?, ReturnForm::Arrow))
             });
         }
     }
@@ -351,7 +365,7 @@ impl ArrayCallbackReturn {
             }
             return;
         }
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return self.check_as_oxlint(func, (method, callee), cx);
         }
         let mut has_return = false;

@@ -56,7 +56,7 @@ impl<'a> TypeNode<'a> {
             hir::TypeNodeKind::JSDoc {
                 ty,
                 kind: hir::JSDocTypeKind::Nullable,
-                is_postfix: false,
+                fixity: hir::Fixity::Prefix,
             } => TypeNode::some(self.file, ty),
             _ => None,
         }

@@ -1,6 +1,7 @@
 //! `discriminateAnyType.ts`
 
 use super::{has_room_on_the_stack, is_type_any_array_type, is_type_any_type};
+use crate::language::Tool;
 use crate::types::tsutils::{is_thenable_type, is_union_or_intersection_type, type_constituents};
 use crate::types::{IdSet, Locate, TsNode, Type};
 
@@ -36,11 +37,11 @@ fn discriminate_any_type_worker<'a>(
         return AnyType::AnyArray;
     }
     // tsgolint's `TypeRecurser` tests the leaves of nested unions and intersections.
-    let found_promise_any = match ty.file().language().is_oxlint {
-        true => type_recurser(ty, &mut |part: Type<'a>| {
+    let found_promise_any = match ty.file().language().tool() {
+        Tool::Oxlint => type_recurser(ty, &mut |part: Type<'a>| {
             is_promise_any(part, ts_node, visited)
         }),
-        false => type_constituents(ty)
+        Tool::Eslint => type_constituents(ty)
             .into_iter()
             .any(|part| is_promise_any(part, ts_node, visited)),
     };

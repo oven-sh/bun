@@ -379,7 +379,7 @@ fields! {
     Pat { kind; pos, end }
     Func {
         type_params, params, this_param, ret, body;
-        kind, flags, name, name_pos, anchor, start, text_start, is_strict, is_strict_by_syntax
+        kind, flags, name, name_pos, anchor, start, text_start, strictness
     }
     Class {
         type_params, extends, extends_args, other_extends, implements, other_implements, members, modifiers;
@@ -388,17 +388,17 @@ fields! {
     Interface { type_params, extends, other_heritage, members, stmt; name, name_pos, flags }
     Alias { type_params, ty, stmt; name, name_pos, flags }
     Enum { members, stmt; name, name_pos, flags }
-    Module { body, stmt; name, name_pos, flags, has_body, specifies_module, is_erased }
+    Module { attributes, body, stmt; name, name_pos, flags, has_body, specifies_module, is_erased }
     Import {
         named, stmt, attributes;
         spec, default, default_pos, namespace, namespace_pos, clause_start, clause_end, namespace_start,
-        has_named_imports, type_only, is_deferred, mode, loaded_as
+        has_named_imports, type_only, phase, mode, loaded_as
     }
     ImportEquals { target, expression, stmt; name, name_pos, flags }
     Export { items, stmt, attributes; spec, has_module_specifier, type_only, mode }
     Mapped {
         param, name_ty, ty, members;
-        readonly, optional, is_readonly_with_plus, is_optional_with_plus
+        readonly_token, question_token
     }
     PatProp { key, value, default; name_kind, is_rest, pos, key_pos, end }
     PatElem { pat, default; is_rest, start, end }
@@ -516,14 +516,10 @@ impl Moves for TypeNodeKind {
             K::Keyof(ty) => K::Keyof(ty.moved(by)),
             K::Readonly(ty) => K::Readonly(ty.moved(by)),
             K::Unique(ty) => K::Unique(ty.moved(by)),
-            K::JSDoc {
-                ty,
-                kind,
-                is_postfix,
-            } => K::JSDoc {
+            K::JSDoc { ty, kind, fixity } => K::JSDoc {
                 ty: ty.moved(by),
                 kind,
-                is_postfix,
+                fixity,
             },
             K::Typeof {
                 name,
@@ -769,8 +765,7 @@ impl Stretch {
             is_flow: _,
             check_directive: _,
             is_forced_module: _,
-            is_script_for_project: _,
-            is_script_with_code: _,
+            script_for_project: _,
             runs_beside_loader: _,
             legacy_decorators: _,
             source_len: _,
@@ -779,8 +774,7 @@ impl Stretch {
             jsx_pragmas: _,
             bases: _,
             lazy: _,
-            is_strict: _,
-            is_strict_by_syntax: _,
+            strictness: _,
             has_module_syntax,
             has_errors,
             ran_out_of_stack,
@@ -815,7 +809,6 @@ impl Stretch {
             modifiers_of_props,
             unclosed_literals,
             stray_decorators,
-            deferred_import_calls,
             import_call_type_args,
             import_attributes,
             specifier_expressions,
@@ -832,7 +825,7 @@ impl Stretch {
             jsdoc_member_comments,
             jsdoc_param_errors,
             functions_with_param_tags,
-            unmatched_augments_tags,
+            augments_tags,
             props,
             calls,
             cases,
@@ -871,7 +864,6 @@ impl Stretch {
             modifiers_of_props,
             unclosed_literals,
             stray_decorators,
-            deferred_import_calls,
             import_call_type_args,
             import_attributes,
             specifier_expressions,
@@ -888,7 +880,7 @@ impl Stretch {
             jsdoc_member_comments,
             jsdoc_param_errors,
             functions_with_param_tags,
-            unmatched_augments_tags,
+            augments_tags,
             props,
             calls,
             cases,

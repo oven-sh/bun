@@ -3,9 +3,15 @@ use crate::unicorn::GLOBAL_OBJECT_NAMES;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Always,
+    Never,
+}
+
 /// Enforce or disallow explicit `delay` argument for `setTimeout()` and `setInterval()`.
 pub struct ExplicitTimerDelay {
-    is_never: bool,
+    mode: Mode,
 }
 
 const MISSING_DELAY: &Message = &Message::new("", "`{{name}}` should have an explicit delay argument.");
@@ -19,7 +25,7 @@ impl Rule for ExplicitTimerDelay {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        ExplicitTimerDelay { is_never: options.str(0) == Some("never") }
+        ExplicitTimerDelay { mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always } }
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
@@ -31,20 +37,24 @@ impl Rule for ExplicitTimerDelay {
             return;
         };
         let arguments = call_expr.args();
-        if arguments.len() != 1 + usize::from(self.is_never) || call_expr.is_optional() {
+        if arguments.len() != 1 + usize::from(self.mode == Mode::Never) || call_expr.is_optional() {
             return;
         }
         let (Some(first_argument), Some(last_argument)) = (arguments.first(), arguments.last()) else {
             return;
         };
-        if if self.is_never { !is_zero_delay(last_argument) } else { first_argument.tag() == ExprTag::Spread } {
+        let is_allowed = match self.mode {
+            Mode::Never => !is_zero_delay(last_argument),
+            Mode::Always => first_argument.tag() == ExprTag::Spread,
+        };
+        if is_allowed {
             return;
         }
         let Some(name) = timer_name(call_expr).map(Name::bytes) else {
             return;
         };
         let end_of_first = first_argument.outer_span().end;
-        if self.is_never {
+        if self.mode == Mode::Never {
             let delay = last_argument.outer_span();
             cx.report(delay, REDUNDANT_DELAY)
                 .data("name", name)

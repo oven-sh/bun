@@ -8,19 +8,40 @@ use bun_ast::binding::Data as B;
 use bun_ast::expr::Data as E;
 use bun_ast::stmt::Data as S;
 use bun_ast::{Binding, Expr, Stmt, StoreSlice};
+use bun_core::StackCheck;
+use core::cell::Cell;
 
-pub(crate) fn relayout(arena: &Arena, ast: &mut bun_ast::Ast<'_>, split: bool) {
-    let cx = Cx { arena, split };
+/// `None` if the tree is too deep to walk.
+pub(crate) fn relayout(arena: &Arena, ast: &mut bun_ast::Ast<'_>, split: bool) -> Option<()> {
+    let cx = Cx {
+        arena,
+        split,
+        stack: StackCheck::init(),
+        is_complete: Cell::new(true),
+    };
     for part in ast.parts.iter_mut() {
         stmt_list(&cx, &mut part.stmts);
     }
+    cx.is_complete.get().then_some(())
 }
 
 struct Cx<'a> {
     arena: &'a Arena,
     split: bool,
+    stack: StackCheck,
+    is_complete: Cell<bool>,
 }
 type C<'c, 'a> = &'c Cx<'a>;
+
+impl Cx<'_> {
+    fn has_stack(&self) -> bool {
+        let has_stack = self.stack.is_safe_to_recurse();
+        if !has_stack {
+            self.is_complete.set(false);
+        }
+        has_stack
+    }
+}
 
 /// Short literals and clauses on one line, longer ones one entry per line — decided by count, never by source.
 const ONE_LINE_MAX: usize = 3;
@@ -141,6 +162,8 @@ fn class(arena: C, c: &mut bun_ast::G::Class) {
 
 fn binding(arena: C, b: &mut Binding) {
     match &mut b.data {
+        B::BIdentifier(_) | B::BMissing(_) => {}
+        _ if !arena.has_stack() => {}
         B::BArray(a) => {
             a.is_single_line = a.items.len() <= 8;
             for item in a.items.slice_mut() {
@@ -156,7 +179,6 @@ fn binding(arena: C, b: &mut Binding) {
                 opt_expr(arena, &mut p.default_value);
             }
         }
-        B::BIdentifier(_) | B::BMissing(_) => {}
     }
 }
 
@@ -168,6 +190,7 @@ fn opt_expr(arena: C, e: &mut Option<Expr>) {
 
 fn stmt(arena: C, s: &mut Stmt) {
     match &mut s.data {
+        _ if !arena.has_stack() => {}
         S::SBlock(b) => stmt_list(arena, &mut b.stmts),
         S::SClass(c) => class(arena, &mut c.class),
         S::SDoWhile(x) => {
@@ -250,6 +273,8 @@ fn stmt(arena: C, s: &mut Stmt) {
 
 fn expr(arena: C, e: &mut Expr) {
     match &mut e.data {
+        E::EIdentifier(_) | E::ENumber(_) | E::EString(_) => {}
+        _ if !arena.has_stack() => {}
         E::EArray(x) => {
             x.is_single_line = x.items.len() <= 8;
             for i in x.items.iter_mut() {

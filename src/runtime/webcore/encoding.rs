@@ -3,6 +3,7 @@
 
 use crate::node::types::Encoding;
 use crate::webcore::jsc::{JSGlobalObject, JSValue, JsResult, StringJsc as _};
+use bun_base64::Alphabet;
 use bun_core::String as BunString;
 use bun_core::strings;
 use bun_simdutf_sys::simdutf as bun_simdutf;
@@ -150,6 +151,44 @@ unsafe extern "C" fn Bun__encoding__writeUTF16(
         write_u16::<E, false>(input, to)
     });
     r.unwrap_or(0)
+}
+
+/// # Safety
+/// As [`Bun__encoding__writeUTF16`]. They do not overlap.
+#[unsafe(no_mangle)]
+unsafe extern "C" fn TextEncoder__encodeInto16(
+    input: *const u16,
+    len: usize,
+    to: *mut u8,
+    to_len: usize,
+) -> strings::EncodeIntoResult {
+    // SAFETY: forwarded from this fn's contract.
+    let (input, to) = unsafe {
+        (
+            bun_core::ffi::slice(input, len),
+            bun_core::ffi::slice_mut(to, to_len),
+        )
+    };
+    strings::copy_utf16_into_utf8(to, input)
+}
+
+/// # Safety
+/// As [`TextEncoder__encodeInto16`].
+#[unsafe(no_mangle)]
+unsafe extern "C" fn TextEncoder__encodeInto8(
+    input: *const u8,
+    len: usize,
+    to: *mut u8,
+    to_len: usize,
+) -> strings::EncodeIntoResult {
+    // SAFETY: forwarded from this fn's contract.
+    let (input, to) = unsafe {
+        (
+            bun_core::ffi::slice(input, len),
+            bun_core::ffi::slice_mut(to, to_len),
+        )
+    };
+    strings::copy_latin1_into_utf8(to, input)
 }
 
 /// # Safety
@@ -360,8 +399,8 @@ pub(crate) fn to_bun_string_from_owned_slice(input: Vec<u8>, encoding: Encoding)
 
         // The output is strictly larger than the input, so the owned
         // allocation cannot be reused; drop it at end of scope.
-        Encoding::Base64url => encode_base64_to_bun_string(&input, true),
-        Encoding::Base64 => encode_base64_to_bun_string(&input, false),
+        Encoding::Base64url => encode_base64_to_bun_string(&input, Alphabet::UrlSafe),
+        Encoding::Base64 => encode_base64_to_bun_string(&input, Alphabet::Standard),
     }
 }
 
@@ -435,9 +474,9 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
             str
         }
 
-        Encoding::Base64url => encode_base64_to_bun_string(input, true),
+        Encoding::Base64url => encode_base64_to_bun_string(input, Alphabet::UrlSafe),
 
-        Encoding::Base64 => encode_base64_to_bun_string(input, false),
+        Encoding::Base64 => encode_base64_to_bun_string(input, Alphabet::Standard),
     }
 }
 
@@ -448,14 +487,13 @@ fn to_bun_string_comptime<const ENCODING: u8>(input: &[u8]) -> BunString {
 /// buffer wrapped in an external WTF string, because cycling large blocks
 /// through WTF's string allocator on every call is measurably more expensive
 /// than letting mimalloc reuse them.
-fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
+fn encode_base64_to_bun_string(input: &[u8], alphabet: Alphabet) -> BunString {
     // Output size above which the external-string strategy is used.
     const EXTERNAL_MIN_LEN: usize = 32 * 1024;
 
-    let to_len = if url_safe {
-        bun_base64::url_safe_encode_len(input)
-    } else {
-        bun_base64::encode_len(input)
+    let to_len = match alphabet {
+        Alphabet::UrlSafe => bun_base64::url_safe_encode_len(input),
+        Alphabet::Standard => bun_base64::encode_len(input),
     };
 
     if to_len < EXTERNAL_MIN_LEN {
@@ -463,10 +501,9 @@ fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
         if str.is_dead() {
             return str;
         }
-        let wrote = if url_safe {
-            bun_base64::encode_url_safe(chars, input)
-        } else {
-            bun_base64::encode(chars, input)
+        let wrote = match alphabet {
+            Alphabet::UrlSafe => bun_base64::encode_url_safe(chars, input),
+            Alphabet::Standard => bun_base64::encode(chars, input),
         };
         debug_assert_eq!(wrote, to_len);
         return str;
@@ -482,7 +519,7 @@ fn encode_base64_to_bun_string(input: &[u8], url_safe: bool) -> BunString {
         return BunString::OUT_OF_MEMORY;
     }
     bun_core::vec::append_with(&mut to, to_len, |spare| {
-        bun_simdutf::base64::encode(input, spare, url_safe)
+        bun_simdutf::base64::encode(input, spare, alphabet)
     });
     debug_assert_eq!(to.len(), to_len);
     create_external_globally_allocated_latin1(to)
@@ -566,8 +603,12 @@ pub(crate) fn write_u8<const ENCODING: u8, const ALLOW_PARTIAL_WRITE: bool>(
         Encoding::Hex => Ok(strings::decode_hex_to_bytes_truncate(to, input)),
 
         Encoding::Base64 | Encoding::Base64url => {
-            let is_urlsafe = matches!(encoding_from_u8(ENCODING), Encoding::Base64url);
-            Ok(bun_base64::decode_lenient(to, input, is_urlsafe))
+            let alphabet = if matches!(encoding_from_u8(ENCODING), Encoding::Base64url) {
+                Alphabet::UrlSafe
+            } else {
+                Alphabet::Standard
+            };
+            Ok(bun_base64::decode_lenient(to, input, alphabet))
         }
     }
 }
@@ -660,7 +701,11 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
                 return Vec::new();
             }
 
-            let is_urlsafe = matches!(encoding_from_u8(ENCODING), Encoding::Base64url);
+            let alphabet = if matches!(encoding_from_u8(ENCODING), Encoding::Base64url) {
+                Alphabet::UrlSafe
+            } else {
+                Alphabet::Standard
+            };
             let outlen = bun_base64::decode_lenient_len(slice.len());
             // Decode into uninitialized spare capacity: the decoder only ever
             // writes to the destination, and only the `wrote` bytes it
@@ -670,7 +715,7 @@ fn construct_from_u8<const ENCODING: u8>(input: &[u8]) -> Vec<u8> {
             let mut to: Vec<u8> = Vec::new();
             // SAFETY: the returned spare bytes are write-only until committed.
             let dest = unsafe { bun_core::vec::reserve_spare_bytes(&mut to, outlen) };
-            let wrote = bun_base64::decode_lenient(&mut dest[..outlen], slice, is_urlsafe);
+            let wrote = bun_base64::decode_lenient(&mut dest[..outlen], slice, alphabet);
             if wrote == 0 {
                 return Vec::new();
             }

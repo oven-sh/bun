@@ -523,6 +523,9 @@ pub(super) struct Inheriting<'p> {
     /// `resolveObjectTypeMembers` has no guard and calls `setStructuredTypeMembers` at the end. A request for the
     /// members of `t` in the meantime resolves them again, and the next one finds what that one has set.
     set_in_the_meantime: Option<&'p Resolved<'p>>,
+    /// What `Checker::has_base_type_being_declared` was for this call. A request for `t` in the meantime gets the
+    /// same answer, and so the same key.
+    has_base_type_being_declared: bool,
 }
 
 /// `ResolvingObjectType`. See `Checker::resolving_object_types`.
@@ -1853,7 +1856,14 @@ impl<'p, 's> Checker<'p, 's> {
                 self.resolving_at_base_types.pop();
                 let inherits_from_type_arguments = inherits
                     || may_request_members
-                        && self.is_requested_by_base_types(ty, target, mapper, this, binding);
+                        && self.is_requested_by_base_types(
+                            ty,
+                            target,
+                            mapper,
+                            this,
+                            binding,
+                            has_base_type_being_declared,
+                        );
                 let is_at_base_types = self.are_base_types_in_progress(ty);
                 let gets_no_declared_index_infos = self.gets_no_declared_index_infos(target, ty);
                 let has_circular_base_types =
@@ -3779,6 +3789,7 @@ impl<'p, 's> Checker<'p, 's> {
         mapper: MapperId,
         this: TypeId,
         binding: MemberBinding,
+        has_base_type_being_declared: bool,
     ) -> bool {
         if self.inheriting.iter().any(|it| it.key == ty) {
             return true;
@@ -3788,6 +3799,7 @@ impl<'p, 's> Checker<'p, 's> {
             key: ty,
             resolving: ty,
             set_in_the_meantime: None,
+            has_base_type_being_declared,
         });
         let on_stack = self.resolving_object_types.len();
         self.resolving_object_types.push(ResolvingObjectType {
@@ -3903,9 +3915,8 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return false;
         }
-        // The call that is resolving `ty` has chosen its shape.
-        if self.inheriting.iter().any(|it| it.resolving == ty) {
-            return false;
+        if let Some(outer) = self.inheriting.iter().rev().find(|it| it.resolving == ty) {
+            return outer.has_base_type_being_declared;
         }
         let declaring: SmallVec<[Sym; 4]> = (self.declared_index_infos_in_progress.iter())
             .filter_map(|it| it.3)
@@ -3973,6 +3984,8 @@ impl<'p, 's> Checker<'p, 's> {
             } => (Some(resolving.ty), in_place),
             BaseMembers::OmittedWithSignatures | BaseMembers::Omitted => (None, None),
         };
+        let has_base_type_being_declared = matches!(base_members, BaseMembers::Inherited { resolving, .. }
+            if resolving.has_base_type_being_declared);
         let declaring = Declaring {
             symbol: sym,
             resolving,
@@ -4068,8 +4081,6 @@ impl<'p, 's> Checker<'p, 's> {
             if is_in_cycle {
                 self.note_state_was_read();
             }
-            let has_base_type_being_declared = matches!(base_members, BaseMembers::Inherited { resolving, .. }
-                if resolving.has_base_type_being_declared);
             if is_in_cycle
                 || has_base_type_being_declared
                 || bases.iter().any(|&base| {
@@ -4088,6 +4099,7 @@ impl<'p, 's> Checker<'p, 's> {
                 key,
                 resolving,
                 set_in_the_meantime: None,
+                has_base_type_being_declared,
             });
         }
         // "Declared members are available while the base types are instantiated, as their type arguments can refer back

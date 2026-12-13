@@ -976,6 +976,59 @@ export class F8 extends G<[F8["a"], F8["b"]]> { q = 1; a = this.q; b = this.load
       "a.ts(2,56): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
     ],
   ],
+  [
+    "a class two levels below such a base class, read again by the class in between",
+    {
+      "a.ts": `class Root { [x: string]: D["key"] }
+class Base extends Root { [y: number]: keyof D }
+class D extends Base { key = 1; m() { return this.anything } }
+export {};
+`,
+    },
+    ["a.ts(2,27): error TS2413: 'number' index type 'keyof D' is not assignable to 'string' index type 'number'."],
+  ],
+  [
+    "interfaces of that form",
+    {
+      "a.ts": `interface Root { [x: string]: D["key"] }
+interface Base extends Root { [y: number]: keyof D }
+interface D extends Base { key: number; m(): this }
+declare const d: D;
+export const q: never = d.anything;
+export function f<T extends D>(t: T): never { return t.anything }
+`,
+    },
+    [
+      "a.ts(2,11): error TS2430: Interface 'Base' incorrectly extends interface 'Root'.",
+      "a.ts(5,14): error TS2322: Type 'any' is not assignable to type 'never'.",
+      "a.ts(5,27): error TS2339: Property 'anything' does not exist on type 'D'.",
+      "a.ts(6,47): error TS2322: Type 'any' is not assignable to type 'never'.",
+      "a.ts(6,56): error TS2339: Property 'anything' does not exist on type 'T'.",
+    ],
+  ],
+  [
+    "generic interfaces of that form",
+    {
+      "a.ts": `interface Root { [x: string]: D<string>["key"] }
+interface Base extends Root { [y: number]: keyof D<string> }
+interface D<T> extends Base { key: number; t: T; m(): this }
+declare const d: D<string>;
+export const q: never = d.anything;
+declare const e: D<number>;
+export const r: never = e.anything;
+export function f<T extends D<boolean>>(t: T): never { return t.anything }
+`,
+    },
+    [
+      "a.ts(2,11): error TS2430: Interface 'Base' incorrectly extends interface 'Root'.",
+      "a.ts(5,14): error TS2322: Type 'any' is not assignable to type 'never'.",
+      "a.ts(5,27): error TS2339: Property 'anything' does not exist on type 'D<string>'.",
+      "a.ts(7,14): error TS2322: Type 'any' is not assignable to type 'never'.",
+      "a.ts(7,27): error TS2339: Property 'anything' does not exist on type 'D<number>'.",
+      "a.ts(8,56): error TS2322: Type 'any' is not assignable to type 'never'.",
+      "a.ts(8,65): error TS2339: Property 'anything' does not exist on type 'T'.",
+    ],
+  ],
 ])("%s", async (_, files, errors, options = {}) => {
   using dir = tempDir("check-base-types-in-cycles-through-this", {
     ...files,

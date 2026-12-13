@@ -405,6 +405,12 @@ const cases: Record<string, () => unknown> = {
     await collectUntil(() => counter() >= 4 * objects.length);
   },
 
+  async "the metafile of a build is parsed once"() {
+    writeFileSync("exports.js", Array.from({ length: 300 }, (_, i) => `export const name${i} = ${i};`).join(""));
+    const builds = Array.from({ length: 10 }, () => Bun.build({ entrypoints: ["./exports.js"], metafile: true }));
+    agreeOnFirstReads(await Promise.all(builds), it => it.metafile);
+  },
+
   async "a bundler plugin's promise is settled by another thread"() {
     const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
     const { outputs } = await Bun.build({

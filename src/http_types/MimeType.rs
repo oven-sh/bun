@@ -318,33 +318,20 @@ impl MimeType {
                 str = &str[0..semicolon];
             }
 
-            // A constant's text has a charset of its own. Only the lowercase spelling is replaced by it.
-            let is_lowercase = !category_.iter().chain(str).any(u8::is_ascii_uppercase);
-            let known = |known: MimeType| MimeType {
-                value: if is_lowercase {
-                    known.value
-                } else {
-                    Cow::Owned(str_.to_vec())
-                },
-                category: known.category,
-            };
-
             match category_.len() {
                 len if len == b"application".len() => {
-                    if category_.eq_ignore_ascii_case(b"application") {
-                        if str.eq_ignore_ascii_case(b"json")
-                            || str.eq_ignore_ascii_case(b"geo+json")
-                        {
-                            return known(JSON);
+                    if category_ == b"application" {
+                        if str == b"json" || str == b"geo+json" {
+                            return JSON;
                         }
                     }
 
-                    if str.eq_ignore_ascii_case(b"octet-stream") {
-                        return known(OTHER);
+                    if str == b"octet-stream" {
+                        return OTHER;
                     }
 
-                    if str.eq_ignore_ascii_case(b"wasm") {
-                        return known(WASM);
+                    if str == b"wasm" {
+                        return WASM;
                     }
 
                     return MimeType {
@@ -353,28 +340,28 @@ impl MimeType {
                     };
                 }
                 len if len == b"font".len() => {
-                    if category_.eq_ignore_ascii_case(b"font") {
+                    if category_ == b"font" {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Font,
                         };
                     }
 
-                    if category_.eq_ignore_ascii_case(b"text") {
-                        if str.eq_ignore_ascii_case(b"css") {
-                            return known(CSS);
+                    if category_ == b"text" {
+                        if str == b"css" {
+                            return CSS;
                         }
 
-                        if str.eq_ignore_ascii_case(b"html") {
-                            return known(HTML);
+                        if str == b"html" {
+                            return HTML;
                         }
 
-                        if str.eq_ignore_ascii_case(b"javascript") {
-                            return known(JAVASCRIPT);
+                        if str == b"javascript" {
+                            return JAVASCRIPT;
                         }
 
-                        if str.eq_ignore_ascii_case(b"plain") {
-                            return known(TEXT);
+                        if str == b"plain" {
+                            return TEXT;
                         }
 
                         return MimeType {
@@ -384,21 +371,21 @@ impl MimeType {
                     }
                 }
                 len if len == b"image".len() => {
-                    if category_.eq_ignore_ascii_case(b"image") {
+                    if category_ == b"image" {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Image,
                         };
                     }
 
-                    if category_.eq_ignore_ascii_case(b"audio") {
+                    if category_ == b"audio" {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Audio,
                         };
                     }
 
-                    if category_.eq_ignore_ascii_case(b"video") {
+                    if category_ == b"video" {
                         return MimeType {
                             value: Cow::Owned(str_.to_vec()),
                             category: Category::Video,

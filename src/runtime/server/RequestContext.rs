@@ -574,11 +574,12 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// [`Self::cancel_unread_body`] for a rooted handler result: a `Response` or a settled promise of one.
     fn discard_response_body(global_this: &JSGlobalObject, value: JSValue) {
         let value = match value.as_any_promise() {
-            Some(promise) => match promise.status() {
-                jsc::PromiseStatus::Fulfilled => promise.result(global_this.vm()),
-                // Nothing subscribes, so a rejection reaches `unhandledRejection`.
-                jsc::PromiseStatus::Pending | jsc::PromiseStatus::Rejected => return,
-            },
+            Some(promise) => {
+                match promise.unwrap(global_this.vm(), jsc::PromiseUnwrapMode::MarkHandled) {
+                    jsc::PromiseResult::Fulfilled(fulfilled) => fulfilled,
+                    jsc::PromiseResult::Pending | jsc::PromiseResult::Rejected(_) => return,
+                }
+            }
             None => value,
         };
         if let Some(response) = Response::from_js(&value) {

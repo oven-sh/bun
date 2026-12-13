@@ -53,7 +53,7 @@ fn idle_timeout(this: JSValue) -> Option<f64> {
 }
 
 fn repeat(this: JSValue) -> Option<JSValue> {
-    js::repeat_get_cached(this).filter(|repeat| repeat.to_boolean())
+    js::repeat_get_cached(this).filter(|repeat| !repeat.is_null())
 }
 
 impl TimeoutObject {
@@ -146,7 +146,7 @@ impl TimeoutObject {
         matches!(self.phase.get(), Phase::Cleared)
     }
 
-    /// Script stops a timer with `_idleTimeout = -1`, and an interval with a falsy `_repeat`.
+    /// Script stops a timer with `_idleTimeout = -1`, and an interval with `_repeat = null`.
     fn may_arm(&self, this: JSValue) -> bool {
         !(self.repeats() && repeat(this).is_none()) && idle_timeout(this) != Some(-1.0)
     }
@@ -240,14 +240,12 @@ impl TimeoutObject {
 
     /// A timeout repeats once script has set `_repeat`.
     fn promote_to_interval(&self, this: JSValue, vm: &VirtualMachine) {
-        let Some(repeat) = repeat(this) else {
-            return;
-        };
+        let Some(repeat) = repeat(this) else { return };
         if idle_timeout(this).is_none_or(|ms| ms == -1.0) {
             return;
         }
         let ms = repeat.get_number();
-        let interval = ms.filter(|ms| (1.0..=f64::from(i32::MAX)).contains(ms));
+        let interval = ms.filter(|&ms| !(ms < 1.0 || ms > f64::from(i32::MAX)));
         js::idle_timeout_set_cached(this, vm.global(), repeat);
         self.kind.set(Kind::SetInterval);
         self.interval.set(interval.map_or(1, |ms| ms as u32));

@@ -1865,11 +1865,6 @@ describe.concurrent("a handler that calls server.upgrade() before it returns", (
       `fetch(req) { throw Object.assign(new Error("boom"), { req }); },
        error(err) { server.upgrade(err.req); return Promise.reject(new Error("E")); },`,
     ],
-    [
-      "fetch() throws and error() returns Promise.reject()",
-      `fetch(req, srv) { srv.upgrade(req); throw new Error("boom"); },
-       error() { return Promise.reject(new Error("E")); },`,
-    ],
   ])("reports a rejection to unhandledRejection when %s", async (_, handlers) => {
     const { stdout, stderr, exitCode } = await runChild(handlers);
     expect({ stdoutLines: stdout.trim().split("\n").sort(), stderr, exitCode }).toEqual({

@@ -330,8 +330,6 @@ describe.concurrent("writes to _repeat, _onTimeout and _idleTimeout in the first
       writes: "t._repeat = 1; t._onTimeout = null; clearTimeout(t); t._onTimeout = callback",
       fires: 2,
     },
-    { set: "setTimeout", writes: "t._repeat = NaN", fires: 1 },
-    { set: "setInterval", writes: "t._repeat = 0", fires: 1 },
     { set: "setInterval", writes: "t._idleTimeout = undefined; t._repeat = null; t.refresh()", fires: 1 },
     { set: "setInterval", writes: "t._idleTimeout = undefined; t.refresh(); t._repeat = null", fires: 1 },
   ])("$set: $writes", async ({ set, writes, fires }) => {

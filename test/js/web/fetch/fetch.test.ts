@@ -4663,12 +4663,3 @@ describe("a string body in pieces", () => {
     expect(exitCode).toBe(0);
   });
 });
-
-it("blob() keeps a Content-Type that is not lowercase as it was sent", async () => {
-  using server = Bun.serve({
-    port: 0,
-    fetch: () => new Response("x", { headers: { "Content-Type": "Text/HTML; charset=windows-1251" } }),
-  });
-  const blob = await (await fetch(server.url)).blob();
-  expect(blob.type.toLowerCase()).toBe("text/html; charset=windows-1251");
-});

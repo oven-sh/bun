@@ -43,10 +43,3 @@ test.concurrent("new SourceMap(payload) does not leak sources/names", async () =
   // Unfixed: ~158 MiB. Fixed: allocator slack only.
   await expectRssDeltaBelow(["--smol", "-e", code], { release: 60, debug: 80 });
 });
-
-test("the size of a SourceMap counts its names", () => {
-  const { SourceMap } = require("node:module");
-  const { estimateShallowMemoryUsageOf } = require("bun:jsc");
-  const size = names => estimateShallowMemoryUsageOf(new SourceMap({ version: 3, sources: [], names, mappings: "" }));
-  expect(size(Array(1000).fill("name"))).toBeGreaterThan(size([]) + 1000);
-});

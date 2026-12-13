@@ -65,9 +65,9 @@ pub(crate) struct CurlFormatter<'a> {
 }
 
 fn is_printable_body(content_type: &[u8]) -> bool {
-    strings::has_prefix_case_insensitive(content_type, b"text/")
-        || strings::contains_case_insensitive_ascii(content_type, b"json")
-        || strings::has_prefix_case_insensitive(content_type, b"application/x-www-form-urlencoded")
+    strings::has_prefix(content_type, b"text/")
+        || strings::contains(content_type, b"json")
+        || strings::has_prefix(content_type, b"application/x-www-form-urlencoded")
 }
 
 impl fmt::Display for CurlFormatter<'_> {

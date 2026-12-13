@@ -661,7 +661,7 @@ impl Checker<'_, '_> {
     /// result that follows from such a type doesn't report its errors.
     /// Returns true if `pos` is in such a type.
     pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) -> bool {
-        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
+        if file == NOWHERE.0 || !self.hir(file).is_js() || !self.reports_semantic_errors(file) {
             return false;
         }
         let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
@@ -743,8 +743,7 @@ impl Checker<'_, '_> {
             self.keep_errors_of_visit_for_own_message();
         }
         self.note_reported();
-        self.reported.push(diagnostic);
-        self.reported.last_mut().unwrap()
+        self.reported.push_mut(diagnostic)
     }
 
     /// Printing the message of an expression's error can check that expression again. tsc reports what both visits find,
@@ -781,7 +780,7 @@ impl Checker<'_, '_> {
 
     /// True if only the visited file and the files that import it can get to the queries in `stack[from..]`.
     fn is_left_to_importers(&self, from: usize) -> bool {
-        (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
+        (self.task.file).is_some_and(|file| self.files().module(file).is_closed())
             && self.is_reachable_only_by_importers(from..self.stack.len())
     }
 
@@ -873,7 +872,7 @@ impl Checker<'_, '_> {
         };
         let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
         let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
-        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+        (hir.is_js() || hir[p].flags.contains(Flags::OPTIONAL))
             && !hir[p].flags.contains(Flags::REST)
             && index as usize >= arguments.len()
             && !self.hir(caller).ids(arguments).any(is_spread)
@@ -1022,8 +1021,16 @@ impl Checker<'_, '_> {
 
     /// Nothing that's in progress is stored, and no loop that's being analyzed gets into `flowLoopCache`.
     pub(super) fn store_nothing_in_progress(&mut self) {
+        if !self.are_type_errors_read() {
+            return;
+        }
         self.mark_tainted_from(0);
         self.rejected_at = self.work;
+    }
+
+    /// A build requests `Types` for some of its files only.
+    pub(super) fn are_type_errors_read(&self) -> bool {
+        self.expected != Requested::Types || self.files().is_compile_build()
     }
 
     /// Takes the diagnostics reported from index `from` on, for a caller that stores or rewrites

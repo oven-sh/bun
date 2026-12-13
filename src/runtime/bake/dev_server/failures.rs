@@ -1,6 +1,7 @@
 //! Build failures: collecting, indexing and sending them to clients.
 
 use super::*;
+use bun_core::fmt::PushFmt as _;
 
 impl DevServer {
     pub(super) fn encode_serialized_failures(
@@ -50,8 +51,7 @@ impl DevServer {
         let mut buf: Vec<u8> = Vec::with_capacity(2048);
 
         let page_title = "Build Failed";
-        write!(
-            buf,
+        buf.push_fmt(format_args!(
             concat!(
                 "<!doctype html>\n",
                 "<html lang=\"en\">\n",
@@ -66,8 +66,7 @@ impl DevServer {
                 "<script>let error=Uint8Array.from(atob(\"",
             ),
             page_title
-        )
-        .unwrap();
+        ));
 
         self.encode_serialized_failures(failures, &mut buf, inspector_agent)?;
 
@@ -162,7 +161,7 @@ impl DevServer {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
             };
-            if html.bundled_html_text.is_some() {
+            if html.bundled_html.is_some() {
                 continue;
             }
             let file_index = html.bundled_file;

@@ -4,6 +4,7 @@
 use core::cell::Cell;
 use core::mem::size_of;
 
+use bun_core::LosslessFrom;
 use bun_http::headers::append_etag;
 use bun_http::{Headers, Method};
 use bun_ptr::RefPtr;
@@ -307,9 +308,7 @@ impl StaticRoute {
     pub(crate) fn on(self: RefPtr<Self>, resp: AnyResponse) {
         debug_assert!(self.server.get().is_some());
         self.on_response_start();
-        let mut finished = false;
-        self.do_render_blob(resp, &mut finished);
-        if finished {
+        if self.do_render_blob(resp) {
             self.on_response_complete(resp);
             return;
         }
@@ -348,20 +347,23 @@ impl StaticRoute {
         }
     }
 
-    fn do_render_blob(&self, resp: AnyResponse, did_finish: &mut bool) {
+    /// Returns whether the response is finished.
+    fn do_render_blob(&self, resp: AnyResponse) -> bool {
         // We are not corked
         // The body is small
         // Faster to do the memcpy than to do the two network calls
         // We are not streaming
         // This is an important performance optimization
         if self.blob.fast_size() < 16384 - 1024 {
-            resp.corked(|| self.do_render_blob_corked(resp, did_finish));
+            let mut finished = false;
+            resp.corked(|| finished = self.do_render_blob_corked(resp));
+            finished
         } else {
-            self.do_render_blob_corked(resp, did_finish);
+            self.do_render_blob_corked(resp)
         }
     }
 
-    fn do_render_blob_corked(&self, resp: AnyResponse, did_finish: &mut bool) {
+    fn do_render_blob_corked(&self, resp: AnyResponse) -> bool {
         self.render_metadata(resp);
         // A null-body status never puts body bytes on the wire, the same drop
         // `render` and `FileRoute` already do. Writing them here with no
@@ -371,13 +373,11 @@ impl StaticRoute {
             // any but the 200's length).
             if self.status_code == 304 {
                 resp.end_without_body(resp.should_close_connection());
-                *did_finish = true;
-            } else {
-                *did_finish = resp.try_end(b"", 0, resp.should_close_connection());
+                return true;
             }
-            return;
+            return resp.try_end(b"", 0, resp.should_close_connection());
         }
-        self.render_bytes(resp, did_finish);
+        self.on_writable_bytes(0, resp)
     }
 
     fn on_writable(self: RefPtr<Self>, write_offset: u64, resp: AnyResponse) -> bool {
@@ -394,14 +394,10 @@ impl StaticRoute {
         let blob = &self.blob;
         let all_bytes = blob.slice();
 
-        let off = usize::try_from((all_bytes.len() as u64).min(write_offset)).unwrap();
+        let off = usize::lossless_from(write_offset).min(all_bytes.len());
         let bytes = &all_bytes[off..];
 
         resp.try_end(bytes, all_bytes.len(), resp.should_close_connection())
-    }
-
-    fn render_bytes(&self, resp: AnyResponse, did_finish: &mut bool) {
-        *did_finish = self.on_writable_bytes(0, resp);
     }
 
     fn render_metadata(&self, resp: AnyResponse) {

@@ -130,7 +130,7 @@ impl ZBox {
         ZBox(v.into_boxed_slice())
     }
     /// Copy `bytes` into a new NUL-terminated allocation.
-    #[inline]
+    #[inline(never)]
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
         let bytes = bytes.as_ref();
         let mut v = Vec::with_capacity(bytes.len() + 1);
@@ -2694,9 +2694,9 @@ impl<H: core::hash::Hasher> Hasher for H {
 
 // ─── plain-old-data casts ─────────────────────────────────────────────────────
 pub use bun_pod::{
-    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_of, bytes_of_mut, cast_slice, cast_slice_mut,
-    impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix, slice_as_bytes,
-    slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
+    AnyBitPattern, NoUninit, Pod, Unaligned, bytes_at, bytes_of, bytes_of_mut, cast_slice,
+    cast_slice_mut, impl_any_bit_pattern, impl_no_uninit, impl_pod, impl_zeroable, read_prefix,
+    slice_as_bytes, slice_as_bytes_mut, try_cast_slice, try_cast_slice_mut, vec_from_bytes,
 };
 
 // ─── extern_union_accessors! ──────────────────────────────────────────────────
@@ -2937,6 +2937,23 @@ macro_rules! impl_integer {
     )* };
 }
 impl_integer!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+/// The `From` conversions that hold because `usize` has 64 bits on every target.
+pub trait LosslessFrom<T> {
+    fn lossless_from(value: T) -> Self;
+}
+const _: () = assert!(usize::BITS == u64::BITS);
+macro_rules! impl_lossless_from {
+    ($($from:ty => $to:ty),*) => { $(
+        impl LosslessFrom<$from> for $to {
+            #[inline(always)]
+            fn lossless_from(value: $from) -> Self {
+                value as Self
+            }
+        }
+    )* };
+}
+impl_lossless_from!(u32 => usize, u64 => usize, usize => u64);
 
 /// Primitive integers transcodable as native-endian raw bytes.
 ///
@@ -3795,16 +3812,24 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
-/// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
-pub fn reload_process(clear_terminal: bool, may_return: bool) {
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
     let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
     if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         park_until_reloaded();
@@ -3828,13 +3853,13 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
         if rc == 0 {
             let err = GetLastError();
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process: {}", (err,));
                 return;
             }
             panic!("Error while reloading process: {}", err);
         } else {
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process", ());
                 return;
             }
@@ -3892,7 +3917,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
             bstr::BStr::new(exec_path.as_bytes()),
             crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         crate::Global::exit(1);
@@ -3902,7 +3927,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, may_return);
+        let _ = (clear_terminal, on_failure);
         compile_error!("unsupported platform for reload_process");
     }
 }

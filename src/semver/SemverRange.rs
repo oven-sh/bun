@@ -344,12 +344,8 @@ pub struct ComparatorFormatter<'a> {
 
 impl fmt::Display for ComparatorFormatter<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.comparator.op == Op::Unset {
-            return Ok(());
-        }
-
         match self.comparator.op {
-            Op::Unset => unreachable!(), // see above,
+            Op::Unset => return Ok(()),
             Op::Eql => f.write_str("==")?,
             Op::Lt => f.write_str("<")?,
             Op::Lte => f.write_str("<=")?,

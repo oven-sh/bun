@@ -1,7 +1,6 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bun_core::strings;
 use bun_core::{Environment, Output};
@@ -11,6 +10,7 @@ use bun_ptr::{IntrusivePtr as _, Unique};
 use crate::bun_fs::FileSystem;
 use crate::extract_tarball;
 use crate::network_task::Callback as NetworkTaskCallback;
+use crate::network_task::Streaming;
 use crate::npm;
 use crate::npm::ManifestFormat;
 use crate::patch_install::Callback as PatchTaskCallback;
@@ -391,7 +391,7 @@ pub(crate) fn run_tasks(
                     {
                         task.retried += 1;
                         let armed = retry_timer::arm(manager, task.retried, &task.response);
-                        // `notify` keeps the metadata it finds here if the next attempt gets none.
+                        // Otherwise `on_finish` reuses this metadata if the next attempt receives none.
                         task.response = Default::default();
 
                         if manager.options.log_level.is_verbose() {
@@ -567,29 +567,17 @@ pub(crate) fn run_tasks(
 
                         manifest.pkg.public_max_age = npm::Registry::manifest_expiry(metadata);
 
-                        // reshaped for borrowck —
-                        // `bun_collections::HashMap` lacks `get_or_put` for
-                        // non-`Default` values, so insert by-value (overwriting
-                        // any prior entry) and reborrow.
-                        let name_hash = manifest.pkg.name.hash;
+                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
+                            npm::package_manifest::Serializer::save_async(
+                                &manifest, *registry, temp_dir,
+                            );
+                        }
+
                         manager
                             .manifests
                             .hash_map
-                            .insert(name_hash, ManifestEntry::Manifest(manifest));
+                            .insert(manifest.pkg.name.hash, ManifestEntry::Manifest(manifest));
                         manager.look_ahead.arrived.push(task.task_id);
-
-                        if let Some(temp_dir) = manager.manifest_cache_temporary_directory() {
-                            npm::package_manifest::Serializer::save_async(
-                                manager
-                                    .manifests
-                                    .hash_map
-                                    .get(&name_hash)
-                                    .unwrap()
-                                    .manifest(),
-                                *registry,
-                                temp_dir,
-                            );
-                        }
 
                         // A task that `populate_manifest_cache` started has no entry.
                         if let Some(dependency_list_entry) =
@@ -614,7 +602,7 @@ pub(crate) fn run_tasks(
                 // Task, except when the connection failed mid-body:
                 // `TarballStream::finish()` then un-commits and sends the
                 // NetworkTask back here to be retried like any failed download.
-                debug_assert!(!task.streaming_committed);
+                debug_assert!(!matches!(task.streaming, Streaming::Committed(_)));
 
                 let (download_failed, retry) =
                     download_outcome(&task.response, manager.options.runtime_auto_install);
@@ -676,7 +664,7 @@ pub(crate) fn run_tasks(
                         extract.name.slice(),
                         &extract.resolution,
                         err,
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
@@ -722,7 +710,7 @@ pub(crate) fn run_tasks(
                             405..=499 => crate::Error::TarballHTTP4xx,
                             _ => crate::Error::TarballHTTP5xx,
                         },
-                        &task.url_buf,
+                        task.url(),
                     ) else {
                         continue;
                     };
@@ -879,7 +867,7 @@ pub(crate) fn run_tasks(
                     let err = task.err.unwrap_or(crate::Error::TarballFailedToExtract);
 
                     let fail_url: &[u8] = match source {
-                        Task::TarballSource::Network(Some(network)) => &network.url_buf,
+                        Task::TarballSource::Network(Some(network)) => network.url(),
                         Task::TarballSource::Network(None) | Task::TarballSource::Local { .. } => {
                             tarball.url.slice()
                         }
@@ -1307,9 +1295,7 @@ pub(crate) fn alloc_github_url_for_ref(
     let owner = this.lockfile.str(&repository.owner);
     let repo = this.lockfile.str(&repository.repo);
 
-    let mut out = Vec::new();
-    write!(
-        &mut out,
+    format!(
         "{}/repos/{}/{}{}tarball/{}",
         bstr::BStr::new(strings::without_trailing_slash(github_api_url)),
         bstr::BStr::new(owner),
@@ -1318,8 +1304,7 @@ pub(crate) fn alloc_github_url_for_ref(
         if !repo.is_empty() { "/" } else { "" },
         bstr::BStr::new(committish),
     )
-    .expect("unreachable");
-    out
+    .into_bytes()
 }
 
 /// A later dependency that joins an entry left in `task_queue` waits forever. Returns the waiters.
@@ -1613,11 +1598,8 @@ pub fn generate_network_task_for_tarball(
         // main thread: `preallocated_resolve_tasks` is not thread-safe,
         // and the streaming extractor needs a stable `Task` pointer so
         // it can push the result onto `resolve_tasks` when it finishes.
-        let extract_task =
-            enqueue::create_extract_task_for_streaming(this, &network_task).into_raw();
-        network_task.streaming_extract_task = extract_task;
-        network_task.tarball_stream =
-            Some(TarballStream::init(extract_task, network_task.as_ptr()));
+        let extract_task = enqueue::create_extract_task_for_streaming(this, &network_task);
+        network_task.streaming = Streaming::Ready(TarballStream::init(extract_task));
     }
 
     Ok(Some(network_task))

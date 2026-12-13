@@ -26,7 +26,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::builtins::id::{BuiltinId, RuntimeModule};
 use crate::builtins::table::{self, Platforms, Scope};
 use crate::builtins::{Mutability, Resolved};
-use crate::ir::generated::{BlockRole, ModuleRequestKind};
+use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{
     BlockId, Edge, LocalVariable, ModuleId, StringId, TypeTable, ValueId, VariableKey,
 };
@@ -338,24 +338,23 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(crate) fn lower_import_call(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
+    args: IdList<ExprId>,
 ) -> ValueId {
     let replaced = lowering.file.hir.replaced_evaluation(call);
     match replaced.filter(|_| lowering.file.inputs.may_replace_evaluators) {
         Some(replaced) => lowering.lower_in_place_of_evaluation(replaced, &mut |lowering| {
-            lower_written_import(lowering, call)
+            lower_written_import(lowering, call, args)
         }),
-        None => lower_written_import(lowering, call),
+        None => lower_written_import(lowering, call, args),
     }
 }
 
 fn lower_written_import(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
+    args: IdList<ExprId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
-        unreachable!("lower_import_call takes an ImportCall");
-    };
     let position = hir[call].pos;
     if hir.replaces_evaluation(position) {
         let callee = hir.replaced_callee_position(position);
@@ -2768,7 +2767,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         done: BlockId,
     ) -> ValueId {
         let converted = self.create_block();
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         let text = self.builder.to_string(object);
         self.end_handler(handler);
         self.jump(converted);
@@ -3060,7 +3059,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn emit_rejected_import(&mut self, failure: ModuleFailureId) -> ValueId {
         let failure = self.file.fragment.declare_module_failure(failure);
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         self.builder.throw_module_failure(failure, false);
         self.builder.unreachable();
         self.begin_unreachable_block();

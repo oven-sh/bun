@@ -666,7 +666,7 @@ impl<'a> TupleElem<'a> {
 
     pub fn name(self) -> Option<Ident<'a>> {
         let raw = self.raw();
-        let start = match raw.has_dots {
+        let start = match raw.has_dots() {
             true => crate::tokens::skip_trivia(self.file.text(), raw.start + 3),
             false => raw.start,
         };
@@ -675,12 +675,12 @@ impl<'a> TupleElem<'a> {
 
     #[inline]
     pub fn is_optional(self) -> bool {
-        self.raw().optional
+        self.raw().is_optional()
     }
 
     #[inline]
     pub fn is_rest(self) -> bool {
-        self.raw().has_dots
+        self.raw().has_dots()
     }
 
     #[inline]

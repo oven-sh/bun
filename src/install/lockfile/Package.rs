@@ -548,19 +548,25 @@ impl Package<u64> {
 
         let package_version = *package_version_ptr;
 
-        let dependency_groups: &[DependencyGroup] = &{
-            let mut out: Vec<DependencyGroup> = Vec::with_capacity(4);
+        let dependency_groups: &[(&DependencyGroup, &ExternalStringMap)] = &{
+            let mut out = Vec::with_capacity(4);
             if FEATURES.dependencies {
-                out.push(DependencyGroup::DEPENDENCIES);
+                out.push((
+                    &DependencyGroup::DEPENDENCIES,
+                    &package_version.dependencies,
+                ));
             }
             if FEATURES.dev_dependencies {
-                out.push(DependencyGroup::DEV);
+                out.push((&DependencyGroup::DEV, &package_version.dev_dependencies));
             }
             if FEATURES.optional_dependencies {
-                out.push(DependencyGroup::OPTIONAL);
+                out.push((
+                    &DependencyGroup::OPTIONAL,
+                    &package_version.optional_dependencies,
+                ));
             }
             if FEATURES.peer_dependencies {
-                out.push(DependencyGroup::PEER);
+                out.push((&DependencyGroup::PEER, &package_version.peer_dependencies));
             }
             out
         };
@@ -568,7 +574,7 @@ impl Package<u64> {
         let mut string_builder = crate::string_builder!(lockfile);
 
         let mut total_dependencies_count: u32 = (dependency_groups.iter())
-            .map(|group| package_version.dep_group(group.field).value.len)
+            .map(|(_, map)| map.value.len)
             .sum();
 
         let dependencies_list = &mut lockfile.buffers.dependencies;
@@ -601,8 +607,7 @@ impl Package<u64> {
             let dependencies = &mut dependencies_list[dep_start..total_len];
 
             total_dependencies_count = 0;
-            for group in dependency_groups {
-                let map: ExternalStringMap = package_version.dep_group(group.field);
+            for (group, map) in dependency_groups {
                 let keys = map.name.get(&manifest.external_strings);
                 let version_strings = map.value.get(&manifest.external_strings_for_versions);
 
@@ -2229,7 +2234,7 @@ impl Package<u64> {
                     workspace_path = Some(String::from(b"."));
                     version_buf = &pm.workspace_root_version;
                     let parsed = SemverVersion::parse_utf8(version_buf);
-                    workspace_version = (parsed.valid && parsed.wildcard == Wildcard::None)
+                    workspace_version = (parsed.is_valid() && parsed.wildcard == Wildcard::None)
                         .then(|| parsed.version.min());
                 }
                 if let Some(path) = workspace_path {
@@ -2604,7 +2609,10 @@ impl Package<u64> {
                                     } else {
                                         value_loc_of(source, packages_query.loc)
                                     };
-                                if !packages_expr.is_array() {
+                                let Some(packages_arr) = workspace_map::NamesArray::from_expr(
+                                    &packages_expr,
+                                    packages_loc,
+                                ) else {
                                     let _ = log.add_error_fmt(
                                         source,
                                         packages_loc,
@@ -2613,12 +2621,7 @@ impl Package<u64> {
                                         ),
                                     );
                                     return Err(crate::Error::InvalidPackageJSON);
-                                }
-                                let packages_arr = workspace_map::NamesArray::from_expr(
-                                    &packages_expr,
-                                    packages_loc,
-                                )
-                                .expect("is_array was checked above");
+                                };
                                 total_dependencies_count += workspace_names.process_names_array(
                                     &mut pm.workspace_package_json_cache,
                                     log,
@@ -2795,12 +2798,11 @@ impl Package<u64> {
             if let Some(bin) = json.as_property(b"bin") {
                 if let Some(rows) = JsonObjectStringRows::new(&bin.expr, &bump) {
                     // npm (normalize-package-bin) skips an entry whose value is not a string.
-                    let mut entries = rows.filter_map(|(k, v, _)| Some((k, v?)));
-                    match entries.clone().count() {
-                        0 => {}
-                        1 => {
-                            let (bin_name, value) = entries.next().expect("counted: one entry");
-
+                    let entries = rows.filter_map(|(k, v, _)| Some((k, v?)));
+                    let mut counted = entries.clone();
+                    match (counted.next(), counted.count()) {
+                        (None, _) => {}
+                        (Some((bin_name, value)), 0) => {
                             self.bin = Bin {
                                 tag: bin::Tag::NamedFile,
                                 value: bin::Value::init_named_file([
@@ -2810,9 +2812,9 @@ impl Package<u64> {
                                 ..Default::default()
                             };
                         }
-                        n => {
+                        (Some(_), others) => {
                             let current_len = lockfile.buffers.extern_strings.len();
-                            let count = n * 2;
+                            let count = (others + 1) * 2;
                             lockfile.buffers.extern_strings.reserve_exact(count);
                             let extern_strings = bun_core::vec::grow_default(
                                 &mut lockfile.buffers.extern_strings,
@@ -3049,7 +3051,7 @@ impl Package<u64> {
                                 .value
                                 .sliced(string_builder.string_bytes.as_slice());
                             let result = SemverVersion::parse(sliced);
-                            if result.valid && result.wildcard == Wildcard::None {
+                            if result.is_valid() && result.wildcard == Wildcard::None {
                                 break 'brk Some(result.version.min());
                             }
                         }

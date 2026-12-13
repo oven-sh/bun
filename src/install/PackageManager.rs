@@ -514,7 +514,7 @@ pub struct PackageManager {
     // Set once in `init()`/`init_with_runtime()` to the process-singleton
     // `DotEnv.Loader` (leaked allocation; outlives the manager). `BackRef`
     // encapsulates the liveness invariant so `env()` is a safe accessor.
-    pub env: Option<bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>>,
+    pub env: bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>,
     /// Install thread only.
     pub progress: Progress,
     pub(crate) downloads_node: Option<ProgressNodeId>,
@@ -558,11 +558,8 @@ pub struct PackageManager {
     pub(crate) appended_task_packages: AppendedTaskPackageMap,
 
     pub(crate) network_dedupe_map: crate::network_task::DedupeMap,
-    // The HTTP thread takes the requests of both batches in their boxes.
-    #[expect(clippy::vec_box)]
-    pub(crate) network_tarball_batch: Vec<Box<http::AsyncHTTP<'static>>>,
-    #[expect(clippy::vec_box)]
-    pub(crate) network_resolve_batch: Vec<Box<http::AsyncHTTP<'static>>>,
+    pub(crate) network_tarball_batch: Vec<http::ReadyRequest>,
+    pub(crate) network_resolve_batch: Vec<http::ReadyRequest>,
     pub(crate) network_task_fifo: NetworkQueue,
     pub(crate) retry_queue: crate::retry_timer::RetryQueue,
     /// Joins `task_batch` in `flush_dependency_queue`.
@@ -1068,15 +1065,8 @@ impl PackageManager {
         Ok(())
     }
 
-    pub fn http_proxy(&self, url: &URL<'_>) -> Option<URL<'static>> {
-        // `env_mut()` yields an unbounded `&'a Loader` (process-lifetime
-        // singleton), so the returned `URL<'_>` borrows for `'static`.
-        self.env_mut().get_http_proxy_for(url)
-    }
-
-    /// The proxy settings in the environment. They are passed along with `http_proxy` so that a
-    /// redirect uses the proxy that applies to its own URL.
-    pub(crate) fn proxy_settings(&self) -> Option<Box<http::ProxySettings>> {
+    /// The proxy settings in the environment.
+    pub(crate) fn proxy_settings(&self) -> Option<http::ProxySettings<'static>> {
         http::ProxySettings::from_env(self.env())
     }
 
@@ -1102,14 +1092,12 @@ impl PackageManager {
         headers_buf: &'a [u8],
         body: &'a [u8],
     ) -> Box<http::AsyncHTTP<'a>> {
-        let http_proxy = self.http_proxy(&url);
         let mut req = http::AsyncHTTP::init_sync(
             method,
             url,
             headers,
             headers_buf,
             body,
-            http_proxy,
             self.proxy_settings(),
             http::FetchRedirect::Follow,
         );
@@ -1152,9 +1140,7 @@ impl PackageManager {
     // Helper: deref env (set-once BackRef to process-singleton loader)
     #[inline]
     pub(crate) fn env(&self) -> &dot_env::Loader {
-        // `env` is set during init() and never None afterward; `BackRef::get`
-        // encapsulates the deref under the back-reference invariant.
-        self.env.as_ref().expect("env initialised").get()
+        self.env.get()
     }
     #[cfg(bun_asan)]
     pub fn deinit_caches(&mut self) {
@@ -1169,11 +1155,10 @@ impl PackageManager {
     /// mutation with disjoint `&mut self.X` field writes.
     #[inline]
     pub fn env_mut<'a>(&self) -> &'a mut dot_env::Loader {
-        // SAFETY: `env` is set during `init()` and never None afterward; the
-        // pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
+        // SAFETY: the pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
         // that lives outside `self`, so the unbounded `'a` is sound on one thread.
         // `BackRef` guarantees liveness; exclusivity is the caller's contract.
-        unsafe { &mut *self.env.expect("env initialised").as_ptr() }
+        unsafe { &mut *self.env.as_ptr() }
     }
 }
 
@@ -1471,7 +1456,7 @@ fn allocate_package_manager(
         wr!(log, log);
         wr!(root_dir, root_dir);
         wr!(ast_arena, bun_alloc::Arena::new());
-        wr!(env, Some(bun_ptr::BackRef::new_mut(env)));
+        wr!(env, bun_ptr::BackRef::new_mut(env));
         wr!(lockfile, Box::new(Lockfile::default()));
         wr!(
             event_loop,
@@ -1606,7 +1591,6 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         save_lockfile_path,
         cache_directory,
         dry_run,
-        force,
         save_dev,
         save_optional,
         save_peer,
@@ -1670,7 +1654,6 @@ fn overlay_bunfig_install(install: &mut Api::BunInstall, bunfig: Api::BunInstall
         save_lockfile_path,
         cache_directory,
         dry_run,
-        force,
         save_dev,
         save_optional,
         save_peer,
@@ -2568,7 +2551,7 @@ pub fn init(
             }
         }
 
-        (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32 // @truncate
+        bun_core::time::timestamp().max(0) as u32 // @truncate
     };
 
     Ok((manager, original_cwd_clone))
@@ -2762,11 +2745,10 @@ fn init_with_runtime_once(
         Subcommand::Install,
     )?;
 
-    manager.timestamp_for_manifest_cache_control =
-        ((u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast")) as u32)
-            // When using "bun install", we check for updates with a 300 second cache.
-            // When using bun, we only do staleness checks once per day
-            .saturating_sub(bun_core::time::S_PER_DAY);
+    manager.timestamp_for_manifest_cache_control = (bun_core::time::timestamp().max(0) as u32)
+        // When using "bun install", we check for updates with a 300 second cache.
+        // When using bun, we only do staleness checks once per day
+        .saturating_sub(bun_core::time::S_PER_DAY);
 
     // Gate the disk load on the cached dir listing so the runtime auto-install
     // path doesn't open()/read() a lockfile that isn't there.

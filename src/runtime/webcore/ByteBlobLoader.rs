@@ -1,6 +1,7 @@
 use core::cell::Cell;
 
 use bun_collections::VecExt;
+use bun_core::LosslessFrom;
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsResult};
 use bun_ptr::RefPtr;
 
@@ -63,7 +64,7 @@ impl readable_stream::SourceContext for ByteBlobLoader {
         debug_assert!(buffer.as_ptr() != rest.as_ptr());
         buffer[..take].copy_from_slice(&rest[..take]);
 
-        let copied = blob::SizeType::try_from(take).expect("int cast");
+        let copied = blob::SizeType::lossless_from(take);
         self.remain.set(self.remain.get().saturating_sub(copied));
         self.offset.set(self.offset.get().saturating_add(copied));
         if self.remain.get() == 0 {

@@ -14,8 +14,8 @@ use bun_core::{CStrRef, ZStr};
 // callers no longer shim-convert between two layout-identical structs.
 
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole, WebSocketBehavior,
-    WebSocketUpgradeContext, us_socket_t,
+    AddressFamily, AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole,
+    WebSocketBehavior, WebSocketUpgradeContext, us_socket_t,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -69,7 +69,7 @@ pub use bun_uws_sys::{Opcode, SendStatus, create_bun_socket_error_t, us_bun_veri
 pub struct SocketAddress {
     pub ip: Box<[u8]>,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 pub use bun_uws_sys::loop_::free_thread_loop;
@@ -802,8 +802,8 @@ pub mod ssl_wrapper {
                         chunk.len() as c_int,
                     )
                 };
-                if written > 0 {
-                    total += usize::try_from(written).expect("int cast");
+                if let Ok(written @ 1..) = usize::try_from(written) {
+                    total += written;
                     continue;
                 }
                 // SAFETY: ssl is still valid.

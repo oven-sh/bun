@@ -784,7 +784,7 @@ fn legacy_octal_forms() {
 fn legacy_octal_forms_without_an_extension() {
     for &text in LEGACY_OCTAL_FORMS {
         parsed("bin/tool", text, |_, hir| {
-            assert!(!hir.is_js);
+            assert!(!hir.is_js());
             assert!(hir.diagnostics.is_empty(), "{text}: {:?}", hir.diagnostics);
             assert_ne!(hir.rare_syntax & rare::LEGACY_OCTAL, 0, "{text}");
         });

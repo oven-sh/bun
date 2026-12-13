@@ -1062,8 +1062,8 @@ pub(crate) fn merge_small_chunks(
                         e.insert((class, vec![group_index]));
                     }
                 }
-                let pinned = bits.count() == 1
-                    && pin_entry_chunk(bits.find_first_set().expect("one bit set"));
+                let pinned =
+                    bits.count() == 1 && bits.find_first_set().is_some_and(pin_entry_chunk);
                 entry.insert(Group::new(target, bits, pinned, source_index)?)
             }
         };
@@ -1087,10 +1087,12 @@ pub(crate) fn merge_small_chunks(
     for class_index in 0..classes.count() {
         let key = classes.keys()[class_index];
         let class = &classes.values()[class_index].0;
-        if class.count() != 1 || groups.contains(&key) {
+        let (1, Some(entry_id)) = (class.count(), class.find_first_set()) else {
+            continue;
+        };
+        if groups.contains(&key) {
             continue;
         }
-        let entry_id = class.find_first_set().expect("one bit set");
         let source_index = entry_source_indices[entry_id];
         if !is_live_js(source_index) {
             continue;

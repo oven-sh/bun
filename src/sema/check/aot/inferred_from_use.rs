@@ -1995,12 +1995,18 @@ fn find_name_of_function(
     }
 }
 
-/// `key` of `{ key: expression }`, and whether the literal is stored as a prototype.
+enum NameInLiteral {
+    /// The literal is stored as a prototype.
+    OfPrototype(Atom),
+    OfObject(Atom),
+}
+
+/// `key` of `{ key: expression }`.
 fn find_name_in_literal(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,
     expression: ExprId,
-) -> Option<(Atom, bool)> {
+) -> Option<NameInLiteral> {
     let Parent::Prop(property) = bound.parent_of_expr(expression) else {
         return None;
     };
@@ -2010,8 +2016,10 @@ fn find_name_in_literal(
         return None;
     };
     let literal = bound.prop_owner[property.idx()];
-    let stored_under = find_name_stored_under(hir, bound, literal);
-    Some((name, stored_under == Some(known::prototype)))
+    match find_name_stored_under(hir, bound, literal) {
+        Some(known::prototype) => Some(NameInLiteral::OfPrototype(name)),
+        Some(_) | None => Some(NameInLiteral::OfObject(name)),
+    }
 }
 
 /// `key` of `object.key = expression`.
@@ -3031,7 +3039,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     }
 
     fn inferred_type_within_allowance(&mut self, subject: Subject) -> TypeId {
-        if self.infers_nothing_from_use {
+        if self.answers_nothing {
             return TypeId::ANY;
         }
         let in_progress = &mut self.memo.types_in_progress;
@@ -3495,8 +3503,8 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                     }
                 }
                 FnOwner::Expr(expression) => match find_name_in_literal(hir, bound, expression) {
-                    Some((name, true)) => Some(name),
-                    Some((name, false)) => {
+                    Some(NameInLiteral::OfPrototype(name)) => Some(name),
+                    Some(NameInLiteral::OfObject(name)) => {
                         methods.names_in_literals.insert(function, name);
                         None
                     }

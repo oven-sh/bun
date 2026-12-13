@@ -4626,6 +4626,10 @@ impl<'p, 's> Checker<'p, 's> {
         if is_union && self.contains_type(types, target) {
             return Ternary::TRUE;
         }
+        let as_met = (REPORT && is_union)
+            .then(|| self.members_as_met(types))
+            .flatten();
+        let types = as_met.as_deref().unwrap_or(types);
         for (i, &t) in types.iter().enumerate() {
             let related = if REPORT && i + 1 == types.len() {
                 self.is_related_to_ex::<true>(r, t, target, REC_SOURCE, state)
@@ -5774,7 +5778,7 @@ impl<'p, 's> Checker<'p, 's> {
             stacks.into_iter().filter_map(first).min()
         };
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun {
+        if self.questions.have_begun() {
             return self.compare_ids(t, last).is_ge();
         }
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {
@@ -7126,10 +7130,10 @@ impl<'p, 's> Checker<'p, 's> {
                     }
                 }
             }
-            TypeData::Template { .. } => {
-                let TypeData::Template { texts, types } = self.data(target) else {
-                    unreachable!()
-                };
+            TypeData::Template {
+                ref texts,
+                ref types,
+            } => {
                 if let TypeData::Template { texts: st, .. } = self.data(source) {
                     if relation == Relation::Comparable {
                         return Ternary::of(!self.templates_definitely_unrelated(st, texts));

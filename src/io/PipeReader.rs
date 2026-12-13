@@ -296,7 +296,6 @@ pub struct PosixBufferedReader {
     handle: PipeHandle,
     /// Set once `preadv2(RWF_NOWAIT)` said this fd's file type does not support it (tty), so we stop asking.
     rwf_unsupported: Cell<bool>,
-    lets_other_threads_run: Cell<bool>,
     buffer: Cell<Vec<u8>>,
     offset: Cell<usize>,
     limit: ReadLimit,
@@ -311,7 +310,6 @@ impl PosixBufferedReader {
         PosixBufferedReader {
             handle: PipeHandle::closed(),
             rwf_unsupported: Cell::new(false),
-            lets_other_threads_run: Cell::new(false),
             buffer: Cell::default(),
             offset: Cell::new(0),
             limit: ReadLimit::default(),
@@ -623,41 +621,7 @@ impl PosixBufferedReader {
         bun_core::Pollable::Ready
     }
 
-    /// During [`Self::read`] and [`Self::read_chunks`], so the caller must keep the owner alive.
-    pub fn let_other_threads_run(&self) {
-        // Any read of a pipe can wait there, since a blocked `splice()` holds its mutex.
-        let is_linux = cfg!(any(target_os = "linux", target_os = "android"));
-        self.lets_other_threads_run.set(is_linux);
-    }
-
-    #[inline]
-    fn reads_aside(&self, file_type: FileType, fd: Fd) -> bool {
-        #[cold]
-        #[inline(never)]
-        fn is_fifo(file_type: FileType, fd: Fd) -> bool {
-            matches!(file_type, FileType::NonblockingPipe | FileType::Pipe)
-                && sys::fstat(fd).is_ok_and(|it| sys::S::ISFIFO(it.st_mode as _))
-        }
-        self.lets_other_threads_run.get() && is_fifo(file_type, fd)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn read_aside(fd: Fd, buf: &mut BorrowedCursor<'_, u8>) -> sys::Result<usize> {
-        let len = buf.capacity().min(PIPE_READ_BUFFER_SIZE);
-        let bytes = bun_core::js_threads::run_write(|| {
-            let mut bytes = Vec::with_capacity(len);
-            let read = bun_core::vec::append_with(&mut bytes, len, |mut spare| {
-                Self::init().sys_read(FileType::Pipe, fd, &mut spare)
-            });
-            read.map(|_| bytes)
-        })?;
-        buf.append(&bytes);
-        Ok(bytes.len())
-    }
-
     /// Every kind uses its non-blocking primitive: `RWF_NOWAIT`/poll-guarded reads for pipes, `MSG_DONTWAIT` for sockets; regular files cannot block.
-    #[inline(always)]
     fn sys_read(
         &self,
         file_type: FileType,
@@ -672,7 +636,6 @@ impl PosixBufferedReader {
             ),
             FileType::File => sys::read_buf(fd, buf.reborrow()),
             FileType::Socket => self.budget.recv(fd, buf.reborrow()),
-            _ if self.reads_aside(file_type, fd) => Self::read_aside(fd, buf),
             FileType::NonblockingPipe | FileType::Pipe => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 {
@@ -801,10 +764,6 @@ impl PosixBufferedReader {
             return (0, ReadState::Progress, ReadResult::Pending);
         };
         if let bun_core::Pollable::NotReady = self.readiness(file_type, fd) {
-            return (0, ReadState::Progress, self.register_poll(ev));
-        }
-        // Another thread could detach `dst` meanwhile.
-        if self.reads_aside(file_type, fd) && !self.limit.reached() {
             return (0, ReadState::Progress, self.register_poll(ev));
         }
         self.renew_budget(&ev, file_type, false);

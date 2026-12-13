@@ -23,7 +23,6 @@ mod settings;
 #[path = "js_threads/shared_cell.rs"]
 mod shared_cell;
 
-use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 
 unsafe extern "C" {
@@ -114,12 +113,6 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     let (mut f, mut result) = (Some(f), None);
     run(&mut || result = f.take().map(|f| f()));
     result.expect("it is called once")
-}
-
-/// Whether the caller is a Thread, rather than the main thread or a Worker.
-#[inline]
-pub fn is_on_thread() -> bool {
-    enabled() && VirtualMachine::get_or_null().is_some_and(VirtualMachine::is_js_thread)
 }
 
 /// Whether other Threads have started on this VM, and would have to wait for a system call.

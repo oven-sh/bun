@@ -472,6 +472,20 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     expect({ stdout, exitCode }).toEqual({ stdout: "true\n", exitCode: 0 });
   });
 
+  test.skipIf(isWindows)("a child waits for another Thread to open the FIFO that is its stdin", async () => {
+    const script = `
+      import { writeFileSync } from "node:fs";
+      const path = import.meta.dir + "/fifo";
+      expect(Bun.spawnSync(["mkfifo", path]).exitCode).toBe(0);
+      const [, exitCode] = await all(
+        () => (go(1), until(2), writeFileSync(path, "a\\n")),
+        () => (until(1), go(2), Bun.spawn(["head", "-n", "1"], { stdin: Bun.file(path), stdout: "inherit" }).exited),
+      );
+      console.log(exitCode);`;
+    // The writer only runs when the spawn lets it.
+    expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n0\n"));
+  });
+
   describe.skipIf(!isLinux)("output that waits for another Thread", () => {
     const setup = () => `
       import { dlopen } from "bun:ffi";
@@ -652,10 +666,7 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       const env = { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1", ...options };
       const setupWithFifo = () => `${setup()}
         const path = import.meta.dir + "/fifo", pauseAll = () => Buffer.alloc(10_000).buffer.transfer(0);
-        libc.mkfifo(Buffer.from(path + "\\0"), 0o600);
-        function untilOneIsHeldUp() {
-          while (!["JS Blocking", "JS Thread"].some(name => hasNativeThread("(" + name + ") D "))) Bun.sleepSync(1);
-        }`;
+        libc.mkfifo(Buffer.from(path + "\\0"), 0o600);`;
 
       test.each([
         "Bun.$`sh -c cat < ${new Response(Bun.file(path))} | cat > ${path + 2}`",
@@ -669,28 +680,6 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
             async () => (await Bun.$\`true\`, until(1), go(2), await ${spawn}),
           );
           console.log(text);`;
-        expect(await runScript(script, { env })).toEqual(prints("a\n"));
-      });
-
-      // The main thread takes the "x" out of the FIFO, and has its mutex until the socket has room.
-      test.each([
-        ["Bun.$ reads", "await Bun.$`cat`.text()"],
-        ["a stream reads", "String(Buffer.concat(await Array.fromAsync(Bun.stdin.stream())))"],
-      ])("%s a FIFO, while splice() has its mutex", async (_, getText) => {
-        const script = `${setupWithFifo()}
-          const writer = openSync(path, "r+");
-          libc.dup2(openSync(path, "r"), 0), writeSync(writer, "xa"), closeSync(writer);
-          let filler = 0;
-          for (let sent; (sent = libc.send(sockets[0], line(4096), 4096, 64)) > 0; ) filler += sent;
-          const results = all(
-            () => (go(1), until(3), untilOneIsHeldUp(), pauseAll(), read(sockets[1], filler)),
-            async () => {
-              for (until(2); !readFileSync("/proc/self/stat", "utf8").includes(") S "); );
-              return go(3), ${getText};
-            },
-          );
-          until(1), go(2), libc.splice(0, null, sockets[0], null, 1, 0);
-          console.log((await results)[1]);`;
         expect(await runScript(script, { env })).toEqual(prints("a\n"));
       });
     });

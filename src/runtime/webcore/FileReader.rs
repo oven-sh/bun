@@ -224,10 +224,6 @@ impl FileReader {
         let owner = Owner::new(PollTag::FileReader, self.as_ctx_ptr().cast());
         // SAFETY: `owner` points to the heap allocation that contains `self.reader`.
         unsafe { self.reader.set_owner(owner) };
-        #[cfg(unix)]
-        if bun_jsc::js_threads::is_on_thread() {
-            self.reader.let_other_threads_run();
-        }
     }
 
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {

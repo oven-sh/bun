@@ -1518,7 +1518,7 @@ export const linkerFlags: Flag[] = [
   },
   {
     flag: "-Wl,-O2",
-    when: c => c.linux && c.release,
+    when: c => (c.linux || c.freebsd) && c.release,
     desc: "Merge the tails of strings (on one thread: a second of a debug link, for 0.3% of its size)",
   },
   {
@@ -1665,7 +1665,6 @@ export const linkerFlags: Flag[] = [
   },
   {
     flag: [
-      "-Wl,-O2",
       "-Wl,--as-needed",
       "-Wl,-z,stack-size=12800000",
       "-Wl,-z,lazy",

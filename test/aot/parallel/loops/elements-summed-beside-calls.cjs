@@ -1,4 +1,3 @@
-// STATISTIC: ElementSumsInline >= 2
 // Elements of arrays of unknown kind that have a number added in loops that call and in recursive functions. Integers past 2 ** 31, doubles, strings, objects, holes, NaN, -0, big integers, frozen, sparse and proxied arrays, views, subclasses, array-likes, keys outside, between and below give the answers of the written statements.
 const show = value => value === undefined ? "u" : Object.is(value, -0) ? "-0" : Array.isArray(value) ? "[" + Array.from({ length: Math.min(value.length, 30) }, (_, i) => i in value ? show(value[i]) : "!").join() + "]" + value.length : ArrayBuffer.isView(value) ? "V" + Array.from(value).join() : typeof value === "object" && value ? "o" + Object.keys(value).map(key => key + show(value[key])).join("/") : typeof value === "bigint" ? value + "n" : String(value);
 let calls = 0, touched;

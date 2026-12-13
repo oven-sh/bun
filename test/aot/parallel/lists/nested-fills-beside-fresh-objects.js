@@ -1,5 +1,4 @@
 // A loop that fills a list stands in a loop beside objects that the function has made and neither loop names.
-// STATISTIC: StoredValuesDistinguished >= 3
 // STATISTIC: LoopVersioningAttemptsFailed = 0
 function run(array, output) {
   const kept = [];

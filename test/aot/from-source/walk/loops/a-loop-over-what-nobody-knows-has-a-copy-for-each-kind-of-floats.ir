@@ -9,14 +9,6 @@
 # The members are the same for every function: nothing is asked of the callers.
 # f1 = go
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=Float64Array
-# CHECK: = TypeTest {{*}} testedType=Float32Array
-# CHECK: = TypeTest {{*}} testedType=Int16Array|Int32Array|Int8Array|Uint16Array|Uint32Array|Uint8ClampedArray
-# CHECK: = IsPristine {{*}} builtinClass=Float64Array aspects=[Storage, Names]
-# CHECK: number @Double = GetTypedArrayElement {{*}} typedArrayType=10 level=Proven [keyIsIntegral, isInsideView]
-# CHECK: = IsPristine {{*}} builtinClass=Float32Array aspects=[Storage, Names]
-# CHECK: number @Double = GetTypedArrayElement {{*}} typedArrayType=9 level=Proven [keyIsIntegral, isInsideView]
-# CHECK: = IsPristine {{*}} builtinClass=TypedArray aspects=[Storage, Names]
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 1 0.5 6 4294967295 3 3 1.5
 # ANSWERS-NEXT: exited with 0

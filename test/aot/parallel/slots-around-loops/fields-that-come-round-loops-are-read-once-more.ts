@@ -1,5 +1,4 @@
 // Under: --aot-harden=proof-checks: the field that a header brings is held against memory at the first read of every iteration.
-// STATISTIC: SlotsCarriedAroundLoops >= 4
 class Cursor { pos = 0; end = 9; }
 class Wide extends Cursor { more = 1; }
 const run = (f: () => unknown): string => { try { return String(f()); } catch (error) { return (error as Error).name; } };

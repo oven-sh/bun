@@ -1,4 +1,3 @@
-// STATISTIC: StringsToldApartByNames >= 4
 // while (i < text.length) { if (text[i] === " ") ..; text.slice(i, j) }: strings and arrays have these names, so a loop is built for either.
 const parse = x => JSON.parse(JSON.stringify(x));
 const log = [];

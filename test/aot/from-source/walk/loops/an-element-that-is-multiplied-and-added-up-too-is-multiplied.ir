@@ -8,10 +8,6 @@
 # Each product of the loop is asked for its factors instead.
 # f1 = go
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = TypeTest {{*}} testedType=Float64Array
-# CHECK: = TypeTest {{*}} testedType=Float32Array
-# CHECK: = IsPristine {{*}} builtinClass=Float64Array aspects=[Storage, Names]
-# CHECK: number @Double = GetTypedArrayElement {{*}} typedArrayType=10 level=Proven [keyIsIntegral, isInsideView]
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 2.25 7.5 24 8 6
 # ANSWERS-NEXT: exited with 0

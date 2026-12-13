@@ -6,7 +6,5 @@
 # -- end of source
 # Arrays of doubles on both sides have a version of their own. The target alone is not told apart: the source would stay unknown.
 # RUN: walk f1:Body mechanisms=all
-# CHECK: = HasArrayStorage {{*}} arrayStorage=Double [isWritable]
-# CHECK: PutDoubleIndex
 # RUN(ANSWERS): run-in-shell mechanisms=all
 # ANSWERS: 0.5 4

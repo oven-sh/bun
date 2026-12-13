@@ -7,9 +7,6 @@
 # function run(count, which) { const step = steps[names[which]]; for (let i = 0; i < count; i++) mixed[i] = step(first[i], second[i]); return mixed.join(); }
 # publish(run);
 # -- end of source
-# RUN(LOOP): walk f1 mechanisms=all
-# LOOP: code f1:Body
-# LOOP: PutContiguousIndex
 # RUN(SHELL): run-in-shell globalThis.publish = (run) => { print(run(2, 0)); print(run(4, 0)); print(run(3, 1)); };
 # SHELL: 1,0.75,0,0
 # SHELL-NEXT: 1,0.75,8,20

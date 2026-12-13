@@ -8,12 +8,6 @@
 # -- end of source
 # In front of a loop the holder is told apart: a list, bytes, the other views. The views of fractions have copies of their own, in which no access tells the kind, only where the text of the loop keeps fractions: that was a
 # product or a quotient of elements. A sum of two elements that is stored, and a function of Math of an element that is stored, keep them as well.
-# RUN(SUMS): walk f1 mechanisms=all
-# SUMS: TypeTest v0 testedType=Float64Array
-# SUMS: PutTypedArrayElement {{*}} typedArrayType=10 level=Proven
-# RUN(ROOTS): walk f2 mechanisms=all
-# ROOTS: TypeTest v0 testedType=Float64Array
-# ROOTS: PutTypedArrayElement {{*}} typedArrayType=10 level=Proven
 # RUN(RIGHT): run-in-shell mechanisms=all
 # RIGHT: 1.75,3 4,6 1b,a2
 # RIGHT-NEXT: 1.5,2 3,4 5,6

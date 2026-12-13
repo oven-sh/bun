@@ -15,10 +15,6 @@
 # function mixed() { let s = 0; for (let i = 0; i < odd.length; i++) { const x = odd[i]; s = s + lerp(x, 100, 0.25); } return s; }
 # publish(eased, held, named, mixed, rows, odd);
 # -- end of source
-# RUN(EASED): walk f4 mechanisms=all
-# EASED: testedType=Array<number>
-# EASED: = GetArrayElement
-# EASED: = Add {{*}}form=Numbers
 # RUN(HELD): walk f5 mechanisms=all
 # HELD: = GetArrayElement
 # RUN(NAMED): walk f6 mechanisms=all

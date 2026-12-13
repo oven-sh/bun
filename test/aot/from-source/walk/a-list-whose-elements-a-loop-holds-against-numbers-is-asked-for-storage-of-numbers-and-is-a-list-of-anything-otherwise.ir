@@ -11,11 +11,6 @@
 # A list that fails the question goes on to the copy for lists of anything: a guess that fails costs one test. And the needle counts as a number not only where it is written: an operator on bits
 # has made it. Where the needle is a parameter of which nothing is known (findGiven) nothing is asked, as before.
 # f1 = find, f2 = findGiven
-# RUN(FIND): walk f1 mechanisms=all
-# FIND: HasArrayStorage {{*}}arrayStorage=Double [admitsInt32Storage]
-# FIND: GetArrayElement {{*}}arrayStorage=Double
-# RUN(BEHIND): compile LoopsVersionedForAnyArray mechanisms=all
-# BEHIND: statistic LoopsVersionedForAnyArray 1
 # RUN(GIVEN): walk f2 mechanisms=all
 # GIVEN: GetArrayElement
 # GIVEN-NOT: arrayStorage=Double

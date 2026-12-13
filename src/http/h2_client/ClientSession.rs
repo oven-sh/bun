@@ -335,11 +335,7 @@ impl ClientSession {
     }
 
     fn new(connection: Connection, client: &HTTPClient) -> RefPtr<ClientSession> {
-        let url = &client.connected_url;
-        let (hostname, port, transport) = match client.unix_socket_path {
-            b"" => (url.hostname, url.get_port_auto(), Transport::Tcp),
-            path => (path, 0, Transport::Unix),
-        };
+        let (hostname, port, transport) = client.h2_peer();
         super::live_sessions.fetch_add(1, Ordering::Relaxed);
         RefPtr::new(ClientSession {
             ref_count: Cell::new(1),
@@ -545,23 +541,23 @@ impl ClientSession {
             return client.fail(e);
         }
         let mut buffer = RequestBuffer::default();
-        let request = client.build_request(&mut buffer);
-        self.closes_when_idle |= client.flags.disable_keepalive;
-        if let Err(err) = encode::write_request(self, &mut client, stream_ref, &request) {
+        let (request, sender) = client.build_request(&mut buffer);
+        self.closes_when_idle |= sender.flags.disable_keepalive;
+        if let Err(err) = encode::write_request(self, sender, stream_ref, &request) {
             // No RST: the server never saw this stream id, and RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1).
             self.remove_stream(stream);
             client.fail(err);
             let _ = self.flush();
             return;
         }
-        if client.verbose != HTTPVerboseLevel::None {
+        if sender.verbose != HTTPVerboseLevel::None {
             crate::print_request(
                 Protocol::Http2,
                 &request,
-                client.url.href,
-                !client.flags.reject_unauthorized,
-                client.state.request_body.slice(),
-                client.verbose == HTTPVerboseLevel::Curl,
+                sender.url.get().href,
+                !sender.flags.reject_unauthorized,
+                sender.state.request_body.slice(),
+                sender.verbose == HTTPVerboseLevel::Curl,
             );
         }
         client.state.request_stage = if stream_ref.local_closed() {

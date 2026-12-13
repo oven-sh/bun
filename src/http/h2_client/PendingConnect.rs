@@ -29,16 +29,11 @@ pub struct PendingConnect {
 impl PendingConnect {
     /// `client.pending_h2` borrows the entry that this adds to a context's `pending_h2_connects`.
     #[expect(clippy::vec_box)]
-    pub(crate) fn lead(
-        list: &mut Vec<Box<Self>>,
-        client: &mut InFlightRequest,
-        hostname: &[u8],
-        port: u16,
-        transport: Transport,
-    ) {
+    pub(crate) fn lead(list: &mut Vec<Box<Self>>, client: &mut InFlightRequest) {
         if !client.can_offer_h2() {
             return;
         }
+        let (hostname, port, transport) = client.h2_peer();
         let ssl_config = SSLConfig::raw_ptr(client.tls_props.as_ref());
         let mut this = Box::new(Self {
             hostname: Box::<[u8]>::from(hostname),

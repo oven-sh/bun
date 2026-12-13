@@ -977,7 +977,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
     pub(crate) fn connect_socket(&mut self, client: InFlightRequest) {
         let socket_path = client.unix_socket_path;
-        let Some(mut client) = self.join_h2(client, socket_path, 0, Transport::Unix) else {
+        let Some(mut client) = self.join_h2(client) else {
             return;
         };
         client.flags.reused_socket_verification = PeerVerification::None;
@@ -1016,8 +1016,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         let target = uws::ConnectTarget::Unix(socket_path);
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
         if connected.is_some() {
-            let list = &mut self.pending_h2_connects;
-            h2::PendingConnect::lead(list, &mut client, socket_path, 0, Transport::Unix);
+            h2::PendingConnect::lead(&mut self.pending_h2_connects, &mut client);
         }
         Self::on_connecting(client, connected);
     }
@@ -1045,16 +1044,11 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     /// Gives `client` back if it has no HTTP/2 connection to share, established or on its way.
-    fn join_h2(
-        &mut self,
-        mut client: InFlightRequest,
-        hostname: &[u8],
-        port: u16,
-        transport: Transport,
-    ) -> Option<InFlightRequest> {
+    fn join_h2(&mut self, mut client: InFlightRequest) -> Option<InFlightRequest> {
         if !client.can_offer_h2() {
             return Some(client);
         }
+        let (hostname, port, transport) = client.h2_peer();
         let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref());
         // Listed sessions are kept alive by the registry's ref. The
         // scan only reads; `adopt` runs after the iteration is over
@@ -1073,6 +1067,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         if let Some(session) = reusable {
             client = session.adopt(client).err()?;
         }
+        let (hostname, port, transport) = client.h2_peer();
         let cfg_nn = cfg.and_then(|p| NonNull::new(p.cast_mut()));
         for pc in &mut self.pending_h2_connects {
             // Same guard as the active-session loop above, applied to
@@ -1106,27 +1101,17 @@ impl<const SSL: bool> HTTPContext<SSL> {
         Some(refused)
     }
 
-    /// Connects to `client.connected_url.hostname`.
+    /// Connects to `client.connected_url().hostname`.
     pub(crate) fn connect(&mut self, client: InFlightRequest, port: u16) {
-        let hostname = client.connected_url.hostname;
-        let Some(mut client) = self.join_h2(client, hostname, port, Transport::Tcp) else {
+        let Some(mut client) = self.join_h2(client) else {
             return;
         };
 
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
-            let want_tunnel = client.http_proxy.is_some() && client.url.is_https();
-            // CONNECT TCP target (writeProxyConnect line 346).
-            let target_hostname: &[u8] = if want_tunnel {
-                client.url.hostname
-            } else {
-                b""
-            };
-            let target_port: u16 = if want_tunnel {
-                client.url.get_port_auto()
-            } else {
-                0
-            };
+            let url = client.url.get();
+            let want_tunnel = client.http_proxy().is_some() && url.is_https();
+            let target_port: u16 = if want_tunnel { url.get_port_auto() } else { 0 };
             let proxy_auth_hash: u64 = if want_tunnel {
                 client.proxy_auth_hash()
             } else {
@@ -1135,11 +1120,16 @@ impl<const SSL: bool> HTTPContext<SSL> {
             while let Some(mut found) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
-                hostname,
+                client.connected_url().hostname,
                 port,
                 client.tls_props.as_deref(),
                 want_tunnel,
-                target_hostname,
+                // CONNECT TCP target (writeProxyConnect line 346).
+                if want_tunnel {
+                    client.url.get().hostname
+                } else {
+                    b""
+                },
                 target_port,
                 proxy_auth_hash,
                 client.alpn_offer(),
@@ -1175,11 +1165,11 @@ impl<const SSL: bool> HTTPContext<SSL> {
         }
 
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
+        let hostname = client.connected_url().hostname;
         let target = uws::ConnectTarget::Host(hostname, port as c_int, None);
         let connected = Self::open(&self.group, self.secure.as_deref(), target);
         if connected.is_some() {
-            let list = &mut self.pending_h2_connects;
-            h2::PendingConnect::lead(list, &mut client, hostname, port, Transport::Tcp);
+            h2::PendingConnect::lead(&mut self.pending_h2_connects, &mut client);
         }
         Self::on_connecting(client, connected);
     }
@@ -1230,7 +1220,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         }
     }
 
-    /// The last ref is gone. A request gives its ref up in its result
+    /// The last ref is gone. A request gives its ref up just before its result
     /// callback, which runs inside callbacks of this context's own sockets,
     /// and uSockets reads `s->group` (the `group` field here) again when such
     /// a callback returns. So the HTTP thread frees the context between two

@@ -523,6 +523,13 @@ unsafe extern "C" {
         source: JsLocal<'a, JSObject>,
         heap: &'h JsHeap<'a>,
     ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
+    safe fn JSC__CompiledObject__keyListID(object: JsLocal<'_, JSCompiledObject>) -> u64;
+    safe fn JSC__CompiledObject__tryCopy<'h, 'a>(
+        source: JsLocal<'a, JSCompiledObject>,
+        heap: &'h JsHeap<'a>,
+        key_list_id: u64,
+        shape: Shape<'a>,
+    ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
 }
 
 /// A copy has the values of its source. None is made of an object with accessors.
@@ -543,6 +550,25 @@ impl<'a> JsLocal<'a, JSFinalObject> {
     #[inline]
     pub fn try_copy_slots<'h>(self, heap: &'h JsHeap<'a>, shape: Shape<'a>) -> Option<New<'h, 'a>> {
         JSC__JSFinalObject__tryCopySlots(self, heap, shape).get()
+    }
+}
+
+impl<'a> JsLocal<'a, JSCompiledObject> {
+    /// The same for objects with the same enumerable names, in the same order. `None` if that is not quick to tell.
+    #[inline]
+    pub fn key_list_id(self) -> Option<u64> {
+        Some(JSC__CompiledObject__keyListID(self)).filter(|&it| it != 0)
+    }
+
+    /// `shape` is that of an earlier copy of an object with this one.
+    #[inline]
+    pub fn try_copy<'h>(
+        self,
+        heap: &'h JsHeap<'a>,
+        key_list_id: u64,
+        shape: Shape<'a>,
+    ) -> Option<New<'h, 'a>> {
+        JSC__CompiledObject__tryCopy(self, heap, key_list_id, shape).get()
     }
 }
 

@@ -15,8 +15,8 @@ use crate::js_final_object::{InlineSlots, Listing, Shape};
 use crate::js_map::JSMapOrSetIterator;
 use crate::webcore::DOMException;
 use crate::{
-    JSArray, JSArrayBuffer, JSArrayBufferView, JSFinalObject, JSObject, JSString, JSValue,
-    MarkedList, MarkedValues,
+    JSArray, JSArrayBuffer, JSArrayBufferView, JSCompiledObject, JSFinalObject, JSObject, JSString,
+    JSValue, MarkedList, MarkedValues,
 };
 
 const MAX_DEPTH: u32 = 1000;
@@ -57,6 +57,8 @@ struct Copier<'s, 'h, 'a> {
     substring_bytes: usize,
     /// Of sources whose copies have the same.
     recent_shapes: [Option<Shape<'a>>; 4],
+    /// Of compiled objects, and the shapes of their copies.
+    recent_key_lists: [Option<(u64, Shape<'a>)>; 4],
     sources: MarkedList<'s, JsLocal<'a, JSObject>>,
     /// As `sources`. For a buffer, it can be the typed array that has not been asked for its buffer yet.
     copies: MarkedList<'s, JsLocal<'a, FreshIfFillable<'h>>>,
@@ -164,6 +166,7 @@ fn try_copy_graph<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<Option<Js
             buffer_bytes: 0,
             substring_bytes: 0,
             recent_shapes: [None; 4],
+            recent_key_lists: [None; 4],
             sources: rooted.sources,
             copies: rooted.copies,
             shapes: rooted.shapes,
@@ -280,6 +283,31 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
     }
 
     #[inline]
+    fn compiled_object(
+        &mut self,
+        source: JsLocal<'a, JSCompiledObject>,
+    ) -> Copied<'a, Fresh<'h, JSFinalObject>> {
+        let key_list_id = source.key_list_id();
+        let place = (key_list_id.unwrap_or(0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62) as usize;
+        if let (Some(key_list_id), Some((recent, shape))) =
+            (key_list_id, self.recent_key_lists[place])
+            && recent == key_list_id
+            && let Some(copy) = source.try_copy(self.heap, key_list_id, shape)
+        {
+            return Ok(copy);
+        }
+        self.check_cloneable(source.upcast())?;
+        let copy = source
+            .upcast::<JSObject>()
+            .try_copy_enumerable_properties(self.heap);
+        let copy = copy.ok_or(GAVE_UP)?;
+        if let (Some(key_list_id), Some(shape)) = (key_list_id, copy.shape()) {
+            self.recent_key_lists[place] = Some((key_list_id, shape));
+        }
+        Ok(copy)
+    }
+
+    #[inline]
     fn members(&mut self, copy: JsLocal<'a, Fresh<'h, JSFinalObject>>) -> Copied<'a> {
         self.remember(copy);
         self.descend()?;
@@ -350,13 +378,11 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
             Kind::Buffer(buffer) => Ok(self.buffer(buffer)?.as_value()),
             Kind::View(view) => self.view(view),
             Kind::CompiledObject(source) => {
-                let source = source.upcast();
-                if let Some(copy) = self.existing_copy(source) {
+                if let Some(copy) = self.existing_copy(source.upcast()) {
                     return Ok(copy);
                 }
-                self.check_cloneable(source)?;
-                let copy = source.try_copy_enumerable_properties(heap);
-                self.members(copy.ok_or(GAVE_UP)?)
+                let copy = self.compiled_object(source)?;
+                self.members(copy)
             }
             Kind::Map(source) => {
                 if let Some(copy) = self.existing_copy(source.upcast()) {
@@ -364,6 +390,10 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 }
                 if source.upcast::<Collection>().may_have_enumerable_names() {
                     return Err(GAVE_UP);
+                }
+                if let Some(copy) = source.try_copy(heap) {
+                    self.remember(copy);
+                    return Ok(copy.as_value());
                 }
                 let copy = heap.create_map();
                 self.remember(copy);
@@ -377,6 +407,10 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
                 }
                 if source.upcast::<Collection>().may_have_enumerable_names() {
                     return Err(GAVE_UP);
+                }
+                if let Some(copy) = source.try_copy(heap) {
+                    self.remember(copy);
+                    return Ok(copy.as_value());
                 }
                 let copy = heap.create_set();
                 self.remember(copy);

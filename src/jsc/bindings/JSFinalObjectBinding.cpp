@@ -335,6 +335,33 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
     return JSValue::encode(copy);
 }
 
+extern "C" uint64_t JSC__CompiledObject__keyListID(JSObject* object)
+{
+#if ENABLE(AOT)
+    return AOT::PropertyWalk::ownKeyListID(object);
+#else
+    return 0;
+#endif
+}
+
+extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, uint64_t keyListID, Structure* shape)
+{
+#if ENABLE(AOT)
+    size_t count = slotCount(shape);
+    if (shape->isDictionary() || count > shape->inlineCapacity())
+        return {};
+    std::array<EncodedJSValue, JSFinalObject::maxInlineCapacity> values;
+    if (!AOT::PropertyWalk::tryReadOwnValues(source, keyListID, std::span { values }.first(count)))
+        return {};
+    std::fill(values.begin() + count, values.begin() + shape->inlineCapacity(), EncodedJSValue {});
+    JSObject* copy = JSFinalObject::createWithButterflyCopyingInlineStorage(globalObject->vm(), shape, nullptr, std::bit_cast<const WriteBarrierBase<Unknown>*>(values.data()));
+    ensureStillAliveHere(source);
+    return JSValue::encode(copy);
+#else
+    return {};
+#endif
+}
+
 // Whether slot n has property n, for every slot.
 static bool hasSlotsInOrder(JSFinalObject* object)
 {

@@ -7,8 +7,8 @@ use std::borrow::Cow;
 use bun_core::{EncodedSlice, String, StringView};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
-    ErrorCode, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError,
-    JsResult, MarkedArgumentBuffer, StringBuilder, StringJsc,
+    ErrorCode, JSArray, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue,
+    JsError, JsResult, MarkedArgumentBuffer, StringBuilder, StringJsc,
 };
 
 const DASH: u16 = b'-' as u16;
@@ -213,6 +213,14 @@ impl Arg {
     }
 
     #[inline]
+    fn starts_with_dash(&self, global: &JSGlobalObject) -> JsResult<bool> {
+        match self {
+            Self::Dashed(..) | Self::OfGroup(_) => Ok(true),
+            Self::Plain(_) | Self::Other(_) => self.has_dash_at(global, 0),
+        }
+    }
+
+    #[inline]
     fn has_dash_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<bool> {
         Ok(self.char_at(global, index)?.0 == Some(DASH))
     }
@@ -232,14 +240,14 @@ impl Arg {
 
     fn is_lone_short_option(&self, global: &JSGlobalObject) -> JsResult<bool> {
         Ok(self.length_is(global, 2)?
-            && self.has_dash_at(global, 0)?
+            && self.starts_with_dash(global)?
             && !self.has_dash_at(global, 1)?)
     }
 
     /// `-abc`, which is a group or an option and its value. Gives the `a`.
     fn first_short_option(&self, global: &JSGlobalObject) -> JsResult<Option<Short>> {
         if self.length(global)? <= 2.0
-            || !self.has_dash_at(global, 0)?
+            || !self.starts_with_dash(global)?
             || self.has_dash_at(global, 1)?
         {
             return Ok(None);
@@ -259,18 +267,18 @@ impl Arg {
 
 fn get_length(global: &JSGlobalObject, value: JSValue) -> JsResult<JSValue> {
     if value.is_null() {
-        return Err(has_no_length(global, "null"));
+        return Err(cannot_read(global, "null", "length"));
     }
     if value.is_undefined() {
-        return Err(has_no_length(global, "undefined"));
+        return Err(cannot_read(global, "undefined", "length"));
     }
     Ok(value.get(global, "length")?.unwrap_or(JSValue::UNDEFINED))
 }
 
 #[cold]
-fn has_no_length(global: &JSGlobalObject, value: &str) -> JsError {
+fn cannot_read(global: &JSGlobalObject, value: &str, property: &str) -> JsError {
     global.throw_type_error(format_args!(
-        "Cannot read properties of {value} (reading 'length')"
+        "Cannot read properties of {value} (reading '{property}')"
     ))
 }
 
@@ -313,6 +321,7 @@ enum Token<'a> {
     Option(Box<OptionToken<'a>>),
     Positional(JSValue),
     OptionTerminator,
+    Hole,
 }
 
 trait Part {
@@ -411,14 +420,14 @@ fn invalid_type<T>(
 }
 
 fn validate_array(global: &JSGlobalObject, value: JSValue, subject: Subject) -> JsResult<()> {
-    if value.is_array_or_proxy_of_one(global)? {
+    if JSArray::is_array(global, value)? {
         return Ok(());
     }
     invalid_type(global, subject, "an instance of Array", value)
 }
 
 fn validate_object(global: &JSGlobalObject, value: JSValue, subject: Subject) -> JsResult<()> {
-    if value.is_object() && !value.is_callable() && !value.is_array_or_proxy_of_one(global)? {
+    if value.is_object() && !value.is_callable() && !JSArray::is_array(global, value)? {
         return Ok(());
     }
     invalid_type(global, subject, "of type object", value)
@@ -561,12 +570,18 @@ fn get_main_args(global: &JSGlobalObject) -> JsResult<Option<(JSValue, u32)>> {
     Ok(argv.is_array().then_some((argv, start)))
 }
 
+enum Args {
+    Whole(Vec<Arg>),
+    /// Nothing after a hole is used, and a sparse array can have 2^32 - 1 of them.
+    UpToHole(Vec<Arg>),
+}
+
 fn copy_args(
     global: &JSGlobalObject,
     args: JSValue,
     start: u32,
     roots: &mut MarkedArgumentBuffer,
-) -> JsResult<Vec<Arg>> {
+) -> JsResult<Args> {
     let mut elements = args.array_iterator(global)?;
     elements.i = start;
     let mut copy = Vec::with_capacity(if elements.is_fast() {
@@ -575,15 +590,14 @@ fn copy_args(
         0
     });
     while let Some(element) = elements.next()? {
-        // A hole throws wherever it is, and a sparse array can have 2^32 - 1 of them.
         let index = JSValue::js_number_from_uint64((elements.i - 1).into());
         if element.is_undefined() && !args.has_own_property_value(global, index)? {
-            return Err(has_no_length(global, "undefined"));
+            return Ok(Args::UpToHole(copy));
         }
         roots.append(element);
         copy.push(Arg::new(global, element)?);
     }
-    Ok(copy)
+    Ok(Args::Whole(copy))
 }
 
 fn check_option_like_value(global: &JSGlobalObject, token: &OptionToken) -> JsResult<()> {
@@ -737,10 +751,14 @@ fn store_option<'n>(
 
 fn args_to_tokens<'a>(
     global: &JSGlobalObject,
-    mut remaining: Vec<Arg>,
+    args: Args,
     options: &'a Options,
     roots: &mut MarkedArgumentBuffer,
 ) -> JsResult<Vec<(u32, Token<'a>)>> {
+    let (mut remaining, hole) = match args {
+        Args::Whole(args) => (args, None),
+        Args::UpToHole(args) => (args, Some(Token::Hole)),
+    };
     let mut tokens = Vec::with_capacity(remaining.len());
     let mut seen = 0;
     let mut group_count = 0;
@@ -771,7 +789,8 @@ fn args_to_tokens<'a>(
                 for (index, arg) in (seen..).zip(remaining.into_iter().rev()) {
                     tokens.push((index, positional(arg)?));
                 }
-                break;
+                tokens.extend(hole.map(|hole| (index, hole)));
+                return Ok(tokens);
             }
             _ => {}
         }
@@ -830,7 +849,10 @@ fn args_to_tokens<'a>(
         };
         tokens.push((index, Token::Option(Box::new(option))));
     }
-    Ok(tokens)
+    match hole {
+        Some(_) => Err(cannot_read(global, "undefined", "length")),
+        None => Ok(tokens),
+    }
 }
 
 /// `-abfFILE` is `-a -b -fFILE`
@@ -941,13 +963,14 @@ fn parse_args_impl(
         allow_negative,
     };
 
-    let remaining = match args {
+    let args = match args {
         Some((args, start)) => copy_args(global, args, start, roots)?,
-        None => Vec::new(),
+        None => Args::Whole(Vec::new()),
     };
+    let tokens = args_to_tokens(global, args, &config.options, roots)?;
 
     let values = JSValue::create_empty_object_with_null_prototype(global);
-    let mut positionals = Vec::with_capacity(remaining.len());
+    let mut positionals = Vec::with_capacity(tokens.len());
     let token_list = if return_tokens {
         Some(TokenList {
             array: JSValue::create_empty_array(global, 0)?,
@@ -958,7 +981,7 @@ fn parse_args_impl(
         None
     };
 
-    for (index, token) in args_to_tokens(global, remaining, &config.options, roots)? {
+    for (index, token) in tokens {
         let index = ("index", JSValue::js_number_from_uint64(index.into()));
         match token {
             Token::Option(token) => {
@@ -1004,6 +1027,7 @@ fn parse_args_impl(
                     list.push(global, kind, &[index])?;
                 }
             }
+            Token::Hole => return Err(cannot_read(global, "undefined", "kind")),
         }
     }
 

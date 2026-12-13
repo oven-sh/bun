@@ -3046,14 +3046,6 @@ pub(crate) fn to_number(global: &JSGlobalObject, value: JSValue) -> JsResult<f64
     jsc::host_fn::from_js_host_call_generic(global, || SnapshotFormat__toNumber(global, value))
 }
 
-/// `Array.isArray(value)`, which sees through a Proxy.
-fn is_array(global: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
-    unsafe extern "C" {
-        safe fn SnapshotFormat__isArray(global: &JSGlobalObject, value: JSValue) -> bool;
-    }
-    jsc::host_fn::from_js_host_call_generic(global, || SnapshotFormat__isArray(global, value))
-}
-
 /// `value[name]` as JS does it: primitives work, null and undefined throw, `Object.prototype` is searched.
 pub(crate) fn member(global: &JSGlobalObject, value: JSValue, name: &'static str) -> JsResult<JSValue> {
     unsafe extern "C" {
@@ -3101,7 +3093,7 @@ fn to_reg_exp(global: &JSGlobalObject, pattern: JSValue) -> JsResult<JSValue> {
 }
 
 pub(crate) fn is_object_but_no_array(global: &JSGlobalObject, value: JSValue) -> JsResult<bool> {
-    Ok(value.is_object() && !value.is_callable() && !is_array(global, value)?)
+    Ok(value.is_object() && !value.is_callable() && !jsc::JSArray::is_array(global, value)?)
 }
 
 /// jest-snapshot's `deepMerge` and Vitest's `deepMergeSnapshot`. `source` is the property matchers.
@@ -3111,7 +3103,7 @@ fn deep_merge(global: &JSGlobalObject, target: JSValue, source: JSValue, format:
     if !bun_core::StackCheck::init().is_safe_to_recurse() {
         return Err(global.throw_stack_overflow());
     }
-    if is_array(global, target)? && is_array(global, source)? {
+    if jsc::JSArray::is_array(global, target)? && jsc::JSArray::is_array(global, source)? {
         return deep_merge_array(global, target, source, format);
     }
     if !is_object_but_no_array(global, target)? || !is_object_but_no_array(global, source)? {
@@ -3127,7 +3119,7 @@ fn deep_merge(global: &JSGlobalObject, target: JSValue, source: JSValue, format:
             } else {
                 from_source
             }
-        } else if is_array(global, from_source)? {
+        } else if jsc::JSArray::is_array(global, from_source)? {
             deep_merge_array(global, member_by_value(global, target, key)?, from_source, format)?
         } else {
             from_source
@@ -3246,7 +3238,7 @@ fn deep_merge_array(global: &JSGlobalObject, target: JSValue, source: JSValue, f
     if is_vitest && source.is_undefined() {
         return Ok(merged);
     }
-    if is_vitest && !is_array(global, source)? {
+    if is_vitest && !jsc::JSArray::is_array(global, source)? {
         return Err(global.throw_type_error(format_args!("source.forEach is not a function")));
     }
     for i in 0..length_of(global, source)? {
@@ -3256,7 +3248,7 @@ fn deep_merge_array(global: &JSGlobalObject, target: JSValue, source: JSValue, f
         }
         let from_source = item(global, source, i)?;
         let from_target = if has_target { item(global, target, i)? } else { JSValue::UNDEFINED };
-        let value = if is_array(global, from_target)? && (is_vitest || is_array(global, from_source)?) {
+        let value = if jsc::JSArray::is_array(global, from_target)? && (is_vitest || jsc::JSArray::is_array(global, from_source)?) {
             deep_merge_array(global, from_target, from_source, format)?
         } else if is_object_but_no_array(global, from_target)? && (is_vitest || !is_any_or_anything(from_source)) {
             deep_merge(global, from_target, from_source, format)?
@@ -4427,7 +4419,7 @@ impl Formatter<'_> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
             return Err(global.throw_stack_overflow());
         }
-        if is_array(global, child)? {
+        if jsc::JSArray::is_array(global, child)? {
             for i in 0..length_of(global, child)? {
                 self.print_flattened_children(out, item(global, child, i)?)?;
             }
@@ -4442,7 +4434,7 @@ impl Formatter<'_> {
     /// pretty-format's `printChildren(children)`, which calls `children.map()` and so skips holes.
     fn print_mapped_children(&mut self, out: &mut Vec<u8>, children: JSValue) -> JsResult<()> {
         let global = self.global_this;
-        if !is_array(global, children)? {
+        if !jsc::JSArray::is_array(global, children)? {
             return Err(global.throw_type_error(format_args!("children.map is not a function")));
         }
         for i in 0..length_of(global, children)? {

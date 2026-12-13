@@ -1291,6 +1291,16 @@ describe("parseArgs does what Node.js does", () => {
     expect(parseArgs({ args: ["--", undefined, null], strict: false }).positionals).toEqual([undefined, null]);
   });
 
+  test.each([
+    [["--a", "--", , "x"], "Unknown option '--a'"],
+    [["x", "--", , "y"], "Unexpected argument 'x'. This command does not take positional arguments"],
+    [["--", , "x"], "Cannot read properties of undefined (reading 'kind')"],
+    [["--a", , "--"], "Cannot read properties of undefined (reading 'length')"],
+    [[null, , "x"], "Cannot read properties of null (reading 'length')"],
+  ])("a hole throws when its turn comes: %j", (args, message) => {
+    expect(() => parseArgs({ args })).toThrow(new TypeError(message));
+  });
+
   test("what toString() throws comes out", () => {
     const error = new RangeError("from toString()");
     const throws = {

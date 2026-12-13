@@ -5177,21 +5177,6 @@ extern "C" void Zig__GlobalObject__destructOnExit(Zig::GlobalObject* globalObjec
 }
 
 // As Node runs its worker bootstrap before user code.
-extern "C" JSC::EncodedJSValue Bun__formatAsString(JSC::JSGlobalObject* lexicalGlobalObject, JSC::EncodedJSValue value)
-{
-    auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
-    auto& vm = JSC::getVM(globalObject);
-    auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue format = BUN_REQUIRE_INTERNAL_MODULE(globalObject, InternalUtilInspect, "native:Bindgen:parse_args.bind.ts:parseArgs", "format"_s);
-    RETURN_IF_EXCEPTION(scope, {});
-    MarkedArgumentBuffer arguments;
-    arguments.append(jsNontrivialString(vm, "%s"_s));
-    arguments.append(JSValue::decode(value));
-    JSValue result = JSC::call(globalObject, format, arguments, "util.format is not a function"_s);
-    RETURN_IF_EXCEPTION(scope, {});
-    return JSValue::encode(result);
-}
-
 extern "C" void Bun__loadNodeWorkerThreadsModule(JSC::JSGlobalObject* lexicalGlobalObject)
 {
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);

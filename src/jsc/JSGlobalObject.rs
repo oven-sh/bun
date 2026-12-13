@@ -474,6 +474,11 @@ impl JSGlobalObject {
         Ok(str)
     }
 
+    /// `util.format("%s", value)`
+    pub fn format_as_string(&self, value: JSValue) -> JsResult<bun_core::String> {
+        crate::call_zero_is_throw(self, || Bun__formatAsString(self, value))?.to_bun_string(self)
+    }
+
     /// Renders `value` the way Node's `ERR_INVALID_ARG_VALUE` does (`util.inspect`
     /// quoting, via the same C++ formatter the C++ overloads use).
     pub fn inspect_for_error_message(global: &Self, value: JSValue) -> JsResult<bun_core::String> {
@@ -481,11 +486,6 @@ impl JSGlobalObject {
         let str = Bun__ErrorCode__inspectForErrorMessage(global, value);
         scope.return_if_exception()?;
         Ok(str)
-    }
-
-    /// `util.format("%s", value)`
-    pub fn format_as_string(&self, value: JSValue) -> JsResult<bun_core::String> {
-        crate::call_zero_is_throw(self, || Bun__formatAsString(self, value))?.to_bun_string(self)
     }
 
     pub fn throw_incompatible_option_pair(&self, opt1: &[u8], opt2: &[u8]) -> JsError {

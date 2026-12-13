@@ -264,6 +264,8 @@ JSC::Identifier toIdentifier(JSC::VM& vm, const BunString& bunString)
             return JSC::Identifier::fromUid(vm, name);
         return JSC::Identifier::fromString(vm, Zig::toStringStatic(bunString.impl.encoded));
     }
+    if (bunString.tag == BunStringTag::WTFStringImpl && bunString.impl.wtf->isAtom())
+        return JSC::Identifier::fromString(vm, static_cast<WTF::AtomStringImpl*>(bunString.impl.wtf));
     return JSC::Identifier::fromString(vm, bunString.toWTFString());
 }
 

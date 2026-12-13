@@ -904,20 +904,31 @@ pub(crate) struct ParsedExpectFnCall<'a> {
     pub(crate) head: KnownMemberExpressionProperty<'a>,
     /// The arguments of the parsed call: the `2` of `expect(1).toBe(2)`, the `1` of `expect(1)`.
     pub(crate) args: List<'a, Expr<'a>>,
-    /// The indices in `members` of `not`, `resolves` and `rejects`.
-    pub(crate) modifier_indices: SmallVec<[usize; 2]>,
-    /// The index in `members` of the `toBe`.
-    pub(crate) matcher_index: Option<usize>,
-    pub(crate) expect_error: Option<ExpectError>,
+    indices: Result<MemberIndices, ExpectError>,
     /// The `1` of `expect(1).toBe(2)`.
     pub(crate) expect_arguments: Option<List<'a, Expr<'a>>>,
-    /// The `2` of `expect(1).toBe(2)`. `None` for `expect(1)`.
-    pub(crate) matcher_arguments: Option<List<'a, Expr<'a>>>,
+}
+
+/// Indices in [`ParsedExpectFnCall::members`].
+struct MemberIndices {
+    /// `not`, `resolves` and `rejects`
+    modifiers: SmallVec<[usize; 2]>,
+    /// The `toBe`.
+    matcher: usize,
 }
 
 impl<'a> ParsedExpectFnCall<'a> {
     pub(crate) fn matcher(&self) -> Option<&KnownMemberExpressionProperty<'a>> {
-        self.members.get(self.matcher_index?)
+        self.members.get(self.indices.as_ref().ok()?.matcher)
+    }
+
+    /// The `2` of `expect(1).toBe(2)`. `None` for `expect(1)`.
+    pub(crate) fn matcher_arguments(&self) -> Option<List<'a, Expr<'a>>> {
+        self.indices.is_ok().then_some(self.args)
+    }
+
+    pub(crate) fn expect_error(&self) -> Option<ExpectError> {
+        self.indices.as_ref().err().copied()
     }
 
     /// Returns the name and the closing text for a fix that reprints `expect(a)`. oxlint's fixes always print `expect`
@@ -937,9 +948,8 @@ impl<'a> ParsedExpectFnCall<'a> {
 
     /// In source order.
     pub(crate) fn modifiers(&self) -> impl Iterator<Item = &KnownMemberExpressionProperty<'a>> {
-        self.modifier_indices
-            .iter()
-            .filter_map(|i| self.members.get(*i))
+        let modifiers = self.indices.as_ref().map_or(&[][..], |it| &it.modifiers);
+        modifiers.iter().filter_map(|i| self.members.get(*i))
     }
 }
 
@@ -963,8 +973,8 @@ pub(crate) struct KnownMemberExpressionProperty<'a> {
     pub(crate) element: MemberExpressionElement<'a>,
     /// For a member's name, the `Dot` or the `Index`.
     pub(crate) parent: Option<Expr<'a>>,
-    pub(crate) parent_kind: Option<KnownMemberExpressionParentKind>,
-    pub(crate) grandparent_kind: Option<KnownMemberExpressionParentKind>,
+    /// What comes next in the chain: oxlint's `parent_kind` for the identifier, `grandparent_kind` for a member.
+    pub(crate) followed_by: KnownMemberExpressionParentKind,
     /// The span of the name, including its quotes.
     pub(crate) span: Span,
 }
@@ -1018,8 +1028,7 @@ fn get_node_chain(
 ) -> Option<(KnownMemberExpressionProperty<'_>, Members<'_>)> {
     use KnownMemberExpressionParentKind::{Call, Member, TaggedTemplate};
     let mut chain = Members::new();
-    let (mut at, mut parent) = (callee, None);
-    let (mut parent_kind, mut grandparent_kind) = (Some(Call), None);
+    let (mut at, mut parent, mut followed_by) = (callee, None, Call);
     loop {
         if at.is_parenthesized() {
             return None;
@@ -1029,8 +1038,7 @@ fn get_node_chain(
                 let head = KnownMemberExpressionProperty {
                     element: MemberExpressionElement::Expression(at),
                     parent,
-                    parent_kind,
-                    grandparent_kind,
+                    followed_by,
                     span: at.span(),
                 };
                 chain.reverse();
@@ -1042,8 +1050,7 @@ fn get_node_chain(
                     chain.push(KnownMemberExpressionProperty {
                         element: MemberExpressionElement::IdentName(name),
                         parent: Some(at),
-                        parent_kind: Some(Member),
-                        grandparent_kind: parent_kind,
+                        followed_by,
                         span: name.span(),
                     });
                 }
@@ -1055,8 +1062,7 @@ fn get_node_chain(
                     chain.push(KnownMemberExpressionProperty {
                         element: MemberExpressionElement::Expression(index),
                         parent: Some(at),
-                        parent_kind: Some(Member),
-                        grandparent_kind: parent_kind,
+                        followed_by,
                         span,
                     });
                 } else if requires_static_names {
@@ -1068,7 +1074,7 @@ fn get_node_chain(
             ExprTag::TaggedTemplate => (at.as_tagged_template()?.callee(), TaggedTemplate),
             _ => return None,
         };
-        (parent, grandparent_kind, parent_kind) = (Some(at), parent_kind, Some(kind));
+        (parent, followed_by) = (Some(at), kind);
         at = next;
     }
 }
@@ -1146,8 +1152,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
             let head = KnownMemberExpressionProperty {
                 element: MemberExpressionElement::Expression(callee),
                 parent: None,
-                parent_kind: Some(KnownMemberExpressionParentKind::Call),
-                grandparent_kind: None,
+                followed_by: KnownMemberExpressionParentKind::Call,
                 span: callee.span(),
             };
             let members = Members::new();
@@ -1214,7 +1219,7 @@ pub(crate) fn parse_jest_fn_call_in<'a>(
     }
 
     // All links but the last have to be members: nothing before the last is called.
-    if !members.is_empty() && head.parent_kind != Some(KnownMemberExpressionParentKind::Member) {
+    if !members.is_empty() && head.followed_by != KnownMemberExpressionParentKind::Member {
         return None;
     }
 
@@ -1250,34 +1255,24 @@ fn parse_jest_expect_fn_call<'a>(
     kind: JestFnKind,
     runner: Runner,
 ) -> Option<ParsedJestFnCall<'a>> {
-    let (modifier_indices, matcher_index, mut expect_error) =
-        match find_modifiers_and_matcher(&members, runner) {
-            Ok((modifiers, matcher)) => (modifiers, Some(matcher), None),
-            Err(error) => (SmallVec::new(), None, Some(error)),
-        };
-
-    // For an invalid chain, only the topmost call is reported.
-    if expect_error.is_some() && !is_top_most_call_expr(node) {
-        return None;
-    }
-    if expect_error == Some(ExpectError::MatcherNotFound)
-        && parent_expression(node).is_some_and(is_member)
-    {
-        expect_error = Some(ExpectError::MatcherNotCalled);
-    }
+    let indices = match find_modifiers_and_matcher(&members, runner) {
+        // For an invalid chain, only the topmost call is reported.
+        Err(_) if !is_top_most_call_expr(node) => return None,
+        Err(ExpectError::MatcherNotFound) if parent_expression(node).is_some_and(is_member) => {
+            Err(ExpectError::MatcherNotCalled)
+        }
+        found => found,
+    };
 
     let parsed_expect_fn = ParsedExpectFnCall {
         kind,
         expect_arguments: head.parent.and_then(Expr::as_call).map(Call::args),
-        matcher_arguments: matcher_index.map(|_| call_expr.args()),
         head,
         members,
         name,
         local,
         args: call_expr.args(),
-        matcher_index,
-        modifier_indices,
-        expect_error,
+        indices,
     };
     Some(match kind {
         JestFnKind::ExpectTypeOf => ParsedJestFnCall::ExpectTypeOf(parsed_expect_fn),
@@ -1285,17 +1280,18 @@ fn parse_jest_expect_fn_call<'a>(
     })
 }
 
-/// Returns the indices of the modifiers and of the matcher.
 fn find_modifiers_and_matcher(
     members: &[KnownMemberExpressionProperty],
     runner: Runner,
-) -> Result<(SmallVec<[usize; 2]>, usize), ExpectError> {
-    use KnownMemberExpressionParentKind::{Call, Member};
+) -> Result<MemberIndices, ExpectError> {
     let mut modifiers = SmallVec::<[usize; 2]>::new();
     for (index, member) in members.iter().enumerate() {
         // The member that's called is the matcher, and it ends the chain.
-        if member.parent_kind == Some(Member) && member.grandparent_kind == Some(Call) {
-            return Ok((modifiers, index));
+        if member.followed_by == KnownMemberExpressionParentKind::Call {
+            return Ok(MemberIndices {
+                modifiers,
+                matcher: index,
+            });
         }
         let is_known = match modifiers.first().and_then(|first| members.get(*first)) {
             // Bun allows them in any order, and more than once. The last two are properties of `expect` itself:

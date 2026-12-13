@@ -1,10 +1,12 @@
-use super::{JsDoc, ParseSettings, SCRATCH, parse_into_arena, take_scratch, with_own_atoms};
+use super::{
+    CompileSettings, ParseSettings, SCRATCH, parse_into_arena, take_scratch, with_own_atoms,
+};
 use crate::{AppendedExpression, AppendedExpressionFilter};
 use bun_alloc::Arena;
 use bun_ast::coverage::PlacesInFile;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{DiagnosticClass, ExprId, File, FileBuilder};
-use bun_sema::resolve::{Dialect, ScriptKind};
+use bun_sema::resolve::{Dialect, JsDocComments, ScriptKind};
 use bun_sema::session::Session;
 
 #[derive(Copy, Clone)]
@@ -13,7 +15,7 @@ pub struct CompileParseOptions<'a> {
     pub script_kind: Option<ScriptKind>,
     pub experimental_decorators: bool,
     pub every_file_is_a_module: bool,
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     /// The octal forms of JavaScript are accepted in TypeScript, as `bun run` does.
     pub accepts_legacy_octal: bool,
     pub ignores_pure_comments: bool,
@@ -92,12 +94,14 @@ pub fn with_file_as_written<R>(
         script_kind: Some(script_kind),
         experimental_decorators: false,
         every_file_is_a_module: true,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: true,
         ignores_pure_comments: true,
     });
     how.dialect.module_or_script = true;
-    how.keeps_comma_statements = true;
+    if let Some(compile) = &mut how.compile {
+        compile.keeps_comma_statements = true;
+    }
     with_own_atoms(take_scratch(), how, text, then)
 }
 
@@ -116,17 +120,15 @@ fn settings_for_compile<'a>(options: &CompileParseOptions<'a>) -> ParseSettings<
         script_kind: options.script_kind,
         experimental_decorators: options.experimental_decorators,
         every_file_is_a_module: options.every_file_is_a_module,
-        jsdoc: match options.reads_jsdoc {
-            true => JsDoc::Read,
-            false => JsDoc::Ignored,
-        },
+        jsdoc: options.jsdoc,
         attach_comments: false,
         is_before_typescript_7_1: false,
-        compiles: true,
+        compile: Some(CompileSettings {
+            accepts_legacy_octal: options.accepts_legacy_octal,
+            ignores_pure_comments: options.ignores_pure_comments,
+            keeps_comma_statements: false,
+        }),
         reads_as_bun_run: true,
-        accepts_legacy_octal: options.accepts_legacy_octal,
-        ignores_pure_comments: options.ignores_pure_comments,
-        keeps_comma_statements: false,
         skips_function_blocks: false,
         reads_module_statements_alone: false,
         end_of_head: None,

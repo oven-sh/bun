@@ -167,15 +167,15 @@ impl Pattern {
 }
 
 fn find_files(folder: &[u8], glob: &[u8]) -> Vec<Box<[u8]>> {
-    let (dot, absolute, only_files) = (true, true, true);
     let walker = BunGlobWalker::init_with_cwd(
         glob,
         folder,
-        dot,
-        absolute,
-        false,
-        false,
-        only_files,
+        walk::Options {
+            dot: true,
+            absolute: true,
+            only_files: true,
+            ..Default::default()
+        },
         Some(|name| name == b"node_modules" || name == b".git"),
     );
     let mut files = Vec::new();

@@ -61,7 +61,7 @@ pub(super) struct Emitter<'a, 't> {
     flavor: Flavor,
     language: Language,
     quote: u8,
-    has_semicolons: bool,
+    semicolons: Semicolons,
     cache: &'t mut Cache,
     stack: bun_core::StackCheck,
 }
@@ -81,7 +81,7 @@ impl<'a, 't> Emitter<'a, 't> {
             src: f.source_text().as_bytes(),
             flavor: f.options().flavor,
             quote: f.options().quote_style.as_byte(),
-            has_semicolons: f.options().semicolons.is_always(),
+            semicolons: f.options().semicolons,
             f,
             tree,
             comments,
@@ -356,7 +356,7 @@ impl<'a, 't> Emitter<'a, 't> {
     }
 
     fn semicolon(&mut self) {
-        self.token_if(self.has_semicolons, ";");
+        self.token_if(self.semicolons.is_always(), ";");
     }
 
     #[inline]

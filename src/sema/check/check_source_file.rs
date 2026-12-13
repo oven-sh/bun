@@ -1571,7 +1571,7 @@ impl<'s> Checker<'_, 's> {
                     self.check_type_node(file, elem.ty);
                     // `getTypeFromNamedTupleTypeNode`
                     if !elem.name.is_none() {
-                        let element = match elem.has_dots {
+                        let element = match elem.has_dots() {
                             true => rest_element_type_node(hir, elem),
                             false => None,
                         };

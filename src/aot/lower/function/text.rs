@@ -231,18 +231,18 @@ impl FileLowering<'_, '_, '_, '_> {
             true => self.print_functions_of_file(&replaced, &stretches_of_jsx, values),
             false => None,
         };
-        let mut to_read_back = FunctionsToReadBack::default();
+        let mut to_read_back = None;
         if let Some(printed) = printed {
             let functions = self.use_printed_functions(&printed);
             if !reparses {
                 return PackedTypeRanges::of_text(printed.text);
             }
-            to_read_back = FunctionsToReadBack {
+            to_read_back = Some(FunctionsToReadBack {
                 jsx: stretches_of_jsx.clone(),
                 text_replaced: replaced.iter().flat_map(|it| &*it.text).copied().collect(),
                 functions,
-                printed: Some(printed),
-            };
+                printed,
+            });
         }
         let folded = decisions.as_folded_by_bun_run();
         let is_printed_by_bun = is_of_program && !stands_as_written;
@@ -263,11 +263,11 @@ impl FileLowering<'_, '_, '_, '_> {
                 .map(|changes| changes.written_anew_at(stretches_of_jsx))
                 .map(|changes| changes.not_evaluated_by_text_at(not_evaluated));
         });
-        if let Some(changes) = changes.take_if(|_| to_read_back.printed.is_some()) {
-            self.read_back_printed_functions(&ranges, &to_read_back, changes);
-        }
-        if let Some(printed) = to_read_back.printed {
-            return PackedTypeRanges::of_text(printed.text);
+        if let Some(to_read_back) = to_read_back {
+            if let Some(changes) = changes {
+                self.read_back_printed_functions(&ranges, &to_read_back, changes);
+            }
+            return PackedTypeRanges::of_text(to_read_back.printed.text);
         }
         if !ranges.is_empty() || reparses {
             let mut texts = Vec::new();

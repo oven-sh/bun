@@ -938,7 +938,7 @@ impl<'a> Visitor<'a> for InferringCallFinder {
         if self.hidden == 0
             && !self.is_found
             && let Node::Expr(e) = node
-            && infers_type_arguments(e) == Some(true)
+            && type_arguments_of(e) == TypeArguments::Inferred
         {
             // If its type is the same without a contextual type, the assertion doesn't affect it.
             self.is_found = e.context_free_type_of_freshly_resolved_call() != e.ty();
@@ -950,23 +950,35 @@ impl<'a> Visitor<'a> for InferringCallFinder {
     }
 }
 
-/// True if the call, `new` or tagged template `node` has its type arguments inferred. `None` if it's none of these, or
-/// if the signature it resolves to has no declaration.
-fn infers_type_arguments(node: Expr) -> Option<bool> {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum TypeArguments {
+    Inferred,
+    /// They're written out, or there are no type parameters.
+    NotInferred,
+    /// It isn't a call, a `new` or a tagged template, or the signature it resolves to has no declaration.
+    Unknown,
+}
+
+fn type_arguments_of(node: Expr) -> TypeArguments {
     let (ExprKind::Call(call) | ExprKind::New(call) | ExprKind::TaggedTemplate(call)) = node.kind() else {
-        return None;
+        return TypeArguments::Unknown;
     };
     if !call.type_args().is_empty() {
-        return Some(false);
+        return TypeArguments::NotInferred;
     }
-    let declaration = node.resolved_signature()?.declaration()?;
+    let Some(declaration) = node.resolved_signature().and_then(|it| it.declaration()) else {
+        return TypeArguments::Unknown;
+    };
     // A constructor signature's type parameters are the class's.
     let generic = match declaration.kind() {
         SyntaxKind::Constructor => declaration.parent(),
         _ => Some(declaration),
     };
     let mut parts = generic.into_iter().flat_map(TsNode::children);
-    Some(parts.any(|it| it.kind() == SyntaxKind::TypeParameter))
+    match parts.any(|it| it.kind() == SyntaxKind::TypeParameter) {
+        true => TypeArguments::Inferred,
+        false => TypeArguments::NotInferred,
+    }
 }
 
 /// `Array.from(a.querySelectorAll("b")) as C[]`: the asserted type also becomes the inner call's contextual type,
@@ -980,12 +992,12 @@ fn asserted_type_reaches_call_in_arguments(expression: Expr) -> bool {
         return false;
     };
     // Without type parameters to infer, an argument's contextual type doesn't depend on the assertion.
-    let infers = infers_type_arguments(call);
-    if infers == Some(false) {
+    let type_arguments = type_arguments_of(call);
+    if type_arguments == TypeArguments::NotInferred {
         return false;
     }
     // Arguments can be matched to parameters if nothing is spread.
-    let is_by_index = infers.is_some()
+    let is_by_index = type_arguments == TypeArguments::Inferred
         && !matches!(call.kind(), ExprKind::TaggedTemplate(_))
         && !it.args().iter().any(|argument| argument.tag() == ExprTag::Spread);
     let mut calls = InferringCallFinder::default();

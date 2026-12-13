@@ -838,7 +838,8 @@ struct PossibleLoad {
 enum Stage {
     InSynchronousWindow,
     BeforeBody,
-    InBody,
+    BeforeFirstEffect,
+    FunctionsAreCallable { from: u32 },
 }
 
 struct StartingFile {
@@ -846,7 +847,6 @@ struct StartingFile {
     files_run_at_link: Range<u32>,
     next_load: usize,
     stage: Stage,
-    functions_callable_from: u32,
 }
 
 struct SynchronousWindow {
@@ -985,7 +985,6 @@ impl StartupWalk<'_> {
             files_run_at_link,
             next_load: 0,
             stage,
-            functions_callable_from: NEVER,
         });
     }
 
@@ -1104,23 +1103,26 @@ impl StartupWalk<'_> {
             top.next_load += 1;
             if top.stage == Stage::BeforeBody && !load.is_some_and(|load| load.is_hoisted()) {
                 self.time += 1;
-                top.stage = Stage::InBody;
+                top.stage = Stage::BeforeFirstEffect;
             }
             let first_effect_position = loads.by_file[file.idx()].first_effect_position;
-            if top.stage == Stage::InBody
-                && top.functions_callable_from == NEVER
-                && !load.is_some_and(
-                    |load| matches!(load.place, Place::At(at) if at < first_effect_position),
+            if top.stage == Stage::BeforeFirstEffect
+                && load.is_some_and(
+                    |load| !matches!(load.place, Place::At(at) if at < first_effect_position),
                 )
             {
-                top.functions_callable_from = self.time;
+                top.stage = Stage::FunctionsAreCallable { from: self.time };
             }
             let is_importer_commonjs = (self.is_commonjs)(file);
             let Some(load) = load else {
                 let is_callable_ahead_of_body = depth >= cycle_depth && !is_importer_commonjs;
-                let earliest_time = match is_callable_ahead_of_body {
-                    true => self.start_times[file.idx()].min(cycle_time),
-                    false => top.functions_callable_from,
+                let earliest_time = if is_callable_ahead_of_body {
+                    self.start_times[file.idx()].min(cycle_time)
+                } else if let Stage::FunctionsAreCallable { from } = top.stage {
+                    from
+                } else {
+                    // Every load stands in front of the first effect.
+                    self.time
                 };
                 if depth <= cycle_depth {
                     (cycle_depth, cycle_time) = (NEVER, NEVER);

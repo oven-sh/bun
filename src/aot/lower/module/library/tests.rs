@@ -10,7 +10,7 @@ use bun_sema::fold::{FoldInputs, FoldOptions};
 use bun_sema::import_sites::JsxMode;
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::{
     Directive, LibraryFunctionForm, LibraryItem, LibrarySource, LibraryStatement,
@@ -43,7 +43,7 @@ fn with_runtime_source<R>(text: &str, then: impl FnOnce(&LibrarySource<'_, '_>) 
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };

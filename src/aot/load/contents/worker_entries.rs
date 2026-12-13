@@ -25,10 +25,10 @@ use bun_sema::resolve::{
 use bun_sema::util::{FxHashSet, SharedSort};
 use bun_sema_driver::host::to_native;
 
-use super::NodeWorkerOutOfSight;
 use super::entry_points::is_relative_path;
 use super::load_names::{is_made_of_texts, is_part_of_longer_text, is_written_as_value};
 use super::scan::ContentsScan;
+use super::{NodeWorkerOutOfSight, WorkerConstructorUse};
 use crate::builtins::table::{self, BuiltinFlags, Origin};
 use crate::builtins::{BuiltinId, BuiltinName, Intrinsic, Resolved, RuntimeModule};
 use crate::load::is_in_node_modules;
@@ -699,8 +699,11 @@ impl ContentsScan<'_, '_> {
         if self.request.bound.parent_of_expr(expression) == Parent::None {
             return;
         }
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on |= !self.is_constructed_or_only_tested(expression);
+        let seen = match self.is_constructed_or_only_tested(expression) {
+            true => WorkerConstructorUse::Named,
+            false => WorkerConstructorUse::HandedOn,
+        };
+        self.found.worker_constructor.raise_to(seen);
     }
 
     fn find_node_of_site(&self, kind: ImportSiteKind) -> NodeData {
@@ -715,8 +718,7 @@ impl ContentsScan<'_, '_> {
     }
 
     fn note_node_worker_handed_on(&mut self, at: NodeData) {
-        self.found.names_worker_constructor = true;
-        self.found.hands_worker_constructor_on = true;
+        self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         self.found
             .node_workers_out_of_sight
             .push(NodeWorkerOutOfSight {
@@ -799,8 +801,7 @@ impl ContentsScan<'_, '_> {
             escapes_at = escapes.then_some(bound_at);
         }
         if is_loaded_by_uncertain_name {
-            self.found.names_worker_constructor = true;
-            self.found.hands_worker_constructor_on = true;
+            self.found.worker_constructor = WorkerConstructorUse::HandedOn;
         }
         if let Some(at) = escapes_at {
             return self.note_node_worker_handed_on(at);
@@ -824,7 +825,7 @@ impl ContentsScan<'_, '_> {
             }
             let is_handed_on = match self.is_node_worker(expression) {
                 true => {
-                    self.found.names_worker_constructor = true;
+                    (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
                     !self.is_constructed_or_only_tested(expression)
                 }
                 false => {
@@ -869,7 +870,7 @@ impl ContentsScan<'_, '_> {
             analysis,
             ..
         } = self.request;
-        if !self.found.hands_worker_constructor_on {
+        if !self.found.worker_constructor.is_handed_on() {
             return;
         }
         for expression in (0..hir.exprs.len() as u32).map(ExprId) {
@@ -937,7 +938,7 @@ impl ContentsScan<'_, '_> {
 
     fn add_start_of_worker(&mut self, construction: ExprId, call: CallId, callee: ExprId) {
         let hir = self.request.hir;
-        self.found.names_worker_constructor = true;
+        (self.found.worker_constructor).raise_to(WorkerConstructorUse::Named);
         let mut arguments = hir.ids(hir[call].args);
         let Some(argument) = arguments.next() else {
             return;

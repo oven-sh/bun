@@ -1919,7 +1919,7 @@ impl Build<'_> {
                         known_helpers: None,
                         may_replace_evaluators: may_replace_evaluators(
                             view.files(),
-                            loaded.can_load_code_at_run_time,
+                            loaded.can_load_code_at_run_time(),
                         ),
                     };
                     for &(file, place) in &reached.places_that_hand_module_cache_on {

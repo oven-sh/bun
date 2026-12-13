@@ -4,7 +4,7 @@
 // the generated line/column numbers across different build configurations.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, tempDir } from "harness";
-import { symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BasicSourceMapConsumer, IndexedSourceMapConsumer, SourceMapConsumer } from "source-map";
 import { Dev, devTest, emptyHtmlFile } from "../bake-harness";
@@ -85,10 +85,12 @@ test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose 
       const get = async path => (await fetch(new URL(path, server.url))).text();
       const script = await get((await get("/")).match(/src="([^"]+.js)"/)[1]);
       const map = JSON.parse(await get(script.match(/sourceMappingURL=(\\S+)/)[1]));
-      console.log(map.sources.at(-1).split("/").at(-1));
+      console.log(map.sources.at(-1).split("/").slice(-2).join("/"));
     `,
   });
-  const name = Buffer.concat([Buffer.from(join(String(dir), "m.js")), Buffer.from([0xe2])]);
+  const folder = Buffer.concat([Buffer.from(join(String(dir), "d")), Buffer.from([0xe2])]);
+  const name = Buffer.concat([folder, Buffer.from("/m.js"), Buffer.from([0xe2])]);
+  mkdirSync(folder);
   writeFileSync(name, `export default "text";`);
   symlinkSync(name, join(String(dir), "link.js"));
 
@@ -100,7 +102,7 @@ test.skipIf(!isLinux || isDebug || isASAN)("source map emitted for a file whose 
     stderr: "inherit",
   });
   const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-  expect(stdout).toBe("m.js%e2\n");
+  expect(stdout).toBe("d%e2/m.js%e2\n");
   expect(exitCode).toBe(0);
 });
 

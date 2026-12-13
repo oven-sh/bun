@@ -1932,8 +1932,10 @@ pub fn percent_encode_write(utf8_input: &[u8], writer: &mut Vec<u8>) {
         let j = j as usize;
         let safe = &remaining[0..j];
         remaining = &remaining[j..];
-        let code_point_len =
-            (wtf8_byte_sequence_length_with_invalid(remaining[0]) as usize).min(remaining.len());
+        let continuation = remaining[1..]
+            .iter()
+            .take_while(|&&byte| !is_utf8_char_boundary(byte));
+        let code_point_len = 1 + continuation.count();
 
         let to_encode = &remaining[0..code_point_len];
         remaining = &remaining[code_point_len..];

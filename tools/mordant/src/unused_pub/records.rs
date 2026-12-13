@@ -18,7 +18,7 @@
 //! Shared by the library and `cargo-mordant`, which includes this file by
 //! path, so nothing here may depend on the compiler.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -125,6 +125,12 @@ impl Unit {
         dir.with_file_name("over_baseline_counts")
             .join(format!("{}.over", self.stem()))
     }
+
+    /// Beside the `.over` file.
+    pub fn found(&self, dir: &Path) -> PathBuf {
+        dir.with_file_name("over_baseline_counts")
+            .join(format!("{}.found", self.stem()))
+    }
 }
 
 pub fn write_defs<'a>(
@@ -175,6 +181,24 @@ pub fn write_refs(path: &Path, refs: &BTreeSet<String>) -> Result<(), NotWritten
         out.push('\n');
     }
     write_whole(path, &out)
+}
+
+/// What a compilation found, within the baseline or not.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Found {
+    pub section: String,
+    /// By baseline entry.
+    pub counts: BTreeMap<String, u64>,
+}
+
+impl Found {
+    pub fn write(&self, path: &Path) -> Result<(), NotWritten> {
+        write_whole(path, toml::to_string(self).unwrap_or_default())
+    }
+
+    pub fn read(path: &Path) -> Option<Found> {
+        toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
 }
 
 /// Writes `section` and its number of findings over the baseline count to the

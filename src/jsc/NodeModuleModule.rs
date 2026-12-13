@@ -3,7 +3,7 @@ use crate::{
     VirtualMachineRef as VirtualMachine,
 };
 use bun_ast::Loader;
-use bun_bundler::options::DEFAULT_LOADERS;
+use bun_bundler::options::{DEFAULT_LOADERS, ImportSuffix};
 use bun_core::{String as BunString, strings};
 use bun_options_types::LoaderExt as _;
 use bun_options_types::schema::api;
@@ -18,8 +18,6 @@ pub(crate) struct ApiLoader(pub u8);
 impl ApiLoader {
     /// `_none = 254`.
     const NONE: Self = Self(api::Loader::_none as u8);
-    const JS: Self = Self(api::Loader::js as u8);
-    const TS: Self = Self(api::Loader::ts as u8);
     const FILE: Self = Self(api::Loader::file as u8);
 
     /// Reconstruct the closed schema enum. Only valid when `self != NONE` is
@@ -215,7 +213,7 @@ pub fn find_longest_registered_extension<'a>(
     None
 }
 
-/// `NONE` for the default loader, `FILE` if an entry may hand the file to a function of the program.
+/// `NONE` if the result is that of the file's own loader, `FILE` if a function of the program loads the file.
 /// `--isolate=modules` keeps the entries of finished files, so they decide nothing there.
 #[unsafe(no_mangle)]
 extern "C" fn NodeModuleModule__loaderForRequire(
@@ -224,21 +222,41 @@ extern "C" fn NodeModuleModule__loaderForRequire(
     called: ApiLoader,
 ) -> ApiLoader {
     let vm = global.bun_vm();
-    if vm.test_isolation_state.shares_global.get() {
+    if vm.test_isolation_state.shares_global.get()
+        || (called == ApiLoader::NONE && vm.commonjs_custom_extensions.get().len() == 0)
+    {
         return ApiLoader::NONE;
-    }
-    if called != ApiLoader::NONE || vm.commonjs_custom_extensions.get().len() == 0 {
-        return called;
     }
     let filename = filename.to_utf8();
     let filename = filename.slice();
     let query = strings::index_of_char_usize(filename, b'?').unwrap_or(filename.len());
-    let decides = vm.has_mutated_built_in_extensions.get() > 0;
-    match [filename, &filename[..query]].map(|it| find_longest_registered_extension(vm, it)) {
-        [None, None] => ApiLoader::NONE,
-        [Some(CustomLoader::Loader(Loader::Js)), _] if decides => ApiLoader::JS,
-        [Some(CustomLoader::Loader(Loader::Ts)), _] if decides => ApiLoader::TS,
-        _ => ApiLoader::FILE,
+    let (path, query) = filename.split_at(query);
+    let extension = bun_paths::extension(path);
+    let own = (vm.transpiler.get().options.loaders.get(extension).copied())
+        .or_else(|| Loader::from_string(extension));
+    let own = (ImportSuffix::find(query, own).map(ImportSuffix::loader)).or(own);
+    let chosen = if called != ApiLoader::NONE {
+        Loader::from_api(called.to_schema())
+    } else {
+        // As `transpile_file`.
+        let entry = if vm.has_mutated_built_in_extensions.get() > 0 {
+            find_longest_registered_extension(vm, filename)
+        } else if own.is_none() {
+            find_longest_registered_extension(vm, path)
+        } else {
+            None
+        };
+        match entry {
+            None => return ApiLoader::NONE,
+            Some(CustomLoader::Custom(_)) => return ApiLoader::FILE,
+            Some(CustomLoader::Loader(loader)) => *loader,
+        }
+    };
+    match (chosen, own) {
+        (Loader::Js, Some(Loader::Js | Loader::Jsx)) | (Loader::Ts, Some(Loader::Ts) | None) => {
+            ApiLoader::NONE
+        }
+        _ => ApiLoader(chosen.to_api() as u8),
     }
 }
 

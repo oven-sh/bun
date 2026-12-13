@@ -216,8 +216,9 @@ describe.concurrent("bun test --isolate", () => {
       "preload.cjs": `globalThis.calls = 0; const load = (globalThis.load = require.extensions[".js"]); ${setup}`,
       "a.test.js": `
         const { test, expect } = require("bun:test");
-        test("loads", () => {
+        test("loads", async () => {
           expect([require("./script.js"), require("./module.js").default]).toEqual(["first", "first"]);
+          expect((await import("./script.js?raw")).default).toContain("first");
           require("fs").writeFileSync(require.resolve("./script.js"), 'module.exports = "second";');
           require("fs").writeFileSync(require.resolve("./module.js"), 'export default "second";');
         });
@@ -274,6 +275,54 @@ describe.concurrent("bun test --isolate", () => {
       ["./a.test.js", "./b.test.js", "./c.test.js"],
     );
     expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("with --isolate, a frame has its line after a plugin gave the file other lines", async () => {
+    const file = (setup: string, line: number) => `
+      const { test, expect } = require("bun:test");
+      ${setup}
+      test("loads", () => expect(require("./data.js")).toContain("data.js:${line}:"));
+    `;
+    const entry = `const load = require.extensions[".js"]; require.extensions[".js"] = (...args) => load(...args);`;
+    const plugin = `Bun.plugin({ name: "banner", setup(build) {
+      build.onLoad({ filter: /data.js$/ }, ({ path }) => ({ contents: "\\n\\n" + require("fs").readFileSync(path, "utf8"), loader: "js" }));
+    } });`;
+    using dir = tempDir("isolate-require-extension-plugin", {
+      "a.test.js": file(entry, 1),
+      "b.test.js": file(plugin, 3),
+      "c.test.js": file(entry, 1),
+      "data.js": `module.exports = new Error().stack;`,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a.test.js", "./b.test.js", "./c.test.js"],
+    );
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("with --isolate=modules, what a file loads with a loader in require.extensions is there for the next file", async () => {
+    using dir = tempDir("isolate-modules-called-require-extension", {
+      "a.test.js": `
+        const { test, expect } = require("bun:test");
+        const load = require.extensions[".js"];
+        require.extensions[".js"] = module => (module.exports = "handler");
+        test("loads", () => {
+          const module = new (require("node:module"))(require.resolve("./data.js"));
+          load(module, module.id);
+          expect(module.exports).toBe("script");
+        });
+      `,
+      "b.test.js": `
+        const { test, expect } = require("bun:test");
+        test("loads", () => expect(require("./data.js")).toBe("script"));
+      `,
+      "data.js": `module.exports = "script";`,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate=modules"], ["./a.test.js", "./b.test.js"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
     expect(exitCode).toBe(0);
   });
 

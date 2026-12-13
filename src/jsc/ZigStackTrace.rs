@@ -42,7 +42,7 @@ impl<'a> ZigStackTrace<'a> {
     }
 
     /// Owned copy of the frames and source lines, with source URLs remapped
-    /// relative to `root_path` / `origin`.
+    /// relative to `root_path`.
     pub(crate) fn snapshot(&self, root_path: &[u8]) -> exception_list::StackTrace {
         let mut source_lines = Vec::new();
         let mut iter = self.source_line_iterator();

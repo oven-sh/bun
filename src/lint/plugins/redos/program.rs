@@ -33,6 +33,8 @@ pub(super) enum Instruction {
         no: Pc,
         is_peek: bool,
     },
+    /// The model goes on here where the pattern may not.
+    Unsure(Pc),
     /// Starts an iteration that must not be empty.
     Enter(Pc),
     /// Fails if nothing was read since the last `Enter`. Iterations nest, so that is one bit of state for all loops.
@@ -98,6 +100,15 @@ struct Context {
 }
 
 impl Program {
+    /// For guessing inputs. [`Instruction::Unsure`] splits states, which makes the witnesses worse.
+    pub(super) fn assume_sure(&mut self) {
+        for instruction in &mut self.instructions {
+            if let Instruction::Unsure(next) = *instruction {
+                *instruction = Instruction::Split(next, FAIL);
+            }
+        }
+    }
+
     pub(super) fn new(pattern: &Pattern, model: Model, budget: &Budget) -> Option<Program> {
         let mut instructions = Vec::with_capacity(64);
         instructions.extend([Instruction::Fail, Instruction::Accept]);
@@ -270,6 +281,7 @@ impl Compiler<'_> {
             } => {
                 self.differences.in_references = true;
                 self.differences.in_lookbehinds |= is_backward;
+                let next = self.push(Instruction::Unsure(next));
                 let copy = self.term(
                     &pattern.groups[group as usize],
                     next,
@@ -278,11 +290,12 @@ impl Compiler<'_> {
                         ..cx
                     },
                 )?;
-                if can_be_unset {
+                let copy = if can_be_unset {
                     self.push(Instruction::Split(copy, next))
                 } else {
                     copy
-                }
+                };
+                self.push(Instruction::Unsure(copy))
             }
         })
     }
@@ -303,6 +316,11 @@ impl Compiler<'_> {
             }
             self.differences.in_counts |= can_skip || (min, max) != (repeat.min, repeat.max);
         }
+        let next = if min < repeat.min || can_skip {
+            self.push(Instruction::Unsure(next))
+        } else {
+            next
+        };
         let split = |body| {
             if repeat.is_greedy {
                 Instruction::Split(body, next)
@@ -321,6 +339,11 @@ impl Compiler<'_> {
             let leave = self.push(Instruction::Leave(start));
             let body = self.iteration(repeat, leave, cx)?;
             let mut enter = self.push(Instruction::Enter(body));
+            if self.model != Model::Real
+                && (repeat.max != INFINITY || repeat.has_lost_limit || can_skip)
+            {
+                enter = self.push(Instruction::Unsure(enter));
+            }
             // Required iterations may be empty, so in `(a?){50}` this one or the next can read an `a`.
             if can_skip {
                 enter = self.push(Instruction::Split(enter, enter));

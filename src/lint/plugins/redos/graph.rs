@@ -3,6 +3,16 @@
 use super::Budget;
 use super::alphabet::{Letters, Word};
 
+/// Whether a matcher that does not stop at a success takes an edge.
+#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Reach {
+    Certain,
+    /// That depends on a lookahead, or on something that the automaton only approximates.
+    Conditional,
+    /// The edge is in a lookahead.
+    Lookahead,
+}
+
 #[derive(Copy, Clone)]
 pub(super) struct Edge {
     pub(super) on: Letters,
@@ -11,6 +21,7 @@ pub(super) struct Edge {
     pub(super) future: u32,
     /// The loop of the pattern that reads the letter.
     pub(super) place: u32,
+    pub(super) reach: Reach,
 }
 
 pub(super) struct Graph {
@@ -61,6 +72,9 @@ impl Graph {
 
     pub(super) fn edges_with(&self, state: u32, future: u32) -> &[Edge] {
         let edges = self.edges(state);
+        if edges.last().is_none_or(|it| it.future == 0) && future == 0 {
+            return edges;
+        }
         let edges = &edges[edges.partition_point(|it| it.future < future)..];
         &edges[..edges.partition_point(|it| it.future == future)]
     }

@@ -2420,6 +2420,25 @@ describe.concurrent("bun/no-redos", () => {
       "linear": [/(a*)*/, /(a|a)*/, /^(?:.|.)*$/s, /|(a|a)*c/, /^(?:.*|(a|a)*c)$/s, /(?:(a|a)*c)??/],
       "exponential": [/^(?:.|.)*$/, /(a|a)*c|/, /^(?:(a|a)*c|.*)$/s, /(?:(a|a)*c)?/],
     },
+    "what is between two loops": {
+      "linear": [/^\d+\.\d+$/, /=\w+;/, /^(?:[^"\\]|\\.)*"/, /\w+(?:-\w+)*/, /^a+Aa+$/],
+      "O(n^2)": [
+        /^\d+\.?\d+$/,
+        /^\d+(?:\.|)\d+$/,
+        /(?:=|a)\w+;/,
+        /\b[\w-]+;/,
+        /(?:a+b)+/,
+        /^a+Aa+$/i,
+        /^s+ſs+$/iu,
+        /^[^é]+ü[^é]+$/,
+      ],
+      "exponential": [/^(?:[^"]|\\.)*"/, /^(?:ab?|b)*$/, /^(?:a{1,2})*$/],
+    },
+    "only paths that fail multiply": {
+      "linear": [/""".*?"""/s, /(\W)\1*/, /^([ \t]*)#.*(?:\n\1 .+)*/m],
+      // What follows the loop can fail, or succeeds only as a lookahead.
+      "O(n^2)": [/""".*?"""!/s, /".*?"(?=ab)/, /^(?:(?=a*b)a)*/, /^(?:a*b|a)*/, /"([^[]*)\[[^]*?\]\1"/],
+    },
     "the search for the start": {
       "linear": [/\s+/, /^\s+$/, /\s+$/y, /^a+$/m, /"[^"]*"/, /\b\w+@/, /(?<!\s)\s+$/],
       "O(n^2)": [/\s+$/, /^\s+|\s+$/g, /^\s+a/m, /<[^>]*>/, /\w+@/, /foo.+bar/],
@@ -2478,6 +2497,7 @@ describe.concurrent("bun/no-redos", () => {
         /^(\p{Lu}|\p{Ll})*$/u,
         /^(\P{L}|あ)*$/u,
         /\p{RGI_Emoji}/v,
+        /^(?i:id)-\d+\p{RGI_Emoji}/v,
         /^([\w--\d]|1)*$/v,
         /^((?-i:a)|(?-i:A))*$/i,
         /^([😀]|[😁])*$/u,
@@ -2499,9 +2519,25 @@ describe.concurrent("bun/no-redos", () => {
       // No string has the two halves as two characters in a row.
       "unknown": [/^(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDBFF]|[\uDC00-\uDFFF])*$/u],
     },
+    "what has to be measured": {
+      "linear": [/^(?:\d{1,3},?){1,10}:[a-f]{64}$/],
+      "O(n^2)": [/(.*,) \1$/, /(\w)\1.*?!\w{0,100}/],
+      "O(n^3)": [/(\w+)\1$/],
+      "exponential": [/^\d*(?<=--(?:\w+)+)!/, /^(\d).*(?<=^(?:a+)+xyz)=\1/, /^(\w)\1(a+)+.{0,50}$/s],
+    },
+    "near the limits": {
+      "O(n^2)": [
+        /^(?=.{10}T).*\s+$/,
+        // Too long for the cache.
+        new RegExp(`(?<${Buffer.alloc(1 << 14, "a")}>a+)$`),
+      ],
+      "O(n^6)": [new RegExp(`^${Array(10).fill("(?:\\w|-){1,9}").join("")}$`)],
+      "exponential": [/^(?=.{7}-)(\w+-?)+$/, /^(?=.{8}-)(\w+-?)+$/],
+    },
     "too much work": {
       unknown: [
         /(?:(?:a{1000}){1000}b*)+$/,
+        /(?:a{1000}){1000}b/,
         /(a\2)(b\1)*$/,
         new RegExp(Array.from({ length: 200 }).reduce<string>(it => `(?:${it})*`, "a") + "$"),
       ],
@@ -2514,6 +2550,18 @@ describe.concurrent("bun/no-redos", () => {
     expect(patterns.map((it, i) => `${it} ${found[i]}`)).toEqual(
       Object.entries(table).flatMap(([complexity, all]) => all.map(it => `${it} ${complexity}`)),
     );
+  });
+
+  test("the same pattern with other flags or options has its own result", async () => {
+    const code = `export const a = [/a+$/, /a+$/y];\nexport const b = /a+$/;\n`;
+    const files = {
+      "bunfig.toml": `[lint.rules]\n"bun/no-redos" = "error"\n`,
+      "a.js": code,
+      "b.js": `/* eslint bun/no-redos: ["error", { "maxComplexity": "quadratic" }] */\n${code}`,
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js", "b.js"]);
+    expect([reported(stdout), reported(stdout, "b.js")]).toEqual([["1 bun/no-redos", "2 bun/no-redos"], []]);
+    expect(exitCode).toBe(1);
   });
 
   test("the message has an input that is slow", async () => {

@@ -4,7 +4,7 @@
 //! All that matters about the input after it is its *future*: which branches do.
 
 use super::alphabet::{Alphabet, Letters, Word};
-use super::graph::{Edge, Graph};
+use super::graph::{Edge, Graph, Reach};
 use super::pattern::{ANY, Direction};
 use super::program::{Instruction, NOWHERE, Pc, Program};
 use super::{Budget, Interner};
@@ -32,6 +32,9 @@ enum Branch {
 const FAIL: u32 = 0;
 const ACCEPT: u32 = 1;
 const UNKNOWN: u32 = u32::MAX;
+/// With more than both, the analysis hardly ever ends within the budget.
+const MANY_FUTURES: usize = 512;
+const MANY_BRANCHES: usize = 100;
 
 type Bits = SmallVec<[u64; 2]>;
 
@@ -44,10 +47,10 @@ fn insert(bits: &mut [u64], index: usize) {
 }
 
 /// A partition of the letters.
-type Parts<T> = SmallVec<[(Letters, T); 8]>;
+pub(super) type Parts<T> = SmallVec<[(Letters, T); 8]>;
 
 /// Splits the parts along `set`, and marks those inside it.
-fn refine<T: Clone>(parts: &mut Parts<T>, set: Letters, mark: impl Fn(&mut T)) {
+pub(super) fn refine<T: Clone>(parts: &mut Parts<T>, set: Letters, mark: impl Fn(&mut T)) {
     for index in 0..parts.len() {
         let (inside, outside) = (parts[index].0 & set, parts[index].0 & !set);
         if inside.is_empty() {
@@ -149,6 +152,18 @@ impl Builder<'_> {
                         )
                     }
                 },
+                Instruction::Unsure(next) => match branch_of!(next, is_empty) {
+                    FAIL => FAIL,
+                    yes => self.add(
+                        Branch::Look {
+                            body: ACCEPT,
+                            yes,
+                            no: FAIL,
+                            is_peek: false,
+                        },
+                        self.succeeds_before[yes as usize],
+                    ),
+                },
                 Instruction::Enter(next) => branch_of!(next, true),
                 Instruction::Leave(_) if is_empty => FAIL,
                 Instruction::Leave(next) => branch_of!(next, false),
@@ -196,6 +211,7 @@ pub(super) struct Automaton {
     /// Where each `Branch::Read` goes. The other branches have an edge without letters to each of their parts.
     next: Graph,
     succeeds_before: Vec<Letters>,
+    may_succeed_at_end: Vec<bool>,
     start: u32,
     pub(super) letters: Letters,
 }
@@ -214,12 +230,22 @@ struct Pruning {
     succeeds: Vec<Bits>,
 }
 
+/// Whether the match succeeds in a state without reading more.
+pub(super) struct Outcome {
+    pub(super) succeeds_before: Letters,
+    pub(super) may_succeed_before: Letters,
+    pub(super) may_succeed_at_end: bool,
+}
+
 /// The paths of an automaton.
 pub(super) struct Paths {
     pub(super) graph: Graph,
     pub(super) initial: Range<u32>,
-    /// The branch and the future of each state.
-    states: Vec<(u32, u32)>,
+    pub(super) letters: Letters,
+    /// Of each state. Only for [`Automaton::all_paths`].
+    pub(super) outcomes: Vec<Outcome>,
+    /// The branch and the future of each state, and whether it is in a lookahead.
+    states: Vec<(u32, u32, bool)>,
     futures: Vec<Future>,
     is_pruned: bool,
 }
@@ -284,6 +310,7 @@ impl Automaton {
                             to: builder.branch(next, past)?,
                             future: 0,
                             place,
+                            reach: Reach::Certain,
                         });
                     }
                 }
@@ -299,11 +326,26 @@ impl Automaton {
                     to,
                     future: 0,
                     place: NOWHERE,
+                    reach: Reach::Certain,
                 });
             }
             reads.finish_state();
         }
+        let mut may_succeed_at_end: Vec<bool> = Vec::with_capacity(reads.len());
+        for &branch in &builder.branches.items {
+            may_succeed_at_end.push(match branch {
+                Branch::Fail | Branch::Read { .. } => false,
+                Branch::Accept => true,
+                Branch::Look {
+                    no, is_peek: true, ..
+                } => may_succeed_at_end[no as usize],
+                Branch::Either(a, b) | Branch::Look { yes: a, no: b, .. } => {
+                    may_succeed_at_end[a as usize] || may_succeed_at_end[b as usize]
+                }
+            });
+        }
         Some(Automaton {
+            may_succeed_at_end,
             branches: builder.branches.items,
             next: reads,
             succeeds_before: builder.succeeds_before,
@@ -446,6 +488,9 @@ impl Automaton {
                 futures.resize_with(sets.items.len(), Future::new);
                 futures[future].push((on, current));
             }
+            if futures.len() > MANY_FUTURES && self.branches.len() > MANY_BRANCHES {
+                return None;
+            }
             current += 1;
         }
         pruning.succeeds = sets.items;
@@ -462,24 +507,33 @@ impl Automaton {
         let initial = 0..futures.len() as u32;
         let mut states = Vec::with_capacity(self.branches.len());
         let mut numbers = vec![UNKNOWN; self.branches.len() * futures.len()];
-        let mut number = |states: &mut Vec<_>, branch: u32, future: u32| {
+        let mut number = |states: &mut Vec<_>, branch: u32, future: u32, reach| {
             let number = &mut numbers[future as usize * self.branches.len() + branch as usize];
             if *number == UNKNOWN {
                 *number = states.len() as u32;
-                states.push((branch, future));
+                states.push((
+                    branch,
+                    future,
+                    reach == Reach::Lookahead && branch != ACCEPT,
+                ));
             }
             *number
         };
         for future in initial.clone() {
-            number(&mut states, self.start, future);
+            number(&mut states, self.start, future, Reach::Certain);
         }
         let mut graph = Graph::new();
         let matters = |branch: u32| pruning.is_none_or(|it| it.leads_to_cycle[branch as usize]);
-        let mut pending: SmallVec<[(u32, Letters); 16]> = SmallVec::new();
+        let mut pending: SmallVec<[(u32, Letters, Reach); 16]> = SmallVec::new();
         let mut tried: SmallVec<[Edge; 16]> = SmallVec::new();
         // From which state a branch was last visited, and before which letters once and twice.
         let mut visits = vec![(usize::MAX, Letters::NONE, Letters::NONE); self.branches.len()];
-        while let Some(&(branch, future)) = states.get(graph.len()) {
+        let mut outcomes = Vec::with_capacity(if pruning.is_none() {
+            self.branches.len()
+        } else {
+            0
+        });
+        while let Some(&(branch, future, is_in_lookahead)) = states.get(graph.len()) {
             let can_be = |branch: u32, success| {
                 pruning.is_none_or(|it| {
                     has(&it.succeeds[future as usize], it.bit_of[branch as usize]) == success
@@ -487,9 +541,31 @@ impl Automaton {
             };
             let future = &futures[future as usize];
             tried.clear();
-            pending.push((branch, self.letters));
-            while let Some((branch, on)) = pending.pop() {
+            let mut outcome = Outcome {
+                succeeds_before: Letters::NONE,
+                may_succeed_before: Letters::NONE,
+                may_succeed_at_end: self.may_succeed_at_end[branch as usize],
+            };
+            pending.push((
+                branch,
+                self.letters,
+                if is_in_lookahead {
+                    Reach::Lookahead
+                } else {
+                    Reach::Certain
+                },
+            ));
+            while let Some((branch, on, reach)) = pending.pop() {
                 budget.spend(1)?;
+                if branch <= ACCEPT {
+                    if branch == ACCEPT {
+                        outcome.may_succeed_before = outcome.may_succeed_before | on;
+                        if reach == Reach::Certain {
+                            outcome.succeeds_before = outcome.succeeds_before | on;
+                        }
+                    }
+                    continue;
+                }
                 let (state, once, twice) = &mut visits[branch as usize];
                 if *state != graph.len() {
                     (*state, *once, *twice) = (graph.len(), Letters::NONE, Letters::NONE);
@@ -506,15 +582,16 @@ impl Automaton {
                         for edge in self.next.edges(branch).iter().filter(|it| matters(it.to)) {
                             tried.push(Edge {
                                 on: edge.on & on,
+                                reach,
                                 ..*edge
                             });
                         }
                     }
                     Branch::Either(first, second) => {
                         if matters(second) && can_be(first, false) {
-                            pending.push((second, on));
+                            pending.push((second, on, reach));
                         }
-                        pending.push((first, on));
+                        pending.push((first, on, reach));
                     }
                     Branch::Look {
                         body,
@@ -523,8 +600,8 @@ impl Automaton {
                         is_peek: true,
                     } => {
                         let test = self.succeeds_before[body as usize];
-                        pending.push((yes, on & test));
-                        pending.push((no, on & !test));
+                        pending.push((yes, on & test, reach));
+                        pending.push((no, on & !test, reach));
                     }
                     Branch::Look {
                         body,
@@ -534,10 +611,12 @@ impl Automaton {
                     } => {
                         for (next, success) in [(yes, true), (no, false)] {
                             if matters(next) && can_be(body, success) {
-                                pending.push((next, on));
+                                pending.push((next, on, reach.max(Reach::Conditional)));
                             }
                         }
-                        pending.push((body, on));
+                        if body != ACCEPT {
+                            pending.push((body, on, Reach::Lookahead));
+                        }
                     }
                 }
             }
@@ -549,16 +628,21 @@ impl Automaton {
                         budget.spend(2)?;
                         graph.push(Edge {
                             on,
-                            to: number(&mut states, edge.to, future),
+                            to: number(&mut states, edge.to, future, edge.reach),
                             future,
-                            place: edge.place,
+                            ..*edge
                         });
                     }
                 }
             }
+            if pruning.is_none() {
+                outcomes.push(outcome);
+            }
             graph.finish_state();
         }
         Some(Paths {
+            letters: self.letters,
+            outcomes,
             graph,
             initial,
             states,

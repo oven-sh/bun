@@ -7,6 +7,7 @@
 
 use super::alphabet::{Letter, Letters, Word};
 use super::automaton::Paths;
+use super::failing::Failing;
 use super::graph::{Components, Edge, Graph};
 use super::{Budget, Complexity, Interner, LINEAR};
 use bun_lint::utils::sort;
@@ -40,6 +41,14 @@ pub(super) enum Wanted {
     All,
 }
 
+/// Which paths count as more ways to match.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum Counted {
+    Any,
+    /// See [`Failing`].
+    Failing,
+}
+
 pub(super) struct Ambiguity<'a> {
     paths: &'a Paths,
     components: Components,
@@ -50,14 +59,20 @@ pub(super) struct Ambiguity<'a> {
 /// Two paths over one input that start at the same state of a component. The first stays in it.
 struct Pairs {
     graph: Graph,
-    states: Vec<(u32, u32)>,
+    /// With the set of [`Failing`] of the second path, once the two have parted.
+    states: Vec<(u32, u32, Option<u32>)>,
     components: Components,
     /// Where two different edges join the paths again: from which pair, with which letter, to which state, in which loop.
     join: Option<(u32, Letter, u32, u32)>,
 }
 
 impl<'a> Ambiguity<'a> {
-    pub(super) fn new(paths: &'a Paths, wanted: Wanted, budget: &Budget) -> Ambiguity<'a> {
+    pub(super) fn new(
+        paths: &'a Paths,
+        wanted: Wanted,
+        counted: Counted,
+        budget: &Budget,
+    ) -> Ambiguity<'a> {
         let mut found = Ambiguity {
             paths,
             components: paths.graph.components(),
@@ -65,7 +80,7 @@ impl<'a> Ambiguity<'a> {
             is_complete: false,
         };
         let mut pumps = Vec::new();
-        found.is_complete = found.search(&mut pumps, wanted, budget).is_some();
+        found.is_complete = found.search(&mut pumps, wanted, counted, budget).is_some();
         found.pumps = pumps;
         found
     }
@@ -105,7 +120,14 @@ impl<'a> Ambiguity<'a> {
         })
     }
 
-    fn search(&self, pumps: &mut Vec<Pump>, wanted: Wanted, budget: &Budget) -> Option<()> {
+    fn search(
+        &self,
+        pumps: &mut Vec<Pump>,
+        wanted: Wanted,
+        counted: Counted,
+        budget: &Budget,
+    ) -> Option<()> {
+        let mut failing = (counted == Counted::Failing).then(|| Failing::new(self.paths));
         let (graph, component_of) = (&self.paths.graph, |state: u32| {
             self.components.of[state as usize] as usize
         });
@@ -139,8 +161,9 @@ impl<'a> Ambiguity<'a> {
             if !states.iter().any(|it| self.can_fork(*it, &leads_to_cycle)) {
                 continue;
             }
-            let pairs = self.pairs(states, &leads_to_cycle, budget)?;
+            let pairs = self.pairs(states, &leads_to_cycle, &mut failing, budget)?;
             if let Some((pair, letter, state, place)) = pairs.join {
+                // Two paths that have not parted get from any state of the component to any other.
                 let start = states.iter().position(|it| *it == state)?;
                 let mut word = pairs.graph.path(&[start as u32], pair, budget)?;
                 word.push(letter);
@@ -155,8 +178,20 @@ impl<'a> Ambiguity<'a> {
                 .iter()
                 .filter_map(|it| it.iter().copied().min())
             {
-                let (from, to) = pairs.states[pair as usize];
+                let (from, to, set) = pairs.states[pair as usize];
                 let (degree, next) = chains[component_of(to)];
+                // A path that succeeds can keep starting failing paths in its own component. That chain has no known length.
+                if component_of(to) == component
+                    && set.is_some()
+                    && pairs.join.is_none()
+                    && pairs.graph.cycle_edge(pair, &pairs.components).is_some()
+                    && let Some(word) = self.crossing(&pairs, pair, budget)?
+                {
+                    pumps.push(Pump {
+                        to,
+                        ..pump_at(from, Complexity::Exponential, word, cycle.place)
+                    });
+                }
                 if component_of(to) != component
                     && (wanted == Wanted::All || degree >= chains[component].0)
                     && let Some(second) = pairs.graph.cycle_edge(pair, &pairs.components)
@@ -198,14 +233,15 @@ impl<'a> Ambiguity<'a> {
         &self,
         component: &[u32],
         matters: &dyn Fn(u32) -> bool,
+        failing: &mut Option<Failing>,
         budget: &Budget,
     ) -> Option<Pairs> {
         let (single, of) = (&self.paths.graph, &self.components.of);
         let (mut graph, mut states, mut join) = (Graph::new(), Interner::new(), None);
         for &state in component {
-            states.intern((state, state));
+            states.intern((state, state, None));
         }
-        while let Some(&(p, q)) = states.items.get(graph.len()) {
+        while let Some(&(p, q, set)) = states.items.get(graph.len()) {
             budget.spend(1 + single.edges(p).len() / 4)?;
             for first in single
                 .edges(p)
@@ -219,15 +255,32 @@ impl<'a> Ambiguity<'a> {
                     if on.is_empty() || !matters(second.to) {
                         continue;
                     }
-                    if first.to == second.to && !std::ptr::eq(first, second) && join.is_none() {
-                        join = Some((graph.len() as u32, on.first()?, first.to, first.place));
-                    }
+                    let is_apart = !std::ptr::eq(first, second);
+                    let mut add = |on: Letters, set| {
+                        if first.to == second.to && is_apart && join.is_none() {
+                            join = on
+                                .first()
+                                .map(|it| (graph.len() as u32, it, first.to, first.place));
+                        }
+                        graph.push(Edge {
+                            on,
+                            to: states.intern((first.to, second.to, set)),
+                            ..*second
+                        });
+                    };
                     budget.spend(3)?;
-                    graph.push(Edge {
-                        on,
-                        to: states.intern((first.to, second.to)),
-                        ..*second
-                    });
+                    match failing {
+                        Some(failing) if is_apart || set.is_some() => {
+                            failing.follow(
+                                set.unwrap_or(Failing::EMPTY),
+                                second,
+                                on,
+                                budget,
+                                |on, set| add(on, Some(set)),
+                            )?;
+                        }
+                        _ => add(on, None),
+                    }
                 }
             }
             graph.finish_state();
@@ -242,7 +295,7 @@ impl<'a> Ambiguity<'a> {
 
     /// A word that leads from the pair `(p, q)` back to it, and from `p` to `q`.
     fn crossing(&self, pairs: &Pairs, start: u32, budget: &Budget) -> Option<Option<Word>> {
-        let (p, q) = pairs.states[start as usize];
+        let (p, q, _) = pairs.states[start as usize];
         let (of, pair_of) = (&self.components.of, &pairs.components.of);
         let (mut graph, mut states) = (Graph::new(), Interner::new());
         states.intern((start, p));

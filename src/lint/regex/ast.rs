@@ -318,8 +318,8 @@ impl<'s> Ast<'s> {
 
     /// The capturing groups, ordered by their `(`.
     pub fn capturing_groups(&self) -> impl Iterator<Item = Node<'_>> {
-        self.root()
-            .descendants()
+        (0..self.nodes.len() as u32)
+            .map(|id| self.root().at(NodeId(id)))
             .filter(|node| node.ty() == NodeType::CapturingGroup)
     }
 }

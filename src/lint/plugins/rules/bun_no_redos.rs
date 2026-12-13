@@ -65,6 +65,10 @@ fn is_only_source(e: Expr) -> bool {
     matches!(e.parent(), Node::Expr(parent) if ast_utils::is_specific_member_access(parent, None, Some("source")))
 }
 
+fn is_shadowed(e: Expr) -> bool {
+    matches!(e.kind(), ExprKind::Call(call) | ExprKind::New(call) if !is_regexp_callee(call.callee()))
+}
+
 impl NoRedos {
     fn is_reported(&self, verdict: &Verdict) -> bool {
         match verdict {
@@ -76,10 +80,10 @@ impl NoRedos {
 
     fn check<'a>(&self, e: Expr<'a>, pattern: &[u8], flags: &[u8], cx: &Cx<'a, Self>) {
         let verdict = redos::check(pattern, flags, self.allowed);
-        if !self.is_reported(&verdict) || is_only_source(e) {
+        if !self.is_reported(&verdict) || is_only_source(e) || is_shadowed(e) {
             return;
         }
-        let Verdict::Vulnerable(attack) = verdict else {
+        let Verdict::Vulnerable(attack) = &*verdict else {
             cx.report(e, UNKNOWN);
             return;
         };
@@ -87,11 +91,12 @@ impl NoRedos {
             Complexity::Exponential => cx.report(e, EXPONENTIAL),
             Complexity::Polynomial(degree) => cx.report(e, POLYNOMIAL).data("degree", degree),
         };
-        report.data("input", show_input(&attack.input)).hint_with(|| hint(pattern, &attack));
+        report.data("input", show_input(&attack.input)).hint_with(|| hint(pattern, attack));
     }
 
     fn check_call<'a>(&self, e: Expr<'a>, call: Call<'a>, cx: &Cx<'a, Self>) -> Option<()> {
-        let value_of = |argument| get_static_value(argument, Some(cx.file().scope()));
+        // Resolving the names of a file costs more than most analyses.
+        let value_of = |it| get_static_value(it, None).or_else(|| get_static_value(it, Some(cx.file().scope())));
         let pattern = value_of(call.args().first()?)?;
         let flags = call.args().get(1).map_or(Some(StaticValue::Undefined), value_of)?;
         match (pattern.as_regex(), &flags) {
@@ -133,7 +138,9 @@ impl Rule for NoRedos {
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
         match e.kind() {
             ExprKind::Regex(literal) => self.check(e, literal.pattern(), literal.flags(), cx),
-            ExprKind::Call(call) | ExprKind::New(call) if is_regexp_callee(call.callee()) => {
+            ExprKind::Call(call) | ExprKind::New(call)
+                if call.callee().is_ident("RegExp") || is_regexp_callee(call.callee()) =>
+            {
                 self.check_call(e, call, cx);
             }
             _ => {}

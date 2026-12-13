@@ -5,16 +5,19 @@
 //!
 //! 1. Does the syntax show that it is linear? ([`shortcut`])
 //! 2. Is it fast enough even if the matcher tries every path? ([`Automaton::all_paths`], [`ambiguity`])
-//! 3. What about the paths that it does try? It stops at the first success, so `(a|a)*` is linear and `(a|a)*$` is not
+//! 3. Does the whole match fail on the slowest input of 2, or can the paths that multiply not fail at all? ([`failing`])
+//! 4. What about the paths that it does try? It stops at the first success, so `(a|a)*` is linear and `(a|a)*$` is not
 //!    ([`Automaton::tried_paths`]; Sugiyama and Minamide, 2014). If the automaton is exact, so is the answer.
-//! 4. If not, inputs that are slow for the automata are tried on the real pattern ([`measure`]).
+//! 5. If not, inputs that are slow for the automata are tried on the real pattern ([`measure`]).
 //!
-//! recheck has a genetic search for 4, and timeouts. A linter has to say the same on every machine, so here the inputs
+//! recheck has a genetic search for 5, and timeouts. A linter has to say the same on every machine, so here the inputs
 //! are a fixed list, and the limit is a [`Budget`] of work.
 
 mod alphabet;
 mod ambiguity;
 mod automaton;
+mod cache;
+mod failing;
 mod graph;
 mod measure;
 mod pattern;
@@ -22,14 +25,15 @@ mod program;
 mod shortcut;
 
 use alphabet::{Letters, Word};
-use ambiguity::{Ambiguity, Wanted, Witness};
+use ambiguity::{Ambiguity, Counted, Wanted, Witness};
 use automaton::{Automaton, Paths};
 use bun_core::strings;
 use bun_lint::regex::{Mode, Options, parse_flags, parse_pattern};
 use measure::Matcher;
 use pattern::Pattern;
-use program::{Differences, Model, NOWHERE, Program};
+use program::{Model, NOWHERE, Program};
 use rustc_hash::{FxBuildHasher, FxHashMap};
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::hash::Hash;
 use std::ops::Range;
@@ -43,11 +47,13 @@ pub(crate) enum Complexity {
 pub(crate) const LINEAR: Complexity = Complexity::Polynomial(1);
 
 /// A part of an input, in code points.
+#[derive(Clone)]
 pub(crate) enum Part {
     Once(Vec<u32>),
     Repeated(Vec<u32>),
 }
 
+#[derive(Clone)]
 pub(crate) struct Attack {
     /// The pattern is at least this slow.
     pub(crate) complexity: Complexity,
@@ -56,6 +62,7 @@ pub(crate) struct Attack {
     pub(crate) loops: [Option<Range<u32>>; 2],
 }
 
+#[derive(Clone)]
 pub(crate) enum Verdict {
     /// Also for an invalid pattern, which never runs.
     Safe,
@@ -72,6 +79,10 @@ impl Budget {
 
     fn new() -> Budget {
         Budget(Cell::new(Budget::FULL))
+    }
+
+    fn small() -> Budget {
+        Budget(Cell::new(Budget::FULL / 8))
     }
 
     fn spend(&self, work: usize) -> Option<()> {
@@ -105,10 +116,14 @@ impl<T: Clone + Eq + Hash> Interner<T> {
 }
 
 /// Whether one search with `new RegExp(source, flags)` can be slower than `allowed`.
-pub(crate) fn check(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
+pub(crate) fn check(source: &[u8], flags: &[u8], allowed: Complexity) -> Cow<'static, Verdict> {
     if strings::index_of_any(source, b"*+{").is_none() {
-        return Verdict::Safe;
+        return Cow::Owned(Verdict::Safe);
     }
+    cache::get_or_insert_with(source, flags, allowed, || analyze(source, flags, allowed))
+}
+
+fn analyze(source: &[u8], flags: &[u8], allowed: Complexity) -> Verdict {
     let Ok(flags) = parse_flags(flags, Options::default()) else {
         return Verdict::Safe;
     };
@@ -189,11 +204,9 @@ fn attack(pattern: &Pattern, witness: Witness) -> Attack {
 
 /// What is known about one [`Model`] of the pattern.
 struct Study {
-    differences: Differences,
+    program: Program,
     /// The pattern is no slower than this.
     bound: Complexity,
-    automaton: Automaton,
-    all_paths: Paths,
 }
 
 struct Analysis<'a> {
@@ -214,12 +227,11 @@ impl Analysis<'_> {
 
     /// Once there is something to report, a higher degree is worth less work.
     fn budget(&self, goal: Complexity) -> Budget {
-        let is_refining = self.worst.is_some() && goal != Complexity::Exponential;
-        Budget(Cell::new(if is_refining {
-            Budget::FULL / 8
+        if self.worst.is_some() && goal != Complexity::Exponential {
+            Budget::small()
         } else {
-            Budget::FULL
-        }))
+            Budget::new()
+        }
     }
 
     fn record(&mut self, witness: Witness) {
@@ -231,7 +243,7 @@ impl Analysis<'_> {
     /// Whether the pattern is certain not to grow faster than `to_beat()`.
     fn run(&mut self) -> Option<bool> {
         let looped = self.study(Model::Looped)?;
-        let is_open = looped.differences.in_counts && looped.bound > self.to_beat();
+        let is_open = looped.program.differences.in_counts && looped.bound > self.to_beat();
         let unrolled = if is_open {
             self.study(Model::Unrolled)
         } else {
@@ -246,7 +258,7 @@ impl Analysis<'_> {
         } else {
             bound
         };
-        let looks_behind = looped.differences.in_lookbehinds;
+        let looks_behind = looped.program.differences.in_lookbehinds;
         let flat = if looks_behind {
             self.study(Model::Flat)
         } else {
@@ -254,66 +266,90 @@ impl Analysis<'_> {
         };
         let mut is_complete = true;
         for (study, goal) in [(Some(looped), highest), (unrolled, bound), (flat, bound)] {
-            let Some(Study {
-                differences,
-                automaton,
-                all_paths,
-                ..
-            }) = study
-            else {
-                continue;
-            };
-            if goal > self.to_beat() {
-                is_complete &= self
-                    .measure(&all_paths, goal, bound, looks_behind)
-                    .is_some();
-            }
-            // For an exact automaton, `study` has already run out of budget on these paths.
             if goal > self.to_beat()
-                && differences.any()
-                && let Some(tried) = automaton.tried_paths(automaton.letters, &self.budget(goal))
+                && let Some(study) = study
             {
-                self.measure(&tried, goal, bound, looks_behind);
+                is_complete &= self
+                    .guess(study.program, goal, bound, looks_behind)
+                    .is_some();
             }
         }
         Some(is_complete && bound <= self.to_beat())
     }
 
+    /// Measures the witnesses of `program`. `None`: out of budget.
+    fn guess(
+        &mut self,
+        mut program: Program,
+        goal: Complexity,
+        bound: Complexity,
+        looks_behind: bool,
+    ) -> Option<()> {
+        let budget = &Budget::new();
+        program.assume_sure();
+        let automaton = Automaton::new(&program, &self.pattern.alphabet, budget)?;
+        let measured = self.measure(&automaton.all_paths(budget)?, goal, bound, looks_behind);
+        // For an exact automaton, `study` has already run out of budget on these paths.
+        if goal > self.to_beat()
+            && program.differences.any()
+            && let Some(tried) = automaton.tried_paths(automaton.letters, &self.budget(goal))
+        {
+            self.measure(&tried, goal, bound, looks_behind);
+        }
+        measured
+    }
+
     fn study(&mut self, model: Model) -> Option<Study> {
         let budget = &Budget::new();
         let program = Program::new(self.pattern, model, budget)?;
-        let differences = program.differences;
-        let automaton = Automaton::new(&program, &self.pattern.alphabet, budget)?;
-        let all_paths = automaton.all_paths(budget)?;
         let mut bound = Complexity::Exponential;
-        if model != Model::Flat && !differences.in_lookbehinds {
-            let ambiguity = Ambiguity::new(&all_paths, Wanted::Worst, budget);
-            bound = ambiguity.complexity().unwrap_or(bound);
-            if bound > self.to_beat() && !differences.any() {
-                // The look-ahead DFA is far smaller over a few letters, and the bound is usually reached with those of its witness.
-                if let Some(letters) = self
-                    .letters_to_try(&ambiguity)
-                    .filter(|it| *it != automaton.letters)
+        if model == Model::Flat || program.differences.in_lookbehinds {
+            return Some(Study { program, bound });
+        }
+        let automaton = Automaton::new(&program, &self.pattern.alphabet, budget)?;
+        let paths = automaton.all_paths(budget)?;
+        let letter_count = self.pattern.alphabet.characters.len();
+        let mut suspect = None;
+        for (counted, budget) in [(Counted::Any, budget), (Counted::Failing, &Budget::small())] {
+            let ambiguity = Ambiguity::new(&paths, Wanted::Worst, counted, budget);
+            bound = ambiguity.complexity().map_or(bound, |it| it.min(bound));
+            if bound > self.to_beat()
+                && let Some(witness) = ambiguity.witnesses(&Budget::new()).next()
+            {
+                // With `Failing`, an exponential witness can stand for a chain of unknown length.
+                if (counted == Counted::Any || witness.complexity != Complexity::Exponential)
+                    && witness.complexity == bound
+                    && let Some(suffix) =
+                        failing::confirm(&paths, &witness, letter_count, &Budget::new())
                 {
-                    self.decide(&automaton, letters, bound);
+                    self.record(Witness {
+                        suffix,
+                        ..witness.clone()
+                    });
                 }
-                if bound > self.to_beat() {
-                    bound = self
-                        .decide(&automaton, automaton.letters, bound)
-                        .unwrap_or(bound);
-                }
+                suspect = Some(witness);
+            }
+            if bound <= self.to_beat() {
+                return Some(Study { program, bound });
             }
         }
-        Some(Study {
-            differences,
-            bound,
-            automaton,
-            all_paths,
-        })
+        if !program.differences.any() {
+            // The look-ahead DFA is far smaller over a few letters, and the bound is usually reached with those of its witness.
+            if let Some(letters) = suspect.map(|it| self.letters_to_try(&it))
+                && letters != automaton.letters
+            {
+                self.decide(&automaton, letters, bound);
+            }
+            if bound > self.to_beat() {
+                bound = self
+                    .decide(&automaton, automaton.letters, bound)
+                    .unwrap_or(bound);
+            }
+        }
+        Some(Study { program, bound })
     }
 
-    fn letters_to_try(&self, ambiguity: &Ambiguity) -> Option<Letters> {
-        let witness = ambiguity.witnesses(&Budget::new()).next()?;
+    fn letters_to_try(&self, witness: &Witness) -> Letters {
         let mut letters = Letters::NONE;
         let used = witness
             .pumps
@@ -329,7 +365,7 @@ impl Analysis<'_> {
         {
             letters.insert(letter);
         }
-        Some(letters)
+        letters
     }
 
     /// The complexity on inputs that consist of `letters`. `automaton` is exact.
@@ -341,7 +377,7 @@ impl Analysis<'_> {
     ) -> Option<Complexity> {
         let budget = &self.budget(goal);
         let paths = automaton.tried_paths(letters, budget)?;
-        let ambiguity = Ambiguity::new(&paths, Wanted::Worst, budget);
+        let ambiguity = Ambiguity::new(&paths, Wanted::Worst, Counted::Any, budget);
         if let Some(witness) = ambiguity.witnesses(&Budget::new()).next() {
             self.record(witness);
         }
@@ -357,7 +393,7 @@ impl Analysis<'_> {
         looks_behind: bool,
     ) -> Option<()> {
         let mut seeds: Vec<Witness> = Vec::new();
-        for seed in Ambiguity::new(paths, Wanted::All, &self.budget(goal))
+        for seed in Ambiguity::new(paths, Wanted::All, Counted::Any, &self.budget(goal))
             .witnesses(&Budget::new())
             .take(MAX_SEEDS * 4)
         {

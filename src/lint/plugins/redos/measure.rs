@@ -146,7 +146,7 @@ impl<'a> Matcher<'a> {
     fn run(&mut self, input: &[Letter]) -> Option<u64> {
         self.known.clear();
         self.stack.clear();
-        let mut captures: Interner<SmallVec<[u32; 4]>> = Interner::new();
+        let mut captures: Interner<SmallVec<[u32; 8]>> = Interner::new();
         let unset = captures.intern(smallvec![UNSET; self.pattern.groups.len() * 2]);
         let mut thread = Thread {
             pc: self.program.start,
@@ -235,7 +235,7 @@ impl<'a> Matcher<'a> {
                         ..thread
                     },
                     Instruction::Leave(_) if thread.is_empty => break None,
-                    Instruction::Leave(pc) => Thread { pc, ..thread },
+                    Instruction::Leave(pc) | Instruction::Unsure(pc) => Thread { pc, ..thread },
                     Instruction::Save { slot, next } => Thread {
                         pc: next,
                         captures: write(slot..slot + 1, thread.at)?,

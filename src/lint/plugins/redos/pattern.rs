@@ -110,6 +110,7 @@ impl Pattern {
             groups: Vec::new(),
             places: Vec::new(),
             sets: Interner::new(),
+            ascii_sets: [ANY; 256],
             end,
             budget,
         };
@@ -288,6 +289,8 @@ struct Lowering<'a> {
     groups: Vec<Term>,
     places: Vec<Range<u32>>,
     sets: Interner<Ranges>,
+    /// The set of each ASCII character without and with the `i` flag, or [`ANY`] if there is none yet.
+    ascii_sets: [Set; 256],
     /// One more than the last character.
     end: u32,
     budget: &'a Budget,
@@ -448,6 +451,15 @@ impl<'a> Lowering<'a> {
                         can_be_unset: !is_always_set(group, node),
                     });
                 Term::Sequence(references.collect())
+            }
+            Kind::Character {
+                value: value @ ..0x80,
+            } => {
+                let slot = value as usize * 2 + usize::from(flags.ignore_case);
+                if self.ascii_sets[slot] == ANY {
+                    self.ascii_sets[slot] = self.sets.intern(self.plain_set(node, flags)?);
+                }
+                Term::Read(self.ascii_sets[slot])
             }
             _ => {
                 let ranges = self

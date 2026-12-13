@@ -277,7 +277,7 @@ impl Drop for StartedStream {
     }
 }
 
-// SAFETY: a stream is made, used and dropped on the CF thread.
+// SAFETY: a stream holds no VM state, and is made, used and dropped on the CF thread.
 unsafe impl Send for StartedStream {}
 
 pub(crate) struct Task {

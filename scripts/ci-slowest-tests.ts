@@ -15,13 +15,20 @@
 // Requires BUILDKITE_TOKEN (or BUILDKITE_API_TOKEN) and `bk` + `gh` CLIs.
 
 import { $, spawn } from "bun";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isPhaseGroupHeader } from "./ci-log-phase.mjs";
 
 // As `bk build list` and `bk build view` print them.
-export type BkJob = { id: string; name?: string; raw_log_url?: string; retried?: boolean; started_at?: string | null };
+export type BkJob = {
+  id: string;
+  name?: string;
+  raw_log_url?: string;
+  retried?: boolean;
+  started_at?: string | null;
+  finished_at?: string | null;
+};
 export type BkBuild = { number: number; state: string; finished_at?: string | null; jobs?: BkJob[] };
 type TestJob = BkJob & { name: string; raw_log_url: string };
 
@@ -126,11 +133,18 @@ if (import.meta.main) {
   if (!BUILD) {
     console.error("no build given, finding a recent merged-PR build...");
     const prs = await $`gh pr list --state merged --limit 20 --json number,headRefName`.json();
+    let failedLists = 0;
     for (const pr of prs) {
       const builds = await $`bk build list --branch ${pr.headRefName}`
         .quiet()
         .json()
-        .catch(() => []);
+        .catch(e => {
+          failedLists++;
+          console.error(
+            `  failed to list the builds of ${pr.headRefName}: ${e.stderr?.toString().trim() || e.message}`,
+          );
+          return [];
+        });
       picked = pickBuild(builds);
       if (picked) {
         BUILD = picked.number;
@@ -140,8 +154,10 @@ if (import.meta.main) {
     }
     if (!BUILD) {
       console.error(
-        `error: no finished build in which every test-bun job started among the last ${prs.length} merged PRs\n` +
-          "note: pass a build number to report on that build",
+        `error: no finished build in which every test-bun job started among the last ${prs.length} merged PRs` +
+          (failedLists
+            ? `: \`bk build list\` failed for ${failedLists} of them\nnote: each failed call has its error on a line above`
+            : "\nnote: pass a build number to report on that build"),
       );
       process.exit(1);
     }
@@ -221,6 +237,9 @@ if (import.meta.main) {
     }
   }
   await Promise.all(Array.from({ length: 16 }, worker));
+  // The log of a job that still runs is partial: a later run has to download it again. Removed here and not left
+  // unwritten in fetchLog, so that one kept by an earlier run goes too.
+  for (const job of jobs) if (!job.finished_at) rmSync(join(CACHE, `${job.id}.log`), { force: true });
 
   // `package.json` / `test/package.json` are setup steps, not tests.
   const isTest = (f: string) => /\.(m|c)?(j|t)sx?$/.test(f);
@@ -228,7 +247,7 @@ if (import.meta.main) {
   if (![...agg.keys()].some(isTest)) {
     noTimings(
       `no test file in the logs of its ${jobs.length} started test-bun jobs`,
-      "a `failed <job id>` line above names a log that could not be downloaded",
+      `a \`failed <job id>\` line above names a log that could not be downloaded. The other logs are in ${CACHE}`,
     );
   }
 

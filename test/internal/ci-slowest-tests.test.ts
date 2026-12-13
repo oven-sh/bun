@@ -158,7 +158,12 @@ const testJob = (id: string, fields: object = {}) => ({
   ...fields,
 });
 const started = (id: string, fields: object = {}) =>
-  testJob(id, { state: "passed", started_at: "2026-12-13T04:27:34.488Z", ...fields });
+  testJob(id, {
+    state: "passed",
+    started_at: "2026-12-13T04:27:34.488Z",
+    finished_at: "2026-12-13T04:38:50.793Z",
+    ...fields,
+  });
 const neverStarted = (id: string) => testJob(id, { state: "waiting_failed" });
 const build = (number: number, state: string, jobs: BkJob[], fields: object = {}): BkBuild => ({
   number,
@@ -179,7 +184,7 @@ describe("scripts/ci-slowest-tests.ts judgeBuild", () => {
   test("keeps the test-bun jobs that started, and counts the ones that did not", () => {
     const ran = started("a", { state: "failed" });
     // parseLog reads the partial log of a job that was killed while it ran.
-    const killedMidRun = started("b", { state: "canceled", finished_at: "2026-12-13T04:30:00.000Z" });
+    const killedMidRun = started("b", { state: "canceled" });
     const jobs = [
       ran,
       killedMidRun,
@@ -240,7 +245,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
         "#!/bin/sh",
         'echo "bk $*" >> "$CANNED/calls"',
         'case "$2" in',
-        '  list) cat "$CANNED/list-$4.json" ;;',
+        '  list) cat "$CANNED/list-$4.json" 2>/dev/null || { echo "Error: not logged in" >&2; exit 1; } ;;',
         '  view) cat "$CANNED/view.json" ;;',
         "esac",
         "",
@@ -250,16 +255,24 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
   });
   afterAll(() => bin?.[Symbol.dispose]());
 
-  // `lists` has the answer of `bk build list --branch <branch>` for each merged PR, in the order of `gh pr list`.
-  async function run(args: string[], { lists = {}, view }: { lists?: Record<string, BkBuild[]>; view?: BkBuild }) {
+  type Canned = {
+    // The answer of `bk build list --branch <branch>` for each merged PR, in the order of `gh pr list`. null: it fails.
+    lists?: Record<string, BkBuild[] | null>;
+    view?: BkBuild;
+    // The jobs that are in their setup step, or ended there. The log of every other job names one test file.
+    inSetup?: string[];
+    // Where the script keeps its log cache. A temporary directory of this run by default.
+    tmp?: string;
+  };
+
+  async function run(args: string[], { lists = {}, view, inSetup = [], tmp }: Canned) {
     const requested: string[] = [];
     await using server = Bun.serve({
       port: 0,
       fetch(req) {
         const job = new URL(req.url).pathname.slice(1);
         requested.push(job);
-        // The job "setup" ended in its setup step. Every other log names one test file that took 2 s.
-        const file = job === "setup" ? "test/package.json" : `test/${job}.test.ts`;
+        const file = inSetup.includes(job) ? "test/package.json" : `test/${job}.test.ts`;
         return new Response([bk(0, `--- [1/1] ${file}`), bk(2000, "--- End")].join("\n"));
       },
     });
@@ -272,9 +285,12 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
       "merged.json": JSON.stringify(Object.keys(lists).map((headRefName, i) => ({ number: 50600 - i, headRefName }))),
       ...(view && { "view.json": JSON.stringify(served(view)) }),
       ...Object.fromEntries(
-        Object.entries(lists).map(([branch, builds]) => [`list-${branch}.json`, JSON.stringify(builds.map(served))]),
+        Object.entries(lists).flatMap(([branch, builds]) =>
+          builds ? [[`list-${branch}.json`, JSON.stringify(builds.map(served))]] : [],
+        ),
       ),
     });
+    tmp ??= join(String(dir), "tmp");
     await using proc = Bun.spawn({
       cmd: [bunExe(), script, ...args, "--json"],
       env: {
@@ -282,7 +298,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
         PATH: String(bin) + delimiter + bunEnv.PATH,
         CANNED: String(dir),
         // The script keeps its log cache under os.tmpdir().
-        TMPDIR: join(String(dir), "tmp"),
+        TMPDIR: tmp,
         BUILDKITE_TOKEN: "token",
       },
       stdout: "pipe",
@@ -293,6 +309,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
       stdout: stdout && JSON.parse(stdout),
       // Every line but the progress lines of a run that goes well.
       stderr: stderr
+        .replaceAll(tmp, "<tmp>")
         .split("\n")
         .filter(line => line && !/^(no build given|  1\/1 logs$|1 unique entries|logs cached at )/.test(line)),
       exitCode,
@@ -344,6 +361,21 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
     });
   });
 
+  test.concurrent("auto-pick when `bk build list` fails: says so, exit 1, nothing on stdout", async () => {
+    expect(await run([], { lists: { "one-missing": null, "mordant-only": null } })).toEqual({
+      stdout: "",
+      stderr: [
+        "  failed to list the builds of one-missing: Error: not logged in",
+        "  failed to list the builds of mordant-only: Error: not logged in",
+        "error: no finished build in which every test-bun job started among the last 2 merged PRs: `bk build list` failed for 2 of them",
+        "note: each failed call has its error on a line above",
+      ],
+      exitCode: 1,
+      calls: [ghPrList, "bk build list --branch one-missing", "bk build list --branch mordant-only"],
+      requested: [],
+    });
+  });
+
   test.concurrent.each([
     ["no test-bun job", untested, "error: build #147959 (state=passed) has no test timings: it has no test-bun job"],
     [
@@ -372,17 +404,48 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
     });
   });
 
+  const noTestFile = (state: string) => [
+    "build #148043: 1 test-bun jobs across 1 platforms",
+    `error: build #148043 (state=${state}) has no test timings: no test file in the logs of its 1 started test-bun jobs`,
+    "note: a `failed <job id>` line above names a log that could not be downloaded. The other logs are in <tmp>/bun-ci-logs-148043",
+  ];
+
   test.concurrent("a build whose started jobs ran no test file: exit 1, nothing on stdout", async () => {
-    expect(await run(["148043"], { view: build(148043, "canceled", [started("setup")]) })).toEqual({
+    expect(await run(["148043"], { view: build(148043, "canceled", [started("a")]), inSetup: ["a"] })).toEqual({
       stdout: "",
-      stderr: [
-        "build #148043: 1 test-bun jobs across 1 platforms",
-        "error: build #148043 (state=canceled) has no test timings: no test file in the logs of its 1 started test-bun jobs",
-        "note: a `failed <job id>` line above names a log that could not be downloaded",
-      ],
+      stderr: noTestFile("canceled"),
       exitCode: 1,
       calls: ["bk build view 148043"],
-      requested: ["setup"],
+      requested: ["a"],
+    });
+  });
+
+  test.concurrent("the log of a job that still runs is not kept: the next run downloads it again", async () => {
+    using cache = tempDir("ci-slowest-cache", {});
+    const tmp = String(cache);
+    const running = build(148043, "running", [started("a", { state: "running", finished_at: null })]);
+    const finished = build(148043, "passed", [started("a")]);
+    const report = {
+      stdout: { build: "148043", count: 1, top: top("a") },
+      stderr: ["build #148043: 1 test-bun jobs across 1 platforms"],
+      exitCode: 0,
+      calls: ["bk build view 148043"],
+    };
+    expect({
+      whileInSetup: await run(["148043"], { view: running, inSetup: ["a"], tmp }),
+      finished: await run(["148043"], { view: finished, tmp }),
+      // The log of a finished job is kept.
+      again: await run(["148043"], { view: finished, tmp }),
+    }).toEqual({
+      whileInSetup: {
+        stdout: "",
+        stderr: noTestFile("running"),
+        exitCode: 1,
+        calls: ["bk build view 148043"],
+        requested: ["a"],
+      },
+      finished: { ...report, requested: ["a"] },
+      again: { ...report, requested: [] },
     });
   });
 });

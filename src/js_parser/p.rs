@@ -150,13 +150,19 @@ impl<'a> ImportRecordList<'a> {
     }
 }
 
+/// See [`P::log_position`].
+#[derive(Clone, Copy)]
+pub(crate) struct LogPosition {
+    msgs_len: usize,
+    errors: u32,
+    warnings: u32,
+}
+
 /// See [`P::parser_snapshot`].
 pub(crate) struct ParserSnapshot<'a> {
     lexer: js_lexer::LexerSnapshot<'a>,
     comments_to_preserve_before: Vec<js_ast::G::Comment>,
-    log_msgs_len: usize,
-    log_errors: u32,
-    log_warnings: u32,
+    log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
     has_classic_runtime_warned: bool,
@@ -371,7 +377,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// for deeply nested `infer X extends` constraints inside template literal types
     /// (found by fuzzing). Kept sorted for binary search; stays empty (no allocation)
     /// until a constraint attempt actually backtracks, which is rare in real code.
-    pub(crate) ts_infer_constraint_backtracks: Vec<u32>,
+    pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
     /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
@@ -381,7 +387,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<u32>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
 
     /// When this flag is enabled, we attempt to fold all expressions that
     /// TypeScript would consider to be "constant expressions". This flag is
@@ -7913,13 +7919,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parser_snapshot(&mut self) -> ParserSnapshot<'a> {
         let comments_to_preserve_before =
             core::mem::take(&mut self.lexer.comments_to_preserve_before);
-        let log = self.log();
+        let log = self.log_position();
         ParserSnapshot {
             lexer: self.lexer.snapshot(),
             comments_to_preserve_before,
-            log_msgs_len: log.msgs.len(),
-            log_errors: log.errors.get(),
-            log_warnings: log.warnings.get(),
+            log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
             has_classic_runtime_warned: self.has_classic_runtime_warned,
@@ -7942,15 +7946,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn log_position(&self) -> LogPosition {
+        let log = self.log();
+        LogPosition {
+            msgs_len: log.msgs.len(),
+            errors: log.errors.get(),
+            warnings: log.warnings.get(),
+        }
+    }
+
+    /// Drop what was logged since [`Self::log_position`].
+    pub(crate) fn restore_log(&self, position: LogPosition) {
+        let log = self.log();
+        log.msgs.truncate(position.msgs_len);
+        log.errors.set(position.errors);
+        log.warnings.set(position.warnings);
+    }
+
     /// Undo every parse-pass mutation made since [`Self::parser_snapshot`].
     pub(crate) fn restore_parser_snapshot(&mut self, snapshot: ParserSnapshot<'a>) {
         self.lexer.restore(&snapshot.lexer);
         self.lexer.comments_to_preserve_before = snapshot.comments_to_preserve_before;
 
-        let log = self.log();
-        log.msgs.truncate(snapshot.log_msgs_len);
-        log.errors.set(snapshot.log_errors);
-        log.warnings.set(snapshot.log_warnings);
+        self.restore_log(snapshot.log);
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;

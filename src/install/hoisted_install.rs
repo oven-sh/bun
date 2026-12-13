@@ -13,7 +13,9 @@ use crate::PackageManager;
 use crate::bin_real as bin;
 use crate::lockfile::tree;
 use crate::package_install;
-use crate::package_installer::{DeferredLinks, NodeModulesFolder, PackageInstaller, TreeContext};
+use crate::package_installer::{
+    DeferredLinks, NodeModulesFolder, PackageInstaller, RootContents, TreeContext,
+};
 use crate::package_manager::{self, WorkspaceFilter};
 use crate::package_manager_real::run_tasks::{Caller, run_tasks};
 use crate::prune::LinkedNodeModules;
@@ -204,7 +206,7 @@ pub(crate) fn install_hoisted_packages(
     // or if you just cloned a repo
     // we want to check lazily though
     // no need to download packages you've already installed!!
-    let mut new_node_modules = false;
+    let mut root_contents = RootContents::Verify;
     let cwd = Fd::cwd();
     let node_modules_folder: Dir = 'brk: {
         // Attempt to open the existing node_modules folder
@@ -218,7 +220,9 @@ pub(crate) fn install_hoisted_packages(
             Err(_) => {}
         }
 
-        new_node_modules = true;
+        root_contents = RootContents::Empty {
+            workspaces_seen: Vec::new(),
+        };
 
         // Attempt to create a new node_modules folder
         if let Err(err) = sys::mkdir(bun_core::zstr!("node_modules"), 0o755) {
@@ -250,13 +254,9 @@ pub(crate) fn install_hoisted_packages(
         }
     };
 
-    let mut skip_delete = new_node_modules;
-    let mut skip_verify_installed_version_number = new_node_modules;
-
     // Whatever `move_node_modules_aside` could not move is still deleted before it is reinstalled.
     if this.options.enable.force_install() || replacing_isolated_node_modules {
-        skip_verify_installed_version_number = true;
-        skip_delete = false;
+        root_contents = RootContents::Replace;
     }
 
     let mut summary = package_install::Summary {
@@ -354,9 +354,7 @@ pub(crate) fn install_hoisted_packages(
                     tree_id: tree::INVALID_ID,
                     path: Vec::new(),
                 },
-                skip_verify_installed_version_number,
-                skip_delete,
-                workspaces_seen: Vec::new(),
+                root_contents,
                 summary: &mut summary,
                 successfully_installed: Bitset::init_empty(pkg_len)?,
                 tree_ids_to_trees_the_id_depends_on,

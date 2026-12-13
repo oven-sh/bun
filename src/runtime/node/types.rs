@@ -913,8 +913,10 @@ impl PathLikeExt for PathLike<'_> {
                     (cfg!(windows) && will_be_async) || bun_core::js_threads::enabled();
                 let is_ok = if can_change && buffer.slice().len() < MAX_PATH_BYTES {
                     buffer.snapshot(ctx)
-                } else {
+                } else if will_be_async {
                     buffer.copy_if_freeable_while_pinned(ctx)
+                } else {
+                    buffer.copy_for_call_if_freeable_while_pinned()
                 };
                 if !is_ok {
                     return Err(ctx.throw_out_of_memory());

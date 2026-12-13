@@ -801,12 +801,16 @@ public:
 
     void setPrototypeProperty(JSC::VM& vm, JSValue value)
     {
-        this->hasLazyPrototype = false;
         this->putDirect(vm, vm.propertyNames->prototype, value, prototypeAttributes);
+        this->hasLazyPrototype = false;
     }
 
     void materializePrototype(JSC::VM& vm)
     {
+        // While this waits, a thread that is reading the mock can borrow lockOfMocks and get here first.
+        JSC::CellLocker threadLocker { this };
+        if (!this->hasLazyPrototype)
+            return;
         JSObject* prototype = JSC::constructEmptyObject(this->globalObject());
         prototype->putDirect(vm, vm.propertyNames->constructor, this, static_cast<unsigned>(JSC::PropertyAttribute::DontEnum));
         this->ownPrototype.set(vm, this, prototype);

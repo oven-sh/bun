@@ -1100,11 +1100,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {
@@ -2484,7 +2481,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None
@@ -3913,6 +3910,8 @@ fn transpile_file<const DATA_ONLY: bool>(
 
             let aot_package_config = (jsc_vm.transpiler)
                 .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
+            let extra_cjs_extensions =
+                (jsc_vm.transpiler.get().resolver.opts.extra_cjs_extensions).clone();
             return jsc_vm.transpiler_store.transpile(
                 jsc_vm,
                 global,
@@ -3922,6 +3921,7 @@ fn transpile_file<const DATA_ONLY: bool>(
                 concurrent_loader,
                 lr.package_json,
                 aot_package_config,
+                extra_cjs_extensions,
                 module_loader,
             );
         }
@@ -4256,7 +4256,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let file_contents: &[u8] = file.contents();
 
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
@@ -4353,11 +4353,11 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");

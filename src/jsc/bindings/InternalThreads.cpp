@@ -1,8 +1,12 @@
 #include "root.h"
 #include "InternalThreads.h"
 
+#include "BunClientData.h"
+#include "GeneratedBlob.h"
 #include "JSNextTickQueue.h"
+#include "RemovableFeatures.h"
 #include "SharedNative.h"
+#include "streams/JSReadableStream.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
@@ -76,6 +80,33 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject *
     return {};
 }
 
+// Undefined for a Blob that keeps no stream yet. Null if it cannot tell.
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSourceOfOpenedStream, (JSGlobalObject*, CallFrame* callFrame))
+{
+    auto* blob = dynamicDowncast<Bindgen::Generated::JSBlob>(callFrame->argument(0));
+    if (!blob)
+        return JSValue::encode(jsNull());
+    CellLocker locker { blob };
+    if (!blob->m_stream)
+        return encodedJSUndefined();
+    auto* stream = dynamicDowncast<WebCore::JSReadableStream>(blob->m_stream.get());
+    return JSValue::encode(stream && stream->m_nativePtr ? stream->m_nativePtr.get() : jsNull());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionUnrefStreamWhenOpened, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    if (auto* blob = dynamicDowncast<Bindgen::Generated::JSBlob>(callFrame->argument(0)))
+        blob->putDirect(vm, WebCore::builtinNames(vm).opensUnrefedPrivateName(), jsBoolean(true));
+    return encodedJSUndefined();
+}
+
+extern "C" bool Bun__opensStreamUnrefed(JSGlobalObject* globalObject, EncodedJSValue blob)
+{
+    VM& vm = globalObject->vm();
+    return !!asObject(JSValue::decode(blob))->getDirect(vm, WebCore::builtinNames(vm).opensUnrefedPrivateName());
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateTickQueue, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto* queue = JSNextTickQueue::create(globalObject);
@@ -105,6 +136,21 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * glo
     if (threadsEnabled())
         LibraryLock::unlock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
+}
+
+// Only a Worker gets here, and an executable that can start one keeps MessageChannel.
+extern "C" void Bun__WorkerThreads__shareOutput(JSGlobalObject*, bool isStderr, EncodedJSValue port);
+extern "C" EncodedJSValue Bun__WorkerThreads__sendOutput(JSGlobalObject*, bool isStderr, EncodedJSValue chunks);
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionShareOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__shareOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionSendOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__sendOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
 }
 
 }

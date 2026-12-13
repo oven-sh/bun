@@ -40,9 +40,10 @@ use core::ops::Range;
 use smallvec::SmallVec;
 use std::sync::{Arc, OnceLock};
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum SourceDialect {
     Program,
+    #[default]
     Runtime,
 }
 
@@ -219,9 +220,10 @@ pub fn passes_every_assertion(
 }
 
 /// How the members of the language that no name reaches are kept.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum LanguageMembers {
     Held,
+    #[default]
     AskedOfText,
     LeftToUnseenCode,
 }

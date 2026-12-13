@@ -3,12 +3,16 @@ import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { run } from "./schedules";
 
-async function expectTrue(text: string) {
+async function runCompiled(text: string, env = {}) {
   using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
-  expect(await run([executable])).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  return await run([executable], { env });
+}
+
+async function expectTrue(text: string) {
+  expect(await runCompiled(text)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 }
 
 // One thread stops the others to make a change. It finds the main thread at the poll of a loop over what only that one uses.
@@ -103,9 +107,9 @@ test.concurrent.each([
   120_000,
 );
 
-test.concurrent(
-  "an heir finds a new setter at once although its prototype gets an accessor at that moment",
-  () =>
+test.concurrent.each(["Object.setPrototypeOf(middle, withSetter)", "Object.defineProperty(middle, 3, accessor)"])(
+  "an heir finds the setter of %s at once although its prototype gets an accessor at that moment",
+  change =>
     expectTrue(`
       const step = new Int32Array(new SharedArrayBuffer(512)), withSetter = { set 3(value) {} }, accessor = { set(value) {} }, chains = [];
       new Thread(() => {}).join();
@@ -123,7 +127,7 @@ test.concurrent(
         Atomics.store(step, 0, i + 1);
         while (Atomics.load(step, 96) <= i);
         for (let k = i % 30; k--; ) Atomics.load(step, 64);
-        Object.setPrototypeOf(middle, withSetter);
+        ${change};
         heir[3] = 1;
       });
       thread.join();
@@ -168,12 +172,12 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "the heap is not walked again when a Map that intercepts indexes itself gets another prototype",
-  () =>
+test.concurrent.each(["new Map()", "{ tag: 1 }"])(
+  "the heap is not walked again when %s intercepts indexes itself and gets another prototype",
+  made =>
     expectTrue(`
       new Thread(() => {}).join();
-      const ballast = Array.from({ length: 2e5 }, (_, i) => [i]), tops = [{}, {}], middle = new Map(), heir = Object.setPrototypeOf([1, 2], middle);
+      const ballast = Array.from({ length: 2e5 }, (_, i) => [i]), tops = [{}, {}], middle = ${made}, heir = Object.setPrototypeOf([1, 2], middle);
       function time(change) { const start = performance.now(); change(); return performance.now() - start; }
       const withWalk = time(() => Object.defineProperty(middle, 3, { set(value) {} }));
       let least = Infinity;
@@ -287,6 +291,8 @@ test.concurrent.each([
   ["[{ round }]", "concat(3)", `new Proxy(object, {}).constructor = odd`],
   ["[{ round }]", "concat(3)", `new Stamp(object)`],
   ["[{ round }]", "concat(3)", `Object.assign(object, { other: 1 }, { [key]: odd })`],
+  ["[{ round }]", "concat(3)", `require("bun:test").spyOn(object, key).mockImplementation(makeOdd)`],
+  ["[{ round }]", "concat(3)", `require("bun:test").spyOn(object, key, "get").mockReturnValue(odd)`],
   ["[{ round }]", "toString()", `object.join = makeOdd`],
   ["new Date(NaN)", "toJSON() ?? 1", `Object.setPrototypeOf(object, OddDate.prototype)`],
   ["Promise.resolve(round)", "finally()", `object.then = makeOdd`],
@@ -340,17 +346,157 @@ test.concurrent.each([true, false])(
   120_000,
 );
 
+describe("a store that gives an array its constructor", () => {
+  const lists = `
+    const lists = Array.from({ length: 200 }, (_, i) => [i]), arrived = new Int32Array(lists.length);
+    function forEachList(change) {
+      return lists.map((list, i) => { for (Atomics.add(arrived, i, 1); Atomics.load(arrived, i) < 2; ); return change(list); });
+    }`;
+
+  test.concurrent.each([
+    "list",
+    "new Proxy(new Proxy(list, {}), {})",
+    `new Proxy(list, JSON.parse("{}"))`,
+    `new Proxy(list, JSON.parse('{ "defineProperty": null }'))`,
+  ])(
+    "to %s does not undo a definition by another thread",
+    receiver =>
+      expectTrue(`${lists}
+        const thread = new Thread(forEachList, list => Reflect.set(${receiver}, "constructor", 1));
+        forEachList(list => Reflect.defineProperty(list, "constructor", { value: 2, writable: false, configurable: true }));
+        thread.join();
+        console.log(lists.every(list => list.constructor === 2));`),
+    120_000,
+  );
+
+  test.concurrent(
+    "stops no thread, unlike a new prototype",
+    async () => {
+      const text = `${lists}
+        const thread = new Thread(forEachList, list => list.slice());
+        forEachList(list => list[0] === 100 ? Object.setPrototypeOf(list, Object.create(Array.prototype)) : (list.constructor = Object));
+        thread.join();`;
+      const { stderr, exitCode } = await runCompiled(text, { BUN_JSC_logGC: "1" });
+      expect(stderr.split("one stopped the others").length - 1).toBeWithin(1, 50);
+      expect(exitCode).toBe(0);
+    },
+    120_000,
+  );
+
+  test.concurrent(
+    "comes before a setter that another thread defines, or calls it",
+    () =>
+      expectTrue(`${lists}
+        const thread = new Thread(forEachList, list => Reflect.set(list, "constructor", 1));
+        forEachList(list => Reflect.defineProperty(list, "constructor", { set(value) { list.push(value); } }));
+        console.log(thread.join().every(Boolean) && lists.every(list => list.propertyIsEnumerable("constructor") === (list.length === 1)));`),
+    120_000,
+  );
+});
+
 test.concurrent(
-  "a store that gives an array its constructor does not undo a definition by another thread",
+  "search() throws only where it would write a read-only lastIndex",
   () =>
     expectTrue(`
-      const lists = Array.from({ length: 200 }, (_, i) => [i]), arrived = new Int32Array(lists.length);
-      function forEachList(change) {
-        lists.forEach((list, i) => { for (Atomics.add(arrived, i, 1); Atomics.load(arrived, i) < 2; ); change(list); });
-      }
-      const thread = new Thread(forEachList, list => Reflect.set(list, "constructor", 1));
-      forEachList(list => Reflect.defineProperty(list, "constructor", { value: 2, writable: false, configurable: true }));
+      function search(regExp) { try { let at; for (const _ of process.argv) at = "abc".search(regExp); return at; } catch (error) { return error.name; } }
+      console.log(new Thread(() => ["", "g", "y"].every(flags => [0, -0, 1, "0"].every(value => [true, false].every(writable => {
+        const regExp = Object.defineProperty(new RegExp("a", flags), "lastIndex", { value, writable });
+        return search(regExp) === (writable || (!flags && Object.is(value, 0)) ? 0 : "TypeError") && Object.is(regExp.lastIndex, value);
+      })))).join());`),
+  120_000,
+);
+
+test.concurrent(
+  "toJSON() of a shared Date gives its text, or null",
+  () =>
+    expectTrue(`
+      const dates = [0, NaN, 8.64e15].map(time => new Date(time)), texts = [];
+      const thread = new Thread(() => { for (const date of dates) texts.push(date.toJSON()); });
+      if (process.argv[2]) for (const date of dates) Object.setPrototypeOf(date, JSON.parse(process.argv[2]));
       thread.join();
-      console.log(lists.every(list => list.constructor === 2));`),
+      console.log(Bun.deepEquals(texts, ["1970-01-01T00:00:00.000Z", null, "+275760-09-13T00:00:00.000Z"], true));`),
+  120_000,
+);
+
+async function compileAndRunEach(text: string, names: string[]) {
+  using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  const results = [];
+  for (const name of names) results.push(await run([executable, name]));
+  return results;
+}
+
+// One thread lists Crypto.prototype, which holds up a second in the first read of `crypto`. The store waits for the second, behind its tests.
+test.concurrent.each(["Object.freeze", "Thread.restrict"])(
+  "a store that is the first to use a built-in is not made after %s() has returned",
+  async change => {
+    const text = `
+      class Box { value = null; }
+      for (let i = 0; i < 20000; i++) Crypto.prototype["p" + i] = i;
+      const box = new Box(), arrived = new Int32Array(new SharedArrayBuffer(4)), name = process.argv[2], n = process.argv.length;
+      function beginAfter(milliseconds) {
+        for (Atomics.add(arrived, 0, 1); Atomics.load(arrived, 0) < 4; );
+        for (const end = performance.now() + milliseconds; performance.now() < end; );
+      }
+      function replaces() { for (let i = 0; i < 100 * n; i++) if (i === n) box.value = crypto; }
+      function adds() { for (let i = 0; i < 100 * n; i++) if (i === n) box.added = crypto; }
+      const threads = [
+        new Thread(() => { beginAfter(0); return Object.getOwnPropertyDescriptors(Crypto.prototype); }),
+        new Thread(() => { beginAfter(0.5); return crypto; }),
+        new Thread(() => { beginAfter(1); try { name === "adds" ? adds() : replaces(); } catch {} }),
+      ];
+      const untyped = JSON.parse("0", () => box), count = () => Object.values(box).filter(Boolean).length;
+      beginAfter(2);
+      ${change}(untyped);
+      const before = count();
+      for (const thread of threads) thread.join();
+      console.log(name, count() - before);`;
+    const names = ["replaces", "adds"].flatMap(name => Array(5).fill(name));
+    expect(await compileAndRunEach(text, names)).toEqual(
+      names.map(name => ({ stdout: name + " 0\n", stderr: "", exitCode: 0 })),
+    );
+  },
+  120_000,
+);
+
+// The cell for the test of the key is made under a lock. A build with assertions refuses any lock while a list is held.
+test.concurrent(
+  "a loop over a list is the first to test for a symbol",
+  async () => {
+    const text = `
+      const keys = { weight: Symbol.for("weight"), tag: Symbol.toStringTag }, items = [], n = process.argv.length;
+      for (let i = 0; i < 1024; i++) items.push({ i, [Symbol.for("weight")]: 1, [Symbol.toStringTag]: 2 });
+      function sum() {
+        let total = 0;
+        for (let round = 0; round < n; round++) for (let i = 0; i < items.length; i++) total += items[i][keys.tag];
+        return total;
+      }
+      const thread = new Thread(sum);
+      if (n > 9) items.push(items[0]);
+      console.log(thread.join());`;
+    expect(await compileAndRunEach(text, ["sum"])).toEqual([{ stdout: "6144\n", stderr: "", exitCode: 0 }]);
+  },
+  120_000,
+);
+
+// The thread that lists Crypto.prototype holds the maker up in the initializer of `crypto`.
+test.concurrent(
+  "a module is found while the thread that has made it initializes something else",
+  () =>
+    expectTrue(`
+      for (let i = 0; i < 100000; i++) Crypto.prototype["p" + i] = i;
+      const step = new Int32Array(new SharedArrayBuffer(8));
+      const after = (n, ms) => { while (Atomics.load(step, 0) < n); for (const end = Date.now() + ms; Date.now() < end; ); };
+      let made;
+      function use() { try { return typeof require("node:module").createRequire(process.execPath); } catch (error) { return error.message; } }
+      const maker = new Thread(() => { try { made = require("node:module"); } finally { Atomics.store(step, 0, 1); } after(2, 3); Atomics.store(step, 0, 3); return crypto; });
+      const lister = new Thread(() => { after(1, 0); Atomics.store(step, 0, 2); Object.getOwnPropertyDescriptors(Crypto.prototype); });
+      after(3, 2);
+      const during = use();
+      maker.join();
+      lister.join();
+      console.log(during === "function" && use() === "function");`),
   120_000,
 );

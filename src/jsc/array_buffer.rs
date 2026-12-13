@@ -533,8 +533,17 @@ impl PinnedArrayBuffer {
         !self.buffer.can_be_freed_while_pinned() || self.snapshot(global)
     }
 
+    /// The same for a borrow that ends with the call, whose copy no collection would free.
+    pub fn copy_for_call_if_freeable_while_pinned(&mut self) -> bool {
+        !self.buffer.can_be_freed_while_pinned() || self.copy_bytes(|_| {})
+    }
+
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
     pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+        self.copy_bytes(|len| global.vm().report_extra_memory(len))
+    }
+
+    fn copy_bytes(&mut self, report: impl FnOnce(usize)) -> bool {
         if self.buffer.byte_len == 0 || self.copy.is_some() {
             return true;
         }
@@ -544,7 +553,7 @@ impl PinnedArrayBuffer {
             return false;
         }
         copy.extend_from_slice(bytes);
-        global.vm().report_extra_memory(copy.len());
+        report(copy.len());
         self.buffer.ptr = copy.as_mut_ptr();
         self.copy = Some(Box::new(NativeCopy {
             bytes: copy,

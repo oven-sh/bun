@@ -106,7 +106,7 @@ fn add_documents(project_directory: &[u8], output_files: &mut Vec<OutputFile>) {
     let mut names: Vec<Vec<u8>> = Vec::new();
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        if entry.kind == bun_sys::FileKind::File && is_document(name) {
+        if entry.kind() == bun_sys::FileKind::File && is_document(name) {
             names.push(name.to_vec());
         }
     }

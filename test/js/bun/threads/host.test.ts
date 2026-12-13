@@ -509,6 +509,110 @@ describe.each([
     );
   }
 
+  for (const [who, exit] of [
+    ["the main thread", "exit()"],
+    ["another thread", "new Thread(exit)"],
+  ]) {
+    for (const [cause, start, exitCode] of [
+      ["a callback", "setTimeout(fail)", 1],
+      ["a rejection", "void Promise.resolve().then(fail)", 1],
+      ["a handler", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
+    ] as const) {
+      for (const [order, first] of [
+        ["before", "failThread()"],
+        ["during", `process.on("exit", failThread)`],
+      ]) {
+        // The message is never finished, so the exit does not wait for it.
+        check(
+          `a thread's error in ${cause} ${order} process.exit(0) of ${who} fails the process`,
+          `${gate}
+           const isPrinting = gate(), get = () => (isPrinting.open(), gate().wait());
+           const fail = () => { throw Object.defineProperty(new Error(), "message", { get }); };
+           const failThread = () => (new Thread(() => (${start})), isPrinting.wait(), console.log("failed"));
+           const exit = () => (${first}, process.exit(0));
+           new Thread(() => {}).join();
+           ${exit};`,
+          { stdout: ["failed"], stderr: expect.any(String), exitCode },
+          { env },
+        );
+      }
+    }
+  }
+
+  for (const [event, start] of [
+    ["uncaughtException", "process.nextTick(fail)"],
+    ["unhandledRejection", "Promise.resolve().then(fail)"],
+  ]) {
+    prints(
+      `a thread's process.exit(0) while the main thread emits in a handler of ${event} does not hide its code`,
+      `${logsExit}
+       new Thread(() => (isReady.wait(), process.exit(0)));
+       process.on("cleanup", () => (isReady.open(), gate().wait()));
+       process.on("${event}", () => (process.emit("cleanup"), process.exit(1)));
+       ${start};`,
+      ["exit 0"],
+      // Not compiled, where the exit that is under way wins.
+      { env: { ...env }, exitCode: 1 },
+    );
+  }
+
+  for (const [cause, start] of Object.entries({
+    "a tick": "process.nextTick(fail)",
+    "a microtask": "queueMicrotask(fail)",
+    "a timer": "setTimeout(fail)",
+    "a listener": `process.on("x", fail).emit("x")`,
+    "reportError()": "try { fail(); } catch (error) { reportError(error); }",
+  })) {
+    check(
+      `a thread's process.exit(0) while the main thread monitors the error of ${cause} fails the process`,
+      `${logsExit}
+       new Thread(() => (isReady.wait(), process.exit(0)));
+       process.on("uncaughtExceptionMonitor", () => (isReady.open(), gate().wait()));
+       ${start};`,
+      failed(["exit 0"]),
+      { env },
+    );
+  }
+
+  check(
+    "a timeout of node:vm in a listener of process does not hide an error",
+    `${logsExit}
+     let didSpin = false;
+     process.on("uncaughtExceptionMonitor", () => { for (didSpin = true; ; ); }).on("x", fail);
+     for (let timeout = 20; !didSpin; timeout *= 2)
+       try { require("node:vm").runInThisContext("process.emit('x')", { timeout }); } catch {}`,
+    failed(["exit 1"]),
+    { env: { ...env } },
+  );
+
+  for (const [order, steps] of [
+    ["before", "failToo(), process.exitCode = 0"],
+    ["after", "process.exitCode = 0, failToo()"],
+  ]) {
+    check(
+      `a failed thread's reset of the code covers another thread's error ${order} it`,
+      `${logsExit}
+       const error = Object.defineProperty(new Error(), "message", { get: () => (isReady.open(), gate().wait()) });
+       const failToo = () => (new Thread(() => void setTimeout(() => { throw error; })), isReady.wait());
+       process.on("exit", () => (${steps}));
+       new Thread(() => void setTimeout(fail));`,
+      failed(["exit 1"], 0),
+      { env },
+    );
+  }
+
+  for (const [who, reset, exitCode] of [
+    ["its own listener can", "process.exitCode = 0", 0],
+    ["another thread cannot", "new Thread(() => (process.exitCode = 0)).join()", 1],
+  ] as const) {
+    check(
+      `${who} reset the code of a thread's error`,
+      `${logsExit} process.on("exit", () => (${reset})); new Thread(() => void setTimeout(fail));`,
+      failed(["exit 1"], exitCode),
+      { env },
+    );
+  }
+
   check(
     "the main thread can reset the code of its error before a thread's process.exit(0)",
     `new Thread(() => {}).join();
@@ -673,6 +777,156 @@ describe("Workers", () => {
   );
 
   prints("terminate()", parent, ["exit 1"], worker(`${busyThreads} parentPort.postMessage("terminate");`));
+
+  for (const [name, source, code] of [
+    [
+      "terminate() while a thread is",
+      `new Thread(emit, block); entered.wait(); parentPort.postMessage("terminate")`,
+      1,
+    ],
+    ["process.exit() of a thread while the Worker is", "new Thread(() => (entered.wait(), exit())); emit(block)", 9],
+    [
+      "process.exit() of a thread while the Worker's on() is",
+      `new Thread(() => (entered.wait(), exit())); process.on("newListener", block).on("x", exit); wentOn[0] = 1`,
+      9,
+    ],
+    [
+      "process.exit() of a thread while the Worker's reportError() is",
+      `new Thread(() => (entered.wait(), exit())); process.on("uncaughtException", block); reportError(1); wentOn[0] = 1`,
+      9,
+    ],
+    ["process.exit() of a thread that is", "new Thread(emit, exit)", 9],
+  ]) {
+    prints(
+      `${name} in a listener of process`,
+      `${parent} worker.on("exit", () => console.log(wentOn[0]));
+       const wentOn = new Int8Array(new SharedArrayBuffer(1));
+       worker.postMessage(wentOn);`,
+      [`exit ${code}`, "0"],
+      worker(`${gate}
+              parentPort.once("message", wentOn => {
+                const entered = gate(), block = () => (entered.open(), gate().wait()), exit = () => process.exit(9);
+                const emit = listener => { for (process.on("x", listener); ; wentOn[0] = 1) process.emit("x"); };
+                ${source};
+              });`),
+    );
+  }
+
+  const readsOutput = (stream: string) => `
+    const worker = new (require("node:worker_threads").Worker)("./worker.js", { ${stream}: true });
+    const output = require("node:stream/consumers").text(worker.${stream});
+    worker.on("error", error => console.log("error", error.message));
+    worker.on("exit", async code => console.log((await output) + "exit", code));`;
+
+  for (const [stream, log] of [
+    ["stdout", "console.log"],
+    ["stderr", "console.error"],
+  ]) {
+    for (const [state, wait] of Object.entries({
+      "is idle": "",
+      "is in join()": "thread.join();",
+      "spins": "for (;;);",
+    })) {
+      for (const [how, body, expected] of [
+        ["exits", "process.exit(4)", ["a", "b", "listener 4", "exit 4"]],
+        ["prints and exits", `${log}("c"), process.exit(4)`, ["a", "b", "c", "listener 4", "exit 4"]],
+        ["fails", `setTimeout(() => { throw new Error("boom"); })`, ["error boom", "a", "b", "listener 1", "exit 1"]],
+        ["rejects", `Promise.reject(new Error("boom"))`, ["error boom", "a", "b", "listener 1", "exit 1"]],
+      ] as const) {
+        prints(
+          `the Worker's ${stream} is whole if a thread ${how} while it ${state}`,
+          readsOutput(stream),
+          [...expected],
+          worker(`process.on("exit", code => ${log}("listener", code));
+                  ${log}("a"), ${log}("b");
+                  const thread = new Thread(() => void (${body}));
+                  ${wait}`),
+        );
+      }
+    }
+  }
+
+  for (const [when, source] of Object.entries({
+    "after end()": `console.log("a"), stdout.end(b), exit()`,
+    "after a thread's write and end()": `new Thread(() => stdout.write(a)).join(), stdout.end(b), exit()`,
+    "during uncork()": `const { _writableState: state } = stdout;
+      stdout.cork(), stdout.write(a + b), Object.defineProperty(state, "writelen", { set: exit }), stdout.uncork(), exit()`,
+    "after it is restricted with nothing buffered": `stdout.write(a + b), Thread.restrict(stdout), exit()`,
+    "after a chunk's buffer is restricted": `const chunk = new TextEncoder().encode(b); stdout.write(a), stdout.write(chunk), Thread.restrict(chunk.buffer), exit()`,
+    "while it is corked": `console.log("a"), stdout.cork(), stdout.write(b), exit()`,
+    "and the exit returns": `process.reallyExit = () => {}; console.log("a"), console.log("b"), exit()`,
+    "after a chunk is detached": `const chunk = new Uint8Array(1); stdout.write(a), stdout.write(chunk), stdout.write(b), chunk.buffer.transfer(), exit()`,
+    "in a write's callback": `stdout.write(a, () => (stdout.write(b), exit()))`,
+    "before a write's callback": `stdout.write(a, () => parentPort.unref()), stdout.write(b), exit()`,
+    "after a thread has emitted the event": `stdout.write(a), new Thread(() => process.emit("exit")).join(), stdout.write(b), exit()`,
+  })) {
+    prints(
+      `the Worker's stdout is whole if a thread exits ${when}`,
+      readsOutput("stdout"),
+      ["a", "b", "exit 4"],
+      worker(`const { stdout } = process, a = "a\\n", b = "b\\n", exit = () => new Thread(() => process.exit(4)).join();
+              ${source};`),
+    );
+  }
+
+  prints(
+    "the Worker's stdout is whole if a thread exits with 20 MB of views buffered",
+    readsOutput("stdout").replace("(await output)", `((await output) === String(Buffer.alloc(20e6, "abcdefg"))) + " "`),
+    ["true exit 4"],
+    worker(`const all = Buffer.alloc(20e6, "abcdefg");
+            for (let i = 0; i < all.length; i += 1e6) process.stdout.write(all.subarray(i, i + 1e6));
+            new Thread(() => process.exit(4)).join();`),
+  );
+
+  // Nothing tells that the rejection waits for the exit. The result is the same if the sleep is too short.
+  prints(
+    "a thread's rejection fails the Worker after another thread's exit has returned",
+    parent,
+    ["error boom", "exit 1"],
+    worker(`${gate}
+            const hasRejected = gate(), reject = () => (Promise.reject(new Error("boom")), hasRejected.open());
+            process.reallyExit = () => (new Thread(reject), hasRejected.wait(), Bun.sleepSync(20));
+            new Thread(() => process.exit(0));`),
+  );
+
+  prints(
+    "a thread's exit does not go around a hook of the Worker's stdout",
+    readsOutput("stdout"),
+    ["hidden", "exit 4"],
+    worker(`const { _writev } = process.stdout;
+            process.stdout._writev = (_, done) => (parentPort.unref(), _writev([{ chunk: "hidden\\n" }], done));
+            console.log("a"), console.log("b"), new Thread(() => process.exit(4)).join();`),
+  );
+
+  prints(
+    "the Worker's stdout is whole if a thread prints during its exit",
+    readsOutput("stdout"),
+    ["a", "b", "exit 4"],
+    worker(`process.on("exit", () => new Thread(() => console.log("b")).join()); console.log("a"), process.exit(4);`),
+  );
+
+  for (const method of ["write", "end"]) {
+    prints(
+      `the Worker's stdout is whole if it calls ${method}() during a thread's exit`,
+      readsOutput("stdout"),
+      ["a", "b", "exit 4"],
+      worker(`${gate}
+              const isExiting = gate(), hasPrinted = gate();
+              process.on("exit", () => (isExiting.open(), hasPrinted.wait()));
+              console.log("a"), new Thread(() => process.exit(4));
+              isExiting.wait(), process.stdout.${method}("b\\n"), hasPrinted.open(), gate().wait();`),
+    );
+  }
+
+  prints(
+    "the Worker's stdout is whole and in order if a thread exits while it forwards the thread's lines",
+    readsOutput("stdout"),
+    [...Array.from({ length: 2000 }, (_, i) => String(i)), "exit 4"],
+    worker(`new Thread(() => {
+              for (let i = 0; i < 2000; i++) process.stdout.write(i + "\\n");
+              process.exit(4);
+            });`),
+  );
 
   prints(
     "terminate() during join()",

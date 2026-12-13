@@ -14,7 +14,9 @@ function repeat(fn: any) {
 }
 // Write to a temp file then rename, so stat never sees a 0-byte intermediate
 // state (writeFileSync uses O_TRUNC which briefly truncates the file to 0
-// bytes, visible to concurrent stat on Windows).
+// bytes, visible to concurrent stat on Windows). On Windows, call it from the
+// listener, where no poll is under way: a stat can have the file open, which
+// fails the rename, or find it gone.
 function updateFile(filepath: string, data: string) {
   const tmp = filepath + ".tmp";
   fs.writeFileSync(tmp, data);
@@ -115,7 +117,9 @@ describe("fs.watchFile", () => {
     try {
       const [curr, prev] = await promise;
       expect(prev.size).toBeGreaterThanOrEqual(5);
-      expect(prev.size).toBeLessThan(curr.size);
+      // A stat() during a write can have the new time and the old size.
+      expect(prev.size).toBeLessThanOrEqual(curr.size);
+      expect(prev).not.toEqual(curr);
     } finally {
       clearInterval(interval);
       fs.unwatchFile(file);
@@ -155,11 +159,7 @@ describe("fs.watchFile", () => {
       resolve = () => {};
     });
 
-    let increment = 0;
-    const interval = repeat(() => {
-      increment++;
-      updateFile(path.join(testDir, encodingFileName), "hello" + "a".repeat(increment));
-    });
+    const interval = repeat(() => fs.appendFileSync(path.join(testDir, encodingFileName), "a"));
     await promise;
     clearInterval(interval);
 
@@ -167,7 +167,7 @@ describe("fs.watchFile", () => {
 
     expect(entries.length).toBeGreaterThan(0);
 
-    expect(typeof entries[0][0].mtimeMs === "bigint").toBe(true);
+    expect(entries[0].map((stats: fs.BigIntStats) => typeof stats.mtimeMs)).toEqual(["bigint", "bigint"]);
   });
 
   test.if(isWindows)("does not fire on atime-only update", async () => {

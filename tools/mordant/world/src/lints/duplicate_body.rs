@@ -10,7 +10,9 @@ use crate::{Finding, Lint, Location, Pass, World};
 
 /// Flags a function with the signature and the control flow of another function of the
 /// workspace, closures included. Nothing ties the copies together, so a fix to one misses the
-/// other. Two types count as one if they have the same name, variants and fields.
+/// other. Two types count as one if they have the same name, variants and fields, and only
+/// derived impls. What is not recorded, such as code that a `cfg` leaves out, has to be written
+/// the same.
 ///
 /// Quiet for fewer than `reimplemented-helper-min-statements` MIR statements (default 12), for
 /// what a macro wrote, for a function that a trait or a foreign caller requires, for copies that
@@ -91,7 +93,8 @@ impl Pass for DuplicateBody<'_> {
                 continue;
             };
             if !matches!(info.kind, DefKind::Fn | DefKind::Method)
-                || info.flags.has(DefFlags::DERIVED | DefFlags::INCLUDED)
+                || (info.flags)
+                    .has(DefFlags::DERIVED | DefFlags::INCLUDED | DefFlags::TARGET_FEATURE)
                 || (info.span.expn, func.span.expn) != Default::default()
             {
                 continue;
@@ -102,6 +105,7 @@ impl Pass for DuplicateBody<'_> {
                 krate: name(info.krate),
                 bytes: func.span.hi.saturating_sub(func.span.lo) as usize,
                 has_to_stay: func.implements.or(func.declared_by).is_some()
+                    || func.symbol.is_some()
                     || info.flags.has(DefFlags::EXTERN_ABI),
                 outlines: BTreeMap::new(),
             });
@@ -123,6 +127,9 @@ impl Pass for DuplicateBody<'_> {
             }
         }
         let mut alike = BTreeMap::<_, Vec<Vec<(&Location, &Function)>>>::new();
+        // In the order of the source: that of the hashes changes with any edit.
+        let mut equal = Vec::from_iter(equal);
+        equal.sort_by_key(|it| it.1.first().map(|it| it.0));
         for (outlines, copies) in equal {
             // What has to stay comes first, then what most of the others can call.
             let mut ordered = copies.clone();

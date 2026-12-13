@@ -768,6 +768,18 @@ fn cargo_prints_its_warning_count_line_after_the_crates_diagnostics() {
 }
 
 #[test]
+fn unrelated_items_do_not_change_which_bodies_are_grouped() {
+    let fixture = include_str!("../ui/duplicate_body.rs");
+    for count in 0..8 {
+        let unrelated = String::from_iter((0..count).map(|n| format!("struct Unrelated{n};\n")));
+        let main = unrelated + fixture;
+        let root = workspace(&format!("order_{count}"), &[("src/main.rs", &main)]);
+        let stderr = stderr(&cargo_mordant(&root));
+        assert!(stderr.contains("plus` is written 3 times"), "{stderr}");
+    }
+}
+
+#[test]
 fn list_workspace_lints_prints_one_name_on_each_line() {
     let out = Command::new(CARGO_MORDANT)
         .arg("--list-workspace-lints")

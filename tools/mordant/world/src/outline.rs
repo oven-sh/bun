@@ -6,10 +6,20 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use crate::ir::*;
 use crate::{FastMap, FastSet, World};
 
+const CFG: [&str; 4] = ["#[cfg", "cfg!", "cfg_if!", "cfg_select!"];
+
+const TYPE_DEPTH: usize = 3;
+
 fn hash(it: impl Hash) -> u64 {
     let mut hasher = DefaultHasher::new();
     it.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Reads on after an item that is not known.
+fn all<T: Hash>(items: impl Iterator<Item = Option<T>>) -> Option<u64> {
+    let items = Vec::from_iter(items);
+    items.iter().all(Option::is_some).then(|| hash(items))
 }
 
 /// What copies have in common, and the values in which they can differ.
@@ -40,6 +50,13 @@ struct Names<'a> {
     nested: FastMap<Def, (Def, usize)>,
     /// The name, variants and fields of each type of the workspace.
     adts: FastMap<Def, u64>,
+    texts: FastMap<Def, Text>,
+}
+
+/// What stands after the name of a function.
+struct Text {
+    hash: u64,
+    has_cfg: bool,
 }
 
 /// Reads the bodies in the function `root`.
@@ -49,6 +66,8 @@ struct Reader<'a> {
     tys: FastMap<Ty, Option<u64>>,
     locals: FastMap<Local, usize>,
     crates: FastSet<Sym>,
+    /// All that the bodies have named so far.
+    named: u64,
     out: Outline,
 }
 
@@ -60,6 +79,7 @@ impl<'a> Reader<'a> {
             tys: FastMap::default(),
             locals: FastMap::default(),
             crates: FastSet::default(),
+            named: 0,
             out: Outline::default(),
         }
     }
@@ -67,12 +87,14 @@ impl<'a> Reader<'a> {
     fn def(&mut self, def: Def) -> u64 {
         let info = self.names.world.def(def);
         self.crates.insert(info.krate);
-        match (self.names.nested.get(&def), self.names.adts.get(&def)) {
+        let known = match (self.names.nested.get(&def), self.names.adts.get(&def)) {
             (Some(&(root, number)), _) if root == self.root => hash((1, number)),
             (_, Some(&adt)) => adt,
             _ if def == self.root => 0,
             _ => hash(info.hash),
-        }
+        };
+        self.named = hash((self.named, known));
+        known
     }
 
     fn param(&self, name: Sym) -> Option<u64> {
@@ -87,12 +109,12 @@ impl<'a> Reader<'a> {
             Arg::ConstParam(name) => self.param(name),
             Arg::Unknown => None,
         });
-        args.collect::<Option<Vec<_>>>().map(hash)
+        all(args)
     }
 
     fn tys(&mut self, tys: &[Ty]) -> Option<u64> {
         let tys = tys.iter().map(|&it| self.ty(it));
-        tys.collect::<Option<Vec<_>>>().map(hash)
+        all(tys)
     }
 
     /// `None` if the records do not tell the type from others.
@@ -110,9 +132,11 @@ impl<'a> Reader<'a> {
             TyKind::Tuple(items) => self.tys(items),
             TyKind::Array(item, len) => len.zip(self.ty(*item)).map(hash),
             TyKind::Slice(item) => self.ty(*item),
-            TyKind::FnPtr(inputs, output) => self.tys(inputs).zip(self.ty(*output)).map(hash),
             TyKind::Closure(def, ..) => Some(self.def(*def)),
             TyKind::Param(name) => self.param(*name),
+            // Their ABI and their arguments are not recorded.
+            TyKind::FnPtr(inputs, output) => self.tys(inputs).and(self.ty(*output)).and(None),
+            TyKind::Dyn(of) => of.map(|it| self.def(it)).and(None),
             TyKind::Other => None,
             _ => Some(hash(kind)),
         };
@@ -125,10 +149,13 @@ impl<'a> Reader<'a> {
         self.out.shape = hash((self.out.shape, it));
     }
 
-    /// What is not known differs from what any other place has.
+    /// What is not known is the same only where the text is the same.
     fn value(&mut self, it: Option<u64>) {
-        let root = self.names.world.def(self.root).hash;
-        let own = || hash((root, self.out.shape, self.out.values.len()));
+        let text = match self.names.texts.get(&self.root) {
+            Some(text) => text.hash,
+            None => hash(self.names.world.def(self.root).hash),
+        };
+        let own = || hash((text, self.named, self.out.shape, self.out.values.len()));
         let value = it.unwrap_or_else(own);
         self.out.values.push(value);
     }
@@ -170,7 +197,7 @@ impl<'a> Reader<'a> {
         let parts = parts.into_iter().map(|it| {
             let own = match it {
                 Value::Unknown => None,
-                Value::Bytes(start, len) => (start.len() as u64 == *len).then(|| hash(start)),
+                Value::Bytes(_, len, whole) => Some(hash((len, whole))),
                 Value::Adt(def, variant, _) => Some(hash((self.def(*def), variant))),
                 Value::List(items) => Some(items.len() as u64),
                 Value::Ref(_) => Some(0),
@@ -180,7 +207,7 @@ impl<'a> Reader<'a> {
             };
             Some((std::mem::discriminant(it), own?))
         });
-        parts.collect::<Option<Vec<_>>>().map(hash)
+        all(parts)
     }
 
     fn operand(&mut self, operand: &Operand) {
@@ -188,9 +215,17 @@ impl<'a> Reader<'a> {
             Operand::Copy(place) | Operand::Move(place) => self.place(place),
             Operand::Const(it) => {
                 let world = self.names.world;
-                let value = match (self.constant(&it.value), it.item) {
+                // An address in a constant has no arguments or offset, and closures share one shim.
+                let mut is_whole = true;
+                (it.value)
+                    .walk(&mut |it| is_whole &= !matches!(it, Value::Fn(_) | Value::Static(_)));
+                let known = self.constant(&it.value);
+                let value = match (known.filter(|_| is_whole || it.item.is_none()), it.item) {
                     // Two names are two constants, whatever they hold today.
-                    (Some(value), item) => Some(hash((value, item.map(|it| world.name(it))))),
+                    (Some(value), item) => {
+                        let name = item.map(|it| world.name(it));
+                        Some(hash((value, name, self.args(&it.args))))
+                    }
                     (None, Some(item)) => Some(self.def(item)).zip(self.args(&it.args)).map(hash),
                     (None, None) => None,
                 };
@@ -242,7 +277,17 @@ impl<'a> Reader<'a> {
         let generics = self.names.world.generics(self.root);
         let bounds = generics.iter().flat_map(|it| &it.bounds);
         let bounds = BTreeSet::from_iter(bounds.map(|it| (self.def(it.0), self.args(&it.1))));
-        self.value(Some(hash(bounds)));
+        let flags = self.names.world.def(self.root).flags;
+        let flags = [DefFlags::TRACK_CALLER, DefFlags::UNSAFE].map(|it| flags.has(it));
+        self.value(Some(hash((bounds, flags))));
+    }
+
+    /// The records lack what a `cfg` leaves out.
+    fn left_out(&mut self) {
+        if (self.names.texts.get(&self.root)).is_some_and(|it| it.has_cfg) {
+            self.shape("cfg");
+            self.value(None);
+        }
     }
 
     fn body(&mut self, body: &Body) {
@@ -256,7 +301,9 @@ impl<'a> Reader<'a> {
                 match &stmt.kind {
                     StmtKind::StorageDead(_) => continue,
                     StmtKind::Assign(to, value) => {
-                        if let Rvalue::Repeat(_) = value {
+                        if let Rvalue::Repeat(_) | Rvalue::Aggregate(..) | Rvalue::Discriminant(_) =
+                            value
+                        {
                             self.shape_ty(self.names.world.place_ty(body, to));
                         }
                         self.place(to);
@@ -303,13 +350,40 @@ impl<'a> Reader<'a> {
                     self.shape_ty(self.names.world.place_ty(body, dest));
                 }
                 Term::Opaque(_) => self.value(None),
-                Term::Goto(_) | Term::Return | Term::Unreachable => {}
+                // The branch that a named flag rules out is not recorded.
+                Term::Goto(_) => {
+                    if let Some(StmtKind::Assign(_, Rvalue::Use(Operand::Const(it)))) =
+                        block.stmts.last().map(|it| &it.kind)
+                        && it.item.is_some()
+                        && *self.names.world.ty(it.ty) == TyKind::Bool
+                    {
+                        self.value(None);
+                    }
+                }
+                Term::Return | Term::Unreachable => {}
             }
             self.shape((std::mem::discriminant(&block.term), block.term.successors()));
             self.out.statements += 1;
         }
         body.promoted.iter().for_each(|it| self.body(it));
     }
+}
+
+fn texts(world: &World) -> FastMap<Def, Text> {
+    let mut files = FastMap::default();
+    let roots = world.funcs().filter(|it| it.parent.is_none());
+    let texts = roots.filter_map(|func| {
+        let (name, all) = (world.def(func.def).span, func.span);
+        let file = files
+            .entry(all.file)
+            .or_insert_with(|| world.file(all.file));
+        let text = file.as_ref()?.get(name.hi as usize..all.hi as usize)?;
+        let lines = text.lines().map(str::trim);
+        let hash = hash(Vec::from_iter(lines.filter(|it| !it.starts_with("//"))));
+        let has_cfg = CFG.iter().any(|it| text.contains(it));
+        Some((func.def, Text { hash, has_cfg }))
+    });
+    texts.collect()
 }
 
 fn names(world: &World) -> Names<'_> {
@@ -331,24 +405,31 @@ fn names(world: &World) -> Names<'_> {
     let mut names = Names {
         world,
         nested: nested.collect(),
-        adts: adts()
-            .map(|it| (it.def, hash(world.name(it.def))))
-            .collect(),
+        adts: FastMap::default(),
+        texts: texts(world),
     };
-    let with_fields = adts().map(|adt| {
-        let mut reader = Reader::new(&names, adt.def);
-        reader.shape((world.name(adt.def), adt.repr, adt.drop));
-        for variant in &adt.variants {
-            reader.shape((variant.name, variant.discr));
-            for field in &variant.fields {
-                reader.shape(field.name);
-                reader.shape_ty(field.ty);
+    let by_hand = (world.impls.iter()).filter(|it| !world.def(it.def).flags.has(DefFlags::DERIVED));
+    let by_hand = by_hand.flat_map(|it| crate::calls::tys_in(&it.trait_args));
+    let by_hand = by_hand.filter_map(|it| Some(world.as_adt(world.peel_refs(it))?.0));
+    let by_hand = FastSet::from_iter(by_hand);
+    // A field's type is a copy once an earlier round has found it to be one.
+    for _ in 0..TYPE_DEPTH {
+        let with_fields = adts().filter(|it| !by_hand.contains(&it.def)).map(|adt| {
+            let mut reader = Reader::new(&names, adt.def);
+            reader.shape((world.name(adt.def), world.def(adt.def).kind));
+            reader.shape((adt.repr, adt.size, adt.drop));
+            for variant in &adt.variants {
+                reader.shape((variant.name, variant.discr));
+                for field in &variant.fields {
+                    reader.shape(field.name);
+                    reader.shape_ty(field.ty);
+                }
             }
-        }
-        let Outline { shape, values, .. } = reader.out;
-        (adt.def, hash((shape, values)))
-    });
-    names.adts = with_fields.collect();
+            let Outline { shape, values, .. } = reader.out;
+            (adt.def, hash((shape, values)))
+        });
+        names.adts = with_fields.collect();
+    }
     names
 }
 
@@ -359,6 +440,9 @@ pub fn outlines(world: &World) -> (BTreeMap<Def, Outline>, FastSet<(Sym, Sym)>) 
         let (root, number) = *names.nested.get(&func.def).unwrap_or(&(func.def, 0));
         let mut reader = Reader::new(&names, root);
         reader.bounds();
+        if func.def == root {
+            reader.left_out();
+        }
         reader.body(body);
         (root, number, reader.out, reader.crates)
     });

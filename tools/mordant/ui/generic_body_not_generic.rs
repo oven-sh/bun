@@ -243,3 +243,72 @@ fn asks(log: &mut Log) {
     let _ = framed_late(log, 3, &|log: &mut Log| log.0.push(3));
     let _ = framed_late(log, 4, &|log: &mut Log| log.0.push(4));
 }
+
+macro_rules! puts {
+    ($sink:expr, $id:expr) => {
+        puts!($sink, $id; 1 2 3 4 5 6 7 8 9 10 11 12)
+    };
+    ($sink:expr, $id:expr; $($n:literal)*) => {
+        $($sink.put($id.rotate_left($n).wrapping_mul($n) ^ $n);)*
+    };
+}
+
+macro_rules! sinks {
+    ($($name:ident)*) => {$(
+        impl $name for u16 { fn put(&mut self, word: u32) { *self ^= word as u16; } }
+        impl $name for u32 { fn put(&mut self, word: u32) { *self ^= word; } }
+        impl $name for u64 { fn put(&mut self, word: u32) { *self += u64::from(word); } }
+    )*};
+}
+
+trait Put { fn put(&mut self, word: u32); }
+trait PutSized { fn put(&mut self, word: u32) where Self: Sized; }
+trait PutClone: Clone { fn put(&mut self, word: u32); }
+sinks!(Put PutSized PutClone);
+
+trait Id { const ID: u32; }
+impl<T> Id for T { const ID: u32 = size_of::<T>() as u32; }
+
+fn width<S>(_: &S) -> u32 { size_of::<S>() as u32 }
+fn flush<S: Put>(sink: &mut S) { sink.put(0); }
+
+// Fine: `dyn` cannot stand in.
+fn put_sized<S: PutSized>(sink: &mut S, id: u32) { puts!(sink, id); }
+fn put_clone<S: PutClone>(sink: &mut S, id: u32) { puts!(sink, id); }
+fn put_id<S: Put + Id>(sink: &mut S, id: u32) { if id.ne(&S::ID) { puts!(sink, id); } }
+fn put_inline<A, S: Put>(_: A, sink: &mut S, id: u32) { let id = id + const { size_of::<S>() as u32 }; puts!(sink, id); }
+fn put_width<S: Put>(sink: &mut S, id: u32) { let id = id + width(sink); puts!(sink, id); }
+fn put_swap<S: Put>(sink: &mut S, other: &mut S, id: u32) { puts!(sink, id); std::mem::swap(sink, other); }
+
+// Flagged: its callee does nothing else either.
+fn put_flush<S: Put>(sink: &mut S, id: u32) { puts!(sink, id); flush(sink); }
+
+macro_rules! put_all {
+    ($($it:literal)*) => {$(
+        put_sized(&mut $it, 1);
+        put_clone(&mut $it, 1);
+        put_id(&mut $it, 1);
+        put_inline(1, &mut $it, 1);
+        put_width(&mut $it, 1);
+        put_swap(&mut $it, &mut $it, 1);
+        put_flush(&mut $it, 1);
+    )*};
+}
+
+// Fine: the loop reads the parameter through a reference.
+fn runs<T: Id>(src: &[u8]) -> u32 {
+    let (mut acc, mut run) = (17u32, 0u32);
+    for byte in src {
+        let v = u32::from(*byte);
+        acc = acc.wrapping_mul(31).wrapping_add(v);
+        if v.eq(&T::ID) { run += 1; } else { run = 0; }
+        acc ^= run << 3;
+        acc = acc.rotate_left(run & 7) ^ v.wrapping_mul(5);
+    }
+    acc
+}
+
+fn puts() -> u32 {
+    put_all!(0u16 0u32 0u64);
+    runs::<u8>(b"a") + runs::<u16>(b"a") + runs::<u32>(b"a") + runs::<u64>(b"a")
+}

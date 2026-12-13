@@ -223,3 +223,115 @@ pub fn widen(row: &Row, from: u32, to: u32) -> u32 {
 }
 
 fn main() {}
+
+macro_rules! mix {
+    ($x:expr, $n:literal) => {{
+        let a = $x.wrapping_mul(3) ^ $n;
+        let b = a.rotate_left(5) + 1;
+        b / 7 + (a & 3)
+    }};
+}
+
+static TABLE: [u32; 2] = [10, 20];
+
+// Fine: each name in these two modules stands for something else.
+mod left {
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    const HOOK: fn(u32) -> u32 = |x| x + 1;
+    const SLOT: &u32 = &super::TABLE[0];
+    pub struct Id(u32);
+    impl std::fmt::Display for Id {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "a{}", self.0) }
+    }
+    pub struct Inner(u8);
+    pub struct Outer(Inner);
+    #[repr(u8)]
+    pub enum Tag { A, B }
+    fn visit<T: ?Sized>(_: &T) -> u32 { 1 }
+
+    pub fn enter(x: u32) -> u32 { DEPTH.get() + mix!(x, 1) }
+    pub fn hooked(x: u32) -> u32 { HOOK(mix!(x, 2)) }
+    pub fn slot(x: u32) -> u32 { mix!(x, 3) + *SLOT }
+    pub fn show(x: u32) -> String { Id(mix!(x, 4)).to_string() }
+    pub fn outer(x: u32) -> u32 { mix!(x, 5) + size_of::<Outer>() as u32 }
+    pub fn tag(x: u32) -> u32 { mix!(x, 6) + size_of::<Tag>() as u32 }
+    pub fn visited(x: u32, it: &dyn Fn()) -> u32 { mix!(x, 7) + visit(it) }
+}
+
+mod right {
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(9) }; }
+    const HOOK: fn(u32) -> u32 = |x| x * 2;
+    const SLOT: &u32 = &super::TABLE[1];
+    pub struct Id(u32);
+    impl std::fmt::Display for Id {
+        fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { write!(f, "b{}", self.0) }
+    }
+    pub struct Inner(u64);
+    pub struct Outer(Inner);
+    #[repr(u32)]
+    pub enum Tag { A, B }
+    fn visit<T: ?Sized>(_: &T) -> u32 { 2 }
+
+    pub fn enter(x: u32) -> u32 { DEPTH.get() + mix!(x, 1) }
+    pub fn hooked(x: u32) -> u32 { HOOK(mix!(x, 2)) }
+    pub fn slot(x: u32) -> u32 { mix!(x, 3) + *SLOT }
+    pub fn show(x: u32) -> String { Id(mix!(x, 4)).to_string() }
+    pub fn outer(x: u32) -> u32 { mix!(x, 5) + size_of::<Outer>() as u32 }
+    pub fn tag(x: u32) -> u32 { mix!(x, 6) + size_of::<Tag>() as u32 }
+    pub fn visited(x: u32, it: &dyn Fn()) -> u32 { mix!(x, 7) + visit(it) }
+}
+
+struct Guard<const N: u32>(u32);
+impl<const N: u32> Drop for Guard<N> {
+    fn drop(&mut self) { std::hint::black_box(N + self.0); }
+}
+fn total(rows: &[&[u8]]) -> u32 { rows.iter().map(|it| it.len() as u32).sum() }
+const TRACE: bool = false;
+
+// Fine: the two of each pair differ.
+pub fn guard_1(x: u32) -> u32 { let _guard = Guard::<1>(x); mix!(x, 8) }
+pub fn guard_2(x: u32) -> u32 { let _guard = Guard::<2>(x); mix!(x, 8) }
+pub fn abi_1(x: u32, f: fn(u32) -> u32) -> u32 { f(mix!(x, 9)) }
+pub fn abi_2(x: u32, f: extern "C" fn(u32) -> u32) -> u32 { f(mix!(x, 9)) }
+pub fn boxed_1(x: u32, _f: Box<dyn Fn(u8)>) -> u32 { mix!(x, 10) }
+pub fn boxed_2(x: u32, _f: Box<dyn Fn(u16)>) -> u32 { mix!(x, 10) }
+pub fn rows_1(x: u32) -> u32 { mix!(x, 11) + total(&[&[0; 4], &[1; 2]]) }
+pub fn rows_2(x: u32) -> u32 { mix!(x, 11) + total(&[&[0; 16], &[1; 9]]) }
+#[track_caller]
+pub fn line_1(x: u32) -> u32 { mix!(x, 12) + std::panic::Location::caller().line() }
+pub fn line_2(x: u32) -> u32 { mix!(x, 12) + std::panic::Location::caller().line() }
+pub unsafe fn safe_1(x: u32) -> u32 { mix!(x, 13) }
+pub fn safe_2(x: u32) -> u32 { mix!(x, 13) }
+pub fn traced_1(x: u32) -> u32 { if TRACE { return 7; } mix!(x, 14) }
+pub fn traced_2(x: u32) -> u32 { if TRACE { std::process::abort(); } mix!(x, 14) }
+pub fn gated_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 15) }
+pub fn gated_2(x: u32) -> u32 { #[cfg(any())] return 2; mix!(x, 15) }
+pub fn long_1(x: u32) -> u32 { mix!(x, 16) + "a text that is longer than the part of it that the records keep: 1".len() as u32 }
+pub fn long_2(x: u32) -> u32 { mix!(x, 16) + "a text that is longer than the part of it that the records keep: 2".len() as u32 }
+
+// Fine: a foreign caller needs both.
+#[unsafe(no_mangle)]
+pub fn hook_1(x: u32) -> u32 { mix!(x, 17) }
+#[unsafe(no_mangle)]
+pub fn hook_2(x: u32) -> u32 { mix!(x, 17) }
+
+// Flagged: the second of each pair.
+pub fn same_text_1(x: u32) -> u32 { mix!(x, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+pub fn same_text_2(y: u32) -> u32 { mix!(y, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+pub fn same_dyn_1(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+pub fn same_dyn_2(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+pub fn same_cfg_2(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+
+mod outer_1 {
+    pub struct Inner(pub u8);
+    pub struct Wrap(pub Inner);
+    pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+}
+
+mod outer_2 {
+    pub struct Inner(pub u8);
+    pub struct Wrap(pub Inner);
+    // Flagged: both types are copies.
+    pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+}

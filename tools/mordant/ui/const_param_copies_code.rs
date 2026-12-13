@@ -151,3 +151,58 @@ fn checked<const RESET: bool>(mut acc: u32) -> u32 {
     check!(acc; 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26);
     acc
 }
+
+// Fine: the value picks an impl.
+trait Mode<const S: bool> { type Out; fn go(&self, v: u32) -> Self::Out; }
+impl Mode<true> for u8 { type Out = u64; fn go(&self, v: u32) -> u64 { v.into() } }
+impl Mode<false> for u8 { type Out = String; fn go(&self, v: u32) -> String { v.to_string() } }
+
+#[allow(generic_body_not_generic)]
+fn go<const S: bool>(mut acc: u32, word: u32) -> <u8 as Mode<S>>::Out where u8: Mode<S> {
+    if S {
+        acc = 1;
+    }
+    work!(acc, word);
+    work!(acc, word);
+    1u8.go(acc)
+}
+
+// Fine: the same, for a reference.
+struct Gate<const OPEN: bool>(u32);
+trait Titled { fn title(&self) -> u32; }
+impl Titled for &Gate<true> { fn title(&self) -> u32 { 1 } }
+impl Titled for &Gate<false> { fn title(&self) -> u32 { 2 } }
+
+impl<const OPEN: bool> Gate<OPEN> {
+    fn send(&mut self, word: u32) {
+        if OPEN {
+            self.0 = 1;
+        }
+        work!(self.0, word);
+        work!(self.0, word);
+    }
+}
+
+// Fine: a number, though nothing reads it as one.
+struct Buf<const N: usize>([u32; N]);
+
+impl<const N: usize> Buf<N> {
+    const BYTES: usize = size_of::<Self>();
+
+    #[allow(generic_body_not_generic)]
+    fn fill(&self, mut acc: u32, word: u32) -> u32 {
+        acc += Self::BYTES as u32;
+        work!(acc, word);
+        work!(acc, word);
+        acc
+    }
+}
+
+fn more() {
+    go::<true>(0, 1);
+    go::<false>(0, 1);
+    Gate::<true>(0).send(1);
+    Gate::<false>(0).send(1);
+    Buf([0; 1]).fill(0, 1);
+    Buf([0; 2]).fill(0, 1);
+}

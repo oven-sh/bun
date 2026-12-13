@@ -90,5 +90,57 @@ LL |     fn grow(&self, from: u32, to: u32) -> u32 {
    |        ^^^^
    = help: delete this function and call the other one
 
-warning: 7 warnings emitted
+warning: `reimplemented_helper::same_text_2` has the same signature and the same body as `reimplemented_helper::same_text_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:320:8
+   |
+LL | pub fn same_text_2(y: u32) -> u32 { mix!(y, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+   |        ^^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:319:8
+   |
+LL | pub fn same_text_1(x: u32) -> u32 { mix!(x, 18) + "a text that is longer than the part of it that the records keep: 3".len() as u32 }
+   |        ^^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::same_dyn_2` has the same signature and the same body as `reimplemented_helper::same_dyn_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:322:8
+   |
+LL | pub fn same_dyn_2(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+   |        ^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:321:8
+   |
+LL | pub fn same_dyn_1(x: u32, f: &dyn Fn(u32) -> u32) -> u32 { f(mix!(x, 19)) }
+   |        ^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::same_cfg_2` has the same signature and the same body as `reimplemented_helper::same_cfg_1`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:324:8
+   |
+LL | pub fn same_cfg_2(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+   |        ^^^^^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:323:8
+   |
+LL | pub fn same_cfg_1(x: u32) -> u32 { #[cfg(any())] return 1; mix!(x, 20) }
+   |        ^^^^^^^^^^
+   = help: delete this function and call the other one
+
+warning: `reimplemented_helper::outer_2::unwrap` has the same signature and the same body as `reimplemented_helper::outer_1::unwrap`, apart from names. A fix to one will miss the other
+  --> $DIR/reimplemented_helper.rs:336:12
+   |
+LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+   |            ^^^^^^
+   |
+note: the other copy
+  --> $DIR/reimplemented_helper.rs:329:12
+   |
+LL |     pub fn unwrap(x: u32, it: Wrap) -> u32 { mix!(x, 21) + u32::from(it.0.0) }
+   |            ^^^^^^
+   = help: delete this function and call the other one
+
+warning: 11 warnings emitted
 

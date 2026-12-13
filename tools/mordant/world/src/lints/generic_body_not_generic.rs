@@ -2,6 +2,7 @@ use crate::calls::{Edge, Instance, is_fn_trait};
 use crate::copies::{Copies, Size, in_loops, params, size};
 use crate::ir::*;
 use crate::{FastMap, FastSet, Finding, Lint, Location, Pass, Patterns, World};
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 /// A generic function whose instances repeat much code that is the same in all of them. The cost
@@ -60,8 +61,11 @@ fn names_param(world: &World, ty: Ty, name: Sym) -> bool {
         TyKind::FnPtr(inputs, output) => {
             (inputs.iter().chain([output])).any(|&it| names_param(world, it, name))
         }
-        // Its arguments are not recorded.
-        TyKind::Dyn(_) => world.flags(it).has(TyFlags::GENERIC),
+        // Its arguments are not recorded, and all `dyn` types of a trait share their flags.
+        TyKind::Dyn(of) => {
+            of.is_some_and(|it| params(world, it).len() > 1)
+                || world.flags(it).has(TyFlags::GENERIC)
+        }
         kind => *kind == TyKind::Param(name),
     })
 }
@@ -75,18 +79,28 @@ fn is_dispatchable(world: &World, method: Def, of_trait: Def) -> bool {
         matches!(receiver, Some(TyKind::Ref(..)))
             && !rest.any(|&ty| this.is_some_and(|&this| names_param(world, ty, this)))
     };
-    params(world, method).len() == params(world, of_trait).len()
+    !(world.def(method).flags | world.def(of_trait).flags).has(DefFlags::NO_DYN)
+        && params(world, method).len() == params(world, of_trait).len()
         && world.func(method).is_none_or(is_plain)
 }
 
 fn is_erasable(world: &World, func: &Func, body: &Body, name: Sym) -> bool {
     func.inputs.iter().any(|&it| is_param(world, it, name))
         && !names_param(world, func.output, name)
-        && suits_dyn(world, func.def, body, name)
+        && suits_dyn(world, func.def, body, name, &Asked::default())
 }
 
-/// Whether `dyn` can do all that the body of `def` and its closures do with the parameter.
-fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym) -> bool {
+type Asked = RefCell<FastSet<(Def, Sym)>>;
+
+/// Whether `dyn` can do all that the body of `def`, its closures and its callees do with the
+/// parameter.
+fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym, asked: &Asked) -> bool {
+    if !asked.borrow_mut().insert((def, name)) {
+        return true;
+    }
+    if asked.borrow().len() > MAX_HANDED_ON {
+        return false;
+    }
     let bounds = world.generics(def).map_or(&[][..], |it| &it.bounds);
     let is_bounded =
         |args: &[Arg]| crate::first_ty(args).is_some_and(|it| is_param(world, it, name));
@@ -96,7 +110,7 @@ fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym) -> bool {
         TyKind::Param(it) if it == name => is_callable,
         TyKind::Closure(it, ..) => (world.func(it).filter(|it| it.parent == Some(def)))
             .and_then(|it| world.body(it.def))
-            .is_none_or(|body| suits_dyn(world, it, &body, name)),
+            .is_none_or(|body| suits_dyn(world, it, &body, name, asked)),
         TyKind::Ref(_, to) if matches!(*world.ty(to), TyKind::Closure(it, ..) if it == def) => true,
         _ => is_param(world, ty, name) || !names_param(world, ty, name),
     };
@@ -114,11 +128,29 @@ fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym) -> bool {
         let is_value = |it| names_param(world, world.operand_ty(body, it), name);
         match parent.filter(|&it| world.def(it).kind == DefKind::Trait && is_bounded(args)) {
             Some(it) => is_fn_trait(world.path(it)) || is_dispatchable(world, *def, it),
-            None => !args.iter().any(is_named) || given.iter().any(is_value),
+            None if !args.iter().any(is_named) => true,
+            None => {
+                let is_it = |ty| *world.ty(ty) == TyKind::Param(name);
+                // A reference to a `dyn` closure is a closure that any callee can take.
+                let is_moved = given.iter().any(|it| is_it(world.operand_ty(body, it)));
+                let is_handed_well = |(at, arg): (usize, &Arg)| match *arg {
+                    Arg::Ty(ty) if is_it(ty) && !is_moved => {
+                        match world.body(*def).zip(params(world, *def).get(at)) {
+                            Some((inner, &it)) => suits_dyn(world, *def, &inner, it, asked),
+                            None => is_callable,
+                        }
+                    }
+                    Arg::Ty(ty) => is_held_well(ty),
+                    _ => true,
+                };
+                given.iter().any(is_value) && args.iter().enumerate().all(is_handed_well)
+            }
         }
     };
-    let reads_it = |it: &Const| it.item.is_some() && is_bounded(&it.args);
-    body.locals.iter().all(|it| is_held_well(it.ty))
+    let is_named = |it: &Arg| matches!(*it, Arg::Ty(ty) if names_param(world, ty, name));
+    let reads_it = |it: &Const| it.item.is_some() && it.args.iter().any(is_named);
+    let tys = BTreeSet::from_iter(body.locals.iter().map(|it| it.ty));
+    tys.into_iter().all(&is_held_well)
         && body.blocks.iter().all(is_used_well)
         && !(body.operands().into_iter().filter_map(Operand::constant)).any(reads_it)
 }
@@ -169,9 +201,13 @@ fn names_no_param(world: &World, body: &Body, data: &BlockData) -> bool {
         })
     };
     let operand = |it: &&Operand| match it {
-        Operand::Const(it) => {
-            is_plain(it.ty) && args(&it.args) && !matches!(it.value, Value::Param(_))
-        }
+        Operand::Const(it) => match it.value {
+            Value::Param(_) => false,
+            Value::Promoted(at) => body.promoted.get(at as usize).is_some_and(|inner| {
+                (inner.blocks.iter()).all(|it| names_no_param(world, inner, it))
+            }),
+            _ => is_plain(it.ty) && args(&it.args),
+        },
         Operand::Copy(it) | Operand::Move(it) => place(it),
     };
     let stmt = |it: &Stmt| match &it.kind {
@@ -229,7 +265,11 @@ fn largest_part(
         let before = &before[block as usize];
         !in_loop[block as usize] && (before.len() != 1 || !is_plain[before[0] as usize])
     };
+    let mut found = FastSet::<Block>::default();
     let parts = plain.filter(starts).filter_map(|(start, data)| {
+        if found.contains(&start) {
+            return None;
+        }
         let (mut inside, mut queue) = (FastSet::from_iter([start]), vec![start]);
         while let Some(block) = queue.pop() {
             let next = after(block).into_iter().filter(|&it| is_plain[it as usize]);
@@ -251,7 +291,9 @@ fn largest_part(
             .map(|&it| size(world, debug_only, body.block(it)))
             .sum();
         let at = data.stmts.first().map_or(data.span, |it| it.span);
-        (exits.len() <= 2 && total >= MIN_BODY).then_some((inside, total, at))
+        (exits.len() <= 2 && total >= MIN_BODY).then_some(())?;
+        found.extend(&inside);
+        Some((inside, total, at))
     });
     parts.max_by_key(|it| it.1)
 }

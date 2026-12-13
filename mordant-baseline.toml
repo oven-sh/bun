@@ -163,7 +163,6 @@
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
 "duplicate_body:src/runtime/api/bun/h2_frame_parser.rs" = 1
 "duplicate_body:src/runtime/node/node_fs.rs" = 1
-"duplicate_body:src/runtime/node/types.rs" = 1
 "duplicate_body:src/runtime/socket/tls_socket_functions.rs" = 1
 "duplicate_body:src/runtime/socket/uws_jsc.rs" = 1
 "duplicate_body:src/runtime/test_runner/expect/addEqualityTesters.rs" = 1

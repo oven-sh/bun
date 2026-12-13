@@ -31,6 +31,7 @@ struct Seen {
     reads: Vec<(Slot, Span)>,
     reads_in_loops: Vec<(Slot, Span)>,
     numbers: Vec<Slot>,
+    flags: Vec<Slot>,
 }
 
 struct Scan<'a> {
@@ -72,6 +73,8 @@ impl Scan<'_> {
             self.seen.reads.push(((self.item, name), span));
             if !matches!(self.world.ty(constant.ty), TyKind::Bool | TyKind::Adt(..)) {
                 self.seen.numbers.push((self.item, name));
+            } else {
+                self.seen.flags.push((self.item, name));
             }
         } else if let Some(item) = constant.item {
             self.pass(item, &constant.args);
@@ -150,6 +153,8 @@ struct Spread {
     reads: FastSet<Span>,
     reads_in_loops: FastSet<Span>,
     is_needed: bool,
+    /// Some place reads it as a `bool` or an enum.
+    is_flag: bool,
 }
 
 /// The type whose method it is, if the parameter is that type's, or else the outermost function.
@@ -169,7 +174,15 @@ fn owner<'a>(world: &'a World, mut func: &'a Func, name: Sym) -> Slot {
 fn split_by_impls(world: &World) -> Vec<Slot> {
     let mut split = Vec::new();
     for imp in &world.impls {
-        if let Some((adt, args)) = world.as_adt(imp.self_ty) {
+        if (imp.trait_args.iter()).any(|it| matches!(it, Arg::Const(_))) {
+            let parent = |it: Def| world.generics(it).and_then(|it| it.parent);
+            for item in world.defs().filter(|&it| parent(it) == Some(imp.of_trait)) {
+                let given = imp.trait_args.iter().zip(params(world, item));
+                let given = given.filter(|it| matches!(it.0, Arg::Const(_)));
+                split.extend(given.map(|it| (item, *it.1)));
+            }
+        }
+        if let Some((adt, args)) = world.as_adt(world.peel_refs(imp.self_ty)) {
             let given = args.iter().zip(params(world, adt));
             let given = given.filter(|it| matches!(it.0, Arg::Const(_)));
             split.extend(given.map(|it| (adt, *it.1)));
@@ -217,6 +230,9 @@ impl Pass for ConstParamCopiesCode<'_> {
         for slot in numbers.chain(split_by_impls(world)) {
             spreads.entry(sets.find(slot)).or_default().is_needed = true;
         }
+        for &slot in seen.iter().flat_map(|it| &it.flags) {
+            spreads.entry(sets.find(slot)).or_default().is_flag = true;
+        }
         let copies = Copies::new(world, self.debug_only);
         let folded: FastSet<Def> =
             (seen.iter().flat_map(|it| &it.numbers).map(|it| it.0)).collect();
@@ -241,6 +257,7 @@ impl Pass for ConstParamCopiesCode<'_> {
         }
         let is_costly = |it: &&Spread| {
             !it.is_needed
+                && it.is_flag
                 && it.repeated >= self.min.max(MIN_FOR_EACH_READ * it.reads.len() as Size)
                 && 2 * it.reads_in_loops.len() <= it.reads.len()
         };

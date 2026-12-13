@@ -32,8 +32,8 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::uuid::UUID;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsError, JsResult,
-    Node, PendingAbortSignal, StringJsc as _, VirtualMachine,
+    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
+    PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -500,7 +500,7 @@ pub(crate) struct ServePlugins {
 enum ServePluginsState {
     Unqueued(Box<[Box<[u8]>]>),
     Pending {
-        /// `None` while `load_and_resolve_plugins_for_serve` runs and after it threw.
+        /// `None` until `load_and_resolve_plugins_for_serve` has returned.
         plugin: Option<JSBundler::OwnedPlugin>,
         /// Promise may be empty if the plugin load finishes synchronously.
         promise: jsc::JSPromiseStrong,
@@ -567,7 +567,7 @@ impl ServePlugins {
         global: &JSGlobalObject,
         cb: ServePluginsCallback<'_>,
         server: super::AnyServer,
-    ) -> JsResult<GetOrStartLoadResult<'a>> {
+    ) -> GetOrStartLoadResult<'a> {
         let this: &Self = self;
         // Keeps `this` alive across re-entrant JS in `load_and_resolve_plugins`.
         let this_ref = self.clone();
@@ -587,23 +587,30 @@ impl ServePlugins {
                             this.dev_server.set(Some(server));
                         }
                     }
-                    return Ok(GetOrStartLoadResult::Pending);
+                    return GetOrStartLoadResult::Pending;
                 }
                 ServePluginsState::Settled => {
-                    return Ok(match this.loaded.get() {
+                    return match this.loaded.get() {
                         Some(plugins) => GetOrStartLoadResult::Ready(Some(plugins)),
                         None => GetOrStartLoadResult::Err,
-                    });
+                    };
                 }
             }
             // could jump to any branch if synchronously resolved
-            this_ref.load_and_resolve_plugins(global)?;
+            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+                this.handle_on_reject(global, global.take_exception(err));
+            }
         }
     }
 
+    /// After an `Err` the state is `Pending`.
     fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
-        let state = self.state.borrow();
-        let ServePluginsState::Unqueued(plugin_list) = &*state else {
+        let unqueued = self.state.replace(ServePluginsState::Pending {
+            promise: jsc::JSPromiseStrong::init(global),
+            plugin: None,
+            html_bundle_routes: Vec::new(),
+        });
+        let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
             unreachable!()
         };
         let bunfig_path: &[u8] = &global.bun_vm().transpiler.get().options.bunfig_path;
@@ -621,7 +628,6 @@ impl ServePlugins {
         }
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
-        drop(state);
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
         if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
             let mut iter = config_plugins.array_iterator(global)?;
@@ -630,12 +636,6 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
-
-        self.state.replace(ServePluginsState::Pending {
-            promise: jsc::JSPromiseStrong::init(global),
-            plugin: None,
-            html_bundle_routes: Vec::new(),
-        });
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
@@ -1091,13 +1091,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if let Some(p) = self.plugins.get() {
             let global = self.global();
             let server = self.as_any_server();
-            return match p.get_or_start_load(&global, callback, server) {
-                Ok(r) => r,
-                Err(JsError::Thrown | JsError::Terminated) => {
-                    panic!("unhandled exception from ServePlugins.getStartOrLoad")
-                }
-                Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-            };
+            return p.get_or_start_load(&global, callback, server);
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)

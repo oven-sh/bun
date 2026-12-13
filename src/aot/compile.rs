@@ -210,6 +210,7 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub keeps_library_code_without_names: bool,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
+    pub holds_it_for_loads_by_unknown_names_alone: bool,
     pub finish_asset_reads: &'b dyn Fn(),
     pub known_library_regions: &'b dyn Fn() -> Option<KnownRegions>,
 }
@@ -538,18 +539,31 @@ impl<'a> Build<'a> {
 
     fn run_front_end(&mut self) -> Result<FrontEndOutput, Stage> {
         let mut steps_behind_link = None;
-        let output = self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, loaded| {
-            build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
-            let bound = build.bind_modules(&loaded)?;
-            build.stop_if_errors(Stage::BindModules)?;
-            let units = build.check_and_lower(&loaded, &bound);
-            (loaded.finish_asset_reads)();
-            build.diagnostics.add_load_messages(loaded.messages);
-            build.stop_if_errors(Stage::Lower)?;
-            let output = build.link(loaded, bound, units);
-            steps_behind_link = Some(crate::statistics::StepClock::new(Stage::LinkAndEmit));
-            output
-        });
+        let output =
+            self.load_in_new_sessions(AssetReads::FinishedLater, &mut |build, mut loaded| {
+                let bound = build.bind_modules(&loaded)?;
+                if loaded.holds_it_for_loads_by_unknown_names_alone
+                    && bound
+                        .projects
+                        .application
+                        .left_out
+                        .holds_every_load_by_unknown_name
+                    && !build.options.load.runs_tests()
+                    && !build.options.aot.runs_in_place
+                {
+                    loaded.keeps_library_code_without_names = false;
+                    loaded.holds_it_for_uses_of_files_alone = true;
+                }
+                build.keeps_library_code_without_names = loaded.keeps_library_code_without_names;
+                build.stop_if_errors(Stage::BindModules)?;
+                let units = build.check_and_lower(&loaded, &bound);
+                (loaded.finish_asset_reads)();
+                build.diagnostics.add_load_messages(loaded.messages);
+                build.stop_if_errors(Stage::Lower)?;
+                let output = build.link(loaded, bound, units);
+                steps_behind_link = Some(crate::statistics::StepClock::new(Stage::LinkAndEmit));
+                output
+            });
         drop_thread_caches(self.caches);
         if let Some(steps) = &mut steps_behind_link {
             steps.end("what the load drops behind the link");

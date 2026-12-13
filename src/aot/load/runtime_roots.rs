@@ -31,6 +31,7 @@ pub(crate) struct RuntimeRoots {
     pub asks: RuntimeUses,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
+    pub holds_it_for_loads_by_unknown_names_alone: bool,
     pub keeps_code_without_names: bool,
 }
 
@@ -102,6 +103,8 @@ struct RootsOfFiles {
     asks_module_of_host: bool,
     lets_in_what_nobody_names: bool,
     lets_it_in_beside_uses_of_files: bool,
+    may_go_to_loader_of_host: bool,
+    known_name_may_go_to_loader_of_host: bool,
 }
 
 impl RootsOfFiles {
@@ -124,7 +127,9 @@ impl RootsOfFiles {
             self.named.extend(named);
             let uses = source.builtins.uses();
             self.lets_in_what_nobody_names |= uses.lets_in_what_nobody_names;
-            self.lets_it_in_beside_uses_of_files |= source.contents.names.may_go_to_loader_of_host;
+            let names = &source.contents.names;
+            self.may_go_to_loader_of_host |= names.may_go_to_loader_of_host;
+            self.known_name_may_go_to_loader_of_host |= names.known_name_may_go_to_loader_of_host;
             self.asks_module_of_host |= uses.has_module_of_host();
             self.asks_of_texts.add(&uses.asks);
         }
@@ -168,6 +173,7 @@ pub(crate) fn collect_runtime_roots(
     let mut named: Vec<RuntimeModule> = Vec::new();
     let mut lets_in_what_nobody_names = further.has_file_that_asks_for_it;
     let mut lets_it_in_beside_uses_of_files = used_at_start.lets_in_what_nobody_names;
+    let (mut may_go_to_loader_of_host, mut known_name_may_go_to_loader_of_host) = (false, false);
     let mut asks_of_texts = used_at_start.asks;
     const FILES_IN_CHUNK: usize = 256;
     let chunks: Vec<&[FileId]> = application
@@ -190,8 +196,13 @@ pub(crate) fn collect_runtime_roots(
         asks_module_of_host |= roots.asks_module_of_host;
         lets_in_what_nobody_names |= roots.lets_in_what_nobody_names;
         lets_it_in_beside_uses_of_files |= roots.lets_it_in_beside_uses_of_files;
+        may_go_to_loader_of_host |= roots.may_go_to_loader_of_host;
+        known_name_may_go_to_loader_of_host |= roots.known_name_may_go_to_loader_of_host;
     }
     asks_of_texts.roads_to_namespaces |= find_roads_by_module_objects(application);
+    let lets_it_in_beside_loads_by_unknown_names =
+        lets_it_in_beside_uses_of_files || known_name_may_go_to_loader_of_host;
+    lets_it_in_beside_uses_of_files |= may_go_to_loader_of_host;
     lets_in_what_nobody_names |= lets_it_in_beside_uses_of_files;
     named.extend(find_library_modules_that_unknown_names_may_stand_for(
         application,
@@ -221,6 +232,14 @@ pub(crate) fn collect_runtime_roots(
     functions.extend(&answered.functions);
     host_loaded.extend(&answered.modules);
     asks_module_of_host |= answered.has_module_of_host();
+    let is_held_otherwise = further.serves_unseen_code
+        || imports_uncompiled_code
+        || asks_module_of_host
+        || contents.worker_constructor.is_named()
+        || lets_it_in_beside_loads_by_unknown_names;
+    let holds_it_for_loads_by_unknown_names_alone = !is_held_otherwise
+        && (contents.loads_by_unknown_name || contents.loads_by_unknown_path)
+        && !RuntimeUses::of_asks(&asks_of_texts, platform).has_module_of_host();
     let keeps_code_without_names = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
@@ -284,6 +303,7 @@ pub(crate) fn collect_runtime_roots(
         holds_it_for_uses_of_files_alone: holds_what_unseen_code_finds
             && !keeps_code_without_names
             && !lets_it_in_beside_uses_of_files,
+        holds_it_for_loads_by_unknown_names_alone,
         asks,
         keeps_code_without_names,
     }
@@ -632,6 +652,23 @@ mod tests {
             "export const load = (name: string) => process.getBuiltinModule(name);"
         ));
         assert!(keeps("export const worker = new Worker('./main.ts');"));
+    }
+
+    #[test]
+    fn load_by_unknown_name_is_one_reason_of_several_to_hold_what_unseen_code_finds() {
+        let runtime = runtime_modules();
+        let alone = |source: &str| {
+            collect_roots_of(source, &runtime).holds_it_for_loads_by_unknown_names_alone
+        };
+        let load = "export const load = (at: string) => require(at);";
+        assert!(alone(load));
+        assert!(!alone("export {};"));
+        for other in [
+            "export const worker = new Worker('./main.ts');",
+            "process.openStdin();",
+        ] {
+            assert!(!alone(&format!("{load}\n{other}")), "{other}");
+        }
     }
 
     #[test]

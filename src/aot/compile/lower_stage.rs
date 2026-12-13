@@ -549,6 +549,7 @@ impl Build<'_> {
                 platform: self.platform,
                 replaced: &loaded.contents.replaced_builtins,
                 runs_tests: self.options.load.runs_tests(),
+                may_let_in_nothing: loaded.holds_it_for_loads_by_unknown_names_alone,
             }),
             false => None,
         };

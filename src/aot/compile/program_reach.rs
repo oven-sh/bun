@@ -37,6 +37,7 @@ use crate::ir::{InParallel, drop_each, for_each_mut};
 use crate::known_helpers::{self, Helper, KnownHelpers, resolve_callee};
 use crate::link::{Beside, run_steps_beside};
 use crate::load::Sources;
+use crate::load::contents::load_names::resolve_loads_through_imported_loaders;
 use crate::load::loaders::{HostLoaderKind, host_loader_kind};
 use crate::load::react_compiler::POSITION;
 use crate::load::sources::{ParsedSource, SourceKind, may_evaluate_text, parsed_source};
@@ -4825,10 +4826,17 @@ pub(crate) fn find_left_out_code_seeding_last(
             && parsed_source(input.files, *file)
                 .is_some_and(|source| source.builtins.mentions_evaluator())
     };
+    let loads_without_site = |file: &FileId| {
+        left_out.files.binary_search(file).is_err()
+            && (resolve_loads_through_imported_loaders(input.files, *file)
+                || parsed_source(input.files, *file)
+                    .is_some_and(|source| source.contents.names.loads_by_unknown_name_without_site))
+    };
     left_out.holds_every_load_by_unknown_name = !loads.is_any_reached
         && !loads_isolated_code
         && !input.files.compiled_files().iter().any(loads_outside_units)
-        && !input.files.compiled_files().iter().any(evaluates_text);
+        && !input.files.compiled_files().iter().any(evaluates_text)
+        && !input.files.compiled_files().iter().any(loads_without_site);
     left_out.files_alive_through_last_seeds_alone = (not_alive_in_front.into_iter())
         .filter(|file| left_out.files.binary_search(file).is_err())
         .collect();

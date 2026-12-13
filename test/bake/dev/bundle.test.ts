@@ -877,6 +877,43 @@ const separateSSRGraph = { ...minimalFramework.serverComponents!, separateSSRGra
     },
   });
 }
+// The server graphs resolve with the conditions of the process that bundles them.
+// "react-server" still comes from the framework alone: the SSR graph does not have it.
+devTest("server graphs resolve imports with the conditions of the process", {
+  framework: { ...minimalFramework, serverComponents: separateSSRGraph },
+  env: { BUN_OPTIONS: "--conditions=custom --conditions=react-server" },
+  files: {
+    "package.json": JSON.stringify({
+      imports: {
+        "#user": { "custom": "./user-custom.ts", "default": "./user-default.ts" },
+        "#framework": { "react-server": "./framework-rsc.ts", "default": "./framework-ssr.ts" },
+      },
+    }),
+    "user-custom.ts": `export const user = "custom";`,
+    "user-default.ts": `export const user = "default";`,
+    "framework-rsc.ts": `export const framework = "rsc";`,
+    "framework-ssr.ts": `export const framework = "ssr";`,
+    "graph.ts": `
+      import { user } from "#user";
+      import { framework } from "#framework";
+      export const graph = { user, framework };
+    `,
+    "ssr.ts": `export { graph } from "./graph";`,
+    "routes/index.ts": `
+      import { graph as server } from "../graph";
+      import { graph as ssr } from "../ssr" with { bunBakeGraph: "ssr" };
+      export default function () {
+        return Response.json({ server, ssr });
+      }
+    `,
+  },
+  async test(dev) {
+    expect(await dev.fetch("/").json()).toEqual({
+      server: { user: "custom", framework: "rsc" },
+      ssr: { user: "custom", framework: "ssr" },
+    });
+  },
+});
 // Every copy of a "use client" file is compiled with the file's own tsconfig.json.
 {
   const files = {

@@ -513,6 +513,48 @@ export default function () {
     expect(exitCode).toBe(0);
   });
 
+  test("resolves package exports with --conditions in the server and the client graph", async () => {
+    using dir = tempDir("bake-production-conditions", {
+      "node_modules/pkg/package.json": JSON.stringify({
+        name: "pkg",
+        exports: { ".": { custom: "./custom.js", browser: "./browser.js", default: "./default.js" } },
+      }),
+      "node_modules/pkg/custom.js": `export default "pkg=custom";`,
+      "node_modules/pkg/browser.js": `export default "pkg=browser";`,
+      "node_modules/pkg/default.js": `export default "pkg=default";`,
+      "client.ts": `import pkg from "pkg";\nconsole.log("client", pkg);`,
+      "server.ts": `
+        export function render(req, meta) {
+          return new Response(String(meta.pageModule.default()));
+        }
+        export async function prerender(meta) {
+          const scripts = meta.modules.map(m => '<script type="module" src="' + m + '"></script>').join("");
+          return { files: { "index.html": "<body>server " + meta.pageModule.default() + scripts + "</body>" } };
+        }
+      `,
+      "routes/index.ts": `import pkg from "pkg";\nexport default () => pkg;`,
+      "app.ts": `
+        const fsr = { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts", clientEntryPoint: "./client.ts" };
+        export default { app: { framework: { fileSystemRouterTypes: [fsr] } } };
+      `,
+    });
+
+    const { exitCode, stderr } = await Bun.$`${bunExe()} build --app ./app.ts --conditions=custom`
+      .cwd(String(dir))
+      .env(bunEnv)
+      .throws(false);
+    const html = await Bun.file(path.join(String(dir), "dist", "index.html"))
+      .text()
+      .catch(() => stderr.toString());
+    const script = html.match(/<script type="module" src="\/([^"]*_bun[^"]*\.js)"><\/script>/);
+    const client = script ? await Bun.file(path.join(String(dir), "dist", script[1])).text() : "";
+    expect({ server: html.match(/server (pkg=\w+)/)?.[1], client: client.match(/pkg=\w+/)?.[0] }).toEqual({
+      server: "pkg=custom",
+      client: "pkg=custom",
+    });
+    expect(exitCode).toBe(0);
+  });
+
   test("fails the build for a route file with an invalid name", async () => {
     using dir = tempDir("bake-production-invalid-route", {
       "app.ts": `export default { app: { framework: ${JSON.stringify(minimalFramework)} } };`,

@@ -1019,7 +1019,8 @@ fn hot_reload_key(config: &SocketConfig) -> Option<Box<[u8]>> {
     if is_net_server || config.reuse_port || config.fd.is_some() || config.port == Some(0) {
         return None;
     }
-    let mut key = b"[listen]-".to_vec();
+    // UTF-8 has no 0xFF, so this is never the `id` of a `Bun.serve()`.
+    let mut key = b"\xff[listen]-".to_vec();
     key.extend_from_slice(config.hostname_or_unix.slice());
     if let Some(port) = config.port {
         key.extend_from_slice(format!(":{port}").as_bytes());

@@ -15,7 +15,7 @@
 // Requires BUILDKITE_TOKEN (or BUILDKITE_API_TOKEN) and `bk` + `gh` CLIs.
 
 import { $, spawn } from "bun";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { isPhaseGroupHeader } from "./ci-log-phase.mjs";
@@ -182,8 +182,6 @@ if (import.meta.main) {
   const CACHE = join(tmpdir(), `bun-ci-logs-${BUILD}`);
   mkdirSync(CACHE, { recursive: true });
 
-  type Job = { id: string; name: string; raw_log_url: string; retried?: boolean };
-
   console.error(
     `build #${BUILD}: ${jobs.length} test-bun jobs across ${new Set(jobs.map(j => j.name)).size} platforms` +
       (neverStarted ? ` (${neverStarted} never started)` : ""),
@@ -197,13 +195,14 @@ if (import.meta.main) {
 
   // Do NOT use `bk job log` — it hangs indefinitely on some Windows/alpine jobs.
   // Fetching raw_log_url directly with the token works for all of them.
-  async function fetchLog(job: Job): Promise<string> {
+  async function fetchLog(job: TestJob): Promise<string> {
     const path = join(CACHE, `${job.id}.log`);
     if (existsSync(path)) return readFileSync(path, "utf8");
     const res = await fetch(job.raw_log_url, { headers: { Authorization: `Bearer ${TOKEN}` } });
     if (!res.ok) throw new Error(`${res.status} ${job.raw_log_url}`);
     const out = await res.text();
-    writeFileSync(path, out);
+    // The log of a job that still runs is partial: a later run has to download it again.
+    if (job.finished_at) writeFileSync(path, out);
     return out;
   }
 
@@ -237,9 +236,6 @@ if (import.meta.main) {
     }
   }
   await Promise.all(Array.from({ length: 16 }, worker));
-  // The log of a job that still runs is partial: a later run has to download it again. Removed here and not left
-  // unwritten in fetchLog, so that one kept by an earlier run goes too.
-  for (const job of jobs) if (!job.finished_at) rmSync(join(CACHE, `${job.id}.log`), { force: true });
 
   // `package.json` / `test/package.json` are setup steps, not tests.
   const isTest = (f: string) => /\.(m|c)?(j|t)sx?$/.test(f);
@@ -247,7 +243,7 @@ if (import.meta.main) {
   if (![...agg.keys()].some(isTest)) {
     noTimings(
       `no test file in the logs of its ${jobs.length} started test-bun jobs`,
-      `a \`failed <job id>\` line above names a log that could not be downloaded. The other logs are in ${CACHE}`,
+      `a \`failed <job id>\` line above names a log that could not be downloaded. The log cache is ${CACHE}`,
     );
   }
 

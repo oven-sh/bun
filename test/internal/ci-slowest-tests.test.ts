@@ -407,7 +407,7 @@ describe.skipIf(isWindows)("bun scripts/ci-slowest-tests.ts --json", () => {
   const noTestFile = (state: string) => [
     "build #148043: 1 test-bun jobs across 1 platforms",
     `error: build #148043 (state=${state}) has no test timings: no test file in the logs of its 1 started test-bun jobs`,
-    "note: a `failed <job id>` line above names a log that could not be downloaded. The other logs are in <tmp>/bun-ci-logs-148043",
+    "note: a `failed <job id>` line above names a log that could not be downloaded. The log cache is <tmp>/bun-ci-logs-148043",
   ];
 
   test.concurrent("a build whose started jobs ran no test file: exit 1, nothing on stdout", async () => {

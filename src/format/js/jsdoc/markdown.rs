@@ -287,7 +287,7 @@ struct Serializer<'a> {
     capitalize: bool,
     description_with_dot: bool,
     prefer_code_fences: bool,
-    is_balanced: bool,
+    wrapping: LineWrappingStyle,
     format_options: &'a FormatOptions,
     stack: &'a Stack,
 }
@@ -641,7 +641,7 @@ impl<'a> Serializer<'a> {
             }
             return;
         }
-        if self.is_balanced {
+        if self.wrapping == LineWrappingStyle::Balance {
             let effective_width = self.max_width.saturating_sub(indent);
             let original_lines: Vec<&[u8]> = super::text::lines(raw)
                 .map(strings::trim_unicode_whitespace)
@@ -927,11 +927,10 @@ pub(super) fn format_description(
     }
     let jsdoc_options = format_options.jsdoc.as_ref();
     let description_with_dot = jsdoc_options.is_some_and(|it| it.description_with_dot);
-    let is_balanced =
-        jsdoc_options.is_some_and(|it| it.line_wrapping_style == LineWrappingStyle::Balance);
+    let wrapping = jsdoc_options.map_or(LineWrappingStyle::Greedy, |it| it.line_wrapping_style);
 
     if tag_string_length == 0 && !needs_markdown_parsing(text) {
-        let result = wrap_plain_paragraphs(text, max_width, is_balanced);
+        let result = wrap_plain_paragraphs(text, max_width, wrapping);
         if !capitalize && !description_with_dot {
             return result;
         }
@@ -972,7 +971,7 @@ pub(super) fn format_description(
         capitalize,
         description_with_dot,
         prefer_code_fences: jsdoc_options.is_some_and(|it| it.prefer_code_fences),
-        is_balanced,
+        wrapping,
         format_options,
         stack,
     };

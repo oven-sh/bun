@@ -1,6 +1,6 @@
 use core::ops::Range;
 
-use bun_exe_format::cut_model::Uncut;
+use bun_exe_format::cut_model::{Contents, Uncut};
 use bun_exe_format::image::{AddressRange, ExecutableFormat};
 use bun_options_types::trim::TrimRequest;
 use bun_removable_features::{Feature, FeatureSet, Removal, RuntimeRequirement, TrimFeature};
@@ -295,7 +295,7 @@ pub(crate) enum WantedLocaleGroups {
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(crate) struct PlannedRange {
     pub(crate) range: AddressRange,
-    pub(crate) is_code: bool,
+    pub(crate) contents: Contents,
     pub(crate) can_be_cut: bool,
     pub(crate) can_be_filled: bool,
     pub(crate) named_feature: Feature,

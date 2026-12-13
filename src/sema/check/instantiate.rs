@@ -3,6 +3,7 @@
 use super::alias::NewAlias;
 use super::links::FixedMapper;
 use super::*;
+use crate::check::services::SignatureKind;
 use bun_sort::{SharedSort, SortByNumber};
 use smallvec::SmallVec;
 
@@ -2209,11 +2210,11 @@ impl<'p, 's> Checker<'p, 's> {
     pub(super) fn single_signature_type(
         &mut self,
         sig: SigId,
-        construct: bool,
+        kind: SignatureKind,
         returned: TypeId,
         inferred: MapperId,
     ) -> TypeId {
-        let created = self.type_of_signature(sig, construct);
+        let created = self.type_of_signature(sig, kind);
         let TypeData::Synth(shape) = self.data(created) else {
             return created;
         };
@@ -2304,7 +2305,7 @@ impl<'p, 's> Checker<'p, 's> {
                 params,
                 this,
                 of,
-                is_union,
+                composite,
                 ..
             }) => {
                 // `instantiateSignatureEx`: the type parameters that have no type arguments yet are
@@ -2351,7 +2352,7 @@ impl<'p, 's> Checker<'p, 's> {
                         of.iter().map(|&part| self.instantiate_sig(part, mapper)),
                         arena,
                     ),
-                    is_union: *is_union,
+                    composite: *composite,
                 }))
             }
             // `cloneSignature` with its own return type, which is instantiated with the same mapper

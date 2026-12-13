@@ -106,7 +106,8 @@ test.concurrent.each(Object.entries(reads))(
 async function compileAndRun(files: Record<string, string>, ways: string[]) {
   using dir = tempDir("threads-compiled-lasting-writes", files);
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
-  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
+  const main = Object.keys(files).find(name => name.startsWith("main."))!;
+  const compiled = await run([bunExe(), "compile", join(String(dir), main), "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
   const results = await Promise.all(ways.map(async way => ({ way, ...(await run([executable, way])) })));
   expect(results).toEqual(ways.map(way => ({ way, stdout: "ok\n", stderr: "", exitCode: 0 })));
@@ -218,5 +219,233 @@ test.concurrent.each([
       },
       [""],
     ),
+  120_000,
+);
+
+test.concurrent(
+  "a thread that waits for it sees a field of a view that was checked on both ways to the loop",
+  () =>
+    compileAndRun(
+      {
+        "main.ts": `
+      const word = new Int32Array(new SharedArrayBuffer(64)), one = word[9] + 1, common = [word[9], 0];
+      class Bytes extends Uint8Array { length = 1; }
+      const held = new Bytes(5), given = word[9] ? JSON.parse("1".repeat(one)) : held;
+      function wait(b: any, isFirst: boolean, old: number, list: number[]) {
+        if (isFirst) { const v: Bytes = b; word[4] = v[0]; } else { const v: Bytes = b; word[5] = v[1]; }
+        let i = 0;
+        for (; i < 2e9 && b.length + list[i & 1] === old; i++) word[i & 1] = i;
+        return i;
+      }
+      for (let i = 0; i < 20; i++) wait(given, i > 9, one + 7, common);
+      const writer = new Thread(() => {
+        common[0] = word[9];
+        Atomics.store(word, 3, 1);
+        while (Atomics.load(word, 1) < 9000);
+        held.length = 2;
+      });
+      while (!Atomics.load(word, 3));
+      const turns = wait(given, !word[9], one, common);
+      writer.join();
+      console.log(turns > 9000 && turns < 2e9 ? "ok" : turns);
+      export {};`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "an export that is stored once is not taken for a constant before that",
+  () =>
+    compileAndRun(
+      {
+        "main.mjs": `
+      import * as namespace from "./main.mjs";
+      const word = new Int32Array(new SharedArrayBuffer(64)), key = "late".repeat(word[9] + 1);
+      const read = () => { let last; for (let i = 0; i < 100; i++) last = namespace[key]; return last; };
+      function wait(exports) { let i = 0; for (; i < 5e8 && exports.late === undefined; i++) word[i & 1] = i; return i; }
+      const waiter = new Thread(() => wait(namespace)), before = read();
+      while (Atomics.load(word, 1) < 9000);
+      export var late = word[9] + 2;
+      const seen = [before, read(), waiter.join() < 5e8].join();
+      console.log(seen === ",2,true" ? "ok" : seen);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "a loop reads a constant of a module that two threads require as fast as a variable",
+  () =>
+    compileAndRun(
+      {
+        "factors.mjs":
+          "export const constant = process.argv.length; export let variable = 1; export function bump() { variable++; }",
+        "main.mjs": `
+      const word = new Int32Array(new SharedArrayBuffer(64)), list = new Float64Array(4096 + word[9]), out = new Float64Array(list.length);
+      function overConstant(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.constant; }
+      function overVariable(list, out, ns) { for (let i = 0; i < list.length; i++) out[i] = list[i] * ns.variable; }
+      const other = new Thread(() => { const ns = require("./factors.mjs"); ns.bump(); return ns.constant; });
+      const ns = require("./factors.mjs");
+      let ofConstant = Infinity, ofVariable = Infinity;
+      for (let round = 0; round < 500; round++) {
+        const start = performance.now();
+        overConstant(list, out, ns);
+        const middle = performance.now();
+        overVariable(list, out, ns);
+        ofConstant = Math.min(ofConstant, middle - start);
+        ofVariable = Math.min(ofVariable, performance.now() - middle);
+      }
+      other.join();
+      // A lookup in every turn takes more than ten times as long.
+      console.log(ofConstant < 4 * ofVariable ? "ok" : ofConstant / ofVariable);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent(
+  "an export that is undefined is read as fast as another while its module runs",
+  () =>
+    compileAndRun(
+      {
+        "main.mjs": `
+      import * as namespace from "./main.mjs";
+      const word = new Int32Array(new SharedArrayBuffer(64)), key = "x".repeat(word[9] + 1), box = JSON.parse("{}");
+      new Thread(() => {}).join();
+      export const unset = box[key], set = word[9] + 1;
+      Reflect.set(box, key, namespace);
+      const hidden = word[9] ? JSON.parse(key) : Reflect.get(box, key);
+      function overUnset(ns) { for (let i = 0; i < 2000; i++) { if (ns.unset) word[0]++; globalThis.unknown?.(); } }
+      function overSet(ns) { for (let i = 0; i < 2000; i++) { if (ns.set) word[0]++; globalThis.unknown?.(); } }
+      let ofUnset = Infinity, ofSet = Infinity;
+      for (let round = 0; round < 200; round++) {
+        const start = performance.now();
+        overUnset(hidden);
+        const middle = performance.now();
+        overSet(hidden);
+        ofUnset = Math.min(ofUnset, middle - start);
+        ofSet = Math.min(ofSet, performance.now() - middle);
+      }
+      // Without a cache it takes forty times as long.
+      console.log(ofUnset < 8 * ofSet ? "ok" : ofUnset / ofSet);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+const legacyDecorators = { "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }` };
+
+test.concurrent.each([
+  ["@replace export class User {}", "User"],
+  ["@replace export default class User {}", "default"],
+  ["@replace export default class {}", "default"],
+  ["export class User { constructor(@replace x: number) {} }", "User"],
+])(
+  "a namespace gives the class that legacy decorators leave: %s",
+  (declaration, name) =>
+    compileAndRun(
+      {
+        ...legacyDecorators,
+        "registry.ts": `
+      import * as models from "./models.ts";
+      export function lookUp(name: string): any { return (models as any)[name]; }
+      export const key = () => Object.keys(models)[0];`,
+        "models.ts": `
+      import { key, lookUp } from "./registry.ts";
+      function replace(target: any, ...rest: any[]): any {
+        for (let i = 0; i < 100; i++) lookUp(key());
+        return class extends target { static isReplaced = true; };
+      }
+      ${declaration}`,
+        "main.ts": `
+      import { ${name} as User } from "./models.ts";
+      import { key, lookUp } from "./registry.ts";
+      new Thread(() => {}).join();
+      console.log(lookUp(key()) === User && lookUp(key()).isReplaced ? "ok" : "stale");`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent.each([
+  ["a module", "", ""],
+  ["a function", "function main() {", "} for (let i = 0; i <= word[9]; i++) main();"],
+])(
+  "a thread that waits for it sees a legacy decorator replace a class of %s",
+  (_, open, close) =>
+    compileAndRun(
+      {
+        ...legacyDecorators,
+        "main.ts": `
+      const word = new Int32Array(new SharedArrayBuffer(64));
+      ${open}
+      let waiter: any;
+      function wait(old: any) { let i = 0; for (; i < 2e9 && User === old; i++) word[i & 1] = i; return i; }
+      function replace(target: any): any {
+        waiter = new Thread(() => wait(target));
+        while (Atomics.load(word, 1) < 9000);
+        return class extends target {};
+      }
+      @replace class User {}
+      const turns = waiter.join();
+      console.log(turns < 2e9 ? "ok" : turns);
+      ${close}
+      export {};`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+async function statisticOf(name: string, text: string) {
+  using dir = tempDir("threads-compiled-lasting-writes", { "main.mjs": text });
+  const [main, executable] = ["main.mjs", "main.exe"].map(file => join(String(dir), file));
+  const compiled = await run([bunExe(), "compile", main, "--explain=statistics", "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  return Number((compiled.stdout + compiled.stderr).match(new RegExp(`^${name} (\\d+)`, "m"))![1]);
+}
+
+test.concurrent(
+  "Atomics under an index that may be a string are not taken to define the length of a view",
+  async () => {
+    const checksRemovedBeside = (operation: string) =>
+      statisticOf(
+        "RangeChecksRemoved",
+        `const counts = new Int32Array(new SharedArrayBuffer(64)), slot = counts[9] ? "x".repeat(counts[9]) : 1;
+        const a = new Int32Array(4096 + counts[9]), b = new Int32Array(a.length);
+        function copy(a, b) { for (let i = 0; i < a.length; i++) { b[i] = a[i] + 1; if (a[i] < 0) Atomics.load(counts, slot); } }
+        const thread = new Thread(() => { copy(a, b); Atomics.add(counts, slot, 1); ${operation}; });
+        copy(a, b);
+        thread.join();`,
+      );
+    const [alone, besideDefinition] = await Promise.all(["", defineLength("counts")].map(checksRemovedBeside));
+    expect(alone).toBeGreaterThan(besideDefinition);
+  },
+  120_000,
+);
+
+test.concurrent.each(["{ x: a[i], y: 1.5 }", "new Point(a[i], 1.5)"])(
+  "a shared read of %s leaves the guards of other classes in front of the loop",
+  async temporary => {
+    const loops = await statisticOf(
+      "LoopsInVectors",
+      `const a = new Float64Array(4096 + process.argv.length), b = new Float64Array(a.length);
+      class Point { constructor(x, y) { this.x = x; this.y = y; } }
+      class Weight { constructor() { this.v = 2; } get() { return this.v; } }
+      if (a[0]) Weight.prototype.get = function () { return 3; };
+      const length = p => p.x * p.x + p.y * p.y, i = 0, common = ${temporary};
+      function weigh(a, b, w) { for (let i = 0; i < a.length; i++) b[i] = length(${temporary}) * w.get(); }
+      const thread = new Thread(() => { common.x = common.y = 2.5; });
+      weigh(a, b, new Weight());
+      console.log(length(common), b[0], thread.join());`,
+    );
+    expect(loops).toBe(1);
+  },
   120_000,
 );

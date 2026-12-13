@@ -50,7 +50,7 @@ describe.each([
 
 test.each([
   ["uses", 300, generateUses],
-  ["sums", 60, generateSums],
+  ["sums", 100, generateSums],
 ])(
   "generated %s of reads that may be of one place are right",
   async (kind, count, write) => {

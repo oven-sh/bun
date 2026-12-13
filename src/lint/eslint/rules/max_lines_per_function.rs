@@ -101,7 +101,7 @@ pub struct Counts<'a> {
 impl MaxLinesPerFunction {
     /// For each line number, and for 0, returns how many lines up to it count.
     fn count_lines<'a>(&self, file: &'a File<'a>) -> Vec<u32> {
-        let comment_only_lines = match self.skips_comments && !file.language().is_oxlint {
+        let comment_only_lines = match self.skips_comments && !file.language().is_oxlint() {
             true => get_comment_only_lines(file),
             false => Vec::new(),
         };
@@ -149,7 +149,7 @@ impl Rule for MaxLinesPerFunction {
 
     #[inline]
     fn func<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
-        if func.has_body() || cx.language().is_oxlint && is_method(func) {
+        if func.has_body() || cx.language().is_oxlint() && is_method(func) {
             self.add_candidate(func, cx);
         }
     }
@@ -175,7 +175,7 @@ impl MaxLinesPerFunction {
     fn add_candidate<'a>(&self, func: Func<'a>, cx: &mut Cx<'a, Self>) {
         // For oxlint a class method is a function even if it has no body.
         let is_method_without_body = || {
-            cx.language().is_oxlint
+            cx.language().is_oxlint()
                 && is_method(func)
                 && matches!(func.owner(), Node::Member(member) if matches!(member.parent(), Node::Class(_)))
         };
@@ -184,7 +184,7 @@ impl MaxLinesPerFunction {
         }
         // A method or accessor counts from its first modifier or its name. oxlint counts from where the function
         // starts, which is after a method's name.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let span = match (func.owner(), func.kind()) {
             (Node::Member(member), _) if !is_oxlint => member.span(),
             (Node::Expr(e), FnKind::Method | FnKind::Getter | FnKind::Setter) if !is_oxlint => {
@@ -213,7 +213,7 @@ impl MaxLinesPerFunction {
         line_breaks: Option<u32>,
         cx: &mut Cx<'a, Self>,
     ) {
-        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint);
+        let (file, is_oxlint) = (cx.file(), cx.language().is_oxlint());
         let line_breaks =
             line_breaks.unwrap_or_else(|| file.line_of(span.end) - file.line_of(span.start));
         if line_breaks < self.max {
@@ -244,8 +244,8 @@ impl MaxLinesPerFunction {
             }
         }
         // oxlint reports the whole function.
-        let (name, report_span) = match cx.language().is_oxlint {
-            true => (
+        let (name, report_span) = match cx.language().tool() {
+            Tool::Oxlint => (
                 [
                     &b"The "[..],
                     &utils::oxlint::get_function_name_with_kind(func),
@@ -253,7 +253,7 @@ impl MaxLinesPerFunction {
                 .concat(),
                 func.estree_span(),
             ),
-            false => {
+            Tool::Eslint => {
                 let name = ast_utils::get_function_name_with_kind(func);
                 // Before ESLint 10, the report covers everything whose lines are counted.
                 let report_span = match cx.language().eslint_major < 10 {

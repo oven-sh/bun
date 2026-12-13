@@ -1,7 +1,9 @@
 use bun_sema::bind::decorator_metadata::{
     is_field_moved_by_legacy_decorators, is_legacy_decorated_member,
 };
-use bun_sema::hir::{self, ClassId, Flags, FnId, MemberId, MemberKind, ModifierId, Span};
+use bun_sema::hir::{
+    self, ClassId, ClassSide, Flags, FnId, MemberId, MemberKind, ModifierId, Span,
+};
 use smallvec::SmallVec;
 
 use crate::builtins::id::BuiltinId;
@@ -47,6 +49,17 @@ pub(in crate::lower) fn has_legacy_decorators(hir: &hir::File<'_>, class: ClassI
     let mut members = hir[class].members.iter();
     has_decorators(hir, hir[class].modifiers)
         || members.any(|member| is_legacy_decorated_member(hir, member))
+}
+
+pub(in crate::lower) fn legacy_decorators_may_replace(hir: &hir::File<'_>, class: ClassId) -> bool {
+    let is_decorated_constructor = |member| {
+        hir.runtime_member_kind(member) == MemberKind::Constructor
+            && is_legacy_decorated_member(hir, member)
+    };
+    hir.has_typescript_semantics()
+        && hir.legacy_decorators
+        && (has_decorators(hir, hir[class].modifiers)
+            || hir[class].members.iter().any(is_decorated_constructor))
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -149,8 +162,8 @@ fn decorate_member(
     }
 
     let decorators = lowering.builder.new_array(TypeTable::ANYTHING, &[], &list);
-    let is_static = node.flags.contains(Flags::STATIC);
-    let target = lowering.emit_holder(evaluation.class_object, is_static);
+    let side = ClassSide::of(node.flags);
+    let target = lowering.emit_holder(evaluation.class_object, side);
     let key = emit_key_as_written(lowering, evaluation, member);
     let helper = if is_method_or_accessor {
         BuiltinId::CompilerHelpersDecorateMethod

@@ -1,0 +1,29 @@
+warning: `Conn.sock` is unwrapped at all 2 of its reads and `None` is never handled, so `None` can only crash
+  --> $DIR/always_unwrapped_option.rs:5:5
+   |
+LL |     sock: Option<u32>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: one of the reads
+  --> $DIR/always_unwrapped_option.rs:20:9
+   |
+LL |         self.sock.unwrap()
+   |         ^^^^^^^^^
+   = help: store the `sock` value itself and b$DIRld `Conn` once you have it. Or split `Conn` into a type without `sock` and one with it
+   = note: `#[warn(always_unwrapped_option)]` on by default
+
+warning: `Derived.sock` is unwrapped at all 2 of its reads and `None` is never handled, so `None` can only crash
+  --> $DIR/always_unwrapped_option.rs:53:5
+   |
+LL |     sock: Option<u32>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: one of the reads
+  --> $DIR/always_unwrapped_option.rs:58:9
+   |
+LL |         self.sock.unwrap()
+   |         ^^^^^^^^^
+   = help: store the `sock` value itself and b$DIRld `Derived` once you have it. Or split `Derived` into a type without `sock` and one with it
+
+warning: 2 warnings emitted
+

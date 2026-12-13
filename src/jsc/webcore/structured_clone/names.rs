@@ -3,11 +3,12 @@ use core::ops::Range;
 use bun_core::{WTFString, WTFStringImplStruct};
 use bun_sort::SortByNumber as _;
 
-use super::format::{Aligned, Text, pack};
+use super::format::{Aligned, Text, encoding_of, pack};
 use super::{Failure, Result};
 use crate::bindgen::{DirectValue, JsHeap, JsLocal, JsScope, OrdinaryElements};
 use crate::js_final_object::{OtherProperties, OwnProperty};
 use crate::js_object::{PropertyNameArray, SparseIndices};
+use crate::js_string::TextEncoding;
 use crate::{JSCompiledObject, JSFinalObject, JSObject, MarkedList};
 
 /// Property names.
@@ -26,7 +27,7 @@ pub(super) struct Name {
     place: [u8; 16],
     /// `u8::MAX` if it is in `long`.
     byte_length: u8,
-    is_8bit: bool,
+    encoding: TextEncoding,
     pub(super) hash: u32,
     /// As [`OwnProperty::slot`].
     pub(super) slot: i32,
@@ -59,7 +60,7 @@ impl Name {
     /// What [`pack`] makes of it, and its length.
     #[inline]
     pub(super) fn short_latin1(&self) -> Option<(u128, usize)> {
-        (self.is_8bit && self.byte_length <= 16)
+        (self.encoding == TextEncoding::Latin1 && self.byte_length <= 16)
             .then_some((u128::from_le_bytes(self.place), self.byte_length.into()))
     }
 
@@ -92,7 +93,7 @@ impl Adder<'_> {
             self.entries.push(Name {
                 place: place.to_le_bytes(),
                 byte_length,
-                is_8bit: name.is_8bit(),
+                encoding: encoding_of(name),
                 hash: name.hash(),
                 slot,
                 note: u32::MAX,
@@ -129,7 +130,7 @@ impl Names {
             u8::MAX => self.long[place].byte_slice(),
             _ => &self.characters[place..][..length.into()],
         };
-        Text::new(bytes, name.is_8bit)
+        Text::new(bytes, name.encoding)
     }
 
     #[inline]

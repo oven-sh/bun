@@ -128,7 +128,7 @@ use crate::ast::{
     ImportSpec, Interface, Module, Name, Node, Packed, Pat, Stmt, StmtKind, TypeKind, TypeNode,
     TypeParam,
 };
-use crate::linter::globals::GlobalVariable;
+use crate::linter::globals::{GlobalVariable, Meaning};
 use crate::span::{Span, Spanned};
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{self, Decl, ScopeId};
@@ -775,8 +775,9 @@ impl<'a> Reference<'a> {
             return None;
         }
         let global = self.file.global_named(self.name())?;
-        ((self.is_value() && global.accepts(false)) || (self.is_type() && global.accepts(true)))
-            .then_some(global)
+        ((self.is_value() && global.accepts(Meaning::Value))
+            || (self.is_type() && global.accepts(Meaning::Type)))
+        .then_some(global)
     }
 
     #[inline]
@@ -1186,7 +1187,7 @@ impl<'a> Scope<'a> {
         match self.kind() {
             ScopeKind::Module => true,
             ScopeKind::Function => {
-                self.file.language().has_no_foreign_config && matches!(self.node(), Node::File(_))
+                self.file.language().has_no_foreign_config() && matches!(self.node(), Node::File(_))
             }
             _ => false,
         }

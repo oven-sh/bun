@@ -22,8 +22,8 @@ use super::settings::SharedSettings;
 use super::{Blocking, Owner};
 use crate::cpp_task::CppTask;
 use crate::virtual_machine::{
-    ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine, isBunTest,
-    runtime_hooks,
+    ErrorOrigin, ExceptionList, ExitHandler, InitOptions, UnhandledRejectionScope, VirtualMachine,
+    VmThread, isBunTest, runtime_hooks,
 };
 use crate::webcore::DomContext;
 use crate::{ContextId, JSGlobalObject, JSPromise, JSValue, JsResult, Ticket, VM, VmHandle};
@@ -33,6 +33,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__terminate(vm: &VM);
     safe fn Bun__JSThreads__areTerminating(vm: &VM) -> bool;
     safe fn Bun__JSThreads__waitUntilNoneRuns(vm: &VM);
+    fn Bun__JSThreads__abandonLocks();
     safe fn Bun__JSThreads__shutDown(vm: &VM);
     safe fn Bun__JSThreads__resume(vm: &VM);
     safe fn Bun__JSThreads__willUseEventLoop();
@@ -307,6 +308,17 @@ impl VirtualMachine {
         }
     }
 
+    /// A thread that holds a lock does not wait for the collector, which destroying the VM must.
+    ///
+    /// # Safety
+    /// No frame that holds a lock resumes.
+    pub(crate) unsafe fn abandon_thread_locks() {
+        if super::enabled() {
+            // SAFETY: fn contract.
+            unsafe { Bun__JSThreads__abandonLocks() };
+        }
+    }
+
     /// Returns when each thread has closed what it had open.
     pub(crate) fn shut_down_js_threads(&self) {
         Bun__JSThreads__shutDown(self.jsc_vm());
@@ -424,7 +436,7 @@ fn exit_if_requested(vm: &VirtualMachine) {
 
 #[cold]
 pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
-    if vm.is_js_thread() && !vm.is_shutting_down.get() {
+    if vm.is_js_thread() && !vm.is_shutting_down() {
         vm.is_idle_js_thread.store(true, Ordering::SeqCst);
         seats::take_news(vm);
     }
@@ -479,7 +491,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         cli_args: Some(Arc::clone(&seed.cli_args)),
         env_loader: Some(NonNull::from(&mut env_loader)),
         graph: crate::virtual_machine::standalone_module_graph(),
-        context_id: Some(DomContext::generate_identifier().cast_signed()),
+        thread: VmThread::JsThreads {
+            context_id: DomContext::generate_identifier().cast_signed(),
+        },
         js_thread_of: Some(Arc::clone(group)),
         ..Default::default()
     };
@@ -863,7 +877,10 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
     }
     if isBunTest.load(Ordering::Relaxed) {
         return post_to_root(global, error, |global, error| {
-            let _ = global.bun_vm().uncaught_exception(global, error, false);
+            let _ =
+                global
+                    .bun_vm()
+                    .uncaught_exception(global, error, ErrorOrigin::UncaughtException);
             Ok(())
         });
     }

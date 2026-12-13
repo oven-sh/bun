@@ -274,6 +274,51 @@ function makeWideLoops() {
       "a[zero][k] * 65536 + x.busy[k] + d[0][k] + b[k][j]",
       "{ y.square[i & zero] = wideRows[i]; y.busy = busy; }",
     ),
+    // Here the test of the leaf is the last, so `y` is read behind the real store.
+    writeLoop(
+      ".wide",
+      "number[]",
+      "const busy = one.busy; for (let i = 0; i < 8 + zero; i++) { x[i] = busy[i] * 0.5; last += leaves[i].weight; older += busy[i + 1] + y[i] - x[i]; older = Math.max(older, 0); }",
+      "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
+    ),
+    // A sum is the number of the row that gave its terms. Only the first that is stored into a row can be of an older one.
+    writeLoop(
+      "",
+      "Holder",
+      "const a = x.square, b = x.rowsOfSquare, c = y.square, n = 4 + zero, m = 8 + zero, first = a[0][0]; " +
+        "for (let j = 4; j < m; j++) { let sum = 0; for (let k = 0; k < n; k++) sum += a[zero][k] + b[k][j]; c[zero][j] = sum; } " +
+        "for (let r = first, end = a[0][0]; r <= end; r++) { const row = wideRows[r]; let count = 0; for (let j = 4; j < 8; j++) { if (row[j] && row[j] < r) count++; row[j] = 0; } if (count > 1) older = 1; }",
+      "y.square[i & zero] = wideRows[i]",
+    ),
+    // Each of these is `x[5]`, and is computed again only if that has changed.
+    ...["Math.hypot(x[5], zero)", "Math.hypot(busy[0], x[5])", "x[5] ** (busy[0] + 1)", "x[5] / (busy[0] + 1)"].flatMap(
+      read => [
+        sums(`${read} * 65536 + busy[i] + y[i]`),
+        writeLoop(
+          ".wide",
+          "number[]",
+          `const busy = one.busy; for (let i = 0; i < 24 + zero; i++) { const p = ${read}, q = y[5 + (i & zero)] * 1; if (p < last || q < p) older = 1; last = q; }`,
+          "y[5 + (i & zero)] = i",
+        ),
+      ],
+    ),
+    // A store to a view waits for no test of its turn.
+    ...["busy[i] + y[i]", "busy[5] + y[5 + zero] + busy[i + 6]"].map(rest =>
+      writeLoop(
+        ".wide",
+        "number[]",
+        `const out = new Float64Array(24), busy = one.busy; for (let i = 0; i < 17 + zero; i++) out[i] = x[5] * 65536 + ${rest}; older = olderAmong([out[5], out[6]], 2);`,
+        "{ y[5 + (i & zero)] = i; busy[5] = 0; }",
+      ),
+    ),
+    // An odd number comes once, between two zeros.
+    writeLoop(
+      ".wide",
+      "number[]",
+      "const out = one.out[0], busy = one.busy; for (let i = 0; i < 20 + zero; i++) out[i] = busy[i] + y[i] * 65536 + x[13] * 4294967296 + x[i]; " +
+        "if (out[13] && out[13] === (out[13] & 65535) * 65537) older = 1;",
+      "{ y[13 + (i & zero)] = i * (i & 1); busy[5] = 0; busy[13] = 0; }",
+    ),
     ...["x[i] * 65536 + y[i]", "x[i + 2] * 65536 + y[i + 2] + x[i]"].map(sums),
     columns(
       "a = x.wide, busy = x.busy, d = y.wide, b = x.square",
@@ -454,8 +499,22 @@ export function generateSums(seed: number, count: number) {
   const random = randomFrom(seed);
   const pick = <T>(choices: ArrayLike<T>) => choices[Math.floor(random() * choices.length)];
   const cases = Array.from({ length: count }, (_, index) => {
-    const read = () => `${pick("xxy")}[${pick(["i", "i", "i + 1", "i + 2", "0", "at", "at"])}]`;
-    const turn = `z[${pick(["i", "i", "i + 1"])}] ${pick(["=", "+="])} ${read()} * 0.5 + ${read()} ${pick("+-*")} ${read()}`;
+    const element = (positions: string[]) => `${pick("xxy")}[${pick(positions)}]`;
+    const dear = [
+      "Math.sqrt(Math.abs($))",
+      "Math.cos($)",
+      "Math.cbrt($ * 2)",
+      "Math.hypot($, $)",
+      "($ / $)",
+      "(at / $)",
+      "1.01 ** $",
+    ];
+    const read = () =>
+      index & 1 && random() < 0.5
+        ? pick(dear).replaceAll("$", () => element(["0", "at", "at"]))
+        : element(["i", "i", "i + 1", "i + 2", "0", "at", "at"]);
+    // With `z[at]`, each turn may change the element that the next one reads.
+    const turn = `z[${pick(["i", "i", "i + 1", "at"])}] ${pick(["=", "+="])} ${read()} * 0.5 + ${read()} ${pick("+-*")} ${read()}`;
     return `function run${index}(x: number[], y: number[], z: number[], n: number, at: number) { for (let i = 0; i < n; i++) ${turn}; }
 for (let way = 0; way < 200; way++) { prepare(way); run${index}(lists[0], lists[1], lists[2], 19 + (word[0] & 1), places[way % 5] & 63); digest(); }
 console.log(${JSON.stringify(turn)}, hash);`;

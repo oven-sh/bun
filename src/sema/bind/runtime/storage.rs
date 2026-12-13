@@ -114,11 +114,19 @@ macro_rules! define_tables {
     };
 }
 
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+pub(in crate::bind) enum ModuleGoal {
+    #[default]
+    Script,
+    /// Every scope is strict.
+    Module,
+    ModuleWithSloppyFunctions,
+}
+
 define_tables! {
     pub struct RuntimeTablesIn<S> {
         values {
-            is_module: bool,
-            are_all_scopes_strict: bool,
+            goal: ModuleGoal,
             depends_on_sloppy_mode: bool,
             file_uses_arguments: bool,
             import_meta_may_be_modified: bool,

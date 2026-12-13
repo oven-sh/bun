@@ -104,8 +104,7 @@ fn with_finished_file<R>(
         platform: host_platform(),
         replaced: &[],
         runs_tests: false,
-        holds_language: false,
-        is_text_asked: true,
+        language_members: LanguageMembers::AskedOfText,
     };
     let request = FinishedFile {
         path,

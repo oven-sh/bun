@@ -25,6 +25,7 @@ use crate::ast::{
     MemberKind, Name, Node, PatKind, PatProp, Prop, PropKind, Stmt, StmtKind, StmtTag, UnOp,
     VarKind,
 };
+use crate::linter::globals::Meaning;
 use crate::semantic::{Reference, Scope, Symbol};
 use crate::span::{Span, Spanned};
 use crate::tokens::{Token, TokenKind, skip_trivia, skip_trivia_back, token_len};
@@ -1194,7 +1195,7 @@ pub fn get_parenthesised_text<'a>(node: impl Into<Node<'a>>) -> &'a [u8] {
 #[inline]
 pub fn is_configured_global<'a>(file: &'a File<'a>, name: &[u8]) -> bool {
     file.global(name)
-        .is_some_and(|global| global.accepts(false))
+        .is_some_and(|global| global.accepts(Meaning::Value))
 }
 
 /// ESLint's `sourceCode.isGlobalReference`: `e` is an identifier that refers to a global variable that the file doesn't
@@ -1396,9 +1397,8 @@ pub struct Constants {
 #[derive(Copy, Clone)]
 struct Constant {
     is_constant: bool,
-    /// [`is_logical_identity`] for `&&` and for `||`.
-    is_identity_of_and: bool,
-    is_identity_of_or: bool,
+    /// The operator, `&&` or `||`, for which it's a logical identity. See [`is_logical_identity`].
+    identity_of: Option<BinOp>,
 }
 
 /// ESLint's `isConstant`: `e`'s value, or with `in_boolean_position` its truthiness, is the same each time it's
@@ -1492,12 +1492,11 @@ fn is_constant_chain(e: Expr<'_>, in_boolean_position: bool, constants: &mut Con
             _ => {
                 // Only a parent with the same operator reads this.
                 let above = chain.last().and_then(|it| it.0.binary_op());
-                let is_identity_of =
-                    |operator: BinOp| above == Some(operator) && is_logical_identity(at, operator);
                 break Constant {
                     is_constant: is_constant_unless_binary(at, in_boolean),
-                    is_identity_of_and: is_identity_of(BinOp::And),
-                    is_identity_of_or: is_identity_of(BinOp::Or),
+                    identity_of: above.filter(|&op| {
+                        matches!(op, BinOp::And | BinOp::Or) && is_logical_identity(at, op)
+                    }),
                 };
             }
         }
@@ -1510,26 +1509,19 @@ fn is_constant_chain(e: Expr<'_>, in_boolean_position: bool, constants: &mut Con
         let left = found;
         found = match op {
             BinOp::And | BinOp::Or | BinOp::Nullish => {
-                let is_left_identity = match op {
-                    BinOp::And => left.is_identity_of_and,
-                    BinOp::Or => left.is_identity_of_or,
-                    _ => false,
-                };
+                let is_left_identity = left.identity_of == Some(op);
                 let is_right_constant = is_constant(right, in_boolean);
-                let is_identity_of = |operator: BinOp, left_is_identity: bool| {
-                    op == operator && (left_is_identity || is_logical_identity(right, operator))
-                };
                 Constant {
                     is_constant: left.is_constant && (is_right_constant || is_left_identity)
                         || in_boolean && is_right_constant && is_logical_identity(right, op),
-                    is_identity_of_and: is_identity_of(BinOp::And, left.is_identity_of_and),
-                    is_identity_of_or: is_identity_of(BinOp::Or, left.is_identity_of_or),
+                    identity_of: (op != BinOp::Nullish
+                        && (is_left_identity || is_logical_identity(right, op)))
+                    .then_some(op),
                 }
             }
             _ => Constant {
                 is_constant: left.is_constant && op != BinOp::In && is_constant(right, false),
-                is_identity_of_and: false,
-                is_identity_of_or: false,
+                identity_of: None,
             },
         };
         if is_long {

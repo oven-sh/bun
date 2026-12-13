@@ -730,6 +730,28 @@ impl ESMConditions {
         })
     }
 
+    /// The user conditions that also hold in a graph the user did not give them to (the client
+    /// graph of an HTML import, bake's graphs). The others name a runtime or one graph, and bun
+    /// assigns them itself: a default condition of a server target, `node-addons`, `aot`
+    /// (`bun run --aot`) and `react-server` (bake's server graph).
+    pub fn for_other_graph(user: &[Box<[u8]>]) -> Vec<&[u8]> {
+        const SERVER_TARGETS: [Target; 4] = [
+            Target::Bun,
+            Target::BunMacro,
+            Target::Node,
+            Target::ServerComponentsSsr,
+        ];
+        user.iter()
+            .map(|condition| &**condition)
+            .filter(|condition| {
+                !matches!(*condition, b"aot" | b"node-addons" | b"react-server")
+                    && !SERVER_TARGETS
+                        .iter()
+                        .any(|target| target.default_conditions().contains(condition))
+            })
+            .collect()
+    }
+
     pub fn append_slice(&mut self, conditions: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
         self.default.reserve(conditions.len());
         self.import.reserve(conditions.len());
@@ -744,6 +766,28 @@ impl ESMConditions {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn for_other_graph_keeps_the_conditions_that_name_no_graph() {
+    let user: Vec<Box<[u8]>> = [
+        &b"custom"[..],
+        b"aot",
+        b"bun",
+        b"react-server",
+        b"node",
+        b"macro",
+        b"node-addons",
+        b"worker",
+    ]
+    .map(Box::from)
+    .into();
+    assert_eq!(
+        ESMConditions::for_other_graph(&user),
+        [&b"custom"[..], b"worker"]
+    );
+    assert!(ESMConditions::for_other_graph(&[]).is_empty());
 }
 
 // D042: canonical `jsx::{Runtime, ImportSource, Pragma, RuntimeDevelopmentPair,

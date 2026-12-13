@@ -905,6 +905,31 @@ pub(crate) mod js_bundler {
     }
 
     impl Config {
+        /// For an HTML route of `Bun.serve`. What `from_js` checks these against stays unset.
+        pub(crate) fn for_html_route(
+            code_splitting: bool,
+            source_map: options::SourceMapOption,
+        ) -> Config {
+            Config {
+                target: Target::Browser,
+                code_splitting,
+                source_map,
+                ..Default::default()
+            }
+        }
+
+        /// Whether `compile` asks for standalone HTML, which makes no executable, so it is cleared.
+        pub(crate) fn take_standalone_html(&mut self) -> bool {
+            let is_standalone_html = self.compile.is_some()
+                && self.target == Target::Browser
+                && self.entry_points.count() > 0
+                && (self.entry_points.keys().iter()).all(|ep| ep.ends_with(b".html"));
+            if is_standalone_html {
+                self.compile = None;
+            }
+            is_standalone_html
+        }
+
         fn for_target(global_this: &JSGlobalObject, target: JSValue) -> JsResult<Config> {
             // Config implements Drop, so functional-record-update from Default::default()
             // is rejected by rustc (E0509). Construct default then mutate instead.

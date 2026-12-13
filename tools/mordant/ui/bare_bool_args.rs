@@ -57,6 +57,7 @@ fn connect(host: &str, tls: bool, keepalive: bool) -> usize {
 }
 
 fn main() {
+    each(/* sum */ |a, b| a + b, true, false);
     let wrap = true;
     let color = false;
     let _ = render("a", true, false);
@@ -92,4 +93,15 @@ fn main() {
     let keepalive = true;
     let _ = connect("h", true, keepalive);
     let _ = connect("h", cfg!(unix), cfg!(windows));
+    let _ = tagged(true, /* loud */ true, false);
+}
+
+// Fine: of the two bare literals, one is not for a `bool` parameter.
+fn tagged<T>(_tag: T, loud: bool, slow: bool) -> bool {
+    loud && slow
+}
+
+// Flagged: a comment in front of a closure does not split its head.
+fn each(with: fn(u8, u8) -> u8, loud: bool, slow: bool) -> u8 {
+    with(loud.into(), slow.into())
 }

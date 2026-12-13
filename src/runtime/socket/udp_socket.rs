@@ -20,7 +20,7 @@ use crate::node::validators;
 use bun_sys::posix::sockaddr_storage;
 use bun_sys::{self, SystemErrno};
 use bun_uws as uws;
-use bun_uws_sys::udp::SocketBuffer;
+use bun_uws_sys::udp::{Membership, SocketBuffer};
 #[cfg(not(windows))]
 use libc::sockaddr_storage;
 
@@ -749,7 +749,7 @@ impl UDPSocket {
         global_this: &JSGlobalObject,
         multicast_address: JSValue,
         interface_address: JSValue,
-        drop: bool,
+        change: Membership,
     ) -> JsResult<bool> {
         if self.get_closed() {
             return Err(global_this.throw_value(bad_fd().to_js(global_this)));
@@ -784,7 +784,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        let res = socket.set_membership(&addr, iface, drop);
+        let res = socket.set_membership(&addr, iface, change);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -803,7 +803,7 @@ impl UDPSocket {
             cx.global(),
             multicast_address.to_js(),
             interface_address.to_js(),
-            false,
+            Membership::Add,
         )
     }
 
@@ -817,7 +817,7 @@ impl UDPSocket {
             cx.global(),
             multicast_address.to_js(),
             interface_address.to_js(),
-            true,
+            Membership::Drop,
         )
     }
 
@@ -827,7 +827,7 @@ impl UDPSocket {
         source_address: JSValue,
         group_address: JSValue,
         interface_address: JSValue,
-        drop: bool,
+        change: Membership,
     ) -> JsResult<bool> {
         if self.get_closed() {
             return Err(global_this.throw_value(bad_fd().to_js(global_this)));
@@ -882,7 +882,7 @@ impl UDPSocket {
         let Some(socket) = self.socket() else {
             return Err(global_this.throw(format_args!("Socket is closed")));
         };
-        let res = socket.set_source_specific_membership(&source_addr, &group_addr, iface, drop);
+        let res = socket.set_source_specific_membership(&source_addr, &group_addr, iface, change);
 
         if let Some(err) = get_us_error::<true>(res, bun_sys::Tag::setsockopt) {
             return Err(global_this.throw_value(err.to_js(global_this)));
@@ -903,7 +903,7 @@ impl UDPSocket {
             source_address.to_js(),
             group_address.to_js(),
             interface_address.to_js(),
-            false,
+            Membership::Add,
         )
     }
 
@@ -919,7 +919,7 @@ impl UDPSocket {
             source_address.to_js(),
             group_address.to_js(),
             interface_address.to_js(),
-            true,
+            Membership::Drop,
         )
     }
 

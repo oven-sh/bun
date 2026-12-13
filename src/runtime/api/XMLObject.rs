@@ -262,7 +262,7 @@ struct Stringifier {
 }
 
 fn iter_options() -> jsc::JSPropertyIteratorOptions {
-    jsc::JSPropertyIteratorOptions::new(false, true)
+    jsc::JSPropertyIteratorOptions::with_values()
 }
 
 /// Values `stringify` leaves out entirely, as `JSON.stringify` does.

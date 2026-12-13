@@ -1112,7 +1112,9 @@ mod _async_tasks {
             ctx: &JSGlobalObject,
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<ThreadIsolated<Self>> {
-            arguments.will_be_async = true;
+            arguments.call = bun_jsc::CallKind::Async {
+                deferred_error: None,
+            };
             let args = Self::from_js(ctx, arguments)?;
             // SAFETY: parsed with `will_be_async`.
             Ok(unsafe { ThreadIsolated::new(args) })
@@ -2637,7 +2639,7 @@ pub(crate) mod args {
                 })?,
                 // The iovec pointers outlive this call on the async path; root
                 // each element and pin its backing store until completion.
-                arguments.will_be_async,
+                arguments.will_be_async(),
                 READ,
             )?;
             let position: Option<u64> = arguments
@@ -2866,7 +2868,7 @@ pub(crate) mod args {
     /// `\a` names the drive that is current at the call.
     fn add_current_drive(path: &PathLike<'_>, arguments: &ArgumentsSlice) -> Option<Path> {
         let is_rooted = bun_paths::has_leading_sep(path.slice());
-        (cfg!(windows) && arguments.will_be_async && is_rooted).then(|| {
+        (cfg!(windows) && arguments.will_be_async() && is_rooted).then(|| {
             let mut path = Path::from(path.slice());
             path.add_current_drive();
             path
@@ -3579,7 +3581,7 @@ pub(crate) mod args {
             let buffer_value = arguments.next();
             let bv = buffer_value
                 .ok_or_else(|| ctx.throw_invalid_arguments(format_args!("data is required")))?;
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync
@@ -3805,7 +3807,7 @@ pub(crate) mod args {
                 0.0
             };
             // `to_number` can run JS that detaches the buffer, so the view is read after it.
-            let mut buffer = if arguments.will_be_async {
+            let mut buffer = if arguments.will_be_async() {
                 ReadBuffer::PinnedBuffer(
                     PinnedArrayBuffer::root(ctx, buffer_value)
                         .ok_or_else(|| ctx.throw_out_of_memory())?,
@@ -4114,7 +4116,7 @@ pub(crate) mod args {
                     }
                 }
             }
-            let flavor = if arguments.will_be_async {
+            let flavor = if arguments.will_be_async() {
                 Flavor::Async
             } else {
                 Flavor::Sync

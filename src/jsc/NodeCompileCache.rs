@@ -247,10 +247,11 @@ fn version_tag() -> String {
 // Enable / init
 // ──────────────────────────────────────────────────────────────────────────
 
-pub struct EnableResult {
-    pub status: i32,
-    pub directory: Option<Vec<u8>>,
-    pub message: Option<String>,
+pub enum EnableResult {
+    Failed { message: String },
+    Enabled { directory: Vec<u8> },
+    AlreadyEnabled { directory: Option<Vec<u8>> },
+    Disabled,
 }
 
 #[inline]
@@ -313,18 +314,12 @@ pub fn enable(explicit_dir: Option<&[u8]>, portable: Option<bool>) -> EnableResu
         cclog!("[compile cache] Disabled by NODE_DISABLE_COMPILE_CACHE.\n");
         // A previously-uninitialized state stays off.
         let _ = ENABLED.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
-        return EnableResult {
-            status: STATUS_DISABLED,
-            directory: None,
-            message: Some("Disabled by NODE_DISABLE_COMPILE_CACHE".to_string()),
-        };
+        return EnableResult::Disabled;
     }
 
     if is_enabled() {
-        return EnableResult {
-            status: STATUS_ALREADY_ENABLED,
+        return EnableResult::AlreadyEnabled {
             directory: get_dir(),
-            message: None,
         };
     }
 
@@ -368,10 +363,8 @@ fn platform_tmp_dir() -> &'static [u8] {
 
 fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
     let tag = version_tag();
-    let path_too_long = || EnableResult {
-        status: STATUS_FAILED,
-        directory: None,
-        message: Some("Cannot create cache directory: path too long".to_string()),
+    let path_too_long = || EnableResult::Failed {
+        message: "Cannot create cache directory: path too long".to_string(),
     };
 
     // Resolve `dir` to an absolute path against the process cwd.
@@ -383,13 +376,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         let cwd_len = match sys::getcwd(&mut cwd_buf[..]) {
             Ok(n) => n,
             Err(e) => {
-                return EnableResult {
-                    status: STATUS_FAILED,
-                    directory: None,
-                    message: Some(format!(
-                        "Cannot resolve cache directory: {}",
-                        errno_name(&e)
-                    )),
+                return EnableResult::Failed {
+                    message: format!("Cannot resolve cache directory: {}", errno_name(&e)),
                 };
             }
         };
@@ -427,10 +415,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 tagged.as_bstr(),
                 errname
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(format!("Cannot create cache directory: {errname}")),
+            return EnableResult::Failed {
+                message: format!("Cannot create cache directory: {errname}"),
             };
         }
     };
@@ -444,13 +430,10 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
                 "[compile cache] creating cache directory {}...not owned by the current user or writable by others\n",
                 tagged.as_bstr()
             );
-            return EnableResult {
-                status: STATUS_FAILED,
-                directory: None,
-                message: Some(
+            return EnableResult::Failed {
+                message:
                     "Cannot use cache directory: it must be owned by the current user and not be group- or world-writable"
                         .to_string(),
-                ),
             };
         }
     }
@@ -465,10 +448,8 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         if let Some(existing) = state.as_ref() {
             // Lost an enable race (env init on another thread vs the API):
             // keep the installed cache — replacing it would drop live blobs.
-            return EnableResult {
-                status: STATUS_ALREADY_ENABLED,
+            return EnableResult::AlreadyEnabled {
                 directory: Some(existing.dir.to_vec()),
-                message: None,
             };
         }
         if portable {
@@ -488,11 +469,7 @@ fn enable_with_dir(dir: &[u8], portable: bool) -> EnableResult {
         ENABLED.store(2, Ordering::Relaxed);
     }
 
-    EnableResult {
-        status: STATUS_ENABLED,
-        directory: Some(directory),
-        message: None,
-    }
+    EnableResult::Enabled { directory }
 }
 
 /// The version-tagged cache directory (`module.getCompileCacheDir()`), or
@@ -1141,13 +1118,28 @@ pub extern "C" fn Bun__NodeCompileCache__enable(
             Some(portable != 0)
         },
     );
-    if let Some(directory) = result.directory {
-        out_directory.write(BunString::clone_utf8(&directory));
+    match result {
+        EnableResult::Failed { message } => {
+            out_message.write(BunString::clone_utf8(message.as_bytes()));
+            STATUS_FAILED
+        }
+        EnableResult::Enabled { directory } => {
+            out_directory.write(BunString::clone_utf8(&directory));
+            STATUS_ENABLED
+        }
+        EnableResult::AlreadyEnabled { directory } => {
+            if let Some(directory) = directory {
+                out_directory.write(BunString::clone_utf8(&directory));
+            }
+            STATUS_ALREADY_ENABLED
+        }
+        EnableResult::Disabled => {
+            out_message.write(BunString::clone_utf8(
+                b"Disabled by NODE_DISABLE_COMPILE_CACHE",
+            ));
+            STATUS_DISABLED
+        }
     }
-    if let Some(message) = result.message {
-        out_message.write(BunString::clone_utf8(message.as_bytes()));
-    }
-    result.status
 }
 
 /// The C++ caller `transferToJS()`s the result.

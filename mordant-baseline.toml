@@ -52,9 +52,6 @@
 "field_valid_only_when:src/ast/ast_memory_allocator.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
-[bun_boringssl]
-"derived_field:src/boringssl/lib.rs" = 1
-
 [bun_brotli]
 "field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
 "field_valid_only_when:src/brotli/encoder/windowed.rs" = 1
@@ -85,15 +82,9 @@
 "unused_pub:src/collections/StaticHashMap.rs" = 4
 
 [bun_core]
-"bare_bool_args:src/bun_core/string/immutable.rs" = 1
-"bare_bool_args:src/bun_core/string/mod.rs" = 1
-"bare_bool_args:src/bun_core/util.rs" = 1
-"bool_cluster:src/bun_core/string/immutable/unicode.rs" = 1
 "bool_picks_one_of_two:src/bun_core/fmt.rs" = 1
 "defaulted_failure:src/bun_core/string/immutable.rs" = 1
 "derived_field:src/bun_core/env_var.rs" = 1
-"field_valid_only_when:src/bun_core/Progress.rs" = 1
-"field_valid_only_when:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/string/mod.rs" = 1
 "unused_pub:src/bun_core/lib.rs" = 1
@@ -175,8 +166,6 @@
 "freed_while_borrowed:src/http/AsyncHTTP.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
 "generic_body_not_generic:src/http/lib.rs" = 2
-"option_bool_as_enum:src/http/HeaderValueIterator.rs" = 1
-"options_as_enum:src/http/Signals.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 2
 "safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 2
@@ -262,14 +251,8 @@
 "field_valid_only_when:src/js_printer/lib.rs" = 1
 
 [bun_jsc]
-"bare_bool_args:src/jsc/JSPropertyIterator.rs" = 1
-"bool_beside_option:src/jsc/ConsoleObject.rs" = 1
-"bool_cluster:src/jsc/ConsoleObject.rs" = 1
 "bool_named_like_variant:src/jsc/VirtualMachine.rs" = 1
-"bool_picks_one_of_two:src/jsc/VirtualMachine.rs" = 1
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
-"field_valid_only_when:src/jsc/CallFrame.rs" = 1
-"field_valid_only_when:src/jsc/webcore/worker_options.rs" = 1
 "generic_body_not_generic:src/jsc/ConsoleObject.rs" = 5
 "generic_body_not_generic:src/jsc/JSPropertyIterator.rs" = 1
 "options_as_enum:src/jsc/MarkedArgumentBuffer.rs" = 1
@@ -357,9 +340,6 @@
 "bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_import_style.rs" = 1
 "bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_no_useless_spread.rs" = 1
 "bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_relative_url_style.rs" = 2
-
-[bun_lsquic_sys]
-"bool_picks_one_of_two:src/lsquic_sys/lib.rs" = 2
 
 [bun_md]
 "bool_cluster:src/md/helpers.rs" = 1
@@ -452,7 +432,7 @@
 "bool_picks_one_of_two:src/runtime/image/codecs.rs" = 1
 "bool_picks_one_of_two:src/runtime/node/Stat.rs" = 1
 "bool_picks_one_of_two:src/runtime/node/StatFS.rs" = 1
-"bool_picks_one_of_two:src/runtime/node/quic/session.rs" = 4
+"bool_picks_one_of_two:src/runtime/node/quic/session.rs" = 2
 "bool_picks_one_of_two:src/runtime/server/HTMLBundle.rs" = 1
 "bool_picks_one_of_two:src/runtime/server/ServerConfig.rs" = 1
 "bool_picks_one_of_two:src/runtime/server/mod.rs" = 1
@@ -673,9 +653,7 @@
 "bool_picks_one_of_two:src/uws/lib.rs" = 1
 
 [bun_uws_sys]
-"bare_bool_args:src/uws_sys/WebSocket.rs" = 1
 "bool_picks_one_of_two:src/uws_sys/Response.rs" = 1
-"bool_picks_one_of_two:src/uws_sys/udp.rs" = 2
 "unused_pub:src/uws_sys/Loop.rs" = 2
 
 [bun_valkey]

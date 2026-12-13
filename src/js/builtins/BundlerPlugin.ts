@@ -45,6 +45,9 @@ export function loadAndResolvePluginsForServe(
   plugins: Array<string | $Node.BundlerPlugin.Plugin>,
   bunfig_folder: string,
   runSetupFn: typeof runSetupFunction,
+  isDevServer: boolean,
+  reactFastRefresh: boolean,
+  jsxDevelopment: boolean,
 ) {
   // Same config as created in HTMLBundle.init
   let config: $Node.BundlerPlugin.Config = {
@@ -52,6 +55,8 @@ export function loadAndResolvePluginsForServe(
     experimentalHtml: true,
     target: "browser",
     root: bunfig_folder,
+    reactFastRefresh,
+    jsx: { development: jsxDevelopment },
   };
 
   class InvalidBundlerPluginError extends TypeError {
@@ -94,6 +99,7 @@ export function loadAndResolvePluginsForServe(
         onstart_promises_array,
         i === plugins.length - 1,
         false,
+        isDevServer,
         runSetupFn,
       ] satisfies Parameters<typeof runSetupFunction>);
     }
@@ -103,6 +109,34 @@ export function loadAndResolvePluginsForServe(
   })(plugins, bunfig_folder, runSetupFn, bundlerPlugin);
 
   return promiseResult;
+}
+
+export function runOnStartCallbacks(this: $Node.BundlerPlugin): Promise<void> | void {
+  const callbacks = this.$onStartCallbacks;
+  if (!callbacks) {
+    return;
+  }
+  const promises: Promise<void>[] = [];
+  for (const callback of callbacks) {
+    try {
+      const promise = Promise.$resolve(callback());
+      $pokePromiseAsHandled(promise);
+      $arrayPush(promises, promise);
+    } catch (error) {
+      const promise = Promise.$reject(error);
+      $pokePromiseAsHandled(promise);
+      $arrayPush(promises, promise);
+    }
+  }
+  if (promises.length > 0) {
+    return Promise.allSettled(promises).then(results => {
+      for (const result of results) {
+        if (result.status === "rejected") {
+          throw result.reason;
+        }
+      }
+    });
+  }
 }
 
 export function runOnEndCallbacks(
@@ -150,7 +184,8 @@ export function runOnEndCallbacks(
  * The `setup` function may define `onLoad`, `onResolve`, `onBeforeParse`, `onStart` callbacks.
  * Those callbacks will be added to the `BundlerPlugin` via cpp functions like `.addFilter()` (see JSBundlerPlugin.cpp)
  *
- * Any `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
+ * Dev server `onStart()` callbacks are retained for the native bundle preparation barrier.
+ * Other `onStart()` callbacks are invoked here and their promises appended to the `promises` array parameter.
  * The `promises` parameter remains undefined if no `onStart()` callbacks are defined.
  * It is a promise if the plugin before has not finished: then `setup` runs once it has.
  */
@@ -161,10 +196,13 @@ export function runSetupFunction(
   promises: Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined,
   is_last: boolean,
   isBake: boolean,
+  isDevServer: boolean,
   runSetupFn: AnyFunction,
 ): Promise<Promise<unknown>[] | undefined> | Promise<unknown>[] | undefined {
   if ($isPromise<Promise<unknown>[] | undefined>(promises)) {
-    return promises.$then(promises => runSetupFn.$call(this, setup, config, promises, is_last, isBake, runSetupFn));
+    return promises.$then(promises =>
+      runSetupFn.$call(this, setup, config, promises, is_last, isBake, isDevServer, runSetupFn),
+    );
   }
   type OnLoadCallback = $Node.BundlerPlugin.OnLoadCallback;
   type OnResolveCallback = $Node.BundlerPlugin.OnResolveCallback;
@@ -264,11 +302,17 @@ export function runSetupFunction(
 
   const self = this;
   function onStart(this: PluginBuilderExt, callback: () => void | Promise<void>): PluginBuilderExt {
-    if (isBake) {
+    if (isBake && !isDevServer) {
       throw new TypeError("onStart() is not supported in Bake yet");
     }
     if (!$isCallable(callback)) {
       throw new TypeError("callback must be a function");
+    }
+
+    if (isDevServer) {
+      self.$onStartCallbacks ??= [];
+      $arrayPush(self.$onStartCallbacks, callback);
+      return this;
     }
 
     const ret = callback();
@@ -614,7 +658,24 @@ export function runOnLoadPlugins(
           throw new TypeError(`onLoad() returned the loader "${loader}", which is not supported`);
         }
 
-        this.onLoadAsync(internalID, contents as any, chosenLoader);
+        const { watchFiles, watchDirs } = result;
+        for (const [name, paths] of [
+          ["watchFiles", watchFiles],
+          ["watchDirs", watchDirs],
+        ]) {
+          if (paths === undefined) {
+            continue;
+          }
+          if (!$isJSArray(paths)) {
+            throw new TypeError(`onLoad plugins '${name}' field must be an array`);
+          }
+          for (const watchPath of paths) {
+            if (typeof watchPath !== "string" || !require("node:path").isAbsolute(watchPath)) {
+              throw new TypeError(`onLoad plugins '${name}' entries must be absolute paths`);
+            }
+          }
+        }
+        this.onLoadAsync(internalID, contents as any, chosenLoader, watchFiles, watchDirs);
         return null;
       }
     }

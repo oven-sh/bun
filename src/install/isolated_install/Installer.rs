@@ -1,10 +1,10 @@
 use core::sync::atomic::{AtomicU8, Ordering};
 use std::collections::VecDeque;
-use std::io::Write as _;
 
 use bun_ast::Log;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::EscapeControlChars;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Environment, Global, Output};
 use bun_core::{ZStr, strings};
 use bun_paths::{self as paths, OSPath, Path};
@@ -1199,7 +1199,7 @@ impl Task {
                         if list.first_index == 0 {
                             for (i, item) in list.items[1..].iter().enumerate() {
                                 if item.is_some() {
-                                    list.first_index = u8::try_from(i + 1).expect("int cast");
+                                    list.first_index = i + 1;
                                     break;
                                 }
                             }
@@ -1435,22 +1435,19 @@ impl<'a> Installer<'a> {
 
         let mut version_buf: Vec<u8> = Vec::new();
 
-        write!(&mut version_buf, "{}@", bstr::BStr::new(pkg_name)).expect("unreachable");
+        version_buf.push_fmt(format_args!("{}@", bstr::BStr::new(pkg_name)));
 
         match pkg_res.tag {
             ResolutionTag::Workspace => {
                 if let Some(workspace_version) = lockfile.workspace_versions.get(&pkg_name_hash) {
-                    write!(&mut version_buf, "{}", workspace_version.fmt(string_buf))
-                        .expect("unreachable");
+                    version_buf.push_fmt(format_args!("{}", workspace_version.fmt(string_buf)));
                 }
             }
             _ => {
-                write!(
-                    &mut version_buf,
+                version_buf.push_fmt(format_args!(
                     "{}",
                     pkg_res.fmt(string_buf, bun_core::fmt::PathSep::Posix),
-                )
-                .expect("unreachable");
+                ));
             }
         }
 

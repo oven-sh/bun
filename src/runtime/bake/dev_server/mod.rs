@@ -208,12 +208,8 @@ impl GraphTraceState {
     }
 
     pub(crate) fn clear_and_free(&mut self) {
-        self.client_bits
-            .resize(0, false)
-            .expect("freeing memory can not fail");
-        self.server_bits
-            .resize(0, false)
-            .expect("freeing memory can not fail");
+        self.client_bits = DynamicBitSet::default();
+        self.server_bits = DynamicBitSet::default();
         self.failures = Vec::new();
     }
 }

@@ -203,16 +203,16 @@ macro_rules! new_store {
                     // Nothing was ever allocated on this thread — the first
                     // `Block` is still un-materialised (`current` is null; the
                     // next `allocate()` mallocs it). Equivalent to a fresh store.
-                    if store.head.is_none() {
+                    let Some(head) = store.head.as_deref_mut() else {
                         debug_assert!(store.current.is_null());
                         return;
-                    }
+                    };
 
                     #[cfg(debug_assertions)]
                     {
                         // `next: Option<Box<Block>>` makes the chain a safe
                         // singly-linked list; walk it via `&mut` reborrows.
-                        let mut it: Option<&mut Block> = store.head.as_deref_mut();
+                        let mut it: Option<&mut Block> = Some(&mut *head);
                         while let Some(block) = it {
                             block.buffer = [MaybeUninit::new(0xAA); Block::SIZE];
                             it = block.next.as_deref_mut();
@@ -222,15 +222,8 @@ macro_rules! new_store {
                     // Rewind to the head block; overflow blocks keep their stale
                     // `bytes_used` until `allocate()` advances onto them and
                     // zeroes them then (matches the pre-split behaviour).
-                    let head_ptr: *mut Block = {
-                        let head = store
-                            .head
-                            .as_deref_mut()
-                            .expect("head is Some — checked above");
-                        head.bytes_used = 0;
-                        ::core::ptr::from_mut(head)
-                    };
-                    store.current = head_ptr;
+                    head.bytes_used = 0;
+                    store.current = ::core::ptr::from_mut(head);
                 }
 
                 fn allocate<T: $crate::new_store::StoredIn<Store>>(store: &mut Store) -> NonNull<T> {

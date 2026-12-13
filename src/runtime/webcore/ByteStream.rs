@@ -2,6 +2,7 @@ use core::cell::Cell;
 
 use bun_alloc::AllocError;
 use bun_collections::VecExt;
+use bun_core::LosslessFrom;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::strong::Optional as StrongOptional;
 use bun_jsc::{self as jsc, JSValue, JsCell, JsCellRefExt as _};
@@ -310,8 +311,7 @@ impl readable_stream::SourceContext for ByteStream {
         // #define LIBUS_RECV_BUFFER_LENGTH 524288
         // For HTTPS, the size is probably quite a bit lower like 64 KB due to TLS transmission.
         // We add 1 extra page size so that if there's a little bit of excess buffered data, we avoid extra allocations.
-        let page_size: blob::SizeType =
-            blob::SizeType::try_from(bun_sys::page_size()).expect("int cast");
+        let page_size = blob::SizeType::lossless_from(bun_sys::page_size());
         streams::Start::ChunkSize((512 * 1024 + page_size).min(self.high_water_mark.max(page_size)))
     }
 
@@ -410,8 +410,9 @@ impl readable_stream::SourceContext for ByteStream {
             return blob.to_promise(cx, action);
         }
 
-        self.buffer_action.set(Some(BufferAction::new(action, cx)));
-        let promise = self.buffer_action.get().as_ref().unwrap().value();
+        let action = BufferAction::new(action, cx);
+        let promise = action.value();
+        self.buffer_action.set(Some(action));
         // Signal after the action is installed so a backpressure-gated
         // producer observes it; a synchronous producer may fulfil it inline.
         self.signal_drained();
@@ -627,26 +628,24 @@ impl ByteStream {
             return Ok(());
         }
 
+        // R-2: the action leaves the cell first; `signal_drained` and `reject` can re-enter and consume the slot.
+        if let streams::Result::Err(err) = &stream
+            && let Some(mut action) = self.buffer_action.replace(None)
+        {
+            bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
+
+            let global = &*self.global_this();
+            self.signal_drained();
+            action.reject(global, err);
+
+            self.buffered.clear();
+            self.pending_error.set(None);
+            self.buffer_action.set(None);
+
+            return Ok(());
+        }
+
         if self.buffer_action.get().is_some() {
-            if let streams::Result::Err(err) = &stream {
-                // Explicit post-reject cleanup; runs after `action.reject`
-                // (`?` would skip it).
-                bun_output::scoped_log!(ByteStream, "ByteStream.onData err  action.reject()");
-
-                let global = &*self.global_this();
-                // R-2: move the action out of the cell *before* `signal_drained`
-                // and `reject`; both can re-enter and consume the slot.
-                let mut action = self.buffer_action.replace(None).unwrap();
-                self.signal_drained();
-                action.reject(global, err);
-
-                self.buffered.clear();
-                self.pending_error.set(None);
-                self.buffer_action.set(None);
-
-                return Ok(());
-            }
-
             // R-2: the drain signal can re-enter and consume `buffer_action`,
             // so the paths below re-take it with `let`-`else`.
             self.signal_drained();

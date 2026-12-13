@@ -1,6 +1,7 @@
 //! HTTP request handling: routing `/_bun/*` paths, host and origin checks, and static responses.
 
 use super::*;
+use bun_core::UnwrapOrOom as _;
 
 /// Handler dispatch for `on_dev_route`. A fn pointer cannot be a const
 /// generic, so use a `ConstParamTy` enum instead and
@@ -333,7 +334,7 @@ fn on_page_request(
     };
     let route_bundle_index = dev
         .get_or_put_route_bundle(route_bundle::UnresolvedIndex::Framework(route_index))
-        .expect("oom");
+        .unwrap_or_oom();
     let mut ctx = RequestEnsureRouteBundledCtx {
         req,
         resp,

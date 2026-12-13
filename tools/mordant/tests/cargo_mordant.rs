@@ -1779,6 +1779,21 @@ fn workspace_lints_count_a_state_that_one_target_builds() {
 }
 
 #[test]
+fn workspace_lints_join_the_implementations_of_each_target() {
+    let main = "trait T {\n    fn m(&self, is_a: bool, is_b: bool);\n}\n\
+                #[cfg(unix)]\nimpl T for u8 {\n    fn m(&self, is_a: bool, is_b: bool) {}\n}\n\
+                #[cfg(windows)]\nimpl T for u8 {\n    fn m(&self, is_x: bool, _: bool) {}\n}\n\
+                fn main() {\n    0.m(true, false);\n    0.m(false, true);\n    \
+                0.m(false, false);\n    #[cfg(windows)]\n    0.m(true, true);\n}\n";
+    let root = workspace("world_impls", &[("src/main.rs", main)]);
+    let out = stderr(&cargo_mordant_with(&root, &LINUX, &[]));
+    assert!(out.contains("hold one state"), "{out}");
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert!(!out.contains("hold one state"), "{out}");
+}
+
+#[test]
 fn workspace_lints_leave_a_member_whose_users_are_left_out() {
     let root = flags("world_partial", "closed-workspace = true\n");
     let out = stderr(&cargo_mordant_with(&root, &["-p", "a"], &[]));
@@ -1960,9 +1975,19 @@ fn workspace_lints_leave_what_unseen_code_can_build() {
     let out = stderr(&cargo_mordant(&crates("world_build_dep", CLOSED, &files)));
     assert!(!out.contains(EITHER_FOUND), "{out}");
 
-    for (predicate, is_found) in [("not(debug_assertions)", false), ("windows", true)] {
+    for (predicate, is_found) in [
+        ("cfg!(not(debug_assertions))", false),
+        ("cfg!(windows)", true),
+        ("cfg!(hardened)", false),
+        ("HARDENED", false),
+        ("HARDENED || WINDOWS", false),
+        ("EITHER", false),
+        ("WINDOWS", true),
+    ] {
         let main = format!(
-            "{EITHER}fn main() {{\n    each();\n    if cfg!({predicate}) {{\n        {}\n    }}\n}}\n",
+            "{EITHER}const HARDENED: bool = cfg!(hardened);\nconst WINDOWS: bool = cfg!(windows);\n\
+             const EITHER: bool = HARDENED || WINDOWS;\n\
+             fn main() {{\n    each();\n    if {predicate} {{\n        {}\n    }}\n}}\n",
             both("crate")
         );
         let root = workspace("world_cfg", &[("src/main.rs", &main)]);

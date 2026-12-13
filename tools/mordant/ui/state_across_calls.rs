@@ -147,3 +147,11 @@ pub fn boths(on: bool) -> [Both; 3] {
     let build: fn(bool, bool) -> Both = Both;
     [Both(true, false), Both(false, true), build(on, on)]
 }
+
+// Flagged: a parameter without a name has a place too.
+fn paint(_: Option<u8>, _: Option<u16>) {}
+
+pub fn paints() {
+    paint(Some(1), None);
+    paint(None, Some(1));
+}

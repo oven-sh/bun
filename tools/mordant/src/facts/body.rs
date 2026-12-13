@@ -47,9 +47,9 @@ impl<'tcx> Recorder<'tcx> {
         let local = |(local, decl): (Local, &mir::LocalDecl<'tcx>)| ir::LocalDecl {
             ty: self.ty(decl.ty),
             name: names[local],
-            span: match names[local] {
-                Some(_) => self.span(decl.source_info.span),
-                None => ir::Span::default(),
+            span: match names[local].is_some() || local.as_usize() <= body.arg_count {
+                true => self.span(decl.source_info.span),
+                false => ir::Span::default(),
             },
         };
         ir::Body {

@@ -90,5 +90,23 @@ LL |     open(Some(path), None) + open(None, Some(fd))
    = help: replace them with an enum of the 2 of 4 combinations that occur: `path`, `fd`
    = note: `#[warn(options_as_enum)]` on by default
 
-warning: 5 warnings emitted
+warning: `_` and `_` in every call of `paint` hold one state: exactly one of `_` and `_` is `Some`
+  --> $DIR/state_across_calls.rs:152:10
+   |
+LL | fn paint(_: Option<u8>, _: Option<u16>) {}
+   |          ^
+   |
+note: `_` can be `Some` from here
+  --> $DIR/state_across_calls.rs:155:5
+   |
+LL |     paint(Some(1), None);
+   |     ^^^^^^^^^^^^^^^^^^^^
+note: `_` can be `Some` from here
+  --> $DIR/state_across_calls.rs:156:5
+   |
+LL |     paint(None, Some(1));
+   |     ^^^^^^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: `_`, `_`
+
+warning: 6 warnings emitted
 

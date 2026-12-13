@@ -1235,5 +1235,26 @@ export {};
     reports: {},
     exitCode: 0,
   })),
+  {
+    name: "an async function with 8,000 variables and 8,000 branches",
+    file: "a.js",
+    text: () =>
+      `let shared = 0;\nexport async function f(a) {\n${seq(8_000, i => `  let v${i} = a;\n  if (v${i}) a();\n`)}` +
+      `  shared = shared + (await a());\n}\n`,
+    rules: { "require-atomic-updates": "error" },
+    eslint: true,
+    reports: { "require-atomic-updates": 1 },
+    exitCode: 1,
+  },
+  {
+    name: "a method with 64 calls of a function that has its name",
+    file: "a.js",
+    text: () =>
+      `class A extends React.Component {\n  a() {\n    b(this.state.c);\n${rep("    a();\n", 64)}  }\n` +
+      `  d() {\n    this.setState({ c: a() });\n  }\n}\n`,
+    rules: { "react/no-access-state-in-setstate": "error" },
+    reports: { "react/no-access-state-in-setstate": 255 },
+    exitCode: 1,
+  },
   ...reactCompiler,
 ];

@@ -1083,13 +1083,15 @@ test.concurrent.each(["while the list is made", "while the list is walked"])(
   120_000,
 );
 
-test.concurrent(
-  "threads import the same modules in a compiled test run",
-  async () => {
+test.concurrent.each(["without", "after"])(
+  "threads import the same modules in a compiled test run, %s a mock",
+  async when => {
     const rounds = Array.from({ length: 20 }, (_, round) => round);
     const files: Record<string, string> = {
+      "mocked.mjs": `export const value = 1;`,
       "main.test.js": `
-        import { expect, test } from "bun:test";
+        import { expect, mock, test } from "bun:test";
+        ${when === "after" ? `mock.module("./mocked.mjs", () => ({ value: 2 })); await import("./mocked.mjs");` : ""}
         const rounds = [${rounds.map(round => `[() => import("./a${round}.mjs"), () => import("./b${round}.mjs")]`).join()}];
         const count = async load => Object.keys(await load()).length;
         test("counts", async () => {
@@ -1108,15 +1110,79 @@ test.concurrent(
       files[`b${round}.mjs`] = `export * from "./a${round}.mjs"; ${exportsFrom(40)}`;
     }
     using own = tempDir("threads-compiled-test-run-imports", files);
-    await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--aot", "./main.test.js"],
-      cwd: String(own),
-      env: bunEnv,
-      stderr: "pipe",
+    expect(await run(bunExe(), "test", `--cwd=${own}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads have loads of their own in a compiled test run without mocks",
+  async () => {
+    using tests = tempDir("threads-compiled-own-loads", {
+      "main.test.js": `
+        import { expect, test } from "bun:test";
+        import { main, thread } from "./start.cjs";
+        const isOnMain = Thread.current === main;
+        test("start", async () => expect([isOnMain, await thread.asyncJoin()]).toEqual([true, 1]));
+        test("cycle", async () => {
+          new Thread(() => require("./file.cjs")).join();
+          expect((await import("./file.cjs")).late).toBe(2);
+        });`,
+      "start.cjs": `exports.main = Thread.current; (exports.thread = new Thread(() => require("./other.mjs").value)).join();`,
+      "other.mjs": `import "./start.cjs"; export const value = 1;`,
+      "file.cjs": `exports.early = 1; exports.late = require("./back.mjs").early + 1;`,
+      "back.mjs": `import * as file from "./file.cjs"; export const early = file.early;`,
     });
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    expect(stderr).toContain(" 1 pass\n 0 fail\n");
-    expect(exitCode).toBe(0);
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(2));
+  },
+  120_000,
+);
+
+test.concurrent(
+  "a file that registers a plugin and throws on a thread keeps its error in a compiled test run",
+  async () => {
+    using tests = tempDir("threads-compiled-registers", {
+      "main.test.js": `
+        import { expect, test } from "bun:test";
+        const load = () => import("./registers.cjs").catch(error => error.message);
+        test("once", async () => expect([await new Thread(load).asyncJoin(), await load()]).toEqual(["1", "1"]));`,
+      "registers.cjs": `
+        exports.run = globalThis.runs = (globalThis.runs ?? 0) + 1;
+        Bun.plugin({ setup(build) { build.onResolve({ filter: /nothing$/ }, () => {}); } });
+        throw new Error(exports.run);`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+const mockOf = (name: string) =>
+  `import { mock } from "bun:test"; mock.module("${name}", async () => (await new Promise(setImmediate), { EOL: "replaced" }));`;
+test.concurrent.each([
+  ["a mock of a file", "./original.mjs", mockOf("./original.mjs")],
+  ["a mock of a built-in module", "node:os", mockOf("node:os")],
+  ["a mock of a missing package", "missing", mockOf("missing")],
+  [
+    "a plugin's redirect",
+    "./original.mjs",
+    `Bun.plugin({ setup: build => void build.onResolve({ filter: /original.mjs$/ }, () => ({ path: require.resolve("./other.mjs") })) });`,
+  ],
+])(
+  "a thread sees %s below a possible cycle in a compiled test run",
+  async (_, specifier, preload) => {
+    using tests = tempDir("threads-compiled-replaced", {
+      "preload.js": preload,
+      "main.test.js": `
+        import { expect, test } from "bun:test";
+        test("seen", async () => expect(await new Thread(async () => (await import("./root.mjs")).seen).asyncJoin()).toBe("replaced"));`,
+      "root.mjs": `import "./back.cjs"; import { EOL } from "${specifier}"; export const seen = EOL;`,
+      "back.cjs": `if (globalThis.never) require("./root.mjs");`,
+      "original.mjs": `export const EOL = "original";`,
+      "other.mjs": `export const EOL = "replaced";`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--preload=./preload.js")).toMatchObject(
+      endOfCompiledTestRun(1),
+    );
   },
   120_000,
 );

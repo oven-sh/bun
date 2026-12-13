@@ -539,7 +539,7 @@ A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that 
 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 
-Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
+Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers and module mocks of `bun:test`. That includes ending a mock with its `[Symbol.dispose]()`, and calling `Bun.plugin.clearAll()` while there are mocks.
 
 ## Limits
 

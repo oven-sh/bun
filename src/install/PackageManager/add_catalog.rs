@@ -1,9 +1,8 @@
-use std::io::Write as _;
-
 use bstr::BStr;
 use bun_alloc::AllocError;
 use bun_ast::{E, Expr, ExprData, Loc, StoreRef, StoreStr};
 use bun_collections::VecExt as _;
+use bun_core::fmt::PushFmt as _;
 use bun_core::fmt::for_terminal;
 use bun_core::{Global, Output, strings};
 use bun_semver::{self as Semver, SlicedString};
@@ -1064,16 +1063,13 @@ pub(crate) fn edit_root_after_install(
                 };
                 let mut literal = Vec::new();
                 if seed.version.literal.slice(buf).starts_with(b"npm:") {
-                    write!(&mut literal, "npm:{}@", BStr::new(target.slice(buf)))
-                        .expect("infallible: in-memory write");
+                    literal.push_fmt(format_args!("npm:{}@", BStr::new(target.slice(buf))));
                 }
-                write!(
-                    &mut literal,
+                literal.push_fmt(format_args!(
                     "{}{}",
                     if exact { "" } else { "^" },
                     resolutions[pkg_id as usize].npm().version.fmt(buf)
-                )
-                .expect("infallible: in-memory write");
+                ));
                 literal
             }
         };

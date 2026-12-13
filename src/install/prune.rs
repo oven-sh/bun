@@ -2,11 +2,11 @@ use bun_sort::SortByNumber;
 use core::cell::{Cell, RefCell};
 use core::ops::Range;
 use std::borrow::Cow;
-use std::io::Write as _;
 use std::sync::Arc;
 
 use bstr::BStr;
 use bun_collections::{DynamicBitSet, index_sort};
+use bun_core::fmt::PushFmt as _;
 use bun_core::time::nano_timestamp;
 use bun_core::{Global, Output, ZBox, ZStr, handle_oom, strings};
 use bun_install_types::NodeLinker::NodeLinker;
@@ -1987,12 +1987,10 @@ pub(crate) fn unlink_dropped_dependencies(manager: &mut PackageManager, before: 
                 }
                 let entry_id = store_entry::Id::from(entry_idx as u32);
                 name.clear();
-                write!(
-                    name,
+                name.push_fmt(format_args!(
                     "{}",
                     store_entry::fmt_store_path(entry_id, &store, after)
-                )
-                .expect("Vec<u8> write is infallible");
+                ));
                 // Skip entries that are symlinks into the global store. In the global store, a
                 // package with different dependencies gets a different entry.
                 let Some(dir) = open_real_subdir(&store_dir, &name)
@@ -2370,12 +2368,10 @@ fn push_store_entry_names(
             continue;
         }
         name.clear();
-        write!(
-            name,
+        name.push_fmt(format_args!(
             "{}",
             store_entry::fmt_store_path(store_entry::Id::from(entry_idx as u32), store, lockfile)
-        )
-        .expect("Vec<u8> write is infallible");
+        ));
         names.push(name.as_slice().into());
     }
 }

@@ -548,19 +548,25 @@ impl Package<u64> {
 
         let package_version = *package_version_ptr;
 
-        let dependency_groups: &[DependencyGroup] = &{
-            let mut out: Vec<DependencyGroup> = Vec::with_capacity(4);
+        let dependency_groups: &[(&DependencyGroup, &ExternalStringMap)] = &{
+            let mut out = Vec::with_capacity(4);
             if FEATURES.dependencies {
-                out.push(DependencyGroup::DEPENDENCIES);
+                out.push((
+                    &DependencyGroup::DEPENDENCIES,
+                    &package_version.dependencies,
+                ));
             }
             if FEATURES.dev_dependencies {
-                out.push(DependencyGroup::DEV);
+                out.push((&DependencyGroup::DEV, &package_version.dev_dependencies));
             }
             if FEATURES.optional_dependencies {
-                out.push(DependencyGroup::OPTIONAL);
+                out.push((
+                    &DependencyGroup::OPTIONAL,
+                    &package_version.optional_dependencies,
+                ));
             }
             if FEATURES.peer_dependencies {
-                out.push(DependencyGroup::PEER);
+                out.push((&DependencyGroup::PEER, &package_version.peer_dependencies));
             }
             out
         };
@@ -568,7 +574,7 @@ impl Package<u64> {
         let mut string_builder = crate::string_builder!(lockfile);
 
         let mut total_dependencies_count: u32 = (dependency_groups.iter())
-            .map(|group| package_version.dep_group(group.field).value.len)
+            .map(|(_, map)| map.value.len)
             .sum();
 
         let dependencies_list = &mut lockfile.buffers.dependencies;
@@ -601,8 +607,7 @@ impl Package<u64> {
             let dependencies = &mut dependencies_list[dep_start..total_len];
 
             total_dependencies_count = 0;
-            for group in dependency_groups {
-                let map: ExternalStringMap = package_version.dep_group(group.field);
+            for (group, map) in dependency_groups {
                 let keys = map.name.get(&manifest.external_strings);
                 let version_strings = map.value.get(&manifest.external_strings_for_versions);
 

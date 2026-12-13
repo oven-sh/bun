@@ -1,7 +1,6 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::cell::Cell;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bun_core::strings;
 use bun_core::{Environment, Output};
@@ -1308,9 +1307,7 @@ pub(crate) fn alloc_github_url_for_ref(
     let owner = this.lockfile.str(&repository.owner);
     let repo = this.lockfile.str(&repository.repo);
 
-    let mut out = Vec::new();
-    write!(
-        &mut out,
+    format!(
         "{}/repos/{}/{}{}tarball/{}",
         bstr::BStr::new(strings::without_trailing_slash(github_api_url)),
         bstr::BStr::new(owner),
@@ -1319,8 +1316,7 @@ pub(crate) fn alloc_github_url_for_ref(
         if !repo.is_empty() { "/" } else { "" },
         bstr::BStr::new(committish),
     )
-    .expect("unreachable");
-    out
+    .into_bytes()
 }
 
 /// A later dependency that joins an entry left in `task_queue` waits forever. Returns the waiters.

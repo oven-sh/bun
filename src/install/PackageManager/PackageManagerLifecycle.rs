@@ -1,11 +1,11 @@
 use crate::lockfile::package::PackageColumns as _;
 use core::sync::atomic::Ordering;
-use std::io::Write as _;
 
 use bstr::BStr;
 
 use bun_collections::ArrayHashMap;
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::{Output, ZBox, fmt as bun_fmt, handle_oom};
 use bun_core::{ZStr, strings};
 use bun_paths::{EnvPath, Path};
@@ -91,8 +91,7 @@ impl PackageManager {
                         break 'brk None;
                     }
                     let mut name_and_version: Vec<u8> = Vec::new();
-                    write!(
-                        &mut name_and_version,
+                    name_and_version.push_fmt(format_args!(
                         "{}@{}",
                         BStr::new(
                             pkg.name
@@ -102,8 +101,7 @@ impl PackageManager {
                             self.lockfile.buffers.string_bytes.as_slice(),
                             PathSep::Posix
                         ),
-                    )
-                    .expect("unreachable");
+                    ));
                     let name_and_version_hash = SemverStringBuilder::string_hash(&name_and_version);
                     let Some(patched_dep) = self
                         .lockfile

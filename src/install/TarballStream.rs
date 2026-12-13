@@ -18,7 +18,7 @@ use bun_archive::tar::{self, Event};
 use bun_collections::VecExt;
 #[cfg(windows)]
 use bun_core::strings;
-use bun_core::{self, Output, env_var, fmt as bun_fmt};
+use bun_core::{self, LosslessFrom, Output, env_var, fmt as bun_fmt};
 use bun_paths::{self, OSPathChar, OSPathSliceZ};
 use bun_ptr::Unique;
 #[cfg(windows)]
@@ -130,19 +130,18 @@ impl TarballStream {
         // env_var.get() returns Option<u64> even when a default
         // is configured; the var has a 2 MiB
         // default so unwrap is infallible here.
-        usize::try_from(env_var::BUN_INSTALL_STREAMING_MIN_SIZE.get().unwrap()).expect("int cast")
+        usize::lossless_from(env_var::BUN_INSTALL_STREAMING_MIN_SIZE.get().unwrap())
     }
 
     /// Compressed bytes to buffer in `pending` before the HTTP thread
     /// schedules a drain; without this each body chunk re-wakes a worker
     /// once the drain has yielded. See `BUN_INSTALL_STREAMING_DRAIN_THRESHOLD`.
     fn drain_threshold() -> usize {
-        usize::try_from(
+        usize::lossless_from(
             env_var::BUN_INSTALL_STREAMING_DRAIN_THRESHOLD
                 .get()
                 .unwrap(),
         )
-        .expect("int cast")
     }
 
     pub(crate) fn init(extract_task: Unique<Task>) -> Box<TarballStream> {
@@ -526,7 +525,7 @@ impl Extraction {
                 // Mask to permission bits so setuid/setgid/sticky bits from the
                 // archive never reach `openat`'s mode argument.
                 #[cfg(not(windows))]
-                let mode: Mode = Mode::try_from((entry.perm() & 0o777) | 0o666).expect("int cast");
+                let mode: Mode = (entry.perm() & 0o777) | 0o666;
                 let file = File::from_fd(open_output_file(dest, path, path_slice, mode)?);
                 self.entry_count += 1;
                 self.out = Some(bun_archive::EntryWriter::new(file));

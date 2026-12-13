@@ -1,5 +1,4 @@
 use bun_collections::VecExt;
-use std::io::Write as _;
 use std::sync::LazyLock;
 
 use crate::Error;
@@ -95,13 +94,11 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     ];
     let headers = HeaderBuilder::from_pairs(&header_list)?;
 
-    let mut print_buf: Vec<u8> = Vec::new();
-    write!(
-        &mut print_buf,
+    let print_buf = format!(
         "{}/-/whoami",
         bstr::BStr::new(strings::without_trailing_slash(registry_url.href)),
     )
-    .unwrap();
+    .into_bytes();
 
     let mut response_buf = MutableString::init(1024)?;
     let url = URL::parse(&print_buf);
@@ -744,8 +741,7 @@ pub mod registry {
     const MAX_MANIFEST_AGE: u32 = 300;
 
     fn seconds_from_now(seconds: u32) -> u32 {
-        (u64::try_from(bun_core::time::timestamp().max(0)).expect("int cast") as u32)
-            .saturating_add(seconds)
+        (bun_core::time::timestamp().max(0) as u32).saturating_add(seconds)
     }
 
     /// True for a cached manifest that was written while the system clock was set in the future.
@@ -1018,17 +1014,6 @@ impl Default for PackageVersion {
 impl PackageVersion {
     pub(crate) fn all_dependencies_bundled(&self) -> bool {
         self.bundled_dependencies.is_invalid()
-    }
-
-    /// Used by `Package.fromNPM` to walk dependency groups by name.
-    pub(crate) fn dep_group(&self, field: &[u8]) -> ExternalStringMap {
-        match field {
-            b"dependencies" => self.dependencies,
-            b"dev_dependencies" => self.dev_dependencies,
-            b"optional_dependencies" => self.optional_dependencies,
-            b"peer_dependencies" => self.peer_dependencies,
-            _ => unreachable!("PackageVersion::dep_group: unknown field"),
-        }
     }
 }
 
@@ -2944,7 +2929,12 @@ impl PackageManifest {
 
                 let mut non_optional_peer_dependency_offset: usize = 0;
 
-                for (group_idx, pair) in DEPENDENCY_GROUPS.iter().enumerate() {
+                let groups: [_; DEPENDENCY_GROUPS.len()] = [
+                    &mut package_version.dependencies,
+                    &mut package_version.optional_dependencies,
+                    &mut package_version.peer_dependencies,
+                ];
+                for (pair, group) in DEPENDENCY_GROUPS.iter().zip(groups) {
                     let is_peer = pair.prop == b"peerDependencies";
                     // For peer deps, fall through with an empty `items`
                     // slice when `peerDependencies` is absent so that
@@ -3148,16 +3138,10 @@ impl PackageManifest {
                             dependency_values_cursor += count;
                         }
 
-                        let map = ExternalStringMap {
+                        *group = ExternalStringMap {
                             name: name_list,
                             value: version_list,
                         };
-                        match group_idx {
-                            0 => package_version.dependencies = map,
-                            1 => package_version.optional_dependencies = map,
-                            2 => package_version.peer_dependencies = map,
-                            _ => unreachable!("DEPENDENCY_GROUPS has 3 entries"),
-                        }
                     }
                 }
 

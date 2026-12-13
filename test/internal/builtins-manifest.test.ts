@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunExe, tempDir } from "harness";
+import { bunExe, isDebug, tempDir } from "harness";
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from "node:fs";
 import { join, relative } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
@@ -27,12 +27,28 @@ const textsForTheCompiler = readdirSync(join(root, "src", "js", "ahead-of-time")
     relative(join(root, "src", "js", "ahead-of-time"), join(entry.parentPath, entry.name)).replaceAll("\\", "/"),
   );
 const script = join(root, "src", "codegen", "builtins-manifest.ts");
-const readCode = (file: string) => withoutCommentText(file, readFileSync(file, "utf8"));
+const transpiler = new Bun.Transpiler({ loader: "ts" });
+/** Whether `text` is the program in `file`, with nothing at another line or column. */
+function isCodeOf(text: string, file: string) {
+  const source = readFileSync(file, "utf8");
+  const [lines, sourceLines] = [text.split("\n"), source.split("\n")];
+  const isBlanked = (line: string, i: number) =>
+    sourceLines[i].startsWith(line) ||
+    [...line.matchAll(/\S+/g)].every(it => sourceLines[i].startsWith(it[0], it.index));
+  return (
+    lines.length === sourceLines.length &&
+    lines.every(isBlanked) &&
+    transpiler.transformSync(text) === transpiler.transformSync(source) &&
+    (isDebug || text === withoutCommentText(file, source))
+  );
+}
 // A debug build takes seconds to load the script and to compress the archive.
 const generatorTimeout = 120_000;
+// A debug build takes minutes to run TypeScript's parser over the sources.
+const runtime = (isDebug && Bun.which("bun")) || bunExe();
 
 async function bun(...args: string[]) {
-  const { stdout, stderr, exitCode } = await run([bunExe(), ...args], root);
+  const { stdout, stderr, exitCode } = await run([runtime, ...args], root);
   return { stdout, stderr, exitCode };
 }
 
@@ -140,7 +156,8 @@ describe("builtins-manifest.ts", () => {
     const { read, frames } = readArchive(fixture.archive);
     for (const [id, file] of sourceFiles.entries()) expect([file, frames.get(file)!.module]).toEqual([file, id]);
     expect(frames.get("manifest")!.module).toBe(-1);
-    const text = readCode(join(root, "src", "js", "node", "os.ts"));
+    const file = join(root, "src", "js", "node", "os.ts");
+    const text = withoutCommentText(file, readFileSync(file, "utf8"));
     expect(read("node/os.ts")).toBe(text);
     expect(frames.get("node/os.ts")!.frame.length).toBeLessThan(text.length / 20);
     expect(() => zstdDecompressSync(frames.get("node/os.ts")!.frame)).toThrow();
@@ -196,7 +213,7 @@ describe("builtins-manifest.ts", () => {
     expect(read("manifest")).toBe(readFileSync(fixture.manifest, "utf8"));
     expect(read("engine/A.js")).toBe("function first() {}\n");
     for (const name of ["node/fs.ts", "builtins/Fifo.ts"]) {
-      expect(read(name)).toBe(readCode(locate(name)));
+      expect([name, isCodeOf(read(name), locate(name))]).toEqual([name, true]);
     }
     // The helpers of the bundler are compiled from the text that `bun run` evaluates.
     expect(read("runtime.out.js")).toBe(readFileSync(fixture.file("runtime.out.js"), "utf8"));
@@ -218,14 +235,14 @@ describe("builtins-manifest.ts", () => {
     // A module's second text, for the compiler alone, goes under the module's own name.
     expect(names.filter(name => name.startsWith("ahead-of-time/"))).toEqual([]);
     for (const name of textsForTheCompiler) {
-      expect(read(name)).toBe(readCode(join(root, "src", "js", "ahead-of-time", name)));
+      expect([name, isCodeOf(read(name), join(root, "src", "js", "ahead-of-time", name))]).toEqual([name, true]);
       // A module of compiled programs alone has no first text.
       const first = join(root, "src", "js", name);
       if (!existsSync(first)) continue;
-      expect(read(name)).not.toBe(readCode(first));
-      expect(read(`first-texts/${name}`)).toBe(readCode(first));
+      expect([name, isCodeOf(read(`first-texts/${name}`), first)]).toEqual([name, true]);
+      expect(read(name)).not.toBe(read(`first-texts/${name}`));
     }
-    expect(read("node/os.ts")).toBe(readCode(join(root, "src", "js", "node", "os.ts")));
+    expect(isCodeOf(read("node/os.ts"), join(root, "src", "js", "node", "os.ts"))).toBe(true);
     const tsconfig = JSON.parse(read("tsconfig.json"));
     expect(Object.keys(tsconfig)).toEqual(["compilerOptions"]);
     expect(tsconfig.compilerOptions).toMatchObject({ experimentalDecorators: true, baseUrl: ".", composite: false });

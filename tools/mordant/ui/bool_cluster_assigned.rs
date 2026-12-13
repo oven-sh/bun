@@ -1,4 +1,5 @@
-// Bool fields only ever assigned together encode one state.
+// compile-flags: --crate-type=lib
+// Bool fields that change after the build.
 
 // Flagged: running/done are co-assigned in two methods and nowhere else.
 struct Task {
@@ -80,37 +81,6 @@ impl Ored {
     }
 }
 
-fn main() {
-    let mut t = Task {
-        running: false,
-        done: false,
-        retries: 0,
-    };
-    t.start();
-    t.finish();
-    t.retries += 1;
-
-    let mut i = Independent { a: false, b: false };
-    i.set_a();
-    i.set_both();
-
-    let mut b = Box::new(Boxed {
-        open: false,
-        ready: false,
-    });
-    b.up();
-    b.down();
-    close_boxed(&mut b);
-
-    let mut o = Ored {
-        dirty: false,
-        seen: false,
-    };
-    o.reset();
-    o.mark();
-    o.touch(true);
-}
-
 // Flagged: `Task` again with the common derives, which write no field after
 // a build.
 #[derive(Clone, Debug, Default)]
@@ -155,4 +125,14 @@ fn flip(b: &mut bool) {
 
 fn lone_borrow(b: &mut Borrowed) {
     flip(&mut b.held);
+}
+
+fn build() -> (Task, Independent, Boxed, Ored, Borrowed) {
+    (
+        Task { running: false, done: false, retries: 0 },
+        Independent { a: false, b: false },
+        Boxed { open: false, ready: false },
+        Ored { dirty: false, seen: false },
+        Borrowed { held: false, free: true },
+    )
 }

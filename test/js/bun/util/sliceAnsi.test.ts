@@ -1667,6 +1667,23 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi("\u{1F1FA}\u{1F1F8}xy", 0, 4)).toBe("\u{1F1FA}\u{1F1F8}xy");
     });
 
+    test("a cluster of 256 columns or more is counted at its full width", () => {
+      for (const width of [255, 256, 257, 512]) {
+        // A consonant, then virama + consonant repeated: one cluster, one column for each consonant.
+        const chain = "\u0915" + Buffer.alloc(6 * (width - 1), "\u094D\u0915").toString();
+        const s = "ab" + chain + "xyz";
+        expect(Bun.stringWidth(chain)).toBe(width);
+        // Negative indices count from the same total width as Bun.stringWidth.
+        expect(Bun.sliceAnsi(s, -3)).toBe("xyz");
+        expect(Bun.sliceAnsi(s, 0, -3)).toBe("ab" + chain);
+        expect(Bun.sliceAnsi(s, 2, 2 + width)).toBe(chain);
+        expect(Bun.sliceAnsi(s, -4, undefined, { ellipsis: "\u2026" })).toBe("\u2026xyz");
+        // The cluster does not fit beside the ellipsis, in either form of the same range.
+        expect(Bun.sliceAnsi(s, 0, 100, { ellipsis: "\u2026" })).toBe("ab\u2026");
+        expect(Bun.sliceAnsi(s, 0, 100 - (width + 5), { ellipsis: "\u2026" })).toBe("ab\u2026");
+      }
+    });
+
     test("trailing joiner at end boundary is included with its base", () => {
       // 👍🏿 at cols 8-10, slice to 10 should include the skin-tone
       // modifier (belongs to the base at col 8).

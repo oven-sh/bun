@@ -80,7 +80,7 @@ struct GraphemeWidthState {
         }
     }
 
-    uint8_t width() const
+    size_t width() const
     {
         if (count == 0)
             return 0;
@@ -103,7 +103,7 @@ struct GraphemeWidthState {
         }
         // Match stringWidth.cpp GraphemeState::width() exactly: return accumulated width
         // (may be 0 for zero-width-only clusters like U+200B ZWSP).
-        return static_cast<uint8_t>(nonEmojiWidth);
+        return nonEmojiWidth;
     }
 };
 
@@ -1153,7 +1153,7 @@ static std::optional<WTF::String> emitSliceStreaming(
         // SIMD-scan all 100k bytes looking for the next escape, even though we
         // stop emitting at col 50. This caps both findEscapeCharacter AND
         // firstNonAsciiPrintable at O(slice-length) instead of O(input-length).
-        // If hasPrev, the current cluster's width (≤ 2) is not yet committed
+        // If hasPrev, the current cluster's width (usually ≤ 2) is not yet committed
         // to `position`, so budget a couple extra cols for the pending finalize.
         const Char* scanEnd;
         if (endUnbounded) {

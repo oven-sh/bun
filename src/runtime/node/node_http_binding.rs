@@ -189,11 +189,15 @@ pub(crate) fn send_web_socket_frame<'a>(
     fin: bool,
     compress: bool,
 ) -> JsResult<JSValue> {
-    handle.send_frame(
-        cx.global(),
-        data,
-        Opcode::from_raw(opcode as u8),
-        fin,
-        compress,
-    )
+    let opcode = match opcode {
+        0 => Opcode::Continue,
+        1 => Opcode::Text,
+        2 => Opcode::Binary,
+        _ => {
+            return Err(cx
+                .global()
+                .throw_invalid_arguments(format_args!("Invalid opcode")));
+        }
+    };
+    handle.send_frame(cx.global(), data, opcode, fin, compress)
 }

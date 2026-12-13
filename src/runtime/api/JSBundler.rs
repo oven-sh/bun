@@ -905,6 +905,31 @@ pub(crate) mod js_bundler {
     }
 
     impl Config {
+        /// For an HTML route of `Bun.serve`. What `from_js` checks these against stays unset.
+        pub(crate) fn for_html_route(
+            code_splitting: bool,
+            source_map: options::SourceMapOption,
+        ) -> Config {
+            Config {
+                target: Target::Browser,
+                code_splitting,
+                source_map,
+                ..Default::default()
+            }
+        }
+
+        /// Whether `compile` asks for standalone HTML, which makes no executable, so it is cleared.
+        pub(crate) fn take_standalone_html(&mut self) -> bool {
+            let is_standalone_html = self.compile.is_some()
+                && self.target == Target::Browser
+                && self.entry_points.count() > 0
+                && (self.entry_points.keys().iter()).all(|ep| ep.ends_with(b".html"));
+            if is_standalone_html {
+                self.compile = None;
+            }
+            is_standalone_html
+        }
+
         fn for_target(global_this: &JSGlobalObject, target: JSValue) -> JsResult<Config> {
             // Config implements Drop, so functional-record-update from Default::default()
             // is rejected by rustc (E0509). Construct default then mutate instead.
@@ -2106,19 +2131,10 @@ pub(crate) mod js_bundler {
         unsafe { &*bv2 }
     }
 
-    /// `&mut Plugin` for the live `BundleV2` backref stored on `Resolve`/`Load`.
-    ///
-    /// Centralises the `Option<NonNull> → &mut T` deref so the three callers
-    /// (`JSBundlerPlugin__onResolveAsync`, `on_defer`,
-    /// `JSBundlerPlugin__onLoadAsync`) stay safe at the call site. `plugins`
-    /// is `Some` whenever the plugin chain is dispatched (asserted by
-    /// `js_loop_for_plugins`). The `Plugin` storage is heap-
-    /// disjoint from `Resolve`/`Load`, so the returned `&mut` does not alias
-    /// the caller's request.
+    /// `plugins` is `Some` whenever the plugin chain is dispatched (asserted by `js_loop_for_plugins`).
     #[inline]
-    fn bv2_plugin<'a>(bv2: *mut BundleV2<'static>) -> &'a mut Plugin {
-        // SAFETY: see fn doc — `plugins.is_some()`, disjoint heap.
-        unsafe { &mut *bv2_ref(bv2).plugins.unwrap().as_ptr() }
+    fn bv2_plugin(bv2: *mut BundleV2<'static>) -> bun_ptr::BackRef<Plugin> {
+        bun_ptr::BackRef::from(bv2_ref(bv2).plugins.unwrap())
     }
 
     #[unsafe(no_mangle)]
@@ -2151,7 +2167,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = global.take_exception(err);
                     ResolveValue::Err(plugin_msg_from_js(
-                        plugin,
+                        &plugin,
                         resolve.import_record.source_file,
                         exception,
                     ))
@@ -2268,7 +2284,7 @@ pub(crate) mod js_bundler {
                 Err(err) => {
                     let exception = plugin.global_object().take_exception(err);
                     LoadValue::Err(plugin_msg_from_js(
-                        plugin,
+                        &plugin,
                         this.owner.path().text,
                         exception,
                     ))
@@ -2320,7 +2336,7 @@ pub(crate) mod js_bundler {
         // strong ref), so the elided lifetime — output borrows `plugin` — is
         // sound and discharges the deref obligation at the type level.
         safe fn JSBundlerPlugin__globalObject(plugin: &Plugin) -> &JSGlobalObject;
-        safe fn JSBundlerPlugin__appendDeferPromise(plugin: &mut Plugin) -> JSValue;
+        safe fn JSBundlerPlugin__appendDeferPromise(plugin: &Plugin) -> JSValue;
         safe fn JSBundlerPlugin__runSetupFunction(
             plugin: &Plugin,
             object: JSValue,
@@ -2408,7 +2424,7 @@ pub(crate) mod js_bundler {
         /// (`.defer()`). JS thread.
         fn tombstone(&self);
         fn global_object(&self) -> &JSGlobalObject;
-        fn append_defer_promise(&mut self) -> JSValue;
+        fn append_defer_promise(&self) -> JSValue;
         fn add_plugin(
             &self,
             object: JSValue,
@@ -2472,7 +2488,7 @@ pub(crate) mod js_bundler {
             JSBundlerPlugin__globalObject(self)
         }
 
-        fn append_defer_promise(&mut self) -> JSValue {
+        fn append_defer_promise(&self) -> JSValue {
             JSBundlerPlugin__appendDeferPromise(self)
         }
 
@@ -2520,7 +2536,7 @@ pub(crate) mod js_bundler {
     ///
     /// Runs on the JS thread, so allocations go through the global heap; the
     /// bundler arena is owned by another thread.
-    fn plugin_msg_from_js(plugin: &mut Plugin, file: &[u8], exception: JSValue) -> bun_ast::Msg {
+    fn plugin_msg_from_js(plugin: &Plugin, file: &[u8], exception: JSValue) -> bun_ast::Msg {
         let global = plugin.global_object();
         match bun_ast_jsc::msg_from_js(global, file.to_vec(), exception) {
             Ok(msg) => msg,

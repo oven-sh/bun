@@ -377,7 +377,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// for deeply nested `infer X extends` constraints inside template literal types
     /// (found by fuzzing). Kept sorted for binary search; stays empty (no allocation)
     /// until a constraint attempt actually backtracks, which is rare in real code.
-    pub(crate) ts_infer_constraint_backtracks: Vec<u32>,
+    pub(crate) ts_infer_constraint_backtracks: Vec<usize>,
 
     /// Outcomes of `is_type_script_arrow_return_type_after_question_and_before_colon`,
     /// keyed by the byte offset of the `:` shifted left by one, with the low bit set
@@ -387,7 +387,7 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// `a ? (b) : c => <body> : e` inside the body is parsed once by the attempt and
     /// once for real, which is exponential in the nesting depth. Kept sorted for
     /// binary search.
-    pub(crate) ts_conditional_arrow_attempts: Vec<u32>,
+    pub(crate) ts_conditional_arrow_attempts: Vec<usize>,
     /// Strip-mode span recorder for `module.stripTypeScriptTypes` (see
     /// `crate::ts_strip`). `None` for every normal parse, so recording sites
     /// cost one null check when the feature is off.

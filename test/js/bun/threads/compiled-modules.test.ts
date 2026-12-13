@@ -831,6 +831,37 @@ test.concurrent(
   120_000,
 );
 
+test.concurrent.each(["file", "sibling"])(
+  "a module does not run inside a file that it imports and that a thread waits for: the %s can require it",
+  async requirer => {
+    const untaken = `if (globalThis.never) require("./root.mjs");`;
+    const importer = `${requirer === "sibling" ? `import "./sibling.cjs";` : ""} import * as file from "./file.cjs"; export const seen = file.late;`;
+    using own = tempDir("threads-compiled-inside", {
+      "helpers.cjs": helpers,
+      "main.cjs": `
+        const { signal, until } = require("./helpers.cjs");
+        const thread = new Thread(() => (until("runs"), signal("asks"), require("./other.mjs").seen));
+        console.log(String(require("./root.mjs").seen), String(thread.join()));`,
+      "root.mjs": `import "package/lib.mjs"; ${importer}`,
+      "other.mjs": importer,
+      "sibling.cjs": untaken,
+      "file.cjs": `
+        const { signal, until, letOthersBlock } = require("./helpers.cjs");
+        signal("runs"); until("asks"); letOthersBlock();
+        require("package/lib.mjs");
+        ${requirer === "file" ? untaken : ""}
+        exports.late = 2;`,
+      "node_modules/package/lib.mjs": `export const value = 1;`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+    expect(await run(bunExe(), "compile", join(String(own), "main.cjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["2 2\n", "", 0]);
+  },
+  120_000,
+);
+
 test.concurrent(
   "a thread requires a module while another resolves its packages",
   async () => {

@@ -19,11 +19,28 @@ use super::arguments::{
     STRING_OR_BUFFER, STRING_OR_VIEW, Text, check_not_too_big, encoding_by_name,
     parse_input_encoding,
 };
-use crate::generated_bindgen::node_crypto_binding::CalledBy;
 use crate::node::Encoding;
 
 const MAX_UTF8_BYTES_PER_LATIN1_UNIT: usize = 2;
 const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
+
+/// Node's `_transform()` and `_flush()` go to the handle, past the checks of `update()` and `digest()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CalledBy {
+    Method,
+    Stream,
+}
+
+impl CalledBy {
+    #[inline]
+    pub(super) fn new(is_from_stream: bool) -> Self {
+        if is_from_stream {
+            Self::Stream
+        } else {
+            Self::Method
+        }
+    }
+}
 
 /// JavaScript can detach or resize a buffer, so the bytes are read once it has run.
 #[derive(Clone, Copy)]

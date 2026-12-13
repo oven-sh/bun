@@ -94,11 +94,9 @@ const method = (args: Record<string, b.Type>, returns?: b.Type, length = Object.
 const heapMethod = { ...heap, invalidThis: "throwAsNode" } as const;
 const shape = { jsType: "JSC::ObjectType", configurable: true, estimatedSize: true } as const;
 const encoded = b.any.returning("string", "Buffer");
-
-/** Node's `_transform()` and `_flush()` go to the handle, past the checks of `update()` and `digest()`. */
-export const CalledBy = b.enumeration(["method", "stream"]);
-const calledBy = CalledBy.default("method");
-const updateArguments = { ...unchecked("data", "encoding"), calledBy };
+/** `kFromStream` of `crypto.ts`. */
+const isFromStream = b.bool.default(false);
+const updateArguments = { ...unchecked("data", "encoding"), isFromStream };
 
 export const Hash = b.class({
   rustPath: "crate::node::crypto::hash::Hash",
@@ -106,7 +104,7 @@ export const Hash = b.class({
   construct: fn(unchecked("algorithm", "options")),
   proto: {
     update: method(updateArguments, b.bool, 1),
-    digest: method({ encoding: b.any, calledBy }, encoded, 1),
+    digest: method({ encoding: b.any, isFromStream }, encoded, 1),
   },
 });
 
@@ -136,12 +134,10 @@ export const Verify = b.class({
   },
 });
 
-export const CipherKind = b.enumeration(["cipher", "decipher"]);
-
 export const Cipher = b.class({
   rustPath: "crate::node::crypto::cipher::Cipher",
   ...shape,
-  construct: fn({ kind: CipherKind, ...unchecked("cipher", "key", "iv", "options") }),
+  construct: fn({ isDecipher: b.bool, ...unchecked("cipher", "key", "iv", "options") }),
   proto: {
     update: method(updateArguments, b.bufferSource, 2),
     final: method({}, b.bufferSource),
@@ -218,7 +214,7 @@ export const CipherInfo = b.dictionary(
 );
 export const KeyPair = b.dictionary({ publicKey: b.any, privateKey: b.any });
 
-const listsNames = { returns: b.array(b.string.utf8) } as const;
+const listsNames = { returns: b.jsArray, ...heap } as const;
 /** An empty string stands for what cannot be read. */
 const readsSpkac = (result: "boolean" | "Buffer") =>
   ({ args: { spkac: b.bufferSource.allowShared }, returns: b.any.returning(result, "string"), ...heap }) as const;

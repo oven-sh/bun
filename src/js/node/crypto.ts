@@ -109,6 +109,7 @@ const { deprecate, getDeprecationWarningEmitter } = require("internal/util/depre
 const StringPrototypeToLowerCase = String.prototype.toLowerCase;
 
 const kHandle = Symbol("kHandle");
+const kFromStream = true;
 
 type CryptoData = string | $Node.AnyView;
 type DoneCallback = (error?: Error | null) => void;
@@ -393,12 +394,12 @@ Object.assign(Hash.prototype, {
     return new Hash(this[kHandle], options);
   },
   _transform: function (this: $Node.Hash, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-    if (!this[kHandle].update(chunk, encoding, "stream"))
+    if (!this[kHandle].update(chunk, encoding, kFromStream))
       return callback($ERR_CRYPTO_HASH_UPDATE_FAILED("Hash update failed"));
     callback();
   },
   _flush: function (this: $Node.Hash, callback: DoneCallback) {
-    this.push(this[kHandle].digest(undefined, "stream"));
+    this.push(this[kHandle].digest(undefined, kFromStream));
     callback();
   },
   update: function (this: $Node.Hash, data: CryptoData, encoding?: string) {
@@ -435,7 +436,7 @@ Object.assign(Hmac.prototype, {
     return this[kHandle].digest(outputEncoding);
   },
   _transform: function (this: $Node.Hmac, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-    if (!this[kHandle].update(chunk, encoding, "stream"))
+    if (!this[kHandle].update(chunk, encoding, kFromStream))
       return callback($ERR_CRYPTO_HASH_UPDATE_FAILED("Hash update failed"));
     callback();
   },
@@ -655,7 +656,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Cipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new NativeCipher("cipher", cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(/* isDecipher */ false, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }
@@ -678,7 +679,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return this;
     },
     _transform: function (this: $Node.Cipher, chunk: CryptoData, encoding: string, callback: DoneCallback) {
-      this.push(this[kHandle].update(chunk, encoding, "stream"));
+      this.push(this[kHandle].update(chunk, encoding, kFromStream));
       callback();
     },
     _flush: function (this: $Node.Cipher, callback: DoneCallback) {
@@ -723,7 +724,7 @@ crypto_exports.createECDH = function createECDH(curve: string) {
       return new Decipheriv(cipher, key, iv, options) as any;
     }
 
-    this[kHandle] = new NativeCipher("decipher", cipher, key, iv, options);
+    this[kHandle] = new NativeCipher(/* isDecipher */ true, cipher, key, iv, options);
     LazyTransform.$apply(this, [options]);
     this._decoder = null;
   }

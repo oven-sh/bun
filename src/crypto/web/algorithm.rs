@@ -64,7 +64,9 @@ impl HashAlgorithm {
 }
 
 /// All but the digests.
-#[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray, strum::VariantNames,
+)]
 pub enum Algorithm {
     #[strum(serialize = "RSASSA-PKCS1-v1_5")]
     RsassaPkcs1V15,
@@ -185,9 +187,10 @@ pub(super) fn aes_key_index(len: usize) -> Option<usize> {
 impl Algorithm {
     pub fn from_name(name: &[u8], operation: Operation) -> Result<(Self, Dictionary)> {
         use Operation::{Encrypt, GenerateKey, ImportKey};
-        let found = (Self::VARIANTS.iter().copied())
-            .find(|it| it.name().as_bytes().eq_ignore_ascii_case(name));
-        match found.and_then(|it| Some((it, it.dictionary(operation)?))) {
+        let names = <Self as strum::VariantNames>::VARIANTS;
+        let found = (names.iter().zip(Self::VARIANTS))
+            .find(|it| it.0.as_bytes().eq_ignore_ascii_case(name));
+        match found.and_then(|(_, &it)| Some((it, it.dictionary(operation)?))) {
             Some(found) => Ok(found),
             None if matches!(operation, Encrypt | GenerateKey | ImportKey)
                 && name.eq_ignore_ascii_case(b"RSAES-PKCS1-v1_5") =>

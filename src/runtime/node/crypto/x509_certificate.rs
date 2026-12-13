@@ -231,7 +231,7 @@ impl X509Certificate {
         pkey: JsLocal<'a>,
     ) -> Result<'a, bool> {
         let _clear = ClearErrorOnReturn::enter();
-        match KeyObject::validate(cx, pkey, "pkey")?.key() {
+        match KeyObject::validate(cx, pkey, &"pkey")?.key() {
             Key::Private(key) => Ok(self.x509.check_private_key(key)),
             _ => Err(cx.invalid_arg_value(&"pkey", pkey)),
         }
@@ -239,7 +239,7 @@ impl X509Certificate {
 
     pub(crate) fn verify<'a>(&self, cx: &mut JsScope<'a>, pkey: JsLocal<'a>) -> Result<'a, bool> {
         let _clear = ClearErrorOnReturn::enter();
-        match KeyObject::validate(cx, pkey, "pkey")?.key() {
+        match KeyObject::validate(cx, pkey, &"pkey")?.key() {
             Key::Public(key) => Ok(self.x509.verify(key)),
             _ => Err(cx.invalid_arg_value(&"pkey", pkey)),
         }

@@ -11,7 +11,7 @@ use bun_boringssl_sys::{
 use bun_core::{SensitiveBytes, strings};
 use bun_crypto::{ErrorQueue, cipher, digest, ec};
 use bun_jsc::bindgen::{BufferSource, Callable, Error, JsHeap, JsLocal, JsScope, Result};
-use bun_jsc::{ErrorCode, JSBigInt, JSObject, JSString};
+use bun_jsc::{ErrorCode, JSArray, JSBigInt, JSObject, JSString};
 use bun_simdutf_sys::simdutf;
 
 use super::byte_source::ByteSource;
@@ -116,6 +116,15 @@ pub(super) fn check_not_too_large<'a>(heap: &JsHeap<'a>, len: usize, name: &str)
     check_size_int32(heap, len, name, "large")
 }
 
+pub(super) fn create_name_list<'a>(
+    heap: &JsHeap<'a>,
+    ascii_names: impl IntoIterator<Item = impl AsRef<[u8]>>,
+) -> Result<'a, JsLocal<'a, JSArray>> {
+    heap.create_array(ascii_names, |heap, name| {
+        Ok(heap.create_latin1_string(name.as_ref()).as_value())
+    })
+}
+
 /// What goes with the keyword that `value` is.
 pub(super) fn look_up_keyword<'a, T: Copy>(
     heap: &JsHeap<'a>,
@@ -152,19 +161,19 @@ fn not_one_of<'a>(
 }
 
 /// `None` for `undefined`.
+#[inline]
 pub(super) fn optional_one_of<'a, T: Copy>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     name: &dyn Display,
     keywords: &[(&str, T)],
 ) -> Result<'a, Option<T>> {
-    match look_up_keyword(&cx.heap, value, keywords)? {
-        None if !value.is_undefined() => {
-            let mut words = keywords.iter().map(|it| it.0);
-            Err(not_one_of(cx, value, name, &mut words))
-        }
-        found => Ok(found),
+    if value.is_undefined() {
+        return Ok(None);
     }
+    let found = look_up_keyword(&cx.heap, value, keywords)?;
+    let mut words = keywords.iter().map(|it| it.0);
+    (found.map(Some)).ok_or_else(|| not_one_of(cx, value, name, &mut words))
 }
 
 pub(super) fn digest_by_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, &'static EVP_MD> {
@@ -174,6 +183,7 @@ pub(super) fn digest_by_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a
     })
 }
 
+#[inline]
 pub(super) fn cipher_by_name<'a>(
     heap: &JsHeap<'a>,
     name: Text<'a>,

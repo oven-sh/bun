@@ -13,17 +13,16 @@ use bun_boringssl_sys::{
 use bun_core::{EncodedSlice, SensitiveBytes};
 use bun_crypto::digest;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
-use bun_jsc::{ErrorCode, JSObject};
+use bun_jsc::{ErrorCode, JSArray, JSObject};
 
 use super::arguments::{
-    Text, digest_by_name, encode, encoding_by_name, error_with_code, is_keyword, string_option,
-    take_crypto_error_or,
+    Text, create_name_list, digest_by_name, encode, encoding_by_name, error_with_code, is_keyword,
+    string_option, take_crypto_error_or,
 };
-use super::byte_source::{ByteSource, feed_copies};
+use super::byte_source::{ByteSource, CalledBy, feed_copies};
 use super::cell::{Consumable, HeapBoundCell};
 use super::key_input::PreparedSecretKey;
 use crate::crypto::crypto_hasher::CryptoHasherZig;
-use crate::generated_bindgen::node_crypto_binding::CalledBy;
 use crate::node::Encoding;
 
 #[cold]
@@ -224,8 +223,9 @@ impl Hash {
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        called_by: CalledBy,
+        is_from_stream: bool,
     ) -> Result<'a, bool> {
+        let called_by = CalledBy::new(is_from_stream);
         if self.is_finalized.get() && called_by == CalledBy::Method {
             return Err(already_digested(&cx.heap));
         }
@@ -257,8 +257,9 @@ impl Hash {
         &self,
         cx: &mut JsScope<'a>,
         encoding: JsLocal<'a>,
-        called_by: CalledBy,
+        is_from_stream: bool,
     ) -> Result<'a, JsLocal<'a>> {
+        let called_by = CalledBy::new(is_from_stream);
         if self.is_finalized.get() && called_by == CalledBy::Method {
             return Err(already_digested(&cx.heap));
         }
@@ -334,8 +335,8 @@ pub(crate) fn one_shot_digest<'a>(
     }
 }
 
-pub(crate) fn get_hashes() -> impl IntoIterator<Item = impl AsRef<[u8]>> {
-    digest::NAMES
+pub(crate) fn get_hashes<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {
+    create_name_list(heap, digest::NAMES)
 }
 
 pub(crate) struct Hmac(Consumable<HmacCtx>);
@@ -379,8 +380,9 @@ impl Hmac {
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        called_by: CalledBy,
+        is_from_stream: bool,
     ) -> Result<'a, bool> {
+        let called_by = CalledBy::new(is_from_stream);
         if !self.0.is_held() {
             return called_by.refuse_update(&cx.heap, already_digested);
         }

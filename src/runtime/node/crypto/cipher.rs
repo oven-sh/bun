@@ -15,17 +15,17 @@ use bun_core::RacyBytes;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
 use bun_crypto::{ErrorQueue, cipher, digest};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result, to_js};
-use bun_jsc::{BuiltinName, ErrorCode, JSObject, JSValue};
+use bun_jsc::{BuiltinName, ErrorCode, JSArray, JSObject, JSValue};
 
 use super::arguments::{
-    Buffer, Text, check_not_too_big, check_not_too_long, cipher_by_name, error_with_code,
-    get_if_some, invalid_key_length, optional_object, optional_one_of, optional_string,
-    string_option, take_crypto_error, take_crypto_error_or, uint_option,
+    Buffer, Text, check_not_too_big, check_not_too_long, cipher_by_name, create_name_list,
+    error_with_code, get_if_some, invalid_key_length, optional_object, optional_one_of,
+    optional_string, string_option, take_crypto_error, take_crypto_error_or, uint_option,
 };
-use super::byte_source::{ByteSource, Bytes, feed_copies};
+use super::byte_source::{ByteSource, Bytes, CalledBy, feed_copies};
 use super::cell::Consumable;
 use super::key_input::{KeyInputContext, PreparedAsymmetricKey, PreparedSecretKey};
-use crate::generated_bindgen::node_crypto_binding::{CalledBy, CipherInfo, CipherKind};
+use crate::generated_bindgen::node_crypto_binding::CipherInfo;
 
 /// It is the default too.
 const MAX_AUTH_TAG_LENGTH: usize = 16;
@@ -72,7 +72,7 @@ fn is_valid_gcm_tag_length(length: u32) -> bool {
 impl Cipher {
     pub(crate) fn constructor<'a>(
         cx: &mut JsScope<'a>,
-        kind: CipherKind,
+        is_decipher: bool,
         name: JsLocal<'a>,
         key: JsLocal<'a>,
         iv: JsLocal<'a>,
@@ -84,9 +84,10 @@ impl Cipher {
         /// `GCM_IV_MAX_SIZE` of OpenSSL. BoringSSL has no limit.
         const MAX_GCM_IV_LENGTH: usize = 128;
 
-        let direction = match kind {
-            CipherKind::Cipher => CipherDirection::Encrypt,
-            CipherKind::Decipher => CipherDirection::Decrypt,
+        let direction = if is_decipher {
+            CipherDirection::Decrypt
+        } else {
+            CipherDirection::Encrypt
         };
         let name = cx.validate_string(name, &"cipher")?;
         let encoding = string_option(cx, options, "encoding")?;
@@ -206,8 +207,9 @@ impl Cipher {
         cx: &mut JsScope<'a>,
         data: JsLocal<'a>,
         encoding: JsLocal<'a>,
-        called_by: CalledBy,
+        is_from_stream: bool,
     ) -> Result<'a, Buffer<'a>> {
+        let called_by = CalledBy::new(is_from_stream);
         let data = ByteSource::from_update_args(cx, data, encoding, called_by)?;
         let heap = &cx.heap;
         let _clear = ClearErrorOnReturn::enter();
@@ -322,8 +324,8 @@ impl Cipher {
     }
 }
 
-pub(crate) fn get_ciphers() -> impl IntoIterator<Item = impl AsRef<[u8]>> {
-    cipher_names()
+pub(crate) fn get_ciphers<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {
+    create_name_list(heap, cipher_names())
 }
 
 pub(crate) fn get_cipher_info<'a>(

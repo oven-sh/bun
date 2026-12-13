@@ -277,6 +277,7 @@ pub mod vec {
     }
 
     /// `extend_from_slice` for each part. It reports a refusal.
+    #[inline]
     pub fn try_extend(v: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
         let len = parts.iter().map(|it| it.len()).sum();
         v.try_reserve(len).map_err(|_| bun_alloc::AllocError)?;

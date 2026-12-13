@@ -3245,6 +3245,7 @@ impl SensitiveBytes {
     }
 
     /// `None` if there is no memory, or if `fill` returns `false`.
+    #[inline]
     pub fn try_filled_by(
         capacity: usize,
         fill: impl FnOnce(crate::vec::BorrowedCursor<'_, u8>) -> bool,

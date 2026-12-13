@@ -14,11 +14,10 @@ use super::arguments::{
     get_if_some, int_option, look_up_keyword, operation_failed, optional_callback,
     take_crypto_error_or,
 };
-use super::byte_source::ByteSource;
+use super::byte_source::{ByteSource, CalledBy};
 use super::cell::Consumable;
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::{self, KeyInputContext, PreparedAsymmetricKey};
-use crate::generated_bindgen::node_crypto_binding::CalledBy;
 
 #[cold]
 fn key_required<'a>(heap: &JsHeap<'a>) -> Error<'a> {

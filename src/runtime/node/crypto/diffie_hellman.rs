@@ -11,14 +11,14 @@ use bun_boringssl_sys::{
 use bun_core::SensitiveBytes;
 use bun_crypto::key::{AsymmetricAlgorithm, KeyType};
 use bun_crypto::{DhPublicKeyError, ErrorQueue, dh, ec};
-use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
+use bun_jsc::{ErrorCode, JSArray};
 use bun_sort::SharedSort as _;
 
 use super::arguments::{
-    Text, check_not_too_big, crypto_error_or_operation_failed, curve_by_short_name, encode_as,
-    encoding_by_name, error_with_code, is_keyword, look_up_keyword, operation_failed,
-    optional_callback, read_bignum, take_crypto_error_or,
+    Text, check_not_too_big, create_name_list, crypto_error_or_operation_failed,
+    curve_by_short_name, encode_as, encoding_by_name, error_with_code, is_keyword, look_up_keyword,
+    operation_failed, optional_callback, read_bignum, take_crypto_error_or,
 };
 use super::byte_source::ByteSource;
 use super::cell::HeapBoundCell;
@@ -590,11 +590,11 @@ impl ECDH {
     }
 }
 
-pub(crate) fn get_curves() -> impl IntoIterator<Item = impl AsRef<[u8]>> {
+pub(crate) fn get_curves<'a>(heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, JSArray>> {
     let names = builtin_curves().filter_map(OBJ_nid2sn);
     let mut names: Vec<_> = names.map(|it| it.to_cstr().to_bytes()).collect();
     names.shared_sort_unstable();
-    names
+    create_name_list(heap, names)
 }
 
 struct DhJob {

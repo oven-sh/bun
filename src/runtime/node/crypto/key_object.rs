@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+use core::fmt::Display;
+
 use bun_alloc::AllocError;
 use bun_boringssl_sys::{Asn1Format, KeyEncryption, PointForm};
 use bun_crypto::key::{self, AsymmetricAlgorithm, Key, KeyType};
@@ -89,10 +91,10 @@ impl KeyObject {
     pub(super) fn validate<'a>(
         cx: &mut JsScope<'a>,
         value: JsLocal<'a>,
-        name: &str,
+        name: &dyn Display,
     ) -> Result<'a, WrapperGuard<'a, Self>> {
         (value.as_class_ref())
-            .ok_or_else(|| cx.invalid_arg_type(&name, "an instance of KeyObject", value))
+            .ok_or_else(|| cx.invalid_arg_type(name, "an instance of KeyObject", value))
     }
 
     pub(crate) fn key(&self) -> &Key {
@@ -143,7 +145,7 @@ impl KeyObject {
         cx: &mut JsScope<'a>,
         other: JsLocal<'a>,
     ) -> Result<'a, bool> {
-        let other = Self::validate(cx, other, "otherKeyObject")?;
+        let other = Self::validate(cx, other, &"otherKeyObject")?;
         Ok(this_key(&cx.heap, this)?.key == other.key)
     }
 

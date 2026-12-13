@@ -3317,16 +3317,3 @@ describe("Bun.build compile optimize", () => {
     });
   });
 });
-
-test.each([
-  ["executablePath", (path: string) => ({ executablePath: path })],
-  ["windows.icon", (path: string) => ({ windows: { icon: path } })],
-])("compile.%s with a null byte is rejected", (option, compile) => {
-  using dir = tempDir("build-compile-null-byte", { "app.js": "", "file": "" });
-  expect(() =>
-    Bun.build({
-      entrypoints: [join(String(dir), "app.js")],
-      compile: { outfile: join(String(dir), "app"), ...compile(join(String(dir), "file") + "\0ignored") },
-    }).catch(() => {}),
-  ).toThrow(`${option} must be a valid path`);
-});

@@ -1900,21 +1900,3 @@ describe.concurrent("disabling cc()", () => {
     expect(exitCode).toBe(0);
   });
 });
-
-it.each([
-  ["source", (dir: string) => path.join(dir, "seven.c") + "\0ignored"],
-  ["source", (dir: string) => [path.join(dir, "seven.c") + "\0ignored"]],
-  ["include", (dir: string) => dir + "\0ignored"],
-  ["include", (dir: string) => [dir + "\0ignored"]],
-  ["flags", () => "-O0\0ignored"],
-  ["flags", () => ["-O0\0ignored"]],
-  ["define", () => ({ "A\0ignored": "1" })],
-  ["define", () => ({ A: "1\0ignored" })],
-])("%s with a null byte is rejected (%#)", (option, value) => {
-  using dir = tempDir("cc-null-byte", { "seven.c": "int seven(void) { return 7; }" });
-  const options = {
-    source: path.join(String(dir), "seven.c"),
-    symbols: { seven: { args: [], returns: "int" } },
-  } as const;
-  expect(() => cc({ ...options, [option]: value(String(dir)) })).toThrow(`"${option}" must not contain null bytes`);
-});

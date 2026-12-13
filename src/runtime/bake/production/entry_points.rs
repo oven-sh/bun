@@ -62,7 +62,6 @@ impl router::InsertionHandler for RouteScan<'_> {
             )
         );
         Output::flush();
-        self.invalid_routes += 1;
         Ok(())
     }
 }

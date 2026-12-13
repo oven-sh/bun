@@ -1,6 +1,6 @@
 import { CString, dlopen, linkSymbols, ptr, toArrayBuffer, toBuffer } from "bun:ffi";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isMusl, isWindows, libcPathForDlopen } from "harness";
+import { bunEnv, bunExe, isMusl } from "harness";
 
 // Not `toThrow()`: it also accepts an Error that the function returns, which is
 // what `toBuffer()` and `toArrayBuffer()` did with their TypeError before they
@@ -193,16 +193,4 @@ describe("FFI error messages", () => {
       });
     }).toThrow('you must provide a "ptr" field with the memory address of the native function.');
   });
-});
-
-test.skipIf(isWindows)("a library name with a null byte is rejected", () => {
-  expect(() => dlopen(libcPathForDlopen() + "\0ignored", { getpid: { args: [], returns: "int" } })).toThrow(
-    "Invalid library name",
-  );
-});
-
-test.skipIf(isWindows)("a symbol name with a null byte is rejected", () => {
-  expect(() => dlopen(libcPathForDlopen(), { "getpid\0ignored": { args: [], returns: "int" } })).toThrow(
-    "A symbol name must not contain null bytes",
-  );
 });

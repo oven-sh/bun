@@ -9,7 +9,7 @@ use bun_parsers::toml::TOML;
 pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
     // SAFETY: parsing runs no JavaScript. Nor does making the result: its keys are strings, its properties are defined
     // and not set, and a date or a time is `Temporal.*.from` of a primitive string, which looks nothing up. What throws
-    // returns without reading `input` again.
+    // returns without reading `input` again: the `position` of the error is from the log message's own copy of the line.
     let global = unsafe { heap.global() };
     super::with_text_format_source(global, input, b"input.toml", |arena, log, source| {
         let root =
@@ -23,12 +23,12 @@ pub(crate) fn parse(heap: &JsHeap<'_>, input: &[u8]) -> JsResult<JSValue> {
                 }
                 Err(_) => {
                     if let Some(first_msg) = log.msgs.get_mut().first() {
-                        return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!(
-                                "TOML Parse error: {}",
-                                bstr::BStr::new(&first_msg.data.text),
-                            ),
-                        )));
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "TOML",
+                            first_msg,
+                            super::ParsePosition::Attach,
+                        ));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("TOML Parse error: Unable to parse TOML"),

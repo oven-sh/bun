@@ -2311,6 +2311,19 @@ folded: >
           expect(() => YAML.parse(`[${long}: v]`)).toThrow();
         });
 
+        test("the SyntaxError has no position", () => {
+          let err: any;
+          try {
+            YAML.parse("a: 1\nb:\n\tc: 2");
+          } catch (e) {
+            err = e;
+          }
+          expect(err).toBeInstanceOf(SyntaxError);
+          expect(err.message).toBe("YAML Parse error: Tab characters cannot be used as indentation");
+          // The parser's location for this error is line 2. The tab is on line 3.
+          expect("position" in err).toBe(false);
+        });
+
         test.todo("error message includes line:col position", () => {
           // ParseResultError carries Pos; the JS binding discards it.
           expect(() => YAML.parse("a: 1\nb:\n\tc: 2")).toThrow(/line\s*\d|:\d+:\d+/);

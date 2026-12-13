@@ -1107,12 +1107,14 @@ fn parse_to_values(
                 Err(YamlParseError::OutOfMemory) => return Err(JsError::OutOfMemory),
                 Err(YamlParseError::StackOverflow) => return Err(global.throw_stack_overflow()),
                 Err(YamlParseError::SyntaxError) => {
-                    if !log.msgs.is_empty() {
-                        let first_msg = &log.msgs.get_mut()[0];
-                        let error_text = &first_msg.data.text;
-                        return Err(global.throw_value(global.create_syntax_error_instance(
-                            format_args!("YAML Parse error: {}", bstr::BStr::new(error_text)),
-                        )));
+                    if let Some(first_msg) = log.msgs.get_mut().first() {
+                        // The location of a tab in the indentation can be one line early.
+                        return Err(super::throw_parse_syntax_error(
+                            global,
+                            "YAML",
+                            first_msg,
+                            super::ParsePosition::Withhold,
+                        ));
                     }
                     return Err(global.throw_value(global.create_syntax_error_instance(
                         format_args!("YAML Parse error: Unable to parse YAML string"),

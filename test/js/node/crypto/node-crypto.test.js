@@ -1407,29 +1407,39 @@ describe("generatePrimeSync()", () => {
     expect(await generate(bits, options)).toEqual(printed(expected));
   });
 
-  // The search keeps a residue for each of the 1027 odd primes below 8192, which fits either width.
-  const widths = [Uint16Array, Uint32Array];
-  const sizeOfResidues = Type => 1027 * Type.BYTES_PER_ELEMENT;
-  const someResidues = (add, Type) =>
-    Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer);
-  // Buffers of these sizes come from the allocator, which hands out what has just been freed.
-  function countResiduesInFreedMemory(add) {
-    const forms = widths.map(Type => someResidues(add, Type));
-    const fresh = Array.from({ length: 48 }, (_, i) => Buffer.allocUnsafeSlow(sizeOfResidues(widths[i % 2])));
-    return fresh.filter(buffer => forms.some(form => buffer.includes(form))).length;
+  // In a process of its own, where nothing else of these sizes is freed, so the allocator soon hands out what `call` frees.
+  function countResiduesInFreedMemory(call) {
+    const script = `
+      const crypto = require("node:crypto"), add = 2n * crypto.generatePrimeSync(64, { bigint: true }), fresh = [];
+      // The search keeps a residue for each of the 1027 odd primes below 8192, which fits either width.
+      const forms = [Uint16Array, Uint32Array].map(Type => ({
+        size: 1027 * Type.BYTES_PER_ELEMENT,
+        part: Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer),
+      }));
+      for (let i = 0; i < 20; i++) {
+        ${call};
+        for (const { size } of [...forms, ...forms, ...forms]) fresh.push(Buffer.allocUnsafeSlow(size));
+      }
+      console.log(fresh.filter(buffer => forms.some(({ part }) => buffer.includes(part))).length);
+    `;
+    return bunRun(["-e", script]);
   }
 
-  it("clears the residues of options.add before it frees them", () => {
-    const add = 2n * crypto.generatePrimeSync(64, { bigint: true });
-    crypto.generatePrimeSync(256, { add });
-    expect(countResiduesInFreedMemory(add)).toBe(0);
+  it.concurrent("clears the residues of options.add before it frees them", async () => {
+    expect(await countResiduesInFreedMemory(`crypto.generatePrimeSync(96, { add })`)).toSpawn("0");
   });
 
   // Sanitizer and debug builds do not hand freed memory back as it was.
-  it.skipIf(isDebug || isASAN).each(widths)("residues in a %p are found if they are not cleared", Type => {
-    const add = 2n * crypto.generatePrimeSync(64, { bigint: true });
-    Buffer.allocUnsafeSlow(sizeOfResidues(Type)).fill(someResidues(add, Type)).buffer.transfer(0);
-    expect(countResiduesInFreedMemory(add)).toBeGreaterThan(0);
+  it.concurrent.skipIf(isDebug || isASAN).each([
+    [16, 0],
+    [32, 1],
+  ])("residues of %p bits are found if they are not cleared", async (_, index) => {
+    const call = `Buffer.allocUnsafeSlow(forms[${index}].size).fill(forms[${index}].part).buffer.transfer(0)`;
+    expect(await countResiduesInFreedMemory(call)).toMatchObject({
+      stdout: expect.stringMatching(/^[1-9]\d*$/),
+      stderr: "",
+      exitCode: 0,
+    });
   });
 
   it("takes a detached buffer for an empty one", () => {

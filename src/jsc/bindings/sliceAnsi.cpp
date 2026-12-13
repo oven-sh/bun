@@ -3,6 +3,7 @@
 #include "ANSIHelpers.h"
 #include "StringSizeLimit.h"
 #include "VectorSizeLimit.h"
+#include "stringWidth.h"
 
 #include <wtf/text/WTFString.h>
 #include <wtf/text/StringBuilder.h>
@@ -12,99 +13,40 @@
 // Native exports (implemented in stringWidth.cpp) for visible width and grapheme break
 extern "C" uint8_t Bun__codepointWidth(uint32_t cp, bool ambiguous_as_wide);
 extern "C" bool Bun__graphemeBreak(uint32_t cp1, uint32_t cp2, uint8_t* state);
-extern "C" bool Bun__isEmojiPresentation(uint32_t cp);
 extern "C" size_t Bun__visibleWidthExcludeANSI_latin1(const uint8_t* ptr, size_t len, bool ambiguous_as_wide);
 extern "C" size_t Bun__visibleWidthExcludeANSI_utf16(const uint16_t* ptr, size_t len, bool ambiguous_as_wide);
 
 namespace Bun {
 using namespace WTF;
 
-// Shared SIMD/SGR helpers live in ANSIHelpers.h. We keep a local
-// GraphemeWidthState mirror of stringWidth.cpp's GraphemeState because these are
-// called per-codepoint in the hot loop — extern-call overhead would hurt more
-// than the ~80 lines of duplication. Drift is caught by tests that assert
-// Bun.stringWidth(s) == width of Bun.sliceAnsi(s, 0, N) for edge cases.
-
-// ============================================================================
-// Grapheme-aware Visible Width (mirrors stringWidth.cpp GraphemeState; see above)
-// ============================================================================
-
-struct GraphemeWidthState {
-    uint32_t firstCp = 0;
-    uint32_t lastCp = 0;
-    uint16_t nonEmojiWidth = 0;
-    uint8_t baseWidth = 0;
-    uint8_t count = 0;
-    bool emojiBase = false;
-    bool keycap = false;
-    bool regionalIndicator = false;
-    bool skinTone = false;
-    bool zwj = false;
-    bool vs15 = false;
-    bool vs16 = false;
-
-    void reset(uint32_t cp, bool ambiguousIsWide)
+// Shared SIMD/SGR helpers live in ANSIHelpers.h. The width of a cluster comes from the GraphemeState of Bun.stringWidth.
+template<typename Char>
+struct GraphemeWidthState : StringWidth::GraphemeState {
+    ALWAYS_INLINE void reset(uint32_t cp, bool ambiguousIsWide)
     {
-        firstCp = cp;
-        lastCp = cp;
-        count = 1;
-        keycap = (cp == 0x20E3);
-        regionalIndicator = (cp >= 0x1F1E6 && cp <= 0x1F1FF);
-        skinTone = (cp >= 0x1F3FB && cp <= 0x1F3FF);
-        zwj = (cp == 0x200D);
-        vs15 = false;
-        vs16 = false;
-
-        uint8_t w = Bun__codepointWidth(cp, ambiguousIsWide);
-        baseWidth = w;
-        nonEmojiWidth = w;
-        emojiBase = Bun__isEmojiPresentation(cp);
+        resetFromPacked(cp, StringWidth::classifyCodepoint(cp), ambiguousIsWide);
     }
 
-    void add(uint32_t cp, bool ambiguousIsWide)
+    ALWAYS_INLINE void add(uint32_t cp, bool ambiguousIsWide)
     {
-        lastCp = cp;
-        if (count < 255)
-            count++;
-        keycap = keycap || (cp == 0x20E3);
-        regionalIndicator = regionalIndicator || (cp >= 0x1F1E6 && cp <= 0x1F1FF);
-        skinTone = skinTone || (cp >= 0x1F3FB && cp <= 0x1F3FF);
-        zwj = zwj || (cp == 0x200D);
-        vs15 = vs15 || (cp == 0xFE0E);
-        vs16 = vs16 || (cp == 0xFE0F);
+        StringWidth::GraphemeState::add(cp, StringWidth::classifyCodepoint(cp), ambiguousIsWide);
+    }
+};
 
-        uint8_t w = Bun__codepointWidth(cp, ambiguousIsWide);
-        if (w > 0) {
-            uint16_t newWidth = nonEmojiWidth + w;
-            nonEmojiWidth = newWidth < 1023 ? newWidth : 1023;
-        }
+// No two Latin-1 codepoints join except CR LF (asserted in stringWidth.cpp), so a cluster has the width of its one codepoint.
+template<>
+struct GraphemeWidthState<Latin1Character> {
+    uint8_t clusterWidth = 0;
+
+    ALWAYS_INLINE void reset(uint32_t cp, bool ambiguousIsWide)
+    {
+        clusterWidth = StringWidth::widthFromFused(StringWidth::classifyCodepoint(cp), ambiguousIsWide);
     }
 
-    uint8_t width() const
-    {
-        if (count == 0)
-            return 0;
-        if (regionalIndicator && count >= 2)
-            return 2;
-        if (keycap)
-            return 2;
-        if (regionalIndicator)
-            return 1; // Single (unpaired) regional indicator is width 1
-        if (emojiBase && (skinTone || zwj))
-            return 2;
-        // VS16 widens only a base with the Emoji property to emoji
-        // presentation; the fused emoji bit early-outs below U+203C, where
-        // (c) and (R) are the only non-keycap Emoji codepoints. Zero-width
-        // and narrow non-emoji bases keep their own width under VS15/VS16.
-        if (vs15 || vs16) {
-            if (baseWidth == 2 || (vs16 && (emojiBase || firstCp == 0xA9 || firstCp == 0xAE)))
-                return 2;
-            return baseWidth;
-        }
-        // Match stringWidth.cpp GraphemeState::width() exactly: return accumulated width
-        // (may be 0 for zero-width-only clusters like U+200B ZWSP).
-        return static_cast<uint8_t>(nonEmojiWidth);
-    }
+    // Only LF after CR, which is zero-width.
+    ALWAYS_INLINE void add(uint32_t, bool) {}
+    ALWAYS_INLINE size_t width() const { return clusterWidth; }
+    ALWAYS_INLINE bool holdsOnlyPrepends() const { return false; }
 };
 
 // ============================================================================
@@ -791,7 +733,7 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
     uint32_t prevCp = 0;
     bool hasPrev = false;
     uint8_t breakState = 0;
-    GraphemeWidthState gs;
+    GraphemeWidthState<Char> gs;
     if (asciiPrefix > 0) {
         prevCp = static_cast<uint32_t>(data[asciiPrefix - 1]);
         hasPrev = true;
@@ -827,7 +769,9 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
         else if (prevCp == 0x0D || prevCp == 0x0A || cp == 0x0D || cp == 0x0A) {
             shouldBreak = true;
             breakState = 0;
-        } else
+        } else if constexpr (sizeof(Char) == 1)
+            shouldBreak = true;
+        else
             shouldBreak = Bun__graphemeBreak(prevCp, cp, &breakState);
 
         if (shouldBreak) {
@@ -890,7 +834,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     uint32_t prevVisCp = 0;
     bool hasPrev = false;
     uint8_t breakState = 0;
-    GraphemeWidthState gs;
+    GraphemeWidthState<Char> gs;
 
     // Pending ANSI: sequences seen since the last visible char. Flushed when
     // the NEXT visible char reveals whether they're inside a continuation
@@ -1040,7 +984,9 @@ static std::optional<WTF::String> emitSliceStreaming(
         else if (prevVisCp == 0x0D || prevVisCp == 0x0A || cp == 0x0D || cp == 0x0A) {
             shouldBreak = true;
             breakState = 0;
-        } else
+        } else if constexpr (sizeof(Char) == 1)
+            shouldBreak = true;
+        else
             shouldBreak = Bun__graphemeBreak(prevVisCp, cp, &breakState);
 
         if (shouldBreak) {
@@ -1136,12 +1082,18 @@ static std::optional<WTF::String> emitSliceStreaming(
         // Bulk-process the ASCII-printable prefix of this visible run.
         // --------------------------------------------------------------------
         // Within [p, runEnd), SIMD-find the first byte NOT in [0x20, 0x7E].
-        // Everything before it is width-1, no decode, no grapheme joining.
+        // Everything before it is width-1, no decode, and joins only a Prepend before the run.
         // Run length is already capped by scanEnd, so this scan is O(budget).
         {
             using SIMDLane = std::conditional_t<sizeof(Char) == 1, uint8_t, uint16_t>;
             size_t asciiLen = ANSI::firstNonAsciiPrintable(
                 std::span { reinterpret_cast<const SIMDLane*>(p), static_cast<size_t>(runEnd - p) });
+
+            // GB9b: the first char of the run joins an open cluster of Prepends.
+            if (hasPrev && gs.holdsOnlyPrepends() && asciiLen > 1) [[unlikely]] {
+                if (!processVisibleCp(static_cast<char32_t>(*p), 1)) goto walkDone;
+                asciiLen--;
+            }
 
             // Bulk-process asciiLen - 1 chars. Leave the LAST char for the
             // per-char loop so it properly seeds gs/prevVisCp without

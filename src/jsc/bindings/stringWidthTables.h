@@ -10,7 +10,7 @@
 //             Conjunct Break, uucode-derived)
 //   bits 5-6  width class: 0 zero-width, 1 narrow, 2 wide (East Asian Width
 //             W/F), 3 East Asian Ambiguous
-//   bit  7    the Unicode Emoji property, with the isEmojiPresentation()
+//   bit  7    the Unicode Emoji property, with the generator's isEmoji()
 //             early-outs (< U+203C, [U+2C00, U+1F000), VS15/VS16/ZWJ) baked in
 // Zero-width: C0/C1 controls, soft hyphen, every Mn/Me mark, conjoining Hangul
 // jungseong/jongseong (U+1160-U+11FF, U+D7B0-U+D7FF), invisible format

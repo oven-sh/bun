@@ -51,35 +51,13 @@ namespace StringWidth {
 // Codepoint classification (grapheme break class + width + emoji, one lookup)
 // ============================================================================
 
-// Each codepoint maps to one packed byte via the 3-stage table in
-// stringWidthTables.h (regenerate with scripts/generate-stringwidth-tables.mjs):
-//   bits 0-4  GraphemeBreakClass ordinal
-//   bits 5-6  width class: 0 zero-width, 1 narrow, 2 wide, 3 East Asian Ambiguous
-//   bit  7    Emoji property (with the isEmojiPresentation() early-outs baked in)
-// The generator derives all three fields from the Unicode Character
-// Database version pinned in the script (EastAsianWidth.txt,
-// DerivedGeneralCategory.txt, emoji-data.txt).
-static constexpr uint8_t kFusedClassMask = 0x1F;
-static constexpr uint8_t kFusedWidthShift = 5;
-static constexpr uint8_t kFusedWidthMask = 0x3;
-static constexpr uint8_t kFusedWidthAmbiguous = 3;
-static constexpr uint8_t kFusedEmojiBit = 0x80;
-
+// The layout of the packed byte is in the banner of stringWidthTables.h.
 static constexpr uint8_t fusedClassify(char32_t cp)
 {
     const size_t high = cp >> 8;
     const size_t low = cp & 0xFF;
     const size_t stage2Index = StringWidthTables::kGraphemeBreakStage1[high] + low;
     return StringWidthTables::kGraphemeBreakStage3[StringWidthTables::kGraphemeBreakStage2[stage2Index]];
-}
-
-// Terminal column width from a packed classification byte.
-static constexpr uint8_t widthFromFused(uint8_t packed, bool ambiguousAsWide)
-{
-    const uint8_t width = (packed >> kFusedWidthShift) & kFusedWidthMask;
-    if (width == kFusedWidthAmbiguous)
-        return ambiguousAsWide ? 2 : 1;
-    return width;
 }
 
 // Spot-check the generated table against known codepoints.
@@ -103,6 +81,20 @@ static_assert(widthFromFused(fusedClassify(0x1161), false) == 0); // hangul jung
 static_assert(widthFromFused(fusedClassify(0x1112), false) == 2); // hangul choseong: wide
 static_assert(widthFromFused(fusedClassify(0x4DC0), false) == 2); // yijing hexagram: wide since Unicode 16
 static_assert((fusedClassify(0x1FA89) & kFusedEmojiBit) != 0); // Unicode 16 emoji
+static_assert(graphemeBreakClassFromFused(fusedClassify(0x0600)) == GraphemeBreakClass::Prepend); // arabic number sign
+
+// GraphemeState::resetFromPacked() is right for ASCII: the table gives it the width of reset()'s fast path, no Emoji bit and no Prepend.
+static_assert([]() constexpr {
+    for (char32_t cp = 0; cp < 0x80; cp++) {
+        const uint8_t packed = fusedClassify(cp);
+        const uint8_t width = (cp >= 0x20 && cp < 0x7F) ? 1 : 0;
+        if (widthFromFused(packed, false) != width || widthFromFused(packed, true) != width)
+            return false;
+        if ((packed & kFusedEmojiBit) || graphemeBreakClassFromFused(packed) == GraphemeBreakClass::Prepend)
+            return false;
+    }
+    return true;
+}());
 
 uint8_t visibleCodepointWidth(char32_t cp, bool ambiguousAsWide)
 {
@@ -110,40 +102,16 @@ uint8_t visibleCodepointWidth(char32_t cp, bool ambiguousAsWide)
     return widthFromFused(fusedClassify(cp), ambiguousAsWide);
 }
 
-bool isEmojiPresentation(char32_t cp)
+uint8_t classifyCodepoint(char32_t cp)
 {
     ASSERT(cp <= 0x10FFFF);
-    return fusedClassify(cp) & kFusedEmojiBit;
+    return fusedClassify(cp);
 }
 
 // ============================================================================
 // Grapheme break (UAX #29 incl. GB9c Indic Conjunct Break, uucode algorithm)
 // ============================================================================
 
-// Grapheme break property for codepoints, excluding control/CR/LF which the
-// width loops handle before consulting the break algorithm. Ordinal values
-// must match the stage3 data in stringWidthTables.h.
-enum class GraphemeBreakClass : uint8_t {
-    Other,
-    Prepend,
-    RegionalIndicator,
-    SpacingMark,
-    L,
-    V,
-    T,
-    Lv,
-    Lvt,
-    Zwj,
-    Zwnj,
-    ExtendedPictographic,
-    EmojiModifierBase,
-    EmojiModifier,
-    IndicConjunctBreakExtend,
-    IndicConjunctBreakLinker,
-    IndicConjunctBreakConsonant,
-};
-static constexpr size_t kGraphemeBreakClassCount = 17;
-static_assert(kGraphemeBreakClassCount <= kFusedClassMask + 1);
 static_assert(static_cast<uint8_t>(GraphemeBreakClass::RegionalIndicator) == 2);
 static_assert(static_cast<uint8_t>(GraphemeBreakClass::Zwj) == 9);
 static_assert(static_cast<uint8_t>(GraphemeBreakClass::IndicConjunctBreakConsonant) == kGraphemeBreakClassCount - 1);
@@ -160,11 +128,6 @@ enum class GraphemeBreakState : uint8_t {
 static constexpr size_t kGraphemeBreakStateCount = 5;
 // The state is packed into bits 0-2 of graphemeBreakKey().
 static_assert(kGraphemeBreakStateCount <= (1 << 3));
-
-static constexpr GraphemeBreakClass graphemeBreakClassFromFused(uint8_t packed)
-{
-    return static_cast<GraphemeBreakClass>(packed & kFusedClassMask);
-}
 
 static GraphemeBreakClass graphemeBreakClass(char32_t cp)
 {
@@ -376,6 +339,42 @@ static constexpr auto kGraphemeBreakDecisions = []() constexpr {
     return result;
 }();
 
+// GraphemeState::holdsOnlyPrepends() and sliceAnsi's ASCII run rely on this: a Prepend or an Other (printable ASCII) joins only a Prepend.
+static_assert([]() constexpr {
+    for (char32_t cp = 0x20; cp < 0x7F; cp++) {
+        if (graphemeBreakClassFromFused(fusedClassify(cp)) != GraphemeBreakClass::Other)
+            return false;
+    }
+    for (size_t state = 0; state < kGraphemeBreakStateCount; state++) {
+        for (size_t i1 = 0; i1 < kGraphemeBreakClassCount; i1++) {
+            const auto before = static_cast<GraphemeBreakClass>(i1);
+            for (const auto after : { GraphemeBreakClass::Prepend, GraphemeBreakClass::Other }) {
+                const bool joins = !(kGraphemeBreakDecisions[graphemeBreakKey(before, after, static_cast<GraphemeBreakState>(state))] & 1);
+                if (joins != (before == GraphemeBreakClass::Prepend))
+                    return false;
+            }
+        }
+    }
+    return true;
+}());
+
+// sliceAnsi keeps no cluster state for a Latin-1 string: no two codepoints below U+0100 join (CR LF is decided before this table).
+static_assert([]() constexpr {
+    bool present[kGraphemeBreakClassCount] = {};
+    for (char32_t cp = 0; cp <= 0xFF; cp++)
+        present[static_cast<size_t>(graphemeBreakClassFromFused(fusedClassify(cp)))] = true;
+    for (size_t state = 0; state < kGraphemeBreakStateCount; state++) {
+        for (size_t i1 = 0; i1 < kGraphemeBreakClassCount; i1++) {
+            for (size_t i2 = 0; i2 < kGraphemeBreakClassCount; i2++) {
+                const size_t key = graphemeBreakKey(static_cast<GraphemeBreakClass>(i1), static_cast<GraphemeBreakClass>(i2), static_cast<GraphemeBreakState>(state));
+                if (present[i1] && present[i2] && !(kGraphemeBreakDecisions[key] & 1))
+                    return false;
+            }
+        }
+    }
+    return true;
+}());
+
 // Returns true when there is a grapheme cluster break between two consecutive
 // codepoints with the given break classes. Must be called sequentially,
 // carrying `state` between calls. Control characters, CR and LF are not
@@ -400,106 +399,6 @@ bool graphemeBreak(char32_t cp1, char32_t cp2, uint8_t& state)
     state = static_cast<uint8_t>(breakState);
     return result;
 }
-
-// ============================================================================
-// Grapheme cluster width accumulator
-// ============================================================================
-
-// Accumulates the codepoints of one grapheme cluster and decides the cluster's
-// terminal width: flags (regional indicator pairs), keycap sequences, emoji
-// with skin tone / ZWJ, and variation selectors all override the plain sum of
-// codepoint widths.
-struct GraphemeState {
-    char32_t firstCp = 0;
-    uint16_t nonEmojiWidth = 0; // accumulated width, saturates at 1023
-    uint8_t baseWidth = 0; // width of the first codepoint (0, 1 or 2)
-    uint8_t count = 0; // number of codepoints in the cluster
-    bool emojiBase = false;
-    bool keycap = false;
-    bool regionalIndicator = false;
-    bool skinTone = false;
-    bool zwj = false;
-    bool vs15 = false;
-    bool vs16 = false;
-
-    static bool isRegionalIndicator(char32_t cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
-    static bool isSkinToneModifier(char32_t cp) { return cp >= 0x1F3FB && cp <= 0x1F3FF; }
-
-    void reset(char32_t cp, uint8_t packed, bool ambiguousAsWide)
-    {
-        firstCp = cp;
-
-        // Fast path for ASCII - no emoji complexity, simple width calculation
-        if (cp < 0x80) {
-            const uint8_t w = (cp >= 0x20 && cp < 0x7F) ? 1 : 0;
-            *this = GraphemeState {};
-            firstCp = cp;
-            count = 1;
-            baseWidth = w;
-            nonEmojiWidth = w;
-            return;
-        }
-
-        const uint8_t w = widthFromFused(packed, ambiguousAsWide);
-        count = 1;
-        baseWidth = w;
-        nonEmojiWidth = w;
-        emojiBase = packed & kFusedEmojiBit;
-        keycap = (cp == 0x20E3);
-        regionalIndicator = isRegionalIndicator(cp);
-        skinTone = isSkinToneModifier(cp);
-        zwj = (cp == 0x200D);
-        vs15 = false;
-        vs16 = false;
-    }
-
-    void add(char32_t cp, uint8_t packed, bool ambiguousAsWide)
-    {
-        if (count < UINT8_MAX)
-            count++;
-        keycap = keycap || (cp == 0x20E3);
-        regionalIndicator = regionalIndicator || isRegionalIndicator(cp);
-        skinTone = skinTone || isSkinToneModifier(cp);
-        zwj = zwj || (cp == 0x200D);
-        vs15 = vs15 || (cp == 0xFE0E);
-        vs16 = vs16 || (cp == 0xFE0F);
-
-        // Zero-width codepoints contribute nothing here.
-        const uint32_t newWidth = static_cast<uint32_t>(nonEmojiWidth) + widthFromFused(packed, ambiguousAsWide);
-        nonEmojiWidth = static_cast<uint16_t>(std::min<uint32_t>(newWidth, 1023));
-    }
-
-    size_t width() const
-    {
-        if (count == 0)
-            return 0;
-
-        // Regional indicator pair (flag emoji) → width 2
-        if (regionalIndicator && count >= 2)
-            return 2;
-        // Keycap sequence → width 2
-        if (keycap)
-            return 2;
-        // Single regional indicator → width 1
-        if (regionalIndicator)
-            return 1;
-        // Emoji with skin tone or ZWJ → width 2
-        if (emojiBase && (skinTone || zwj))
-            return 2;
-
-        // VS16 widens only a base with the Emoji property to emoji
-        // presentation; the fused emoji bit early-outs below U+203C, where
-        // (c) and (R) are the only non-keycap Emoji codepoints. Zero-width
-        // and narrow non-emoji bases keep their own width under VS15/VS16.
-        if (vs15 || vs16) {
-            if (baseWidth == 2 || (vs16 && (emojiBase || firstCp == 0xA9 || firstCp == 0xAE)))
-                return 2;
-            return baseWidth;
-        }
-
-        return nonEmojiWidth;
-    }
-};
 
 // ============================================================================
 // Latin-1 width
@@ -842,8 +741,11 @@ struct UTF16WidthAccumulator {
         } else if (graphemeBreakClasses(prevClass, cpClass, breakState)) {
             len += graphemeState.width();
             graphemeState.reset(cp, packed, ambiguousAsWide);
-        } else {
+        } else if (prevClass == GraphemeBreakClass::Prepend) [[unlikely]] {
             graphemeState.add(cp, packed, ambiguousAsWide);
+        } else {
+            // Only a Prepend before `cp` leaves the cluster without a base.
+            graphemeState.addAfterBase(cp, packed, ambiguousAsWide);
         }
         hasPrevVisible = true;
         prevClass = cpClass;
@@ -856,7 +758,8 @@ struct UTF16WidthAccumulator {
     // last and lets GraphemeState::width() settle the final one.
     void seedFromBulkRun(char32_t cp, uint8_t packed)
     {
-        if (graphemeState.count > 0)
+        // Right even when the run joins a pending Prepend (GB9b): GraphemeState counts a Prepend by its own width.
+        if (hasPrevVisible)
             len += graphemeState.width();
         graphemeState.reset(cp, packed, ambiguousAsWide);
         hasPrevVisible = true;
@@ -1016,13 +919,6 @@ extern "C" bool Bun__graphemeBreak(uint32_t cp1, uint32_t cp2, uint8_t* state)
     if (!state || cp1 > 0x10FFFF || cp2 > 0x10FFFF)
         return true;
     return StringWidth::graphemeBreak(cp1, cp2, *state);
-}
-
-extern "C" bool Bun__isEmojiPresentation(uint32_t cp)
-{
-    if (cp > 0x10FFFF)
-        return false;
-    return StringWidth::isEmojiPresentation(cp);
 }
 
 // ============================================================================

@@ -1648,8 +1648,9 @@ describe("ANSI escapes across SIMD chunk boundaries", () => {
 });
 
 // The UTF-16 path has a SIMD bulk kernel (highway_visible_utf16_width) that
-// counts runs of codepoints which are always their own grapheme cluster with
-// a fixed width, bailing to the scalar grapheme loop for everything else.
+// counts runs of codepoints which have a fixed width and never join the
+// codepoint before them in the run, bailing to the scalar grapheme loop for
+// everything else. The first codepoint of a run can join a Prepend before it.
 // These tests pin the kernel's allowlisted ranges against the scalar
 // classifier and the clustering behavior at the bail points.
 describe("UTF-16 bulk width fast path", () => {
@@ -1949,5 +1950,94 @@ describe("width tables: combining marks, jamo, U16/17 emoji, VS after zero-width
     const wrapped = "\u001B" + "[31m" + "\u00B1\u00A7" + "\u001B" + "[0m";
     expect(Bun.stringWidth(wrapped, { ambiguousIsNarrow: false })).toBe(4);
     expect(Bun.stringWidth(wrapped, { ambiguousIsNarrow: false, countAnsiEscapeCodes: true })).toBe(11);
+  });
+});
+
+// A Prepend joins the codepoint after it (UAX #29 GB9b), so it is the first
+// codepoint of its cluster. It counts by its own width, and the rest of the
+// cluster has the width it has without the Prepend.
+describe("clusters that start with a Prepend", () => {
+  // [default width, width with ambiguousIsNarrow: false]
+  const widthInBothModes = (s: string) => [Bun.stringWidth(s), Bun.stringWidth(s, { ambiguousIsNarrow: false })];
+
+  // [label, cluster, width, width with ambiguousIsNarrow: false]
+  const cases: Array<[string, string, number, number]> = [
+    // U+0600 ARABIC NUMBER SIGN and U+06DD ARABIC END OF AYAH are zero-width.
+    ["U+0600 + CJK", "\u0600\u6F22", 2, 2],
+    ["U+0600 + CJK + VS16", "\u0600\u6F22\uFE0F", 2, 2],
+    ["U+0600 + CJK + VS15", "\u0600\u6F22\uFE0E", 2, 2],
+    ["U+06DD + CJK + VS16", "\u06DD\u6F22\uFE0F", 2, 2],
+    ["U+0600 + ASCII + VS16", "\u0600a\uFE0F", 1, 1],
+    ["U+0600 + Cyrillic (ambiguous) + VS16", "\u0600\u0416\uFE0F", 1, 2],
+    ["U+0600 + box drawing (ambiguous) + VS16", "\u0600\u2500\uFE0F", 1, 2],
+    ["U+0600 + ideographic space + VS16", "\u0600\u3000\uFE0F", 2, 2],
+    ["U+0600 + heart", "\u0600\u2764", 1, 1],
+    ["U+0600 + heart + VS16", "\u0600\u2764\uFE0F", 2, 2],
+    ["U+0600 + heart + VS15", "\u0600\u2764\uFE0E", 1, 1],
+    ["U+0600 + copyright + VS16", "\u0600\u00A9\uFE0F", 2, 2],
+    ["U+0600 + emoji", "\u0600\u{1F600}", 2, 2],
+    ["U+0600 + emoji + VS16", "\u0600\u{1F600}\uFE0F", 2, 2],
+    ["U+0600 + emoji + VS15", "\u0600\u{1F600}\uFE0E", 2, 2],
+    ["U+0600 + emoji + skin tone", "\u0600\u{1F44D}\u{1F3FD}", 2, 2],
+    ["U+0600 + ZWJ sequence", "\u0600\u{1F468}\u200D\u{1F469}\u200D\u{1F467}", 2, 2],
+    ["U+0600 + one regional indicator", "\u0600\u{1F1FA}", 1, 1],
+    ["U+0600 + flag", "\u0600\u{1F1FA}\u{1F1F8}", 2, 2],
+    ["U+0600 + keycap", "\u06001\uFE0F\u20E3", 2, 2],
+    ["U+0600 U+0600 + CJK + VS16", "\u0600\u0600\u6F22\uFE0F", 2, 2],
+    ["U+0600 + CJK + VS16, SGR after the Prepend", "\u0600\x1b[31m\u6F22\uFE0F\x1b[39m", 2, 2],
+    ["U+0600 + combining mark + VS16", "\u0600\u0301\uFE0F", 0, 0],
+    ["U+0600 + VS16", "\u0600\uFE0F", 0, 0],
+    // U+0D4E MALAYALAM LETTER DOT REPH and U+110BD KAITHI NUMBER SIGN are 1 wide.
+    ["U+0D4E", "\u0D4E", 1, 1],
+    ["U+0D4E + Malayalam letter", "\u0D4E\u0D15", 2, 2],
+    ["U+0D4E + Malayalam letter + VS16", "\u0D4E\u0D15\uFE0F", 2, 2],
+    ["U+0D4E + CJK + VS16", "\u0D4E\u6F22\uFE0F", 3, 3],
+    ["U+0D4E + heart + VS16", "\u0D4E\u2764\uFE0F", 3, 3],
+    ["U+0D4E + emoji + skin tone", "\u0D4E\u{1F44D}\u{1F3FD}", 3, 3],
+    ["U+0D4E + flag", "\u0D4E\u{1F1FA}\u{1F1F8}", 3, 3],
+    ["U+0D4E + keycap", "\u0D4E1\uFE0F\u20E3", 3, 3],
+    ["U+110BD + CJK + VS16", "\u{110BD}\u6F22\uFE0F", 3, 3],
+    ["U+0D4E U+0600 + CJK + VS16", "\u0D4E\u0600\u6F22\uFE0F", 3, 3],
+  ];
+
+  test.each(cases)("%s", (_label, cluster, narrow, wide) => {
+    expect(widthInBothModes(cluster)).toEqual([narrow, wide]);
+  });
+
+  test("the width is the width of the Prepends plus the width of the rest", () => {
+    const prepends = [0x600, 0x605, 0x6dd, 0x70f, 0x8e2, 0x890, 0xd4e, 0x110bd, 0x111c2].map(cp =>
+      String.fromCodePoint(cp),
+    );
+    const bases = [
+      "a",
+      "\u0416",
+      "\u6F22",
+      "\uAC00",
+      "\u2764",
+      "\u00A9",
+      "\u{1F600}",
+      "\u0915\u094D\u0937",
+      "\u{1F1FA}\u{1F1F8}",
+      "\u{1F44D}\u{1F3FD}",
+      "1\uFE0F\u20E3",
+      "\u{1F468}\u200D\u{1F469}",
+    ];
+    const tails = ["", "\uFE0E", "\uFE0F", "\u0301"];
+    const codepoints = (s: string) => Array.from(s, ch => "U+" + ch.codePointAt(0)!.toString(16).toUpperCase());
+    const mismatches: string[] = [];
+    for (const prepend of [...prepends, "\u0600\u0D4E"]) {
+      const [prependNarrow, prependWide] = widthInBothModes(prepend);
+      for (const base of bases) {
+        for (const tail of tails) {
+          const [restNarrow, restWide] = widthInBothModes(base + tail);
+          const expected = [prependNarrow + restNarrow, prependWide + restWide];
+          const actual = widthInBothModes(prepend + base + tail);
+          if (actual[0] !== expected[0] || actual[1] !== expected[1]) {
+            mismatches.push(`${codepoints(prepend + base + tail).join(" ")}: got ${actual}, expected ${expected}`);
+          }
+        }
+      }
+    }
+    expect(mismatches).toEqual([]);
   });
 });

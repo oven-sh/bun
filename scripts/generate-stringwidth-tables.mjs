@@ -2,9 +2,9 @@
 // codepoint classification table used by stringWidth.cpp.
 //
 // Each codepoint maps to one packed byte:
-//   bits 0-4  grapheme break class (GraphemeBreakClass ordinal, see stringWidth.cpp)
+//   bits 0-4  grapheme break class (GraphemeBreakClass ordinal, see stringWidth.h)
 //   bits 5-6  width class: 0 = zero-width, 1 = narrow, 2 = wide, 3 = East Asian Ambiguous
-//   bit  7    Emoji property (with the isEmojiPresentation() early-outs baked in)
+//   bit  7    Emoji property (with the isEmoji() early-outs baked in)
 //
 // The width and emoji bits are derived from the Unicode Character Database
 // at UNICODE_VERSION (EastAsianWidth.txt, DerivedGeneralCategory.txt,
@@ -182,7 +182,7 @@ function widthClass(cp) {
   return 1;
 }
 
-// Emoji property with the isEmojiPresentation() early-outs baked in.
+// Emoji property with early-outs baked in.
 function isEmoji(cp) {
   if (cp < 0x203c) return false;
   if (cp >= 0x2c00 && cp < 0x1f000) return false;
@@ -260,7 +260,7 @@ const output = `// clang-format off
 //             Conjunct Break, uucode-derived)
 //   bits 5-6  width class: 0 zero-width, 1 narrow, 2 wide (East Asian Width
 //             W/F), 3 East Asian Ambiguous
-//   bit  7    the Unicode Emoji property, with the isEmojiPresentation()
+//   bit  7    the Unicode Emoji property, with the generator's isEmoji()
 //             early-outs (< U+203C, [U+2C00, U+1F000), VS15/VS16/ZWJ) baked in
 // Zero-width: C0/C1 controls, soft hyphen, every Mn/Me mark, conjoining Hangul
 // jungseong/jongseong (U+1160-U+11FF, U+D7B0-U+D7FF), invisible format

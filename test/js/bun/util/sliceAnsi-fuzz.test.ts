@@ -846,3 +846,135 @@ function randomStringNoC1(rng: () => number, minLen: number, maxLen: number): st
   }
   return pieces.join("");
 }
+
+// ============================================================================
+// Clusters that start with a Prepend (GB9b)
+// ============================================================================
+// The generators above emit no Prepend. Here every cluster is zero to two
+// Prepends + a visible base + a tail that joins the base, so each one has a
+// width of its own and a slice at the sum of the widths before it returns
+// exactly it.
+
+describe("sliceAnsi and stringWidth agree on clusters that start with a Prepend", () => {
+  // U+0600, U+0605, U+06DD and U+070F are zero-width. The others are 1 wide.
+  const prepends = [0x600, 0x605, 0x6dd, 0x70f, 0x890, 0xd4e, 0x110bd, 0x111c2].map(cp => String.fromCodePoint(cp));
+  const plainBases = ["a", "Z", "\u00E9", "\u0416", "\u03A9", "\u6F22", "\uAC00", "\u3042", "\u0915\u094D\u0937"];
+  // Of these, only U+1F44D takes a skin tone modifier.
+  const emojiBases = ["\u2764", "\u00A9", "\u2600", "\u{1F600}", "\u{1F44D}", "\u{1F44D}\u{1F3FD}"];
+  const plainTails = ["", "", "\uFE0E", "\uFE0F", "\u0301", "\u0301\uFE0F"];
+  const emojiTails = [...plainTails, "\u200D\u{1F469}", "\uFE0F\u200D\u{1F469}"];
+  const pick = <T>(rng: () => number, items: T[]) => items[Math.floor(rng() * items.length)];
+
+  function randomCluster(rng: () => number): string {
+    let cluster = "";
+    const prependCount = Math.floor(rng() * 3);
+    for (let i = 0; i < prependCount; i++) {
+      cluster += pick(rng, prepends);
+      // An escape sequence does not end a cluster.
+      if (rng() < 0.3) cluster += `\x1b[${30 + Math.floor(rng() * 8)}m`;
+    }
+    const emoji = rng() < 0.4;
+    return cluster + pick(rng, emoji ? emojiBases : plainBases) + pick(rng, emoji ? emojiTails : plainTails);
+  }
+
+  test("a slice at the widths from stringWidth returns whole clusters", () => {
+    const rng = makeRng(0x0600);
+    const failures: string[] = [];
+    for (let i = 0; i < 300; i++) {
+      const ambiguousIsNarrow = rng() < 0.5;
+      const clusters = Array.from({ length: 1 + Math.floor(rng() * 10) }, () => randomCluster(rng));
+      const widths = clusters.map(cluster => Bun.stringWidth(cluster, { ambiguousIsNarrow }));
+      const input = clusters.join("");
+      const total = widths.reduce((a, b) => a + b, 0);
+      if (Bun.stringWidth(input, { ambiguousIsNarrow }) !== total) failures.push(`case ${i}: total width`);
+      let column = 0;
+      for (let k = 0; k < clusters.length; k++) {
+        const expected = Bun.stripANSI(clusters[k]);
+        const byStart = Bun.sliceAnsi(input, column, column + widths[k], { ambiguousIsNarrow });
+        const fromEnd = Bun.sliceAnsi(input, column - total, column + widths[k], { ambiguousIsNarrow });
+        if (Bun.stripANSI(byStart) !== expected) failures.push(`case ${i}: cluster ${k} at column ${column}`);
+        if (Bun.stripANSI(fromEnd) !== expected) failures.push(`case ${i}: cluster ${k} at column ${column - total}`);
+        column += widths[k];
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+
+  test("a slice with an ellipsis keeps or drops each cluster as a whole", () => {
+    const rng = makeRng(0x2026);
+    const ellipsis = "\u2026";
+    const failures: string[] = [];
+    for (let i = 0; i < 100; i++) {
+      const ambiguousIsNarrow = rng() < 0.5;
+      const options = { ellipsis, ambiguousIsNarrow };
+      const ellipsisWidth = Bun.stringWidth(ellipsis, { ambiguousIsNarrow });
+      const clusters = Array.from({ length: 1 + Math.floor(rng() * 10) }, () => randomCluster(rng));
+      const plain = clusters.map(cluster => Bun.stripANSI(cluster));
+      const widths = clusters.map(cluster => Bun.stringWidth(cluster, { ambiguousIsNarrow }));
+      const columns = widths.map((_, k) => widths.slice(0, k).reduce((a, b) => a + b, 0));
+      const total = widths.reduce((a, b) => a + b, 0);
+      const input = clusters.join("");
+      const check = (label: string, actual: string, expected: string) => {
+        if (Bun.stripANSI(actual) !== expected) failures.push(`case ${i}: ${label}`);
+      };
+      for (let n = 1; n < total; n++) {
+        // A cut at column n takes the clusters that start before the
+        // ellipsis. A range too small for the ellipsis gives the ellipsis alone.
+        const head =
+          n > ellipsisWidth ? plain.filter((_, k) => columns[k] < n - ellipsisWidth).join("") + ellipsis : ellipsis;
+        check(`(0, ${n})`, Bun.sliceAnsi(input, 0, n, options), head);
+        check(`(0, ${n - total})`, Bun.sliceAnsi(input, 0, n - total, options), head);
+        // A start at column n takes the clusters that start after the ellipsis.
+        const tail = ellipsis + plain.filter((_, k) => columns[k] >= n + ellipsisWidth).join("");
+        check(`(${n})`, Bun.sliceAnsi(input, n, undefined, options), tail);
+        check(`(${n - total})`, Bun.sliceAnsi(input, n - total, undefined, options), tail);
+      }
+      check(`(0, ${total})`, Bun.sliceAnsi(input, 0, total, options), plain.join(""));
+    }
+    expect(failures).toEqual([]);
+  });
+});
+
+// ============================================================================
+// An 8-bit string and its 16-bit copy
+// ============================================================================
+// The walk of an 8-bit string keeps no cluster state: no two characters below
+// U+0100 join, except CR LF. The walk of the 16-bit copy asks the break table.
+
+describe("sliceAnsi gives an 8-bit string and its 16-bit copy the same slices", () => {
+  test("every Latin-1 character, with escape sequences and line breaks", () => {
+    const rng = makeRng(0x1a71);
+    const failures: string[] = [];
+    for (let i = 0; i < 200; i++) {
+      let s8 = "";
+      const length = 2 + Math.floor(rng() * 40);
+      for (let j = 0; j < length; j++) {
+        const r = rng();
+        if (r < 0.15) s8 += `\x1b[${30 + Math.floor(rng() * 8)}m`;
+        else if (r < 0.25) s8 += ["\r\n", "\r", "\n", "\t"][Math.floor(rng() * 4)];
+        else if (r < 0.5) s8 += String.fromCharCode(0x20 + Math.floor(rng() * 0x5f));
+        else s8 += String.fromCharCode(Math.floor(rng() * 0x100));
+      }
+      const s16 = Buffer.from(s8, "utf16le").toString("utf16le");
+      expect(s8).toBeLatin1String();
+      expect(s16).toBeUTF16String();
+      for (const ambiguousIsNarrow of [true, false]) {
+        const width = Bun.stringWidth(s8, { ambiguousIsNarrow });
+        for (const ellipsis of ["", "."]) {
+          const options = { ellipsis, ambiguousIsNarrow };
+          for (const [start, end] of [
+            [0, Math.floor(rng() * (width + 2))],
+            [Math.floor(rng() * (width + 1)), undefined],
+            [-Math.floor(rng() * (width + 2)), undefined],
+            [Math.floor(rng() * (width + 1)), -Math.floor(rng() * (width + 1))],
+          ]) {
+            if (Bun.sliceAnsi(s16, start, end, options) !== Bun.sliceAnsi(s8, start, end, options)) {
+              failures.push(`case ${i}: (${start}, ${end}) ${JSON.stringify(options)}`);
+            }
+          }
+        }
+      }
+    }
+    expect(failures).toEqual([]);
+  });
+});

@@ -1098,6 +1098,130 @@ describe("Bun.sliceAnsi", () => {
         expect(leftStripped + rightStripped).toBe(Bun.stripANSI(input));
       }
     });
+
+    test("a cluster that starts with a Prepend has the width Bun.stringWidth gives it", () => {
+      // U+0600 ARABIC NUMBER SIGN is a zero-width Prepend. It joins the
+      // codepoint after it (GB9b): this is one cluster of 2 columns.
+      const cluster = "\u0600\u6F22\uFE0F";
+      expect(Bun.stringWidth(cluster)).toBe(2);
+      expect(Bun.sliceAnsi(cluster + "abc", 0, 2)).toBe(cluster);
+      expect(Bun.sliceAnsi(cluster + "abc", 2)).toBe("abc");
+      expect(Bun.sliceAnsi(cluster + "abc", 2, 4)).toBe("ab");
+      expect(Bun.sliceAnsi("abc" + cluster + "abc", 3, 5)).toBe(cluster);
+      // Negative indices take the width from a separate pass over the string.
+      expect(Bun.sliceAnsi(cluster + "abc", -3)).toBe("abc");
+      expect(Bun.sliceAnsi(cluster + "abc", -5, -3)).toBe(cluster);
+      expect(Bun.sliceAnsi(cluster + "abc", 0, -3)).toBe(cluster);
+      // The string is 5 columns: a range of 3 cuts it, a range of 5 does not.
+      expect(Bun.sliceAnsi(cluster + "abc", 0, 3, "\u2026")).toBe(cluster + "\u2026");
+      expect(Bun.sliceAnsi(cluster + "abc", 0, 5, "\u2026")).toBe(cluster + "abc");
+      expect(Bun.sliceAnsi(cluster + "abc", -3, undefined, "\u2026")).toBe("\u2026bc");
+    });
+
+    test("an ellipsis cut keeps or drops a cluster that starts with a Prepend as a whole", () => {
+      // U+0600 + CJK + VS16 is one cluster of 2 columns. U+0D4E is a Prepend
+      // of width 1: U+0D4E + CJK + VS16 is one cluster of 3 columns.
+      const cluster = "\u0600\u6F22\uFE0F";
+      const wideCluster = "\u0D4E\u6F22\uFE0F";
+      const E = "\u2026";
+      // The cluster starts at or after the column of the ellipsis: the slice drops all of it.
+      expect(Bun.sliceAnsi("abc" + cluster, 0, 3, E)).toBe("ab" + E);
+      expect(Bun.sliceAnsi("ab" + cluster + "d", 0, 3, E)).toBe("ab" + E);
+      expect(Bun.sliceAnsi("a" + cluster + cluster + "d", 0, 4, E)).toBe("a" + cluster + E);
+      // The cluster starts before the column of the ellipsis: the slice keeps all of it.
+      expect(Bun.sliceAnsi("ab" + cluster + "d", 0, 4, E)).toBe("ab" + cluster + E);
+      expect(Bun.sliceAnsi("ab" + cluster + "d", 0, -1, E)).toBe("ab" + cluster + E);
+      expect(Bun.sliceAnsi(cluster + "abc", 0, 2, E)).toBe(cluster + E);
+      expect(Bun.sliceAnsi("ab" + wideCluster + "d", 0, 5, E)).toBe("ab" + wideCluster + E);
+      // The ellipsis at the start covers the first column of the cluster: the slice drops all of it.
+      expect(Bun.sliceAnsi("x" + cluster + "abc", 1, undefined, E)).toBe(E + "abc");
+      // U+2026 is 2 columns with ambiguousIsNarrow: false, so it starts at the column of the cluster.
+      expect(Bun.sliceAnsi("ab" + cluster + "d", 0, 4, { ellipsis: E, ambiguousIsNarrow: false })).toBe("ab" + E);
+    });
+
+    test("text that starts with a Prepend is sliced at the width Bun.stringWidth gives it", () => {
+      // U+0600 and U+06DD are zero-width. U+0D4E and U+110BD are 1 wide.
+      const prepends = ["\u0600", "\u06DD", "\u0D4E", "\u{110BD}", "\u0600\u0D4E"];
+      const bases = ["a", "\u0416", "\u6F22", "\uAC00", "\u2764", "\u00A9", "\u{1F600}", "\u0915\u094D\u0937"];
+      const tails = [
+        "",
+        "\uFE0E",
+        "\uFE0F",
+        "\u0301",
+        "\u0301\uFE0F",
+        "\u{1F3FD}",
+        "\uFE0F\u20E3",
+        "\u200D\u{1F469}",
+        "\uFE0F\u200D\u{1F469}",
+      ];
+      const codepoints = (s: string) => Array.from(s, ch => "U+" + ch.codePointAt(0)!.toString(16).toUpperCase());
+      const failures: string[] = [];
+      for (const ambiguousIsNarrow of [true, false]) {
+        for (const prepend of prepends) {
+          for (const base of bases) {
+            for (const tail of tails) {
+              const text = prepend + base + tail;
+              const width = Bun.stringWidth(text, { ambiguousIsNarrow });
+              const results = {
+                after: Bun.sliceAnsi(text + "Z", width, undefined, { ambiguousIsNarrow }),
+                last: Bun.sliceAnsi(text + "Z", -1, undefined, { ambiguousIsNarrow }),
+                whole: Bun.sliceAnsi("Z" + text + "Z", 1, 1 + width, { ambiguousIsNarrow }),
+                allButLast: Bun.sliceAnsi("Z" + text + "Z", 1, -1, { ambiguousIsNarrow }),
+              };
+              const expected = { after: "Z", last: "Z", whole: text, allButLast: text };
+              if (!Bun.deepEquals(results, expected)) {
+                failures.push(
+                  `${codepoints(text).join(" ")} (width ${width}, ambiguousIsNarrow ${ambiguousIsNarrow}): ` +
+                    Object.entries(results)
+                      .filter(([key, value]) => value !== expected[key as keyof typeof expected])
+                      .map(([key, value]) => `${key} is ${codepoints(value).join(" ") || "empty"}`)
+                      .join(", "),
+                );
+              }
+            }
+          }
+        }
+      }
+      expect(failures).toEqual([]);
+    });
+
+    test("an ASCII run after a Prepend and an escape sequence stays in the cluster of the Prepend", () => {
+      // U+0D4E MALAYALAM LETTER DOT REPH is a Prepend of width 1, so U+0D4E
+      // + "a" is one cluster of 2 columns.
+      const input = "\u0D4E\x1b[31mabc\x1b[39m";
+      expect(Bun.stringWidth(input)).toBe(4);
+      // The cluster starts before the end of the range: the slice keeps all of it.
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("\u0D4E\x1b[31ma\x1b[39m");
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe("\u0D4E\x1b[31ma\x1b[39m");
+      // The range starts inside the cluster: the slice drops all of it.
+      expect(Bun.sliceAnsi(input, 1, 3)).toBe("\x1b[31mb\x1b[39m");
+      expect(Bun.sliceAnsi(input, 1)).toBe("\x1b[31mbc\x1b[39m");
+      expect(Bun.sliceAnsi(input, 2)).toBe("\x1b[31mbc\x1b[39m");
+    });
+
+    test("an ASCII run after a Prepend stays in the cluster of the Prepend wherever the scan stops", () => {
+      // sliceAnsi scans a bounded number of characters past the range. The
+      // combining marks move the Prepend across the end of that window.
+      const results: string[][] = [];
+      const expected: string[][] = [];
+      for (let marks = 0; marks <= 12; marks++) {
+        const prefix = Buffer.alloc(marks * 2, "\u0301").toString();
+        const input = prefix + "\u0D4Eabcdef";
+        results.push([Bun.sliceAnsi(input, 0, 1), Bun.sliceAnsi(input, 1, 3)]);
+        expected.push([prefix + "\u0D4Ea", "b"]);
+      }
+      expect(results).toEqual(expected);
+    });
+
+    test("a cluster wider than 255 columns keeps its full width", () => {
+      // U+0E33 THAI CHARACTER SARA AM is a spacing mark of width 1. It joins
+      // the cluster before it: 1 + 300 columns in one cluster.
+      const cluster = "\u0E01" + Buffer.alloc(300 * 3, "\u0E33").toString();
+      expect(Bun.stringWidth(cluster)).toBe(301);
+      expect(Bun.sliceAnsi(cluster + "Z", 301)).toBe("Z");
+      expect(Bun.sliceAnsi(cluster + "Z", -1)).toBe("Z");
+      expect(Bun.sliceAnsi("Z" + cluster + "Z", 1, 302)).toBe(cluster);
+    });
   });
 
   // ======================================================================

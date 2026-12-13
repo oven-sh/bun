@@ -417,6 +417,35 @@ describe("Bun.wrapAnsi", () => {
       const result = Bun.wrapAnsi(input, 20);
       expect(result).toContain("👋");
     });
+
+    test("a word that starts with a Prepend has the width of the cluster the Prepend leads", () => {
+      // U+0600 ARABIC NUMBER SIGN is a zero-width Prepend. It joins the
+      // codepoint after it, so each word is one cluster of 2 columns and a
+      // row of 6 columns holds two words.
+      for (const word of ["\u0600\u2764\uFE0F", "\u0600\u6F22\uFE0F"]) {
+        const input = Array(6).fill(word).join(" ");
+        const twoPerRow = Array(3).fill(`${word} ${word}`).join("\n");
+        expect(Bun.wrapAnsi(input, 6)).toBe(twoPerRow);
+        expect(Bun.wrapAnsi(input, 6, { ambiguousIsNarrow: false })).toBe(twoPerRow);
+        expect(Bun.wrapAnsi(input, 6, { hard: true })).toBe(twoPerRow);
+      }
+    });
+
+    test("a zero-width Prepend does not change where a word longer than the row is cut", () => {
+      // A word with no space in it is cut by the width of each codepoint, and
+      // U+0600 has none. The word of hearts is 14 columns with or without it.
+      for (const cluster of ["\u2764\uFE0F", "\u6F22", "\u6F22\uFE0F", "ab"]) {
+        const word = Array(7).fill(cluster).join("");
+        const withPrepends = Array(7)
+          .fill("\u0600" + cluster)
+          .join("");
+        for (const options of [{ hard: true }, { hard: true, wordWrap: false }, { wordWrap: false }]) {
+          const rows = Bun.wrapAnsi(word, 6, options);
+          expect(rows).toContain("\n");
+          expect(Bun.wrapAnsi(withPrepends, 6, options).replaceAll("\u0600", "")).toBe(rows);
+        }
+      }
+    });
   });
 
   describe("word-initial cluster-fusing codepoints", () => {
@@ -658,23 +687,24 @@ describe("Bun.wrapAnsi", () => {
         ["aa \u0301bb cc", 8, true, true, false, "aa \u0301bb cc"],
         ["aa \u0301bb cc", 8, true, true, true, "aa \u0301bb cc"],
         // U+0600 (Prepend) is a width-0 first word; with trim the next word is
-        // appended with no separator space and fuses with it across the rows.
+        // appended with no separator space and fuses with it. The Prepend adds
+        // no width to the cluster it leads: the row is 4 columns and "cd" fits.
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, false, false, "\u0600 \u{1F44D}\u{1F3FF}ab c\nd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, false, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, false, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, true, false, "\u0600 \u{1F44D}\u{1F3FF}ab \ncd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, true, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, false, true, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, false, false, "\u0600 \u{1F44D}\u{1F3FF}ab c\nd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, false, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, false, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, true, false, "\u0600 \u{1F44D}\u{1F3FF}ab \ncd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, true, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 7, true, true, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, false, false, "\u0600 \u{1F44D}\u{1F3FF}ab cd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, false, true, "\u0600\u{1F44D}\u{1F3FF}ab c\nd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, false, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, true, false, "\u0600 \u{1F44D}\u{1F3FF}ab cd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, true, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, false, true, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, false, false, "\u0600 \u{1F44D}\u{1F3FF}ab cd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, false, true, "\u0600\u{1F44D}\u{1F3FF}ab c\nd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, false, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, true, false, "\u0600 \u{1F44D}\u{1F3FF}ab cd"],
-        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, true, true, "\u0600\u{1F44D}\u{1F3FF}ab\ncd"],
+        ["\u0600 \u{1F44D}\u{1F3FF}ab cd", 8, true, true, true, "\u0600\u{1F44D}\u{1F3FF}ab cd"],
         // Same no-space seam with the Prepend hidden behind a trailing escape:
         // the cluster still fuses across the escape sequence.
         [
@@ -691,7 +721,7 @@ describe("Bun.wrapAnsi", () => {
           false,
           false,
           true,
-          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u{1F44D}\u{1F3FF}ab cd",
@@ -707,7 +737,7 @@ describe("Bun.wrapAnsi", () => {
           false,
           true,
           true,
-          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u{1F44D}\u{1F3FF}ab cd",
@@ -723,7 +753,7 @@ describe("Bun.wrapAnsi", () => {
           true,
           false,
           true,
-          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u{1F44D}\u{1F3FF}ab cd",
@@ -739,7 +769,7 @@ describe("Bun.wrapAnsi", () => {
           true,
           true,
           true,
-          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u{1F44D}\u{1F3FF}ab cd",
         ],
         // ANSI-prefixed words: an SGR sequence (ESC is ASCII) at the start of a word
         // must not hide the cluster-fusing codepoint that actually lands on the seam.
@@ -758,7 +788,7 @@ describe("Bun.wrapAnsi", () => {
           false,
           false,
           true,
-          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
@@ -774,7 +804,7 @@ describe("Bun.wrapAnsi", () => {
           false,
           true,
           true,
-          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
@@ -790,7 +820,7 @@ describe("Bun.wrapAnsi", () => {
           true,
           false,
           true,
-          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
         ],
         [
           "\u001B[31m\u0600\u001B[39m \u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
@@ -806,8 +836,19 @@ describe("Bun.wrapAnsi", () => {
           true,
           true,
           true,
-          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab\ncd",
+          "\u001B[31m\u0600\u001B[39m\u001B[31m\u{1F44D}\u{1F3FF}\u001B[39mab cd",
         ],
+        // A lone lead surrogate is a width-0 first word; with trim the next word
+        // is appended with no separator space and its lone trail surrogate
+        // completes the pair: the row is 2 columns wider than its words.
+        ["\uD83D \uDE00ab cd", 6, false, false, false, "\uD83D \uDE00ab cd"],
+        ["\uD83D \uDE00ab cd", 6, false, false, true, "\uD83D\uDE00ab c\nd"],
+        ["\uD83D \uDE00ab cd", 6, false, true, false, "\uD83D \uDE00ab cd"],
+        ["\uD83D \uDE00ab cd", 6, false, true, true, "\uD83D\uDE00ab\ncd"],
+        ["\uD83D \uDE00ab cd", 6, true, false, false, "\uD83D \uDE00ab cd"],
+        ["\uD83D \uDE00ab cd", 6, true, false, true, "\uD83D\uDE00ab c\nd"],
+        ["\uD83D \uDE00ab cd", 6, true, true, false, "\uD83D \uDE00ab cd"],
+        ["\uD83D \uDE00ab cd", 6, true, true, true, "\uD83D\uDE00ab\ncd"],
         // Escape-prefixed keycap word: SPACE + U+20E3 still fuses across the escape.
         ["aa \u001B[31m\u20E3bb\u001B[39m cc", 7, false, false, false, "aa \u001B[31m\u20E3bb\u001B[39m \ncc"],
         ["aa \u001B[31m\u20E3bb\u001B[39m cc", 7, false, false, true, "aa \u001B[31m\u20E3bb\u001B[39m\ncc"],

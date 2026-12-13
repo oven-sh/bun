@@ -1191,3 +1191,31 @@ describe("the old member of a prototype is not used once the new one has been se
     120_000,
   );
 });
+
+// Each loop fills its cache once for each structure, so there are many loops.
+test("a row that is only read becomes a prototype while a loop caches its places", async () => {
+  const loop = (k: number) =>
+    `list => { let sum = ${k}; for (let i = 0; i < list.length; i++) sum += list[i].p * list[i].q; return sum - ${k}; }`;
+  const text = `
+    const loops = [${Array.from({ length: 200 }, (_, k) => loop(k))}], step = new Int32Array(new SharedArrayBuffer(512)), rounds = 4 * loops.length;
+    const lists = Array.from({ length: rounds }, (_, i) => [JSON.parse('{"p":2,"q":3,"' + "abcd"[i & 3] + '":0}')]);
+    const reader = new Thread(() => {
+      let wrong = 0;
+      for (let i = 0; i < rounds; i++) {
+        Atomics.store(step, 0, i + 1);
+        for (let k = (i * 7) & 511; k--; ) Atomics.load(step, 100);
+        wrong += loops[i >> 2](lists[i]) !== 6;
+        while (Atomics.load(step, 32) <= i);
+      }
+      return wrong;
+    });
+    let heir;
+    for (let i = 0; i < rounds; i++) {
+      while (Atomics.load(step, 0) <= i);
+      heir = Object.create(lists[i][0]);
+      Atomics.store(step, 32, i + 1);
+    }
+    console.log(reader.join(), heir.p);
+  `;
+  expect(await compileAndRun(text)).toEqual({ stdout: "0 2\n", stderr: "", exitCode: 0 });
+}, 120_000);

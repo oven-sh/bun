@@ -101,7 +101,7 @@ impl Stream {
             us_quic_stream_write(
                 self,
                 data.as_ptr(),
-                c_uint::try_from(data.len()).expect("int cast"),
+                data.len().min(c_int::MAX as usize) as c_uint,
             )
         }
     }

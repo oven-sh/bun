@@ -1011,7 +1011,7 @@ impl<'a> Scope<'a> {
 
     #[inline]
     pub fn kind(self) -> ScopeKind {
-        self.data().kind
+        self.data().origin.kind()
     }
 
     /// The enclosing scope. `None` for the global scope.
@@ -1060,7 +1060,7 @@ impl<'a> Scope<'a> {
     ///   clause isn't a node.
     pub fn node(self) -> Node<'a> {
         let file = self.file;
-        match self.data().block {
+        match self.data().origin.block() {
             Block::File => Node::File(file),
             Block::Stmt(s) => Node::Stmt(Stmt::new(file, s)),
             Block::Fn(f) => Node::Func(Func::new(file, f)),
@@ -1282,7 +1282,7 @@ impl<'a> File<'a> {
     ) -> impl Iterator<Item = (Scope<'a>, Symbol<'a>)> {
         let (scopes, variables) = (&self.scope_tree().scopes, self.variables());
         let blocks = (scopes.iter().zip(0u32..)).filter(move |(it, id)| {
-            it.variable_scope != *id && (!only_catch_params || it.kind == ScopeKind::Catch)
+            it.variable_scope != *id && (!only_catch_params || it.origin.kind() == ScopeKind::Catch)
         });
         blocks.flat_map(move |(_, id)| {
             let scope = Scope::new(self, ScopeId(id));
@@ -1303,7 +1303,9 @@ impl<'a> File<'a> {
     /// global scope for a script.
     pub fn top_level_scope(&'a self) -> Scope<'a> {
         let scopes = self.scope_tree().scopes.iter();
-        let count = scopes.take_while(|it| it.block == Block::File).count();
+        let count = scopes
+            .take_while(|it| it.origin.block() == Block::File)
+            .count();
         Scope::new(self, ScopeId(count.saturating_sub(1) as u32))
     }
 
@@ -1563,7 +1565,7 @@ impl<'a> Node<'a> {
         let span = self.span();
         let scope = tree.scope_of_node(span.start, span.end, block);
         // Like ESLint, which never returns a function expression's name scope.
-        match tree.scopes.get(scope as usize).map(|it| it.kind) {
+        match tree.scopes.get(scope as usize).map(|it| it.origin.kind()) {
             Some(ScopeKind::FunctionExpressionName) => Scope::new(file, ScopeId(scope + 1)),
             _ => Scope::new(file, ScopeId(scope)),
         }

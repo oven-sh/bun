@@ -189,7 +189,7 @@ impl Visible<'_> {
                     .tree
                     .scopes
                     .get(scope as usize)
-                    .is_none_or(|it| it.kind == ScopeKind::With) => {}
+                    .is_none_or(|it| it.origin.kind() == ScopeKind::With) => {}
             Step::Enter(scope) => {
                 let range = self.variables.range_of_scope(scope);
                 let here = self.variables.list.get(range.clone()).unwrap_or_default();
@@ -1106,7 +1106,7 @@ impl<'f> Collector<'f, '_> {
                         .scope_of_fn
                         .get(function.idx())
                         .and_then(|&it| tree.scopes.get(it as usize));
-                    if scope.is_none_or(|it| it.kind != ScopeKind::Function) {
+                    if scope.is_none_or(|it| it.origin.kind() != ScopeKind::Function) {
                         continue;
                     }
                     // typescript-estree drops the initializer of a rest parameter, which is an error.
@@ -1345,7 +1345,7 @@ impl<'f> Collector<'f, '_> {
                         return Some(Some((index, pos)));
                     }
                     if variable.is_none()
-                        && let scopes::Block::Class(class) = data.block
+                        && let scopes::Origin::Class(class) = data.origin
                         && let Some(class) = file.hir.classes.get(class.idx())
                         && class.name == name
                     {

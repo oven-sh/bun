@@ -124,11 +124,10 @@ impl Rule for StaticPropertyPlacement {
     }
 
     fn expr<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_static = false;
         if !parent_has_right(node) || !ast_utils::is_member_expression(node) {
             return;
         }
-        let Some(misplaced) = self.misplaced(Node::Expr(node), Placement::PropertyAssignment, is_static) else {
+        let Some(misplaced) = self.misplaced(Node::Expr(node), Some(Placement::PropertyAssignment)) else {
             return;
         };
         if is_context_in_class(node) {
@@ -145,13 +144,14 @@ impl Rule for StaticPropertyPlacement {
     }
 
     fn member<'a>(&self, node: Member<'a>, cx: &mut Cx<'a, Self>) {
-        let expected_rule = match node.kind() {
-            MemberKind::Property if ast_utils::is_property_definition(node) => Placement::StaticPublicField,
-            MemberKind::Getter if is_static_getter(node) => Placement::StaticGetter,
+        let placement = match node.kind() {
+            MemberKind::Property if ast_utils::is_property_definition(node) => {
+                node.is_static().then_some(Placement::StaticPublicField)
+            }
+            MemberKind::Getter if is_static_getter(node) => Some(Placement::StaticGetter),
             _ => return,
         };
-        let is_static = node.is_static();
-        if let Some(misplaced) = self.misplaced(Node::Member(node), expected_rule, is_static)
+        if let Some(misplaced) = self.misplaced(Node::Member(node), placement)
             && get_parent_es6_component(Node::Member(node), cx.state.components.pragmas()).is_some()
         {
             cx.report(node, misplaced.message).data("name", misplaced.name);
@@ -161,12 +161,12 @@ impl Rule for StaticPropertyPlacement {
 
 impl StaticPropertyPlacement {
     /// Upstream's `reportNodeIncorrectlyPositioned`, minus the report itself.
-    fn misplaced(&self, node: Node<'_>, expected_rule: Placement, is_static: bool) -> Option<Misplaced> {
+    /// `placement` is `None` for an instance field, which no setting allows.
+    fn misplaced(&self, node: Node<'_>, placement: Option<Placement>) -> Option<Misplaced> {
         let property = PROPERTIES_TO_CHECK.iter().position(|is_declaration| is_declaration(node))?;
         let configured = *self.config.get(property)?;
         let name = *CLASS_PROPERTIES.get(property)?;
-        (configured != expected_rule || (!is_static && configured != Placement::PropertyAssignment))
-            .then(|| Misplaced { name, message: configured.error_message() })
+        (placement != Some(configured)).then(|| Misplaced { name, message: configured.error_message() })
     }
 }
 

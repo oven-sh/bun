@@ -162,7 +162,7 @@ impl Moves<'_, '_> {
         let scope = (tree.scope_of_fn.get(id.idx())).and_then(|&it| tree.scopes.get(it as usize));
         // Signatures and function types are visited as written.
         let Some(function) = (hir.fns.get(id.idx()))
-            .filter(|_| scope.is_some_and(|it| it.kind == ScopeKind::Function))
+            .filter(|_| scope.is_some_and(|it| it.origin.kind() == ScopeKind::Function))
         else {
             return;
         };

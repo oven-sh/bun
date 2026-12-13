@@ -101,6 +101,64 @@ const DESCRIPTIONS: [&str; 39] = [
     "end of input",
 ];
 
+/// A terminal that matches one character out of many.
+#[derive(Copy, Clone)]
+enum CharClass {
+    Digit,
+    GreaterLessBang,
+    GreaterLess,
+    InType,
+    InIdentifier,
+    InRegex,
+    InDoubleQuotes,
+    InSingleQuotes,
+    InRegexClass,
+    Flag,
+    Any,
+}
+
+impl CharClass {
+    /// True if it has the character whose first byte is `first`.
+    fn has(self, first: u8) -> bool {
+        let is_in = |set: &[u8]| strings::contains_char(set, first);
+        match self {
+            CharClass::Digit => is_in(b"0123456789"),
+            CharClass::GreaterLessBang => is_in(b"><!"),
+            CharClass::GreaterLess => is_in(b"><"),
+            CharClass::InType => !is_in(b" )"),
+            CharClass::InIdentifier => !is_in(b" [],():#!=><~+."),
+            CharClass::InRegex => !is_in(b"/\\["),
+            CharClass::InDoubleQuotes => !is_in(b"\\\""),
+            CharClass::InSingleQuotes => !is_in(b"\\'"),
+            CharClass::InRegexClass => !is_in(b"]\\"),
+            CharClass::Flag => is_in(b"imsu"),
+            CharClass::Any => true,
+        }
+    }
+
+    fn expected(self) -> Expected {
+        match self {
+            CharClass::Digit => Expected::Digit,
+            CharClass::GreaterLessBang => Expected::GreaterLessBang,
+            CharClass::GreaterLess => Expected::GreaterLess,
+            CharClass::InType => Expected::InType,
+            CharClass::InIdentifier => Expected::InIdentifier,
+            CharClass::InRegex => Expected::InRegex,
+            CharClass::InDoubleQuotes => Expected::InDoubleQuotes,
+            CharClass::InSingleQuotes => Expected::InSingleQuotes,
+            CharClass::InRegexClass => Expected::InRegexClass,
+            CharClass::Flag => Expected::Flag,
+            CharClass::Any => Expected::Any,
+        }
+    }
+}
+
+#[derive(Copy, Clone)]
+enum Quote {
+    Double,
+    Single,
+}
+
 #[derive(Copy, Clone)]
 enum Combinator {
     Child,
@@ -194,15 +252,14 @@ impl<'s> Parser<'s> {
         is_next
     }
 
-    /// Matches a character that's in `set`, or one that isn't if `is_inverted`.
-    fn class(&mut self, set: &[u8], is_inverted: bool, expected: Expected) -> bool {
+    fn class(&mut self, class: CharClass) -> bool {
         match self.text.get(self.at) {
-            Some(&first) if strings::contains_char(set, first) != is_inverted => {
+            Some(&first) if class.has(first) => {
                 self.at += usize::from(strings::wtf8_byte_sequence_length(first));
                 true
             }
             _ => {
-                self.fail(expected);
+                self.fail(class.expected());
                 false
             }
         }
@@ -210,11 +267,11 @@ impl<'s> Parser<'s> {
 
     /// `.`
     fn any(&mut self) -> bool {
-        self.class(b"", true, Expected::Any)
+        self.class(CharClass::Any)
     }
 
     fn digit(&mut self) -> bool {
-        self.class(b"0123456789", false, Expected::Digit)
+        self.class(CharClass::Digit)
     }
 
     fn since(&self, start: usize) -> &'s [u8] {
@@ -314,7 +371,7 @@ impl<'s> Parser<'s> {
 
     fn identifier_name(&mut self) -> Option<&'s [u8]> {
         let start = self.at;
-        while self.class(b" [],():#!=><~+.", true, Expected::InIdentifier) {}
+        while self.class(CharClass::InIdentifier) {}
         (self.at > start).then(|| self.since(start))
     }
 
@@ -478,12 +535,12 @@ impl<'s> Parser<'s> {
     /// `[><!]? "=" / [><]`
     fn attr_ops(&mut self) -> Option<&'s [u8]> {
         let start = self.at;
-        self.class(b"><!", false, Expected::GreaterLessBang);
+        self.class(CharClass::GreaterLessBang);
         if self.literal(b"=", Expected::Equals) {
             return Some(self.since(start));
         }
         self.at = start;
-        self.class(b"><", false, Expected::GreaterLess)
+        self.class(CharClass::GreaterLess)
             .then(|| self.since(start))
     }
 
@@ -575,30 +632,16 @@ impl<'s> Parser<'s> {
     }
 
     fn string(&mut self) -> Option<Literal> {
-        self.quoted(
-            b"\"",
-            Expected::DoubleQuote,
-            b"\\\"",
-            Expected::InDoubleQuotes,
-        )
-        .or_else(|| {
-            self.quoted(
-                b"'",
-                Expected::SingleQuote,
-                b"\\'",
-                Expected::InSingleQuotes,
-            )
-        })
+        self.quoted(Quote::Double)
+            .or_else(|| self.quoted(Quote::Single))
     }
 
     /// The value is `strUnescape` applied to the text between the quotes.
-    fn quoted(
-        &mut self,
-        quote: &[u8],
-        open: Expected,
-        special: &[u8],
-        inside: Expected,
-    ) -> Option<Literal> {
+    fn quoted(&mut self, quote: Quote) -> Option<Literal> {
+        let (quote, open, inside) = match quote {
+            Quote::Double => (b"\"", Expected::DoubleQuote, CharClass::InDoubleQuotes),
+            Quote::Single => (b"'", Expected::SingleQuote, CharClass::InSingleQuotes),
+        };
         let start = self.at;
         if !self.literal(quote, open) {
             return None;
@@ -606,7 +649,7 @@ impl<'s> Parser<'s> {
         let mut value = Vec::new();
         loop {
             let before = self.at;
-            if self.class(special, true, inside) {
+            if self.class(inside) {
                 value.extend_from_slice(self.since(before));
             } else if self.literal(b"\\", Expected::Backslash) {
                 let escaped = self.at;
@@ -672,7 +715,7 @@ impl<'s> Parser<'s> {
         }
         self.spaces();
         let name_start = self.at;
-        while self.class(b" )", true, Expected::InType) {}
+        while self.class(CharClass::InType) {}
         let name = self.since(name_start);
         if !name.is_empty() {
             self.spaces();
@@ -697,7 +740,7 @@ impl<'s> Parser<'s> {
             return None;
         }
         let flags_start = self.at;
-        while self.class(b"imsu", false, Expected::Flag) {}
+        while self.class(CharClass::Flag) {}
         match Regex::from_bytes(pattern, self.since(flags_start)) {
             Ok(regex) => Some(Box::new(regex)),
             Err(error) => {
@@ -714,7 +757,7 @@ impl<'s> Parser<'s> {
             return false;
         }
         let inside = self.at;
-        while self.class(b"]\\", true, Expected::InRegexClass) || self.re_escape() {}
+        while self.class(CharClass::InRegexClass) || self.re_escape() {}
         if self.at == inside || !self.literal(b"]", Expected::CloseBracket) {
             self.at = start;
             return false;
@@ -733,7 +776,7 @@ impl<'s> Parser<'s> {
 
     fn re_chars(&mut self) -> bool {
         let start = self.at;
-        while self.class(b"/\\[", true, Expected::InRegex) {}
+        while self.class(CharClass::InRegex) {}
         self.at > start
     }
 

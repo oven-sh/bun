@@ -72,6 +72,12 @@ pub struct ExportEntry<'a> {
     pub is_type: bool,
 }
 
+#[derive(Copy, Clone)]
+pub enum ImportOrExport {
+    Import,
+    Export,
+}
+
 /// A statement with a module specifier.
 #[derive(Copy, Clone)]
 pub struct RequestedModule {
@@ -80,7 +86,7 @@ pub struct RequestedModule {
     pub span: Span,
     /// `import type`, `export type`
     pub is_type: bool,
-    pub is_import: bool,
+    pub keyword: ImportOrExport,
 }
 
 pub struct ModuleRecord<'a> {
@@ -106,15 +112,20 @@ pub fn requested_modules<'a>(
     let mut all: Vec<(Name<'a>, SmallVec<[RequestedModule; 1]>)> = Vec::new();
     let mut positions: FxHashMap<Name<'a>, usize> = FxHashMap::default();
     for stmt in file.body() {
-        let (name, is_type) = match stmt.kind() {
-            StmtKind::Import(import) => (Some(import.spec()), import.is_type_only()),
+        let (name, is_type, keyword) = match stmt.kind() {
+            StmtKind::Import(import) => (
+                Some(import.spec()),
+                import.is_type_only(),
+                ImportOrExport::Import,
+            ),
             StmtKind::ExportNamed(export) => (
                 export.spec().filter(|_| export.has_from()),
                 export.is_type_only(),
+                ImportOrExport::Export,
             ),
             StmtKind::ExportStar {
                 spec, type_only, ..
-            } => (spec, type_only),
+            } => (spec, type_only, ImportOrExport::Export),
             _ => continue,
         };
         let (Some(name), Some(span)) = (name, stmt.module_specifier_span()) else {
@@ -129,7 +140,7 @@ pub fn requested_modules<'a>(
                 statement_span: stmt.span(),
                 span,
                 is_type,
-                is_import: stmt.tag() == StmtTag::Import,
+                keyword,
             });
         }
     }

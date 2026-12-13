@@ -117,7 +117,7 @@ impl NoUnusedPropTypes {
             return;
         };
         let used_prop_types = component.used_prop_types.as_deref().unwrap_or_default();
-        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number)).collect();
+        let used_names: FxHashSet<(&[u8], bool)> = used_prop_types.iter().map(|it| (it.name, it.is_number())).collect();
         let mut pending = Vec::new();
         push_all(&mut pending, &mut declared_prop_types.iter().map(|(_, prop)| prop));
         while let Some(prop) = pending.pop() {

@@ -70,10 +70,17 @@ enum Type {
     FunctionNames(Vec<u8>),
 }
 
+/// Whether a map that the struct is read from has to have the field.
+#[derive(PartialEq, Eq)]
+enum Presence {
+    Optional,
+    Required,
+}
+
 struct Field {
     name: &'static [u8],
     ty: Type,
-    is_required: bool,
+    presence: Presence,
     /// It's a field of a struct that's flattened into this one.
     is_flattened: bool,
     /// A sequence that the struct is read from has to have an element for it.
@@ -202,14 +209,14 @@ impl Reader<'_> {
                     let mut field = Field {
                         name: self.until(b"!^+@$:"),
                         ty: Type::Any,
-                        is_required: false,
+                        presence: Presence::Optional,
                         is_flattened: false,
                         is_needed_in_sequence: false,
                         alias_of: 0,
                     };
                     loop {
                         match self.next() {
-                            b'!' => field.is_required = true,
+                            b'!' => field.presence = Presence::Required,
                             b'^' => field.is_flattened = true,
                             b'+' => field.is_needed_in_sequence = true,
                             b'@' => field.alias_of -= 1,
@@ -568,7 +575,7 @@ fn check_struct(it: &Struct, value: &Json) -> Checked {
         return Err([b"unknown field `", &key[..], b"`"].concat());
     }
     let mut fields = it.fields.iter().enumerate();
-    match fields.find(|(at, field)| field.is_required && !seen.contains(at)) {
+    match fields.find(|(at, field)| field.presence == Presence::Required && !seen.contains(at)) {
         Some((_, field)) => Err([b"missing field `", field.name, b"`"].concat()),
         None => Ok(()),
     }

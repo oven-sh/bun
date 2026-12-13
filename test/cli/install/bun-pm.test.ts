@@ -460,6 +460,68 @@ describe.concurrent("bun pm ls lists what's on disk", () => {
     expect(await bun("pm", "ls", "--all")).toEqual(listed("<dir> node_modules", "├── a-dep@1.0.1", member));
   });
 
+  // What a package bundles has no entry of its own in `node_modules/.bun`: it is inside the entry of that package.
+  test.each([{ linker: "hoisted" }, { linker: "isolated" }, { linker: "isolated", globalStore: true }] as const)(
+    "bundled dependencies of a package that the root does not depend on: %j",
+    async bunfigOpts => {
+      // The second has the package under another name than the one of its directory in the store.
+      const { packageDir, bun } = await project(bunfigOpts, {
+        "package.json": { name: "foo", workspaces: ["packages/*"] },
+        "packages/member/package.json": {
+          name: "member",
+          dependencies: { "bundled-1": "1.0.0", "peer": "npm:bundled-peer@1.0.0" },
+        },
+      });
+      expect(await bun("install")).toMatchObject({ exitCode: 0 });
+
+      const member = `├── member@workspace:${join("packages", "member")}`;
+      const peer = ["└── peer@1.0.0", "    └── no-deps@1.0.0"];
+      expect(await bun("pm", "ls")).toEqual(listed("<dir> node_modules (5 installed)", member.replace("├", "└")));
+      expect(await bun("pm", "ls", "--all")).toEqual(
+        listed("<dir> node_modules", "├── bundled-1@1.0.0", "│   └── no-deps@1.0.0", member, ...peer),
+      );
+      expect(await bun("pm", "ls", "no-deps")).toEqual(listed("<dir> node_modules", "└── no-deps@1.0.0"));
+
+      const isolated = bunfigOpts.linker === "isolated";
+      const parent = join(packageDir, "node_modules", ...(isolated ? [".bun", "bundled-1@1.0.0"] : []));
+      await rm(join(parent, ...(isolated ? ["node_modules"] : []), "bundled-1", "node_modules", "no-deps"), {
+        recursive: true,
+      });
+      expect(await bun("pm", "ls")).toEqual(listed("<dir> node_modules (4 installed)", member.replace("├", "└")));
+      expect(await bun("pm", "ls", "--all")).toEqual(
+        listed("<dir> node_modules", "├── bundled-1@1.0.0", member, ...peer),
+      );
+
+      // Without the package that bundles it, the bundled dependency is not installed.
+      await rm(join(parent, ...(isolated ? [] : ["bundled-1"])), { recursive: true });
+      expect(await bun("pm", "ls")).toEqual(listed("<dir> node_modules (3 installed)", member.replace("├", "└")));
+      expect(await bun("pm", "ls", "--all")).toEqual(listed("<dir> node_modules", member, ...peer));
+    },
+  );
+
+  test.each(["hoisted", "isolated"] as const)("bundled dependencies of a file: folder: %s", async linker => {
+    const { bun } = await project(
+      { linker },
+      {
+        "package.json": { name: "foo", dependencies: { "ships-bundle": "file:./vendor/ships-bundle" } },
+        "vendor/ships-bundle/package.json": {
+          name: "ships-bundle",
+          version: "1.0.0",
+          dependencies: { "no-deps": "1.0.0" },
+          bundleDependencies: ["no-deps"],
+        },
+        "vendor/ships-bundle/node_modules/no-deps/package.json": { name: "no-deps", version: "1.0.0" },
+      },
+    );
+    expect(await bun("install")).toMatchObject({ exitCode: 0 });
+
+    const folder = `ships-bundle@${join("vendor", "ships-bundle")}`;
+    expect(await bun("pm", "ls")).toEqual(listed("<dir> node_modules (2 installed)", `└── ${folder}`));
+    expect(await bun("pm", "ls", "--all")).toEqual(
+      listed("<dir> node_modules", `└── ${folder}`, "    └── no-deps@1.0.0"),
+    );
+  });
+
   test("--production, --omit, --depth=0 and package names narrow the list", async () => {
     const { bun } = await project(
       { linker: "hoisted" },

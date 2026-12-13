@@ -509,7 +509,7 @@ fn pending_error(wait: &FdWait) -> sys::Error {
     {
         sys::Error::from_code(E::EPIPE, sys::Tag::write)
     } else {
-        sys::Error::from_code(E::SUCCESS, sys::Tag::epoll_ctl)
+        sys::Error::from_code(E::EIO, sys::Tag::epoll_ctl)
     }
 }
 

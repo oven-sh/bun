@@ -316,3 +316,27 @@ test.skipIf(!isLinux)("a write that has waited ends while other jobs hold every 
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });
+
+test.skipIf(!isLinux)("a read that waits on a socket that fails rejects with an error code", async () => {
+  const { symbols: libc, close } = dlopen(libcPathForDlopen(), {
+    socket: { args: ["int", "int", "int"], returns: "int" },
+    connect: { args: ["int", "ptr", "int"], returns: "int" },
+  });
+  const closed = await Bun.udpSocket({ hostname: "127.0.0.1", port: 0 });
+  const address = new Uint8Array(16);
+  address.set([2, 0, closed.port >> 8, closed.port & 255, 127, 0, 0, 1]);
+  closed.close();
+  // AF_INET, SOCK_DGRAM | SOCK_NONBLOCK
+  const fd = libc.socket(2, 2 | 0o4000, 0);
+  try {
+    expect(libc.connect(fd, ptr(address), 16)).toBe(0);
+    const { promise, resolve } = Promise.withResolvers<any>();
+    Bun.file(fd).text().then(resolve, resolve);
+    await untilWatched(fd);
+    writeSync(fd, "x");
+    expect(await promise).toMatchObject({ code: "EIO" });
+  } finally {
+    closeSync(fd);
+    close();
+  }
+});

@@ -354,7 +354,7 @@ impl DOMURL {
         this: This<'a>,
         heap: &JsHeap<'a>,
         value: Text<'a>,
-        change: impl FnOnce(&mut Parsed, EncodedSlice<'_>) -> bool,
+        change: &mut dyn FnMut(&mut Parsed, EncodedSlice<'_>) -> bool,
     ) -> Result<'a, ()> {
         let value = value.resolve(heap)?;
         // Locked until they are replaced, which would undo what another thread has done to them.
@@ -506,7 +506,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             url.set_protocol(value);
             true
         })
@@ -526,7 +526,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -549,7 +549,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -568,7 +568,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, set_host_and_port)
+        self.change(this, heap, value, &mut set_host_and_port)
     }
 
     pub(crate) fn get_hostname<'a>(
@@ -585,7 +585,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if (value.len == 0 && needs_host(url)) || url.has_opaque_path() {
                 return false;
             }
@@ -604,7 +604,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if cannot_have_credentials_or_port(url) {
                 return false;
             }
@@ -626,7 +626,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if url.has_opaque_path() {
                 return false;
             }
@@ -645,7 +645,7 @@ impl DOMURL {
         heap: &JsHeap<'a>,
         value: Text<'a>,
     ) -> Result<'a, ()> {
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if value.len == 0 {
                 url.remove_fragment_identifier();
             } else {
@@ -666,7 +666,7 @@ impl DOMURL {
         value: Text<'a>,
     ) -> Result<'a, ()> {
         let mut result = Ok(());
-        self.change(this, heap, value, |url, value| {
+        self.change(this, heap, value, &mut |url, value| {
             if value.len == 0 {
                 url.remove_query();
             } else if !value.contains_ascii(b'#') {

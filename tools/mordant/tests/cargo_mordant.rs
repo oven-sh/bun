@@ -2241,6 +2241,29 @@ fn the_entries_of_a_workspace_lint_that_is_off_are_not_stale() {
 }
 
 #[test]
+fn an_allow_does_not_let_another_bool_lint_hold_on_one_target_alone() {
+    let main = "#[derive(PartialEq)]\nenum Role {\n    Port,\n    Starboard,\n}\n\
+                #[allow(unknown_lints, enum_collapsed_to_bool, bool_named_like_variant)]\n\
+                fn side(is_port: bool) -> bool {\n    #[cfg(windows)]\n    \
+                println!(\"{}\", if is_port { \"port\" } else { \"starboard\" });\n    is_port\n}\n\
+                fn main() {\n    let roles = [Role::Port, Role::Starboard];\n    \
+                side(roles[0] == Role::Port);\n}\n";
+    let toml = "[mordant]\nopposite-names = [\"(port)/(starboard)\"]\n";
+    let files = [("src/main.rs", main), ("mordant.toml", toml)];
+    let root = workspace("world_allow_other_lint", &files);
+    let windows = ["--target", "x86_64-pc-windows-msvc"];
+    let alone = [&LINUX[..1], &windows].concat();
+    let out = stderr(&cargo_mordant_with(&root, &alone, &[]));
+    assert!(out.contains("stands for one of two things"), "{out}");
+    let out = stderr(&cargo_mordant_with(
+        &root,
+        &[&LINUX[..], &windows].concat(),
+        &[],
+    ));
+    assert!(!out.contains("`is_port`"), "{out}");
+}
+
+#[test]
 fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
     let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
                 fn side(is_server: bool) -> &'static str {\n    \

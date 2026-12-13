@@ -92,13 +92,23 @@ for (const thread of threads) await thread.asyncJoin();
 
 ### Exiting
 
-A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. Inside a `Worker` it ends only that `Worker`, and under `--hot`, `--watch` and `bun test` the process outlives the error. The exiting thread runs every `"exit"` listener, so a listener gets a `ConcurrentAccessError` from what belongs to another thread, such as a subprocess or a server. To clean those up, have the thread that owns them call `process.exit()`.
+A thread ends the process when it calls `process.exit()`, or when one of its callbacks throws and nothing handles the error. Inside a `Worker` it ends only that `Worker`, and under `--hot`, `--watch` and `bun test` the process outlives the error. The exiting thread runs every `"exit"` listener.
 
 A listener that never returns hangs the process, as in Node.js. The other threads keep running until the listeners are done. If one of them exits or fails too, it waits for the first exit, and after 5 seconds it takes over and can replace the exit code.
 
-The main thread then has one second to shut down. If it stays in a native call, such as a `console.log()` that waits for a slow reader, the process ends without it, and that output is cut short. An error that a listener of `process` has thrown is the exception: the exit waits until it has been printed.
+Once a thread has started to print a fatal error, other threads can't set the exit code to 0, and their `process.exit(0)` exits with the code of that error. The message can be cut short or missing, and an `"exit"` listener can still see code 0. A `Thread` that has failed can set the code to 0 itself. That also covers the errors of every other `Thread`, earlier or later.
 
-Once the main thread has started to print a fatal error, a thread can't set the exit code to 0, and its `process.exit(0)` exits with the code of that error. That exit can cut the message short. An uncaught error in a callback of any other thread has no such effect on an exit that is under way.
+An exit from a thread has these limits:
+
+- **Listeners can't clean up for other threads.** Calling `kill()` on a subprocess or `stop()` on a server of the main thread throws a `ConcurrentAccessError`. The same goes for an `"uncaughtException"` handler that runs on a thread. Have the thread that owns them call `process.exit()`.
+- **It can cut the main thread's output short.** After the listeners, the main thread has one second to shut down. If it stays in a native call, such as a `console.log()` that waits for a slow reader, the process ends without it, even with code 0. The exit does wait for a blocked write of an error that a listener of `process` has thrown.
+- **It can hide some failures of other threads.** A `process.exit(0)` that is under way wins over a later `process.exit(1)`, even one in an `"uncaughtException"` handler. It wins over `--unhandled-rejections=warn-with-error-code`, and over code 6, which an uncaught error gives when `process._fatalException` isn't a function. It wins over an uncaught error that hasn't started to print when the listeners are done. Inside a `Worker`, it wins over any uncaught error.
+- **It doesn't wait if an `"exit"` listener starts the program's first thread.** That thread's exit or uncaught error replaces the exit code at once and skips the remaining listeners. Start a thread before you exit.
+- **In a `node:worker_threads` `Worker`, listeners can only `write()` to `process.stdout` and `process.stderr`.** `end()` and `cork()` throw a `ConcurrentAccessError`. If you have passed the stream to `Thread.restrict()` or replaced its `_write()` or `_writev()`, its buffered output and what threads write during the exit can be lost. So can buffered output if Bun's own `"exit"` listener doesn't run: after `process.removeAllListeners("exit")`, with `process.reallyExit()`, or when a prepended listener throws or exits.
+- **A `Worker` that has failed can report code 0.** That happens after an unhandled rejection on the `Worker`'s own thread, such as one from `asyncJoin()`, and also in a program without threads. It can also happen when a thread's error races with `process.exit(0)` or `worker.terminate()`. In both cases the `"error"` event can be missing too. Catch rejections in the `Worker`, or `await` them at its top level.
+- **It can't take over from a `Worker` that has run out of work.** If that `Worker`'s `"exit"` listener waits for a signal from a thread that fails or exits instead, the `Worker` hangs. Wait for the thread with `join()` instead, and catch and report what it throws.
+- **The main thread can go on for up to a second if it was in a listener of `process`.** Bun ends the listener, and the code after the `emit()` can still run and change the exit code.
+- **Its code can be replaced while an `"uncaughtExceptionMonitor"` listener runs.** Bun goes on to handle that error, so a `process.exit(4)` in the listener can exit with 1.
 
 ## Share objects
 
@@ -262,6 +272,19 @@ Any thread can `import()` and `require()`. A module is evaluated once, and other
 
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
+### Async module mocks
+
+Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.
+
+While the factory is pending, another thread's `import()` of the module from the test file waits for it. The test hangs if the factory awaits that import, and can hang if the factory's thread waits for it with `join()`.
+
+A thread can get the original module instead if the factory started it, if the factory loaded the importing file, or if the module was loaded before it was mocked. `bun test --aot` has more limits while a factory is pending:
+
+- `require()` can give the original, and so can an import that goes through another file.
+- Another factory, or a thread that one started, can get the original.
+- If the factory rejects, it can run again for each waiting thread. If it had imported the original, they can get that instead of the error.
+- If you replace the mock, a waiting thread gets either mock or a `ReferenceError`.
+
 ### Give each thread a copy of a package
 
 Bundle the package into a function, and call the function once on each thread. Each call evaluates the package again, which costs time and memory.
@@ -398,7 +421,11 @@ A histogram from `monitorEventLoopDelay()` measures the event loop of the thread
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
 
-`process.stdin` belongs to the first thread that reads it. Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
+`process.stdin` belongs to the first thread that reads it, which a `"data"` listener, `resume()`, `ref()` and `Bun.stdin.stream()` count as. From then on, call its methods only on that thread. On another thread, `unref()` throws a `ConcurrentAccessError`. So do `pause()` and `close()` of a `readline` interface while the stream is flowing. An `"exit"` listener on any thread may call those two. `pause()` and `destroy()` never release stdin from another thread, and can cause an uncaught `ConcurrentAccessError`.
+
+Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
+
+Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThread()` and the fake timers of `bun:test`.
 
 ## Limits
 

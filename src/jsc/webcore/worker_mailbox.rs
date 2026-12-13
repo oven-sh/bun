@@ -12,6 +12,7 @@ use super::envelope::{Envelope, Queue};
 use super::error_event::ErrorEvent;
 use super::event_target::{EventTarget, Target};
 use super::global_scope::GlobalScope;
+use super::message_pipe::End;
 use super::message_port::MESSAGES_PER_TURN;
 use super::structured_clone::{Message, Purpose};
 use crate::bindgen::{JsHeap, JsLocal, JsScope};
@@ -193,6 +194,8 @@ pub(crate) struct Mailbox {
     to_worker: Guarded<Inbox>,
     held_requests: Guarded<Vec<Request>>,
     pub(super) to_parent: Guarded<Inbox>,
+    /// Of the ports of `process.stdout` and `process.stderr`, for every thread of the worker.
+    pub(super) output: [OnceLock<End>; 2],
     /// `[workerData, environmentData]`
     data: Guarded<Option<Envelope>>,
 }
@@ -206,6 +209,7 @@ impl Mailbox {
             to_worker: Guarded::default(),
             held_requests: Guarded::default(),
             to_parent: Guarded::default(),
+            output: Default::default(),
             data: Guarded::new(Some(data)),
         }
     }

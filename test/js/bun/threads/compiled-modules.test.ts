@@ -350,6 +350,41 @@ test.concurrent(
 );
 
 test.concurrent(
+  "another thread in the file of a pending factory is not taken for the factory",
+  async () => {
+    const testFile = (starts: string, asks: string) => `
+      import { expect, mock, test } from "bun:test";
+      const here = fn => fn(), thread = fn => new Thread(fn).asyncJoin();
+      const state = { started: false, asked: false };
+      const until = async name => { while (!Atomics.load(state, name)) await new Promise(setImmediate); };
+      mock.module("./mocked.mjs", async () => {
+        await new Promise(setImmediate);
+        Atomics.store(state, "started", true);
+        await until("asked");
+        return { value: "mock of " + (await thread(() => import("./mocked.mjs"))).value };
+      });
+      test("mock", async () => {
+        const first = ${starts}(() => import("./mocked.mjs"));
+        const second = ${asks}(async () => {
+          await until("started");
+          const loading = import("./mocked.mjs");
+          Atomics.store(state, "asked", true);
+          return loading;
+        });
+        expect([(await first).value, (await second).value]).toEqual(["mock of real", "mock of real"]);
+      });`;
+    using tests = tempDir("threads-compiled-mocks", {
+      "mocked.mjs": `export const value = "real";`,
+      "main-starts.test.js": testFile("here", "thread"),
+      "main-asks.test.js": testFile("thread", "here"),
+      "threads.test.js": testFile("thread", "thread"),
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(3));
+  },
+  120_000,
+);
+
+test.concurrent(
   "a thread imports the entry point that awaits it",
   async () => {
     using own = tempDir("threads-compiled-entry", {

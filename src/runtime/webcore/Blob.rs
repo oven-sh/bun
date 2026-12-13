@@ -886,6 +886,19 @@ impl BlobExt for Blob {
                     // readable streams. in every other case we want `.stream()` to be its
                     // own stream.
                     set_cached(this_value, global_this, stream);
+                    unsafe extern "C" {
+                        safe fn Bun__opensStreamUnrefed(
+                            global: &JSGlobalObject,
+                            blob: JSValue,
+                        ) -> bool;
+                    }
+                    if jsc::js_threads::enabled()
+                        && Bun__opensStreamUnrefed(global_this, this_value)
+                        && let Some(opened) = ReadableStream::from_js_direct(stream)
+                        && let webcore::readable_stream::Source::File(file) = opened.source().get()
+                    {
+                        file.update_ref(false);
+                    }
                 }
             }
         }

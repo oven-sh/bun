@@ -197,6 +197,7 @@ A few operations pause all other threads while they run. That's harmless now and
 - Transferring or resizing an `ArrayBuffer`
 - `RegExp.prototype.compile()`
 - Taking a heap snapshot
+- In a compiled executable, giving an array its own `constructor`
 
 In a compiled executable these can pause too, even on an object that only one thread uses, if the compiler can't rule out that objects like it are shared:
 

@@ -40,6 +40,7 @@ function eachRow(rows: Row[]) {
   });
 }
 
+// An executable refuses to import or require a script or an addon from outside, so a path nobody knows lets no code in that could call eval() or process.dlopen().
 describe.concurrent("one reason to keep more", () => {
   eachRow([
     ["hello world", "main.mjs", helloWorld, 5, ""],
@@ -49,15 +50,15 @@ describe.concurrent("one reason to keep more", () => {
       "import() of a computed path",
       "main.mjs",
       `console.log(typeof (await import(${fromOutside})));`,
-      153,
-      "dynamic-import eval native-code",
+      146,
+      "dynamic-import",
     ],
     [
       "require() of a computed path",
       "main.cjs",
       `console.log(typeof require(${fromOutside}));`,
-      163,
-      "dynamic-import eval native-code",
+      156,
+      "dynamic-import",
     ],
     [
       "createRequire and a constant path",

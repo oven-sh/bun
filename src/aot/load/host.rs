@@ -972,7 +972,7 @@ impl<'a> LoadHost<'a> {
     fn resolve_vitest_with_chai(&self, request: &CodeRequest<'_>) -> HostResolution {
         let chai =
             self.find_file_that_load_finds(request.directory, b"chai", CodeImportKind::Import);
-        let Some(chai) = chai else {
+        let Some(chai) = chai.filter(|chai| vitest_with_chai::is_installed_chai(chai)) else {
             let vitest = self.runtime_resolution(b"bun:test/vitest");
             return vitest.unwrap_or(HostResolution::Unclaimed);
         };

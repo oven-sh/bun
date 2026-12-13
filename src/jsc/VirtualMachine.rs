@@ -4714,6 +4714,7 @@ impl VirtualMachine {
         source: &bun_core::String,
         is_a_file_path: bool,
     ) -> bun_core::String {
+        use bun_resolve_builtins::vitest_with_chai;
         let source = source.to_utf8();
         let source = normalize_source(source.slice());
         let _log = self.log.set_for_scope(bun_ast::Log::default());
@@ -4727,10 +4728,10 @@ impl VirtualMachine {
             is_a_file_path,
             bun_resolver::GlobalCache::disable,
         ) {
-            Ok(()) => bun_core::String::clone_latin1(&bun_resolve_builtins::vitest_with_chai::key(
-                chai.path,
-            )),
-            Err(_) => bun_core::String::static_(b"bun:test/vitest"),
+            Ok(()) if vitest_with_chai::is_installed_chai(chai.path) => {
+                bun_core::String::clone_latin1(&vitest_with_chai::key(chai.path))
+            }
+            _ => bun_core::String::static_(b"bun:test/vitest"),
         }
     }
 

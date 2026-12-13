@@ -4,6 +4,12 @@
 
 use bun_ast::import_record::VITEST_WITH_CHAI;
 
+/// Whether "chai" resolved to the installed package. A project can give the name to a file of its own.
+pub fn is_installed_chai(path: &[u8]) -> bool {
+    bun_core::strings::contains(path, b"/node_modules/chai/")
+        || bun_core::strings::contains(path, b"\\node_modules\\chai\\")
+}
+
 /// The module key for an importing file whose chai is the file at the absolute path `chai`. The path is
 /// percent-encoded: a key that contains `/node_modules/` is a file of a package to the module mocks, and the
 /// `&actual` that they add to a key must end the path.

@@ -118,8 +118,8 @@ bitflags::bitflags! {
         const RETURNS_MODULE_EXPORTS = 1 << 22;
 
         /// Under `bun test`, an import of "vitest" that can read `assert` or `should` by
-        /// another way than a named import: a namespace, `export *`, `export { assert }`,
-        /// or `import()`. It is printed as [`VITEST_WITH_CHAI`].
+        /// another way than a named import: a namespace, `export *` or
+        /// `export { assert }`. It is printed as [`VITEST_WITH_CHAI`].
         const READS_CHAI_OF_VITEST = 1 << 23;
     }
 }

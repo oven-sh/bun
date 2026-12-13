@@ -3,7 +3,6 @@ use bun_js_parser::Jest;
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{Binding, BindingKind, Bound, Decl, Parent};
 use bun_sema::file_analysis::FileAnalysis;
-use bun_sema::fold::{Constant, Decisions, FoldedValue};
 use bun_sema::hir::{
     BinOp, Branches, Call, Chain, ExprId, ExprKind, File, FileBuilder, Flags, IdList, Import,
     ImportId, ImportSpec, Keyword, ListAt, NameKind, PatKind, PatProp, PropKey, PropKind, Span,
@@ -470,20 +469,6 @@ fn write_bun(
     }
 }
 
-/// Where a file reads all of "vitest", or `assert` or `should` of it, by another way than a named import. The parser
-/// marks the same places with `ImportRecordFlags::READS_CHAI_OF_VITEST`.
-#[derive(Default)]
-struct WholeReadsOfVitest {
-    statements: Vec<StmtId>,
-    names_of_import_calls: Vec<ExprId>,
-}
-
-impl WholeReadsOfVitest {
-    fn is_empty(&self) -> bool {
-        self.statements.is_empty() && self.names_of_import_calls.is_empty()
-    }
-}
-
 #[derive(Copy, Clone)]
 struct NamesOfChai {
     vitest: Atom,
@@ -533,71 +518,24 @@ impl NamesOfChai {
         }
     }
 
-    /// The parts of the argument of an `import()` that Bun's transpiler reads as the text "vitest", found as
-    /// `find_names_folded_by_transpiler` finds the texts.
-    fn add_names_read_by_transpiler(
-        self,
-        hir: &File<'_>,
-        decisions: &Decisions<'_>,
-        name: ExprId,
-        names: &mut Vec<ExprId>,
-    ) {
-        let mut pending = vec![name];
-        while let Some(expression) = pending.pop() {
-            let expression = hir.skip_type_assertions(expression);
-            if decisions.is_dead_expr(expression) {
-                continue;
-            }
-            if !decisions.is_constant_under_minify_syntax(hir, expression) {
-                if let ExprKind::Cond { branches, .. } = hir[expression].kind {
-                    let Branches { yes, no } = hir.branches(branches);
-                    pending.extend([yes, no]);
-                }
-                continue;
-            }
-            if let FoldedValue::Constant(Constant::String(text))
-            | FoldedValue::ConstantOutsideDeadZone(Constant::String(text)) =
-                decisions.constant(hir, expression)
-                && text == self.vitest
-            {
-                names.push(expression);
-            }
-        }
-    }
-
-    fn find_whole_reads(self, request: &TransformRequest<'_, '_>) -> WholeReadsOfVitest {
-        let (hir, decisions) = (&*request.hir, &request.analysis.decisions);
-        let mut found = WholeReadsOfVitest::default();
-        let statements = hir.ids(hir.body);
-        found.statements = statements
+    /// Where a file reads all of "vitest", or `assert` or `should` of it, by another way than a named import. The
+    /// parser marks the same statements with `ImportRecordFlags::READS_CHAI_OF_VITEST`.
+    fn find_whole_reads(self, request: &TransformRequest<'_, '_>) -> Vec<StmtId> {
+        let statements = request.hir.ids(request.hir.body);
+        statements
             .filter(|&statement| self.is_read_by_statement(request, statement))
-            .collect();
-        for (call, node) in (0..).map(ExprId).zip(hir.exprs.iter()) {
-            // With an options argument, the module would be another one for each set of attributes.
-            if let ExprKind::ImportCall { args, .. } = node.kind
-                && !decisions.is_dead_expr(call)
-                && let mut args = hir.ids(args)
-                && let (Some(name), None) = (args.next(), args.next())
-            {
-                let names = &mut found.names_of_import_calls;
-                self.add_names_read_by_transpiler(hir, decisions, name, names);
-            }
-        }
-        found
+            .collect()
     }
 
-    /// Names [`VITEST_WITH_CHAI`] in each of the places, which the host resolves for the file.
-    fn name_vitest_with_chai(self, file: &mut FileBuilder, reads: &WholeReadsOfVitest) {
-        for &statement in &reads.statements {
+    /// Names [`VITEST_WITH_CHAI`] in each of the statements, which the host resolves for the file.
+    fn name_vitest_with_chai(self, file: &mut FileBuilder, statements: &[StmtId]) {
+        for &statement in statements {
             match file[statement].kind {
                 StmtKind::Import(import) => file[import].spec = self.vitest_with_chai,
                 StmtKind::ExportNamed(export) => file[export].spec = self.vitest_with_chai,
                 StmtKind::ExportStar { ref mut spec, .. } => *spec = self.vitest_with_chai,
                 _ => {}
             }
-        }
-        for &name in &reads.names_of_import_calls {
-            file[name].kind = ExprKind::String(self.vitest_with_chai);
         }
     }
 
@@ -1576,41 +1514,7 @@ mod tests {
                 "import * as all from 'vitest/config'; export * from 'bun:test';",
                 "vitest/config | bun:test",
             ),
-            (
-                "a.test.js",
-                "await import('vitest');",
-                "import(bun:test/vitest-with-chai)",
-            ),
-            (
-                "a.test.js",
-                "await import(`vitest`); await import('vi' + 'test');",
-                "import(bun:test/vitest-with-chai) | import(bun:test/vitest-with-chai)",
-            ),
-            (
-                "a.test.js",
-                "await import(Math.random() ? 'vitest' : 'bun:test');",
-                "import(..)",
-            ),
-            (
-                "a.test.js",
-                "const name = 'vitest'; export const load = () => import(name);",
-                "import(bun:test/vitest-with-chai)",
-            ),
-            (
-                "a.test.js",
-                "import 'bun:test'; const name = 'vitest'; export const load = () => import(name);",
-                "bun:test | import(..)",
-            ),
-            (
-                "a.test.js",
-                "export const load = (name) => import(name);",
-                "import(..)",
-            ),
-            (
-                "a.test.js",
-                "export function load() { const name = 'vitest'; return import(name); }",
-                "import(bun:test/vitest-with-chai)",
-            ),
+            ("a.test.js", "await import('vitest');", "import(vitest)"),
             ("a.test.cjs", "require('vitest').assert;", ""),
             (
                 "a.test.ts",
@@ -1664,22 +1568,6 @@ mod tests {
                 .iter()
                 .map(|import| files.atoms.bytes(import.spec));
             assert_eq!(named.collect::<Vec<_>>(), [super::VITEST_WITH_CHAI]);
-        });
-    }
-
-    #[test]
-    fn the_arms_of_a_choice_in_an_import_call_name_vitest_with_chai() {
-        let text = "export const load = (first) => import(first ? 'vitest' : 'bun:test');";
-        with_loaded_test_run(&[("a.test.js", text)], &default_settings(), |_, loaded| {
-            let files = loaded.project(ProjectId::Application).loaded.files();
-            let file = files.by_path.get(&b"/project/a.test.js"[..]).unwrap();
-            let hir = files.hir(file);
-            let texts = hir.exprs.iter().filter_map(|node| match node.kind {
-                ExprKind::String(text) => Some(files.atoms.bytes(text)),
-                _ => None,
-            });
-            let texts: Vec<&[u8]> = texts.collect();
-            assert_eq!(texts, [super::VITEST_WITH_CHAI, b"bun:test"]);
         });
     }
 

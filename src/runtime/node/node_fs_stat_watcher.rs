@@ -624,7 +624,7 @@ impl StatWatcher {
             .map(drop)
     }
 
-    fn init(args: &Arguments) -> Result<JSValue, crate::Error> {
+    fn init(args: &Arguments) -> JSValue {
         log!("init");
 
         let mut slice = args.path.slice();
@@ -678,7 +678,7 @@ impl StatWatcher {
             task: WorkPoolTask::default(),
         });
 
-        Ok(js_this)
+        js_this
     }
 }
 
@@ -771,7 +771,7 @@ impl Arguments {
         })
     }
 
-    pub(crate) fn create_stat_watcher(self) -> Result<JSValue, crate::Error> {
+    pub(crate) fn create_stat_watcher(self) -> JSValue {
         StatWatcher::init(&self)
     }
 }

@@ -844,14 +844,31 @@ static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix,
     return totalW;
 }
 
-// The cluster in `gs` was kept and ends past `fit.contentEnd`: the zone opens where that cluster starts.
-template<typename Char, typename Fit, typename Pending, typename EnterZone>
-static NEVER_INLINE void openZoneAtCluster(const GraphemeWidthState& gs, const Fit& fit, const Pending& pending, const Char* p, const EnterZone& enterSpecZone)
+// Length of `result` without its last `units` code units. length() asserts after an overflow: std::nullopt is returned then, and the mark is not used.
+static ALWAYS_INLINE unsigned lengthBefore(const StringBuilder& result, unsigned units = 0)
 {
-    // A kept cluster is in the result as it is in the input, ANSI inside it included. What follows it is still pending.
-    const Char* clusterEnd = pending.isEmpty() ? p : pending.first().start;
-    const Char* first = gs.count > 1 ? fit.clusterStart : clusterEnd - U16_LENGTH(gs.firstCp);
-    enterSpecZone(static_cast<unsigned>(clusterEnd - first), fit.stylesSavedFor == first);
+    return result.hasOverflowed() ? 0 : result.length() - units;
+}
+
+// The cluster in `gs` was kept and ends past `fit.contentEnd`: the zone opens where that cluster starts.
+template<typename Fit, typename EnterZone>
+static NEVER_INLINE void openZoneAtCluster(const GraphemeWidthState& gs, const Fit& fit, const StringBuilder& result, const EnterZone& enterSpecZone)
+{
+    // What follows the cluster is still pending: a cluster of one codepoint is the tail of `result`.
+    enterSpecZone(gs.count > 1 ? fit.clusterMark : lengthBefore(result, U16_LENGTH(gs.firstCp)));
+}
+
+// ANSI inside a cluster goes to `result` when the next codepoint joins. The styles take it when the cluster ends: a zone that opens at that cluster starts from the styles before it.
+template<typename Pending>
+static NEVER_INLINE void appendInsideCluster(StringBuilder& result, Pending& pending)
+{
+    size_t i = pending.size();
+    while (i > 0 && !pending[i - 1].inside)
+        i--;
+    for (; i < pending.size(); i++) {
+        result.append(std::span { pending[i].start, pending[i].end });
+        pending[i].inside = true;
+    }
 }
 
 // ============================================================================
@@ -910,6 +927,7 @@ static std::optional<WTF::String> emitSliceStreaming(
         const Char* end;
         TokenType type;
         bool hlOpen;
+        bool inside = false; // inside the open cluster and in `result` already: flushPending only applies it
     };
     Vector<Pending, 4> pending;
     // Captured hyperlink parse state per pending Hyperlink entry (indexed separately).
@@ -921,7 +939,7 @@ static std::optional<WTF::String> emitSliceStreaming(
             bool emit = false;
             switch (pa.type) {
             case TokenType::Sgr: {
-                if (filterCloseOnly) {
+                if (filterCloseOnly && !pa.inside) {
                     // Close-only pass-through (upstream slice-ansi compat).
                     // Parse directly from input bytes — no UChar copy, no heap.
                     const Char* ps = (*pa.start == 0x9b) ? pa.start + 1 : pa.start + 2;
@@ -936,7 +954,7 @@ static std::optional<WTF::String> emitSliceStreaming(
             }
             case TokenType::Hyperlink: {
                 bool isClose = !pa.hlOpen;
-                if (filterCloseOnly && (!isClose || !activeHyperlink)) {
+                if (filterCloseOnly && !pa.inside && (!isClose || !activeHyperlink)) {
                     hlIdx++;
                     break;
                 }
@@ -959,7 +977,7 @@ static std::optional<WTF::String> emitSliceStreaming(
             default:
                 break;
             }
-            if (emit)
+            if (emit && !pa.inside)
                 result.append(std::span { pa.start, static_cast<size_t>(pa.end - pa.start) });
         }
         pending.clear();
@@ -1005,17 +1023,14 @@ static std::optional<WTF::String> emitSliceStreaming(
     SgrStyleState specStyles;
     bool specHyperlink = false;
     String specHyperlinkClosePrefix, specHyperlinkTerminator;
-    auto saveZoneStyles = [&]() {
+    auto enterSpecZone = [&](unsigned mark) { // the zone starts at `mark` in `result`
+        if (inSpecZone) return;
+        inSpecZone = true;
+        specZoneMark = mark;
         specStyles = activeStyles;
         specHyperlink = activeHyperlink;
         specHyperlinkClosePrefix = activeHyperlinkClosePrefix;
         specHyperlinkTerminator = activeHyperlinkTerminator;
-    };
-    auto enterSpecZone = [&](unsigned unitsBack = 0, bool stylesSaved = false) { // the zone starts `unitsBack` code units before the end of `result`
-        if (inSpecZone) return;
-        inSpecZone = true;
-        specZoneMark = result.hasOverflowed() ? 0 : result.length() - unitsBack; // length() asserts after an overflow; std::nullopt is returned then
-        if (!stylesSaved) saveZoneStyles();
     };
     const size_t specEnd = (ellipsisEndBudget > 0) ? end + ellipsisEndBudget : end;
 
@@ -1023,8 +1038,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     struct {
         bool enabled;
         size_t contentEnd = SIZE_MAX; // set with the first kept cluster: `end`, plus the columns a cluster straddling `start` left unused
-        const Char* clusterStart = nullptr; // first codepoint of the open cluster, set when a second codepoint joins it
-        const Char* stylesSavedFor = nullptr; // the clusterStart whose styles, from before ANSI inside it, are in spec*
+        unsigned clusterMark = 0; // length of `result` before the open cluster, set when a second codepoint joins it
     } fit { (needStartEllipsis || needEndEllipsis) && !endUnbounded };
 
     // ------------------------------------------------------------------------
@@ -1069,7 +1083,7 @@ static std::optional<WTF::String> emitSliceStreaming(
             if (hasPrev) position += gs.width();
 
             if (!endUnbounded && position >= specEnd) {
-                if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, pending, p, enterSpecZone);
+                if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
                 // A visible cut needs width past specEnd: the prior cluster
                 // overflowed, or this cp is visible. A zero-width cp exactly at
                 // specEnd (LF/CR/ZWSP) is not a cut; keep scanning, don't emit.
@@ -1099,9 +1113,9 @@ static std::optional<WTF::String> emitSliceStreaming(
             if (include) {
                 if (!endUnbounded && position >= end && ellipsisEndBudget > 0) {
                     // Before the flush: ANSI after that cluster goes with it.
-                    if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, pending, p, enterSpecZone);
+                    if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
                     flushPending(/*filterCloseOnly=*/false);
-                    enterSpecZone();
+                    enterSpecZone(lengthBefore(result));
                 } else
                     flushPending(/*filterCloseOnly=*/false);
                 result.append(std::span { p, charLen });
@@ -1113,14 +1127,11 @@ static std::optional<WTF::String> emitSliceStreaming(
         } else {
             // JOIN: continuation, position unchanged. Pending is inside cluster.
             if (include && !pastSpecEnd) {
-                if (fit.enabled && gs.count == 1) fit.clusterStart = (pending.isEmpty() ? p : pending.first().start) - U16_LENGTH(gs.firstCp);
-                if (!pending.isEmpty()) {
-                    if (fit.enabled && position < end && fit.stylesSavedFor != fit.clusterStart) {
-                        saveZoneStyles();
-                        fit.stylesSavedFor = fit.clusterStart;
-                    }
+                if (fit.enabled) {
+                    if (gs.count == 1) fit.clusterMark = lengthBefore(result, U16_LENGTH(gs.firstCp));
+                    if (!pending.isEmpty()) appendInsideCluster(result, pending);
+                } else
                     flushPending(/*filterCloseOnly=*/false);
-                }
                 result.append(std::span { p, charLen });
             } else if (!include) {
                 pending.clear();
@@ -1197,7 +1208,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                     position += gs.width();
                     hasPrev = false;
                     if (!endUnbounded && position >= end) {
-                        if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, pending, p, enterSpecZone);
+                        if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
                         if (position >= specEnd) {
                             sawCutEnd = true;
                             flushPending(/*filterCloseOnly=*/true);
@@ -1231,7 +1242,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                             size_t toMain = position < end ? std::min(end - position, emitN) : 0;
                             if (toMain > 0) result.append(std::span { p, toMain });
                             if (emitN > toMain) {
-                                enterSpecZone();
+                                enterSpecZone(lengthBefore(result));
                                 result.append(std::span { p + toMain, emitN - toMain });
                             }
                         } else {
@@ -1330,7 +1341,7 @@ walkDone:;
     if (reachedEOF) {
         if (hasPrev) {
             position += gs.width();
-            if (lastClusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, pending, p, enterSpecZone);
+            if (lastClusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
         }
         // The last cluster may have overflowed specEnd (wide char straddling
         // the boundary, or a Prepend-led cluster that started zero-width).

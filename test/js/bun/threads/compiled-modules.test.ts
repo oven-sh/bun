@@ -871,6 +871,97 @@ test.concurrent(
   120_000,
 );
 
+// Reading the getter for "./root.mjs" comes between two of the packages that it requests.
+test.concurrent.each(["while the list is made", "while the list is walked"])(
+  "a thread loads a module whose requests another thread lists: %s",
+  async when => {
+    const isWalked = when === "while the list is walked";
+    const exportsOf = (first: number) =>
+      Array.from({ length: 20 }, (_, i) => `export * from "package/${first + i}.mjs";`).join("\n");
+    using own = tempDir("threads-compiled-listing", {
+      "helpers.cjs": helpers,
+      "main.cjs": `
+        const { signal, until } = require("./helpers.cjs");
+        const load = fn => { const { v0, v39, seen } = fn(); return [v0, v39, typeof seen].join(); };
+        let listed = 0, walked = 0;
+        Bun.plugin({ setup(build) {
+          build.onLoad({ filter: /package.3\\.mjs$/ }, () => {
+            if (${isWalked} && !walked++) { signal("walks"); until("listed"); }
+            return { contents: "export const v3 = 3;", loader: "js" };
+          });
+          build.onLoad({ filter: /package.39\\.mjs$/ }, () => (signal("listed"), { contents: "export const v39 = 39;", loader: "js" }));
+        } });
+        const thread = new Thread(() => {
+          until("lists");
+          try { return load(() => require("./other.mjs")); } finally { signal("walks"); }
+        });
+        Object.defineProperty(exports, "late", { enumerable: true, get() {
+          if (!listed++) { signal("lists"); until("walks"); }
+          return 1;
+        } });
+        console.log(load(() => require("./root.mjs")));
+        console.log(thread.join());`,
+      "other.mjs": `export * from "./root.mjs";`,
+      "root.mjs": `
+        ${exportsOf(0)}
+        import * as file from "./main.cjs";
+        export const seen = () => file.late;
+        ${exportsOf(20)}`,
+      ...Object.fromEntries(
+        Array.from({ length: 40 }, (_, i) => [`node_modules/package/${i}.mjs`, `export const v${i} = ${i};`]),
+      ),
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+    expect(await run(bunExe(), "compile", join(String(own), "main.cjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual([
+      "0,39,function\n0,39,function\n",
+      "",
+      0,
+    ]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads import the same modules in a compiled test run",
+  async () => {
+    const rounds = Array.from({ length: 20 }, (_, round) => round);
+    const files: Record<string, string> = {
+      "main.test.js": `
+        import { expect, test } from "bun:test";
+        const rounds = [${rounds.map(round => `[() => import("./a${round}.mjs"), () => import("./b${round}.mjs")]`).join()}];
+        const count = async load => Object.keys(await load()).length;
+        test("counts", async () => {
+          for (const [a, b] of rounds) {
+            const threads = Array.from({ length: 8 }, (_, i) => new Thread(() => count(i % 2 ? a : b)).asyncJoin());
+            expect(await Promise.all(threads)).toEqual([80, 40, 80, 40, 80, 40, 80, 40]);
+          }
+        });`,
+    };
+    for (const round of rounds) {
+      const exportsFrom = (first: number) =>
+        Array.from({ length: 40 }, (_, i) => `export * from "./m${round}_${first + i}.mjs";`).join("");
+      for (let i = 0; i < 80; i++) files[`m${round}_${i}.mjs`] = `export const v${i} = ${i};`;
+      files[`file${round}.cjs`] = `if (globalThis.never) require("./a${round}.mjs");`;
+      files[`a${round}.mjs`] = `import "./file${round}.cjs"; ${exportsFrom(0)}`;
+      files[`b${round}.mjs`] = `export * from "./a${round}.mjs"; ${exportsFrom(40)}`;
+    }
+    using own = tempDir("threads-compiled-test-run-imports", files);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--aot", "./main.test.js"],
+      cwd: String(own),
+      env: bunEnv,
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toContain(" 1 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  },
+  120_000,
+);
+
 test.concurrent(
   "a thread imports the entry point that awaits it",
   async () => {

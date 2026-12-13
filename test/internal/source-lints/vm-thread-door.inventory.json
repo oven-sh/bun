@@ -50,6 +50,16 @@
       "WasmModule"
     ]
   },
+  "src/jsc/array_buffer.rs": {
+    "unsafe impl JobInput": [
+      "UninitBuffer<'static, Strong>"
+    ]
+  },
+  "src/jsc/bindgen.rs": {
+    "unsafe impl JobInput": [
+      "PinnedBytes"
+    ]
+  },
   "src/jsc/compiled_program.rs": {
     "unsafe impl Send": [
       "ReservedPages"
@@ -87,6 +97,9 @@
     ]
   },
   "src/runtime/api/JSTranspiler.rs": {
+    "unsafe impl JobInput": [
+      "RootedConfig"
+    ],
     "unsafe impl Send": [
       "TransformTask"
     ]
@@ -147,6 +160,11 @@
       "ResultEntry"
     ]
   },
+  "src/runtime/image/Image.rs": {
+    "unsafe impl JobInput": [
+      "PendingSource"
+    ]
+  },
   "src/runtime/napi/napi_body.rs": {
     "VmBound<": [
       "TsfnJsSide"
@@ -203,6 +221,16 @@
     "WorkPool::schedule*": 2,
     "owned_task!": [
       "InitialStatTask"
+    ]
+  },
+  "src/runtime/node/node_zip_binding.rs": {
+    "unsafe impl JobInput": [
+      "Input"
+    ]
+  },
+  "src/runtime/node/node_zlib_binding.rs": {
+    "unsafe impl JobInput": [
+      "PendingBuffers"
     ]
   },
   "src/runtime/node/path_watcher.rs": {

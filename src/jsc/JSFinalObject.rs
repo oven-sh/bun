@@ -8,7 +8,7 @@ use bun_core::{EncodedSlice, WTFString};
 use crate::bindgen::{DirectValue, Fresh, JsHeap, JsHidden, JsLocal, Maybe, OrEmpty};
 use crate::js_object::Identifier;
 use crate::marked_list::RawMarkedList;
-use crate::{JSObject, JSValue, JsResult, MarkedList, MarkedValues};
+use crate::{JSObject, JSString, JSValue, JsResult, MarkedList, MarkedValues};
 
 bun_opaque::opaque_handle! {
     /// `JSC::JSFinalObject`: what `{}` and `new` on a class make.
@@ -37,6 +37,19 @@ pub struct OwnProperty<'p> {
 impl OwnProperty<'_> {
     #[inline]
     pub fn to_identifier(self) -> Identifier {
+        Identifier::from_atom(self.name).expect("the name of a property")
+    }
+}
+
+#[repr(C)]
+pub struct StringField<'a> {
+    name: &'a WTFStringImplStruct,
+    pub value: JsLocal<'a, JSString>,
+}
+
+impl StringField<'_> {
+    #[inline]
+    pub fn to_identifier(&self) -> Identifier {
         Identifier::from_atom(self.name).expect("the name of a property")
     }
 }
@@ -88,6 +101,11 @@ unsafe extern "C" {
         values: &RawMarkedList,
         others: OtherProperties,
     ) -> isize;
+    fn JSC__CompiledObject__stringFields<'a>(
+        object: JsLocal<'a, JSCompiledObject>,
+        fields: *mut StringField<'a>,
+        capacity: usize,
+    ) -> isize;
     safe fn JSC__JSFinalObject__slot<'a>(
         object: JsLocal<'a, JSFinalObject>,
         slot: i32,
@@ -112,6 +130,7 @@ unsafe extern "C" {
     );
 }
 
+pub type StringFields<'a> = SmallVec<[StringField<'a>; 16]>;
 type OwnProperties<'p> = SmallVec<[OwnProperty<'p>; 32]>;
 
 impl<'a> JsLocal<'a, JSFinalObject> {
@@ -179,6 +198,17 @@ impl<'a> JsLocal<'a, JSFinalObject> {
 }
 
 impl<'a> JsLocal<'a, JSCompiledObject> {
+    /// Adds all of its properties to `fields`, which is empty, if they are few and strings.
+    pub fn list_string_fields(self, fields: &mut StringFields<'a>) -> bool {
+        let (room, capacity) = (fields.as_mut_ptr(), fields.capacity());
+        // SAFETY: C++ writes `capacity` at most, and returns how many it wrote.
+        unsafe {
+            let count = usize::try_from(JSC__CompiledObject__stringFields(self, room, capacity));
+            fields.set_len(count.unwrap_or(0));
+            count.is_ok()
+        }
+    }
+
     /// As for a final object, but a slot is an index in `values`. `None` if it takes [`own_enumerable_names`](JsLocal::own_enumerable_names).
     pub fn with_enumerable_fields<R>(
         self,

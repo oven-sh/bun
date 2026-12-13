@@ -82,6 +82,17 @@ extern "C" ptrdiff_t JSC__CompiledObject__copyEnumerableFields(JSObject* object,
     return -1;
 }
 
+// Negative if it may have other properties.
+extern "C" ptrdiff_t JSC__CompiledObject__stringFields(JSObject* object, void* fields, size_t capacity)
+{
+#if ENABLE(AOT)
+    auto room = unsafeMakeSpan(static_cast<AOT::PropertyWalk::StringField*>(fields), capacity);
+    if (std::optional<size_t> count = AOT::PropertyWalk::tryListStringFields(object, room))
+        return *count;
+#endif
+    return -1;
+}
+
 extern "C" EncodedJSValue JSC__JSFinalObject__slot(JSFinalObject* object, PropertyOffset offset)
 {
     return object->structure()->isValidOffset(offset) ? JSValue::encode(object->getDirect(offset)) : EncodedJSValue {};

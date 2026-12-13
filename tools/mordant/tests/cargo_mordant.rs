@@ -2080,3 +2080,86 @@ fn the_old_name_disables_a_lint_and_a_write_keeps_its_entries() {
     let written = fs::read_to_string(root.join("mordant-baseline.toml")).expect("read it");
     assert_eq!(written, old);
 }
+
+const DENY_STALE: &str = "--deny-stale-baseline";
+
+fn stale_workspace(name: &str, main: &str, baseline: &str) -> PathBuf {
+    let files = [
+        ("src/main.rs", main),
+        ("mordant.toml", MORDANT_TOML),
+        ("mordant-baseline.toml", baseline),
+    ];
+    workspace(name, &files)
+}
+
+fn stderr_failed(out: &Output, code: i32) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_stale_baseline_fails_when_asked_and_can_be_lowered() {
+    let main = format!("{EITHER}fn main() {{\n    each();\n    \"1\".parse::<u8>().ok();\n}}\n");
+    let exact = "[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = 1\n\
+                 \"options_as_enum:src/main.rs\" = 1\n";
+    let stale = "[\"demo (bin demo)\"]\n\"options_as_enum:src/main.rs\" = 2\n\
+                 \"discarded_error:src/gone.rs\" = 1\n\"discarded_error:src/main.rs\" = 4\n\n\
+                 [deleted]\n\"no_such_lint:src/main.rs\" = 1\n";
+    let root = stale_workspace("stale_baseline", &main, stale);
+    stderr(&cargo_mordant(&root));
+    // Nothing is compiled again, so the counts are the recorded ones.
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    for expected in [
+        "error: mordant: `options_as_enum:src/main.rs` went down from 2 to 1",
+        "--> mordant-baseline.toml:2:1",
+        "error: mordant: `discarded_error:src/gone.rs` went down from 1 to 0",
+        "help: remove this line",
+        "error: mordant: `discarded_error:src/main.rs` went down from 4 to 1",
+        "help: lower it to 1",
+        "--> mordant-baseline.toml:7:1",
+        "error: mordant: the baseline allows 6 finding(s) that are gone",
+    ] {
+        assert!(out.contains(expected), "{expected}\n{out}");
+    }
+    let out = stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert!(out.contains("took 6 finding(s) out"), "{out}");
+    let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(lowered, exact);
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+}
+
+#[test]
+fn a_baseline_is_exact_at_the_largest_count_of_any_target() {
+    let main = "fn main() {\n    \"1\".parse::<u8>().ok();\n    #[cfg(windows)]\n    \
+                \"2\".parse::<u8>().ok();\n}\n";
+    let baseline = "[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = 2\n";
+    let root = stale_workspace("stale_targets", main, baseline);
+    let linux = [&LINUX[..], &[DENY_STALE]].concat();
+    let both = [&linux[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    stderr(&cargo_mordant_with(&root, &both, &[]));
+    let out = stderr_failed(&cargo_mordant_with(&root, &linux, &[]), 101);
+    assert!(out.contains("went down from 2 to 1"), "{out}");
+}
+
+#[test]
+fn lowering_the_baseline_never_raises_it() {
+    let baseline = "[\"demo (bin demo)\"]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let main = "fn main() {\n    \"1\".parse::<u8>().ok();\n}\n";
+    let root = stale_workspace("stale_and_over", main, baseline);
+    stderr_over(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(lowered, "");
+}
+
+#[test]
+fn a_stale_baseline_is_not_judged_by_a_part_of_the_workspace() {
+    let baseline = "[demo]\n\"discarded_error:src/lib.rs\" = 1\n";
+    let root = stale_workspace("stale_partial", "fn main() {}\n", baseline);
+    fs::write(root.join("src/lib.rs"), "").expect("write the library");
+    let out = cargo_mordant_with(&root, &["--lib", "--lower-baseline"], &[]);
+    let out = stderr_failed(&out, 1);
+    assert!(out.contains("need a run over the whole workspace"), "{out}");
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}

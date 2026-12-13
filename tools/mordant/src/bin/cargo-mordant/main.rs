@@ -24,9 +24,13 @@ use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use serde_json::Value as Json;
 
+use crate::printer::{Printer, Severity};
+use crate::stale_baseline::Stale;
+
 mod over_baseline;
 mod printer;
 mod report;
+mod stale_baseline;
 mod unused_pub;
 mod world;
 
@@ -46,6 +50,10 @@ Usage: cargo mordant [--fix] [<cargo check options>]
 Options:
       --fix      Run `cargo fix` instead of `cargo check`, applying the fixes
                  the lints suggest
+      --deny-stale-baseline
+                 Fail when the baseline allows findings that are gone
+      --lower-baseline
+                 Take the findings that are gone out of the baseline
       --list     Print every lint, with its default level and description
       --list-workspace-lints
                  Print the names of the lints that judge all crates together
@@ -56,6 +64,9 @@ Every other option goes to `cargo check` as written: `--workspace`,
 `--all-targets`, `-p <package>`, `--keep-going` and so on. `unused_pub`
 counts a use from every target the run builds, so pass `--all-targets` for
 what tests, benches and examples use to count.
+
+The two baseline options take what the run does not build for gone, so give
+them every `--target` and feature that the baseline covers.
 
 The configuration is the `[mordant]` table of `mordant.toml` in the workspace
 root, or the text of MORDANT_TOML when that is set. MORDANT_RUSTFLAGS adds
@@ -139,6 +150,11 @@ impl Metadata {
             .filter(judged)
             .map(|p| p.id.as_str())
             .collect()
+    }
+
+    /// The member with the target whose root is `src`.
+    fn package_of(&self, src: &Path) -> Option<&Package> {
+        (self.packages.iter()).find(|it| it.targets.iter().any(|it| it.src_path == src))
     }
 
     fn member(&self, dep: &Dependency) -> Option<&Package> {
@@ -256,9 +272,17 @@ fn main() -> ExitCode {
         baseline_file::workspace_lints().for_each(|it| println!("{it}"));
         return ExitCode::SUCCESS;
     }
-    let before = args.len();
-    args.retain(|a| a != "--fix");
-    let subcommand = if args.len() < before { "fix" } else { "check" };
+    let mut take = |flag: &str| {
+        let before = args.len();
+        args.retain(|a| a != flag);
+        args.len() < before
+    };
+    let subcommand = if take("--fix") { "fix" } else { "check" };
+    let stale = match (take("--deny-stale-baseline"), take("--lower-baseline")) {
+        (_, true) => Stale::Lower,
+        (true, false) => Stale::Deny,
+        (false, false) => Stale::Ignore,
+    };
 
     let Ok(exe) = env::current_exe() else {
         return fail("could not find this executable's path");
@@ -362,6 +386,17 @@ fn main() -> ExitCode {
         }
     }
     let mut left_out = meta.left_out(&args, &units);
+    if stale != Stale::Ignore
+        && (baseline_file::write_mode()
+            || !left_out.is_empty()
+            || meta.partly_built(&units).next().is_some())
+    {
+        print_finished(&output, finished);
+        return fail(
+            "`--deny-stale-baseline` and `--lower-baseline` need a run over the whole workspace \
+             that does not write the baseline",
+        );
+    }
     let judged = meta.judged(&left_out);
     let MordantTable {
         baseline,
@@ -406,10 +441,18 @@ fn main() -> ExitCode {
         });
     }
     let (mut errors, mut over_baseline_lines) = (false, Vec::new());
+    let mut counts = stale_baseline::Counts::default();
     for analysis in analyses {
         let (root, baseline) = (&meta.workspace_root, baseline.as_deref());
-        let (failed, over) =
-            report::report(root, &facts, &units, analysis, &output, styled, baseline);
+        let (failed, over) = report::report(
+            root,
+            &facts,
+            &units,
+            analysis,
+            (&output, styled),
+            baseline,
+            &mut counts,
+        );
         errors |= failed;
         over_baseline_lines.extend(over);
     }
@@ -455,8 +498,40 @@ fn main() -> ExitCode {
             over_baseline::run_summary(&over_baseline_lines),
         );
     }
+    let mut is_stale = false;
+    if let Some(first) = units.first().filter(|_| stale != Stale::Ignore && !errors) {
+        let compiled = units.iter().map(|it| &it.unit).chain(&build_scripts);
+        let baseline_of = |unit: &records::Unit| {
+            let package = meta.package_of(&unit.src)?.manifest_path.parent()?;
+            Some(baseline_file::find(package, baseline.as_deref()?, false)?.1)
+        };
+        if let Err(src) = counts.add_compilations(&facts, compiled, baseline_of) {
+            print_finished(&output, finished);
+            return fail(format_args!(
+                "`{}` left no count of its findings; remove `{}`, then run again",
+                src.display(),
+                facts.parent().unwrap_or(&facts).display(),
+            ));
+        }
+        let mut printer = Printer::new(&meta.workspace_root, &output, styled, Some(first));
+        if stale == Stale::Lower {
+            eprintln!(
+                "mordant: took {} finding(s) out of the baseline",
+                counts.lower()
+            );
+        } else if let gone @ 1.. = counts.report(&meta.workspace_root, &mut printer, first) {
+            is_stale = true;
+            printer.plain(
+                Severity::Error,
+                format!(
+                    "mordant: the baseline allows {gone} finding(s) that are gone; edit it as \
+                     shown above, or run again with `--lower-baseline`"
+                ),
+            );
+        }
+    }
     if let Some(finished) = &mut finished {
-        finished["success"] = Json::Bool(!errors && !over);
+        finished["success"] = Json::Bool(!errors && !over && !is_stale);
     }
     // When `unused_pub` printed an error, `over-baseline.txt` stays as it was.
     if !errors
@@ -474,7 +549,7 @@ fn main() -> ExitCode {
     }
     print_finished(&output, finished);
     // What cargo exits with when a crate fails to compile.
-    if errors || over {
+    if errors || over || is_stale {
         ExitCode::from(101)
     } else {
         ExitCode::SUCCESS

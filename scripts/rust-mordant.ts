@@ -11,7 +11,8 @@
  * check every target once its std is installed.
  *
  * Usage:
- *   bun run rust:mordant               # lint; exits 101 when a crate is over the baseline
+ *   bun run rust:mordant               # lint; exits 101 when the baseline is too low or too high
+ *   bun run rust:mordant --lower-baseline  # take fixed findings out of mordant-baseline.toml
  *   bun run rust:mordant -p bun_paths  # extra args go to `cargo mordant`
  *   bun run rust:mordant:baseline      # regenerate mordant-baseline.toml
  *   bun run rust:mordant:test          # mordant's own tests and lints
@@ -93,7 +94,7 @@ if (process.env.MORDANT_BIN_DIR === undefined) {
 if (args.includes("--build")) process.exit(0);
 
 if (!args.includes("--baseline")) {
-  process.exit(mordant(TARGETS, ["--keep-going", ...args]));
+  process.exit(mordant(TARGETS, ["--keep-going", ...(args.length ? args : ["--deny-stale-baseline"])]));
 }
 
 // Write mode replaces a crate's section from every rustc process, and a run

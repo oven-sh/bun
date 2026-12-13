@@ -41,6 +41,7 @@ static JSC_DEFINE_CUSTOM_GETTER(getterS3File_bucket, (JSC::JSGlobalObject * glob
         return {};
     }
 
+    JSC::CellLocker threadLocker { thisObject };
     return JSS3File__bucket(thisObject->wrapped(), globalObject);
 }
 static const HashTableValue JSS3FilePrototypeTableValues[] = {

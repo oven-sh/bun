@@ -74,7 +74,7 @@ pub fn init_global() -> &'static MiniEventLoop {
         // SAFETY: only `free_global` frees it, and its caller does not use the loop again.
         return unsafe { global.as_ref() };
     }
-    let allocation = bun_core::heap::into_raw_nn(Box::new(MiniEventLoop::init()));
+    let allocation = bun_core::heap::alloc_nn(MiniEventLoop::init());
     // SAFETY: as above.
     let global: &'static MiniEventLoop = unsafe { allocation.as_ref() };
     EventLoopHandle::init_mini(global).set_as_parent_of(global.loop_);

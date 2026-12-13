@@ -3254,8 +3254,8 @@ impl RunCommand {
                     .ok()
                     .flatten()
                 {
-                    let mut cache = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-                    if let Some(entries) = bin_dir.get_entries_const(&mut cache) {
+                    let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                    if let Some(entries) = bin_dir.get_cached_entries(&mut entries_map) {
                         for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
                                 == bun_resolver::fs::EntryKind::File
@@ -3286,8 +3286,8 @@ impl RunCommand {
                 .ok()
                 .flatten()
             {
-                let mut cache = bun_resolver::fs::FileSystem::get().fs.entries.lock();
-                if let Some(entries) = dir_info.get_entries_const(&mut cache) {
+                let mut entries_map = bun_resolver::fs::FileSystem::get().fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
                     for &value in entries.data.values() {
                         let name = value.base();
                         if name[0] != b'.'

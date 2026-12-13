@@ -278,7 +278,7 @@ pub(crate) struct Interpreter<'a> {
     root_io: IO,
     pub(crate) envs: ShellExecEnvs<'a>,
 
-    pub(crate) event_loop: EventLoopHandle,
+    event_loop: EventLoopHandle,
     /// The `ShellInterpreter` that owns this. `None` until `run_script`.
     owner: Option<ShellInterpreterPtr>,
     /// Copy of `ShellInterpreter::context`.
@@ -298,11 +298,11 @@ pub(crate) struct Interpreter<'a> {
 }
 
 /// Source of the values of `$N`.
-pub(crate) struct VarArgv {
+pub(crate) enum VarArgv {
     /// Lazily-populated UTF-8 cache of a Worker's argv.
-    vm_args_utf8: Vec<bun_core::Utf8Bytes<'static>>,
-    /// `bun run` CLI context on the mini event loop. Null when constructed from JS.
-    command_ctx: *mut bun_options_types::context::ContextData,
+    Js(Vec<bun_core::Utf8Bytes<'static>>),
+    /// `bun run` CLI context.
+    Mini(*mut bun_options_types::context::ContextData),
 }
 
 /// Back-pointer for I/O callbacks and tasks. Dangles once the interpreter is dropped.
@@ -344,9 +344,9 @@ pub(crate) struct ShellInterpreter {
     /// The JS wrapper. Strong from `run_from_js` until `finish` has settled the promise.
     pub(crate) this_value: JsCell<JsRef>,
     pub(crate) estimated_size_for_gc: usize,
-    /// `PATH` from the loader passed to `init_and_run_impl`. Set only on the mini event loop.
+    /// The loader's case-insensitive lookup of `PATH`; `fill_env` compares case-sensitively. Mini event loop only.
     #[cfg(windows)]
-    inherited_path: core::cell::OnceCell<&'static [u8]>,
+    inherited_path: Cell<Option<&'static [u8]>>,
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -423,13 +423,12 @@ impl ShellInterpreter {
     /// dropped.
     ///
     /// Note: `allocator` parameter dropped (always global mimalloc).
-    /// `ctx` is stored for `bun run` argv access from builtins.
     // `ShellErr` is the shared shell-wide error type defined in `shell_body.rs`;
     // boxing it here would change `pub fn` signatures across every
     // `?`-propagating shell caller.
     #[allow(clippy::result_large_err)]
     fn init(
-        ctx: *mut bun_options_types::context::ContextData,
+        var_argv: VarArgv,
         event_loop: EventLoopHandle,
         shargs: ShellArgs<'static>,
         export_env: EnvMap<'static>,
@@ -498,10 +497,7 @@ impl ShellInterpreter {
                 failed: false,
                 // `async_cmd_done` finishes the script only after `on_root_child_done` sets `exit_code`.
                 exit_code: None,
-                var_argv: VarArgv {
-                    vm_args_utf8: Vec::new(),
-                    command_ctx: ctx,
-                },
+                var_argv,
                 args: shargs,
             })),
             event_loop,
@@ -514,7 +510,7 @@ impl ShellInterpreter {
             this_value: JsCell::new(JsRef::empty()),
             estimated_size_for_gc: 0,
             #[cfg(windows)]
-            inherited_path: Default::default(),
+            inherited_path: Cell::new(None),
         };
 
         // ── optional cwd override ───────────────────────────────────────────
@@ -538,11 +534,11 @@ impl Interpreter<'_> {
     /// not bumping `standalone_shell` analytics.
     pub(crate) fn init_and_run_from_file(
         ctx: &mut bun_options_types::context::ContextData,
-        env: &bun_dotenv::Loader,
+        env_loader: &bun_dotenv::Loader,
         path: &[u8],
         src: &[u8],
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, env, bun_paths::basename(path), src, None, false)
+        Self::init_and_run_impl(ctx, env_loader, bun_paths::basename(path), src, None, false)
     }
 
     /// Standalone-shell entrypoint for `bun run <script>` / `bun exec` when
@@ -555,12 +551,12 @@ impl Interpreter<'_> {
     /// without a diagnostic.
     pub(crate) fn init_and_run_from_source(
         ctx: &mut bun_options_types::context::ContextData,
-        env: &bun_dotenv::Loader,
+        env_loader: &bun_dotenv::Loader,
         path_for_errors: &[u8],
         src: &[u8],
         cwd: Option<&[u8]>,
     ) -> crate::Result<ExitCode> {
-        Self::init_and_run_impl(ctx, env, path_for_errors, src, cwd, true)
+        Self::init_and_run_impl(ctx, env_loader, path_for_errors, src, cwd, true)
     }
 
     /// Shared body for `init_and_run_from_file` / `init_and_run_from_source`.
@@ -569,7 +565,7 @@ impl Interpreter<'_> {
     /// the two entrypoints.
     fn init_and_run_impl(
         ctx: &mut bun_options_types::context::ContextData,
-        env: &bun_dotenv::Loader,
+        env_loader: &bun_dotenv::Loader,
         label: &[u8],
         src: &[u8],
         cwd: Option<&[u8]>,
@@ -610,25 +606,22 @@ impl Interpreter<'_> {
         // ── init ───────────────────────────────────────────────────────────
         let mini = bun_event_loop::MiniEventLoop::init_global();
         let evtloop = EventLoopHandle::init_mini(mini);
-        // SAFETY: `env` is borrowed until this function returns, and `interp`, which owns every
+        // SAFETY: `env_loader` is borrowed until this function returns, and `interp`, which owns every
         // borrow of its strings, is dropped by then.
-        let env = unsafe { bun_ptr::detach_lifetime_ref(env) };
-        let mut export_env = EnvMap::init_with_capacity(env.map.map.count());
-        for (key, value) in env.map.map.iter() {
+        let env_loader = unsafe { bun_ptr::detach_lifetime_ref(env_loader) };
+        let mut export_env = EnvMap::init_with_capacity(env_loader.map.map.count());
+        for (key, value) in env_loader.map.map.iter() {
             export_env.insert(EnvStr::Slice(key), EnvStr::Slice(&value.value));
         }
+        let var_argv = VarArgv::Mini(std::ptr::from_mut(ctx));
         // Boxed: `run` hands out its address.
-        let interp =
-            match ShellInterpreter::init(std::ptr::from_mut(ctx), evtloop, shargs, export_env, cwd)
-            {
-                Ok(i) => Box::new(i),
-                Err(e) => e.throw_mini(),
-            };
+        let interp = match ShellInterpreter::init(var_argv, evtloop, shargs, export_env, cwd) {
+            Ok(i) => Box::new(i),
+            Err(e) => e.throw_mini(),
+        };
 
         #[cfg(windows)]
-        if let Some(path) = env.get(b"PATH") {
-            let _ = interp.inherited_path.set(path);
-        }
+        interp.inherited_path.set(env_loader.get(b"PATH"));
 
         // ── run ────────────────────────────────────────────────────────────
         if let Err(e) = interp.run() {
@@ -1007,7 +1000,7 @@ impl ShellInterpreter {
 
     #[cfg(windows)]
     pub(crate) fn inherited_path(&self) -> Option<&[u8]> {
-        self.inherited_path.get().copied()
+        self.inherited_path.get()
     }
 
     pub(crate) fn resume(&self, f: impl FnOnce(&mut Interpreter<'_>) -> Yield) {
@@ -1031,11 +1024,12 @@ impl ShellInterpreter {
         let mut size = interp.args.memory_cost();
         size += interp.envs.root.memory_cost();
         size += interp.root_io.memory_cost();
-        for arg in &interp.var_argv.vm_args_utf8 {
-            size += arg.slice().len();
+        if let VarArgv::Js(vm_args_utf8) = &interp.var_argv {
+            for arg in vm_args_utf8 {
+                size += arg.slice().len();
+            }
+            size += vm_args_utf8.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
         }
-        size +=
-            interp.var_argv.vm_args_utf8.capacity() * core::mem::size_of::<bun_core::Utf8Bytes>();
         size
     }
 
@@ -1370,15 +1364,10 @@ impl Interpreter<'_> {
 
 impl VarArgv {
     /// Appends the value of `$N` to `out`.
-    pub(crate) fn append(
-        &mut self,
-        event_loop: EventLoopHandle,
-        out: &mut Vec<u8>,
-        original_int: u8,
-    ) {
+    pub(crate) fn append(&mut self, out: &mut Vec<u8>, original_int: u8) {
         let mut int = original_int;
-        match event_loop {
-            EventLoopHandle::Js { .. } => {
+        match self {
+            Self::Js(vm_args_utf8) => {
                 if int == 0 {
                     if let Ok(p) = bun_core::self_exe_path() {
                         out.extend_from_slice(p.as_bytes());
@@ -1387,15 +1376,7 @@ impl VarArgv {
                 }
                 int -= 1;
 
-                let vm_ptr = event_loop
-                    .bun_vm()
-                    .cast::<bun_jsc::virtual_machine::VirtualMachine>();
-                if vm_ptr.is_null() {
-                    return;
-                }
-                // SAFETY: `bun_vm()` on a JS event loop returns the live
-                // `*VirtualMachine` owning that loop.
-                let vm = unsafe { &*vm_ptr };
+                let vm = bun_jsc::virtual_machine::VirtualMachine::get();
                 if let Some(main) = vm.main() {
                     if int == 0 {
                         out.extend_from_slice(main);
@@ -1409,14 +1390,14 @@ impl VarArgv {
                     if int as usize >= argv.len() {
                         return;
                     }
-                    if self.vm_args_utf8.len() != argv.len() {
-                        self.vm_args_utf8.reserve(argv.len());
+                    if vm_args_utf8.len() != argv.len() {
+                        vm_args_utf8.reserve(argv.len());
                         for arg in argv {
-                            self.vm_args_utf8
+                            vm_args_utf8
                                 .push(crate::node::process::worker_option_string(arg).into_utf8());
                         }
                     }
-                    out.extend_from_slice(self.vm_args_utf8[int as usize].slice());
+                    out.extend_from_slice(vm_args_utf8[int as usize].slice());
                     return;
                 }
 
@@ -1424,12 +1405,9 @@ impl VarArgv {
                     out.extend_from_slice(&vm.argv[int as usize]);
                 }
             }
-            EventLoopHandle::Mini(_) => {
-                if self.command_ctx.is_null() {
-                    return;
-                }
+            Self::Mini(command_ctx) => {
                 // SAFETY: derived from the `ctx` argument of `init_and_run_impl`, which outlives the interpreter.
-                let ctx = unsafe { &*self.command_ctx };
+                let ctx = unsafe { &**command_ctx };
                 if int as usize > ctx.passthrough.len() {
                     return;
                 }
@@ -2135,8 +2113,7 @@ pub(crate) fn create_shell_interpreter<'a>(
     // pointer is the live `jsc::EventLoop` `EventLoopHandle::init` expects.
     let event_loop = EventLoopHandle::init(global.bun_vm().event_loop_ptr());
     let mut interpreter = match ShellInterpreter::init(
-        // command_ctx — unused on the JS event-loop path.
-        core::ptr::null_mut(),
+        VarArgv::Js(Vec::new()),
         event_loop,
         shargs,
         export_env.unwrap_or_else(EnvMap::init),

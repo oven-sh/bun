@@ -464,8 +464,8 @@ impl<'a> RouteLoader<'a> {
         // another thread (e.g. the bundler's resolver) rewrites this map in place
         // under that lock, so iterating it live would walk freed buckets.
         let entries: Vec<&Fs::Entry> = {
-            let mut cache = fs.fs.entries.lock();
-            match root_dir_info.get_entries_const(&mut cache) {
+            let mut entries_map = fs.fs.entries.lock();
+            match root_dir_info.get_cached_entries(&mut entries_map) {
                 Some(entries) => entries.data.values().copied().collect(),
                 None => return,
             }

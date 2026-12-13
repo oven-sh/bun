@@ -95,30 +95,29 @@ impl DirInfo {
 
     pub(crate) fn get_file_descriptor(&self) -> Fd {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
-            let mut cache = fs::FileSystem::get().fs.entries.lock();
+            let mut entries_map = fs::FileSystem::get().fs.entries.lock();
             return self
-                .get_entries_const(&mut cache)
+                .get_cached_entries(&mut entries_map)
                 .map_or(Fd::INVALID, |e| e.fd);
         }
         Fd::INVALID
     }
 
-    /// Generation-checked listing; see [`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked).
-    pub fn get_entries_ref_locked<'l>(
+    /// Generation-checked listing; see [`EntriesMap::entries_at`](fs::EntriesMap::entries_at).
+    pub fn get_entries<'l>(
         &self,
-        cache: &'l mut fs::EntriesMap,
+        entries_map: &'l mut fs::EntriesMap,
         generation: Generation,
     ) -> Option<&'l fs::DirEntry> {
-        fs::FileSystem::get()
-            .fs
-            .entries_at_locked(cache, self.entries, generation)?
+        entries_map
+            .entries_at(self.entries, generation)?
             .as_entries()
     }
 
     /// Generation-checked lookup of one basename in this directory's cached
     /// listing, performed in a single `entries` critical section. A
     /// concurrent resolver with another generation rewrites the `DirEntry` in
-    /// place under that lock ([`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked)
+    /// place under that lock ([`EntriesMap::entries_at`](fs::EntriesMap::entries_at)
     /// drops the old `data` map's buckets), so probing the map after the lock
     /// is released can walk freed buckets.
     pub(crate) fn get_entry(
@@ -126,15 +125,16 @@ impl DirInfo {
         generation: Generation,
         query: &[u8],
     ) -> Option<fs::EntryLookup> {
-        let rfs = &fs::FileSystem::get().fs;
-        rfs.entries_at_locked(&mut rfs.entries.lock(), self.entries, generation)?
-            .as_entries()?
+        self.get_entries(&mut fs::FileSystem::get().fs.entries.lock(), generation)?
             .get(query)
     }
 
     /// As-cached listing access with no generation check.
-    pub fn get_entries_const<'l>(&self, cache: &'l mut fs::EntriesMap) -> Option<&'l fs::DirEntry> {
-        cache.at_index(self.entries)?.as_entries()
+    pub fn get_cached_entries<'l>(
+        &self,
+        entries_map: &'l mut fs::EntriesMap,
+    ) -> Option<&'l fs::DirEntry> {
+        entries_map.at_index(self.entries)?.as_entries()
     }
 
     /// The enclosing browser scope, which can be this directory.

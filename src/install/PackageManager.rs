@@ -2348,9 +2348,7 @@ pub fn init(
     let top_level_dir = fs.top_level_dir();
     // Returns the resolver's BSSMap-owned
     // `*EntriesOption` slot.
-    let entries_option = FileSystem::get()
-        .read_directory(top_level_dir, 0, true)?
-        .try_entries()?;
+    let entries_option = fs.read_directory(top_level_dir, 0, true)?.try_entries()?;
 
     env.load_process()?;
     // This is read before the project's `.env` files are loaded, so they cannot set it.
@@ -2358,7 +2356,7 @@ pub fn init(
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
         // `.data` must only be probed while `entries` is locked.
         let env_probe_keys = {
-            let _entries_lock = FileSystem::get().fs.entries.lock();
+            let _entries_lock = fs.fs.entries.lock();
             dot_env::DirEntryKeys(
                 entries_option
                     .data

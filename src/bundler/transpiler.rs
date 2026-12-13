@@ -66,7 +66,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env(&self) -> &'a dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. Shared access cannot conflict with the
         // raw aliases in `resolver.env_loader` (those are reads or serialized
         // writes on the same thread).
@@ -80,7 +80,7 @@ impl<'a> Transpiler<'a> {
     #[inline]
     pub fn env_mut(&self) -> &'a mut dot_env::Loader {
         // SAFETY: `self.env` is non-null after `init` — set to either the
-        // caller-provided loader or the `dot_env::INSTANCE` singleton, both of
+        // caller-provided loader or the `dot_env::instance()` singleton, both of
         // which live for at least `'a`. No other live `&mut Loader` exists at
         // any call site (single-threaded; `resolver.env_loader` aliases as a
         // raw `NonNull`, never as a held `&mut`).
@@ -518,8 +518,8 @@ impl<'a> Transpiler<'a> {
                 // place under that lock, and `dot_env::Loader::load` does
                 // file I/O between probes.
                 let dir = {
-                    let mut cache = Fs::FileSystem::get().fs.entries.lock();
-                    match dir_info.get_entries_ref_locked(&mut cache, self.resolver.generation) {
+                    let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
+                    match dir_info.get_entries(&mut entries_map, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
                             entries.data.iter().map(|(k, _)| Box::from(&**k)).collect(),
                         ),
@@ -863,18 +863,7 @@ impl<'a> Transpiler<'a> {
         // `reset()` branches to `enter()` on null ARENA), so per-file ASTs
         // *do* get the side arena from the first parsed file onward.
 
-        // `FileSystem::init` wants `&'static [u8]`. Intern via `DirnameStore`
-        // (the same path `FileSystem::init` already uses for the
-        // `None`/getcwd case — fs.rs:222) so the cwd lives in the
-        // process-lifetime BSS string store without `Box::leak`. PORTING.md
-        // §Forbidden bars `Box::leak` even for singletons; on subsequent
-        // per-worker `Transpiler::init` calls the previous leak was discarded
-        // (`FileSystem::init` only stores `top_level_dir` on first call).
-        let cwd: Option<&'static [u8]> = match opts.absolute_working_dir.as_deref() {
-            Some(s) => Some(Fs::DirnameStore::instance().append_slice(s)?),
-            None => None,
-        };
-        Fs::FileSystem::init(cwd)?;
+        Fs::FileSystem::init(opts.absolute_working_dir.as_deref())?;
 
         let env_loader: *mut dot_env::Loader = match env_loader_ {
             Some(l) => l,

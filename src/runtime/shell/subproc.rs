@@ -453,8 +453,9 @@ impl<'a> SpawnArgs<'a> {
         interp: &'a ShellInterpreter,
     ) -> SpawnArgs<'a> {
         let path = match interp.event_loop {
-            // SAFETY: the VM's loader outlives the spawn.
-            EventLoopHandle::Js { owner } => unsafe { &*owner.env() }.get(b"PATH"),
+            EventLoopHandle::Js { .. } => jsc::virtual_machine::VirtualMachine::get()
+                .env_loader()
+                .get(b"PATH"),
             #[cfg(windows)]
             EventLoopHandle::Mini(_) => interp.inherited_path(),
             // `fill_env` reads `PATH` from `export_env`.

@@ -700,7 +700,7 @@ impl BuildCommand {
                     bun_jsc::hot_reloader::enable_hot_module_reloading_for_bundler(this_transpiler);
             }
 
-            let mut analyze = fetcher.map(|it| {
+            let analyze = fetcher.map(|it| {
                 let ctx = &mut *ctx;
                 move |result: &mut bundle_v2::DependenciesScannerResult<'_, '_>| {
                     (it.analyze)(ctx, result)
@@ -713,7 +713,7 @@ impl BuildCommand {
                 &mut reachable_file_count,
                 &mut minify_duration,
                 &mut input_code_length,
-                analyze.as_mut().map(|it| it as _),
+                analyze,
             ) {
                 Ok(r) => r,
                 Err(err) => {

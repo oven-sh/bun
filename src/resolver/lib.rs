@@ -223,11 +223,7 @@ pub mod fs {
             &INSTANCE
         }
 
-        /// First call writes the
-        /// global `INSTANCE`; later calls do nothing. Calls `RealFS::adjust_ulimit` so the process
-        /// RLIMIT_NOFILE is raised and `file_limit`/`file_quota` carry the
-        /// real fd budget — `need_to_close_files` depends on that to enable
-        /// directory-fd caching.
+        /// Sets the top-level directory and `file_limit`, raising RLIMIT_NOFILE. Later calls do nothing.
         pub fn init(top_level_dir: Option<&[u8]>) -> crate::CrateResult<()> {
             Self::init_with_force::<false>(top_level_dir)
         }
@@ -580,7 +576,7 @@ pub mod fs {
     // Canonical definitions live in `fs.rs` (mounted as `crate::fs_full`).
     // Re-exported here so the public path `bun_resolver::fs::*` is preserved.
     pub use crate::fs_full::{
-        DirEntry, DirEntryIterator, Entry, EntryCache, EntryKind, EntryKindResolver, EntryLookup,
+        DirEntry, DirEntryIterator, Entry, EntryCache, EntryKind, EntryLookup,
         FilenameStoreAppender, dir_entry, join_dir_entry,
     };
 
@@ -807,7 +803,6 @@ pub mod fs {
         /// Iterate `handle` and populate a
         /// fresh `DirEntry` (re-using `prev_map` Entry slots where the name matches).
         fn readdir<I: DirEntryIterator>(
-            &self,
             mut prev_map: Option<&mut dir_entry::EntryMap>,
             dir_: &'static [u8],
             generation: Generation,
@@ -822,7 +817,7 @@ pub mod fs {
                 if let Some(entry) =
                     dir.add_entry_with_store(prev_map.as_deref_mut(), &entry_, &mut filename_store)?
                 {
-                    iterator.next(self, entry);
+                    iterator.next(entry);
                 }
             }
 
@@ -830,17 +825,19 @@ pub mod fs {
 
             Ok(dir)
         }
+    }
 
+    impl EntriesMap {
         /// Cache (or threadlocal-
         /// stash) an `EntriesOption::Err` for `dir` and hand back its address.
-        fn read_directory_error(
-            cache: &mut EntriesMap,
+        fn put_error(
+            &mut self,
             dir: &[u8],
             err: crate::Error,
         ) -> crate::CrateResult<&'static EntriesOption> {
-            let mut get_or_put_result = cache.get_or_put(dir)?;
+            let mut get_or_put_result = self.get_or_put(dir)?;
             if err == crate::Error::Sys(bun_errno::SystemErrno::ENOENT) {
-                cache.mark_not_found(get_or_put_result);
+                self.mark_not_found(get_or_put_result);
                 return Ok(temp_entries_option_write(EntriesOption::Err(
                     dir_entry::Err {
                         original_err: err,
@@ -848,7 +845,7 @@ pub mod fs {
                     },
                 )));
             }
-            let opt = cache.put(
+            let opt = self.put(
                 &mut get_or_put_result,
                 EntriesOption::Err(dir_entry::Err {
                     original_err: err,
@@ -858,7 +855,9 @@ pub mod fs {
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Ok(unsafe { &*opt })
         }
+    }
 
+    impl RealFS {
         /// A missing directory's `Err` is this thread's scratch slot; read it before the next call.
         pub fn read_directory(
             &self,
@@ -889,15 +888,15 @@ pub mod fs {
             let dir = bun_paths::without_trailing_sep(dir_maybe_trail_slash);
 
             crate::Resolver::assert_valid_cache_key(dir);
-            let mut cache = self.entries.lock();
+            let mut entries_map = self.entries.lock();
 
             let mut in_place: Option<*mut DirEntry> = None;
 
-            let mut cache_result = cache.get_or_put(dir)?;
+            let mut cache_result = entries_map.get_or_put(dir)?;
             if cache_result.has_checked_if_exists() {
-                if let Some(cached_result) = cache.at_index(cache_result.index) {
+                if let Some(cached_result) = entries_map.at_index(cache_result.index) {
                     // erase to raw immediately so the early-return reborrow
-                    // doesn't conflict with the `cache` borrow above.
+                    // doesn't conflict with the `entries_map` borrow above.
                     let cached_ptr = std::ptr::from_mut::<EntriesOption>(cached_result);
                     // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
                     // Single `&mut` reborrow — the catch-all arm binds and returns the
@@ -926,7 +925,7 @@ pub mod fs {
                 Some(lent) => bun_sys::Dir::borrow(lent),
                 None => match self.open_dir(dir) {
                     Ok(fd) => opened.insert(bun_sys::Dir::from_fd(fd)),
-                    Err(err) => return Self::read_directory_error(&mut cache, dir, err),
+                    Err(err) => return entries_map.put_error(dir, err),
                 },
             };
 
@@ -951,14 +950,14 @@ pub mod fs {
                 // SAFETY: BSSMap-owned, no aliasing here (`entries` locked).
                 unsafe { &mut (*p).data }
             });
-            let mut entries = match self.readdir(prev, dir, generation, handle, iterator) {
+            let mut entries = match Self::readdir(prev, dir, generation, handle, iterator) {
                 Ok(e) => e,
                 Err(err) => {
                     if let Some(existing) = in_place {
                         // SAFETY: see above.
                         unsafe { (*existing).data.clear() };
                     }
-                    return Self::read_directory_error(&mut cache, dir, err);
+                    return entries_map.put_error(dir, err);
                 }
             };
 
@@ -986,7 +985,7 @@ pub mod fs {
                 unsafe { &mut *entries_ptr },
             );
 
-            let out = cache.put(&mut cache_result, result)?;
+            let out = entries_map.put(&mut cache_result, result)?;
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Ok(unsafe { &*out })
         }
@@ -1209,22 +1208,21 @@ pub mod fs {
                 !(file_limit > 254 && file_limit > (FileSystem::max_fd() as usize + 1) * 2)
             }
         }
+    }
 
+    impl EntriesMap {
         /// Index lookup with generation-check
         /// re-read (open + readdir + cache replace) when the cached listing is
         /// stale. The generation-stale branch drops the existing `DirEntry`
         /// (and the bucket allocation behind its `data` map) in place, and
         /// every `.data` reader holds the `entries` lock for the probe.
-        pub(crate) fn entries_at_locked<'l>(
-            &self,
-            cache: &'l mut EntriesMap,
+        pub(crate) fn entries_at(
+            &mut self,
             index: bun_alloc::IndexType,
             generation: Generation,
-        ) -> Option<&'l EntriesOption> {
-            // erase to raw immediately so re-borrowing `cache` for
-            // `open_dir`/`readdir`/`read_directory_error` doesn't conflict.
-            // `entries` locked by the caller; sole `&mut` to this slot.
-            let result_ptr = std::ptr::from_mut::<EntriesOption>(cache.at_index(index)?);
+        ) -> Option<&EntriesOption> {
+            // Raw, so that `put_error` can borrow the map again.
+            let result_ptr = std::ptr::from_mut::<EntriesOption>(self.at_index(index)?);
             // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
             if let EntriesOption::Entries(existing) = unsafe { &mut *result_ptr } {
                 if existing.is_stale_for(generation) {
@@ -1236,12 +1234,12 @@ pub mod fs {
                         Err(err) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
-                            return Self::read_directory_error(cache, dir, err.into()).ok();
+                            return self.put_error(dir, err.into()).ok();
                         }
                     };
                     // SAFETY: see above — exclusive `&mut` on the prev map for the duration of `readdir`.
                     let prev = Some(unsafe { &mut (*e_ptr).data });
-                    match self.readdir(prev, dir, generation, &handle, &mut ()) {
+                    match RealFS::readdir(prev, dir, generation, &handle, &mut ()) {
                         Ok(new_entry) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
@@ -1251,7 +1249,7 @@ pub mod fs {
                         Err(err) => {
                             // SAFETY: see above.
                             unsafe { (*e_ptr).data.clear() };
-                            return Self::read_directory_error(cache, dir, err).ok();
+                            return self.put_error(dir, err).ok();
                         }
                     }
                 }
@@ -1259,7 +1257,9 @@ pub mod fs {
             // SAFETY: BSSMap-owned slot; outlives caller (process-static singleton).
             Some(unsafe { &*result_ptr })
         }
+    }
 
+    impl RealFS {
         fn platform_temp_dir_compute() -> &'static [u8] {
             use bun_core::env_var;
             // Try TMPDIR, TMP, and TEMP in that order, matching Node.js.

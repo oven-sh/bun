@@ -858,7 +858,6 @@ pub(crate) fn run_scripts_with_filter(
         selected.error_script_not_found(&*ctx, &quoted);
     }
 
-    let env_ptr: *mut bun_dotenv::Loader = this_transpiler.env;
     let event_loop = MiniEventLoopMod::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
@@ -868,8 +867,7 @@ pub(crate) fn run_scripts_with_filter(
     // already covered by prctl in enable() + linux_pdeathsig on each spawn.
     bun_io::ParentDeathWatchdog::install_on_event_loop(event_loop.as_event_loop_ctx());
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the live process-lifetime DotEnv loader.
-        let path = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         let top_level_dir = fsinstance.top_level_dir();
         Some(RunCommand::find_shell(path, top_level_dir).ok_or(crate::Error::MissingShell)?)
     } else {
@@ -932,7 +930,7 @@ pub(crate) fn run_scripts_with_filter(
         last_lines_written: 0,
         shell_bin,
         aborted: false,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
     for (i, script) in scripts.iter().enumerate() {
         map.get_or_put(&script.package_name)?.value_ptr.push(i);

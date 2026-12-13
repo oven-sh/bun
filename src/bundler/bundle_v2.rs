@@ -3658,9 +3658,6 @@ pub mod bv2_impl {
         }
     }
 
-    type AnalyzeCallback<'s> =
-        &'s mut dyn FnMut(&mut DependenciesScannerResult<'_, '_>) -> Result<(), Error>;
-
     pub struct DependenciesScannerResult<'r, 'a> {
         pub dependencies: bun_collections::StringSet,
         pub reachable_files: &'r [Index],
@@ -3669,12 +3666,11 @@ pub mod bv2_impl {
     }
 
     impl<'a> BundleV2<'a> {
-        pub(crate) fn get_all_dependencies(
-            &mut self,
-            linker_graph: &LinkerGraph<'a>,
-            reachable_files: &[Index],
-            analyze: AnalyzeCallback<'_>,
-        ) -> Result<(), Error> {
+        pub(crate) fn get_all_dependencies<'r>(
+            &'r mut self,
+            linker_graph: &'r LinkerGraph<'a>,
+            reachable_files: &'r [Index],
+        ) -> Result<DependenciesScannerResult<'r, 'a>, Error> {
             // Find all external dependencies from reachable files
             let mut external_deps = bun_collections::StringSet::new();
 
@@ -3726,13 +3722,12 @@ pub mod bv2_impl {
                     }
                 }
             }
-            let mut result = DependenciesScannerResult {
+            Ok(DependenciesScannerResult {
                 dependencies: external_deps,
                 bundle_v2: self,
                 linker_graph,
                 reachable_files,
-            };
-            analyze(&mut result)
+            })
         }
 
         pub fn generate_from_cli(
@@ -3742,7 +3737,9 @@ pub mod bv2_impl {
             reachable_files_count: &mut usize,
             minify_duration: &mut u64,
             source_code_size: &mut u64,
-            analyze: Option<AnalyzeCallback<'_>>,
+            analyze: Option<
+                impl FnOnce(&mut DependenciesScannerResult<'_, '_>) -> Result<(), Error>,
+            >,
         ) -> Result<BuildResult, Error> {
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
@@ -3797,7 +3794,7 @@ pub mod bv2_impl {
             if let Some(analyze) = analyze {
                 drop(chunks);
                 let linker_graph = linker.into_graph();
-                this.get_all_dependencies(&linker_graph, &reachable_files, analyze)?;
+                analyze(&mut this.get_all_dependencies(&linker_graph, &reachable_files)?)?;
                 return Ok(BuildResult {
                     output_files: Vec::new(),
                     metafile: None,

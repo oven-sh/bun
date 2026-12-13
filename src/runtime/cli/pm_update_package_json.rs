@@ -46,7 +46,7 @@ pub(crate) fn analyze_dependencies_and_install(
         analyze: &mut |ctx, result| {
             // TODO: add separate argument that makes it so positionals[1..] is not done and instead the positionals are passed
             let names = result.dependencies.keys().iter();
-            let names = names.map(|name| &*Box::leak(Box::<[u8]>::from(&**name)));
+            let names = names.map(|name| crate::cli::cli_dupe(name));
             cli.positionals = core::iter::once(verb)
                 .chain(names)
                 .collect::<Vec<_>>()

@@ -111,8 +111,8 @@ impl FileSystemRouter {
             // (other threads rewrite the map in place under that lock), then drop
             // the guard: `bust_dir_cache` / the recursion below re-acquire it.
             let entries: Vec<&Fs::Entry> = {
-                let mut cache = Fs::FileSystem::get().fs.entries.lock();
-                match dir_ref.get_entries_const(&mut cache) {
+                let mut entries_map = Fs::FileSystem::get().fs.entries.lock();
+                match dir_ref.get_cached_entries(&mut entries_map) {
                     Some(entries) => entries.data.values().copied().collect(),
                     None => Vec::new(),
                 }
@@ -131,16 +131,14 @@ impl FileSystemRouter {
                         let Some(full_path) = entry.build_abs_path() else {
                             continue 'outer;
                         };
-                        let _ = vm
-                            .transpiler
-                            .with_mut(|t| t.resolver.bust_dir_cache(&full_path));
+                        let _ = vm.transpiler.get().resolver.bust_dir_cache(&full_path);
                         Self::bust_dir_cache_recursive(&full_path);
                     }
                 }
             }
         }
 
-        let _ = vm.transpiler.with_mut(|t| t.resolver.bust_dir_cache(path));
+        let _ = vm.transpiler.get().resolver.bust_dir_cache(path);
     }
 }
 

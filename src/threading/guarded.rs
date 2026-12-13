@@ -57,6 +57,7 @@ impl<Value> GuardedBy<Value, Mutex> {
         }
     }
 
+    /// For `debug_assert!`: always `true` in release builds.
     pub fn is_held_by_current_thread(&self) -> bool {
         self.mutex.is_held_by_current_thread()
     }

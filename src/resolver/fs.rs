@@ -311,13 +311,13 @@ pub mod dir_entry {
     }
 }
 
-/// Per-entry hook invoked by `readdir`, which lends it the filesystem it is running on.
+/// Per-entry hook invoked by `readdir`.
 pub trait DirEntryIterator {
-    fn next<R: EntryKindResolver>(&mut self, fs: &R, entry: &Entry);
+    fn next(&mut self, entry: &Entry);
 }
 
 impl DirEntryIterator for () {
-    fn next<R: EntryKindResolver>(&mut self, _fs: &R, _entry: &Entry) {}
+    fn next(&mut self, _entry: &Entry) {}
 }
 
 pub struct DirEntry {
@@ -480,8 +480,7 @@ impl DirEntry {
     }
 
     /// Debug-only contract check: every `.data` probe must run under
-    /// the `entries` lock, because a stale-generation re-read
-    /// (`RealFS::entries_at_locked`) rewrites the `DirEntry` in place under
+    /// the `entries` lock, because `entries_at` rewrites the `DirEntry` in place under
     /// that lock and frees the old map's buckets. This assert turns the next
     /// unlocked probe into a deterministic debug-build failure instead of a
     /// rare segfault.

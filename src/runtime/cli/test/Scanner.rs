@@ -9,9 +9,7 @@ use bun_core::{StringOrTinyString, strings};
 use bun_output::{declare_scope, scoped_log};
 use bun_paths::Path;
 use bun_ptr::Interned;
-use bun_resolver::fs::{
-    self as fs, DirEntryIterator, EntriesOption, EntryKindResolver, FileSystem,
-};
+use bun_resolver::fs::{self as fs, DirEntryIterator, EntriesOption, FileSystem};
 use bun_sys::{Dir, Fd};
 
 declare_scope!(jest, hidden);
@@ -58,8 +56,8 @@ pub(crate) enum ScanError {
 bun_core::oom_from_alloc!(ScanError);
 
 impl DirEntryIterator for Scanner<'_> {
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
-        Scanner::next(self, rfs, entry)
+    fn next(&mut self, entry: &fs::Entry) {
+        Scanner::next(self, entry)
     }
 }
 
@@ -161,7 +159,7 @@ impl<'a> Scanner<'a> {
                     a.base_lowercase().cmp(b.base_lowercase())
                 });
                 for entry in entries {
-                    self.next(&self.fs().fs, entry);
+                    self.next(entry);
                 }
             }
         }
@@ -293,10 +291,10 @@ impl<'a> Scanner<'a> {
             && !self.matches_path_ignore_pattern(name)
     }
 
-    fn next<R: EntryKindResolver>(&mut self, rfs: &R, entry: &fs::Entry) {
+    fn next(&mut self, entry: &fs::Entry) {
         let name = entry.base_lowercase();
         self.has_iterated = true;
-        match entry.kind(rfs, false) {
+        match entry.kind(&self.fs().fs, false) {
             fs::EntryKind::Dir => {
                 if (!name.is_empty() && name[0] == b'.') || name == b"node_modules" {
                     return;

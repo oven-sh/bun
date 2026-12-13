@@ -1975,7 +1975,7 @@ impl<'a> Printer<'a> {
             let _ = sys::chdir(&Path::from(bun_paths::dirname_or_root(&lockfile_path)));
         }
 
-        // An entry point (`bun bun.lockb`): the resolver FS singleton may not exist yet.
+        // An entry point (`bun bun.lockb`): the resolver FS singleton may not be initialized yet.
         FileSystem::init(None)?;
 
         let mut lockfile = Box::<Lockfile>::default();

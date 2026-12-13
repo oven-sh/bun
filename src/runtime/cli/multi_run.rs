@@ -717,7 +717,6 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
     )?;
     let cwd: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
-    let env_ptr: *mut DotEnvLoader = this_transpiler.env;
     let event_loop = bun_event_loop::MiniEventLoop::init_global();
     // Windows: recursive kill-on-close Job so cmd.exe/.cmd-shim grandchildren
     // (which escape the spawn's SILENT_BREAKAWAY job) die with us. POSIX: no-op.
@@ -729,8 +728,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         EventLoopHandle::init_mini(event_loop),
     ));
     let shell_bin: Option<&'static ZStr> = if cfg!(unix) {
-        // SAFETY: env_ptr is the live process-lifetime DotEnv loader.
-        let path_env = unsafe { (*env_ptr).get(b"PATH") }.unwrap_or(b"");
+        let path_env = this_transpiler.env().get(b"PATH").unwrap_or(b"");
         Some(RunCommand::find_shell(path_env, cwd).ok_or(crate::Error::MissingShell)?)
     } else {
         None
@@ -961,7 +959,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
         aborted: false,
         no_exit_on_error: ctx.no_exit_on_error,
         sequential: ctx.sequential,
-        env: env_ptr,
+        env: this_transpiler.env,
     };
 
     state.start(0);

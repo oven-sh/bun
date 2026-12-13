@@ -71,7 +71,7 @@ impl Mutex {
     /// id is not tracked, so this just returns `true` to make the assert a
     /// no-op there.
     #[inline]
-    pub fn is_held_by_current_thread(&self) -> bool {
+    pub(crate) fn is_held_by_current_thread(&self) -> bool {
         #[cfg(debug_assertions)]
         {
             self.impl_.locking_thread.load(Ordering::Relaxed) == current_thread_id()

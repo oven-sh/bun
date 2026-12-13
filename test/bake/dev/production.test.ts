@@ -353,18 +353,19 @@ export default function Docs() {
     expect(exitCode).toBe(1);
   });
 
-  test("two pages resolving to the same route are reported", async () => {
+  test("two pages resolving to the same route fail the build", async () => {
     const dir = await tempDirWithBakeDeps("bake-production-route-collision", {
       "src/index.tsx": `export default { app: { framework: "react" } };`,
       "pages/about.tsx": `export default function About() { return <p>about</p>; }`,
       "pages/about/index.tsx": `export default function About() { return <p>about</p>; }`,
     });
 
-    const { stderr } = await Bun.$`${bunExe()} build --app ./src/index.tsx --outdir ./dist`
+    const { stderr, exitCode } = await Bun.$`${bunExe()} build --app ./src/index.tsx --outdir ./dist`
       .cwd(dir)
       .env(bunEnv)
       .throws(false);
     expect(stderr.toString()).toContain("Multiple pages matching the same route pattern is ambiguous");
+    expect(exitCode).toBe(1);
   });
 
   // The bundler has no transform for these modules yet. The build used to abort
@@ -460,26 +461,31 @@ export default function () {
     expect(exitCode).toBe(1);
   });
 
-  test.skipIf(!isLinux)("a route directory that is nested 1500 levels deep does not overflow the stack", async () => {
+  test.skipIf(!isLinux)("a route that is nested 1500 directories deep is built", async () => {
+    const deep = Array(1500).fill("a");
     using dir = tempDir("bake-production-deep-routes", {
       "server.ts": `export function render() { return new Response("ok"); }
-        export function prerender() { return { files: { "/index.html": "ok" } }; }`,
-      "routes/index.ts": `export default () => new Response("ok");`,
+        export function prerender(meta) { return { files: { "/index.html": meta.pageModule.default } }; }`,
+      "routes/index.ts": `export default "top";`,
       "app.ts": `export default { app: { framework: { fileSystemRouterTypes: [
         { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" },
       ] } } };`,
     });
-    mkdirSync(path.join(String(dir), "routes", ...Array(1500).fill("a")), { recursive: true });
+    mkdirSync(path.join(String(dir), "routes", ...deep), { recursive: true });
+    await Bun.write(path.join(String(dir), "routes", ...deep, "index.ts"), `export default "bottom";`);
     await using proc = Bun.spawn({
       cmd: [bunExe(), "build", "--app", "./app.ts"],
       env: bunEnv,
       cwd: String(dir),
       stdout: "ignore",
-      stderr: "ignore",
+      stderr: "inherit",
     });
     const exitCode = await proc.exited;
-    expect(existsSync(path.join(String(dir), "dist", "index.html"))).toBe(true);
-    expect(exitCode).toBe(0);
+    expect({
+      top: await Bun.file(path.join(String(dir), "dist", "index.html")).text(),
+      bottom: await Bun.file(path.join(String(dir), "dist", ...deep, "index.html")).text(),
+      exitCode,
+    }).toEqual({ top: "top", bottom: "bottom", exitCode: 0 });
   });
 
   test('a framework entry point that a "browser" map disables is reported', async () => {

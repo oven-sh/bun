@@ -189,6 +189,12 @@ enum Waiting {
     Abort,
 }
 
+/// What becomes of `scheduled_response_buffer` after a delivery, failed or not.
+enum ScheduledBuffer {
+    Reset,
+    Keep,
+}
+
 #[derive(bun_ptr::ThreadSafeRefCounted)]
 pub struct FetchTasklet {
     /// The JS controller holds a detachable back-pointer into it.
@@ -550,10 +556,8 @@ impl FetchTasklet {
 
     fn on_body_received(&self, progress: &mut Progress) -> JsResult<()> {
         // reset the buffer if we are streaming or if we are not waiting for bufferig anymore
-        let mut buffer_reset = true;
-        // The reset must run on `?` failure paths too.
-        let result = self.deliver_body(progress, &mut buffer_reset);
-        if buffer_reset {
+        let (buffer, result) = self.deliver_body(progress);
+        if let ScheduledBuffer::Reset = buffer {
             let list = &mut progress.scheduled_response_buffer.list;
             if list.capacity() > http::DECODED_BODY_RETAIN_CAP {
                 *list = Vec::new();
@@ -564,8 +568,8 @@ impl FetchTasklet {
         result
     }
 
-    /// Clears `buffer_reset` where `scheduled_response_buffer` must keep its bytes.
-    fn deliver_body(&self, progress: &mut Progress, buffer_reset: &mut bool) -> JsResult<()> {
+    fn deliver_body(&self, progress: &mut Progress) -> (ScheduledBuffer, JsResult<()>) {
+        use ScheduledBuffer::{Keep, Reset};
         let success = progress.result.is_success();
         let global_this = self.global_this;
         bun_output::scoped_log!(
@@ -577,7 +581,7 @@ impl FetchTasklet {
 
         if !success {
             let err = self.on_reject(progress);
-            return self.fail_body(err, self.response_stream.take());
+            return (Reset, self.fail_body(err, self.response_stream.take()));
         }
 
         // body can be marked as used but we still need to pipe the data
@@ -587,25 +591,24 @@ impl FetchTasklet {
             if let Some(bytes) = self.response_stream.take() {
                 bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream done");
                 bytes.size_hint.set(progress.size_hint());
-                *buffer_reset = false;
                 let chunk = progress.scheduled_response_buffer.list.as_slice();
                 let delivered = bytes.try_on_data(StreamResult::TemporaryAndDone(chunk));
                 if delivered.is_err() {
-                    return self.fail_body_without_memory(progress, bytes);
+                    return (Keep, self.fail_body_without_memory(progress, bytes));
                 }
-                return Ok(());
+                return (Keep, Ok(()));
             }
         } else if let Some(bytes) = self.response_stream.bytes() {
             bun_output::scoped_log!(FetchTasklet, "onBodyReceived response_stream");
             bytes.size_hint.set(progress.size_hint());
             let chunk = progress.scheduled_response_buffer.list.as_slice();
             if bytes.try_on_data(StreamResult::Temporary(chunk)).is_err() {
-                return self.fail_body_without_memory(progress, bytes);
+                return (Reset, self.fail_body_without_memory(progress, bytes));
             }
             if self.response_stream.is_held() {
                 self.after_body_chunk_delivered(&bytes);
             }
-            return Ok(());
+            return (Reset, Ok(()));
         }
 
         if let Some(response) = self.native_response.get().as_deref() {
@@ -627,19 +630,17 @@ impl FetchTasklet {
                         bytes.on_data(StreamResult::TemporaryAndDone(chunk));
                     }
 
-                    return Ok(());
+                    return (Reset, Ok(()));
                 }
             }
 
             let body = response.get_body_value();
             // `BodyAbortListener::on_abort` may have set `Error` while this
-            // callback was queued; checked before `buffer_reset` is cleared so
-            // the caller still drops the bytes.
+            // callback was queued.
             if !matches!(body, BodyValue::Locked(_)) {
-                return Ok(());
+                return (Reset, Ok(()));
             }
             // we will reach here when not streaming, this is also the only case we dont wanna to reset the buffer
-            *buffer_reset = false;
             if !progress.result.has_more {
                 let scheduled_response_buffer =
                     core::mem::take(&mut progress.scheduled_response_buffer.list);
@@ -651,13 +652,15 @@ impl FetchTasklet {
                 progress.scheduled_response_buffer = MutableString::default();
 
                 let context = self.global_this.bun_vm().context_of(self.context);
-                body.fulfill(
+                let fulfilled = body.fulfill(
                     scheduled_response_buffer,
                     &self.global_this.js_thread(context),
-                )?;
+                );
+                return (Keep, fulfilled);
             }
+            return (Keep, Ok(()));
         }
-        Ok(())
+        (Reset, Ok(()))
     }
 
     fn fail_body(
@@ -2032,7 +2035,7 @@ impl FetchTasklet {
         let is_stream = matches!(body, HTTPRequestBody::ReadableStream(_));
         // An upgraded connection tunnels its "body", so those bytes are not counted.
         if is_stream && !fetch_options.upgraded_connection {
-            fetch_tasklet.declared_request_body_len = fetch_options.stream_framing.content_length;
+            fetch_tasklet.declared_request_body_len = fetch_options.stream_framing.content_length();
         }
 
         let fetch_tasklet = RefPtr::from(fetch_tasklet);
@@ -2044,7 +2047,6 @@ impl FetchTasklet {
         };
 
         let signal_store = &tasklet.signal_store;
-        let mut signals = signal_store.to_with_backpressure();
         // The callback keeps a request on HTTP/1.1. Under `rejectUnauthorized:
         // false` its verdict is not enforced, so a request pinned to h2/h3
         // goes ahead without it.
@@ -2058,8 +2060,6 @@ impl FetchTasklet {
             && !advisory_on_pinned_protocol
         {
             signal_store.cert_errors.store(true, Ordering::Relaxed);
-        } else {
-            signals.cert_errors = None;
         }
 
         // This task gets queued on the HTTP thread.
@@ -2078,7 +2078,7 @@ impl FetchTasklet {
             http::async_http::Options {
                 proxy_settings,
                 proxy_headers: fetch_options.proxy_headers,
-                signals: Some(signals),
+                signals: Some(signal_store.to_with_backpressure()),
                 unix_socket_path: Some(&tasklet.unix_socket_path),
                 disable_timeout: Some(fetch_options.disable_timeout),
                 idle_timeout_seconds: fetch_options.idle_timeout_seconds,

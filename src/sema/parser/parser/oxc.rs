@@ -18,6 +18,7 @@
 //!   means oxc reports the error when its parser reaches that entry's `start`, which determines where oxlint prints it.
 
 use super::Parser;
+use crate::Language;
 use bun_sema::check::spans::{LanguageVariant, skip_trivia, skip_trivia_back, token_end};
 use bun_sema::hir::*;
 
@@ -342,14 +343,14 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
             .get(modifier_list.unwrap_or(Span::EMPTY).range())
             .unwrap_or_default();
         let allowed = match func.kind {
-            FnKind::Constructor if !site.is_javascript => PARAMETER_PROPERTY,
+            FnKind::Constructor if !site.language.is_javascript() => PARAMETER_PROPERTY,
             _ => Flags::empty(),
         };
         // oxc checks the modifiers before it continues, and everything else after the parameter.
         let after_modifiers = modifier_list.last().map_or(param.pos, |it| it.pos + 1);
         verify(modifier_list, allowed, &mut |it| {
             let help = Help::Allowed(allowed);
-            let found = match site.is_javascript {
+            let found = match site.language.is_javascript() {
                 true => {
                     let message = "Parameter modifiers can only be used in TypeScript files.";
                     let end = it.1 + modifier_text(it.0).len() as u32;
@@ -359,7 +360,7 @@ fn parameters(f: &mut FileBuilder, src: &[u8], func: &Func, site: CallSite) -> b
             };
             errors.push(noticed_at(found, after_modifiers));
         });
-        if !site.is_class_member || site.is_javascript {
+        if !site.is_class_member || site.language.is_javascript() {
             for (it, e) in modifier_list
                 .iter()
                 .filter_map(|it| Some((it, decorator(it)?)))
@@ -525,7 +526,7 @@ pub(super) struct CallSite {
     pub(super) is_in_type: bool,
     /// `ctx::CLASS_MEMBER`
     pub(super) is_class_member: bool,
-    pub(super) is_javascript: bool,
+    pub(super) language: Language,
 }
 
 /// Call at the end of the function `id`. `open_brace`: the `{` of its body.
@@ -569,7 +570,7 @@ pub(super) fn function(
     if matches!(func.kind, FnKind::Getter | FnKind::Setter)
         && let Some(mut found) = accessor(f, &func)
         // A signature in a type can have an initializer.
-        && (found.code != 0 || !site.is_in_type && !site.is_javascript)
+        && (found.code != 0 || !site.is_in_type && !site.language.is_javascript())
     {
         // These labels extend to a bracket.
         match found.code {
@@ -757,7 +758,7 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
     };
     // After the modifiers, and after the name.
     let (before_name, after_name) = it.name;
-    if it.site.is_javascript {
+    if it.site.language.is_javascript() {
         let after_modifiers = modifier_list.last().map_or(0, |it| it.pos + 1);
         verify(modifier_list, JAVASCRIPT, &mut |(modifier, pos)| {
             let name = modifier_text(modifier);
@@ -796,7 +797,7 @@ pub(super) fn class_member(f: &mut FileBuilder, src: &[u8], it: &ClassMember) {
                 errors.push(noticed_at(found, before_name));
             },
         );
-        if is_private && !it.site.is_javascript {
+        if is_private && !it.site.language.is_javascript() {
             verify(modifier_list, !ACCESSIBILITY, &mut |(modifier, pos)| {
                 let end = pos + modifier_text(modifier).len() as u32;
                 let message = "An accessibility modifier cannot be used with a private identifier.";
@@ -1204,7 +1205,7 @@ pub(super) fn declaration(f: &mut FileBuilder, src: &[u8], statement: StmtId, si
     if is_done {
         return;
     }
-    if site.is_javascript && !is_decorated {
+    if site.language.is_javascript() && !is_decorated {
         return errors.extend(modifier_in_javascript(src, modifier_list, &statement.kind));
     }
     let allowed = match statement.kind {
@@ -1412,7 +1413,7 @@ fn decorators_of_declaration(
     // JavaScript has no class modifiers after `export`.
     let after_export = modifier_list.get(leading + 1..).unwrap_or_default();
     let is_modifier = |it: &&Modifier| !(Flags::DEFAULT | Flags::EXPORT).contains(it.kind.flag());
-    if site.is_javascript
+    if site.language.is_javascript()
         && let Some(it) = after_export.iter().find(is_modifier)
     {
         errors.extend(spans.iter().take(leading).map(not_valid));
@@ -2114,9 +2115,9 @@ pub(super) fn empty_type_parameters(errors: &mut Errors, at: (u32, u32)) {
 pub(super) fn tuple_elements(errors: &mut Errors, elements: &[TupleElem]) {
     let mut optional = None;
     for it in elements {
-        if it.optional {
+        if it.is_optional() {
             optional = Some((it.start, it.end));
-        } else if let Some(optional) = optional.filter(|_| !it.has_dots) {
+        } else if let Some(optional) = optional.filter(|_| !it.has_dots()) {
             let message = "A required element cannot follow an optional element.";
             let found = error(1257, (it.start, it.end), message, "");
             let found = with_labels(
@@ -2227,7 +2228,7 @@ impl NeededChecks {
         site: CallSite,
     ) -> NeededChecks {
         // A member without a body isn't valid JavaScript, which is reported elsewhere.
-        if site.is_javascript {
+        if site.language.is_javascript() {
             let usual = match member.kind {
                 MemberKind::Method => Flags::STATIC | Flags::ASYNC,
                 _ => Flags::STATIC,
@@ -2448,7 +2449,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             is_ambient: context & super::ctx::AMBIENT != 0,
             is_in_type: context & super::ctx::TYPE != 0,
             is_class_member: context & super::ctx::CLASS_MEMBER != 0,
-            is_javascript: self.options.language.is_javascript(),
+            language: self.options.language,
         }
     }
 

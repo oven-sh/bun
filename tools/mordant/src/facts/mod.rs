@@ -118,8 +118,14 @@ fn record(cx: &LateContext<'_>) -> Vec<u8> {
             recorder.func(id, body);
         }
     }
-    while let Some(id) = recorder.foreign_enums.pop() {
-        recorder.adt(id);
+    loop {
+        if let Some(id) = recorder.foreign_enums.pop() {
+            recorder.adt(id);
+        } else if let Some(id) = recorder.with_generics.pop() {
+            recorder.generics(id);
+        } else {
+            break;
+        }
     }
     let levels = recorder.levels(cx);
     recorder.unit.into_bytes(&Header {
@@ -150,7 +156,16 @@ impl<'tcx> Recorder<'tcx> {
         let of = self
             .tcx
             .erase_and_anonymize_regions(of.skip_normalization());
+        let tcx = self.tcx;
+        let assoc_ty = |item: &ty::AssocItem| {
+            let of_trait = item.trait_item_def_id().filter(|_| item.is_type())?;
+            let ty = tcx.type_of(item.def_id).instantiate_identity();
+            let ty = self.declared_ty(item.def_id, ty.skip_normalization());
+            Some((self.def(of_trait), ty))
+        };
+        let items = tcx.associated_items(id).in_definition_order();
         let imp = ir::Impl {
+            assoc_tys: items.filter_map(assoc_ty).collect(),
             def: self.def(id.to_def_id()),
             of_trait: self.def(of.def_id),
             trait_args: self.args(of.args),
@@ -168,8 +183,10 @@ impl<'tcx> Recorder<'tcx> {
             Some(ConstContext::Const { .. } | ConstContext::Static(_)) => {
                 let is_for_types = tcx.def_kind(id) == DefKind::AnonConst
                     && tcx.anon_const_kind(id) != ty::AnonConstKind::NonTypeSystemInline;
-                let has_mir = !is_for_types && tcx.trivial_const(id).is_none();
-                has_mir.then(|| self.body(tcx.mir_for_ctfe(id), &tcx.promoted_mir(id).raw))
+                (!is_for_types).then(|| match tcx.trivial_const(id) {
+                    Some((value, ty)) => self.literal_body(id.to_def_id(), value, ty),
+                    None => self.body(tcx.mir_for_ctfe(id), &tcx.promoted_mir(id).raw),
+                })
             }
             Some(ConstContext::ConstFn) | None => {
                 let body = crate::mir_flow::mir_for(tcx, id)?;

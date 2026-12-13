@@ -98,6 +98,15 @@ pub enum PrivateFieldAccess {
     },
 }
 
+#[derive(Copy, Clone, Debug)]
+pub enum PrivateTarget {
+    Member {
+        kind: PrivateMemberKind,
+        argument: Option<usize>,
+    },
+    DescriptorAppliedBy(FnId),
+}
+
 #[derive(Clone, Debug)]
 pub struct PrivateFieldCall {
     pub callee: KnownCallee,
@@ -108,9 +117,7 @@ pub struct PrivateFieldCall {
     pub receiver: usize,
     pub state: usize,
     pub value: Option<usize>,
-    pub member_kind: PrivateMemberKind,
-    pub member: Option<usize>,
-    pub applies_descriptor: Option<FnId>,
+    pub target: PrivateTarget,
 }
 
 impl KnownCallee {
@@ -154,12 +161,15 @@ impl KnownCallee {
 
 impl PrivateFieldCall {
     pub fn access(&self, kind: PrivateStateKind) -> Option<PrivateFieldAccess> {
-        if let Some(function) = self.applies_descriptor {
-            let value = self.value;
-            return (kind == PrivateStateKind::Field)
-                .then_some(PrivateFieldAccess::ApplyDescriptor { function, value });
-        }
-        match (self.helper, kind, self.member_kind, self.member) {
+        let (member_kind, member) = match self.target {
+            PrivateTarget::Member { kind, argument } => (kind, argument),
+            PrivateTarget::DescriptorAppliedBy(function) => {
+                let value = self.value;
+                return (kind == PrivateStateKind::Field)
+                    .then_some(PrivateFieldAccess::ApplyDescriptor { function, value });
+            }
+        };
+        match (self.helper, kind, member_kind, member) {
             (
                 Helper::ClassPrivateFieldGet,
                 PrivateStateKind::Field,
@@ -520,13 +530,14 @@ pub fn resolve_private_field_call(
         receiver: 0,
         state: 1,
         value: None,
-        member_kind: PrivateMemberKind::Field,
-        member: None,
-        applies_descriptor: None,
+        target: PrivateTarget::Member {
+            kind: PrivateMemberKind::Field,
+            argument: None,
+        },
     };
     match (shape, arguments.len()) {
         (Shape::ClassPrivateFieldGetByDescriptor, 2) => Some(PrivateFieldCall {
-            applies_descriptor: Some(find_descriptor_function(
+            target: PrivateTarget::DescriptorAppliedBy(find_descriptor_function(
                 input,
                 file,
                 &of_field,
@@ -536,7 +547,7 @@ pub fn resolve_private_field_call(
         }),
         (Shape::ClassPrivateFieldSetByDescriptor, 3) => Some(PrivateFieldCall {
             value: Some(2),
-            applies_descriptor: Some(find_descriptor_function(
+            target: PrivateTarget::DescriptorAppliedBy(find_descriptor_function(
                 input,
                 file,
                 &of_field,
@@ -550,14 +561,18 @@ pub fn resolve_private_field_call(
             ..of_field
         }),
         (Shape::ClassPrivateFieldGetByKind, count @ (3 | 4)) => Some(PrivateFieldCall {
-            member_kind: find_member_kind(input, file, arguments[2])?,
-            member: (count == 4).then_some(3),
+            target: PrivateTarget::Member {
+                kind: find_member_kind(input, file, arguments[2])?,
+                argument: (count == 4).then_some(3),
+            },
             ..of_field
         }),
         (Shape::ClassPrivateFieldSetByKind, count @ (4 | 5)) => Some(PrivateFieldCall {
             value: Some(2),
-            member_kind: find_member_kind(input, file, arguments[3])?,
-            member: (count == 5).then_some(4),
+            target: PrivateTarget::Member {
+                kind: find_member_kind(input, file, arguments[3])?,
+                argument: (count == 5).then_some(4),
+            },
             ..of_field
         }),
         (
@@ -580,31 +595,39 @@ pub fn resolve_private_field_call(
         (Shape::AssertClassBrandAnswersReceiverOrMember, 3) => Some(PrivateFieldCall {
             receiver: 1,
             state: 0,
-            member_kind: PrivateMemberKind::Method,
-            member: Some(2),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Method,
+                argument: Some(2),
+            },
             ..of_field
         }),
         (Shape::PrivateGetterCallOfBrandedReceiver, 3) => Some(PrivateFieldCall {
             receiver: 1,
             state: 0,
-            member_kind: PrivateMemberKind::Getter,
-            member: Some(2),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Getter,
+                argument: Some(2),
+            },
             ..of_field
         }),
         (Shape::PrivateSetterCallOfBrandedReceiver, 4) => Some(PrivateFieldCall {
             receiver: 2,
             state: 0,
             value: Some(3),
-            member_kind: PrivateMemberKind::Setter,
-            member: Some(1),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Setter,
+                argument: Some(1),
+            },
             ..of_field
         }),
         (Shape::ClassPrivateFieldGetOrGetterCall | Shape::PrivateWrapperOfAccessors, 2) => {
             Some(of_field)
         }
         (Shape::ClassPrivateFieldGetOrGetterCall, 3) => Some(PrivateFieldCall {
-            member_kind: PrivateMemberKind::Getter,
-            member: Some(2),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Getter,
+                argument: Some(2),
+            },
             ..of_field
         }),
         (Shape::ClassPrivateFieldSetOrSetterCall, 3) => Some(PrivateFieldCall {
@@ -613,13 +636,17 @@ pub fn resolve_private_field_call(
         }),
         (Shape::ClassPrivateFieldSetOrSetterCall, 4) => Some(PrivateFieldCall {
             value: Some(2),
-            member_kind: PrivateMemberKind::Setter,
-            member: Some(3),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Setter,
+                argument: Some(3),
+            },
             ..of_field
         }),
         (Shape::ClassPrivateMethodOfReceiver, 3) => Some(PrivateFieldCall {
-            member_kind: PrivateMemberKind::Method,
-            member: Some(2),
+            target: PrivateTarget::Member {
+                kind: PrivateMemberKind::Method,
+                argument: Some(2),
+            },
             ..of_field
         }),
         (Shape::PrivateFieldAddSetsEntry, 3) => Some(PrivateFieldCall {

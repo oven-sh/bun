@@ -1,12 +1,12 @@
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 #[derive(Default, Clone, Copy)]
-pub struct Signals<'a> {
-    pub header_progress: Option<&'a AtomicBool>,
-    pub aborted: Option<&'a AtomicBool>,
-    pub cert_errors: Option<&'a AtomicBool>,
-    pub body_unread: Option<&'a AtomicBool>,
-    pub body_receive_mode: Option<&'a AtomicU8>,
+pub enum Signals<'a> {
+    #[default]
+    None,
+    Flags(&'a Store),
+    /// The flags, and the store's `BodyReceiveMode`.
+    WithBackpressure(&'a Store),
 }
 
 /// Receive backpressure high-water mark: bytes no consumer has taken, on either side of the
@@ -42,45 +42,63 @@ impl BodyReceiveMode {
     }
 }
 
-impl Signals<'_> {
+impl<'a> Signals<'a> {
     #[inline]
-    fn slot(&self, field: Field) -> Option<&AtomicBool> {
-        match field {
-            Field::HeaderProgress => self.header_progress,
-            Field::Aborted => self.aborted,
-            Field::CertErrors => self.cert_errors,
-            Field::BodyUnread => self.body_unread,
+    pub(crate) fn get(self, field: Field) -> bool {
+        let (Self::Flags(store) | Self::WithBackpressure(store)) = self else {
+            return false;
+        };
+        let flag = match field {
+            Field::HeaderProgress => &store.header_progress,
+            Field::Aborted => &store.aborted,
+            Field::CertErrors => &store.cert_errors,
+            Field::BodyUnread => &store.body_unread,
+        };
+        flag.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn body_receive_mode(self) -> Option<&'a AtomicU8> {
+        match self {
+            Self::WithBackpressure(store) => Some(&store.body_receive_mode),
+            Self::None | Self::Flags(_) => None,
         }
     }
 
-    pub(crate) fn get(self, field: Field) -> bool {
-        self.slot(field).is_some_and(|a| a.load(Ordering::Relaxed))
+    #[inline]
+    pub(crate) fn can_abort(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    pub(crate) fn has_backpressure(self) -> bool {
+        matches!(self, Self::WithBackpressure(_))
     }
 
     #[inline]
     pub(crate) fn is_receive_paused(self) -> bool {
-        self.body_receive_mode
+        self.body_receive_mode()
             .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Paused as u8)
     }
 
     /// `BufferAll`, or a consumer without backpressure.
     #[inline]
     pub(crate) fn wants_whole_body(self) -> bool {
-        self.body_receive_mode
+        self.body_receive_mode()
             .is_none_or(|a| a.load(Ordering::Acquire) == BodyReceiveMode::BufferAll as u8)
     }
 
     /// `Abandoned`: nobody will read the body.
     #[inline]
     pub(crate) fn is_body_abandoned(self) -> bool {
-        self.body_receive_mode
+        self.body_receive_mode()
             .is_some_and(|a| a.load(Ordering::Acquire) == BodyReceiveMode::Abandoned as u8)
     }
 
     /// `Unclaimed -> Paused`: a whole body waits for the consumer, which resumes the transport.
     #[inline]
     pub(crate) fn hold_for_consumer(self) -> bool {
-        self.body_receive_mode.is_some_and(|a| {
+        self.body_receive_mode().is_some_and(|a| {
             a.compare_exchange(
                 BodyReceiveMode::Unclaimed as u8,
                 BodyReceiveMode::Paused as u8,
@@ -123,20 +141,11 @@ impl Store {
     }
 
     pub fn to(&self) -> Signals<'_> {
-        Signals {
-            header_progress: Some(&self.header_progress),
-            aborted: Some(&self.aborted),
-            cert_errors: Some(&self.cert_errors),
-            body_unread: Some(&self.body_unread),
-            body_receive_mode: None,
-        }
+        Signals::Flags(self)
     }
 
     pub fn to_with_backpressure(&self) -> Signals<'_> {
-        Signals {
-            body_receive_mode: Some(&self.body_receive_mode),
-            ..self.to()
-        }
+        Signals::WithBackpressure(self)
     }
 
     #[inline]
@@ -202,7 +211,7 @@ impl Store {
     }
 }
 
-/// Selects one of the atomic flag fields of `Signals`.
+/// Selects one of the atomic flag fields of `Store`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     HeaderProgress,

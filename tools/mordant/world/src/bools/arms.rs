@@ -8,6 +8,9 @@ use crate::{FieldId, World};
 
 const MAX_DEPTH: u32 = 8;
 const MAX_BLOCKS: usize = 32;
+/// What an arm names further in is about something else.
+const BLOCKS_AT_START_OF_ARM: usize = 12;
+const MAX_BLOCKS_BELOW_TEST: usize = 6;
 
 /// What an expression names.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -268,7 +271,7 @@ impl<'a> Scan<'a> {
         let later = (self.graph().order.iter()).skip(self.graph().rank[head as usize] as usize);
         for &block in later
             .filter(|&&it| self.graph().dominates(head, it))
-            .take(12)
+            .take(BLOCKS_AT_START_OF_ARM)
         {
             let data = self.body.block(block);
             for stmt in &data.stmts {
@@ -290,7 +293,7 @@ impl<'a> Scan<'a> {
 
     /// The case that the block runs in: a variant, or what the test before it names.
     pub(super) fn case_of(&self, mut block: Block) -> Vec<Atom> {
-        for _ in 0..6 {
+        for _ in 0..MAX_BLOCKS_BELOW_TEST {
             let [before] = self.graph().predecessors[block as usize][..] else {
                 break;
             };

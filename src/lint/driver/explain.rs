@@ -13,7 +13,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::linter::{FileConfig, Registry, schema_and_defaults};
 use bun_lint::options::Json;
-use bun_lint::rule::{Fixable, Kind, Meta, Plugin};
+use bun_lint::rule::{Fixable, Kind, Meta, Plugin, Suggestions};
 use bun_md::ansi_renderer::{Theme, detect_light_background, render_to_ansi};
 use bun_sema::util::FxHashMap;
 use std::io::Write;
@@ -117,7 +117,7 @@ pub(crate) fn write_rules_as_json(out: &mut Vec<u8>, registry: &Registry) {
         let names = registry.names_of(meta);
         let native = in_native_mode(registry, meta, &names.id);
         let fixes = native.fixable != Fixable::No && !native.never_fixes;
-        let fix: &[u8] = match (fixes, native.has_suggestions && !native.never_suggests) {
+        let fix: &[u8] = match (fixes, native.suggestions == Suggestions::Yes) {
             (true, true) => b"fixable_safe_fix_or_suggestion",
             (true, false) => b"fixable_fix",
             (false, true) => b"fixable_suggestion",
@@ -137,7 +137,7 @@ pub(crate) fn write_rules_as_json(out: &mut Vec<u8>, registry: &Registry) {
                 b"category",
                 category.map_or(Json::Null, |it| text(it.as_bytes())),
             ),
-            (b"type_aware", Json::Bool(meta.requires_types)),
+            (b"type_aware", Json::Bool(meta.needs_types())),
             (b"fix", text(fix)),
             (
                 b"default",
@@ -294,7 +294,7 @@ fn facts(
     if meta.fixable != Fixable::No {
         facts.push("fixable");
     }
-    if meta.requires_types {
+    if meta.needs_types() {
         facts.push("needs types");
     }
     if meta.is_deprecated {

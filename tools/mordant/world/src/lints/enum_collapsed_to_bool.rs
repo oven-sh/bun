@@ -38,7 +38,11 @@ pub(super) fn check(cx: &mut Cx<'_>, origins: &FastMap<Slot, Ends>) {
             continue;
         }
         let (does, note, (adt, yes, no, at)) = if let Some(it) = copied(origins.get(&slot)) {
-            ("is only ever set by telling", "the enum is tested here", it)
+            let does = match origins[&slot].literals {
+                [false, false] => "is only ever set by telling",
+                _ => "is only ever set to a literal or by telling",
+            };
+            (does, "the enum is tested here", it)
         } else if let Some(it) = copied(fates.get(&slot)) {
             ("is only ever used to tell", "the enum is made here", it)
         } else {

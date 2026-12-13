@@ -20,7 +20,7 @@ pub(crate) use bun_sema::import_sites::{
 };
 pub(crate) use bun_sema::module_format::{CommonJsEvidence, DeclaredModuleType, ModuleFormat};
 pub(crate) use bun_sema::session::{Arena, Session};
-pub(crate) use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+pub(crate) use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use bun_sema_standalone::{for_each_parallel, native};
 use bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE;
@@ -322,7 +322,10 @@ impl<'s> Workspace<'s> {
             script_kind: None,
             experimental_decorators: source.experimental_decorators,
             every_file_is_a_module: false,
-            reads_jsdoc: source.reads_jsdoc,
+            jsdoc: match source.reads_jsdoc {
+                true => JsDocComments::Read,
+                false => JsDocComments::Ignored,
+            },
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };

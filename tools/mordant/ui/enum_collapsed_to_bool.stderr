@@ -38,5 +38,31 @@ LL |     let first = if frame.odd_parity { Parity::Odd } else { Parity::Even };
    |                    ^^^^^^^^^^^^^^^^
    = help: carry the `Parity` itself
 
-warning: 3 warnings emitted
+warning: `with_tabs` is only ever set to a literal or by telling `Indent::Tabs` from `Indent::Spaces`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:93:9
+   |
+LL | fn fill(with_tabs: bool) -> bool {
+   |         ^^^^^^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+
+warning: `tabs` is only ever set by telling `Indent::Tabs` from `Indent::Spaces`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:98:9
+   |
+LL | fn tabs(tabs: bool) -> bool {
+   |         ^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+
+warning: 5 warnings emitted
 

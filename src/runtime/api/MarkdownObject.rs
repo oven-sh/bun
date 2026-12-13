@@ -74,7 +74,6 @@ macro_rules! parser_options {
         parser_options!(
             $given;
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -86,7 +85,6 @@ macro_rules! parser_options {
             no_html_blocks,
             no_html_spans,
             tag_filter,
-            no_single_tilde,
             no_reference_definitions,
             table_pipes_in_code,
             table_extra_cells,
@@ -125,6 +123,11 @@ macro_rules! parser_options {
                     }
                 }
                 None => {}
+            }
+            if given.strikethrough == Some(false) {
+                options.strikethrough = md::Strikethrough::Off;
+            } else if given.no_single_tilde == Some(true) {
+                options.strikethrough = md::Strikethrough::TwoTildes;
             }
             $(
                 if let Some(value) = given.$flag {
@@ -192,10 +195,15 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     let StringOrBuffer::Buffer(buffer) = input else {
         return Ok(None);
     };
-    match PinnedArrayBuffer::pin(global, buffer.buffer.value) {
-        Some(pinned) => Ok(Some(pinned)),
-        None => Err(global.throw_out_of_memory()),
+    let value = buffer.buffer.value;
+    // A view without an `ArrayBuffer` has nothing to pin.
+    if value.materialize_array_buffer_view_buffer()
+        && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
+        && pinned.copy_if_freeable_while_pinned(global)
+    {
+        return Ok(Some(pinned));
     }
+    Err(global.throw_out_of_memory())
 }
 
 /// `bun:internal-for-testing`'s `setMaxMarkdownBlockBytesForTesting(limit)`:

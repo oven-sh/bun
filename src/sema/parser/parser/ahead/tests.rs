@@ -1,4 +1,4 @@
-use crate::{Language, Options, Parsed, Scratch};
+use crate::{JsDocComments, Language, Options, Parsed, Scratch};
 use bun_sema::atom::Interner;
 use bun_sema::hir::ExprKind;
 use bun_sema::session::Session;
@@ -58,7 +58,7 @@ fn compare(text: &[u8], share: usize) -> Option<usize> {
     let atoms = Interner::new_in(&session);
     let options = Options {
         language: Language::Declaration,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         ..Options::default()
     };
     let before = TAKEN.get();

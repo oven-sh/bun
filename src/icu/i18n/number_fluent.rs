@@ -21,7 +21,13 @@ use std::sync::{Arc, OnceLock};
 pub(crate) enum Notation {
     Simple,
     Scientific(ScientificHandler),
-    Compact { is_long: bool },
+    Compact(CompactStyle),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CompactStyle {
+    Short,
+    Long,
 }
 
 #[derive(Clone, Copy, PartialEq)]

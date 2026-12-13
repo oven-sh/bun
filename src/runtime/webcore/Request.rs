@@ -951,7 +951,7 @@ impl Request {
         );
         request.calculate_estimated_byte_size();
         Ok(Unwrapped {
-            request,
+            request: RefPtr::new(request),
             source: signal.flatten(),
         })
     }
@@ -987,14 +987,15 @@ impl Request {
         let _ = self.ensure_url();
         let body = self.clone_body_value_via_cached_stream(cx)?;
         let headers = self.clone_headers();
+        let request = Self::from_members(
+            url.unwrap_or_else(|| self.url.get().clone()),
+            self.method.clone(),
+            headers,
+            body,
+            self.flags,
+        );
         Ok(Unwrapped {
-            request: Self::from_members(
-                url.unwrap_or_else(|| self.url.get().clone()),
-                self.method.clone(),
-                headers,
-                body,
-                self.flags,
-            ),
+            request: RefPtr::new(request),
             source: self.signal.get().clone(),
         })
     }
@@ -1006,7 +1007,7 @@ impl Request {
 
 /// A Request that script made, which has no JS object yet.
 pub(crate) struct Unwrapped {
-    request: Request,
+    request: RefPtr<Request>,
     /// What aborts it: the signal of `init`, or that of the Request it is a copy of.
     source: Option<AbortSignalRef>,
 }
@@ -1015,25 +1016,27 @@ impl From<Request> for Unwrapped {
     /// Nothing aborts it.
     fn from(request: Request) -> Self {
         Self {
-            request,
+            request: RefPtr::new(request),
             source: None,
         }
     }
 }
 
 impl Unwrapped {
-    /// https://fetch.spec.whatwg.org/#dom-request: the Request gets a signal of its own, which `source` aborts.
-    /// Returns the object of that signal for the Request's to hold, so that neither script nor a collection sees
-    /// another one in its place.
+    /// The Request gets a signal of its own, which `source` aborts: https://fetch.spec.whatwg.org/#dom-request.
+    /// The JS object of that signal is returned for the one of the Request to hold from the start. Script then
+    /// sees the same signal, with its reason, whatever is collected before `signal` is first read.
     fn with_own_signal<'a>(
         self,
         heap: &JsHeap<'a>,
     ) -> (RefPtr<Request>, Option<JsWrapper<'a, AbortSignalRef>>) {
-        let source = self.source.as_deref();
-        let signal = source.map(|it| AbortSignal::following(heap, it));
-        let own = signal.map(|it| AbortSignalRef::clone(&it.payload_guard()));
-        self.request.signal.set(own);
-        (RefPtr::new(self.request), signal)
+        let Some(source) = self.source else {
+            return (self.request, None);
+        };
+        let signal = AbortSignal::following(heap, &source);
+        let own = AbortSignalRef::clone(&signal.payload_guard());
+        self.request.signal.set(Some(own));
+        (self.request, Some(signal))
     }
 
     /// As [`Request::wrap`].

@@ -368,6 +368,9 @@ impl AbortSignal {
     }
 
     fn join_objects_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) {
+        if self.links.get().is_none() {
+            return;
+        }
         for (index, source) in self.sources().iter().enumerate() {
             // Without memory for the slot, script has to keep the signal.
             if let Ok(Some(kept)) = source.keep_dependent(heap, this.as_value()) {
@@ -377,6 +380,9 @@ impl AbortSignal {
     }
 
     fn leave_objects_of_sources(&self, heap: &JsHeap<'_>) {
+        if self.links.get().is_none() {
+            return;
+        }
         for (index, source) in self.sources().iter().enumerate() {
             let kept = self.links().sources.borrow_mut()[index].kept.take();
             if let Some(kept) = kept {

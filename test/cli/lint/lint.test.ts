@@ -11570,6 +11570,47 @@ export default { meta: { name: "q" }, rules: { marks, marked } };\n`,
       );
     });
 
+    // typescript-eslint 8.72 (typescript-eslint#12704).
+    test("no-deprecated reports a key of an object literal that the literal's contextual type marks as deprecated", async () => {
+      const { stdout } = await lint(
+        {
+          ...files,
+          "eslint.config.js": files["eslint.config.js"].replace("no-floating-promises", "no-deprecated"),
+          "a.ts": [
+            "interface Options {",
+            "  /** @deprecated Use \`modern\` instead. */",
+            "  old?: string;",
+            "  modern?: string;",
+            "}",
+            "declare function configure(options: Options): void;",
+            "declare const options: Options;",
+            "const old = \"value\";",
+            "options.old;",
+            "configure({ old: \"value\" });",
+            "configure({ old });",
+            "const assigned: Options = { old };",
+            "const make = (): Options => ({ old });",
+            "const checked = { old } satisfies Options;",
+            "export { options, assigned, make, checked };",
+            "",
+          ].join("\n"),
+        },
+        ["--type-aware", "-f", "unix", "a.ts"],
+      );
+      expect(
+        stdout
+          .split("\n")
+          .flatMap(it => /a\.ts:(\d+:\d+): .*no-deprecated/.exec(it)?.slice(1) ?? []),
+      ).toEqual([
+        "9:9",
+        "10:13",
+        "11:13",
+        "12:29",
+        "13:32",
+        "14:19",
+      ]);
+    });
+
     // TypeScript 7 treats `/** @type {T} */ (e)` in JavaScript as `(e as T)`.
     describe("a JSDoc cast", () => {
       const project = {

@@ -600,7 +600,7 @@ impl NoDeprecated {
         }
     }
 
-    /// The keys of an `ObjectPattern` in an assignment.
+    /// The keys of an `ObjectPattern` in an assignment, or of an object literal that has a contextual type.
     fn check_object<'a>(&self, object: Expr<'a>, cx: &mut Cx<'a, Self>) {
         let ExprKind::Object(properties) = object.kind() else {
             return;
@@ -609,8 +609,12 @@ impl NoDeprecated {
             return;
         }
         if !object.is_assignment_target() {
-            if cx.language().is_oxlint() {
-                self.check_object_literal_as_tsgolint(object, properties, cx);
+            match cx.language().is_oxlint() {
+                true => self.check_object_literal_as_tsgolint(object, properties, cx),
+                // typescript-eslint 8.72, which checks the object literal's contextual type rather than the key's own
+                // symbol, and so only non-computed keys: a computed key is an identifier like any other for
+                // `check_identifier`.
+                false => self.check_object_literal_as_tseslint(object, properties, cx),
             }
             return;
         }
@@ -622,6 +626,36 @@ impl NoDeprecated {
                 let reason = cx.state.for_property(node.node, node.name, || object.ty());
                 self.report(node, reason, cx);
             }
+        }
+    }
+
+    /// typescript-eslint 8.72's `checkObjectLiteralProperty`: a key of an object literal names a property of the
+    /// literal's contextual type, not one of the literal's own.
+    fn check_object_literal_as_tseslint<'a>(
+        &self,
+        object: Expr<'a>,
+        properties: List<'a, Prop<'a>>,
+        cx: &mut Cx<'a, Self>,
+    ) {
+        let Some(expected) = object.ts_node().get_contextual_type() else {
+            return;
+        };
+        for property in properties {
+            let Some(key) = property.key() else {
+                continue;
+            };
+            let KeyKind::Ident(name) = key.kind() else {
+                continue;
+            };
+            let Some(reason) = cx.state.for_symbol(expected.get_property(name.bytes())) else {
+                continue;
+            };
+            if type_matches_some_specifier(expected, &self.allow) {
+                continue;
+            }
+            let node =
+                IdentifierLike::new(NameOf(property).ts_node(), key.span(cx.file()), name.bytes());
+            self.report(node, Some(reason), cx);
         }
     }
 

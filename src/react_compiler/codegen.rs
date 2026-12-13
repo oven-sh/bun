@@ -38,7 +38,7 @@ use crate::hir::reactive::{
 };
 use crate::hir::{
     ArrayElement, ArrayPattern, BlockId, DeclarationId, FunctionExpressionType, HirVec,
-    IdentifierId, IdentifierName, InstructionKind, InstructionValue, JsxAttribute, JsxTag,
+    IdentifierId, IdentifierName, InstructionKind, InstructionValue, JsxAttribute, JsxCall, JsxTag,
     LogicalOperator, NonLocalKind, ObjectPattern, ObjectPropertyKey, ObjectPropertyOrSpread,
     ObjectPropertyType, ParamPattern, Pattern, Place, PlaceOrSpread, PrimitiveValue,
     PropertyLiteral, ScopeId,
@@ -2297,10 +2297,11 @@ fn codegen_base_instruction_value(
             tag,
             props,
             children,
+            bun_call,
             loc,
             opening_loc: _,
             closing_loc,
-        } => codegen_jsx_expression(cx, tag, props, children, *loc, *closing_loc),
+        } => codegen_jsx_expression(cx, tag, props, children, *bun_call, *loc, *closing_loc),
         InstructionValue::JsxFragment { children, .. } => {
             // Lowering only makes a `JsxFragment` of the automatic runtime's
             // `Fragment` import; the classic `React.Fragment` is a plain tag.
@@ -2624,6 +2625,7 @@ fn codegen_jsx_expression(
     tag: &JsxTag,
     props: &[JsxAttribute],
     children: &Option<HirVec<Place>>,
+    bun_call: JsxCall,
     loc: Option<DiagSourceLocation>,
     closing_loc: Option<DiagSourceLocation>,
 ) -> Result<Expr, CompilerError> {
@@ -2646,40 +2648,42 @@ fn codegen_jsx_expression(
         }
     }
 
-    // Same shape choice as `visit_expr.rs::e_jsx_element`: the classic runtime,
-    // and `key` after a spread in the automatic one, is a `createElement` call
-    // whose `key` stays in the props.
-    let is_key_after_spread = props
-        .iter()
-        .skip_while(|attr| !matches!(attr, JsxAttribute::SpreadAttribute { .. }))
-        .any(|attr| match attr {
-            JsxAttribute::Attribute { name, .. } => name.slice() == b"key",
-            JsxAttribute::SpreadAttribute { .. } => false,
-        });
-    if cx.cg.host.is_jsx_classic() || is_key_after_spread {
-        let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len());
-        for attr in props {
-            properties.push(codegen_jsx_attribute(cx, attr)?);
+    debug_assert!(bun_call == JsxCall::CreateElement || !cx.cg.host.is_jsx_classic());
+    let (key, props) = match bun_call {
+        JsxCall::CreateElement => {
+            let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len());
+            for attr in props {
+                properties.push(codegen_jsx_attribute(cx, attr)?);
+            }
+            return Ok(codegen_create_element_call(
+                cx,
+                tag_value,
+                properties,
+                child_nodes,
+                elem_loc,
+                close_loc,
+            ));
         }
-        return Ok(codegen_create_element_call(
-            cx,
-            tag_value,
-            properties,
-            child_nodes,
-            elem_loc,
-            close_loc,
-        ));
-    }
+        JsxCall::Jsx => (None, props),
+        JsxCall::JsxWithKey => match props {
+            [JsxAttribute::Attribute { name, place }, props @ ..] if name.slice() == b"key" => {
+                (Some(place), props)
+            }
+            _ => {
+                return Err(invariant_err(
+                    "Expected the key argument of a JSX call to be its first attribute",
+                    loc,
+                ));
+            }
+        },
+    };
 
+    let key_value = match key {
+        Some(place) => Some(codegen_place_to_expression(cx, place)?),
+        None => None,
+    };
     let mut properties: G::PropertyList = AstAlloc::vec_with_capacity(props.len() + 1);
-    let mut key_value: Option<Expr> = None;
     for attr in props {
-        if let JsxAttribute::Attribute { name, place } = attr
-            && name.slice() == b"key"
-        {
-            key_value = Some(codegen_place_to_expression(cx, place)?);
-            continue;
-        }
         properties.push(codegen_jsx_attribute(cx, attr)?);
     }
 

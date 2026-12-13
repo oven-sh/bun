@@ -860,30 +860,12 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 }
 
 #[inline(never)] // Once, not once for each kind of server.
-fn copy_url_and_headers_of_mux_request(
-    request_object: &Request,
-    req: &uws::H3::Request,
-    is_https: bool,
-) {
+fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
     request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
-        .map(|host| {
-            let fmt = bun_fmt::HostFormatter {
-                is_https,
-                host,
-                port: None,
-            };
-            let mut s = Vec::new();
-            let _ = write!(
-                &mut s,
-                "{}://{}",
-                if is_https { "https" } else { "http" },
-                fmt
-            );
-            s
-        });
+        .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
     if !path.is_empty() && path[0] == b'/' {
         if let Some(mut s) = prefix {
@@ -1063,7 +1045,7 @@ fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) ->
         cx.global(),
         &info.ip,
         u16::try_from(info.port).expect("int cast"),
-        info.is_ipv6,
+        info.family,
     )
 }
 
@@ -1914,7 +1896,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_development(&self) -> bool {
-        self.is_development
+        self.development.is_development()
     }
 
     pub(crate) fn finalize(&self) {
@@ -2127,7 +2109,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.is_development
+        self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
@@ -2221,7 +2203,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let request = RefPtr::new(Request::init(
             ctx.method,
             AnyRequestContext::init(ctx_ptr.as_ptr()),
-            SSL,
+            Self::SCHEME,
             Some(signal),
             body_hive,
         ));
@@ -2229,10 +2211,10 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // `Request.url` and `.headers` read a `uws::Request` lazily. HTTP/2 and HTTP/3 have none, so both are filled in now.
         if MUX && let uws::AnyRequest::H3(req) = req {
-            copy_url_and_headers_of_mux_request(&request, req, SSL);
+            copy_url_and_headers_of_mux_request(&request, req);
         }
 
-        if self.is_development {
+        if self.development.is_development() {
             ctx.flags.set_is_web_browser_navigation(
                 req.header(b"sec-fetch-dest")
                     .is_some_and(|fetch_dest| fetch_dest == b"document"),

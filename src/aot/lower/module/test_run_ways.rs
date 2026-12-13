@@ -256,13 +256,39 @@ struct EmittedFile {
     is_found: bool,
 }
 
+enum Search {
+    ForDeclaration {
+        asking_file: Option<FileId>,
+        declared_in: Option<FileId>,
+    },
+    ForWriter {
+        station: (FileId, Atom),
+    },
+    FoundWriter {
+        way: Vec<(FileId, Atom)>,
+    },
+}
+
+impl Search {
+    fn asking_file(&self) -> Option<FileId> {
+        match *self {
+            Search::ForDeclaration { asking_file, .. } => asking_file,
+            Search::ForWriter { .. } | Search::FoundWriter { .. } => None,
+        }
+    }
+
+    fn declared_in(&self) -> Option<FileId> {
+        match *self {
+            Search::ForDeclaration { declared_in, .. } => declared_in,
+            Search::ForWriter { .. } | Search::FoundWriter { .. } => None,
+        }
+    }
+}
+
 struct WayToDeclaration<'a> {
     modules: &'a ModuleGraph,
     kept: Option<&'a mut KeptBetweenWays>,
-    station_of_writer: Option<(FileId, Atom)>,
-    way_to_writer: Option<Vec<(FileId, Atom)>>,
-    asking_file: Option<FileId>,
-    declared_in: Option<FileId>,
+    search: Search,
     steps: Vec<Step>,
     path: Vec<(FileId, Atom)>,
     names_on_path: FxHashSet<(FileId, Atom)>,
@@ -279,16 +305,12 @@ impl<'a> WayToDeclaration<'a> {
     fn new(
         modules: &'a ModuleGraph,
         kept: Option<&'a mut KeptBetweenWays>,
-        asking_file: Option<FileId>,
-        declared_in: Option<FileId>,
+        search: Search,
     ) -> WayToDeclaration<'a> {
         WayToDeclaration {
             modules,
             kept,
-            station_of_writer: None,
-            way_to_writer: None,
-            asking_file,
-            declared_in,
+            search,
             steps: Vec::new(),
             path: Vec::new(),
             names_on_path: FxHashSet::default(),
@@ -308,7 +330,7 @@ impl<'a> WayToDeclaration<'a> {
     }
 
     fn ask(&mut self, file: FileId, name: Atom, asked_by: AskedBy) -> bool {
-        if self.way_to_writer.is_some() {
+        if let Search::FoundWriter { .. } = self.search {
             return true;
         }
         if self.names_on_path.contains(&(file, name)) {
@@ -317,10 +339,10 @@ impl<'a> WayToDeclaration<'a> {
             self.outermost_ring = self.outermost_ring.min(place.unwrap_or(usize::MAX));
             return false;
         }
-        let is_station = Some(file) != self.asking_file
+        let is_station = Some(file) != self.search.asking_file()
             && self.modules.holds_mock_in_variable(file)
             && (asked_by != AskedBy::Star || may_have_name(self.modules, file, name));
-        if let Some(sought) = self.station_of_writer {
+        if let Search::ForWriter { station: sought } = self.search {
             let kept = self
                 .kept
                 .as_deref()
@@ -330,7 +352,9 @@ impl<'a> WayToDeclaration<'a> {
                 .map(|&(_, writer)| writer);
             let asking = (is_station && (file, name) == sought).then(|| self.last_file_on_path());
             if let Some(asked_from) = told.map(Some).or(asking) {
-                self.way_to_writer = Some(self.path.clone());
+                self.search = Search::FoundWriter {
+                    way: self.path.clone(),
+                };
                 self.steps.push(Step::Station {
                     file: sought.0,
                     name: sought.1,
@@ -412,7 +436,8 @@ impl<'a> WayToDeclaration<'a> {
         }
         let place_on_path = self.path.len() - 1;
         let outermost_ring = core::mem::replace(&mut self.outermost_ring, usize::MAX);
-        let is_named = asked_by != AskedBy::Star || (is_station && self.declared_in == Some(file));
+        let is_named =
+            asked_by != AskedBy::Star || (is_station && self.search.declared_in() == Some(file));
         let is_found = match asked_by == AskedBy::Star && self.lacks_table(file, name) {
             true => {
                 self.steps.push(Step::ModuleWithoutTable {
@@ -553,7 +578,7 @@ impl<'a> WayToDeclaration<'a> {
 
     /// The read without mocks reads what the import is bound to. A way that has left the files behind that binding, past a mock that lacks the name, ends at another declaration: the run is asked for it.
     fn end_at_declaration(&mut self, file: FileId, name: Atom) -> bool {
-        let is_of_binding = (self.declared_in)
+        let is_of_binding = (self.search.declared_in())
             .is_none_or(|end| self.path.iter().any(|&(on_path, _)| on_path == end));
         self.steps.push(match is_of_binding {
             true => Step::Declaration,
@@ -604,7 +629,7 @@ impl<'a> WayToDeclaration<'a> {
         }
         let modules = self.modules;
         let holder = self.last_file_on_path();
-        let holder = holder.or(self.asking_file).unwrap_or(file);
+        let holder = holder.or_else(|| self.search.asking_file()).unwrap_or(file);
         if let Some(kept) = self.kept.as_deref_mut() {
             let stars = kept.find_stars_as_written(modules, file, name);
             let mut stars = stars.iter().filter(|request| is_asked(request));
@@ -652,7 +677,11 @@ fn find_way_to_declaration_in(
     if !modules.reaches_mock(asked.0) && !leads_to_mocked_built_in {
         return Vec::new();
     }
-    let mut way = WayToDeclaration::new(modules, kept, asking_file, declared_in);
+    let search = Search::ForDeclaration {
+        asking_file,
+        declared_in,
+    };
+    let mut way = WayToDeclaration::new(modules, kept, search);
     way.ask(asked.0, asked.1, AskedBy::Statement);
     way.steps
 }
@@ -681,8 +710,8 @@ pub(crate) fn find_file_that_asks_mock(
     if !modules.reaches_mock(holder) || !modules.holds_mock_in_variable(declared.0) {
         return None;
     }
-    let mut way = WayToDeclaration::new(modules, Some(kept), None, None);
-    way.station_of_writer = Some(declared);
+    let search = Search::ForWriter { station: declared };
+    let mut way = WayToDeclaration::new(modules, Some(kept), search);
     way.ask(holder, export.name, AskedBy::Statement);
     let writer = way.steps.iter().find_map(|step| match *step {
         Step::Station {
@@ -693,7 +722,10 @@ pub(crate) fn find_file_that_asks_mock(
         } if (file, name) == declared => asked_from,
         _ => None,
     });
-    let on_the_way = way.way_to_writer.unwrap_or_default();
+    let on_the_way = match way.search {
+        Search::FoundWriter { way } => way,
+        Search::ForDeclaration { .. } | Search::ForWriter { .. } => Vec::new(),
+    };
     if let Some(writer) = writer.filter(|_| way.rings_met == 0) {
         let is_told = |&(file, _): &(FileId, Atom)| {
             modules.kind(file) != ModuleKind::CommonJs && !modules.holds_mock_in_variable(file)

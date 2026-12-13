@@ -35,7 +35,7 @@ impl Files<'_> {
         for (name, id) in locals {
             let own = Sym { file, id };
             let merged = match self.globals.get(name).copied() {
-                Some(existing) if self.module(existing.file).is_lib => {
+                Some(existing) if self.module(existing.file).is_lib() => {
                     self.merge_symbol(existing, own, false)
                 }
                 Some(_) => continue,

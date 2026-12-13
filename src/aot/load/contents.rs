@@ -594,7 +594,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         platform,
         in_parallel,
     } = input;
-    let is_test_run = options.load.runs_tests && !options.aot.checks_only;
+    let is_test_run = options.load.runs_tests() && !options.aot.checks_only;
     let run_input = RunInput {
         files,
         options,

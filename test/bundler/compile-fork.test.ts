@@ -291,3 +291,41 @@ child.on("exit", code => console.log("exit", code));
   },
   TIMEOUT,
 );
+
+test.concurrent.each(unsupported ? [[]] : [[], ["--aot"]])(
+  "fork() in an executable with a folder below __dirname as cwd starts the file of that folder %p",
+  async (...flags: string[]) => {
+    const kid = (name: string) => `console.log(${JSON.stringify(name)});\nprocess.disconnect();\n`;
+    using source = tempDir("compile-fork-below-dirname", {
+      "src/main.cjs": `const cwd = require("node:path").join(__dirname, "workers");
+const child = require("node:child_process").fork("./kid.cjs", [], { cwd });
+child.on("exit", code => console.log("exit", code));
+`,
+      "src/kid.cjs": kid("kid"),
+      "src/workers/kid.cjs": kid("kid of workers"),
+    });
+    using elsewhere = tempDir("compile-fork-elsewhere", {});
+    const executable = join(String(elsewhere), isWindows ? "app.exe" : "app");
+    const entries = ["./src/main.cjs", "./src/kid.cjs", "./src/workers/kid.cjs"];
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", ...flags, ...entries, "--outfile", executable],
+      cwd: String(source),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [built, warned, code] = await Promise.all([build.stdout.text(), build.stderr.text(), build.exited]);
+    if (code !== 0) throw new Error(built + warned);
+    await Promise.all(entries.map(entry => rm(join(String(source), entry))));
+    await using proc = Bun.spawn({
+      cmd: [executable],
+      cwd: String(elsewhere),
+      env: bunEnv,
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "kid of workers\nexit 0\n", stderr: "", exitCode: 0 });
+  },
+  TIMEOUT,
+);

@@ -6,6 +6,7 @@ use bun_jsc::bindgen::{self, JsHeap, JsLocal};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSValue, bun_string_jsc};
 use bun_paths::Path;
+use bun_resolver::StandaloneModuleGraph as _;
 use bun_sys::UV_E;
 
 use crate::generated_bindgen::node_util_binding::UVError;
@@ -111,7 +112,22 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
             if bun_sys::exists(absolute) {
                 return None;
             }
-            bun_jsc::web_worker::find_module_in_executable(vm, &as_relative_specifier(named))
+            let program = graph.compiled_program.as_ref();
+            if program.is_some_and(|program| program.root_on_build_machine().is_some()) {
+                return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
+            }
+            let absolute = bun_paths::to_portable(absolute);
+            let end = absolute.iter().rposition(|&byte| byte == b'/')?;
+            let public_root = graph.base_public_path_with_default_suffix();
+            let start = (0..end)
+                .filter(|&at| absolute[at] == b'/')
+                .map(|at| at + 1)
+                .find(|&start| graph.find_dir(&[public_root, &absolute[start..end]].concat()));
+            let specifier = match start {
+                Some(start) => Cow::Owned([b"./", &absolute[start..]].concat()),
+                None => as_relative_specifier(named),
+            };
+            bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
         });
     if let Some(module) = module {
         return Some(BunString::clone_utf8(module));

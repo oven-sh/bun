@@ -1438,7 +1438,9 @@ impl<'a> BundleOptions<'a> {
 
     pub(crate) fn forced_jsx_development(&self) -> bool {
         // React picks its build when the bundle runs, and only its development build has `jsxDEV`.
-        if self.node_env_at_runtime && self.transform_options.user_jsx_development() != Some(true) {
+        if self.node_env_at_runtime
+            && self.transform_options.user_jsx_mode() != api::UserJsxMode::Development
+        {
             return false;
         }
         match self.force_node_env {
@@ -1488,7 +1490,7 @@ impl<'a> BundleOptions<'a> {
         self.force_node_env == ForceNodeEnv::Unspecified
             && !self.production
             && self.transform_options.has_user_jsx()
-            && self.transform_options.user_jsx_development().is_none()
+            && self.transform_options.user_jsx_mode() == api::UserJsxMode::Unstated
     }
 
     /// Per-worker deep clone — replaces the prior bitwise

@@ -487,10 +487,21 @@ pub mod api {
         }
 
         /// `development` of `user_jsx`
-        pub fn user_jsx_development(&self) -> Option<bool> {
+        pub fn user_jsx_mode(&self) -> UserJsxMode {
             let of = |jsx: &Option<Jsx>| jsx.as_ref()?.development;
-            of(&self.jsx_flags).or_else(|| of(&self.jsx))
+            match of(&self.jsx_flags).or_else(|| of(&self.jsx)) {
+                None => UserJsxMode::Unstated,
+                Some(true) => UserJsxMode::Development,
+                Some(false) => UserJsxMode::Production,
+            }
         }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum UserJsxMode {
+        Unstated,
+        Development,
+        Production,
     }
 
     /// Parallel-array string→string map as transmitted on the wire.

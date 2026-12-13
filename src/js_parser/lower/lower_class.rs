@@ -189,6 +189,10 @@ fn is_string(expr: Expr, text: &'static [u8]) -> bool {
     matches!(expr.unwrap_inlined().data, ExprData::EString(string) if string.eql_comptime(text))
 }
 
+fn takes_name(value: Expr) -> bool {
+    value.is_anonymous_named()
+}
+
 fn function_of(prop: &Property) -> Option<StoreRef<E::Function>> {
     prop.value?.data.e_function()
 }
@@ -791,6 +795,17 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
             let is_captured = is_computed && needs_value_of_key;
             if is_captured {
+                // Naming the value uses the key two more times.
+                let key = match prop.initializer {
+                    Some(value)
+                        if is_moved
+                            && analysis.decorators == Decorators::None
+                            && takes_name(value) =>
+                    {
+                        Self::to_property_key(p, key)
+                    }
+                    _ => key,
+                };
                 let (ref_, assign) = self.capture(p, b"_computedKey", key);
                 self.append_to_computed_property_chain(assign);
                 element.key_no_side_effects = Self::use_ref(p, ref_, key.loc);
@@ -869,6 +884,22 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         (self.out.static_prologue).push(delete(member(this(loc), key)));
     }
 
+    /// `Reflect.ownKeys({ [key]: 0 })[0]`
+    #[optimize(size)]
+    fn to_property_key(p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> Expr {
+        let loc = key.loc;
+        let reflect = (p.find_symbol(loc, b"Reflect"))
+            .map_or(Expr::EMPTY, |it| Expr::init_identifier(it.r#ref, loc));
+        if p.unbound_name(&reflect).is_none() {
+            return key;
+        }
+        let holder = object(&[(key, number(0, loc))], loc);
+        member(
+            call(dot(reflect, b"ownKeys", loc), &[holder], loc),
+            number(0, loc),
+        )
+    }
+
     fn append_to_computed_property_chain(&mut self, expr: Expr) {
         self.out.computed_property_chain = self.out.computed_property_chain.join_with_comma(expr);
     }
@@ -943,7 +974,10 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         }
         if let Some(mut value) = initializer.filter(|_| !analysis.should_omit_field_initializer) {
             // Otherwise the name would depend on `may_have_static_setters`.
-            if analysis.is_static || self.info.names_assigned_functions {
+            if (analysis.is_static || self.info.names_assigned_functions)
+                // A decorator gets its key unconverted.
+                && (analysis.decorators == Decorators::None || !matches!(key.data, ExprData::EIdentifier(_)))
+            {
                 value = Self::keep_name_in_output(p, value, key);
             }
             let assign = Expr::assign(member(this(key.loc), key), value);

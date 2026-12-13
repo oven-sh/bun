@@ -258,6 +258,14 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       ["a b c #d e f g"],
     ],
     [
+      "the computed key of a function is converted once",
+      `let n = 0;
+       const k = { toString: () => "k" + n++ }, symbol = Symbol("s");
+       class A extends Base { [k] = () => 1; static [k] = () => 2; [Object(symbol)] = () => 3; }
+       log.push(new A().k0(), new A().k0.name, A.k1(), new A()[symbol](), n);`,
+      [1, "k0", 2, 3, 2],
+    ],
+    [
       "an initializer does not see the names of the constructor",
       `class A { a = key("a"); b = typeof Map; constructor(key) { { var Map = key; } this.c = { key, Map }; } }
        log.push(new A(1));`,

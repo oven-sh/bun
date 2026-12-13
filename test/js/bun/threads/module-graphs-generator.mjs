@@ -17,6 +17,10 @@ export const features = [
   "dynamic", // Bodies that call import(), for any module, and do not await it. With "commonjs", this has faults without threads too.
   "packages", // The lower modules are in node_modules/package, for `bun compile --external "package/*"`.
   "startup", // The entry point imports a part of the graph, after a file that starts the Threads. For compiled programs.
+  "hoisted", // ES modules call the hoisted functions of what they import, which in a cycle has not run or may have failed.
+  "backthrows", // CommonJS files that require() an ES module that imports them, and then throw. What loads then depends on
+  // the order, so exports and missing errors are not checked.
+  "retries", // After a failure, the thread asks for the module again, and for one above it.
   "late", // Nothing is loaded before the Threads start. For a graph that has faults with `solo`.
 ];
 
@@ -47,6 +51,13 @@ function makeGraph(seed, has) {
       throws: has("throws") && kind !== "json" && !random(12),
     };
   });
+  // Nothing else imports such a file, so that a later load gets past it.
+  const owners = has("backthrows") ? modules.filter(({ id }) => id % 2 === 0 && !random(id >= 18 ? 1 : 10)) : [];
+  for (const owner of owners) {
+    const file = modules[owner.id + 1];
+    Object.assign(owner, { kind: "mjs", name: `m${owner.id}.mjs`, imports: [file], awaits: false });
+    Object.assign(file, { kind: "cjs", name: `m${file.id}.cjs`, owner, awaits: false });
+  }
   const reach = start => {
     const seen = new Set([start]);
     for (const each of seen) for (const next of each.imports) seen.add(next);
@@ -62,6 +73,7 @@ function makeGraph(seed, has) {
   const tryImport = (importer, imported) => {
     if (importer.kind === "json" || importer === imported || importer.imports.includes(imported)) return;
     if (importer.isInPackage && !imported.isInPackage) return;
+    if (imported.owner || importer.owner) return;
     const index = random(importer.imports.length + 1);
     importer.imports.splice(index, 0, imported);
     if (!modules.every(isValid)) importer.imports.splice(index, 1);
@@ -69,6 +81,7 @@ function makeGraph(seed, has) {
 
   for (let id = size - 1; id--;)
     for (let count = random(4); count--;) tryImport(modules[id], modules[id + 1 + random(size - id - 1)]);
+  for (const owner of owners) for (let count = 2; count--;) tryImport(modules[random(14)], owner);
   for (let count = has("cycles") ? 12 : 0; count--;) {
     const below = reach(pick(modules));
     tryImport(pick(below), below[0]);
@@ -87,6 +100,7 @@ function makeGraph(seed, has) {
     }
     const lines = [];
     const uses = [];
+    const reads = [];
     for (const each of imports) {
       const local = `m${each.id}`;
       const ways = [];
@@ -99,6 +113,11 @@ function makeGraph(seed, has) {
       }
       const [statement, property] = pick(ways);
       lines.push(statement.replaceAll("@", specifier(each, module)));
+      reads.push(local + property);
+      if (has("hoisted") && kind === "mjs" && each.kind === "mjs") {
+        lines.push(`import { hoisted as hoisted${each.id} } from ${specifier(each, module)};`);
+        reads.push(`depth && hoisted${each.id}(depth - 1)`);
+      }
       if (!cycleOf(module).includes(each)) uses.push(`run.use("${name}", ${each.id}, () => ${local}${property});`);
     }
     if (random(2)) {
@@ -114,6 +133,12 @@ function makeGraph(seed, has) {
           : `import { ${member} } from "node:${builtin}";`,
       );
       uses.push(`${member}.name.length;`);
+      reads.push(`${member}.name.length`);
+    }
+    if (has("hoisted") && kind === "mjs") {
+      const statements = reads.map(read => `try { sum += ${read}; } catch {}`);
+      lines.push(`export function hoisted(depth) { let sum = 0; ${statements.join(" ")} return sum; }`);
+      uses.push("run.sum = hoisted(4);");
     }
     lines.push(`const run = globalThis.runs[${seed}];`, `run.begin(${id});`, ...uses);
     if (module.awaits) lines.push(random(2) ? "await 0;" : "await new Promise(setImmediate);");
@@ -121,6 +146,8 @@ function makeGraph(seed, has) {
     if (has("dynamic") && !random(6) && !(module.awaits && module.throws))
       lines.push(`import(${any()}).catch(run.caught);`);
     if (has("untaken") && kind === "cjs" && !random(3)) lines.push(`if (!run.key) require(${any()});`);
+    if (module.owner)
+      lines.push(`exports.id = ${id};`, `require(${specifier(module.owner, module)});`, `run.fail(${id});`);
     if (module.throws) lines.push(`run.fail(${id});`);
     const exports =
       kind === "cjs"
@@ -136,7 +163,7 @@ function makeGraph(seed, has) {
     return `{ name: "${module.name}", below: [${below}], fails: ${fails(module)}, import: () => import(${specifier(module)}), require: ${required} },`;
   });
   files[`graph${seed}/index.mjs`] =
-    `export default { seed: ${seed}, mayJoin: ${!has("awaits")}, mayStartEarly: ${!has("late")}, modules: [\n${rows.join("\n")}\n] };`;
+    `export default { seed: ${seed}, mayJoin: ${!has("awaits")}, mayStartEarly: ${!has("late")}, retries: ${has("retries")}, checksResults: ${!has("backthrows")}, modules: [\n${rows.join("\n")}\n] };`;
   if (has("startup")) {
     const roots = modules.filter(module => !fails(module) && !random(4));
     files[`graph${seed}/start.cjs`] = `require("../driver.cjs").start(require("./index.mjs").default);`;
@@ -157,14 +184,15 @@ const isTracing = process.argv.includes("trace");
 const current = () => (isSolo ? 0 : Thread.current.id);
 globalThis.runs = {};
 
-async function load({ seed, mayJoin, mayStartEarly, isStartup, modules }, random) {
+async function load({ seed, mayJoin, mayStartEarly, retries, checksResults, isStartup, modules }, random) {
   const begun = new Int32Array(modules.length);
   const ended = new Int32Array(modules.length);
   const namespaces = modules.map(() => null);
   const counts = new Int32Array(2);
   const events = new Array(isTracing ? 2000 : 0).fill("");
   const trace = (what, id) => isTracing && (events[Atomics.add(counts, 0, 1)] = " " + current() + ":" + what + id);
-  const fault = text => console.log(text + " in graph " + seed + " on thread " + current() + events.join(""));
+  const report = text => console.log(text + " in graph " + seed + " on thread " + current() + events.join(""));
+  const fault = text => checksResults && report(text);
 
   const run = (runs[seed] = {
     key: ["i", "d"].join(""),
@@ -172,7 +200,7 @@ async function load({ seed, mayJoin, mayStartEarly, isStartup, modules }, random
     begin(id) {
       trace("begin", id);
       const { name, fails } = modules[id];
-      if (Atomics.add(begun, id, 1) && !(fails && name.endsWith(".cjs"))) fault(name + " ran twice");
+      if (Atomics.add(begun, id, 1) && !((fails || !checksResults) && name.endsWith(".cjs"))) report(name + " ran twice");
       for (const end = performance.now() + Math.random() * 0.2; performance.now() < end; );
     },
     end(id) {
@@ -195,7 +223,7 @@ async function load({ seed, mayJoin, mayStartEarly, isStartup, modules }, random
     },
   });
 
-  async function request(id, how) {
+  async function request(id, how, random) {
     const { name, fails } = modules[id];
     const thread = current();
     trace(how, id);
@@ -207,16 +235,21 @@ async function load({ seed, mayJoin, mayStartEarly, isStartup, modules }, random
         fault(name + " has two namespaces");
     } catch (error) {
       trace("caught", id);
-      if (!fails || error.message !== "expected") fault(how + " of " + name + " threw " + error.message);
+      const isExpected = checksResults ? fails && error.message === "expected" : /^expected$|^Export named|^require.. async/.test(error.message);
+      if (!isExpected) report(how + " of " + name + " threw " + error.message);
+      if (retries && random) {
+        const above = modules.flatMap(({ below }, index) => (index === id || below.includes(id) ? [index] : []));
+        for (const next of [id, above[random(above.length)]]) await request(next, "import");
+      }
     }
-    if (current() !== thread) fault(how + " of " + name + " moved to another thread");
+    if (current() !== thread) report(how + " of " + name + " moved to another thread");
   }
 
   async function work(random) {
     const requests = [];
     for (let count = 14; count--; ) {
       const id = random(modules.length);
-      requests.push(request(id, modules[id].require && !random(4) ? "require" : "import"));
+      requests.push(request(id, modules[id].require && !random(4) ? "require" : "import", random));
       if (random(2)) await requests.at(-1);
     }
     await Promise.all(requests);

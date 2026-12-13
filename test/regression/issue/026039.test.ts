@@ -1,5 +1,10 @@
-import { expect, test } from "bun:test";
+import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
+import { TestRegistry } from "registry";
+
+const [defaultRegistry, scopedRegistry] = [new TestRegistry().start(), new TestRegistry().start()];
+afterAll(() => (defaultRegistry.stop(), scopedRegistry.stop()));
+const env = { ...bunEnv, BUN_CONFIG_REGISTRY: defaultRegistry.url };
 
 // Test for https://github.com/oven-sh/bun/issues/26039
 // When parsing a bun.lock file with an empty registry URL for a scoped package,
@@ -15,7 +20,7 @@ test("frozen lockfile should use scope-specific registry for scoped packages", a
     }),
     "bunfig.toml": `
 [install.scopes]
-example = { url = "https://npm.pkg.github.com" }
+example = { url = "${scopedRegistry.url}" }
 `,
     // bun.lock with empty string for registry URL - this should trigger the scope lookup
     "bun.lock": JSON.stringify(
@@ -38,19 +43,19 @@ example = { url = "https://npm.pkg.github.com" }
   });
 
   // Run bun install --frozen-lockfile. It will fail because the package doesn't exist,
-  // but the error message should show the correct registry URL (npm.pkg.github.com, not registry.npmjs.org)
-  const { stderr, exitCode } = Bun.spawnSync({
+  // but the error message should show the correct registry URL
+  await using proc = Bun.spawn({
     cmd: [bunExe(), "install", "--frozen-lockfile"],
     cwd: dir,
-    env: bunEnv,
+    env,
+    stdout: "ignore",
+    stderr: "pipe",
   });
 
-  const stderrText = stderr.toString();
+  const [stderrText, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
-  // Before the fix, this would try to fetch from https://registry.npmjs.org/@example/test-package/-/test-package-1.0.0.tgz
-  // After the fix, it should try to fetch from https://npm.pkg.github.com/@example/test-package/-/test-package-1.0.0.tgz
-  expect(stderrText).toContain("npm.pkg.github.com");
-  expect(stderrText).not.toContain("registry.npmjs.org");
+  expect(stderrText).toContain(`GET ${scopedRegistry.url}@example/test-package/-/test-package-1.0.0.tgz - 404`);
+  expect(stderrText).not.toContain(defaultRegistry.url);
   // The install should fail because the package doesn't exist on the registry
   expect(exitCode).not.toBe(0);
 });
@@ -67,7 +72,7 @@ test("frozen lockfile should use default registry for non-scoped packages", asyn
     }),
     "bunfig.toml": `
 [install.scopes]
-example = { url = "https://npm.pkg.github.com" }
+example = { url = "${scopedRegistry.url}" }
 `,
     // bun.lock with empty string for registry URL for non-scoped package
     "bun.lock": JSON.stringify(
@@ -89,17 +94,21 @@ example = { url = "https://npm.pkg.github.com" }
     ),
   });
 
-  const { stderr, exitCode } = Bun.spawnSync({
+  await using proc = Bun.spawn({
     cmd: [bunExe(), "install", "--frozen-lockfile"],
     cwd: dir,
-    env: bunEnv,
+    env,
+    stdout: "ignore",
+    stderr: "pipe",
   });
 
-  const stderrText = stderr.toString();
+  const [stderrText, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
 
   // Non-scoped packages should still use the default registry
-  expect(stderrText).toContain("registry.npmjs.org");
-  expect(stderrText).not.toContain("npm.pkg.github.com");
+  expect(stderrText).toContain(
+    `GET ${defaultRegistry.url}fake-nonexistent-package/-/fake-nonexistent-package-1.0.0.tgz - 404`,
+  );
+  expect(stderrText).not.toContain(scopedRegistry.url);
   // The install should fail because the package doesn't exist on the registry
   expect(exitCode).not.toBe(0);
 });

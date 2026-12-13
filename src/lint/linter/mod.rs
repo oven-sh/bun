@@ -132,7 +132,7 @@ pub struct LintOptions<'o> {
     /// The length of the prefix of the file's path that is ESLint's `physicalFilename`, if that isn't the whole path.
     /// In that case this is a block that a processor extracted from that file.
     pub physical_path_len: Option<usize>,
-    /// The caller lints the file again with types if the result [needs them](LintResult::needs_types).
+    /// The caller lints the file again with types if the result [needs them](LintStatus::NeedsTypes).
     pub can_lint_with_types: bool,
     /// `false` if `options.respectEslintDisableDirectives` in an `.oxlintrc.json` is `false`. Then only comments that
     /// start with `oxlint` count.
@@ -182,18 +182,7 @@ pub struct LintResult {
     /// Rules that the file's comments mention and that belong to a plugin that's configured but not built in. They're
     /// skipped.
     pub skipped_rules: Vec<Box<[u8]>>,
-    /// Why a rule [handed the file back](File::hand_back) to its package's rule, which ran in its place.
-    pub handed_back: Option<crate::formats::Reason>,
-    /// The file [may be misread](may_be_misread), or a comment in a non-JavaScript file turns on a rule that isn't for
-    /// its language, and the caller has another tool that can lint it. The rest of the result is empty.
-    pub needs_another_linter: bool,
-    /// A JavaScript rule asks for types, or a comment turns on a rule that needs them. The file has none, and
-    /// [`LintOptions::can_lint_with_types`] is set. The rest of the result is empty.
-    pub needs_types: bool,
-    /// ESLint throws this while linting the file, which ends the run with exit code 2. Either a rule rejects options
-    /// that its schema accepts ([`Rule::validate`](crate::rule::Rule::validate)), or a JavaScript plugin's rule throws.
-    /// The rest of the result is then empty.
-    pub thrown: Option<Vec<u8>>,
+    pub status: LintStatus,
     /// [`File::known_line_starts`], for the caller to keep.
     pub line_starts: Option<Vec<u32>>,
     /// With an oxlint config that has a rule for which the file may be linted again: each rule message's position in
@@ -202,6 +191,25 @@ pub struct LintResult {
     /// Number of syntax errors in the file that didn't prevent linting. [`verify_and_fix`] reverts fixes that add one.
     /// The code that applies fixes adds the [`redeclarations`] to it.
     pub tolerated_errors: usize,
+}
+
+/// How linting a file ended.
+#[derive(Default, PartialEq, Eq, Debug)]
+pub enum LintStatus {
+    #[default]
+    Linted,
+    /// Linted. A rule [handed the file back](File::hand_back) to its package's rule, which ran in its place.
+    HandedBack(crate::formats::Reason),
+    /// The file [may be misread](may_be_misread), or a comment in a non-JavaScript file turns on a rule that isn't for
+    /// its language, and the caller has another tool that can lint it. The rest of the result is empty.
+    NeedsAnotherLinter,
+    /// A JavaScript rule asks for types, or a comment turns on a rule that needs them. The file has none, and
+    /// [`LintOptions::can_lint_with_types`] is set. The rest of the result is empty.
+    NeedsTypes,
+    /// ESLint throws this while linting the file, which ends the run with exit code 2. Either a rule rejects options
+    /// that its schema accepts ([`Rule::validate`](crate::rule::Rule::validate)), or a JavaScript plugin's rule throws.
+    /// The rest of the result is then empty.
+    Thrown(Vec<u8>),
 }
 
 /// `S` is its set of rules.
@@ -426,7 +434,7 @@ impl<S: RuleSet> Linter<S> {
                 severity,
             };
             order.push((in_oxlint.number, slot, Arc::clone(instance)));
-            if rule.entry.meta.requires_types {
+            if rule.entry.meta.needs_types() {
                 typed.push(rule.entry.meta);
             }
             if options_error.is_none() {
@@ -580,7 +588,7 @@ impl<S: RuleSet> Linter<S> {
             let Some(rule) = config.rules.get(slot.at as usize) else {
                 continue;
             };
-            if !has_fatal_error || rule.entry.meta.requires_types {
+            if !has_fatal_error || rule.entry.meta.needs_types() {
                 running.push(Running {
                     entry: rule.entry,
                     configured: Some(rule),
@@ -637,7 +645,7 @@ impl<S: RuleSet> Linter<S> {
                 || !result.skipped_rules.is_empty())
         {
             return LintResult {
-                needs_another_linter: true,
+                status: LintStatus::NeedsAnotherLinter,
                 ..LintResult::default()
             };
         }
@@ -724,8 +732,9 @@ impl<S: RuleSet> Linter<S> {
             false => options_errors.next(),
         };
         if let Some(options_error) = options_error {
+            let thrown = [options_error, b"\nOccurred while linting ", file.path()].concat();
             return LintResult {
-                thrown: Some([options_error, b"\nOccurred while linting ", file.path()].concat()),
+                status: LintStatus::Thrown(thrown),
                 ..LintResult::default()
             };
         }
@@ -735,10 +744,10 @@ impl<S: RuleSet> Linter<S> {
             && options.can_lint_with_types
             && js_plugin::Host::hands_out_types(file)
             && (running.iter())
-                .any(|it| it.severity != Severity::Off && it.entry.meta.requires_types)
+                .any(|it| it.severity != Severity::Off && it.entry.meta.needs_types())
         {
             return LintResult {
-                needs_types: true,
+                status: LintStatus::NeedsTypes,
                 ..LintResult::default()
             };
         }
@@ -751,7 +760,7 @@ impl<S: RuleSet> Linter<S> {
         } else if skips_typed_rules && !options.again.is_some_and(|it| it.had_types) {
             let without_types = running
                 .iter()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.requires_types);
+                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
             rules_to_ignore.extend(without_types.map(|it| RuleId::Known(it.entry.meta)));
         }
         if options.js_plugins.is_none() {
@@ -784,7 +793,7 @@ impl<S: RuleSet> Linter<S> {
                 && (file.types.is_some() || options.can_lint_with_types);
             let waits_for_types = can_have_types && file.types.is_none();
             let needs_types = || LintResult {
-                needs_types: true,
+                status: LintStatus::NeedsTypes,
                 ..LintResult::default()
             };
             let path = file.path();
@@ -867,7 +876,7 @@ impl<S: RuleSet> Linter<S> {
                             Ok(problem) => problems.push(problem),
                             Err(thrown) => {
                                 return LintResult {
-                                    thrown: Some(thrown),
+                                    status: LintStatus::Thrown(thrown),
                                     ..LintResult::default()
                                 };
                             }
@@ -980,7 +989,7 @@ impl<S: RuleSet> Linter<S> {
                 }
                 Err(thrown) => {
                     return LintResult {
-                        thrown: Some(thrown),
+                        status: LintStatus::Thrown(thrown),
                         ..LintResult::default()
                     };
                 }
@@ -1102,7 +1111,7 @@ impl<S: RuleSet> Linter<S> {
         drop(diagnostics);
         // If the built-in rule can't handle a file the way the package's rule would, the package's rule runs on it.
         if let Some(reason) = file.handed_back() {
-            result.handed_back = Some(reason);
+            result.status = LintStatus::HandedBack(reason);
             // Each with the id of the built-in rule it replaces, which is the id that comments use.
             let back: Vec<(RunningJs, RuleId)> = (0..enabled.len())
                 .filter_map(ran)
@@ -1151,7 +1160,7 @@ impl<S: RuleSet> Linter<S> {
                         Ok(problem) => problems.push(problem),
                         Err(thrown) => {
                             return LintResult {
-                                thrown: Some(thrown),
+                                status: LintStatus::Thrown(thrown),
                                 ..LintResult::default()
                             };
                         }
@@ -1562,7 +1571,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         let Some((base, extension)) = self.pair_of(rule) else {
             return rule;
         };
-        let can_run = !extension.meta.requires_types || self.file.types.is_some();
+        let can_run = !extension.meta.needs_types() || self.file.types.is_some();
         let flavor = self.file.language().flavor;
         let accepts_options = |it: &RuleEntry| schema::validate(it.meta, given, flavor).is_ok();
         let is_for_base = self.file.is_javascript()

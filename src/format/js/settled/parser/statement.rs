@@ -27,7 +27,7 @@ impl Parser<'_> {
 
     fn list_item(&mut self, allows_directive: bool) -> P {
         let outer = (self.is_unsure, self.shorthand_defaults);
-        (self.is_unsure, self.shorthand_defaults) = (std::mem::take(&mut self.is_after_skipped), 0);
+        (self.is_unsure, self.shorthand_defaults) = (self.move_past_skipped(), 0);
         let before = self.snapshot();
         let id = match self.statement(true) {
             Some(id) if self.shorthand_defaults == 0 => id,
@@ -82,10 +82,19 @@ impl Parser<'_> {
             && strings::contains(text, b"export")
             && (!self.language.is_typescript() || strings::contains(text, b"default"));
         self.lx.skip_to(start + text.len() as u32);
-        (self.has_skipped, self.is_after_skipped, self.is_unsure) = (true, true, true);
+        (self.skipped, self.is_unsure) = (Skipped::JustBefore, true);
         let id = self.add1(K::Empty, start, NONE);
         self.flag(id, flag::COMMENT);
         Some(id)
+    }
+
+    /// True, once, for what follows a skipped statement.
+    fn move_past_skipped(&mut self) -> bool {
+        let is_after_skipped = self.skipped == Skipped::JustBefore;
+        if is_after_skipped {
+            self.skipped = Skipped::FurtherBack;
+        }
+        is_after_skipped
     }
 
     /// Up to a `}`, `case` or `default`.
@@ -104,7 +113,7 @@ impl Parser<'_> {
         self.statements(kind == K::Body)?;
         require(self.eat_suffix(T::CloseBrace))?;
         self.odd_if(kind != K::Body || self.list_base() > base);
-        self.is_unsure |= std::mem::take(&mut self.is_after_skipped);
+        self.is_unsure |= self.move_past_skipped();
         self.add_list(kind, 0, start, base)
     }
 
@@ -252,7 +261,7 @@ impl Parser<'_> {
                 }
                 self.semicolon()?;
                 let may_continue_line = !token.is_word() || self.kind(e) == K::Arrow;
-                self.odd_if(!self.style.has_semicolons && may_continue_line);
+                self.odd_if(self.style.semicolons.is_as_needed() && may_continue_line);
                 Some(self.add1(K::ExprStmt, start, e))
             }
         }

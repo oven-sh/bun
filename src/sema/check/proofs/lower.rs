@@ -2229,7 +2229,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
             return None;
         }
         let symbol = self.c.symbol_of_identifier(scope.file, e, name)?;
-        let is_library = self.c.files().module(symbol.file).is_lib;
+        let is_library = self.c.files().module(symbol.file).is_lib();
         is_library.then_some(text)
     }
 
@@ -2286,7 +2286,7 @@ impl<'a, 'p, 's> Lowering<'a, 'p, 's> {
         let Some((file, function, _)) = target else {
             return self.unknown(scope, e);
         };
-        let is_library = self.c.files().module(file).is_lib;
+        let is_library = self.c.files().module(file).is_lib();
         if let ExprKind::Dot {
             obj,
             name,

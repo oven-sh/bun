@@ -72,7 +72,7 @@ pub struct InternalState<'a> {
     /// (`ENOTFOUND`, ...) with `syscall`/`hostname`, matching `node:dns`.
     pub(crate) dns_error: i32,
     /// Owned copy of the hostname the failed lookup was for
-    /// (`connected_url.hostname`: the proxy's when one is configured, else
+    /// (`connected_url().hostname`: the proxy's when one is configured, else
     /// the post-redirect target). Captured on the HTTP thread at the failure
     /// so the JS side never dereferences the client's borrowed URL buffers.
     pub(crate) dns_hostname: Option<Box<[u8]>>,
@@ -120,8 +120,15 @@ pub struct InternalStateFlags {
     pub(crate) is_consumer_known: bool,
     /// `decoded_body` has chunks that were decoded before a malformed one. Report them before the failure.
     pub(crate) has_body_ahead_of_failure: bool,
-    pub(crate) traced_head: bool,
-    pub(crate) traced_body: bool,
+    pub(crate) traced: Traced,
+}
+
+/// How much of the request has been reported as sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Traced {
+    Nothing,
+    Head,
+    HeadAndBody,
 }
 
 impl InternalStateFlags {
@@ -138,8 +145,7 @@ impl InternalStateFlags {
             decompress_output_pending: false,
             is_consumer_known: false,
             has_body_ahead_of_failure: false,
-            traced_head: false,
-            traced_body: false,
+            traced: Traced::Nothing,
         }
     }
 }

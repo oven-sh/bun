@@ -76,7 +76,7 @@ fn innermost(hir: &hir::File, mut types: Vec<TypeNodeId>) -> Vec<TypeNodeId> {
 impl<'p, 's> Checker<'p, 's> {
     #[optimize(size)]
     pub(super) fn check_conditions(&mut self, file: FileId) {
-        if !self.p.has_conditions || self.files().module(file).is_lib {
+        if !self.p.has_conditions || self.files().module(file).is_lib() {
             return;
         }
         let count = self.hir(file).fns.len();

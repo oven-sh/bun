@@ -5,7 +5,7 @@ use super::Origins;
 use super::value::{Promise, Value};
 use super::vocabulary::{Vocabulary, operand_text, qualifier_of};
 use crate::bind::Decl;
-use crate::hir::{Func, Keyword, QualifierKind, TupleElem, TypeNodeKind};
+use crate::hir::{Func, Keyword, QualifierKind, TupleElem, TupleElemForm, TypeNodeKind};
 use crate::util::FxHashSet;
 use smallvec::SmallVec;
 
@@ -357,10 +357,10 @@ impl<'p, 's> Checker<'p, 's> {
         let resolved = self.resolved_place(place);
         if let TypeNodeKind::Tuple(elements) = self.hir(resolved.0)[resolved.1].kind {
             for (index, it) in elements.iter().enumerate() {
-                let TupleElem { ty, rest, .. } = self.hir(resolved.0)[it];
+                let TupleElem { ty, form, .. } = self.hir(resolved.0)[it];
                 let part = (resolved.0, ty);
                 if self.holds_origin(part) {
-                    let name = (!rest).then(|| self.name_of_element(index));
+                    let name = (form != TupleElemForm::Rest).then(|| self.name_of_element(index));
                     parts.push((name, part));
                 }
             }
@@ -483,7 +483,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // A type of the standard library has no origins of its own.
         for it in self.members_of_place(place, MAX_STEPS) {
-            if !self.files().module(it.0).is_lib {
+            if !self.files().module(it.0).is_lib() {
                 open.extend(self.type_of_member(it));
             }
         }

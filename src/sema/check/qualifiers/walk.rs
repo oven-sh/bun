@@ -378,7 +378,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
             let is_index = index > 0
                 && expected.is_some_and(|(file, ty)| {
                     let kind = self.c.hir(file)[ty].kind;
-                    self.c.files().module(file).is_lib
+                    self.c.files().module(file).is_lib()
                         && matches!(
                             kind,
                             TypeNodeKind::Keyword(Keyword::Number | Keyword::Boolean)

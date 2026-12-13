@@ -532,7 +532,6 @@ struct LoopContext {
 
 #[derive(Default)]
 struct SwitchContext {
-    has_case: bool,
     default_segments: SegmentIds,
     default_body_segments: SegmentIds,
     found_empty_default: bool,
@@ -564,7 +563,8 @@ pub(super) struct State {
     pub(super) current_segments: SegmentIds,
     forks: Vec<ForkContext>,
     choices: Vec<ChoiceContext>,
-    switches: Vec<SwitchContext>,
+    /// `None` for a `switch` without a `case`.
+    switches: Vec<Option<SwitchContext>>,
     tries: Vec<TryContext>,
     loops: Vec<LoopContext>,
     breaks: Vec<BreakContext>,
@@ -796,10 +796,7 @@ impl State {
     // ── `switch` ──
 
     pub(super) fn push_switch_context(&mut self, has_case: bool, label: Option<Atom>) {
-        self.switches.push(SwitchContext {
-            has_case,
-            ..SwitchContext::default()
-        });
+        self.switches.push(has_case.then(SwitchContext::default));
         self.push_break_context(true, label);
     }
 
@@ -814,13 +811,13 @@ impl State {
         let Some(fork) = self.forks.last_mut() else {
             return;
         };
-        if context.fork_count == 0 {
+        let Some(context) = context.filter(|it| it.fork_count > 0) else {
             if !broken.is_empty() {
                 broken.add(store, &fork.make_next(store, -1, -1));
                 fork.replace_head(store, &broken.make_next(store, 0, -1));
             }
             return;
-        }
+        };
         let last_segments = SegmentIds::from_slice(fork.head());
         self.fork_bypass_path(store);
         let last_case_segments = SegmentIds::from_slice(self.head_segments());
@@ -854,12 +851,10 @@ impl State {
         is_empty: bool,
         is_default: bool,
     ) {
-        let (Some(context), Some(parent)) = (self.switches.last_mut(), self.forks.last()) else {
+        let (Some(Some(context)), Some(parent)) = (self.switches.last_mut(), self.forks.last())
+        else {
             return;
         };
-        if !context.has_case {
-            return;
-        }
         let mut fork = ForkContext::new_empty(parent);
         fork.add(store, &parent.make_next(store, 0, -1));
         if is_default {

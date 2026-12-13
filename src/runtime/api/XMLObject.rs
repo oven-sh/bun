@@ -262,7 +262,7 @@ struct Stringifier {
 }
 
 fn iter_options() -> jsc::JSPropertyIteratorOptions {
-    jsc::JSPropertyIteratorOptions::new(false, true)
+    jsc::JSPropertyIteratorOptions::with_values()
 }
 
 /// Values `stringify` leaves out entirely, as `JSON.stringify` does.
@@ -870,7 +870,7 @@ impl Stringifier {
         self.builder.append_lchar(b' ');
         self.builder.append_string(name);
         self.builder.append_latin1(b"=\"");
-        self.append_escaped(global, value, true)?;
+        self.append_escaped(global, value, Escape::Attribute)?;
         self.builder.append_lchar(b'"');
         Ok(())
     }
@@ -878,14 +878,14 @@ impl Stringifier {
     /// Character data with `& < >` and CR escaped (`>` for the `]]>` rule,
     /// CR because a literal one would be normalized to LF when parsed).
     fn append_text(&mut self, global: &JSGlobalObject, text: &BunString) -> StringifyResult<()> {
-        self.append_escaped(global, text, false)
+        self.append_escaped(global, text, Escape::Text)
     }
 
     fn append_escaped(
         &mut self,
         global: &JSGlobalObject,
         text: &BunString,
-        attribute: bool,
+        escape: Escape,
     ) -> StringifyResult<()> {
         let len = text.length();
         let mut i = 0;
@@ -896,9 +896,9 @@ impl Stringifier {
                 0x26 => self.builder.append_latin1(b"&amp;"),
                 0x3C => self.builder.append_latin1(b"&lt;"),
                 0x3E => self.builder.append_latin1(b"&gt;"),
-                0x22 if attribute => self.builder.append_latin1(b"&quot;"),
-                0x09 if attribute => self.builder.append_latin1(b"&#x9;"),
-                0x0A if attribute => self.builder.append_latin1(b"&#xA;"),
+                0x22 if escape == Escape::Attribute => self.builder.append_latin1(b"&quot;"),
+                0x09 if escape == Escape::Attribute => self.builder.append_latin1(b"&#x9;"),
+                0x0A if escape == Escape::Attribute => self.builder.append_latin1(b"&#xA;"),
                 0x0D => self.builder.append_latin1(b"&#xD;"),
                 _ if !xml::is_xml_char(cp) => {
                     return Err(global
@@ -936,6 +936,12 @@ impl Stringifier {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escape {
+    Attribute,
+    Text,
 }
 
 /// The code point starting at UTF-16 index `i` and how many code units it

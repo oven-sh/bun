@@ -322,7 +322,7 @@ impl Parser<'_> {
             value = self.with(ctx | self.ctx & ctx::FOR_INIT, Self::assignment)?;
         }
         self.semicolon()?;
-        self.odd_if(!self.style.has_semicolons);
+        self.odd_if(self.style.semicolons.is_as_needed());
         Some(self.add(
             K::Field,
             T::Unknown,

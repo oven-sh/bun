@@ -5,7 +5,7 @@
 //! parses speculatively in the same places as that parser, so both resolve every ambiguity the same way.
 //!
 //! It's compiled twice. The first instance only parses valid code. It has no error recovery, reports no errors, and
-//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::reads_jsdoc`])
+//! rejects any text it can't vouch for ([`Rejection`]). The second ([`Options::recovers`], [`Options::jsdoc`])
 //! continues after an error the way TypeScript's parser does and reports the same errors. [`summarize`] and its
 //! siblings try the first instance and fall back to the second for text the first rejected.
 
@@ -19,6 +19,7 @@ mod pragmas;
 mod summarize;
 mod token;
 
+pub use bun_sema::resolve::JsDocComments;
 pub use names::FileAtoms;
 pub use parser::may_declare_origins;
 pub use parser::{AppendedExpression, AppendedExpressionFilter, AppendedKind, keyword_suggestion};
@@ -171,10 +172,10 @@ pub struct Options {
     pub is_module_or_script: bool,
     /// Report syntax errors and continue after them, like TypeScript's parser.
     pub recovers: bool,
-    /// Read JSDoc tags the way TypeScript's parser does. In a JavaScript file they become types, casts and
+    /// `Read`: JSDoc tags are read the way TypeScript's parser does. In a JavaScript file they become types, casts and
     /// declarations. In a TypeScript file only the tags the checker looks at are read. Only [`parse`] supports this,
     /// for TypeScript's dialect and for JavaScript parsed with `compiles`.
-    pub reads_jsdoc: bool,
+    pub jsdoc: JsDocComments,
     pub dialect: bun_sema::resolve::Dialect,
     /// Parse only this part of the text.
     pub part: Option<Part>,
@@ -314,8 +315,8 @@ pub(crate) fn parse(
     {
         return Ok(parsed);
     }
-    let can_read_jsdoc =
-        options.reads_jsdoc && matches!(options.language, Language::Ts | Language::Tsx);
+    let can_read_jsdoc = options.jsdoc == JsDocComments::Read
+        && matches!(options.language, Language::Ts | Language::Tsx);
     // Whether the comments of a TypeScript file get read depends on all of its comments. The text says what it will
     // most likely be, and the comments that the parse has found say whether that was right.
     if can_read_jsdoc

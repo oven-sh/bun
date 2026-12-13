@@ -6,6 +6,8 @@
 //!   body of an arrow function.
 //! - The message: something is missing, something is in excess, or just that the type isn't assignable.
 
+use super::context::PatternNames;
+use super::decl::MissingTypeArgument;
 use super::errors_iteration::ContextualParamType;
 use super::explain::NOWHERE;
 use super::explain_relation::{ExplainedRelation, RelationDiagnostic};
@@ -31,9 +33,7 @@ fn unwrap_unary_tuples(
         written: ty,
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
-        optional: false,
-        rest: false,
-        has_dots: false,
+        form: TupleElemForm::Required,
         start: hir[ty].pos,
         end: hir[ty].end,
     };
@@ -41,8 +41,7 @@ fn unwrap_unary_tuples(
     let is_plain = |elem: &TupleElem, parent: TypeNodeId| {
         elem.ty.is_some()
             && elem.name.is_none()
-            && !elem.optional
-            && !elem.rest
+            && elem.form == TupleElemForm::Required
             && super::spans::Spans::of(hir)
                 .parens_before(hir[parent].pos as usize, hir[elem.ty].pos as usize)
                 .next()
@@ -269,10 +268,10 @@ impl Checker<'_, '_> {
                 ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
             );
         // FOR SPEED: without an annotation the variable's type is the widened type of the initializer, except in a
-        // `for`-`of`, where it's the element type.
+        // `for`-`of`, where it's the element type, and in a `for`-`in`.
         if decl.ty.is_none()
             && !is_quick_type_of_signature
-            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } if left == stmt))
+            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } | StmtKind::ForIn { left, .. } if left == stmt))
         {
             return;
         }
@@ -748,8 +747,7 @@ impl Checker<'_, '_> {
         else {
             return;
         };
-        // `Some(false)`: created from a pattern whose names are all known.
-        if self.pattern_of_type(context) != Some(false) {
+        if self.pattern_of_type(context) != Some(PatternNames::AllKnown) {
             return;
         }
         let Some(members) = self.members(context) else {
@@ -905,11 +903,10 @@ impl Checker<'_, '_> {
             let (type_arguments, mapper) = effective.get_or_insert_with(|| {
                 // `getEffectiveTypeArguments`
                 let actual = self.types_from_nodes(file, nodes);
+                let missing = MissingTypeArgument::in_file(hir);
                 let filled = match sig {
-                    Some(sig) => {
-                        self.fill_sig_type_args_as(sig, type_parameters, &actual, hir.is_js)
-                    }
-                    None => self.fill_type_args_as(type_parameters, &actual, hir.is_js),
+                    Some(sig) => self.fill_sig_type_args_as(sig, type_parameters, &actual, missing),
+                    None => self.fill_type_args_as(type_parameters, &actual, missing),
                 };
                 let mapper = self.mapper_from(type_parameters, &filled);
                 (filled, mapper)
@@ -1160,12 +1157,12 @@ impl Checker<'_, '_> {
     /// `getTypeFromTypeNode` of a tuple element: `getTypeFromOptionalTypeNode`, `getTypeFromRestTypeNode`,
     /// `getTypeFromNamedTupleTypeNode`.
     pub(super) fn type_from_tuple_element(&mut self, file: FileId, elem: TupleElem) -> TypeId {
-        if elem.has_dots {
+        if elem.has_dots() {
             let element = super::errors_type_nodes::rest_element_type_node(self.hir(file), &elem);
             return self.type_from_node(file, element.unwrap_or(elem.ty));
         }
         let ty = self.type_from_node(file, elem.ty);
-        if elem.optional {
+        if elem.is_optional() {
             self.optional_property(ty)
         } else {
             ty
@@ -1889,6 +1886,8 @@ impl Checker<'_, '_> {
         }
         // In `CompareTypes` order, because ties go to whichever comes first, or last.
         let parts = self.parts(target);
+        let as_met = self.members_as_met(parts);
+        let parts = as_met.as_deref().unwrap_or(parts);
         // `findMatchingTypeReferenceOrTypeAliasReference`
         if let TypeData::Ref { target: declared, .. } = *self.data(source)
             && let Some(&same) = parts.iter().find(|&&t| matches!(*self.data(t), TypeData::Ref { target: other, .. } if other == declared))

@@ -2410,7 +2410,7 @@ impl PackageManifest {
                 let sliced_version = SlicedString::init(version_name, version_name);
                 let parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     // Not an error: an error fails the install. npm skips such a key in silence.
                     if PackageManager::verbose_install() {
                         log.add_warning_fmt(
@@ -2687,7 +2687,7 @@ impl PackageManifest {
                 let mut sliced_version = SlicedString::init(version_name, version_name);
                 let mut parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     continue;
                 }
                 // We only need to copy the version tags if it contains pre and/or build
@@ -2695,7 +2695,7 @@ impl PackageManifest {
                     let version_string = string_builder.append::<SemverString>(version_name);
                     sliced_version = version_string.sliced(string_builder.allocated_slice());
                     parsed_version = Semver::Version::parse(sliced_version);
-                    debug_assert!(parsed_version.valid);
+                    debug_assert!(parsed_version.is_valid());
                     debug_assert!(
                         parsed_version.version.tag.has_build()
                             || parsed_version.version.tag.has_pre()

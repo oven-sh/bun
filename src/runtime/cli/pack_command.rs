@@ -53,19 +53,16 @@ pub(crate) struct Stats {
 impl<'a> Context<'a> {
     pub(crate) fn print_summary(
         stats: Stats,
-        maybe_shasum: Option<&[u8; sha::SHA1::DIGEST]>,
-        maybe_integrity: Option<&[u8; sha::SHA512::DIGEST]>,
+        digests: Option<(&[u8; sha::SHA1::DIGEST], &[u8; sha::SHA512::DIGEST])>,
         log_level: LogLevel,
     ) {
         if log_level != LogLevel::Silent && log_level != LogLevel::Quiet {
             bun_core::prettyln!("\n<r><b><blue>Total files<r>: {}", stats.total_files);
-            if let Some(shasum) = maybe_shasum {
+            if let Some((shasum, integrity)) = digests {
                 bun_core::prettyln!(
                     "<b><blue>Shasum<r>: {}",
                     bun_fmt::bytes_to_hex_lower_string(shasum),
                 );
-            }
-            if let Some(integrity) = maybe_integrity {
                 bun_core::prettyln!(
                     "<b><blue>Integrity<r>: {}",
                     bun_fmt::integrity::<true>(*integrity),
@@ -352,7 +349,9 @@ fn iterate_included_project_tree(
 
         let mut dir_iter = DirIterator::iterate(Fd::from_std_dir(dir));
         while let Some(entry) = next_dir_entry(&mut dir_iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
@@ -366,7 +365,7 @@ fn iterate_included_project_tree(
                     continue;
                 }
 
-                if entry.kind == bun_sys::FileKind::File
+                if entry.kind() == bun_sys::FileKind::File
                     && is_unconditionally_included_file(entry_name)
                 {
                     inclusion = Inclusion::Always;
@@ -374,14 +373,14 @@ fn iterate_included_project_tree(
             }
 
             if let Some((pattern, kind)) = is_unconditionally_excluded(entry_name, dir_depth) {
-                print_ignored(log_level, kind, pattern, &entry_subpath, entry.kind);
+                print_ignored(log_level, kind, pattern, &entry_subpath, entry.kind());
                 continue;
             }
 
             if inclusion == Inclusion::Excluded {
                 for include in includes {
                     if include.flags.contains(PatternFlags::DIRS_ONLY)
-                        && entry.kind != bun_sys::FileKind::Directory
+                        && entry.kind() != bun_sys::FileKind::Directory
                     {
                         continue;
                     }
@@ -398,7 +397,7 @@ fn iterate_included_project_tree(
             if inclusion == Inclusion::ByPattern && !excludes.is_empty() {
                 for exclude in excludes {
                     if exclude.flags.contains(PatternFlags::DIRS_ONLY)
-                        && entry.kind != bun_sys::FileKind::Directory
+                        && entry.kind() != bun_sys::FileKind::Directory
                     {
                         continue;
                     }
@@ -410,7 +409,7 @@ fn iterate_included_project_tree(
                 }
             }
 
-            if entry.kind == bun_sys::FileKind::File {
+            if entry.kind() == bun_sys::FileKind::File {
                 if inclusion != Inclusion::Excluded
                     && !is_listed_bin(bins, BinType::File, &entry_subpath)
                 {
@@ -533,9 +532,9 @@ pub(crate) fn next_dir_entry<'a>(
         Err(err) => fail_read_dir(err, dir_subpath),
     };
     #[cfg(not(windows))]
-    if entry.kind == bun_sys::FileKind::Unknown {
+    if entry.kind() == bun_sys::FileKind::Unknown {
         match bun_sys::lstatat(dir, entry.name.as_zstr()) {
-            Ok(stat) => entry.kind = bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode),
+            Ok(stat) => entry.set_kind(bun_sys::kind_from_mode(stat.st_mode as bun_sys::Mode)),
             // Removed since it was listed. No walk packs an `Unknown`.
             Err(err) if err.get_errno() == bun_sys::E::ENOENT => {}
             Err(err) => fail_read_dir(err, dir_subpath),
@@ -829,7 +828,9 @@ fn add_bundled_dep(
     while let Some(DirInfo(dir, dir_subpath, dir_depth)) = dirs.pop() {
         let mut iter = DirIterator::iterate(Fd::from_std_dir(&dir));
         while let Some(entry) = next_dir_entry(&mut iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
@@ -843,11 +844,11 @@ fn add_bundled_dep(
             if let Exclusion::Excluded(pattern, kind) =
                 is_excluded(&entry, &entry_subpath_, dir_depth, &[], &None)
             {
-                print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind);
+                print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind());
                 continue;
             }
 
-            if entry.kind == bun_sys::FileKind::File {
+            if entry.kind() == bun_sys::FileKind::File {
                 let in_package = &entry_subpath_.as_bytes()[subpath.len() + 1..];
                 bundle.files.push(BundledFile {
                     source: entry_subpath(&real_path, in_package)?,
@@ -1058,7 +1059,9 @@ fn iterate_project_tree(
 
         let mut dir_iter = DirIterator::iterate(Fd::from_std_dir(dir));
         while let Some(entry) = next_dir_entry(&mut dir_iter, &dir_subpath) {
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
+            if entry.kind() != bun_sys::FileKind::File
+                && entry.kind() != bun_sys::FileKind::Directory
+            {
                 continue;
             }
 
@@ -1067,14 +1070,14 @@ fn iterate_project_tree(
 
             if dir_depth == 1 {
                 // The root package.json and the bundled dependencies are handled separately.
-                if (entry_name == b"package.json" && entry.kind == bun_sys::FileKind::File)
+                if (entry_name == b"package.json" && entry.kind() == bun_sys::FileKind::File)
                     || entry_name == b"node_modules"
                 {
                     continue;
                 }
             } else if files_excludes.is_some()
                 && dir_depth == root_depth
-                && entry.kind == bun_sys::FileKind::Directory
+                && entry.kind() == bun_sys::FileKind::Directory
                 && entry_name == b"node_modules"
             {
                 continue;
@@ -1085,12 +1088,12 @@ fn iterate_project_tree(
                     Exclusion::Included => None,
                     Exclusion::WalkOnly(pattern, kind) => Some((pattern.into(), kind)),
                     Exclusion::Excluded(pattern, kind) => {
-                        print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind);
+                        print_ignored(log_level, kind, pattern, &entry_subpath_, entry.kind());
                         continue;
                     }
                 };
 
-            if entry.kind == bun_sys::FileKind::File {
+            if entry.kind() == bun_sys::FileKind::File {
                 if !is_listed_bin(bins, BinType::File, &entry_subpath_) {
                     pack_queue.add(PackQueueItem {
                         path: entry_subpath_,
@@ -1377,7 +1380,7 @@ fn is_excluded<'a>(
         }
         for pattern in ignore.list.iter() {
             if pattern.flags.contains(PatternFlags::DIRS_ONLY)
-                && entry.kind != bun_sys::FileKind::Directory
+                && entry.kind() != bun_sys::FileKind::Directory
             {
                 continue;
             }
@@ -1392,7 +1395,7 @@ fn is_excluded<'a>(
                 if !result.matches() {
                     ignored = false;
                 } else if ignored
-                    && entry.kind == bun_sys::FileKind::Directory
+                    && entry.kind() == bun_sys::FileKind::Directory
                     && negation_reaches_below(pattern, rel)
                 {
                     walk_only = true;
@@ -1816,7 +1819,7 @@ pub(crate) fn pack(
             }
         }
 
-        Context::print_summary(ctx.stats, None, None, log_level);
+        Context::print_summary(ctx.stats, None, log_level);
 
         if let Some(postpack_script_str) = &postpack_script {
             run_lifecycle_script(
@@ -2028,7 +2031,7 @@ pub(crate) fn pack(
         }
     }
 
-    Context::print_summary(ctx.stats, Some(&shasum), Some(&integrity), log_level);
+    Context::print_summary(ctx.stats, Some((&shasum, &integrity)), log_level);
 
     if for_publish {
         Output::flush();

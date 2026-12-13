@@ -653,7 +653,7 @@ impl<'a, 'v, 'p, 's> Walk<'a, 'v, 'p, 's> {
     }
 
     fn is_library(&self, (file, _): (FileId, FnId)) -> bool {
-        self.c.files().module(file).is_lib
+        self.c.files().module(file).is_lib()
     }
 
     /// The methods of the standard library that call the function they're given before they return.

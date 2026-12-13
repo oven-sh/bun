@@ -2132,14 +2132,6 @@ mod marks {
 
     impl Marks {
         #[inline]
-        pub(super) fn new(tainted: bool, drops_reported: bool) -> Self {
-            Self {
-                tainted,
-                drops_reported,
-            }
-        }
-
-        #[inline]
         pub(super) fn both() -> Self {
             Self {
                 tainted: true,
@@ -2465,7 +2457,7 @@ impl QueryFrame {
         QueryFrame {
             serial,
             entry_depth: 0,
-            marks: Marks::new(false, false),
+            marks: Marks::default(),
             circular: false,
             reported_from: 0,
             class: 0,
@@ -4346,23 +4338,23 @@ impl<'p, 's> Checker<'p, 's> {
     #[inline]
     fn push_frame(&mut self, class: u32, next_of_class: u32) {
         // A query made under a context that a non-cacheable query has pushed is non-cacheable too.
-        let tainted = !self.inference_contexts.is_empty()
-            && self.is_innermost_tainted()
-            && !self.is_declared_outside_of_inference();
         // Diagnostics reported under a loop in progress are kept (`taint_from`).
-        let drops_reported =
-            tainted && (self.frames.last()).is_some_and(|frame| frame.marks.drops_reported());
-        let incomplete_flow = tainted
-            && self
-                .frames
-                .last()
-                .is_some_and(|frame| frame.incomplete_flow);
+        let (marks, incomplete_flow) = match self.frames.last() {
+            Some(innermost)
+                if !self.inference_contexts.is_empty()
+                    && innermost.marks.tainted()
+                    && !self.is_declared_outside_of_inference() =>
+            {
+                (innermost.marks, innermost.incomplete_flow)
+            }
+            _ => (Marks::default(), false),
+        };
         self.frames.push(QueryFrame {
             class,
             next_of_class,
             serial: self.work,
             entry_depth: self.instantiation_depth,
-            marks: Marks::new(tainted, drops_reported),
+            marks,
             circular: false,
             reported_from: self.reported.len() as u32,
             has_result: false,
@@ -5518,7 +5510,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let component_of = |file: FileId| files.components.of_file.get(file.idx());
         let is_near = |file: FileId| {
-            component_of(file) == component_of(visited) && files.module(file).is_closed
+            component_of(file) == component_of(visited) && files.module(file).is_closed()
         };
         let mut mentioned = Mentioned {
             is_near: &is_near,

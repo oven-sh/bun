@@ -6,7 +6,11 @@
 
 use crate::atom::Atom;
 use crate::check::services::SignatureKind;
-pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
+pub use crate::node::{
+    IncludeArrowFunctions, IncludeClassComputedPropertyName, Kind, Node, NodeBases, NodeData, Part,
+    RangeSet, ToNode,
+};
+use crate::resolve::ScriptKind;
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
@@ -894,7 +898,6 @@ impl<'s, T: Id> Narrow<'s, T> {
 
 /// `FileIn::lazy` of a loaded file.
 pub struct Lazy<'s> {
-    pub(crate) session: &'s Session,
     /// `File::arena`
     pub(crate) arena: &'s Arena,
     pub(crate) cells: LazyCellsRef<'s>,
@@ -2678,6 +2681,16 @@ pub enum TupleMemberType {
     Optional,
 }
 
+/// The `...` that a tuple element starts with, and its `?`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TupleElemForm {
+    Required,
+    Optional,
+    Rest,
+    /// `...name?: T`, which isn't a rest element (`getTupleElementFlags`).
+    OptionalAfterDots,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct TupleElem {
     pub ty: TypeNodeId,
@@ -2687,14 +2700,34 @@ pub struct TupleElem {
     pub written: TypeNodeId,
     pub member_type: TupleMemberType,
     pub name: Atom,
-    pub optional: bool,
-    pub rest: bool,
-    /// It starts with `...`. `...name?: T` does but isn't `rest` (`getTupleElementFlags`).
-    pub has_dots: bool,
+    pub form: TupleElemForm,
     /// Position of its first token: the `...`, the name, or the type.
     pub start: u32,
     /// `node.End()`
     pub end: u32,
+}
+
+impl TupleElem {
+    #[inline]
+    pub fn is_rest(&self) -> bool {
+        self.form == TupleElemForm::Rest
+    }
+
+    #[inline]
+    pub fn is_optional(&self) -> bool {
+        matches!(
+            self.form,
+            TupleElemForm::Optional | TupleElemForm::OptionalAfterDots
+        )
+    }
+
+    #[inline]
+    pub fn has_dots(&self) -> bool {
+        matches!(
+            self.form,
+            TupleElemForm::Rest | TupleElemForm::OptionalAfterDots
+        )
+    }
 }
 
 /// `Attributes` of an `ImportTypeNode`, by their `Token`.
@@ -2833,14 +2866,28 @@ pub enum ReferenceKind {
     Lib,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FileKind {
-    #[default]
-    Ts,
-    Tsx,
+    /// What the text is parsed as: `.js`, `.mjs` and `.cjs` are `Jsx` too.
+    Code(ScriptKind),
     /// `.d.ts`, `.d.mts`, `.d.cts`, `.d.*.ts`
     Declaration,
     Json,
+}
+
+impl Default for FileKind {
+    fn default() -> Self {
+        FileKind::Code(ScriptKind::Ts)
+    }
+}
+
+impl FileKind {
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
+    /// afterwards.
+    #[inline(always)]
+    pub fn is_js(self) -> bool {
+        matches!(self, FileKind::Code(ScriptKind::Js | ScriptKind::Jsx))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3176,9 +3223,6 @@ pub struct FileIn<S: Storage> {
     pub fns: S::Nodes<Func>,
     pub members: S::Nodes<Member>,
     pub kind: FileKind,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
-    /// afterwards.
-    pub is_js: bool,
     /// The file is parsed as Flow (`Dialect::flow`). Flow syntax that TypeScript lacks is represented with TypeScript's
     /// nodes. `bun_sema_parser`'s `flow.rs` explains how. Only a formatter gets such a file.
     pub is_flow: bool,
@@ -3621,6 +3665,11 @@ impl<S: Storage> FileIn<S> {
             .find(|modifier| modifier.kind == ModifierKind::Keyword(flag))
             .map(|modifier| modifier.pos)
     }
+    /// [`FileKind::is_js`]
+    #[inline(always)]
+    pub fn is_js(&self) -> bool {
+        self.kind.is_js()
+    }
     /// True if the file has a `Parse` or a `Grammar` diagnostic.
     pub fn has_parse_or_grammar_diagnostics(&self) -> bool {
         use DiagnosticKind::{Grammar, Parse};
@@ -3630,7 +3679,7 @@ impl<S: Storage> FileIn<S> {
     /// or one from `getAdditionalJSSyntacticDiagnostics`, which are about decorators.
     pub fn may_have_javascript_diagnostics(&self) -> bool {
         let mut diagnostics = self.diagnostics.iter();
-        self.is_js
+        self.is_js()
             && (!self.decorators.is_empty() || diagnostics.any(|d| d.kind == DiagnosticKind::Js))
     }
     /// True if a diagnostic with `code` starts at `start`.
@@ -4105,12 +4154,11 @@ macro_rules! long_lists {
 /// list that's empty in most files (`$few`), a list whose elements own memory (`$owning`), and the text
 /// (`$source_text`).
 macro_rules! file_in_arena {
-    ($this:ident, $arena:ident, $session:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
+    ($this:ident, $arena:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         file_in_storage!(
             File,
             $this,
             Lazy {
-                session: $session,
                 arena: $arena,
                 cells: $cells,
                 block: ListBlock::default(),
@@ -4128,7 +4176,6 @@ macro_rules! file_in_storage {
     ($file:ident, $this:ident, $lazy:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         $file {
             kind: $this.kind,
-            is_js: $this.is_js,
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
@@ -4287,7 +4334,6 @@ impl FileBuilder {
             fns,
             members,
             kind,
-            is_js,
             is_flow,
             check_directive,
             is_forced_module,
@@ -4401,7 +4447,6 @@ impl FileBuilder {
         fns.clear();
         members.clear();
         *kind = Default::default();
-        *is_js = Default::default();
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();
@@ -4523,15 +4568,10 @@ impl FileBuilder {
 
     pub fn move_to_arena<'s>(&mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
         let cells = LazyCellsRef::Unique(session.keep(LazyCells::default()));
-        self.move_to_arena_with(arena, session, cells)
+        self.move_to_arena_with(arena, cells)
     }
 
-    fn move_to_arena_with<'s>(
-        &mut self,
-        arena: &'s Arena,
-        session: &'s Session,
-        cells: LazyCellsRef<'s>,
-    ) -> File<'s> {
+    fn move_to_arena_with<'s>(&mut self, arena: &'s Arena, cells: LazyCellsRef<'s>) -> File<'s> {
         // Most callers drop the comments at once, so they get a block of their own.
         let mut comments = std::mem::take(&mut self.comments);
         let mut room = 0;
@@ -4547,16 +4587,7 @@ impl FileBuilder {
             };
         }
         moved_lists!(arena);
-        let mut file = file_in_arena!(
-            self,
-            arena,
-            session,
-            cells,
-            copied,
-            few,
-            owning,
-            source_text
-        );
+        let mut file = file_in_arena!(self, arena, cells, copied, few, owning, source_text);
         file.lazy.block = block;
         file.comments = Fixed::copied_in(arena, &comments);
         comments.clear();
@@ -4565,8 +4596,8 @@ impl FileBuilder {
     }
 
     /// Returns a file that's valid as long as `self` isn't touched. The long lists stay where they are. Everything else
-    /// in the `File` is in `arena`, which belongs to `session`.
-    pub fn lend<'s>(&'s mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// in the `File` is in `arena`.
+    pub fn lend<'s>(&'s mut self, arena: &'s Arena) -> File<'s> {
         self.lazy = LazyCells::default();
         macro_rules! lent {
             ($list:expr) => {
@@ -4577,7 +4608,6 @@ impl FileBuilder {
         file_in_arena!(
             self,
             arena,
-            session,
             LazyCellsRef::Shared(&self.lazy),
             lent,
             few,
@@ -4628,9 +4658,8 @@ impl File<'_> {
     }
 
     /// Returns the same file for a program that shares it with others. The lists of nodes stay where they are, and
-    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`, which belongs to
-    /// `session`.
-    pub fn share<'s>(&'s self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`.
+    pub fn share<'s>(&'s self, arena: &'s Arena) -> File<'s> {
         macro_rules! shared {
             ($list:expr) => {
                 Fixed::shared(&$list[..])
@@ -4654,7 +4683,6 @@ impl File<'_> {
         file_in_arena!(
             self,
             arena,
-            session,
             LazyCellsRef::Shared(&self.lazy.cells),
             shared,
             few,
@@ -4667,9 +4695,9 @@ impl File<'_> {
 impl<'s> File<'s> {
     /// Returns a file without nodes. It allocates nothing, so any thread can create one for another thread's arena
     /// (`Files::free_tree`). Only the thread that owns an arena can allocate in it.
-    pub fn empty_in(arena: &'s Arena, session: &'s Session) -> File<'s> {
+    pub fn empty_in(arena: &'s Arena) -> File<'s> {
         let mut no_nodes = FileBuilder::default();
-        no_nodes.move_to_arena_with(arena, session, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
+        no_nodes.move_to_arena_with(arena, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
     }
 
     /// The arena that holds the lists.

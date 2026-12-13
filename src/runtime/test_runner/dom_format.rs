@@ -10,6 +10,7 @@ use bun_jsc::{
 };
 
 use super::pretty_format;
+use super::snapshot::Format;
 
 /// Mirrors jest-matcher-utils' `stringify`.
 #[optimize(size)]
@@ -31,8 +32,7 @@ pub(crate) fn print_in_message(
             host: &mut *formatter,
             out: Vec::new(),
             layout: Layout::Min,
-            keeps_carriage_returns: true,
-            shadow_roots: false,
+            format: Format::Jest,
             max_depth,
             max_width,
             // A UTF-16 code unit is at most 3 bytes of UTF-8.
@@ -79,8 +79,7 @@ pub(crate) fn print_in_snapshot(
         global: formatter.global_this,
         out: Vec::new(),
         layout: if formatter.is_inline { Layout::Inline } else { Layout::Indented },
-        keeps_carriage_returns: format.is_pretty_format(),
-        shadow_roots: format == super::snapshot::Format::Vitest,
+        format,
         max_depth: formatter.max_depth,
         max_width: formatter.max_width,
         give_up_at: usize::MAX,
@@ -322,9 +321,7 @@ struct Printer<'a> {
     host: &'a mut dyn Host,
     out: Vec<u8>,
     layout: Layout,
-    /// False only for Bun's own snapshot format. `print_snapshot` normalizes Jest and Vitest snapshots as a whole.
-    keeps_carriage_returns: bool,
-    shadow_roots: bool,
+    format: Format,
     max_depth: u32,
     max_width: u32,
     /// Stop printing once `out` has this many bytes: the caller will discard it and retry.
@@ -332,6 +329,11 @@ struct Printer<'a> {
 }
 
 impl Printer<'_> {
+    /// `print_snapshot` normalizes Jest and Vitest snapshots as a whole.
+    fn keeps_carriage_returns(&self) -> bool {
+        self.format.is_pretty_format()
+    }
+
     #[optimize(size)]
     fn print_dom(&mut self, value: JSValue, indent: u32, depth: u32) -> JsResult<bool> {
         if indent > pretty_format::MAX_INDENT || !StackCheck::init().is_safe_to_recurse() {
@@ -452,7 +454,7 @@ impl Printer<'_> {
 
         let end_of_open_tag = self.out.len();
         self.out.push(b'>');
-        if self.shadow_roots && has_attributes {
+        if self.format == Format::Vitest && has_attributes {
             self.print_shadow_root(node, indent + 1, depth)?;
         }
         let mut children = node
@@ -683,7 +685,7 @@ impl Printer<'_> {
     }
 
     fn write_text(&mut self, text: &String) {
-        self.write_replacing(text, if self.keeps_carriage_returns { b"<>" } else { b"<>\r" });
+        self.write_replacing(text, if self.keeps_carriage_returns() { b"<>" } else { b"<>\r" });
     }
 
     /// pretty-format's `escapeString` is on in a message (`min`) and off in a snapshot.
@@ -698,7 +700,7 @@ impl Printer<'_> {
         self.out.push(b'"');
         let special: &[u8] = match self.layout {
             Layout::Min | Layout::Inline => b"\"\\",
-            Layout::Indented if self.keeps_carriage_returns => b"",
+            Layout::Indented if self.keeps_carriage_returns() => b"",
             Layout::Indented => b"\r",
         };
         self.write_replacing(text, special);

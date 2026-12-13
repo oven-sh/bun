@@ -131,19 +131,23 @@ enum Table {
     Globals,
 }
 
-/// `printer.SymbolAccessibility`
-#[derive(PartialEq, Eq)]
-enum Accessibility {
+/// `printer.SymbolAccessibilityResult`
+pub(super) enum Access {
     /// With `AliasesToMakeVisible`.
     Accessible(Vec<(FileId, StmtId)>),
-    NotAccessible,
-    CannotBeNamed,
+    Denied(DeniedAccess),
     NotResolved,
 }
 
-/// `printer.SymbolAccessibilityResult`
-pub(super) struct Access {
-    accessibility: Accessibility,
+/// The values of `printer.SymbolAccessibility` that are reported.
+#[derive(PartialEq, Eq)]
+enum Denial {
+    NotAccessible,
+    CannotBeNamed,
+}
+
+pub(super) struct DeniedAccess {
+    denial: Denial,
     symbol_name: Vec<u8>,
     module_name: Vec<u8>,
     /// The span of `ErrorNode`.
@@ -151,17 +155,8 @@ pub(super) struct Access {
 }
 
 impl Access {
-    fn accessible(aliases: Vec<(FileId, StmtId)>) -> Access {
-        Access {
-            accessibility: Accessibility::Accessible(aliases),
-            symbol_name: Vec::new(),
-            module_name: Vec::new(),
-            error_node: None,
-        }
-    }
-
     pub(super) fn is_accessible(&self) -> bool {
-        matches!(self.accessibility, Accessibility::Accessible(_))
+        matches!(self, Access::Accessible(_))
     }
 }
 
@@ -1134,7 +1129,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((first, _)) = self.first_identifier(file, name) else {
             return false;
         };
-        self.is_entity_name_visible(first, None, Meaning::ValueOfName, at, false)
+        self.is_entity_name_visible(first, None, Meaning::ValueOfName, at)
             .is_accessible()
     }
 
@@ -1551,7 +1546,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let is_element = root != pat;
                     // `const { a } = require("m")` in JavaScript
                     let is_import_like = flags.contains(SymFlags::ALIAS)
-                        && hir.is_js
+                        && hir.is_js()
                         && matches!(bound.pat_parent[pat.idx()], PatParent::Prop(outer, _) | PatParent::Elem(outer, _)
                             if outer == root)
                         && !hir[d].flags.contains(Flags::EXPORT);
@@ -1596,15 +1591,14 @@ impl<'p, 's> Checker<'p, 's> {
         Some(aliases)
     }
 
-    /// `isEntityNameVisible` for a name that starts with the identifier `first`. `start` is its position in the file of
-    /// `at`, for `ErrorNode`.
+    /// `isEntityNameVisible` for a name that starts with the identifier `first`. `emitted_from` is its position in the
+    /// file of `at`, for `ErrorNode`, if the name is emitted (`shouldComputeAliasToMakeVisible`).
     pub(super) fn is_entity_name_visible(
         &mut self,
         first: Atom,
-        start: Option<u32>,
+        emitted_from: Option<u32>,
         meaning: Meaning,
         at: Enclosing,
-        should_compute_alias_to_make_visible: bool,
     ) -> Access {
         // With `SymbolFlagsExportValue`, an exported declaration is found as its local symbol. That has only the
         // declarations of this file, also if the export merges with an alias.
@@ -1615,24 +1609,20 @@ impl<'p, 's> Checker<'p, 's> {
         let found = self
             .resolve(at.file, at.scope, first, flags, false)
             .unwrap_or(None);
-        let mut result = Access {
-            accessibility: Accessibility::NotResolved,
-            symbol_name: self.atom_text(first),
-            module_name: Vec::new(),
-            error_node: start.map(|start| (start, self.end_of_name_at(at.file, start))),
-        };
         let Some(symbol) = found else {
-            return result;
+            return Access::NotResolved;
         };
         if meaning == Meaning::Type && self.flags_of(symbol).contains(SymFlags::TYPE_PARAMETER) {
-            return Access::accessible(Vec::new());
+            return Access::Accessible(Vec::new());
         }
-        match self.has_visible_declarations(symbol, should_compute_alias_to_make_visible) {
-            Some(aliases) => Access::accessible(aliases),
-            None => {
-                result.accessibility = Accessibility::NotAccessible;
-                result
-            }
+        match self.has_visible_declarations(symbol, emitted_from.is_some()) {
+            Some(aliases) => Access::Accessible(aliases),
+            None => Access::Denied(DeniedAccess {
+                denial: Denial::NotAccessible,
+                symbol_name: self.atom_text(first),
+                module_name: Vec::new(),
+                error_node: emitted_from.map(|start| (start, self.end_of_name_at(at.file, start))),
+            }),
         }
     }
 
@@ -2712,7 +2702,7 @@ impl<'p, 's> Checker<'p, 's> {
             if let Some(&first) = chain.first() {
                 had_accessible_chain = Some(symbol);
                 if let Some(aliases) = self.has_visible_declarations(first, paints) {
-                    return Some(Access::accessible(aliases));
+                    return Some(Access::Accessible(aliases));
                 }
             }
             // A module symbol, under any meaning, can be emitted as an `import` type.
@@ -2721,7 +2711,7 @@ impl<'p, 's> Checker<'p, 's> {
                     early_module_bail = true;
                     continue;
                 }
-                return Some(Access::accessible(Vec::new()));
+                return Some(Access::Accessible(Vec::new()));
             }
             let containers = self.containers_of_symbol(symbol, at, meaning);
             let next = if initial == symbol {
@@ -2735,7 +2725,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
         }
         if early_module_bail {
-            return Some(Access::accessible(Vec::new()));
+            return Some(Access::Accessible(Vec::new()));
         }
         let had = had_accessible_chain?;
         let module_name = if had != initial {
@@ -2743,12 +2733,12 @@ impl<'p, 's> Checker<'p, 's> {
         } else {
             Vec::new()
         };
-        Some(Access {
-            accessibility: Accessibility::NotAccessible,
+        Some(Access::Denied(DeniedAccess {
+            denial: Denial::NotAccessible,
             symbol_name: self.symbol_to_string_ex(initial, at, meaning),
             module_name,
             error_node: None,
-        })
+        }))
     }
 
     /// `IsSymbolAccessible`
@@ -2766,14 +2756,14 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(result) = self.is_any_symbol_accessible(&[symbol], at, symbol, meaning, how) {
             return result;
         }
-        self.inaccessible(symbol, at, meaning)
+        Access::Denied(self.inaccessible(symbol, at, meaning))
     }
 
     /// The end of `isSymbolAccessibleWorker`: `symbol` isn't exported from its module, or is in another module and has
     /// no alias.
-    fn inaccessible(&mut self, symbol: Sym, at: Enclosing, meaning: Meaning) -> Access {
-        let mut result = Access {
-            accessibility: Accessibility::NotAccessible,
+    fn inaccessible(&mut self, symbol: Sym, at: Enclosing, meaning: Meaning) -> DeniedAccess {
+        let mut result = DeniedAccess {
+            denial: Denial::NotAccessible,
             symbol_name: self.symbol_to_string_ex(symbol, at, meaning),
             module_name: Vec::new(),
             error_node: None,
@@ -2781,11 +2771,11 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(module) = self.external_module_container_of_symbol(symbol)
             && Some(module) != self.external_module_container(at.file, at.scope)
         {
-            result.accessibility = Accessibility::CannotBeNamed;
+            result.denial = Denial::CannotBeNamed;
             result.module_name = self.symbol_text(module);
             // `ErrorNode`
             let enclosing_declaration = self.node_of_enclosing_declaration(at);
-            if enclosing_declaration.is_some() && self.hir(at.file).is_js {
+            if enclosing_declaration.is_some() && self.hir(at.file).is_js() {
                 let range = self.get_error_range_for_node(at.file, enclosing_declaration);
                 result.error_node = Some(range);
             }
@@ -2818,7 +2808,7 @@ impl SymbolTrackerImpl {
     fn accessibility_diagnostic(
         &self,
         c: &Checker<'_, '_>,
-        access: &Access,
+        access: &DeniedAccess,
     ) -> Option<(u32, Node, Node)> {
         let hir = c.hir(self.current_source_file);
         let has_module = !access.module_name.is_empty();
@@ -2826,7 +2816,7 @@ impl SymbolTrackerImpl {
         let by_module = |[not_nameable, private_module, private_name]: [u32; 3]| {
             if !has_module {
                 private_name
-            } else if access.accessibility == Accessibility::CannotBeNamed {
+            } else if access.denial == Denial::CannotBeNamed {
                 not_nameable
             } else {
                 private_module
@@ -2978,8 +2968,8 @@ impl SymbolTrackerImpl {
 
     /// `handleSymbolAccessibilityError`. Returns true if an error is reported.
     fn handle_symbol_accessibility_error(&mut self, c: &Checker<'_, '_>, access: Access) -> bool {
-        match access.accessibility {
-            Accessibility::Accessible(aliases) => {
+        let access = match access {
+            Access::Accessible(aliases) => {
                 for (file, statement) in aliases {
                     if file == self.current_source_file
                         && !self.late_marked_statements.contains(&statement)
@@ -2990,9 +2980,9 @@ impl SymbolTrackerImpl {
                 return false;
             }
             // The checker reports unresolved names itself.
-            Accessibility::NotResolved => return false,
-            Accessibility::NotAccessible | Accessibility::CannotBeNamed => {}
-        }
+            Access::NotResolved => return false,
+            Access::Denied(denied) => denied,
+        };
         let Some((code, type_name, error_node)) = self.accessibility_diagnostic(c, &access) else {
             return false;
         };
@@ -3150,7 +3140,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         statements.extend(combined);
         let (file, files) = (self.file(), self.c.files());
         let module = files.module(file);
-        if hir.is_js
+        if hir.is_js()
             && (module.is_module() || module.is_commonjs())
             && let Some(equals) = files.export(files.file_symbol(file), known::export_equals)
             && files.decls_of(equals).len() > 1
@@ -5184,7 +5174,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let name = self.text_of(ReusedNode::EntityName(class.extends));
                 let arguments = self.type_arguments_text(class.extends_args);
                 heritage = [b" extends ", &name[..], &arguments[..]].concat();
-            } else if matches!(hir[class.extends].kind, ExprKind::Null) {
+            } else if matches!(hir[class.extends].kind, ExprKind::Null)
+                && !is_parenthesized(hir, class.extends)
+            {
                 heritage = b" extends null".to_vec();
             } else if hir.kind(hir.node(c)) == Kind::ClassDeclaration {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ExtendsClause(base);
@@ -5349,7 +5341,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 Some(_) => self.unique_name(self.name(own_name)),
                 None => self.name(own_name).to_vec(),
             }
-        } else if is_export_equals && hir.is_js {
+        } else if is_export_equals && hir.is_js() {
             self.unique_name(b"_exports")
         } else {
             self.unique_name(b"_default")
@@ -5839,7 +5831,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let at = self.enclosing;
         let access = self
             .c
-            .is_entity_name_visible(first, Some(start), meaning, at, true);
+            .is_entity_name_visible(first, Some(start), meaning, at);
         self.tracker
             .handle_symbol_accessibility_error(self.c, access);
     }
@@ -6054,7 +6046,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             && !matches!(hir.data(node), NodeData::Param(p)
                 if self.c.requires_adding_implicit_undefined(file, p, Some(self.enclosing)))
         {
-            if !hir.is_js {
+            if !hir.is_js() {
                 self.visit_type(annotation, false);
                 return Ensured::Type(self.text_of(ReusedNode::Type(annotation)));
             }
@@ -6081,7 +6073,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 _ => None,
             },
-            NodeData::Expr(e) if hir.is_js && !self.c.bound(file).is_expando_declaration(e) => {
+            NodeData::Expr(e) if hir.is_js() && !self.c.bound(file).is_expando_declaration(e) => {
                 let ty = self.type_of_commonjs_declaration(e);
                 ty.map(|ty| self.c.widen_literal(ty))
             }

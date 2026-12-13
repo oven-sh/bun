@@ -13,7 +13,9 @@ use super::client::{Client, ConnectedOptions, Deflate, Frame, Role};
 use super::options::Options;
 use super::payload::{Accept, Payload};
 use super::request::without_credentials;
-use super::{Connection, Flags, Handlers, Object, Route, State, WebSocket, WebSocketRef, js};
+use super::{
+    Connection, CreatedBy, Flags, Handlers, Object, Route, State, WebSocket, WebSocketRef, js,
+};
 use crate::generated_bindgen::web_socket::{
     DeflateParams, WsAddressFamily, WsClientOptions, WsRemoteAddress, WsStreamOptions,
 };
@@ -69,8 +71,8 @@ pub(crate) fn create_web_socket<'a>(
         Role::Client,
     );
     options.extensions = ws.extensions;
-    let handlers = Handlers { owner, table };
-    WebSocket::open(cx, &context, None, url, options, None, Some(handlers))
+    let created_by = CreatedBy::Ws(Handlers { owner, table });
+    WebSocket::open(cx, &context, created_by, url, options, None)
 }
 
 pub(crate) fn create_web_socket_over_stream<'a>(
@@ -80,9 +82,9 @@ pub(crate) fn create_web_socket_over_stream<'a>(
     table: JsLocal<'a, JSObject>,
 ) -> Result<'a, Object<'a>> {
     let context = WeakDomContext::current(&cx.heap);
-    let handlers = Some(Handlers { owner, table });
+    let created_by = CreatedBy::Ws(Handlers { owner, table });
     if context.has_stopped_active_objects() {
-        return Ok(WebSocket::new_closed(&context).create_object(cx, None, handlers));
+        return Ok(WebSocket::new_closed(&context).create_object(cx, created_by));
     }
     let (href, shown) = match Parsed::from_string(&options.url) {
         Some(url) => (url.href(), without_credentials(&url)),
@@ -103,7 +105,7 @@ pub(crate) fn create_web_socket_over_stream<'a>(
     let socket = WebSocket::new(&context, state, Route::Stream, flags, connected, shown);
     let client = Client::init_over_stream(&socket, options.deflate.as_ref().map(Params::from));
     socket.connection.replace(Connection::Plain(client));
-    let this = socket.create_object(cx, None, handlers);
+    let this = socket.create_object(cx, created_by);
     js::set_url(this, &cx.heap, href);
     if let Some(protocol) = options.protocol {
         js::set_protocol(this, &cx.heap, protocol);

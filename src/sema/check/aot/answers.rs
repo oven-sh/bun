@@ -374,9 +374,25 @@ pub enum UnknownParent {
 pub enum ClassMemberSource {
     Member(MemberId),
     ParameterProperty(ParamId),
-    ThisStore(ExprId),
+    ThisStore {
+        store: ExprId,
+        /// The text defines something under the name on the prototype: it may be an accessor.
+        may_be_defined_above: bool,
+    },
     PrototypeStore(ExprId),
     StaticStore(ExprId),
+}
+
+impl ClassMemberSource {
+    pub fn may_be_defined_above(self) -> bool {
+        matches!(
+            self,
+            ClassMemberSource::ThisStore {
+                may_be_defined_above: true,
+                ..
+            }
+        )
+    }
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -388,8 +404,6 @@ pub struct ClassMember {
     pub side: ClassSide,
     pub is_optional: bool,
     pub is_made_at_birth: bool,
-    /// The text defines something under the name on the prototype: it may be an accessor.
-    pub may_be_defined_above: bool,
     pub form: MemberForm,
 }
 

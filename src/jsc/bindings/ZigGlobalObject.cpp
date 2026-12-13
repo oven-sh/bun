@@ -5187,7 +5187,9 @@ extern "C" JSC::EncodedJSValue Bun__formatAsString(JSC::JSGlobalObject* lexicalG
     MarkedArgumentBuffer arguments;
     arguments.append(jsNontrivialString(vm, "%s"_s));
     arguments.append(JSValue::decode(value));
-    RELEASE_AND_RETURN(scope, JSValue::encode(JSC::call(globalObject, format, arguments, "util.format is not a function"_s)));
+    JSValue result = JSC::call(globalObject, format, arguments, "util.format is not a function"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
 }
 
 extern "C" void Bun__loadNodeWorkerThreadsModule(JSC::JSGlobalObject* lexicalGlobalObject)

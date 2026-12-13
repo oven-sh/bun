@@ -1291,6 +1291,18 @@ describe("parseArgs does what Node.js does", () => {
     expect(parseArgs({ args: ["--", undefined, null], strict: false }).positionals).toEqual([undefined, null]);
   });
 
+  test("what toString() throws comes out", () => {
+    const error = new RangeError("from toString()");
+    const throws = {
+      toString() {
+        throw error;
+      },
+    };
+    for (const args of [[throws], ["--unknown", throws], ["--", throws]]) {
+      expect(() => parseArgs({ args })).toThrow(error);
+    }
+  });
+
   test("the elements are read before the first one is converted", () => {
     const args = [{ toString: () => ((args.length = 0), Bun.gc(true), "x") }, "-a", ["y", "z"].join("")];
     const { values, positionals } = parseArgs({ args, strict: false });

@@ -2414,7 +2414,8 @@ impl<'a> HTTPClient<'a> {
                 append(Header::new(CONTENT_LENGTH_HEADER_NAME, value));
             }
         } else if let Some(content_length) = original_content_length
-            && matches!(bun_core::parse_unsigned::<usize>(content_length, 10), Ok(0))
+            && !content_length.is_empty()
+            && content_length.iter().all(|&digit| digit == b'0')
         {
             append(Header::new(CONTENT_LENGTH_HEADER_NAME, content_length));
         }

@@ -1460,11 +1460,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                     DirectiveKind::Class => ("class:", with_value(self, expression)),
                     DirectiveKind::Let if is_own_name => ("let:", EMPTY),
                     DirectiveKind::Let => ("let:", with_value(self, expression)),
-                    DirectiveKind::Transition(true, true) => {
-                        ("transition:", with_value(self, expression))
-                    }
-                    DirectiveKind::Transition(true, false) => ("in:", with_value(self, expression)),
-                    DirectiveKind::Transition(..) => ("out:", with_value(self, expression)),
+                    DirectiveKind::Transition => ("transition:", with_value(self, expression)),
+                    DirectiveKind::In => ("in:", with_value(self, expression)),
+                    DirectiveKind::Out => ("out:", with_value(self, expression)),
                     DirectiveKind::Use => ("use:", with_value(self, expression)),
                     DirectiveKind::Animate => ("animate:", with_value(self, expression)),
                 };

@@ -91,11 +91,7 @@
 
 [bun_format]
 "bool_beside_option:src/format/css/doc.rs" = 1
-"bool_cluster:src/format/html/lexer.rs" = 1
-"bool_cluster:src/format/html/parse.rs" = 1
 "bool_cluster:src/format/js/settled/parser/mod.rs" = 1
-"bool_cluster:src/format/js/utils/tailwindcss.rs" = 1
-"bool_cluster:src/format/svelte/ast.rs" = 1
 "bool_cluster:src/format/svelte/doc.rs" = 1
 "bool_picks_one_of_two:src/format/js/settled/parser/jsx.rs" = 2
 "bool_picks_one_of_two:src/format/svelte/parser.rs" = 1
@@ -114,14 +110,8 @@
 "enum_collapsed_to_bool:src/format/js/settled/parser/mod.rs" = 3
 "enum_collapsed_to_bool:src/format/yaml/printer.rs" = 1
 "field_valid_only_when:src/format/css/postcss.rs" = 2
-"field_valid_only_when:src/format/css/sink.rs" = 1
-"field_valid_only_when:src/format/css/value_parser.rs" = 1
 "field_valid_only_when:src/format/ir/builders.rs" = 1
-"field_valid_only_when:src/format/ir/printer/measure.rs" = 1
-"field_valid_only_when:src/format/js/print/union_type.rs" = 1
 "field_valid_only_when:src/format/js/sort_imports/oxfmt/run.rs" = 1
-"field_valid_only_when:src/format/markdown/parse.rs" = 2
-"field_valid_only_when:src/format/syntax_error.rs" = 1
 "field_valid_only_when:src/format/yaml/printer.rs" = 1
 "option_bool_as_enum:src/format/html/angular.rs" = 1
 "option_bool_as_enum:src/format/html/js.rs" = 3

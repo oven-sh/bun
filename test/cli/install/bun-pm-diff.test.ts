@@ -583,6 +583,90 @@ diffme@1.0.0 → diffme@2.0.0
     expect(folders.exitCode).toBe(0);
   });
 
+  test("between two folders, package.json is compared as written and the notes are about what is published", async () => {
+    const manifest = (fields: object) =>
+      JSON.stringify({ name: "p", version: "1.0.0", files: ["index.js"], ...fields }, null, 2) + "\n";
+    const written = { main: "./src/index.ts", bin: "./src/cli.ts", os: ["darwin"] };
+    const cli = { "src/cli.ts": "#!/usr/bin/env bun\n", "dist/cli.js": "#!/usr/bin/env node\n", "index.js": "" };
+    using dir = tempDir("pm-diff-publish-config-folders", {
+      "a": { ...cli, "package.json": manifest({ ...written, publishConfig: { main: "./dist/a.js", os: ["linux"] } }) },
+      // Only publishConfig differs.
+      "b": {
+        ...cli,
+        "package.json": manifest({
+          ...written,
+          publishConfig: { main: "./dist/b.js", os: ["win32"], bin: "./dist/cli.js" },
+        }),
+      },
+      // Only the fields that publishConfig replaces differ.
+      "c": {
+        ...cli,
+        "package.json": manifest({
+          main: "./lib/index.ts",
+          bin: "./src/cli.ts",
+          os: ["freebsd"],
+          publishConfig: { main: "./dist/a.js", os: ["linux"] },
+        }),
+      },
+    });
+    const between = async (from: string, to: string) => {
+      const { stdout, stderr, exitCode } = await diff([from, to, "--json"], String(dir));
+      const { files, notes } = JSON.parse(stdout);
+      const patch = files.find((file: any) => file.path === "package.json")?.patch;
+      return { files: files.map((file: any) => `${file.status} ${file.path}`), notes, patch, stderr, exitCode };
+    };
+
+    const published = await between("./a", "./b");
+    expect(published).toMatchObject({
+      files: ["added dist/cli.js", "modified package.json", "deleted src/cli.ts"],
+      notes: [
+        "main changed: ./dist/a.js → ./dist/b.js",
+        "bin changed: ./src/cli.ts → ./dist/cli.js",
+        'os changed: [ "linux" ] → [ "win32" ]',
+      ],
+      stderr: "",
+      exitCode: 0,
+    });
+    // The patch applies to the package.json on disk.
+    expect(published.patch).not.toContain("./src/index.ts");
+    expect(published.patch).toContain(`-    "main": "./dist/a.js",\n`);
+    expect(published.patch).toContain(`+    "main": "./dist/b.js",\n`);
+
+    const shadowed = await between("./a", "./c");
+    expect(shadowed).toMatchObject({ files: ["modified package.json"], notes: [], stderr: "", exitCode: 0 });
+    expect(shadowed.patch).toContain(`-  "main": "./src/index.ts",\n`);
+    expect(shadowed.patch).toContain(`+  "main": "./lib/index.ts",\n`);
+  });
+
+  // Yarn publishes these fields in both places. A folder is read as `bun pm pack` would publish it, so they show as moved.
+  test("a folder that holds a published package with those fields still in publishConfig shows them as moved", async () => {
+    const pkg = {
+      name: "published",
+      version: "1.0.0",
+      main: "./dist/index.js",
+      publishConfig: { main: "./dist/index.js" },
+    };
+    using dir = tempDir("pm-diff-publish-config-unpacked", {
+      "vendor/published/package.json": JSON.stringify(pkg, null, 2) + "\n",
+      "vendor/published/dist/index.js": "module.exports = 1;\n",
+    });
+    const tarball = await new Bun.Archive({
+      "package/package.json": JSON.stringify(pkg, null, 2) + "\n",
+      "package/dist/index.js": "module.exports = 1;\n",
+    }).bytes("gzip");
+    writeFileSync(join(String(dir), "published-1.0.0.tgz"), tarball);
+
+    const { stdout, stderr, exitCode } = await diff(
+      ["./published-1.0.0.tgz", "./vendor/published", "--json"],
+      String(dir),
+    );
+    expect(stderr).toBe("");
+    const { files, notes } = JSON.parse(stdout);
+    expect({ files: files.map((file: any) => file.path), notes }).toEqual({ files: ["package.json"], notes: [] });
+    expect(files[0].patch).toContain(`-  "publishConfig": {\n`);
+    expect(exitCode).toBe(0);
+  });
+
   test("the published version is compared with the fields that publishConfig replaces in place", async () => {
     const { main, ...rest } = JSON.parse(v2["package.json"]);
     using dir = tempDir("pm-diff-publish-config-registry", {

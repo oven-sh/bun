@@ -150,7 +150,9 @@ Unlike npm, and like pnpm, Bun publishes some fields of `publishConfig` in place
 
 The published `package.json` has `"main": "./dist/index.js"`, the `exports` of `publishConfig`, and `"publishConfig": { "access": "public" }`. The fields that moved are no longer in `publishConfig`, and a `publishConfig` with nothing left in it is left out. The `package.json` on disk does not change.
 
-The fields are `bin`, `browser`, `cpu`, `engines`, `es2015`, `esnext`, `exports`, `imports`, `libc`, `main`, `module`, `os`, `type`, `types`, `typesVersions`, `typings`, `umd:main` and `unpkg`. `name` is not one of them. The `bin` files that Bun packs and makes executable are the ones the published `package.json` lists.
+The fields are `bin`, `browser`, `cpu`, `engines`, `es2015`, `esnext`, `exports`, `imports`, `libc`, `main`, `module`, `os`, `type`, `types`, `typesVersions`, `typings`, `umd:main` and `unpkg`. The `bin` files that Bun packs and makes executable are the ones the published `package.json` lists.
+
+Bun does not use the other fields that pnpm reads from `publishConfig`: `name`, `directory`, `linkDirectory` and `executableFiles` stay in `publishConfig`. With `directory`, pnpm publishes the `package.json` of that directory, so Bun leaves a `publishConfig` that has it as it is written. To publish that directory, run `bun publish --cwd <directory>`.
 
 `bun pm pack` writes the same `package.json`, so the tarball it makes installs the same way as the published package. Two things are published as they are written: a tarball passed to `bun publish`, and the `package.json` of a workspace that another package bundles through `bundledDependencies`.
 

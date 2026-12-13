@@ -514,7 +514,7 @@ describe.concurrent("publishConfig", () => {
           typesVersions: { "*": { "*": ["./dist/*"] } },
           engines: { node: ">=20" },
           name: "not-the-name",
-          directory: "dist",
+          executableFiles: ["./dist/index.js"],
         },
       }),
       "src/index.ts": "export {}",
@@ -534,7 +534,7 @@ describe.concurrent("publishConfig", () => {
       engines: { node: ">=20" },
       module: "./dist/index.mjs",
       typesVersions: { "*": { "*": ["./dist/*"] } },
-      publishConfig: { access: "public", name: "not-the-name", directory: "dist" },
+      publishConfig: { access: "public", name: "not-the-name", executableFiles: ["./dist/index.js"] },
     });
     // A replaced field keeps its place. A new one comes after the package's own fields.
     expect(Object.keys(packed)).toEqual([
@@ -569,9 +569,10 @@ describe.concurrent("publishConfig", () => {
     // Without one of those fields, it stays as it is written.
     [{}, { main: "./src/index.ts", publishConfig: {} }],
     ["public", { main: "./src/index.ts", publishConfig: "public" }],
+    // With "directory", pnpm publishes the package.json of that directory, and these fields are not for this one.
     [
-      { access: "public", tag: "next" },
-      { main: "./src/index.ts", publishConfig: { access: "public", tag: "next" } },
+      { directory: "dist", main: "./index.js" },
+      { main: "./src/index.ts", publishConfig: { directory: "dist", main: "./index.js" } },
     ],
   ])("%j", async (publishConfig, expected) => {
     using dir = tempDir("pack-publish-config-left", {
@@ -692,37 +693,36 @@ describe.concurrent("publishConfig", () => {
     expect(readTarball(join(dir, "pack-publish-config-on-disk-1.0.0.tgz")).entries[0].contents).toBe(first);
   });
 
-  // As in pnpm. The bundled package is not the one being published.
-  test.skipIf(isWindows)("of a bundled workspace is packed as it is written", async () => {
-    const util = {
-      name: "util",
+  // pnpm packs the package.json of a bundled workspace as it is written too.
+  test.skipIf(isWindows)("of a bundled workspace stays as it is written", async () => {
+    const helper = {
+      name: "helper",
       version: "1.0.0",
-      main: "./src/index.ts",
-      bin: "./src/cli.ts",
-      files: ["dist"],
+      main: "./src/index.js",
+      bin: "./src/cli.js",
       dependencies: { other: "workspace:^" },
       publishConfig: { main: "./dist/index.js", bin: "./dist/cli.js" },
     };
     using dir = tempDir("pack-publish-config-bundled", {
       "package.json": JSON.stringify({ name: "root", workspaces: ["packages/*"] }),
-      // Nothing in it needs the other workspaces, so they are first loaded for `util`.
+      // Nothing in it needs the other workspaces, so they are first loaded for `helper`.
       "packages/lib/package.json": JSON.stringify({
         name: "lib",
         version: "1.0.0",
         main: "./src/index.ts",
-        dependencies: { util: "1.0.0" },
-        bundledDependencies: ["util"],
+        dependencies: { helper: "1.0.0" },
+        bundledDependencies: ["helper"],
         publishConfig: { main: "./dist/index.js" },
       }),
-      "packages/util/package.json": JSON.stringify(util),
-      "packages/util/dist/index.js": indexJs,
-      "packages/util/dist/cli.js": indexJs,
-      "packages/util/src/index.ts": indexJs,
-      "packages/util/src/cli.ts": indexJs,
+      "packages/helper/package.json": JSON.stringify(helper),
+      "packages/helper/dist/index.js": indexJs,
+      "packages/helper/dist/cli.js": indexJs,
+      "packages/helper/src/index.js": indexJs,
+      "packages/helper/src/cli.js": indexJs,
       "packages/other/package.json": JSON.stringify({ name: "other", version: "2.0.0" }),
       "node_modules": {},
     });
-    await symlink(join("..", "packages", "util"), join(dir, "node_modules", "util"));
+    await symlink(join("..", "packages", "helper"), join(dir, "node_modules", "helper"));
     const lib = join(dir, "packages", "lib");
 
     const { err, exitCode } = await runPack(lib);
@@ -730,21 +730,22 @@ describe.concurrent("publishConfig", () => {
     expect(exitCode).toBe(0);
 
     const tarball = readTarball(join(lib, "lib-1.0.0.tgz"));
-    expect(entryNames(tarball)).toEqual([
-      "package/package.json",
-      "package/node_modules/util/dist/cli.js",
-      "package/node_modules/util/dist/index.js",
-      "package/node_modules/util/package.json",
-      "package/node_modules/util/src/cli.ts",
-    ]);
-    expect(JSON.parse(tarball.entries[0].contents)).toEqual({
+    const contents = (path: string) => tarball.entries.find(entry => entry.pathname === path)!.contents;
+    expect(JSON.parse(contents("package/package.json"))).toEqual({
       name: "lib",
       version: "1.0.0",
       main: "./dist/index.js",
-      dependencies: { util: "1.0.0" },
-      bundledDependencies: ["util"],
+      dependencies: { helper: "1.0.0" },
+      bundledDependencies: ["helper"],
     });
-    expect(JSON.parse(tarball.entries[3].contents)).toEqual({ ...util, dependencies: { other: "^2.0.0" } });
+    expect(JSON.parse(contents("package/node_modules/helper/package.json"))).toEqual({
+      ...helper,
+      dependencies: { other: "^2.0.0" },
+    });
+    // The files that its package.json names are in the tarball.
+    expect(entryNames(tarball)).toEqual(
+      expect.arrayContaining(["package/node_modules/helper/src/index.js", "package/node_modules/helper/src/cli.js"]),
+    );
   });
 });
 

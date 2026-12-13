@@ -67,6 +67,9 @@ struct Tree {
     registry_entry: Option<Vec<u8>>,
     /// The tarball that holds the files, until `unpack` has read it.
     packed: Option<Vec<u8>>,
+    /// The package.json that `bun pm pack` would write, when `files` has it as written and the two
+    /// differ. The notes describe this one.
+    published_manifest: Option<Vec<u8>>,
 }
 
 /// `original_cwd` is the folder the user ran the command from; inside a workspace the manager has since `chdir`ed
@@ -544,6 +547,7 @@ fn materialize(
                 modes: BTreeMap::new(),
                 registry_entry: None,
                 packed: Some(bytes),
+                published_manifest: None,
             })
         }
         Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
@@ -615,6 +619,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 
 /// With `as_published_by`, package.json reads as `bun pm pack` publishes it: `workspace:` and
 /// `catalog:` versions resolved, and the fields that `publishConfig` replaces in their place.
+/// Without, it reads as written, and the files and the notes still follow those fields.
 fn read_dir_tree(
     root: &[u8],
     as_published_by: Option<&mut PackageManager>,
@@ -625,6 +630,7 @@ fn read_dir_tree(
         modes: BTreeMap::new(),
         registry_entry: None,
         packed: None,
+        published_manifest: None,
     };
     let root_dir = match bun_sys::Dir::open(root) {
         Ok(dir) => dir,
@@ -700,10 +706,12 @@ fn read_dir_tree(
                     Some(manifests) => with_published_versions(&pkg, json, manifests, root),
                     None => pkg,
                 };
-                let pkg = if hoisted && as_published {
-                    with_publish_config_fields(pkg)
-                } else {
-                    pkg
+                let pkg = match hoisted.then(|| with_publish_config_fields(&pkg)).flatten() {
+                    Some(published) if as_published => published,
+                    published => {
+                        tree.published_manifest = published;
+                        pkg
+                    }
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
                 return Ok(tree);
@@ -856,28 +864,21 @@ fn with_published_versions(
 }
 
 /// `manifest` as `bun pm pack` prints it once the fields that `publishConfig` replaces are in
-/// their place. A manifest that can't be printed is left as written.
-fn with_publish_config_fields(manifest: Vec<u8>) -> Vec<u8> {
+/// their place. `None` if it can't be printed.
+fn with_publish_config_fields(manifest: &[u8]) -> Option<Vec<u8>> {
     use crate::cli::pack_command::{
         drop_shadowed_properties, hoist_publish_config_fields, print_package_json,
     };
     let bump = Bump::new();
     let source =
-        bun_ast::Source::init_path_string(b"package.json", bump.alloc_slice_copy(&manifest));
-    let Ok(json) =
-        bun_parsers::json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump)
-    else {
-        return manifest;
-    };
+        bun_ast::Source::init_path_string(b"package.json", bump.alloc_slice_copy(manifest));
+    let json =
+        bun_parsers::json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump).ok()?;
     drop_shadowed_properties(json);
-    if hoist_publish_config_fields(json, &bump).is_err() {
-        return manifest;
-    }
-    let indentation = bun_parsers::json::guess_indentation(&manifest);
-    match print_package_json(json, &source, indentation) {
-        Ok(printed) => printed.into_vec(),
-        Err(_) => manifest,
-    }
+    hoist_publish_config_fields(json, &bump).ok()?;
+    let indentation = bun_parsers::json::guess_indentation(manifest);
+    let printed = print_package_json(json, &source, indentation).ok()?;
+    Some(printed.into_vec())
 }
 
 /// Fetches `name`'s manifest, resolves `version` (exact, range, or dist-tag), downloads that tarball and unpacks it in memory.
@@ -1039,6 +1040,7 @@ fn fetch_registry_tree(
         modes: BTreeMap::new(),
         registry_entry,
         packed: Some(tarball.list),
+        published_manifest: None,
     })
 }
 
@@ -2781,7 +2783,9 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         )
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = tree.files.get(NAME).map(|file| parse(file));
+        let file = (tree.published_manifest.as_ref())
+            .or_else(|| tree.files.get(NAME))
+            .map(|file| parse(file));
         let Some(Ok(file)) = file else {
             let why = match file {
                 None => "is missing",

@@ -574,7 +574,7 @@ struct BundledFile {
     path: ZBox,
     source: ZBox,
     /// If set, archived instead of the contents of `source`. It is a workspace's package.json,
-    /// edited the same way as for the workspace's own tarball.
+    /// with its `workspace:` and `catalog:` versions as in the workspace's own tarball.
     edited: Option<Box<[u8]>>,
 }
 
@@ -1613,6 +1613,9 @@ pub(crate) fn publish_config_field(
 /// Moves the `PUBLISH_CONFIG_FIELDS` of `publishConfig` to the top level of `json`, and removes a
 /// `publishConfig` that this empties. Returns whether it moved any. `json` is left as it is
 /// otherwise.
+///
+/// With `publishConfig.directory`, pnpm publishes the package.json of that directory, and the
+/// fields beside it are not for this one. Bun packs this directory, so they stay where they are.
 pub(crate) fn hoist_publish_config_fields(
     json: Expr,
     bump: &bun_alloc::Arena,
@@ -1624,6 +1627,9 @@ pub(crate) fn hoist_publish_config_fields(
     else {
         return Ok(false);
     };
+    if publish_config.has_property(b"directory") {
+        return Ok(false);
+    }
     let replacement = |property: &bun_ast::G::Property| {
         Some((publish_config_field(property)?.0, property.value?))
     };

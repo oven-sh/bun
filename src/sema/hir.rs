@@ -10,6 +10,7 @@ pub use crate::node::{
     IncludeArrowFunctions, IncludeClassComputedPropertyName, Kind, Node, NodeBases, NodeData, Part,
     RangeSet, ToNode,
 };
+use crate::resolve::ScriptKind;
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
@@ -2644,13 +2645,14 @@ pub enum TupleMemberType {
     Optional,
 }
 
-/// The `...` that a tuple element starts with.
+/// The `...` that a tuple element starts with, and its `?`.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum TupleDots {
-    None,
+pub enum TupleElemForm {
+    Required,
+    Optional,
     Rest,
     /// `...name?: T`, which isn't a rest element (`getTupleElementFlags`).
-    BeforeOptional,
+    OptionalAfterDots,
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -2662,8 +2664,7 @@ pub struct TupleElem {
     pub written: TypeNodeId,
     pub member_type: TupleMemberType,
     pub name: Atom,
-    pub optional: bool,
-    pub dots: TupleDots,
+    pub form: TupleElemForm,
     /// Position of its first token: the `...`, the name, or the type.
     pub start: u32,
     /// `node.End()`
@@ -2673,12 +2674,23 @@ pub struct TupleElem {
 impl TupleElem {
     #[inline]
     pub fn is_rest(&self) -> bool {
-        self.dots == TupleDots::Rest
+        self.form == TupleElemForm::Rest
+    }
+
+    #[inline]
+    pub fn is_optional(&self) -> bool {
+        matches!(
+            self.form,
+            TupleElemForm::Optional | TupleElemForm::OptionalAfterDots
+        )
     }
 
     #[inline]
     pub fn has_dots(&self) -> bool {
-        self.dots != TupleDots::None
+        matches!(
+            self.form,
+            TupleElemForm::Rest | TupleElemForm::OptionalAfterDots
+        )
     }
 }
 
@@ -2818,14 +2830,28 @@ pub enum ReferenceKind {
     Lib,
 }
 
-#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum FileKind {
-    #[default]
-    Ts,
-    Tsx,
+    /// What the text is parsed as: `.js`, `.mjs` and `.cjs` are `Jsx` too.
+    Code(ScriptKind),
     /// `.d.ts`, `.d.mts`, `.d.cts`, `.d.*.ts`
     Declaration,
     Json,
+}
+
+impl Default for FileKind {
+    fn default() -> Self {
+        FileKind::Code(ScriptKind::Ts)
+    }
+}
+
+impl FileKind {
+    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
+    /// afterwards.
+    #[inline(always)]
+    pub fn is_js(self) -> bool {
+        matches!(self, FileKind::Code(ScriptKind::Js | ScriptKind::Jsx))
+    }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -3161,9 +3187,6 @@ pub struct FileIn<S: Storage> {
     pub fns: S::Nodes<Func>,
     pub members: S::Nodes<Member>,
     pub kind: FileKind,
-    /// `.js`, `.jsx`, `.mjs`, `.cjs`. Parsed like `.tsx`: TypeScript-only syntax is accepted and reported as an error
-    /// afterwards.
-    pub is_js: bool,
     /// The file is parsed as Flow (`Dialect::flow`). Flow syntax that TypeScript lacks is represented with TypeScript's
     /// nodes. `bun_sema_parser`'s `flow.rs` explains how. Only a formatter gets such a file.
     pub is_flow: bool,
@@ -3602,6 +3625,11 @@ impl<S: Storage> FileIn<S> {
             .find(|modifier| modifier.kind == ModifierKind::Keyword(flag))
             .map(|modifier| modifier.pos)
     }
+    /// [`FileKind::is_js`]
+    #[inline(always)]
+    pub fn is_js(&self) -> bool {
+        self.kind.is_js()
+    }
     /// True if the file has a `Parse` or a `Grammar` diagnostic.
     pub fn has_parse_or_grammar_diagnostics(&self) -> bool {
         use DiagnosticKind::{Grammar, Parse};
@@ -3611,7 +3639,7 @@ impl<S: Storage> FileIn<S> {
     /// or one from `getAdditionalJSSyntacticDiagnostics`, which are about decorators.
     pub fn may_have_javascript_diagnostics(&self) -> bool {
         let mut diagnostics = self.diagnostics.iter();
-        self.is_js
+        self.is_js()
             && (!self.decorators.is_empty() || diagnostics.any(|d| d.kind == DiagnosticKind::Js))
     }
     /// True if a diagnostic with `code` starts at `start`.
@@ -4096,7 +4124,6 @@ macro_rules! file_in_storage {
     ($file:ident, $this:ident, $lazy:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         $file {
             kind: $this.kind,
-            is_js: $this.is_js,
             is_flow: $this.is_flow,
             check_directive: $this.check_directive,
             is_forced_module: $this.is_forced_module,
@@ -4253,7 +4280,6 @@ impl FileBuilder {
             fns,
             members,
             kind,
-            is_js,
             is_flow,
             check_directive,
             is_forced_module,
@@ -4365,7 +4391,6 @@ impl FileBuilder {
         fns.clear();
         members.clear();
         *kind = Default::default();
-        *is_js = Default::default();
         *is_flow = Default::default();
         *check_directive = Default::default();
         *is_forced_module = Default::default();

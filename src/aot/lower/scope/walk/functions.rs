@@ -205,7 +205,7 @@ impl Walker<'_, '_> {
         context: Context,
     ) {
         let creator = match owner {
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 Some(WalkedFunctionId::MODULE_BODY)
             }
             CodeUnit::File | CodeUnit::FieldInitializer(_) => return,
@@ -265,7 +265,7 @@ impl Walker<'_, '_> {
             });
         }
         self.record_eval_function_slots(eval, context, time);
-        if self.walk.has_wrapper_parameters {
+        if self.walk.wrapper.has_parameters() {
             for variable in commonjs::undeclared_wrapper_parameters(bound) {
                 let slot = ScopeSlot::CommonJs(variable);
                 self.record_eval_use(context, BindingRef::Slot(self.file_scope, slot), time);
@@ -344,7 +344,7 @@ impl Walker<'_, '_> {
         let scope = context.lexical_scope;
         let function = match self.bound.code_unit(scope) {
             CodeUnit::Function(function) => function,
-            CodeUnit::File if self.walk.has_wrapper_parameters => {
+            CodeUnit::File if self.walk.wrapper.has_parameters() => {
                 return self.record_eval_arguments_slots(eval, context, time);
             }
             CodeUnit::FieldInitializer(member) => {

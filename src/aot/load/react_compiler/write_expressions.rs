@@ -711,7 +711,7 @@ impl TreeWriter<'_, '_> {
         first_expression: usize,
         position: u32,
     ) -> ParamId {
-        if self.file.is_js || !matches!(kind, FnKind::Decl | FnKind::Expr) {
+        if self.file.is_js() || !matches!(kind, FnKind::Decl | FnKind::Expr) {
             return ParamId::NONE;
         }
         let mut written = self.file.exprs[first_expression..].iter();

@@ -310,8 +310,8 @@ fn payload_kind_follows_file_kind() {
         ];
         for (path, kind) in cases {
             let (parsed, name) = (fixture.parse(path), BStr::new(path));
-            assert_eq!(parsed.hir.kind, FileKind::Ts, "{name}");
-            assert!(!parsed.hir.is_js && !parsed.hir.has_errors, "{name}");
+            assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts), "{name}");
+            assert!(!parsed.hir.is_js() && !parsed.hir.has_errors, "{name}");
             assert!(parsed.host_values.is_empty());
             let source = payload_of(&parsed);
             assert_eq!((source.kind, source.loader), (kind, Loader::Ts), "{name}");

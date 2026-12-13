@@ -1646,7 +1646,7 @@ impl<'f, 's> Binder<'f, 's> {
 
     fn file(&mut self) {
         // `setCommonJSModuleIndicator`: not in a file that imports or exports.
-        if self.f.is_js && (!self.f.has_module_syntax || self.f.is_forced_module) {
+        if self.f.is_js() && (!self.f.has_module_syntax || self.f.is_forced_module) {
             self.b.commonjs_indicator = find_commonjs_indicator(self.f);
         }
         let is_module = self.f.has_module_syntax || self.b.commonjs_indicator.is_some();
@@ -1669,7 +1669,7 @@ impl<'f, 's> Binder<'f, 's> {
         self.stmts(self.f.body, Parent::File);
         // `bindContainer`: the aliases that JSDoc tags declare at the top level of the file are
         // declared after all its statements are bound.
-        if self.f.is_js {
+        if self.f.is_js() {
             for s in self.f.ids(self.f.body) {
                 if let StmtKind::TypeAlias(alias) = self.f[s].kind
                     && self.f[alias].flags.contains(Flags::REPARSED)
@@ -1829,7 +1829,7 @@ impl<'f, 's> Binder<'f, 's> {
                     (obj, name)
                 }
                 ExprKind::Index { obj, index, .. }
-                    if self.f.is_js && is_string_or_numeric_literal_like(self.f, index) =>
+                    if self.f.is_js() && is_string_or_numeric_literal_like(self.f, index) =>
                 {
                     (obj, self.literal_name(index))
                 }
@@ -1855,7 +1855,7 @@ impl<'f, 's> Binder<'f, 's> {
             // `IsFunctionDeclaration`, `IsClassDeclaration`
             Decl::Fn(f) if matches!(self.b.fns[f.idx()].owner, FnOwner::Stmt(_)) => Some(symbol),
             Decl::Class(c)
-                if self.f.is_js && matches!(self.b.class_owner[c.idx()], ClassOwner::Stmt(_)) =>
+                if self.f.is_js() && matches!(self.b.class_owner[c.idx()], ClassOwner::Stmt(_)) =>
             {
                 Some(symbol)
             }
@@ -1866,7 +1866,7 @@ impl<'f, 's> Binder<'f, 's> {
                 };
                 let decl = &self.f[d];
                 // `NodeFlagsConst`, a bit that `NodeFlagsAwaitUsing` has too.
-                if !matches!(decl.kind, VarKind::Const | VarKind::AwaitUsing) && !self.f.is_js {
+                if !matches!(decl.kind, VarKind::Const | VarKind::AwaitUsing) && !self.f.is_js() {
                     return None;
                 }
                 self.symbol_of_expando_initializer(decl.init, decl.ty.is_some())
@@ -1876,7 +1876,7 @@ impl<'f, 's> Binder<'f, 's> {
             | Decl::ExportsProperty(e)
             | Decl::Expando(e)
             | Decl::ThisProperty(e)
-                if self.f.is_js =>
+                if self.f.is_js() =>
             {
                 let ExprKind::Assign { value, .. } = self.f[e].kind else {
                     return None;
@@ -1908,8 +1908,8 @@ impl<'f, 's> Binder<'f, 's> {
                 }
                 Some(self.b.fn_symbol[func.idx()])
             }
-            ExprKind::Class(c) if self.f.is_js => Some(self.b.class_symbol[c.idx()]),
-            ExprKind::Object(props) if self.f.is_js && props.is_empty() && !is_annotated => {
+            ExprKind::Class(c) if self.f.is_js() => Some(self.b.class_symbol[c.idx()]),
+            ExprKind::Object(props) if self.f.is_js() && props.is_empty() && !is_annotated => {
                 if self.b.expr_symbol[init.idx()].is_none() {
                     let (decl, flags) = (Decl::ObjectLiteral(init), SymFlags::OBJECT_LITERAL);
                     self.bind_anonymous_declaration(decl, flags, known::object_literal);
@@ -3672,7 +3672,7 @@ impl<'f, 's> Binder<'f, 's> {
             PatKind::Missing => {}
             // `bindVariableDeclarationOrBindingElement`, `bindParameter`
             PatKind::Ident(_) => {
-                let is_required = self.f.is_js && self.b.required_by(self.f, pat).is_some();
+                let is_required = self.f.is_js() && self.b.required_by(self.f, pat).is_some();
                 let (decl, flags, excludes) = if is_required {
                     (
                         Decl::Require(pat),
@@ -4847,7 +4847,7 @@ impl<'f, 's> Binder<'f, 's> {
                     // `T?` and `...T` without a name are separate nodes, which
                     // `isResolvedByTypeAlias` doesn't look through.
                     self.by_alias =
-                        by_alias && (elem.name.is_some() || !elem.optional && !elem.is_rest());
+                        by_alias && (elem.name.is_some() || elem.form == TupleElemForm::Required);
                     // Whichever of `ty` and `written` contains the other.
                     self.ty(match elem.member_type {
                         TupleMemberType::Optional => elem.ty,
@@ -5199,7 +5199,7 @@ impl<'f, 's> Binder<'f, 's> {
             }
         }
         // `bind`, `KindCallExpression`: a call in an optional chain is a call expression too.
-        if self.f.is_js && matches!(kind, ExprKind::Call(_)) {
+        if self.f.is_js() && matches!(kind, ExprKind::Call(_)) {
             self.bind_define_property_call(id);
         }
         match kind {

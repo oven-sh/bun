@@ -2115,7 +2115,7 @@ pub(super) fn empty_type_parameters(errors: &mut Errors, at: (u32, u32)) {
 pub(super) fn tuple_elements(errors: &mut Errors, elements: &[TupleElem]) {
     let mut optional = None;
     for it in elements {
-        if it.optional {
+        if it.is_optional() {
             optional = Some((it.start, it.end));
         } else if let Some(optional) = optional.filter(|_| !it.has_dots()) {
             let message = "A required element cannot follow an optional element.";

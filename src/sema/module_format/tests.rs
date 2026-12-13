@@ -5,11 +5,12 @@ use crate::bind::{BindOptions, Bound, RuntimeBindOptions, bind};
 use crate::file_analysis::{FileInputs, analyze_file};
 use crate::fold::{FoldError, FoldErrorKind, FoldInputs, FoldOptions};
 use crate::hir::{
-    BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func, Import,
-    ImportPhase, ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey, PropKind,
-    ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, rare,
+    BinOp, Call, Chain, ExprId, ExprKind, File, FileBuilder, FileKind, Flags, FnBody, FnKind, Func,
+    Import, ImportPhase, ListAt, NameKind, NodeData, Param, ParamId, PatKind, Prop, PropKey,
+    PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange, TypeNodeId, rare,
 };
 use crate::import_sites::JsxMode;
+use crate::resolve::ScriptKind;
 use crate::session::Session;
 
 const MAX_STRING_BYTES: usize = 1 << 16;
@@ -454,7 +455,7 @@ fn import_statement_in_commonjs_names_evidence() {
     ];
     for (statements, evidence) in cases {
         let mut file = FileBuilder {
-            is_js: true,
+            kind: FileKind::Code(ScriptKind::Js),
             has_module_syntax: true,
             ..Default::default()
         };

@@ -115,13 +115,19 @@ impl<'a> ImportRecordList<'a> {
     }
 }
 
+/// See [`P::log_position`].
+#[derive(Clone, Copy)]
+pub(crate) struct LogPosition {
+    msgs_len: usize,
+    errors: u32,
+    warnings: u32,
+}
+
 /// See [`P::parser_snapshot`].
 pub(crate) struct ParserSnapshot<'a> {
     lexer: js_lexer::LexerSnapshot<'a>,
     comments_to_preserve_before: Vec<js_ast::G::Comment>,
-    log_msgs_len: usize,
-    log_errors: u32,
-    log_warnings: u32,
+    log: LogPosition,
     allow_in: bool,
     allow_private_identifiers: bool,
     has_non_local_export_declare_inside_namespace: bool,
@@ -6987,13 +6993,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn parser_snapshot(&mut self) -> ParserSnapshot<'a> {
         let comments_to_preserve_before =
             core::mem::take(&mut self.lexer.comments_to_preserve_before);
-        let log = self.log();
+        let log = self.log_position();
         ParserSnapshot {
             lexer: self.lexer.snapshot(),
             comments_to_preserve_before,
-            log_msgs_len: log.msgs.len(),
-            log_errors: log.errors.get(),
-            log_warnings: log.warnings.get(),
+            log,
             allow_in: self.allow_in,
             allow_private_identifiers: self.allow_private_identifiers,
             has_non_local_export_declare_inside_namespace: self
@@ -7015,15 +7019,29 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
     }
 
+    pub(crate) fn log_position(&self) -> LogPosition {
+        let log = self.log();
+        LogPosition {
+            msgs_len: log.msgs.len(),
+            errors: log.errors.get(),
+            warnings: log.warnings.get(),
+        }
+    }
+
+    /// Drop what was logged since [`Self::log_position`].
+    pub(crate) fn restore_log(&self, position: LogPosition) {
+        let log = self.log();
+        log.msgs.truncate(position.msgs_len);
+        log.errors.set(position.errors);
+        log.warnings.set(position.warnings);
+    }
+
     /// Undo every parse-pass mutation made since [`Self::parser_snapshot`].
     pub(crate) fn restore_parser_snapshot(&mut self, snapshot: ParserSnapshot<'a>) {
         self.lexer.restore(&snapshot.lexer);
         self.lexer.comments_to_preserve_before = snapshot.comments_to_preserve_before;
 
-        let log = self.log();
-        log.msgs.truncate(snapshot.log_msgs_len);
-        log.errors.set(snapshot.log_errors);
-        log.warnings.set(snapshot.log_warnings);
+        self.restore_log(snapshot.log);
 
         self.allow_in = snapshot.allow_in;
         self.allow_private_identifiers = snapshot.allow_private_identifiers;

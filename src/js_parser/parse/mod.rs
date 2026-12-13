@@ -21,7 +21,7 @@ use bun_ast::LexerLog as _;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
+    AwaitOrYield, ClassSide, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
     FnOrArrowDataParse, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
     ParseClassOptions, ParseStatementOptions, ParsedPath, Placement, PropertyOpts,
     SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
@@ -339,7 +339,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // reinitialized here every iteration before any read, so declare
             // per-iteration.
             let mut opts = PropertyOpts {
-                placement: Placement::Instance,
+                placement: Placement::Class {
+                    side: ClassSide::Instance,
+                    is_ts_abstract: false,
+                },
                 allow_ts_decorators: class_opts.allow_ts_decorators,
                 class_has_extends: extends.is_some(),
                 has_argument_decorators: false,

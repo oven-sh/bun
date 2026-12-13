@@ -20,8 +20,8 @@ impl FileRole {
         match hir.kind {
             FileKind::Declaration => FileRole::TypesOnly,
             FileKind::Json => FileRole::Inferred,
-            FileKind::Ts | FileKind::Tsx if hir.is_js => FileRole::Inferred,
-            FileKind::Ts | FileKind::Tsx => FileRole::Checked,
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx) => FileRole::Inferred,
+            FileKind::Code(ScriptKind::Ts | ScriptKind::Tsx) => FileRole::Checked,
         }
     }
 }
@@ -299,27 +299,22 @@ impl<'s> Files<'s> {
 mod tests {
     use super::*;
 
-    const TREES: [(FileKind, bool, FileRole); 6] = [
-        (FileKind::Ts, false, FileRole::Checked),
-        (FileKind::Tsx, false, FileRole::Checked),
-        (FileKind::Ts, true, FileRole::Inferred),
-        (FileKind::Tsx, true, FileRole::Inferred),
-        (FileKind::Declaration, false, FileRole::TypesOnly),
-        (FileKind::Json, false, FileRole::Inferred),
+    const TREES: [(FileKind, FileRole); 6] = [
+        (FileKind::Code(ScriptKind::Ts), FileRole::Checked),
+        (FileKind::Code(ScriptKind::Tsx), FileRole::Checked),
+        (FileKind::Code(ScriptKind::Js), FileRole::Inferred),
+        (FileKind::Code(ScriptKind::Jsx), FileRole::Inferred),
+        (FileKind::Declaration, FileRole::TypesOnly),
+        (FileKind::Json, FileRole::Inferred),
     ];
 
     #[test]
     fn role_follows_tree() {
-        for (kind, is_js, expected) in TREES {
+        for (kind, expected) in TREES {
             let session = Session::new();
             let mut hir = hir::File::empty_in(session.arena());
             hir.kind = kind;
-            hir.is_js = is_js;
-            assert_eq!(
-                FileRole::of_tree(&hir),
-                expected,
-                "{kind:?}, is_js: {is_js}"
-            );
+            assert_eq!(FileRole::of_tree(&hir), expected, "{kind:?}");
         }
     }
 

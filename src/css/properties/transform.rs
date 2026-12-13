@@ -893,7 +893,6 @@ pub struct TransformHandler {
     pub(crate) translate: Option<Translate>,
     pub(crate) rotate: Option<Rotate>,
     pub(crate) scale: Option<Scale>,
-    pub(crate) has_any: bool,
 }
 
 // `context.arena` does not exist on PropertyHandlerContext; the arena is
@@ -912,7 +911,6 @@ impl TransformHandler {
                 // Individual transforms cascade independently of `transform`. Keep them
                 // separate so declaration order cannot change their composition or resets.
                 self.$field = Some($val.deep_clone(bump));
-                self.has_any = true;
             }};
         }
 
@@ -939,7 +937,6 @@ impl TransformHandler {
                     *transform = (transform_val.deep_clone(bump), transform.1 | vp);
                 } else {
                     self.transform = Some((transform_val.deep_clone(bump), vp));
-                    self.has_any = true;
                 }
             }
             Property::Translate(val) => individual_property!(translate, val),
@@ -984,31 +981,20 @@ impl TransformHandler {
     }
 
     fn flush(&mut self, dest: &mut DeclarationList, context: &mut PropertyHandlerContext) {
-        if !self.has_any {
-            return;
-        }
-
-        self.has_any = false;
-
-        let transform = self.transform.take();
-        let translate = self.translate.take();
-        let rotate = self.rotate.take();
-        let scale = self.scale.take();
-
-        if let Some(t) = transform {
+        if let Some(t) = self.transform.take() {
             let prefix = context.targets.prefixes(t.1, prefixes::Feature::Transform);
             dest.push(Property::Transform((t.0, prefix)));
         }
 
-        if let Some(t) = translate {
+        if let Some(t) = self.translate.take() {
             dest.push(Property::Translate(t));
         }
 
-        if let Some(r) = rotate {
+        if let Some(r) = self.rotate.take() {
             dest.push(Property::Rotate(r));
         }
 
-        if let Some(s) = scale {
+        if let Some(s) = self.scale.take() {
             dest.push(Property::Scale(s));
         }
     }

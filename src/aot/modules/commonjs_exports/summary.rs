@@ -10,7 +10,7 @@ use crate::builtins::resolve::{
 use crate::known_helpers::Quiet;
 use crate::load::sources::parsed_source;
 use crate::modules::order::FileText;
-use crate::modules::{InnerModule, ModuleRef, parent_of_pattern};
+use crate::modules::{InnerModule, KnownMarker, ModuleRef, parent_of_pattern};
 use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::bind::{
     AssignmentTarget, Binding, BindingInitializer, Bound, CodeUnit, CommonJsVariable, FnOwner,
@@ -67,7 +67,7 @@ impl StoredName {
 #[derive(Debug)]
 pub(super) struct ExportsSummary {
     pub names: Vec<StoredName>,
-    pub marker: Option<bool>,
+    pub marker: Option<KnownMarker>,
     pub object_escapes: bool,
     pub module_object_escapes: bool,
     pub replaced_by: Option<ExprId>,
@@ -81,7 +81,7 @@ impl ExportsSummary {
     fn with_room_for(mentions: usize) -> ExportsSummary {
         ExportsSummary {
             names: Vec::with_capacity(mentions),
-            marker: Some(false),
+            marker: Some(KnownMarker::Absent),
             object_escapes: false,
             module_object_escapes: false,
             replaced_by: None,
@@ -1083,7 +1083,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             return false;
         }
         if marker_of_call != marker {
-            let is_true = marker_of_call == Some(true);
+            let is_true = marker_of_call == Some(KnownMarker::Present);
             self.summary.names.insert(
                 count,
                 StoredName::Value {
@@ -1356,7 +1356,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
             && end_of_head.is_none_or(|end_of_head| statement.start <= end_of_head)
     }
 
-    fn find_marker(&self, end_of_head: Option<u32>) -> Option<bool> {
+    fn find_marker(&self, end_of_head: Option<u32>) -> Option<KnownMarker> {
         let summary = &self.summary;
         if summary.object_escapes || summary.module_object_escapes || summary.replaced_by.is_some()
         {
@@ -1382,13 +1382,13 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
         let Some((statement, is_true)) = stores.next() else {
             let mut entries = summary.names.iter();
             let takes_unknown_names = entries.any(|it| matches!(it, StoredName::AllOf { .. }));
-            return (!takes_unknown_names).then_some(false);
+            return (!takes_unknown_names).then_some(KnownMarker::Absent);
         };
         let is_known = stores.next().is_none()
             && is_true
             && statement.is_some()
             && self.is_ahead_of_every_load(statement, end_of_head);
-        is_known.then_some(true)
+        is_known.then_some(KnownMarker::Present)
     }
 
     fn finish(mut self) -> ExportsSummary {

@@ -1115,8 +1115,8 @@ impl<'a, 's> Resolver<'a, 's> {
             namespace_names_read: &sorted_unique(output.namespace_names_read),
             called: &output.called,
             receivers: &sorted_unique(output.receivers),
-            is_of_program: input.dialect == SourceDialect::Program,
-            holds_language: input.language_members == LanguageMembers::Held,
+            dialect: input.dialect,
+            language_members: input.language_members,
         };
         let uses = RuntimeUses::of_mentions(&mentions, input.platform);
         let leads_alone = |id: &BuiltinId| input.runs_tests && !is_of_loader(*id);

@@ -583,7 +583,7 @@ impl<'t> Look<'t> {
             },
             import_meta_main: None,
         };
-        let file_of_run = FileOfTestRun::default();
+        let file_of_run = FileOfTestRun::TextReadAsCode;
         if import_used_names(arena, atoms, &mut request, file_of_run) == TreeChange::Changed {
             (bound, analysis) = analyze_file(&mut hir, bind_options, &fold, file, atoms, arena);
         }

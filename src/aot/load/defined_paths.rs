@@ -109,7 +109,7 @@ impl Writer<'_, '_> {
         } else if root == known::this {
             kind = ExprKind::This;
         }
-        if !self.file.is_js {
+        if !self.file.is_js() {
             let value = self.expression(key, kind);
             kind = self.cast(key, value, TypeNodeKind::Keyword(Keyword::Any));
         }
@@ -120,7 +120,7 @@ impl Writer<'_, '_> {
 
         if let written @ ExprKind::Ident(name) = self.file[key].kind
             && name != known::this
-            && !self.file.is_js
+            && !self.file.is_js()
         {
             let type_of_key = TypeNodeKind::Typeof {
                 name: self.file.entity_name([(name, pos)].into_iter()),

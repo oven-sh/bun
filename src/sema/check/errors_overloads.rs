@@ -110,7 +110,7 @@ impl Checker<'_, '_> {
             }
             // "ignore javascript function declarations so that redeclaring a function in a JS file is not reported as a
             // duplicate", but "run check on export symbol" (`symbol.Parent != nil`). A constructor has a parent.
-            Some(_) => !hir.is_js || symbol.parent.is_some(),
+            Some(_) => !hir.is_js() || symbol.parent.is_some(),
         };
         // `checkClassLikeDeclaration` checks `getSymbolOfDeclaration(node)`, which isn't an export's local symbol. FOR
         // SPEED: a symbol that isn't a function can't have an error.

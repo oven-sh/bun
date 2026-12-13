@@ -194,7 +194,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     continue;
                 }
                 ClassMemberSource::Member(_) | ClassMemberSource::ParameterProperty(_) => true,
-                ClassMemberSource::ThisStore(_) => false,
+                ClassMemberSource::ThisStore { .. } => false,
                 ClassMemberSource::PrototypeStore(_) | ClassMemberSource::StaticStore(_) => {
                     continue;
                 }
@@ -211,7 +211,7 @@ impl FileLowering<'_, '_, '_, '_> {
             if !entry.is_optional {
                 flags |= FieldFlags::IS_REQUIRED;
             }
-            if entry.may_be_defined_above {
+            if entry.source.may_be_defined_above() {
                 flags |= FieldFlags::MAY_BE_DEFINED_ABOVE;
             }
             let declared_member = match (is_declared, declared_this) {
@@ -497,7 +497,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn find_value_of_store(&self, source: ClassMemberSource) -> Option<ExprId> {
-        let ClassMemberSource::ThisStore(store) = source else {
+        let ClassMemberSource::ThisStore { store, .. } = source else {
             return None;
         };
         let assignment = match self.bound.parent_of_expr(store) {

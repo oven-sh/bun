@@ -1,3 +1,4 @@
+mod access;
 mod legacy;
 mod metadata;
 mod plan;

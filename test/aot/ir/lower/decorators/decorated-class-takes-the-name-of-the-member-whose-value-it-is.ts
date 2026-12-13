@@ -1,11 +1,9 @@
 // RUN: lower
 // CHECK-LABEL: function {{*}}kind=Initializer
 // CHECK: [[kept]] = String string="Kept"
-// CHECK-NEXT: = Builtin builtin=CompilerHelpersApplyClassDecorators
-// CHECK-NEXT: = Call {{*}}, [[kept]],
+// CHECK: = NewObject -, {{*}}, [[kept]],
 // CHECK: [[marked]] = String string="Marked"
-// CHECK-NEXT: = Builtin builtin=CompilerHelpersApplyClassDecorators
-// CHECK-NEXT: = Call {{*}}, [[marked]],
+// CHECK: = NewObject -, {{*}}, [[marked]],
 // CHECK-LABEL: function {{*}}name="Kept" {{*}}kind=BaseConstructor
 // CHECK-LABEL: function {{*}}name="Marked" {{*}}kind=BaseConstructor
 // CHECK-LABEL: function {{*}}name="Bare" {{*}}kind=BaseConstructor

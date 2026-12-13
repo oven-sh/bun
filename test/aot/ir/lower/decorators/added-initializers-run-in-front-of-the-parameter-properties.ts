@@ -4,8 +4,9 @@
 // CHECK: [[found]] = ElemGet
 // CHECK: = TypeTest [[found]] testedType=undefined
 // CHECK: b{{*}}([[extra]]):
-// CHECK: [[run]] = Builtin builtin=CompilerHelpersRunInitializers
-// CHECK: = Call [[run]], -, [[extra]], [[this]]
+// CHECK: [[item]] = ElemGet [[extra]],
+// CHECK: = TypeTest [[item]] testedType=undefined
+// CHECK: = Call {{*}}, [[this]] @
 // CHECK: PropSet [[this]], {{*}}key="n"
 // CHECK: Return
 

@@ -312,6 +312,8 @@ pub(super) struct ResolverOutput {
     pub(super) hands_mock_on: bool,
     pub(super) resets_modules: bool,
     pub(super) stores_loader_functions: bool,
+    pub(super) sets_symbol_metadata: bool,
+    pub(super) may_make_key_of_metadata: bool,
     pub(super) process_reaches_code_on_its_prototypes: bool,
     pub(super) inspects_prototype_chain_of_process: bool,
     pub(super) method_that_hands_out_global_object_may_come_out: bool,
@@ -1261,6 +1263,10 @@ impl<'a, 's> Resolver<'a, 's> {
             hands_mock_on: output.hands_mock_on,
             resets_modules: output.resets_modules,
             stores_loader_functions: output.stores_loader_functions,
+            may_set_symbol_metadata: output.sets_symbol_metadata
+                || exposed.contains(&BuiltinId::Symbol)
+                || exposed.contains(&BuiltinId::GlobalThis),
+            may_make_key_of_metadata: output.may_make_key_of_metadata,
             process_reaches_code_on_its_prototypes: output.process_reaches_code_on_its_prototypes
                 || may_make_proxy,
             inspects_prototype_chain_of_process: output.inspects_prototype_chain_of_process,

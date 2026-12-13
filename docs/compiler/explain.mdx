@@ -389,7 +389,9 @@ class Stack {
 
 ### decorator
 
-A decorator gets the class or one of its members, and can replace it. The compiler can't rely on the fields and methods that you wrote. Move what your loops use to a class without decorators. Where you need a decorated object, copy the values into it.
+A decorator can replace the class or one of its members, or change the class that it gets. Then the compiler can't rely on the fields and methods that you wrote. The compiler reads the decorator to find out. The class keeps its types if the decorator returns nothing, doesn't change the class, and doesn't pass it to code that the compiler can't see. Give a decorator of a method, a getter or a setter the return type `void`, or the compiler expects it to replace the member. With `experimentalDecorators`, the compiler doesn't read the decorator.
+
+Move what your loops use to a class without such a decorator. Where you need a decorated object, copy the values into it.
 
 ```ts
 @entity // [!code --]

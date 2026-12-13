@@ -17,7 +17,9 @@ use crate::load::data_modules::parse_json;
 use crate::load::installed_packages::InstalledPackages;
 use crate::load::runtime_roots::{StartOfRun, builtins_used_at_start};
 use crate::load::runtime_types;
-use crate::load::sources::{may_replace_evaluators, parsed_source};
+use crate::load::sources::{
+    may_make_key_of_metadata, may_replace_evaluators, may_set_symbol_metadata, parsed_source,
+};
 use crate::load::{PerProject, ProgramFile, ProjectId, Sources};
 use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
@@ -1267,6 +1269,11 @@ impl Build<'_> {
             reads_source_paths,
             may_have_plugins,
             may_replace_evaluators,
+            may_set_symbol_metadata: may_set_symbol_metadata(
+                files,
+                loaded.can_load_code_at_run_time(),
+            ),
+            may_make_key_of_metadata: may_make_key_of_metadata(files),
             replaced_builtins: &loaded.contents.replaced_builtins,
             fixed_builtins: &loaded.contents.fixed_builtins,
             names_added_to_builtins: &loaded.contents.names_added_to_builtins,

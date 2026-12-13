@@ -7,15 +7,17 @@ use super::{
     has_decorators, is_declaration_only, runtime_members,
 };
 use crate::ir::generated::{ClassSide, MethodKind, RuntimeErrorKind};
-use crate::ir::{ClassSlot, Edge, LayoutId, TypeTable, ValueId};
+use crate::ir::{ClassSlot, Edge, LayoutId, ValueId};
 use crate::lower::member::PropertyName;
 use crate::lower::{FunctionLowering, layouts};
 
 #[derive(Default)]
 pub(super) struct MemberValues {
-    pub(super) decorators: SmallVec<[(MemberId, ValueId); 4]>,
+    pub(super) decorators: SmallVec<[(MemberId, SmallVec<[ValueId; 4]>); 4]>,
     pub(super) names: SmallVec<[(MemberId, PropertyName); 4]>,
     pub(super) unconverted_keys: SmallVec<[(MemberId, ValueId); 4]>,
+    /// The getters and setters that the class is made with, which their decorators are handed.
+    pub(super) accessor_functions: SmallVec<[(MemberId, ValueId); 4]>,
 }
 
 #[derive(Copy, Clone)]
@@ -26,13 +28,15 @@ pub(super) struct ClassHead {
 }
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
-    pub(super) fn emit_decorator_array(&mut self, modifiers: Span<ModifierId>) -> ValueId {
+    pub(super) fn emit_decorators(
+        &mut self,
+        modifiers: Span<ModifierId>,
+    ) -> SmallVec<[ValueId; 4]> {
         let mut decorators: SmallVec<[ValueId; 4]> = SmallVec::new();
         for decorator in decorators_of(self.file.hir, modifiers) {
             decorators.push(self.lower_expression(decorator));
         }
-        self.builder
-            .new_array(TypeTable::ANYTHING, &[], &decorators)
+        decorators
     }
 
     pub(super) fn define_members(&mut self, head: ClassHead, plan: &ClassPlan) -> MemberValues {
@@ -45,11 +49,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         for member in runtime_members(hir, head.class) {
             let modifiers = hir[member].modifiers;
             if plan.transform == ClassTransform::Standard && has_decorators(hir, modifiers) {
-                let decorators = self.emit_decorator_array(modifiers);
+                let decorators = self.emit_decorators(modifiers);
                 values.decorators.push((member, decorators));
             }
             if let Some(name) = self.lower_member_name(head, member, &mut values) {
-                define_member(self, head, member, name, &mut next_method_index);
+                define_member(
+                    self,
+                    head,
+                    member,
+                    name,
+                    &mut next_method_index,
+                    &mut values,
+                );
             }
         }
         values
@@ -166,7 +177,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         member: MemberId,
         name: PropertyName,
         next_method_index: &mut u32,
-    ) {
+    ) -> Option<ValueId> {
         let node = self.file.hir[member];
         let kind = match self.file.hir.runtime_member_kind(member) {
             MemberKind::Method => MethodKind::Method,
@@ -174,7 +185,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             MemberKind::Setter => MethodKind::Setter,
             _ => {
                 debug_assert!(false, "only a method, getter or setter is a method piece");
-                return;
+                return None;
             }
         };
         self.set_position(node.name_pos);
@@ -182,6 +193,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let closure = self.lower_method(node.func, given, head.value);
         let side = class_side(node);
         self.emit_method_definition(head, side, kind, name, closure, next_method_index);
+        (kind != MethodKind::Method).then_some(closure)
     }
 
     fn define_accessor_pair(
@@ -190,7 +202,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         member: MemberId,
         name: PropertyName,
         next_method_index: &mut u32,
-    ) {
+    ) -> [ValueId; 2] {
         let hir = self.file.hir;
         let node = hir[member];
         self.set_position(node.name_pos);
@@ -204,7 +216,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             (AccessorFunction::Getter, MethodKind::Getter),
             (AccessorFunction::Setter, MethodKind::Setter),
         ];
-        for (accessor, kind) in halves {
+        halves.map(|(accessor, kind)| {
             let id = declare_accessor_function(self.file, member, accessor);
             let closure = self.emit_closure(id, None);
             if let Some(key) = computed_name {
@@ -212,7 +224,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             let side = class_side(node);
             self.emit_method_definition(head, side, kind, name, closure, next_method_index);
-        }
+            closure
+        })
     }
 }
 
@@ -222,6 +235,7 @@ fn define_member(
     member: MemberId,
     name: PropertyName,
     next_method_index: &mut u32,
+    values: &mut MemberValues,
 ) {
     let hir = lowering.file.hir;
     let node = hir[member];
@@ -233,7 +247,9 @@ fn define_member(
             lowering.set_position(node.name_pos);
             if node.flags.contains(Flags::ACCESSOR) {
                 if !is_private {
-                    lowering.define_accessor_pair(head, member, name, next_method_index);
+                    let pair = lowering.define_accessor_pair(head, member, name, next_method_index);
+                    let pair = pair.map(|closure| (member, closure));
+                    values.accessor_functions.extend(pair);
                 }
             } else if node.flags.contains(Flags::STATIC) {
                 lowering.check_static_field_key(name);
@@ -251,7 +267,10 @@ fn define_member(
         }
         MemberKind::Method | MemberKind::Getter | MemberKind::Setter => {
             if !is_private {
-                lowering.define_method(head, member, name, next_method_index);
+                let closure = lowering.define_method(head, member, name, next_method_index);
+                values
+                    .accessor_functions
+                    .extend(closure.map(|closure| (member, closure)));
             }
         }
         MemberKind::Constructor

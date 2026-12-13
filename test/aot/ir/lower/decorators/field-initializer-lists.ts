@@ -8,17 +8,20 @@
 // INSTANCE: [[found]] = ElemGet
 // INSTANCE: = TypeTest [[found]] testedType=undefined
 // INSTANCE: b{{*}}([[values]]):
-// INSTANCE: [[runValues]] = Builtin builtin=CompilerHelpersRunValueInitializers
-// INSTANCE: [[initialized]] = Call [[runValues]], -, [[values]], [[this]], [[initial]]
+// INSTANCE: Jump -> next b{{*}}({{*}}, [[initial]])
+// INSTANCE: [[valueItem]] = ElemGet [[values]],
+// INSTANCE: = TypeTest [[valueItem]] testedType=undefined
+// INSTANCE: = Call {{*}}, [[this]], {{*}} @
 // INSTANCE: b{{*}}([[value]]):
 // INSTANCE: PropDefine [[this]], [[value]] key="a"
 // INSTANCE: [[foundExtra]] = ElemGet
 // INSTANCE: = TypeTest [[foundExtra]] testedType=undefined
 // INSTANCE: b{{*}}([[extra]]):
-// INSTANCE: [[run]] = Builtin builtin=CompilerHelpersRunInitializers
-// INSTANCE: = Call [[run]], -, [[extra]], [[this]]
+// INSTANCE: [[item]] = ElemGet [[extra]],
+// INSTANCE: = TypeTest [[item]] testedType=undefined
+// INSTANCE: = Call {{*}}, [[this]] @
 // INSTANCE: PropDefine [[this]], {{*}}key="last"
-// INSTANCE-NOT: CompilerHelpersRunInitializers
+// INSTANCE-NOT: = Call
 // INSTANCE: Return
 
 // RUN(LAST): lower
@@ -27,8 +30,9 @@
 // LAST: [[found]] = ElemGet
 // LAST: = TypeTest [[found]] testedType=undefined
 // LAST: b{{*}}([[extra]]):
-// LAST: [[run]] = Builtin builtin=CompilerHelpersRunInitializers
-// LAST: = Call [[run]], -, [[extra]], [[this]]
+// LAST: [[item]] = ElemGet [[extra]],
+// LAST: = TypeTest [[item]] testedType=undefined
+// LAST: = Call {{*}}, [[this]] @
 // LAST: Return [[this]]
 
 // RUN(STATIC): lower
@@ -39,14 +43,16 @@
 // STATIC: [[found]] = ElemGet
 // STATIC: = TypeTest [[found]] testedType=undefined
 // STATIC: b{{*}}([[values]]):
-// STATIC: [[runValues]] = Builtin builtin=CompilerHelpersRunValueInitializers
-// STATIC: = Call [[runValues]], -, [[values]], [[class]],
+// STATIC: [[valueItem]] = ElemGet [[values]],
+// STATIC: = TypeTest [[valueItem]] testedType=undefined
+// STATIC: = Call {{*}}, [[class]], {{*}} @
 // STATIC: PropDefine [[class]], {{*}}key="b"
 // STATIC: [[foundExtra]] = ElemGet
 // STATIC: = TypeTest [[foundExtra]] testedType=undefined
 // STATIC: b{{*}}([[extra]]):
-// STATIC: [[run]] = Builtin builtin=CompilerHelpersRunInitializers
-// STATIC: = Call [[run]], -, [[extra]], [[class]]
+// STATIC: [[item]] = ElemGet [[extra]],
+// STATIC: = TypeTest [[item]] testedType=undefined
+// STATIC: = Call {{*}}, [[class]] @
 // STATIC-NOT: PutModuleVariable
 // STATIC: Return
 

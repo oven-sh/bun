@@ -609,8 +609,7 @@ macro_rules! init_small_list_helper {
             list.ensure_total_capacity(length);
             list
         } else {
-            $this.$field = Some(SmallList::init_capacity(length));
-            $this.$field.as_mut().unwrap()
+            $this.$field.insert(SmallList::init_capacity(length))
         }
     }};
 }
@@ -619,8 +618,8 @@ macro_rules! flush_helper {
     ($this:expr, $field:ident, $val:expr, $dest:expr, $context:expr) => {{
         if let Some(existing) = &$this.$field {
             if !crate::generic::eql(existing, $val)
-                && $context.targets.browsers.is_some()
-                && !crate::generic::is_compatible($val, &$context.targets.browsers.unwrap())
+                && let Some(browsers) = &$context.targets.browsers
+                && !crate::generic::is_compatible($val, browsers)
             {
                 $this.flush($dest, $context);
             }
@@ -1027,16 +1026,11 @@ impl<'bump> BackgroundHandler<'bump> {
             );
         }
 
-        if maybe_x_positions.is_some()
-            && maybe_y_positions.is_some()
-            && maybe_x_positions.as_ref().unwrap().len()
-                == maybe_y_positions.as_ref().unwrap().len()
+        if let (Some(xs), Some(ys)) = (&maybe_x_positions, &maybe_y_positions)
+            && xs.len() == ys.len()
         {
-            let xs = maybe_x_positions.take().unwrap();
-            let ys = maybe_y_positions.take().unwrap();
             let mut positions: SmallList<BackgroundPosition, 1> =
                 SmallList::init_capacity(xs.len());
-            debug_assert_eq!(xs.slice().len(), ys.slice().len());
             for (x, y) in xs.slice().iter().zip(ys.slice().iter()) {
                 positions.append_assume_capacity(BackgroundPosition {
                     x: x.clone(),

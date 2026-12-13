@@ -725,11 +725,11 @@ pub(crate) fn escape_xml(str_: &[u8], writer: &mut impl bun_io::Write) -> crate:
     while i < len {
         let c = str_[i];
         match c {
-            b'&' | b'<' | b'>' | b'"' | b'\'' => {
+            _ if let Some(entity) = bun_core::strings::xml_escape_entity(c) => {
                 if i > last {
                     writer.write_all(&str_[last..i])?;
                 }
-                writer.write_all(bun_core::strings::xml_escape_entity(c).unwrap())?;
+                writer.write_all(entity)?;
                 last = i + 1;
             }
             b'\t' | b'\n' | b'\r' => {

@@ -599,6 +599,7 @@ fn emit_entry_value(
             ScopeSlot::Callee => lowering.builder.callee(),
             ScopeSlot::HomeObject => lowering.find_captured_value(Capture::Value(binding)),
             ScopeSlot::ModuleInstance => Some(lowering.get_module_instance()),
+            ScopeSlot::TemplateObject(_) => Some(lowering.get_entry_undefined(entry)),
             ScopeSlot::Class(slot) if class::is_filled_by_decorators(lowering.file.hir, slot) => {
                 Some(lowering.get_entry_undefined(entry))
             }

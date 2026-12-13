@@ -185,6 +185,8 @@ bitflags::bitflags! {
         const IS_LOADED_BY_PLUGIN = 1 << 2;
         /// See `function_text::is_reader`.
         const READS_FUNCTION_TEXT = 1 << 3;
+        /// Every import of it is like `import "./a.css"`.
+        const IS_UNREAD_CSS_STUB = 1 << 4;
     }
 }
 

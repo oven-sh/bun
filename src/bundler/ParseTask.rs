@@ -1305,28 +1305,23 @@ pub mod parse_worker {
                 if css_ast.local_scope.count() > 0 {
                     let _ = has_any_css_locals.fetch_add(1, Ordering::Relaxed);
                 }
-                // If this is a css module, the final exports object wil be set in `generateCodeForLazyExport`.
-                let root = Expr::init(E::Object::default(), Loc { start: 0 });
                 // `StylesheetExtra.symbols` is
                 // `Vec<bun_ast::Symbol>`; `new_lazy_export_ast_impl` takes
                 // `Vec<bun_ast::Symbol>`. Convert field-by-field so CSS-module local refs
                 // index a populated symbol table.
                 let symbols = css_symbols_to_parser_symbols(&extra.symbols, bump);
-                // `temp_log` flushes into `log` on EVERY exit; match explicitly
-                // so accumulated CSS-module diagnostics are
-                // not dropped on the error path.
-                let lazy = js_parser::new_lazy_export_ast_impl(
-                    bump,
-                    &mut topts.define,
-                    opts,
-                    &temp_log,
-                    root,
-                    source,
-                    b"",
-                    symbols,
-                );
                 temp_log.append_to(log);
-                let mut ast = JSAst::init(lazy?.ok_or(AnyError::ParserError)?);
+                // The dev server's module format has no stubs.
+                let mut ast = if topts.output_format == options::Format::InternalBakeDev {
+                    let root = Expr::init(E::Object::default(), Loc { start: 0 });
+                    let define = &mut topts.define;
+                    let lazy = js_parser::new_lazy_export_ast_impl(
+                        bump, define, opts, log, root, source, b"", symbols,
+                    )?;
+                    JSAst::init(lazy.ok_or(AnyError::ParserError)?)
+                } else {
+                    crate::css_stubs::lazy_export_ast(bump, source, symbols, false)
+                };
                 *stylesheet = Some(Box::new(css_ast));
                 ast.import_records = bun_alloc::vec_from_iter_in(import_records, bump);
                 return Ok(ast);

@@ -475,7 +475,10 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
     /// JavaScript imports the stub of a stylesheet instead. Making the exports also checks `composes`.
     pub(crate) fn is_css_without_exports(&self, source_index: crate::IndexInt) -> bool {
         let sheet = self.parse_graph().css_asts[source_index as usize].as_deref();
-        sheet.is_some_and(|sheet| sheet.composes.count() == 0)
+        let is_unread_stub = self.parse_graph().input_files.items_flags()[source_index as usize]
+            .contains(crate::Graph::InputFileFlags::IS_UNREAD_CSS_STUB)
+            && self.graph.meta.items_flags()[source_index as usize].wrap == WrapKind::None;
+        (is_unread_stub || sheet.is_some_and(|sheet| sheet.composes.count() == 0))
             && self.options.output_format != Format::InternalBakeDev
             && !self.graph.files.items_entry_point_kind()[source_index as usize].is_entry_point()
     }
@@ -1935,6 +1938,7 @@ impl<'a> LinkerContext<'_, 'a> {
 
         // Collect all local css names
         let mut local_css_names: HashMap<Ref, ()> = HashMap::new();
+        let scratch = ::bun_alloc::Arena::new();
 
         for (source_index, maybe_css_ast) in all_css_asts.iter().enumerate() {
             if let Some(css_ast) = maybe_css_ast.as_deref() {
@@ -1967,8 +1971,6 @@ impl<'a> LinkerContext<'_, 'a> {
                         let source = &all_sources[r#ref.source_index() as usize];
 
                         let original_name = symbol.original_name;
-                        // The hash itself is short-lived; use a scratch bump.
-                        let scratch = ::bun_alloc::Arena::new();
                         let final_generated_name = crate::bun_css::css_modules::scoped_name(
                             &scratch,
                             source.path.pretty,

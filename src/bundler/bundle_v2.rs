@@ -6668,7 +6668,12 @@ pub mod bv2_impl {
             // borrow to the `build_graphs` field so later `self.graph.*` writes don't overlap.
             let self_ptr = Some(bun_ptr::ParentRef::from_ref_mut(self));
             let dev_server_is_none = self.dev_server.is_none();
-            for (key_namespace, key_text, key_loader, mut new_task) in resolve_queue.drain() {
+            let tasks = resolve_queue.drain();
+            let count = tasks.size_hint().0;
+            self.graph.build_graphs[target].reserve(count);
+            bun_core::handle_oom(self.graph.input_files.ensure_unused_capacity(count));
+            bun_core::handle_oom(self.graph.ast.ensure_unused_capacity(count));
+            for (key_namespace, key_text, key_loader, mut new_task) in tasks {
                 let loader = new_task.loader.unwrap_or_else(|| {
                     new_task
                         .path

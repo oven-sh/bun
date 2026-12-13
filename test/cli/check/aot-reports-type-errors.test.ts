@@ -54,6 +54,39 @@ test.concurrent.each(["--threads=1", "--threads=4"])(
   longLimit,
 );
 
+const decorated = (options: object, line: string) => ({
+  "tsconfig.json": JSON.stringify({
+    compilerOptions: {
+      strict: true,
+      noEmit: true,
+      target: "esnext",
+      module: "esnext",
+      moduleResolution: "bundler",
+      types: [],
+      skipLibCheck: true,
+      ...options,
+    },
+  }),
+  "main.ts": `function f(...args: any[]): any {}\n${line}\nconsole.log(typeof c);\n`,
+});
+
+// The decorator of a parameter isn't valid here, and what stands behind it is still checked. In code that a build
+// folds away, neither is an error of the program.
+test.concurrent(
+  "bun check --aot reports a modifier behind a decorator that is not valid, and nothing in code that is folded away",
+  async () => {
+    using folded = tempDir("check-aot-decorator", decorated({}, "const c = true ? 1 : class { m(@f x: number) {} };"));
+    expect(await check(String(folded), "--aot", "main.ts")).toEqual({ errors: [], exitCode: 0 });
+    expect(await check(String(folded), "main.ts")).toEqual({ errors: ["main.ts(2,32): error TS1206"], exitCode: 1 });
+    const legacy = { experimentalDecorators: true };
+    using modifier = tempDir("check-aot-decorator", decorated(legacy, "const c = @f export class {};"));
+    const plain = await check(String(modifier), "main.ts");
+    expect(plain).toEqual({ errors: ["main.ts(2,14): error TS1184"], exitCode: 1 });
+    expect(await check(String(modifier), "--aot", "main.ts")).toEqual(plain);
+  },
+  longLimit,
+);
+
 // lowered.mjs and requires.cjs are not checked, and they come before checked.ts in the program. To add one, requires.cjs needs the
 // type of `level`, so lowering it is the first to evaluate the initializer in checked.ts. The error still belongs to
 // checked.ts, and it is reported once.

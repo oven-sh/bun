@@ -19,6 +19,7 @@ use rustc_hir::{
 use rustc_lint::{LateContext, LateLintPass, Level, LintContext};
 use rustc_middle::lint::LintLevelSource;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::ty::TyCtxt;
 use rustc_middle::ty::print::with_no_trimmed_paths;
 use rustc_span::Span;
 use rustc_structures::CrateType;
@@ -226,10 +227,11 @@ impl<'tcx> LateLintPass<'tcx> for UnusedPub {
                         .filter(|id| cx.effective_visibilities.is_reachable(**id))
                         .filter_map(|id| own_ref(cx, *id)),
                 );
-                records::write_refs(&unit.refs(dir), &refs);
+                written(cx, records::write_refs(&unit.refs(dir), &refs));
                 if !self.is_test && !self.is_proc_macro {
                     let section = crate::baseline::section_name(cx);
-                    records::write_defs(&unit.defs(dir), &section, defs.iter().map(|(.., d)| d));
+                    let defs = defs.iter().map(|(.., d)| d);
+                    written(cx, records::write_defs(&unit.defs(dir), &section, defs));
                 }
             }
         }
@@ -270,6 +272,14 @@ pub(crate) fn this_unit(cx: &LateContext<'_>) -> Option<(PathBuf, Unit)> {
     ))
 }
 
+/// Fails the compilation, or `cargo mordant` would read the record of an earlier one.
+pub(crate) fn written(cx: &LateContext<'_>, result: Result<(), records::NotWritten>) {
+    if let Err(records::NotWritten { path, cause }) = result {
+        let path = path.display();
+        (cx.tcx.dcx()).err(format!("mordant: could not write `{path}`: {cause}"));
+    }
+}
+
 impl UnusedPub {
     fn record_def(
         &mut self,
@@ -283,7 +293,7 @@ impl UnusedPub {
             || item_span.from_expansion()
             || !cx.effective_visibilities.is_reachable(def_id)
             || exempt(cx, def_id)
-            || included(cx, hir_id, item_span)
+            || included(cx.tcx, hir_id, item_span)
         {
             return;
         }
@@ -469,20 +479,20 @@ fn enclosing_impl_self_adt(cx: &LateContext<'_>, hir_id: HirId) -> Option<DefId>
 /// changes file, but then the module body and its items agree; only
 /// `include!` puts an item in a file its module body is not in, at some
 /// level between the item and the crate root.
-fn included(cx: &LateContext<'_>, hir_id: HirId, item_span: Span) -> bool {
-    let sm = cx.tcx.sess.source_map();
+pub(crate) fn included(tcx: TyCtxt<'_>, hir_id: HirId, item_span: Span) -> bool {
+    let sm = tcx.sess.source_map();
     let file_of = |span: Span| sm.lookup_source_file(span.lo()).start_pos;
     let mut file = file_of(item_span);
-    let mut module = cx.tcx.parent_module(hir_id);
+    let mut module = tcx.parent_module(hir_id);
     loop {
-        match cx.tcx.hir_node_by_def_id(module.to_local_def_id()) {
+        match tcx.hir_node_by_def_id(module.to_local_def_id()) {
             Node::Crate(body) => return file != file_of(body.spans.inner_span),
             Node::Item(item) if let ItemKind::Mod(_, body) = item.kind => {
                 if file != file_of(body.spans.inner_span) {
                     return true;
                 }
                 file = file_of(item.span);
-                module = cx.tcx.parent_module(item.hir_id());
+                module = tcx.parent_module(item.hir_id());
             }
             _ => return false,
         }

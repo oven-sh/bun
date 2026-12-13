@@ -1,6 +1,8 @@
 //! OpenTelemetry tracing: `Bun.otel`, the `@opentelemetry/api` providers, the exporters, and what Bun's own
 //! APIs record their spans with. README.md says how to instrument one.
 
+#![feature(arbitrary_self_types)]
+
 mod api;
 mod baggage;
 mod configure;

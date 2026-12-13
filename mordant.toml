@@ -17,6 +17,12 @@ lock-guard-types = ["GuardedLock", "threading::MutexGuard", "RwLockReadGuard", "
 # The raw mutex locks and unlocks by hand, with no guard.
 lock-methods = ["threading::Mutex::lock"]
 unlock-methods = ["threading::Mutex::unlock"]
+# Nothing outside this repo links these crates.
+closed-workspace = true
+# Hold a value the way `Cell` does.
+cell-types = ["JsCell", "RacyCell"]
+# Stores each field in an array of its own.
+column-types = ["MultiArrayList"]
 # Lints this repo has decided not to act on. Everything else in the pack is
 # on; add a lint here only with a reason.
 disabled = [

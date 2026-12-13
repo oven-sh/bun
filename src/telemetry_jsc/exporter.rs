@@ -1,7 +1,6 @@
 //! Where batches go: a collector over OTLP/HTTP, stderr, or a function.
 
 use core::fmt;
-use core::ptr::NonNull;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -10,13 +9,14 @@ use std::time::Duration;
 use bun_http::async_http::Options as HttpOptions;
 use bun_http::compress_body::{CompressEncoding, CompressOption};
 use bun_http::{
-    AsyncHTTP, FetchRedirect, FinishedRequest, HTTPClientResult, HTTPClientResultCallback,
-    HTTPResponseMetadata, HTTPThread, HeaderBuilder, Method,
+    AsyncHTTP, FetchRedirect, FinishedRequest, HTTPClientResult, HTTPResponseMetadata, HTTPThread,
+    HeaderBuilder, Method, ProxySettings, RequestOwner,
 };
 use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::js_promise::Status;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{JSGlobalObject, JSValue, JsResult, Strong, VmHandle, bun_string_jsc};
+use bun_ptr::{Unique, UniqueMut};
 use bun_telemetry::MonoInstant;
 use bun_telemetry::processor::{
     self, Backoff, ExportAttempt, ExportPayload, ExportResult, Exporter, OwnerKey,
@@ -250,35 +250,28 @@ impl OtlpHttpExporter {
 
     fn send(self: Arc<Self>, attempt: ExportAttempt) {
         let aborted = Arc::new(AtomicBool::new(false));
-        let request = bun_core::heap::into_raw(Box::new(Request {
-            exporter: self,
-            attempt,
-            aborted: Arc::clone(&aborted),
-            async_http_id: 0,
-            began_at_exit: processor::global().is_closing(),
-        }));
-        // SAFETY: `Request::finish` frees it, once the client that borrows from it is gone.
-        let borrowed: &'static mut Request = unsafe { &mut *request };
-        let exporter = &*borrowed.exporter;
+        // SAFETY: each is behind an `Arc` that `Request` holds until the client is gone.
+        let (exporter, payload, signal) = unsafe {
+            (
+                &*Arc::as_ptr(&self),
+                &*Arc::as_ptr(attempt.payload()),
+                &*Arc::as_ptr(&aborted),
+            )
+        };
         let mut http = AsyncHTTP::init(
             Method::POST,
-            URL::parse(&exporter.url),
+            URL::parse(&exporter.url).into(),
             bun_core::handle_oom(exporter.headers.entries.clone()),
-            exporter.headers.content.written_slice(),
-            &borrowed.attempt.payload().body,
-            HTTPClientResultCallback::new_with_release(
-                request,
-                Request::on_result,
-                Request::release_at_shutdown,
-            ),
+            exporter.headers.content.written_slice().into(),
+            &payload.body,
             // Following a redirect would send the credentials in `headers` to whoever it names.
             FetchRedirect::Error,
             HttpOptions {
-                http_proxy: (!exporter.proxy.is_empty()).then(|| URL::parse(&exporter.proxy)),
+                proxy_settings: ProxySettings::fixed(&exporter.proxy),
                 reject_unauthorized: Some(exporter.reject_unauthorized),
                 idle_timeout_seconds: Some(exporter.timeout.as_secs() as u32 + 1),
                 signals: Some(bun_http::Signals {
-                    aborted: Some(NonNull::from_ref(Arc::as_ref(&borrowed.aborted))),
+                    aborted: Some(signal),
                     ..Default::default()
                 }),
                 compress: (exporter.compression == Compression::Gzip).then_some(CompressOption {
@@ -289,14 +282,21 @@ impl OtlpHttpExporter {
             },
         );
         http.client.flags.ignores_request_limit = true;
-        borrowed.async_http_id = http.client.async_http_id;
-        exporter.in_flight.lock().push(Deadline {
-            async_http_id: http.client.async_http_id,
-            aborted,
-            at: MonoInstant::now() + exporter.timeout,
+        let async_http_id = http.client.async_http_id;
+        self.in_flight.lock().push(Deadline {
+            async_http_id,
+            aborted: Arc::clone(&aborted),
+            at: MonoInstant::now() + self.timeout,
         });
+        let request = Unique::from(Box::new(Request {
+            exporter: self,
+            attempt,
+            aborted,
+            async_http_id,
+            began_at_exit: processor::global().is_closing(),
+        }));
         bun_http::http_thread::init(&Default::default());
-        HTTPThread::schedule([http]);
+        HTTPThread::schedule([http.with_owner(request)]);
     }
 
     #[optimize(size)]
@@ -395,28 +395,23 @@ struct Request {
     began_at_exit: bool,
 }
 
-impl Request {
-    fn on_result(
-        this: *mut Self,
-        finished: Option<FinishedRequest>,
-        mut result: HTTPClientResult<'_>,
-    ) {
-        if result.has_more {
-            return;
-        }
-        drop(finished);
+impl RequestOwner for Request {
+    fn on_progress(self: UniqueMut<'_, Self>, _: HTTPClientResult<'_>) {}
+
+    fn on_finish(self: Unique<Self>, client: FinishedRequest, mut result: HTTPClientResult<'_>) {
+        drop(client);
         let mut body = Vec::new();
         result.body_into(&mut body);
         let result = (result.into_metadata().map_err(SendError::Transport))
             .and_then(|response| check_response(&response, &body));
         // SAFETY: the box of `send`, and this is its last result.
-        unsafe { bun_core::heap::take(this) }.finish(result);
+        unsafe { bun_core::heap::take(self.into_raw()) }.finish(result);
     }
 
     #[optimize(size)]
-    unsafe fn release_at_shutdown(this: *mut ()) {
+    fn on_shutdown(self: Unique<Self>) {
         // SAFETY: the box of `send`, which gets no result any more.
-        let this = unsafe { bun_core::heap::take(this.cast::<Self>()) };
+        let this = unsafe { bun_core::heap::take(self.into_raw()) };
         let mut turns = this.exporter.turns.lock();
         let mut waiting = core::mem::take(&mut turns.waiting);
         waiting.extend(turns.refused_at_exit.drain(..).map(|(attempt, _)| attempt));
@@ -424,7 +419,9 @@ impl Request {
         waiting.into_iter().for_each(ExportAttempt::abandoned);
         this.attempt.abandoned();
     }
+}
 
+impl Request {
     fn finish(self, result: Result<(), SendError>) {
         (self.exporter.in_flight.lock()).retain(|d| d.async_http_id != self.async_http_id);
         let spans = self.attempt.payload().span_count;

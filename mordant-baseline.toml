@@ -168,7 +168,6 @@
 "field_valid_only_when:src/http/HTTPRequestBody.rs" = 1
 "field_valid_only_when:src/http/InternalState.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
-"generic_body_not_generic:src/http/lib.rs" = 2
 "option_bool_as_enum:src/http/HeaderValueIterator.rs" = 1
 "options_as_enum:src/http/Signals.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
@@ -642,7 +641,6 @@
 "bare_bool_args:src/uws_sys/WebSocket.rs" = 1
 "bool_picks_one_of_two:src/uws_sys/Response.rs" = 1
 "bool_picks_one_of_two:src/uws_sys/udp.rs" = 2
-"unused_pub:src/uws_sys/Loop.rs" = 2
 
 [bun_valkey]
 "derived_field:src/valkey/client.rs" = 1

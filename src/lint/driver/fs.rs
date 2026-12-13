@@ -256,7 +256,7 @@ pub(crate) fn list(path: &[u8]) -> Option<Listing> {
     let mut entries = bun_sys::iterate_dir(directory.fd());
     while let Ok(Some(entry)) = entries.next() {
         let name = entry.name.slice_u8();
-        let kind = match entry.kind {
+        let kind = match entry.kind() {
             // This file system doesn't report the kind along with the name.
             EntryKind::Unknown => match bun_sys::lstatat(directory.fd(), entry.name.as_zstr()) {
                 Ok(found) => bun_sys::kind_from_mode(found.st_mode as _),

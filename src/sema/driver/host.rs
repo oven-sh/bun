@@ -1109,7 +1109,7 @@ fn list(path: &[u8]) -> Directory {
         };
         let name = entry.name.slice_u8();
         // The entry kind from the directory listing avoids a system call per file.
-        let is_link = match entry.kind {
+        let is_link = match entry.kind() {
             EntryKind::SymLink => true,
             EntryKind::Unknown => match bun_sys::lstatat(directory.fd(), entry.name.as_zstr()) {
                 Ok(found) => bun_sys::kind_from_mode(found.st_mode as _) == EntryKind::SymLink,
@@ -1117,14 +1117,11 @@ fn list(path: &[u8]) -> Directory {
             },
             _ => false,
         };
-        let kind = match entry.kind {
+        let kind = match entry.kind() {
             EntryKind::Directory => ExistsAtType::Directory,
             // A symlink has to be followed, unless the listing already tells what it points to. It may be dangling.
             EntryKind::SymLink | EntryKind::Unknown => {
-                let known = entry.link_is_directory().map(|it| match it {
-                    true => ExistsAtType::Directory,
-                    false => ExistsAtType::File,
-                });
+                let known = entry.kind_behind_link();
                 match known.or_else(|| kind_at(directory.fd(), name)) {
                     Some(kind) => kind,
                     None => continue,

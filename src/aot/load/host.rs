@@ -90,6 +90,7 @@ use crate::load::sources::{
 };
 use crate::load::test_runner_names;
 use crate::load::text_for_json_parse::is_taken_by_json_parse;
+use crate::load::top_level_constants::declare_constants;
 use crate::module_keys::{is_url_with_text, loader_name, name_of_text};
 use crate::options::{EntryText, Options};
 use crate::statistics::{Stage, StepClock};
@@ -2076,13 +2077,23 @@ impl CodeHost for LoadHost<'_> {
         let source = parsed_source_mut(payload);
         // A coverage report counts the lines of a factory.
         match source.kind == SourceKind::Program && !self.input.options.aot.counts_executions {
-            true => match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
-                // A test may replace the functions of `Object`.
-                TreeChange::Unchanged if !self.input.options.load.runs_tests() => {
-                    construct_objects_created_below(arena, atoms, hir, bound)
+            true => {
+                let runs_tests = self.input.options.load.runs_tests();
+                let declared = match runs_tests {
+                    true => TreeChange::Unchanged,
+                    false => declare_constants(atoms, hir, bound),
+                };
+                match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
+                    // A test may replace the functions of `Object`.
+                    TreeChange::Unchanged if !runs_tests => {
+                        match construct_objects_created_below(arena, atoms, hir, bound) {
+                            TreeChange::Unchanged => declared,
+                            change => change,
+                        }
+                    }
+                    change => change,
                 }
-                change => change,
-            },
+            }
             false => TreeChange::Unchanged,
         }
     }

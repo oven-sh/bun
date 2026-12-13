@@ -296,7 +296,22 @@ The modules that wait for such an `await` can run in a different order, though e
 
 An `import()` settles on the thread that called it, so it can't settle while that thread is blocked. If the main thread calls `join()` or `Atomics.wait()` for a thread that needs one of its pending imports, neither can continue, and the program can hang without an error. `await` the import before you block, or use `asyncJoin()`.
 
-In a compiled program, two things about `import()` change on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. And an import of a CommonJS file that threw can reject with the same error instead of running the file again.
+During a `require()` of an ES module, a CommonJS file can throw, have its error caught, and then be imported. Once the first `Thread` has started, that import runs the file again. Before that, it gets a module without exports.
+
+In a compiled program, `import()` changes on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. An import of a CommonJS file that threw can reject with the same error instead of running the file again, and `module.id` and `module.parent` can differ around such a file.
+
+In a compiled program, a thread loads a cycle of ES modules and CommonJS files as the main thread does. Later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. One thread is enough, and loading the cycle on the main thread first gives the same faults. A thread's `import()` of such a cycle can also reject with the `Deadlock` error if the main thread calls `join()` while it has such an import pending. Await that import first, or use `asyncJoin()`.
+
+Loading has these other limits. To avoid them, load the modules before you start the threads.
+
+- In a compiled program, threads that load a cycle of ES modules and CommonJS files at once can disturb each other. A `require()` that never runs is enough to make such a cycle. A `require()` can then throw `require() async module`, a module can run before one that it imports has finished, and a CommonJS file can get two namespace objects. A package from disk that throws in such a cycle can run twice.
+- If a CommonJS file starts a thread that imports it back through an ES module, that module is linked with the exports so far. If one is missing, the import fails on every thread.
+- In a compiled program, if a CommonJS file joins a thread that imports it back, a pending import of the file can succeed before the file ends, and so miss an error that it throws later.
+- If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
+- A compiled CommonJS file has one set of exports for all of its importers. One that imported it in a cycle can see them change when the file ends.
+- In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
+- Under `bun test --aot`, once the main thread has imported code from disk, a thread's `import()` of a cycle of ES modules and CommonJS files can spin forever while the main thread has such an import pending. Await the main thread's import first.
+- While a `require()` cycle is still loading, `require()` of its members can be slower on other threads.
 
 ### Cycles of ES modules and CommonJS
 

@@ -480,6 +480,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
     pub(crate) fn memory_cost(&self) -> usize {
         self.base_url_string_for_joining.get().len()
+            + self.h3_alt_svc.get().len()
             + self.config.get().memory_cost()
             + self
                 .dev_server

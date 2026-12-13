@@ -234,6 +234,7 @@ impl S3Credentials {
             + self.secret_access_key.len()
             + self.endpoint.len()
             + self.bucket.len()
+            + self.session_token.len()
     }
 
     pub fn dupe(&self) -> RefPtr<S3Credentials> {

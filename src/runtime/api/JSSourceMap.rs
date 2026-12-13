@@ -188,7 +188,8 @@ impl JSSourceMap {
     }
 
     pub(crate) fn estimated_size(&self) -> usize {
-        self.sources.len() * core::mem::size_of::<bstring::String>() + self.sourcemap.memory_cost()
+        (self.sources.len() + self.names.len()) * core::mem::size_of::<bstring::String>()
+            + self.sourcemap.memory_cost()
     }
 
     fn mapping_name_to_js(&self, global: &JSGlobalObject, mapping: &Mapping) -> JsResult<JSValue> {

@@ -1684,7 +1684,7 @@ pub mod parse_worker {
     impl BunLogOptions {
         fn append(&self, log: &Log, namespace: &[u8]) {
             let source_line_text = self.source_line_text.as_slice();
-            let length = (self.column_end - self.column).max(0) as usize;
+            let length = (self.column_end - self.column).max(0) as u32;
             let location = Location {
                 file: Box::from(self.path.as_slice()),
                 namespace: Box::from(namespace),
@@ -1692,7 +1692,8 @@ pub mod parse_worker {
                 column: self.column.max(-1),
                 length,
                 line_text: (!source_line_text.is_empty()).then(|| Box::from(source_line_text)),
-                offset: length,
+                offset: length as usize,
+                cut_around: None,
             };
             let mut msg = Msg {
                 data: bun_ast::Data {

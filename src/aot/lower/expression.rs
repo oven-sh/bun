@@ -438,12 +438,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             ExprKind::BigInt(digits) => self.emit_constant(Constant::BigInt(digits)),
             ExprKind::Decimal(text) => array::lower_decimal_literal(self, expression, text, false),
-            ExprKind::Regex { .. } => array::lower_regexp_literal(self, expression),
+            ExprKind::Regex { pattern, flags } => {
+                array::lower_regexp_literal(self, expression, pattern, flags)
+            }
             ExprKind::Template { .. } => {
                 self.lower_unless_constant(expression, template::lower_template_literal)
             }
-            ExprKind::TaggedTemplate(_) => {
-                template::lower_tagged_template(self, expression, evaluation.tail)
+            ExprKind::TaggedTemplate(tagged) => {
+                template::lower_tagged_template(self, expression, tagged, evaluation.tail)
             }
             ExprKind::Object(_) if self.file.is_literal_of_bodies(expression) => {
                 let layout = self.file.untyped_layout(&[]);
@@ -458,7 +460,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     {
                         self.lower_decided_data(expression)
                     }
-                    None => object::lower_object_literal(self, expression),
+                    None => object::lower_object_literal(self, expression, properties),
                 }
             }
             ExprKind::Array(_) | ExprKind::Object(_)
@@ -468,8 +470,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             {
                 self.lower_decided_data(expression)
             }
-            ExprKind::Array(_) => array::lower_array_literal(self, expression),
-            ExprKind::Object(_) => object::lower_object_literal(self, expression),
+            ExprKind::Array(elements) => array::lower_array_literal(self, expression, elements),
+            ExprKind::Object(properties) => {
+                object::lower_object_literal(self, expression, properties)
+            }
             ExprKind::Fn(function) => self.lower_function_expression(function, evaluation.name),
             ExprKind::Class(class) => self.lower_class_expression(class, evaluation.name),
             ExprKind::Dot { .. } | ExprKind::Index { .. } | ExprKind::Call(_)
@@ -508,13 +512,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             {
                 array::lower_decimal_literal(self, expression, text, is_negative)
             }
-            ExprKind::Unary { op, .. } => match op {
+            ExprKind::Unary { op, operand } => match op {
                 UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
-                    assignment::lower_update(self, expression, ResultUsage::Value)
+                    assignment::lower_update(self, expression, op, operand, ResultUsage::Value)
                 }
                 _ => self.lower_unless_constant(expression, operator::lower_unary),
             },
-            ExprKind::Binary { op, .. } => match op {
+            ExprKind::Binary { op, left, right } => match op {
                 BinOp::And | BinOp::Or | BinOp::Nullish => {
                     match self.find_operand_named_in_place_of(expression, evaluation) {
                         Some(operand) => self.lower_expression_in(operand, evaluation),
@@ -525,13 +529,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     if let Some(copied) = self.file.hir.copied_factory_of(expression) {
                         return self.lower_call_of_copied_factory(copied);
                     }
-                    let last = logical::lower_comma_prefix(self, expression, ResultUsage::Value);
-                    self.lower_expression_in(last, Evaluation::at_tail(evaluation.tail))
+                    logical::lower_comma_prefix(self, left, ResultUsage::Value);
+                    self.lower_expression_in(right, Evaluation::at_tail(evaluation.tail))
                 }
                 _ => self.lower_unless_constant(expression, operator::lower_binary),
             },
-            ExprKind::Assign { .. } => {
-                assignment::lower_assignment(self, expression, ResultUsage::Value)
+            ExprKind::Assign { op, target, value } => {
+                let usage = ResultUsage::Value;
+                assignment::lower_assignment(self, expression, op, target, value, usage)
             }
             ExprKind::Cond { .. } => {
                 match self.find_operand_named_in_place_of(expression, evaluation) {
@@ -540,10 +545,13 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 }
             }
             ExprKind::Spread(operand) => self.lower_expression(operand),
-            ExprKind::Await(_) => async_function::lower_await(self, expression),
-            ExprKind::Yield { .. } => generator::lower_yield(self, expression),
+            ExprKind::Await(operand) => async_function::lower_await(self, expression, operand),
+            ExprKind::Yield { value, star: true } => self.lower_yield_star(expression, value),
+            ExprKind::Yield { value, star: false } => {
+                generator::lower_yield(self, expression, value)
+            }
             ExprKind::Jsx(_) => self.lower_jsx(expression, evaluation.tail),
-            ExprKind::ImportCall { .. } => module::lower_import_call(self, expression),
+            ExprKind::ImportCall { args, .. } => module::lower_import_call(self, expression, args),
             ExprKind::ImportMeta => self.lower_import_meta(),
             ExprKind::As { expr: operand, ty } => {
                 self.lower_assertion(expression, operand, ty, evaluation)
@@ -685,8 +693,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             return self.lower_simplified_expression(expression);
         }
         match self.file.hir[expression].kind {
-            ExprKind::Assign { .. } => {
-                assignment::lower_assignment(self, expression, ResultUsage::Effect);
+            ExprKind::Assign { op, target, value } => {
+                let usage = ResultUsage::Effect;
+                assignment::lower_assignment(self, expression, op, target, value, usage);
             }
             ExprKind::Cond { .. } => {
                 self.lower_conditional(expression, usage, Tail::No);
@@ -696,8 +705,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.lower_logical(expression, usage, Tail::No);
                 }
                 BinOp::Comma => {
-                    let last = logical::lower_comma_prefix(self, expression, usage);
-                    self.lower_for_effect(last, usage);
+                    logical::lower_comma_prefix(self, left, usage);
+                    self.lower_for_effect(right, usage);
                 }
                 BinOp::EqEqEq | BinOp::NotEqEq if usage == ResultUsage::Effect => {
                     self.lower_expression_for_effect(left);
@@ -709,7 +718,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             },
             ExprKind::Unary { op, operand } => match op {
                 UnOp::PreInc | UnOp::PreDec | UnOp::PostInc | UnOp::PostDec => {
-                    assignment::lower_update(self, expression, ResultUsage::Effect);
+                    assignment::lower_update(self, expression, op, operand, ResultUsage::Effect);
                 }
                 UnOp::Void if usage == ResultUsage::Effect => {
                     self.lower_expression_for_effect(operand);
@@ -721,6 +730,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 {
                     self.lower_expression_for_effect(operand);
                 }
+                UnOp::Minus if self.file.hir.is_decimal_literal(expression) => {}
                 UnOp::Plus | UnOp::Minus | UnOp::BitNot | UnOp::Typeof | UnOp::Delete => {
                     self.lower_by_decision(expression, Evaluation::PLAIN);
                 }
@@ -737,6 +747,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             | ExprKind::Number(_)
             | ExprKind::String(_)
             | ExprKind::BigInt(_)
+            | ExprKind::Decimal(_)
             | ExprKind::JsxText(_) => {}
             _ => {
                 self.lower_by_decision(expression, Evaluation::PLAIN);
@@ -913,6 +924,10 @@ impl FileLowering<'_, '_, '_, '_> {
                         && names_below_top_level =>
                 {
                     reads_member = true
+                }
+                ExprKind::Decimal(_) => {}
+                ExprKind::Unary { operand, .. } if hir.is_decimal_literal(part) => {
+                    parts.push((operand, is_below_void));
                 }
                 _ if self.is_read_left_out_by_bun_run(part) => reads_member = true,
                 _ => return false,

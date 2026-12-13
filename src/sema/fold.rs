@@ -235,7 +235,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| reads[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn decision(&self, expr: ExprId) -> Decision<'s> {
         if !self.is_decided.has(expr.idx()) {
             return Decision::Unknown;
@@ -261,7 +261,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| &constants[index])
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn constant(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
         let Some(node) = hir.exprs.get(expr.idx()) else {
             return FoldedValue::Unknown;
@@ -453,7 +453,7 @@ impl<'s> Decisions<'s> {
             expr = hir.skip_type_assertions(expr);
             match self.find_operand_alone_in_bun_run(hir, expr) {
                 Some(operand) => expr = operand,
-                None => return hir.decimal_literal(expr).is_some(),
+                None => return hir.is_decimal_literal(expr),
             }
         }
     }

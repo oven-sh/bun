@@ -778,6 +778,18 @@ impl core::fmt::Write for VecWriter<'_> {
     }
 }
 
+pub trait PushFmt {
+    /// Appends `args`. Like `format!`, panics if a `Display` impl fails.
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>);
+}
+
+impl PushFmt for Vec<u8> {
+    #[inline]
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>) {
+        core::fmt::write(&mut VecWriter(self), args).expect("a Display impl returned an error");
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // parse_int / parse_unsigned — canonical &[u8] integer parsers.
 //
@@ -812,7 +824,7 @@ impl ParseIntError {
 #[inline]
 fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     debug_assert!((2..=36).contains(&radix));
-    if digits.is_empty() || digits[0] == b'_' || *digits.last().unwrap() == b'_' {
+    if matches!(digits, [] | [b'_', ..] | [.., b'_']) {
         return Err(ParseIntError::InvalidCharacter);
     }
     let radix_u = radix as u128;
@@ -1272,12 +1284,12 @@ fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt:
 // HostFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Writes `host`, then `:port` unless `host` already carries one or `port` is the scheme default.
+/// Writes `host`, then `:port` unless `host` already carries one or `port` is `default_port`.
 pub struct HostFormatter<'a> {
     /// `example.com`, `example.com:8080`, `[::1]` or `[::1]:8080`.
     pub host: &'a [u8],
     pub port: Option<u16>,
-    pub is_https: bool,
+    pub default_port: u16,
 }
 
 impl HostFormatter<'_> {
@@ -1299,13 +1311,10 @@ impl Display for HostFormatter<'_> {
             return Ok(());
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.is_https && self.port == Some(443))
-            || (!self.is_https && self.port == Some(80));
-        if !is_port_optional {
-            write!(f, ":{}", self.port.unwrap())?;
+        match self.port {
+            Some(port) if port != self.default_port => write!(f, ":{port}"),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 }
 

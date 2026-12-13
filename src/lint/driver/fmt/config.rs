@@ -954,13 +954,52 @@ impl Config {
 #[derive(Default)]
 pub(crate) struct Resolved {
     pub(crate) options: FormatOptions,
-    /// oxfmt's `insertFinalNewline: false`.
-    pub(crate) omits_final_newline: bool,
-    /// True if the file's options include one of [`Configs::unsupported_options`].
-    pub(crate) has_unsupported_option: bool,
-    /// Format files with errors that oxc's parser recovers from, as oxc's formatter tests do. oxfmt itself rejects
+    pub(crate) frontend: Frontend,
+}
+
+/// What runs the formatter.
+#[derive(Copy, Clone)]
+pub(crate) enum Frontend {
+    Tool {
+        /// oxfmt's `insertFinalNewline: false`.
+        omits_final_newline: bool,
+        /// True if the file's options include one of [`Configs::unsupported_options`].
+        has_unsupported_option: bool,
+    },
+    /// Formats files with errors that oxc's parser recovers from, as oxc's formatter tests do. oxfmt itself rejects
     /// them.
-    pub(crate) formats_recoverable_errors: bool,
+    FormatterTests,
+}
+
+impl Default for Frontend {
+    fn default() -> Frontend {
+        Frontend::Tool {
+            omits_final_newline: false,
+            has_unsupported_option: false,
+        }
+    }
+}
+
+impl Frontend {
+    pub(crate) fn omits_final_newline(self) -> bool {
+        match self {
+            Frontend::Tool {
+                omits_final_newline,
+                ..
+            } => omits_final_newline,
+            Frontend::FormatterTests => false,
+        }
+    }
+
+    pub(crate) fn has_unsupported_option(self) -> bool {
+        match self {
+            Frontend::Tool {
+                has_unsupported_option,
+                ..
+            } => has_unsupported_option,
+            Frontend::FormatterTests => false,
+        }
+    }
 }
 
 /// Adds the JSX settings from the `tsconfig.json` at `path`, after those of the files it extends.
@@ -1064,6 +1103,16 @@ enum Emulated {
     },
 }
 
+/// Which configuration file applies to a file.
+enum Lookup {
+    /// `--config`, or the one of Vite+.
+    Named(Result<Arc<Config>, Fatal>),
+    Nearest {
+        /// [`Configs::lacks_file`]
+        lacks_file: OnceLock<bool>,
+    },
+}
+
 pub(crate) struct Configs<'c> {
     options: Cow<'c, Options>,
     environment: &'c Environment<'c>,
@@ -1074,12 +1123,9 @@ pub(crate) struct Configs<'c> {
     bunfig_base_directory: Vec<u8>,
     /// The number of configuration files that were run.
     pub(crate) scripts_run: AtomicUsize,
-    /// `--config`
-    named: Option<Result<Arc<Config>, Fatal>>,
+    lookup: Lookup,
     /// [`Configs::name`]
     arguments: Guarded<Vec<Vec<u8>>>,
-    /// [`Configs::lacks_file`]
-    lacks_file: OnceLock<bool>,
     /// [`Configs::note`]
     note: OnceLock<Vec<u8>>,
     /// True if the caller has already made sure that a file's configuration files apply.
@@ -1150,10 +1196,11 @@ impl<'c> Configs<'c> {
             overrides,
             environment,
             by_directory: Guarded::new(FxHashMap::default()),
-            named: None,
+            lookup: Lookup::Nearest {
+                lacks_file: OnceLock::new(),
+            },
             arguments: Default::default(),
             scripts_run: AtomicUsize::new(0),
-            lacks_file: OnceLock::new(),
             note: OnceLock::new(),
             applies_everywhere,
             emulated: Emulated::Prettier,
@@ -1205,7 +1252,7 @@ impl<'c> Configs<'c> {
             } else {
                 Flavor::Prettier
             };
-            configs.named = Some(match configs.load(&path, chosen) {
+            configs.lookup = Lookup::Named(match configs.load(&path, chosen) {
                 Ok(Some(config)) => Ok(config),
                 Ok(None) if VITE_CONFIG_NAMES.contains(&name) => Err(Fatal(
                     [
@@ -1219,13 +1266,16 @@ impl<'c> Configs<'c> {
             });
         } else if chosen == Flavor::Oxfmt && formatters.vite_plus {
             // One config for the whole project: the nearest one, walking up from the working directory, that has `fmt`.
-            configs.named = paths::ancestors(&environment.cwd)
+            let found = paths::ancestors(&environment.cwd)
                 .filter_map(|directory| {
                     (VITE_CONFIG_NAMES.iter())
                         .map(|name| paths::join(directory, name))
                         .find(|path| fs::is_file(path))
                 })
                 .find_map(|path| configs.load(&path, Flavor::Oxfmt).transpose());
+            if let Some(found) = found {
+                configs.lookup = Lookup::Named(found);
+            }
         }
         if chosen == Flavor::Oxfmt {
             // Everything cached so far was looked up the way Prettier does it.
@@ -1251,7 +1301,7 @@ impl<'c> Configs<'c> {
 
     /// Validates the configuration the run starts with. oxfmt stops if it's invalid.
     pub(crate) fn check(&self) -> Result<(), Fatal> {
-        if let Some(Err(error)) = &self.named {
+        if let Lookup::Named(Err(error)) = &self.lookup {
             return Err(Fatal(error.0.clone()));
         }
         if self.flavor() == Flavor::Oxfmt {
@@ -1543,7 +1593,10 @@ impl<'c> Configs<'c> {
             is_project_root,
         } = listed;
         let mut config = above.and_then(|it| it.config.clone());
-        if self.named.is_none() && self.options.config_lookup && self.applies_in(directory) {
+        if let Lookup::Nearest { lacks_file } = &self.lookup
+            && self.options.config_lookup
+            && self.applies_in(directory, lacks_file)
+        {
             // Try them in order, because a `package.json` doesn't have to contain a configuration.
             sort_slice(&mut candidates[..]);
             candidates.dedup();
@@ -1614,30 +1667,30 @@ impl<'c> Configs<'c> {
     /// One-time note for the user about which of two config files was picked.
     pub(crate) fn note(&self) -> Option<&[u8]> {
         // package.json's dependencies are also checked when `--config` is passed, but the note doesn't apply then.
-        let is_looked_for = self.named.is_none() && self.options.config_lookup;
+        let is_looked_for =
+            matches!(self.lookup, Lookup::Nearest { .. }) && self.options.config_lookup;
         self.note.get().filter(|_| is_looked_for).map(|it| &it[..])
     }
 
     /// True if neither the working directory nor any of its parents has a configuration file.
-    fn lacks_file(&self) -> bool {
+    fn lacks_file(&self, known: &OnceLock<bool>) -> bool {
         let has_none = || {
             let own = self.for_directory(&self.environment.cwd);
             own.is_ok_and(|it| it.config.is_none())
         };
-        *self.lacks_file.get_or_init(has_none)
+        *known.get_or_init(has_none)
     }
 
     pub(crate) fn conventions(&self) -> Conventions {
-        match self.flavor() {
-            Flavor::Oxfmt => Conventions::Oxfmt,
-            Flavor::Prettier
+        match (self.flavor(), &self.lookup) {
+            (Flavor::Oxfmt, _) => Conventions::Oxfmt,
+            (Flavor::Prettier, Lookup::Nearest { lacks_file })
                 if self.options.flavor.is_none()
-                    && self.named.is_none()
-                    && (!self.options.config_lookup || self.lacks_file()) =>
+                    && (!self.options.config_lookup || self.lacks_file(lacks_file)) =>
             {
                 Conventions::Native
             }
-            Flavor::Prettier => Conventions::Prettier,
+            (Flavor::Prettier, _) => Conventions::Prettier,
         }
     }
 
@@ -1652,13 +1705,13 @@ impl<'c> Configs<'c> {
     /// True if a configuration file in `directory` applies. It can be a program. So in a run whose working directory
     /// has none, only files in the working directory's parents or at or below it apply, and likewise for paths passed
     /// as [arguments](Configs::name), but not files that a pattern merely happens to reach.
-    fn applies_in(&self, directory: &[u8]) -> bool {
+    fn applies_in(&self, directory: &[u8], lacks_file: &OnceLock<bool>) -> bool {
         let is_for = |it: &[u8]| {
             paths::is_at_or_inside(it, directory) || paths::is_at_or_inside(directory, it)
         };
         self.applies_everywhere
             || is_for(&self.environment.cwd)
-            || !self.lacks_file()
+            || !self.lacks_file(lacks_file)
             || self.arguments.lock().iter().any(|it| is_for(it))
     }
 
@@ -1733,10 +1786,10 @@ impl<'c> Configs<'c> {
         &'s self,
         scope: &'s Scope,
     ) -> Result<Option<&'s Arc<Config>>, Fatal> {
-        match &self.named {
+        match &self.lookup {
             _ if !self.options.config_lookup => Ok(None),
-            Some(named) => named.as_ref().map(Some).map_err(Fatal::clone),
-            None => Ok(scope.config.as_ref()),
+            Lookup::Named(named) => named.as_ref().map(Some).map_err(Fatal::clone),
+            Lookup::Nearest { .. } => Ok(scope.config.as_ref()),
         }
     }
 
@@ -2113,6 +2166,7 @@ impl<'c> Configs<'c> {
         // With the origin of the last value read.
         let mut sort_tailwindcss: Option<(Vec<u8>, Origin)> = None;
         let mut sets_package_json_sorting = false;
+        let (mut omits_final_newline, mut has_unsupported_option) = (false, false);
         let tailwindcss_set_by = |origin: Origin| match config {
             Some(config) if config.flavor == Flavor::Oxfmt && origin == Origin::ConfigFile => {
                 SetBy::Oxfmt(paths::dirname(&config.path))
@@ -2157,9 +2211,7 @@ impl<'c> Configs<'c> {
                     sort_imports = Some(merged);
                 }
                 name if sort.set(name, value) => {}
-                b"insertFinalNewline" if is_known(name) => {
-                    resolved.omits_final_newline = value == b"false"
-                }
+                b"insertFinalNewline" if is_known(name) => omits_final_newline = value == b"false",
                 b"sortPackageJson" | b"sortPackageJson.sortScripts" if is_known(name) => {
                     let _ = resolved.options.set(name, value);
                     sets_package_json_sorting = true;
@@ -2221,7 +2273,7 @@ impl<'c> Configs<'c> {
                 }
                 name if is_tailwind(name) && value != b"false" => {
                     before_warning()?;
-                    resolved.has_unsupported_option = true;
+                    has_unsupported_option = true;
                     let mut unsupported = self.unsupported_options.lock();
                     if !unsupported.iter().any(|it| it == name) {
                         unsupported.push(name.to_vec());
@@ -2244,6 +2296,10 @@ impl<'c> Configs<'c> {
                 _ => {}
             }
         }
+        resolved.frontend = Frontend::Tool {
+            omits_final_newline,
+            has_unsupported_option,
+        };
         // `svelte = false` skips the files with any config, even one that sets the `parser` the plugin's README
         // recommends.
         if resolved.options.parser.as_deref() == Some(b"svelte")

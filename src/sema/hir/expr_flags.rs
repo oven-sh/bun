@@ -12,6 +12,8 @@ bitflags::bitflags! {
         const RESOLVED_AT_RUNTIME = 1 << 5;
         /// A literal that the copy of a factory has where the source reads a parameter.
         const PASSED_LITERAL = 1 << 6;
+        /// The `-` of `-1.5m`.
+        const SIGN_OF_DECIMAL_LITERAL = 1 << 7;
     }
 }
 
@@ -105,7 +107,7 @@ impl<S: Storage> FileIn<S> {
             ExprKind::Dot {
                 name_before_end: FAR_IN_BRACKETS,
                 ..
-            } if !self.is_js => self.written_kind(e),
+            } if !self.is_js() => self.written_kind(e),
             kind => kind,
         }
     }

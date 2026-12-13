@@ -742,10 +742,6 @@ pub(crate) fn write_object_type<'a>(
             write!(f, group(&inner).should_expand(has_line_comment));
         }
         Some(first) => {
-            let should_expand = f.options().expand == Expand::Auto
-                && !is_inexact_mark(first)
-                && f.source_text()
-                    .contains_newline(Span::new(ty.span().start, first.span().start));
             let content = format_with(|f| write_ts_signatures(members, f));
             let inner =
                 soft_block_indent_with_maybe_space(&content, f.options().bracket_spacing.value());
@@ -753,9 +749,11 @@ pub(crate) fn write_object_type<'a>(
                 true => write!(f, inner),
                 false => write!(
                     f,
-                    group(&inner)
-                        .should_expand(should_expand)
-                        .stays_expanded(f.options().expand == Expand::Auto)
+                    group(&inner).expand_like_source(f.options().expand, || {
+                        !is_inexact_mark(first)
+                            && f.source_text()
+                                .contains_newline(Span::new(ty.span().start, first.span().start))
+                    })
                 ),
             }
         }
@@ -1602,7 +1600,6 @@ fn is_simple_match_pattern(pattern: Expr<'_>) -> bool {
         | ExprTag::False
         | ExprTag::Number
         | ExprTag::BigInt
-        | ExprTag::Decimal
         | ExprTag::String => true,
         ExprTag::Unary => pattern.unary_op() != Some(UnOp::Void),
         _ => false,

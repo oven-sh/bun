@@ -353,35 +353,12 @@ impl JSGlobalObject {
 
     #[cold]
     #[inline(never)]
-    pub fn throw_missing_arguments_value(&self, arg_names: &[&str]) -> JsError {
-        match arg_names.len() {
-            0 => unreachable!("requires at least one argument"),
-            1 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!("The \"{}\" argument must be specified", arg_names[0]),
-                )
-                .throw(),
-            2 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\" and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1]
-                    ),
-                )
-                .throw(),
-            3 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\", \"{}\", and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1], arg_names[2]
-                    ),
-                )
-                .throw(),
-            _ => unreachable!("implement this message"),
-        }
+    pub fn throw_missing_argument(&self, name: &str) -> JsError {
+        self.err(
+            JscError::MISSING_ARGS,
+            format_args!("The \"{name}\" argument must be specified"),
+        )
+        .throw()
     }
 
     /// "Expected {field} to be a {typename} for '{name}'."

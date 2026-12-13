@@ -19,7 +19,7 @@ use bun_sys::{self, PosixStat};
 use bun_threading::{Guarded, UnboundedQueue};
 
 use crate::generated_bindgen::node_fs_stat_watcher::js_StatWatcher as js;
-use crate::node::stat::{StatsBig, StatsSmall};
+use crate::node::stat::{StatsBig, StatsKind, StatsSmall};
 use crate::node::types::PathLikeExt;
 use crate::timer::{EventLoopTimer, EventLoopTimerTag};
 
@@ -32,12 +32,11 @@ macro_rules! log {
 fn stat_to_js_stats(
     global_this: &JSGlobalObject,
     stats: &PosixStat,
-    bigint: bool,
+    kind: StatsKind,
 ) -> JsResult<JSValue> {
-    if bigint {
-        StatsBig::init(stats).to_js(global_this)
-    } else {
-        StatsSmall::init(stats).to_js(global_this)
+    match kind {
+        StatsKind::Big => StatsBig::init(stats).to_js(global_this),
+        StatsKind::Small => StatsSmall::init(stats).to_js(global_this),
     }
 }
 
@@ -247,7 +246,7 @@ impl StatWatcherScheduler {
         let now = Instant::now();
 
         let mut min_interval: i32 = i32::MAX;
-        let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
+        let mut closest_next_check = i32::MAX as u64;
         // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
         let any_closed = this.any_closed.swap(false, Ordering::Acquire);
         let mut scheduled = this.scheduled.lock();
@@ -367,7 +366,7 @@ pub(crate) struct StatWatcher {
     closed: AtomicBool,
     path: ZBox, // owned NUL-terminated path; was `[:0]u8` allocSentinel'd + freed in deinit (Drop frees)
     persistent: Cell<bool>,
-    bigint: bool,
+    stats_kind: StatsKind,
     interval: i32,
     created: Instant,
 
@@ -517,7 +516,7 @@ impl StatWatcher {
 
         // Propagated to the task fold: reporting here would leave a
         // termination pending for the next queued task's JS entry.
-        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.bigint)?;
+        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
         js::prev_stat_set_cached(js_this, global_this, jsvalue);
 
         StatWatcherScheduler::append(self);
@@ -533,7 +532,7 @@ impl StatWatcher {
             return Ok(());
         };
         let global_this = self.global_this();
-        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.bigint)?;
+        let jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
         js::prev_stat_set_cached(js_this, global_this, jsvalue);
 
         let result = js::listener_get_cached(js_this).unwrap().call(
@@ -606,7 +605,8 @@ impl StatWatcher {
         };
         let global_this = self.global_this();
         let prev_jsvalue = js::prev_stat_get_cached(js_this).unwrap_or(JSValue::UNDEFINED);
-        let current_jsvalue = stat_to_js_stats(global_this, &self.get_last_stat(), self.bigint)?;
+        let current_jsvalue =
+            stat_to_js_stats(global_this, &self.get_last_stat(), self.stats_kind)?;
         js::prev_stat_set_cached(js_this, global_this, current_jsvalue);
 
         // Propagate to the dispatcher: `report_error_or_terminate` reports a
@@ -624,7 +624,7 @@ impl StatWatcher {
             .map(drop)
     }
 
-    fn init(args: &Arguments) -> Result<JSValue, crate::Error> {
+    fn init(args: &Arguments) -> JSValue {
         log!("init");
 
         let mut slice = args.path.slice();
@@ -647,7 +647,7 @@ impl StatWatcher {
             closed: AtomicBool::new(false),
             path: alloc_file_path,
             persistent: Cell::new(args.persistent),
-            bigint: args.bigint,
+            stats_kind: args.stats_kind,
             interval: 5.max(args.interval),
             // Instant.now will not fail on our target platforms.
             created: Instant::now(),
@@ -678,7 +678,7 @@ impl StatWatcher {
             task: WorkPoolTask::default(),
         });
 
-        Ok(js_this)
+        js_this
     }
 }
 
@@ -698,7 +698,7 @@ pub(crate) struct Arguments {
     pub(crate) listener: JSValue,
 
     pub(crate) persistent: bool,
-    pub(crate) bigint: bool,
+    pub(crate) stats_kind: StatsKind,
     pub(crate) interval: i32,
 
     // JSC_BORROW per LIFETIMES.tsv — global outlives the parsed `Arguments`;
@@ -721,7 +721,7 @@ impl Arguments {
 
         let mut listener: JSValue = JSValue::ZERO;
         let mut persistent: bool = true;
-        let mut bigint: bool = false;
+        let mut stats_kind = StatsKind::Small;
         let mut interval: i32 = 5007;
 
         if let Some(options_or_callable) = arguments.next_eat() {
@@ -732,10 +732,7 @@ impl Arguments {
                     .get_boolean_strict(cx.global(), "persistent")?
                     .unwrap_or(true);
 
-                // default false
-                bigint = options_or_callable
-                    .get_boolean_strict(cx.global(), "bigint")?
-                    .unwrap_or(false);
+                stats_kind = StatsKind::from_options(cx.global(), options_or_callable)?;
 
                 if let Some(interval_) = options_or_callable.get(cx.global(), "interval")? {
                     if !interval_.is_number() && !interval_.is_any_int() {
@@ -764,14 +761,14 @@ impl Arguments {
             path,
             listener,
             persistent,
-            bigint,
+            stats_kind,
             interval,
             global_this: BackRef::new(cx.global()),
             context: cx.context().id(),
         })
     }
 
-    pub(crate) fn create_stat_watcher(self) -> Result<JSValue, crate::Error> {
+    pub(crate) fn create_stat_watcher(self) -> JSValue {
         StatWatcher::init(&self)
     }
 }

@@ -254,15 +254,13 @@ impl ArrayBuffer {
         pinned: false,
     };
 
-    // Via `#![feature(adt_const_params)]`: `JSType` derives `ConstParamTy`, so
-    // `KIND` is a true const-generic and the `match` const-folds (the
-    // unreachable arm becomes a post-mono `panic!`).
     pub fn create<const KIND: JSType>(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
-        match KIND {
-            JSType::Uint8Array => crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false),
-            JSType::ArrayBuffer => crate::cpp::Bun__createArrayBufferForCopy(global, bytes),
-            _ => panic!("ArrayBuffer::create: KIND not implemented"),
+        const { assert!(matches!(KIND, JSType::Uint8Array | JSType::ArrayBuffer)) };
+        if KIND == JSType::Uint8Array {
+            crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
+        } else {
+            crate::cpp::Bun__createArrayBufferForCopy(global, bytes)
         }
     }
 
@@ -280,16 +278,15 @@ impl ArrayBuffer {
         global: &JSGlobalObject,
         len: u32,
     ) -> JsResult<(JSValue, &'a mut [u8])> {
+        const { assert!(matches!(KIND, JSType::Uint8Array | JSType::ArrayBuffer)) };
         let mut ptr_out: *mut u8 = ptr::null_mut();
-        let buf = match KIND {
-            JSType::Uint8Array => crate::host_fn::from_js_host_call(global, || {
+        let buf = crate::host_fn::from_js_host_call(global, || {
+            if KIND == JSType::Uint8Array {
                 Bun__allocUint8ArrayForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            JSType::ArrayBuffer => crate::host_fn::from_js_host_call(global, || {
+            } else {
                 Bun__allocArrayBufferForCopy(global, len as usize, &mut ptr_out)
-            })?,
-            _ => panic!("ArrayBuffer::alloc: KIND not implemented"),
-        };
+            }
+        })?;
         // SAFETY: Bun__alloc*ForCopy writes a valid `len`-byte buffer pointer into ptr_out on success.
         let slice = unsafe { bun_core::ffi::slice_mut(ptr_out, len as usize) };
         Ok((buf, slice))
@@ -527,8 +524,17 @@ impl PinnedArrayBuffer {
         !self.buffer.can_be_freed_while_pinned() || self.snapshot(global)
     }
 
+    /// The same for a borrow that ends with the call, whose copy no collection would free.
+    pub fn copy_for_call_if_freeable_while_pinned(&mut self) -> bool {
+        !self.buffer.can_be_freed_while_pinned() || self.copy_bytes(|_| {})
+    }
+
     /// Copies the bytes, and later reads use the copy. Returns `false` if the copy can't be allocated.
     pub fn snapshot(&mut self, global: &JSGlobalObject) -> bool {
+        self.copy_bytes(|len| global.vm().report_extra_memory(len))
+    }
+
+    fn copy_bytes(&mut self, report: impl FnOnce(usize)) -> bool {
         if self.buffer.byte_len == 0 || self.copy.is_some() {
             return true;
         }
@@ -538,7 +544,7 @@ impl PinnedArrayBuffer {
             return false;
         }
         copy.extend_from_slice(bytes);
-        global.vm().report_extra_memory(copy.len());
+        report(copy.len());
         self.buffer.ptr = copy.as_mut_ptr();
         self.copy = Some(Box::new(NativeCopy {
             bytes: copy,

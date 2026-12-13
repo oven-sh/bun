@@ -1068,7 +1068,7 @@ impl Printer<'_, '_, '_, '_, '_> {
     /// `-1m` is a literal, and `-(true ? 1m : 0)` is none.
     #[cold]
     fn after_sign_and_decimal(&mut self, start: usize, operand: ExprId) {
-        if self.file.hir.decimal_literal(operand).is_some() {
+        if self.file.hir.is_decimal_literal(operand) {
             self.place_of_decimal.0 = start;
             return;
         }

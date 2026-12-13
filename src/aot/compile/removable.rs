@@ -722,7 +722,7 @@ impl<'a, 's> Removable<'a, 's> {
                     None => self.expression(operand),
                 }
             }
-            UnOp::Minus if self.hir.decimal_literal(operand).is_some() => true,
+            UnOp::Minus if self.hir.is_decimal_literal(operand) => true,
             UnOp::Plus | UnOp::Minus => self.has_folded_sign(operand),
             _ => false,
         }
@@ -1196,9 +1196,7 @@ impl<'a, 's> Removable<'a, 's> {
                 UnOp::Plus => Primitive::Number,
                 UnOp::Minus | UnOp::BitNot => match self.primitive(operand) {
                     Primitive::BigInt => Primitive::BigInt,
-                    Primitive::Unknown if hir.decimal_literal(expression).is_some() => {
-                        Primitive::Unknown
-                    }
+                    Primitive::Unknown if hir.is_decimal_literal(expression) => Primitive::Unknown,
                     Primitive::Unknown | Primitive::Mixed => Primitive::Mixed,
                     _ => Primitive::Number,
                 },

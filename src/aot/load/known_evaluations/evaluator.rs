@@ -1539,7 +1539,7 @@ impl<'a, 's> Evaluator<'a, 's> {
     fn source_of(&mut self, function: FnId) -> Option<Rc<[u8]>> {
         let hir = self.hir;
         let end = *self.ends.get(&function)?;
-        let source = match hir.is_js {
+        let source = match hir.is_js() {
             true => hir
                 .text
                 .get(hir[function].text_start as usize..end as usize)?,

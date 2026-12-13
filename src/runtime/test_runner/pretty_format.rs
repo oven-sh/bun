@@ -671,12 +671,19 @@ impl<'a> Formatter<'a> {
                         break;
                     }
 
+                    enum Specifier {
+                        String,
+                        Double,
+                        Any,
+                        Object,
+                        Integer,
+                    }
                     let token = match slice[i as usize] {
-                        b's' => Tag::String,
-                        b'f' => Tag::Double,
-                        b'o' => Tag::Undefined,
-                        b'O' => Tag::Object,
-                        b'd' | b'i' => Tag::Integer,
+                        b's' => Specifier::String,
+                        b'f' => Specifier::Double,
+                        b'o' => Specifier::Any,
+                        b'O' => Specifier::Object,
+                        b'd' | b'i' => Specifier::Integer,
                         _ => {
                             i += 1;
                             continue;
@@ -693,28 +700,24 @@ impl<'a> Formatter<'a> {
                     let next_value = self.remaining_values[0];
                     self.remaining_values = &self.remaining_values[1..];
                     let r = match token {
-                        Tag::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
+                        Specifier::String => self.print_as::<W, { Tag::String }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
+                        Specifier::Double => self.print_as::<W, { Tag::Double }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
+                        Specifier::Object => self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-                        Tag::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
+                        Specifier::Integer => self.print_as::<W, { Tag::Integer }, ENABLE_ANSI_COLORS>(
                             writer.ctx, next_value, next_value.js_type(),
                         ),
-
-                        // undefined is overloaded to mean the '%o" field
-                        Tag::Undefined => match Tag::get(next_value, global_this) {
+                        Specifier::Any => match Tag::get(next_value, global_this) {
                             Ok(tag) => self.format::<W, ENABLE_ANSI_COLORS>(
                                 tag, writer.ctx, next_value, global_this,
                             ),
                             Err(_) => return,
                         },
-
-                        _ => unreachable!(),
                     };
                     if r.is_err() {
                         return;
@@ -1878,11 +1881,16 @@ impl<'a> Formatter<'a> {
                         JSValue::UNDEFINED
                     };
 
-                    let event_type = match EVENT_TYPE_MAP
+                    enum Printed {
+                        Message,
+                        Error,
+                    }
+                    let event_type = EVENT_TYPE_MAP
                         .from_js(self.global_this, event_type_value)?
-                        .unwrap_or(EventType::Unknown)
-                    {
-                        evt @ (EventType::MessageEvent | EventType::ErrorEvent) => evt,
+                        .unwrap_or(EventType::Unknown);
+                    let printed = match event_type {
+                        EventType::MessageEvent => Printed::Message,
+                        EventType::ErrorEvent => Printed::Error,
                         _ => {
                             return self.print_as::<W, { Tag::Object }, ENABLE_ANSI_COLORS>(
                                 writer.ctx, value, JSType::Event,
@@ -1932,8 +1940,8 @@ impl<'a> Formatter<'a> {
                             }
                         }
 
-                        match event_type {
-                            EventType::MessageEvent => {
+                        match printed {
+                            Printed::Message => {
                                 this.write_indent(writer.ctx).expect("unreachable");
                                 writer.print(format_args!(
                                     "{}data{}:{} ",
@@ -1951,7 +1959,7 @@ impl<'a> Formatter<'a> {
                                 )?;
                                 writer.write_all(b", \n");
                             }
-                            EventType::ErrorEvent => {
+                            Printed::Error => {
                                 if let Some(data) =
                                     value.fast_get(this.global_this, jsc::BuiltinName::Error)?
                                 {
@@ -1970,7 +1978,6 @@ impl<'a> Formatter<'a> {
                                     writer.write_all(b"\n");
                                 }
                             }
-                            _ => unreachable!(),
                         }
                     }
 

@@ -395,9 +395,9 @@ fn from_binary(tag: types::Tag, bytes: &[u8]) -> Result<SQLDataCell> {
             Ok(SQLDataCell::float8(f64::from_be_bytes(bytes)))
         }
         T::timestamp | T::timestamptz => {
-            if bytes.len() != 8 {
-                return Err(AnyPostgresError::InvalidBinaryData);
-            }
+            let bytes: [u8; 8] = bytes
+                .try_into()
+                .map_err(|_| AnyPostgresError::InvalidBinaryData)?;
             Ok(SQLDataCell::date(
                 crate::postgres::types::date::from_binary(bytes),
             ))

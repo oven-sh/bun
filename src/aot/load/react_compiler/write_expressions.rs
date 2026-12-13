@@ -57,9 +57,6 @@ impl TreeWriter<'_, '_> {
             ExprData::EBigInt(big_int) => {
                 ExprKind::BigInt(self.atoms.intern(big_int.value.slice()))
             }
-            ExprData::EDecimal(decimal) => {
-                ExprKind::Decimal(self.atoms.intern(decimal.value.slice()))
-            }
             ExprData::EString(text) => ExprKind::String(self.atoms.intern(&string_text(text))),
             ExprData::ERegExp(regexp) => {
                 let pattern = self.atoms.intern(regexp.pattern());
@@ -696,7 +693,7 @@ impl TreeWriter<'_, '_> {
         first_expression: usize,
         position: u32,
     ) -> ParamId {
-        if self.file.is_js || !matches!(kind, FnKind::Decl | FnKind::Expr) {
+        if self.file.is_js() || !matches!(kind, FnKind::Decl | FnKind::Expr) {
             return ParamId::NONE;
         }
         let mut written = self.file.exprs[first_expression..].iter();

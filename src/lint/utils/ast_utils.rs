@@ -162,7 +162,7 @@ pub fn is_token_on_same_line(file: &File<'_>, left: impl Spanned, right: impl Sp
 /// True if `span` has no line break. It scans the start of the span, where most spans with a line break have their
 /// first one. For the rest of a long span, such as many comments between two tokens, it uses the file's line table,
 /// which doesn't take time proportional to the length.
-#[inline]
+#[inline(never)]
 pub fn is_on_one_line(file: &File<'_>, span: Span) -> bool {
     const SCANNED_PREFIX_LEN: u32 = 512;
     if span.len() <= SCANNED_PREFIX_LEN {
@@ -1005,7 +1005,8 @@ pub fn equal_literal_value<'a>(left: Expr<'a>, right: Expr<'a>) -> bool {
         (ExprKind::BigInt(_), ExprKind::BigInt(_)) => {
             get_bigint_text(left) == get_bigint_text(right)
         }
-        (ExprKind::String(l), ExprKind::String(r)) => l == r,
+        (ExprKind::String(l), ExprKind::String(r))
+        | (ExprKind::Decimal(l), ExprKind::Decimal(r)) => l == r,
         (ExprKind::Number(l), ExprKind::Number(r)) => l == r,
         (ExprKind::True, ExprKind::True)
         | (ExprKind::False, ExprKind::False)

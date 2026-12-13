@@ -293,7 +293,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     self.find_printed_operand(op, left),
                     Some(PrintedOperand::Left(_))
                 ),
-                _ => hir.decimal_literal(expression).is_some(),
+                _ => hir.is_decimal_literal(expression),
             }
     }
 

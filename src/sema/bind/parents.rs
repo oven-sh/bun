@@ -54,7 +54,7 @@ const REACHED: ScopeId = ScopeId(0);
 /// True if the file needs the full binder, because nodes that come from JSDoc comments are bound
 /// where the comment is.
 fn needs_full_binder<S: Storage>(f: &FileIn<S>) -> bool {
-    f.is_js && !f.jsdoc_comments.is_empty()
+    f.is_js() && !f.jsdoc_comments.is_empty()
 }
 
 /// [`bind`] for a formatter, which only needs each node's parent. Nothing is declared or resolved.

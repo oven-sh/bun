@@ -1,4 +1,3 @@
-use bun_dotenv::Loader as DotEnvLoader;
 use bun_uws::Loop as UwsLoop;
 
 use crate::AnyTaskWithExtraContext::AnyTaskWithExtraContext;
@@ -317,20 +316,6 @@ impl EventLoopHandle {
     #[inline]
     pub fn loop_(self) -> &'static UwsLoop {
         self.r#loop()
-    }
-
-    pub fn env(self) -> *mut DotEnvLoader {
-        match self {
-            EventLoopHandle::Js { owner } => owner.env(),
-            // `env` must be set — caller invariant. `env_ptr()` takes
-            // `&self` and returns `Option<NonNull<DotEnvLoader>>` (mutable
-            // provenance).
-            EventLoopHandle::Mini(mini) => mini
-                .env_ptr()
-                .expect("MiniEventLoop.env unset")
-                .as_ptr()
-                .cast(),
-        }
     }
 }
 

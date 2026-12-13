@@ -98,6 +98,8 @@ pub struct Environment<'e> {
     pub is_github_action: bool,
     /// TypeScript's `lib.*.d.ts`, for the rules that need types.
     pub libs: bun_sema_driver::Libs<'e>,
+    /// Writes the start of a long report to standard output. The rest is in [`Outcome::stdout`].
+    pub print_early: &'e (dyn Fn(&[u8]) + Sync),
     /// Runs a script to completion. `Ok` is what it printed to standard output. `Err` is why it failed.
     pub run_script: &'e (dyn Fn(&Script) -> Result<Vec<u8>, Vec<u8>> + Sync),
     /// Runs git and waits for it to exit.
@@ -1864,6 +1866,7 @@ impl Run<'_> {
             flavor,
             pool: &pool,
             version: environment.version,
+            print_early: (options.output_file.is_none()).then_some(environment.print_early),
         };
         let output = if has_no_files {
             format::summary::without_files(format, &meta, options.error_on_unmatched_pattern)

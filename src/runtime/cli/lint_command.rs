@@ -275,7 +275,15 @@ pub(crate) fn usage_error(command: &str, message: &[u8]) -> ! {
 /// `bun fmt --stdin-filepath f < f > f.tmp && mv f.tmp f` would then lose `f` on a full disk. So that's an error here.
 /// A reader that has gone away (`| head`) isn't.
 pub(crate) fn print(stdout: &[u8], stderr: &[u8], exit_code: u8) -> u8 {
-    let write_result = bun_sys::write_all_to_stdio(bun_core::Fd::stdout(), stdout);
+    finish(write_to_stdout(stdout), stderr, exit_code)
+}
+
+fn write_to_stdout(text: &[u8]) -> bun_sys::Result<()> {
+    bun_sys::write_all_to_stdio(bun_core::Fd::stdout(), text)
+}
+
+/// [`print`], after the write to standard output.
+fn finish(write_result: bun_sys::Result<()>, stderr: &[u8], exit_code: u8) -> u8 {
     let _ = Output::error_writer().write_all(stderr);
     let reader_is_gone = |error: &bun_sys::Error| {
         use bun_sys::E;
@@ -321,6 +329,13 @@ pub(crate) fn run_and_exit(
         let _spawn_guard = spawn_lock.lock();
         run_git(command)
     };
+    let write_result = bun_threading::Guarded::new(Ok(()));
+    let print_part = |text: &[u8]| {
+        let mut result = write_result.lock();
+        if result.is_ok() {
+            *result = write_to_stdout(text);
+        }
+    };
     let command_line: Vec<&[u8]> = bun_core::argv().iter().skip(1).collect();
     let js_engine = Engines::default();
     // `path.win32.resolve` needs it when a path is on a different drive than its base.
@@ -339,6 +354,7 @@ pub(crate) fn run_and_exit(
         is_ai_agent: Output::is_ai_agent(),
         is_github_action: Output::is_github_action(),
         libs: bun_sema_driver::Libs::Bundled(super::typescript_libs::BUNDLED),
+        print_early: &print_part,
         run_script: &run_script,
         run_git: &run_git,
         command_line: &command_line,
@@ -348,7 +364,9 @@ pub(crate) fn run_and_exit(
     };
     let outcome = run(&environment, &js_engine);
     // The report is the output. Everything else is printed separately.
-    let exit_code = print(&outcome.stdout, &outcome.stderr, outcome.exit_code);
+    print_part(&outcome.stdout);
+    let write_result = std::mem::replace(&mut *write_result.lock(), Ok(()));
+    let exit_code = finish(write_result, &outcome.stderr, outcome.exit_code);
     js_engine.end_all();
     Global::exit(u32::from(exit_code));
 }

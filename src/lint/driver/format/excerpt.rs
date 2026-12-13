@@ -547,6 +547,7 @@ fn write_pretty_problems(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         for (i, problem) in problems.into_iter().enumerate() {
+            meta.make_room(out);
             if i > 0 {
                 out.push(b'\n');
             }
@@ -747,6 +748,7 @@ pub(super) fn write_agent(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     if problems.len() <= GROUP_THRESHOLD || meta.shows_all {
         let cache = &mut FileCache::new(&mut problems.iter().copied(), meta);
         problems.iter().for_each(|problem| {
+            meta.make_room(out);
             write_agent_problem(out, std::slice::from_ref(problem), meta, cache)
         });
     } else {

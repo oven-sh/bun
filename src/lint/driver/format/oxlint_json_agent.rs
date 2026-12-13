@@ -81,6 +81,7 @@ pub(super) fn write_json(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta)
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
         let source = Source::new(result, meta);
         for message in &result.messages {
+            meta.make_room(out);
             if !std::mem::replace(&mut is_first, false) {
                 out.extend_from_slice(b",\n");
             }
@@ -142,6 +143,7 @@ pub(super) fn write_agent(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta
     for result in results.iter().filter(|it| !it.messages.is_empty()) {
         let source = Source::new(result, meta);
         for message in &result.messages {
+            meta.make_room(out);
             out.extend_from_slice(&source.name);
             if let Some((start, _)) = source.span(message) {
                 let Position { line, column } = source.position(start);

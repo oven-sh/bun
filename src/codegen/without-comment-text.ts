@@ -16,8 +16,8 @@ const directives = [
 /** The comment as spaces, unless it is a directive. */
 const blank = (text: string) => (directives.some(it => it.test(text)) ? text : text.replace(/[^\n]/g, " "));
 
-/** `text` without the comments that no build reads. Every token keeps its line and its column. Licence notices stay. */
-export function withoutCommentText(file: string, text: string): string {
+/** `text` with `rewrite` applied to the white space and comments between its tokens. */
+function rewriteGaps(file: string, text: string, rewrite: (gap: string) => string): string {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true, ts.ScriptKind.TS);
   let out = "";
   let copied = 0;
@@ -28,12 +28,32 @@ export function withoutCommentText(file: string, text: string): string {
     const start = node.getStart(source);
     if (start < copied) return;
     const gap = text.slice(copied, start);
-    const isBlankButForComments = /^[ \t\n]*$/.test(gap.replace(comment, ""));
-    out +=
-      isBlankButForComments && !licenceNotice.test(gap) ? gap.replace(comment, blank).replace(/[ \t]+\n/g, "\n") : gap;
+    const isBlankButForComments = /^[ \t\r\n]*$/.test(gap.replace(comment, ""));
+    out += isBlankButForComments ? rewrite(gap) : gap;
     out += text.slice(start, node.end);
     copied = node.end;
   };
   visit(source);
   return out;
+}
+
+/** `text` without the comments that no build reads. Every token keeps its line and its column. Licence notices stay. */
+export function withoutCommentText(file: string, text: string): string {
+  return rewriteGaps(file, text, gap =>
+    licenceNotice.test(gap) ? gap : gap.replace(comment, blank).replace(/[ \t]+\n/g, "\n"),
+  );
+}
+
+/**
+ * A declaration file without comments and empty lines. Its JSDoc is full of `@`, and a build reads none of it: only the
+ * directives behind three slashes. Copyright notices stay.
+ */
+export function declarationsWithoutComments(file: string, text: string): string {
+  const drop = (it: string) => {
+    if (it.startsWith("//")) return it.startsWith("///") ? it : "";
+    return /copyright/i.test(it) ? it : it.includes("\n") ? "\n" : " ";
+  };
+  return rewriteGaps(file, text, gap => gap.replace(comment, drop))
+    .replace(/[ \t]+$/gm, "")
+    .replace(/\n{2,}/g, "\n");
 }

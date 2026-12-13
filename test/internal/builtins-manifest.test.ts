@@ -14,7 +14,7 @@ import {
   sourceFiles,
   specifierOf,
 } from "../../src/codegen/builtins-manifest-model";
-import { withoutCommentText } from "../../src/codegen/without-comment-text";
+import { declarationsWithoutComments, withoutCommentText } from "../../src/codegen/without-comment-text";
 import { run } from "../aot/harness/run";
 
 const root = join(import.meta.dir, "..", "..");
@@ -307,6 +307,19 @@ test.each([
   ["a licence notice", "// Derived from A,\n// ISC license.\na();\n// Ported from B (MIT).\nb();\n"],
 ])("withoutCommentText() on %s", (_, text, expected = text) => {
   expect(withoutCommentText("a.ts", text)).toBe(expected);
+});
+
+test.each([
+  [
+    "JSDoc",
+    "/**\n * @since v1\n */\ndeclare const a: /* x */ 1; // y\n\n\ntype B = 2;\n",
+    "\ndeclare const a:   1;\ntype B = 2;\n",
+  ],
+  ["a template type", 'type A = `//${"/* x */"}`;\n'],
+  ["a reference", "/// <reference path='a' />\ntype A = 1;\n"],
+  ["a copyright notice", "/* Copyright A. */\ntype A = 1;\n"],
+])("declarationsWithoutComments() on %s", (_, text, expected = text) => {
+  expect(declarationsWithoutComments("a.d.ts", text)).toBe(expected);
 });
 
 describe("builtins-manifest-model.ts", () => {

@@ -20,7 +20,7 @@ import {
 import { readOptions, writeOutputs } from "./generator.ts";
 import { rangesSeenByEveryFile } from "./part-seen-by-every-file.ts";
 import { definesFor, globalsToPrefix, nativeFunctions, nativeGlobals } from "./replacements.ts";
-import { withoutCommentText } from "./without-comment-text.ts";
+import { declarationsWithoutComments, withoutCommentText } from "./without-comment-text.ts";
 
 const options = readOptions({
   manifest: "path",
@@ -167,49 +167,6 @@ for (const file of sourceFiles) {
 
 const manifest = lines.join("\n") + "\n";
 
-// A build reads nothing of the comments of a declaration file but the directives behind three slashes. Copyright notices stay.
-function withoutComments(text: string): string {
-  let out = "";
-  let braces = 0;
-  const substitutions: number[] = [];
-  const copyTo = (from: number, end: number) => ((out += text.slice(from, end)), end);
-  const endOfTemplateText = (from: number) => {
-    for (let i = from; i < text.length; i++) {
-      if (text[i] === "\\") i++;
-      else if (text[i] === "`") return i + 1;
-      else if (text[i] === "$" && text[i + 1] === "{") return (substitutions.push(braces), i + 2);
-    }
-    return text.length;
-  };
-  for (let i = 0; i < text.length;) {
-    const [c, next] = [text[i], text[i + 1]];
-    if (c === "/" && next === "*") {
-      const end = text.indexOf("*/", i + 2);
-      const behind = end < 0 ? text.length : end + 2;
-      const comment = text.slice(i, behind);
-      out += /copyright/i.test(comment) ? comment : comment.includes("\n") ? "\n" : " ";
-      i = behind;
-    } else if (c === "/" && next === "/") {
-      const end = text.indexOf("\n", i);
-      const behind = end < 0 ? text.length : end;
-      i = text[i + 2] === "/" ? copyTo(i, behind) : behind;
-    } else if (c === '"' || c === "'") {
-      let end = i + 1;
-      while (end < text.length && text[end] !== c) end += text[end] === "\\" ? 2 : 1;
-      i = copyTo(i, end + 1);
-    } else if (c === "`") {
-      i = copyTo(i, endOfTemplateText(i + 1));
-    } else if (c === "}" && substitutions.at(-1) === braces) {
-      substitutions.pop();
-      i = copyTo(i, endOfTemplateText(i + 1));
-    } else {
-      braces += c === "{" ? 1 : c === "}" ? -1 : 0;
-      i = copyTo(i, i + 1);
-    }
-  }
-  return out.replace(/[ \t]+$/gm, "").replace(/\n{2,}/g, "\n");
-}
-
 // What a build reads in place of `@types/bun` where a project has not installed it.
 function declarationsOfRuntime(): [string, Buffer][] {
   const bunTypes = path.join(import.meta.dirname, "..", "..", "packages", "bun-types");
@@ -234,7 +191,7 @@ function declarationsOfRuntime(): [string, Buffer][] {
     for (const file of declarations.filter(file => !file.includes("node_modules/"))) {
       files.push([
         `types/${name}/${file}`,
-        Buffer.from(withoutComments(fs.readFileSync(path.join(directory, file), "utf8"))),
+        Buffer.from(declarationsWithoutComments(file, fs.readFileSync(path.join(directory, file), "utf8"))),
       ]);
     }
   }

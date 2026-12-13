@@ -20,6 +20,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
     atoms: &Interner<'s>,
     values_first_in_text: Vec<(ExprId, u8)>,
     counts_executions: bool,
+    may_hide_undefined: bool,
 ) -> Vec<ReplacedText> {
     let mut finder = Finder {
         hir,
@@ -31,6 +32,7 @@ pub(super) fn find_text_replaced_by_bundling<'s>(
         opened: FxHashSet::default(),
         defined_at_heads: FxHashSet::default(),
         values_first_in_text,
+        may_hide_undefined,
     };
     finder.add_branches_of_statements();
     let folded = match counts_executions {
@@ -56,6 +58,7 @@ struct Finder<'a, 's> {
     opened: FxHashSet<ExprId>,
     defined_at_heads: FxHashSet<ExprId>,
     values_first_in_text: Vec<(ExprId, u8)>,
+    may_hide_undefined: bool,
 }
 
 impl Finder<'_, '_> {
@@ -715,14 +718,10 @@ impl Finder<'_, '_> {
 
     fn print_data(&self, data: DataValue<'_>, printed: &mut Vec<u8>) -> Option<()> {
         match data {
-            DataValue::Undefined => {
-                let mut symbols = self.bound.symbols.iter();
-                let is_name_of_variable = symbols.any(|symbol| symbol.name == known::undefined);
-                printed.extend_from_slice(match is_name_of_variable {
-                    true => &b"(void 0)"[..],
-                    false => b"undefined",
-                });
+            DataValue::Undefined if self.may_hide_undefined => {
+                printed.extend_from_slice(b"(void 0)");
             }
+            DataValue::Undefined => printed.extend_from_slice(b"undefined"),
             DataValue::Null => printed.extend_from_slice(b"null"),
             DataValue::Boolean(value) => printed.extend_from_slice(value.to_string().as_bytes()),
             DataValue::Number(number)

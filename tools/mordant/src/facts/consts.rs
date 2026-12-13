@@ -3,6 +3,8 @@
 use mordant_world::ir::{self, Value};
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::Node;
+use rustc_hir::TyKind::Array;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::mir::visit::Visitor;
@@ -168,10 +170,13 @@ impl<'tcx> Recorder<'tcx> {
     /// calls take it for unknown: in a type, it is what this build makes it.
     pub(super) fn find_varying_arguments(&mut self) {
         let tcx = self.tcx;
-        for id in tcx.hir_body_owners().map(|it| it.to_def_id()) {
+        for local in tcx.hir_body_owners() {
+            let id = local.to_def_id();
+            let mut around = tcx.hir_parent_iter(tcx.local_def_id_to_hir_id(local));
             if tcx.def_kind(id) == DefKind::AnonConst
                 && tcx.anon_const_kind(id) == ty::AnonConstKind::MCG
-                && tcx.type_of(id).skip_binder().is_bool()
+                && tcx.type_of(id).skip_binder().is_scalar()
+                && !matches!(around.nth(1), Some((_, Node::Ty(it))) if matches!(it.kind, Array(..)))
                 && self.follows_build_option((id, GenericArgs::empty()), 0)
             {
                 self.vary_arguments.insert(tcx.parent(id));

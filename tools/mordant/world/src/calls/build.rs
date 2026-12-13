@@ -2,7 +2,7 @@
 //! the way the compiler does.
 
 use super::Edge;
-use super::sites::{Action, Carriers, Cell, Site, Sites, is_fn_trait};
+use super::sites::{Action, Carriers, Cell, Site, Sites, is_fn_trait, is_pointer, is_void};
 use super::types::{Args, Instance, Types, parts, tys_in};
 use super::unseen::counts_references;
 use super::values::{Op, Use, Value, Values};
@@ -305,13 +305,17 @@ impl<'a> Builder<'a> {
         self.resolve(def, &args)
     }
 
-    /// For a type that is filled in.
+    /// For a type that is filled in. One that is not known can be any.
     pub fn carries(&self, ty: Ty) -> bool {
         match self.types.kind(ty) {
             _ if !self.types.is_own(ty) => self.carriers.has(ty),
-            TyKind::FnPtr(..) => true,
+            TyKind::FnPtr(..) | TyKind::Param(_) | TyKind::Alias(..) => true,
             TyKind::Closure(..) | TyKind::FnDef(..) => false,
-            kind => parts(kind).into_iter().any(|it| self.carries(it)),
+            TyKind::Adt(def, _) if self.world.name(*def) == "LocalKey" => true,
+            kind => parts(kind).into_iter().any(|it| {
+                self.carries(it)
+                    || is_pointer(self.world, kind) && is_void(self.world, self.types.kind(it))
+            }),
         }
     }
 
@@ -448,7 +452,12 @@ impl<'a> Builder<'a> {
     /// Whether a bound lets the function use the pointers.
     fn sees(&mut self, declared: Ty, func: Instance) -> bool {
         let kind = self.world.ty(declared);
-        if matches!(kind, TyKind::Alias(..)) || self.carriers.is_bounded(func.0, declared) {
+        let named = parts(kind)
+            .into_iter()
+            .filter(|_| is_pointer(self.world, kind));
+        let mut named = named.chain([declared]);
+        if matches!(kind, TyKind::Alias(..)) || named.any(|it| self.carriers.is_bounded(func.0, it))
+        {
             let filled = self.types.fill(declared, func);
             return self.carries(filled);
         }

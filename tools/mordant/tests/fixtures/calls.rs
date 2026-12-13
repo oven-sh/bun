@@ -327,6 +327,34 @@ fn lends(with: fn()) -> impl Fn() { yes_between_a_closure_and_its_maker(|| with(
 fn escapes(with: fn(), now: bool) -> Option<impl Fn()> { let it = move || with(); if now { it() } Some(it) }
 fn kept() -> impl Fn() { fn barrier() -> impl Fn() { lends(run_script); escapes(run_script, false).unwrap() } barrier() }
 fn nests<T: Job>(job: T, next: Option<&dyn Job>) { next.map_or_else(|| nests(Quiet, Some(&job)), |it| it.go()) }
+fn deep<F: Fn()>(with: F) { deeper(&&&&&&&&&with) }
+fn deeper<F: Fn()>(with: F) { call(&&&&&&&&&with) }
+trait Erased {}
+trait Fire { fn fire(self); }
+impl Erased for std::ffi::c_void {}
+impl<T: Erased> Fire for *const T { fn fire(self) { unsafe { transmute::<*mut (), fn()>(self as _)() } } }
+impl<T> Fire for (fn(), T) { fn fire(self) { self.0() } }
+fn fires<T: Erased>(it: *mut T) { (it as *const T).fire() }
+fn fires_pair<A, B>(a: A, b: B) where (A, B): Fire { (a, b).fire() }
+fn default<T: Default>() { T::default(); }
+fn relays<T: Default>(to: Option<&dyn Fn(fn())>) -> impl Fn(fn()) + use<T> { if let Some(to) = to { to(default::<T>) } |it| it() }
+fn asks<T: Default>(from: Option<&dyn Fn() -> fn()>) -> impl Fn() -> fn() + use<T> { if let Some(from) = from { from()() } || default::<T> }
+fn answers() -> impl Fn() -> fn() { fn barrier() -> impl Fn() -> fn() { asks::<Loud>(None) } barrier() }
+trait Hidden { fn go(&self) {} }
+impl Hidden for Loud { fn go(&self) { run_script() } }
+impl Hidden for u16 {}
+#[derive(Debug)]
+struct Two<'a>(&'a dyn Debug, &'a dyn Debug, u8);
+fn hides() -> (*mut u8, *mut u8) { (Box::into_raw(Box::new(&Loud as &dyn Hidden)).cast(), Box::into_raw(Box::new(&Loud as &dyn Debug)).cast()) }
+fn own_or_hidden<const OWN: bool>() { let own = 0u16; let it: &dyn Hidden = if OWN { &own } else { unsafe { *hides().0.cast() } }; it.go() }
+fn yes_type_that_is_too_deep() { deep(run_script as fn()) }
+fn yes_void_pointer_that_is_filled_in() { fires(run_script as fn() as *mut std::ffi::c_void) }
+fn yes_bound_on_a_tuple() { fires_pair(run_script as fn(), 0u8) }
+fn yes_into_a_closure_of_another_instance() { relays::<Loud>(Some(&relays::<u8>(None))); }
+fn yes_out_of_a_closure_of_another_instance() { asks::<u8>(Some(&answers())); }
+fn yes_second_cell_of_a_call() { format!("{:?}", Two(&0u8, unsafe { *hides().1.cast() }, 0)); }
+fn yes_only_values_of_another_instance() { own_or_hidden::<false>() }
+fn no_own_value() { own_or_hidden::<true>() }
 fn yes_into_a_closure() { apply(|it: fn()| it(), run_script as fn()) }
 fn yes_out_of_a_closure() { apply(|()| run_script as fn(), ())() }
 fn yes_into_a_pointer() { apply_pointer(|it| it(), run_script as fn()) }
@@ -376,6 +404,9 @@ fn yes_clone_of_a_closure() { holds(0u8); let loud = Loud; (move || _ = &loud).c
 fn yes_make_mut(it: &mut Rc<Loud>) { Rc::make_mut(it); }
 fn yes_drop_of_a_writer(_: std::io::BufWriter<Loud>) {}
 fn yes_values_of_a_map(all: &mut HashMap<u8, Guard>) { all.clear() }
+fn yes_drop_in_place(it: *mut Guard) { unsafe { it.drop_in_place() } }
+fn yes_assume_init_drop(it: &mut std::mem::MaybeUninit<Guard>) { unsafe { it.assume_init_drop() } }
+fn yes_manual_drop(it: &mut ManuallyDrop<Guard>) { unsafe { ManuallyDrop::drop(it) } }
 fn yes_destruct_bound() { forget(Some(1u8).ok_or(Guard)) }
 fn no_destruct_bound() { forget(Ok::<_, u8>(Guard).ok()) }
 fn yes_filtered_out(all: Vec<Guard>) { forget(all.into_iter().filter(|_| false).collect::<Vec<_>>()) }
@@ -400,6 +431,9 @@ fn yes_mode_of_dyn() { on_mode::<Box<dyn Derived>>() }
 fn yes_level_of_another_build() { if let 1 = LEVEL { run_script() } }
 fn yes_const_fn_of_another_build() { if CALLED { run_script() } }
 fn yes_argument_of_another_build() { on_flag::<HARDENED>() }
+fn on_level<const N: u8>() { if N == 1 { run_script() } }
+fn yes_integer_argument_of_another_build() { on_level::<LEVEL>() }
+fn no_integer_argument() { on_level::<2>() }
 
 fn main() {
     yes_dyn(&[Box::new(Script), Box::new(Quiet)]);

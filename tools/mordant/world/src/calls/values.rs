@@ -70,7 +70,7 @@ pub(super) struct Values {
     /// The drops of a `dyn` that the type is not known to be behind yet.
     waiting: FastMap<(Option<Def>, Ty), Vec<UseOf>>,
     /// The uses that a value of the right kind got to.
-    served: FastSet<Use>,
+    served: FastSet<UseOf>,
     /// The generic functions that make each value, and their instances that do.
     makers: FastMap<Value, Vec<Def>>,
     made_in: FastSet<(Value, Def)>,
@@ -147,8 +147,11 @@ impl Builder<'_> {
             Cell::Local(def, RETURN) if self.is_place(def) => self.flow.makers[&value].clone(),
             Cell::Local(def, local) => {
                 let params = self.world.func(def).map_or(0, |it| it.inputs.len());
-                let is_param = (1..=params as Local).contains(&local);
-                is_param.then_some(def).into_iter().collect()
+                let root = self.world.root(def);
+                // Another instance can call a closure and get what it returns.
+                let first = if root == def { 1 } else { RETURN };
+                let is_open = (first..=params as Local).contains(&local);
+                is_open.then_some(root).into_iter().collect()
             }
             Cell::Field(_) => self.flow.makers[&value].clone(),
         };
@@ -358,17 +361,16 @@ impl Builder<'_> {
         if self.is_of_sibling(value, it.at.node) {
             let user = self.def_of(it.at.node).unwrap_or_default();
             let key = (value, self.world.root(user));
-            self.flow.served.insert(it);
             return self.flow.skipped.entry(key).or_default().push((it, cell));
         }
         let leader = std::mem::replace(&mut self.flow.leader, cell.map(|it| (it, value)));
         if self.follow(it, cell, value) {
-            self.flow.served.insert(it);
+            self.flow.served.insert((it, cell));
         }
         self.flow.leader = leader;
     }
 
-    /// False if the value is of another kind.
+    /// False if the value is of another kind, or only points to another `dyn`.
     fn follow(&mut self, Use { at, op }: Use, cell: Option<u32>, value: Value) -> bool {
         let name = cell.map(|it| self.flow.cells[it as usize].name);
         match (op, value) {
@@ -447,7 +449,7 @@ impl Builder<'_> {
             },
             _ => return false,
         }
-        true
+        !matches!(value, Value::Ty(ty) if matches!(self.types.kind(self.peel(ty)), TyKind::Dyn(_)))
     }
 
     /// Whether the function can be called through a pointer of the type.
@@ -490,7 +492,7 @@ impl Builder<'_> {
         for cell in 0..self.flow.cells.len() {
             for it in self.flow.cells[cell].uses.clone() {
                 match it.op {
-                    _ if self.flow.served.contains(&it) => {}
+                    _ if self.flow.served.contains(&(it, Some(cell as u32))) => {}
                     Op::Method(_, args, _) | Op::Methods(_, args) => {
                         if let Some(ty) = crate::first_ty(self.types.args(args)) {
                             self.watch_all(it, ty);

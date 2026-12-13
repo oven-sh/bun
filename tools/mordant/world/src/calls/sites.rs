@@ -87,14 +87,26 @@ pub(super) fn is_fn_trait(path: &str) -> bool {
     path.starts_with("core::ops::function::Fn") || path.starts_with("core::ops::async_function::")
 }
 
+pub(super) fn is_pointer(world: &World, kind: &TyKind) -> bool {
+    match kind {
+        TyKind::Adt(def, args) => {
+            matches!(world.name(*def), "AtomicPtr" | "NonNull") && crate::first_ty(args).is_some()
+        }
+        kind => matches!(kind, TyKind::Ptr(..)),
+    }
+}
+
+pub(super) fn is_void(world: &World, kind: &TyKind) -> bool {
+    match kind {
+        TyKind::Adt(def, _) => world.path(*def) == "core::ffi::c_void",
+        kind => matches!(kind, TyKind::Tuple(items) if items.is_empty()),
+    }
+}
+
 impl Carriers {
     pub fn new(world: &World) -> Self {
         let (mut kinds, mut is_ours) = (Vec::<u64>::new(), Vec::<bool>::new());
         let mut is_shared = Vec::<bool>::new();
-        let is_void = |ty| {
-            matches!(world.ty(ty), TyKind::Tuple(items) if items.is_empty())
-                || world.adt_path(ty) == "core::ffi::c_void"
-        };
         for ty in world.tys() {
             let (kind, parts) = (world.ty(ty), parts(world.ty(ty)));
             let any = |known: &[bool]| parts.iter().any(|it| known[it.0 as usize]);
@@ -103,13 +115,7 @@ impl Carriers {
                 TyKind::Dyn(Some(it)) if world.path(*it) == "core::any::Any" => u64::MAX,
                 TyKind::Dyn(Some(it)) if !is_fn_trait(world.path(*it)) => 1 << (17 + it.0 % 47),
                 TyKind::Dyn(_) => 1 << 16,
-                TyKind::Ptr(_, to) if is_void(*to) => u64::MAX,
-                TyKind::Adt(def, _)
-                    if matches!(world.name(*def), "AtomicPtr" | "NonNull")
-                        && parts.iter().any(|&it| is_void(it)) =>
-                {
-                    u64::MAX
-                }
+                _ if is_pointer(world, kind) && is_void(world, world.ty(parts[0])) => u64::MAX,
                 TyKind::Closure(..) | TyKind::FnDef(..) => 0,
                 _ => {
                     let has_init =
@@ -141,6 +147,13 @@ impl Carriers {
             for (of_trait, args) in generics.map_or(&[][..], |it| &it.bounds) {
                 if !world.path(*of_trait).starts_with("core::marker::") {
                     own.extend(tys_in(args));
+                    let mut on = Vec::from_iter(crate::first_ty(args));
+                    while let Some(ty) = on.pop() {
+                        own.push(ty);
+                        if !matches!(world.ty(ty), TyKind::Alias(..)) {
+                            on.extend(parts(world.ty(ty)));
+                        }
+                    }
                 }
             }
             // A `drop` gives what it holds to the callable that it holds.

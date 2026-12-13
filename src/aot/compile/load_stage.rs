@@ -1411,6 +1411,51 @@ mod tests {
     }
 
     #[test]
+    fn test_run_keeps_the_module_loader_where_it_holds_a_data_file() {
+        for (files, keeps) in [
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import { mark } from './helper.cjs'; console.log(mark);",
+                    ),
+                    ("helper.cjs", "exports.mark = 1;"),
+                ],
+                false,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import mark from './mark.json'; console.log(mark);",
+                    ),
+                    ("mark.json", "1"),
+                ],
+                true,
+            ),
+            (
+                [
+                    (
+                        "a.test.ts",
+                        "import mark from './mark.txt'; console.log(mark);",
+                    ),
+                    ("mark.txt", "1"),
+                ],
+                true,
+            ),
+        ] {
+            let mut project = TestProject::new(&files, &default_settings());
+            project.runs_tests = true;
+            project.aot.loads_code_from_disk = true;
+            project.aot.only_tests_load_code_from_disk = true;
+            let may_ask = run_build(&project, BUNDLED_LIBS, &WithoutServices, |build| {
+                build.with_loaded_projects(|_, loaded| Ok(loaded.may_ask_module_loader))
+            });
+            assert_eq!(may_ask, keeps, "{files:?}");
+        }
+    }
+
+    #[test]
     fn test_run_stays_in_its_compiled_files_unless_a_file_may_run_other_code() {
         const PLAIN: (&str, &str) = ("helper.cjs", "exports.mark = 1;");
         let runs = [

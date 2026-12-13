@@ -35,6 +35,7 @@ import { createInterface } from "node:readline";
 import tls from "node:tls";
 import { promisify } from "node:util";
 import path from "path";
+import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
 const debug = process.env.DEBUG ? console.log : () => {};
 
 const originalProcessEnv = process.env;
@@ -1579,7 +1580,7 @@ it("it accepts stdio passthrough", async () => {
     cmd: [bunExe(), "install"],
     cwd: package_dir,
     stdio: ["inherit", "pipe", "pipe"],
-    env: bunEnv,
+    env: { ...bunEnv, ...npmAtOneMoment() },
   });
   const [installStderr, installExitCode] = await Promise.all([installProc.stderr.text(), installProc.exited]);
   if (installExitCode !== 0) {

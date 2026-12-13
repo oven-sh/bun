@@ -44,7 +44,9 @@ const systemServers = dns.getServers();
 const nameServer = dgram.createSocket("udp4", (query, from) => {
   const labels = [];
   let off = 12;
-  for (; query[off] !== 0; off += query[off] + 1) labels.push(query.toString("latin1", off + 1, off + 1 + query[off]));
+  for (; query[off]; off += query[off] + 1) labels.push(query.toString("latin1", off + 1, off + 1 + query[off]));
+  // It was meant for the previous owner of the port.
+  if (off + 5 > query.length) return;
   const type = query.readUInt16BE(off + 1);
   const records = zone[`${types[type]} ${labels.join(".")}`] ?? [];
   const answers = records.flatMap(parts => {
@@ -730,33 +732,25 @@ describe("a third argument shifts the callback", () => {
 
 describe("dns.lookupService", () => {
   // getnameinfo() takes no name server, and what a machine calls itself is its own matter.
-  function nameInNode(address) {
-    if (!nodeExe()) return expect.stringMatching(/./);
-    const script = `dns.lookupService("${address}", 80, (err, name) => console.log(name ?? err.code))`;
-    return Bun.spawnSync([nodeExe(), "-e", script], { env: bunEnv }).stdout.toString().trim();
+  function inNode(address) {
+    if (!nodeExe()) return { hostname: expect.stringMatching(/./) };
+    const script = `dns.lookupService("${address}", 80, (err, hostname) => console.log(JSON.stringify({ code: err?.code, hostname })))`;
+    return JSON.parse(Bun.spawnSync([nodeExe(), "-e", script], { env: bunEnv }).stdout.toString());
   }
-  const [name4, name6] = [nameInNode("127.0.0.1"), nameInNode("::1")];
+  const [v4, v6] = [inNode("127.0.0.1"), inNode("::1")];
   const services = [
-    ["127.0.0.1", 53, [name4, "domain"]],
-    ["::1", 53, [name6, "domain"]],
-    ["127.0.0.1", 80, [name4, "http"]],
-    ["127.0.0.1", 443, [name4, "https"]],
-  ];
+    ["127.0.0.1", 53, v4, "domain"],
+    ["::1", 53, v6, "domain"],
+    ["127.0.0.1", 80, v4, "http"],
+    ["127.0.0.1", 443, v4, "https"],
+  ].map(([address, port, { code, hostname }, service]) => [address, port, code ? { code } : { hostname, service }]);
 
-  it.each(services)("lookupService(%s, %d)", (address, port, expected) => {
-    const { promise, resolve, reject } = Promise.withResolvers();
+  it.each(services)("lookupService(%s, %d)", async (address, port, expected) => {
+    const { promise, resolve } = Promise.withResolvers();
     dns.lookupService(address, port, (err, hostname, service) => {
-      try {
-        expect(err).toBeNull();
-        expect(hostname).toStrictEqual(expected[0]);
-        expect(service).toStrictEqual(expected[1]);
-        resolve();
-      } catch (err) {
-        reject(err);
-      }
+      resolve(err === null ? { hostname, service } : { code: err?.code });
     });
-
-    return promise;
+    expect(await promise).toStrictEqual(expected);
   });
 
   it("lookupService(255.255.255.255, 443)", () => {
@@ -785,9 +779,7 @@ describe("dns.lookupService", () => {
   });
 
   it.each(services)("promises.lookupService(%s, %d)", async (address, port, expected) => {
-    const { hostname, service } = await dns.promises.lookupService(address, port);
-    expect(hostname).toStrictEqual(expected[0]);
-    expect(service).toStrictEqual(expected[1]);
+    expect(await dns.promises.lookupService(address, port).catch(({ code }) => ({ code }))).toEqual(expected);
   });
 
   // https://github.com/oven-sh/bun/issues/37486

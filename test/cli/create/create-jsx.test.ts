@@ -109,10 +109,10 @@ for (const development of [true, false]) {
     const normalizeHTML = normalizeHTMLFn(development);
     const env = {
       ...bunEnv,
-      ...npmAtOneMoment(),
       BUN_PORT: "0",
       NODE_ENV: development ? undefined : "production",
     };
+    beforeEach(() => void Object.assign(env, npmAtOneMoment()));
 
     const devServerLabel = development ? " dev server" : "";
     describe("react spa (no tailwind)", async () => {

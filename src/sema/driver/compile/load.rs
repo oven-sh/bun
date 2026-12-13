@@ -181,6 +181,7 @@ pub fn load_program<'s>(
             code: request.code,
             fold: request.fold,
             atoms: request.atoms,
+            run: request.run,
         },
     );
     files.note_types_that_program_leads_to(

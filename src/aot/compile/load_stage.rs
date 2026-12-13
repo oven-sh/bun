@@ -47,13 +47,14 @@ use bun_sema::import_sites::{
     ImportSiteKind, ImportSpecifier, find_made_requires_that_go_out_of_sight, is_load_found_late,
 };
 use bun_sema::node::NodeData;
+use bun_sema::program::Run;
 use bun_sema::program::{
     CodeAnswer, CodeView, EntryPointsFound, FileId, Files, may_name_type_at_run_time,
 };
 use bun_sema::resolve::{CodeHost, CodeOptions};
 use bun_sema::session::Session;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
-use bun_sema_driver::host::Disk;
+use bun_sema_driver::host::{BUNDLED_LIBS, Disk};
 use bun_sema_driver::{
     ChosenThreads, CompileRequest, EntryPoints, LoadFailure, LoadedProgram, fit_threads_to_sources,
     load_program,
@@ -652,6 +653,7 @@ struct SharedLoadInputs<'c, 's> {
     disk: &'c Disk,
     sessions: PerProject<&'s Session>,
     atoms: Interner<'s>,
+    libraries: &'s Run<'s>,
     application_fold: &'c FoldInputs<'s>,
     builtin_names: &'c BuiltinNames,
     manifest: &'static Manifest,
@@ -744,6 +746,11 @@ impl<'a> Build<'a> {
             disk: &disk,
             sessions,
             atoms,
+            libraries: application_session.arena().alloc(Run::of_libraries(
+                application_session,
+                atoms,
+                BUNDLED_LIBS,
+            )),
             application_fold: &application_fold,
             builtin_names: &builtin_names,
             manifest: archive.manifest(),
@@ -791,6 +798,7 @@ impl<'a> Build<'a> {
             fold: shared.application_fold,
             atoms: shared.atoms,
             libs: options.typescript_libs,
+            run: Some(shared.libraries),
             project_origin: match options.aot.runs_tests && !options.aot.checks_only {
                 true => FileOrigin::TestedSource,
                 false => FileOrigin::NoFile,
@@ -1210,6 +1218,7 @@ impl<'a> Build<'a> {
             fold: &inputs.fold,
             atoms: shared.atoms,
             libs: self.options.typescript_libs,
+            run: Some(shared.libraries),
             project_origin: FileOrigin::Runtime,
             threads: self.threads,
             progress: None,

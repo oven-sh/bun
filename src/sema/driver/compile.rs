@@ -39,7 +39,7 @@ use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Program, Requested};
 use bun_sema::config::{Roots, SplitFilePath};
 use bun_sema::fold::FoldInputs;
-use bun_sema::program::{FileId, FileRole, Files, FindsEntryPoints, IN_CONFIGURATION, Sym};
+use bun_sema::program::{FileId, FileRole, Files, FindsEntryPoints, IN_CONFIGURATION, Run, Sym};
 use bun_sema::resolve::{CodeFailure, CodeOptions, Host};
 use bun_sema::session::SessionSlot;
 use bun_sema::util::SharedSort;
@@ -62,6 +62,7 @@ pub struct CompileRequest<'a, 's> {
     pub fold: &'a FoldInputs<'s>,
     pub atoms: Interner<'s>,
     pub libs: Libs<'a>,
+    pub run: Option<&'s Run<'s>>,
     pub project_origin: FileOrigin,
     pub threads: NonZeroUsize,
     pub progress: Option<&'a Progress>,

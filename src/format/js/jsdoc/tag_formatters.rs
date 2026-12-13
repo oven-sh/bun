@@ -29,13 +29,20 @@ fn indentation(line: &[u8]) -> usize {
         .count()
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Fence {
+    #[default]
+    None,
+    Js,
+    /// A fenced block in another language than JavaScript, where a backtick means something else.
+    OtherLanguage,
+}
+
 /// Tells which lines of some code are indented. Those in a template literal aren't, because that would change it.
 #[derive(Default)]
 struct TemplateTracker {
     depth: u32,
-    is_in_fence: bool,
-    /// True in a fenced block in another language than JavaScript, where a backtick means something else.
-    is_in_other_language: bool,
+    fence: Fence,
 }
 
 impl TemplateTracker {
@@ -51,11 +58,14 @@ impl TemplateTracker {
         let text = strings::trim_unicode_whitespace(line);
         // In a template literal it's text.
         if self.depth == 0 && starts_with_fence(text) {
-            self.is_in_fence = !self.is_in_fence;
-            self.is_in_other_language = self.is_in_fence && !is_js_ts_lang(fence_language(text));
+            self.fence = match self.fence {
+                Fence::None if is_js_ts_lang(fence_language(text)) => Fence::Js,
+                Fence::None => Fence::OtherLanguage,
+                Fence::Js | Fence::OtherLanguage => Fence::None,
+            };
             return true;
         }
-        self.is_in_other_language || self.is_outside(line)
+        self.fence == Fence::OtherLanguage || self.is_outside(line)
     }
 }
 
@@ -304,9 +314,9 @@ impl JsdocFormatter<'_> {
         let mut fence_indent = 0;
         for line in lines(code) {
             // The indentation can be part of another language.
-            let was_in_other_language = tracker.is_in_other_language;
+            let was_in_other_language = tracker.fence == Fence::OtherLanguage;
             tracker.is_outside_in_text(line);
-            let is_code = was_in_other_language && tracker.is_in_other_language;
+            let is_code = was_in_other_language && tracker.fence == Fence::OtherLanguage;
             if !is_code {
                 fence_indent = indentation(line);
             }

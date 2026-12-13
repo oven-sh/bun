@@ -32,16 +32,21 @@ pub(super) fn normalize_tag_kind(kind: &[u8]) -> &[u8] {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Delimiter {
+    Opening,
+    Closing,
+}
+
 /// True if the delimiter run `bytes[start..end]` can start emphasis with `_`, or end it: there's text on the inner side
 /// and no letter, digit or `_` on the outer side. prettier-plugin-jsdoc doesn't check, so `__dirname` becomes
 /// `**dirname` and `2*3*4` becomes `2_3_4`.
-fn can_delimit_emphasis(bytes: &[u8], start: usize, end: usize, opens: bool) -> bool {
+fn can_delimit_emphasis(bytes: &[u8], start: usize, end: usize, delimiter: Delimiter) -> bool {
     let before = last_char(bytes.get(..start).unwrap_or_default()).map(|it| it.0);
     let after = first_char(bytes.get(end..).unwrap_or_default()).map(|it| it.0);
-    let (inner, outer) = if opens {
-        (after, before)
-    } else {
-        (before, after)
+    let (inner, outer) = match delimiter {
+        Delimiter::Opening => (after, before),
+        Delimiter::Closing => (before, after),
     };
     inner.is_some_and(|it| !it.is_whitespace() && it != '_')
         && outer.is_none_or(|it| !it.is_alphanumeric() && !matches!(it, '_' | '*' | '\\'))
@@ -110,14 +115,16 @@ pub(super) fn normalize_markdown_emphasis(text: &[u8]) -> Bytes<'_> {
                     let is_delimiter = len == from.len();
                     if is_delimiter
                         && let Some(start) = opener
-                        && can_delimit_emphasis(&bytes, i, i + len, false)
+                        && can_delimit_emphasis(&bytes, i, i + len, Delimiter::Closing)
                     {
                         for at in [start, i] {
                             bytes[at..at + len].copy_from_slice(to);
                         }
                         has_changed = true;
                         opener = None;
-                    } else if is_delimiter && can_delimit_emphasis(&bytes, i, i + len, true) {
+                    } else if is_delimiter
+                        && can_delimit_emphasis(&bytes, i, i + len, Delimiter::Opening)
+                    {
                         opener = Some(i);
                     }
                     i += len;

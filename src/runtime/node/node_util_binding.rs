@@ -83,7 +83,6 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
     if crate::cli::run_compiled::runs_compiled_code() {
         return None;
     }
-    let named = path;
     let from_directory_of_child = cwd
         .filter(|_| !bun_paths::is_absolute(path))
         .and_then(|cwd| {
@@ -122,11 +121,8 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
             let start = (0..end)
                 .filter(|&at| absolute[at] == b'/')
                 .map(|at| at + 1)
-                .find(|&start| graph.find_dir(&[public_root, &absolute[start..end]].concat()));
-            let specifier = match start {
-                Some(start) => Cow::Owned([b"./", &absolute[start..]].concat()),
-                None => as_relative_specifier(named),
-            };
+                .find(|&start| graph.find_dir(&[public_root, &absolute[start..end]].concat()))?;
+            let specifier = [b"./", &absolute[start..]].concat();
             bun_jsc::web_worker::find_module_in_executable(vm, &specifier)
         });
     if let Some(module) = module {

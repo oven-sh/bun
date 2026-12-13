@@ -1,9 +1,7 @@
 use super::bindings::{
     AccessedModule, AnswerMember, CopiedExports, Holder, ImportBinding, ShownNames,
 };
-use super::imports::{
-    FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on,
-};
+use super::imports::{FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on};
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
 use super::plan::{Member, ModuleRef, View};

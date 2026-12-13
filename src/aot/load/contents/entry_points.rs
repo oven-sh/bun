@@ -533,7 +533,9 @@ impl Mention {
         Some(Mention {
             named: named?,
             because: match start.place {
-                PlaceOfName::Constructor { .. } | PlaceOfName::Preload => FoundBecause::StartsWorker,
+                PlaceOfName::Constructor { .. } | PlaceOfName::Preload => {
+                    FoundBecause::StartsWorker
+                }
                 PlaceOfName::ForkedProcess => FoundBecause::StartsProcess,
                 PlaceOfName::Elsewhere => FoundBecause::MayStartWorker,
             },

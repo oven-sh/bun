@@ -82,7 +82,7 @@ describe.concurrent("test.extend()", () => {
       results: ["(fail) a wrapper"],
       // Of beforeEach, which runs first.
       errors: [
-        "error: fixtures are chosen by the properties that a callback destructures, and this build holds no function source to read them from (--no-compile-function-source)",
+        "error: fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)",
       ],
       exitCode: 1,
     });
@@ -103,7 +103,7 @@ describe.concurrent("test.extend()", () => {
       said: ["SAID 5"],
       results: ["(fail) the text of a function", "(pass) a text that the wrapper wrote"],
       errors: [
-        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build holds no function source to read them from (--no-compile-function-source)",
+        "error: test(): fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)",
       ],
       exitCode: 1,
     });

@@ -9,7 +9,7 @@ mod microsyntax;
 mod parser;
 
 use super::ast::{Attribute, Flags, Id};
-use super::js::{self, AngularExpression, Hug};
+use super::js::{self, AngularExpression, Hug, Wrapper};
 use super::printer::Printer;
 use super::utilities::{html_split, html_trim_preserve_indentation, min_indentation};
 use crate::ir::element::{PrintMode, TextWidth};
@@ -133,15 +133,11 @@ fn split_at_interpolations(mut text: &[u8]) -> Vec<&[u8]> {
 
 impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
     /// Runs `write` and wraps its output the way `formatAttributeValue` does.
-    fn write_hugged(
-        &mut self,
-        should_hug: Option<bool>,
-        write: impl FnOnce(&mut Self) -> bool,
-    ) -> bool {
-        match should_hug {
-            None => write(self),
-            Some(false) => self.print_expand(true, write),
-            Some(true) => {
+    fn write_hugged(&mut self, wrapper: Wrapper, write: impl FnOnce(&mut Self) -> bool) -> bool {
+        match wrapper {
+            Wrapper::Nothing => write(self),
+            Wrapper::Expand => self.print_expand(true, write),
+            Wrapper::Group => {
                 self.out.start_group();
                 let is_written = write(self);
                 self.out.end_group();
@@ -172,15 +168,13 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 })
             }
             // `shouldHugJsExpression` never hugs this.
-            Code::Printed(printed) => {
-                self.write_hugged(hug.should_hug_non_expression(), |printer| {
-                    printer.out.foreign(|f| {
-                        js::write_string(ignored.unwrap_or(printed), f);
-                        write_rest(f);
-                    });
-                    true
-                })
-            }
+            Code::Printed(printed) => self.write_hugged(hug.around_non_expression(), |printer| {
+                printer.out.foreign(|f| {
+                    js::write_string(ignored.unwrap_or(printed), f);
+                    write_rest(f);
+                });
+                true
+            }),
         }
     }
 
@@ -218,7 +212,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             });
         }
         // An `NGEmptyExpression` or an `NGChainedExpression`.
-        self.write_hugged(hug.should_hug_non_expression(), |printer| {
+        self.write_hugged(hug.around_non_expression(), |printer| {
             if !is_action {
                 return true;
             }
@@ -309,7 +303,7 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         {
             return false;
         }
-        self.write_hugged(hug.should_hug_non_expression(), |printer| {
+        self.write_hugged(hug.around_non_expression(), |printer| {
             let mut is_written = true;
             for (index, part) in body.iter().enumerate() {
                 if is_ng_for_of(part, index) {

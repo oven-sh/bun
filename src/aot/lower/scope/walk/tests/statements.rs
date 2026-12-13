@@ -4,8 +4,8 @@ use bun_sema::bind::{CommonJsVariable, Decl, ScopeId};
 use bun_sema::hir::{FnKind, ModuleId, Pat, PatId, PatKind, StmtKind};
 
 use super::{
-    created_at, creator_of, has_symbol_use, has_use, is_commonjs_slot, stored_in_loop, used_slots,
-    walked, with_walk,
+    created_at, creator_of, has_symbol_use, has_use, initialized_at, is_commonjs_slot,
+    stored_in_loop, used_slots, walked, with_walk,
 };
 use crate::lower::scope::testing::{
     file_scope, first_statement, function_named, functions_of_kind, only_function, symbol_named,
@@ -510,4 +510,33 @@ fn deep_tree_does_not_recurse() {
         let arrow = walked(walk, only_function(hir, FnKind::Arrow));
         assert!(has_symbol_use(walk, arrow, symbol_named(hir, bound, "x")));
     });
+}
+
+#[test]
+fn functions_exported_by_getters_start_at_the_getter_on_rings() {
+    let check = |body_of_b: &str, starts_early: bool| {
+        let source = format!(
+            "var __commonJS = (cb, mod) => () => \
+                (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports); \
+            var require_b = __commonJS((exports) => {{ {body_of_b} }}); \
+            var require_a = __commonJS((exports) => {{ \
+                Object.defineProperty(exports, 'f', {{ enumerable: true, get: () => f }}); \
+                require_b(); \
+                var count = 41; \
+                function f() {{ return g(); }} \
+                function g() {{ return count; }} \
+                console.log(f()); }}); \
+            require_a();"
+        );
+        with_walk(&[("main.mjs", &source)], |hir, bound, walk| {
+            let initialized = initialized_at(walk, symbol_named(hir, bound, "count"));
+            for name in ["f", "g"] {
+                let function = walked(walk, function_named(hir, name));
+                let is_early = created_at(walk, function) <= initialized;
+                assert_eq!(is_early, starts_early, "{name}: {body_of_b}");
+            }
+        });
+    };
+    check("exports.x = require_a().f();", true);
+    check("exports.x = 1;", false);
 }

@@ -974,3 +974,36 @@ test("Threads of a node:vm context share a VM and end their loads in the order i
   }
   expect(results).toMatchObject([{ exitCode: 0 }, { stdout: "1,2,3\n", stderr: "", exitCode: 0 }]);
 }, 120_000);
+
+test.concurrent(
+  "threads import a compiled module with many packages from disk at once",
+  async () => {
+    const indexes = Array.from({ length: 100 }, (_, i) => i);
+    using own = tempDir("threads-compiled-requests", {
+      ...Object.fromEntries(indexes.map(i => [`node_modules/package/${i}.mjs`, `export const v${i} = ${i};`])),
+      "lib.mjs": indexes.map(i => `export * from "package/${i}.mjs";`).join("\n"),
+      "main.mjs": `
+        const arrived = new Int32Array(1), together = Number(process.argv[2]);
+        async function load() {
+          Atomics.add(arrived, 0, 1);
+          while (Atomics.load(arrived, 0) < together);
+          return Object.keys(await import("./lib.mjs")).length;
+        }
+        console.log((await Promise.all(Array.from({ length: 8 }, () => new Thread(load).asyncJoin()))).join());`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    const flags = ["--external", "package/*", "--outfile", outfile];
+    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    for (let i = 0; i < 10; i++) {
+      await using proc = Bun.spawn({
+        cmd: [outfile, i % 2 ? "8" : "0"],
+        cwd: String(own),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const result = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      expect(result).toEqual([Array(8).fill(100) + "\n", "", 0]);
+    }
+  },
+  120_000,
+);

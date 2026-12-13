@@ -7,6 +7,7 @@ use crate::hir::File;
 use crate::import_sites::JsxMode;
 use crate::module_format::DeclaredModuleType;
 use crate::program::HostLoader;
+use crate::resolve::JsDocComments;
 
 const MAIN: &[u8] = b"/project/main.js";
 const MAIN_TEXT: &[u8] = b"source";
@@ -153,7 +154,7 @@ fn default_host_parses_code_with_parse() {
             experimental_decorators: true,
             ..ParseOptions::default()
         },
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         settings: &settings,
         declared_module_type: DeclaredModuleType::Unknown,
     };

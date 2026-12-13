@@ -552,50 +552,22 @@
 "unsafe_send_covers_more_than_pointers:src/runtime/node/path_watcher.rs" = 1
 
 [bun_sema]
-"bare_bool_args:src/sema/node.rs" = 3
 "bool_beside_option:src/sema/check/errors_declaration_emit.rs" = 1
-"bool_cluster:src/sema/bind/runtime/references.rs" = 1
-"bool_cluster:src/sema/check/aot/queries.rs" = 1
-"bool_cluster:src/sema/check/expr.rs" = 1
 "bool_cluster:src/sema/check/flow.rs" = 1
 "bool_cluster:src/sema/check/mod.rs" = 1
-"bool_cluster:src/sema/check/shape.rs" = 2
-"bool_cluster:src/sema/fold/inputs.rs" = 1
-"bool_cluster:src/sema/hir.rs" = 1
+"bool_cluster:src/sema/check/shape.rs" = 1
 "bool_cluster:src/sema/program.rs" = 2
-"bool_cluster:src/sema/standalone/questions.rs" = 1
 "bool_named_like_variant:src/sema/check/infer.rs" = 1
 "bool_picks_one_of_two:src/sema/check/decl.rs" = 2
 "bool_picks_one_of_two:src/sema/check/decorators.rs" = 1
-"bool_picks_one_of_two:src/sema/check/errors_modules.rs" = 1
-"bool_picks_one_of_two:src/sema/check/errors_unused.rs" = 1
-"bool_picks_one_of_two:src/sema/check/regexp_scanner.rs" = 2
-"bool_picks_one_of_two:src/sema/check/shape.rs" = 1
-"bool_picks_one_of_two:src/sema/check/spans.rs" = 1
 "bool_picks_one_of_two:src/sema/hir.rs" = 2
 "bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1
 "bool_picks_one_of_two:src/sema/program.rs" = 1
-"bool_picks_one_of_two:src/sema/resolve.rs" = 4
+"bool_picks_one_of_two:src/sema/resolve.rs" = 1
 "bool_picks_one_of_two:src/sema/resolve/code/config.rs" = 1
-"bool_picks_one_of_two:src/sema/standalone/symbol_writer.rs" = 1
-"bool_tags_result:src/sema/check/aot/inferred_from_use.rs" = 1
-"bool_tags_result:src/sema/import_sites/changed_files.rs" = 1
-"derived_field:src/sema/bind/binder.rs" = 1
-"derived_field:src/sema/fold/folder_operators.rs" = 1
-"field_valid_only_when:src/sema/bind/static_referent.rs" = 1
 "field_valid_only_when:src/sema/check/aot/answers.rs" = 1
-"field_valid_only_when:src/sema/check/aot/type_shape/intersections.rs" = 1
-"field_valid_only_when:src/sema/check/call.rs" = 1
-"field_valid_only_when:src/sema/check/errors_declaration_emit.rs" = 2
 "field_valid_only_when:src/sema/check/jsdoc.rs" = 1
-"field_valid_only_when:src/sema/check/shape.rs" = 1
-"field_valid_only_when:src/sema/check/union_property.rs" = 1
 "field_valid_only_when:src/sema/check/unions.rs" = 1
-"field_valid_only_when:src/sema/erasure/type_ranges.rs" = 1
-"field_valid_only_when:src/sema/import_sites/alternatives.rs" = 2
-"field_valid_only_when:src/sema/import_sites/alternatives/execution.rs" = 1
-"field_valid_only_when:src/sema/import_sites/changed_files.rs" = 1
-"option_bool_as_enum:src/sema/check/context.rs" = 1
 "option_bool_as_enum:src/sema/check/flow.rs" = 1
 "options_as_enum:src/sema/check/symbols.rs" = 1
 "options_as_enum:src/sema/import_sites/changed_files.rs" = 1
@@ -604,16 +576,6 @@
 
 [bun_sema_driver]
 "options_as_enum:src/sema/driver/compile.rs" = 1
-
-[bun_sema_parser]
-"bare_bool_args:src/sema/parser/summarize.rs" = 1
-"bool_cluster:src/sema/parser/parser/declared.rs" = 1
-"bool_picks_one_of_two:src/sema/parser/parser/declared.rs" = 2
-"bool_picks_one_of_two:src/sema/parser/parser/oxc.rs" = 1
-"bool_picks_one_of_two:src/sema/parser/summarize.rs" = 1
-"enum_collapsed_to_bool:src/sema/parser/lib.rs" = 1
-"enum_collapsed_to_bool:src/sema/parser/summarize/compile.rs" = 1
-"field_valid_only_when:src/sema/parser/summarize.rs" = 1
 
 [bun_semver]
 "bool_cluster:src/semver/Version.rs" = 1

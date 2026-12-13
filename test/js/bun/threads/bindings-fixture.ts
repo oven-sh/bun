@@ -312,6 +312,27 @@ const cases: Record<string, () => unknown> = {
     repeat(() => assert.equal(new Error().stack, "prepared"));
   },
 
+  async "garbage is collected while Error.prepareStackTrace waits"() {
+    const objects: (object | null)[] = Array.from({ length: 100 }, () => ({}));
+    const references = objects.map(it => new WeakRef(it!));
+    await new Promise(setImmediate);
+    const lock = new Lock();
+    const state = { isInside: 0 };
+    Error.prepareStackTrace = () => {
+      Atomics.store(state, "isInside", 1);
+      Atomics.notify(state, "isInside");
+      return lock.hold(() => "prepared");
+    };
+    const [thread, collected] = lock.hold(() => {
+      const thread = new Thread(() => new Error().stack);
+      Atomics.wait(state, "isInside", 0);
+      objects.fill(null);
+      Bun.gc(true);
+      return [thread, references.some(it => !it.deref())] as const;
+    });
+    assert.deepEqual([thread.join(), collected], ["prepared", true]);
+  },
+
   "mocks"() {
     const double = mock((it: number) => it * 2);
     repeat((_, step) => assert.equal(double(step), step * 2));

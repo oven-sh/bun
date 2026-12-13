@@ -104,6 +104,86 @@ test.concurrent.each([
 );
 
 test.concurrent(
+  "an heir finds a new setter at once although its prototype gets an accessor at that moment",
+  () =>
+    expectTrue(`
+      const step = new Int32Array(new SharedArrayBuffer(512)), withSetter = { set 3(value) {} }, accessor = { set(value) {} }, chains = [];
+      new Thread(() => {}).join();
+      Object.create(withSetter);
+      for (let i = 0; i < 100; i++) {
+        const middle = { tag: i };
+        chains.push({ middle, heir: Object.setPrototypeOf([1, 2], middle) });
+      }
+      const thread = new Thread(() => chains.forEach(({ middle }, i) => {
+        while (Atomics.load(step, 0) <= i);
+        Atomics.store(step, 96, i + 1);
+        Object.defineProperty(middle, 7, accessor);
+      }));
+      chains.forEach(({ middle, heir }, i) => {
+        Atomics.store(step, 0, i + 1);
+        while (Atomics.load(step, 96) <= i);
+        for (let k = i % 30; k--; ) Atomics.load(step, 64);
+        Object.setPrototypeOf(middle, withSetter);
+        heir[3] = 1;
+      });
+      thread.join();
+      console.log(chains.every(({ heir }) => !Object.hasOwn(heir, 3)));`),
+  120_000,
+);
+
+// The same stop let in the other half of a cycle. The long chain gives the accessor time to come between the checks and the change.
+test.concurrent(
+  "no stop comes between the checks of setPrototypeOf() and its change",
+  () =>
+    expectTrue(`
+      const step = new Int32Array(new SharedArrayBuffer(1024)), accessor = { set(value) {} }, chains = [];
+      new Thread(() => {}).join();
+      let deep = new Map();
+      for (let i = 0; i < 2000; i++) deep = Object.setPrototypeOf(new Map(), deep);
+      for (let i = 0; i < 150; i++) {
+        const above = Object.setPrototypeOf({ tag: i }, deep), object = new Map(), prototype = Object.setPrototypeOf(new Map(), above);
+        chains.push({ above, object, prototype, heirs: [Object.create(object), Object.create(prototype)], last: null });
+      }
+      const inStep = (word, delay, change) => new Thread(() => {
+        try {
+          chains.forEach((chain, i) => {
+            while (Atomics.load(step, 0) <= i);
+            for (let k = delay(i); k--; ) Atomics.load(step, 200);
+            change(chain);
+            Atomics.store(step, word, i + 1);
+          });
+        } finally { Atomics.store(step, word, chains.length); }
+      });
+      const threads = [
+        inStep(32, i => (i * 370) % 20000, chain => Object.defineProperty(chain.above, 7, accessor)),
+        inStep(64, () => 2000, chain => { chain.last = Object.getPrototypeOf(Object.preventExtensions(chain.object)); }),
+      ];
+      chains.forEach(({ object, prototype }, i) => {
+        Atomics.store(step, 0, i + 1);
+        Reflect.setPrototypeOf(object, prototype);
+        while (Atomics.load(step, 32) <= i || Atomics.load(step, 64) <= i);
+      });
+      for (const thread of threads) thread.join();
+      console.log(chains.every(({ object, last }) => Object.getPrototypeOf(object) === last));`),
+  120_000,
+);
+
+test.concurrent(
+  "the heap is not walked again when a Map that intercepts indexes itself gets another prototype",
+  () =>
+    expectTrue(`
+      new Thread(() => {}).join();
+      const ballast = Array.from({ length: 2e5 }, (_, i) => [i]), tops = [{}, {}], middle = new Map(), heir = Object.setPrototypeOf([1, 2], middle);
+      function time(change) { const start = performance.now(); change(); return performance.now() - start; }
+      const withWalk = time(() => Object.defineProperty(middle, 3, { set(value) {} }));
+      let least = Infinity;
+      for (let i = 0; i < 20; i++) least = Math.min(least, time(() => Object.setPrototypeOf(middle, tops[i & 1])));
+      heir[3] = 1;
+      console.log(least * 10 < withWalk && !Object.hasOwn(heir, 3) && ballast[process.argv.length].length === 1);`),
+  120_000,
+);
+
+test.concurrent(
   "no stop comes between the read and the write of Atomics.add() on an element of a prototype",
   () =>
     expectTrue(`

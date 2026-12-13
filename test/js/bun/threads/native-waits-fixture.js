@@ -1,4 +1,4 @@
-import { CString, JSCallback, dlopen, read } from "bun:ffi";
+import { CString, JSCallback, dlopen, ptr, read, toArrayBuffer } from "bun:ffi";
 import { Database, constants } from "bun:sqlite";
 import assert from "node:assert";
 import fs from "node:fs";
@@ -67,6 +67,7 @@ const library = () =>
   dlopen(process.env.LIBRARY, {
     address_of_errno: { returns: "ptr" },
     set_errno: { args: ["ptr"] },
+    arrive_and_wait: { args: ["ptr", "ptr"] },
     wait_until: { args: ["ptr", "i32"] },
     call_back: { args: ["cstring", "i32", "function"], returns: "i32" },
     use_stack: { args: ["i32"], returns: "i32" },
@@ -409,6 +410,33 @@ const cases = {
       haveCalled();
     };
     await together(...Array(20).fill(call));
+  },
+
+  async "FFI: a call that is given memory of WebAssembly that stays in place waits for another Thread"() {
+    const { arrive_and_wait } = library();
+    for (const bufferOf of [memory => memory.buffer, memory => memory.toResizableBuffer()]) {
+      const meet = barrier(2);
+      let words;
+      function growDuringCall() {
+        const memory = new WebAssembly.Memory({ initial: 1, maximum: 3 });
+        const address = ptr(memory.buffer);
+        memory.grow(1);
+        // Not in every build.
+        if (ptr(memory.buffer) !== address) return meet();
+        words = new Int32Array(bufferOf(memory));
+        for (meet(); !Atomics.load(words, 0);) Bun.sleepSync(1);
+        (memory.toFixedLengthBuffer(), memory.grow(1));
+        return address;
+      }
+      await together(
+        () => (meet(), words && arrive_and_wait(words, null)),
+        async () => {
+          const address = growDuringCall();
+          (await Bun.sleep(1), Bun.gc(true));
+          if (address) Atomics.store(new Int32Array(toArrayBuffer(address, 0, 8)), 1, 1);
+        },
+      );
+    }
   },
 
   async "FFI: a call has megabytes of stack"() {

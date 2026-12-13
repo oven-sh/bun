@@ -10,6 +10,8 @@ const dir = tempDir("threads-starvation", {});
 const executable = join(String(dir), isWindows ? "program.exe" : "program");
 
 async function run(cmd: string[], env = {}) {
+  // See getStuck() in the fixture.
+  env = { ...env, BUN_JSC_useWasmFastMemory: "0" };
   await using proc = Bun.spawn({ cmd, env: { ...bunEnv, LIBRARY: library, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout, stderr, exitCode };

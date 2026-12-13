@@ -46,7 +46,7 @@ const all = Object.values(ways).filter(each => each !== ways.compute);
 
 function getStuck() {
   for (let round; (round = Atomics.load(state, "round")) < 2;) Atomics.wait(state, "round", round);
-  // A call that is given such memory keeps its carrier, as a search of a regular expression does.
+  // A call that is given memory that can move keeps its carrier, as a search of a regular expression does.
   arrive_and_wait(words, new Int32Array(new WebAssembly.Memory({ initial: 1 }).buffer));
 }
 

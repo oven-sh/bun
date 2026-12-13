@@ -660,3 +660,56 @@ test.concurrent("what a thread returns is not shared because the thread has call
     console.log(results[0].list.length); // either`;
   expect(await analyze(program)).toMatchObject({ missed: [], needless: [], run: { ...passed, stdout: "100\n" } });
 });
+
+describe.concurrent("Thread.current out of sight", () => {
+  const walk = `Object.getOwnPropertyNames(root).filter(key => key[0] === "T").map(key => root[key])
+      .flatMap(it => Object.getOwnPropertyNames(it).map(key => it[key])).find(it => it?.asyncJoin && !Object.hasOwn(it, "join"))`;
+  const target = `const event = new Event("any"); dispatchEvent(event); const root = event.target;`;
+  const heir = `const root = AbortSignal.abort({ __proto__: Thread }).reason;`;
+  const race = `
+    const thread = new Thread(() => { for (let i = 0; i < 20000; i++) alias.push(i); });
+    for (let i = 0; i < 20000; i++) list.push(i); // shared
+    thread.join();
+    console.log(list.length);`;
+  const joined = (find: string) =>
+    `let found; const list = new Thread(() => { found = ${find}; return []; }).join(), alias = found.join();`;
+
+  test.each([
+    ["it is used in sight too", `${target} new Set().add(Thread.current); ${joined(walk)}`],
+    [
+      "it is listed",
+      `Object.defineProperty(Thread, "current", { enumerable: true }); const list = (Thread.current.list = []), alias = Object.values(Thread)[0].list;`,
+    ],
+    ["it is inherited", `${heir} ${joined("root.current")}`],
+    ["the main thread's holds a list", `${heir} const alias = (root.current.list = []), { list } = Thread.current;`],
+  ])("loses no write if %s", async (_, setUp) => {
+    expect(await analyze(setUp + race)).toMatchObject({ missed: [], run: { ...passed, stdout: "40000\n" } });
+  });
+
+  test.each([
+    ["Map", "AbortSignal.abort({ __proto__: Map }).reason"],
+    ["Uint8Array", `(await import("node:buffer")).Buffer`],
+  ])("nor does a list that is inherited from %s", async (holder, heir) => {
+    const program = `const list = (${holder}.pool = []), alias = ${heir}.pool; ${race}`;
+    expect(await analyze(program)).toMatchObject({ missed: [], run: { ...passed, stdout: "40000\n" } });
+  });
+
+  test("is no stand-in if the program has an id of its own", async () => {
+    const program = `class Job extends Thread { get id() { return "job"; } } console.log(new Job(() => Thread.current.id).join());`;
+    expect((await analyze(program)).run).toEqual({ ...passed, stdout: "job\n" });
+  });
+
+  test("is a stand-in if only its id is read in sight", async () => {
+    const program = `${target}
+      let found;
+      const thread = new Thread(() => { found = ${walk}; const { id } = Thread.current; return id; });
+      console.log(thread.join() === thread.id, found.id === thread.id, Object.isExtensible(found));
+      try { found.join(); } catch (error) { console.log(error.message.split(",")[0]); }`;
+    expect((await analyze(program)).run).toEqual({ ...passed, stdout: "true true false\nCannot join this thread\n" });
+  });
+});
+
+test.concurrent("the console calls the toJSON() of a BigInt on a thread", async () => {
+  const program = `BigInt.prototype.toJSON = function () { return this.toString(); }; new Thread(() => console.log("%j", { id: 1n })).join();`;
+  expect((await analyze(program)).run).toEqual({ ...passed, stdout: '{"id":"1"}\n' });
+});

@@ -24,6 +24,7 @@ let dir: ReturnType<typeof tempDir>;
 const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);
 const builds = {
   "compiled": ["main.mjs"],
+  "during-startup": ["startup.mjs", "--aot-testing=CheckSharingAtRunTime"],
   "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"],
 };
 
@@ -35,7 +36,13 @@ async function run(...cmd: string[]) {
 
 beforeAll(async () => {
   const withPackages = graphs.filter(({ features }) => features.includes("packages"));
-  dir = tempDir("threads-module-graphs", { ...generate(graphs), "packages.mjs": generate(withPackages)["main.mjs"] });
+  const withStartup = generate([...graphs, { seed: 7028, features: ["commonjs", "require", "untaken", "startup"] }]);
+  dir = tempDir("threads-module-graphs", {
+    ...withStartup,
+    ...generate(graphs),
+    "startup.mjs": withStartup["main.mjs"],
+    "packages.mjs": generate(withPackages)["main.mjs"],
+  });
   for (const [name, flags] of Object.entries(builds))
     expect(await run(bunExe(), "compile", ...flags, "--outfile", executable(name))).toMatchObject({
       exitCode: 0,

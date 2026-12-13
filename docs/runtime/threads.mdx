@@ -41,15 +41,42 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
-An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or `globalThis[name]`, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, or your code finds `Thread` in another way, such as through an addon, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or `globalThis[name]`, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, or your code finds `Thread` in another way, such as through an addon, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it. There, `Thread.current` can be a stand-in that only has the thread's `id`: it isn't the object that `new Thread` returned, and you can't join it or add properties to it.
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
-The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, usually compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
-The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
+The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Most other data keeps its speed.
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
+
+Top-level data can count as shared even if only one thread uses it. That applies to what a module changes while it loads, if a function names the variable, in two kinds of program with threads:
+
+- The program loads code from disk, such as an external package.
+- A thread uses those APIs or loads a module, and the compiler can't prove that the module starts before every thread. The proof often fails when an imported module or a listener starts a thread, or when the program has a `Worker`.
+
+In small benchmarks, loops over such a `Map` or array took 1.4 to 1.5 times as long. Loops over a number, a typed array or an object's fields took the same time.
+
+Moving only the loop into a function doesn't avoid the cost, and can cause it. Create the data in the function, or pass it as an argument, and keep it out of other shared objects:
+
+```ts
+// Slower: the function names a top-level variable.
+const named = new Map<number, number>();
+function fillNamed() {
+  for (let i = 0; i < 1e7; i++) named.set(i & 1023, i);
+}
+fillNamed();
+
+// Faster: no function names this one.
+const passed = new Map<number, number>();
+function fill(map: Map<number, number>) {
+  for (let i = 0; i < 1e7; i++) map.set(i & 1023, i);
+}
+fill(passed);
+```
+
+Local arrays can still be slower. `push()` and `pop()` on one took 1.4 to 1.5 times as long in a program with an external package, and in a program that imported a CommonJS package and started its thread from a listener.
 
 For types, add this line to one file of your project:
 
@@ -288,6 +315,24 @@ The promises from `asyncJoin()`, `asyncHold()`, `asyncWait()` and `Atomics.waitA
 
 Any thread can `import()` and `require()`. A module is evaluated once, and other threads wait for it. A thread that the module started, or that the module is blocked on, doesn't wait: it sees the exports so far, as a circular import does.
 
+Set a module's exports before it starts a thread that imports it back.
+
+```js pool.cjs icon="/icons/javascript.svg"
+exports.size = 4; // before the thread starts
+new Thread(() => import("./worker.mjs"));
+```
+
+```js worker.mjs icon="/icons/javascript.svg"
+import pool from "./pool.cjs";
+export const size = pool.size;
+```
+
+With the two lines of `pool.cjs` swapped, `size` can be `undefined`, and a named import of it can throw a `SyntaxError`. `worker.mjs` runs only once, so the wrong value or the error stays for every thread, including the main thread.
+
+Waiting for a module's synchronous code blocks the thread, even in `import()`. If a module blocks until a timer fires on the main thread, and the main thread imports it meanwhile, that import either hangs or gets the exports so far. Later imports can keep those.
+
+The CommonJS files that an ES module imports, directly or not, can run in a different order on a thread than on the main thread. A file that needs another to run first should `require()` it.
+
 A top-level `await` usually needs the event loop of the thread that began it. If that thread calls `join()` on a thread that imports the module, neither can continue. Once every thread is blocked, the `import()` rejects with an error that starts with `Deadlock`. Use `asyncJoin()` there.
 
 A module that only the main thread imports, such as your entry point, starts on the main thread, even if the top-level `await` that it waits for ends on another. It starts from the event loop, so not while the main thread is blocked, and not at all if the program fails first. The thread that ends the `await` can't count on it having run. Until it has, a thread that one of its imports started sees it as a circular import does. And if it has a top-level `await` of its own or is part of a cycle, `require()` can behave as if the `await` hadn't ended.
@@ -300,27 +345,30 @@ During a `require()` of an ES module, a CommonJS file can throw, have its error 
 
 In a compiled program, `import()` changes on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. An import of a CommonJS file that threw can reject with the same error instead of running the file again, and `module.id` and `module.parent` can differ around such a file.
 
-In a compiled program, a thread loads a cycle of ES modules and CommonJS files as the main thread does. Later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. One thread is enough, and loading the cycle on the main thread first gives the same faults. A thread's `import()` of such a cycle can also reject with the `Deadlock` error if the main thread calls `join()` while it has such an import pending. Await that import first, or use `asyncJoin()`.
-
 Loading has these other limits. To avoid them, load the modules before you start the threads.
 
-- In a compiled program, threads that load a cycle of ES modules and CommonJS files at once can disturb each other. A `require()` that never runs is enough to make such a cycle. A `require()` can then throw `require() async module`, a module can run before one that it imports has finished, and a CommonJS file can get two namespace objects. A package from disk that throws in such a cycle can run twice.
-- If a CommonJS file starts a thread that imports it back through an ES module, that module is linked with the exports so far. If one is missing, the import fails on every thread.
 - In a compiled program, if a CommonJS file joins a thread that imports it back, a pending import of the file can succeed before the file ends, and so miss an error that it throws later.
 - If an unfinished `require()` cycle starts a thread that imports one of its members, other threads can import that member without waiting for the rest.
-- A compiled CommonJS file has one set of exports for all of its importers. One that imported it in a cycle can see them change when the file ends.
 - In a compiled program, deleting a package from `require.cache` while an import of it is pending can reject that import with `is not loaded`.
-- Under `bun test --aot`, once the main thread has imported code from disk, a thread's `import()` of a cycle of ES modules and CommonJS files can spin forever while the main thread has such an import pending. Await the main thread's import first.
-- While a `require()` cycle is still loading, `require()` of its members can be slower on other threads.
+- A plugin's `onLoad` callback can run more than once for a module that several loads ask for at once.
 
 ### Cycles of ES modules and CommonJS
 
-In a compiled program and under `bun test --aot`, threads share the loading of cycles that mix ES modules and CommonJS. A CommonJS file with a `require()` of an ES module that imports it is such a cycle, even if that call never runs. When several threads import modules that depend on such cycles at the same time:
+A CommonJS file that calls `require()` on an ES module that imports it forms a cycle. Node.js throws `ERR_REQUIRE_CYCLE_MODULE` for most of these. Bun loads them, and the result depends on which thread enters the cycle, and where:
+
+- If the main thread loads any part of the cycle, later importers of a CommonJS file in it can silently get only the exports that it had when the cycle came back to it, and an error that it throws after that can be lost. This also happens without threads, and on any thread under `bun test --aot`.
+- If several threads load the cycle at once, one can silently get a member before the rest has finished, or miss its error. A load can also throw `require() async module` or a `ReferenceError`.
+- A compiled CommonJS file has one set of exports for all of its importers. One that imported it inside the cycle can see them change when the file ends. If the file throws, loading such an importer later can fail with that error, or run the file again.
+
+Under `bun test --aot`, threads share the loading of these cycles, even if the `require()` never runs. When several threads load modules that depend on one at the same time:
 
 - The code after `await import()` can continue on another importer's thread, and the imported modules can run there. That includes the main thread's code.
 - If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this.
+- A `require()` can throw `require() async module`, a module can run before one that it imports has finished, a CommonJS file can get two namespace objects, and a package from disk that throws can run twice.
+- If the threads start while a test file's own imports are still loading, those can run on another thread, or the run can hang without an error, even with `asyncJoin()`.
+- Once the main thread has imported code from disk, a thread's `import()` can spin forever while the main thread has such an import pending.
 
-To avoid both, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough.
+To avoid these faults of `bun test --aot`, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough. If the `require()` does run, remove the cycle instead, since loading it on the main thread can lose exports or an error.
 
 ### `require()` in a cycle that is still loading
 

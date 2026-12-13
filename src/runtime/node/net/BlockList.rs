@@ -139,8 +139,7 @@ impl BlockList {
                 global,
                 prefix_js,
                 format_args!("prefix"),
-                Some(0),
-                Some(32),
+                0..=32,
             )?)
             .unwrap();
         } else if fam == AF_INET6 as inet::sa_family_t {
@@ -148,8 +147,7 @@ impl BlockList {
                 global,
                 prefix_js,
                 format_args!("prefix"),
-                Some(0),
-                Some(128),
+                0..=128,
             )?)
             .unwrap();
         }

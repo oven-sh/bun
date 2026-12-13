@@ -509,16 +509,23 @@ impl TypeKind {
     }
 }
 
+/// What `Env::data` holds that is reported. It never goes back.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reportable {
+    Nothing,
+    /// A ref, the value of one, a function that reads one.
+    Refs,
+    /// A guard, with or without refs.
+    Guards,
+}
+
 struct Env {
     joins: Joins,
     /// Whether the type of any identifier is that of a ref or of the value of one.
     has_ref_types: bool,
     /// By identifier. Empty if none is a ref's or a ref value's.
     type_kinds: Vec<TypeKind>,
-    /// Whether `data` holds anything that is reported: a ref, the value of one, a guard, a function that reads one.
-    has_refs: bool,
-    /// Whether `data` holds a guard.
-    has_guards: bool,
+    reportable: Reportable,
     changed: bool,
     /// Counts the rounds of all functions.
     round: u32,
@@ -552,8 +559,7 @@ impl Env {
                 true => env.identifiers.iter().map(type_kind_of).collect(),
                 false => Vec::new(),
             },
-            has_refs: false,
-            has_guards: false,
+            reportable: Reportable::Nothing,
             changed: false,
             round: 0,
             read_in: vec![Cell::new(0); env.identifiers.len()],
@@ -587,18 +593,18 @@ impl Env {
     /// Whether another round after the one that began as `round` would change nothing: nothing was changed after
     /// it was read, so it would read the same, and join it with what already has it. A join of refs makes a new id.
     fn is_settled_since(&self, round: u32) -> bool {
-        !self.has_refs && self.read_before_change_in < round
+        self.reportable == Reportable::Nothing && self.read_before_change_in < round
     }
 
     /// Whether to look for what is reported. A debug build always looks, and asserts what it finds.
     #[inline]
     fn may_report(&self) -> bool {
-        self.has_refs || cfg!(debug_assertions)
+        self.reportable != Reportable::Nothing || cfg!(debug_assertions)
     }
 
     #[inline]
     fn may_report_guards(&self) -> bool {
-        self.has_guards || cfg!(debug_assertions)
+        self.reportable == Reportable::Guards || cfg!(debug_assertions)
     }
 
     #[inline]
@@ -648,13 +654,14 @@ impl Env {
                 return;
             }
             RefAccessType::Nullable => {}
-            RefAccessType::Guard { .. } => {
-                self.has_refs = true;
-                self.has_guards = true;
+            RefAccessType::Guard { .. } => self.reportable = Reportable::Guards,
+            RefAccessType::Ref { .. } | RefAccessType::RefValue { .. } => {
+                self.reportable = self.reportable.max(Reportable::Refs);
             }
-            RefAccessType::Ref { .. } | RefAccessType::RefValue { .. } => self.has_refs = true,
             RefAccessType::Structure { fn_type, .. } => {
-                self.has_refs |= fn_type.as_ref().is_some_and(|it| it.read_ref_effect);
+                if fn_type.as_ref().is_some_and(|it| it.read_ref_effect) {
+                    self.reportable = self.reportable.max(Reportable::Refs);
+                }
             }
         }
         if current.is_some_and(|current| is_the_same(value.view(), current.view())) {
@@ -878,7 +885,7 @@ fn guard_check(errors: &mut Vec<CompilerDiagnostic>, operand: &Place, env: &Env)
         env.peek(operand.identifier),
         Some(RefAccessType::Guard { .. })
     ) {
-        debug_assert!(env.has_guards);
+        debug_assert!(env.reportable == Reportable::Guards);
         errors.push(ref_access_error(
             operand.loc,
             "Cannot access ref value during render",
@@ -1499,7 +1506,7 @@ fn validate_no_ref_access_in_render_impl(
         }
 
         if !errors.is_empty() {
-            debug_assert!(ref_env.has_refs);
+            debug_assert!(ref_env.reportable != Reportable::Nothing);
             return RefAccessType::None;
         }
 

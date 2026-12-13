@@ -19,7 +19,7 @@ use crate::common::utypes::*;
 use crate::i18n::calendar::{Calendar, CalendarType, Field, SharedCalendar};
 use crate::i18n::datefmt_numbers::DateNumberFormat;
 use crate::i18n::dayperiodrules::{DayPeriod, DayPeriodRules};
-use crate::i18n::dtfmtsym::{DateFormatSymbols, List, Name, Widths};
+use crate::i18n::dtfmtsym::{DateFormatSymbols, DtContextType, List, Name, Widths};
 use crate::i18n::dtptngen::{DateTimePatternGenerator, UDATPG_MATCH_NO_OPTIONS};
 use crate::i18n::fphdlimp::FieldPositionIteratorHandler;
 use crate::i18n::gregoimp::UDate;
@@ -28,6 +28,7 @@ use crate::i18n::plurrule::PluralRules;
 use crate::i18n::standardplural::PluralForm;
 use crate::i18n::timezone::TimeZone;
 use crate::i18n::tzfmt::{self, IsoStyle, TimeZoneFormat, ZoneStyle};
+use crate::i18n::tznames::NameLength;
 use crate::i18n::unicode::udat::*;
 use bun_core::strings;
 use std::sync::{Arc, OnceLock};
@@ -476,8 +477,14 @@ impl Writer<'_> {
                 let written = self.year_name(count, get(Field::Year));
                 return Ok((UDAT_YEAR_NAME_FIELD, written));
             }
-            (b'M', _) => return Ok((UDAT_MONTH_FIELD, self.month(false, count, cal))),
-            (b'L', _) => return Ok((UDAT_STANDALONE_MONTH_FIELD, self.month(true, count, cal))),
+            (b'M', _) => {
+                let written = self.month(DtContextType::Format, count, cal);
+                return Ok((UDAT_MONTH_FIELD, written));
+            }
+            (b'L', _) => {
+                let written = self.month(DtContextType::Standalone, count, cal);
+                return Ok((UDAT_STANDALONE_MONTH_FIELD, written));
+            }
             (b'E', ..=5) => {
                 let written = self.name(&symbols.weekdays.format, count, get(Field::DayOfWeek) - 1);
                 return Ok((UDAT_DAY_OF_WEEK_FIELD, written));
@@ -572,6 +579,10 @@ impl Writer<'_> {
             b'r' => UDAT_RELATED_YEAR_FIELD,
             _ => return Err(U_INVALID_FORMAT_ERROR),
         };
+        let context = match letter {
+            b'c' | b'q' => DtContextType::Standalone,
+            _ => DtContextType::Format,
+        };
         let (number, min_digits) = match (letter, count) {
             (b'd', _) if get(Field::Date) > 0 => {
                 return Ok((field, self.day_of_month(get(Field::Date))));
@@ -587,14 +598,14 @@ impl Writer<'_> {
             (b'e', ..3) => (cal.local_day_of_week(), count),
             (b'E' | b'c' | b'e', _) => {
                 let names = match count {
-                    6 => symbols.short_weekdays.get(letter == b'c'),
-                    _ => of_width(symbols.weekdays.get(letter == b'c'), count),
+                    6 => symbols.short_weekdays.get(context),
+                    _ => of_width(symbols.weekdays.get(context), count),
                 };
                 return Ok((field, self.name_in(*names, get(Field::DayOfWeek) - 1)));
             }
             (b'Q' | b'q', ..3) => (get(Field::Month) / 3 + 1, count),
             (b'Q' | b'q', _) => {
-                let names = symbols.quarters.get(letter == b'q');
+                let names = symbols.quarters.get(context);
                 return Ok((field, self.name(names, count.min(5), get(Field::Month) / 3)));
             }
             (b'D', _) => (get(Field::DayOfYear), count),
@@ -636,7 +647,7 @@ impl Writer<'_> {
         }
     }
 
-    fn month(&mut self, is_standalone: bool, count: usize, cal: &Calendar) -> Written {
+    fn month(&mut self, context: DtContextType, count: usize, cal: &Calendar) -> Written {
         let mut month = cal.internal_get(Field::Month);
         if cal.calendar_type() == CalendarType::Hebrew {
             match (
@@ -662,8 +673,8 @@ impl Writer<'_> {
             numbers.format(&mut number, month.wrapping_add(1), count, MAX_INT_COUNT)?;
             return self.append_month(number.as_slice(), leap.map(|leap| leap.numeric));
         }
-        let names = *of_width(symbols.months.get(is_standalone), count);
-        let pattern = leap.map(|leap| *of_width(leap.names.get(is_standalone), count));
+        let names = *of_width(symbols.months.get(context), count);
+        let pattern = leap.map(|leap| *of_width(leap.names.get(context), count));
         symbols
             .name_in(names, to_index(month))
             .map_or(Ok(()), |name| self.append_month(name, pattern))
@@ -682,15 +693,20 @@ impl Writer<'_> {
 
     fn zone(&mut self, style: ZoneStyle, count: usize, cal: &Calendar) -> Written {
         let (zone, time, mut name) = (cal.time_zone()?, cal.internal_get_time(), Vec::new());
+        let length = match count {
+            ..4 => NameLength::Short,
+            4.. => NameLength::Long,
+        };
         self.format
             .time_zone_format()?
-            .format(style, count >= 4, zone, time, &mut name);
+            .format(style, length, zone, time, &mut name);
         self.text.add_all(&name);
         Ok(())
     }
 
     /// Some counts of letters write nothing.
     fn rare_zone(&mut self, letter: u8, count: usize, cal: &Calendar) -> Written {
+        use NameLength::Long;
         let format = self.format.time_zone_format()?;
         let (zone, time, mut name) = (cal.time_zone()?, cal.internal_get_time(), Vec::new());
         let iso = |has_z_for_zero, count| IsoStyle {
@@ -702,11 +718,11 @@ impl Writer<'_> {
         match (letter, count) {
             (b'Z', ..=3) => tzfmt::format_iso_offset(iso(false, 4), zone, time, &mut name),
             (b'Z', 5) => tzfmt::format_iso_offset(iso(true, 5), zone, time, &mut name),
-            (b'Z', _) => format.format(ZoneStyle::LocalizedGmt, true, zone, time, &mut name),
+            (b'Z', _) => format.format(ZoneStyle::LocalizedGmt, Long, zone, time, &mut name),
             (b'V', 1) => tzfmt::format_short_id(zone, &mut name),
             (b'V', 2) => zone.append_id(&mut name),
             (b'V', 3) => format.format_exemplar_location(zone, &mut name),
-            (b'V', 4) => format.format(ZoneStyle::GenericLocation, true, zone, time, &mut name),
+            (b'V', 4) => format.format(ZoneStyle::GenericLocation, Long, zone, time, &mut name),
             (b'X' | b'x', ..=5) => {
                 tzfmt::format_iso_offset(iso(letter == b'X', count), zone, time, &mut name);
             }

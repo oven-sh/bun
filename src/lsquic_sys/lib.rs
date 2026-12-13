@@ -5,7 +5,7 @@ use core::ffi::{CStr, c_char, c_int, c_uint, c_ulong, c_void};
 use core::ops::Deref;
 use core::ptr::NonNull;
 
-use bun_boringssl_sys::{SSL, SSL_CTX};
+use bun_boringssl_sys::{SSL, SSL_CTX, TlsRole};
 use bun_core::ffi::FfiSlice;
 use bun_core::{CStrRef, strings};
 use bun_sys::net::{sockaddr_in, sockaddr_in6};
@@ -310,14 +310,14 @@ impl Settings {
         unsafe { us_nq_settings_set_origin_blob(self.raw(), blob.as_ptr(), blob.len()) }
     }
 
-    pub fn new(is_server: bool, is_http: bool) -> Self {
+    pub fn new(role: TlsRole, is_http: bool) -> Self {
         let size = us_nq_settings_size();
         let mut bytes = vec![0u8; size];
         // SAFETY: `bytes` is a fresh zeroed allocation of the right size.
         unsafe {
             us_nq_settings_init(
                 bytes.as_mut_ptr().cast(),
-                is_server as c_int,
+                (role == TlsRole::Server) as c_int,
                 is_http as c_int,
             )
         };
@@ -518,6 +518,12 @@ pub enum ErrorKind {
     Application,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum StreamKind {
+    Bidirectional,
+    Unidirectional,
+}
+
 impl Conn {
     pub fn close(&self) {
         // SAFETY: unchecked invariant: the caller is not in a callback that the import's comment forbids.
@@ -552,14 +558,13 @@ impl Conn {
         unsafe { lsquic_conn_make_uni_stream(self) }
     }
     /// Takes back one `make_stream` or `make_uni_stream` request that lsquic hasn't created a stream for yet.
-    pub fn cancel_pending_stream(&self, uni: bool) {
+    pub fn cancel_pending_stream(&self, kind: StreamKind) {
         // SAFETY: unchecked invariant: the caller is not in `on_new_stream`, after which lsquic updates the same count.
         unsafe {
-            if uni {
-                lsquic_conn_cancel_pending_uni_streams(self, 1);
-            } else {
-                lsquic_conn_cancel_pending_streams(self, 1);
-            }
+            match kind {
+                StreamKind::Bidirectional => lsquic_conn_cancel_pending_streams(self, 1),
+                StreamKind::Unidirectional => lsquic_conn_cancel_pending_uni_streams(self, 1),
+            };
         }
     }
     pub fn want_datagram_write(&self, want: bool) -> c_int {

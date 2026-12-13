@@ -376,6 +376,9 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         "--dns-result-order",
         Some(BStr::new(&runtime.dns_result_order)).filter(|order| *order != "verbatim"),
     );
+    opts.flags_for_workers
+        .iter()
+        .for_each(|flag| argv.push(flag));
     argv.flag("--no-addons", args.allow_addons == Some(false));
     argv.flag("--no-ffi-cc", args.allow_ffi_cc == Some(false));
     match bun_core::code_generation_from_strings_by_flags() {

@@ -256,7 +256,7 @@ impl Marks {
         let (hir, text) = (&file.hir, file.text());
         for elem in hir.tuple_elems {
             if elem.name.is_some() {
-                let start = if elem.has_dots {
+                let start = if elem.has_dots() {
                     skip_trivia(text, elem.start + 3)
                 } else {
                     elem.start

@@ -32,10 +32,16 @@ const NO_CONTEXT_DISPLAY_NAME: &Message =
 const COMPONENT_DISPLAY_NAME: &Message = &Message::new("", "Component definition is missing display name.");
 const CONTEXT_DISPLAY_NAME: &Message = &Message::new("", "Context definition is missing display name.");
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Definition {
+    Component,
+    Context,
+}
+
 #[derive(Copy, Clone)]
 struct ReactComponentInfo<'a> {
     span: Span,
-    is_context: bool,
+    kind: Definition,
     name: Option<Name<'a>>,
 }
 
@@ -67,7 +73,7 @@ impl Rule for DisplayName {
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         let may_have_context_objects = self.check_context_objects && file.mentions("createContext");
         // oxlint iterates over the file's variables, upstream over its list of components.
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return (may_have_context_objects || Components::may_have_any(file)).then_some(());
         }
         if file.has_exprs([ExprTag::Jsx]) || !component_wrapper_functions(file).is_empty() {
@@ -96,7 +102,7 @@ impl Rule for DisplayName {
     }
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
-        if cx.language().is_oxlint { run_once(self, cx) } else { self.program_exit(cx) }
+        if cx.language().is_oxlint() { run_once(self, cx) } else { self.program_exit(cx) }
     }
 }
 
@@ -362,7 +368,11 @@ fn run_once<'a>(rule: &DisplayName, cx: &Cx<'a, DisplayName>) {
         assignments: AncestorMemo::default(),
     };
     let report = |cx: &Cx<'a, DisplayName>, info: ReactComponentInfo<'a>| {
-        cx.report(info.span, if info.is_context { CONTEXT_DISPLAY_NAME } else { COMPONENT_DISPLAY_NAME });
+        let message = match info.kind {
+            Definition::Component => COMPONENT_DISPLAY_NAME,
+            Definition::Context => CONTEXT_DISPLAY_NAME,
+        };
+        cx.report(info.span, message);
     };
     // All the names in a pattern share one declarator, so its result is reused.
     let mut last_declarator = None;
@@ -382,7 +392,11 @@ fn run_once<'a>(rule: &DisplayName, cx: &Cx<'a, DisplayName>) {
         });
         let component_info = match component_info {
             // The name counts as the display name.
-            Some(info) if info.name.is_some() && !state.ignore_transpiler_name && !info.is_context => continue,
+            Some(ReactComponentInfo { kind: Definition::Component, name: Some(_), .. })
+                if !state.ignore_transpiler_name =>
+            {
+                continue;
+            }
             Some(info) => Some(info),
             None if state.check_context_objects => check_context_assignment_references(symbol, state),
             None => None,
@@ -397,7 +411,7 @@ fn run_once<'a>(rule: &DisplayName, cx: &Cx<'a, DisplayName>) {
     if let Some(span) =
         file.body().iter().find(is_export_default).and_then(|it| is_anonymous_export_component(it, state))
     {
-        report(cx, ReactComponentInfo { span, is_context: false, name: None });
+        report(cx, ReactComponentInfo { span, kind: Definition::Component, name: None });
     }
     if !file.mentions("module") {
         return;
@@ -454,20 +468,19 @@ fn check_context_assignment_references<'a>(
         let is_assignment = |node: Node<'a>| node.as_expr().filter(|it| it.tag() == ExprTag::Assign);
         let assign = state.assignments.find(reference.node(), |_, ancestor| is_assignment(ancestor))?;
         assign.right().and_then(as_call_expression).filter(|call| is_create_context_call(*call))?;
-        Some(ReactComponentInfo { span: assign.span(), is_context: true, name })
+        Some(ReactComponentInfo { span: assign.span(), kind: Definition::Context, name })
     })
 }
 
 fn is_react_component_declarator<'a>(decl: VarDecl<'a>, state: &mut State<'a>) -> Option<ReactComponentInfo<'a>> {
     let (name, init) = (decl.pat().as_ident(), decl.init()?);
-    let info = |is_context: bool, name: Option<Name<'a>>| {
-        Some(ReactComponentInfo { span: decl.pat().span(), is_context, name })
-    };
+    let info =
+        |kind: Definition, name: Option<Name<'a>>| Some(ReactComponentInfo { span: decl.pat().span(), kind, name });
     if let Some(call) = as_call_expression(init)
         && let Some(callee_name_of_call) = callee_name(call)
     {
         if is_create_context_call(call) {
-            return info(true, name).filter(|_| state.check_context_objects);
+            return info(Definition::Context, name).filter(|_| state.check_context_objects);
         }
         let is_hoc = |name: Name| is_hoc_call(name.bytes(), state.component_wrapper_functions);
         if is_hoc(callee_name_of_call) {
@@ -484,15 +497,16 @@ fn is_react_component_declarator<'a>(decl: VarDecl<'a>, state: &mut State<'a>) -
                 ExprKind::Ident(_) => true,
                 _ => false,
             });
-            return info(false, name.filter(|_| inner_has_name));
+            return info(Definition::Component, name.filter(|_| inner_has_name));
         }
         if is_create_class_call(call) {
-            return info(false, name)
+            return info(Definition::Component, name)
                 .filter(|_| !has_create_react_class_display_name(call, state.ignore_transpiler_name));
         }
     }
     if expression_returns(init, &mut state.returns).has_jsx() {
-        return info(false, name).filter(|_| name.is_some_and(|name| is_react_component_name(name.bytes())));
+        return info(Definition::Component, name)
+            .filter(|_| name.is_some_and(|name| is_react_component_name(name.bytes())));
     }
     // A function that returns a component.
     if let Some(innermost) =
@@ -500,7 +514,8 @@ fn is_react_component_declarator<'a>(decl: VarDecl<'a>, state: &mut State<'a>) -
     {
         let start = innermost.estree_span().start;
         let span = Span::new(start, innermost.params_span().map_or(start, |it| it.end));
-        return innermost.name().is_none().then_some(ReactComponentInfo { span, is_context: false, name: None });
+        let unnamed = ReactComponentInfo { span, kind: Definition::Component, name: None };
+        return innermost.name().is_none().then_some(unnamed);
     }
     match init.kind() {
         ExprKind::Object(properties)
@@ -509,7 +524,7 @@ fn is_react_component_declarator<'a>(decl: VarDecl<'a>, state: &mut State<'a>) -
                 && state.ignore_transpiler_name
                 && properties.iter().any(|it| is_component_method(it, state)) =>
         {
-            info(false, name)
+            info(Definition::Component, name)
         }
         _ => None,
     }
@@ -525,12 +540,14 @@ fn is_component_method<'a>(property: Prop<'a>, state: &mut State<'a>) -> bool {
 fn is_react_component_class<'a>(class: Class<'a>, state: &mut State<'a>) -> Option<ReactComponentInfo<'a>> {
     let name = class.name()?.name();
     (is_react_component_name(name.bytes()) && !class_has_static_display_name(class) && class_returns_jsx(class, state))
-        .then(|| ReactComponentInfo { span: class.estree_span(), is_context: false, name: Some(name) })
+        .then(|| ReactComponentInfo { span: class.estree_span(), kind: Definition::Component, name: Some(name) })
 }
 
 fn is_react_component_function<'a>(func: Func<'a>, state: &mut State<'a>) -> Option<ReactComponentInfo<'a>> {
     let name = func.name().map(Ident::name).filter(|name| is_react_component_name(name.bytes()))?;
-    let info = |name: Option<Name<'a>>| Some(ReactComponentInfo { span: func.estree_span(), is_context: false, name });
+    let info = |name: Option<Name<'a>>| {
+        Some(ReactComponentInfo { span: func.estree_span(), kind: Definition::Component, name })
+    };
     if function_returns(func, &mut state.returns).has_jsx() {
         return info(Some(name));
     }
@@ -578,16 +595,18 @@ fn is_module_exports_component<'a>(assign: Expr<'a>, state: &mut State<'a>) -> O
     if !obj.is_ident("module") || obj.is_parenthesized() || !name.name().is("exports") {
         return None;
     }
-    let info = |is_context: bool| Some(ReactComponentInfo { span: assign.span(), is_context, name: None });
+    let info = |kind: Definition| Some(ReactComponentInfo { span: assign.span(), kind, name: None });
     if let Some(func) = as_function_expression(value) {
         let has_no_name = func.name().is_none() || state.ignore_transpiler_name;
-        return info(false).filter(|_| has_no_name && function_returns(func, &mut state.returns).has_jsx());
+        return info(Definition::Component)
+            .filter(|_| has_no_name && function_returns(func, &mut state.returns).has_jsx());
     }
     let call = as_call_expression(value)?;
     if is_create_class_call(call) {
-        return info(false).filter(|_| !has_create_react_class_display_name(call, state.ignore_transpiler_name));
+        return info(Definition::Component)
+            .filter(|_| !has_create_react_class_display_name(call, state.ignore_transpiler_name));
     }
-    info(true).filter(|_| is_create_context_call(call) && state.check_context_objects)
+    info(Definition::Context).filter(|_| is_create_context_call(call) && state.check_context_objects)
 }
 
 /// True if an argument is an object with `displayName: ..`, or with `name: ..`.

@@ -1,0 +1,42 @@
+warning: `locate` returns a `bool` in a tuple, and every caller branches on it before it can use the rest
+  --> $DIR/bool_tags_result.rs:5:4
+   |
+LL | fn locate(text: &str) -> Option<(usize, bool)> {
+   |    ^^^^^^
+   |
+note: a branch on it
+  --> $DIR/bool_tags_result.rs:64:5
+   |
+LL |     match locate("a#b") {
+   |     ^^^^^^^^^^^^^^^^^^^
+   = help: return an enum with the rest in its variants
+   = note: `#[warn(bool_tags_result)]` on by default
+
+warning: `must_retry` is a second result: the function only writes it, and every caller declares a variable for the call and branches on it
+  --> $DIR/bool_tags_result.rs:23:28
+   |
+LL | fn write_now(bytes: &[u8], must_retry: &mut bool) -> usize {
+   |                            ^^^^^^^^^^
+   |
+note: a branch on it
+  --> $DIR/bool_tags_result.rs:83:8
+   |
+LL |     if must_retry {
+   |        ^^^^^^^^^^
+   = help: return it, as part of an enum if it says which kind of result this is
+
+warning: the `bool` in `Token::Comment` is always a literal, so the variant is two variants under one name
+  --> $DIR/bool_tags_result.rs:46:20
+   |
+LL |     Comment(usize, bool),
+   |                    ^^^^
+   |
+note: a branch on it
+  --> $DIR/bool_tags_result.rs:95:5
+   |
+LL |     match token("//") {
+   |     ^^^^^^^^^^^^^^^^^
+   = help: split the variant, or give it an enum that names the two
+
+warning: 3 warnings emitted
+

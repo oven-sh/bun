@@ -44,7 +44,6 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
 #include "streams/WebStreamsInspectCustom.h"
-#include "WebCoreOpaqueRoot.h"
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/JSString.h>

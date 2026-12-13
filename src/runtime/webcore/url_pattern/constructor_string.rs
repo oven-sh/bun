@@ -132,7 +132,7 @@ impl<'i> Parser<'i> {
             Options::DEFAULT,
             &mut GroupNames::new(),
         ) else {
-            return heap.check_termination();
+            return Ok(heap.check_termination()?);
         };
         self.protocol_matches_special_scheme = matches_special_scheme(heap, protocol.reg_exp)?;
         if self.is_char_at(self.token_index + 1, b'/')

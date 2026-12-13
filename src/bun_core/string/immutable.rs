@@ -37,6 +37,8 @@ pub use whitespace::{
 };
 #[path = "immutable/icu_collation.rs"]
 mod icu_collation;
+#[path = "immutable/icu_idna.rs"]
+pub(crate) mod icu_idna;
 #[path = "immutable/icu_normalize.rs"]
 mod icu_normalize;
 #[path = "immutable/icu_properties.rs"]
@@ -46,6 +48,7 @@ mod unicode_draft;
 pub use icu_collation::{locale_compare, locale_compare_numeric_base};
 pub use icu_normalize::{NormalizationForm, normalize};
 pub use icu_properties::{is_id_continue, is_id_start};
+pub(crate) use icu_properties::{is_mark, is_right_to_left_or_arabic_number};
 #[path = "immutable/utf16_offsets.rs"]
 mod utf16_offsets;
 pub use utf16_offsets::Utf16OffsetTable;
@@ -75,11 +78,11 @@ pub use crate::strings_impl::{
 };
 // Transcoding helpers from `unicode_draft` — re-exported so downstream
 // `bun_core::strings::*` callers (e.g. runtime/webcore/encoding.rs) resolve.
+pub(crate) use unicode_draft::utf8_to_latin1;
 pub use unicode_draft::{
     BOM, DecodedUtf8, UTF16Replacement, allocate_latin1_into_utf8, copy_cp1252_into_utf16,
-    copy_latin1_into_ascii, copy_latin1_into_utf8_stop_on_non_ascii, copy_latin1_into_utf16,
-    copy_u8_into_u16, copy_u16_into_u8, copy_utf16_into_utf8_impl,
-    decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
+    copy_latin1_into_ascii, copy_latin1_into_utf16, copy_u8_into_u16, copy_u16_into_u8,
+    copy_utf16_into_utf8_impl, decode_utf8_alloc_maybe_buffered, element_length_cp1252_into_utf16,
     element_length_utf8_into_utf16, push_codepoint_wtf8, to_utf8_list_with_type_bun, u16_is_lead,
     u16_is_trail, utf8_codepoint_with_fffd, utf16_codepoint, utf16_codepoint_with_fffd,
     wtf8_sequence,
@@ -300,16 +303,18 @@ pub fn without_utf8_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
+pub use crate::string::code_units::{cmp_short, copy_replacing_until};
+
 // Transcoding suite re-exported from bun_core (T0).
 /// Compile-time UTF-8→UTF-16 literal. This **must** be a
 /// macro (callers write `bun_core::strings::w!("…")`); a `fn` returning
 /// `&'static [u16]` would require leaking. Re-export of the crate-root `w!`.
 pub use crate::string::w;
 pub use crate::strings_impl::{
-    EncodeIntoResult, copy_latin1_into_utf8, copy_utf16_into_utf8,
-    copy_utf16_into_utf8_with_utf8_len, element_length_latin1_into_utf8,
-    element_length_utf16_into_utf8, encode_surrogate_pair, push_codepoint_utf16, to_utf8_alloc_z,
-    to_utf8_from_latin1_z, u16_lead, u16_trail,
+    EncodeIntoResult, copy_ascii_prefix, copy_latin1_into_utf8, copy_utf16_into_utf8,
+    element_length_latin1_into_utf8, element_length_utf16_into_utf8, encode_surrogate_pair,
+    push_codepoint_utf16, to_utf8_alloc_z, to_utf8_from_latin1_z, u16_lead, u16_trail,
+    write_utf16_as_utf8,
 };
 
 /// memmem — `highway_memmem` (HWY_DYNAMIC_DISPATCH MemMemImpl), same on all platforms.
@@ -1839,7 +1844,6 @@ pub fn must_escape_yaml_string(contents: &[u8]) -> bool {
 #[derive(Copy, Clone)]
 pub struct QuoteEscapeFormatFlags {
     pub quote_char: u8,
-    pub json: bool,
     pub str_encoding: Encoding,
 }
 
@@ -1847,7 +1851,6 @@ impl Default for QuoteEscapeFormatFlags {
     fn default() -> Self {
         Self {
             quote_char: b'"',
-            json: false,
             str_encoding: Encoding::Utf8,
         }
     }
@@ -1873,9 +1876,10 @@ impl core::fmt::Display for QuoteEscapeFormat<'_> {
         crate::string::printer::write_pre_quoted_string(
             self.data,
             &mut buf,
-            self.flags.quote_char,
+            crate::string::printer::StringSyntax::Js {
+                quote_char: self.flags.quote_char,
+            },
             false, // ascii_only
-            self.flags.json,
             self.flags.str_encoding,
         )
         .map_err(|_| core::fmt::Error)?;
@@ -2147,12 +2151,8 @@ pub fn utf16_eql_string(text: &[u16], str: &[u8]) -> bool {
 /// `strings.toUTF16AllocForReal` — like [`to_utf16_alloc`] but **always**
 /// returns a `Vec<u16>` (pure-ASCII inputs are widened 1:1 instead of
 /// returning `None`).
-pub fn to_utf16_alloc_for_real(
-    bytes: &[u8],
-    fail_if_invalid: bool,
-    sentinel: bool,
-) -> Result<Vec<u16>, ToUTF16Error> {
-    if let Some(v) = to_utf16_alloc(bytes, fail_if_invalid, sentinel)? {
+pub fn to_utf16_alloc_for_real(bytes: &[u8], sentinel: bool) -> Result<Vec<u16>, ToUTF16Error> {
+    if let Some(v) = to_utf16_alloc(bytes, sentinel)? {
         return Ok(v);
     }
     // All-ASCII path: widen each byte.
@@ -2304,11 +2304,11 @@ pub fn to_utf8_list_with_type(mut list: Vec<u8>, utf16: &[u16]) -> Result<Vec<u8
     Ok(list)
 }
 
-/// Errors from `to_utf16_alloc`. `InvalidByteSequence` is only returned when
+/// Errors from `decode_utf8_alloc`. `InvalidByteSequence` is only returned when
 /// `fail_if_invalid = true`; `OutOfMemory` can be returned by any call.
 ///
 /// Re-exported from `unicode_draft` so that `decode_utf8_alloc_maybe_buffered`
-/// (defined there) and `to_utf16_alloc` (defined here) share a single error
+/// (defined there) and `decode_utf8_alloc` (defined here) share a single error
 /// type — callers like `TextDecoder` match on `strings::ToUTF16Error` for both.
 pub use unicode_draft::ToUTF16Error;
 impl From<ToUTF16Error> for crate::CrateError {
@@ -2322,17 +2322,11 @@ impl From<ToUTF16Error> for crate::CrateError {
 
 /// `strings.toUTF16Alloc` — convert UTF-8 → UTF-16LE **iff** `bytes` contains
 /// any non-ASCII byte; pure-ASCII inputs return `Ok(None)` (caller keeps the
-/// 8-bit form). When `fail_if_invalid` is set, invalid UTF-8 yields
-/// `Err(InvalidByteSequence)`; otherwise invalid sequences are replaced with
-/// U+FFFD. When `sentinel` is set the result
-/// includes a trailing 0 u16.
-pub fn to_utf16_alloc(
-    bytes: &[u8],
-    fail_if_invalid: bool,
-    sentinel: bool,
-) -> Result<Option<Vec<u16>>, ToUTF16Error> {
+/// 8-bit form). Invalid sequences are replaced with U+FFFD. When `sentinel` is
+/// set the result includes a trailing 0 u16.
+pub fn to_utf16_alloc(bytes: &[u8], sentinel: bool) -> Result<Option<Vec<u16>>, ToUTF16Error> {
     first_non_ascii_usize(bytes)
-        .map(|_| non_ascii_to_utf16_alloc(bytes, fail_if_invalid, sentinel))
+        .map(|_| non_ascii_to_utf16_alloc(bytes, false, sentinel))
         .transpose()
 }
 
@@ -2573,7 +2567,7 @@ mod tests {
         for &(input, code_point, len, fail) in cases {
             let r = super::utf8_codepoint_with_fffd(input);
             assert_eq!(
-                (r.code_point, r.len, r.fail),
+                (r.code_point, r.len, r.failed()),
                 (code_point, len, fail),
                 "input {:x?}",
                 input

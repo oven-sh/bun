@@ -196,9 +196,6 @@ struct MatchOpts {
     /// A full-label `*` may span multiple host labels
     /// (OpenSSL `X509_CHECK_FLAG_MULTI_LABEL_WILDCARDS`).
     pub multi_label_wildcards: bool,
-    /// Strip one trailing `.` from both the pattern and the host before
-    /// matching (Node.js `checkServerIdentity`).
-    pub strip_trailing_dot: bool,
 }
 
 impl MatchOpts {
@@ -207,7 +204,6 @@ impl MatchOpts {
     const TLS_CHECK: Self = Self {
         wildcards: Wildcards::Anywhere,
         multi_label_wildcards: false,
-        strip_trailing_dot: true,
     };
 }
 
@@ -248,17 +244,18 @@ fn openssl_valid_pattern(pattern: &[u8]) -> bool {
 /// share; [`MatchOpts`] selects between Node.js lib/tls.js `check()` semantics
 /// and OpenSSL `X509_check_host` semantics where they differ.
 fn match_hostname(pattern: &[u8], hostname: &[u8], opts: MatchOpts) -> bool {
-    let (pattern, hostname) = if opts.strip_trailing_dot {
-        (unfqdn(pattern), unfqdn(hostname))
-    } else {
+    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
+    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
+    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
+
+    let (pattern, hostname) = if openssl_mode {
         (pattern, hostname)
+    } else {
+        (unfqdn(pattern), unfqdn(hostname))
     };
     if pattern.is_empty() {
         return false;
     }
-    // Only `Anywhere` is Node lib/tls.js check(); every other variant is
-    // reached from Bun__X509__checkHost and follows OpenSSL X509_check_host.
-    let openssl_mode = opts.wildcards != Wildcards::Anywhere;
 
     // Pattern-side validation. OpenSSL `valid_star` falls through to
     // `equal_nocase` on any failure; Node lib/tls.js `check()` hard-rejects on
@@ -386,11 +383,6 @@ fn match_dns_name(pattern: &[u8], hostname: &[u8]) -> bool {
     match_hostname(pattern, hostname, MatchOpts::TLS_CHECK)
 }
 
-unsafe extern "C" {
-    /// UTS #46 ToASCII in NodeURL.cpp, with no URL host parse. `Tag::Dead` when `domain` does not convert.
-    safe fn Bun__idnaToASCII(domain: &bun_core::String) -> bun_core::String;
-}
-
 /// Letters, digits, `-`, `_` and `.`. Not in Node.js: a host with any other byte matches nothing, as in rustls and mozilla::pkix. `*.evil.test` would cover "localhost/.evil.test".
 fn is_hostname(host: &[u8]) -> bool {
     host.iter()
@@ -412,8 +404,7 @@ pub fn idna_to_ascii(host: &[u8]) -> Option<Cow<'_, [u8]>> {
     if strings::first_non_ascii(host).is_none() {
         return Some(Cow::Borrowed(host));
     }
-    let ascii = Bun__idnaToASCII(&bun_core::StringView::borrow_utf8(host));
-    (!ascii.is_dead()).then(|| Cow::Owned(ascii.to_owned_slice()))
+    bun_core::idna::utf8_to_ascii(host).map(Cow::Owned)
 }
 
 pub fn check_x509_server_identity(x509: &boring::X509, hostname: &[u8]) -> bool {
@@ -561,7 +552,6 @@ pub unsafe extern "C" fn Bun__X509__checkHost(
             Wildcards::EdgePartial
         },
         multi_label_wildcards: flags & host_check::MULTI_LABEL_WILDCARDS != 0,
-        strip_trailing_dot: false,
     };
     let dot_host = host.len() > 1 && host[0] == b'.';
     let single_label = flags & host_check::SINGLE_LABEL_SUBDOMAINS != 0;
@@ -784,6 +774,45 @@ pub fn write_server_identity_mismatch_reason(
         Some(cn) => write!(out, "Host: {host}. is not cert's CN: {}", NameBytes(&cn)),
         None => out.write_str(NO_DNS),
     }
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum AlpnOffer {
+    H1,
+    H2Only,
+    H1OrH2,
+}
+
+/// Sets SNI (when `hostname` is non-empty), the legacy-server-connect option,
+/// the ALPN protocol list for `offer`, and enables SCT/OCSP stapling. Called
+/// before a TLS socket's first handshake. It must run even when the hostname is an
+/// IP literal (with empty SNI) so ALPN is still advertised.
+pub fn configure_http_client_with_alpn(
+    ssl: &boring::SSL,
+    hostname: Option<bun_core::CStrRef<'_>>,
+    offer: AlpnOffer,
+) {
+    if let Some(hostname) = hostname.filter(|hostname| !hostname.to_cstr().is_empty()) {
+        boring::SSL_set_tlsext_host_name(ssl, hostname);
+    }
+    boring::SSL_clear_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+    boring::SSL_set_options(ssl, boring::SSL_OP_LEGACY_SERVER_CONNECT);
+
+    const ALPN_H1: &[u8] = &[8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1'];
+    const ALPN_H2: &[u8] = &[2, b'h', b'2'];
+    const ALPN_H2_H1: &[u8] = &[
+        2, b'h', b'2', 8, b'h', b't', b't', b'p', b'/', b'1', b'.', b'1',
+    ];
+    let alpns: &'static [u8] = match offer {
+        AlpnOffer::H1 => ALPN_H1,
+        AlpnOffer::H1OrH2 => ALPN_H2_H1,
+        AlpnOffer::H2Only => ALPN_H2,
+    };
+    let accepted = ssl.set_alpn_protos(alpns);
+    debug_assert!(accepted);
+
+    boring::SSL_enable_signed_cert_timestamps(ssl);
+    boring::SSL_enable_ocsp_stapling(ssl);
 }
 
 pub fn check_server_identity(ssl_ptr: &mut boring::SSL, hostname: &[u8]) -> bool {

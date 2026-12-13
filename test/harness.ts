@@ -8,12 +8,12 @@
 import * as numeric from "_util/numeric.ts";
 import { gc as bunGC, sleepSync, spawnSync, unsafe, which } from "bun";
 import { generateHeapSnapshotForDebugging, heapStats } from "bun:jsc";
-import { beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { execSync } from "child_process";
 import { readdir, writeFile } from "fs/promises";
 import fs, { closeSync, openSync } from "node:fs";
 import os from "node:os";
-import { dirname, isAbsolute, join, sep } from "path";
+import { delimiter, dirname, isAbsolute, join, sep } from "path";
 import { locksEnvironment } from "./aot/hardened";
 import { ownTemporaryFolder } from "./aot/harness/temporary-folders";
 import { temporaryFolderThatInstalls } from "./aot/harness/without-installing-packages";
@@ -258,6 +258,16 @@ export function nodeExeAtLeast(version: string): string | null {
 }
 
 let abiMatchingNode: Promise<string> | undefined;
+
+/**
+ * PATH with git itself in front. The `git` on the PATH of Windows is a launcher, and on CI a shim of Scoop's starts the
+ * launcher: three processes for each command.
+ */
+export function pathWithGit(): string | undefined {
+  if (!isWindows || !which("git")) return bunEnv.PATH;
+  const { stdout } = spawnSync({ cmd: ["git", "--exec-path"], env: bunEnv });
+  return stdout.toString().trim() + delimiter + bunEnv.PATH;
+}
 
 /**
  * Path to a Node.js executable whose native-addon ABI (NODE_MODULE_VERSION,
@@ -2200,6 +2210,23 @@ export function forceGuardMalloc(env) {
 }
 
 /**
+ * Inside a `describe.concurrent`: no more than `count` of its tests are under way. A test takes its slot in
+ * `beforeEach`, where its own timeout is not running yet.
+ */
+export function testsAtOnce(count: number): void {
+  const waiting: (() => void)[] = [];
+  beforeEach(async () => {
+    if (count > 0) count--;
+    else await new Promise<void>(resolve => waiting.push(resolve));
+  }, Infinity);
+  afterEach(() => {
+    const next = waiting.shift();
+    if (next) next();
+    else count++;
+  });
+}
+
+/**
  * Gets a secret from the environment.
  *
  * In Buildkite, secrets must be retrieved using the `buildkite-agent secret get` command
@@ -2529,7 +2556,6 @@ export function normalizeBunSnapshot(snapshot: string, optionalDir?: string) {
       // This needs to come before the other version replacements
       .replace(/Bun v[\d.]+(?:-[\w.]+)?(?:\+[\w]+)?(?:\s+\([^)]+\))?/g, "Bun v<bun-version>")
       .replaceAll(Bun.version_with_sha, "<version> (<revision>)")
-      .replaceAll(Bun.version, "<bun-version>")
       .replaceAll(Bun.revision, "<revision>")
       .trim()
   );
@@ -2825,4 +2851,39 @@ export function integersThatNeedRounding(): [string, bigint][] {
   add("0x", Buffer.alloc(100, "0").toString() + "b3c8bf81fdf2247");
   add("0x", "b3c8_bf81_fdf2_247");
   return cases;
+}
+
+/**
+ * For what a timeout of `node:vm` does to a callback. `run` spawns a script that starts with `prelude`, in which
+ * `withTimeout(f)` calls `f` and prints the code of the error, and `hang()` waits for the timeout.
+ * A timeout that comes before `hang()` proves nothing, so `run` is called again with a longer one.
+ */
+export async function withVmTimeout<T extends { exitCode: number }>(run: (prelude: string) => Promise<T>): Promise<T> {
+  const tooEarly = 75;
+  for (let timeout = 100; ; timeout *= 4) {
+    const result = await run(`
+      const vm = require("node:vm");
+      let deadline, hangs;
+      const withTimeout = f => {
+        const [script, context] = [new vm.Script("f()"), vm.createContext({ f })];
+        [deadline, hangs] = [performance.now() + ${timeout}, false];
+        try {
+          script.runInContext(context, { timeout: ${timeout} });
+        } catch (error) {
+          if (error.code !== "ERR_SCRIPT_EXECUTION_TIMEOUT") throw error;
+          if (!hangs) process.exit(${tooEarly});
+          console.log(error.code);
+        } finally {
+          deadline = undefined;
+        }
+      };
+      const hang = () => {
+        if (deadline === undefined) throw new Error("hang() outside of withTimeout()");
+        if (performance.now() >= deadline) process.exit(${tooEarly});
+        hangs = true;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      };
+    `);
+    if (result.exitCode !== tooEarly || timeout > 5000) return result;
+  }
 }

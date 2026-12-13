@@ -118,7 +118,7 @@ fn position(list: &[SymbolId], symbol: SymbolId) -> usize {
 
 fn eval_symbols(s: &Analyzed<'_>) -> Vec<SymbolId> {
     let scope = s.bound.runtime.eval_scopes()[0].1;
-    let names_of_file = s.bound.ids(scope.file_symbols);
+    let names_of_file = s.bound.ids(scope.names_of_file());
     s.bound.ids(scope.symbols).chain(names_of_file).collect()
 }
 
@@ -944,7 +944,7 @@ fn every_eval_of_a_file_has_one_list_of_the_names_of_the_file() {
     analyzed("a.js", text, |s| {
         let scopes = s.bound.runtime.eval_scopes();
         assert_eq!(scopes.len(), 3);
-        let names_of_file: Vec<SymbolId> = s.bound.ids(scopes[0].1.file_symbols).collect();
+        let names_of_file: Vec<SymbolId> = s.bound.ids(scopes[0].1.names_of_file()).collect();
         let expected = [
             s.variable("a", 0),
             function_symbol(s, "f"),

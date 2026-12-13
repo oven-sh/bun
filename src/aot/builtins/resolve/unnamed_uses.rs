@@ -1,7 +1,7 @@
 use super::mention_use::{MentionUse, lookup_passes_holder_linked_anew};
 use super::mentions::mentioned_id;
 use super::resolver::{ExprState, Resolver};
-use super::{SourceDialect, passes_every_assertion, reads_what_wrapper_hands_in};
+use super::{LanguageMembers, SourceDialect, passes_every_assertion, reads_what_wrapper_hands_in};
 use crate::builtins::names::BuiltinNames;
 use crate::builtins::runtime_uses::{
     RoadsToNamespaces, SyntaxWithHelpers, is_name_of_language_member_with_code,
@@ -455,7 +455,7 @@ impl Resolver<'_, '_> {
     }
 
     pub(super) fn note_names_of_path(&mut self, path: &[Atom]) {
-        if !self.input.is_text_asked {
+        if self.input.language_members != LanguageMembers::AskedOfText {
             return;
         }
         for &name in path.iter().skip(1) {
@@ -732,7 +732,7 @@ impl Resolver<'_, '_> {
 
     fn collect_syntax_outside_expressions(&mut self) {
         let of_file;
-        let syntax = match self.facts {
+        let syntax = match self.facts() {
             Some(facts) => facts.syntax_outside_expressions(self.input.hir),
             None => {
                 of_file = SyntaxOutsideExpressions::of(self.input.hir);

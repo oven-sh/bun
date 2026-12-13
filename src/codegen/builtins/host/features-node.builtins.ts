@@ -145,7 +145,10 @@ export default b.declarations(
     ...nativeBindings("Bindgen", "node_cluster_binding.bind.ts", "clusterRawBind", "sendHelperPrimary"),
   ),
 
-  extendAll(["NodeUrl"], ...nativeBindings("Cpp", "NodeURL.cpp", "Bun::createNodeURLBinding")),
+  extendAll(
+    ["NodeUrl"],
+    ...nativeBindings("Bindgen", "node_url_binding.bind.ts", "domainToASCII", "domainToUnicode", "idnaToASCII"),
+  ),
 
   extendAll(["NodeHttp", "Buffer"], ...nativeBindings("Cpp", "NodeHTTP.cpp", "createNodeHTTPInternalBinding")),
   extendAll(
@@ -244,8 +247,7 @@ export default b.declarations(
       "parseEnv",
       "uvTranslateSysError",
     ),
-    ...nativeBindings("NewCppFunction", "JSEventTarget.cpp", "jsEventTargetGetEventListenersCount"),
-    ...nativeBindings("NewCppFunction", "JSEventTargetNode.cpp", "jsFunctionNodeEventsGetEventListeners"),
+    ...nativeBindings("Bindgen", "EventTarget.bind.ts", "countEventListeners", "getEventListeners"),
     ...nativeBindings("NewCppFunction", "NodeUtilTypesModule.cpp", "jsFunctionIsError"),
     ...nativeBindings("NewCppFunction", "UtilInspect.cpp", "jsFunctionGetOwnNonIndexProperties"),
   ),

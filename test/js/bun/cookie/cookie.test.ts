@@ -125,6 +125,29 @@ describe("Expires serialization", () => {
 });
 
 console.log("describe Bun.serve() cookies");
+test("the getters and toJSON() return what was set, whatever the length and the width", () => {
+  const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+  const long = Buffer.alloc(300, "a").toString();
+  const ascii = ["a", wide("b"), "ab", wide("cd"), long, wide(long)];
+  for (const name of ascii) {
+    const cookie = new Bun.Cookie(name, "");
+    expect([cookie.name, cookie.name, cookie.toJSON().name]).toEqual([name, name, name]);
+  }
+  const cookie = new Bun.Cookie("name", "value");
+  for (const [key, texts] of [
+    ["value", ["", ...ascii, "\xff", "\u0100", "\u3042", "\u3042\u3044"]],
+    ["domain", ascii],
+    ["path", ["", ...ascii]],
+  ] as const) {
+    for (const text of texts) {
+      cookie[key] = text;
+      expect([cookie[key], cookie[key], cookie.toJSON()[key]]).toEqual([text, text, text]);
+    }
+  }
+  cookie.domain = "";
+  expect([cookie.domain, "domain" in cookie.toJSON()]).toEqual(["", false]);
+});
+
 describe("Bun.serve() cookies", () => {
   const server = Bun.serve({
     port: 0,
@@ -515,4 +538,10 @@ test("throws when a cookie is too long to serialize, and Bun.serve responds with
   expect(stdout).toBe("RangeError Out of memory\nRangeError Out of memory\n200 null hello\n");
   expect(stderr).toContain("RangeError: Out of memory");
   expect(exitCode).toBe(0);
+});
+
+test.each(["Cookie", "CookieMap"] as const)("Bun.%s is a function like any other", name => {
+  const constructor = Bun[name];
+  expect(Object.getPrototypeOf(constructor)).toBe(Function.prototype);
+  expect(constructor).toBeInstanceOf(Function);
 });

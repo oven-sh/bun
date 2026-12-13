@@ -266,21 +266,21 @@ fn hardening_is_named_by_its_public_names() {
         words.iter().map(|word| word.as_bytes().into()).collect()
     };
     let mut fixture = ReportFixture::new(ResultRecords::default());
-    fixture.options.hardening_names = boxed(&["proof-checks", "ignore-told-ranges"]);
+    fixture.options.hardening_names = boxed(&["proof-checks", "bounds-checks"]);
     fixture.options.hardening_words = boxed(&["testing=A", "testing=B"]);
     fixture.options.option_words = boxed(&["testing=A", "testing=B"]);
-    let row = "           harden  proof-checks, ignore-told-ranges\n";
+    let row = "           harden  proof-checks, bounds-checks\n";
     assert_eq!(summary(&fixture), row);
     assert_eq!(
         written(|out| write_developer_options(&fixture.options, out)),
-        "Hardened with proof-checks, ignore-told-ranges\n"
+        "Hardened with proof-checks, bounds-checks\n"
     );
     fixture.options.option_words = boxed(&["testing=A", "check=Validate", "testing=B"]);
     let developer = "Built with developer options: --aot-check=Validate\n";
     assert_eq!(summary(&fixture), format!("{row}{developer}"));
     assert_eq!(
         written(|out| write_developer_options(&fixture.options, out)),
-        format!("Hardened with proof-checks, ignore-told-ranges\n{developer}")
+        format!("Hardened with proof-checks, bounds-checks\n{developer}")
     );
 }
 

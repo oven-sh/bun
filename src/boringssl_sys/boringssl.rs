@@ -722,6 +722,14 @@ impl SSL {
         unsafe { bun_core::ffi::slice(data, len as usize) }
     }
 
+    /// A copy of [`alpn_selected`](Self::alpn_selected) that needs no exclusive borrow.
+    pub fn alpn_selected_to_vec(&self) -> Vec<u8> {
+        let (mut data, mut len) = (core::ptr::null(), 0);
+        SSL_get0_alpn_selected(self, &mut data, &mut len);
+        // SAFETY: as above. The bytes are copied before another call can change `self`.
+        unsafe { bun_core::ffi::slice(data, len as usize) }.to_vec()
+    }
+
     /// The peer's leaf certificate. A server's cert chain leaves it out.
     pub fn peer_certificate(&self) -> Option<OwnedX509> {
         SSL_get_peer_certificate(self)
@@ -1261,6 +1269,7 @@ unsafe extern "C" {
     pub fn SSL_CTX_set_verify(ctx: *mut SSL_CTX, mode: c_int, callback: SSL_verify_cb);
 
     pub safe fn SSL_get_verify_result(ssl: &SSL) -> c_long;
+    pub safe fn SSL_total_renegotiations(ssl: &SSL) -> c_int;
 
     /// Reads the next PEM block whose type is `expected_name` (e.g. `c"CERTIFICATE"`), skipping others, and
     /// returns its decoded (and, with `cb`, decrypted) payload without parsing it.

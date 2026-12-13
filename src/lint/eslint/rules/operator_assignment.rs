@@ -6,9 +6,15 @@ use bun_lint::utils::ast_utils::{
 use bun_lint::utils::estree_compat::is_assignment_target;
 use bun_lint_oxlint::same_expression::is_same_member_expression;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Require or disallow assignment operator shorthand where possible.
 pub struct OperatorAssignment {
-    never: bool,
+    mode: Mode,
 }
 
 const REPLACED: &Message = &Message::new(
@@ -83,10 +89,10 @@ impl OperatorAssignment {
             return;
         }
         let replacement = assign_op_text(Some(op));
-        let is_oxlint = cx.language().is_oxlint;
-        let is_same_reference = |e: Expr<'a>| match is_oxlint {
-            true => oxlint_is_same_reference(target, e),
-            false => is_same_reference(target, e, true),
+        let tool = cx.language().tool();
+        let is_same_reference = |e: Expr<'a>| match tool {
+            Tool::Oxlint => oxlint_is_same_reference(target, e),
+            Tool::Eslint => is_same_reference(target, e, true),
         };
         if is_same_reference(left) {
             // Skip a default value in a destructuring assignment.
@@ -163,12 +169,12 @@ impl Rule for OperatorAssignment {
 
     fn new(options: &Options) -> Self {
         OperatorAssignment {
-            never: options.str(0) == Some("never"),
+            mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always },
         }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if self.never {
+        if self.mode == Mode::Never {
             self.prohibit(e, cx);
         } else if e.right().is_some_and(|value| value.tag() == ExprTag::Binary) {
             self.verify(e, cx);

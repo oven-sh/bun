@@ -37,11 +37,11 @@ const HANDED_OVER_BY_NATIVE_CODE: [BuiltinId; 19] = [
     BuiltinId::NativeNewCppFunctionBunProcessCppProcess_functionWriteWarning,
     BuiltinId::NativeNewCppFunctionErrorCodeCppNodeError_proto_toString,
     BuiltinId::NativeNewCppFunctionFormatStackTraceForJSCppJsFunctionDefaultErrorPrepareStackTrace,
+    BuiltinId::NativeNewCppFunctionGeneratedEventTargetCppBun__EventTarget__reportRejection,
     BuiltinId::NativeNewCppFunctionJSDirectStreamControllerCppJsWebStreamsHandler_onDirectEndOfTickFlush,
     BuiltinId::NativeNewCppFunctionJSEnvironmentVariableMapCppJsEditWindowsEnvVar,
     BuiltinId::NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvCoerceForWrite,
     BuiltinId::NativeNewCppFunctionJSEnvironmentVariableMapCppJsProcessEnvResetForDelete,
-    BuiltinId::NativeNewCppFunctionJSEventListenerCppJsFunctionEmitUncaughtException,
     BuiltinId::NativeNewCppFunctionNodeModuleModuleCppJsFunctionSetCJSWrapperItem,
 ];
 

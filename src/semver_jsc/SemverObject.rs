@@ -19,7 +19,7 @@ pub(crate) fn order<'a>(
     let right_result = Version::parse(SlicedString::init(right, right));
 
     for (result, input) in [(&left_result, left), (&right_result, right)] {
-        if !result.valid {
+        if !result.is_valid() {
             return Err(heap.error(format_args!("Invalid SemVer: {}\n", bstr::BStr::new(input))));
         }
     }

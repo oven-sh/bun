@@ -34,16 +34,16 @@ impl Rule for NoArrayConstructor {
         let Some(call) = as_array_call(e) else {
             return;
         };
-        let is_reported = match cx.language().is_oxlint {
-            true => is_reported_by_oxlint(call),
-            false => call.args().len() != 1,
+        let is_reported = match cx.language().tool() {
+            Tool::Oxlint => is_reported_by_oxlint(call),
+            Tool::Eslint => call.args().len() != 1,
         };
         if !is_reported {
             return;
         }
-        cx.report(e, USE_LITERAL).fix(|fixer| match fixer.file().language().is_oxlint {
-            true => replace_as_oxlint(fixer, e, call),
-            false => Some(fixer.replace(e, [&b"["[..], get_arguments_text(e, call), b"]"].concat())),
+        cx.report(e, USE_LITERAL).fix(|fixer| match fixer.file().language().tool() {
+            Tool::Oxlint => replace_as_oxlint(fixer, e, call),
+            Tool::Eslint => Some(fixer.replace(e, [&b"["[..], get_arguments_text(e, call), b"]"].concat())),
         });
     }
 }

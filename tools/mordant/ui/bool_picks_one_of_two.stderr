@@ -1,0 +1,183 @@
+warning: `is_write` stands for one of two things, `write_count` and `read_count`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:20:24
+   |
+LL |     fn note(&mut self, is_write: bool) {
+   |                        ^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:21:12
+   |
+LL |         if is_write {
+   |            ^^^^^^^^
+   = help: give it an enum with a variant for each
+   = note: `#[warn(bool_picks_one_of_two)]` on by default
+
+warning: `is_apple` stands for one of two things, `apples` and `pears`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:29:21
+   |
+LL |     fn stock(&self, is_apple: bool) -> u32 {
+   |                     ^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:30:12
+   |
+LL |         if is_apple { self.apples } else { self.pears }
+   |            ^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_left` stands for one of two things, `left` and `right`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:35:20
+   |
+LL | fn pad(text: &str, is_left: bool) -> usize {
+   |                    ^^^^^^^
+   |
+note: the code says `right` where it is false
+  --> $DIR/bool_picks_one_of_two.rs:44:5
+   |
+LL |     pad(text, false)
+   |     ^^^^^^^^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_server` is named after one of a pair of words, `server` and `client`
+  --> $DIR/bool_picks_one_of_two.rs:48:10
+   |
+LL | fn greet(is_server: bool) {
+   |          ^^^^^^^^^
+   |
+   = help: if `false` means `client`, give it an enum with a variant for each
+
+warning: `is_port` stands for one of two things, `port` and `starboard`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:53:10
+   |
+LL | fn steer(is_port: bool) -> &'static str {
+   |          ^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:54:8
+   |
+LL |     if is_port { "port" } else { "starboard" }
+   |        ^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_request` is named after one of a pair of words, `request` and `response`
+  --> $DIR/bool_picks_one_of_two.rs:63:9
+   |
+LL | fn gate(is_request: bool, n: usize) -> bool {
+   |         ^^^^^^^^^^
+   |
+   = help: if `false` means `response`, give it an enum with a variant for each
+
+warning: `is_client` is named after one of a pair of words, `client` and `server`
+  --> $DIR/bool_picks_one_of_two.rs:68:9
+   |
+LL | fn dial(is_client: bool) {
+   |         ^^^^^^^^^
+   |
+   = help: if `false` means `server`, give it an enum with a variant for each
+
+warning: `is_upper` stands for one of two things, `upper` and `lower`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:81:9
+   |
+LL | fn moor(is_upper: bool) -> bool {
+   |         ^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:86:8
+   |
+LL |     if is_upper(n) { "upper" } else { "lower" }
+   |        ^^^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_safe` stands for one of two things, `high` and `low`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:90:11
+   |
+LL | fn scheme(is_safe: bool) -> &'static str {
+   |           ^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:91:8
+   |
+LL |     if is_safe { "high" } else { "low" }
+   |        ^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: the `is_getter` in the tuple that `accessor` returns stands for one of two things, `getter` and `setter`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:105:4
+   |
+LL | fn accessor(name: &str) -> (usize, bool) {
+   |    ^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:193:29
+   |
+LL |     println!("{len} {}", if is_getter { "getter" } else { "setter" });
+   |                             ^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_circle` stands for one of two things, `Circle` and `Square`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:110:21
+   |
+LL | fn shape(_size: u8, is_circle: bool) -> Shape {
+   |                     ^^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:111:8
+   |
+LL |     if is_circle { Shape::Circle } else { Shape::Square }
+   |        ^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_tea` stands for one of two things, `tea` and `coffee`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:116:5
+   |
+LL |     is_tea: bool,
+   |     ^^^^^^
+   |
+note: the code says `coffee` where it is false
+  --> $DIR/bool_picks_one_of_two.rs:126:5
+   |
+LL |     Brew { is_tea: false, is_hot: true }
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_milk` stands for one of two things, `milk` and `cream`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:130:9
+   |
+LL | fn pour(is_milk: bool, is_full: bool) -> bool {
+   |         ^^^^^^^
+   |
+note: the code says `cream` where it is false
+  --> $DIR/bool_picks_one_of_two.rs:139:5
+   |
+LL |     pour(false, full)
+   |     ^^^^^^^^^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_server` stands for one of two things, `server` and `client`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:211:10
+   |
+LL | fn label(is_server: bool) -> Option<&'static str> {
+   |          ^^^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:212:8
+   |
+LL |     if is_server { Some("server") } else { Some("client") }
+   |        ^^^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: `is_port` stands for one of two things, `port` and `starboard`, and a `bool` names neither
+  --> $DIR/bool_picks_one_of_two.rs:216:9
+   |
+LL | fn side(is_port: bool) -> usize {
+   |         ^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:222:9
+   |
+LL |     (if is_port { "port" } else { "starboard" }).len()
+   |         ^^^^^^^
+   = help: give it an enum with a variant for each
+
+warning: 15 warnings emitted
+

@@ -140,12 +140,24 @@ impl<'s> CodeView<'s> for Files<'s> {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum Naming {
+    Sure,
+    Guess,
+    GuessThatMayBeLeftOut,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub struct NamingLoad {
     pub file: FileId,
     pub written_in: FileId,
     pub requires: bool,
-    pub is_guess: bool,
-    pub may_be_left_out: bool,
+    pub naming: Naming,
+}
+
+impl NamingLoad {
+    pub fn may_be_left_out(self) -> bool {
+        self.naming == Naming::GuessThatMayBeLeftOut
+    }
 }
 
 #[derive(Default)]
@@ -299,7 +311,7 @@ mod tests {
     fn role_follows_tree() {
         for (kind, is_js, expected) in TREES {
             let session = Session::new();
-            let mut hir = hir::File::empty_in(session.arena(), &session);
+            let mut hir = hir::File::empty_in(session.arena());
             hir.kind = kind;
             hir.is_js = is_js;
             assert_eq!(

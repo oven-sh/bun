@@ -35,7 +35,6 @@ const tsconfig = JSON.stringify({
 test.concurrent.skipIf(!tsc)("matches `tsc --singleThreaded` on one thread for modules in cycles", async () => {
   using dir = tempDir("bun-check-differential", {
     "tsconfig.json": tsconfig,
-    // With 52 or 60 modules TypeScript 7.0 reports TS2321 in every file and 7.1 in none. Up to 48 they agree.
     ...modulesInCycles(isDebug || isASAN ? 24 : 48),
   });
   const root = String(dir);
@@ -46,6 +45,122 @@ test.concurrent.skipIf(!tsc)("matches `tsc --singleThreaded` on one thread for m
   expect(theirs.length).toBeGreaterThan(100);
   expect(ours).toEqual(theirs);
 });
+
+// The arguments keep the types they get in the last check against the one candidate, also if they don't fit it.
+test.concurrent.skipIf(!tsc)("matches tsc on calls of one generic signature that its arguments don't fit", async () => {
+  using dir = tempDir("bun-check-generic-calls", {
+    "tsconfig.json": tsconfig,
+    "a.ts": `
+      declare function f<T>(a: T, cb: (x: T) => T, b: { k: T }): void;
+      f(1, x => "s", { k: true });
+      declare function g<T extends string>(a: T, b: { v: T; w: (p: T) => void }): T;
+      g(1, { v: "a", w: p => p.length });
+      g("x", { v: 1, w: p => p.foo });
+      declare function h<T>(a: T[], b: [T, T]): void;
+      h([1, "a"], [true, { z: 1 }, 3]);
+      h([{ a: 1 }], [{ a: "s", b: 2 }, { a: 1 }]);
+      declare function k<T, U>(a: { [K in keyof T]: T[K] }, b: (t: T) => U, c: U extends string ? number : string): U;
+      k({ a: 1, b: "x" }, t => t.a, 1);
+      k({ a: 1, b: "x" }, t => t.c, "s");
+      declare function m<const T>(a: T, b: T): void;
+      m([1, 2], { q: [1, x => x] });
+      declare function n<T>(a: T, b: NoInfer<T>): void;
+      n({ a: 1, f: (x: number) => x }, { a: "s", f: y => y.foo });
+      declare function o<T>(this: void, a: () => T, b: T): void;
+      o(() => ({ a: 1 }), { a: "x", c: [undefinedName] });
+      o(() => 1, \`a\${1 as any as symbol}\`);
+      function p<T extends { a: number }>(x: T, y: Partial<T>) { return x; }
+      p({ a: "s" }, { a: 1, b: () => this });
+      p({ a: 1, b: 2 }, { c: 3, a: [1].map(v => v.foo) });
+      new Map<string, number>([["a", "b"], [1, 2]]);
+      new Set([1, "a"]).add({ a: (z) => z });
+      Promise.resolve({ a: 1 }).then(v => v.b, e => e.c).then<number>(q => q);
+      [1, 2].reduce((acc, v) => acc.concat(v), []);
+      [1, 2].map(v => ({ v, w: v.x }), { t: this });
+    `,
+  });
+  const root = String(dir);
+  const [theirs, ours] = await Promise.all([
+    linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
+    linesOf([bunExe(), "check"], root, root),
+  ]);
+  expect(theirs.length).toBeGreaterThan(20);
+  expect(ours).toEqual(theirs);
+});
+
+// TypeScript ends a comparison or an inference at instantiations of one declaration that are each newer than the one
+// before. `bun check` knows which type is newer if there's one file to check, and estimates it if there are more.
+const effects = `
+  interface Effect<out A, out R = never> { a: () => A; r: () => R }
+  declare function succeed<A>(value: A): Effect<A>;
+  declare function gen<R>(r: R): () => Effect<string, R>;
+  type Make<P> = <R>(m: Effect<() => Effect<string, R>>) => [R];
+  declare const make: Make<unknown>;`;
+const nestedArrays = `
+  type Three<T> = { one: Array<{ two: Array<{ three: Array<T> }> }> };
+  const three: Three<boolean> = null! as Three<number>;`;
+const swapping = `
+  type A<T> = { m0: (x: B<T>) => void; m1: { [K in keyof T]: B<T[K]> } };
+  type B<T> = { m0: A<T> };`;
+const ordersOfCreation: [name: string, fileCounts: number[], text: string][] = [
+  ["the inference creates the inner type", [1], `${effects} const r = make(succeed(gen(1))), c: 0 = r;`],
+  [
+    "`satisfies` has created the inner type",
+    [1, 2],
+    `${effects} const r = make(succeed(gen(1) satisfies () => Effect<string, unknown>)), c: 0 = r;`,
+  ],
+  ["a variance creates the innermost array", [1], nestedArrays],
+  [
+    "another variance has created the innermost array",
+    [1, 2],
+    `type One<T> = { one: Array<T> }; const one: One<unknown> = null! as One<number>; ${nestedArrays}`,
+  ],
+  ["the source is written first", [1, 2], `${swapping} declare let s: A<{ a: string }>, t: A<{ a: "a" }>; t = s;`],
+  ["the target is written first", [1, 2], `${swapping} declare let t: A<{ a: "a" }>, s: A<{ a: string }>; t = s;`],
+  [
+    "the source's parameter is created first",
+    [1, 2],
+    `type A<T> = { m0: (x: A<T>) => void; m1: { [K in keyof T]: A<T[K]> } };
+    type B<T> = { m0: (x: A<T>) => void };
+    declare let t: B<{ a: string }>, s: B<{ a: "a" }>; t = s;`,
+  ],
+  [
+    "a loop has created the inner method",
+    [1, 2],
+    `declare function flatten<T>(lists: Iterable<Iterable<T>>): T[];
+    declare const list: number[], lists: number[][];
+    for (const item of list);
+    const flat: 0 = flatten(lists);`,
+  ],
+  [
+    "`any[]` and `B<0>` exist before a type node names them",
+    [1, 2],
+    `interface A<T> {
+      slice(): B<T>;
+      every<S extends T>(predicate: (value: T) => value is S): this is A<S>;
+      flatMap<U>(callback: (value: T) => U | readonly U[] | A<U>): U[];
+    }
+    interface B<T> extends A<T> {}
+    const a: A<0> = [];
+    const b: B<0> = [];`,
+  ],
+];
+for (const [name, fileCounts, text] of ordersOfCreation) {
+  test.concurrent.skipIf(!tsc).each(fileCounts)(`matches tsc where ${name}, in %d files`, async fileCount => {
+    using dir = tempDir("bun-check-differential", {
+      "tsconfig.json": tsconfig,
+      "a.ts": `${text}\nexport const isChecked: never = 0;\n`,
+      ...(fileCount > 1 && { "b.ts": "export {};\n" }),
+    });
+    const root = String(dir);
+    const [theirs, ours] = await Promise.all([
+      linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
+      linesOf([bunExe(), "check"], root, root),
+    ]);
+    expect(theirs.at(-1)).toEndWith("Type '0' is not assignable to type 'never'.");
+    expect(ours).toEqual(theirs);
+  });
+}
 
 // Which files share a task depends on their cost and on which thread is free. A task checks at least 1/128 of a program,
 // so in a small program no two files share one, and nothing shows what a file finds of an earlier file in the task's
@@ -92,14 +207,52 @@ test.skipIf(!tsc || !hasRunner)("reports the same whichever files share a task",
   expect(exitCode).toBe(0);
 });
 
+// From 2,000 root files on, a file that nothing imports is parsed when it's checked, if its imports are in its first
+// half. So its symbols aren't known before. A type reference or an access to a private member still makes one used.
+test.concurrent.skipIf(!tsc)("matches tsc on any thread count for unused declarations in a large program", async () => {
+  const options = { ...JSON.parse(tsconfig).compilerOptions, noUnusedLocals: true, noUnusedParameters: true };
+  const files: Record<string, string> = {
+    "tsconfig.json": JSON.stringify({ compilerOptions: options }),
+    "lib.ts": `export type Pair<A> = [A, A];\nexport class Base { private id = 1; get own() { return this.id; } }\n`,
+  };
+  for (let i = 0; i < 2000; i++) files[`empty${i}.d.ts`] = "";
+  for (let i = 0; i < 8; i++) {
+    // An export list at the end makes the load parse the whole file.
+    const exportedAtEnd = i % 2 ? `export { first${i} };\n` : "";
+    files[`unimported${i}.ts`] = `import { Base, type Pair } from "./lib";
+type Read${i} = Pair<number>;
+type Unread${i} = Read${i}[];
+interface Shape${i} { at: Read${i} }
+class Reader${i} extends Base implements Shape${i} {
+  at: Read${i} = [${i}, 0];
+  private read = 1;
+  private unread = 2;
+  private viaKey = 3;
+  sum(by: Read${i}, unread: number) { return this.read + this["viaKey"] + by[0]; }
+}
+function first${i}<T, Unread>({ at }: Shape${i}, other: T) { return [at[0], other] as const; }
+export const sum${i} = new Reader${i}().sum([1, 2], 3) + first${i}(new Reader${i}(), 4)[0];
+${exportedAtEnd}`;
+  }
+  using dir = tempDir("bun-check-differential", files);
+  const root = String(dir);
+  const [theirs, ...ours] = await Promise.all([
+    linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
+    ...[1, 2, 3, 8].map(threads => linesOf([bunExe(), "check", "--threads", String(threads)], root, root)),
+  ]);
+  for (const code of ["TS6133", "TS6196"]) expect(theirs.join("\n")).toContain(code);
+  for (const lines of ours) expect(lines).toEqual(theirs);
+});
+
 /**
  * Each group contains a cycle. The property `span` has no annotation. The call in its initializer needs `K`'s
  * constraint, which needs the members of `Tags`. One of them has a name of type `string`, so they get an index
  * signature, whose type is a union. Reducing that union compares the classes, which needs the type of `span`.
- * TypeScript reports a circular reference if it reaches the property, the constraint or the return type first, and none
- * if it reaches the interface first, because a request for members that are being resolved gets the ones already in
- * place. A group has three files, which declare the interface, declare the property, and only call the function, in one
- * of the six orders.
+ * TypeScript reports a circular reference if it reaches the property first. It reports none if it reaches the interface
+ * first, because a request for members that are being resolved gets the ones already in place. Since 7.1.1 it reports
+ * none if it reaches the constraint or the return type first either: `Tags[K]` reads the declared property `span` by
+ * its name while the members of `Tags` are being resolved. A group has three files, which declare the interface,
+ * declare the property, and only call the function, in one of the six orders.
  */
 function cyclesEnteredFromThreeSides(groups: number) {
   const files: Record<string, string> = {};
@@ -137,7 +290,7 @@ test.concurrent.skipIf(!tsc)("enters a cycle where `tsc --singleThreaded` does o
     linesOf([tsc!, "-p", ".", "--pretty", "false", "--singleThreaded"], root, root),
     ...[1, 2, 3, 8, 8].map(threads => linesOf([bunExe(), "check", "--threads", String(threads)], root, root)),
   ]);
-  for (const code of ["TS2313", "TS2345", "TS2577", "TS7022"]) expect(theirs.join("\n")).toContain(code);
+  for (const code of ["TS2313", "TS2345", "TS7022"]) expect(theirs.join("\n")).toContain(code);
   for (const lines of ours) expect(lines).toEqual(theirs);
 });
 
@@ -576,21 +729,7 @@ test.concurrent.skipIf(!tsc)("reports TS2879 at the first fragment checked, on a
   for (const lines of ours) expect(lines).toEqual(theirs);
 });
 
-// Without React's types, a file gets one TS2875. TypeScript 7.0 reports it at the tag a checker reaches first, which
-// depends on what else that checker has checked. TypeScript 7.1 reports it at the first tag in the text, and so does
-// `bun check`. These are the positions TypeScript 7.1 reports for `modulesOfComponents(56)`, module by module.
-const firstTags = `
-  c0.tsx(1,21) c1.tsx(2,21) c2.tsx(2,21) c3.tsx(2,34) c4.tsx(3,22) c5.tsx(3,41) c6.tsx(4,13)
-  c7.tsx(5,13) c8.tsx(3,61) c9.tsx(4,30) c10.tsx(4,26) c11.tsx(4,34) c12.tsx(6,10) c13.tsx(5,13)
-  c14.tsx(4,21) c15.tsx(4,21) c16.tsx(4,21) c17.tsx(4,34) c18.tsx(5,22) c19.tsx(4,41) c20.tsx(5,13)
-  c21.tsx(6,13) c22.tsx(4,61) c23.tsx(5,30) c24.tsx(5,26) c25.tsx(4,34) c26.tsx(6,10) c27.tsx(5,13)
-  c28.tsx(4,21) c29.tsx(4,21) c30.tsx(4,21) c31.tsx(4,34) c32.tsx(5,22) c33.tsx(4,41) c34.tsx(5,13)
-  c35.tsx(6,13) c36.tsx(4,61) c37.tsx(5,30) c38.tsx(5,26) c39.tsx(4,34) c40.tsx(6,10) c41.tsx(5,13)
-  c42.tsx(4,21) c43.tsx(4,21) c44.tsx(4,21) c45.tsx(4,34) c46.tsx(5,22) c47.tsx(4,41) c48.tsx(5,13)
-  c49.tsx(6,13) c50.tsx(4,61) c51.tsx(5,30) c52.tsx(5,26) c53.tsx(4,34) c54.tsx(6,10) c55.tsx(5,13)
-`
-  .trim()
-  .split(/\s+/);
+// Without React's types, a file gets one TS2875, at the first tag in the text.
 const isJsxRuntimeError = (line: string) => line.includes("error TS2875:");
 const jsxRuntimeErrorPositions = (lines: string[]) => lines.filter(isJsxRuntimeError).map(line => line.split(":")[0]);
 
@@ -605,10 +744,8 @@ test.concurrent.skipIf(!tsc)("reports TS2875 at the file's first tag on any thre
     linesOf([tsc!, "-p", ".", "--pretty", "false"], root, root),
     ...[1, 2, 8].map(threads => linesOf([bunExe(), "check", "--threads", String(threads)], root, root)),
   ]);
-  for (const lines of ours) {
-    expect(jsxRuntimeErrorPositions(lines).sort()).toEqual(firstTags.slice(0, modules).sort());
-    expect(lines.filter(line => !isJsxRuntimeError(line))).toEqual(theirs.filter(line => !isJsxRuntimeError(line)));
-  }
+  expect(theirs.filter(isJsxRuntimeError).length).toBe(modules);
+  for (const lines of ours) expect(lines).toEqual(theirs);
 });
 
 // The first tag counts even if it's never checked, like the second class in `extends` or the body of `with`. A file in
@@ -1594,7 +1731,7 @@ differential("matches tsc on an unread parameter property that's a binding patte
   }
 });
 
-// The target of `export =`, merged with what `declare module "m"` adds, is printed with the name of the file it's in.
+// The target of `export =`, merged with what `declare module "m"` adds, is printed as `import("m")`.
 // `@types/react-dom` augments "react" like this.
 differential("prints a module with `export =` like tsc, for every augmentation and kind of import", async () => {
   const exported = {
@@ -2081,7 +2218,6 @@ alone("matches tsc on values that aren't valid JSON in tsconfig.json", async () 
     `["q", null, 1]`,
     "[]",
   ];
-  // A reference's `path` is left out, because TypeScript 7.0.2 crashes unless it's a string.
   const positions: ((value: string) => string)[] = [
     value => `{ "compilerOptions": { "strict": ${value} } }`,
     value => `{ "compilerOptions": { "target": ${value} } }`,
@@ -2115,12 +2251,14 @@ alone("matches tsc on values that aren't valid JSON in tsconfig.json", async () 
       `{ "compilerOptions": { "target": /* a */ /* b */${value} , "lib": [ /* c */ ${value} /* d */ , // e\n ${value} ] } }`,
     value => `{\r\n  "compilerOptions": {\r\n    "strict":\r\n\t${value}\r\n  }\r\n}`,
     value => value,
+    value => `{ "references": [{ "path": ${value} }] }`,
+    value => `{ "references": [{ "path": "../lib", "circular": ${value} }] }`,
   ];
   // Each case takes two processes, so only the diagonals are sampled. That still covers every position and every value,
   // except in a debug build.
   const step = isDebug || isASAN ? 280 : 12;
   const cases = positions.flatMap((position, i) => values.filter((_, j) => (i + j) % step === 0).map(position));
-  // The root is an array. TypeScript 7.0.2 uses the first object in it as the configuration, and only reports the array
+  // The root is an array. TypeScript uses the first object in it as the configuration, and only reports the array
   // (TS5092) if it contains no object.
   const implicit = (value: boolean) => `{ "compilerOptions": { "noImplicitAny": ${value} } }`;
   cases.push(

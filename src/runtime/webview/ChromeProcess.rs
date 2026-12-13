@@ -962,7 +962,7 @@ fn read_dev_tools_active_port(out_buf: &mut Vec<u8>) -> Option<()> {
 /// The file can be stale — Chrome crashed without cleaning up, or was
 /// restarted with a different browser-id. The subsequent WS connect
 /// fails with a close code; C++ falls back to spawn in that case
-/// (m_wasAutoDetected gate in wsOnClose). We don't pre-validate here
+/// (m_wasAutoDetected gate in onWebSocketClose). We don't pre-validate here
 /// because that'd need a network round-trip which defeats the file.
 ///
 /// # Safety

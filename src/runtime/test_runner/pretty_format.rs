@@ -148,7 +148,7 @@ impl JestPrettyFormat {
         if len == 1 {
             fmt = Formatter::new(global);
             fmt.quote_strings = options.quote_strings;
-            fmt.output_length = Some(output_length);
+            fmt.purpose = Purpose::Message { output_length };
             let tag = Tag::get(vals[0], global)?;
 
             if tag.tag == Tag::String {
@@ -195,7 +195,7 @@ impl JestPrettyFormat {
         fmt = Formatter::new(global);
         fmt.remaining_values = &vals[..len][1..];
         fmt.quote_strings = options.quote_strings;
-        fmt.output_length = Some(output_length);
+        fmt.purpose = Purpose::Message { output_length };
 
         let result: JsResult<()> = (|| {
             let mut this_value: JSValue = vals[0];
@@ -312,6 +312,27 @@ pub(crate) mod visited {
     pub(crate) type PoolNode = bun_collections::pool::Node<Map>;
 }
 
+#[derive(Copy, Clone)]
+enum Purpose<'a> {
+    Plain,
+    Message {
+        /// Bytes written so far.
+        output_length: &'a core::cell::Cell<usize>,
+    },
+    /// Set by `did_older_bun_print`.
+    LikeOlderBun {
+        /// Turns true once the output has diverged, so printing can stop.
+        differs: &'a core::cell::Cell<bool>,
+    },
+    WithSerializers(Serializers),
+}
+
+#[derive(Copy, Clone)]
+struct Serializers {
+    plugins: JSValue,
+    config: Option<JSValue>,
+}
+
 pub(crate) struct Formatter<'a> {
     pub(crate) remaining_values: &'a [JSValue],
     pub(crate) map: visited::Map,
@@ -324,17 +345,12 @@ pub(crate) struct Formatter<'a> {
     pub(crate) estimated_line_length: usize,
     pub(crate) always_newline_scope: bool,
     pub(crate) snapshot_format: SnapshotFormat,
-    /// Set by `did_older_bun_print`. The cell turns true once the output has diverged, so printing can stop.
-    like_older_bun: Option<&'a core::cell::Cell<bool>>,
+    purpose: Purpose<'a>,
     same_as_older_bun: bool,
-    /// Bytes written so far. Only failure messages track it.
-    output_length: Option<&'a core::cell::Cell<usize>>,
     ancestors: ObjectList,
     copied: usize,
     print_basic_prototype: bool,
     print_function_name: bool,
-    serializers: Option<JSValue>,
-    config: Option<JSValue>,
     /// Print the way Vitest's `inspect()` does: one line, single quotes, unsorted unquoted keys, function names.
     pub(crate) is_inline: bool,
     pub(crate) depth: u32,
@@ -360,15 +376,12 @@ impl<'a> Formatter<'a> {
             estimated_line_length: 0,
             always_newline_scope: false,
             snapshot_format: SnapshotFormat::Bun,
-            like_older_bun: None,
+            purpose: Purpose::Plain,
             same_as_older_bun: true,
-            output_length: None,
             ancestors: ObjectList::default(),
             copied: 0,
             print_basic_prototype: false,
             print_function_name: false,
-            serializers: None,
-            config: None,
             is_inline: false,
             depth: 0,
             max_depth: u32::MAX,
@@ -377,6 +390,14 @@ impl<'a> Formatter<'a> {
             items: 0,
             output_at_depth: [0; 12],
         }
+    }
+
+    fn is_like_older_bun(&self) -> bool {
+        matches!(self.purpose, Purpose::LikeOlderBun { .. })
+    }
+
+    fn has_serializers(&self) -> bool {
+        matches!(self.purpose, Purpose::WithSerializers(_))
     }
 
     #[must_use]
@@ -1388,7 +1409,7 @@ impl<'a> Formatter<'a> {
                     // Older versions printed a mock function, `URL` and the like as `[class Function]`.
                     let was_function = value.js_type() == JSType::InternalFunction
                         && value.get_class_info_name().is_some_and(|name| name != b"Function");
-                    let printable = if was_function && self.like_older_bun.is_some() {
+                    let printable = if was_function && self.is_like_older_bun() {
                         bun_core::String::static_(b"Function")
                     } else {
                         self.same_as_older_bun &= !was_function;
@@ -1595,7 +1616,7 @@ impl<'a> Formatter<'a> {
                             return Err(JsError::Thrown);
                         }
                         return Ok(());
-                    } else if bun_jsc::DOMFormData::from_js(&value).is_some() {
+                    } else if value.is::<crate::webcore::DOMFormData>() {
                         if let Some(to_json_function) = value
                             .get(self.global_this, "toJSON")?
                             .filter(|f| f.is_callable())
@@ -2209,7 +2230,7 @@ impl<'a> Formatter<'a> {
                     };
 
                     let each = PropertyIterator::<W, ENABLE_ANSI_COLORS>::for_each;
-                    let result = if iter.formatter.like_older_bun.is_some() {
+                    let result = if iter.formatter.is_like_older_bun() {
                         value
                             .for_each_property_ordered_with_non_enumerable(global, &mut iter, each)
                             .map(|()| true)
@@ -2432,7 +2453,7 @@ impl<'a> Formatter<'a> {
         global_this: &'a JSGlobalObject,
     ) -> JsResult<()> {
         // Vitest's `maxOutputLength`. A React fiber or `window` would print hundreds of megabytes.
-        if !result.tag.is_primitive() && self.output_length.is_some_and(|length| length.get() > 1_000_000) {
+        if !result.tag.is_primitive() && matches!(self.purpose, Purpose::Message { output_length } if output_length.get() > 1_000_000) {
             let _ = writer.write_all(if result.tag == Tag::Array { b"[Array]" } else { b"[Object]" });
             return Ok(());
         }
@@ -2441,12 +2462,13 @@ impl<'a> Formatter<'a> {
             && value.get_own_truthy(global_this, "$$typeof")? == Some(JSValue::symbol_for(global_this, REACT_19_ELEMENT))
         {
             // Older versions printed it as a plain object, along with the fiber in its `_owner`.
-            match self.like_older_bun {
-                Some(_) => result.tag = Tag::Object,
-                None => self.same_as_older_bun = false,
+            if self.is_like_older_bun() {
+                result.tag = Tag::Object;
+            } else {
+                self.same_as_older_bun = false;
             }
         }
-        if self.snapshot_format.is_pretty_format() || self.serializers.is_some() {
+        if self.snapshot_format.is_pretty_format() || self.has_serializers() {
             let mut printed = Vec::new();
             let is_printed = self.print_for_other_runners(&mut printed, value);
             let _ = writer.write_all(&printed);
@@ -2458,7 +2480,7 @@ impl<'a> Formatter<'a> {
         let mut scope = SetForScope::new(self, |this| &mut this.global_this, global_this);
         let this = &mut *scope;
 
-        if let Some(differs) = this.like_older_bun {
+        if let Purpose::LikeOlderBun { differs } = this.purpose {
             this.failed |= differs.get();
         } else if matches!(result.tag, Tag::Object | Tag::Array | Tag::JSON) {
             match super::dom_format::print_in_snapshot(this, writer, value) {
@@ -3418,7 +3440,7 @@ impl JestPrettyFormat {
         let mut expected = ExpectedText { rest: saved, differs: &differs };
         let mut formatter = Formatter::new(global);
         formatter.quote_strings = true;
-        formatter.like_older_bun = Some(&differs);
+        formatter.purpose = Purpose::LikeOlderBun { differs: &differs };
         let tag = Tag::get(value, global)?;
         let mut bridge = AsFmt::new(&mut expected);
         formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
@@ -3437,13 +3459,15 @@ impl JestPrettyFormat {
     ) -> JsResult<bool> {
         let mut formatter = Formatter::new(global);
         formatter.snapshot_format = format;
-        formatter.serializers = Self::serializers(global)?;
+        if let Some(plugins) = Self::serializers(global)? {
+            formatter.purpose = Purpose::WithSerializers(Serializers { plugins, config: None });
+        }
         if !format.is_pretty_format() {
             formatter.quote_strings = true;
             let tag = Tag::get(value, global)?;
             let mut bridge = AsFmt::new(out);
             formatter.format::<_, false>(tag, &mut bun_io::write::FmtAdapter::new(&mut bridge), value, global)?;
-            return Ok(formatter.same_as_older_bun && formatter.serializers.is_none());
+            return Ok(formatter.same_as_older_bun && !formatter.has_serializers());
         }
 
         let value = match property_matchers {
@@ -3668,7 +3692,7 @@ impl Formatter<'_> {
             return Err(global.throw_stack_overflow());
         }
         self.check_length(out.len())?;
-        if self.serializers.is_some() && self.print_with_serializer(out, value)? {
+        if self.has_serializers() && self.print_with_serializer(out, value)? {
             return Ok(());
         }
 
@@ -4633,11 +4657,12 @@ impl JestPrettyFormat {
         let mut formatter = Formatter::new(global);
         formatter.snapshot_format = SnapshotFormat::Jest;
         if config.is_object() {
-            formatter.config = Some(config);
             if first_truthy(global, config, &["printShadowRoot"])?.is_some() {
                 formatter.snapshot_format = SnapshotFormat::Vitest;
             }
-            formatter.serializers = config.get(global, "plugins")?.filter(|plugins| plugins.is_array());
+            if let Some(plugins) = config.get(global, "plugins")?.filter(|plugins| plugins.is_array()) {
+                formatter.purpose = Purpose::WithSerializers(Serializers { plugins, config: Some(config) });
+            }
         }
         if refs.is_array() {
             let mut iter = refs.array_iterator(global)?;
@@ -4677,8 +4702,8 @@ impl Formatter<'_> {
     #[inline(never)]
     fn print_with_serializer(&mut self, out: &mut Vec<u8>, value: JSValue) -> JsResult<bool> {
         let global = self.global_this;
-        let Some(serializers) = self.serializers else { return Ok(false) };
-        let mut iter = serializers.array_iterator(global)?;
+        let Purpose::WithSerializers(serializers) = self.purpose else { return Ok(false) };
+        let mut iter = serializers.plugins.array_iterator(global)?;
         while let Some(plugin) = iter.next()? {
             if !plugin.is_object() {
                 continue;
@@ -4687,7 +4712,7 @@ impl Formatter<'_> {
             if !test.call(global, plugin, &[value])?.to_boolean() {
                 continue;
             }
-            let printed = self.call_serializer(plugin, value)?;
+            let printed = self.call_serializer(serializers, plugin, value)?;
             write_printed_by_plugin(global, out, printed)?;
             return Ok(true);
         }
@@ -4695,12 +4720,12 @@ impl Formatter<'_> {
     }
 
     #[optimize(size)]
-    fn call_serializer(&mut self, plugin: JSValue, value: JSValue) -> JsResult<JSValue> {
+    fn call_serializer(&mut self, Serializers { plugins, config }: Serializers, plugin: JSValue, value: JSValue) -> JsResult<JSValue> {
         let global = self.global_this;
         let text = |text: &'static str| bun_core::String::static_(text).to_js(global);
         let spaces = |levels: u32| bun_jsc::bun_string_jsc::create_utf8_for_js(global, &vec![b' '; levels as usize * 2]);
 
-        let config = if let Some(config) = self.config {
+        let config = if let Some(config) = config {
             config
         } else {
             let no_color = JSValue::create_empty_object(global, 2);
@@ -4720,7 +4745,7 @@ impl Formatter<'_> {
             config.put(global, b"maxDepth", JSValue::js_number(f64::INFINITY));
             config.put(global, b"maxWidth", JSValue::js_number(f64::INFINITY));
             config.put(global, b"min", JSValue::FALSE);
-            config.put(global, b"plugins", self.serializers.unwrap_or(JSValue::UNDEFINED));
+            config.put(global, b"plugins", plugins);
             config.put(global, b"printBasicPrototype", JSValue::FALSE);
             config.put(global, b"printFunctionName", JSValue::FALSE);
             config.put(global, b"spacingInner", text("\n")?);
@@ -4728,7 +4753,7 @@ impl Formatter<'_> {
             if self.snapshot_format == SnapshotFormat::Vitest {
                 config.put(global, b"printShadowRoot", JSValue::TRUE);
             }
-            self.config = Some(config);
+            self.purpose = Purpose::WithSerializers(Serializers { plugins, config: Some(config) });
             config
         };
         let indentation = spaces(self.indent)?;

@@ -37,9 +37,6 @@ pub(crate) struct Expansion<'a> {
     /// and must not change the expansion structure or broaden the glob.
     pub(crate) meta_offsets: Vec<u32>,
     pub(crate) child_script: Option<NodeId>,
-    /// Whether the in-flight command substitution was `"$(...)"` (no IFS
-    /// splitting on its result). Only meaningful while `state == CmdSubst`.
-    pub(crate) cmd_subst_quoted: bool,
     /// The atom is an assignment value (`A=v`, `export A=v`), so
     /// command-substitution output is not field split (POSIX 2.9.1).
     pub(crate) assign_ctx: bool,
@@ -59,7 +56,10 @@ pub enum ExpansionState {
     #[default]
     Idle,
     Walking,
-    CmdSubst,
+    CmdSubst {
+        /// `"$(...)"`: no IFS splitting on its result.
+        quoted: bool,
+    },
     Glob,
     BraceExpand,
     Done,
@@ -101,7 +101,6 @@ impl<'a> Expansion<'a> {
             current_out: Vec::new(),
             meta_offsets: Vec::new(),
             child_script: None,
-            cmd_subst_quoted: false,
             assign_ctx,
             has_quoted_empty: false,
             out_exit_code: 0,
@@ -124,7 +123,7 @@ impl<'a> Expansion<'a> {
                     me.state = ExpansionState::Walking;
                     continue;
                 }
-                ExpansionState::CmdSubst | ExpansionState::Glob => {
+                ExpansionState::CmdSubst { .. } | ExpansionState::Glob => {
                     // Re-entered while a child is in flight.
                     return Yield::suspended();
                 }
@@ -175,9 +174,7 @@ impl<'a> Expansion<'a> {
                 let ast::SimpleAtom::CmdSubst(sub) = simple else {
                     unreachable!()
                 };
-                let quoted = sub.quoted;
-                me.state = ExpansionState::CmdSubst;
-                me.cmd_subst_quoted = quoted;
+                me.state = ExpansionState::CmdSubst { quoted: sub.quoted };
 
                 let shell = match interp.envs[me.base.shell].dupe_for_subshell() {
                     Ok(duped) => interp.envs.insert(this, duped),
@@ -407,7 +404,10 @@ impl<'a> Expansion<'a> {
             cwd = interp.envs[me.base.shell].cwd().to_vec();
         }
         let walker = match bun_glob::BunGlobWalkerZ::init_with_cwd(
-            &pattern, &cwd, false, false, false, false, false, None,
+            &pattern,
+            &cwd,
+            bun_glob::walk::Options::default(),
+            None,
         ) {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {
@@ -588,23 +588,20 @@ impl<'a> Expansion<'a> {
             ast::Atom::Simple(ast::SimpleAtom::CmdSubst(_))
         );
 
-        let no_split = {
-            let me = interp.as_expansion(this);
-            me.cmd_subst_quoted || me.assign_ctx
-        };
         {
             let me = interp.as_expansion_mut(this);
+            let quoted = matches!(me.state, ExpansionState::CmdSubst { quoted: true });
             if exit_code != 0 && sole_cmd_subst {
                 me.out_exit_code = exit_code;
             }
-            if no_split {
+            if quoted || me.assign_ctx {
                 let mut hi = stdout.len();
                 while hi > 0 && matches!(stdout[hi - 1], b' ' | b'\n' | b'\r' | b'\t') {
                     hi -= 1;
                 }
                 me.current_out.extend_from_slice(&stdout[..hi]);
                 // A quoted substitution that printed only NUL bytes expands to one empty word.
-                if had_nul && me.cmd_subst_quoted {
+                if had_nul && quoted {
                     me.has_quoted_empty = true;
                 }
             } else {

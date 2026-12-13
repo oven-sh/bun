@@ -5,9 +5,11 @@
 //! `instantiateAliasOrInterfaceWithDefaults`, `getStaticTypeOfReferencedJsxConstructor`,
 //! `getNameFromJsxElementAttributesContainer`, `getUninstantiatedJsxSignaturesOfType`,
 //! `getIntrinsicAttributesTypeFromStringLiteralType` and
-//! `createJsxAttributesTypeFromAttributesProperty` in TypeScript 7.0.2's jsx.go.
+//! `createJsxAttributesTypeFromAttributesProperty` in TypeScript 7.1's jsx.go.
 
 use super::*;
+use crate::check::errors_jsx::JsxFactory;
+use crate::check::services::SignatureKind;
 use crate::resolve::JsxEmit;
 use std::collections::hash_map::Entry;
 
@@ -174,9 +176,12 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let tag_type = self.type_of_expr(file, tag);
         let tag_type = self.apparent_type(tag_type);
-        if !self.signatures(tag_type, true).is_empty() {
+        if !self
+            .signatures(tag_type, SignatureKind::Construct)
+            .is_empty()
+        {
             JsxReferenceKind::Component
-        } else if !self.signatures(tag_type, false).is_empty() {
+        } else if !self.signatures(tag_type, SignatureKind::Call).is_empty() {
             JsxReferenceKind::Function
         } else {
             JsxReferenceKind::Mixed
@@ -214,9 +219,9 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let apparent = self.apparent_type(element_type);
         // "Resolve the signatures, preferring constructor"
-        let mut signatures = self.signatures(apparent, true);
+        let mut signatures = self.signatures(apparent, SignatureKind::Construct);
         if signatures.is_empty() {
-            signatures = self.signatures(apparent, false);
+            signatures = self.signatures(apparent, SignatureKind::Call);
         }
         if !signatures.is_empty() || !self.is_union(apparent) {
             return Some(signatures.into_vec());
@@ -241,7 +246,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret: TypeId::ANY,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -258,8 +263,7 @@ impl<'p, 's> Checker<'p, 's> {
             name: known::props,
             ty: attributes,
             optional: false,
-            is_required_rest: false,
-            rest: false,
+            rest: Rest::No,
             declaration: None,
         }];
         self.types().intern_synth_sig(SynthSig {
@@ -268,7 +272,7 @@ impl<'p, 's> Checker<'p, 's> {
             ret,
             this: None,
             of: ArenaBox::empty(),
-            is_union: true,
+            composite: CompositeKind::Union,
         })
     }
 
@@ -281,7 +285,7 @@ impl<'p, 's> Checker<'p, 's> {
         attributes: TypeId,
     ) -> TypeId {
         let sig = self.jsx_intrinsic_signature(file, location, attributes);
-        self.type_of_signature(sig, true)
+        self.type_of_signature(sig, SignatureKind::Construct)
     }
 
     /// `getIntrinsicAttributesTypeFromJsxOpeningLikeElement`. Returns the type
@@ -365,7 +369,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn resolve_jsx_fragment_type(&mut self, file: FileId, e: ExprId) -> Option<TypeId> {
         let (hir, files) = (self.hir(file), self.files());
         let (options, atoms) = (self.module_options(file), self.atoms());
-        let name = super::errors_jsx::jsx_namespace(options, atoms, hir, true);
+        let name = super::errors_jsx::jsx_namespace(options, atoms, hir, JsxFactory::Fragment);
         if options.jsx != JsxEmit::React && options.jsx_fragment_factory.is_empty()
             || atoms.bytes(name) == b"null"
         {
@@ -704,19 +708,14 @@ impl<'p, 's> Checker<'p, 's> {
         if !children.is_empty()
             && let JsxName::Name(name) = children_property_name
         {
+            // `getApparentTypeOfContextualType`: the attributes narrow a union of props types first.
+            let expected = self
+                .apparent_type_of_contextual_type_of_jsx_attributes(file, e, ContextFlags::empty())
+                .and_then(|props| self.contextual_property(props, name));
             let ty = if let [(_, only)] = children[..] {
                 only
             } else {
                 let types: Vec<TypeId> = children.iter().map(|c| c.1).collect();
-                // `getApparentTypeOfContextualType`: the attributes narrow a union of props types
-                // first.
-                let expected = self
-                    .apparent_type_of_contextual_type_of_jsx_attributes(
-                        file,
-                        e,
-                        ContextFlags::empty(),
-                    )
-                    .and_then(|props| self.contextual_property(props, name));
                 let mut is_tuple_expected = false;
                 if let Some(expected) = expected {
                     for &m in self.parts(expected) {

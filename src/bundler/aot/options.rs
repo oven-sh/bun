@@ -73,6 +73,7 @@ pub(crate) fn options_from_bundler<'r>(
             has_no_bundle: input.aot.runs_tests || input.aot.runs_in_place,
             is_told_to_minify_syntax: input.bundle_options.minify_syntax
                 && !input.bundle_options.is_library,
+            keeps_names: input.bundle_options.keep_names,
         },
         lists_modules: input.bundle_options.metafile,
         minifies_identifiers: input.bundle_options.minify_identifiers
@@ -693,11 +694,11 @@ fn glob_matches(pattern: &[u8], working_directory: &[u8]) -> Option<Vec<Vec<u8>>
     let Ok(Ok(mut walker)) = BunGlobWalker::init_with_cwd(
         pattern,
         working_directory,
-        false,
-        false,
-        true,
-        false,
-        true,
+        walk::Options {
+            follow_symlinks: true,
+            only_files: true,
+            ..Default::default()
+        },
         None,
     ) else {
         return None;

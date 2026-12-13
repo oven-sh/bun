@@ -566,9 +566,11 @@ fn cycle_with_empty_variances_is_not_remeasured() {
              export class N1<T> {\n  m0(x: T): T { return null!; }\n  \
              m1(x: N1<{ [K in keyof T]: T[K] }>): N1<{ [K in keyof T]: T[K] }> { return null!; }\n  \
              m2(x: N2<N1<T>>): N2<N1<T>> { return null!; }\n}\n\
-             export const v: N0<number> = null! as N0<{ s: string }>;\n";
+             export const v: N0<number> = null! as N0<{ s: string }>;\n\
+             export const isChecked = v.missing;\n";
     with_program(&[("main.ts", text)], &["./main.ts"], 1, |program| {
-        assert_eq!(check_only(program).codes(), [2322]);
+        // `v` gets 2322 if a class that reads as empty is measured again.
+        assert_eq!(check_only(program).codes(), [2339]);
     });
 }
 
@@ -792,7 +794,7 @@ fn file_after_deferred_file_decides_cyclic_variances() {
                 check_whole_files(program).codes()
             });
             codes.sort_unstable();
-            assert_eq!(codes, [2322, 2589], "{threads} threads, attempt {attempt}");
+            assert_eq!(codes, [2322, 5114], "{threads} threads, attempt {attempt}");
         }
     }
 }
@@ -828,7 +830,7 @@ fn deferred_files_decide_variances_in_program_order() {
             codes.sort_unstable();
             assert_eq!(
                 codes,
-                [2322, 2322, 2589, 2589],
+                [2322, 2322, 5114, 5114],
                 "{threads} threads, attempt {attempt}"
             );
         }

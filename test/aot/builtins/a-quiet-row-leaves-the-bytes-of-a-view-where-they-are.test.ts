@@ -147,8 +147,20 @@ function defineTests() {
     },
   );
 
+  test("structuredClone makes the buffer of a view that a getter follows, and its rows say so", () => {
+    const view = new Uint8Array(12);
+    structuredClone([view, Object.defineProperty({}, "a", { get: () => 1, enumerable: true })]);
+    expect(arrayBufferViewHasBuffer(view)).toBe(true);
+    const [ofPrimitives, ...others] = aotBuiltinEntries()
+      .entries.filter(({ path }) => path === "structuredClone")
+      .flatMap(({ overloads }) => overloads);
+    expect(ofPrimitives.capability).toBe("heap");
+    expect(others).not.toEqual([]);
+    expect(others.filter(isQuietForViews).map(({ token }) => token)).toEqual([]);
+  });
+
   // Each of these makes the buffer, and its row says so. Taken for quiet it has to be caught.
-  test.each(["%TypedArray%.prototype.buffer", "structuredClone", "Bun.file"])(
+  test.each(["%TypedArray%.prototype.buffer", "%TypedArray%.prototype.subarray", "Bun.file"])(
     "the row of %s, taken for quiet, is caught",
     async path => {
       const pattern = `^${RegExp.escape(path)}$`;

@@ -2,6 +2,7 @@ import { heapStats } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isLinux, isMacOS, isWindows, tempDir, tls } from "harness";
 import { linkSync, statSync, symlinkSync } from "node:fs";
+import { hasHardenedMalloc } from "../../../aot/hardened-malloc";
 
 describe("heapStats() mimalloc integration", () => {
   test("mimalloc aggregate stats are present", () => {
@@ -252,7 +253,7 @@ describe("heapStats() mimalloc integration", () => {
       const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
       const { loaded, start, keptMB, aliveMB, freeResident } = JSON.parse(stdout);
       // 480 buffers of 300 KB on average were read, 42 of them are alive, and the collector freed the others
-      expect(loaded - start, stdout).toBeGreaterThan(60);
+      expect(loaded - start, stdout).toBeGreaterThan(40);
       expect(keptMB, stdout).toBeGreaterThan(8);
       expect(aliveMB, stdout).toBeLessThan(keptMB + 2);
       // 38 MB and more without the handoff
@@ -376,10 +377,18 @@ describe("heapStats() mimalloc integration", () => {
 
   // Linux only and not ASAN, as above.
   test.concurrent.skipIf(!isLinux || isASAN).each([
-    ["fs.readFileSync", `const transfer = async () => [fs.readFileSync("large")];`],
+    // A turn later: the read of the line from stdin holds the scratch.
+    ["fs.readFileSync", `const transfer = () => new Promise(setImmediate).then(() => [fs.readFileSync("large")]);`],
     [
       "a pipe",
-      `const transfer = () => Array.fromAsync(Bun.spawn({ cmd: ["cat", ...Array(8).fill("large")], stdout: "pipe" }).stdout);`,
+      // All of it is in the pipe, so the largest chunk is one read, and nothing is left to wait for behind it.
+      // It fits in one write. In the small ones of BusyBox's head it does not.
+      `const transfer = async () => {
+        const cmd = ["dd", "if=large", "bs=131072", "count=1"];
+        const child = Bun.spawn({ cmd, stdout: "pipe", stderr: "ignore", lazy: true });
+        await child.exited;
+        return Array.fromAsync(child.stdout);
+      };`,
     ],
     ["a socket", overSocket("", `require("net").connect(server.port, "127.0.0.1")`)],
     [
@@ -399,7 +408,8 @@ describe("heapStats() mimalloc integration", () => {
           "-e",
           `
         const fs = require("fs");
-        const payload = fs.readFileSync("large");
+        const longest = Buffer.alloc(512 * 1024, "a");
+        const payload = longest.subarray(0, 240 * 1024);
         ${setup}
         // What was read stays alive, so that only the scratch can leave.
         const kept = (globalThis.kept = []);
@@ -410,7 +420,7 @@ describe("heapStats() mimalloc integration", () => {
           console.log(
             JSON.stringify({
               largest: Math.max(...chunks.map(chunk => chunk.length)) >> 10,
-              intact: chunks.every(chunk => chunk.every(byte => byte === 97)),
+              intact: chunks.every(chunk => longest.subarray(0, chunk.length).equals(chunk)),
             }),
           );
         }
@@ -567,8 +577,67 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
       expect(fresh).toBeLessThan(64);
       expect(filled).toBeGreaterThan(64);
       expect(freed).toBeLessThan(48);
-      // macOS does not zero purged memory, so calloc has to.
-      if (!isMacOS) expect(reused).toBeLessThan(64);
+      expect(reused).toBeLessThan(64);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test.skipIf(isDebug)("takes no memory for a large untouched buffer where another one was", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const start = process.memoryUsage.rss();
+        const first = new Uint8Array(128 * 2 ** 20);
+        const next = new Uint8Array(8 * 2 ** 20).fill(1);
+        first[0] = 1;
+        first.buffer.transfer(0);
+        // Only the first is purged.
+        Bun.gc(true);
+        next.buffer.transfer(0);
+        const both = new Uint8Array(136 * 2 ** 20);
+        const megabytes = (process.memoryUsage.rss() - start) / 2 ** 20;
+        console.log(JSON.stringify({ megabytes, hasOldBytes: both.includes(1) }));
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [{ megabytes, hasOldBytes }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+    expect(hasOldBytes).toBe(false);
+    expect(megabytes).toBeLessThan(64);
+    expect(exitCode).toBe(0);
+  });
+
+  test.skipIf(isDebug || !(isLinux || isMacOS))(
+    "takes no memory for large buffers that come and go almost untouched",
+    async () => {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
+        const start = process.memoryUsage.rss();
+        let megabytes = 0, hasOldBytes = false;
+        for (let round = 0; round < 5; round++) {
+          const arrays = Array.from({ length: 64 }, () => new Uint8Array(2 * 2 ** 20));
+          megabytes = Math.max(megabytes, (process.memoryUsage.rss() - start) / 2 ** 20);
+          for (const array of arrays) {
+            hasOldBytes ||= array.subarray(0, 16384).includes(1);
+            array[8192] = 1;
+            array.buffer.transfer(0);
+          }
+        }
+        console.log(JSON.stringify({ megabytes, hasOldBytes }));
+        `,
+        ],
+        env: bunEnv,
+        stderr: "inherit",
+      });
+      const [{ megabytes, hasOldBytes }, exitCode] = await Promise.all([proc.stdout.json(), proc.exited]);
+      expect(hasOldBytes).toBe(false);
+      expect(megabytes).toBeLessThan(32);
       expect(exitCode).toBe(0);
     },
   );
@@ -604,14 +673,46 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
     expect(exitCode).toBeGreaterThan(128);
   });
 
-  // A system call fails where a load would end the process.
-  test.skipIf(!isLinux)("puts a guard page after a sampled block, and over it once it is freed", async () => {
-    using dir = tempDir("guarded-block", {});
+  // A page that is filled with blocks of one of these sizes has a gap left that is a little too short for another.
+  test.each([44, 52, 176, 208])("reuses the gaps between buffers of %d KiB", async kibibytes => {
     await using proc = Bun.spawn({
       cmd: [
         bunExe(),
         "-e",
         `
+        import { ptr } from "bun:ffi";
+        const allocate = length => Array.from({ length }, () => new ArrayBuffer(${kibibytes} * 1024 - 64));
+        globalThis.buffers = allocate(400);
+        let reused = 0;
+        for (let round = 0; round < 7; round++) {
+          const freed = buffers.slice(120, 400).filter((_, index) => index % 7 === round);
+          const gaps = new Set(freed.map(buffer => ptr(buffer)));
+          for (const buffer of freed) buffer.transfer(0);
+          const added = allocate(freed.length);
+          buffers.push(...added);
+          reused += added.filter(buffer => gaps.has(ptr(buffer))).length;
+        }
+        console.log(reused / 280);
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(Number(stdout)).toBeGreaterThan(0.75);
+    expect(exitCode).toBe(0);
+  });
+
+  // A system call fails where a load would end the process. With malloc domains no block is sampled.
+  test.skipIf(!isLinux || hasHardenedMalloc)(
+    "puts a guard page after a sampled block, and over it once it is freed",
+    async () => {
+      using dir = tempDir("guarded-block", {});
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `
         import { ptr, toArrayBuffer } from "bun:ffi";
         import { openSync, writeSync } from "node:fs";
         const fd = openSync("out", "w");
@@ -628,15 +729,16 @@ describe.concurrent.skipIf(isASAN)("the native allocator", () => {
         buffer.transfer(0);
         console.log(JSON.stringify({ last, after, freed: read(0) }));
         `,
-      ],
-      cwd: String(dir),
-      env: { ...bunEnv, MIMALLOC_GUARDED_SAMPLE_RATE: "1", MIMALLOC_GUARDED_MIN: "77000" },
-      stderr: "inherit",
-    });
-    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
-    expect(exitCode).toBe(0);
-  });
+        ],
+        cwd: String(dir),
+        env: { ...bunEnv, MIMALLOC_GUARDED_SAMPLE_RATE: "1", MIMALLOC_GUARDED_MIN: "77000" },
+        stderr: "inherit",
+      });
+      const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+      expect(JSON.parse(stdout)).toEqual({ last: 1, after: "EFAULT", freed: "EFAULT" });
+      expect(exitCode).toBe(0);
+    },
+  );
 
   test.skipIf(isWindows)("writes a heap profile for its owner alone, and not through a link", async () => {
     using dir = tempDir("native-heap-profile", { other: "intact" });

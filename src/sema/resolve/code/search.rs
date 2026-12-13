@@ -226,7 +226,7 @@ impl<'h> Resolver<'h> {
         }
         let real_directory = self.host.realpath(parent_directory(found));
         let expected = inside(&real_directory, basename(found));
-        match is_same_path(&real, &expected, self.host.is_case_sensitive()) {
+        match is_same_path(&real, &expected, self.host.case_sensitivity()) {
             true => found.to_vec(),
             false => real,
         }

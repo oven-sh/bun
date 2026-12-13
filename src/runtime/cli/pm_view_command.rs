@@ -9,7 +9,7 @@ use bun_core::{Global, Output, prettyln};
 use bun_http as http;
 use bun_install::PackageManager;
 use bun_install::dependency;
-use bun_install::npm::{self, PackageManifest};
+use bun_install::npm::{self, ManifestFormat, PackageManifest};
 use bun_js_parser as ast;
 use bun_js_printer as JSPrinter;
 use bun_parsers::json as JSON;
@@ -165,10 +165,10 @@ pub(crate) fn view(
         &log,
         response_buf.list.as_slice(),
         name,
-        b"",  // last_modified (not needed for view)
-        b"",  // etag (not needed for view)
-        0,    // public_max_age (not needed for view)
-        true, // is_extended_manifest (view uses application/json Accept header)
+        b"", // last_modified (not needed for view)
+        b"", // etag (not needed for view)
+        0,   // public_max_age (not needed for view)
+        ManifestFormat::Extended,
     ) {
         Ok(Some(m)) => m,
         Ok(None) => {
@@ -213,7 +213,8 @@ pub(crate) fn view(
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
                     let parsed_version = Semver::Version::parse(sliced_version);
-                    if parsed_version.valid && parsed_version.version.max().eql(wanted_version) {
+                    if parsed_version.is_valid() && parsed_version.version.max().eql(wanted_version)
+                    {
                         let value = prop.value.expect("infallible: prop has value");
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
@@ -313,7 +314,7 @@ pub(crate) fn view(
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
-            if parsed.valid {
+            if parsed.is_valid() {
                 keys.push((parsed.version.min(), text, key));
             }
         }

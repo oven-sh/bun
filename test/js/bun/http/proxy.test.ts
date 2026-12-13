@@ -2102,7 +2102,7 @@ describe.concurrent("proxy object format with headers", () => {
 
 // https://github.com/oven-sh/bun/issues/33645
 test("WebSocket proxy as URL instance routes through the proxy", async () => {
-  // Same bug on the WebSocket side (JSWebSocket.cpp constructJSWebSocket3): a
+  // Same bug on the WebSocket side: a
   // URL instance fell through the {url, headers} object branch and was silently
   // ignored (connected DIRECT). Run in a subprocess with NO_PROXY cleared so an
   // ambient NO_PROXY=127.0.0.1 cannot suppress the explicit proxy.

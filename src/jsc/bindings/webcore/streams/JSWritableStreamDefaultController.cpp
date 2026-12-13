@@ -3,8 +3,7 @@
 
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
-#include "JSAbortController.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 #include "JSDOMExceptionHandling.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMPrototype.h"
@@ -376,8 +375,7 @@ JSC_DEFINE_CUSTOM_GETTER(jsWritableStreamDefaultControllerPrototypeGetter_signal
     const auto* thisObject = dynamicDowncast<JSWritableStreamDefaultController>(JSValue::decode(thisValue));
     if (!thisObject) [[unlikely]]
         return Bun::ERR::INVALID_THIS(scope, globalObject, "WritableStreamDefaultController"_s);
-    auto* jsAbortController = uncheckedDowncast<JSAbortController>(thisObject->m_abortController.get());
-    RELEASE_AND_RETURN(scope, JSValue::encode(toJS(globalObject, jsAbortController->globalObject(), jsAbortController->wrapped().signal())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(uncheckedDowncast<Bun::Bindgen::Generated::JSAbortController>(thisObject->m_abortController.get())->signal(globalObject)));
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsWritableStreamDefaultControllerPrototypeFunction_error, (JSGlobalObject * globalObject, CallFrame* callFrame))

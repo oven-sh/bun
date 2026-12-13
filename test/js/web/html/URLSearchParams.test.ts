@@ -1,6 +1,7 @@
 import { setSyntheticAllocationLimitForTesting } from "bun:internal-for-testing";
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug } from "harness";
+import { inspect } from "node:util";
 
 describe("URLSearchParams", () => {
   it("does not crash when calling .toJSON() on a URLSearchParams object with a large number of properties", () => {
@@ -360,4 +361,212 @@ it("throws when the pair list can't grow", async () => {
     stderr: "",
     exitCode: 0,
   });
+});
+
+it("throws when the serialized string is too long", () => {
+  // Each character takes 6.
+  const long = Buffer.alloc(200_000, "\xe9", "latin1").toString("latin1");
+  const params = new URLSearchParams({ a: long });
+  const url = new URL("http://x/");
+  url.searchParams.append("a", long);
+  const hashes = Buffer.alloc(400_000, "#").toString();
+  const twice = new URLSearchParams({ a: hashes + hashes, b: hashes + hashes });
+  const originalLimit = setSyntheticAllocationLimitForTesting(1024 * 1024);
+  try {
+    expect(() => params.toString().length).toThrow("Out of memory");
+    expect(() => url.href.length).toThrow("Out of memory");
+    expect(() => inspect(twice, { maxStringLength: null }).length).toThrow("Out of memory");
+    expect(() => {
+      new URL("http://x/").search = hashes;
+    }).toThrow("Out of memory");
+  } finally {
+    setSyntheticAllocationLimitForTesting(originalLimit);
+  }
+  url.searchParams.set("a", "1");
+  expect(url.href).toBe("http://x/?a=1");
+});
+
+it("a private field is no member of a record", () => {
+  class ReturnsItsArgument {
+    constructor(object: object) {
+      return object;
+    }
+  }
+  class Stamp extends ReturnsItsArgument {
+    #field = "private";
+  }
+  const record = { a: "1" };
+  new Stamp(record);
+  expect([...new URLSearchParams(record)]).toEqual([["a", "1"]]);
+  expect([...new Headers(record)]).toEqual([["a", "1"]]);
+});
+
+it("toJSON() runs no setter of Array.prototype", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        const params = new URLSearchParams("a=1&a=2&a=3");
+        Object.defineProperty(Array.prototype, 2, { set() { throw new Error("called"); } });
+        console.log(JSON.stringify(params));
+      `,
+    ],
+    env: bunEnv,
+    stderr: "inherit",
+  });
+  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  expect(stdout).toBe('{"a":["1","2","3"]}\n');
+  expect(exitCode).toBe(0);
+});
+
+const letters = (length: number) => Buffer.alloc(length, "a").toString();
+
+it("sort() orders by code units, whatever the length and the width of the names", () => {
+  const names: string[] = [];
+  for (let length = 0; length <= 20; length++)
+    for (let at = 0; at < length; at++)
+      for (const unit of ["\0", "b", "\xff", "\u0100"]) names.push(letters(at) + unit + letters(length - at - 1));
+  names.push(...Array.from({ length: 21 }, (_, length) => letters(length)));
+  const params = new URLSearchParams(names.toReversed().map(name => [name, ""]));
+  params.sort();
+  expect([...params.keys()]).toEqual(names.toSorted());
+});
+
+type Pairs = [string, string][];
+
+describe.each([
+  ["URLSearchParams", (pairs: Pairs) => new URLSearchParams(pairs)],
+  ["FormData", (pairs: Pairs) => pairs.reduce((form, pair) => (form.append(...pair), form), new FormData())],
+  ["CookieMap", (pairs: Pairs) => new Bun.CookieMap(pairs)],
+])("%s", (_, create: (pairs: Pairs) => any) => {
+  const wide = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
+
+  it("only matches a name with the same code units", () => {
+    for (const length of [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 32, 33, 128, 129, 200]) {
+      const name = letters(length);
+      for (const list of [create([[name, ""]]), create([[wide(name), ""]])]) {
+        expect([list.has(letters(length)), list.has(wide(name))]).toEqual([true, true]);
+        // One byte of each is that of "a".
+        for (const unit of ["b", "\u0161", "\u6100"]) {
+          const others = Array.from({ length }, (_, at) => name.slice(0, at) + unit + name.slice(at + 1));
+          expect(others.filter(other => list.has(other) || list.has(wide(other)))).toEqual([]);
+        }
+      }
+    }
+  });
+
+  it("returns what it holds, whatever the length and the width", () => {
+    const texts = ["", "a", "\xff", "\u0100", "\u3042", "ab", "\u3042\u3044", letters(300)];
+    const pairs: Pairs = texts.flatMap(text => [
+      [text, text],
+      [text + "=", wide(text)],
+    ]);
+    pairs.push([wide("b"), wide("c")]);
+    const list = create(pairs);
+    const each: Pairs = [];
+    list.forEach((value: string, name: string) => each.push([name, value]));
+    expect({
+      get: pairs.map(([name]) => [list.get(name), list.get(name)]),
+      entries: [...list],
+      keys: [...list.keys()],
+      values: [...list.values()],
+      each,
+      json: list.toJSON(),
+    }).toEqual({
+      get: pairs.map(([, value]) => [value, value]),
+      entries: pairs,
+      keys: pairs.map(([name]) => name),
+      values: pairs.map(([, value]) => value),
+      each: pairs,
+      json: Object.fromEntries(pairs),
+    });
+  });
+});
+
+describe.each([
+  ["URLSearchParams", URLSearchParams],
+  ["Headers", Headers],
+])("%s converts a record in the order of Reflect.ownKeys()", (_, List: any) => {
+  it("a symbol comes after the strings", () => {
+    const a = {
+      toString() {
+        throw new RangeError("a");
+      },
+    };
+    expect(() => new List({ [Symbol()]: "1", a })).toThrow(new RangeError("a"));
+  });
+
+  it("whether a property is enumerable is asked at its turn", () => {
+    const record = { a: { toString: () => (Object.defineProperty(record, "b", { enumerable: true }), "1") } };
+    Object.defineProperty(record, "b", { value: "2", configurable: true });
+    expect([...new List(record)]).toEqual([
+      ["a", "1"],
+      ["b", "2"],
+    ]);
+  });
+});
+
+it("a name is printed the same way however it was spelled", () => {
+  const expected = (n: number) => `URLSearchParams {\n  "é\\n${n}": "1",\n}`;
+  expect(Bun.inspect(new URLSearchParams([["é\n1", "1"]]))).toBe(expected(1));
+  expect(Bun.inspect(new URLSearchParams("é\n2=1"))).toBe(expected(2));
+  expect(Bun.inspect(new URLSearchParams("%C3%A9%0A3=1"))).toBe(expected(3));
+});
+
+it.each([
+  ["one name", 400_000, () => "a=1&"],
+  ["a name each", 100_000, (_: unknown, i: number) => `a${i}=1&`],
+])("comparing many pairs in another order is not quadratic: %s", (_, length, pair) => {
+  const many = Array.from({ length: isDebug || isASAN ? 2_000 : length }, pair).join("");
+  const [first, last, other] = ["b=1&" + many, many + "b=1", many + "b=2"].map(text => new URLSearchParams(text));
+  const start = performance.now();
+  expect([Bun.deepEquals(first, last), Bun.deepEquals(first, other)]).toEqual([true, false]);
+  expect(performance.now() - start).toBeLessThan(5_000);
+});
+
+it.each([
+  ["a=1&b=1", "a=2&b=1", false],
+  ["a=1&b=1", "b=1&c=1", false],
+  ["a=1&b=1", "b=1&a=2", false],
+  ["a=1&b=1&a=2", "b=1&a=2&a=1", false],
+  ["a=1&b=1&c=1", "b=1&a=1&c=2", false],
+  ["x=1&a=1&b=1&x=2", "x=1&x=2&b=1&a=1", true],
+  ["", "", true],
+])("%p and %p are equal: %p", (a, b, expected) => {
+  const [first, second] = [new URLSearchParams(a), new URLSearchParams(b)];
+  expect([Bun.deepEquals(first, second), Bun.deepEquals(second, first)]).toEqual([expected, expected]);
+});
+
+it("decodes at any distance between escapes", () => {
+  const [actual, expected]: unknown[][] = [[], []];
+  for (let length = 0; length < 70; length++) {
+    const plain = Buffer.alloc(length, "ab+").toString();
+    for (const [escape, decoded] of [
+      ["%2B", "+"],
+      ["%C3%A9", "é"],
+      ["%", "%"],
+      ["%zz", "%zz"],
+    ]) {
+      const parts = ["x" + plain, "y" + plain, "z" + plain];
+      const text = "a=" + parts.join(escape);
+      actual.push(new URLSearchParams(text).get("a"), new Bun.CookieMap(text).get("a"));
+      expected.push(parts.map(it => it.replaceAll("+", " ")).join(decoded), parts.join(decoded));
+    }
+  }
+  expect(actual).toEqual(expected);
+});
+
+it("encodes at any distance between escapes", () => {
+  const [actual, expected]: unknown[][] = [[], []];
+  for (let length = 0; length < 140; length++) {
+    for (const escaped of [" ", "&", "é", "€", "😀"]) {
+      const plain = Buffer.alloc(length, "ab").toString();
+      const value = [plain, plain, ""].join(escaped);
+      const pair = "a=" + encodeURIComponent(value);
+      actual.push(new URLSearchParams({ a: value }).toString(), new Bun.Cookie("a", value).toString());
+      expected.push(pair.replaceAll("%20", "+"), pair + "; Path=/; SameSite=Lax");
+    }
+  }
+  expect(actual).toEqual(expected);
 });

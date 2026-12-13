@@ -4,7 +4,7 @@ use super::Parser;
 use super::ast::{Flags, Id, Kind, Node, Span, Tree};
 use super::data;
 use super::error::SyntaxError;
-use super::lexer::{self, LexedAttribute};
+use super::lexer::LexedAttribute;
 use super::parser;
 use super::utilities::is_unknown_namespace;
 use bun_core::strings;
@@ -19,62 +19,27 @@ pub(crate) enum ParseError<'a> {
 type Result<'a, T> = std::result::Result<T, ParseError<'a>>;
 
 /// `ParseOptions`
-#[derive(Copy, Clone)]
-struct ParseOptions {
-    name: Parser,
-    normalize_tag_name: bool,
-    normalize_attribute_name: bool,
-    is_tag_name_case_sensitive: bool,
-    lexer: lexer::Options,
-}
+impl Parser {
+    /// `normalizeTagName` and `normalizeAttributeName`
+    fn normalizes_names(self) -> bool {
+        matches!(self, Parser::Html | Parser::Mjml)
+    }
 
-fn parse_options(parser: Parser) -> ParseOptions {
-    let html = ParseOptions {
-        name: Parser::Html,
-        normalize_tag_name: true,
-        normalize_attribute_name: true,
-        is_tag_name_case_sensitive: false,
-        lexer: lexer::Options {
-            can_self_close: true,
-            allow_htm_component_closing_tags: true,
-            ..lexer::Options::default()
-        },
-    };
-    let other = ParseOptions {
-        name: parser,
-        normalize_tag_name: false,
-        normalize_attribute_name: false,
-        is_tag_name_case_sensitive: false,
-        lexer: lexer::Options {
-            can_self_close: true,
-            ..lexer::Options::default()
-        },
-    };
-    match parser {
-        Parser::Html => html,
-        Parser::Mjml => ParseOptions {
-            name: Parser::Mjml,
-            ..html
-        },
-        Parser::Angular => ParseOptions {
-            lexer: lexer::Options {
-                tokenize_angular_blocks: true,
-                tokenize_let: true,
-                allow_start_tag_comments: true,
-                ..other.lexer
-            },
-            ..other
-        },
-        Parser::Vue => ParseOptions {
-            is_tag_name_case_sensitive: true,
-            ..other
-        },
-        Parser::Lwc => ParseOptions {
-            lexer: lexer::Options::default(),
-            ..other
-        },
-        // It isn't parsed as HTML.
-        Parser::AngularExpression(_) => other,
+    pub(super) fn is_tag_name_case_sensitive(self) -> bool {
+        matches!(self, Parser::Vue)
+    }
+
+    /// `tokenizeExpansionForms`, `tokenizeBlocks`, `tokenizeLet` and `allowStartTagComments`
+    pub(super) fn tokenizes_angular_syntax(self) -> bool {
+        matches!(self, Parser::Angular)
+    }
+
+    pub(super) fn can_self_close(self) -> bool {
+        !matches!(self, Parser::Lwc)
+    }
+
+    pub(super) fn allows_htm_component_closing_tags(self) -> bool {
+        matches!(self, Parser::Html | Parser::Mjml)
     }
 }
 
@@ -114,45 +79,41 @@ impl<'a> Context<'a, '_> {
     fn angular_html_parser_parse(
         &mut self,
         range: Span,
-        options: &ParseOptions,
+        parser: Parser,
         decides_on_raw_text: bool,
     ) -> Result<'a, parser::ParseResult<'a>> {
         let should_parse_as_raw_text: Option<&dyn Fn(&[u8], bool, &[LexedAttribute<'_>]) -> bool> =
-            match options.name {
+            match parser {
                 _ if !decides_on_raw_text => None,
                 Parser::Mjml => Some(&should_parse_as_raw_text_in_mjml),
                 Parser::Vue => Some(&should_parse_as_raw_text_in_vue),
                 _ => None,
             };
-        let result = parser::parse(
+        parser::parse(
             self.tree,
             self.text.get(..range.end as usize).unwrap_or(self.text),
             range.start as usize,
             parser::Options {
-                lexer: options.lexer,
-                is_tag_name_case_sensitive: options.is_tag_name_case_sensitive,
+                parser,
                 should_parse_as_raw_text,
             },
-        );
-        match result.is_nested_too_deeply {
-            true => Err(ParseError::NestedTooDeeply),
-            false => Ok(result),
-        }
+        )
+        .ok_or(ParseError::NestedTooDeeply)
     }
 
     /// `parseHtml`. Returns a node whose children are the `rootNodes`.
-    fn parse_html(&mut self, range: Span, options: ParseOptions) -> Result<'a, (ParseOptions, Id)> {
-        let result = self.angular_html_parser_parse(range, &options, true)?;
+    fn parse_html(&mut self, range: Span, parser: Parser) -> Result<'a, (Parser, Id)> {
+        let result = self.angular_html_parser_parse(range, parser, true)?;
         match result.errors.first() {
-            None => Ok((options, result.root)),
+            None => Ok((parser, result.root)),
             Some(&error) => Err(ParseError::Syntax(error)),
         }
     }
 
     /// `parseVue`
-    fn parse_vue(&mut self, range: Span, options: ParseOptions) -> Result<'a, (ParseOptions, Id)> {
-        let parser::ParseResult { root, errors, .. } =
-            self.angular_html_parser_parse(range, &options, true)?;
+    fn parse_vue(&mut self, range: Span, parser: Parser) -> Result<'a, (Parser, Id)> {
+        let parser::ParseResult { root, errors } =
+            self.angular_html_parser_parse(range, parser, true)?;
         // A top-level void element makes Prettier report the second result's errors.
         let mut reports_second_result_errors = false;
         let is_html = self.tree.children(root).any(|id| {
@@ -166,7 +127,7 @@ impl<'a> Context<'a, '_> {
             }
         });
         if is_html {
-            return self.parse_html(range, parse_options(Parser::Html));
+            return self.parse_html(range, Parser::Html);
         }
         let mut second: Option<parser::ParseResult<'a>> = None;
         // The second result's first error, before the errors are sorted.
@@ -183,7 +144,7 @@ impl<'a> Context<'a, '_> {
             let (start_span, end_span) = (node.start_span, node.end_span());
             let is_plain = node.namespace.is_empty();
             let is_void = is_plain
-                && parser::definition_of(&node.name, options.is_tag_name_case_sensitive).is_void;
+                && parser::definition_of(&node.name, parser.is_tag_name_case_sensitive()).is_void;
             // `shouldParseVueRootNodeAsHtml`
             let is_html_template = is_plain && &node.name[..] == b"template" && {
                 let language = self
@@ -207,7 +168,7 @@ impl<'a> Context<'a, '_> {
                 Some(second) => second,
                 None => {
                     let second =
-                        second.insert(self.angular_html_parser_parse(range, &options, false)?);
+                        second.insert(self.angular_html_parser_parse(range, parser, false)?);
                     second_result_first_error = second.errors.first().copied();
                     crate::sort::sort_by_key(&mut second.errors[..], |it| it.at);
                     candidate = self.tree.first_child(second.root);
@@ -250,26 +211,26 @@ impl<'a> Context<'a, '_> {
             false => errors.first().copied(),
         };
         match error {
-            None => Ok((options, root)),
+            None => Ok((parser, root)),
             Some(error) => Err(ParseError::Syntax(error)),
         }
     }
 
     /// `parse`, without the front matter. Returns a node whose children are the root's children.
-    fn parse(&mut self, range: Span, options: ParseOptions) -> Result<'a, Id> {
-        let (actual_options, root) = match self.is_vue {
-            true => self.parse_vue(range, options)?,
-            false => self.parse_html(range, options)?,
+    fn parse(&mut self, range: Span, parser: Parser) -> Result<'a, Id> {
+        let (actual_parser, root) = match self.is_vue {
+            true => self.parse_vue(range, parser)?,
+            false => self.parse_html(range, parser)?,
         };
-        self.postprocess(root, actual_options)?;
+        self.postprocess(root, actual_parser)?;
         Ok(root)
     }
 
     /// The part of `postprocess` that handles `id` itself.
-    fn postprocess_node(&mut self, id: Id, options: ParseOptions) -> Result<'a, ()> {
+    fn postprocess_node(&mut self, id: Id, parser: Parser) -> Result<'a, ()> {
         let text = self.text;
         match self.tree[id].kind {
-            Kind::Element => self.postprocess_element(id, options),
+            Kind::Element => self.postprocess_element(id, parser),
             Kind::Comment => {
                 let node = &mut self.tree[id];
                 let source = node.span.of(text);
@@ -278,7 +239,7 @@ impl<'a> Context<'a, '_> {
                         .get(4..source.len().saturating_sub(3))
                         .unwrap_or_default(),
                 );
-                self.parse_ie_conditional_comment(id, options)?;
+                self.parse_ie_conditional_comment(id, parser)?;
             }
             Kind::Text => {
                 let node = &mut self.tree[id];
@@ -299,7 +260,7 @@ impl<'a> Context<'a, '_> {
         Ok(())
     }
 
-    fn postprocess_element(&mut self, id: Id, options: ParseOptions) {
+    fn postprocess_element(&mut self, id: Id, parser: Parser) {
         let text = self.text;
         // `restoreName`
         let restored = |namespace: &'a [u8], name_span: Span| {
@@ -320,7 +281,7 @@ impl<'a> Context<'a, '_> {
         // `addTagDefinition`. Without a namespace, the parser has already looked up the same name.
         let definition = match node.namespace.is_empty() && *old_name == *name {
             true => node.tag_definition,
-            false => parser::definition_of(name, options.is_tag_name_case_sensitive),
+            false => parser::definition_of(name, parser.is_tag_name_case_sensitive()),
         };
         let is_plain = node.namespace.is_empty()
             || Some(node.namespace) == definition.implicit_namespace_prefix
@@ -331,7 +292,7 @@ impl<'a> Context<'a, '_> {
             &data::DEFAULT_TAG_DEFINITION
         };
         // `normalizeName`
-        if options.normalize_tag_name && is_plain && name.iter().any(u8::is_ascii_uppercase) {
+        if parser.normalizes_names() && is_plain && name.iter().any(u8::is_ascii_uppercase) {
             let lower = name.to_ascii_lowercase();
             if data::is_html_tag(&lower) {
                 node.name = Cow::Owned(lower);
@@ -359,7 +320,7 @@ impl<'a> Context<'a, '_> {
                 [b'"' | b'\'', inner @ .., _] => inner,
                 value => value,
             });
-            if options.normalize_attribute_name
+            if parser.normalizes_names()
                 && attr.namespace.is_empty()
                 && name.iter().any(u8::is_ascii_uppercase)
             {
@@ -372,11 +333,11 @@ impl<'a> Context<'a, '_> {
     }
 
     /// `postprocess`, for all descendants of `root`.
-    fn postprocess(&mut self, root: Id, options: ParseOptions) -> Result<'a, ()> {
+    fn postprocess(&mut self, root: Id, parser: Parser) -> Result<'a, ()> {
         // Preorder: a node's descendants come right after it, and no node is visited before its parent.
         let mut next = self.tree.first_child(root);
         while let Some(id) = next {
-            self.postprocess_node(id, options)?;
+            self.postprocess_node(id, parser)?;
             // A conditional comment's contents have already been postprocessed.
             let first_child = self
                 .tree
@@ -396,7 +357,7 @@ impl<'a> Context<'a, '_> {
     }
 
     /// `parseIeConditionalComment`: changes the comment's kind if it's a conditional comment.
-    fn parse_ie_conditional_comment(&mut self, id: Id, options: ParseOptions) -> Result<'a, ()> {
+    fn parse_ie_conditional_comment(&mut self, id: Id, parser: Parser) -> Result<'a, ()> {
         let text = self.text;
         let span = self.tree[id].span;
         let value: &'a [u8] = match &self.tree[id].value {
@@ -437,7 +398,7 @@ impl<'a> Context<'a, '_> {
         if !bun_core::StackCheck::init().is_safe_to_recurse() {
             return Err(ParseError::NestedTooDeeply);
         }
-        let parsed = self.parse(content, options);
+        let parsed = self.parse(content, parser);
         let is_complete = match parsed {
             Ok(root) => {
                 // Prettier parses it with everything before it replaced with spaces, so the first child is a text.
@@ -513,7 +474,7 @@ pub(crate) fn parse<'a>(
         tree,
         is_vue: parser == Parser::Vue,
     };
-    let root = context.parse(all, parse_options(parser))?;
+    let root = context.parse(all, parser)?;
     if let Some(len) = front_matter_len {
         let front_matter = tree.add(Node::new(Kind::FrontMatter, Span::new(0, len as u32)));
         match tree.first_child(root) {

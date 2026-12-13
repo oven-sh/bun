@@ -135,9 +135,9 @@ impl FormatCommand {
                 js_engine,
                 Tag::FormatCommand,
                 b"fmt",
-                &mut |file, path, is_from_flag| {
+                &mut |file, path, origin| {
                     let section = bun_lint_driver::bunfig::format(file)?;
-                    defaults = section.map(|it| it.from_bunfig_at(path, is_from_flag));
+                    defaults = section.map(|it| it.from_bunfig_at(path, origin));
                     Ok(match defaults {
                         Some(_) => Above::Unwanted,
                         None => Above::Needed,

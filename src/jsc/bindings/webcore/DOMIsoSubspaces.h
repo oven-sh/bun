@@ -63,8 +63,6 @@ public:
     IsoSubspace* m_subspaceForInternalFieldObject { nullptr };
     IsoSubspace* m_subspaceForV8GlobalInternals { nullptr };
     IsoSubspace* m_subspaceForFunctionTemplate { nullptr };
-    IsoSubspace* m_subspaceForJSMIMEType { nullptr };
-    IsoSubspace* m_subspaceForJSMIMEParams { nullptr };
     IsoSubspace* m_subspaceForV8Function { nullptr };
     IsoSubspace* m_subspaceForJSNodeHTTPServerSocket { nullptr };
     IsoSubspace* m_subspaceForJSX509Certificate { nullptr };
@@ -73,8 +71,6 @@ public:
     IsoSubspace* m_subspaceForBindgenClass[Bun::Bindgen::Counts::numberOfClasses] {};
     /*-- BUN --*/
 
-    IsoSubspace* m_subspaceForFetchHeaders { nullptr };
-    IsoSubspace* m_subspaceForFetchHeadersIterator { nullptr };
     IsoSubspace* m_subspaceForByteLengthQueuingStrategy { nullptr };
     IsoSubspace* m_subspaceForCountQueuingStrategy { nullptr };
     IsoSubspace* m_subspaceForReadableByteStreamController { nullptr };
@@ -118,58 +114,21 @@ public:
     IsoSubspace* m_subspaceForWritableStream { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultController { nullptr };
     IsoSubspace* m_subspaceForWritableStreamDefaultWriter { nullptr };
-    IsoSubspace* m_subspaceForCloseEvent { nullptr };
-    IsoSubspace* m_subspaceForWebSocket { nullptr };
     IsoSubspace* m_subspaceForCryptoKey { nullptr };
     IsoSubspace* m_subspaceForSubtleCrypto { nullptr };
 
-    IsoSubspace* m_subspaceForBroadcastChannel { nullptr };
-    IsoSubspace* m_subspaceForCustomEvent { nullptr };
-
-    IsoSubspace* m_subspaceForMessageChannel { nullptr };
-    IsoSubspace* m_subspaceForMessageEvent { nullptr };
-    IsoSubspace* m_subspaceForMessagePort { nullptr };
     IsoSubspace* m_subspaceForTextDecoderStream { nullptr };
-    IsoSubspace* m_subspaceForTextEncoder { nullptr };
     IsoSubspace* m_subspaceForTextEncoderStream { nullptr };
-    IsoSubspace* m_subspaceForDOMFormData { nullptr };
-    IsoSubspace* m_subspaceForDOMFormDataIterator { nullptr };
-    IsoSubspace* m_subspaceForPerformance { nullptr };
-    IsoSubspace* m_subspaceForPerformanceEntry { nullptr };
-    IsoSubspace* m_subspaceForPerformanceMark { nullptr };
-    IsoSubspace* m_subspaceForPerformanceMeasure { nullptr };
-    IsoSubspace* m_subspaceForPerformanceObserver { nullptr };
-    IsoSubspace* m_subspaceForPerformanceObserverEntryList { nullptr };
-    IsoSubspace* m_subspaceForPerformanceResourceTiming { nullptr };
-    IsoSubspace* m_subspaceForPerformanceServerTiming { nullptr };
-    IsoSubspace* m_subspaceForPerformanceTiming { nullptr };
-    IsoSubspace* m_subspaceForWorker { nullptr };
     IsoSubspace* m_subspaceForWorkerGlobalScope { nullptr };
 
     IsoSubspace* m_subspaceForBakeGlobalScope { nullptr };
 
-    IsoSubspace* m_subspaceForAbortController { nullptr };
-    IsoSubspace* m_subspaceForAbortSignal { nullptr };
-    IsoSubspace* m_subspaceForErrorEvent { nullptr };
-    IsoSubspace* m_subspaceForEvent { nullptr };
-    IsoSubspace* m_subspaceForEventTarget { nullptr };
     IsoSubspace* m_subspaceForEventEmitter { nullptr };
 
-    IsoSubspace* m_subspaceForURLSearchParams { nullptr };
-    IsoSubspace* m_subspaceForURLSearchParamsIterator { nullptr };
-
-    IsoSubspace* m_subspaceForCookie { nullptr };
-    IsoSubspace* m_subspaceForCookieMap { nullptr };
-    IsoSubspace* m_subspaceForCookieMapIterator { nullptr };
-
-    IsoSubspace* m_subspaceForDOMException { nullptr };
-    IsoSubspace* m_subspaceForDOMURL { nullptr };
     IsoSubspace* m_subspaceForJSSign { nullptr };
     IsoSubspace* m_subspaceForJSVerify { nullptr };
     IsoSubspace* m_subspaceForJSHmac { nullptr };
     IsoSubspace* m_subspaceForJSHash { nullptr };
-    IsoSubspace* m_subspaceForServerRouteList { nullptr };
-    IsoSubspace* m_subspaceForBunRequest { nullptr };
     IsoSubspace* m_subspaceForJSDiffieHellman { nullptr };
     IsoSubspace* m_subspaceForJSDiffieHellmanGroup { nullptr };
     IsoSubspace* m_subspaceForJSECDH { nullptr };

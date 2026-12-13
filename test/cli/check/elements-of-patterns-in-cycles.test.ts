@@ -54,17 +54,15 @@ const programs: Record<string, { program: string; errors: string[]; noImplicitAn
       `a.ts(2,10): ${circularReturn("list")}`,
     ],
   },
+  // `list` has its type when `id` is checked: TypeScript 7.1 checks the object that it returns before its return type,
+  // and `if (c)` looks in it for a type predicate to narrow `this`. In 7.0.2 `list` is in the cycle, with TS7023.
   "static methods": {
     program: `export class C {
   static list(n: number) { return { v: this.find(n) }; }
   static find(n: number) { const c = this.list(n); if (c) { const { id } = this.list(n); return { id, n, lists: [c].map(x => x) }; } }
 }
 `,
-    errors: [
-      `a.ts(2,10): ${circularReturn("list")}`,
-      `a.ts(3,10): ${circularReturn("find")}`,
-      `a.ts(3,69): ${circular("id")}`,
-    ],
+    errors: [`a.ts(3,10): ${circularReturn("find")}`, `a.ts(3,69): ${nonexistent}`, `a.ts(3,69): ${circular("id")}`],
   },
   // `list` has its type when `id` is checked.
   "a property that's returned last": {

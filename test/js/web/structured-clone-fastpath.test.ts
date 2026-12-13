@@ -799,7 +799,7 @@ describe("Structured Clone Fast Path", () => {
     }
   });
 
-  test("SerializedScriptValue can be deserialized multiple times (postMessage to two ports)", async () => {
+  test("a message can be deserialized multiple times (postMessage to two ports)", async () => {
     // Verify the serialized value is not consumed after first deserialization
     const { port1: p1a, port2: p1b } = new MessageChannel();
     const { port1: p2a, port2: p2b } = new MessageChannel();

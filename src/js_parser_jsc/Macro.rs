@@ -24,7 +24,7 @@ use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::js_promise::Status;
 use bun_jsc::js_property_iterator::JSPropertyIteratorOptions;
 use bun_jsc::virtual_machine::{
-    InitOptions as VirtualMachineInitOptions, VirtualMachine, runtime_hooks,
+    ErrorOrigin, InitOptions as VirtualMachineInitOptions, VirtualMachine, VmThread, runtime_hooks,
 };
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSPropertyIterator, JSValue, JsError, ModuleLoader, Strong,
@@ -304,7 +304,7 @@ fn init_vm(
     let options = VirtualMachineInitOptions {
         transform_options,
         env_loader: Some(NonNull::from(env)),
-        is_main_thread: false,
+        thread: VmThread::Auxiliary,
         ..Default::default()
     };
     let vm = VirtualMachine::init(log, options)?;
@@ -447,7 +447,7 @@ impl Invocation {
         }
         if let Some(bytes) = self.last_argument {
             let value = bun_removable_features::removable_body_behind_value!(StructuredClone, {
-                JSValue::deserialize(bytes, global)
+                JSValue::deserialize(bytes, global, bun_jsc::SerializeFor::Storage)
             })?;
             args.push(Strong::create(value, global));
         }
@@ -562,7 +562,7 @@ impl Conversion {
 
         let node = match Tag::get(value, global)?.tag.tag() {
             Tag::Error => {
-                let _ = vm.uncaught_exception(global, value, false);
+                let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                 return Err(Error::MacroFailed.into());
             }
             Tag::Undefined => Node::Undefined,
@@ -588,7 +588,7 @@ impl Conversion {
                         content_type: blob.content_type_slice().to_vec(),
                     }
                 } else if value.is::<ResolveMessage>() || value.is::<BuildMessage>() {
-                    let _ = vm.uncaught_exception(global, value, false);
+                    let _ = vm.uncaught_exception(global, value, ErrorOrigin::UncaughtException);
                     return Err(Error::MacroFailed.into());
                 } else {
                     Node::String(Vec::new())
@@ -606,7 +606,7 @@ impl Conversion {
                 let object = value.get_object().expect("unreachable");
                 // SAFETY: `roots` keeps it for as long as `self`, which owns the iterator.
                 let object = unsafe { bun_ptr::detach_lifetime_ref(object) };
-                let options = JSPropertyIteratorOptions::new(false, true);
+                let options = JSPropertyIteratorOptions::with_values();
                 let properties = JSPropertyIterator::init(global, object, options)?;
                 self.next_cells.push(Strong::create(value, global));
                 let node = self.add(Node::Object(Vec::new()));

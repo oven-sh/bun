@@ -582,6 +582,7 @@ struct Loan {
     size_t size;
     unsigned seed;
     void (*release)(void*);
+    std::thread::id lender;
 };
 
 Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
@@ -589,7 +590,7 @@ Loan* lend(const char* kind, void* block, size_t size, void (*release)(void*))
     unsigned seed = nextSeed++;
     fill(block, size, seed);
     lentBlocks++;
-    return new Loan { kind, block, size, seed, release };
+    return new Loan { kind, block, size, seed, release, std::this_thread::get_id() };
 }
 
 void takeBack(napi_env, void* data, void* hint)
@@ -618,6 +619,8 @@ void takeBackText(napi_env, void* data, void* hint)
     auto* bytes = static_cast<unsigned char*>(loan->block);
     if (data != loan->block)
         writeLine(2, "the finalizer got another pointer than was lent for ", loan->kind);
+    if (loan->lender != std::this_thread::get_id())
+        writeLine(2, "the finalizer ran on another thread for ", loan->kind);
     bool wide = !strcmp(loan->kind, "an external UTF-16 string");
     for (size_t i = 0; i < loan->size; i++) {
         unsigned unit = wide ? static_cast<char16_t*>(loan->block)[i] : bytes[i];
@@ -675,6 +678,50 @@ napi_value createExternalUTF16String(napi_env env, napi_callback_info info)
     napi_value result;
     bool copied = false;
     CALL(node_api_create_external_string_utf16(env, static_cast<char16_t*>(block), length, takeBackText, loan, &result, &copied));
+    return result;
+}
+
+// Its characters are there for as long as the environment is.
+napi_value createExternalStringWithoutFinalizer(napi_env env, napi_callback_info)
+{
+    constexpr size_t length = 4096;
+    auto* text = static_cast<char*>(malloc(length));
+    fillWithText(text, length, 0);
+    auto release = [](void* text) {
+        for (size_t i = 0; i < length; i++)
+            static_cast<volatile char*>(text)[i] = 0;
+        free(text);
+    };
+    CALL(napi_add_env_cleanup_hook(env, release, text));
+    napi_value result;
+    bool copied = false;
+    CALL(node_api_create_external_string_latin1(env, text, length, nullptr, nullptr, &result, &copied));
+    return result;
+}
+
+// createExternalStringThatCalls(text, function)
+napi_value createExternalStringThatCalls(napi_env env, napi_callback_info info)
+{
+    size_t count = 2, length = 0;
+    napi_value arguments[2], result;
+    CALL(napi_get_cb_info(env, info, &count, arguments, nullptr, nullptr));
+    auto* text = static_cast<char*>(malloc(64));
+    CALL(napi_get_value_string_latin1(env, arguments[0], text, 64, &length));
+    napi_ref function;
+    CALL(napi_create_reference(env, arguments[1], 1, &function));
+    auto call = [](node_api_basic_env basic, void* text, void* hint) {
+        free(text);
+        auto env = const_cast<napi_env>(basic);
+        napi_handle_scope scope;
+        napi_value function, ignored;
+        napi_open_handle_scope(env, &scope);
+        napi_get_reference_value(env, static_cast<napi_ref>(hint), &function);
+        napi_call_function(env, function, function, 0, nullptr, &ignored);
+        napi_close_handle_scope(env, scope);
+        napi_delete_reference(env, static_cast<napi_ref>(hint));
+    };
+    bool copied = false;
+    CALL(node_api_create_external_string_latin1(env, text, length, call, function, &result, &copied));
     return result;
 }
 
@@ -830,6 +877,8 @@ NAPI_MODULE_INIT()
         { "createExternalArrayBuffer", createExternalArrayBuffer },
         { "createExternalLatin1String", createExternalLatin1String },
         { "createExternalUTF16String", createExternalUTF16String },
+        { "createExternalStringWithoutFinalizer", createExternalStringWithoutFinalizer },
+        { "createExternalStringThatCalls", createExternalStringThatCalls },
         { "createExternal", createExternal },
         { "wrapObject", wrapObject },
         { "addFinalizer", addFinalizer },

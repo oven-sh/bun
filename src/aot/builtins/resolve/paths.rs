@@ -3,7 +3,7 @@ use super::module_objects::{find_listed_module, find_module_object_in};
 use super::resolver::{ExprState, HolderKind, ResolvedValue, Resolver};
 use super::{BUN_OF_TEST_FILE, BuiltinPath, SourceDialect};
 use crate::builtins::table::{
-    self, BuiltinFlags, BuiltinId, BuiltinName, MemberLookup, Mutability,
+    self, BuiltinFlags, BuiltinId, BuiltinName, IntrinsicPosition, MemberLookup, Mutability,
 };
 use bun_sema::atom::{Atom, known};
 use bun_sema::hir::{ExprId, ExprKind, Flags, MemberKey, NodeData, PropKey};
@@ -250,7 +250,7 @@ impl Resolver<'_, '_> {
         if input.dialect == SourceDialect::Runtime
             && holder.path.id == BuiltinId::GlobalThis
             && let MemberKey::Name(name) = key
-            && let Some(intrinsic) = self.find_native(name, true)
+            && let Some(intrinsic) = self.find_native(name, IntrinsicPosition::Member)
         {
             return ExprState::Intrinsic(intrinsic);
         }

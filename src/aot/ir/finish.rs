@@ -7,7 +7,7 @@ use core::ops::Range;
 
 use super::body::FieldWord;
 use super::builder::{
-    BuilderScratch, ENTRY_BLOCK, FunctionBuilder, IS_PARAMETER, MAX_SPARE_BLOCKS,
+    BuilderScratch, ENTRY_BLOCK, FunctionBuilder, HandlerRole, IS_PARAMETER, MAX_SPARE_BLOCKS,
     MAX_SPARE_FIELD_WORDS, MAX_SPARE_VALUES, NO_VALUE, PendingBlock, PendingTarget,
     PendingTerminator, PendingValue, PushedWords, push_words, recycle_vector,
 };
@@ -153,12 +153,12 @@ fn first_target_of<'a>(block: &PendingBlock, targets: &'a [PendingTarget]) -> &'
 
 #[inline]
 fn successor_count(block: &PendingBlock) -> usize {
-    terminator_of(block).targets.len() + usize::from(block.handler.is_some())
+    terminator_of(block).targets.len() + usize::from(block.covering.is_some())
 }
 
 #[inline]
 fn successor(block: &PendingBlock, targets: &[PendingTarget], index: usize) -> BlockId {
-    let handler = block.handler.as_ref();
+    let handler = block.handler_edge();
     let target = targets_of(block, targets).get(index).or(handler);
     target.expect("an index below the successor count").block
 }
@@ -172,7 +172,7 @@ fn for_each_successor(
     for target in targets_of(block, targets) {
         visit(target.block);
     }
-    if let Some(handler) = &block.handler {
+    if let Some(handler) = block.handler_edge() {
         visit(handler.block);
     }
 }
@@ -247,7 +247,7 @@ fn argument_count(target: &PendingTarget) -> usize {
 
 #[inline]
 fn has_same_handler(first: &PendingBlock, second: &PendingBlock, lists: PendingLists<'_>) -> bool {
-    match (&first.handler, &second.handler) {
+    match (first.handler_edge(), second.handler_edge()) {
         (None, None) => true,
         (Some(first), Some(second)) => is_same_handler_edge(first, second, lists),
         (None, Some(_)) | (Some(_), None) => false,
@@ -279,7 +279,7 @@ fn target_length(target: &PendingTarget) -> usize {
 #[inline]
 fn block_length(block: &PendingBlock, targets: &[PendingTarget]) -> usize {
     let terminator = terminator_of(block);
-    let mut targets_length = block.handler.as_ref().map_or(0, target_length);
+    let mut targets_length = block.handler_edge().map_or(0, target_length);
     for target in targets_of(block, targets) {
         targets_length += target_length(target);
     }
@@ -306,7 +306,8 @@ fn number_of(numbers: &[u32], value_count: u32, pending: ValueId) -> u32 {
 fn add_block(block: &mut PendingBlock, targets: &[PendingTarget]) -> u32 {
     let terminator = &mut block.terminator;
     terminator.get_or_insert_with(PendingTerminator::unreachable);
-    let mut targets = targets_of(block, targets).iter().chain(&block.handler);
+    let handler = block.handler_edge();
+    let mut targets = targets_of(block, targets).iter().chain(handler);
     debug_assert!(
         targets.all(|target| target.block != ENTRY_BLOCK),
         "no edge targets block 0"
@@ -412,8 +413,7 @@ impl FinishScratch {
                 continue;
             };
             if block.value_count != 0
-                || block.role != BlockRole::Ordinary
-                || block.subject.is_some()
+                || block.landing.is_some()
                 || places[target.block.index()] <= places[id.index()]
                 || !has_same_handler(block, &blocks[target.block.index()], lists)
             {
@@ -429,7 +429,7 @@ impl FinishScratch {
                 continue;
             }
             if parameter_count(block) != 0
-                && (block.handler.is_some()
+                && (block.covering.is_some()
                     || edges_down_to_target < 2
                     || hands_on_parameter(block, target, lists))
             {
@@ -437,7 +437,7 @@ impl FinishScratch {
             }
             last_passed_by[id.index()] = Some(last.unwrap_or(*id));
             is_any_passed_by = true;
-            is_any_handled |= block.handler.is_some();
+            is_any_handled |= block.covering.is_some();
         }
         incoming.clear();
         if !is_any_passed_by {
@@ -535,8 +535,7 @@ impl FinishScratch {
             };
             let next = &blocks[target.block.index()];
             if incoming[target.block.index()] != 1
-                || next.role != BlockRole::Ordinary
-                || next.subject.is_some()
+                || next.landing.is_some()
                 || !has_same_handler(block, next, lists)
                 || has_declared_parameter(next, lists.values, values)
             {
@@ -548,7 +547,7 @@ impl FinishScratch {
             size.value_count -= parameter_count(next) as u32;
             size.word_count -= BlockHead::WORDS
                 + parameter_count(next) * ParameterHead::WORDS
-                + next.handler.as_ref().map_or(0, target_length)
+                + next.handler_edge().map_or(0, target_length)
                 + TerminatorHead::WORDS
                 + terminator.fields.len()
                 + target_length(target);
@@ -608,15 +607,21 @@ impl Encoder<'_> {
             frequency = frequency.max(self.blocks[part.index()].frequency);
             joined = self.find_joined_block(part);
         }
-        let subject = block
-            .subject
+        let (role, subject) = match block.landing.map(|landing| landing.role) {
+            None => (BlockRole::Ordinary, None),
+            Some(HandlerRole::Catch) => (BlockRole::CatchHandler, None),
+            Some(HandlerRole::Cleanup) => (BlockRole::CleanupHandler, None),
+            Some(HandlerRole::IterationCleanup(it)) => (BlockRole::IterationCleanup, Some(it)),
+            Some(HandlerRole::DisposalCleanup(it)) => (BlockRole::DisposalCleanup, Some(it)),
+        };
+        let subject = subject
             .map(|pending| ValueId::from_word(number_of(self.numbers, self.value_count, pending)));
         let head = BlockHead {
             parameter_count: parameter_count(block) as u32,
             value_count,
-            role: block.role,
+            role,
             subject,
-            has_handler: block.handler.is_some(),
+            has_handler: block.covering.is_some(),
             frequency,
         };
         head.append_to(&mut PushedWords(&mut self.words));
@@ -627,7 +632,7 @@ impl Encoder<'_> {
                 ParameterHead { ty }.append_to(&mut PushedWords(&mut self.words));
             }
         }
-        if let Some(handler) = &block.handler {
+        if let Some(handler) = block.handler_edge() {
             self.encode_target(handler);
         }
         let mut part = block;

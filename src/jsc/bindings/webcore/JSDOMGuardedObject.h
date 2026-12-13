@@ -54,7 +54,6 @@ public:
 protected:
     DOMGuardedObject(JSDOMGlobalObject&, JSC::JSCell&);
 
-    void contextDestroyed();
     bool isEmpty() const { return !m_guarded; }
 
     JSC::Weak<JSC::JSCell> m_guarded;

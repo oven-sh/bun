@@ -3,7 +3,7 @@ use bun_builtin_sources::Archive;
 use bun_sema::hir::FileKind;
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::program::HostModuleId;
-use bun_sema::resolve::{CodeImportForm, CodeRead, LoaderRequest, ParseOptions};
+use bun_sema::resolve::{CodeImportForm, CodeRead, JsDocComments, LoaderRequest, ParseOptions};
 use bun_sema::session::Session;
 
 use super::*;
@@ -54,7 +54,7 @@ impl<'s> Fixture<'_, 's> {
             path,
             loader: BY_NAME,
             options: ParseOptions::default(),
-            reads_jsdoc: true,
+            jsdoc: JsDocComments::Read,
             settings: &settings,
             declared_module_type: DeclaredModuleType::Unknown,
         };

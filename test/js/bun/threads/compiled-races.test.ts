@@ -481,6 +481,44 @@ test.concurrent.each(["Map", "Set"])(
   120_000,
 );
 
+// A class is made once, and a thread that comes early waits for it. So the others aim at the end, going by how long the class before took.
+test("a built-in that another thread is making refuses changes", async () => {
+  const views = "Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float16 Float32 Float64 BigInt64 BigUint64";
+  const classes = [...views.split(" ").map(name => name + "Array"), "WeakSet", "Boolean", "Number"];
+  const text = `
+    const prototypes = [${classes.map(name => `() => ${name}.prototype`)}], gate = { arrived: 0, took: 0 };
+    function accepted(prototype) {
+      const { constructor } = prototype;
+      let count = 0;
+      try { count += Reflect.deleteProperty(constructor, "length"); } catch {}
+      try { count += Reflect.deleteProperty(prototype, "constructor"); } catch {}
+      return count;
+    }
+    const threads = [0, 1, 2, 3].map(id => new Thread(() => {
+      accepted(function () {}.prototype);
+      let count = accepted(Object.getPrototypeOf([]));
+      prototypes.forEach((get, round) => {
+        for (Atomics.add(gate, "arrived", 1); Atomics.load(gate, "arrived") < 4 * (round + 1); );
+        const start = Bun.nanoseconds(), delay = id && gate.took * (id + (start % 97) / 97) / 4;
+        while (Bun.nanoseconds() < start + delay);
+        const prototype = get();
+        if (!id) gate.took = Bun.nanoseconds() - start;
+        count += accepted(prototype);
+      });
+      return count;
+    }));
+    console.log(threads.map(thread => thread.join()).join());
+  `;
+  using dir = await dirForExecutable("threads-compiled-races", { "races.js": text });
+  const executable = join(String(dir), isWindows ? "races.exe" : "races");
+  const source = join(String(dir), "races.js");
+  expect(await run(bunExe(), "compile", source, "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  for (let i = 0; i < 12; i++) {
+    const result = await runWith({ BUN_JSC_sleepAroundThreadLocks: "16" }, executable);
+    expect(result).toEqual({ stdout: "0,0,0,0\n", stderr: "", exitCode: 0 });
+  }
+}, 120_000);
+
 test.concurrent(
   "the check of sharing lets pass what a locked built-in refuses",
   async () => {

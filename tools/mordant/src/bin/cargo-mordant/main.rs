@@ -394,7 +394,15 @@ fn main() -> ExitCode {
             name: "the workspace lints",
             lints: &world_lints,
             merges_crates: true,
-            records: world::judge(&facts, &units, &judged, &closed, world, disabled),
+            records: world::judge(
+                &meta.workspace_root,
+                &facts,
+                &units,
+                &judged,
+                &closed,
+                world,
+                disabled,
+            ),
         });
     }
     let (mut errors, mut over_baseline_lines) = (false, Vec::new());

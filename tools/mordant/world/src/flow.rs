@@ -17,19 +17,35 @@ pub struct Graph {
     pub order: Vec<Block>,
     /// Where each block is in `order`.
     pub rank: Vec<u32>,
+    idom: Vec<Block>,
 }
 
 impl Graph {
     pub fn new(body: &Body) -> Graph {
-        let successors: Vec<_> = body.blocks.iter().map(|it| it.term.successors()).collect();
+        Graph::of(
+            body.blocks.iter().map(|it| it.term.successors()).collect(),
+            0,
+        )
+    }
+
+    /// With the edges turned around, from one more block that follows every `return`. A block
+    /// then dominates the blocks that cannot return without it.
+    pub fn reversed(body: &Body) -> Graph {
+        let mut edges = Graph::new(body).predecessors;
+        let returns = (body.each_block()).filter(|it| matches!(it.1.term, Term::Return));
+        edges.push(returns.map(|it| it.0).collect());
+        Graph::of(edges, body.blocks.len() as Block)
+    }
+
+    fn of(successors: Vec<Vec<Block>>, start: Block) -> Graph {
         let len = successors.len();
         let mut predecessors = vec![Vec::new(); len];
         for (from, to) in (0..).zip(&successors) {
             to.iter()
                 .for_each(|&it| predecessors[it as usize].push(from));
         }
-        let (mut order, mut seen, mut stack) = (Vec::new(), vec![false; len], vec![(0, 0)]);
-        seen[0] = true;
+        let (mut order, mut seen, mut stack) = (Vec::new(), vec![false; len], vec![(start, 0)]);
+        seen[start as usize] = true;
         while let Some((block, next)) = stack.pop() {
             match successors[block as usize].get(next) {
                 None => order.push(block),
@@ -44,16 +60,69 @@ impl Graph {
         order.reverse();
         let mut rank = vec![u32::MAX; len];
         (0..).zip(&order).for_each(|(n, &it)| rank[it as usize] = n);
+        let mut idom = vec![Block::MAX; len];
+        idom[start as usize] = start;
+        let mut changed = true;
+        while std::mem::take(&mut changed) {
+            for &block in &order[1..] {
+                let known = predecessors[block as usize].iter().copied();
+                let common =
+                    (known.filter(|&it| idom[it as usize] != Block::MAX)).reduce(|mut a, mut b| {
+                        while a != b {
+                            if rank[a as usize] > rank[b as usize] {
+                                a = idom[a as usize];
+                            } else {
+                                b = idom[b as usize];
+                            }
+                        }
+                        a
+                    });
+                if let Some(common) = common {
+                    changed |= std::mem::replace(&mut idom[block as usize], common) != common;
+                }
+            }
+        }
         Graph {
             successors,
             predecessors,
             order,
             rank,
+            idom,
         }
+    }
+
+    /// Whether every path from the start to `b` goes through `a`.
+    pub fn dominates(&self, a: Block, mut b: Block) -> bool {
+        if self.idom[b as usize] == Block::MAX {
+            return false;
+        }
+        while self.rank[b as usize] > self.rank[a as usize] {
+            b = self.idom[b as usize];
+        }
+        a == b
+    }
+
+    pub fn immediate_dominator(&self, block: Block) -> Option<Block> {
+        Some(self.idom[block as usize]).filter(|&it| it != block && it != Block::MAX)
     }
 
     pub fn closes_loop(&self, from: Block, to: Block) -> bool {
         self.rank[to as usize] <= self.rank[from as usize]
+    }
+
+    /// The blocks that can run after one of `from` ends. The search enters a block that `stops`
+    /// accepts, and does not go on from it.
+    pub fn reachable_after(&self, from: &[Block], stops: impl Fn(Block) -> bool) -> Vec<bool> {
+        let mut seen = vec![false; self.successors.len()];
+        let mut queue = from.to_vec();
+        while let Some(block) = queue.pop() {
+            for &next in &self.successors[block as usize] {
+                if !std::mem::replace(&mut seen[next as usize], true) && !stops(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        seen
     }
 }
 

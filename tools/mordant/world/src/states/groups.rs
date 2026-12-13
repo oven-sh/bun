@@ -103,7 +103,20 @@ impl Groups {
                 members: Vec::new(),
                 pairs: BTreeMap::new(),
             });
-            group.add(world, &slots, &table);
+            // Each target can take the names from another implementation.
+            let is_by_position = matches!(node, Node::Params(it) if world.body(it).is_none());
+            let known = if is_by_position {
+                &group.members[..]
+            } else {
+                &[]
+            };
+            let slots: Vec<(String, Location)> = (slots.into_iter().enumerate())
+                .map(|(n, (name, span))| match known.get(n) {
+                    Some(it) => (it.name.clone(), it.at.clone()),
+                    None => (name, world.location(span)),
+                })
+                .collect();
+            group.add(world, slots, &table);
         }
     }
 }
@@ -178,18 +191,18 @@ fn shape(world: &World, domain: Domain) -> (Shape, Vec<&str>) {
 }
 
 impl Group {
-    fn add(&mut self, world: &World, slots: &[(String, Span)], table: &Table) {
+    fn add(&mut self, world: &World, slots: Vec<(String, Location)>, table: &Table) {
+        let len = slots.len() as u32;
         // For each slot, its member and the member's number for each class.
         let mut mapped: Vec<(usize, Vec<u32>)> = Vec::new();
-        for (slot, (name, span)) in (0..).zip(slots) {
+        for (slot, (name, at)) in (0..).zip(slots) {
             let (shape, names) = shape(world, table.slots[slot as usize].domain);
-            let at = world.location(*span);
-            let is_it = |it: &Member| it.name == *name && it.at == at && it.shape == shape;
+            let is_it = |it: &Member| it.name == name && it.at == at && it.shape == shape;
             let index = self.members.iter().position(is_it);
             let index = index.unwrap_or(self.members.len());
             if index == self.members.len() {
                 self.members.push(Member {
-                    name: name.clone(),
+                    name,
                     at,
                     shape,
                     classes: Vec::new(),
@@ -223,7 +236,6 @@ impl Group {
             let set = set & table.slots[slot as usize].domain.all();
             classes(set).fold(0, |all: Set, it| all | 1 << numbers[it as usize])
         };
-        let len = slots.len() as u32;
         for a in (0..len).filter(|&it| table.slots[it as usize].domain.is_flag()) {
             let (member, numbers) = &mapped[a as usize];
             for b in (0..len).filter(|&it| it != a) {

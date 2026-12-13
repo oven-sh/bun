@@ -896,12 +896,6 @@ describe("css parser", () => {
     [":is() { :not(&) { top: 0 } }", ":not(:is()){top:0}"],
   ]);
 
-  test.concurrent("one @media is not minified again without limit", async () => {
-    const rules = Array.from({ length: 70 }, (_, i) => `@media print{--a${i}:0} border-start-start-radius:${i}px;`);
-    const { css } = await minify(`a{${rules.join("")}}`);
-    expect([css!.match(/@media/g)!.length, css!.match(/--a\d/g)!.length]).toEqual([2, 70]);
-  });
-
   expectMinified("property typos", [
     ["a{marign-left:0}", "a{marign-left:0}", '"marign-left" is not a known CSS property. Did you mean "margin-left"?'],
     ["a{Z-IDEX:0}", "a{Z-IDEX:0}", '"Z-IDEX" is not a known CSS property. Did you mean "z-index"?'],

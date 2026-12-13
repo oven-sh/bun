@@ -437,9 +437,6 @@ impl<'bump, R> CssRuleList<'bump, R> {
         // The `:dir()` rules of later nested declarations go before the nested rules.
         let mut dir_rules: Vec<CssRule<R>> = Vec::new();
         let mut dir_slot = 0;
-        // A merge across a dropped rule minifies all of the last `@media` again.
-        const MAX_MEDIA_MERGES: u32 = 64;
-        let mut media_merges = 0;
         let mut rules: Vec<CssRule<R>> = Vec::new();
 
         let mut source = self.v.iter_mut().peekable();
@@ -469,9 +466,7 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         }
                         if let Some(CssRule::Media(last_rule)) = rules.last_mut()
                             && last_rule.query.eql(&med.query)
-                            && media_merges < MAX_MEDIA_MERGES
                         {
-                            media_merges += 1;
                             last_rule.rules.v.append(&mut med.rules.v);
                             let _ = last_rule.minify(context, parent_is_unused)?;
                             break 'arm;
@@ -479,7 +474,6 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         if med.minify(context, parent_is_unused)? {
                             break 'arm;
                         }
-                        media_merges = 0;
                     }
                     CssRule::Supports(supp) => {
                         supp.minify(context, parent_is_unused)?;

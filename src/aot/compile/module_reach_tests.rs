@@ -869,6 +869,24 @@ fn files_that_hand_a_value_of_a_json_file_on_run_for_whoever_reads_it() {
     }
 }
 
+#[test]
+fn wrapped_module_of_a_file_that_is_imported_stays() {
+    let bundle = "var wrap = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);
+var require_x = wrap((exports) => { exports.x = 1; });
+export const x = require_x().x;
+";
+    let files = [
+        (
+            "main.mjs",
+            "import { x } from './bundle.mjs'; console.log(x);",
+        ),
+        ("bundle.mjs", bundle),
+    ];
+    for line in describe(&files) {
+        assert!(!line.contains("require_x = wrap"), "{line}");
+    }
+}
+
 fn describe_unused_classes(files: &[(&str, &str)]) -> Vec<String> {
     with_loaded_build(files, &default_settings(), |build, loaded| {
         let Ok(bound) = build.bind_modules(loaded) else {

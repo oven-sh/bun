@@ -815,7 +815,10 @@ impl<'a, 's> FileScan<'a, 's> {
                 continue;
             }
             if self.input.graph.erased(self.file, statement) {
-                self.add_part_of_object(statement);
+                let wrapped = self.input.graph.wrapped();
+                if !wrapped.holds_modules(self.file, statement) {
+                    self.add_part_of_object(statement);
+                }
                 continue;
             }
             match hir[statement].kind {

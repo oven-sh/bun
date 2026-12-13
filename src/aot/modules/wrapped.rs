@@ -117,6 +117,7 @@ struct ExportStores {
 #[derive(Default)]
 struct FileModules {
     modules: Box<[InnerModule]>,
+    statements: Box<[StmtId]>,
     by_callback: Box<[(FnId, u32)]>,
     calls: Box<[(ExprId, u32)]>,
     requests: Box<[(ExprId, u32)]>,
@@ -1093,8 +1094,11 @@ impl Finder<'_, '_> {
         requests.sort_by_number(|entry: &(ExprId, u32)| entry.0);
         let mut nested = once_callbacks.to_vec();
         nested.retain(|it| find_by_key(&by_callback, it.callback, |entry| entry.0).is_none());
+        let mut statements: Vec<StmtId> = modules.iter().map(|it| it.statement).collect();
+        statements.shared_sort_unstable();
         FileModules {
             modules,
+            statements: statements.into_boxed_slice(),
             stored_exports: self.collect_stored_exports(&nested),
             nested_bodies: list_nested_bodies(&nested),
             once_callbacks: nested.iter().map(|it| it.callback).collect(),
@@ -1248,6 +1252,12 @@ impl WrappedModules {
             Some(found) => &found.modules,
             None => &[],
         }
+    }
+
+    /// Whether the statement declares variables that hold modules.
+    pub fn holds_modules(&self, file: FileId, statement: StmtId) -> bool {
+        let found = self.files.get(file.idx());
+        found.is_some_and(|found| found.statements.binary_search(&statement).is_ok())
     }
 
     pub fn of_callback(&self, file: FileId, callback: FnId) -> Option<&InnerModule> {

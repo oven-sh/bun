@@ -193,6 +193,31 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     [1, true],
   ],
   [
+    "a thread does not begin a possible cycle with a file that is first neither by level nor by depth",
+    {
+      "main.mjs": `new Thread(() => require("./root.mjs")).join(); export default Object.keys(runs);`,
+      "root.mjs": `import "./upper.mjs"; import { sep } from "node:path"; import "./near.cjs"; import "./back.cjs"; export { sep };`,
+      "upper.mjs": `import "./lower.mjs"; import "./between.cjs";`,
+      "lower.mjs": `import "./deep.cjs";`,
+      "deep.cjs": `ran("deep");`,
+      "between.cjs": `ran("between");`,
+      "near.cjs": `ran("near");`,
+      "back.cjs": `if (runs.never) require("./root.mjs");`,
+    },
+    ["deep", "between", "near"],
+  ],
+  [
+    "a thread comes to a file of a possible cycle depth first",
+    {
+      "main.mjs": `new Thread(() => require("./root.mjs")).join(); export default Object.keys(runs);`,
+      "root.mjs": `import "./middle.mjs"; import "./back.cjs";`,
+      "middle.mjs": `import "./deep.cjs";`,
+      "deep.cjs": `ran("deep");`,
+      "back.cjs": `ran("back"); if (runs.never) require("./root.mjs");`,
+    },
+    ["deep", "back"],
+  ],
+  [
     "a module in a possible cycle joins a thread that imports it",
     {
       "main.mjs": `export default await (await import("./root.mjs")).seen;`,

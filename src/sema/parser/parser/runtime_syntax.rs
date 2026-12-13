@@ -123,7 +123,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }) = self.f.stmts.get(statement.idx())
         else {
             return (is_of_file || self.options.compiles)
-                && !self.f.is_js
+                && !self.f.is_js()
                 && self.f.is_erased_statement(statement);
         };
         let is_transpiled = self.options.compiles && find_transpiled_mark(self.lx.src).is_none();
@@ -188,7 +188,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     pub(super) fn is_module_declaration(&self, statement: StmtId) -> bool {
         let is_import = |it: &Stmt| matches!(it.kind, StmtKind::Import(_));
         self.f.is_export_declaration(statement)
-            || self.f.is_js && self.f.stmts.get(statement.idx()).is_some_and(is_import)
+            || self.f.is_js() && self.f.stmts.get(statement.idx()).is_some_and(is_import)
     }
 
     pub(super) fn set_file_strictness(&mut self, has_module_declaration: bool) {

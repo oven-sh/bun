@@ -3060,7 +3060,7 @@ fn scan_own_text(
             _ => {}
         }
     }
-    if !hir.is_js {
+    if !hir.is_js() {
         for statement in (hir.ids(hir.body)).chain(bound.export_assignments_in_namespaces(hir)) {
             let statement: StmtId = statement;
             if let StmtKind::ExportAssign(value) = hir[statement].kind {

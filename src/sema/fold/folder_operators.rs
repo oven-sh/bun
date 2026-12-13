@@ -475,7 +475,7 @@ impl<'s> Folder<'_, 's> {
         }
         self.copy_condition(e, operand);
         let folded = self.folded(operand);
-        let is_type_test = !self.hir.is_js && matches!(self.hir[e].kind, ExprKind::As { .. });
+        let is_type_test = !self.hir.is_js() && matches!(self.hir[e].kind, ExprKind::As { .. });
         if is_type_test {
             return Folded::new(folded.value, folded.effects.min(Effects::TypeTest));
         }

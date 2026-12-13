@@ -392,13 +392,13 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         name_type: TypeId,
         is_private: bool,
-        is_static: bool,
+        side: ClassSide,
     ) -> TypeId {
         let boolean = |b: bool| if b { TypeId::TRUE } else { TypeId::FALSE };
         let members = [
             (&b"name"[..], name_type),
             (b"private", boolean(is_private)),
-            (b"static", boolean(is_static)),
+            (b"static", boolean(side == ClassSide::Static)),
         ]
         .into_iter()
         .map(|(name, ty)| Prop {
@@ -425,7 +425,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let hir = self.hir(file);
         let member = hir[node];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = ClassSide::of(member.flags);
         let (key, name_kind) = hir.key_of(hir.node(node));
         let is_private = matches!(key, PropKey::Private(_));
         let name_type = match key {
@@ -447,7 +447,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let context_type = self.try_create_type_reference(context, &[this_type, value_type]);
         let override_type =
-            self.get_class_member_decorator_context_override_type(name_type, is_private, is_static);
+            self.get_class_member_decorator_context_override_type(name_type, is_private, side);
         self.intersection(&[context_type, override_type])
     }
 

@@ -3,7 +3,7 @@ use crate::atom::Interner;
 use crate::bind::{BindOptions, RuntimeBindOptions};
 use crate::file_analysis::{FileInputs, analyze_file};
 use crate::fold::{FoldInputs, FoldOptions};
-use crate::hir::File;
+use crate::hir::{File, FileKind};
 use crate::import_sites::JsxMode;
 use crate::module_format::DeclaredModuleType;
 use crate::program::HostLoader;
@@ -56,7 +56,9 @@ impl Host for Bare {
         options: ParseOptions,
     ) -> File<'s> {
         let mut file = File::empty_in(arena);
-        file.is_js = is_javascript(path);
+        if is_javascript(path) {
+            file.kind = FileKind::Code(ScriptKind::Js);
+        }
         file.source_len = text.len() as u32;
         file.legacy_decorators = options.experimental_decorators;
         file.finish_nodes();
@@ -159,7 +161,7 @@ fn default_host_parses_code_with_parse() {
         declared_module_type: DeclaredModuleType::Unknown,
     };
     let parsed = Bare.parse_code(session.arena(), &request, MAIN_TEXT, &atoms);
-    assert!(parsed.hir.is_js);
+    assert!(parsed.hir.is_js());
     assert!(parsed.hir.legacy_decorators);
     assert_eq!(parsed.hir.source_len as usize, MAIN_TEXT.len());
     assert!(parsed.host_values.is_empty());

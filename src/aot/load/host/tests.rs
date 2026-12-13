@@ -803,8 +803,8 @@ fn plugin_loader_decides_language() {
         let host = fixture.host;
         assert_eq!(host.script_kind(TEMPLATE), None);
         let template = fixture.parse(TEMPLATE, BY_NAME);
-        assert_eq!(template.hir.kind, FileKind::Ts);
-        assert!(!template.hir.is_js && !template.hir.has_errors);
+        assert_eq!(template.hir.kind, FileKind::Code(ScriptKind::Ts));
+        assert!(!template.hir.is_js() && !template.hir.has_errors);
         let source = payload_of(&template);
         let expected = (SourceKind::Program, Loader::Ts);
         assert_eq!((source.kind, source.loader), expected);
@@ -841,7 +841,7 @@ fn typed_file_keeps_its_text_beside_javascript_from_a_plugin() {
         let host = fixture.host;
         assert_eq!(host.loader_of_code_in_place_of_typed_file(ERASED), None);
         let code = fixture.parse(ERASED, BY_NAME);
-        assert!(code.hir.is_js && !code.hir.has_errors);
+        assert!(code.hir.is_js() && !code.hir.has_errors);
         let source = payload_of(&code);
         assert_eq!(source.loader, Loader::Js);
         let javascript = to_host_loader(Loader::Js, ERASED);
@@ -915,7 +915,7 @@ fn plugin_module_name_is_in_the_payload() {
     with_host(&[], |fixture| {
         let module = fixture.resolve_to_path(b"virtual:config");
         let parsed = fixture.parse(&module, BY_NAME);
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         let source = payload_of(&parsed);
         let expected = PluginModuleName {
             namespace: Box::from(&b"v"[..]),
@@ -942,7 +942,7 @@ fn plugin_module_data_is_parsed_under_its_plugin_path() {
 fn unknown_host_loader_is_an_internal_error() {
     with_host(&[("a.ts", "export const n: number = 1;")], |fixture| {
         let parsed = fixture.parse(b"/project/a.ts", HostLoader(200));
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         assert!(!parsed.hir.has_errors);
         assert_eq!(payload_of(&parsed).loader, Loader::Ts);
         let messages = fixture.take_messages();
@@ -1101,7 +1101,7 @@ fn deferred_read_gets_text_and_loader_of_plugin() {
         assert!(host.is_plugin_source(DEFERRED_TEMPLATE));
         assert_eq!(host.script_kind(DEFERRED_TEMPLATE), Some(ScriptKind::Ts));
         let parsed = fixture.parse(DEFERRED_TEMPLATE, BY_NAME);
-        assert_eq!(parsed.hir.kind, FileKind::Ts);
+        assert_eq!(parsed.hir.kind, FileKind::Code(ScriptKind::Ts));
         assert!(!parsed.hir.has_errors);
         assert!(host.take_unreadable().is_empty());
         assert_eq!(fixture.take_calls(), ["load /project/deferred.tmpl"]);

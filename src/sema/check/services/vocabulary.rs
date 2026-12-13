@@ -649,8 +649,7 @@ pub struct FileInfo<'a> {
     pub is_default_library: bool,
     /// `program.isSourceFileFromExternalLibrary`
     pub is_from_external_library: bool,
-    pub is_declaration_file: bool,
-    pub is_javascript: bool,
+    pub kind: hir::FileKind,
     /// `program.sourceFileToPackageName`: the name of the `node_modules` package the file belongs
     /// to.
     pub package_name: Option<&'a [u8]>,

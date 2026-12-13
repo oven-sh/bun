@@ -279,8 +279,7 @@ lists! {
         written: TypeNodeId::NONE,
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
-        optional: false,
-        dots: TupleDots::None,
+        form: TupleElemForm::Required,
         start: 0,
         end: 0,
     };
@@ -408,7 +407,7 @@ fields! {
     VarDecl { pat, ty, init; kind, flags, loc }
     ImportSpec { import; start, imported, local, pos, type_only, imported_pos, end }
     ExportSpec { export; start, local, exported, pos, type_only, local_pos, end }
-    TupleElem { ty, written; member_type, name, optional, dots, start, end }
+    TupleElem { ty, written; member_type, name, form, start, end }
     Modifier { kind; pos }
     Name { ; text, packed_pos }
     SpecifierUse { ; spec, pos, kind, mode }
@@ -760,7 +759,6 @@ impl Stretch {
             rare_syntax: _,
             // Of the whole file.
             kind: _,
-            is_js: _,
             is_flow: _,
             check_directive: _,
             is_forced_module: _,

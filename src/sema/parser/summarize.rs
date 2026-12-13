@@ -223,8 +223,10 @@ fn parse_file(
         if let Some(at) = html_comment_pos {
             let error = Diagnostic::new(DiagnosticKind::Parse, (at, at + 4), 1109, &[]);
             *file = FileBuilder {
-                kind: FileKind::Tsx,
-                is_js: file.is_js,
+                kind: FileKind::Code(match file.is_js() {
+                    true => ScriptKind::Jsx,
+                    false => ScriptKind::Tsx,
+                }),
                 is_flow: file.is_flow,
                 has_errors: true,
                 has_parse_diagnostics: true,
@@ -478,8 +480,10 @@ fn parse_file_as(
             };
             let mut file = scratch.recycled.take().unwrap_or_default();
             *file = FileBuilder {
-                kind: FileKind::Tsx,
-                is_js,
+                kind: FileKind::Code(match script_kind {
+                    Some(ScriptKind::Js | ScriptKind::Jsx) => ScriptKind::Jsx,
+                    Some(ScriptKind::Ts | ScriptKind::Tsx) | None => ScriptKind::Tsx,
+                }),
                 is_flow,
                 has_errors: true,
                 has_parse_diagnostics: !is_too_deep,

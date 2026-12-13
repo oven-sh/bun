@@ -215,7 +215,7 @@ impl HeritageEdges {
 }
 
 fn describes_values_outside_table(files: &Files<'_>, file: FileId) -> bool {
-    files.hir(file).kind == FileKind::Declaration && !files.module(file).is_lib
+    files.hir(file).kind == FileKind::Declaration && !files.module(file).is_lib()
 }
 
 fn degrade_types_with_unknown_subtypes(files: &Files<'_>, classes: &mut TypeClasses) {

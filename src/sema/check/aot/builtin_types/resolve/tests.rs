@@ -383,7 +383,7 @@ fn unknown_subtype_in_default_library_keeps_type_exact() {
     assert!(
         files
             .module(file_at(&files, "/library/lib.dom.d.ts"))
-            .is_lib
+            .is_lib()
     );
     let classes = resolve_type_classes(&files, &TYPE_PATHS);
     let map = interface_symbol(&files, LIBRARY_PATH, "Map");

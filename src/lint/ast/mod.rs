@@ -273,7 +273,6 @@ pub struct File<'a> {
     body: hir::IdList<hir::StmtId>,
     path: &'a [u8],
     kind: FileKind,
-    is_js: bool,
     is_flow: bool,
     /// True if there may be casts synthesized from JSDoc comments.
     hides_casts: bool,
@@ -301,7 +300,7 @@ impl<'a> File<'a> {
             }
             _ => language,
         };
-        let hides_casts = hir.is_js && !hir.jsdoc_comments.is_empty();
+        let hides_casts = hir.is_js() && !hir.jsdoc_comments.is_empty();
         // Every lookup in the list is a binary search by the keyword's position.
         debug_assert!(hir.import_attributes.is_sorted_by_key(|it| it.0));
         File {
@@ -309,7 +308,6 @@ impl<'a> File<'a> {
             configured_language,
             body: hir.body,
             kind: hir.kind,
-            is_js: hir.is_js,
             is_flow: hir.is_flow,
             hides_casts,
             plain_exprs: match hides_casts {
@@ -406,7 +404,7 @@ impl<'a> File<'a> {
     /// `.js`, `.jsx`, `.mjs`, `.cjs`
     #[inline]
     pub fn is_javascript(&self) -> bool {
-        self.is_js
+        self.kind.is_js()
     }
 
     /// True if `hir::File::rare_syntax` has `bit`, a `hir::rare` flag. With several flags, true if any is set.

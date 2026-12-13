@@ -6,6 +6,7 @@ use crate::hir::{
     FileKind, Flags, ListAt, NameKind, PatKind, Prop, PropKey, PropKind, ResolutionMode, Span,
     StmtId, StmtKind, Strictness, TextRange, TypeNodeId, UnOp, VarDecl, VarKind,
 };
+use crate::resolve::ScriptKind;
 use crate::session::Arena;
 use crate::util::FxHashSet;
 use bun_core::fmt::{ItoaBuf, itoa};
@@ -27,8 +28,7 @@ pub(super) fn build<'s>(
 
 fn javascript_module_file() -> FileBuilder {
     FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         has_module_syntax: true,
         strictness: Strictness::BySyntax,
         ..Default::default()

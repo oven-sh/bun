@@ -139,7 +139,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             return false;
         };
         let declaration = &hir[declaration];
-        !hir.is_js && declaration.kind == VarKind::Const && declaration.ty.is_some()
+        !hir.is_js() && declaration.kind == VarKind::Const && declaration.ty.is_some()
     }
 
     pub fn member_of_symbol_constructor(&mut self, name: Atom) -> Option<Atom> {

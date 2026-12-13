@@ -307,7 +307,7 @@ fn write_use_of_either_runner(
 fn write_question_of_realm(file: &mut FileBuilder, atoms: &Interner<'_>) -> ExprId {
     let add = |file: &mut FileBuilder, kind: ExprKind| file.expr(kind, POSITION, POSITION);
     let mut bun = add(file, ExprKind::Ident(atoms.intern(LOCAL_NAME_OF_BUN)));
-    if !file.is_js {
+    if !file.is_js() {
         let ty = file.ty(TypeNodeKind::Keyword(Keyword::Any), POSITION, POSITION);
         bun = add(file, ExprKind::As { expr: bun, ty });
     }
@@ -324,7 +324,7 @@ fn write_call_of_jest(
 ) -> ExprId {
     let add = |file: &mut FileBuilder, kind: ExprKind| file.expr(kind, POSITION, POSITION);
     let mut bun = add(file, ExprKind::Ident(atoms.intern(LOCAL_NAME_OF_BUN)));
-    if !file.is_js {
+    if !file.is_js() {
         let ty = file.ty(TypeNodeKind::Keyword(Keyword::Any), POSITION, POSITION);
         bun = add(file, ExprKind::As { expr: bun, ty });
     }
@@ -383,7 +383,7 @@ fn write_answer(file: &mut FileBuilder, variable: Atom, init: ExprId) -> StmtId 
 }
 
 fn write_use(file: &mut FileBuilder, expression: ExprId, written: Atom, local: Atom) {
-    if file.is_js {
+    if file.is_js() {
         file[expression].kind = ExprKind::Ident(local);
         return;
     }

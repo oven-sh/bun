@@ -22,7 +22,7 @@ impl Checker<'_, '_> {
         let hir = self.hir(file);
         match hir.kind {
             FileKind::Declaration | FileKind::Json => return,
-            FileKind::Ts | FileKind::Tsx => {}
+            FileKind::Code(_) => {}
         }
         self.check_redeclaration_early_errors(file);
         self.check_import_redeclaration_early_errors(file);

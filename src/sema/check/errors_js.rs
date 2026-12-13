@@ -43,7 +43,9 @@ impl Checker<'_, '_> {
     /// `IsPlainJSFile`: JavaScript for which checking is neither enabled nor disabled.
     pub(super) fn is_plain_js(&self, file: FileId) -> bool {
         let facts = self.files().module(file).facts;
-        facts.is_js && facts.check_directive.is_none() && self.files().options.check_js.is_none()
+        facts.kind.is_js()
+            && facts.check_directive.is_none()
+            && self.files().options.check_js.is_none()
     }
 
     /// True if anything other than syntax errors is reported.
@@ -88,7 +90,7 @@ impl Checker<'_, '_> {
     /// check.
     pub(super) fn get_additional_js_syntactic_diagnostics(&mut self, file: FileId) {
         let hir = self.hir(file);
-        if !hir.is_js || hir.legacy_decorators || self.is_check_js(file) {
+        if !hir.is_js() || hir.legacy_decorators || self.is_check_js(file) {
             return;
         }
         let bound = self.bound(file);

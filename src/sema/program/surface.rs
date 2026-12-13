@@ -202,7 +202,7 @@ impl Surface {
         specifiers.dedup();
 
         let has_parts = (hir.has_module_syntax || hir.kind != FileKind::Declaration)
-            && !(hir.is_js || is_json || hir.text.is_empty())
+            && !(hir.is_js() || is_json || hir.text.is_empty())
             && !(hir.has_errors || hir.has_parse_diagnostics || bound.ran_out_of_stack)
             && !bound.has_signature_that_names_a_local
             && bound.umd_globals.is_empty()
@@ -257,7 +257,7 @@ impl Files<'_> {
         let path = |file: FileId| self.module(file).file_name();
         let mut format = hash_of(&(
             !self.skips_type_checking(file) && crate::check::only_checked_file(self).is_some(),
-            (module.is_lib, module.is_esm, module.specifies_esm),
+            (module.is_lib(), module.is_esm, module.specifies_esm),
             (module.implied_format as u8, module.default_mode as u8),
             module.redirect_for_resolution.map(|it| &it.config_path),
         ));

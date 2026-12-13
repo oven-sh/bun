@@ -350,7 +350,7 @@ impl Checker<'_, '_> {
             }
             // `checkVariableLikeDeclaration` only validates the alias that `const x = require("m")` declares. It
             // doesn't check the initializer, so it doesn't resolve the callee.
-            if hir.is_js
+            if hir.is_js()
                 && let Parent::Expr(call) = bound.parent_of_expr(ExprId(i as u32))
                 && call.is_some()
                 && let Parent::VarInit(d) = bound.parent_of_expr(call)
@@ -508,7 +508,7 @@ impl Checker<'_, '_> {
     /// initializer.
     fn note_untyped_signature_parameters(&self, file: FileId, u: &mut Unused) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if hir.is_js && !self.is_check_js(file) {
+        if hir.is_js() && !self.is_check_js(file) {
             return;
         }
         for (i, param) in hir.params.iter().enumerate() {
@@ -1129,7 +1129,7 @@ fn jsdoc_comment_ranges(hir: &File, host: &JSDocHost) -> Vec<(usize, usize)> {
     let trailing = super::spans::get_trailing_comment_ranges(text, pos);
     let leading = super::spans::get_leading_comment_ranges(text, pos);
     // `jsdocScannerInfo`: every comment before the host's first token sets that token's flags.
-    if !hir.is_js
+    if !hir.is_js()
         && !(trailing.iter().chain(&leading))
             .any(|comment| is_jsdoc(comment) && has_see_or_link_tag(&text[comment.0..comment.1]))
     {
@@ -1458,7 +1458,7 @@ impl Unused<'_, '_> {
     /// which the names in the comment of the tag at `tag` are resolved.
     fn scopes_of_reparsed_tag(&self, tag: u32) -> Vec<ScopeId> {
         let hir = self.hir;
-        if !hir.is_js {
+        if !hir.is_js() {
             return Vec::new();
         }
         let is_made_from_it =

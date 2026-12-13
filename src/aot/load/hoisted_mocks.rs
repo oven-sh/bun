@@ -436,7 +436,7 @@ pub(crate) fn plan<'s>(
         .filter(|&it| planner.is_named_implicitly(it))
         .collect();
     let exported_namespaces = planner.find_exported_namespaces(&body, &lowered);
-    if !hir.is_js {
+    if !hir.is_js() {
         let is_removed = |import: ImportId| {
             let node = hir[import];
             let has_names = node.default != Atom::NONE
@@ -564,7 +564,7 @@ fn keep_for_types_alone(
     file[import].type_only = true;
     let node = file[import];
     let stands_beside_others = node.has_named_imports || node.namespace != Atom::NONE;
-    if file.is_js || (node.default == Atom::NONE && !stands_beside_others) {
+    if file.is_js() || (node.default == Atom::NONE && !stands_beside_others) {
         return Vec::new();
     }
     for name in node.named.iter() {

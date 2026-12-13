@@ -99,7 +99,7 @@ impl<'p, 's> Checker<'p, 's> {
     pub fn file_text(&self, file: FileId) -> Option<&'p [u8]> {
         let module = self.files().module(file);
         let is_own = module.facts.kind == FileKind::Declaration
-            && !module.is_lib
+            && !module.is_lib()
             && self.source_path(file) == module.file_name();
         is_own.then(|| &self.hir(file).text[..])
     }
@@ -308,7 +308,7 @@ impl<'p, 's> Checker<'p, 's> {
             _ => {
                 let module = files.module(target);
                 let beside = output_declaration_file_name(module.file_name(), None);
-                let beside = beside.filter(|it| module.facts.is_js && self.is_module_at(it));
+                let beside = beside.filter(|it| module.facts.kind.is_js() && self.is_module_at(it));
                 DeclaredImport::File(beside.and_then(|it| self.file_at(&it)).unwrap_or(target))
             }
         };
@@ -585,7 +585,7 @@ impl<'p, 's> Checker<'p, 's> {
             };
             let declaring: Vec<FileId> = files.decls_of(global).iter().map(|it| it.0).collect();
             let is_elsewhere = |it: &FileId| {
-                files.module(*it).is_lib || self.is_installed(*it) && !from.contains(it)
+                files.module(*it).is_lib() || self.is_installed(*it) && !from.contains(it)
             };
             if declared.iter().any(is_hidden_by) || declaring.iter().any(is_elsewhere) {
                 continue;
@@ -598,8 +598,9 @@ impl<'p, 's> Checker<'p, 's> {
                 named.push(NamedGlobal::Import(*first, files.atoms.bytes(name)));
             } else {
                 let others = declaring.into_iter().filter(|&it| Some(it) != own);
-                named
-                    .extend((others.filter(|&it| !self.hir(it).is_js)).map(NamedGlobal::Reference));
+                named.extend(
+                    (others.filter(|&it| !self.hir(it).is_js())).map(NamedGlobal::Reference),
+                );
             }
         }
         named
@@ -640,7 +641,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// The statement at the top level of `file` that has `decl`, if a declaration file can have it as it is.
     fn ambient_statement_of(&self, file: FileId, decl: Decl) -> Option<StmtId> {
         let hir = self.hir(file);
-        if hir.is_js {
+        if hir.is_js() {
             return None;
         }
         let start = self.files().start_of_declaration(file, decl);

@@ -82,7 +82,7 @@ impl Files<'_> {
             .map(|visits| visits.first().copied())
             .collect();
         let libs = (self.order.iter())
-            .filter(|file| self.modules[file.idx()].is_lib)
+            .filter(|file| self.modules[file.idx()].is_lib())
             .count();
         let mut source_files = self.order.iter();
         let mut files_explained = 0;

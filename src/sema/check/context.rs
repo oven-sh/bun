@@ -2957,13 +2957,13 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<TypeId> {
         // `tryGetTypeAtPosition` requests the type of one parameter. A type in JavaScript that nothing requests isn't
         // checked either.
-        if self.hir(file).is_js
+        if self.hir(file).is_js()
             && let SigData::Decl {
                 file: of,
                 func: context,
                 ..
             } = *self.types().sig(sig)
-            && self.hir(of).is_js
+            && self.hir(of).is_js()
             && let Some(p) = self.hir(of)[context].params.iter().nth(index)
             && !self.hir(of)[p].flags.contains(Flags::REST)
             && !self.hir(file)[func]

@@ -1355,7 +1355,7 @@ impl<'p> Printer<'_, 'p, '_> {
                     };
                     let dots: &[u8] = if elem.has_dots() { b"..." } else { b"" };
                     parts.push(if elem.name.is_some() {
-                        let question: &[u8] = if elem.optional { b"?" } else { b"" };
+                        let question: &[u8] = if elem.is_optional() { b"?" } else { b"" };
                         // `emitRestType`, `emitOptionalType`
                         let ty = match elem.member_type {
                             TupleMemberType::Plain => ty.text,
@@ -1363,7 +1363,7 @@ impl<'p> Printer<'_, 'p, '_> {
                             TupleMemberType::Optional => cat!(emit_postfix_type_operand(ty), b"?"),
                         };
                         cat!(dots, self.text(elem.name), question, b": ", ty)
-                    } else if elem.optional {
+                    } else if elem.is_optional() {
                         cat!(emit_postfix_type_operand(ty), b"?")
                     } else {
                         cat!(dots, ty.text)
@@ -1760,7 +1760,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let is_annotated = annotation.is_some()
             && !matches!(hir.data(node), NodeData::Param(p)
                 if self.c.requires_adding_implicit_undefined(file, p, self.enclosing_declaration));
-        if is_annotated && !hir.is_js {
+        if is_annotated && !hir.is_js() {
             return self.visit_existing_type_node(file, annotation, 0);
         }
         self.visitor = NodeVisitor::NodeBuilder;
@@ -2079,8 +2079,9 @@ impl<'p> Printer<'_, 'p, '_> {
             .resolve_entity(file, scope, &names, SymFlags::TYPE)
             .is_some_and(|symbol| files.flags(symbol).contains(SymFlags::TYPE_PARAMETER));
         // `transformTypeReference` doesn't resolve the type.
-        let declared = (self.visitor == NodeVisitor::NodeBuilder || is_type_parameter || hir.is_js)
-            .then(|| self.c.type_from_node(file, node));
+        let declared =
+            (self.visitor == NodeVisitor::NodeBuilder || is_type_parameter || hir.is_js())
+                .then(|| self.c.type_from_node(file, node));
         // A class's type parameter isn't in scope in a static member. It's an unresolved name there.
         if is_type_parameter
             && let Some(variable) = declared.map(|it| self.c.actual_type_variable(it))

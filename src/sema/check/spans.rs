@@ -12,6 +12,7 @@ use crate::hir::{
     TypeNodeId, TypeParamId, VarDeclId, is_parenthesized,
 };
 use crate::program::FileId;
+use crate::resolve::ScriptKind;
 use bun_core::lexer;
 use bun_core::strings::wtf8_byte_sequence_length;
 use std::borrow::Cow;
@@ -1055,9 +1056,11 @@ impl<'a, 's> Spans<'a, 's> {
     }
 
     fn language_variant(self) -> LanguageVariant {
-        match matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js {
-            true => LanguageVariant::Jsx,
-            false => LanguageVariant::Standard,
+        match self.hir.kind {
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx | ScriptKind::Tsx) | FileKind::Json => {
+                LanguageVariant::Jsx
+            }
+            FileKind::Code(ScriptKind::Ts) | FileKind::Declaration => LanguageVariant::Standard,
         }
     }
 
@@ -1097,7 +1100,7 @@ impl<'a, 's> Spans<'a, 's> {
             end if end != 0 && (end >= start || self.hir.kind == FileKind::Json) => end,
             // `jsErrorAtRange`: so does a missing node, which starts after the trivia it precedes.
             end if end != 0
-                && self.hir.is_js
+                && self.hir.is_js()
                 && self.skip_trivia(end as usize) == start as usize =>
             {
                 end

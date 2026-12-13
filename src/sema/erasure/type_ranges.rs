@@ -230,7 +230,7 @@ pub fn keep_only_comments_beside_types_and<'s>(
     is_read_later: impl Fn(&[u8]) -> bool,
 ) {
     let mut passed = Vec::new();
-    if !file.is_js && !file.comments.is_empty() {
+    if !file.is_js() && !file.comments.is_empty() {
         let mut finder = Finder::new(file);
         finder.run();
         passed = finder.comments_passed.into_inner();
@@ -259,7 +259,7 @@ pub fn find_type_ranges_beside_what_is_laid(
     lay: impl FnOnce(&[(u32, u32)], &mut Vec<ReplacedText>),
 ) -> TypeRanges {
     let mut finder = Finder::new(file);
-    if !file.is_js {
+    if !file.is_js() {
         finder.run();
     }
     finder.found.sort_numbers();

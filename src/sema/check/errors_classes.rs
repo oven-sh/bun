@@ -344,7 +344,7 @@ impl<'p> Checker<'p, '_> {
         base: ClassBase,
         member: Overrider,
     ) {
-        let is_js = self.hir(file).is_js;
+        let is_js = self.hir(file).is_js();
         let code = |code: u32| if is_js { js_override_code(code) } else { code };
         let has_override = member.flags.contains(Flags::OVERRIDE);
         let no_implicit_override = self.module_options(file).no_implicit_override;

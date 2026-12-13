@@ -103,7 +103,7 @@ impl Checker<'_, '_> {
             }
             StmtKind::Import(_) if hir.is_in_jsdoc(hir[s].start) => {}
             StmtKind::Import(import) => {
-                let code = if hir.is_js { 1473 } else { 1232 };
+                let code = if hir.is_js() { 1473 } else { 1232 };
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1147);
                 self.check_import_attribute_values(hir, file, s);
@@ -119,7 +119,7 @@ impl Checker<'_, '_> {
                 }
             }
             StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } => {
-                let code = if hir.is_js { 1474 } else { 1233 };
+                let code = if hir.is_js() { 1474 } else { 1233 };
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1194);
                 self.check_import_attribute_values(hir, file, s);

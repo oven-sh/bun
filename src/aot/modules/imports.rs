@@ -1389,7 +1389,7 @@ impl<'a, 's> FileBinder<'a, 's> {
     }
 
     fn drops_absent_exports(&self) -> bool {
-        self.context.typescript_drops_absent_exports && !self.hir.is_js
+        self.context.typescript_drops_absent_exports && !self.hir.is_js()
     }
 
     pub(super) fn add_required_name(&mut self, required_name: RequiredName) {

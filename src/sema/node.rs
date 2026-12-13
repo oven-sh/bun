@@ -506,7 +506,7 @@ impl ToNode for TupleElemId {
     /// An element without a name, `?` or `...` is represented by its type.
     fn to_node(self, file: &File) -> Node {
         match file.tuple_elems.get(self.idx()) {
-            Some(element) if element.name.is_none() && !element.optional && !element.is_rest() => {
+            Some(element) if element.name.is_none() && element.form == TupleElemForm::Required => {
                 element.ty.row(file)
             }
             Some(_) => self.row(file),
@@ -3977,7 +3977,7 @@ impl File<'_> {
     /// See `Checker::unchecked_jsdoc_types`.
     pub(crate) fn unchecked_jsdoc_types(&self) -> &RangeSet<Box<[TextRange]>> {
         self.lazy.cells.unchecked_jsdoc_ranges.get_or_init(|| {
-            if !self.is_js {
+            if !self.is_js() {
                 return RangeSet::new(std::iter::empty()).into_boxed();
             }
             let assigned = self.jsdoc_types.iter().filter_map(|&(owner, ty)| {

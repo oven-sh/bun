@@ -226,7 +226,7 @@ fn libraries_load_without_root_files() {
     };
     with_build(&build, |files| {
         let library = file_at(files, "/lib/lib.es5.d.ts");
-        assert!(files.module(library).is_lib);
+        assert!(files.module(library).is_lib());
         assert_eq!(files.role(library), FileRole::TypesOnly);
         assert!(files.compiled(library).is_none());
         assert_eq!(files.order, [library, file_at(files, "/main.ts")]);

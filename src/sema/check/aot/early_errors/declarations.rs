@@ -29,7 +29,7 @@ impl Checker<'_, '_> {
     }
 
     pub(super) fn check_import_redeclaration_early_errors(&mut self, file: FileId) {
-        if self.hir(file).is_js {
+        if self.hir(file).is_js() {
             return;
         }
         let (files, hir, bound) = (self.files(), self.hir(file), self.bound(file));
@@ -177,7 +177,7 @@ impl Checker<'_, '_> {
     pub(super) fn check_export_early_errors(&mut self, file: FileId) {
         self.check_local_export_names(file);
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !hir.is_js {
+        if !hir.is_js() {
             return;
         }
         for export in hir.exports.iter() {

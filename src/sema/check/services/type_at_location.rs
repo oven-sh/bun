@@ -718,7 +718,7 @@ impl Services<'_, '_, '_> {
                     return self.c.type_from_node(file, of);
                 }
                 let ty = self.c.type_from_node(file, element.written);
-                match element.optional {
+                match element.is_optional() {
                     true => self.c.optional_property(ty),
                     false => ty,
                 }

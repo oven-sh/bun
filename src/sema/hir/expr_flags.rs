@@ -105,7 +105,7 @@ impl<S: Storage> FileIn<S> {
             ExprKind::Dot {
                 name_before_end: FAR_IN_BRACKETS,
                 ..
-            } if !self.is_js => self.written_kind(e),
+            } if !self.is_js() => self.written_kind(e),
             kind => kind,
         }
     }

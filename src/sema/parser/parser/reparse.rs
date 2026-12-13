@@ -412,7 +412,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         if self.has_failed() {
             return;
         }
-        let is_js = self.f.is_js;
+        let is_js = self.f.is_js();
         if let Host::Class(class) = *host
             && is_js
         {
@@ -1187,7 +1187,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         };
         self.f.functions_with_param_tags.push(func);
         // `isJs`
-        if !self.f.is_js {
+        if !self.f.is_js() {
             return;
         }
         let mut names = Vec::new();

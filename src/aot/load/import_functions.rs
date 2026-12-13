@@ -275,7 +275,7 @@ impl Writer<'_, '_> {
     }
 
     fn parameter(&mut self, name: Atom) -> Span<ParamId> {
-        let ty = match self.file.is_js {
+        let ty = match self.file.is_js() {
             true => TypeNodeId::NONE,
             false => self.any(),
         };
@@ -340,7 +340,7 @@ impl Writer<'_, '_> {
             Some(parts) => self.function(parts, found.argument),
             None => self.import(None, found.argument),
         };
-        let expression = match self.file.is_js {
+        let expression = match self.file.is_js() {
             true => {
                 self.file[found.expression].kind = kind;
                 found.expression

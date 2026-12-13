@@ -116,7 +116,7 @@ impl Writer<'_, '_> {
     }
 
     fn untyped(&mut self, expr: ExprId) -> ExprId {
-        if self.file.is_js {
+        if self.file.is_js() {
             return expr;
         }
         let kind = self.as_any(expr);
@@ -208,7 +208,7 @@ impl Writer<'_, '_> {
 
     fn then_export(&mut self, import: ExprId, name: &[u8]) -> ExprId {
         let parameter = self.atoms.intern(b"m");
-        let ty = match self.file.is_js {
+        let ty = match self.file.is_js() {
             true => TypeNodeId::NONE,
             false => self.any(),
         };
@@ -366,7 +366,7 @@ impl Writer<'_, '_> {
         }
         self.written += " })";
         self.finish_text(self.pos, self.end);
-        let kind = if self.file.is_js {
+        let kind = if self.file.is_js() {
             self.object_kind(&properties)
         } else {
             let object = self.object(&properties);

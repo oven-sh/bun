@@ -72,10 +72,10 @@ impl Files<'_> {
         let inputs: FxHashSet<FileId> = inputs.collect();
         let of_project = declaring.iter().copied().filter(|&file| {
             let module = self.module(file);
-            !module.is_lib && !self.is_in_node_modules(module.file_name())
+            !module.is_lib() && !self.is_in_node_modules(module.file_name())
         });
         let (scripts, typed): (Vec<FileId>, Vec<FileId>) =
-            of_project.partition(|&it| self.module(it).facts.is_js);
+            of_project.partition(|&it| self.module(it).facts.kind.is_js());
         let source_of = |file: FileId| {
             (!inputs.contains(&file)).then(|| self.source_in_this_project(host, file, declaring))?
         };

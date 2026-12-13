@@ -67,7 +67,7 @@ fn find_failing_export_statement(
         (ImportSiteKind::ExportFrom(export), SitePart::Name(place)) => {
             ExportSpecId(hir[export].items.start + place)
         }
-        (ImportSiteKind::Import(_), _) if input.typescript_drops_absent_exports && !hir.is_js => {
+        (ImportSiteKind::Import(_), _) if input.typescript_drops_absent_exports && !hir.is_js() => {
             return None;
         }
         (ImportSiteKind::Import(import), part) => {

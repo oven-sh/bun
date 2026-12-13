@@ -275,7 +275,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     hir: &mut File<'s>,
     bound: &Bound<'s>,
 ) -> TreeChange {
-    if !hir.is_js
+    if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack
         || !hir.with_bodies.is_empty()

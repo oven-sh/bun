@@ -7,6 +7,7 @@
 //! - The message: something is missing, something is in excess, or just that the type isn't assignable.
 
 use super::context::PatternNames;
+use super::decl::MissingTypeArgument;
 use super::errors_iteration::ContextualParamType;
 use super::explain::NOWHERE;
 use super::explain_relation::{ExplainedRelation, RelationDiagnostic};
@@ -32,8 +33,7 @@ fn unwrap_unary_tuples(
         written: ty,
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
-        optional: false,
-        dots: TupleDots::None,
+        form: TupleElemForm::Required,
         start: hir[ty].pos,
         end: hir[ty].end,
     };
@@ -41,8 +41,7 @@ fn unwrap_unary_tuples(
     let is_plain = |elem: &TupleElem, parent: TypeNodeId| {
         elem.ty.is_some()
             && elem.name.is_none()
-            && !elem.optional
-            && !elem.is_rest()
+            && elem.form == TupleElemForm::Required
             && super::spans::Spans::of(hir)
                 .parens_before(hir[parent].pos as usize, hir[elem.ty].pos as usize)
                 .next()
@@ -904,11 +903,10 @@ impl Checker<'_, '_> {
             let (type_arguments, mapper) = effective.get_or_insert_with(|| {
                 // `getEffectiveTypeArguments`
                 let actual = self.types_from_nodes(file, nodes);
+                let missing = MissingTypeArgument::in_file(hir);
                 let filled = match sig {
-                    Some(sig) => {
-                        self.fill_sig_type_args_as(sig, type_parameters, &actual, hir.is_js)
-                    }
-                    None => self.fill_type_args_as(type_parameters, &actual, hir.is_js),
+                    Some(sig) => self.fill_sig_type_args_as(sig, type_parameters, &actual, missing),
+                    None => self.fill_type_args_as(type_parameters, &actual, missing),
                 };
                 let mapper = self.mapper_from(type_parameters, &filled);
                 (filled, mapper)
@@ -1164,7 +1162,7 @@ impl Checker<'_, '_> {
             return self.type_from_node(file, element.unwrap_or(elem.ty));
         }
         let ty = self.type_from_node(file, elem.ty);
-        if elem.optional {
+        if elem.is_optional() {
             self.optional_property(ty)
         } else {
             ty

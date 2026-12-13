@@ -337,7 +337,7 @@ impl Checker<'_, '_> {
             let specifier = hir.id_at(args, 0);
             (!matches!(hir[specifier].kind, ExprKind::Missing)).then_some((e, specifier))
         });
-        let calls = index.of(ExprTag::Call).iter().filter(|_| hir.is_js);
+        let calls = index.of(ExprTag::Call).iter().filter(|_| hir.is_js());
         let requires = calls.filter_map(|&e| Some((e, crate::bind::require_argument(hir, e)?)));
         for (e, specifier) in imports.chain(requires) {
             if is_string_literal_like(hir, specifier) {

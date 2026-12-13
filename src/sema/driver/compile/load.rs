@@ -296,7 +296,7 @@ fn find_files_that_only_lead_from(files: &Files<'_>, excluded: &[Vec<u8>]) -> Ve
 fn free_unread_leaves(files: &Files<'_>, host: &dyn CodeHost) {
     let is_unread = |&file: &FileId| {
         let module = files.module(file);
-        let is_source = matches!(module.facts.kind, FileKind::Ts | FileKind::Tsx);
+        let is_source = matches!(module.facts.kind, FileKind::Code(_));
         module.is_leaf() && is_source && !files.is_compiled(file)
     };
     let file_ids: Vec<FileId> = (0..files.modules.len())

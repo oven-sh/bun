@@ -778,6 +778,18 @@ impl core::fmt::Write for VecWriter<'_> {
     }
 }
 
+pub trait PushFmt {
+    /// Appends `args`. Like `format!`, panics if a `Display` impl fails.
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>);
+}
+
+impl PushFmt for Vec<u8> {
+    #[inline]
+    fn push_fmt(&mut self, args: core::fmt::Arguments<'_>) {
+        core::fmt::write(&mut VecWriter(self), args).expect("a Display impl returned an error");
+    }
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // parse_int / parse_unsigned — canonical &[u8] integer parsers.
 //

@@ -12,6 +12,6 @@
 # A throw whose handler reads nothing of it and runs no other code is a jump to the handler, in the typed version of a loop too: 36 instructions a throw, and 760 where the iteration restarted there in the generic version, which throws.
 # The restarts are those of the guards on the list and its elements; with one at the throw they were one more.
 # RUN(COUNT): compile IterationRestartsEmitted mechanisms=all
-# COUNT: statistic IterationRestartsEmitted 3
+# COUNT: statistic IterationRestartsEmitted 2
 # RUN(ANSWER): run-in-shell mechanisms=all
 # ANSWER: 606

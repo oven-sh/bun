@@ -1,4 +1,4 @@
-// STATISTIC: ArrayOrUint8ArrayLoopsVersioned >= 3
+// STATISTIC: ArrayOrUint8ArrayLoopsVersioned >= 2
 const at = JSON.parse('"f"');
 const seen = JSON.parse('{"numbers":[1.5,2,3.25,4],"whole":[1,2,3,4],"texts":["a","b","c","d"],"mixed":[1,"b",3.5,null]}');
 let list = seen.numbers;

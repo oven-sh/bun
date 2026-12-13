@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 ba1c6c4ef929b73defa824db0fc913069f9c300a1b50f1c7e4439538dd132700.
+// Written against that file with the SHA-256 ac7509d04cf5f69a34fb9cd7097dd203d2322097b7748edefe5a384ddc799a10.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -171,7 +171,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   let wasUsedUnopened = false;
   let wasDestroyedUnopened = false;
   function sourceOfOpenedStream(): any {
-    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsFunctionSourceOfOpenedStream", 1)(blob);
+    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsSourceOfOpenedStream", 1)(blob);
   }
   function isOpen(): boolean {
     return native !== undefined || sourceOfOpenedStream() !== undefined;
@@ -227,7 +227,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
 
   // process._exiting stays true after a process.exit() that has returned.
   function isExiting(): boolean {
-    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsFunctionIsAnyThreadExiting", 0)();
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsIsAnyThreadExiting", 0)();
   }
 
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
@@ -295,7 +295,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
       if (USES_THREADS && isOpen()) checkIsReader();
       forceUnref = true;
       if (USES_THREADS && source === undefined) {
-        $newCppFunction("InternalThreads.cpp", "jsFunctionUnrefStreamWhenOpened", 1)(blob);
+        $newCppFunction("InternalThreads.cpp", "jsUnrefStreamWhenOpened", 1)(blob);
         if (!findSource()) return this;
       }
       source?.updateRef?.(false);

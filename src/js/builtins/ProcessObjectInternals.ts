@@ -152,7 +152,7 @@ export function getStdinStream(
   let wasUsedUnopened = false;
   let wasDestroyedUnopened = false;
   function sourceOfOpenedStream(): any {
-    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsFunctionSourceOfOpenedStream", 1)(blob);
+    if (USES_THREADS) return $newCppFunction("InternalThreads.cpp", "jsSourceOfOpenedStream", 1)(blob);
   }
   function isOpen(): boolean {
     return native !== undefined || sourceOfOpenedStream() !== undefined;
@@ -208,7 +208,7 @@ export function getStdinStream(
 
   // process._exiting stays true after a process.exit() that has returned.
   function isExiting(): boolean {
-    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsFunctionIsAnyThreadExiting", 0)();
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsIsAnyThreadExiting", 0)();
   }
 
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
@@ -276,7 +276,7 @@ export function getStdinStream(
       if (USES_THREADS && isOpen()) checkIsReader();
       forceUnref = true;
       if (USES_THREADS && source === undefined) {
-        $newCppFunction("InternalThreads.cpp", "jsFunctionUnrefStreamWhenOpened", 1)(blob);
+        $newCppFunction("InternalThreads.cpp", "jsUnrefStreamWhenOpened", 1)(blob);
         if (!findSource()) return this;
       }
       source?.updateRef?.(false);

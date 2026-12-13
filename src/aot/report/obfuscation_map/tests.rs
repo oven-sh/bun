@@ -163,6 +163,12 @@ fn segment_without_position_has_one_field() {
 }
 
 #[test]
+fn name_follows_segment_without_position() {
+    let sites = [unlocated(0, 2), named_site(0, 2, [0, 0, 0], 1)];
+    assert_eq!(mappings(&sites), "E,AAAAC");
+}
+
+#[test]
 fn segment_with_name_has_five_fields() {
     let sites = [
         named_site(0, 0, [0, 0, 0], 2),

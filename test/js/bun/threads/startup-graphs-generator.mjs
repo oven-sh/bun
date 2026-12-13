@@ -268,7 +268,9 @@ if (import.meta.main) {
       await rm(failed.has(seed) ? join(cwd, "program.exe") : cwd, { recursive: true, force: true }).catch(console.warn);
     }
   }
-  await Promise.all(Array.from({ length: Math.ceil(availableParallelism() / 2) }, work));
+  // Each build writes a copy of this bun.
+  const workers = Math.ceil(Math.min(availableParallelism() / 2, 1.5e9 / Bun.file(process.execPath).size));
+  await Promise.all(Array.from({ length: workers }, work));
   console.log(`${failed.size} of ${seeds.length} programs failed`);
   process.exitCode = failed.size ? 1 : 0;
 }

@@ -38,5 +38,19 @@ LL | enum Fuel {
    |      ^^^^
    = help: carry a `Fuel`
 
-warning: 3 warnings emitted
+warning: `is_left` stands for one of two things, `left` and `right`, and a `bool` names neither
+  --> $DIR/bool_named_like_variant.rs:72:9
+   |
+LL | fn side(is_left: bool, _: Move) -> &'static str {
+   |         ^^^^^^^
+   |
+note: it picks between the two here
+  --> $DIR/bool_named_like_variant.rs:73:8
+   |
+LL |     if is_left { "left" } else { "right" }
+   |        ^^^^^^^
+   = help: give it an enum with a variant for each
+   = note: `#[warn(bool_picks_one_of_two)]` on by default
+
+warning: 4 warnings emitted
 

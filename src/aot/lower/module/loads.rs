@@ -26,7 +26,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::builtins::id::{BuiltinId, RuntimeModule};
 use crate::builtins::table::{self, Platforms, Scope};
 use crate::builtins::{Mutability, Resolved};
-use crate::ir::generated::{BlockRole, ModuleRequestKind};
+use crate::ir::generated::ModuleRequestKind;
 use crate::ir::{
     BlockId, Edge, LocalVariable, ModuleId, StringId, TypeTable, ValueId, VariableKey,
 };
@@ -2138,7 +2138,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         let answer = self.builder.create_variable(None);
         let done = self.create_block();
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         let required = self.emit_require_of_one_module(site, module, false);
         self.builder.write_variable(answer, required);
         self.end_handler(handler);
@@ -2826,7 +2826,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         done: BlockId,
     ) -> ValueId {
         let converted = self.create_block();
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         let text = self.builder.to_string(object);
         self.end_handler(handler);
         self.jump(converted);
@@ -3118,7 +3118,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn emit_rejected_import(&mut self, failure: ModuleFailureId) -> ValueId {
         let failure = self.file.fragment.declare_module_failure(failure);
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         self.builder.throw_module_failure(failure, false);
         self.builder.unreachable();
         self.begin_unreachable_block();

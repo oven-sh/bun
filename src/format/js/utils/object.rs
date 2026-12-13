@@ -150,7 +150,7 @@ fn printed_key<'a>(
             f.context().tailwind_context(),
             f.options().tailwind.as_deref(),
         )
-        && let context = match context.follows_plugin {
+        && let context = match context.follows_plugin() {
             true => context.in_template_at(span, parent, f),
             false => context,
         }

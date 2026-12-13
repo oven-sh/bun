@@ -295,9 +295,35 @@ pub(crate) enum ValueKind {
     /// A string in the `groups` of `url()`'s parentheses.
     Text,
     /// The contents of the parentheses of `selector()`.
-    Selector,
+    Selector(SelectorId),
     /// `value-unknown`
     Unknown,
+}
+
+impl ValueKind {
+    /// True if it has a `source.end`.
+    fn has_end(self) -> bool {
+        match self {
+            ValueKind::Word
+            | ValueKind::Number
+            | ValueKind::String
+            | ValueKind::Operator
+            | ValueKind::Colon
+            | ValueKind::Comma
+            | ValueKind::Comment
+            | ValueKind::Func
+            | ValueKind::Paren
+            | ValueKind::AtWord
+            | ValueKind::UnicodeRange => true,
+            ValueKind::Root
+            | ValueKind::Value
+            | ValueKind::ParenGroup
+            | ValueKind::CommaGroup
+            | ValueKind::Text
+            | ValueKind::Selector(_)
+            | ValueKind::Unknown => false,
+        }
+    }
 }
 
 /// `raws.before`
@@ -345,10 +371,7 @@ pub(crate) struct ValueNode {
     pub(crate) close: ValueId,
     /// `groups`: a range of `Values::lists`.
     groups: (u32, u32),
-    pub(crate) selector: SelectorId,
     pub(crate) loc: Loc,
-    /// True if it has a `source.end`.
-    has_end: bool,
     /// Parser state: a container's children, the next sibling in its own container, and `unbalanced`.
     first_child: ValueId,
     last_child: ValueId,
@@ -373,9 +396,7 @@ impl ValueNode {
             open: 0,
             close: 0,
             groups: (0, 0),
-            selector: 0,
             loc: Loc::default(),
-            has_end: false,
             first_child: 0,
             last_child: 0,
             next_sibling: 0,
@@ -385,7 +406,7 @@ impl ValueNode {
 
     /// True if it has a `source` after `calculateLoc`.
     pub(crate) fn has_source(&self) -> bool {
-        self.loc.start_offset != NONE || self.has_end
+        self.loc.start_offset != NONE || self.kind.has_end()
     }
 
     /// True for an empty group without a position.
@@ -605,7 +626,6 @@ impl ValuesParser<'_> {
         let id = self.values.nodes.len() as ValueId;
         self.values.nodes.push(ValueNode {
             first_byte: self.values.text(value).first().copied().unwrap_or(0),
-            has_end: true,
             value,
             before: if std::mem::take(&mut self.spaces) {
                 Before::Spaces
@@ -1059,10 +1079,7 @@ impl Grouper<'_> {
                         .get(self.base + start..self.base + end)
                         .unwrap_or_default();
                     let selector = self.selectors.parse(text, self.stack);
-                    let mut selector = ValueNode {
-                        selector,
-                        ..ValueNode::new(ValueKind::Selector)
-                    };
+                    let mut selector = ValueNode::new(ValueKind::Selector(selector));
                     selector.loc.source_index = start as u32;
                     let selector = self.add(&selector);
                     self.values.nodes[node.group as usize].groups =
@@ -1244,7 +1261,7 @@ impl Values {
             | ValueKind::ParenGroup
             | ValueKind::CommaGroup
             | ValueKind::Text
-            | ValueKind::Selector => None,
+            | ValueKind::Selector(_) => None,
             _ => Some(self.text(node.value)),
         }
     }

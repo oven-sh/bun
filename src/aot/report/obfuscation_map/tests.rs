@@ -18,7 +18,6 @@ fn unlocated(function: u32, site: u32) -> Site {
         function,
         site,
         original: None,
-        name: None,
     }
 }
 
@@ -28,15 +27,21 @@ fn located(function: u32, site: u32, [source, line, column]: [u32; 3]) -> Site {
             source,
             line,
             column,
+            name: None,
         }),
         ..unlocated(function, site)
     }
 }
 
-fn named_site(function: u32, site: u32, original: [u32; 3], name: u32) -> Site {
+fn named_site(function: u32, site: u32, [source, line, column]: [u32; 3], name: u32) -> Site {
     Site {
-        name: Some(name),
-        ..located(function, site, original)
+        original: Some(Original {
+            source,
+            line,
+            column,
+            name: Some(name),
+        }),
+        ..unlocated(function, site)
     }
 }
 
@@ -158,12 +163,9 @@ fn segment_without_position_has_one_field() {
 }
 
 #[test]
-fn name_without_position_is_dropped() {
-    let site = Site {
-        name: Some(4),
-        ..unlocated(0, 2)
-    };
-    assert_eq!(mappings(&[site, named_site(0, 2, [0, 0, 0], 1)]), "E,AAAAC");
+fn name_follows_segment_without_position() {
+    let sites = [unlocated(0, 2), named_site(0, 2, [0, 0, 0], 1)];
+    assert_eq!(mappings(&sites), "E,AAAAC");
 }
 
 #[test]

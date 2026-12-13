@@ -664,7 +664,7 @@ pub fn drive_cwd(letter: u8) -> Option<Vec<u16>> {
 pub fn drive_cwd(letter: u8) -> Option<Vec<u16>> {
     let name = [b'=', letter, COLON, 0];
     let value = bun_core::getenv_z(bun_core::ZStr::from_slice_with_nul(&name))?;
-    strings::to_utf16_alloc_for_real(value, false, false).ok()
+    strings::to_utf16_alloc_for_real(value, false).ok()
 }
 
 /// `None` if either needs a cwd.

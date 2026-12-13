@@ -8,7 +8,7 @@ use crate::format::{self, Format};
 use crate::inferred::Inferred;
 use crate::lint::{Context, elapsed};
 use crate::results::{Counts, FileResult};
-use crate::suppressions::{self, Suppressions};
+use crate::suppressions::{self, Saved, Suppressions};
 use crate::typed::{self, Typed};
 use crate::{Linter, explain, fs, git, paths};
 use bstr::BStr;
@@ -518,8 +518,8 @@ struct Suppressed {
     has_unused: bool,
     /// There are errors from rules it doesn't list. Only oxlint reports that.
     has_new: bool,
-    /// Set if this run saved it. `Some(true)` if it already existed.
-    updated: Option<bool>,
+    /// Set if this run saved it.
+    saved: Option<Saved>,
 }
 
 struct Linted {
@@ -954,7 +954,7 @@ impl Run<'_> {
             }
             let needing = config
                 .configured()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.requires_types);
+                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
             if loader.wants_types(&target.loaded, config) {
                 match config.has_enabled(|it| it.triggers_type_check()) || context.checks_types {
                     true => with_types.push((
@@ -1847,7 +1847,7 @@ impl Run<'_> {
             github_annotations: environment.is_github_action && tool == Tool::Eslint,
             found: counts,
             fixed,
-            updated_suppressions: suppressed.updated,
+            saved_suppressions: suppressed.saved,
             run: format::oxlint::Run {
                 files,
                 rules: cwd_config
@@ -2043,7 +2043,10 @@ impl Run<'_> {
         if !writes && !options.prune_suppressions && !exists {
             return Ok(Suppressed::default());
         }
-        let updated = (writes || (options.prune_suppressions && exists)).then_some(exists);
+        let saved = match exists {
+            true => (writes || options.prune_suppressions).then_some(Saved::Updated),
+            false => writes.then_some(Saved::Created),
+        };
         let mut suppressed = Suppressions::load(&path)?;
         if writes {
             suppressed.suppress(results, cwd, options.suppress_rule.as_deref(), tool);
@@ -2054,7 +2057,7 @@ impl Run<'_> {
             suppressed.prune(&unused, cwd);
             suppressed.save(cwd, &path)?;
             return Ok(Suppressed {
-                updated,
+                saved,
                 ..Suppressed::default()
             });
         }
@@ -2066,7 +2069,7 @@ impl Run<'_> {
             has_new: tool == Tool::Oxlint
                 && !writes
                 && (results.iter()).any(|it| it.messages.iter().any(is_new)),
-            updated,
+            saved,
         })
     }
 

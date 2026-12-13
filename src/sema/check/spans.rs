@@ -218,20 +218,26 @@ pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: 
 
 /// `GetLeadingCommentRanges`
 pub(super) fn get_leading_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, false)
+    iterate_comment_ranges(text, pos, CommentSide::Leading)
 }
 
 /// `GetTrailingCommentRanges`
 pub(super) fn get_trailing_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, true)
+    iterate_comment_ranges(text, pos, CommentSide::Trailing)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CommentSide {
+    Leading,
+    Trailing,
 }
 
 /// `iterateCommentRanges`: the spans of the comments that follow `pos`. A `//` comment extends to
 /// its line break. Comments on `pos`'s line are trailing comments of the preceding token. They're
-/// skipped unless `trailing` is set, which also stops the scan at the end of that line.
-fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(usize, usize)> {
+/// skipped unless `side` is `Trailing`, which also stops the scan at the end of that line.
+fn iterate_comment_ranges(text: &[u8], mut pos: usize, side: CommentSide) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut collecting = trailing;
+    let mut collecting = side == CommentSide::Trailing;
     if pos == 0 {
         collecting = true;
         // `isShebangTrivia`, `scanShebangTrivia`
@@ -247,7 +253,7 @@ fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(u
                 } else {
                     1
                 };
-                if trailing {
+                if side == CommentSide::Trailing {
                     break;
                 }
                 collecting = true;

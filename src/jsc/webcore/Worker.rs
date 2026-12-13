@@ -21,7 +21,7 @@ use super::worker_mailbox::{
     Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
     ToParent, ToParentTask, drain, string_or_empty,
 };
-use super::worker_options::{EnvSource, Requested};
+use super::worker_options::{Requested, RequestedEnv};
 use crate::bindgen::{
     Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
 };
@@ -688,12 +688,12 @@ impl Worker {
             };
             // Nothing from here on can be taken back.
             let structure = new_target.structure(cx)?;
-            let env = match requested.env.take() {
-                _ if requested.env_source == EnvSource::Shared => {
-                    ProcessEnv::Shared(SharedEnvStore::ensure(cx)?)
+            let env = match &mut requested.env {
+                RequestedEnv::Shared => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
+                RequestedEnv::Given(variables) | RequestedEnv::CopyOfParent(variables) => {
+                    ProcessEnv::Given(core::mem::take(variables))
                 }
-                Some(variables) => ProcessEnv::Given(variables),
-                None => ProcessEnv::OfParent,
+                RequestedEnv::OfParent => ProcessEnv::OfParent,
             };
             let mut worker_data = requested.worker_data;
             // The ports that such a context has made are closed, and a worker of it is sent nothing.
@@ -732,9 +732,9 @@ impl Worker {
                 specifier: &specifier,
                 preloads,
                 options: requested.options,
-                env,
-                has_own_node_options: requested.env_source == EnvSource::Given
+                has_own_node_options: matches!(requested.env, RequestedEnv::Given(_))
                     && kind == WorkerKind::Node,
+                env,
                 mailbox: Mailbox::new(id, vm, data),
                 is_unrefed: requested.is_unrefed,
             };

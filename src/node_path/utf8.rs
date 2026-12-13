@@ -98,8 +98,7 @@ pub mod win32 {
         if is_ascii || !paths.iter().all(|path| strings::is_valid_utf8(path)) {
             return callback(&paths.map(CodeUnits::U8));
         }
-        let utf16 =
-            paths.map(|path| strings::to_utf16_alloc_for_real(path, false, false).unwrap_or_oom());
+        let utf16 = paths.map(|path| strings::to_utf16_alloc_for_real(path, false).unwrap_or_oom());
         callback(&utf16.each_ref().map(|path| CodeUnits::U16(path)))
     }
 

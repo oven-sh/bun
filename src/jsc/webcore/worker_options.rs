@@ -10,25 +10,23 @@ use crate::bindgen::{JsLocal, JsScope, Result};
 use crate::web_worker::{Options, ResourceLimits, WorkerKind};
 use crate::{JSArray, JSObject, JSString, JSValue, JsError, JsResult, MarkedList};
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum EnvSource {
-    /// A copy of `process.env`.
-    #[default]
-    Parent,
-    /// The `env` option.
-    Given,
-    /// `SHARE_ENV`
-    Shared,
-}
-
 #[derive(Default)]
 pub(super) struct Requested<'a> {
     pub(super) options: Options,
     pub(super) is_unrefed: bool,
     pub(super) preloads: Vec<BunString>,
     pub(super) worker_data: Option<JsLocal<'a>>,
-    pub(super) env_source: EnvSource,
-    pub(super) env: Option<Vec<[SharedString; 2]>>,
+    pub(super) env: RequestedEnv,
+}
+
+#[derive(Default)]
+pub(super) enum RequestedEnv {
+    #[default]
+    OfParent,
+    /// What `process.env` holds now, where there is no `env` option.
+    CopyOfParent(Vec<[SharedString; 2]>),
+    Given(Vec<[SharedString; 2]>),
+    Shared,
 }
 
 fn try_push<T>(list: &mut Vec<T>, item: T) -> JsResult<()> {
@@ -154,21 +152,20 @@ impl<'a> Requested<'a> {
             shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
         }
         if shares_env {
-            this.env_source = EnvSource::Shared;
+            this.env = RequestedEnv::Shared;
         } else {
-            if env.is_some() {
-                this.env_source = EnvSource::Given;
-            }
-            let env = match env.map(|it| it.downcast().ok_or(it)) {
-                Some(Ok(env)) => Some(env),
+            this.env = match env.map(|it| it.downcast().ok_or(it)) {
+                Some(Ok(env)) => RequestedEnv::Given(read_env(cx, env)?),
                 Some(Err(other)) => {
                     let expected = c"object or one of undefined, null, or worker_threads.SHARE_ENV";
                     let cx = cx.default_realm();
                     return Err((cx.throw_invalid_arg_type(c"options.env", expected, other)).into());
                 }
-                None => cx.heap.process_env_if_created(),
+                None => match cx.heap.process_env_if_created() {
+                    Some(env) => RequestedEnv::CopyOfParent(read_env(cx, env)?),
+                    None => RequestedEnv::OfParent,
+                },
             };
-            this.env = env.map(|it| read_env(cx, it)).transpose()?;
         }
 
         let argv = get(cx, "argv")?;

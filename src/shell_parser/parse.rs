@@ -4009,7 +4009,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
                 i += 1;
                 break 'brk c as u32;
             }
-            // `utf16_codepoint` never sets `.fail`,
+            // `utf16_codepoint` never reports `failed()`,
             // so an `is_invalid` early-return would be dead; use the non-FFFD variant.
             let ret = strings::utf16_codepoint(&str[i..]);
             i += ret.len as usize;

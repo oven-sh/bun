@@ -25,8 +25,8 @@ async function check(files: Record<string, string>, ...args: string[]) {
   using dir = tempDir("check-jsx-tag-names-with-a-dash", { "tsconfig.json": tsconfig, "jsx.d.ts": globals, ...files });
   const command = [bunExe(), "check", "--no-pretty", ...args];
   const { stdout, stderr, exitCode } = await run(command, String(dir), { ...bunEnv, NO_COLOR: "1" });
-  const errors = stdout.split("\n").filter(line => line.includes("error TS"));
-  return { errors, stderr: exitCode === 1 ? "" : stderr, exitCode };
+  const errors = (stdout + stderr).split("\n").filter(line => line.includes("error TS"));
+  return { errors, exitCode };
 }
 
 // The errors are those of TypeScript 7.1.1-rc.
@@ -63,7 +63,6 @@ export enum E { "a-b" = 1, member = (<a-b.d /> as any) }
       `b.tsx(12,43): error TS2339: Property 'd' does not exist on type '(typeof E)["a-b"]'.`,
       "c.jsx(1,19): error TS2304: Cannot find name 'a-b'.",
     ],
-    stderr: "",
     exitCode: 1,
   });
 });
@@ -82,7 +81,6 @@ test.concurrent("the name has the syntax errors of a member name", async () => {
       "member.tsx(1,29): error TS1109: Expression expected.",
       "namespaced.tsx(1,22): error TS1003: Identifier expected.",
     ],
-    stderr: "",
     exitCode: 1,
   });
 });
@@ -101,12 +99,10 @@ test.concurrent("the `.` is still a syntax error in a compile build", async () =
   const [typescript, javascript] = await Promise.all([check(files, "--aot", "a.tsx"), check(files, "--aot", "b.jsx")]);
   expect(typescript).toEqual({
     errors: ["a.tsx(1,22): error TS1003: Identifier expected."],
-    stderr: "",
     exitCode: 1,
   });
   expect(javascript).toEqual({
     errors: ["b.jsx(1,22): error TS1003: Identifier expected."],
-    stderr: "",
     exitCode: 1,
   });
 });

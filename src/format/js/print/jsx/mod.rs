@@ -37,11 +37,12 @@ impl<'a> Format<'a> for FormatJsxName<'a> {
     }
 }
 
-/// `a`, `a-b`, `a:b`, with the names' comments.
+/// `a`, `a-b`, `a:b`, with the names' comments. For TypeScript before 7.1 a name can start with a `#`.
 fn write_jsx_identifier<'a>(span: Span, f: &mut Formatter<'a>) {
     let text = f.source_text().text_for(&span);
-    let is_part =
-        |b: &&u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-') || **b >= 0x80;
+    let is_part = |b: &&u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'-' | b'#') || **b >= 0x80
+    };
     let namespace_len = text.iter().take_while(is_part).count() as u32;
     if namespace_len == span.len() {
         return format_name(span, f, |f| write!(f, text_without_whitespace(text)));

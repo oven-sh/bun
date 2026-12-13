@@ -485,11 +485,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             _ => return None,
         };
         // A name and a literal are no keywords. The fast parser checks nothing, and keeps one path.
-        let is_word = !matches!(
+        let is_keyword = !matches!(
             kind,
             ExprKind::Ident(_) | ExprKind::String(_) | ExprKind::Number(_)
         );
-        if !GENERAL || is_word {
+        if !GENERAL || is_keyword {
             return Some(self.token_expr(kind));
         }
         Some(self.literal_expr(kind))

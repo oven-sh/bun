@@ -17,7 +17,9 @@ async function lint(files: Record<string, string>, ...flags: string[]) {
     stdout: "pipe",
     stderr: "pipe",
   });
-  const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  // If a run fails or crashes, the assertion that fails is about something else, so print the real cause.
+  if (exitCode !== 0 && exitCode !== 1) console.error(`bun lint ${flags.join(" ")}: exit code ${exitCode}\n${stderr}`);
   // With an oxlint config the paths are relative.
   const lines = normalizeBunSnapshot(stdout, String(dir)).split("\n");
   const found = lines.flatMap(line => line.match(/^(?:<dir>\/)?(\w+\.\w+:\d+:\d+: .*)/)?.[1] ?? []);

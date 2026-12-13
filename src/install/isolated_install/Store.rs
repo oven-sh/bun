@@ -324,7 +324,7 @@ pub mod entry {
     /// Longer resolutions become `<leading bytes>+<16 hex wyhash of the whole text>`, `MAX_RESOLUTION_LEN` bytes at most.
     const CUT_RESOLUTION_LEN: usize = MAX_RESOLUTION_LEN - "+".len() - 16;
 
-    /// The first `MAX_RESOLUTION_LEN` bytes written, plus the length and hash of all of them.
+    /// The first `MAX_RESOLUTION_LEN` bytes written, the length of all of them, and their hash if they are more.
     struct ResolutionSink {
         buf: [u8; MAX_RESOLUTION_LEN],
         len: usize,
@@ -334,12 +334,17 @@ pub mod entry {
     impl fmt::Write for ResolutionSink {
         fn write_str(&mut self, s: &str) -> fmt::Result {
             let bytes = s.as_bytes();
+            if self.len + bytes.len() > MAX_RESOLUTION_LEN {
+                if let Some(kept) = self.buf.get(..self.len) {
+                    self.hasher.update(kept);
+                }
+                self.hasher.update(bytes);
+            }
             if let Some(room) = self.buf.get_mut(self.len..) {
                 let n = bytes.len().min(room.len());
                 room[..n].copy_from_slice(&bytes[..n]);
             }
             self.len += bytes.len();
-            self.hasher.update(bytes);
             Ok(())
         }
     }

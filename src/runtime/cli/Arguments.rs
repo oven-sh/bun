@@ -2505,6 +2505,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
 /// [`parse_test_command_options`].
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn parse_build_command_options(
     cmd: CommandTag,
     args: &clap::Args<clap::Help>,

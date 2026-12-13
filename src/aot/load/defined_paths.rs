@@ -150,6 +150,7 @@ impl Writer<'_, '_> {
     }
 }
 
+#[optimize(size)]
 pub(crate) fn write_defined_paths<'s>(
     arena: &'s Arena,
     atoms: &Interner<'s>,

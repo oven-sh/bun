@@ -955,6 +955,7 @@ fn import_target(imp: &JsonObject) -> (Option<&JsonValue>, bool) {
 /// This is a post-processing step that parses the JSON and produces LLM-friendly output.
 /// Designed to help diagnose bundle bloat, dependency chains, and entry point analysis.
 /// The caller is responsible for freeing the returned slice.
+#[optimize(size)]
 pub fn generate_markdown(metafile_json: &[u8]) -> crate::Result<Box<[u8]>> {
     let root = match JsonParser::parse(metafile_json) {
         Ok(v) => v,

@@ -1853,6 +1853,7 @@ fn insert_after_directives(arena: &Arena, body: &mut G::FnBody, stmts: &[Stmt]) 
 }
 
 /// False if there is no such call.
+#[optimize(size)]
 fn insert_after_top_level_super_call(
     arena: &Arena,
     body: &mut G::FnBody,

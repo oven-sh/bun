@@ -42,6 +42,7 @@ impl<'bump> KnownAtRule<'bump> {
         Self::parse_items(name, contents, input, options, loc)
     }
 
+    #[optimize(size)]
     fn parse_items(
         name: &'bump [u8],
         contents: Contents,

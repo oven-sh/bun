@@ -2088,6 +2088,7 @@ impl CodeHost for LoadHost<'_> {
         }
     }
 
+    #[optimize(size)]
     fn write_defined_paths<'s>(
         &self,
         arena: &'s Arena,

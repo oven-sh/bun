@@ -199,6 +199,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     /// "a.b.c" as if it were written at `loc`, except that no define applies to it.
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn instantiate_define_parts(
         &mut self,
         loc: Loc,

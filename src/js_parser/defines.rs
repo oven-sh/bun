@@ -246,6 +246,7 @@ pub fn are_parts_equal(a: &[Box<[u8]>], b: &[&[u8]]) -> bool {
     a.iter().map(|part| &**part).eq(b.iter().copied())
 }
 
+#[optimize(size)]
 fn split_identifiers(text: &[u8]) -> Option<Parts> {
     strings::split(text, b".")
         .map(|part| lexer::is_identifier(part).then(|| Box::from(part)))
@@ -263,6 +264,7 @@ fn lex<R>(text: &[u8], parse: impl FnOnce(&mut Lexer<'_, '_>) -> Option<R>) -> O
 }
 
 /// The names in "a.b['c-d']"
+#[optimize(size)]
 pub fn parse_global_name(text: &[u8]) -> Option<Parts> {
     fn name(lexer: &mut Lexer<'_, '_>) -> Option<Box<[u8]>> {
         let name = (lexer.is_identifier_or_keyword()).then(|| Box::from(lexer.identifier));

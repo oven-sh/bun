@@ -230,6 +230,7 @@ fn find_base_config_in_imports(file_dir: &[u8], specifier: &[u8]) -> Option<Path
 }
 
 /// Where esbuild's order differs from tsc's, this has tsc's, to find the file that `bun check` finds.
+#[optimize(size)]
 fn find_base_config_in_package(file_dir: &[u8], specifier: &[u8]) -> Option<Path> {
     let name = Package::parse_name(specifier).filter(|name| !name.is_empty())?;
     let subpath = [b".", specifier.strip_prefix(name)?].concat();

@@ -2143,6 +2143,7 @@ impl<'a> Transpiler<'a> {
 
     /// Returns only the count and lets
     /// `Linker::enqueue_resolve_result` push directly onto `resolve_queue`.
+    #[optimize(size)]
     fn enqueue_entry_points(&mut self) -> usize {
         let mut entry_point_i: usize = 0;
 
@@ -2350,6 +2351,7 @@ impl<'a> Transpiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn build_with_resolve_result_eager(
         &mut self,
         resolve_result: &resolver::Result,
@@ -2635,6 +2637,7 @@ impl<'a> Transpiler<'a> {
     /// has already been logged.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn build_css_output(
         &mut self,
         loader: options::Loader,

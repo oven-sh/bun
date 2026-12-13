@@ -18,6 +18,7 @@ fn is_import_or_export(stmt: &Stmt) -> bool {
 }
 
 #[cold]
+#[optimize(size)]
 pub(crate) fn remove_unused_parts(symbols: &[Symbol], parts: &mut [Part]) {
     let mut declared_in = HashMap::<Ref, Vec<usize>>::default();
     let mut pending = Vec::new();

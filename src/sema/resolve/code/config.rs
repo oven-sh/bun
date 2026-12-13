@@ -500,6 +500,7 @@ impl<'h> Resolver<'h> {
         self.parse_config(path, &mut loader)
     }
 
+    #[optimize(size)]
     fn parse_config(&self, path: &[u8], loader: &mut ConfigLoader<'_>) -> Option<ParsedConfig> {
         let text = self.host.read(path)?;
         let arena = self.session.arena();

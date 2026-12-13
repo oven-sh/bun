@@ -71,6 +71,7 @@ impl<'a> LegalCommentList<'a> {
         self.third_party[index].package_paths.push(package_path);
     }
 
+    #[optimize(size)]
     pub(crate) fn extract(self, mode: LegalComments, slash_tag: &[u8]) -> ExtractedLegalComments {
         let is_external = mode.has_external_file();
 

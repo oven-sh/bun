@@ -683,6 +683,7 @@ impl JSBundleCompletionTask {
     }
 
     #[expect(clippy::boxed_local, reason = "reclaim point for the boxed task")]
+    #[optimize(size)]
     fn finish(mut self: Box<Self>, delivery: Delivery) -> bun_event_loop::JsResult<()> {
         // SAFETY: the box that `schedule` leaked for this task. A task gets here from the JS
         // thread's queue or from `abort_handle`, so on that thread.
@@ -1187,6 +1188,7 @@ impl JSBundleCompletionTask {
         }
     }
 
+    #[optimize(size)]
     fn build<'a>(
         &'a mut self,
         transpiler: &'a mut Option<Transpiler<'a>>,

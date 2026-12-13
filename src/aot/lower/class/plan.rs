@@ -407,6 +407,7 @@ fn plan_initializer_call(plan: &mut ClassPlan) {
     }
 }
 
+#[optimize(size)]
 pub(super) fn plan_class(
     hir: &hir::File<'_>,
     bound: &Bound<'_>,

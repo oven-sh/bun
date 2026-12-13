@@ -1420,6 +1420,7 @@ pub(crate) fn to_embedded_name(name: &[u8]) -> Vec<u8> {
     bstr::BStr::new(name).to_string().into_bytes()
 }
 
+#[optimize(size)]
 pub(crate) fn collect_compile_assets(
     assets: &[Box<[u8]>],
     outfile: &[u8],

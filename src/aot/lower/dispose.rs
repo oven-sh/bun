@@ -10,8 +10,8 @@ use super::control::{CleanupLanding, CleanupPath};
 use super::member::PropertyName;
 use super::statement::statements_behind;
 use crate::builtins::id::BuiltinId;
-use crate::ir::generated::{BlockRole, RuntimeErrorKind};
-use crate::ir::{Edge, LocalVariable, TypeTable, ValueId, WellKnownSymbol};
+use crate::ir::generated::RuntimeErrorKind;
+use crate::ir::{Edge, HandlerRole, LocalVariable, TypeTable, ValueId, WellKnownSymbol};
 
 const HAS_AWAIT_STATE: &str = "a scope with an asynchronous resource has its await state";
 
@@ -219,7 +219,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let done = self.create_block();
         let skipped = self.create_block();
         let method = self.branch_if_undefined(resource.method, skipped);
-        let handler = self.begin_handler(BlockRole::CatchHandler, None);
+        let handler = self.begin_handler();
         let this = Some(resource.value);
         let result = call::emit_call(self, method, this, &[]);
         if resource.hint == DisposeHint::Async {
@@ -299,7 +299,7 @@ fn add_resource(
             lowering.emit_builtin_call(helper, &[value])
         }
     };
-    lowering.begin_cleanup(BlockRole::DisposalCleanup, Some(value));
+    lowering.begin_cleanup(HandlerRole::DisposalCleanup(value));
     scope.resources.push(Resource {
         value,
         method,

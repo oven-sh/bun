@@ -124,15 +124,21 @@ struct MemberLookup<'p> {
     missing: Option<(Missing, bool)>,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum FactsUse {
+    Unused,
+    FirstWalk,
+    /// Every member of the union has been visited before by a walk that used facts.
+    LaterWalk,
+}
+
 /// State shared by every member visit while one union property is built.
 struct Walk {
     name: Atom,
     /// `skipObjectFunctionPropertyAugment`
     skips_augment: bool,
     is_late_bound: bool,
-    uses_facts: bool,
-    /// True if every member of the union has been visited before with `uses_facts` set.
-    was_walked_before: bool,
+    facts: FactsUse,
     /// Memo for `Checker::is_ordinary_name`, filled on first use.
     is_ordinary_name: Option<bool>,
     /// True once the name's literal type has been created.
@@ -316,9 +322,13 @@ impl<'p, 's> Checker<'p, 's> {
             name,
             skips_augment,
             is_late_bound: self.atoms().is_symbol_name(name),
-            uses_facts,
-            was_walked_before: uses_facts
-                && !(self.task_facts).add(containing_type, task_fact::IS_WALKED_UNION),
+            facts: if !uses_facts {
+                FactsUse::Unused
+            } else if (self.task_facts).add(containing_type, task_fact::IS_WALKED_UNION) {
+                FactsUse::FirstWalk
+            } else {
+                FactsUse::LaterWalk
+            },
             is_ordinary_name: None,
             has_literal_type: false,
         };
@@ -404,8 +414,7 @@ impl<'p, 's> Checker<'p, 's> {
             name,
             skips_augment: false,
             is_late_bound: self.atoms().is_symbol_name(name),
-            uses_facts: false,
-            was_walked_before: false,
+            facts: FactsUse::Unused,
             is_ordinary_name: None,
             has_literal_type: false,
         };
@@ -533,8 +542,8 @@ impl<'p, 's> Checker<'p, 's> {
         current: TypeId,
     ) {
         // Only object types and intersections can have facts.
-        let may_have_facts =
-            walk.uses_facts && self.flags(current) & (tf::OBJECT | tf::INTERSECTION) != 0;
+        let may_have_facts = walk.facts != FactsUse::Unused
+            && self.flags(current) & (tf::OBJECT | tf::INTERSECTION) != 0;
         let facts = match may_have_facts {
             true => self.union_members.facts(current).copied(),
             false => None,
@@ -543,7 +552,7 @@ impl<'p, 's> Checker<'p, 's> {
             let lookup = self.add_member(walk, builder, current);
             if may_have_facts
                 && let Some(lookup) = lookup
-                && (walk.was_walked_before || self.was_recently_visited(current))
+                && (walk.facts == FactsUse::LaterWalk || self.was_recently_visited(current))
             {
                 self.cache_member_facts(walk, current, lookup);
             }

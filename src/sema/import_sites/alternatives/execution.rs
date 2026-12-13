@@ -1,8 +1,8 @@
 use super::{Distinct, Follower, Held, MemberName, Text, TextOrigin, Values, find_class_named_by};
 use crate::atom::{Atom, known};
 use crate::bind::{
-    Binding, BindingInitializer, BindingKind, ClassOwner, CodeUnit, Decl, FnOwner, MemberOwner,
-    Parent, PatParent, ScopeId, SymbolId,
+    Binding, BindingInitializer, BindingKind, Bound, ClassOwner, CodeUnit, Decl, FnOwner,
+    MemberOwner, Parent, PatParent, ScopeId, SymbolId,
 };
 use crate::fold::{Constant, FoldedValue, PathBelowFolder, PathEnd, PathFunction};
 use crate::hir::{
@@ -138,10 +138,36 @@ pub(super) struct Execution<'f, 'i, 'a, 's> {
     constructions_running: usize,
     receivers: Vec<Value>,
     attempts: Vec<Attempt>,
-    follows_throws: bool,
+    throws: Throws,
     may_throw: bool,
-    functions_around_code: FxHashSet<FnId>,
     steps_left: u32,
+}
+
+enum Throws {
+    Ignored,
+    Followed {
+        functions_around_code: FxHashSet<FnId>,
+    },
+}
+
+impl Throws {
+    fn followed_in(bound: &Bound<'_>) -> Throws {
+        let scopes = (0..bound.scopes.len() as u32).map(ScopeId);
+        let functions_around_code = scopes.filter_map(|scope| {
+            let around = bound.code_unit(bound.scopes[scope.idx()].parent.some()?);
+            match around {
+                CodeUnit::Function(function) if around != bound.code_unit(scope) => Some(function),
+                _ => None,
+            }
+        });
+        Throws::Followed {
+            functions_around_code: functions_around_code.collect(),
+        }
+    }
+
+    fn are_followed(&self) -> bool {
+        matches!(self, Throws::Followed { .. })
+    }
 }
 
 struct Attempt {
@@ -167,11 +193,14 @@ pub(super) fn find_executed_values(
     if operands.is_empty() {
         return FxHashMap::default();
     }
-    let mut execution = Execution::new(follower, operands.clone(), false);
+    let mut execution = Execution::new(follower, operands.clone(), Throws::Ignored);
     let known = execution.find_known_values();
     let may_throw = execution.may_throw && !known.is_empty();
     let mut thrown = match may_throw {
-        true => Execution::new(follower, operands, true).find_known_values(),
+        true => {
+            let throws = Throws::followed_in(follower.inputs.bound);
+            Execution::new(follower, operands, throws).find_known_values()
+        }
         false => FxHashMap::default(),
     };
     let executed = known.into_iter().map(|(operand, mut values)| {
@@ -354,21 +383,8 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
     fn new(
         follower: &'f Follower<'i, 'a, 's>,
         operands: FxHashSet<ExprId>,
-        follows_throws: bool,
+        throws: Throws,
     ) -> Self {
-        let bound = follower.inputs.bound;
-        let scopes = (0..bound.scopes.len() as u32).map(ScopeId);
-        let functions_around_code = scopes.filter_map(|scope| {
-            let around = bound.code_unit(bound.scopes[scope.idx()].parent.some()?);
-            match around {
-                CodeUnit::Function(function) if around != bound.code_unit(scope) => Some(function),
-                _ => None,
-            }
-        });
-        let functions_around_code = match follows_throws {
-            true => functions_around_code.collect(),
-            false => FxHashSet::default(),
-        };
         Execution {
             follower,
             operands,
@@ -386,13 +402,12 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             constructions_running: 0,
             receivers: Vec::new(),
             attempts: Vec::new(),
-            follows_throws,
             may_throw: false,
-            functions_around_code,
-            steps_left: match follows_throws {
-                true => MOST_STEPS_WITH_THROWS,
-                false => MOST_STEPS,
+            steps_left: match throws {
+                Throws::Followed { .. } => MOST_STEPS_WITH_THROWS,
+                Throws::Ignored => MOST_STEPS,
             },
+            throws,
         }
     }
 
@@ -942,7 +957,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
                     return self.run_caught(state, block, param, handler);
                 };
                 self.may_throw = true;
-                let follows_throws = self.follows_throws;
+                let follows_throws = self.throws.are_followed();
                 if follows_throws {
                     self.begin_attempt(&state);
                 }
@@ -1016,7 +1031,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
         handler: StmtId,
     ) -> Ways<Flow> {
         let hir = self.follower.inputs.hir;
-        if self.follows_throws && handler.is_none() {
+        if self.throws.are_followed() && handler.is_none() {
             return self.run(state, block);
         }
         self.begin_attempt(&state);
@@ -1053,7 +1068,7 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             return;
         };
         self.may_throw = true;
-        if !self.follows_throws || around.has_calls {
+        if !self.throws.are_followed() || around.has_calls {
             return;
         }
         around.thrown.push(state.clone());
@@ -2653,7 +2668,11 @@ impl<'f, 'i, 'a, 's> Execution<'f, 'i, 'a, 's> {
             self.receivers.pop();
         }
         self.functions_running.pop();
-        if self.follows_throws && !self.functions_around_code.contains(&function) {
+        if let Throws::Followed {
+            functions_around_code,
+        } = &self.throws
+            && !functions_around_code.contains(&function)
+        {
             for (state, _) in &mut ways {
                 self.forget_variables(state, function);
             }

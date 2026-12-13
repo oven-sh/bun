@@ -451,6 +451,8 @@ pub struct Resolver<'a> {
     pub prefer_module_field: bool,
     /// Resolves what this process runs, not what it builds.
     pub is_for_runtime: bool,
+    /// The entry points of `Bun.build()` are not the main module of the process that calls it.
+    pub ignores_preserve_symlinks_main: bool,
 
     /// This is an array of paths to resolve against. Used for passing an
     /// object '{ paths: string[] }' to `require` and `resolve`; This field
@@ -521,6 +523,7 @@ impl<'a> Resolver<'a> {
             dir_cache: from.dir_cache,
             prefer_module_field: from.prefer_module_field,
             is_for_runtime: from.is_for_runtime,
+            ignores_preserve_symlinks_main: from.ignores_preserve_symlinks_main,
             // Transient per-resolve scratch (only set for `require(..., {paths})`);
             // never carried across worker init.
             custom_dir_paths: None,
@@ -721,6 +724,7 @@ impl<'a> Resolver<'a> {
             outfile_of_build: None,
             prefer_module_field: true,
             is_for_runtime: false,
+            ignores_preserve_symlinks_main: false,
             custom_dir_paths: None,
             resolves_for_code_from_disk: false,
             packages_of_code_from_disk: Vec::new(),
@@ -1718,8 +1722,11 @@ impl<'a> Resolver<'a> {
             if let Some(query) = dir.get_entry(self.generation, name.filename) {
                 let symlink_path = query.entry().symlink(self.rfs(), self.store_fd);
                 let is_preserved = match kind.is_entry_point() {
-                    true => bun_options_types::node_module_flags::PRESERVE_SYMLINKS_MAIN
-                        .load(core::sync::atomic::Ordering::Relaxed),
+                    true => {
+                        !self.ignores_preserve_symlinks_main
+                            && bun_options_types::node_module_flags::PRESERVE_SYMLINKS_MAIN
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                    }
                     false => self.opts.preserve_symlinks,
                 };
                 if !symlink_path.is_empty() && !is_preserved {

@@ -65,7 +65,7 @@ pub struct ConfiguredRule {
     pub(super) instance: OnceLock<Instance>,
     /// The error ESLint's rule throws for these options even though its schema accepts them, from
     /// [`Rule::validate`](crate::rule::Rule::validate). ESLint stops at the first file the rule runs on (see
-    /// [`LintResult::thrown`](super::LintResult::thrown)). Computed the first time a linter runs the rule.
+    /// [`LintStatus::Thrown`](super::LintStatus::Thrown)). Computed the first time a linter runs the rule.
     pub(super) options_error: OnceLock<Option<Arc<[u8]>>>,
     /// See [`ConfiguredRule::reported_as`].
     reported_as: &'static Meta,

@@ -37,6 +37,20 @@ pub(super) enum CopyKind {
     DefaultAlone,
 }
 
+impl CopyKind {
+    fn of(copy: &CopiedExports) -> CopyKind {
+        if copy.has_marker {
+            CopyKind::Marked
+        } else if copy.passes_marked_answer_on {
+            CopyKind::Star
+        } else if copy.wraps_unmarked_answer {
+            CopyKind::DefaultAlone
+        } else {
+            CopyKind::Unmarked
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(super) enum StandsFor {
     ImportedNamespace(ModuleRef),
@@ -470,7 +484,7 @@ impl FileBinder<'_, '_> {
                     && !self.is_exported(symbol)
                     && !self.bound.is_visible_to_eval(symbol);
                 return match is_holder {
-                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, answer, None),
+                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, None),
                     false => self.look_at(answer),
                 };
             }
@@ -480,14 +494,14 @@ impl FileBinder<'_, '_> {
         }
         if let Some(symbol) = self.find_holder_of_marked_module(call, answer) {
             self.imports.unread_sites.push((call, false));
-            return add_holder(roots, holders, symbol, call, view, answer, None);
+            return add_holder(roots, holders, symbol, call, view, None);
         }
         let (hir, bound) = (self.hir, self.bound);
         if let (_, Parent::VarInit(declaration)) = self.find_use_behind_known_conditions(call)
             && let Some(symbol) = self.find_holder_declared_by(declaration)
         {
             self.imports.unread_sites.push((call, false));
-            return add_holder(roots, holders, symbol, call, view, answer, None);
+            return add_holder(roots, holders, symbol, call, view, None);
         }
         match bound.parent_of_expr(find_outermost_type_assertion(hir, bound, call)) {
             Parent::VarInit(declaration) => {
@@ -612,20 +626,7 @@ impl FileBinder<'_, '_> {
         if site.evaluates {
             self.imports.unread_sites.push((call, false));
         }
-        let kind = if copy.has_marker {
-            CopyKind::Marked
-        } else if copy.passes_marked_answer_on {
-            CopyKind::Star
-        } else if copy.wraps_unmarked_answer {
-            CopyKind::DefaultAlone
-        } else {
-            CopyKind::Unmarked
-        };
-        let stands_for = StandsFor::Copy {
-            module: site.target,
-            kind,
-        };
-        add_holder(roots, holders, symbol, call, view, stands_for, Some(copy));
+        add_holder(roots, holders, symbol, call, view, Some(copy));
         true
     }
 
@@ -1148,9 +1149,16 @@ fn add_holder(
     symbol: SymbolId,
     call: ExprId,
     view: View,
-    stands_for: StandsFor,
     copy: Option<CopiedExports>,
 ) {
+    let stands_for = match (view, &copy) {
+        (View::Namespace(module) | View::Exports(module), Some(copy)) => StandsFor::Copy {
+            module,
+            kind: CopyKind::of(copy),
+        },
+        (View::Namespace(module), None) => StandsFor::RequiredNamespace(module),
+        (View::Exports(module), None) => StandsFor::Exports(module),
+    };
     roots.push(Root {
         symbol,
         stands_for,

@@ -535,9 +535,6 @@ struct Builder<'t> {
     can_start_with_check: &'t Cell<bool>,
     /// The open paragraph starts with one.
     starts_with_check: bool,
-    /// The syntax `leaves_paragraph` parses two lines with. If `None`, lines that are paragraph text only because
-    /// they're indented aren't handled specially.
-    two_lines: Option<Syntax>,
     /// A pending line break. How it's printed depends on the node after it.
     guarded_break: Option<GuardedBreak>,
     /// For oxfmt: the current line is one that it prints verbatim.
@@ -553,6 +550,8 @@ struct GuardedBreak {
     /// The line before it, and the line after it without its indentation.
     above: (u32, u32),
     line: (u32, u32),
+    /// The syntax `leaves_paragraph` parses the two lines with.
+    two_lines: Syntax,
 }
 
 #[derive(Copy, Clone)]
@@ -1522,7 +1521,15 @@ impl Builder<'_> {
 
     /// The line break at `self.inline_range`, if how it's printed depends on what follows it.
     fn guarded_break(&mut self, kind: LineBreak) -> Option<GuardedBreak> {
-        self.two_lines?;
+        let two_lines = match self.syntax {
+            Syntax::WithDirectives => Syntax::TwoLines,
+            Syntax::Markdown => Syntax::MarkdownTwoLines,
+            Syntax::TwoLines
+            | Syntax::MarkdownTwoLines
+            | Syntax::Plain
+            | Syntax::Mdx
+            | Syntax::CommonMark { .. } => return None,
+        };
         let next = self
             .lines
             .partition_point(|line| line.beg <= self.inline_range.0);
@@ -1561,12 +1568,13 @@ impl Builder<'_> {
             kind,
             above: (above.beg, above.end),
             line: (line.beg, line.end),
+            two_lines,
         })
     }
 
     /// `follower` comes next, which settles how the line break before it is printed.
     fn end_guarded_break(&mut self, follower: Follower) {
-        let (Some(it), Some(two_lines)) = (self.guarded_break.take(), self.two_lines) else {
+        let Some(it) = self.guarded_break.take() else {
             return;
         };
         let text = self.text;
@@ -1594,7 +1602,8 @@ impl Builder<'_> {
                 && (self.is_on_verbatim_line || is_verbatim_line));
         self.is_on_verbatim_line = is_verbatim_line;
         // After a line break that stays, the line above isn't considered.
-        let ends_paragraph = leaves_paragraph((!stays).then(|| slice(it.above)), line, two_lines);
+        let ends_paragraph =
+            leaves_paragraph((!stays).then(|| slice(it.above)), line, it.two_lines);
         if let LineBreak::Soft { matches_source } = it.kind {
             // A line that looks like a setext underline is escaped.
             let marks = line.trim_ascii_end();
@@ -2265,11 +2274,6 @@ pub(crate) fn parse_lines(
         alt_end: 0,
         can_start_with_check: &can_start_with_check,
         starts_with_check: false,
-        two_lines: match syntax {
-            Syntax::WithDirectives => Some(Syntax::TwoLines),
-            Syntax::Markdown => Some(Syntax::MarkdownTwoLines),
-            _ => None,
-        },
         guarded_break: None,
         is_on_verbatim_line: false,
     };

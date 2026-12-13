@@ -62,7 +62,25 @@ fn separator(is_last: bool, _: Turn) -> bool {
     is_last
 }
 
+#[derive(Clone, Copy)]
+enum Move {
+    Left,
+    Back,
+}
+
+// Not `Back`: the branch names the other case.
+fn side(is_left: bool, _: Move) -> &'static str {
+    if is_left { "left" } else { "right" }
+}
+
+struct Walk {
+    // Fine: it changes.
+    is_back: bool,
+}
+
 fn main() {
+    let mut walk = Walk { is_back: false };
+    walk.is_back = side(walk.is_back, Move::Left) == side(walk.is_back, Move::Back);
     let many = std::env::args().count() > 1;
     let _ = price(Fuel::Petrol) + price(Fuel::Diesel);
     let _ = pump(many).is_diesel && sells(many) && label(many);

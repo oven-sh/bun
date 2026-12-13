@@ -42,8 +42,9 @@ fn is_callback_expression<'a>(call: Expr<'a>, statement: Option<Stmt<'a>>) -> bo
 enum Enclosing<'a> {
     /// A `return`, or an arrow function.
     Returned,
-    /// The closest block, and whether it's a function body.
-    Block(List<'a, Stmt<'a>>, bool),
+    FunctionBody(List<'a, Stmt<'a>>),
+    /// Any other block.
+    Block(List<'a, Stmt<'a>>),
 }
 
 #[derive(Default)]
@@ -99,11 +100,13 @@ impl Rule for CallbackReturn {
         let enclosing = cx.state.enclosing.find(Node::Expr(e), |child, ancestor| match ancestor {
             Node::Stmt(statement) => match statement.kind() {
                 StmtKind::Return(_) => Some(Enclosing::Returned),
-                StmtKind::Block(body) => Some(Enclosing::Block(body, false)),
+                StmtKind::Block(body) => Some(Enclosing::Block(body)),
                 _ => None,
             },
             Node::Func(func) => match (child, func.body_statements()) {
-                (Node::Stmt(_), Some(body)) if func.kind() != FnKind::StaticBlock => Some(Enclosing::Block(body, true)),
+                (Node::Stmt(_), Some(body)) if func.kind() != FnKind::StaticBlock => {
+                    Some(Enclosing::FunctionBody(body))
+                }
                 _ if func.is_arrow() => Some(Enclosing::Returned),
                 _ => None,
             },
@@ -112,10 +115,10 @@ impl Rule for CallbackReturn {
         if matches!(enclosing, Some(Enclosing::Returned)) {
             return;
         }
-        if let Some(Enclosing::Block(body, is_function_body)) = enclosing {
+        if let Some(Enclosing::FunctionBody(body) | Enclosing::Block(body)) = enclosing {
             let mut from_last = body.iter().rev();
             let (last, before_last) = (from_last.next(), from_last.next());
-            if is_function_body && is_callback_expression(e, last) {
+            if matches!(enclosing, Some(Enclosing::FunctionBody(_))) && is_callback_expression(e, last) {
                 return;
             }
             if last.is_some_and(|it| it.tag() == StmtTag::Return) && is_callback_expression(e, before_last) {

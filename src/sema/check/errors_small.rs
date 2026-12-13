@@ -570,7 +570,7 @@ impl<'p> Checker<'p, '_> {
                     Some(SymbolAtLocation::Symbol(files.canonical(symbol)))
                 }
                 ExprKind::This => {
-                    let container = hir.get_this_container(node, false, false);
+                    let container = hir.get_this_container(node);
                     if hir.kind(container).is_function_like()
                         && let Some(function) = hir.function_of(container).some()
                     {

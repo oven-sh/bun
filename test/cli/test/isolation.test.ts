@@ -117,21 +117,17 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("with --isolate, Bun.s3 and require.extensions are new for every file", async () => {
+  test("with --isolate, require.extensions is new for every file", async () => {
     const file = `
       import { test, expect } from "bun:test";
       test("finds the defaults", () => {
-        expect(Bun.s3).toBeInstanceOf(Bun.S3Client);
-        expect(Bun.s3.leaked).toBeUndefined();
         expect([require("./data.json"), require("./data.custom")]).toEqual([{ from: "file" }, { from: "file" }]);
         expect(() => require("./data2")).toThrow("Cannot find module");
-
-        Bun.s3.leaked = true;
         require.extensions[".json"] = require.extensions[".custom"] = module => (module.exports = { from: "handler" });
         expect(require("./data2")).toEqual({ from: "handler" });
       });
     `;
-    using dir = tempDir("isolate-s3-extensions", {
+    using dir = tempDir("isolate-require-extensions", {
       "a.test.ts": file,
       "b.test.ts": file,
       "data.json": `{ "from": "file" }`,

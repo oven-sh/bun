@@ -2894,9 +2894,8 @@ test.concurrent("a worker that is gone can be collected", async () => {
       import { once } from "node:events";
 
       if (cluster.isPrimary) {
-        const count = 6;
         await Promise.all(
-          Array.from({ length: count }, () => {
+          Array.from({ length: 6 }, () => {
             const worker = cluster.fork();
             return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
           }),
@@ -2904,7 +2903,7 @@ test.concurrent("a worker that is gone can be collected", async () => {
         const alive = () => (Bun.gc(true), heapStats().objectTypeCounts.Subprocess ?? 0);
         // The prototype has the same name.
         for (let i = 0; i < 20 && alive() > 1; i++) await new Promise(resolve => setImmediate(resolve));
-        console.log(alive() < count);
+        console.log(alive());
       } else {
         process.exit(0);
       }
@@ -2918,5 +2917,5 @@ test.concurrent("a worker that is gone can be collected", async () => {
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
 });

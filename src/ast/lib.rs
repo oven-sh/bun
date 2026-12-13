@@ -3002,7 +3002,7 @@ impl Drop for StoreResetGuard {
 /// no-op once the slab (or an `ASTMemoryAllocator` override) is installed,
 /// so no `Once` guard is needed (and a process-global `Once` would be wrong
 /// anyway: the backing `INSTANCE` is `#[thread_local]`).
-#[inline]
+#[inline(never)]
 pub fn initialize_store() {
     expr::data::Store::create();
     stmt::data::Store::create();

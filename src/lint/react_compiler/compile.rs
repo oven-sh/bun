@@ -1,7 +1,7 @@
 //! Runs one function through the compiler.
 
 use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
@@ -9,7 +9,7 @@ use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic,
-    CompilerSuggestion, CompilerSuggestionOperation, ErrorCategory, SourceLocation,
+    CompilerSuggestion, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
 use bun_react_compiler::hir::environment_config::ExhaustiveDepsReportMode;
@@ -286,14 +286,7 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
     let converted = |it: CompilerSuggestion| {
         let start = converted.span_of(u32::try_from(it.range.0).ok()?)?;
         let end = converted.span_of(u32::try_from(it.range.1).ok()?)?;
-        let text = it.text.unwrap_or_default();
         Some(Suggestion {
-            edit: match it.op {
-                CompilerSuggestionOperation::InsertBefore => Edit::InsertBefore(text),
-                CompilerSuggestionOperation::InsertAfter => Edit::InsertAfter(text),
-                CompilerSuggestionOperation::Remove => Edit::Remove,
-                CompilerSuggestionOperation::Replace => Edit::Replace(text),
-            },
             range: Span::new(start.start, end.end.max(start.start)),
             kind: it.kind,
         })

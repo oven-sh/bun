@@ -41,16 +41,6 @@ pub enum Detail {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Suggestion {
-    pub edit: Edit,
     pub range: Span,
     pub kind: CompilerSuggestionKind,
-}
-
-/// `CompilerSuggestionOperation`, with the text to write.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Edit {
-    InsertBefore(String),
-    InsertAfter(String),
-    Remove,
-    Replace(String),
 }

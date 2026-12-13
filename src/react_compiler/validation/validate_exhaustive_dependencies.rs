@@ -1,7 +1,7 @@
 use crate::collections::{FxHashSet as HashSet, IdBitSet, IdMap, sort_slice_by};
 use crate::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, CompilerSuggestion, CompilerSuggestionKind,
-    CompilerSuggestionOperation, ErrorCategory, SourceLocation,
+    ErrorCategory, SourceLocation,
 };
 use crate::hir::environment::Environment;
 use crate::hir::environment_config::ExhaustiveDepsReportMode;
@@ -1418,10 +1418,8 @@ fn validate_dependencies(
                 .join(", ")
         );
         Some(CompilerSuggestion {
-            op: CompilerSuggestionOperation::Replace,
             range: (start_index as usize, end_index as usize),
-            kind: CompilerSuggestionKind::UpdateDependencies,
-            text: Some(text),
+            kind: CompilerSuggestionKind::UpdateDependencies(text),
         })
     });
 
@@ -1538,7 +1536,7 @@ fn validate_dependencies(
     // (matches TS: only adds hint when suggestion != null, using suggestion.text)
     if let Some(ref suggestions) = diagnostic.suggestions {
         if let Some(suggestion) = suggestions.first() {
-            if let Some(ref text) = suggestion.text {
+            if let CompilerSuggestionKind::UpdateDependencies(ref text) = suggestion.kind {
                 diagnostic.details.push(CompilerDiagnosticDetail::Hint {
                     message: format!("Inferred dependencies: `{text}`"),
                 });

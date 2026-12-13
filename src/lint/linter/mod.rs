@@ -79,7 +79,7 @@ pub use syntax::{
 };
 
 use crate::ast::File;
-use crate::context::{Diagnostic, ErrorClass, Severity};
+use crate::context::{Diagnostic, Severity};
 use crate::js_plugin;
 use crate::language::{ConfigFlavor, Tool};
 use crate::options::{Json, Options};
@@ -972,9 +972,9 @@ impl<S: RuleSet> Linter<S> {
             crate::runner::run(file, &enabled, &prepared.missing_in_oxlint, wants_fixes);
         if let Some(thrown) = file.sink.thrown.take() {
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
-            let error_text = match (thrown.class, file.language().tool()) {
-                (ErrorClass::Error, Tool::Eslint) => thrown.message,
-                (class, _) => [class.name().as_bytes(), b": ", &thrown.message].concat(),
+            let error_text = match (thrown.name, file.language().tool()) {
+                ("Error", Tool::Eslint) => thrown.message,
+                (name, _) => [name.as_bytes(), b": ", &thrown.message].concat(),
             };
             let id = ran(thrown.rule as usize).map_or_else(Vec::new, |it| it.id().to_vec());
             let error = ThrownError {

@@ -164,30 +164,14 @@ impl File<'_> {
     }
 }
 
-/// The JavaScript class of the error that a rule throws.
-#[derive(Copy, Clone)]
-pub enum ErrorClass {
-    Error,
-    RangeError,
-}
-
-impl ErrorClass {
-    /// `error.name`
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            ErrorClass::Error => "Error",
-            ErrorClass::RangeError => "RangeError",
-        }
-    }
-}
-
 /// [`Cx::throw`], [`Cx::throw_for_selector`]
 pub(crate) struct Thrown {
     /// Same as `Diagnostic::rule`.
     pub(crate) rule: u16,
     /// `None` if it's thrown before ESLint reaches any node, outside the rule's code.
     pub(crate) at: Option<u32>,
-    pub(crate) class: ErrorClass,
+    /// `error.name`
+    pub(crate) name: &'static str,
     /// `error.message`
     pub(crate) message: Vec<u8>,
 }
@@ -238,7 +222,8 @@ impl<'a, R: Rule> Cx<'a, R> {
     }
 
     /// Does what `throw new Error(message)` does in a JavaScript rule. It's for a rule that can't do its job, for
-    /// example because a file named in its options is missing. `at` is the node whose listener throws.
+    /// example because a file named in its options is missing. `name` is the class of the error, and `at` is the node
+    /// whose listener throws.
     ///
     /// The rule's severity doesn't matter. With an oxlint config, the file gets one error that has no rule name and
     /// that no comment can disable. The rest matches what oxlint does when a JavaScript plugin rule throws. Findings
@@ -249,8 +234,8 @@ impl<'a, R: Rule> Cx<'a, R> {
     /// Only one throw per file counts, so it's fine to call this for every node. The call returns, so `return` after
     /// it.
     #[inline]
-    pub fn throw(&self, at: impl Spanned, class: ErrorClass, message: impl Into<Vec<u8>>) {
-        self.base.throw(at.span().start, class, message.into());
+    pub fn throw(&self, at: impl Spanned, name: &'static str, message: impl Into<Vec<u8>>) {
+        self.base.throw(at.span().start, name, message.into());
     }
 
     /// The repeat count that JavaScript's `" ".repeat(count)` would use. `None` if it would throw, in which case the
@@ -260,7 +245,7 @@ impl<'a, R: Rule> Cx<'a, R> {
         match self.base.repeat_count(count) {
             Ok(count) => Some(count),
             Err(message) => {
-                self.throw(at, ErrorClass::RangeError, message);
+                self.throw(at, "RangeError", message);
                 None
             }
         }
@@ -273,7 +258,7 @@ impl<'a, R: Rule> Cx<'a, R> {
         *self.base.file.sink.thrown.borrow_mut() = Some(Thrown {
             rule: self.base.rule,
             at: None,
-            class: ErrorClass::Error,
+            name: "Error",
             message: error.message().to_vec(),
         });
     }
@@ -378,7 +363,7 @@ impl<'a> CxBase<'a> {
 
     #[cold]
     #[inline(never)]
-    fn throw(&self, at: u32, class: ErrorClass, message: Vec<u8>) {
+    fn throw(&self, at: u32, name: &'static str, message: Vec<u8>) {
         let (rule, at) = (self.rule, Some(at));
         let mut thrown = self.file.sink.thrown.borrow_mut();
         // Listeners are called in no particular order here. ESLint gets to the first node in the text first.
@@ -386,7 +371,7 @@ impl<'a> CxBase<'a> {
             *thrown = Some(Thrown {
                 rule,
                 at,
-                class,
+                name,
                 message,
             });
         }

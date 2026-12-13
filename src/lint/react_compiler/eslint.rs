@@ -11,7 +11,7 @@
 //! The compiler bundled with the plugin is written in TypeScript and is older than the one here. Where only the wording
 //! or the order of a list differs, [`render`] produces the plugin's version.
 
-use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
+use crate::finding::{Detail, Finding, FindingKind, Suggestion};
 use crate::oxlint::{enclosing_property, find};
 use bun_core::strings;
 use bun_lint::ast::{BinOp, File};
@@ -128,7 +128,7 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
     }
 
     let suggestions = (finding.suggestions.iter())
-        .filter(|it| has_list || it.kind != CompilerSuggestionKind::UpdateDependencies)
+        .filter(|it| has_list || !matches!(it.kind, CompilerSuggestionKind::UpdateDependencies(_)))
         .map(suggested);
     let mut suggestions: Vec<Suggested> = suggestions.collect();
     if finding.category == ErrorCategory::Syntax
@@ -153,23 +153,14 @@ pub(crate) fn render<'a>(file: &'a File<'a>, finding: &Finding) -> Option<Report
 
 /// `makeSuggestions`
 fn suggested(suggestion: &Suggestion) -> Suggested {
-    let sorted = |text: &str| {
-        let mut sorted = Vec::new();
-        match suggestion.kind {
-            CompilerSuggestionKind::UpdateDependencies => write_dependencies(&mut sorted, text),
-            CompilerSuggestionKind::RemoveSuppression => sorted.extend_from_slice(text.as_bytes()),
-        }
-        sorted
-    };
-    let (range, text) = match &suggestion.edit {
-        Edit::InsertBefore(text) => (Span::empty(suggestion.range.start), sorted(text)),
-        Edit::InsertAfter(text) => (Span::empty(suggestion.range.end), sorted(text)),
-        Edit::Replace(text) => (suggestion.range, sorted(text)),
-        Edit::Remove => (suggestion.range, Vec::new()),
-    };
+    let mut text = Vec::new();
+    match &suggestion.kind {
+        CompilerSuggestionKind::UpdateDependencies(list) => write_dependencies(&mut text, list),
+        CompilerSuggestionKind::RemoveSuppression => {}
+    }
     Suggested {
         description: suggestion.kind.description().as_bytes().to_vec(),
-        range,
+        range: suggestion.range,
         text,
     }
 }

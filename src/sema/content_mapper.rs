@@ -684,6 +684,17 @@ impl Method {
             Method::CloseProject => b"closeProject",
         }
     }
+
+    /// How long to wait for the response. `None`: until the process answers or exits.
+    pub fn timeout_seconds(self) -> Option<u32> {
+        match self {
+            Method::Initialize => Some(INITIALIZE_TIMEOUT_SECONDS),
+            Method::OpenProject | Method::Transform => None,
+            // Nothing depends on the answer. The original waits for it, after it has printed the errors, and never
+            // exits if the mapper doesn't answer.
+            Method::CloseProject => Some(0),
+        }
+    }
 }
 
 /// A request to a mapper's process.
@@ -691,8 +702,6 @@ pub struct Call<'a> {
     pub mapper: &'a Mapper,
     pub method: Method,
     pub params: Json,
-    /// How long to wait for the response. `None`: until the process answers or exits.
-    pub timeout_seconds: Option<u32>,
 }
 
 /// Why a [`Call`] has no result.
@@ -1351,7 +1360,6 @@ impl Processes {
                 b"positionEncodings".to_vec(),
                 Json::Array(encodings.into()),
             )]),
-            timeout_seconds: Some(INITIALIZE_TIMEOUT_SECONDS),
         });
         let response = response.map_err(|error| match error {
             CallError::NotStarted { detail } => InitializeError::ProcessStart {
@@ -1559,7 +1567,6 @@ impl<'a> Project<'a> {
                 (b"content".to_vec(), Json::String(content.to_vec())),
                 (b"projectHandle".to_vec(), Json::String(handle)),
             ]),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Request)?;
         let response = response.ok_or(TransformError::Response)?;
@@ -1598,7 +1605,6 @@ impl<'a> Project<'a> {
             mapper,
             method: Method::OpenProject,
             params: Json::Object(params),
-            timeout_seconds: None,
         });
         let response = response.map_err(|_| TransformError::Project(ProjectError::Failed))?;
         let response = response.ok_or(TransformError::Project(ProjectError::MalformedResponse))?;
@@ -1625,13 +1631,10 @@ impl<'a> Project<'a> {
                 } => option_diagnostics.append(of_project),
             }
             let handle = Json::String(std::mem::take(&mut entry.handle));
-            // Nothing depends on the answer, so this doesn't wait for it. The original does, after it has printed
-            // the errors, and never exits if the mapper doesn't answer.
             let _ = self.processes.transport.call(&Call {
                 mapper,
                 method: Method::CloseProject,
                 params: Json::Object(vec![(b"projectHandle".to_vec(), handle)]),
-                timeout_seconds: Some(0),
             });
         }
         Closed {

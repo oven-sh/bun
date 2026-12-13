@@ -18,7 +18,7 @@ mod prefix;
 mod residuals;
 mod tiles;
 
-use self::analysis::Transforms;
+use self::analysis::{Tiled, Transforms};
 use self::bit_writer::BitWriter;
 use self::palette::{Colors, Palette};
 use self::predictor::HiddenColors;
@@ -190,13 +190,13 @@ impl Stream {
                 *pixel = sub(*pixel, green << 16 | green);
             }
         }
-        if transforms.predictor {
+        if transforms.tiled != Tiled::None {
             let (bits, hidden) = (bits.of_transforms, self.hidden);
             let modes = predictor::apply(&mut pixels, width, height, bits, hidden)?;
             self.start_transform(TransformType::Predictor);
             image::write_tiles(&modes, quality, &mut self.writer)?;
         }
-        if transforms.cross_color {
+        if transforms.tiled == Tiled::PredictorAndCrossColor {
             let tiles = cross_color::apply(&mut pixels, width, height, bits.of_transforms)?;
             self.start_transform(TransformType::CrossColor);
             image::write_tiles(&tiles, quality, &mut self.writer)?;

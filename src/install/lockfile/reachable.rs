@@ -83,6 +83,15 @@ impl Options {
     }
 }
 
+/// The edges that a walk leaves out, besides those that `Options` turns off.
+#[derive(Clone, Copy)]
+pub enum Skip<'a> {
+    Nothing,
+    /// The `workspaces` of a root (`--filter`).
+    WorkspaceEdges,
+    OptionalEdgesTo(&'a DynamicBitSet),
+}
+
 /// Caches that are valid for one `resolutions` buffer. Each set is computed on first use.
 #[derive(Default)]
 pub(crate) struct Linked {
@@ -131,7 +140,7 @@ impl Linked {
                     roots.push(workspace);
                 }
             }
-            packages_from(lockfile, resolutions, &roots, false, options)
+            packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
         });
         !linked.is_set(resolutions[dep_id as usize] as usize)
     }
@@ -143,20 +152,20 @@ pub fn packages(lockfile: &Lockfile, resolutions: &[PackageID], options: Options
         lockfile,
         resolutions,
         core::slice::from_ref(&options.root),
-        true,
+        Skip::Nothing,
         options,
     )
 }
 
-// `options.root` is ignored; `follow_workspace_edges: false` keeps a root's workspace edges out of the walk (`--filter`).
+// `options.root` is ignored.
 pub fn packages_from(
     lockfile: &Lockfile,
     resolutions: &[PackageID],
     roots: &[PackageID],
-    follow_workspace_edges: bool,
+    skip: Skip<'_>,
     options: Options,
 ) -> DynamicBitSet {
-    Walk::new(lockfile, resolutions, follow_workspace_edges, options).reach(roots)
+    Walk::new(lockfile, resolutions, skip, options).reach(roots)
 }
 
 // `roots`, plus every package a non-optional edge leads to. Skips optional edges to `left_out`.
@@ -167,8 +176,8 @@ pub(crate) fn required_without(
     options: Options,
     left_out: &DynamicBitSet,
 ) -> DynamicBitSet {
-    let mut walk = Walk::new(lockfile, resolutions, true, options);
-    walk.left_out = Some(left_out);
+    let skip = Skip::OptionalEdgesTo(left_out);
+    let walk = Walk::new(lockfile, resolutions, skip, options);
     let reached = walk.reach(roots);
     let mut required = walk.empty_seen();
     for &root in roots {
@@ -297,10 +306,10 @@ pub fn dev_packages_from(
     lockfile: &Lockfile,
     resolutions: &[PackageID],
     roots: &[PackageID],
-    follow_workspace_edges: bool,
+    skip: Skip<'_>,
     options: Options,
 ) -> DynamicBitSet {
-    let walk = Walk::new(lockfile, resolutions, follow_workspace_edges, options);
+    let walk = Walk::new(lockfile, resolutions, skip, options);
     let mut seen = walk.empty_seen();
     let mut importers: Vec<PackageID> = Vec::new();
     for &root in roots {
@@ -315,7 +324,7 @@ pub fn dev_packages_from(
             let behavior = walk.deps[dep_id].behavior;
             let target = walk.resolutions[dep_id];
             if behavior.is_workspace() {
-                if follow_workspace_edges && mark(&mut seen, target) {
+                if walk.follows_workspace_edges() && mark(&mut seen, target) {
                     importers.push(target);
                 }
                 continue;
@@ -334,17 +343,15 @@ struct Walk<'a> {
     metas: &'a [Meta],
     deps: &'a [Dependency],
     resolutions: &'a [PackageID],
-    follow_workspace_edges: bool,
-    follow_all: bool,
+    skip: Skip<'a>,
     options: Options,
-    left_out: Option<&'a DynamicBitSet>,
 }
 
 impl<'a> Walk<'a> {
     fn new(
         lockfile: &'a Lockfile,
         resolutions: &'a [PackageID],
-        follow_workspace_edges: bool,
+        skip: Skip<'a>,
         options: Options,
     ) -> Walk<'a> {
         Walk {
@@ -352,15 +359,8 @@ impl<'a> Walk<'a> {
             metas: lockfile.packages.items_meta(),
             deps: lockfile.buffers.dependencies.as_slice(),
             resolutions,
-            follow_workspace_edges,
-            follow_all: follow_workspace_edges
-                && options.dev
-                && options.optional
-                && options.peer
-                && options.optional_peer
-                && options.bundled,
+            skip,
             options,
-            left_out: None,
         }
     }
 
@@ -380,8 +380,25 @@ impl<'a> Walk<'a> {
         seen
     }
 
+    fn follows_workspace_edges(&self) -> bool {
+        match self.skip {
+            Skip::WorkspaceEdges => false,
+            Skip::Nothing | Skip::OptionalEdgesTo(_) => true,
+        }
+    }
+
+    fn follows_all(&self) -> bool {
+        let options = &self.options;
+        self.follows_workspace_edges()
+            && options.dev
+            && options.optional
+            && options.peer
+            && options.optional_peer
+            && options.bundled
+    }
+
     fn follows(&self, behavior: Behavior) -> bool {
-        !(!self.follow_workspace_edges && behavior.is_workspace())
+        (self.follows_workspace_edges() || !behavior.is_workspace())
             && !(behavior.is_bundled() && !self.options.bundled)
             && self.options.group_enabled(behavior)
     }
@@ -398,9 +415,8 @@ impl<'a> Walk<'a> {
             return;
         }
         if behavior.contains(Behavior::OPTIONAL)
-            && self
-                .left_out
-                .is_some_and(|left_out| left_out.is_set(target as usize))
+            && let Skip::OptionalEdgesTo(left_out) = self.skip
+            && left_out.is_set(target as usize)
         {
             return;
         }
@@ -417,9 +433,10 @@ impl<'a> Walk<'a> {
     fn edges(&self, parent: PackageID) -> impl Iterator<Item = (PackageID, Behavior)> {
         let slice = self.dep_slices[parent as usize];
         let siblings = slice.get(self.deps);
+        let follows_all = self.follows_all();
         (slice.begin() as usize..slice.end() as usize).filter_map(move |dep_id| {
             let dep = &self.deps[dep_id];
-            let followed = self.follow_all
+            let followed = follows_all
                 || (self.follows(dep.behavior) && !self.options.omits_optional_peer(dep, siblings));
             followed.then(|| (self.resolutions[dep_id], dep.behavior))
         })

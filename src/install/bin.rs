@@ -26,6 +26,8 @@ use crate::resolution;
 #[cfg(windows)]
 use crate::windows_shim::BinLinkingShim as WinBinLinkingShim;
 #[cfg(windows)]
+use crate::windows_shim::BinPathKind;
+#[cfg(windows)]
 use crate::windows_shim::Shebang as WinShimShebang;
 
 bun_output::declare_scope!(BinLinker, hidden);
@@ -715,7 +717,7 @@ fn bin_dir_path(node_modules: &[u8]) -> Path {
 
 /// For the entries of `directories.bin`. A bin name never has a `\`, see `normalized_bin_name`.
 fn is_bin_entry(entry: &sys::dir_iterator::IteratorResult<'_>) -> bool {
-    matches!(entry.kind, sys::EntryKind::SymLink | sys::EntryKind::File)
+    matches!(entry.kind(), sys::EntryKind::SymLink | sys::EntryKind::File)
         && !strings::contains_char(entry.name.slice_u8(), b'\\')
 }
 
@@ -1106,10 +1108,10 @@ impl<'a> Linker<'a> {
 
         // The shim resolves `bin_path` relative to the parent of its directory. Other targets are
         // absolute.
-        let (bin_path, is_absolute_target): (&[u8], bool) =
+        let (bin_path, bin_path_kind) =
             match strings::without_prefix_if_possible_comptime(rel_target.as_bytes(), b"..\\") {
-                Some(rel_to_parent) => (rel_to_parent, false),
-                None => (abs_target.as_bytes(), true),
+                Some(rel_to_parent) => (rel_to_parent, BinPathKind::Relative),
+                None => (abs_target.as_bytes(), BinPathKind::Absolute),
             };
 
         let bin_path_w: &[u16] = &OSPath::from(bin_path);
@@ -1123,7 +1125,7 @@ impl<'a> Linker<'a> {
 
         let shim = WinBinLinkingShim {
             bin_path: bin_path_w,
-            is_absolute_target,
+            bin_path_kind,
             shebang,
         };
 

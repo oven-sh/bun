@@ -1184,7 +1184,7 @@ impl PublishCommand {
         while let Some(entry) = pack::next_dir_entry(&mut iter, b"") {
             let name = entry.name.slice_u8();
             // Symlinks are not packed, so a symlinked README is not the readme either.
-            if entry.kind == bun_sys::EntryKind::File && is_readme_filename(name) {
+            if entry.kind() == bun_sys::EntryKind::File && is_readme_filename(name) {
                 return Some(ReadmeInfo {
                     filename: name.to_vec(),
                     contents: bun_sys::File::read_from(&workspace_dir, name).ok()?,
@@ -1358,7 +1358,7 @@ impl PublishCommand {
 
                 bin_props.push(string_property(cli_dupe(name.as_bytes()), subpath));
 
-                if entry.kind == bun_sys::EntryKind::Directory {
+                if entry.kind() == bun_sys::EntryKind::Directory {
                     let Ok(subdir) = bun_sys::openat(&dir, name, bun_sys::O::DIRECTORY, 0) else {
                         continue;
                     };

@@ -378,7 +378,7 @@ fn find_playwright_shell() -> Option<ZBox> {
             Ok(None) => break,
             Err(_) => return None,
         };
-        if entry.kind != bun_sys::EntryKind::Directory {
+        if entry.kind() != bun_sys::EntryKind::Directory {
             continue;
         }
         // The iterator requests UTF-8 names

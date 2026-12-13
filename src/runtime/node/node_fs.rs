@@ -2206,7 +2206,7 @@ mod _async_tasks {
                     Ok(None) => break,
                 };
                 let cname = current.name.slice();
-                if current.kind == crate::node::dirent::Kind::Directory {
+                if current.kind() == crate::node::dirent::Kind::Directory {
                     pending.push(src_path, dest_path, cname);
                     continue;
                 }
@@ -5048,8 +5048,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -5069,9 +5068,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -5101,9 +5099,8 @@ impl NodeFS {
                 while size > 0 {
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -5853,13 +5850,13 @@ impl NodeFS {
             let utf8_name = current.name.slice_u8();
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind.
-            let kind = if T::IS_DIRENT && current.kind == sys::FileKind::Unknown {
+            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
                 match sys::lstatat(fd, current.name.as_zstr()) {
                     Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
-                    Err(_) => current.kind,
+                    Err(_) => current.kind(),
                 }
             } else {
-                current.kind
+                current.kind()
             };
             T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
         }
@@ -5895,13 +5892,13 @@ impl NodeFS {
             }
 
             let utf16_name = current.name.slice();
-            // The u16 Dirent arm uses `current.kind`
+            // The u16 Dirent arm uses `current.kind()`
             // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
             T::append_entry_w(
                 entries,
                 utf16_name,
                 &dirent_path,
-                current.kind,
+                current.kind(),
                 args.encoding,
             );
         }
@@ -5977,10 +5974,10 @@ impl NodeFS {
             let name_to_copy = name_to_copy_z.as_bytes();
 
             // Track effective kind - may be resolved from .unknown via stat
-            let mut effective_kind = current.kind;
+            let mut effective_kind = current.kind();
 
             'enqueue: {
-                match current.kind {
+                match current.kind() {
                     // a symlink might be a directory or might not be
                     // if it's not a directory, the task will fail at that point.
                     sys::FileKind::SymLink |
@@ -6091,10 +6088,10 @@ impl NodeFS {
                 let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
 
                 // Track effective kind - may be resolved from .unknown via stat
-                let mut effective_kind = current.kind;
+                let mut effective_kind = current.kind();
 
                 'enqueue: {
-                    match current.kind {
+                    match current.kind() {
                         // a symlink might be a directory or might not be
                         // if it's not a directory, the task will fail at that point.
                         sys::FileKind::SymLink |
@@ -6838,7 +6835,7 @@ impl NodeFS {
                 RealpathVariant::Native => args.path.slice_z(inbuf),
                 RealpathVariant::Emulated => {
                     let parts = [args.path.slice()];
-                    let len = bun_node_path::resolve_buf_len(false, &parts);
+                    let len = bun_node_path::resolve_buf_len(bun_node_path::Style::Posix, &parts);
                     let mut bufs = vec![0u8; 2 * len];
                     let (buf, buf2) = bufs.split_at_mut(len);
                     let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
@@ -7463,7 +7460,7 @@ impl NodeFS {
                 Ok(Some(ent)) => ent,
             };
             let name_slice = current.name.slice();
-            if current.kind == sys::FileKind::Directory {
+            if current.kind() == sys::FileKind::Directory {
                 pending.push(src_path, dest_path, name_slice);
                 continue;
             }
@@ -7728,8 +7725,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -7749,9 +7745,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -7786,9 +7781,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -8593,7 +8587,7 @@ pub(crate) fn zig_delete_tree(
                 Err(err) => return Err(dt_err(err.get_errno())),
             };
             let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8646,7 +8640,7 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind,
+                            entry.kind(),
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8842,7 +8836,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                     Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
                 };
                 let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {

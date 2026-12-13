@@ -145,7 +145,7 @@ impl AccessorDirIter for SyscallDirIter {
     fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
         Ok(self.value.next()?.map(|entry| AccessorDirEntry {
             name: entry.name.slice_u8(),
-            kind: entry.kind.into(),
+            kind: entry.kind().into(),
         }))
     }
 

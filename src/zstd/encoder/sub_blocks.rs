@@ -1,6 +1,6 @@
 //! Writes a block as several that share their tables and come close to a given compressed length.
 
-use bun_zstd_decoder::format::{BLOCK_HEADER_LEN, BlockType, Encoding, MIN_MATCH};
+use bun_zstd_decoder::format::{BLOCK_HEADER_LEN, BlockType, MIN_MATCH};
 use bun_zstd_decoder::{Error, Output, Result};
 
 use crate::block::{self, BlockWriter, Content};
@@ -39,11 +39,10 @@ impl Budget {
 
 struct SubBlocks<'a, 'out> {
     writer: &'a BlockWriter,
-    literals_plan: LiteralsPlan,
+    literals_plan: LiteralsPlan<'a>,
     codes_plan: CodesPlan,
     /// What is not yet written.
     left: Content<'a>,
-    needs_literal_table: bool,
     needs_code_tables: bool,
     out: &'a mut Output<'out>,
 }
@@ -61,12 +60,8 @@ impl SubBlocks<'_, '_> {
         let entropy = &self.writer.entropy;
         // More than an attempt can take.
         let (header, out) = block::room_for_block(self.out, 4 * worst_case_len(len) + 256)?;
-        let Some((literals_len, has_literal_table)) = entropy.literals.write_part(
-            &self.literals_plan,
-            literals,
-            self.needs_literal_table,
-            out,
-        )?
+        let Some((literals_len, has_literal_table)) =
+            (entropy.literals).write_part(&self.literals_plan, literals, out)?
         else {
             return Ok(());
         };
@@ -85,7 +80,9 @@ impl SubBlocks<'_, '_> {
             *header = block::header(BlockType::Compressed, content_len, is_last);
             self.out.commit(BLOCK_HEADER_LEN + content_len);
             self.left = left;
-            self.needs_literal_table &= !has_literal_table;
+            if has_literal_table {
+                self.literals_plan.drop_description();
+            }
             self.needs_code_tables &= !has_code_tables;
         }
         Ok(())
@@ -102,7 +99,10 @@ fn try_write(
     out: &mut Output<'_>,
 ) -> Result<bool> {
     let written_before = out.written();
-    let Some(literals_plan) = writer.entropy.literals.plan(content.literals, tuning)? else {
+    let mut description = [0; _];
+    let Some(literals_plan) =
+        (writer.entropy.literals).plan(content.literals, tuning, &mut description)?
+    else {
         return Ok(false);
     };
     let codes_plan =
@@ -110,13 +110,11 @@ fn try_write(
             .entropy
             .codes
             .plan(content.sequences, content.counts, tuning.strategy)?;
-    let has_new_literal_table = literals_plan.encoding == Encoding::Compressed;
     let mut blocks = SubBlocks {
         writer,
         literals_plan,
         codes_plan,
         left: *content,
-        needs_literal_table: has_new_literal_table,
         needs_code_tables: true,
         out,
     };
@@ -181,7 +179,7 @@ fn try_write(
         return Ok(false);
     }
     let changes = Changes {
-        has_new_literal_table: has_new_literal_table && !blocks.needs_literal_table,
+        has_new_literal_table: blocks.literals_plan.has_written_new_table(),
         codes: Some(blocks.codes_plan.choice()),
     };
     writer.accept(changes, repeats);

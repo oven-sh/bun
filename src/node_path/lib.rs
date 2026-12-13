@@ -1,6 +1,8 @@
 //! Node's `path.posix` and `path.win32`: the algorithms, on slices of `u8` or `u16`. `node:path`
 //! (src/runtime/node/path.rs) and the paths of `bun lint` and `bun fmt` are these.
 
+#![feature(adt_const_params)]
+
 mod tidy;
 pub use tidy::{
     ParsedPosixLatin1, RelativePosixLatin1, basename_posix_latin1,
@@ -16,6 +18,39 @@ use bun_paths::MAX_PATH_BYTES;
 use bun_paths::portable::is_sep as is_sep_windows_t;
 
 const PATH_MIN_WIDE: usize = 4096; // 4 KB
+
+/// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, core::marker::ConstParamTy)]
+pub enum Style {
+    Posix,
+    Windows,
+}
+
+impl Style {
+    pub const HOST: Style = if cfg!(windows) {
+        Style::Windows
+    } else {
+        Style::Posix
+    };
+
+    /// The style of the absolute path `path`. It's detected from the path itself, like `getPathImpl` in
+    /// `@eslint/config-array`, not from the host platform. That way Windows paths can be tested on every platform.
+    pub fn of(path: &[u8]) -> Style {
+        match path {
+            [b'/', b'/', ..] => Style::Windows,
+            [drive, b':', ..] if drive.is_ascii_alphabetic() => Style::Windows,
+            _ => Style::Posix,
+        }
+    }
+
+    /// For a possible UNC root.
+    fn extra_root_len(self) -> usize {
+        match self {
+            Style::Posix => 0,
+            Style::Windows => 8,
+        }
+    }
+}
 
 /// Canonical path-unit trait — re-export so external callers that named
 /// `crate::node::path::PathChar` keep compiling.
@@ -2469,9 +2504,8 @@ pub fn to_namespaced_path_windows_t<'a, T: PathCharCwd>(
 }
 
 /// How long each of the two buffers of [`resolve_posix_t`] and [`resolve_windows_t`] has to be.
-pub fn resolve_buf_len<T: PathCharCwd>(is_windows: bool, paths: &[&[T]]) -> usize {
-    // Adding 8 bytes when Windows for the possible UNC root.
-    let mut buf_len: usize = if is_windows { 8 } else { 0 };
+pub fn resolve_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
+    let mut buf_len = style.extra_root_len();
     for path in paths {
         buf_len += if buf_len > 0 && !path.is_empty() {
             path.len() + 1
@@ -2508,9 +2542,8 @@ pub fn to_namespaced_path_buf_len<T: PathCharCwd>(path: &[T]) -> usize {
 }
 
 /// How long each of the two buffers of [`join_posix_t`] and [`join_windows_t`] has to be.
-pub fn join_buf_len<T: PathCharCwd>(is_windows: bool, paths: &[&[T]]) -> usize {
-    // Adding 8 bytes when Windows for the possible UNC root.
-    let mut buf_len: usize = if is_windows { 8 } else { 0 };
+pub fn join_buf_len<T: PathCharCwd>(style: Style, paths: &[&[T]]) -> usize {
+    let mut buf_len = style.extra_root_len();
     for path in paths {
         buf_len += if !path.is_empty() {
             path.len() + 1

@@ -881,17 +881,18 @@ impl Optimal {
         self
     }
 
+    /// Positions have wrapped, and the next block starts at this one.
+    pub(super) fn restart_at(&mut self, position: usize) {
+        self.finder.restart_at(position);
+    }
+
     pub(super) fn add_commands(
         &mut self,
         block: &InputBlock<'_>,
         covered: usize,
-        positions_wrapped: bool,
         commands: &mut Commands,
     ) -> Result<()> {
         let (finder, paths) = (&mut self.finder, &mut self.paths[0]);
-        if positions_wrapped {
-            finder.restart_at(block.position);
-        }
         let is_text = is_mostly_utf8([block.data_from(block.position), &[]]);
         if core::mem::replace(&mut self.is_text, is_text) != is_text {
             paths.model.forget_contexts();

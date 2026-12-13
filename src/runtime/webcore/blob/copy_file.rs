@@ -279,7 +279,7 @@ impl CopyFile {
         while supported {
             let (from, to) = (src.native(), dest.native());
             let written: isize = match syscall {
-                TryWith::CopyFileRange => linux::copy_file_range(from, None, to, None, remain, 0),
+                TryWith::CopyFileRange => linux::copy_file_range(from, to, None, remain, 0),
                 TryWith::Sendfile => linux::sendfile(to, from, None, remain),
                 TryWith::Splice => linux::splice(from, to, remain),
             };

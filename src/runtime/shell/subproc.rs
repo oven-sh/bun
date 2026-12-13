@@ -325,7 +325,11 @@ impl ShellSubprocess {
             #[cfg(unix)]
             no_sigpipe,
             #[cfg(windows)]
-            inherits_all_handles: matches!(event_loop, EventLoopHandle::Mini(_)),
+            inherited_handles: if matches!(event_loop, EventLoopHandle::Mini(_)) {
+                bun_sys::windows::process::InheritedHandles::All
+            } else {
+                bun_sys::windows::process::InheritedHandles::Explicit(None)
+            },
             ..Default::default()
         };
 

@@ -302,7 +302,7 @@ fn add_files_below(root: &[u8], start: &[u8], end: &[u8], found: &mut Vec<Box<[u
             // Without the slash in front.
             let written = &below[1..];
             let may_match = written.starts_with(start) || start.starts_with(written);
-            match entry.kind {
+            match entry.kind() {
                 bun_sys::EntryKind::Directory
                     if name != b"node_modules"
                         && !name.starts_with(b".")

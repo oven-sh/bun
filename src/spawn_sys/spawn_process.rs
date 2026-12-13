@@ -14,6 +14,8 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(windows)]
+use bun_sys::windows::process::InheritedHandles;
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
@@ -305,12 +307,9 @@ pub struct SpawnOptions<'a> {
     pub pseudoconsole: Option<&'a bun_sys::windows::PseudoConsole>,
     #[cfg(windows)]
     pub job: Option<BorrowedHandle<'a>>,
-    /// An inheritable handle. The caller tells the child its value.
+    /// `All` is for commands that only run other commands, one spawn at a time.
     #[cfg(windows)]
-    pub inherited_handle: Option<bun_sys::windows::HANDLE>,
-    /// For commands that only run other commands, one spawn at a time.
-    #[cfg(windows)]
-    pub inherits_all_handles: bool,
+    pub inherited_handles: InheritedHandles,
 }
 
 impl Default for SpawnOptions<'_> {
@@ -344,9 +343,7 @@ impl Default for SpawnOptions<'_> {
             #[cfg(windows)]
             job: None,
             #[cfg(windows)]
-            inherited_handle: None,
-            #[cfg(windows)]
-            inherits_all_handles: false,
+            inherited_handles: InheritedHandles::Explicit(None),
         }
     }
 }

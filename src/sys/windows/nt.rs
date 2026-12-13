@@ -30,19 +30,33 @@ fn to_unicode_string(text: &[u16]) -> Result<w::UNICODE_STRING, NTSTATUS> {
     })
 }
 
-/// `name` is relative to `root`, and is `None` for an unnamed pipe.
+/// What is opened or created.
+#[derive(Clone, Copy)]
+pub(super) enum Object<'a> {
+    /// `name` is relative to `root`.
+    Named {
+        root: Option<HANDLE>,
+        name: &'a [u16],
+    },
+    UnnamedPipe {
+        root: HANDLE,
+    },
+}
+
 pub(super) fn with_object_attributes(
-    root: Option<HANDLE>,
-    name: Option<&[u16]>,
+    object: Object<'_>,
     call: impl FnOnce(&mut w::OBJECT_ATTRIBUTES) -> NTSTATUS,
 ) -> NTSTATUS {
-    let mut name = match name.map_or(Ok(zeroed()), to_unicode_string) {
-        Ok(name) => name,
-        Err(status) => return status,
+    let (root, mut name) = match object {
+        Object::Named { root, name } => match to_unicode_string(name) {
+            Ok(name) => (root.unwrap_or(ptr::null_mut()), name),
+            Err(status) => return status,
+        },
+        Object::UnnamedPipe { root } => (root, zeroed()),
     };
     let mut attributes = w::OBJECT_ATTRIBUTES {
         Length: size_of::<w::OBJECT_ATTRIBUTES>() as u32,
-        RootDirectory: root.unwrap_or(ptr::null_mut()),
+        RootDirectory: root,
         ObjectName: &raw mut name,
         Attributes: w::OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: ptr::null_mut(),
@@ -62,7 +76,7 @@ pub(super) fn with_file_object_attributes(
         ContextTrackingMode: 0,
         EffectiveOnly: 0,
     };
-    with_object_attributes(root, Some(name), |attributes| {
+    with_object_attributes(Object::Named { root, name }, |attributes| {
         if !path_syntax::is_device_name(name) {
             attributes.SecurityQualityOfService = (&raw mut qos).cast();
         }

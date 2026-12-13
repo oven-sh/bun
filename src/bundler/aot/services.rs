@@ -336,7 +336,7 @@ fn list_folder(folder: &[u8]) -> Option<(Vec<Vec<u8>>, Vec<Vec<u8>>)> {
     let (mut files, mut folders) = (Vec::new(), Vec::new());
     let mut path = Path::from(folder);
     while let Some(entry) = entries.next().ok()? {
-        let list = match entry.kind {
+        let list = match entry.kind() {
             bun_sys::EntryKind::File => &mut files,
             bun_sys::EntryKind::Directory => &mut folders,
             _ => continue,

@@ -7,7 +7,7 @@ use bun_highway::deflate::{
 use core::array::from_fn;
 use core::mem::{replace, take};
 
-use super::block::{Block, Estimate};
+use super::block::{AllowedCodes, Block, Estimate};
 use super::grams::Grams;
 use super::scratch::Scratch;
 use super::window::Window;
@@ -42,6 +42,13 @@ pub enum Method {
         /// Shorter ones are not looked for.
         min_len: u8,
     },
+}
+
+/// Of what there is to parse for now, as seen from the end of the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputEnd {
+    Reached,
+    Ahead,
 }
 
 /// So little input is short.
@@ -344,8 +351,8 @@ impl Parser {
         &mut self,
         method: Method,
         window: &mut Window,
-        ends_input: bool,
-        has_fixed_codes: bool,
+        input_end: InputEnd,
+        codes: AllowedCodes,
         scratch: &mut Scratch,
         block: &mut Block,
     ) -> Option<()> {
@@ -354,7 +361,7 @@ impl Parser {
             Method::Runs => self.run_distance = self.run_distance.min(1),
             Method::Matches { .. } => {}
         }
-        if self.run_distance != 0 && self.continue_run(window, ends_input, block)? {
+        if self.run_distance != 0 && self.continue_run(window, input_end, block)? {
             return Some(());
         }
         self.learn_from_short_batches(method, block);
@@ -372,7 +379,7 @@ impl Parser {
                 && (effort <= Effort::Highest || self.prices.of_literal >= 60);
             is_hasty = is_long
                 && effort < Effort::Low
-                && !has_fixed_codes
+                && codes == AllowedCodes::FixedOrDynamic
                 && (is_lowest
                     || is_first
                     || (self.is_text
@@ -393,7 +400,7 @@ impl Parser {
             {
                 self.look_again(window, min_len);
             }
-            if has_fixed_codes {
+            if codes == AllowedCodes::Fixed {
                 self.grams = Grams::for_dear_literals(min_len);
             } else if self.grams.shortest < min_len || window.end >= self.next_look {
                 let more = u8::from(is_hasty && (is_lowest || !is_probe)) << u8::from(is_lowest);
@@ -419,7 +426,7 @@ impl Parser {
             (is_sampled, is_dense) = (is_hasty && !is_probe, !is_lowest && !are_rare);
             if is_lowest && (self.is_text || is_greedy) {
                 (is_sampled, is_probe) = (true, false);
-            } else if is_lowest && is_first && ends_input {
+            } else if is_lowest && is_first && input_end == InputEnd::Reached {
                 (is_sampled, is_dense) = (is_sampled || shortest == 8, true);
             } else if is_lowest {
                 is_sampled = self.would_samples_do && !is_probe;
@@ -427,7 +434,7 @@ impl Parser {
             }
         }
         let has_no_time = self.has_no_time_for_codes(method, window, window.end);
-        let prices = if has_fixed_codes
+        let prices = if codes == AllowedCodes::Fixed
             || has_no_time
             || (block.was_fixed && window.lookahead() < SHORT_LEN)
         {
@@ -440,21 +447,21 @@ impl Parser {
             _ => self.costs.insert((prices, least, prices.costs(least))).2,
         };
         let tables = self.tables.get_mut(unused..)?;
-        if ends_input {
+        if input_end == InputEnd::Reached {
             // Some hashes cover them.
             *crate::chunk_at_mut(&mut window.bytes, window.end as usize)? = [0; 24];
         }
 
-        let hashable = match ends_input {
-            true => window.end + 1 - u32::from(shortest),
-            false => window.end - MAX_OVERRUN as u32,
+        let hashable = match input_end {
+            InputEnd::Reached => window.end + 1 - u32::from(shortest),
+            InputEnd::Ahead => window.end - MAX_OVERRUN as u32,
         };
         let mut batch = Batch {
             bytes: &window.bytes,
             hashed: 0..0,
             parsed: 0..0,
             end: 0,
-            ends_input,
+            ends_input: input_end == InputEnd::Reached,
             expects_few_matches: self.were_matches_long,
             were_tokens_few: self.were_tokens_few,
             is_hasty: matches!(method, Method::Matches { effort, .. } if effort <= Effort::Low),
@@ -499,7 +506,7 @@ impl Parser {
         batch.hashed = start..hashable.clamp(start, start + len);
         batch.end = window.end.min(start + len + MAX_OVERRUN as u32);
         batch.is_dense |= has_no_time;
-        batch.ends_input = ends_input && batch.end == window.end;
+        batch.ends_input &= batch.end == window.end;
         let is_last = batch.ends_input && batch.hashed.end >= hashable;
         batch.parsed = window.position..if is_last { batch.end } else { batch.hashed.end };
         let is_alone = is_last && block.is_empty();
@@ -641,7 +648,7 @@ impl Parser {
     fn continue_run(
         &mut self,
         window: &mut Window,
-        ends_input: bool,
+        input_end: InputEnd,
         block: &mut Block,
     ) -> Option<bool> {
         let (before, ahead) = window
@@ -658,7 +665,7 @@ impl Parser {
         let distance = self.run_distance;
         let end = end_of_run(&window.bytes, window.position..window.end, distance)?;
         let len = (end - window.position) as usize;
-        if len < ahead.len() || ends_input {
+        if len < ahead.len() || input_end == InputEnd::Reached {
             self.run_distance = 0;
         }
         let matches = len / MAX_MATCH_LEN;

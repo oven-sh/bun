@@ -20,6 +20,7 @@ use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry 
 use crate::isolated_install::symlinker::Strategy;
 use crate::isolated_install::{Store, build_whole_store};
 use crate::lockfile::package::PackageColumns as _;
+use crate::lockfile::reachable::Skip;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
 use crate::lockfile::{LoadResult, Lockfile, print_log_errors, reachable, tree};
 use crate::lockfile_real::LinkedMembers;
@@ -1664,7 +1665,7 @@ fn plan_and_remove_collapsed_copies(manager: &PackageManager, before: &Lockfile)
                 );
                 let options = reachable::Options::all(id as PackageID);
                 let resolutions = before.buffers.resolutions.as_slice();
-                reachable::packages_from(before, resolutions, &roots, true, options)
+                reachable::packages_from(before, resolutions, &roots, Skip::Nothing, options)
             });
         if !removes_other_entries && all_stay && reached.is_none() {
             continue;
@@ -2235,7 +2236,7 @@ fn read_entries_and_leftovers(dir: &Dir, leftovers: bool) -> Vec<(Box<[u8]>, Ent
         if name.first() == Some(&b'.') && !(leftovers && is_leftover(name)) {
             continue;
         }
-        let kind = entry_kind(dir, name, entry.kind);
+        let kind = entry_kind(dir, name, entry.kind());
         if kind == EntryKind::Directory || kind == EntryKind::SymLink {
             out.push((name.into(), kind));
         }
@@ -2322,7 +2323,7 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
         reachable::packages(lockfile, resolutions, options)
     } else {
         let roots = importer_roots(manager, &|_| true);
-        reachable::packages_from(lockfile, resolutions, &roots, false, options)
+        reachable::packages_from(lockfile, resolutions, &roots, Skip::WorkspaceEdges, options)
     };
     if let Some(sel) = selection {
         let unselected = importer_roots(manager, &|id| !sel.selected.is_set(id));
@@ -2334,8 +2335,13 @@ fn wanted_packages(manager: &PackageManager, selection: Option<&Selection>) -> D
                 optional_peer: true,
                 ..options
             };
-            let protected =
-                reachable::packages_from(lockfile, resolutions, &unselected, false, full);
+            let protected = reachable::packages_from(
+                lockfile,
+                resolutions,
+                &unselected,
+                Skip::WorkspaceEdges,
+                full,
+            );
             wanted.set_union(&protected);
         }
     }
@@ -2828,7 +2834,7 @@ fn remove_dangling_bins(bin: &Dir, parent: &Dir, global: Option<(&[u8], &[u8])>)
     let mut iter = sys::iterate_dir(bin.fd());
     while let Ok(Some(entry)) = iter.next() {
         let name = entry.name.slice_u8();
-        if entry_kind(bin, name, entry.kind) != EntryKind::SymLink || !is_dangling(bin, name) {
+        if entry_kind(bin, name, entry.kind()) != EntryKind::SymLink || !is_dangling(bin, name) {
             continue;
         }
         if let Some((bin_path, global_node_modules)) = global {
@@ -2905,7 +2911,7 @@ pub(crate) fn remove_entries_missing_from(src: &Dir, dest: &Dir) {
         let mut entries = Vec::new();
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
-            entries.push((entry.name.slice_u8().into(), entry.kind));
+            entries.push((entry.name.slice_u8().into(), entry.kind()));
         }
         Some(entries)
     }

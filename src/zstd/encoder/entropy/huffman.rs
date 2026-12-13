@@ -11,11 +11,11 @@ use bun_zstd_decoder::{Error, Result};
 use super::bit_writer::WordWriter;
 use super::fse;
 use super::histogram::Histogram;
-use crate::bytes::{highest_bit, likely, put};
+use crate::bytes::{highest_bit, likely};
 
 /// In front of four streams.
 pub(super) const JUMP_TABLE_LEN: usize = 6;
-const DESCRIPTION_LEN_MAX: usize = 128;
+pub(super) const DESCRIPTION_LEN_MAX: usize = 128;
 const CODE_LEN_MAX: u32 = 11;
 const RANKS: usize = 16;
 
@@ -639,29 +639,6 @@ impl Table {
                 self.compress_1_stream(symbols, out)
             })
         }
-    }
-}
-
-/// The description of a table that is yet to be written.
-pub(crate) struct Description {
-    bytes: [u8; DESCRIPTION_LEN_MAX],
-    pub(super) len: usize,
-}
-
-impl Description {
-    pub(super) const EMPTY: Self = Self {
-        bytes: [0; DESCRIPTION_LEN_MAX],
-        len: 0,
-    };
-
-    pub(super) fn of(table: &Table) -> Result<Self> {
-        let mut description = Self::EMPTY;
-        description.len = table.describe(&mut description.bytes)?;
-        Ok(description)
-    }
-
-    pub(super) fn write(&self, out: &mut [u8]) -> Option<()> {
-        put(out, self.bytes.get(..self.len)?)
     }
 }
 

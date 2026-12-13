@@ -31,6 +31,13 @@ pub struct Block {
     pub(super) was_fixed: bool,
 }
 
+/// What a block may be written with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AllowedCodes {
+    Fixed,
+    FixedOrDynamic,
+}
+
 /// About what the symbols of a block take, in 256ths of a bit.
 #[derive(Clone, Copy, Default)]
 pub(super) struct Estimate {
@@ -222,18 +229,18 @@ impl Block {
     }
 
     /// The shorter way to write it.
-    pub fn plan<'a>(&mut self, only_fixed: bool, scratch: &'a mut Scratch) -> Plan<'a> {
+    pub fn plan<'a>(&mut self, codes: AllowedCodes, scratch: &'a mut Scratch) -> Plan<'a> {
         let margin = self.margin();
         let Some(frequencies) = self.frequencies.first_mut() else {
             return Plan::default();
         };
         self.was_fixed = true;
         if !self.is_counted {
-            if only_fixed || self.len < 32 {
+            if codes == AllowedCodes::Fixed || self.len < 32 {
                 let (bits, dynamic) = (3 + FIXED.bits(&self.tokens) + 7, None);
                 let middle = self.tokens.get(self.len / 2..);
                 let is_uniform = matches!(middle, Some([a, b, c, ..]) if a == b && b == c);
-                if only_fixed || bits < if is_uniform { 140 } else { 280 } {
+                if codes == AllowedCodes::Fixed || bits < if is_uniform { 140 } else { 280 } {
                     return Plan { bits, dynamic };
                 }
             }
@@ -248,7 +255,7 @@ impl Block {
         };
         let may_header_pay = fixed.bits >= 2000
             || extra_bits + Estimate::new(frequencies).cost() / 256 + 16 <= fixed.bits;
-        if only_fixed || !may_header_pay {
+        if codes == AllowedCodes::Fixed || !may_header_pay {
             return fixed;
         }
         let bits = extra_bits + scratch.dynamic.make(frequencies);

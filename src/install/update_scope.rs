@@ -116,7 +116,7 @@ impl UpdateScope<'_> {
             lockfile,
             lockfile.buffers.resolutions.as_slice(),
             &roots,
-            false,
+            reachable::Skip::WorkspaceEdges,
             reachable::Options::all(0),
         )
     }

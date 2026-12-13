@@ -415,7 +415,7 @@ fn is_hardlinked_copy(root: &mut FolderRoot<'_>, rel: &mut Vec<u8>, src: &Dir, d
         let mut iter = sys::iterate_dir(dir.fd());
         while let Some(entry) = iter.next().ok()? {
             let name = entry.name.slice_u8();
-            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind) {
+            let ino: u64 = match crate::prune::entry_kind(dir, name, entry.kind()) {
                 EntryKind::File if cfg!(windows) => {
                     sys::fstatat(dir, entry.name.as_zstr()).ok()?.st_ino
                 }
@@ -559,7 +559,7 @@ fn lay_links_below(
         }
         rel.truncate(dir_len);
         rel.extend_from_slice(name);
-        match crate::prune::entry_kind(src, name, entry.kind) {
+        match crate::prune::entry_kind(src, name, entry.kind()) {
             EntryKind::Directory => {
                 if let (Ok(src), Ok(dest)) = (
                     src.open_at_with(name, flags),

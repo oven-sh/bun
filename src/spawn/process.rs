@@ -1415,10 +1415,7 @@ mod spawn_process_body {
 
         let options = windows_process::Options {
             descriptors: &descriptors,
-            inherited_handles: match options.inherits_all_handles {
-                true => InheritedHandles::All,
-                false => InheritedHandles::Explicit(options.inherited_handle),
-            },
+            inherited_handles: options.inherited_handles,
             console: match options.pseudoconsole {
                 Some(console) => Console::Pseudo(console),
                 None if options.hide_window && !has_inherited_fd => Console::Hidden,
@@ -1545,7 +1542,9 @@ mod spawn_process_body {
             // Without pipes, the child is the foreground program on our console.
             let _child = (!has_pipes).then(crate::ctrl_c::Child::enter);
             let mut spawn_options = options.to_spawn_options(false);
-            spawn_options.inherits_all_handles = options.inherits_all_handles && !has_pipes;
+            if options.inherits_all_handles && !has_pipes {
+                spawn_options.inherited_handles = InheritedHandles::All;
+            }
             let (child, mut pipes) = create_process(&spawn_options, argv, options.envp)?;
             let process = child.handle.as_raw_handle();
             let [stdout, stderr] = bun_iocp::read_to_end([pipes[1].take(), pipes[2].take()])

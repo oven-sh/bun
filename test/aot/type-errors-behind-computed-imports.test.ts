@@ -1,7 +1,8 @@
-import { expect, test } from "bun:test";
+import { expect } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 import { run } from "./harness/run";
+import { test } from "./supported";
 
 const main = (load: string) => `function load(p) { return ${load}; }
 const module = await load(process.argv[2] ?? "good.mjs");
@@ -41,7 +42,7 @@ test("a type error in a file that only a computed import can load is a warning",
     const ran = await run([executable, file], String(dir), bunEnv);
     expect({ stdout: ran.stdout, exitCode: ran.exitCode }).toEqual({ stdout: printed, exitCode: 0 });
   }
-}, 120_000);
+});
 
 test("it stops the build where tsconfig.json includes the file", async () => {
   using dir = tempDir("aot-type-error-behind-computed-import", {
@@ -52,7 +53,7 @@ test("it stops the build where tsconfig.json includes the file", async () => {
   const { output, exitCode } = await build(String(dir));
   expect(output).toContain("error: TS2345");
   expect(exitCode).toBe(1);
-}, 120_000);
+});
 
 test("it stops the build where a file that tsconfig.json includes imports the file", async () => {
   using dir = tempDir("aot-type-error-behind-computed-import", {
@@ -64,7 +65,7 @@ test("it stops the build where a file that tsconfig.json includes imports the fi
   const { output, exitCode } = await build(String(dir));
   expect(output).toContain("error: TS2345");
   expect(exitCode).toBe(1);
-}, 120_000);
+});
 
 test("it stops the build where the program names the file in a type", async () => {
   using dir = tempDir("aot-type-error-behind-computed-import", {
@@ -77,7 +78,7 @@ export const load = (p: string): Promise<typeof Wrong> => import("./res/" + p);
   const { output, exitCode } = await build(String(dir));
   expect(output).toContain("error: TS2345");
   expect(exitCode).toBe(1);
-}, 120_000);
+});
 
 test("it stops the build where the program also imports the file by its name", async () => {
   using dir = tempDir("aot-type-error-behind-computed-import", {
@@ -87,4 +88,4 @@ test("it stops the build where the program also imports the file by its name", a
   const { output, exitCode } = await build(String(dir));
   expect(output).toContain("error: TS2345");
   expect(exitCode).toBe(1);
-}, 120_000);
+});

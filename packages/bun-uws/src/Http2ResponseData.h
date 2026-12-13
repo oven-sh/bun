@@ -74,6 +74,7 @@ struct Http2ResponseData {
     /* See HttpResponseData::requestBodyBudget. */
     uint64_t requestBodyBudget = UINT64_MAX;
     uint8_t state = HTTP_RESPONSE_PENDING;
+    bool statusWithoutBody = false;
 };
 
 }

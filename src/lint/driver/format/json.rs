@@ -155,7 +155,7 @@ pub(super) fn write_with_metadata(out: &mut Vec<u8>, results: &[FileResult], met
                 out.extend_from_slice(b",\"fixable\":\"whitespace\"")
             }
         }
-        if rule.has_suggestions {
+        if rule.suggestions != bun_lint::rule::Suggestions::No {
             out.extend_from_slice(b",\"hasSuggestions\":true");
         }
         if rule.is_deprecated {

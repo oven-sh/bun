@@ -121,7 +121,7 @@ impl Expect {
         let mut assertion_calls: Option<u32> = None;
         let mut expected_assertions_number: Option<Option<u32>> = None;
         let mut is_expecting_assertions: Option<bool> = None;
-        let iter = JSPropertyIterator::init(global, partial_object, JSPropertyIteratorOptions::new(false, true))?;
+        let iter = JSPropertyIterator::init(global, partial_object, JSPropertyIteratorOptions::with_values())?;
         while let Some((key, value)) = iter.next()? {
             if key.eq_ascii(b"assertionCalls") {
                 assertion_calls = Some(to_count(global, "state.assertionCalls", value)?);

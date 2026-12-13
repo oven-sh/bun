@@ -25,7 +25,7 @@ pub(super) struct Recorder<'tcx> {
     pub(super) foreign_enums: Vec<DefId>,
     /// Whether the compiler evaluates the constants of the current body even if nothing uses it.
     pub(super) always_compiled: bool,
-    pub(super) build_options: FxHashMap<DefId, bool>,
+    pub(super) build_options: FxHashMap<(DefId, GenericArgs<'tcx>), bool>,
 }
 
 pub(super) fn mutability(m: ty::Mutability) -> ir::Mutability {

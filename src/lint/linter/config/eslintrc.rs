@@ -875,10 +875,8 @@ struct PluginUse {
 struct ParserUse {
     /// Its `languageOptions.parser` value.
     name: Json,
-    /// `$parser`, unless Bun replaces the parser.
-    location: Option<Json>,
-    /// The error ESLint throws for a file that uses this parser.
-    error: Option<Vec<u8>>,
+    /// `$parser`, unless Bun replaces the parser. `Err` holds what ESLint throws for a file that uses this parser.
+    location: Result<Option<Json>, Vec<u8>>,
 }
 
 /// `ConfigArrayElement`
@@ -1089,23 +1087,19 @@ impl<'c> Legacy<'_, '_, 'c> {
         match (self.load)(LegacyKind::Parser, name, &context.path, context.entry) {
             Ok(loaded) => ParserUse {
                 name: loaded.get(b"name").cloned().unwrap_or_else(|| text(name)),
-                location: loaded.get(b"location").cloned(),
-                error: None,
+                location: Ok(loaded.get(b"location").cloned()),
             },
             Err(failure) => ParserUse {
                 name: text(name),
-                location: None,
-                error: Some(
-                    [
-                        b"Failed to load parser '",
-                        name,
-                        b"' declared in '",
-                        &context.name,
-                        b"': ",
-                        &failure.message,
-                    ]
-                    .concat(),
-                ),
+                location: Err([
+                    b"Failed to load parser '",
+                    name,
+                    b"' declared in '",
+                    &context.name,
+                    b"': ",
+                    &failure.message,
+                ]
+                .concat()),
             },
         }
     }
@@ -1613,12 +1607,13 @@ impl<'c> Legacy<'_, '_, 'c> {
         let mut own: Vec<(&[u8], Json)> = Vec::new();
         if let Some(parser) = &element.parser {
             language_options.push((b"parser", parser.name.clone()));
-            own.push((
-                b"parserError",
-                parser.error.as_deref().map_or(Json::Null, text),
-            ));
+            let (location, error) = match &parser.location {
+                Ok(location) => (location.clone().unwrap_or(Json::Null), Json::Null),
+                Err(error) => (Json::Null, text(error)),
+            };
+            own.push((b"parserError", error));
             // Set it even if there's none, so an earlier element's `$parser` no longer applies.
-            flat.push((b"$parser", parser.location.clone().unwrap_or(Json::Null)));
+            flat.push((b"$parser", location));
         }
         let mut error = None;
         if let Some(uses) = &element.plugins {

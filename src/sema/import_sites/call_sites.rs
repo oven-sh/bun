@@ -1,10 +1,12 @@
 use super::alternatives::{
-    AskedOfDataFiles, AskedOfOwnExports, FindingsOfFile, Folder, Found, UnknownValues,
+    AskedOfDataFiles, AskedOfOwnExports, FindingsOfFile, Folder, Found, FoundForm, UnknownValues,
     WrittenNames, find_alternatives, find_elements_of_list_that_nothing_changes,
     find_names_as_written, find_path_around_parameter, find_texts_of_key, find_worker_names,
     names_own_url, writes_url_path,
 };
-use super::changed_files::{TextsOfFile, find_file_path_operands, find_list_iterated_by_read};
+use super::changed_files::{
+    PathUse, TextsOfFile, find_file_path_operands, find_list_iterated_by_read,
+};
 use super::made_requires::{
     OwnRequire, StepsLeft, Text, UrlsHanded, find_imported_export, find_own_require,
     follow_settled_bindings, follow_to_own_require, holds_import_meta_require, is_nothing,
@@ -761,12 +763,12 @@ fn read_path_given_to_create_require(
     )
     .ok_or(UnreadPath)?;
     let is_url_from_own_file = matches!(
-        found.resolved_form,
-        Some(ResolvedForm::Url | ResolvedForm::UrlObject)
+        found.form,
+        FoundForm::Resolved(ResolvedForm::Url | ResolvedForm::UrlObject)
     );
     let ([ImportSpecifier::Constant(path)], true, false) = (
         &found.alternatives[..],
-        found.start_at_own_directory || is_url_from_own_file,
+        found.form == FoundForm::FromOwnDirectory || is_url_from_own_file,
         found.is_from_data_file,
     ) else {
         return Err(UnreadPath);
@@ -885,12 +887,8 @@ fn find_folders_listed_under(
             None,
             None,
         )?;
-        match (
-            &found.alternatives[..],
-            found.start_at_own_directory,
-            found.is_from_data_file,
-        ) {
-            ([ImportSpecifier::Constant(path)], true, false) => Some(*path),
+        match (&found.alternatives[..], found.form, found.is_from_data_file) {
+            ([ImportSpecifier::Constant(path)], FoundForm::FromOwnDirectory, false) => Some(*path),
             _ => None,
         }
     });
@@ -1043,8 +1041,8 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
         }
         if let (false, CallForm::Call { callee, args }) = (is_dead, form) {
             let named = find_file_path_operands(inputs, callee, args);
-            if let Some(named) = &named {
-                reads.extend(named.read);
+            if let Some(PathUse::Read(path, access)) = named.as_ref().and_then(|it| it.used) {
+                reads.push((path, access));
             }
             if let Some((list, access)) = find_list_iterated_by_read(inputs, callee, args) {
                 let names = &alternatives.written_names;
@@ -1059,23 +1057,31 @@ pub(super) fn scan_calls(inputs: &ScanInputs<'_, '_>, sites: &mut Vec<ImportSite
                 own_url_arguments.extend(find_own_url_arguments(hir, bound, callee, args));
             }
             if let Some(named) = named {
-                known_operands.extend(named.made);
-                let is_discarded = matches!(bound.parent_of_expr(call), Parent::Stmt(statement)
-                    if matches!(hir[statement].kind, StmtKind::Expr(_)));
-                let made = named.made.filter(|_| !is_discarded);
-                file_object_paths.extend(made.map(|path| (path, call)));
                 let changed = named.changed.iter().map(|it| it.0.operand);
                 match named.may_call_another_function {
                     true => operands_that_may_change.extend(changed),
                     false => changed_operands.extend(changed),
                 }
-                created_operands.extend(named.created);
-                known_operands.extend(named.created);
-                if let Some(operand) = named.listed {
+                if let Some(PathUse::Listed(operand) | PathUse::Entered(operand)) = named.used {
                     reads.push((operand, PathAccess::Contents));
                     path_listings.push(operand);
                 }
-                entered_operands.extend(named.entered);
+                match named.used {
+                    Some(PathUse::Made(path)) => {
+                        known_operands.insert(path);
+                        let is_discarded = matches!(bound.parent_of_expr(call), Parent::Stmt(it)
+                            if matches!(hir[it].kind, StmtKind::Expr(_)));
+                        if !is_discarded {
+                            file_object_paths.push((path, call));
+                        }
+                    }
+                    Some(PathUse::Created(operand)) => {
+                        created_operands.push(operand);
+                        known_operands.insert(operand);
+                    }
+                    Some(PathUse::Entered(operand)) => entered_operands.push(operand),
+                    Some(PathUse::Read(..) | PathUse::Listed(_)) | None => {}
+                }
                 for (mut changed, around) in named.changed {
                     let names = alternatives.names_from_data_files.len();
                     changed.path = path_specifier(inputs, changed.operand, &mut alternatives);
@@ -1889,16 +1895,15 @@ fn record_alternatives(
     };
     if let Some(pattern) = only_pattern
         && folded != ImportSpecifier::Unknown
-        && found.resolved_form.is_none()
+        && !matches!(found.form, FoundForm::Resolved(_))
         && length_of_start(pattern) <= length_of_start(folded)
     {
         return folded;
     }
-    if found.start_at_own_directory {
-        alternatives.paths_from_own_directory.push(argument);
-    }
-    if let Some(form) = found.resolved_form {
-        alternatives.answers_of_resolvers.push((argument, form));
+    match found.form {
+        FoundForm::Written => {}
+        FoundForm::FromOwnDirectory => alternatives.paths_from_own_directory.push(argument),
+        FoundForm::Resolved(form) => alternatives.answers_of_resolvers.push((argument, form)),
     }
     only_pattern.unwrap_or_else(|| {
         let first = alternatives.found.len() as u32;
@@ -2123,7 +2128,7 @@ fn find_path_below_working_directory(
         None,
         None,
     )?;
-    if !found.start_at_own_directory || found.is_from_data_file {
+    if found.form != FoundForm::FromOwnDirectory || found.is_from_data_file {
         return None;
     }
     let first = alternatives.found.len() as u32;

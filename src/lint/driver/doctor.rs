@@ -241,11 +241,11 @@ impl Rules {
                 Some(name) => name.to_vec(),
                 None => RuleId::Known(rule.reported_as()).to_vec(),
             };
-            match rule.entry.meta.requires_types && !wants_types {
+            match rule.entry.meta.needs_types() && !wants_types {
                 true => self.not_run.push((Reason::NeedsTypes, id)),
                 false => self.native.push(id),
             }
-            self.has_types |= rule.entry.meta.requires_types && wants_types;
+            self.has_types |= rule.entry.meta.needs_types() && wants_types;
         }
         let on = (config.js_rules.iter()).filter(|it| it.severity != Severity::Off);
         self.javascript

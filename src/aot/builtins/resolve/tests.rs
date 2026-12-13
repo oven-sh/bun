@@ -17,7 +17,7 @@ use bun_sema::hir::{self, ExprId, PatKind};
 use bun_sema::import_sites::{ImportSiteKind, ImportSpecifier, JsxMode};
 use bun_sema::module_format::DeclaredModuleType;
 use bun_sema::session::{Arena, Session};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 use core::ops::Range;
 use std::borrow::Cow;
 
@@ -224,7 +224,7 @@ fn with_parts<R>(
         script_kind: None,
         experimental_decorators: setup.emits_decorator_metadata,
         every_file_is_a_module: false,
-        reads_jsdoc: true,
+        jsdoc: JsDocComments::Read,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };

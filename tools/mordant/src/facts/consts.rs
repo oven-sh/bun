@@ -3,11 +3,10 @@
 use mordant_world::ir::{self, Value};
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashMap;
-use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{self, Body, ConstOperand, ConstValue};
-use rustc_middle::ty::{self, Ty, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TypeVisitableExt, TypingEnv};
 use rustc_span::{Span, sym};
 
 use super::items::Recorder;
@@ -15,6 +14,7 @@ use super::items::Recorder;
 const MAX_BYTES: usize = 64;
 const MAX_ITEMS: usize = 32;
 const MAX_DEPTH: usize = 4;
+const MAX_NESTED_CONSTANTS: usize = 32;
 
 fn is_about_target(predicate: &str) -> bool {
     let unquoted = predicate.split('"').step_by(2);
@@ -57,7 +57,7 @@ impl<'tcx> Recorder<'tcx> {
                         true => !named.args.has_non_region_param(),
                         false => named.args.non_erasable_generics().next().is_none(),
                     };
-                    let varies = ty.is_bool() && self.follows_build_option(named.def);
+                    let varies = ty.is_bool() && self.follows_build_option(named, 0);
                     let evaluated = (is_sound && !varies && self.is_small(ty))
                         .then(|| tcx.const_eval_resolve(env, named, c.span).ok());
                     match evaluated.flatten() {
@@ -90,16 +90,31 @@ impl<'tcx> Recorder<'tcx> {
         !text.is_ok_and(|it| is_about_target(it.split_once('!').map_or("", |it| it.1)))
     }
 
-    /// Whether the value of the constant item can come from such a `cfg!`.
-    fn follows_build_option(&mut self, id: DefId) -> bool {
-        if let Some(&known) = self.build_options.get(&id) {
+    /// Whether the value of the constant can come from such a `cfg!`.
+    fn follows_build_option(&mut self, named: mir::UnevaluatedConst<'tcx>, depth: usize) -> bool {
+        let tcx = self.tcx;
+        if named.args.has_non_region_param() || depth > MAX_NESTED_CONSTANTS {
+            return true;
+        }
+        let mut item = (named.def, named.args);
+        if tcx.trait_of_assoc(named.def).is_some() {
+            let env = TypingEnv::fully_monomorphized();
+            let args = ty::Unnormalized::new_wip(named.args);
+            let resolved = (tcx.try_normalize_erasing_regions(env, args).ok())
+                .and_then(|args| Instance::try_resolve(tcx, env, named.def, args).ok());
+            match resolved.flatten() {
+                Some(it) if tcx.defaultness(it.def_id()).has_value() => {
+                    item = (it.def_id(), it.args);
+                }
+                _ => return true,
+            }
+        }
+        if let Some(&known) = self.build_options.get(&item) {
             return known;
         }
-        self.build_options.insert(id, false);
-        let tcx = self.tcx;
-        let follows = if tcx.trait_of_assoc(id).is_some() {
-            false
-        } else if tcx.is_trivial_const(id) {
+        self.build_options.insert(item, false);
+        let (id, args) = item;
+        let follows = if tcx.is_trivial_const(id) {
             // It has no MIR.
             let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
             let text = text.unwrap_or_default();
@@ -112,11 +127,14 @@ impl<'tcx> Recorder<'tcx> {
             let mut constants = Constants(Vec::new());
             constants.visit_body(tcx.mir_for_ctfe(id));
             constants.0.iter().any(|it| match it.const_ {
-                mir::Const::Unevaluated(named, _) => self.follows_build_option(named.def),
+                mir::Const::Unevaluated(named, _) => {
+                    let named = EarlyBinder::bind(tcx, named).instantiate(tcx, args);
+                    self.follows_build_option(named.skip_norm_wip(), depth + 1)
+                }
                 _ => self.is_build_option(it.span),
             })
         };
-        self.build_options.insert(id, follows);
+        self.build_options.insert(item, follows);
         follows
     }
 

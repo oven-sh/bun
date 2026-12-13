@@ -1054,8 +1054,7 @@ impl Snapshots {
                 js_printer::write_pre_quoted_string(
                     re_indented,
                     &mut result_text,
-                    b'`',
-                    false,
+                    js_printer::StringSyntax::Js { quote_char: b'`' },
                     false,
                     strings::Encoding::Utf8,
                 )?;

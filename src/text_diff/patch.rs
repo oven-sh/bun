@@ -389,7 +389,7 @@ fn unquote<T: Unit>(text: &[T]) -> Option<(Name, &[T])> {
             continue;
         }
         if !bytes.is_empty() {
-            name.extend(to_utf16_alloc_for_real(&bytes, false, false).unwrap_or_oom());
+            name.extend(to_utf16_alloc_for_real(&bytes, false).unwrap_or_oom());
             bytes.clear();
         }
         let (&unit, after) = rest.split_first()?;

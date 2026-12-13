@@ -8,6 +8,7 @@
 
 use bun_core::strings;
 use bun_node_path as node;
+pub use bun_node_path::Style;
 use bun_paths::{to_native_in_place, to_portable_in_place};
 use bun_sema::resolve::CaseSensitivity;
 use bun_sema::resolve::is_same_path;
@@ -18,25 +19,6 @@ use std::borrow::Cow;
 pub enum PathKind {
     File,
     Directory,
-}
-
-/// The platform whose path rules apply. Windows paths begin with a drive or a share and are case-insensitive.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum Style {
-    Posix,
-    Windows,
-}
-
-impl Style {
-    /// The style of the absolute path `path`. It's detected from the path itself, like `getPathImpl` in
-    /// `@eslint/config-array`, not from the host platform. That way Windows paths can be tested on every platform.
-    pub fn of(path: &[u8]) -> Style {
-        match path {
-            [b'/', b'/', ..] => Style::Windows,
-            [drive, b':', ..] if drive.is_ascii_alphabetic() => Style::Windows,
-            _ => Style::Posix,
-        }
-    }
 }
 
 /// Converts a native path or a command-line argument. Replaces `\` with `/` on platforms where `\` is a separator.
@@ -69,14 +51,7 @@ fn from_node_path(style: Style, answer: &[u8]) -> Vec<u8> {
 
 /// `path.isAbsolute(path)`, on this system.
 pub fn is_absolute(path: &[u8]) -> bool {
-    is_absolute_as(
-        if cfg!(windows) {
-            Style::Windows
-        } else {
-            Style::Posix
-        },
-        path,
-    )
+    is_absolute_as(Style::HOST, path)
 }
 
 pub(crate) fn is_absolute_as(style: Style, path: &[u8]) -> bool {
@@ -93,7 +68,7 @@ pub fn resolve(base: &[u8], path: &[u8]) -> Vec<u8> {
 
 pub fn resolve_as(style: Style, base: &[u8], path: &[u8]) -> Vec<u8> {
     let paths = [base, path];
-    let len = node::resolve_buf_len(style == Style::Windows, &paths);
+    let len = node::resolve_buf_len(style, &paths);
     let mut buffers = vec![0; 2 * len];
     let (buf, buf2) = buffers.split_at_mut(len);
     let resolved = match style {
@@ -311,7 +286,7 @@ pub fn join(directory: &[u8], name: &[u8]) -> Vec<u8> {
 /// `path.join(a, b)`
 pub fn join_normalized(a: &[u8], b: &[u8]) -> Vec<u8> {
     let (style, paths) = (Style::of(a), [a, b]);
-    let len = node::join_buf_len(style == Style::Windows, &paths);
+    let len = node::join_buf_len(style, &paths);
     let mut buffers = vec![0; 2 * len];
     let (buf, buf2) = buffers.split_at_mut(len);
     let joined = match style {

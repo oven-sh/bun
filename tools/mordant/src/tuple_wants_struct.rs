@@ -56,15 +56,20 @@ struct Candidate {
     returns: Vec<Returned>,
 }
 
-#[derive(Default)]
-struct Sites {
-    /// The member names every destructuring site so far agrees on.
-    names: Option<Vec<Symbol>>,
-    /// The items the destructuring sites sit in.
+/// The sites that destructure the tuple.
+struct Named {
+    /// The member names at the first site.
+    names: Vec<Symbol>,
+    /// The items the sites sit in.
     owners: HashSet<LocalDefId>,
     count: usize,
-    /// The first destructuring call, for the note.
-    first: Option<Span>,
+    /// The first call, for the note.
+    first: Span,
+}
+
+#[derive(Default)]
+struct Sites {
+    named: Option<Named>,
     /// A site kept the tuple whole, left a member unnamed, or disagreed.
     opaque: bool,
 }
@@ -407,16 +412,15 @@ impl TupleWantsStruct {
             Use::Neutral => {}
             Use::Opaque => sites.opaque = true,
             Use::Names(names) => {
-                sites.count += 1;
-                sites.first.get_or_insert(site.span);
-                sites
-                    .owners
-                    .insert(cx.tcx.hir_get_parent_item(site.hir_id).def_id);
-                match &sites.names {
-                    None => sites.names = Some(names),
-                    Some(agreed) if *agreed == names => {}
-                    Some(_) => sites.opaque = true,
-                }
+                let named = sites.named.get_or_insert_with(|| Named {
+                    names: names.clone(),
+                    owners: HashSet::new(),
+                    count: 0,
+                    first: site.span,
+                });
+                named.count += 1;
+                (named.owners).insert(cx.tcx.hir_get_parent_item(site.hir_id).def_id);
+                sites.opaque |= named.names != names;
             }
         }
     }
@@ -505,15 +509,17 @@ impl<'tcx> LateLintPass<'tcx> for TupleWantsStruct {
             if self.poisoned.contains(def) {
                 continue;
             }
-            let Some(sites) = self.sites.get(def) else {
+            let Some(Sites {
+                named: Some(sites),
+                opaque: false,
+            }) = self.sites.get(def)
+            else {
                 continue;
             };
-            let (Some(names), Some(first)) = (&sites.names, sites.first) else {
-                continue;
-            };
-            if sites.opaque || sites.count < 2 || sites.owners.len() < 2 {
+            if sites.count < 2 || sites.owners.len() < 2 {
                 continue;
             }
+            let (names, first) = (&sites.names, sites.first);
             let lead = format!(
                 "{} {} calls to `{}` unpack the result as `{}`",
                 if sites.count == 2 {

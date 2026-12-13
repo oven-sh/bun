@@ -575,7 +575,7 @@ fn dedupe_lockfile(lockfile: &mut Lockfile, frozen_below: Option<PackageID>) -> 
                 lockfile,
                 &lockfile.buffers.resolutions,
                 core::slice::from_ref(&v),
-                true,
+                crate::lockfile::reachable::Skip::Nothing,
                 crate::lockfile::reachable::Options::all(0),
             );
             let needed: Vec<PackageID> = orphaned

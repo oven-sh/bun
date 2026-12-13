@@ -60,7 +60,7 @@ pub(crate) use ssl_config::{SSLConfig, http_client_defaults, resolve_reject_unau
 // `socket_body`/`tls_socket_functions`/`uws_handlers` all agree on one type.
 
 pub(crate) use handlers::{Handlers, SocketConfig};
-pub(crate) use listener::Listener;
+pub(crate) use listener::{Listener, PreviousSocket};
 pub(crate) use socket_address::SocketAddress;
 pub(crate) use socket_body::{
     DeferredWriteCompletion, Flags as SocketFlags, NativeCallbacks, NewSocket, SocketMode,

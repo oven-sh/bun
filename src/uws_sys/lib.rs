@@ -135,14 +135,8 @@ impl create_bun_socket_error_t {
     }
 }
 
+pub use bun_boringssl_sys::TlsRole;
 pub use bun_websocket::frame::Opcode;
-
-/// Which side of the TLS handshake a socket takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TlsRole {
-    Client,
-    Server,
-}
 
 /// From best to worst.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]
@@ -380,7 +374,7 @@ pub use body_reader_mixin::BodyReaderMixin;
 pub use connecting_socket::ConnectingSocket;
 pub use listen_socket::{ListenSocket, OwnedListenSocket};
 pub use request::{AnyRequest, Request};
-pub use response::{AnyResponse, ResponseCell, SocketAddress, StoredResponse};
+pub use response::{AddressFamily, AnyResponse, ResponseCell, SocketAddress, StoredResponse};
 pub use socket_context::BunSocketContextOptions;
 pub use socket_group::{ConnectTarget, InitializedGroup, ListenTarget, SocketGroup};
 pub use socket_owner::{

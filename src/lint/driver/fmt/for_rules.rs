@@ -103,7 +103,7 @@ impl<'e> Set<'e> {
             let configs = Configs::owning(options.clone(), environment);
             // Prettier doesn't read oxfmt's config files.
             let is_oxfmt_config = request.formatter_kind == FormatterKind::InstalledPrettier
-                && configs.flavor == Flavor::Oxfmt;
+                && configs.flavor() == Flavor::Oxfmt;
             if is_oxfmt_config || configs.check().is_err() {
                 return Err(Reason::Configuration);
             }
@@ -262,7 +262,7 @@ impl<'e> ForRules<'e> {
             Language::Unknown | Language::Other => return Err(Reason::Language),
         }
         let mut resolved = configs.options_for(&scope, path).map_err(unreadable)?;
-        if !allows_unsupported && resolved.has_unsupported_option {
+        if !allows_unsupported && resolved.frontend.has_unsupported_option() {
             return Err(Reason::Option);
         }
         if Kind::with_options(path, &resolved.options).is_none() {

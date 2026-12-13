@@ -11,6 +11,7 @@ use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_http_types::Method::Method;
 use bun_io::KeepAlive;
 use bun_removable_features::{Feature, is_removed};
+use bun_url::HttpScheme;
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::{Address, AppBuilder};
@@ -226,7 +227,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// Held from `listen()` until the server is drained: uWS and in-flight requests hold raw pointers to it.
     open_ref: Cell<Option<bun_ptr::RefPtr<Self>>>,
     /// `config.development` when the server was made: `reload()` doesn't change it.
-    pub(crate) is_development: bool,
+    pub(crate) development: server_config::DevelopmentOption,
     app: OnceCell<uws_sys::NewApp<SSL>>,
     listener: JsCell<Option<uws_sys::OwnedListenSocket>>,
     /// Only dropped if `HAS_H3`, so that a server without TLS does not link the code of the HTTP/3 app.
@@ -461,6 +462,11 @@ impl DispatchedRequest<'_> {
 
 impl<const SSL: bool> NewServer<SSL> {
     pub(crate) const HAS_H3: bool = SSL;
+    pub(crate) const SCHEME: HttpScheme = if SSL {
+        HttpScheme::Https
+    } else {
+        HttpScheme::Http
+    };
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
@@ -498,23 +504,15 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Build the server's base URL string (`http(s)://host:port/`, or a
     /// `unix://`/abstract-socket URL) from the configured listen address.
     pub(crate) fn get_url_as_string(&self) -> bun_core::String {
-        use bun_core::fmt::{URLFormatter, URLProto};
+        use bun_core::fmt::URLFormatter;
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
                 if unix.len() > 1 && unix[0] == 0 {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter {
-                        proto: URLProto::Abstract,
-                        hostname: Some(&unix[1..]),
-                        port: None,
-                    }
+                    URLFormatter::Abstract(&unix[1..])
                 } else {
-                    URLFormatter {
-                        proto: URLProto::Unix,
-                        hostname: Some(unix),
-                        port: None,
-                    }
+                    URLFormatter::Unix(unix)
                 }
             }
             server_config::Address::Tcp { port, hostname } => {
@@ -526,10 +524,11 @@ impl<const SSL: bool> NewServer<SSL> {
                         port = h3l.get_local_port().unwrap_or(port);
                     }
                 }
-                URLFormatter {
-                    proto: if SSL { URLProto::Https } else { URLProto::Http },
-                    hostname: hostname.as_ref().map(|h| h.as_bytes()),
-                    port: Some(port),
+                let hostname = hostname.as_ref().map(|h| h.as_bytes());
+                if SSL {
+                    URLFormatter::Https { hostname, port }
+                } else {
+                    URLFormatter::Http { hostname, port }
                 }
             }
         };
@@ -1276,7 +1275,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let mut owner = bun_ptr::AliasableBox::new(Self {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
-            is_development: config.is_development(),
+            development: config.development,
             global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
@@ -1430,7 +1429,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
         // Only enable this when we're using the dev server.
-        let mut should_add_chrome_devtools_json_route = self.is_development
+        let mut should_add_chrome_devtools_json_route = self.development.is_development()
             && self.config.get().allow_hot
             && dev_server.is_some()
             && self
@@ -1633,7 +1632,7 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         // --- 7. Development-only routes ---
-        if self.is_development {
+        if self.development.is_development() {
             app.route(Some(Method::GET), b"/bun:info", self, |this, req, resp| {
                 if is_removed(Feature::BunInfo) {
                     return req.set_yield(true);

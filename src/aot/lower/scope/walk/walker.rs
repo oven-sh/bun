@@ -16,11 +16,13 @@ use super::prepass::{
 };
 use super::{
     Context, DeclarationRead, Initialization, Made, Runs, ScopeWalk, Task, WalkedFunction,
-    WalkedFunctionId, WalkedLoop, Walker,
+    WalkedFunctionId, WalkedLoop, Walker, Wrapper,
 };
 use crate::ir::FunctionKey;
 use crate::lower::commonjs;
-use crate::lower::scope::analysis::{find_by_key, shared_sort_unique, sort_unique};
+use crate::lower::scope::analysis::{
+    find_by_key, shared_sort_unique, sort_unique, sort_unique_and_list_unrepeated,
+};
 use crate::lower::scope::lexical_owners::{ScopeObjectSearch, for_each_scope_object};
 use crate::lower::scope::{BindingRef, ScopeInput, ScopeSlot};
 use crate::modules::ModuleKind;
@@ -211,7 +213,8 @@ fn order_by<T: Copy>(list: &[T], number_count: usize, number_of: impl Fn(&T) -> 
 
 fn spread_looks_to_what_is_handed_on(input: &ScopeInput<'_, '_>, walk: &mut ScopeWalk) {
     let (hir, bound) = (input.hir, input.bound);
-    sort_unique(&mut walk.functions_that_name_arguments);
+    let naming = &mut walk.functions_that_name_arguments;
+    walk.functions_that_name_arguments_once = sort_unique_and_list_unrepeated(naming);
     let handed = std::mem::take(&mut walk.names_handed_to_declarations);
     let is_looked_at = &mut walk.is_looked_at;
     let mut taken_by: Vec<(SymbolId, SymbolId)> = Vec::with_capacity(handed.len());
@@ -392,15 +395,29 @@ impl<'x, 's> Walker<'x, 's> {
         let decisions = &input.compiled.analysis.decisions;
         let is_commonjs = input.modules.kind(input.file) == ModuleKind::CommonJs;
         let may_run_as_original = input.modules.may_run_as_original(input.file);
-        let keeps_wrapper = may_run_as_original
-            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins);
-        let wrapper_slots = match keeps_wrapper {
-            true => {
-                let may_be_reevaluated =
-                    may_run_as_original || input.modules.may_be_reevaluated(input.file);
-                commonjs::WrapperSlots::of(bound, decisions, may_be_reevaluated)
-            }
-            false => commonjs::WrapperSlots::default(),
+        let wrapper = if may_run_as_original
+            || is_commonjs && commonjs::keeps_wrapper(hir, bound, decisions, input.builtins)
+        {
+            let may_be_reevaluated =
+                may_run_as_original || input.modules.may_be_reevaluated(input.file);
+            Wrapper::Kept(commonjs::WrapperSlots::of(
+                bound,
+                decisions,
+                may_be_reevaluated,
+            ))
+        } else if is_commonjs
+            && commonjs::keeps_first_exports(
+                input.file,
+                hir,
+                bound,
+                input.compiled,
+                input.modules,
+                input.builtins,
+            )
+        {
+            Wrapper::GoneButForFirstExports
+        } else {
+            Wrapper::Gone
         };
         let (jsx_uses, metadata_uses) = collect_implicit_uses(bound);
         let (eval_variable_scopes, parameter_eval_variable_scopes) =
@@ -442,21 +459,10 @@ impl<'x, 's> Walker<'x, 's> {
                 is_repeated_scope: vec![false; bound.scopes.len()],
                 eval_variable_scopes,
                 parameter_eval_variable_scopes,
-                has_wrapper_parameters: keeps_wrapper,
-                wrapper_slots,
+                wrapper,
                 has_values_of_each_run: is_commonjs
-                    && (!keeps_wrapper || may_run_as_original)
+                    && (!wrapper.has_parameters() || may_run_as_original)
                     && input.modules.may_be_reevaluated(input.file),
-                keeps_first_exports: is_commonjs
-                    && !keeps_wrapper
-                    && commonjs::keeps_first_exports(
-                        input.file,
-                        hir,
-                        bound,
-                        input.compiled,
-                        input.modules,
-                        input.builtins,
-                    ),
                 ..ScopeWalk::default()
             },
             stack: Vec::new(),

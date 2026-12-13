@@ -187,15 +187,24 @@ pub(super) fn can_hold_borrow<'tcx>(
 pub(super) struct BorrowHolders {
     pub(super) any: DenseBitSet<Local>,
     pub(super) exclusive: DenseBitSet<Local>,
-    /// Such a reference may be held somewhere that is not a local (`v.push(&x)`).
-    pub(super) escaped: bool,
-    pub(super) escaped_exclusive: bool,
+    pub(super) escaped: Escaped,
+}
+
+/// Whether such a reference may be held somewhere that is not a local (`v.push(&x)`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Escaped {
+    No,
+    Shared,
+    Exclusive,
 }
 
 impl BorrowHolders {
     fn escape(&mut self, exclusive: bool) {
-        self.escaped = true;
-        self.escaped_exclusive |= exclusive;
+        let now = match exclusive {
+            true => Escaped::Exclusive,
+            false => Escaped::Shared,
+        };
+        self.escaped = self.escaped.max(now);
     }
 }
 
@@ -324,8 +333,7 @@ pub(super) fn borrow_holders<'tcx>(
     let mut found = BorrowHolders {
         any: empty.clone(),
         exclusive: empty,
-        escaped: false,
-        escaped_exclusive: false,
+        escaped: Escaped::No,
     };
     loop {
         let mut added = false;

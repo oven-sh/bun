@@ -1,6 +1,7 @@
 use super::support::rechecks_of_bun_check;
 
-const IN_PROGRAM_ORDER: u32 = 1;
+// For `Request::order`. 1 would take the largest file first.
+const IN_PROGRAM_ORDER: u32 = 3;
 const LAST_FILE_FIRST: u32 = u32::MAX;
 
 /// What `bun check` reports for a project with `text` in its second file of three. It has to be the same with one thread

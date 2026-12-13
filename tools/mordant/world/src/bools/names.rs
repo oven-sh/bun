@@ -4,8 +4,8 @@ use crate::{FastMap, FastSet};
 
 /// Whatever is not the one is the other, so the word is evidence enough. The words in
 /// parentheses are too common for that.
-const CLOSED: &str = "client/server (file)/(directory) (file)/dir (file)/folder always/never \
-    ascending/descending asc/desc (getter)/setter posix/windows (unix)/windows ipv4/ipv6 v4/v6 \
+const CLOSED: &str = "client/server (file)/directory (file)/dir (file)/folder always/never \
+    ascending/descending asc/desc (getter)/(setter) posix/windows (unix)/windows ipv4/ipv6 v4/v6 \
     tcp/udp prefix/postfix lookahead/lookbehind opener/closer leading/trailing \
     forward/backward static/(instance) request/response uppercase/lowercase \
     horizontal/vertical incoming/outgoing inbound/outbound preceding/following reader/writer \
@@ -166,7 +166,10 @@ impl TryFrom<String> for Pair {
         let is_word = |it: &str| {
             let inner = it.strip_prefix('(').and_then(|it| it.strip_suffix(')'));
             let word = inner.unwrap_or(it);
-            !word.is_empty() && word.bytes().all(|it| it.is_ascii_alphanumeric())
+            !word.is_empty()
+                && word
+                    .bytes()
+                    .all(|it| it.is_ascii_alphanumeric() || it == b'_')
         };
         match entry.split_once('/') {
             Some((a, b)) if is_word(a) && is_word(b) => Ok(Pair(entry)),

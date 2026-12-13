@@ -585,7 +585,7 @@ fn unknown_key_is_an_error_naming_it() {
 #[test]
 fn malformed_pair_of_opposites_is_an_error_quoting_it() {
     let parse = |entry| parse_config(&format!("[mordant]\nopposite-names = [\"{entry}\"]\n"));
-    assert!(parse("port/(starboard)").is_ok());
+    assert!(parse("port/(starboard)").is_ok() && parse("read_only/readWrite").is_ok());
     for entry in ["port", "port/", "a/b/c", "port /starboard", "(a/b)"] {
         let err = parse(entry).expect_err("not a pair").to_string();
         assert!(err.contains(&format!("`{entry}`")), "{err}");

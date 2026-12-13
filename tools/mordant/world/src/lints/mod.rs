@@ -9,6 +9,7 @@ mod impossible_state;
 mod option_bool_as_enum;
 
 use crate::bools::names::Pair;
+use crate::calls::{Foreign, ForeignCall};
 use crate::{Lint, Pass, Patterns};
 
 macro_rules! config {
@@ -39,6 +40,22 @@ config! {
     /// Pairs of words, as `a/b`, of which whatever is not the one is the other. A word in
     /// parentheses is too common to say so on its own.
     opposite_names: Vec<Pair>,
+    /// Functions that run code the workspace does not control, which can call back into it.
+    /// After a `!`, a function that never does, whatever it calls.
+    reentry_points: Patterns,
+    /// Foreign functions that call the function pointers they are given before they return.
+    foreign_callback_runners: Patterns,
+    /// The functions of the workspace that a foreign function calls before it returns.
+    foreign_calls: Vec<ForeignCall>,
+}
+
+impl Config {
+    pub fn foreign(&self) -> Foreign {
+        Foreign {
+            runners: self.foreign_callback_runners.clone(),
+            calls: self.foreign_calls.clone(),
+        }
+    }
 }
 
 pub const LINTS: &[Lint] = &[

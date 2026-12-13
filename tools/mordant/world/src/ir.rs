@@ -225,6 +225,21 @@ facts! {
         pub trait_args: Box<[Arg]>,
         pub self_ty: Ty,
         pub is_negative: bool,
+        /// The trait's associated types, and what they are here.
+        pub assoc_tys: Box<[(Def, Ty)]>,
+    }
+
+    /// The parameters of an item of any crate that has some, or that is in an impl or a trait.
+    #[derive(Clone, Debug)]
+    pub struct Generics {
+        pub def: Def,
+        /// The impl or the trait that the item is in.
+        pub parent: Option<Def>,
+        /// In the order of the arguments, so those of what is around the item come first.
+        pub params: Box<[Sym]>,
+        /// A trait and its arguments, of which the first is the type that implements it.
+        /// Supertraits are listed too, `Sized` is not.
+        pub bounds: Box<[(Def, Box<[Arg]>)]>,
     }
 
     /// A function, closure, constant or static of the workspace.
@@ -352,6 +367,8 @@ facts! {
         pub ty: Ty,
         /// The `const` item that the code names.
         pub item: Option<Def>,
+        /// The arguments of `item`.
+        pub args: Box<[Arg]>,
         pub value: Value,
     }
 

@@ -94,13 +94,15 @@ if (process.env.MORDANT_BIN_DIR === undefined) {
 if (args.includes("--build")) process.exit(0);
 
 if (!args.includes("--baseline")) {
-  const harmless = /^([^-]|-[qvj]|--(fix|lower-baseline|color|message-format|quiet|verbose|jobs|locked|offline)(=|$))/;
-  const other = args.find(arg => !harmless.test(arg));
+  const harmless =
+    /^([^-]|-[qvj]|--(fix|lower-baseline|deny-stale-baseline|color|message-format|quiet|verbose|jobs|locked|offline)(=|$))/;
+  const given = args.filter(arg => arg !== "--keep-going");
+  const other = given.find(arg => !harmless.test(arg));
   if (other !== undefined && args.includes("--lower-baseline")) {
     console.error(`rust-mordant: with ${other} the run does not build what the baseline covers`);
     process.exit(1);
   }
-  process.exit(mordant(TARGETS, ["--keep-going", ...(other === undefined ? ["--deny-stale-baseline"] : []), ...args]));
+  process.exit(mordant(TARGETS, ["--keep-going", ...(other === undefined ? ["--deny-stale-baseline"] : []), ...given]));
 }
 
 // Write mode replaces a crate's section from every rustc process, and a run

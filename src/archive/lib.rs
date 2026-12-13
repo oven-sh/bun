@@ -407,21 +407,15 @@ pub trait ArchiveAppender {
 
     /// See [`tar::Reader::skipped_header`].
     fn on_skipped_header(&mut self) {}
-
-    fn append(&mut self, path: &[u8]) -> crate::Result<&[u8]> {
-        let _ = path;
-        unreachable!()
-    }
 }
 
 impl ArchiveAppender for () {}
 
 impl Archiver {
-    pub fn get_overwriting_file_list<A: ArchiveAppender, const DEPTH_TO_SKIP: usize>(
+    pub fn get_overwriting_file_list<const DEPTH_TO_SKIP: usize>(
         file_buffer: &[u8],
         root: &[u8],
         ctx: &mut Context,
-        appender: &mut A,
         // Called with the path of every entry below `root`. If it returns true, the entry is listed
         // whatever its size.
         leaves_root: &mut dyn FnMut(&[u8]) -> bun_sys::Result<bool>,
@@ -458,10 +452,7 @@ impl Archiver {
             if in_the_way {
                 let path_to_use = first_sep.map_or(pathname, |sep| &pathname[..=sep]);
 
-                let overwrite_entry = ctx.overwrite_list.get_or_put(path_to_use)?;
-                if !overwrite_entry.found_existing {
-                    *overwrite_entry.key_ptr = Box::from(appender.append(path_to_use)?);
-                }
+                ctx.overwrite_list.get_or_put(path_to_use)?;
             }
         }
 

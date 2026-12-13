@@ -226,15 +226,13 @@ pub use posix_event_loop::Store;
 /// Mirrors posix_event_loop::Flags.
 #[cfg(not(windows))]
 pub use posix_event_loop::Flags as PollFlag;
-/// Mirrors poll kind enum used by process.rs.
 #[cfg(not(windows))]
-pub use posix_event_loop::Flags as PollKind;
+pub use posix_event_loop::PollKind;
 
 /// `file_poll` module — real one lives in posix_event_loop.rs.
 #[cfg(not(windows))]
 pub mod file_poll {
     pub use super::Store;
-    pub use super::posix_event_loop::Flags;
 }
 
 // ── bun_io original submodules ──────────────────────────────────────────────

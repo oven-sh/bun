@@ -6,7 +6,6 @@ use smallvec::SmallVec;
 
 use super::FunctionLowering;
 use super::call::{self};
-use super::control::{CleanupLanding, CleanupPath};
 use super::member::PropertyName;
 use super::statement::statements_behind;
 use crate::builtins::id::BuiltinId;
@@ -200,14 +199,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         awaits: Option<AwaitState>,
         follows_async_resource: bool,
         is_last: bool,
-        path: CleanupPath,
+        pending: Option<ValueId>,
     ) {
         self.set_position(resource.position);
-        let pending = match path {
-            CleanupPath::Normal => None,
-            CleanupPath::Throw { thrown } => Some(thrown),
-            CleanupPath::Rethrow => unreachable!("a resource scope takes the thrown value"),
-        };
         let trailing = match resource.hint {
             DisposeHint::Async if is_last => awaits,
             DisposeHint::Async | DisposeHint::Sync => None,
@@ -314,8 +308,8 @@ fn end_resource_scope(lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>, scope
     let mut follows_async_resource = false;
     for (index, &resource) in scope.resources.iter().enumerate().rev() {
         let (awaits, is_last) = (scope.awaits, index == 0);
-        lowering.end_cleanup_per_exit(CleanupLanding::TakesValue, &mut |lowering, path| {
-            lowering.emit_disposal(resource, awaits, follows_async_resource, is_last, path);
+        lowering.end_cleanup_taking_thrown_value(&mut |lowering, thrown| {
+            lowering.emit_disposal(resource, awaits, follows_async_resource, is_last, thrown);
         });
         follows_async_resource |= resource.hint == DisposeHint::Async;
     }

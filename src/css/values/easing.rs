@@ -130,62 +130,39 @@ impl EasingFunction {
             EasingFunction::EaseIn => dest.write_str("ease-in"),
             EasingFunction::EaseOut => dest.write_str("ease-out"),
             EasingFunction::EaseInOut => dest.write_str("ease-in-out"),
-            _ => {
+            EasingFunction::CubicBezier(cb) => {
+                let is = |x1, y1, x2, y2| *cb == CubicBezier { x1, y1, x2, y2 };
                 if self.is_ease() {
                     return dest.write_str("ease");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.42,
-                    y1: 0.0,
-                    x2: 1.0,
-                    y2: 1.0,
-                }) {
+                } else if is(0.42, 0.0, 1.0, 1.0) {
                     return dest.write_str("ease-in");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.0,
-                    y1: 0.0,
-                    x2: 0.58,
-                    y2: 1.0,
-                }) {
+                } else if is(0.0, 0.0, 0.58, 1.0) {
                     return dest.write_str("ease-out");
-                } else if matches!(self, EasingFunction::CubicBezier(cb) if *cb == CubicBezier {
-                    x1: 0.42,
-                    y1: 0.0,
-                    x2: 0.58,
-                    y2: 1.0,
-                }) {
+                } else if is(0.42, 0.0, 0.58, 1.0) {
                     return dest.write_str("ease-in-out");
                 }
 
-                match self {
-                    EasingFunction::CubicBezier(cb) => {
-                        dest.write_str("cubic-bezier(")?;
-                        CSSNumberFns::to_css(cb.x1, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.y1, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.x2, dest)?;
-                        dest.write_char(b',')?;
-                        CSSNumberFns::to_css(cb.y2, dest)?;
-                        dest.write_char(b')')
-                    }
-                    EasingFunction::Steps(steps) => {
-                        if steps.count == 1 && steps.position == StepPosition::Start {
-                            return dest.write_str("step-start");
-                        }
-                        if steps.count == 1 && steps.position == StepPosition::End {
-                            return dest.write_str("step-end");
-                        }
-                        dest.write_fmt(format_args!("steps({}", steps.count))?;
-                        dest.delim(b',', false)?;
-                        steps.position.to_css(dest)?;
-                        dest.write_char(b')')
-                    }
-                    EasingFunction::Linear
-                    | EasingFunction::Ease
-                    | EasingFunction::EaseIn
-                    | EasingFunction::EaseOut
-                    | EasingFunction::EaseInOut => unreachable!(),
+                dest.write_str("cubic-bezier(")?;
+                CSSNumberFns::to_css(cb.x1, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.y1, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.x2, dest)?;
+                dest.write_char(b',')?;
+                CSSNumberFns::to_css(cb.y2, dest)?;
+                dest.write_char(b')')
+            }
+            EasingFunction::Steps(steps) => {
+                if steps.count == 1 && steps.position == StepPosition::Start {
+                    return dest.write_str("step-start");
                 }
+                if steps.count == 1 && steps.position == StepPosition::End {
+                    return dest.write_str("step-end");
+                }
+                dest.write_fmt(format_args!("steps({}", steps.count))?;
+                dest.delim(b',', false)?;
+                steps.position.to_css(dest)?;
+                dest.write_char(b')')
             }
         }
     }

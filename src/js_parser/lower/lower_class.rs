@@ -899,17 +899,23 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
     /// `Reflect.ownKeys({ [key]: 0 })[0]`
     #[optimize(size)]
     fn to_property_key(p: &mut P<'a, '_, TYPESCRIPT>, key: Expr) -> Expr {
+        #[inline(never)]
+        fn first_own_key(reflect: Expr, key: Expr) -> Expr {
+            let loc = key.loc;
+            let holder = object(&[(key, number(0, loc))], loc);
+            member(
+                call(dot(reflect, b"ownKeys", loc), &[holder], loc),
+                number(0, loc),
+            )
+        }
+
         let loc = key.loc;
         let reflect = (p.find_symbol(loc, b"Reflect"))
             .map_or(Expr::EMPTY, |it| Expr::init_identifier(it.r#ref, loc));
         if p.unbound_name(&reflect).is_none() {
             return key;
         }
-        let holder = object(&[(key, number(0, loc))], loc);
-        member(
-            call(dot(reflect, b"ownKeys", loc), &[holder], loc),
-            number(0, loc),
-        )
+        first_own_key(reflect, key)
     }
 
     fn append_to_computed_property_chain(&mut self, expr: Expr) {

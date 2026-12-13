@@ -7392,7 +7392,7 @@ pub mod bv2_impl {
                     for star_record_idx in result.ast.export_star_import_records.iter() {
                         if (*star_record_idx as usize) < import_records.len() as usize {
                             let star_ir = &import_records.as_slice()[*star_record_idx as usize];
-                            let resolved_index = if star_ir.source_index.is_valid() {
+                            let star_source_index = if star_ir.source_index.is_valid() {
                                 star_ir.source_index.get()
                             } else if let Some(idx) =
                                 this.graph.build_graphs[result_ast_target].get_path(&star_ir.path)
@@ -7401,7 +7401,7 @@ pub mod bv2_impl {
                             } else {
                                 continue;
                             };
-                            this.graph.input_files.items_flags_mut()[resolved_index as usize] |=
+                            this.graph.input_files.items_flags_mut()[star_source_index as usize] |=
                                 crate::Graph::InputFileFlags::IS_EXPORT_STAR_TARGET;
                         }
                     }

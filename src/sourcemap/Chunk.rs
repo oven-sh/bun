@@ -632,10 +632,11 @@ impl<'a> NewBuilder<'a, VLQSourceMap> {
             original_column: mapping.original_column,
             ..state
         });
-        if let Some(name) = input_source_map.original_name(mapping) {
+        if let Ok(index) = u32::try_from(mapping.original_name)
+            && let Some(name) = input_source_map.original_name(mapping)
+        {
             let mappings = &mut self.source_map.ctx.data.list;
-            self.names
-                .append(mappings, name, mapping.original_name as u32);
+            self.names.append(mappings, name, index);
         }
     }
 

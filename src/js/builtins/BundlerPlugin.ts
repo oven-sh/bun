@@ -768,7 +768,7 @@ export function runOnLoadPlugins(
           side: isServerSide ? "server" : "client",
           suffix,
           pluginData: this.dataForOnLoad?.$get(moduleKey + JSON.stringify(attributes)),
-        };
+        } as $Node.BundlerPlugin.OnLoadArgs;
         var result = this.currentRequest.run(internalID, callback, Object.defineProperty(args, "with", withProperty));
 
         while (result && $isPromise(result) && $peekPromiseStatus(result) === 1) {

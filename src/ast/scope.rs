@@ -395,7 +395,7 @@ impl<'a> Scope<'a> {
             prefetch_after(child);
         }
         if let Members::Small(members) = &self.members {
-            prefetch_after(&raw const **members);
+            prefetch_after(&raw const *members.slots);
         }
     }
 

@@ -10,9 +10,15 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
+#include <wtf/Box.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Threading.h>
+#include <wtf/threads/BinarySemaphore.h>
+
+#if OS(LINUX)
+#include <sys/wait.h>
+#endif
 
 extern "C" int32_t bun_stdio_tty[3];
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
@@ -177,13 +183,13 @@ private:
     bool m_isAwaitedByOthers { false };
 };
 
-static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, const ScopedLambda<void()>& function)
+static bool tryWriteElsewhere(JSC::VM& vm, JSC::ThreadScheduler::Lane* lane, const ScopedLambda<void()>& function, Seconds patience = patienceWithBriefCall)
 {
     // The console prints what it has formatted before an exception.
     std::optional<JSC::SuspendExceptionScope> suspended;
     if (vm.exceptionForInspection() && !vm.hasPendingTerminationException())
         suspended.emplace(vm);
-    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patienceWithBriefCall, lane);
+    return JSC::ThreadScheduler::mayLetOtherThreadsRunHere(vm) && JSC::ThreadScheduler::tryRunElsewhere(vm, function, patience, lane);
 }
 
 static JSC::VM* sharedVM()
@@ -192,12 +198,49 @@ static JSC::VM* sharedVM()
     return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
 }
 
+static void runWrite(Seconds patience, const auto& write)
+{
+    JSC::VM* vm = sharedVM();
+    if (!vm || !tryWriteElsewhere(*vm, nullptr, write, patience))
+        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
+}
+
 extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
 {
-    auto write = [&] { call(function); };
-    JSC::VM* vm = sharedVM();
-    if (!vm || !tryWriteElsewhere(*vm, nullptr, write))
-        JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
+    runWrite(patienceWithBriefCall, [&] { call(function); });
+}
+
+// The other Threads of the VM could exit ahead of the error, so they are held back for longer.
+extern "C" void Bun__SharedStandardOutput__runWriteOfError(void* function, void (*call)(void*))
+{
+    runWrite(1_s, [&] {
+        // Or a later, shorter error would end the process first.
+        static Lock lock;
+        Locker locker { lock };
+        call(function);
+    });
+}
+
+// Not on a helper of the pool: a child inherits the priority and the sandbox of its parent thread, whose end also triggers PR_SET_PDEATHSIG.
+extern "C" void Bun__SharedStandardOutput__runSpawn(void* function, int32_t (*call)(void*))
+{
+    auto didSpawn = WTF::Box<BinarySemaphore>::create();
+    auto spawn = [=] {
+        [[maybe_unused]] int32_t pid = call(function);
+        didSpawn->signal();
+#if OS(LINUX)
+        siginfo_t info;
+        while (pid && waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && errno == EINTR) {
+        }
+#endif
+    };
+    RefPtr<WTF::Thread> parent;
+    if (sharedVM())
+        parent = WTF::Thread::tryCreate("JS Spawn"_s, WTF::move(spawn));
+    if (!parent)
+        return JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, [&] { call(function); });
+    parent->detach();
+    runWrite(patienceWithBriefCall, [&] { didSpawn->wait(); });
 }
 
 // The function may be called on another native thread, while the other Threads of this VM run, or not at all if they are terminated.

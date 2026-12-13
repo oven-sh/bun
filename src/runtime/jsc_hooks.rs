@@ -957,7 +957,7 @@ fn print_exception(
     let mut stderr = bun_core::Output::error_writer_buffered();
     // Formatting runs getters, in which another Thread can get this native thread and its buffer.
     let mut collected = Vec::new();
-    let writer: &mut dyn bun_io::Write = if vm_ref.is_js_thread() {
+    let writer: &mut dyn bun_io::Write = if bun_jsc::js_threads::enabled() {
         &mut collected
     } else {
         &mut stderr
@@ -987,10 +987,10 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    if !collected.is_empty() {
-        let _ = stderr.write_all(&collected);
-    }
     let _ = stderr.flush();
+    if !collected.is_empty() {
+        bun_jsc::js_threads::write_error(vm_ref, &collected);
+    }
 }
 
 /// `vm.timer.insert(timer)` — the heap lives in

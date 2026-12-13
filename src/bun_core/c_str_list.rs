@@ -11,6 +11,9 @@ use crate::{SensitiveCString, ZStr};
 #[derive(Clone, Copy)]
 pub struct CStrRef<'a>(NonNull<c_char>, PhantomData<&'a CStr>);
 
+// SAFETY: as for `&CStr`.
+unsafe impl Sync for CStrRef<'_> {}
+
 const _: () = assert!(size_of::<Option<CStrRef>>() == size_of::<*const c_char>());
 
 impl<'a> CStrRef<'a> {

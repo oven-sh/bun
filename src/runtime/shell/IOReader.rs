@@ -90,6 +90,10 @@ impl IOReader {
         let owner = Owner::new(PollTag::ShellIoReader, ptr.cast_mut().cast());
         // SAFETY: `owner` points to the heap allocation that holds this reader.
         unsafe { this.reader.set_owner(owner) };
+        #[cfg(unix)]
+        if bun_jsc::js_threads::is_on_thread() {
+            this.reader.let_other_threads_run();
+        }
         crate::shell_log!("IOReader(0x{:x}, fd={}) create", ptr as usize, fd);
         this
     }

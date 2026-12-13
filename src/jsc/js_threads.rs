@@ -23,6 +23,7 @@ mod settings;
 #[path = "js_threads/shared_cell.rs"]
 mod shared_cell;
 
+use crate::virtual_machine::VirtualMachine;
 use crate::{JSGlobalObject, JSValue, JsError, JsResult};
 
 unsafe extern "C" {
@@ -34,10 +35,18 @@ unsafe extern "C" {
         function: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void),
     );
+    fn Bun__SharedStandardOutput__runWriteOfError(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void),
+    );
     fn Bun__SharedStandardOutput__runBehindBacklog(
         is_stderr: bool,
         function: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void),
+    );
+    fn Bun__SharedStandardOutput__runSpawn(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void) -> i32,
     );
     safe fn Bun__JSThreads__keepCurrentThreadOnVM();
     fn Bun__JSThreads__runElsewhere(
@@ -64,6 +73,12 @@ pub(crate) fn did_initialize_engine() {
             enter: || Bun__JSThreads__enterBlocking(),
             leave: |token| Bun__JSThreads__leaveBlocking(token),
             visit_seat: seats::visit,
+            run_spawn: |f| {
+                let mut f: &mut dyn FnMut() -> i32 = f;
+                let f = (&raw mut f).cast();
+                // SAFETY: it is `Send`, and is not called after this returns.
+                unsafe { Bun__SharedStandardOutput__runSpawn(f, call_on_any_thread) };
+            },
             run_write: |f| {
                 let mut f: &mut dyn FnMut() = f;
                 let f = (&raw mut f).cast();
@@ -105,6 +120,12 @@ pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
     result.expect("it is called once")
 }
 
+/// Whether the caller is a Thread, rather than the main thread or a Worker.
+#[inline]
+pub fn is_on_thread() -> bool {
+    enabled() && VirtualMachine::get_or_null().is_some_and(VirtualMachine::is_js_thread)
+}
+
 /// Whether other Threads have started on this VM, and would have to wait for a system call.
 #[inline]
 pub fn shares_vm() -> bool {
@@ -135,10 +156,10 @@ pub unsafe fn blocking_elsewhere_with_hint<R>(is_likely_brief: bool, f: impl FnO
     result.expect("it is called once")
 }
 
-unsafe extern "C" fn call_on_any_thread(function: *mut c_void) {
+unsafe extern "C" fn call_on_any_thread<R>(function: *mut c_void) -> R {
     bun_core::output::Source::configure_thread();
     // SAFETY: it is passed along with this function.
-    unsafe { (*function.cast::<&mut dyn FnMut()>())() };
+    unsafe { (*function.cast::<&mut dyn FnMut() -> R>())() }
 }
 
 /// Calls `f` under the console's lock of that stream, and behind what `process.stdout` or
@@ -150,6 +171,22 @@ pub(crate) unsafe fn with_standard_stream(is_stderr: bool, mut f: &mut dyn FnMut
     let f = (&raw mut f).cast();
     // SAFETY: fn contract. It is not called after this returns.
     unsafe { Bun__SharedStandardOutput__runBehindBacklog(is_stderr, f, call_on_any_thread) };
+}
+
+/// Writes to stderr, whose reader may be waiting for another thread. Unlike
+/// [`with_standard_stream`] it queues behind nothing, and also writes for a terminated Thread.
+#[cold]
+pub fn write_error(vm: &VirtualMachine, text: &[u8]) {
+    let mut write: &mut dyn FnMut() = &mut || {
+        let stderr = bun_core::Output::error_writer_buffered();
+        let _ = stderr.write_all(text);
+        let _ = stderr.flush();
+    };
+    // `Bun.serve` makes its error page from this, and resets it.
+    let _log = vm.log.set_for_scope(bun_ast::Log::default());
+    let write = (&raw mut write).cast();
+    // SAFETY: it uses nothing of the VM or of this native thread, and is not called after this.
+    unsafe { Bun__SharedStandardOutput__runWriteOfError(write, call_on_any_thread) };
 }
 
 /// In front of whatever depends on which thread the kernel takes this one to be.

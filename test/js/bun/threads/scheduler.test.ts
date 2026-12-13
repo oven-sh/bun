@@ -475,7 +475,7 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
   describe.skipIf(!isLinux)("output that waits for another Thread", () => {
     const setup = () => `
       import { dlopen } from "bun:ffi";
-      import { openSync, readdirSync, readFileSync, readSync, writeSync } from "node:fs";
+      import { closeSync, openSync, readdirSync, readFileSync, readSync, writeFileSync, writeSync } from "node:fs";
       const takes = (...args) => ({ args, returns: "i32" });
       const libc = dlopen(${JSON.stringify(libcPathForDlopen())}, {
         pipe: takes("ptr"),
@@ -643,6 +643,129 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
         );`;
       const env = { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1", BUN_JSC_jsThreadTimeSlice: "10000000" };
       expect(await runScript(script, { env })).toEqual(prints("a\n"));
+    });
+
+    describe.each([
+      ["on its VM", { BUN_JSC_jsThreadTimeSlice: "10000000" }],
+      ["on another VM", { BUN_JSC_jsThreadCarriers: "2", BUN_JSC_jsThreadsKeptApart: "16" }],
+    ])("which pauses all threads first, %s", (_, options) => {
+      const env = { BUN_ENABLE_EXPERIMENTAL_SHELL_BUILTINS: "1", ...options };
+      const setupWithFifo = () => `${setup()}
+        const path = import.meta.dir + "/fifo", pauseAll = () => Buffer.alloc(10_000).buffer.transfer(0);
+        libc.mkfifo(Buffer.from(path + "\\0"), 0o600);
+        function untilOneIsHeldUp() {
+          while (!["JS Blocking", "JS Thread"].some(name => hasNativeThread("(" + name + ") D "))) Bun.sleepSync(1);
+        }`;
+
+      test.each(["setTimeout(() => { throw error; })", "Promise.reject(error)", "reportError(error)"])(
+        "%s",
+        async fail => {
+          const script = `${setupWithFifo()}
+          const error = new Error(String(line(200_000)).trim());
+          process.on("exit", () => until(3));
+          await all(
+            () => {
+              go(1), read(pipe[0], 1), pauseAll();
+              for (let text = "", bytes = Buffer.alloc(65536); !text.includes(error.message); ) text += bytes.subarray(0, readSync(pipe[0], bytes));
+              console.log("has all of it"), go(3);
+            },
+            () => void (until(1), ${fail}),
+          );`;
+          expect(await runScript(script, { env })).toEqual({ stdout: "has all of it\n", stderr: "", exitCode: 1 });
+        },
+      );
+
+      test.each([
+        "Bun.$`sh -c cat < ${new Response(Bun.file(path))} | cat > ${path + 2}`",
+        `Bun.spawn(["cat"], { stdin: Bun.file(path), stdout: Bun.file(path + 2) }).exited`,
+        `Bun.spawnSync(["cat"], { stdin: Bun.file(path), stdout: Bun.file(path + 2) })`,
+      ])("a child is given FIFOs: %s", async spawn => {
+        const script = `${setupWithFifo()}
+          libc.mkfifo(Buffer.from(path + "2\\0"), 0o600);
+          const [text] = await all(
+            () => (go(1), until(2), writeFileSync(path, "a"), pauseAll(), readFileSync(path + 2, "utf8")),
+            async () => (await Bun.$\`true\`, until(1), go(2), await ${spawn}),
+          );
+          console.log(text);`;
+        expect(await runScript(script, { env })).toEqual(prints("a\n"));
+      });
+
+      // The main thread takes the "x" out of the FIFO, and has its mutex until the socket has room.
+      test.each([
+        ["Bun.$ reads", "await Bun.$`cat`.text()"],
+        ["a stream reads", "String(Buffer.concat(await Array.fromAsync(Bun.stdin.stream())))"],
+      ])("%s a FIFO, while splice() has its mutex", async (_, getText) => {
+        const script = `${setupWithFifo()}
+          const writer = openSync(path, "r+");
+          libc.dup2(openSync(path, "r"), 0), writeSync(writer, "xa"), closeSync(writer);
+          let filler = 0;
+          for (let sent; (sent = libc.send(sockets[0], line(4096), 4096, 64)) > 0; ) filler += sent;
+          const results = all(
+            () => (go(1), until(3), untilOneIsHeldUp(), pauseAll(), read(sockets[1], filler)),
+            async () => {
+              for (until(2); !readFileSync("/proc/self/stat", "utf8").includes(") S "); );
+              return go(3), ${getText};
+            },
+          );
+          until(1), go(2), libc.splice(0, null, sockets[0], null, 1, 0);
+          console.log((await results)[1]);`;
+        expect(await runScript(script, { env })).toEqual(prints("a\n"));
+      });
+
+      test("the main thread prints what the function of a Thread has thrown", async () => {
+        const script = `${setupWithFifo()}
+          const error = new Error(String(line(200_000)).trim());
+          process.on("exit", () => until(1));
+          all(() => (read(pipe[0], 1), pauseAll(), read(pipe[0], 190_000), console.log("read"), go(1)));
+          new Thread(() => { throw error; });`;
+        expect(await runScript(script, { env })).toEqual({ stdout: "read\n", stderr: "", exitCode: 1 });
+      });
+    });
+
+    test("spawnSync() at both ends of a FIFO", async () => {
+      const script = `${setup()}
+        const path = import.meta.dir + "/fifo";
+        libc.mkfifo(Buffer.from(path + "\\0"), 0o600), libc.mkfifo(Buffer.from(path + "2\\0"), 0o600);
+        const [, text] = await all(
+          () => (go(1), until(2), Bun.spawnSync(["sh", "-c", 'echo a > "$0"; cat "$0"2', path])),
+          () => {
+            const { stdout } = (until(1), go(2), Bun.spawnSync(["cat"], { cwd: "/", stdin: Bun.file(path.slice(1)) }));
+            return writeFileSync(path + 2, ""), stdout;
+          },
+        );
+        console.log(String(text).trim());`;
+      expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("a\n"));
+    });
+
+    test("a child that is given a FIFO has the priority of its caller, and a parent thread until it ends", async () => {
+      const script = `${setup()}
+        import { getPriority, setPriority } from "node:os";
+        const path = import.meta.dir + "/fifo";
+        libc.mkfifo(Buffer.from(path + "\\0"), 0o600);
+        const writer = openSync(path, "r+");
+        await all(
+          () => (go(1), until(2)),
+          async () => {
+            until(1), writeSync(writer, "a"), setPriority(Math.min(getPriority() + 1, 19));
+            const child = Bun.spawn(["cat"], { stdin: Bun.file(path) });
+            await child.stdout.getReader().read();
+            console.log(getPriority(child.pid) === getPriority(), hasNativeThread("(JS Spawn)"));
+            closeSync(writer), console.log(await child.exited), go(2);
+          },
+        );
+        while (hasNativeThread("(JS Spawn)")) await Bun.sleep(1);`;
+      expect(await runScript(script)).toEqual(prints("true true\n0\n"));
+    });
+
+    test("an uncaught error that waits holds back the other Threads of its VM for a second", async () => {
+      const script = `${setup()}
+        let start;
+        all(
+          () => (go(1), until(2), console.log(performance.now() - start > 900), process.exit(0)),
+          () => (until(1), (start = performance.now()), reportError(new Error(String(line(2_000_000))))),
+        );
+        read(pipe[0], 1), go(2);`;
+      expect(await runScript(script, { env: { BUN_JSC_jsThreadTimeSlice: "10000000" } })).toEqual(prints("true\n"));
     });
 
     test.each([

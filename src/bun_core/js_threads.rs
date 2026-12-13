@@ -41,6 +41,8 @@ pub struct BlockingHooks {
     pub enter: fn() -> u64,
     pub leave: fn(u64),
     pub visit_seat: fn(SeatId, &mut dyn FnMut()),
+    /// The function returns the ID of the child, or zero.
+    pub run_spawn: fn(&mut (dyn FnMut() -> i32 + Send)),
     pub run_write: fn(&mut (dyn FnMut() + Send)),
 }
 
@@ -50,6 +52,15 @@ pub struct BlockingHooks {
 pub fn run_write<R: Send>(f: impl Fn() -> R + Sync) -> R {
     let mut result = None;
     (BLOCKING.get().expect("threads are enabled").run_write)(&mut || result = Some(f()));
+    result.expect("it is called")
+}
+
+/// [`run_write`] for starting one child process.
+#[cold]
+pub fn run_spawn<E: Send>(f: impl Fn() -> Result<i32, E> + Sync) -> Result<i32, E> {
+    let mut result = None;
+    let mut spawn = || *result.insert(f()).as_ref().unwrap_or(&0);
+    (BLOCKING.get().expect("threads are enabled").run_spawn)(&mut spawn);
     result.expect("it is called")
 }
 

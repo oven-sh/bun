@@ -15,6 +15,8 @@ export const features = [
   "throws", // Bodies that throw.
   "untaken", // CommonJS files with a require(), of any module, that never runs. The compiler takes it for a cycle.
   "dynamic", // Bodies that call import(), for any module, and do not await it. With "commonjs", this has faults without threads too.
+  "packages", // The lower modules are in node_modules/package, for `bun compile --external "package/*"`.
+  "startup", // The entry point imports a part of the graph, after a file that starts the Threads. For compiled programs.
   "late", // Nothing is loaded before the Threads start. For a graph that has faults with `solo`.
 ];
 
@@ -40,6 +42,7 @@ function makeGraph(seed, has) {
       kind,
       name: `m${id}.${kind}`,
       imports: [],
+      isInPackage: has("packages") && id >= 14,
       awaits: has("awaits") && kind === "mjs" && !random(4),
       throws: has("throws") && kind !== "json" && !random(12),
     };
@@ -58,6 +61,7 @@ function makeGraph(seed, has) {
     (!isAsync(module) && cycleOf(module).every(each => each === module || (each.kind === "cjs" && !fails(each))));
   const tryImport = (importer, imported) => {
     if (importer.kind === "json" || importer === imported || importer.imports.includes(imported)) return;
+    if (importer.isInPackage && !imported.isInPackage) return;
     const index = random(importer.imports.length + 1);
     importer.imports.splice(index, 0, imported);
     if (!modules.every(isValid)) importer.imports.splice(index, 1);
@@ -70,11 +74,15 @@ function makeGraph(seed, has) {
     tryImport(pick(below), below[0]);
   }
 
+  const specifier = (imported, importer) =>
+    imported.isInPackage && !importer?.isInPackage ? `"package/graph${seed}/${imported.name}"` : `"./${imported.name}"`;
   const files = {};
   for (const module of modules) {
-    const { id, kind, name, imports } = module;
+    const { id, kind, name, imports, isInPackage } = module;
+    const path = `${isInPackage ? "node_modules/package/" : ""}graph${seed}/${name}`;
+    const any = () => specifier(pick(modules.filter(each => each.isInPackage || !isInPackage)), module);
     if (kind === "json") {
-      files[name] = `{ "id": ${id} }`;
+      files[path] = `{ "id": ${id} }`;
       continue;
     }
     const lines = [];
@@ -90,7 +98,7 @@ function makeGraph(seed, has) {
         if (each.kind !== "json") ways.push([`export * from @; import { id as ${local} } from @;`, ""]);
       }
       const [statement, property] = pick(ways);
-      lines.push(statement.replaceAll("@", `"./${each.name}"`));
+      lines.push(statement.replaceAll("@", specifier(each, module)));
       if (!cycleOf(module).includes(each)) uses.push(`run.use("${name}", ${each.id}, () => ${local}${property});`);
     }
     if (random(2)) {
@@ -111,24 +119,33 @@ function makeGraph(seed, has) {
     if (module.awaits) lines.push(random(2) ? "await 0;" : "await new Promise(setImmediate);");
     // What a module with a top-level await imports this way does not wait for it, and so can miss its error.
     if (has("dynamic") && !random(6) && !(module.awaits && module.throws))
-      lines.push(`import("./${pick(modules).name}").catch(run.caught);`);
-    if (has("untaken") && kind === "cjs" && !random(3)) lines.push(`if (!run.key) require("./${pick(modules).name}");`);
+      lines.push(`import(${any()}).catch(run.caught);`);
+    if (has("untaken") && kind === "cjs" && !random(3)) lines.push(`if (!run.key) require(${any()});`);
     if (module.throws) lines.push(`run.fail(${id});`);
     const exports =
       kind === "cjs"
         ? ["exports.id = @;", "exports[run.key] = @;", "module.exports = { id: @ };", "module.exports = run.make(@);"]
         : ["export const id = @;", "export let id; id = @;", "export const { id } = run.make(@);"];
     lines.push(pick(exports).replace("@", id), `run.end(${id});`);
-    files[name] = lines.join("\n");
+    files[path] = lines.join("\n");
   }
 
   const rows = modules.map(module => {
     const below = reach(module).flatMap(each => (each.kind === "json" ? [] : [each.id]));
-    const required = has("require") && !isAsync(module) ? `() => require("./${module.name}")` : null;
-    return `{ name: "${module.name}", below: [${below}], fails: ${fails(module)}, import: () => import("./${module.name}"), require: ${required} },`;
+    const required = has("require") && !isAsync(module) ? `() => require(${specifier(module)})` : null;
+    return `{ name: "${module.name}", below: [${below}], fails: ${fails(module)}, import: () => import(${specifier(module)}), require: ${required} },`;
   });
-  files["index.mjs"] =
+  files[`graph${seed}/index.mjs`] =
     `export default { seed: ${seed}, mayJoin: ${!has("awaits")}, mayStartEarly: ${!has("late")}, modules: [\n${rows.join("\n")}\n] };`;
+  if (has("startup")) {
+    const roots = modules.filter(module => !fails(module) && !random(4));
+    files[`graph${seed}/start.cjs`] = `require("../driver.cjs").start(require("./index.mjs").default);`;
+    files[`graph${seed}/startup.mjs`] = [
+      `import driver from "../driver.cjs";`,
+      ...roots.map(module => `import ${specifier(module)};`),
+      `driver.expectMainThread("startup.mjs of graph ${seed}");`,
+    ].join("\n");
+  }
   return files;
 }
 
@@ -140,7 +157,7 @@ const isTracing = process.argv.includes("trace");
 const current = () => (isSolo ? 0 : Thread.current.id);
 globalThis.runs = {};
 
-async function load({ seed, mayJoin, mayStartEarly, modules }, random) {
+async function load({ seed, mayJoin, mayStartEarly, isStartup, modules }, random) {
   const begun = new Int32Array(modules.length);
   const ended = new Int32Array(modules.length);
   const namespaces = modules.map(() => null);
@@ -216,7 +233,7 @@ async function load({ seed, mayJoin, mayStartEarly, modules }, random) {
   trace("start", "");
   const threads = forks.map(random => new Thread(() => (meet(), work(random))));
   meet();
-  const own = work(fork());
+  const own = isStartup ? null : work(fork());
   // The loads of the main thread stop wherever they are.
   if (mayJoin && !random(3)) {
     for (let turns = random(24); turns--; ) await 0;
@@ -227,20 +244,36 @@ async function load({ seed, mayJoin, mayStartEarly, modules }, random) {
 }
 
 const random = randomFrom(Number(process.argv[2]));
-while (graphs.length) await load(graphs.splice(random(graphs.length), 1)[0], random);
-console.log("end");
+const mainThread = current();
+const started = [];
+exports.expectMainThread = name => current() === mainThread || console.log(name + " ran on thread " + current());
+exports.start = graph => started.push(load({ ...graph, mayJoin: false, mayStartEarly: false, isStartup: true }, random));
+exports.finish = async graphs => {
+  exports.expectMainThread("the entry point");
+  await Promise.all(started);
+  while (graphs.length) await load(graphs.splice(random(graphs.length), 1)[0], random);
+  exports.expectMainThread("the end of the entry point");
+  console.log("end");
+};
 `;
 
 /** The files of a program that loads one graph after the other. */
 export function generate(graphs) {
   const files = {};
   for (const { seed, features } of graphs)
-    for (const [name, text] of Object.entries(makeGraph(seed, feature => features.includes(feature))))
-      files[`graph${seed}/${name}`] = text;
+    Object.assign(
+      files,
+      makeGraph(seed, feature => features.includes(feature)),
+    );
+  const { startup = [], later = [] } = Object.groupBy(graphs, ({ features }) =>
+    features.includes("startup") ? "startup" : "later",
+  );
+  files["driver.cjs"] = driver;
   files["main.mjs"] = [
-    ...graphs.map(({ seed }) => `import graph${seed} from "./graph${seed}/index.mjs";`),
-    `const graphs = [${graphs.map(({ seed }) => `graph${seed}`)}];`,
-    driver,
+    `import driver from "./driver.cjs";`,
+    ...startup.map(({ seed }) => `import "./graph${seed}/start.cjs"; import "./graph${seed}/startup.mjs";`),
+    ...later.map(({ seed }) => `import graph${seed} from "./graph${seed}/index.mjs";`),
+    `await driver.finish([${later.map(({ seed }) => `graph${seed}`)}]);`,
   ].join("\n");
   return files;
 }

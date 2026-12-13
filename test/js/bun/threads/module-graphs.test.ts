@@ -7,6 +7,9 @@ const isSlow = isDebug || isASAN;
 const graphs = Object.entries({
   "commonjs require": [13, 24],
   "commonjs require late": [12],
+  "commonjs require untaken late": [54, 9, 20],
+  "commonjs require packages late": [5, 6, 7],
+  "commonjs require awaits throws packages late": [10, 11],
   "commonjs require throws": [29],
   "commonjs require throws late": [28, 3452],
   "commonjs require awaits cycles": [8, 14, 22],
@@ -18,7 +21,12 @@ const graphs = Object.entries({
 const seedsOfRequests = isSlow ? ["1"] : ["1", "2", "3", "4", "5", "6", "7", "8"];
 
 let dir: ReturnType<typeof tempDir>;
-let executable: string;
+const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);
+const builds = {
+  "compiled": ["main.mjs"],
+  "during-startup": ["startup.mjs", "--aot-testing=CheckSharingAtRunTime"],
+  "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"],
+};
 
 async function run(...cmd: string[]) {
   await using proc = Bun.spawn({ cmd, cwd: String(dir), env: bunEnv, stderr: "pipe" });
@@ -27,9 +35,18 @@ async function run(...cmd: string[]) {
 }
 
 beforeAll(async () => {
-  dir = tempDir("threads-module-graphs", generate(graphs));
-  executable = join(String(dir), isWindows ? "program.exe" : "program");
-  expect(await run(bunExe(), "compile", "main.mjs", "--outfile", executable)).toMatchObject({ exitCode: 0 });
+  const withPackages = graphs.filter(({ features }) => features.includes("packages"));
+  const withStartup = generate([...graphs, { seed: 7028, features: ["commonjs", "require", "untaken", "startup"] }]);
+  dir = tempDir("threads-module-graphs", {
+    ...withStartup,
+    ...generate(graphs),
+    "startup.mjs": withStartup["main.mjs"],
+    "packages.mjs": generate(withPackages)["main.mjs"],
+  });
+  for (const [name, flags] of Object.entries(builds))
+    expect(await run(bunExe(), "compile", ...flags, "--outfile", executable(name))).toMatchObject({
+      exitCode: 0,
+    });
 }, 120_000);
 
 afterAll(() => dir[Symbol.dispose]());
@@ -39,9 +56,7 @@ test.each(seedsOfRequests)("threads load random graphs at once, from source: %s"
   expect(await run(bunExe(), "--useJSThreads", "main.mjs", seed)).toEqual({ stdout: "end", stderr: "", exitCode: 0 });
 });
 
-test.each(seedsOfRequests)("threads load random graphs at once, compiled: %s", async seed => {
-  expect(await run(executable, seed)).toEqual({ stdout: "end", stderr: "", exitCode: 0 });
-});
-
-// All threads share the loader for these, so an import() can go on on another thread, or be a deadlock under join().
-test.todo('threads load graphs with the feature "untaken" at once, compiled');
+for (const name in builds)
+  test.each(seedsOfRequests)(`threads load random graphs at once, ${name}: %s`, async seed => {
+    expect(await run(executable(name), seed)).toEqual({ stdout: "end", stderr: "", exitCode: 0 });
+  });

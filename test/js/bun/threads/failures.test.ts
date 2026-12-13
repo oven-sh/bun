@@ -76,7 +76,8 @@ describe.concurrent.each([
     }
   });
 
-  test.each(["a thread fails while the main thread exits", "the main thread fails while a thread exits"])(
+  // The second exit takes over after 5 seconds, so the spawns of other tests must not hold up the reply.
+  test.serial.each(["a thread fails while the main thread exits", "the main thread fails while a thread exits"])(
     "an exit that is under way keeps its code: %s",
     async name => {
       await using proc = Bun.spawn({ cmd: [...cmd, name], env: bunEnv, stdin: "pipe", stderr: "pipe" });

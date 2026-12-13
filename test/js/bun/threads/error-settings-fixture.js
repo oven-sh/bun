@@ -179,12 +179,91 @@ const cases = {
     }
   },
 
+  async "a wait that does not block does not pass a swap on"() {
+    const array = new Int32Array(new SharedArrayBuffer(4));
+    const finished = new Thread(() => {});
+    finished.join();
+    for (const wait of [
+      () => Atomics.wait(array, 0, 1),
+      () => Atomics.wait(array, 0, 0, 0),
+      () => Atomics.wait({ a: 0 }, "a", 1),
+      () => Atomics.wait({ a: 0 }, "a", 0, 0),
+      () => finished.join(),
+    ])
+      await overlap((limit, hook) => (wait(), assign(limit, hook), wait()));
+  },
+
+  async "a restore after join() undoes what the Thread has left"() {
+    for (const hasFinished of [false, true]) {
+      state.step = 0;
+      const thread = new Thread(() => (until(1), assign(3, toFrames)));
+      const finish = onAnotherThread(1, () => thread.join());
+      (has(10), assert.throws(() => assert.strictEqual(1, 2)));
+      hasFinished ? finish() : go(1);
+      (thread.join(), has(3, toFrames), assign(10, original));
+      (finish(), await nextTurn(), await allHave(10));
+    }
+  },
+
+  async "a thread that has swapped sees a later setting after a wait"() {
+    const flag = { isSet: 0 };
+    const thread = start(() => (swap(3, toFrames, () => {}), go(1), Atomics.wait(flag, "isSet", 0), has(20, toCount)));
+    (until(1), assign(20, toCount), await nextTurn(), Atomics.store(flag, "isSet", 1), Atomics.notify(flag, "isSet"));
+    await thread;
+  },
+
+  async "join() passes on a store that follows a read"() {
+    assign(10, toFrames);
+    const thread = new Thread(() => (comesToHave(15), assign(20, original)));
+    Error.stackTraceLimit += 5;
+    if (Error.prepareStackTrace === toFrames) Error.prepareStackTrace = toCount;
+    (thread.join(), await allHave(20));
+  },
+
+  async "a wait that does not block catches up"() {
+    const array = new Int32Array(new SharedArrayBuffer(4));
+    for (const wait of [() => Atomics.wait(array, 0, 1), () => Atomics.wait({ a: 0 }, "a", 0, 0)]) {
+      state.step = 0;
+      const store = onAnotherThread(1, () => new Thread(assign, 3, toFrames).join());
+      (has(10), (Error.stackTraceLimit = 20), store(), wait(), has(20, toFrames));
+      (assign(10, original), await nextTurn(), await allHave(10));
+    }
+  },
+
+  async "a thread pins the hook that it has read"() {
+    const store = onAnotherThread(1, () => new Thread(assign, 10, toFrames).join());
+    (has(10), store(), Object.defineProperty(Error, "prepareStackTrace", { value: original, writable: false }));
+    await allHave(10);
+  },
+
+  async "a thread freezes what it has stored"() {
+    const thread = start(() => (has(10), go(1), until(2), assign(10, original), void Object.freeze(Error)));
+    (until(1), assign(20, toCount), await nextTurn(), go(2));
+    (await thread, await allHave(10));
+  },
+
+  "a descriptor restores the hook"() {
+    const descriptor = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    (Object.defineProperty(Error, "prepareStackTrace", { enumerable: true }), assign(10, toFrames));
+    (Object.defineProperty(Error, "prepareStackTrace", descriptor), has(10));
+    assign(10, toFrames);
+    (Object.defineProperty(Error, "prepareStackTrace", { ...descriptor, enumerable: true }), has(10));
+  },
+
+  async "a thread that has only read them freezes the latest settings"() {
+    const thread = start(() => (has(10), go(1), until(2), Object.freeze(Error), has(20, toCount)));
+    (until(1), assign(20, toCount), await nextTurn(), go(2));
+    (await thread, await allHave(20, toCount));
+  },
+
   async "a wait passes a restore on"() {
     const [lock, condition, array] = [new Lock(), new Condition(), new Int32Array(new SharedArrayBuffer(4))];
     const flag = { isSet: 0 };
     const waits = [
       () => Atomics.wait(flag, "isSet", 0),
       () => Atomics.wait(array, 0, 0),
+      () => Atomics.wait(flag, "isSet", 0, 1e6),
+      () => Atomics.wait(array, 0, 0, 1e6),
       () =>
         lock.hold(() => {
           while (!flag.isSet) condition.wait(lock);

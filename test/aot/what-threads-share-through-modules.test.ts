@@ -1,7 +1,7 @@
 // Ways from one thread to another through modules. harness/sharing.ts says how the programs are checked.
 import { expect } from "bun:test";
 import { analyze, inBothModes, lose, passed, withLog, type HeadsAndBodies } from "./harness/sharing";
-import { test } from "./supported";
+import { describe, test } from "./supported";
 
 inBothModes("the library on a thread", flags => {
   const wide: HeadsAndBodies = {
@@ -79,5 +79,167 @@ inBothModes("the library on a thread", flags => {
   };
   test.each(Object.keys(wide))("shares what goes through %s", async name => {
     expect(await analyze(withLog(wide[name]), ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+});
+
+describe.concurrent("start-up", () => {
+  const onThread = (code: string) => `new Thread(async () => { ${code}; }).join();`;
+  const endsOnThread = `await new Promise(resolve => setTimeout(() => new Thread(() => resolve())));`;
+  const fromDisk = ["--aot-allow-code-from-disk", "--external=pkg/*"];
+
+  // Which thread the loader picks is its own business. The report has to allow for any.
+  const taken: Record<string, [imports: string, files: Record<string, string>, flags?: string[]]> = {
+    "requires the entry": [`import "./s.cjs";`, { "s.cjs": onThread(`require("./main.mjs")`) }],
+    "imports the entry": [`import "./s.cjs";`, { "s.cjs": `new Thread(() => import("./main.mjs"));` }],
+    "requires an importer of a file that is running": [
+      `import "./s.cjs";`,
+      { "s.cjs": onThread(`require("./o.mjs")`), "o.mjs": `import "./s.cjs";` },
+    ],
+    "imports a CommonJS file by a computed name": [
+      `import "./s.cjs"; import "./p.cjs";`,
+      {
+        "s.cjs": `const { at } = require("./e.mjs"); ${onThread(`await import(["./p.cjs", "./e.mjs"][at[0]])`)}`,
+        "p.cjs": `require("./e.mjs");`,
+        "e.mjs": `export const at = new Int32Array(1);`,
+      },
+    ],
+    "is the first to import a module that awaits": [
+      `import "./s.mjs"; import "./t.mjs";`,
+      { "s.mjs": `new Thread(() => import("./t.mjs"));`, "t.mjs": `await new Promise(setImmediate);` },
+    ],
+    "ends an await behind import defer": [`import defer * as ns from "./t.mjs";`, { "t.mjs": endsOnThread }],
+    "ends an await in a package from disk": [
+      `import "pkg/t.mjs"; new Thread(() => {});`,
+      { "node_modules/pkg/t.mjs": endsOnThread },
+      fromDisk,
+    ],
+  };
+  test.each(Object.keys(taken))("can go on on a thread that %s", async name => {
+    const [imports, files, flags = []] = taken[name];
+    const main = `${imports}
+      let count = 0;
+      function add() { return ++count; } // shared
+      add();
+      console.log(add() === 2);`;
+    expect(await analyze({ "main.mjs": main, ...files }, ...flags)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("runs beside a thread that was started behind import defer", async () => {
+    const result = await analyze({
+      "main.mjs": `import { map } from "./map.mjs"; import defer * as ns from "./t.mjs";
+        map.set(0, 0); // shared
+        console.log(ns.ready);`,
+      "map.mjs": `export const map = new Map();`,
+      "t.mjs": `import { map } from "./map.mjs"; new Thread(() => void map.set(1, 1)); export const ready = await true;`,
+    });
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("runs beside a thread that a package from disk has started", async () => {
+    const files = {
+      "main.mjs": `import "pkg/s.cjs"; const map = new Map(); globalThis.fill = () => map.set(1, 1);
+        map.set(0, 0); // shared
+        new Thread(() => console.log(true));`,
+      "node_modules/pkg/s.cjs": `new Thread(() => globalThis.fill?.());`,
+    };
+    expect(await analyze(files, ...fromDisk)).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("runs beside a thread that a Worker's preload from disk has started", async () => {
+    const files = {
+      "main.mjs": `const map = new Map(); globalThis.fill = () => map.set(1, 1);
+        map.set(0, 0); // shared
+        if (process.argv[9]) await import(process.argv[9]);
+        if (Bun.isMainThread) new Worker(import.meta.url, { preload: [process.cwd() + "/s.cjs".trim()] });
+        else new Thread(() => console.log(true));`,
+      "s.cjs": `new Thread(() => globalThis.fill?.());`,
+    };
+    expect(await analyze(files, fromDisk[0])).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("runs beside a thread that the entry has started because an import required it", async () => {
+    const result = await analyze({
+      "main.mjs": `import "./c.cjs"; import "./a.mjs"; import { map } from "./map.mjs"; new Thread(() => void map.set(1, 1));`,
+      "c.cjs": `require("./a.mjs");`,
+      "a.mjs": `import { map } from "./map.mjs"; require("./main.mjs");
+        map.set(0, 0); // shared
+        console.log(true);`,
+      "map.mjs": `export const map = new Map();`,
+    });
+    expect(result).toMatchObject({ missed: [], run: passed });
+  });
+
+  test("leaves a module to a thread that is started while its error is printed", async () => {
+    const result = await analyze({
+      "main.mjs": `import "./s.mjs"; import "./text.mjs";`,
+      "s.mjs": `class Failure extends Error { get message() { return new Thread(() => require("./text.mjs").text).join(); } }
+        if (Date.now()) throw new Failure();`,
+      "text.mjs": `export const text = "at " + typeof Date.now();`,
+    });
+    expect(result.run).toMatchObject({ stderr: expect.stringContaining("error: at number"), exitCode: 1 });
+  });
+
+  test.each([
+    [
+      "a Worker's script that is named at run time",
+      {
+        "main.mjs": `if (process.argv[9]) await import(process.argv[9]);
+          process.env.SCRIPT = Bun.fileURLToPath(import.meta.resolve("./w.mjs"));
+          if (Bun.isMainThread) new Worker(process.env.SCRIPT); else console.log(true);`,
+        "w.mjs": `new Thread(() => {}).join(); await import("./main.mjs");`,
+      },
+    ],
+    [
+      "an importer that import defer runs first",
+      {
+        "main.mjs": `import "./a.mjs"; import "./s.mjs";`,
+        "a.mjs": `import defer * as ns from "./s.mjs"; console.log(true);`,
+        "s.mjs": `import "./a.mjs"; new Thread(() => {}).join(); await null;`,
+      },
+    ],
+  ])("can begin after a thread of %s", async (_, files) => {
+    expect(await analyze(files)).toMatchObject({ run: passed });
+  });
+
+  test.each([`"./main.mjs"`, `new URL("./main.mjs", import.meta.url)`])(
+    "can begin after a thread of what new Worker(%s) preloads",
+    async script => {
+      const result = await analyze({
+        "main.mjs": `class Plugins { load(name) { return import(name); } } new Plugins();
+          process.env.SCRIPT = Bun.fileURLToPath(import.meta.resolve("./w.mjs"));
+          if (Bun.isMainThread) new Worker(${script}, { preload: [process.env.SCRIPT] }); else console.log(true);`,
+        "w.mjs": `new Thread(() => {}).join();`,
+      });
+      expect(result).toMatchObject({ run: passed });
+    },
+  );
+
+  const throws = `const list = [];
+    const add = () => list.push(1); // shared
+    if (process.argv.length > 9) throw { add };`;
+  const catches = (load: string) =>
+    `new Thread(async () => { try { ${load}; } catch (error) { error.add(); } console.log(true); });`;
+  test.each([
+    ["the entry", { "main.mjs": catches(`await import("./main.mjs")`) + throws }],
+    ["its import", { "main.mjs": `import "./s.mjs";`, "s.mjs": catches(`await import("./main.mjs")`) + throws }],
+    ["a CommonJS entry", { "main.cjs": catches(`require("./main.cjs")`) + throws }],
+  ])("hands what %s throws to a thread that loads the entry", async (_, files) => {
+    expect(await analyze(files)).toMatchObject({ missed: [], run: passed });
+  });
+
+  const own = `let count = 0;
+    function add() { return ++count; }
+    add();
+    console.log(add() === 2); // either`;
+  test.each([
+    [
+      "the entry starts the threads",
+      `import "./s.mjs"; ${onThread(`await import("./s.mjs")`)} // either`,
+      `export {};`,
+    ],
+    ["no thread runs untracked code", `import "./s.mjs";`, `new Thread(() => {});`],
+  ])("stays on the main thread if %s", async (_, head, first) => {
+    const result = await analyze({ "main.mjs": `${head}\n${own}`, "s.mjs": first });
+    expect(result).toMatchObject({ needless: [], run: passed });
   });
 });

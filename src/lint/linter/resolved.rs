@@ -216,6 +216,8 @@ pub(crate) fn find_js_rule<'p>(
 pub(super) struct Prepared {
     /// The enabled rules.
     pub(super) on: RuleBits,
+    /// [`LanguageOptions::rules_missing_in_oxlint`]
+    pub(super) missing_in_oxlint: RuleBits,
     /// The enabled rules in config order. With an oxlint config, they're sorted by oxlint's rule numbers instead.
     pub(super) order: Box<[Slot]>,
     /// Each rule's listeners, indexed like `order`.

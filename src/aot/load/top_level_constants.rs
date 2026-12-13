@@ -119,7 +119,8 @@ impl Finder<'_, '_> {
         let hir = self.hir;
         for (index, id) in hir.ids(hir.body).enumerate() {
             let (index, statement) = (index as u32, hir[id]);
-            let is_behind = |&(start, end): &(u32, u32)| start < statement.start && end <= statement.start;
+            let is_behind =
+                |&(start, end): &(u32, u32)| start < statement.start && end <= statement.start;
             if !self.statements.last().is_none_or(is_behind) {
                 return false;
             }
@@ -223,7 +224,9 @@ impl Finder<'_, '_> {
                 }
             }
             if function.runs_at_once
-                || function.symbol.is_none_or(|it| self.may_run_from_outside(it))
+                || function
+                    .symbol
+                    .is_none_or(|it| self.may_run_from_outside(it))
             {
                 waiting.push(Reverse((0, index)));
             }
@@ -252,12 +255,13 @@ impl Finder<'_, '_> {
         let exported = specs.map(|spec| bound.exported_binding(spec));
         let implicit = bound.runtime.implicit_references().iter();
         let common_js = bound.runtime.redeclared_commonjs_variables().iter();
-        let seen = exported
-            .chain(implicit.map(|it| it.binding))
-            .filter_map(|binding| match binding {
-                Binding::Symbol(symbol) => Some(symbol),
-                _ => None,
-            });
+        let seen =
+            exported
+                .chain(implicit.map(|it| it.binding))
+                .filter_map(|binding| match binding {
+                    Binding::Symbol(symbol) => Some(symbol),
+                    _ => None,
+                });
         self.seen_outside = seen.chain(common_js.map(|it| it.0)).collect();
     }
 

@@ -1636,7 +1636,9 @@ impl ModuleGraph {
         };
         !self.runs_tests()
             && !self.may_be_reevaluated(file)
-            && !self.plan.has(&self.plan.order.is_required_at_any_time, module)
+            && !self
+                .plan
+                .has(&self.plan.order.is_required_at_any_time, module)
     }
 
     pub fn find_commonjs_main(&self, entry_points: &[EntryPoint]) -> Option<FileId> {

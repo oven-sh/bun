@@ -1166,7 +1166,10 @@ fn a_wrapped_module_whose_error_may_be_caught_can_be_required_again() {
         ("if (globalThis.x) require_x();", true),
         ("try { require_x(); } catch {}", false),
         ("export function f() { return require_x(); }", false),
-        ("var require_y = __commonJS(() => { require_x(); }); try { require_y(); } catch {}", false),
+        (
+            "var require_y = __commonJS(() => { require_x(); }); try { require_y(); } catch {}",
+            false,
+        ),
     ];
     for (call, expected) in calls {
         let main = format!(

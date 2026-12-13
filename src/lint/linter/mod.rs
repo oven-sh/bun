@@ -444,8 +444,14 @@ impl<S: RuleSet> Linter<S> {
         order.sort_by_number(|it| it.0);
         let rules: Vec<Arc<S>> = order.iter().map(|it| Arc::clone(&it.2)).collect();
         let numbers: Vec<u16> = order.iter().map(|it| it.1.number).collect();
+        let mut missing_in_oxlint = RuleBits::EMPTY;
+        (config.language.rules_missing_in_oxlint.iter())
+            .filter_map(|it| self.numbers.get(self.registry.index_of_meta(it)?))
+            .filter(|&&number| number != u16::MAX)
+            .for_each(|&number| missing_in_oxlint.insert(number));
         Prepared {
             on,
+            missing_in_oxlint,
             listeners: Listeners::new::<S>(&numbers),
             order: order.into_iter().map(|it| it.1).collect(),
             rules: Arc::new(rules),
@@ -583,8 +589,8 @@ impl<S: RuleSet> Linter<S> {
             }
         }
         running.reserve(if is_plain { 0 } else { count });
-        let others = (prepared.order.iter().zip(made)).filter(|_| !is_plain);
-        for (slot, instance) in others {
+        let others = if is_plain { &[] } else { made };
+        for (slot, instance) in prepared.order.iter().zip(others) {
             let Some(rule) = config.rules.get(slot.at as usize) else {
                 continue;
             };
@@ -959,7 +965,8 @@ impl<S: RuleSet> Linter<S> {
                 severity: slot.severity,
             })
         };
-        let mut diagnostics = crate::runner::run(file, &enabled, wants_fixes);
+        let mut diagnostics =
+            crate::runner::run(file, &enabled, &prepared.missing_in_oxlint, wants_fixes);
         if let Some(thrown) = file.sink.thrown.take() {
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
             let error_text = match (thrown.name, file.language().tool()) {

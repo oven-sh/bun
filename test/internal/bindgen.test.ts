@@ -3517,17 +3517,17 @@ describe("classes", () => {
       const { get } = descriptor(TestTriangle.prototype, "receiver");
       for (const receiver of [new TestTriangle(1), makeShape(3), {}, undefined, null, 1, "a", globalThis])
         expect(get!.call(receiver)).toBe(receiver);
-      const heir = Object.create(TestTriangle.prototype);
-      expect(heir.receiver).toBe(heir);
+      const child = Object.create(TestTriangle.prototype);
+      expect(child.receiver).toBe(child);
     });
 
-    it("the rustName of call", () => {
+    it("call uses rustName", () => {
       const group = (DiffieHellmanGroup as any)("modp5");
       expect(Object.getPrototypeOf(group)).toBe(DiffieHellmanGroup.prototype);
       expect(group.getPrime()).toHaveLength(1536 / 8);
     });
 
-    it("an own accessor is configurable if it says so", () => {
+    it("an own accessor honors configurable: true", () => {
       expect(descriptor(new DiffieHellmanGroup("modp5"), "verifyError").configurable).toBe(true);
       expect(descriptor(new Event("a"), "isTrusted").configurable).toBe(false);
     });

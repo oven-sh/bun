@@ -157,7 +157,7 @@ const dir = String(
         return rejected;
       }
       // What settles without a turn of the event loop, either way.
-      export async function prepareCallsThatSettleAtOnce() {
+      export async function prepareSyncSubtleCalls() {
         const { subtle } = crypto, zeros = new Uint8Array(16);
         const key = await subtle.importKey("raw", zeros, "AES-KW", true, ["wrapKey"]);
         const calls = {
@@ -1284,16 +1284,16 @@ const dir = String(
     "subtle-called-by-a-disposed-graph.mjs": `
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
-      const start = await graph.run(() => app.prepareCallsThatSettleAtOnce());
+      const start = await graph.run(() => app.prepareSyncSubtleCalls());
       const [alive, disposed, host] = [[], [], []];
-      const turn = () => new Promise(resolve => setImmediate(resolve));
+      const nextTurn = () => new Promise(resolve => setImmediate(resolve));
       graph.run(() => start(alive));
-      await turn();
+      await nextTurn();
       graph.run(() => start(disposed));
       graph.dispose();
-      await turn();
+      await nextTurn();
       start(host);
-      await turn();
+      await nextTurn();
       console.log(JSON.stringify({ alive: alive.length, disposed, host: host.length }));
     `,
     "subtle-of-a-disposed-graph.mjs": `

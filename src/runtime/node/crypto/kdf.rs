@@ -11,7 +11,7 @@ use bun_core::SensitiveBytes;
 use bun_core::vec::BorrowedCursor;
 use bun_crypto::digest::{MAX_HKDF_INFO_LENGTH, max_hkdf_length};
 use bun_crypto::key::SecretKey;
-use bun_crypto::{ErrorQueue, LibraryError};
+use bun_crypto::{ErrorQueue, OpensslError};
 use bun_jsc::bindgen::{
     Callable, JsBytes, JsHeap, JsLocal, JsScope, Result, StringOrJsBytes, to_js,
 };
@@ -19,28 +19,28 @@ use bun_jsc::virtual_machine::synthetic_allocation_limit;
 use bun_jsc::{ArrayBuffer, ErrorCode, JSValue};
 use bun_ptr::RefPtr;
 
-use super::arguments::{
-    Buffer, Text, check_not_too_big, check_not_too_large, digest_by_name, error_with_code,
-    incompatible_option_pair, invalid_key_length,
-};
 use super::byte_source::{ByteSource, to_utf8};
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::prepare_hkdf_key;
+use super::util::{
+    Buffer, Text, check_size_int32, digest_by_name, error_with_code, incompatible_option_pair,
+    invalid_key_length,
+};
 use crate::generated_bindgen::node_crypto_binding::ScryptOptions;
 
-type Outcome = core::result::Result<SensitiveBytes, LibraryError>;
+type KdfResult = core::result::Result<SensitiveBytes, OpensslError>;
 
-/// The message is always this one.
+/// Uses `message` even if BoringSSL queued an error.
 #[cold]
-fn derivation_failed(message: &'static str) -> LibraryError {
-    ErrorQueue::take_stack_only().with_fallback(message)
+fn derivation_failed(message: &'static str) -> OpensslError {
+    ErrorQueue::take_stack_only().with_default_message(message)
 }
 
 fn derive_bytes(
     length: usize,
     failure_message: &'static str,
     derive: impl FnOnce(BorrowedCursor<'_, u8>) -> bool,
-) -> Outcome {
+) -> KdfResult {
     let failed = || derivation_failed(failure_message);
     let mut output = SensitiveBytes::try_with_capacity(length).map_err(|_| failed())?;
     if output.append_with(length, derive) {
@@ -51,15 +51,15 @@ fn derive_bytes(
     Err(failed())
 }
 
-fn to_buffer<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, Buffer<'a>> {
-    match outcome {
-        Ok(output) => cx.heap.create_buffer_from_vec(output.into_vec()),
-        Err(error) => Err(cx.crypto_error(&error.queue, error.fallback)),
+fn into_buffer<'a>(result: KdfResult, cx: &mut JsScope<'a>) -> Result<'a, Buffer<'a>> {
+    match result {
+        Ok(bytes) => cx.heap.create_buffer_from_vec(bytes.into_vec()),
+        Err(error) => Err(cx.crypto_error(&error.queue, error.default_message)),
     }
 }
 
-fn derive_hkdf(md: &EVP_MD, key: &[u8], salt: &[u8], info: &[u8], length: usize) -> Outcome {
-    // OpenSSL refuses a length of zero, and BoringSSL takes it.
+fn derive_hkdf(md: &EVP_MD, key: &[u8], salt: &[u8], info: &[u8], length: usize) -> KdfResult {
+    // OpenSSL rejects a zero length, BoringSSL accepts it.
     derive_bytes(length, "HKDF derivation failed", |out| {
         length != 0 && md.hkdf(key, salt, info, out)
     })
@@ -74,16 +74,16 @@ struct HkdfJob {
 }
 
 impl CryptoJob for HkdfJob {
-    type Outcome = Outcome;
+    type Output = KdfResult;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Outcome {
+    fn run(self, _: &dyn Fn() -> bool) -> KdfResult {
         derive_hkdf(self.md, &self.key, &self.salt, &self.info, self.length)
     }
 
-    fn outcome_into_js<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
-        match outcome {
-            Ok(output) => Ok((cx.heap.create_array_buffer_from_vec(output.into_vec())?).into()),
-            Err(error) => Err(cx.crypto_error(&error.queue, error.fallback)),
+    fn output_into_js<'a>(result: KdfResult, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
+        match result {
+            Ok(bytes) => Ok((cx.heap.create_array_buffer_from_vec(bytes.into_vec())?).into()),
+            Err(error) => Err(cx.crypto_error(&error.queue, error.default_message)),
         }
     }
 }
@@ -126,14 +126,14 @@ fn run_hkdf<'a>(
     let md = digest_by_name(heap, digest)?;
     let mut salt = salt.read_utf8_bounded(heap)?;
     let mut info = info.read(heap)?;
-    check_not_too_big(heap, salt.len(), "salt")?;
+    check_size_int32(heap, salt.len(), "salt is too big")?;
     if length > max_hkdf_length(md) {
         return Err(invalid_key_length(heap));
     }
     let Some(callback) = callback else {
         let mut key = key.read(heap)?;
-        let _clear = ClearErrorOnReturn::enter();
-        let outcome = derive_hkdf(
+        let _clear = ClearErrorOnReturn::new();
+        let result = derive_hkdf(
             md,
             key.make_stable()?,
             salt.make_stable()?,
@@ -141,11 +141,11 @@ fn run_hkdf<'a>(
             length,
         );
         drop((key, salt, info));
-        return Ok(HkdfJob::outcome_into_js(outcome, cx)?.value);
+        return Ok(HkdfJob::output_into_js(result, cx)?.value);
     };
     let job = HkdfJob {
         md,
-        key: key.into_shared(heap)?,
+        key: key.into_secret_key(heap)?,
         salt: salt.into_owned()?,
         info: info.into_owned()?,
         length,
@@ -189,16 +189,16 @@ enum PasswordKdf {
 fn copy_for_job<'a>(
     heap: &JsHeap<'a>,
     input: StringOrJsBytes<'a>,
-    name: &str,
+    size_error: &str,
 ) -> Result<'a, SensitiveBytes> {
     match input {
         StringOrJsBytes::String(text) => {
             let utf8 = to_utf8(text.to_encoded_slice())?;
-            check_not_too_large(heap, utf8.len(), name)?;
+            check_size_int32(heap, utf8.len(), size_error)?;
             Ok(utf8)
         }
         StringOrJsBytes::Bytes(bytes) => {
-            check_not_too_large(heap, bytes.get(heap).len(), name)?;
+            check_size_int32(heap, bytes.get(heap).len(), size_error)?;
             Ok(SensitiveBytes::try_copy(bytes.get(heap))?)
         }
     }
@@ -232,9 +232,9 @@ impl PasswordKdf {
     ) -> Result<'a, Buffer<'a>> {
         let heap = &cx.heap;
         let (password, salt) = (password.get(heap), salt.get(heap));
-        check_not_too_large(heap, password.len(), "pass")?;
-        check_not_too_large(heap, salt.len(), "salt")?;
-        let _clear = ClearErrorOnReturn::enter();
+        check_size_int32(heap, password.len(), "pass is too large")?;
+        check_size_int32(heap, salt.len(), "salt is too large")?;
+        let _clear = ClearErrorOnReturn::new();
         heap.create_sensitive_buffer_with(keylen as usize, |out| self.derive(password, salt, out))?
             .ok_or_else(|| cx.crypto_error(&ErrorQueue::take_stack_only(), self.failure_message()))
     }
@@ -249,8 +249,8 @@ impl PasswordKdf {
     ) -> Result<'a, ()> {
         let job = PasswordKdfJob {
             kdf: self,
-            password: copy_for_job(&cx.heap, password, "pass")?,
-            salt: copy_for_job(&cx.heap, salt, "salt")?,
+            password: copy_for_job(&cx.heap, password, "pass is too large")?,
+            salt: copy_for_job(&cx.heap, salt, "salt is too large")?,
             length: keylen as usize,
         };
         job.schedule(cx, callback);
@@ -266,16 +266,16 @@ struct PasswordKdfJob {
 }
 
 impl CryptoJob for PasswordKdfJob {
-    type Outcome = Outcome;
+    type Output = KdfResult;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Outcome {
+    fn run(self, _: &dyn Fn() -> bool) -> KdfResult {
         derive_bytes(self.length, self.kdf.failure_message(), |out| {
             self.kdf.derive(&self.password, &self.salt, out)
         })
     }
 
-    fn outcome_into_js<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
-        to_buffer(outcome, cx).map(CallbackArgs::from)
+    fn output_into_js<'a>(result: KdfResult, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
+        into_buffer(result, cx).map(CallbackArgs::from)
     }
 }
 
@@ -296,7 +296,7 @@ pub(crate) fn pbkdf2<'a>(
     kdf.schedule(cx, password, salt, keylen, callback)
 }
 
-/// `pbkdf2(password, salt, iterations, keylen, callback)`: as in Node, the digest is what is missing.
+/// `pbkdf2(password, salt, iterations, keylen, callback)`: Node reports the digest as missing.
 pub(crate) fn pbkdf2_without_digest<'a>(
     cx: &mut JsScope<'a>,
     _: StringOrJsBytes<'a>,
@@ -335,14 +335,14 @@ fn parse_scrypt_params<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result
     if options.p.is_some() && options.parallelization.is_some() {
         return Err(incompatible_option_pair(heap, "p", "parallelization"));
     }
-    let or_default = |value: Option<u32>, default| value.filter(|&it| it != 0).unwrap_or(default);
+    let nonzero_or = |value: Option<u32>, default| value.filter(|&it| it != 0).unwrap_or(default);
     let scrypt = ScryptParams {
-        n: or_default(options.n.or(options.cost), DEFAULT_N).into(),
-        r: or_default(options.r.or(options.block_size), DEFAULT_R).into(),
-        p: or_default(options.p.or(options.parallelization), DEFAULT_P).into(),
+        n: nonzero_or(options.n.or(options.cost), DEFAULT_N).into(),
+        r: nonzero_or(options.r.or(options.block_size), DEFAULT_R).into(),
+        p: nonzero_or(options.p.or(options.parallelization), DEFAULT_P).into(),
         max_mem: (options.maxmem.filter(|&it| it != 0)).unwrap_or(DEFAULT_MAXMEM) as usize,
     };
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     if scrypt.is_valid() {
         return Ok(PasswordKdf::Scrypt(scrypt));
     }
@@ -351,11 +351,11 @@ fn parse_scrypt_params<'a>(heap: &JsHeap<'a>, options: &ScryptOptions) -> Result
     let code = ErrorCode::CRYPTO_INVALID_SCRYPT_PARAMS;
     Err(match ERR_peek_last_error() {
         0 => error_with_code(heap, code, "Invalid scrypt params"),
-        reason => heap.error_with_code(
+        packed_error => heap.error_with_code(
             code,
             format_args!(
                 "Invalid scrypt params: {}",
-                bstr::BStr::new(error_string(reason, &mut buf))
+                bstr::BStr::new(error_string(packed_error, &mut buf))
             ),
         ),
     })
@@ -422,7 +422,7 @@ impl Argon2Params {
         }
     }
 
-    /// rust-argon2 does not know about it.
+    /// rust-argon2 does not check the synthetic allocation limit.
     fn exceeds_allocation_limit(self) -> bool {
         const BYTES_PER_KIB: usize = 1024;
         let limit = synthetic_allocation_limit();
@@ -436,7 +436,7 @@ impl Argon2Params {
         nonce: &[u8],
         secret: &[u8],
         associated_data: &[u8],
-    ) -> Outcome {
+    ) -> KdfResult {
         let failed = || derivation_failed("Argon2 derivation failed");
         if self.exceeds_allocation_limit() {
             return Err(failed());
@@ -453,7 +453,7 @@ impl Argon2Params {
             variant: self.variant,
             version: rust_argon2::Version::Version13,
         };
-        // `checkArgon2()` has refused what this refuses, so it fails for want of memory.
+        // `checkArgon2()` validated the parameters, so only allocation can fail.
         let hash = rust_argon2::hash_raw(message, nonce, &config);
         hash.map(SensitiveBytes::from).map_err(|_| failed())
     }
@@ -468,16 +468,16 @@ struct Argon2Job {
 }
 
 impl CryptoJob for Argon2Job {
-    type Outcome = Outcome;
+    type Output = KdfResult;
     const NO_ERROR: JSValue = JSValue::UNDEFINED;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Outcome {
+    fn run(self, _: &dyn Fn() -> bool) -> KdfResult {
         let (message, nonce) = (&self.message, &self.nonce);
         (self.params).derive(message, nonce, &self.secret, &self.associated_data)
     }
 
-    fn outcome_into_js<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
-        to_buffer(outcome, cx).map(CallbackArgs::from)
+    fn output_into_js<'a>(result: KdfResult, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
+        into_buffer(result, cx).map(CallbackArgs::from)
     }
 }
 
@@ -520,12 +520,12 @@ pub(crate) fn argon2_sync<'a>(
 ) -> Result<'a, Buffer<'a>> {
     let params = Argon2Params::new(parallelism, tag_length, memory, passes, variant);
     let heap = &cx.heap;
-    let _clear = ClearErrorOnReturn::enter();
-    let outcome = params.derive(
+    let _clear = ClearErrorOnReturn::new();
+    let result = params.derive(
         message.get(heap),
         nonce.get(heap),
         secret.get(heap),
         associated_data.get(heap),
     );
-    to_buffer(outcome, cx)
+    into_buffer(result, cx)
 }

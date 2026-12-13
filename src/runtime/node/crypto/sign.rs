@@ -2,22 +2,22 @@
 
 #![forbid(unsafe_code)]
 
-use bun_boringssl_sys::{ClearErrorOnReturn, DigestCtx, EVP_MD, OwnedEvpPkey};
+use bun_boringssl_sys::{ClearErrorOnReturn, DigestCtx, EVP_MD, OwnedEvpPkey, SignMode};
 use bun_core::SensitiveBytes;
-use bun_crypto::sign::{self, MAX_CONTEXT_LENGTH, MessageOptions, RsaSignOptions, SignMode};
+use bun_crypto::sign::{self, MAX_CONTEXT_LENGTH, MessageSignOptions, RsaSignOptions};
 use bun_crypto::{ErrorQueue, SignatureError, digest};
 use bun_jsc::bindgen::{BufferSource, Error, JsHeap, JsLocal, JsScope, Result, to_js};
 use bun_jsc::{ErrorCode, JSArrayBufferView, JSObject};
 
-use super::arguments::{
-    EXPECTED_VIEW, check_not_too_big, check_not_too_long, digest_by_name, encode_as,
-    error_with_code, get_int_option, get_option, lookup_keyword, operation_failed,
-    take_crypto_error_or, validate_optional_callback,
-};
 use super::byte_source::{ByteSource, Caller};
 use super::cell::TakeCell;
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::key_input::{self, KeyInputContext, PreparedAsymmetricKey};
+use super::util::{
+    EXPECTED_VIEW, check_size_int32, digest_by_name, encode_output, error_with_code,
+    get_int_option, get_option, lookup_keyword, operation_failed, take_crypto_error_or,
+    validate_optional_callback,
+};
 
 #[cold]
 fn key_required<'a>(heap: &JsHeap<'a>) -> Error<'a> {
@@ -85,7 +85,7 @@ fn load_streaming_key<'a>(
     cx: &mut JsScope<'a>,
     key: PreparedAsymmetricKey<'a>,
 ) -> Result<'a, OwnedEvpPkey> {
-    let key = key.load(cx)?;
+    let key = key.into_pkey(cx)?;
     if sign::is_one_shot(&key) {
         let code = ErrorCode::CRYPTO_UNSUPPORTED_OPERATION;
         return Err(error_with_code(
@@ -101,7 +101,7 @@ fn load_streaming_key<'a>(
 pub(crate) struct SignBase(TakeCell<DigestCtx>);
 
 impl SignBase {
-    fn new<'a>(cx: &mut JsScope<'a>, algorithm: JsLocal<'a>) -> Result<'a, Self> {
+    fn from_js<'a>(cx: &mut JsScope<'a>, algorithm: JsLocal<'a>) -> Result<'a, Self> {
         let algorithm = cx.validate_string(algorithm, &"algorithm")?;
         match algorithm.lookup(&cx.heap, digest::by_name)? {
             Some(md) => Ok(Self(TakeCell::new(DigestCtx::new(md)))),
@@ -123,19 +123,19 @@ impl SignBase {
         encoding: JsLocal<'a>,
     ) -> Result<'a, ()> {
         let data = ByteSource::from_update_args(cx, data, encoding, Caller::Method)?;
-        if !self.0.is_some() {
+        if self.0.is_taken() {
             return Err(not_initialized(&cx.heap));
         }
         let mut result = Ok(());
         data.for_each_chunk(&cx.heap, |chunk| {
-            result = check_not_too_long(&cx.heap, chunk.len(), "data").map(|()| {
-                self.0.with_mut(&cx.heap, |context| context.update(chunk));
+            result = check_size_int32(&cx.heap, chunk.len(), "data is too long").map(|()| {
+                self.0.with_mut(&cx.heap, |ctx| ctx.update(chunk));
             });
         })?;
         result
     }
 
-    fn take_context<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, DigestCtx> {
+    fn take_md_ctx<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, DigestCtx> {
         self.0.take().ok_or_else(|| not_initialized(heap))
     }
 }
@@ -155,7 +155,7 @@ impl SignBase {
         cx: &mut JsScope<'a>,
         algorithm: JsLocal<'a>,
     ) -> Result<'a, Sign> {
-        Self::new(cx, algorithm).map(Sign)
+        Self::from_js(cx, algorithm).map(Sign)
     }
 
     pub(crate) fn sign<'a>(
@@ -167,13 +167,13 @@ impl SignBase {
         if !key.to_boolean() {
             return Err(key_required(&cx.heap));
         }
-        let context = KeyInputContext::ConsumePrivate;
-        let prepared = PreparedAsymmetricKey::new(cx, key, context, "privateKey")?;
+        let key_context = KeyInputContext::ConsumePrivate;
+        let prepared = PreparedAsymmetricKey::from_js(cx, key, key_context, "privateKey")?;
         let options = SignOptions::from_js(cx, key)?;
         let key = load_streaming_key(cx, prepared)?;
         let signature = {
-            let _clear = ClearErrorOnReturn::enter();
-            let signature = sign::sign_digest(&key, options.rsa, self.take_context(&cx.heap)?)
+            let _clear = ClearErrorOnReturn::new();
+            let signature = sign::sign_digest(&key, options.rsa, self.take_md_ctx(&cx.heap)?)
                 .map_err(|error| signature_error(cx, error))?;
             match options.bytes_of_rs(&key) {
                 Some(len) => sign::der_to_p1363(&signature, len).ok_or_else(|| {
@@ -182,7 +182,7 @@ impl SignBase {
                 None => signature,
             }
         };
-        encode_as(cx, &signature, encoding)
+        encode_output(cx, &signature, encoding)
     }
 }
 
@@ -201,7 +201,7 @@ impl SignBase {
         cx: &mut JsScope<'a>,
         algorithm: JsLocal<'a>,
     ) -> Result<'a, Verify> {
-        Self::new(cx, algorithm).map(Verify)
+        Self::from_js(cx, algorithm).map(Verify)
     }
 
     pub(crate) fn verify<'a>(
@@ -211,12 +211,13 @@ impl SignBase {
         signature: JsLocal<'a>,
         encoding: JsLocal<'a>,
     ) -> Result<'a, bool> {
-        let prepared = PreparedAsymmetricKey::new(cx, key, KeyInputContext::ConsumePublic, "key")?;
+        let prepared =
+            PreparedAsymmetricKey::from_js(cx, key, KeyInputContext::ConsumePublic, "key")?;
         let options = SignOptions::from_js(cx, key)?;
-        let signature = ByteSource::from_js_attached(cx, signature, &"signature", encoding)?;
+        let signature = ByteSource::validate_attached(cx, signature, &"signature", encoding)?;
         let key = load_streaming_key(cx, prepared)?;
 
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let is_valid = {
             let heap = &cx.heap;
             let mut signature = signature.read(heap)?;
@@ -227,7 +228,7 @@ impl SignBase {
                     .ok_or_else(|| operation_failed(heap, "Malformed signature"))?;
                 signature = &der;
             }
-            sign::verify_digest(&key, options.rsa, signature, self.take_context(heap)?)
+            sign::verify_digest(&key, options.rsa, signature, self.take_md_ctx(heap)?)
         };
         is_valid.map_err(|error| signature_error(cx, error))
     }
@@ -240,7 +241,7 @@ struct SignConfiguration {
     options: SignOptions,
 }
 
-enum Outcome {
+enum SignOutput {
     Signature(Vec<u8>),
     Verified(bool),
     ContextUnsupported,
@@ -248,33 +249,33 @@ enum Outcome {
 }
 
 impl SignConfiguration {
-    fn run(&self, data: &[u8], context: &[u8], signature: &[u8]) -> Outcome {
+    fn sign_or_verify(&self, data: &[u8], context: &[u8], signature: &[u8]) -> SignOutput {
         if !context.is_empty() && !sign::supports_context(&self.key) {
-            return Outcome::ContextUnsupported;
+            return SignOutput::ContextUnsupported;
         }
-        let options = MessageOptions {
+        let options = MessageSignOptions {
             md: self.md,
             rsa: self.options.rsa,
             context,
         };
-        let outcome = match (self.mode, self.options.bytes_of_rs(&self.key)) {
+        let output = match (self.mode, self.options.bytes_of_rs(&self.key)) {
             (SignMode::Sign, bytes_of_rs) => sign::sign_message(&self.key, options, data)
                 .and_then(|der| match bytes_of_rs {
                     Some(bytes_of_rs) => sign::der_to_p1363(&der, bytes_of_rs),
                     None => Some(der),
                 })
-                .map(Outcome::Signature),
+                .map(SignOutput::Signature),
             (SignMode::Verify, None) => {
-                sign::verify_message(&self.key, options, signature, data).map(Outcome::Verified)
+                sign::verify_message(&self.key, options, signature, data).map(SignOutput::Verified)
             }
             (SignMode::Verify, Some(bytes_of_rs)) => {
-                // A malformed signature is not valid here, while `Verify` throws.
+                // A malformed signature is `false` here, while `Verify` throws.
                 let der = sign::p1363_to_der(signature, bytes_of_rs);
                 let der = der.as_deref().unwrap_or_default();
-                sign::verify_message(&self.key, options, der, data).map(Outcome::Verified)
+                sign::verify_message(&self.key, options, der, data).map(SignOutput::Verified)
             }
         };
-        outcome.unwrap_or_else(|| Outcome::Failed(self.mode, ErrorQueue::take()))
+        output.unwrap_or_else(|| SignOutput::Failed(self.mode, ErrorQueue::take()))
     }
 }
 
@@ -286,31 +287,34 @@ struct SignJob {
 }
 
 impl CryptoJob for SignJob {
-    type Outcome = Outcome;
+    type Output = SignOutput;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Outcome {
-        (self.configuration).run(&self.data, &self.context, &self.signature)
+    fn run(self, _: &dyn Fn() -> bool) -> SignOutput {
+        (self.configuration).sign_or_verify(&self.data, &self.context, &self.signature)
     }
 
-    fn outcome_into_js<'a>(outcome: Outcome, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
+    fn output_into_js<'a>(
+        output: SignOutput,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, CallbackArgs<'a>> {
         let heap = &cx.heap;
-        match outcome {
-            Outcome::Signature(signature) => Ok(heap.create_buffer(&signature)?.into()),
-            Outcome::Verified(is_valid) => Ok(to_js::bool(heap, is_valid)?.into()),
-            Outcome::ContextUnsupported => {
+        match output {
+            SignOutput::Signature(signature) => Ok(heap.create_buffer(&signature)?.into()),
+            SignOutput::Verified(is_valid) => Ok(to_js::bool(heap, is_valid)?.into()),
+            SignOutput::ContextUnsupported => {
                 Err(operation_failed(heap, "Context parameter is unsupported"))
             }
-            Outcome::Failed(SignMode::Sign, queue) => {
+            SignOutput::Failed(SignMode::Sign, queue) => {
                 Err(cx.crypto_error(&queue, "sign operation failed"))
             }
-            Outcome::Failed(SignMode::Verify, queue) => {
+            SignOutput::Failed(SignMode::Verify, queue) => {
                 Err(cx.crypto_error(&queue, "verify operation failed"))
             }
         }
     }
 }
 
-fn one_shot<'a>(
+fn run_one_shot<'a>(
     cx: &mut JsScope<'a>,
     mode: SignMode,
     algorithm: JsLocal<'a>,
@@ -325,7 +329,7 @@ fn one_shot<'a>(
         Some(cx.validate_string(algorithm, &"algorithm")?)
     };
     let callback = validate_optional_callback(cx, callback)?;
-    let data = ByteSource::from_js_required(cx, data, &"data", JsLocal::UNDEFINED)?;
+    let data = ByteSource::validate(cx, data, &"data", JsLocal::UNDEFINED)?;
     if matches!(mode, SignMode::Sign) && !key.to_boolean() {
         return Err(key_required(&cx.heap));
     }
@@ -342,19 +346,18 @@ fn one_shot<'a>(
     let (signature, key_context) = match mode {
         SignMode::Sign => (SensitiveBytes::default(), KeyInputContext::ConsumePrivate),
         SignMode::Verify => {
-            let signature =
-                ByteSource::from_js_required(cx, signature, &"signature", JsLocal::UNDEFINED)?;
+            let signature = ByteSource::validate(cx, signature, &"signature", JsLocal::UNDEFINED)?;
             // A copy, because `ECDSA_verify` reads it twice.
-            let signature = signature.copy_checked(&cx.heap, "signature")?;
+            let signature = signature.copy_checked(&cx.heap, "signature is too big")?;
             (signature, KeyInputContext::ConsumePublic)
         }
     };
-    let key = key_input::load(cx, key, key_context, "key")?;
+    let key = key_input::load_asymmetric_key(cx, key, key_context, "key")?;
 
     let heap = &cx.heap;
     let mut data = data.read(heap)?;
     let mut context = ByteSource::read_or_empty(context, heap)?;
-    check_not_too_big(heap, data.len(), "data")?;
+    check_size_int32(heap, data.len(), "data is too big")?;
     let md = match algorithm {
         Some(algorithm) => Some(digest_by_name(heap, algorithm)?),
         None => sign::default_digest(&key),
@@ -379,13 +382,14 @@ fn one_shot<'a>(
         job.schedule(cx, callback);
         return Ok(JsLocal::UNDEFINED);
     }
-    let _clear = ClearErrorOnReturn::enter();
-    let outcome = configuration.run(data.make_stable()?, context.make_stable()?, &signature);
+    let _clear = ClearErrorOnReturn::new();
+    let output =
+        configuration.sign_or_verify(data.make_stable()?, context.make_stable()?, &signature);
     drop((data, context));
-    Ok(SignJob::outcome_into_js(outcome, cx)?.value)
+    Ok(SignJob::output_into_js(output, cx)?.value)
 }
 
-pub(crate) fn sign<'a>(
+pub(crate) fn sign_one_shot<'a>(
     cx: &mut JsScope<'a>,
     algorithm: JsLocal<'a>,
     data: JsLocal<'a>,
@@ -393,7 +397,7 @@ pub(crate) fn sign<'a>(
     callback: JsLocal<'a>,
 ) -> Result<'a, JsLocal<'a>> {
     let signature = JsLocal::UNDEFINED;
-    one_shot(
+    run_one_shot(
         cx,
         SignMode::Sign,
         algorithm,
@@ -404,7 +408,7 @@ pub(crate) fn sign<'a>(
     )
 }
 
-pub(crate) fn verify<'a>(
+pub(crate) fn verify_one_shot<'a>(
     cx: &mut JsScope<'a>,
     algorithm: JsLocal<'a>,
     data: JsLocal<'a>,
@@ -412,7 +416,7 @@ pub(crate) fn verify<'a>(
     signature: JsLocal<'a>,
     callback: JsLocal<'a>,
 ) -> Result<'a, JsLocal<'a>> {
-    one_shot(
+    run_one_shot(
         cx,
         SignMode::Verify,
         algorithm,

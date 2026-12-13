@@ -30,12 +30,12 @@ fn is_known_group(dh: &DH) -> bool {
     dh.g().to_word() == Some(STANDARD_GENERATOR)
         && (GROUPS.iter().find(|it| it.1 as u32 == dh.p().num_bits()))
             .and_then(|it| OwnedBignum::rfc3526_prime(it.1))
-            .is_some_and(|prime| prime.compare(dh.p()).is_eq())
+            .is_some_and(|prime| prime.cmp(dh.p()).is_eq())
 }
 
 /// `DH_CHECK_*`
 pub fn verify_error(dh: &DH) -> Option<c_int> {
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/deps/ncrypto/ncrypto.cc#L2619
     if is_known_group(dh) {
         return Some(0);
@@ -44,7 +44,7 @@ pub fn verify_error(dh: &DH) -> Option<c_int> {
 }
 
 pub fn check_public_key(dh: &DH, key: &BIGNUM) -> Result<(), DhPublicKeyError> {
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     match dh.check_public_key(key) {
         Some(0) => Ok(()),
         Some(flags) if flags & DH_CHECK_PUBKEY_TOO_SMALL != 0 => Err(DhPublicKeyError::TooSmall),
@@ -54,8 +54,11 @@ pub fn check_public_key(dh: &DH, key: &BIGNUM) -> Result<(), DhPublicKeyError> {
     }
 }
 
-/// For DH, EC and X25519 keys. It has the leading zeros that `EVP_PKEY_derive` drops.
-pub fn shared_secret(private_key: &EVP_PKEY, public_key: &EVP_PKEY) -> Option<SensitiveBytes> {
+/// For DH, EC and X25519 keys. Restores the leading zeros that `EVP_PKEY_derive` drops.
+pub fn derive_shared_secret(
+    private_key: &EVP_PKEY,
+    public_key: &EVP_PKEY,
+) -> Option<SensitiveBytes> {
     let (secret, len) = private_key.derive(public_key)?;
     let padding = len - secret.len();
     if padding == 0 {

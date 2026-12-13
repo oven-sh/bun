@@ -11,7 +11,7 @@ use crate::{ENGINE, ERR_clear_error, EVP_CIPHER, EVP_CIPHER_CTX, output};
 
 pub const AES_BLOCK_SIZE: usize = 16;
 const AES_MAXNR: usize = 14;
-/// What RFC 3394 adds to the data, whose length is a multiple of it.
+/// RFC 3394: the input is a multiple of this, and the output is one block longer.
 pub const AES_KEY_WRAP_BLOCK_SIZE: usize = 8;
 pub const CHACHA20_POLY1305_KEY_LENGTH: usize = 32;
 pub const CHACHA20_POLY1305_NONCE_LENGTH: usize = 12;
@@ -66,7 +66,7 @@ bun_opaque::opaque_handle! {
 }
 
 bun_opaque::owned_handle! {
-    /// It has a cipher once a constructor has returned.
+    /// Always has a cipher.
     OwnedEvpCipherCtx(EVP_CIPHER_CTX) => EVP_CIPHER_CTX_free;
     OwnedEvpAeadCtx(EVP_AEAD_CTX) => EVP_AEAD_CTX_free;
 }
@@ -284,7 +284,7 @@ impl OwnedEvpCipherCtx {
     }
 
     fn set_key_length(&self, len: usize) -> bool {
-        // RC2 and Blowfish take it for an `int`.
+        // RC2 and Blowfish cast it to `int`.
         c_int::try_from(len).is_ok_and(|len| {
             // SAFETY: it has a cipher.
             unsafe { EVP_CIPHER_CTX_set_key_length(self, len as c_uint) == 1 }
@@ -301,9 +301,9 @@ impl OwnedEvpCipherCtx {
 }
 
 pub enum CipherInitError {
-    IvLength,
-    KeyLength,
-    Other,
+    InvalidIvLength,
+    InvalidKeyLength,
+    Failed,
 }
 
 /// Has a cipher, a key and an IV.
@@ -318,23 +318,23 @@ impl CipherCtx {
         key: RacyBytes<'_>,
         iv: RacyBytes<'_>,
     ) -> Result<Self, CipherInitError> {
-        /// RC4's. It takes a longer key, and ignores the rest.
+        /// RC4 accepts longer keys, but reads only this many bytes.
         const MAX_KEY_LENGTH: usize = 256;
         const KEEP_DIRECTION: c_int = -1;
         // Some ciphers read a byte of the key twice, so they get a copy.
         let mut buf = [MaybeUninit::uninit(); MAX_KEY_LENGTH];
-        let ctx = OwnedEvpCipherCtx::new(cipher, direction).ok_or(CipherInitError::Other)?;
+        let ctx = OwnedEvpCipherCtx::new(cipher, direction).ok_or(CipherInitError::Failed)?;
         // SAFETY: the command has no pointer. The key and the IV are only read if the context takes their lengths.
         unsafe {
             if cipher.mode() == EVP_CIPH_GCM_MODE {
-                // The next check tells if it has failed.
+                // The length check below catches a failure.
                 ctx.ctrl(EVP_CTRL_AEAD_SET_IVLEN, iv.len(), null_mut());
             }
             if EVP_CIPHER_CTX_iv_length(&ctx) as usize != iv.len() {
-                return Err(CipherInitError::IvLength);
+                return Err(CipherInitError::InvalidIvLength);
             }
             if !ctx.set_key_length(key.len().min(MAX_KEY_LENGTH)) {
-                return Err(CipherInitError::KeyLength);
+                return Err(CipherInitError::InvalidKeyLength);
             }
             let mut copy = BorrowedBuf::from(&mut buf[..]);
             key.copy_to_buf(copy.unfilled());
@@ -350,7 +350,7 @@ impl CipherCtx {
             bun_core::secure_zero(key);
             match ok {
                 1 => Ok(Self(ctx)),
-                _ => Err(CipherInitError::Other),
+                _ => Err(CipherInitError::Failed),
             }
         }
     }
@@ -369,7 +369,7 @@ impl CipherCtx {
         unsafe { EVP_CIPHER_CTX_set_padding(&self.0, padding.into()) };
     }
 
-    /// The block that was kept in case it is the last, which BoringSSL drops once padding is off.
+    /// The buffered final block, which BoringSSL loses if padding is turned off mid-stream.
     fn held_back_block(&self) -> &[u8] {
         let fields = self.fields();
         if fields.final_used == 0 || fields.flags & EVP_CIPH_NO_PADDING == 0 {
@@ -387,7 +387,7 @@ impl CipherCtx {
         }
     }
 
-    /// The room that [`update`](Self::update) needs.
+    /// The capacity that [`update`](Self::update) needs.
     pub fn max_next_update(&self, input_len: usize) -> usize {
         // SAFETY: it has a cipher.
         let next = unsafe { EVP_CIPHER_CTX_max_next_update(&self.0, input_len) };
@@ -412,11 +412,11 @@ impl CipherCtx {
         unsafe { EVP_CipherUpdateAAD(&self.0, aad.as_ptr(), aad.len()) == 1 }
     }
 
-    /// Two blocks are enough room.
+    /// Writes two blocks at most.
     pub fn finish(&mut self, mut out: BorrowedCursor<'_, u8>) -> bool {
         self.flush_held_back_block(&mut out);
         let mut written = 0;
-        // SAFETY: it is told the room.
+        // SAFETY: it writes at most `capacity` bytes.
         unsafe {
             output::fill(out, |out, capacity| {
                 (EVP_CipherFinal_ex2(&self.0, out, &mut written, capacity) == 1).then_some(written)
@@ -487,7 +487,7 @@ impl Aes {
     }
 }
 
-/// The key schedule of AES. It is only lent, because a move would leave a copy behind.
+/// An AES key schedule. Only borrowed, since a move would leave a copy behind.
 pub struct AesKey(MaybeUninit<AES_KEY>);
 
 impl AesKey {
@@ -516,7 +516,7 @@ impl AesKey {
         unsafe { AES_encrypt(block, out, self.0.as_ptr()) }
     }
 
-    /// RFC 3394. It needs room for [`AES_KEY_WRAP_BLOCK_SIZE`] bytes more than `data`.
+    /// RFC 3394. `out` needs one block more than `data`.
     pub fn wrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {
@@ -528,7 +528,7 @@ impl AesKey {
         }
     }
 
-    /// RFC 3394. It needs room for [`AES_KEY_WRAP_BLOCK_SIZE`] bytes less than `data`, which it writes to even if it fails.
+    /// RFC 3394. `out` needs one block less than `data`, and is written to even on failure.
     pub fn unwrap_key(&self, data: &[u8], out: BorrowedCursor<'_, u8>) -> bool {
         // SAFETY: `with` has set the key, and there is room for what it writes.
         unsafe {

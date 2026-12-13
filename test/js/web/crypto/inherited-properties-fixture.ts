@@ -52,15 +52,20 @@ const calls: Record<string, () => Promise<unknown>> = {
 
 const names = "then toJSON alg crv d dp dq e ext k key_ops kty n oth p priv pub q qi use x y".split(" ");
 for (const [label, call] of Object.entries(calls)) {
-  let seen = "";
+  let accessed = "";
   for (const name of names) {
-    const see = () => void (seen += ` ${name}`);
-    Object.defineProperty(Object.prototype, name, { __proto__: null, configurable: true, get: see, set: see } as any);
+    const record = () => void (accessed += ` ${name}`);
+    Object.defineProperty(Object.prototype, name, {
+      __proto__: null,
+      configurable: true,
+      get: record,
+      set: record,
+    } as any);
   }
   try {
     await call();
   } finally {
     for (const name of names) delete (Object.prototype as any)[name];
   }
-  console.log(`${label}:${seen}`);
+  console.log(`${label}:${accessed}`);
 }

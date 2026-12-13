@@ -297,7 +297,7 @@ pub struct BorrowedBytes<'h, 'a> {
 
 impl BorrowedBytes<'_, '_> {
     #[inline]
-    pub fn racy(&self) -> RacyBytes<'_> {
+    pub fn as_racy_bytes(&self) -> RacyBytes<'_> {
         self.bytes
     }
 }
@@ -331,7 +331,7 @@ impl JsLocal<'_, BufferSource> {
 impl<'a> JsLocal<'a, BufferSource> {
     #[inline]
     pub fn with_racy_bytes<R>(self, heap: &JsHeap<'a>, f: impl FnOnce(RacyBytes<'_>) -> R) -> R {
-        f(self.borrow_racy_bytes(heap).racy())
+        f(self.borrow_racy_bytes(heap).as_racy_bytes())
     }
 
     #[inline]
@@ -488,13 +488,13 @@ impl<'a> JsHeap<'a> {
             (buffer, bytes)
         };
         let mut bytes = BorrowedBuf::from(bytes);
-        let is_filled = fill(bytes.unfilled());
-        let result = if is_filled && bytes.len() == capacity {
+        let ok = fill(bytes.unfilled());
+        let result = if ok && bytes.len() == capacity {
             Ok(Some(buffer))
         } else {
-            let shorter = is_filled.then(|| self.create_sensitive_buffer(bytes.filled()));
+            let truncated = ok.then(|| self.create_sensitive_buffer(bytes.filled()));
             bun_core::secure_zero(bytes.filled_mut());
-            shorter.transpose()
+            truncated.transpose()
         };
         buffer.keep_alive();
         result

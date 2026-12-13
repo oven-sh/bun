@@ -1334,11 +1334,11 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
 
 describe("generatePrimeSync()", () => {
   // A concurrent test that times out leaves its process running.
-  const leftBehind = new AbortController();
-  afterAll(() => leftBehind.abort());
+  const controller = new AbortController();
+  afterAll(() => controller.abort());
 
   // In a process of its own, since a search that does not end cannot be stopped.
-  async function generate(bits, options) {
+  async function runGeneratePrime(bits, options) {
     const script = `
       const crypto = require("node:crypto"), options = ${typeof options === "string" ? options : Bun.inspect(options)};
       try {
@@ -1354,12 +1354,12 @@ describe("generatePrimeSync()", () => {
       env: bunEnv,
       stderr: "pipe",
       timeout: 30_000,
-      signal: leftBehind.signal,
+      signal: controller.signal,
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     return { stdout, stderr, exitCode };
   }
-  const printed = line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
+  const expectedOutput = line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
 
   it.concurrent.each([
     [128, { add: 5n }, 1n],
@@ -1375,7 +1375,7 @@ describe("generatePrimeSync()", () => {
     [4, { add: 15n, rem: 13n }, 13n],
     [3, { add: 4n, rem: 3n }, 3n],
   ])("returns a prime of %p bits with %p", async (bits, options, remainder) => {
-    expect(await generate(bits, options)).toEqual(printed(`${bits} ${remainder}n true`));
+    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(`${bits} ${remainder}n true`));
   });
 
   it.concurrent.each([
@@ -1384,7 +1384,7 @@ describe("generatePrimeSync()", () => {
     [16, { add: 40000n, rem: 1n }, "18 1n"],
     [64, { add: 2920072236512859962n }, "65 1n"],
   ])("returns a longer prime if there is none of %p bits with %p", async (bits, options, expected) => {
-    expect(await generate(bits, options)).toEqual(printed(`${expected} true`));
+    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(`${expected} true`));
   });
 
   it.concurrent.each([
@@ -1396,31 +1396,31 @@ describe("generatePrimeSync()", () => {
     [64, { add: 65537n, rem: 1n, safe: true }],
     [8, { add: 6n, rem: 3n }],
   ])("fails if there is none of %p bits or more with %p", async (bits, options) => {
-    expect(await generate(bits, options)).toEqual(printed("ERR_CRYPTO_OPERATION_FAILED"));
+    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput("ERR_CRYPTO_OPERATION_FAILED"));
   });
 
   it.concurrent.each([
     [64, `{ add: 4n, rem: Buffer.alloc(1 << 20).fill(3, (1 << 20) - 1) }`, "64 3n true"],
     [4000002, `{ add: 2n ** 4000000n }`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
     [4e8, `{}`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
-  ])("ends for %p bits with %s", async (bits, options, expected) => {
-    expect(await generate(bits, options)).toEqual(printed(expected));
+  ])("terminates for %p bits with %s", async (bits, options, expected) => {
+    expect(await runGeneratePrime(bits, options)).toEqual(expectedOutput(expected));
   });
 
   // In a process of its own, where nothing else of these sizes is freed, so the allocator soon hands out what `call` frees.
   function countResiduesInFreedMemory(call) {
     const script = `
-      const crypto = require("node:crypto"), add = 2n * crypto.generatePrimeSync(64, { bigint: true }), fresh = [];
+      const crypto = require("node:crypto"), add = 2n * crypto.generatePrimeSync(64, { bigint: true }), buffers = [];
       // The search keeps a residue for each of the 1027 odd primes below 8192, which fits either width.
-      const forms = [Uint16Array, Uint32Array].map(Type => ({
+      const patterns = [Uint16Array, Uint32Array].map(Type => ({
         size: 1027 * Type.BYTES_PER_ELEMENT,
-        part: Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer),
+        needle: Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer),
       }));
       for (let i = 0; i < 20; i++) {
         ${call};
-        for (const { size } of [...forms, ...forms, ...forms]) fresh.push(Buffer.allocUnsafeSlow(size));
+        for (const { size } of [...patterns, ...patterns, ...patterns]) buffers.push(Buffer.allocUnsafeSlow(size));
       }
-      console.log(fresh.filter(buffer => forms.some(({ part }) => buffer.includes(part))).length);
+      console.log(buffers.filter(buffer => patterns.some(({ needle }) => buffer.includes(needle))).length);
     `;
     return bunRun(["-e", script]);
   }
@@ -1434,7 +1434,7 @@ describe("generatePrimeSync()", () => {
     [16, 0],
     [32, 1],
   ])("residues of %p bits are found if they are not cleared", async (_, index) => {
-    const call = `Buffer.allocUnsafeSlow(forms[${index}].size).fill(forms[${index}].part).buffer.transfer(0)`;
+    const call = `Buffer.allocUnsafeSlow(patterns[${index}].size).fill(patterns[${index}].needle).buffer.transfer(0)`;
     expect(await countResiduesInFreedMemory(call)).toMatchObject({
       stdout: expect.stringMatching(/^[1-9]\d*$/),
       stderr: "",
@@ -1442,7 +1442,7 @@ describe("generatePrimeSync()", () => {
     });
   });
 
-  it("takes a detached buffer for an empty one", () => {
+  it("treats a detached buffer as empty", () => {
     const rem = new ArrayBuffer(1);
     rem.transfer();
     const prime = crypto.generatePrimeSync(16, { rem });
@@ -2297,7 +2297,7 @@ describe("Sign and Verify", () => {
     expect(verifier().verify({ key: rsa.publicKey, ...options }, rsaSignature)).toBe(false);
   });
 
-  it("crypto.sign() takes a negative padding for the default one", () => {
+  it("crypto.sign() treats a negative padding as the default", () => {
     const key = readKey("rsa_private_2048.pem", "ascii");
     expect(crypto.sign("sha256", data, { key, padding: -1 })).toEqual(crypto.sign("sha256", data, key));
   });
@@ -2385,22 +2385,22 @@ describe("an input encoding", () => {
     ["Hash", () => crypto.createHash("sha256"), hash => hash.update(Buffer.of(0xab)).digest()],
     ["Hmac", () => crypto.createHmac("sha256", "key"), hmac => hmac.update(Buffer.of(0xab)).digest()],
     ["Cipheriv", cipher, ctr => ctr.update(Buffer.of(0xab))],
-  ])('of "hex" drops the last digit of an odd length in a %s stream', (_, make, ofOneByte) => {
-    expect(make().end("abc", "hex").read()).toEqual(ofOneByte(make()));
+  ])('of "hex" drops the last digit of an odd length in a %s stream', (_, make, processByte) => {
+    expect(make().end("abc", "hex").read()).toEqual(processByte(make()));
   });
 
-  const times = (text, count) => Buffer.alloc(Buffer.byteLength(text) * count, text).toString();
-  // A string is read in pieces of 4096 units.
-  const texts = ["", "ab", "abcd\u00e9f", "ab\u4f60c", "a\ud800", times("ab", 3000), times("\u00e9a", 3000)];
-  // An ill-formed one is mended in pieces of 2048. These pairs lie across the first end of each kind of piece.
-  texts.push("\udc00" + times("\u4f60", 2046) + "\ud83d\ude00" + times("\u4f60", 2046) + "\ud83d\ude00x");
-  const stored = {
+  const repeat = (text, count) => Buffer.alloc(Buffer.byteLength(text) * count, text).toString();
+  // A string is read in chunks of 4096 units.
+  const texts = ["", "ab", "abcd\u00e9f", "ab\u4f60c", "a\ud800", repeat("ab", 3000), repeat("\u00e9a", 3000)];
+  // An ill-formed one is repaired in chunks of 2048. These pairs straddle the first boundary of each kind.
+  texts.push("\udc00" + repeat("\u4f60", 2046) + "\ud83d\ude00" + repeat("\u4f60", 2046) + "\ud83d\ude00x");
+  const representations = {
     "in one piece": text => text,
     "in two pieces": text => text.slice(0, text.length >> 1) + text.slice(text.length >> 1),
     "in a part of a string": text => ["x", text, "y"].join("").slice(1, -1),
     "in a part of a 16-bit string": text => ["\u4f60", text, "y"].join("").slice(1, -1),
   };
-  const readers = {
+  const consumers = {
     hash: (...data) =>
       crypto
         .createHash("sha1")
@@ -2433,10 +2433,10 @@ describe("an input encoding", () => {
     },
   };
   describe.each(["utf8", "UTF-8", "latin1", "ascii", "utf16le", "hex", "base64", "base64url"])("of %j", encoding => {
-    describe.each(Object.entries(readers))("for %s", (_, read) => {
-      it.each(Object.keys(stored))("reads a string %s as Buffer.from() does", how => {
-        expect(texts.map(text => read(stored[how](text), encoding))).toEqual(
-          texts.map(text => read(Buffer.from(text, encoding))),
+    describe.each(Object.entries(consumers))("for %s", (_, consume) => {
+      it.each(Object.keys(representations))("reads a string %s as Buffer.from() does", representation => {
+        expect(texts.map(text => consume(representations[representation](text), encoding))).toEqual(
+          texts.map(text => consume(Buffer.from(text, encoding))),
         );
       });
     });
@@ -2566,7 +2566,7 @@ describe("crypto.diffieHellman()", () => {
 // Only Linux counts mapped memory against `ulimit -d`. ASAN, which a debug build has there, maps more than this limit.
 describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a process with little memory", () => {
   // `big` is never touched, and leaves no room for another one of its size.
-  const [limitInKB, sizeOfBig] = [1_500_000, 800e6];
+  const [limitInKB, bigSize] = [1_500_000, 800e6];
   const outOfMemory = "RangeError: Out of memory";
   const operationError = "OperationError: The operation failed for an operation-specific reason";
   const noStartLine = "Error: error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE";
@@ -2574,7 +2574,7 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
   const ed25519 = `crypto.generateKeyPairSync("ed25519")`;
   const rsa = `crypto.generateKeyPairSync("rsa", { modulusLength: 1024 })`;
   const importSecret = (name, usage) => `await subtle.importKey("raw", small, ${name}, false, ["${usage}"])`;
-  const encrypted = `{ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: big }`;
+  const encryptedPem = `{ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: big }`;
   it.concurrent.each([
     [`crypto.createHmac("sha256", big)`, "returned"],
     [`crypto.createSecretKey(big)`, outOfMemory],
@@ -2591,8 +2591,8 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
       `crypto.publicEncrypt({ key: ${rsa}.publicKey, oaepLabel: big }, small)`,
       "Error: error:0e000041:common libcrypto routines:OPENSSL_internal:malloc failure",
     ],
-    [`${ed25519}.privateKey.export(${encrypted})`, outOfMemory],
-    [`crypto.generateKeyPairSync("ed25519", { privateKeyEncoding: ${encrypted} })`, outOfMemory],
+    [`${ed25519}.privateKey.export(${encryptedPem})`, outOfMemory],
+    [`crypto.generateKeyPairSync("ed25519", { privateKeyEncoding: ${encryptedPem} })`, outOfMemory],
     [
       `await promisify(crypto.argon2)("argon2id", { message: big, nonce: small, parallelism: 1, tagLength: 4, memory: 8, passes: 1 })`,
       outOfMemory,
@@ -2637,7 +2637,7 @@ describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a
   ])("%s", async (call, ...expected) => {
     const script = `
       const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
-      const big = new Uint8Array(${sizeOfBig}), small = new Uint8Array(16);
+      const big = new Uint8Array(${bigSize}), small = new Uint8Array(16);
       try { ${call}; console.log("returned"); } catch (error) { console.log(error.name + ": " + error.message); }
     `;
     await using proc = Bun.spawn({
@@ -2659,37 +2659,42 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
   const messageLength = 16384;
   // One at a time, since each keeps two cores busy. The columns: the byte that changes, the rounds, what has to hold.
   it.each([
-    ["crypto.sign()", messageLength / 2, 300, `honest.includes(crypto.sign(null, bytes, signer).toString("hex"))`],
-    ["createPrivateKey()", 5, 300, `isPair(raw(bytes.subarray(0, 32)).export({ format: "jwk" }))`],
+    [
+      "crypto.sign()",
+      messageLength / 2,
+      300,
+      `validSignatures.includes(crypto.sign(null, bytes, signer).toString("hex"))`,
+    ],
+    ["createPrivateKey()", 5, 300, `isKeyPair(importRaw(bytes.subarray(0, 32)).export({ format: "jwk" }))`],
     [
       "subtle.importKey()",
       messageLength + 16 + 5,
       300,
-      `isPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
+      `isKeyPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
     ],
-    ["decipher.update()", messageLength / 2, isDebug || isASAN ? 1500 : 30_000, `decrypt(bytes)?.[at] !== 1`],
-    ["createCipheriv()", 5, 300, `[rc4(one), rc4(other)].includes(rc4(bytes))`],
+    ["decipher.update()", messageLength / 2, isDebug || isASAN ? 1500 : 30_000, `decrypt(bytes)?.[offset] !== 1`],
+    ["createCipheriv()", 5, 300, `[rc4(original), rc4(flipped)].includes(rc4(bytes))`],
     // A key that is longer than a block, which is 128 bytes here, is hashed first.
-    ["createHmac()", 200, 300, `[hmac(one), hmac(other)].includes(hmac(bytes))`],
-  ])("%s", async (_, at, rounds, holds) => {
+    ["createHmac()", 200, 300, `[hmac(original), hmac(flipped)].includes(hmac(bytes))`],
+  ])("%s", async (_, offset, rounds, invariant) => {
     using dir = tempDir("read-once", {
       "writer.js": `
         const bytes = Bun.mmap("bytes");
         postMessage("writing");
-        for (;;) Atomics.xor(bytes, ${at}, 1);
+        for (;;) Atomics.xor(bytes, ${offset}, 1);
       `,
       "reader.js": `
-        const crypto = require("node:crypto"), { subtle } = crypto, zeros = Buffer.alloc(16), at = ${at};
+        const crypto = require("node:crypto"), { subtle } = crypto, zeros = Buffer.alloc(16), offset = ${offset};
         const cipher = crypto.createCipheriv("aes-128-gcm", zeros, zeros);
-        const one = Buffer.concat([cipher.update(Buffer.alloc(${messageLength})), cipher.final()]), other = Buffer.from(one);
-        other[at] ^= 1;
-        const raw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
+        const original = Buffer.concat([cipher.update(Buffer.alloc(${messageLength})), cipher.final()]), flipped = Buffer.from(original);
+        flipped[offset] ^= 1;
+        const importRaw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
         const importPkcs8 = key => subtle.importKey("pkcs8", key, "Ed25519", true, ["sign"]);
-        const isPair = ({ d, x }) => raw(Buffer.from(d, "base64url")).export({ format: "jwk" }).x === x;
-        const signer = raw(Buffer.alloc(32));
-        require("node:fs").writeFileSync("bytes", Buffer.concat([one, signer.export({ format: "der", type: "pkcs8" })]));
-        const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, one.length), pkcs8 = mapped.subarray(one.length);
-        const honest = [one, other].map(message => crypto.sign(null, message, signer).toString("hex"));
+        const isKeyPair = ({ d, x }) => importRaw(Buffer.from(d, "base64url")).export({ format: "jwk" }).x === x;
+        const signer = importRaw(Buffer.alloc(32));
+        require("node:fs").writeFileSync("bytes", Buffer.concat([original, signer.export({ format: "der", type: "pkcs8" })]));
+        const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, original.length), pkcs8 = mapped.subarray(original.length);
+        const validSignatures = [original, flipped].map(message => crypto.sign(null, message, signer).toString("hex"));
         const rc4 = key => crypto.createCipheriv("rc4", key.subarray(0, 16), null).update(zeros, null, "hex");
         const hmac = key => crypto.createHmac("blake2b512", key.subarray(0, 400)).digest("hex");
         function decrypt(data) {
@@ -2707,16 +2712,16 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
         };
         writer.onmessage = async () => {
           // Waits until a write is seen here. The turns keep the compiler from moving the read out of the loop.
-          for (const first = mapped[at]; mapped[at] === first; ) await new Promise(setImmediate);
-          let broken = 0;
+          for (const first = mapped[offset]; mapped[offset] === first; ) await new Promise(setImmediate);
+          let failures = 0;
           // Only a round counts in which the writer has written, which is rare on one core.
           for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
             // Optimized, Atomics.load() is a store-exclusive loop on arm64, which the writer never lets end.
-            const before = mapped[at];
-            broken += !(${holds});
-            raced += mapped[at] !== before;
+            const before = mapped[offset];
+            failures += !(${invariant});
+            raced += mapped[offset] !== before;
           }
-          console.log(broken);
+          console.log(failures);
           process.exit(0);
         };
       `,
@@ -2727,7 +2732,7 @@ describe.skipIf(isWindows)("bytes that another thread changes are read once", ()
   });
 });
 
-it("a callback gets objects of the realm that called", async () => {
+it("callbacks receive objects of the caller's realm", async () => {
   const { promise, resolve, reject } = Promise.withResolvers();
   new ShadowRealm().evaluate(`(done, fail) => {
     Promise.all([import("node:crypto"), import("node:util")]).then(async ([crypto, { promisify }]) => {
@@ -2750,7 +2755,7 @@ it("a callback gets objects of the realm that called", async () => {
 });
 
 // The first subarray() of a Buffer that has none moves the bytes, and fill(0) does not reach where they were.
-it("a result that can be a secret has its ArrayBuffer from the start", async () => {
+it("sensitive results are backed by an ArrayBuffer at creation", async () => {
   const zeros = Buffer.alloc(16);
   const cbc = create => create("aes-128-cbc", zeros, zeros);
   const rsa = crypto.createPrivateKey(readKey("rsa_private_2048.pem"));
@@ -2796,14 +2801,14 @@ describe.concurrent("temporary copies", () => {
       const aes = await subtle.importKey("raw", zeros, "AES-CTR", false, ["wrapKey", "unwrapKey"]);
       const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
       // From the middle, since the allocator writes at the start of what it frees.
-      const secret = key.export({ format: "der", type: "pkcs8" }), part = secret.subarray(600, 632);
-      const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), held = [], fresh = [];
+      const secret = key.export({ format: "der", type: "pkcs8" }), needle = secret.subarray(600, 632);
+      const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), retained = [], buffers = [];
       for (let i = 0; i < 20; i++) {
         ${call};
         // The sizes of a copy, of one with a header, and of one in a buffer that has doubled to 2 KiB.
-        for (const more of [0, 0, 16, 16, 800, 800]) fresh.push(Buffer.allocUnsafeSlow(secret.length + more));
+        for (const extra of [0, 0, 16, 16, 800, 800]) buffers.push(Buffer.allocUnsafeSlow(secret.length + extra));
       }
-      console.log(fresh.filter(buffer => buffer.includes(part)).length);
+      console.log(buffers.filter(buffer => buffer.includes(needle)).length);
     `;
     await using proc = Bun.spawn({
       cmd: [bunExe(), "-e", script],
@@ -2820,10 +2825,10 @@ describe.concurrent("temporary copies", () => {
     `crypto.hkdfSync("sha256", secret, "", "", 16)`,
     `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
     `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
-    `held.push(structuredClone(crypto.createSecretKey(secret)))`,
-    `held.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
-    `held.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
-    `await subtle.wrapKey("pkcs8", held[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
+    `retained.push(structuredClone(crypto.createSecretKey(secret)))`,
+    `retained.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
+    `retained.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
+    `await subtle.wrapKey("pkcs8", retained[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
   ])("are cleared: %s", async call => {
     expect(await countCopiesInFreedMemory(call)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });

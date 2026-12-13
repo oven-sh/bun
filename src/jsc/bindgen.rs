@@ -234,7 +234,7 @@ impl<'a> JsHeap<'a> {
             fill(characters.unfilled());
             assert!(characters.len() == length);
         };
-        // The engine shares the strings of no and of one character.
+        // The engine caches empty and single-character strings.
         if length < 2 {
             let mut buf = [core::mem::MaybeUninit::new(0)];
             fill(&mut buf[..length]);
@@ -718,7 +718,7 @@ impl<'a> Error<'a> {
         }
     }
 
-    /// What `catch` gets. It does not get a termination.
+    /// Takes the thrown value. `Err` for a termination, which cannot be caught.
     #[cold]
     pub fn into_value(self, cx: &mut JsScope<'a>) -> crate::JsResult<JsLocal<'a>> {
         let global = cx.global();
@@ -1079,7 +1079,7 @@ impl<'a> JsLocal<'a, JSString> {
         cell.view(heap.global_object()).map_err(Error::pending)
     }
 
-    /// `find` of the first 64 characters. It must only find ASCII that is shorter than that.
+    /// Calls `find` with at most the first 64 characters, so its keys must be shorter ASCII.
     #[inline]
     pub fn lookup<T>(self, heap: &JsHeap<'a>, find: impl FnOnce(&[u8]) -> T) -> Result<'a, T> {
         const PREFIX_LENGTH: usize = 64;

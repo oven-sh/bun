@@ -100,7 +100,7 @@ const handleOf = (name: string, operands: string) =>
     name,
     `const handleOf = object => object[Object.getOwnPropertySymbols(object).find(key => key.description === "kHandle")];\nhandleOf(${name}(${operands}))`,
   );
-const certificate =
+const certificatePreamble =
   'import { rootCertificates } from "node:tls";\nimport { X509Certificate } from "node:crypto";\nconst pem = rootCertificates[0];';
 
 export const calls: Record<string, string[]> = {
@@ -438,9 +438,9 @@ export const calls: Record<string, string[]> = {
   "%Hmac%": handleOf("createHmac", '"sha256", "key"'),
   "%Sign%": handleOf("createSign", '"sha256"'),
   "%Verify%": handleOf("createVerify", '"sha256"'),
-  "%X509Certificate%": [`${certificate}\nnew X509Certificate(pem)`],
-  "%X509Certificate%.prototype.validFromDate": [`${certificate}\nnew X509Certificate(pem).validFromDate`],
-  "%X509Certificate%.prototype.validToDate": [`${certificate}\nnew X509Certificate(pem).validToDate`],
+  "%X509Certificate%": [`${certificatePreamble}\nnew X509Certificate(pem)`],
+  "%X509Certificate%.prototype.validFromDate": [`${certificatePreamble}\nnew X509Certificate(pem).validFromDate`],
+  "%X509Certificate%.prototype.validToDate": [`${certificatePreamble}\nnew X509Certificate(pem).validToDate`],
   "%NodeCryptoBindingCrypto%.generateKeyPairSync": ofCrypto(
     "generateKeyPairSync",
     'generateKeyPairSync("ed25519")',

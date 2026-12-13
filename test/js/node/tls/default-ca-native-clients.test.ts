@@ -388,11 +388,11 @@ test.concurrent("a worker has its own default list", async () => {
 // The peak is read from /proc. A debug or sanitizer build takes 3 seconds to parse 20,000 certificates.
 test.skipIf(!isLinux || isDebug || isASAN).concurrent("the list is parsed one certificate at a time", async () => {
   const script = `
-    const tls = require("node:tls"), one = tls.rootCertificates[0] + "\\n", many = Buffer.alloc(20_000 * one.length, one);
+    const tls = require("node:tls"), cert = tls.rootCertificates[0] + "\\n", bundle = Buffer.alloc(20_000 * cert.length, cert);
     const peak = () => /VmHWM:\\s+(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
-    tls.setDefaultCACertificates([one]);
+    tls.setDefaultCACertificates([cert]);
     const before = peak();
-    tls.setDefaultCACertificates([many]);
+    tls.setDefaultCACertificates([bundle]);
     console.log(JSON.stringify({ deltaMiB: (peak() - before) / 1024 }));
   `;
   await expectRssDeltaBelow(["-e", script], { release: 20, debug: 20 });

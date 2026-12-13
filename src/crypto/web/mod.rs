@@ -9,15 +9,15 @@ mod jwk;
 mod operations;
 
 pub use algorithm::{
-    Algorithm, Dictionary, Family, HashAlgorithm, NormalizedAlgorithm, Operation, Params,
+    Algorithm, DictionaryType, HashAlgorithm, KeyClass, NormalizedAlgorithm, Operation, Params,
 };
 pub use error::{Cause, Error, ErrorKind, Result};
 pub use export::{ExportedKey, export_key, export_pkcs8};
 pub use generate::{GenerateKeyOperation, GeneratedKey};
-pub use import::{ClonedKey, KeyData, get_public_key, import_cloned_key, import_key};
+pub use import::{KeyData, SerializedKey, get_public_key, import_key, import_serialized_key};
 pub use jwk::{JsonWebKey, KeyOps, jwk_to_json};
 pub use operations::{
-    CipherOperation, DeriveBitsOperation, SignOperation, can_derive, check_digest_input,
+    CipherOperation, DeriveBitsOperation, SignOperation, can_derive, check_data_length,
     decapsulate, encapsulate,
 };
 
@@ -80,7 +80,7 @@ impl KeyFormat {
     }
 }
 
-/// The key is one that the algorithm works with.
+/// The key always suits the algorithm.
 #[derive(Clone, PartialEq)]
 pub struct CryptoKey {
     algorithm: Algorithm,
@@ -116,7 +116,7 @@ impl CryptoKey {
         self.key.key_type()
     }
 
-    pub fn curve(&self) -> Option<NamedCurve> {
+    pub fn named_curve(&self) -> Option<NamedCurve> {
         named_curve(self.key.as_asymmetric()?)
     }
 
@@ -139,11 +139,11 @@ fn named_curve(key: &EVP_PKEY) -> Option<NamedCurve> {
     NamedCurve::from_group(key.ec_key()?.group())
 }
 
-/// One that shares nothing with the private key, and is not compressed when it is encoded.
+/// Shares nothing with the private key, and encodes uncompressed.
 fn extract_public_key(key: &EVP_PKEY) -> Option<OwnedEvpPkey> {
     let Some(ec) = key.ec_key() else {
         return key.copy_public_key();
     };
-    let mut public = OwnedEcKey::new_by_curve_name(ec.group().curve_nid())?;
+    let mut public = OwnedEcKey::from_curve_nid(ec.group().curve_nid())?;
     (public.set_public_key(ec.public_key()?)).then(|| OwnedEvpPkey::from_ec_key(public))?
 }

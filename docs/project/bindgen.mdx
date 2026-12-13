@@ -768,7 +768,7 @@ is collected, make the class [`refCounted`](#refcounted).
 
 `--trim` removes a class with the feature that it belongs to. With `outlivesFeature: true` it removes the constructor, and the
 methods of the prototype that the table of built-ins gives a feature, because code that stays makes instances. With
-`outlivesFeature: "exceptFunctions"` every function throws `ERR_FEATURE_REMOVED`, and the instances and their getters stay.
+`outlivesFeature: "accessorsOnly"` every function throws `ERR_FEATURE_REMOVED`, and the instances and their getters stay.
 
 Code that has the global object and no capability makes one with `payload.to_js(global)`, which returns a
 `JSValue`, or `payload.into_js_wrapper(global)`, which returns the `JsWrapper`.

@@ -27,8 +27,8 @@ pub mod web;
 pub mod x509;
 
 pub use error::{
-    DhPublicKeyError, JwkExportError, LibraryError, ParseCertificatesError, ParseKeyError,
-    PrintError, RawExportError, SignatureError,
+    DhPublicKeyError, ExportJwkError, ExportRawError, OpensslError, ParseCertificatesError,
+    ParseKeyError, SignatureError, SubjectAltNameError,
 };
 pub use error_queue::{ErrorDetails, ErrorQueue, library_prefix};
 
@@ -68,7 +68,7 @@ fn with_cstr<T>(name: &[u8], find: impl FnOnce(CStrRef<'_>) -> Option<T>) -> Opt
 /// OpenSSL's PEM reader skips it if something follows, and BoringSSL's does not.
 fn without_utf8_bom(pem: RacyBytes<'_>) -> RacyBytes<'_> {
     match pem.split_at(BOM::UTF8_BYTES.len()) {
-        Some((mark, rest)) if mark.first() == Some(BOM::UTF8_BYTES) && !rest.is_empty() => rest,
+        Some((prefix, rest)) if prefix.first() == Some(BOM::UTF8_BYTES) && !rest.is_empty() => rest,
         _ => pem,
     }
 }

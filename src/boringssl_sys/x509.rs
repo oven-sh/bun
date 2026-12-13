@@ -1,4 +1,4 @@
-//! What is in a certificate, or in a signed public key and challenge.
+//! Certificates and SPKAC.
 
 use core::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
 use core::ptr::{NonNull, null, null_mut};
@@ -146,7 +146,7 @@ impl X509_NAME_ENTRY {
     pub fn value(&self) -> (c_int, &[u8]) {
         // SAFETY: the entry owns the string.
         let value = unsafe { &*X509_NAME_ENTRY_get_data(self) };
-        (value.r#type, value.bytes())
+        (value.r#type, value.as_bytes())
     }
 }
 
@@ -168,12 +168,12 @@ impl GENERAL_NAME {
         unsafe {
             match self.name_type {
                 GEN_OTHERNAME => GeneralName::OtherName,
-                GEN_EMAIL => GeneralName::Email((*self.d.rfc822Name).bytes()),
-                GEN_DNS => GeneralName::Dns((*self.d.dNSName).bytes()),
+                GEN_EMAIL => GeneralName::Email((*self.d.rfc822Name).as_bytes()),
+                GEN_DNS => GeneralName::Dns((*self.d.dNSName).as_bytes()),
                 GEN_X400 => GeneralName::X400,
                 GEN_DIRNAME => GeneralName::Directory(&*self.d.directoryName),
-                GEN_URI => GeneralName::Uri((*self.d.uniformResourceIdentifier).bytes()),
-                GEN_IPADD => GeneralName::Ip((*self.d.iPAddress).bytes()),
+                GEN_URI => GeneralName::Uri((*self.d.uniformResourceIdentifier).as_bytes()),
+                GEN_IPADD => GeneralName::Ip((*self.d.iPAddress).as_bytes()),
                 GEN_RID => GeneralName::RegisteredId(&*self.d.registeredID),
                 // `GEN_EDIPARTY`
                 _ => GeneralName::EdiParty,
@@ -202,27 +202,27 @@ impl EXTENDED_KEY_USAGE {
     }
 }
 
-/// What Node's `NoPasswordCallback` amounts to.
+/// Node's `NoPasswordCallback`.
 const EMPTY_PASSPHRASE: Option<&[u8]> = Some(b"");
 
 impl OwnedX509 {
     /// `PEM_read_bio_X509_AUX`
     pub fn from_pem(pem: RacyBytes<'_>) -> Option<Self> {
         let bio = MemBio::new(pem)?;
-        // SAFETY: it is a function of that kind.
+        // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
         unsafe { read_with_passphrase(&bio, EMPTY_PASSPHRASE, PEM_read_bio_X509_AUX) }
     }
 
-    /// The error queue tells why it ends.
+    /// Ends at the first failure, which is left in the error queue.
     pub fn iter_from_pem(pems: MemBio<'_>) -> impl Iterator<Item = Self> {
         core::iter::from_fn(move || {
-            // SAFETY: it is a function of that kind.
+            // SAFETY: it takes its arguments like `PEM_read_bio_PrivateKey`.
             unsafe { read_with_passphrase(&pems, EMPTY_PASSPHRASE, PEM_read_bio_X509) }
         })
     }
 }
 
-/// What one of the `X509_check_*` functions for names has found.
+/// The result of `X509_check_{host,email,ip}`.
 pub enum CheckMatch<T = ()> {
     Match(T),
     NoMatch,
@@ -310,7 +310,7 @@ impl X509 {
     pub fn fingerprint(&self, md: &EVP_MD) -> Option<DigestBytes> {
         // SAFETY: it writes a digest and its length, or neither.
         let digest = unsafe {
-            DigestBytes::new(|out, len| {
+            DigestBytes::new_with(|out, len| {
                 X509_digest(self, md, out, len);
             })
         };

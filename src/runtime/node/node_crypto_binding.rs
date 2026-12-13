@@ -10,8 +10,6 @@ use bun_jsc::{
 
 use crate::generated_bindgen::node_crypto_binding::RandomUUIDOptions;
 
-#[path = "crypto/arguments.rs"]
-mod arguments;
 #[path = "crypto/byte_source.rs"]
 mod byte_source;
 #[path = "crypto/cell.rs"]
@@ -40,6 +38,8 @@ pub(crate) mod prime;
 pub(crate) mod sign;
 #[path = "crypto/spkac.rs"]
 pub(crate) mod spkac;
+#[path = "crypto/util.rs"]
+mod util;
 #[path = "crypto/x509_certificate.rs"]
 pub(crate) mod x509_certificate;
 

@@ -11,7 +11,7 @@ use bun_core::{RacyBytes, SensitiveBytes};
 use crate::{OpensslBytes, output, transfer_ownership};
 
 bun_opaque::opaque_handle! {
-    /// `struct bignum_st`. Nothing changes it once it leaves this crate.
+    /// `struct bignum_st`. Immutable outside this crate.
     pub struct BIGNUM;
     struct BN_CTX;
 }
@@ -169,7 +169,7 @@ impl OwnedBignum {
         (ok == 1).then_some(prime)
     }
 
-    /// The highest of the bits is set.
+    /// The top bit is set.
     pub fn random(bits: c_int) -> Option<Self> {
         BN_new().filter(|bn| {
             // SAFETY: nothing else has the number, and the size is not negative.
@@ -177,7 +177,6 @@ impl OwnedBignum {
         })
     }
 
-    /// For a function that takes the numbers over if it returns 1.
     pub(crate) fn transfer_ownership<const N: usize>(
         numbers: [Self; N],
         set0: impl FnOnce([NonNull<BIGNUM>; N]) -> c_int,
@@ -206,7 +205,7 @@ impl BIGNUM {
         Some(BN_get_word(self)).filter(|&word| word != u64::MAX)
     }
 
-    pub fn compare(&self, other: &Self) -> Ordering {
+    pub fn cmp(&self, other: &Self) -> Ordering {
         BN_cmp(self, other).cmp(&0)
     }
 
@@ -246,7 +245,7 @@ impl BIGNUM {
         BN_mod_word(self, divisor.get().into()) as u16
     }
 
-    pub fn half(&self) -> Option<OwnedBignum> {
+    pub fn rshift1(&self) -> Option<OwnedBignum> {
         // SAFETY: nothing else has the result.
         BN_new().filter(|half| unsafe { BN_rshift1(half, self) } == 1)
     }
@@ -278,7 +277,7 @@ impl BIGNUM {
         unsafe { OpensslBytes::from_raw(hex.cast(), CStr::from_ptr(hex).count_bytes()) }
     }
 
-    /// `None` if that could not be told, or once `should_continue` returns `false`.
+    /// `None` on failure, or once `should_continue` returns `false`.
     pub fn is_prime(&self, checks: c_int, should_continue: impl FnMut() -> bool) -> Option<bool> {
         let ctx = BN_CTX_new()?;
         // SAFETY: the callback is not kept.

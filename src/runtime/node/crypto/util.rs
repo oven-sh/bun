@@ -1,4 +1,4 @@
-//! What the functions of `node:crypto` make of their arguments and results.
+//! Errors, option parsing and encoding shared by `node:crypto`.
 
 #![forbid(unsafe_code)]
 
@@ -53,19 +53,19 @@ pub(super) fn incompatible_option_pair<'a>(heap: &JsHeap<'a>, a: &str, b: &str) 
 }
 
 #[cold]
-pub(super) fn take_crypto_error_or<'a>(cx: &mut JsScope<'a>, fallback: &str) -> Error<'a> {
-    cx.crypto_error(&ErrorQueue::take(), fallback)
+pub(super) fn take_crypto_error_or<'a>(cx: &mut JsScope<'a>, default_message: &str) -> Error<'a> {
+    cx.crypto_error(&ErrorQueue::take(), default_message)
 }
 
-/// What Node's `ThrowCryptoError` says if it has neither an error nor a message.
+/// The message of Node's `ThrowCryptoError` without an error or a default message.
 #[cold]
-pub(super) fn no_error_string() -> String {
+pub(super) fn default_error_message() -> String {
     bstr::BStr::new(error_string(0, &mut [0; ErrorQueue::MESSAGE_BUFFER_SIZE])).to_string()
 }
 
 #[cold]
 pub(super) fn take_crypto_error<'a>(cx: &mut JsScope<'a>) -> Error<'a> {
-    take_crypto_error_or(cx, &no_error_string())
+    take_crypto_error_or(cx, &default_error_message())
 }
 
 #[cold]
@@ -80,41 +80,13 @@ pub(super) fn crypto_error_or_operation_failed<'a>(
     cx.crypto_error(queue, message)
 }
 
-#[cold]
-fn too_large_error<'a>(heap: &JsHeap<'a>, name: &str, adjective: &str) -> Error<'a> {
-    heap.error_with_code(
-        ErrorCode::OUT_OF_RANGE,
-        format_args!("{name} is too {adjective}"),
-    )
-}
-
-/// Lengths are an `int` to much of BoringSSL. Node has three words for the same error.
+/// Much of BoringSSL takes lengths as `int`.
 #[inline]
-fn check_size_int32<'a>(
-    heap: &JsHeap<'a>,
-    len: usize,
-    name: &str,
-    adjective: &str,
-) -> Result<'a, ()> {
+pub(super) fn check_size_int32<'a>(heap: &JsHeap<'a>, len: usize, message: &str) -> Result<'a, ()> {
     if i32::try_from(len).is_ok() {
         return Ok(());
     }
-    Err(too_large_error(heap, name, adjective))
-}
-
-#[inline]
-pub(super) fn check_not_too_big<'a>(heap: &JsHeap<'a>, len: usize, name: &str) -> Result<'a, ()> {
-    check_size_int32(heap, len, name, "big")
-}
-
-#[inline]
-pub(super) fn check_not_too_long<'a>(heap: &JsHeap<'a>, len: usize, name: &str) -> Result<'a, ()> {
-    check_size_int32(heap, len, name, "long")
-}
-
-#[inline]
-pub(super) fn check_not_too_large<'a>(heap: &JsHeap<'a>, len: usize, name: &str) -> Result<'a, ()> {
-    check_size_int32(heap, len, name, "large")
+    Err(error_with_code(heap, ErrorCode::OUT_OF_RANGE, message))
 }
 
 pub(super) fn create_name_list<'a>(
@@ -126,7 +98,7 @@ pub(super) fn create_name_list<'a>(
     })
 }
 
-/// What goes with the keyword that `value` is.
+/// `None` if `value` is not a string or matches no keyword.
 pub(super) fn lookup_keyword<'a, T: Copy>(
     heap: &JsHeap<'a>,
     value: JsLocal<'a>,
@@ -141,12 +113,12 @@ pub(super) fn lookup_keyword<'a, T: Copy>(
     })
 }
 
-pub(super) fn is_keyword<'a>(
+pub(super) fn string_equals<'a>(
     heap: &JsHeap<'a>,
     value: JsLocal<'a>,
-    word: &str,
+    expected: &str,
 ) -> Result<'a, bool> {
-    Ok(lookup_keyword(heap, value, &[(word, ())])?.is_some())
+    Ok(lookup_keyword(heap, value, &[(expected, ())])?.is_some())
 }
 
 #[cold]
@@ -154,14 +126,13 @@ fn invalid_keyword<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     name: &dyn Display,
-    words: &mut dyn Iterator<Item = &str>,
+    names: &mut dyn Iterator<Item = &str>,
 ) -> Error<'a> {
-    let quoted: Vec<_> = words.map(|it| format!("'{it}'")).collect();
+    let quoted: Vec<_> = names.map(|it| format!("'{it}'")).collect();
     let reason = format_args!("must be one of: {}", quoted.join(", "));
     cx.invalid_arg_value_with_reason(name, value, &reason)
 }
 
-/// `None` for `undefined`.
 #[inline]
 pub(super) fn validate_optional_one_of<'a, T: Copy>(
     cx: &mut JsScope<'a>,
@@ -173,14 +144,14 @@ pub(super) fn validate_optional_one_of<'a, T: Copy>(
         return Ok(None);
     }
     let found = lookup_keyword(&cx.heap, value, keywords)?;
-    let mut words = keywords.iter().map(|it| it.0);
-    (found.map(Some)).ok_or_else(|| invalid_keyword(cx, value, name, &mut words))
+    let mut names = keywords.iter().map(|it| it.0);
+    (found.map(Some)).ok_or_else(|| invalid_keyword(cx, value, name, &mut names))
 }
 
 pub(super) fn digest_by_name<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, &'static EVP_MD> {
     name.lookup(heap, digest::by_name)?.ok_or_else(|| {
         let code = ErrorCode::CRYPTO_INVALID_DIGEST;
-        heap.error_with_name(code, "Invalid digest: ", name, "")
+        heap.error_with_string(code, "Invalid digest: ", name, "")
     })
 }
 
@@ -300,7 +271,6 @@ pub(super) fn take_callback<'a>(
     Ok(callback)
 }
 
-/// `None` for `undefined`.
 pub(super) fn validate_optional_callback<'a>(
     cx: &mut JsScope<'a>,
     callback: JsLocal<'a>,
@@ -312,7 +282,7 @@ pub(super) fn validate_optional_callback<'a>(
 }
 
 /// `None` for `undefined`.
-pub(super) fn validate_optional_object<'a>(
+pub(super) fn validate_options<'a>(
     cx: &mut JsScope<'a>,
     options: JsLocal<'a>,
 ) -> Result<'a, Option<JsLocal<'a, JSObject>>> {
@@ -322,7 +292,6 @@ pub(super) fn validate_optional_object<'a>(
     cx.validate_object(options, &"options").map(Some)
 }
 
-/// `None` for `undefined`.
 pub(super) fn validate_optional_string<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
@@ -346,7 +315,7 @@ pub(super) fn get_option<'a>(
     }
 }
 
-/// One that `Buffer.isEncoding()` takes.
+/// Like `Buffer.isEncoding()`.
 #[inline]
 pub(super) fn encoding_by_name<'a>(
     heap: &JsHeap<'a>,
@@ -360,9 +329,9 @@ pub(super) fn encoding_by_name<'a>(
     })
 }
 
-const UNKNOWN_ENCODING: &str = "Unknown encoding: ";
+const UNKNOWN_ENCODING_PREFIX: &str = "Unknown encoding: ";
 
-/// As `buffer.toString()` takes it. What is falsy, and `"buffer"`, ask for the buffer itself.
+/// Like `buffer.toString()`. A falsy value or `"buffer"` means no encoding.
 fn parse_output_encoding<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Encoding> {
     if !value.to_boolean() {
         return Ok(Encoding::Buffer);
@@ -371,17 +340,24 @@ fn parse_output_encoding<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result
     match encoding_by_name(&cx.heap, name)? {
         Some(encoding) => Ok(encoding),
         None if name.view(&cx.heap)?.eq_ascii(b"buffer") => Ok(Encoding::Buffer),
-        None => Err(cx.error_with_value(ErrorCode::UNKNOWN_ENCODING, UNKNOWN_ENCODING, value)),
+        None => {
+            Err(cx.error_with_value(ErrorCode::UNKNOWN_ENCODING, UNKNOWN_ENCODING_PREFIX, value))
+        }
     }
 }
 
-/// As `Buffer.from()` takes it, or `"buffer"`.
+/// Like `Buffer.from()`, plus `"buffer"`.
 #[inline(never)]
 pub(super) fn parse_input_encoding<'a>(heap: &JsHeap<'a>, name: Text<'a>) -> Result<'a, Encoding> {
     match encoding_by_name(heap, name)? {
         Some(encoding) => Ok(encoding),
         None if name.is_empty() || name.view(heap)?.eq_ascii(b"buffer") => Ok(Encoding::Utf8),
-        None => Err(heap.error_with_name(ErrorCode::UNKNOWN_ENCODING, UNKNOWN_ENCODING, name, "")),
+        None => Err(heap.error_with_string(
+            ErrorCode::UNKNOWN_ENCODING,
+            UNKNOWN_ENCODING_PREFIX,
+            name,
+            "",
+        )),
     }
 }
 
@@ -416,7 +392,7 @@ pub(super) fn encode<'a>(
     Ok(text.as_value())
 }
 
-pub(super) fn encode_as<'a>(
+pub(super) fn encode_output<'a>(
     cx: &mut JsScope<'a>,
     bytes: &[u8],
     encoding: JsLocal<'a>,
@@ -426,19 +402,19 @@ pub(super) fn encode_as<'a>(
 }
 
 /// `None` if BoringSSL refuses that many bytes.
-pub(super) fn read_bignum<'a>(
+pub(super) fn bignum_from_bytes<'a>(
     heap: &JsHeap<'a>,
     source: ByteSource<'a>,
-    name: &str,
+    size_error: &str,
 ) -> Result<'a, Option<OwnedBignum>> {
     source.with_racy_bytes(heap, |bytes| {
-        check_not_too_big(heap, bytes.len(), name)?;
-        let _clear = ClearErrorOnReturn::enter();
+        check_size_int32(heap, bytes.len(), size_error)?;
+        let _clear = ClearErrorOnReturn::new();
         Ok(OwnedBignum::from_be_bytes(bytes))
     })?
 }
 
-/// Of a BigInt or a buffer. `None` if BoringSSL refuses that many bytes, which the error queue says.
+/// From a BigInt or a buffer. `None` if BoringSSL refuses that many bytes.
 pub(super) fn bignum_from_js<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,

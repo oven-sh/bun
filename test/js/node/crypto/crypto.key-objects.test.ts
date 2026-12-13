@@ -467,7 +467,7 @@ describe("crypto.KeyObjects", () => {
     ["verify.verify", "key", key => createVerify("sha256").verify(key, 1 as any)],
     ["publicEncrypt", "key", key => publicEncrypt(key, Buffer.from("data"))],
     ["createPrivateKey", "key", key => createPrivateKey(key)],
-  ])("%s() calls the key %s, and checks it before the other options", (_, name, use) => {
+  ])("%s() names the key argument %s and validates it first", (_, name, use) => {
     expect(() => use({ key: "", format: "banana", padding: "x", oaepHash: 1 })).toThrow(
       errorLike("TypeError", "ERR_INVALID_ARG_VALUE", `The property '${name}.format' is invalid. Received 'banana'`),
     );
@@ -2103,7 +2103,7 @@ test("ECDSA should work", async () => {
   }).toThrow(/The property 'options.dsaEncoding' is invalid. Received 'ieee-p136'/);
 });
 
-test.each(["ED448", "X448"])("there is no curve %s", namedCurve => {
+test.each(["ED448", "X448"])("generateKeyPairSync('ec') rejects namedCurve %s", namedCurve => {
   expect(() => generateKeyPairSync("ec", { namedCurve })).toThrow(
     errorLike("Error", "ERR_OSSL_EVP_UNSUPPORTED_ALGORITHM"),
   );

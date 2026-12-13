@@ -164,13 +164,13 @@ const diffieHellmanBaseMethods = {
   getPublicKey: method(anyArgs("encoding"), encoded, 0),
   getPrivateKey: method(anyArgs("encoding"), encoded, 0),
 };
-const primeAndGenerator = anyArgs("sizeOrKey", "keyEncoding", "generator", "generatorEncoding");
+const diffieHellmanArguments = anyArgs("sizeOrKey", "keyEncoding", "generator", "generatorEncoding");
 
 export const DiffieHellman = b.class({
   rustPath: "crate::node::crypto::diffie_hellman::DiffieHellman",
   ...diffieHellmanBase,
-  construct: { ...fn(primeAndGenerator), length: 2 },
-  call: fn(primeAndGenerator, b.self),
+  construct: { ...fn(diffieHellmanArguments), length: 2 },
+  call: fn(diffieHellmanArguments, b.self),
   proto: { ...diffieHellmanBaseMethods, setPublicKey: keySetter(1), setPrivateKey: keySetter(1) },
 });
 
@@ -253,12 +253,12 @@ export const crypto = b.namespace({
   privateDecrypt: { ...rsaCipher, rustPath: "crate::node::crypto::cipher::private_decrypt" },
   sign: {
     ...fn(anyArgs("algorithm", "data", "key", "callback"), b.any),
-    rustPath: "crate::node::crypto::sign::sign",
+    rustPath: "crate::node::crypto::sign::sign_one_shot",
   },
   verify: {
     ...fn(anyArgs("algorithm", "data", "key", "signature", "callback"), b.any),
     length: 4,
-    rustPath: "crate::node::crypto::sign::verify",
+    rustPath: "crate::node::crypto::sign::verify_one_shot",
   },
   getCurves: { ...nameList, rustPath: "crate::node::crypto::diffie_hellman::get_curves" },
   diffieHellman: {

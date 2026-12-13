@@ -785,8 +785,8 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
     expect(() => createSecretKey(filled(17)).toCryptoKey("AES-GCM", true, ["encrypt"])).toThrow(
       expect.objectContaining({ name: "DataError", message: "Invalid key length" }),
     );
-    const even = createPublicKey({ key: { kty: "RSA", n: filled(128).toBase64(), e: "Ag" }, format: "jwk" });
-    expect(() => even.toCryptoKey({ name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"])).toThrow(
+    const evenExponentKey = createPublicKey({ key: { kty: "RSA", n: filled(128).toBase64(), e: "Ag" }, format: "jwk" });
+    expect(() => evenExponentKey.toCryptoKey({ name: "RSA-PSS", hash: "SHA-256" }, true, ["verify"])).toThrow(
       expect.objectContaining({ name: "DataError", message: "Invalid keyData" }),
     );
   });
@@ -924,16 +924,16 @@ describe("ChaCha20-Poly1305 and AKP review fixes", () => {
       "decapsulateKey",
     ]);
     const { ciphertext } = await subtle.encapsulateBits("ML-KEM-768", publicKey);
-    const refused = {
+    const notSupported = {
       name: "NotSupportedError",
       message: `Unable to import ${algorithm.name} using raw-secret format`,
     };
     await expect(subtle.encapsulateKey("ML-KEM-768", publicKey, algorithm, true, usages)).rejects.toMatchObject(
-      refused,
+      notSupported,
     );
     await expect(
       subtle.decapsulateKey("ML-KEM-768", privateKey, ciphertext, algorithm, true, usages),
-    ).rejects.toMatchObject(refused);
+    ).rejects.toMatchObject(notSupported);
   });
 
   it("deriveKey can derive a ChaCha20-Poly1305 key", async () => {
@@ -2013,32 +2013,34 @@ describe("key_ops of a JWK", () => {
   describe("long strings", () => {
     const text = Buffer.alloc(1 << 20, "x").toString();
 
-    async function fastest(create: () => string[], take: (names: string[]) => unknown) {
-      let least = Infinity;
+    async function bestTime(create: () => string[], consume: (names: string[]) => unknown) {
+      let best = Infinity;
       for (let i = 0; i < 3; i++) {
         const names = create();
         const start = performance.now();
-        await take(names);
-        least = Math.min(least, performance.now() - start);
+        await consume(names);
+        best = Math.min(best, performance.now() - start);
       }
-      return least;
+      return best;
     }
 
     // These take about 10 times as long as short ones, and 3000 times if every entry is read.
     it("that repeat are not read each time", async () => {
-      const repeated = (start: string) => () => {
-        const both = [start + "a", start + "b"];
-        return Array.from({ length: 16384 }, (_, i) => both[i % 2]);
+      const repeated = (prefix: string) => () => {
+        const pair = [prefix + "a", prefix + "b"];
+        return Array.from({ length: 16384 }, (_, i) => pair[i % 2]);
       };
-      const refuse = (names: string[]) => expect(importKey(names)).rejects.toThrow("Duplicate key operation");
-      expect(await fastest(repeated(text), refuse)).toBeLessThan(200 * (await fastest(repeated("x"), refuse)));
+      const expectDuplicate = (names: string[]) => expect(importKey(names)).rejects.toThrow("Duplicate key operation");
+      expect(await bestTime(repeated(text), expectDuplicate)).toBeLessThan(
+        200 * (await bestTime(repeated("x"), expectDuplicate)),
+      );
     });
 
     // Sorting them takes 30 times as long. A debug or sanitizer build takes 30 seconds for this test.
     it.skipIf(isDebug || isASAN)("that differ take about as long as in a Set", async () => {
       // 389 shares no factor with 1024, so each length comes once, out of order.
       const distinct = () => ["encrypt", ...Array.from({ length: 1024 }, (_, i) => text.slice(1 + ((i * 389) % 1024)))];
-      expect(await fastest(distinct, importKey)).toBeLessThan(4 * (await fastest(distinct, names => new Set(names))));
+      expect(await bestTime(distinct, importKey)).toBeLessThan(4 * (await bestTime(distinct, names => new Set(names))));
     });
   });
 });
@@ -2068,8 +2070,8 @@ it("importKey ignores a byte after the DER", async () => {
     ["pkcs8", pair.privateKey, "sign"],
   ] as const) {
     const der = key.export({ format: "der", type: format });
-    const followed = Buffer.concat([der, Buffer.of(0)]);
-    const imported = await crypto.subtle.importKey(format, followed, algorithm, true, [usage]);
+    const withTrailingByte = Buffer.concat([der, Buffer.of(0)]);
+    const imported = await crypto.subtle.importKey(format, withTrailingByte, algorithm, true, [usage]);
     expect(Buffer.from(await crypto.subtle.exportKey(format, imported))).toEqual(der);
   }
 });
@@ -2133,7 +2135,7 @@ describe("the order in which arguments are read", () => {
   describe.each([
     ["changed", (buffer: Uint8Array) => buffer.fill(9)],
     ["detached", (buffer: Uint8Array) => buffer.byteLength && (buffer.buffer as ArrayBuffer).transfer()],
-  ])("the buffers of an algorithm are taken before the next algorithm is read: %s", (_, spoil) => {
+  ])("the buffers of an algorithm are taken before the next algorithm is read: %s", (_, mutate) => {
     it.each([
       ["HKDF", "salt"],
       ["HKDF", "info"],
@@ -2141,8 +2143,8 @@ describe("the order in which arguments are read", () => {
     ])("deriveKey, %s %s", async (name, member) => {
       const make = (): any => ({ name, hash: "SHA-256", salt: filled(8), info: filled(8), iterations: 1 });
       const [algorithm, key] = [make(), await importSecret(name, ["deriveKey", "deriveBits"])];
-      const type = onNameRead({ name: "AES-GCM", length: 128 }, () => spoil(algorithm[member]));
-      const derived = await subtle.deriveKey(algorithm, key, type, true, ["encrypt"]);
+      const derivedKeyType = onNameRead({ name: "AES-GCM", length: 128 }, () => mutate(algorithm[member]));
+      const derived = await subtle.deriveKey(algorithm, key, derivedKeyType, true, ["encrypt"]);
       expect(new Uint8Array(await subtle.exportKey("raw", derived))).toEqual(
         new Uint8Array(await subtle.deriveBits(make(), key, 128)),
       );
@@ -2165,8 +2167,10 @@ describe("the order in which arguments are read", () => {
       });
       const [algorithm, key] = [make(), await importSecret(name, cipherUsages, keyLength)];
       const wrapped = await subtle.encrypt(make(), key, filled(16, 7));
-      const type = onNameRead({ name: "AES-GCM" }, () => spoil(algorithm[member]));
-      const unwrapped = await subtle.unwrapKey("raw", wrapped, key, algorithm, type, true, ["encrypt"]);
+      const unwrappedKeyAlgorithm = onNameRead({ name: "AES-GCM" }, () => mutate(algorithm[member]));
+      const unwrapped = await subtle.unwrapKey("raw", wrapped, key, algorithm, unwrappedKeyAlgorithm, true, [
+        "encrypt",
+      ]);
       expect(new Uint8Array(await subtle.exportKey("raw", unwrapped))).toEqual(filled(16, 7));
     });
   });
@@ -2175,8 +2179,10 @@ describe("the order in which arguments are read", () => {
     const key = await importSecret("AES-GCM", cipherUsages);
     const wrapped = new Uint8Array(await subtle.wrapKey("raw", key, key, gcm));
     const late = new Uint8Array(wrapped.length);
-    const type = onNameRead({ name: "AES-GCM" }, () => late.set(wrapped));
-    expect((await subtle.unwrapKey("raw", late, key, gcm, type, false, ["encrypt"])).type).toBe("secret");
+    const unwrappedKeyAlgorithm = onNameRead({ name: "AES-GCM" }, () => late.set(wrapped));
+    expect((await subtle.unwrapKey("raw", late, key, gcm, unwrappedKeyAlgorithm, false, ["encrypt"])).type).toBe(
+      "secret",
+    );
   });
 
   it("unwrapKey decrypts before it looks at the format", async () => {
@@ -2186,7 +2192,7 @@ describe("the order in which arguments are read", () => {
     });
   });
 
-  it("wrapKey and unwrapKey normalize again, whatever the first time throws", async () => {
+  it("wrapKey and unwrapKey retry normalization after any exception", async () => {
     const key = await importSecret("AES-GCM", cipherUsages);
     const throwingOnce = (reads = 0) =>
       onNameRead(gcm, () => {
@@ -2332,7 +2338,7 @@ describe("SubtleCrypto errors", () => {
     ["ML-DSA-44", "jwk", true, "encrypt", "Unsupported key usage for ML-DSA-44 key"],
     ["ML-KEM-768", "jwk", true, "encrypt", "Unsupported key usage for ML-KEM-768 key"],
   ])(
-    "importKey() of %s looks at data in %s after extractable (%p) and the usage (%s)",
+    "importKey() of %s validates %s data after extractable (%p) and usage (%s)",
     async (algorithm, format, extractable, usage, message) => {
       const data = format === "jwk" ? { kty: "oct", k: "AAAA" } : filled(16);
       await expect(subtle.importKey(format, data, algorithm, extractable, [usage])).rejects.toMatchObject({
@@ -2432,13 +2438,13 @@ it("generateKey of an RSA key is pending after the microtasks", async () => {
   await pair;
 });
 
-it("a key does not keep the room of its padded base64", async () => {
+it("a key does not retain the capacity of its padded base64 input", async () => {
   const script = `
-    const k = Buffer.alloc(4e6, "=").fill("A", 0, 22).toString(), held = [];
+    const k = Buffer.alloc(4e6, "=").fill("A", 0, 22).toString(), retained = [];
     async function run(count) {
       for (let i = 0; i < count; i++) {
-        held.push(await crypto.subtle.importKey("jwk", { kty: "oct", k }, "AES-GCM", false, ["encrypt"]));
-        held.push(require("node:crypto").createSecretKey(k, "base64"));
+        retained.push(await crypto.subtle.importKey("jwk", { kty: "oct", k }, "AES-GCM", false, ["encrypt"]));
+        retained.push(require("node:crypto").createSecretKey(k, "base64"));
       }
       Bun.gc(true);
       return process.memoryUsage.rss();
@@ -2470,7 +2476,7 @@ describe("CryptoKey brand check", () => {
     }
   });
 
-  it("Symbol.hasInstance does not pass it", async () => {
+  it("Symbol.hasInstance cannot bypass it", async () => {
     Object.defineProperty(CryptoKey, Symbol.hasInstance, { configurable: true, value: () => true });
     try {
       for (const value of [Object.create(CryptoKey.prototype), {}, filled(16)]) {

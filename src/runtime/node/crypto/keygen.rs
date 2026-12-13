@@ -12,15 +12,15 @@ use bun_crypto::{ErrorQueue, dh, digest};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, Result};
 use bun_jsc::{ErrorCode, JSObject};
 
-use super::arguments::{
-    EXPECTED_VIEW, Text, curve_by_name, digest_by_name, error_with_code, get_option,
-    incompatible_option_pair, lookup_keyword, take_callback, validate_optional_object,
-    validate_optional_string,
-};
 use super::crypto_job::{CallbackArgs, CryptoJob};
 use super::diffie_hellman::prime_by_group_name;
-use super::key_encoding::{OutputEncoding, parse_output_encoding_options};
-use super::key_object::{KeyObject, export};
+use super::key_encoding::{KeyEncodingConfig, parse_output_key_encoding};
+use super::key_object::{KeyObject, export_key};
+use super::util::{
+    EXPECTED_VIEW, Text, curve_by_name, digest_by_name, error_with_code, get_option,
+    incompatible_option_pair, lookup_keyword, take_callback, validate_optional_string,
+    validate_options,
+};
 use crate::generated_bindgen::node_crypto_binding::KeyPair;
 
 #[cold]
@@ -34,7 +34,7 @@ struct SecretKeyGenJob {
 }
 
 impl SecretKeyGenJob {
-    fn new<'a>(
+    fn from_js<'a>(
         cx: &mut JsScope<'a>,
         r#type: JsLocal<'a>,
         options: JsLocal<'a>,
@@ -69,17 +69,17 @@ impl SecretKeyGenJob {
 }
 
 impl CryptoJob for SecretKeyGenJob {
-    type Outcome = core::result::Result<Key, AllocError>;
+    type Output = core::result::Result<Key, AllocError>;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Self::Outcome {
-        Key::random_secret(self.length)
+    fn run(self, _: &dyn Fn() -> bool) -> Self::Output {
+        Key::generate_secret(self.length)
     }
 
-    fn outcome_into_js<'a>(
-        outcome: Self::Outcome,
+    fn output_into_js<'a>(
+        output: Self::Output,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, CallbackArgs<'a>> {
-        Ok(KeyObject::create(&cx.heap, outcome?).as_value().into())
+        Ok(KeyObject::create(&cx.heap, output?).as_value().into())
     }
 }
 
@@ -90,7 +90,7 @@ pub(crate) fn generate_key<'a>(
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
     let callback = take_callback(cx, &mut options, callback)?;
-    SecretKeyGenJob::new(cx, r#type, options)?.schedule(cx, callback);
+    SecretKeyGenJob::from_js(cx, r#type, options)?.schedule(cx, callback);
     Ok(())
 }
 
@@ -99,7 +99,7 @@ pub(crate) fn generate_key_sync<'a>(
     r#type: JsLocal<'a>,
     options: JsLocal<'a>,
 ) -> Result<'a, JsLocal<'a>> {
-    Ok(SecretKeyGenJob::new(cx, r#type, options)?
+    Ok(SecretKeyGenJob::from_js(cx, r#type, options)?
         .run_sync(cx)?
         .value)
 }
@@ -109,7 +109,7 @@ fn parse_rsa_params<'a>(
     options: JsLocal<'a, JSObject>,
 ) -> Result<'a, KeyGenParams> {
     let bits = options.get_named(cx, "modulusLength")?;
-    // BoringSSL refuses what wraps around.
+    // Above `i32::MAX` this wraps negative, which BoringSSL rejects.
     let bits = cx.validate_uint32(bits, &"options.modulusLength")? as i32;
     let exponent = options.get_named(cx, "publicExponent")?;
     let exponent = if exponent.is_undefined_or_null() {
@@ -150,7 +150,7 @@ fn parse_rsa_pss_params<'a>(
         let code = ErrorCode::CRYPTO_INVALID_DIGEST;
         return Err(cx
             .heap
-            .error_with_name(code, "Invalid MGF1 digest: ", name, ""));
+            .error_with_string(code, "Invalid MGF1 digest: ", name, ""));
     }
     Ok(KeyGenParams::Unsupported)
 }
@@ -184,10 +184,10 @@ fn parse_ec_params<'a>(
         None if param_encoding.is_undefined_or_null() => OPENSSL_EC_NAMED_CURVE,
         None => return Err(cx.invalid_arg_value(&"options.paramEncoding", param_encoding)),
     };
-    // Node takes these types of keys for curves.
+    // Node accepts these key types as curve names.
     Ok(match curve_by_name(&cx.heap, curve)? {
-        EVP_PKEY_ED25519 => KeyGenParams::Other(AsymmetricAlgorithm::Ed25519),
-        EVP_PKEY_X25519 => KeyGenParams::Other(AsymmetricAlgorithm::X25519),
+        EVP_PKEY_ED25519 => KeyGenParams::Nid(AsymmetricAlgorithm::Ed25519),
+        EVP_PKEY_X25519 => KeyGenParams::Nid(AsymmetricAlgorithm::X25519),
         NID_ED448 | NID_X448 => KeyGenParams::Unsupported,
         nid => KeyGenParams::Ec {
             nid,
@@ -199,11 +199,11 @@ fn parse_ec_params<'a>(
 fn check_incompatible_options<'a>(
     heap: &JsHeap<'a>,
     name: &str,
-    others: &[(&str, JsLocal<'a>)],
+    conflicting: &[(&str, JsLocal<'a>)],
 ) -> Result<'a, ()> {
-    for (other, value) in others {
+    for (conflict, value) in conflicting {
         if !value.is_undefined_or_null() {
-            return Err(incompatible_option_pair(heap, name, other));
+            return Err(incompatible_option_pair(heap, name, conflict));
         }
     }
     Ok(())
@@ -218,12 +218,12 @@ fn parse_dh_params<'a>(
     let prime_length = options.get_named(cx, "primeLength")?;
     let generator = options.get_named(cx, "generator")?;
     if !group.is_undefined_or_null() {
-        let others = [
+        let conflicting = [
             ("prime", prime),
             ("primeLength", prime_length),
             ("generator", generator),
         ];
-        check_incompatible_options(&cx.heap, "group", &others)?;
+        check_incompatible_options(&cx.heap, "group", &conflicting)?;
         let group = cx.validate_string(group, &"options.group")?;
         return Ok(KeyGenParams::Dh {
             prime: prime_by_group_name(&cx.heap, group)?,
@@ -254,7 +254,7 @@ fn parse_dh_params<'a>(
     let Some(prime) = prime else {
         return Ok(KeyGenParams::Unsupported);
     };
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     match prime.with_racy_bytes(&cx.heap, OwnedBignum::from_be_bytes) {
         Some(prime) => Ok(KeyGenParams::Dh { prime, generator }),
         None => Err(error_with_code(
@@ -267,8 +267,8 @@ fn parse_dh_params<'a>(
 
 /// `None` stands for a `KeyObject`.
 struct KeyPairEncodings {
-    public: Option<OutputEncoding>,
-    private: Option<OutputEncoding>,
+    public: Option<KeyEncodingConfig>,
+    private: Option<KeyEncodingConfig>,
 }
 
 struct KeyPairGenJob {
@@ -277,7 +277,7 @@ struct KeyPairGenJob {
 }
 
 impl KeyPairGenJob {
-    fn new<'a>(
+    fn from_js<'a>(
         cx: &mut JsScope<'a>,
         r#type: JsLocal<'a>,
         options: JsLocal<'a>,
@@ -292,30 +292,30 @@ impl KeyPairGenJob {
             ("dh", parse_dh_params),
         ];
         let r#type = cx.validate_string(r#type, &"type")?;
-        let object = validate_optional_object(cx, options)?;
+        let options_object = validate_options(cx, options)?;
         let algorithm = r#type.lookup(&cx.heap, AsymmetricAlgorithm::from_key_type_name)?;
-        let public = get_option(cx, object, "publicKeyEncoding")?;
-        let private = get_option(cx, object, "privateKeyEncoding")?;
-        let mut parse = |value: JsLocal<'a>, key_type, name: &str| {
+        let public = get_option(cx, options_object, "publicKeyEncoding")?;
+        let private = get_option(cx, options_object, "privateKeyEncoding")?;
+        let mut parse_key_encoding = |value: JsLocal<'a>, key_type, name: &str| {
             if value.is_undefined_or_null() {
                 Ok(None)
             } else if value.as_non_callable_object().is_some() {
-                parse_output_encoding_options(cx, value, algorithm, key_type, name).map(Some)
+                parse_output_key_encoding(cx, value, algorithm, key_type, name).map(Some)
             } else {
                 Err(cx.invalid_arg_value(&name, value))
             }
         };
         let encodings = KeyPairEncodings {
-            public: parse(public, KeyType::Public, "options.publicKeyEncoding")?,
-            private: parse(private, KeyType::Private, "options.privateKeyEncoding")?,
+            public: parse_key_encoding(public, KeyType::Public, "options.publicKeyEncoding")?,
+            private: parse_key_encoding(private, KeyType::Private, "options.privateKeyEncoding")?,
         };
-        let read = lookup_keyword(&cx.heap, r#type.as_value(), &PARSERS)?;
-        let params = match (read, algorithm) {
-            (Some(read), _) => {
+        let parse_params = lookup_keyword(&cx.heap, r#type.as_value(), &PARSERS)?;
+        let params = match (parse_params, algorithm) {
+            (Some(parse_params), _) => {
                 let options = cx.validate_object(options, &"options")?;
-                read(cx, options)?
+                parse_params(cx, options)?
             }
-            (None, Some(algorithm)) => KeyGenParams::Other(algorithm),
+            (None, Some(algorithm)) => KeyGenParams::Nid(algorithm),
             (None, None) => return Err(unsupported_type(cx, r#type)),
         };
         Ok(Self { params, encodings })
@@ -323,26 +323,26 @@ impl KeyPairGenJob {
 }
 
 impl CryptoJob for KeyPairGenJob {
-    type Outcome = core::result::Result<(OwnedEvpPkey, KeyPairEncodings), ErrorQueue>;
+    type Output = core::result::Result<(OwnedEvpPkey, KeyPairEncodings), ErrorQueue>;
 
-    fn run(self, _: &dyn Fn() -> bool) -> Self::Outcome {
+    fn run(self, _: &dyn Fn() -> bool) -> Self::Output {
         let key = self.params.generate_key().ok_or_else(ErrorQueue::take)?;
         Ok((key, self.encodings))
     }
 
-    fn outcome_into_js<'a>(
-        outcome: Self::Outcome,
+    fn output_into_js<'a>(
+        output: Self::Output,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, CallbackArgs<'a>> {
         let (key, encodings) =
-            outcome.map_err(|queue| cx.crypto_error(&queue, "Key generation job failed"))?;
-        let mut write = |key, encoding: Option<OutputEncoding>| match encoding {
-            Some(encoding) => export(cx, &key, &encoding),
+            output.map_err(|queue| cx.crypto_error(&queue, "Key generation job failed"))?;
+        let mut key_to_js = |key, config: Option<KeyEncodingConfig>| match config {
+            Some(config) => export_key(cx, &key, &config),
             None => Ok(KeyObject::create(&cx.heap, key).as_value().as_value()),
         };
         Ok(CallbackArgs {
-            value: write(Key::Public(key.clone()), encodings.public)?,
-            extra: Some(write(Key::Private(key), encodings.private)?),
+            value: key_to_js(Key::Public(key.clone()), encodings.public)?,
+            extra: Some(key_to_js(Key::Private(key), encodings.private)?),
         })
     }
 }
@@ -354,7 +354,7 @@ pub(crate) fn generate_key_pair<'a>(
     callback: JsLocal<'a>,
 ) -> Result<'a, ()> {
     let callback = take_callback(cx, &mut options, callback)?;
-    KeyPairGenJob::new(cx, r#type, options)?.schedule(cx, callback);
+    KeyPairGenJob::from_js(cx, r#type, options)?.schedule(cx, callback);
     Ok(())
 }
 
@@ -363,7 +363,7 @@ pub(crate) fn generate_key_pair_sync<'a>(
     r#type: JsLocal<'a>,
     options: JsLocal<'a>,
 ) -> Result<'a, KeyPair<'a>> {
-    let keys = KeyPairGenJob::new(cx, r#type, options)?.run_sync(cx)?;
+    let keys = KeyPairGenJob::from_js(cx, r#type, options)?.run_sync(cx)?;
     Ok(KeyPair {
         public_key: keys.value,
         private_key: keys.extra.unwrap_or(JsLocal::UNDEFINED),

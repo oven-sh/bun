@@ -60,18 +60,18 @@ pub fn reason_error_string(packed_error: u32) -> Vec<u8> {
 }
 
 fn clear_errors() {
-    // Clearing visits every slot.
+    // `ERR_clear_error` visits every slot.
     if ERR_peek_error() != 0 {
         ERR_clear_error();
     }
 }
 
-/// Empties the queue when it is made, and when it is dropped.
+/// Clears the queue on creation and on drop.
 #[must_use]
 pub struct ClearErrorOnReturn(PhantomData<*const ()>);
 
 impl ClearErrorOnReturn {
-    pub fn enter() -> Self {
+    pub fn new() -> Self {
         clear_errors();
         Self(PhantomData)
     }
@@ -83,12 +83,12 @@ impl Drop for ClearErrorOnReturn {
     }
 }
 
-/// Removes the errors that were added while it was alive, or all of them if another one has taken the mark away.
+/// Pops the errors added since, or all of them if a nested guard consumed the mark.
 #[must_use]
 pub struct MarkPopErrorOnReturn(PhantomData<*const ()>);
 
 impl MarkPopErrorOnReturn {
-    pub fn enter() -> Self {
+    pub fn new() -> Self {
         ERR_set_mark();
         Self(PhantomData)
     }

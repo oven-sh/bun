@@ -986,9 +986,9 @@ pub mod serializable {
             heap: &JsHeap<'_>,
             from: &mut RacyBytes<'_>,
         ) -> Result<Option<JSValue>, AllocError>;
-        fn __bun_key_from_key_object(value: JSValue) -> Option<Key>;
+        fn __bun_key_from_js(value: JSValue) -> Option<Key>;
         fn __bun_create_key_object(heap: &JsHeap<'_>, key: Key) -> JSValue;
-        fn __bun_x509_from_x509_certificate(value: JSValue) -> Option<OwnedX509>;
+        fn __bun_x509_from_js(value: JSValue) -> Option<OwnedX509>;
         fn __bun_create_x509_certificate(heap: &JsHeap<'_>, x509: OwnedX509) -> JSValue;
     }
 
@@ -1016,16 +1016,16 @@ pub mod serializable {
         Ok(__bun_read_blob(heap.default_realm(), from)?.map(|it| JsLocal::new(heap, it)))
     }
 
-    pub(crate) fn key_from_key_object(key_object: JSValue) -> Option<Key> {
-        __bun_key_from_key_object(key_object)
+    pub(crate) fn key_from_js(key_object: JSValue) -> Option<Key> {
+        __bun_key_from_js(key_object)
     }
 
     pub(crate) fn create_key_object<'a>(heap: &JsHeap<'a>, key: Key) -> JsLocal<'a> {
         JsLocal::new(heap, __bun_create_key_object(heap, key))
     }
 
-    pub(crate) fn x509_from_x509_certificate(x509_certificate: JSValue) -> Option<OwnedX509> {
-        __bun_x509_from_x509_certificate(x509_certificate)
+    pub(crate) fn x509_from_js(x509_certificate: JSValue) -> Option<OwnedX509> {
+        __bun_x509_from_js(x509_certificate)
     }
 
     pub(crate) fn create_x509_certificate<'a>(heap: &JsHeap<'a>, x509: OwnedX509) -> JsLocal<'a> {

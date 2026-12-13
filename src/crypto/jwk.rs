@@ -11,12 +11,12 @@ use bun_boringssl_sys::{
 use bun_core::vec::BorrowedCursor;
 use bun_core::{EncodedSlice, SensitiveBytes};
 
-use crate::JwkExportError;
+use crate::ExportJwkError;
 use crate::ec::{self, NamedCurve};
 use crate::key::{AsymmetricAlgorithm, Key, KeyType};
 use crate::web::KeyUsages;
 
-/// In the order of the alphabet, which the Web Crypto API sorts by.
+/// Alphabetical, which the Web Crypto API sorts by.
 #[derive(Clone, Copy, strum::IntoStaticStr)]
 #[strum(serialize_all = "snake_case")]
 pub enum Member {
@@ -50,18 +50,17 @@ pub enum Value<'k> {
     Text(&'static str),
     /// To be encoded as base64url.
     Bytes(SensitiveBytes),
-    /// As `Bytes`.
-    Secret(&'k [u8]),
-    /// Only a key that is extractable gets exported.
+    BorrowedBytes(&'k [u8]),
+    /// `ext`: only extractable keys are exported.
     True,
     KeyOps(KeyUsages),
 }
 
 impl Value<'_> {
-    pub fn bytes(&self) -> Option<&[u8]> {
+    pub fn as_bytes(&self) -> Option<&[u8]> {
         match self {
             Self::Bytes(bytes) => Some(bytes),
-            Self::Secret(bytes) => Some(bytes),
+            Self::BorrowedBytes(bytes) => Some(bytes),
             Self::Text(_) | Self::True | Self::KeyOps(_) => None,
         }
     }
@@ -83,7 +82,7 @@ fn export_rsa(rsa: &RSA, key_type: KeyType) -> Option<Members<'static>> {
     members.push((Member::E, bignum_value(rsa.e(), 0)?));
     if key_type == KeyType::Private {
         let components = rsa.private_components()?;
-        for (name, part) in [
+        for (member, component) in [
             (Member::D, components.d),
             (Member::P, components.p),
             (Member::Q, components.q),
@@ -91,7 +90,7 @@ fn export_rsa(rsa: &RSA, key_type: KeyType) -> Option<Members<'static>> {
             (Member::Dq, components.dq),
             (Member::Qi, components.qi),
         ] {
-            members.push((name, bignum_value(part, 0)?));
+            members.push((member, bignum_value(component, 0)?));
         }
     }
     Some(members)
@@ -111,7 +110,7 @@ fn export_ec(ec: &EC_KEY, curve: NamedCurve, key_type: KeyType) -> Option<Member
     Some(members)
 }
 
-fn export_raw(
+fn export_okp_or_akp(
     key: &EVP_PKEY,
     algorithm: AsymmetricAlgorithm,
     key_type: KeyType,
@@ -136,37 +135,37 @@ fn export_raw(
     Some(members)
 }
 
-/// In the order that Node.js has them in.
-pub fn export(key: &Key) -> Result<Members<'_>, JwkExportError> {
+/// In Node's order.
+pub fn export(key: &Key) -> Result<Members<'_>, ExportJwkError> {
     let key_type = key.key_type();
     let key = match key {
         Key::Public(key) | Key::Private(key) => key,
         Key::Secret(secret) => {
             let mut members = Members::with_capacity(2 + WEB_CRYPTO_MEMBER_COUNT);
             members.push((Member::Kty, Value::Text("oct")));
-            members.push((Member::K, Value::Secret(secret)));
+            members.push((Member::K, Value::BorrowedBytes(secret)));
             return Ok(members);
         }
     };
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let members = if let Some(rsa) = key.rsa() {
         export_rsa(rsa, key_type)
     } else if let Some(ec) = key.ec_key() {
         let curve = NamedCurve::from_group(ec.group()).ok_or_else(|| {
-            JwkExportError::UnsupportedCurve(ec::short_name(ec.group()).unwrap_or_default())
+            ExportJwkError::UnsupportedCurve(ec::short_name(ec.group()).unwrap_or_default())
         })?;
         export_ec(ec, curve, key_type)
     } else {
         let algorithm = AsymmetricAlgorithm::from_pkey(key)
             .filter(|it| it.is_okp() || it.is_pqc())
-            .ok_or(JwkExportError::UnsupportedKeyType)?;
-        export_raw(key, algorithm, key_type)
+            .ok_or(ExportJwkError::UnsupportedKeyType)?;
+        export_okp_or_akp(key, algorithm, key_type)
     };
-    members.ok_or(JwkExportError::Failed)
+    members.ok_or(ExportJwkError::Failed)
 }
 
 pub fn import_rsa(n: &[u8], e: &[u8], private: Option<RsaPrivateComponents<&[u8]>>) -> Option<Key> {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
     let (n, e) = (bignum(n)?, bignum(e)?);
     let Some(components) = private else {
@@ -184,9 +183,9 @@ pub fn import_rsa(n: &[u8], e: &[u8], private: Option<RsaPrivateComponents<&[u8]
 }
 
 pub fn import_ec(nid: c_int, x: &[u8], y: &[u8], d: Option<&[u8]>) -> Option<Key> {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let bignum = |bytes: &[u8]| OwnedBignum::from_be_bytes(bytes.into());
-    let mut key = OwnedEcKey::new_by_curve_name(nid)?;
+    let mut key = OwnedEcKey::from_curve_nid(nid)?;
     let point = key
         .group()
         .point_from_coordinates(&*bignum(x)?, &*bignum(y)?)?;
@@ -200,13 +199,12 @@ pub fn import_ec(nid: c_int, x: &[u8], y: &[u8], d: Option<&[u8]>) -> Option<Key
     })
 }
 
-/// An octet key pair, or an algorithm key pair.
-pub fn import_raw(
+pub fn import_okp_or_akp(
     algorithm: AsymmetricAlgorithm,
     public: &[u8],
     private: Option<&[u8]>,
 ) -> Option<Key> {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let Some(private) = private else {
         return algorithm.import_raw_public(public).map(Key::Public);
     };
@@ -214,14 +212,14 @@ pub fn import_raw(
     constant_time_eq(&key.raw_public_key()?, public).then_some(Key::Private(key))
 }
 
-pub fn decode(text: EncodedSlice<'_>) -> Result<SensitiveBytes, AllocError> {
+pub fn decode_base64url(text: EncodedSlice<'_>) -> Result<SensitiveBytes, AllocError> {
     crate::decode_base64(text, Alphabet::UrlSafe)
 }
 
-pub fn encoded_len(bytes: &[u8]) -> usize {
+pub fn base64url_len(bytes: &[u8]) -> usize {
     bun_base64::url_safe_encode_len(bytes)
 }
 
-pub fn encode(bytes: &[u8], to: BorrowedCursor<'_, u8>) {
+pub fn encode_base64url(bytes: &[u8], to: BorrowedCursor<'_, u8>) {
     bun_simdutf_sys::simdutf::base64::encode(bytes, to, Alphabet::UrlSafe);
 }

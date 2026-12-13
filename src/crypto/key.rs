@@ -1,4 +1,4 @@
-//! Keys, and the forms that they are stored in.
+//! Keys and their encodings.
 
 use core::ffi::c_int;
 
@@ -9,14 +9,14 @@ use bun_boringssl_sys::{
     EVP_PKEY_ED25519, EVP_PKEY_ML_DSA_44, EVP_PKEY_ML_DSA_65, EVP_PKEY_ML_DSA_87,
     EVP_PKEY_ML_KEM_768, EVP_PKEY_ML_KEM_1024, EVP_PKEY_RSA, EVP_PKEY_X25519,
     EVP_R_UNSUPPORTED_ALGORITHM, KeyEncryption, KeyGenerator, MarkPopErrorOnReturn, OwnedBignum,
-    OwnedDh, OwnedEvpPkey, OwnedX509, PEM_R_BAD_PASSWORD_READ, PEM_R_NO_START_LINE, PointForm,
-    RSA_F4, constant_time_eq, parse_pem, put_error, rand_bytes_buf,
+    OwnedDh, OwnedEvpPkey, OwnedX509, PEM_R_BAD_PASSWORD_READ, PEM_R_NO_START_LINE,
+    PointConversionForm, RSA_F4, constant_time_eq, parse_pem, put_error, rand_bytes_buf,
 };
 use bun_core::{RacyBytes, SensitiveBytes};
 use bun_ptr::{RefPtr, ThreadSafeRefCount};
 use strum::VariantArray as _;
 
-use crate::{ErrorQueue, ParseKeyError, RawExportError, der};
+use crate::{ErrorQueue, ExportRawError, ParseKeyError, der};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum KeyType {
@@ -65,14 +65,14 @@ pub enum Key {
 }
 
 impl Key {
-    pub fn secret(bytes: SensitiveBytes) -> Self {
+    pub fn new_secret(bytes: SensitiveBytes) -> Self {
         Self::Secret(SecretKey::new(bytes))
     }
 
-    pub fn random_secret(len: usize) -> Result<Self, AllocError> {
+    pub fn generate_secret(len: usize) -> Result<Self, AllocError> {
         let mut bytes = SensitiveBytes::try_with_capacity(len)?;
         bytes.append_with(len, rand_bytes_buf);
-        Ok(Self::secret(bytes))
+        Ok(Self::new_secret(bytes))
     }
 
     pub fn key_type(&self) -> KeyType {
@@ -118,7 +118,6 @@ impl PartialEq for Key {
 /// Of `d` for Ed25519 and X25519 (RFC 8037, 2).
 pub(crate) const OKP_PRIVATE_KEY_LENGTH: usize = 32;
 
-/// What BoringSSL makes keys for.
 #[derive(Clone, Copy, PartialEq, Eq, strum::IntoStaticStr, strum::VariantArray)]
 pub enum AsymmetricAlgorithm {
     #[strum(serialize = "rsa")]
@@ -242,18 +241,18 @@ pub enum InputFormat {
 
 /// An encrypted one starts with an algorithm, the other with a version.
 fn is_encrypted_pkcs8(data: RacyBytes<'_>) -> bool {
-    matches!(der::first_sequence_prefix(data), Some([tag]) if tag != der::INTEGER)
+    matches!(der::peek_sequence_contents(data), Some([tag]) if tag != der::INTEGER)
 }
 
 /// A private key starts with a version, a public key with a modulus.
 fn is_pkcs1_private_key(data: RacyBytes<'_>) -> bool {
     matches!(
-        der::first_sequence_prefix(data),
+        der::peek_sequence_contents(data),
         Some([der::INTEGER, 1, 0 | 1])
     )
 }
 
-/// All that a parser can make use of.
+/// Empty if the first SEQUENCE is missing, truncated or too long.
 fn copy_sequence(data: RacyBytes<'_>) -> Result<SensitiveBytes, AllocError> {
     /// What BoringSSL's `d2i_*_bio` pass to `BIO_read_asn1` (crypto/x509/x_all.cc).
     const MAX_LENGTH: usize = 100 * 1024;
@@ -266,7 +265,7 @@ pub fn parse_private(
     format: InputFormat,
     passphrase: Option<&[u8]>,
 ) -> Result<OwnedEvpPkey, ParseKeyError> {
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     let key = match format {
         InputFormat::Pem => {
             OwnedEvpPkey::from_private_key_pem(crate::without_utf8_bom(data), passphrase)
@@ -276,7 +275,7 @@ pub fn parse_private(
             OwnedEvpPkey::from_encrypted_pkcs8_der(data, passphrase)
         }
         InputFormat::Der(EncodingType::Pkcs8) => OwnedEvpPkey::from_pkcs8_der(data),
-        // `d2i_PrivateKey_bio` counts the elements, and takes a key without its optional `publicKey` for an RSA key.
+        // `d2i_PrivateKey_bio` counts the elements, and mistakes a key without its optional `publicKey` for RSA.
         InputFormat::Der(EncodingType::Sec1) => {
             OwnedEvpPkey::from_ec_private_key_der(&copy_sequence(data)?).or_else(|| {
                 ERR_clear_error();
@@ -292,9 +291,9 @@ pub fn parse_private(
         {
             Err(ParseKeyError::NeedsPassphrase)
         }
-        _ => Err(
-            (ErrorQueue::take_with_full_stack().with_fallback("Failed to read private key")).into(),
-        ),
+        _ => Err((ErrorQueue::take_with_full_stack()
+            .with_default_message("Failed to read private key"))
+        .into()),
     }
 }
 
@@ -324,7 +323,7 @@ pub fn parse_public_or_private(
     format: InputFormat,
     passphrase: Option<&[u8]>,
 ) -> Result<OwnedEvpPkey, ParseKeyError> {
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     let key = match format {
         InputFormat::Pem => {
             if let Some(key) = parse_public_pem(data) {
@@ -332,12 +331,14 @@ pub fn parse_public_or_private(
             }
             let public_key_error = ErrorQueue::take_with_full_stack();
             return match parse_private(data, format, passphrase) {
-                // It is no private key, so what is wrong with the public key says more.
-                Err(ParseKeyError::Library(error))
+                // Not a private key either, so report the public key's error.
+                Err(ParseKeyError::Openssl(error))
                     if error.queue.matches(ERR_LIB_PEM, PEM_R_NO_START_LINE)
                         && !public_key_error.is_empty() =>
                 {
-                    Err(public_key_error.with_fallback(error.fallback).into())
+                    Err(public_key_error
+                        .with_default_message(error.default_message)
+                        .into())
                 }
                 result => result,
             };
@@ -351,14 +352,14 @@ pub fn parse_public_or_private(
         InputFormat::Der(_) => return parse_private(data, format, passphrase),
     };
     key.ok_or_else(|| {
-        (ErrorQueue::take_stack_only().with_fallback("Failed to read asymmetric key")).into()
+        (ErrorQueue::take_stack_only().with_default_message("Failed to read asymmetric key")).into()
     })
 }
 
 /// Only the oldest error is reported.
 fn try_write(write: impl FnOnce() -> Option<BioBytes>) -> Result<BioBytes, ErrorQueue> {
-    let _clear = ClearErrorOnReturn::enter();
-    write().ok_or_else(|| ErrorQueue::take_without_stack(ERR_get_error()))
+    let _clear = ClearErrorOnReturn::new();
+    write().ok_or_else(|| ErrorQueue::from_packed_error(ERR_get_error()))
 }
 
 pub fn write_public(
@@ -388,38 +389,41 @@ pub fn write_private(
     })
 }
 
-pub fn export_raw_public(key: &EVP_PKEY, form: PointForm) -> Result<Vec<u8>, RawExportError> {
-    let _pop = MarkPopErrorOnReturn::enter();
+pub fn export_raw_public(
+    key: &EVP_PKEY,
+    form: PointConversionForm,
+) -> Result<Vec<u8>, ExportRawError> {
+    let _pop = MarkPopErrorOnReturn::new();
     let raw = match AsymmetricAlgorithm::from_pkey(key) {
         Some(AsymmetricAlgorithm::Ec) => {
             (key.ec_key()).and_then(|ec| ec.group().encode_point(ec.public_key()?, form))
         }
         Some(it) if it.is_okp() || it.is_pqc() => key.raw_public_key(),
-        _ => return Err(RawExportError::Incompatible),
+        _ => return Err(ExportRawError::Incompatible),
     };
-    raw.ok_or(RawExportError::Failed("Failed to get raw public key"))
+    raw.ok_or(ExportRawError::Failed("Failed to get raw public key"))
 }
 
-pub fn export_raw_private(key: &EVP_PKEY) -> Result<SensitiveBytes, RawExportError> {
-    let _pop = MarkPopErrorOnReturn::enter();
+pub fn export_raw_private(key: &EVP_PKEY) -> Result<SensitiveBytes, ExportRawError> {
+    let _pop = MarkPopErrorOnReturn::new();
     match AsymmetricAlgorithm::from_pkey(key) {
         Some(AsymmetricAlgorithm::Ec) => (key.ec_key())
             .and_then(|ec| (ec.private_key()?).to_be_bytes_padded(ec.group().order().num_bytes()))
-            .ok_or(RawExportError::Failed("Failed to export EC private key")),
+            .ok_or(ExportRawError::Failed("Failed to export EC private key")),
         Some(it) if it.is_okp() => {
-            (key.raw_private_key()).ok_or(RawExportError::Failed("Failed to get raw private key"))
+            (key.raw_private_key()).ok_or(ExportRawError::Failed("Failed to get raw private key"))
         }
-        _ => Err(RawExportError::Incompatible),
+        _ => Err(ExportRawError::Incompatible),
     }
 }
 
-pub fn export_raw_seed(key: &EVP_PKEY) -> Result<SensitiveBytes, RawExportError> {
-    let _pop = MarkPopErrorOnReturn::enter();
+pub fn export_raw_seed(key: &EVP_PKEY) -> Result<SensitiveBytes, ExportRawError> {
+    let _pop = MarkPopErrorOnReturn::new();
     match AsymmetricAlgorithm::from_pkey(key) {
         Some(it) if it.is_pqc() => {
-            (key.private_seed()).ok_or(RawExportError::Failed("Failed to get raw seed"))
+            (key.private_seed()).ok_or(ExportRawError::Failed("Failed to get raw seed"))
         }
-        _ => Err(RawExportError::Incompatible),
+        _ => Err(ExportRawError::Incompatible),
     }
 }
 
@@ -436,7 +440,7 @@ pub enum KeyGenParams {
         prime: OwnedBignum,
         generator: u64,
     },
-    Other(AsymmetricAlgorithm),
+    Nid(AsymmetricAlgorithm),
     /// What OpenSSL can generate, and BoringSSL cannot.
     Unsupported,
 }
@@ -445,29 +449,29 @@ impl KeyGenParams {
     pub fn generate_key(self) -> Option<OwnedEvpPkey> {
         match self {
             Self::Rsa { bits, exponent } => {
-                let mut generator = KeyGenerator::new(EVP_PKEY_RSA)?;
-                if !generator.set_rsa_keygen_bits(bits) {
+                let mut keygen = KeyGenerator::new(EVP_PKEY_RSA)?;
+                if !keygen.set_rsa_keygen_bits(bits) {
                     return None;
                 }
                 // `RSA_F4` is BoringSSL's default.
                 if exponent != RSA_F4
-                    && !generator.set_rsa_keygen_pubexp(OwnedBignum::from_word(exponent.into())?)
+                    && !keygen.set_rsa_keygen_pubexp(OwnedBignum::from_word(exponent.into())?)
                 {
                     return None;
                 }
-                generator.generate()
+                keygen.generate()
             }
             Self::Ec {
                 nid,
                 param_encoding,
             } => {
-                let mut generator = KeyGenerator::new(EVP_PKEY_EC)?;
-                (generator.set_ec_parameters(nid, param_encoding)).then(|| generator.generate())?
+                let mut keygen = KeyGenerator::new(EVP_PKEY_EC)?;
+                (keygen.set_ec_parameters(nid, param_encoding)).then(|| keygen.generate())?
             }
             Self::Dh { prime, generator } => {
                 OwnedEvpPkey::generate_dh(OwnedDh::new(prime, OwnedBignum::from_word(generator)?)?)
             }
-            Self::Other(algorithm) => KeyGenerator::new(algorithm.id())?.generate(),
+            Self::Nid(algorithm) => KeyGenerator::new(algorithm.id())?.generate(),
             Self::Unsupported => {
                 put_error(ERR_LIB_EVP, EVP_R_UNSUPPORTED_ALGORITHM);
                 None

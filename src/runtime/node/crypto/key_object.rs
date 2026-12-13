@@ -5,23 +5,23 @@
 use core::fmt::Display;
 
 use bun_alloc::AllocError;
-use bun_boringssl_sys::{Asn1Format, KeyEncryption, PointForm};
+use bun_boringssl_sys::{Asn1Format, KeyEncryption, PointConversionForm};
 use bun_crypto::key::{self, AsymmetricAlgorithm, Key, KeyType};
-use bun_crypto::{JwkExportError, RawExportError, ec, jwk};
+use bun_crypto::{ExportJwkError, ExportRawError, ec, jwk};
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsScope, JsWrapper, Result};
 use bun_jsc::webcore::{CryptoDeprecation, CryptoKey, GlobalScope};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject, WrapperGuard};
 
-use super::arguments::{
-    EXPECTED_BUFFER, bignum_to_big_int, get_option, lookup_keyword, operation_failed,
-    validate_optional_object, validate_optional_one_of,
-};
 use super::byte_source::ByteSource;
 use super::key_encoding::{
-    FormatAndType, FormatType, OutputEncoding, POINT_FORMS, incompatible_with_key_type,
-    parse_output_encoding_options,
+    FormatType, KeyEncoding, KeyEncodingConfig, POINT_FORMS, incompatible_key_encoding,
+    parse_output_key_encoding,
 };
 use super::key_input::{self, KeyInputContext};
+use super::util::{
+    EXPECTED_BUFFER, bignum_to_big_int, get_option, lookup_keyword, operation_failed,
+    validate_optional_one_of, validate_options,
+};
 use crate::generated_bindgen::key_object::{
     AsymmetricKeyType, DsaKeyDetails, EcKeyDetails, KeyObjectType, RsaKeyDetails,
     js_PrivateKeyObject, js_PublicKeyObject, js_SecretKeyObject,
@@ -29,7 +29,7 @@ use crate::generated_bindgen::key_object::{
 
 pub(crate) struct KeyObject {
     key: Key,
-    /// Kept, so that the collector does not have to load the key for it.
+    /// Cached, so that the GC does not have to load the key.
     estimated_size: usize,
 }
 
@@ -237,7 +237,7 @@ impl KeyObject {
         let Key::Secret(secret) = this.key() else {
             return Err(invalid_this(&cx.heap, "SecretKeyObject"));
         };
-        let options = validate_optional_object(cx, options)?;
+        let options = validate_options(cx, options)?;
         let format = get_option(cx, options, "format")?;
         match lookup_keyword(&cx.heap, format, &FORMATS)? {
             Some(SecretFormat::Jwk) => export_jwk(&cx.heap, this.key()),
@@ -258,25 +258,27 @@ impl KeyObject {
     ) -> Result<'a, JsLocal<'a>> {
         let algorithm = self.key.asymmetric_algorithm();
         let format = get_option(cx, options.downcast(), "format")?;
-        let format = match (
+        let encoding = match (
             FormatType::from_js(&cx.heap, format)?,
             options.downcast::<JSObject>(),
         ) {
-            (Some(FormatType::Jwk), _) => FormatAndType::Jwk,
+            (Some(FormatType::Jwk), _) => KeyEncoding::Jwk,
             (Some(FormatType::RawPublic), Some(options))
                 if algorithm == Some(AsymmetricAlgorithm::Ec) =>
             {
                 let form = options.get(cx, BuiltinName::type_)?;
                 let form = validate_optional_one_of(cx, form, &"options.type", &POINT_FORMS)?;
-                FormatAndType::RawPublic(form.unwrap_or(PointForm::Uncompressed))
+                KeyEncoding::RawPublic(form.unwrap_or(PointConversionForm::Uncompressed))
             }
-            (Some(FormatType::RawPublic), _) => FormatAndType::RawPublic(PointForm::Uncompressed),
+            (Some(FormatType::RawPublic), _) => {
+                KeyEncoding::RawPublic(PointConversionForm::Uncompressed)
+            }
             _ => {
-                parse_output_encoding_options(cx, options, algorithm, KeyType::Public, "options")?
-                    .format
+                parse_output_key_encoding(cx, options, algorithm, KeyType::Public, "options")?
+                    .encoding
             }
         };
-        export(cx, &self.key, &format.into())
+        export_key(cx, &self.key, &encoding.into())
     }
 
     pub(crate) fn export_private<'a>(
@@ -291,79 +293,79 @@ impl KeyObject {
             && !matches!(format_type, Some(FormatType::Pem | FormatType::Der))
         {
             let format = format.call_string_constructor(cx)?;
-            return Err(cx.heap.error_with_name(
+            return Err(cx.heap.error_with_string(
                 ErrorCode::CRYPTO_INCOMPATIBLE_KEY_OPTIONS,
                 "The selected key encoding ",
                 format,
                 " does not support encryption.",
             ));
         }
-        let output = match format_type {
-            Some(FormatType::Jwk) => FormatAndType::Jwk.into(),
-            Some(FormatType::RawPrivate) => FormatAndType::RawPrivate.into(),
-            Some(FormatType::RawSeed) => FormatAndType::RawSeed.into(),
+        let config = match format_type {
+            Some(FormatType::Jwk) => KeyEncoding::Jwk.into(),
+            Some(FormatType::RawPrivate) => KeyEncoding::RawPrivate.into(),
+            Some(FormatType::RawSeed) => KeyEncoding::RawSeed.into(),
             _ => {
                 let algorithm = self.key.asymmetric_algorithm();
-                parse_output_encoding_options(cx, options, algorithm, KeyType::Private, "options")?
+                parse_output_key_encoding(cx, options, algorithm, KeyType::Private, "options")?
             }
         };
-        export(cx, &self.key, &output)
+        export_key(cx, &self.key, &config)
     }
 }
 
 fn export_jwk<'a>(heap: &JsHeap<'a>, key: &Key) -> Result<'a, JsLocal<'a>> {
     let members = jwk::export(key).map_err(|error| {
         let code = match error {
-            JwkExportError::UnsupportedKeyType => ErrorCode::CRYPTO_JWK_UNSUPPORTED_KEY_TYPE,
-            JwkExportError::UnsupportedCurve(_) => ErrorCode::CRYPTO_JWK_UNSUPPORTED_CURVE,
-            JwkExportError::Failed => ErrorCode::CRYPTO_OPERATION_FAILED,
+            ExportJwkError::UnsupportedKeyType => ErrorCode::CRYPTO_JWK_UNSUPPORTED_KEY_TYPE,
+            ExportJwkError::UnsupportedCurve(_) => ErrorCode::CRYPTO_JWK_UNSUPPORTED_CURVE,
+            ExportJwkError::Failed => ErrorCode::CRYPTO_OPERATION_FAILED,
         };
         heap.error_with_code(code, format_args!("{error}"))
     })?;
     heap.create_jwk(&members)
 }
 
-pub(super) fn export<'a>(
+pub(super) fn export_key<'a>(
     cx: &mut JsScope<'a>,
     key: &Key,
-    output: &OutputEncoding,
+    config: &KeyEncodingConfig,
 ) -> Result<'a, JsLocal<'a>> {
     let heap = &cx.heap;
-    let raw = |raw: core::result::Result<&[u8], &RawExportError>| match raw {
-        Ok(raw) => Ok(heap.create_sensitive_buffer(raw)?.as_value()),
-        Err(RawExportError::Incompatible) => Err(incompatible_with_key_type(heap)),
-        Err(RawExportError::Failed(message)) => Err(operation_failed(heap, message)),
+    let raw_to_js = |result: core::result::Result<&[u8], &ExportRawError>| match result {
+        Ok(bytes) => Ok(heap.create_sensitive_buffer(bytes)?.as_value()),
+        Err(ExportRawError::Incompatible) => Err(incompatible_key_encoding(heap)),
+        Err(ExportRawError::Failed(message)) => Err(operation_failed(heap, message)),
     };
-    let (format, written) = match (key, output.format) {
-        (_, FormatAndType::Jwk) => return export_jwk(heap, key),
-        (Key::Public(key), FormatAndType::RawPublic(form)) => {
-            return raw(key::export_raw_public(key, form).as_deref());
+    let (format, encoded) = match (key, config.encoding) {
+        (_, KeyEncoding::Jwk) => return export_jwk(heap, key),
+        (Key::Public(key), KeyEncoding::RawPublic(form)) => {
+            return raw_to_js(key::export_raw_public(key, form).as_deref());
         }
-        (Key::Private(key), FormatAndType::RawPrivate) => {
-            return raw(key::export_raw_private(key).as_deref());
+        (Key::Private(key), KeyEncoding::RawPrivate) => {
+            return raw_to_js(key::export_raw_private(key).as_deref());
         }
-        (Key::Private(key), FormatAndType::RawSeed) => {
-            return raw(key::export_raw_seed(key).as_deref());
+        (Key::Private(key), KeyEncoding::RawSeed) => {
+            return raw_to_js(key::export_raw_seed(key).as_deref());
         }
-        (Key::Public(key), FormatAndType::Asn1(format, encoding)) => {
-            let written = key::write_public(key, format, encoding);
+        (Key::Public(key), KeyEncoding::Asn1(format, encoding_type)) => {
+            let encoded = key::write_public(key, format, encoding_type);
             let failed = |queue| cx.crypto_error(&queue, "Failed to encode public key");
-            (format, written.map_err(failed)?)
+            (format, encoded.map_err(failed)?)
         }
-        (Key::Private(key), FormatAndType::Asn1(format, encoding)) => {
-            let encryption = output.encryption.as_ref().map(|it| KeyEncryption {
+        (Key::Private(key), KeyEncoding::Asn1(format, encoding_type)) => {
+            let encryption = config.encryption.as_ref().map(|it| KeyEncryption {
                 cipher: it.cipher,
                 passphrase: &it.passphrase,
             });
-            let written = key::write_private(key, format, encoding, encryption);
+            let encoded = key::write_private(key, format, encoding_type, encryption);
             let failed = |queue| cx.crypto_error(&queue, "Failed to encode private key");
-            (format, written.map_err(failed)?)
+            (format, encoded.map_err(failed)?)
         }
-        _ => return Err(incompatible_with_key_type(heap)),
+        _ => return Err(incompatible_key_encoding(heap)),
     };
     match format {
-        Asn1Format::Pem => Ok(cx.heap.try_create_latin1_string(&written)?.as_value()),
-        Asn1Format::Der => Ok(cx.heap.create_sensitive_buffer(&written)?.as_value()),
+        Asn1Format::Pem => Ok(cx.heap.try_create_latin1_string(&encoded)?.as_value()),
+        Asn1Format::Der => Ok(cx.heap.create_sensitive_buffer(&encoded)?.as_value()),
     }
 }
 
@@ -375,7 +377,7 @@ pub(crate) fn create_secret_key<'a>(
     let Some(bytes) = ByteSource::from_js(&cx.heap, key, encoding)? else {
         return Err(cx.invalid_arg_type(&"key", EXPECTED_BUFFER, key));
     };
-    let key = Key::secret(bytes.copy_checked(&cx.heap, "key")?);
+    let key = Key::new_secret(bytes.copy_checked(&cx.heap, "key is too big")?);
     Ok(KeyObject::create(&cx.heap, key))
 }
 
@@ -383,7 +385,7 @@ pub(crate) fn create_public_key<'a>(
     cx: &mut JsScope<'a>,
     key: JsLocal<'a>,
 ) -> Result<'a, Object<'a>> {
-    let key = key_input::load(cx, key, KeyInputContext::CreatePublic, "key")?;
+    let key = key_input::load_asymmetric_key(cx, key, KeyInputContext::CreatePublic, "key")?;
     Ok(KeyObject::create(&cx.heap, Key::Public(key)))
 }
 
@@ -391,6 +393,6 @@ pub(crate) fn create_private_key<'a>(
     cx: &mut JsScope<'a>,
     key: JsLocal<'a>,
 ) -> Result<'a, Object<'a>> {
-    let key = key_input::load(cx, key, KeyInputContext::CreatePrivate, "key")?;
+    let key = key_input::load_asymmetric_key(cx, key, KeyInputContext::CreatePrivate, "key")?;
     Ok(KeyObject::create(&cx.heap, Key::Private(key)))
 }

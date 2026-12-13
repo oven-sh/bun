@@ -16,7 +16,7 @@ bun_opaque::opaque_handle! {
 }
 
 bun_opaque::owned_handle! {
-    /// It has a prime and a generator once it leaves this crate.
+    /// Always has `p` and `g` outside this crate.
     pub OwnedDh(DH) => DH_free;
 }
 
@@ -121,7 +121,7 @@ impl DH {
     pub fn compute_key(&self, peer: &BIGNUM) -> Option<SensitiveBytes> {
         // SAFETY: it writes as many bytes as the prime has.
         unsafe {
-            output::collect(self.p().num_bytes(), |out, _| {
+            output::with_capacity(self.p().num_bytes(), |out, _| {
                 DH_compute_key_padded(out, peer, self).try_into().ok()
             })
         }

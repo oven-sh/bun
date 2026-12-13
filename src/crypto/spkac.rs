@@ -9,8 +9,8 @@ fn with_spkac<T>(
     mut base64: RacyBytes<'_>,
     read: impl FnOnce(&NETSCAPE_SPKI) -> Option<T>,
 ) -> Option<T> {
-    let _clear = ClearErrorOnReturn::enter();
-    // OpenSSL's decoder drops them, and BoringSSL's refuses them.
+    let _clear = ClearErrorOnReturn::new();
+    // OpenSSL ignores trailing whitespace, BoringSSL rejects it.
     while let Some(b' ' | b'\n' | b'\r' | b'\t') = base64.last() {
         base64 = base64.split_at(base64.len() - 1)?.0;
     }
@@ -21,10 +21,10 @@ pub fn verify(base64: RacyBytes<'_>) -> bool {
     with_spkac(base64, |spkac| Some(spkac.verify(&*spkac.public_key()?))) == Some(true)
 }
 
-pub fn public_key_pem(base64: RacyBytes<'_>) -> Option<BioBytes> {
+pub fn export_public_key(base64: RacyBytes<'_>) -> Option<BioBytes> {
     with_spkac(base64, |spkac| spkac.public_key()?.to_spki(Asn1Format::Pem))
 }
 
-pub fn challenge(base64: RacyBytes<'_>) -> Option<OpensslBytes> {
+pub fn export_challenge(base64: RacyBytes<'_>) -> Option<OpensslBytes> {
     with_spkac(base64, NETSCAPE_SPKI::challenge)
 }

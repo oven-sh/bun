@@ -31,20 +31,20 @@ pub(super) mod ffi {
     pub(crate) use super::boringssl::TLS1_3_VERSION;
 
     // evp.h key types (NID values)
-    pub(crate) use super::boringssl::{
-        EVP_PKEY_DSA, EVP_PKEY_EC, EVP_PKEY_ED25519, EVP_PKEY_ML_KEM_1024, EVP_PKEY_RSA,
-        EVP_PKEY_X25519,
-    };
+    pub(crate) use super::boringssl::{EVP_PKEY_DSA, EVP_PKEY_EC, EVP_PKEY_RSA};
     pub(crate) const EVP_PKEY_RSA_PSS: c_int = 912;
 
     // obj_mac.h
+    pub(crate) const NID_ED25519: c_int = 949;
     pub(crate) use super::boringssl::{
         NID_ED448, NID_X9_62_prime256v1, NID_secp384r1, NID_secp521r1, OBJ_nid2sn,
     };
     pub(crate) const NID_id_GostR3410_2001: c_int = 811;
     pub(crate) const NID_id_GostR3410_2012_256: c_int = 979;
     pub(crate) const NID_id_GostR3410_2012_512: c_int = 980;
+    pub(crate) const NID_X25519: c_int = 948;
     pub(crate) const NID_X25519MLKEM768: c_int = 965;
+    pub(crate) const NID_ML_KEM_1024: c_int = 966;
     pub(crate) const NID_kx_ecdhe: c_int = 952;
 
     const LOOP_STATE_SLOTS: usize = 6; // US_SSL_LOOP_STATE_SLOTS
@@ -468,7 +468,7 @@ impl Members<'_> {
                 ffi::EVP_PKEY_EC => {
                     sig_with_md = b"ECDSA";
                 }
-                ffi::EVP_PKEY_ED25519 => {
+                ffi::NID_ED25519 => {
                     sig_with_md = b"Ed25519";
                 }
                 ffi::NID_ED448 => {
@@ -725,12 +725,12 @@ impl Members<'_> {
             return Ok(result);
         }
         let (kind, name, size) = match ffi::SSL_get_negotiated_group(ssl) {
-            ffi::EVP_PKEY_X25519 => ("ECDH", "X25519", Some(253)),
+            ffi::NID_X25519 => ("ECDH", "X25519", Some(253)),
             ffi::NID_X9_62_prime256v1 => ("ECDH", "prime256v1", Some(256)),
             ffi::NID_secp384r1 => ("ECDH", "secp384r1", Some(384)),
             ffi::NID_secp521r1 => ("ECDH", "secp521r1", Some(521)),
             ffi::NID_X25519MLKEM768 => ("TLSGroup", "X25519MLKEM768", None),
-            ffi::EVP_PKEY_ML_KEM_1024 => ("TLSGroup", "MLKEM1024", None),
+            ffi::NID_ML_KEM_1024 => ("TLSGroup", "MLKEM1024", None),
             _ => return Ok(result),
         };
         result.put(global, b"type", BunString::static_(kind).to_js(global)?);

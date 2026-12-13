@@ -72,11 +72,11 @@ const tlv = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag, ...d
 const seq = (...parts: Buffer[]) => tlv(0x30, Buffer.concat(parts));
 const base128 = (value: bigint): number[] =>
   value < 128n ? [Number(value)] : [...base128(value >> 7n).map(byte => byte | 0x80), Number(value & 0x7fn)];
-const arcs = (text: string) => {
+const encodeArcs = (text: string) => {
   const [first, second, ...rest] = text.split(".").map(BigInt);
   return Buffer.from([first * 40n + second, ...rest].flatMap(base128));
 };
-const oid = (text: string) => tlv(0x06, arcs(text));
+const oid = (text: string) => tlv(0x06, encodeArcs(text));
 const utf8 = (text: string) => tlv(0x0c, Buffer.from(text));
 const dn = (...attributes: [type: string, value: Buffer][]) =>
   seq(...attributes.map(([type, value]) => tlv(0x31, seq(oid(type), value))));
@@ -84,7 +84,7 @@ const extension = (type: string, value: Buffer) => seq(oid(type), tlv(0x04, valu
 const [CN, SAN, EKU, AIA] = ["2.5.4.3", "2.5.29.17", "2.5.29.37", "1.3.6.1.5.5.7.1.1"];
 const spki = new X509Certificate(cnOnlyCertPem).publicKey.export({ type: "spki", format: "der" });
 
-function encode({
+function encodeCertificate({
   subject = dn([CN, utf8("example.test")]),
   key = spki,
   algorithm = seq(oid("1.2.840.10045.4.3.2")),
@@ -103,7 +103,8 @@ function encode({
   );
   return seq(tbs, algorithm, tlv(0x03, Buffer.of(0, 0)));
 }
-const certificate = (fields: Parameters<typeof encode>[0]) => new X509Certificate(encode(fields));
+const createCertificate = (fields: Parameters<typeof encodeCertificate>[0]) =>
+  new X509Certificate(encodeCertificate(fields));
 
 describe("new X509Certificate()", () => {
   test.each([
@@ -145,16 +146,16 @@ describe("new X509Certificate()", () => {
 
   // BoringSSL reads no more than 100 KiB of DER from a BIO.
   test("takes DER of 150 KB", () => {
-    const der = encode({ extensions: [extension("1.2.3.4", Buffer.alloc(150_000))] });
+    const der = encodeCertificate({ extensions: [extension("1.2.3.4", Buffer.alloc(150_000))] });
     expect(new X509Certificate(der).raw.equals(der)).toBe(true);
   });
 
-  test.each(["0", "0\n", "0é", "0 s:CN = a\n"])("takes PEM after %j", before => {
-    expect(new X509Certificate(`${before}\n${cnOnlyCertPem}`).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
+  test.each(["0", "0\n", "0é", "0 s:CN = a\n"])("takes PEM after %j", prefix => {
+    expect(new X509Certificate(`${prefix}\n${cnOnlyCertPem}`).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
   });
 
-  test.each(["30b02043", "3094d4", "3082a0"])("takes PEM after the bytes %s, which are not UTF-8", before => {
-    const text = Buffer.concat([Buffer.from(before, "hex"), Buffer.from(`\n${cnOnlyCertPem}`)]);
+  test.each(["30b02043", "3094d4", "3082a0"])("takes PEM after the bytes %s, which are not UTF-8", prefix => {
+    const text = Buffer.concat([Buffer.from(prefix, "hex"), Buffer.from(`\n${cnOnlyCertPem}`)]);
     expect(new X509Certificate(text).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
   });
 
@@ -410,7 +411,7 @@ describe("X509Certificate.checkHost()", () => {
 });
 
 test('X509Certificate.checkIP() matches "::" and throws for ":"', () => {
-  const cert = certificate({ extensions: [extension(SAN, seq(tlv(0x87, Buffer.alloc(16))))] });
+  const cert = createCertificate({ extensions: [extension(SAN, seq(tlv(0x87, Buffer.alloc(16))))] });
   expect(cert.checkIP("::")).toBe("::");
   expect(() => cert.checkIP(":")).toThrow(
     expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "Invalid name" }),
@@ -509,12 +510,12 @@ vKS1+tUUY19gsw==
 
 describe("X509Certificate names and object identifiers", () => {
   // OpenSSL takes an object identifier of up to 586 bytes. The first holds two arcs, the others hold 7 bits each.
-  const longestOid = 586;
+  const maxOidLength = 586;
 
   describe.each([
     ["a long object identifier", "1.2" + Buffer.alloc(300, ".12345").toString()],
     ["an arc of 128 bits", "2.25.329800735698586629295641978511506172918"],
-    ["an arc that leaves room for one more", `1.2.${2n ** BigInt(7 * (longestOid - 2)) - 1n}`],
+    ["an arc that leaves room for one more", `1.2.${2n ** BigInt(7 * (maxOidLength - 2)) - 1n}`],
     ["an arc with many zeros", `1.2.${10n ** 51n}.${10n ** 34n + 1n}`],
     ["a second arc of 64 bits", `2.${2n ** 63n}`],
     // It is stored as 80 more.
@@ -523,33 +524,33 @@ describe("X509Certificate names and object identifiers", () => {
     const uri = tlv(0x86, Buffer.from("https://example.com/"));
 
     test("as a subject alternative name", () => {
-      const cert = certificate({ extensions: [extension(SAN, seq(tlv(0x88, arcs(id))))] });
+      const cert = createCertificate({ extensions: [extension(SAN, seq(tlv(0x88, encodeArcs(id))))] });
       expect(cert.subjectAltName).toBe(`Registered ID:${id}`);
       expect(cert.toLegacyObject().subjectaltname).toBe(`Registered ID:${id}`);
     });
 
     test("as an access method", () => {
-      const cert = certificate({ extensions: [extension(AIA, seq(seq(oid(id), uri)))] });
+      const cert = createCertificate({ extensions: [extension(AIA, seq(seq(oid(id), uri)))] });
       expect(cert.infoAccess).toBe(`${id} - URI:https://example.com/\n`);
       expect(cert.toLegacyObject().infoAccess).toEqual({ [`${id} - URI`]: ["https://example.com/"] });
     });
 
     test("as an extended key usage", () => {
-      const cert = certificate({ extensions: [extension(EKU, seq(oid(id), oid("1.3.6.1.5.5.7.3.1")))] });
+      const cert = createCertificate({ extensions: [extension(EKU, seq(oid(id), oid("1.3.6.1.5.5.7.3.1")))] });
       expect(cert.keyUsage).toEqual([id, "1.3.6.1.5.5.7.3.1"]);
       expect(cert.toLegacyObject().ext_key_usage).toEqual([id, "1.3.6.1.5.5.7.3.1"]);
     });
 
     test("as the type of an attribute", () => {
       const subject = dn([`${id}.1`, utf8("a")], [`${id}.2`, utf8("b")]);
-      const cert = certificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
+      const cert = createCertificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
       expect<object>(cert.toLegacyObject().subject).toEqual({ [`${id}.1`]: "a", [`${id}.2`]: "b" });
       expect([cert.subject, cert.issuer]).toEqual([`${id}.1=a\n${id}.2=b`, `${id}.1=a\n${id}.2=b`]);
       expect(cert.subjectAltName).toBe(`DirName:"${id}.2=#0C0162\\u002c${id}.1=#0C0161"`);
     });
 
     test("as the signature algorithm", () => {
-      expect(certificate({ algorithm: seq(oid(id)) }).signatureAlgorithmOid).toBe(id);
+      expect(createCertificate({ algorithm: seq(oid(id)) }).signatureAlgorithmOid).toBe(id);
     });
   });
 
@@ -562,24 +563,24 @@ describe("X509Certificate names and object identifiers", () => {
     ["UniversalString with a byte order mark", tlv(0x1c, Buffer.of(0, 0, 0xfe, 0xff, 0, 0, 0, 120)), "\ufeffx"],
   ])("an attribute whose value is a %s is decoded", (_, value, text) => {
     const subject = dn([CN, value], [CN, utf8("second")]);
-    expect<object>(certificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
+    expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
   });
 
   test("an attribute whose value has no text is left out of the legacy object", () => {
     const subject = dn([CN, tlv(0x03, Buffer.of(0, 65))], ["2.5.4.10", utf8("o")]);
-    expect<object>(certificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
+    expect<object>(createCertificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
   });
 
   test.each([
-    ["one arc", `1.2.${2n ** BigInt(7 * (longestOid - 1))}`],
-    ["many arcs", "1.2" + Buffer.alloc(2 * longestOid, ".1").toString()],
+    ["one arc", `1.2.${2n ** BigInt(7 * (maxOidLength - 1))}`],
+    ["many arcs", "1.2" + Buffer.alloc(2 * maxOidLength, ".1").toString()],
   ])("an object identifier of %s that is longer than OpenSSL takes does not hide what is next to it", (_, id) => {
     const uri = tlv(0x86, Buffer.from("http://a/"));
-    const cert = certificate({
+    const cert = createCertificate({
       subject: dn([id, utf8("a")]),
       algorithm: seq(oid(id)),
       extensions: [
-        extension(SAN, seq(tlv(0x82, Buffer.from("example.test")), tlv(0x88, arcs(id)))),
+        extension(SAN, seq(tlv(0x82, Buffer.from("example.test")), tlv(0x88, encodeArcs(id)))),
         extension(EKU, seq(oid("1.3.6.1.5.5.7.3.2"), oid(id))),
         extension(AIA, seq(seq(oid("1.3.6.1.5.5.7.48.1"), uri), seq(oid(id), uri))),
       ],
@@ -601,7 +602,7 @@ describe("X509Certificate names and object identifiers", () => {
       tlv(0x31, Buffer.concat([attribute(CN, "a"), attribute("2.5.4.10", "b")])),
       tlv(0x31, attribute("2.5.4.11", "c,d")),
     );
-    const cert = certificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
+    const cert = createCertificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
     expect(cert.subject).toBe("CN=a + O=b\nOU=c\\,d");
     expect(cert.subjectAltName).toBe('DirName:"OU=c\\\\\\u002cd\\u002cO=b+CN=a"');
   });
@@ -611,7 +612,7 @@ describe("X509Certificate names and object identifiers", () => {
     ["a set", tlv(0x31, tlv(0x82, Buffer.from("other.test")))],
     ["NULL", tlv(0x05, Buffer.alloc(0))],
   ])("subjectAltName throws, and checkServerIdentity() refuses, if the extension holds %s", (_, value) => {
-    const cert = certificate({ extensions: [extension(SAN, value)] });
+    const cert = createCertificate({ extensions: [extension(SAN, value)] });
     expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
     expect(checkServerIdentity("example.test", cert.toLegacyObject())).toMatchObject({
       code: "ERR_TLS_CERT_ALTNAME_INVALID",
@@ -622,7 +623,7 @@ describe("X509Certificate names and object identifiers", () => {
   });
 
   test("there is no infoAccess without an access method", () => {
-    const cert = certificate({ extensions: [extension(AIA, seq())] });
+    const cert = createCertificate({ extensions: [extension(AIA, seq())] });
     expect([cert.infoAccess, cert.toLegacyObject().infoAccess]).toEqual([undefined, undefined]);
   });
 });
@@ -631,12 +632,12 @@ describe("X509Certificate.toLegacyObject()", () => {
   test("exponent is uppercase hex", () => {
     const { n } = createPublicKey({ key: spki, type: "spki", format: "der" }).export({ format: "jwk" });
     const key = createPublicKey({ key: { kty: "RSA", n, e: "AKvN7w" }, format: "jwk" });
-    const cert = certificate({ key: key.export({ type: "spki", format: "der" }) });
+    const cert = createCertificate({ key: key.export({ type: "spki", format: "der" }) });
     expect(cert.toLegacyObject().exponent).toBe("0xABCDEF");
   });
 
   test("raw is a copy", () => {
-    const cert = certificate({});
+    const cert = createCertificate({});
     const { raw } = cert.toLegacyObject();
     expect(raw).not.toBe(cert.raw);
     expect(raw).toEqual(cert.raw);

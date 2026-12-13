@@ -53,15 +53,15 @@ impl ASN1_OBJECT {
         checked_nid(unsafe { OBJ_obj2nid(self) })
     }
 
-    /// Of the DER, without the tag and the length.
-    pub fn contents(&self) -> &[u8] {
+    /// The DER contents, without tag and length.
+    pub fn as_bytes(&self) -> &[u8] {
         // SAFETY: the object owns them.
         unsafe { bun_core::ffi::slice(OBJ_get0_data(self), OBJ_length(self)) }
     }
 }
 
 impl asn1_string_st {
-    pub(crate) fn bytes(&self) -> &[u8] {
+    pub(crate) fn as_bytes(&self) -> &[u8] {
         // SAFETY: only BoringSSL makes one, and it owns that many bytes.
         unsafe { bun_core::ffi::slice(self.data, self.length as usize) }
     }

@@ -226,7 +226,7 @@ const maybeEmitDeprecationWarning = getDeprecationWarningEmitter(
   },
 );
 
-/** BoringSSL does not have cSHAKE. It throws for an option of the wrong type. */
+/** Type-checks the cSHAKE options, which BoringSSL lacks, and returns whether one is set. */
 function hasCShakeOptions({ functionName, customization }: HashOptions): boolean {
   if (functionName !== undefined) getArrayBufferOrView(functionName, "options.functionName");
   if (customization !== undefined) getArrayBufferOrView(customization, "options.customization");

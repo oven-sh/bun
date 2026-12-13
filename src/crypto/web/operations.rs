@@ -1,34 +1,34 @@
-//! `new` makes the checks that take no time. What comes after it can run on another thread.
+//! `new` does the cheap checks. The rest can run on another thread.
 
 use bun_boringssl_sys::{
     AES_BLOCK_SIZE, AES_KEY_WRAP_BLOCK_SIZE, AesKey, CHACHA20_POLY1305_TAG_LENGTH, CipherCtx,
     CipherDirection, ClearErrorOnReturn, DigestBytes, EVP_CIPHER, EVP_PKEY, EVP_aes_128_cbc,
     EVP_aes_128_ctr, EVP_aes_128_gcm, EVP_aes_192_cbc, EVP_aes_192_ctr, EVP_aes_192_gcm,
-    EVP_aes_256_cbc, EVP_aes_256_ctr, EVP_aes_256_gcm, KeyTransform, MLKEM1024_CIPHERTEXT_BYTES,
-    PkeyOperation, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PSS_PADDING, X25519_SHARED_KEY_LEN,
+    EVP_aes_256_cbc, EVP_aes_256_ctr, EVP_aes_256_gcm, MLKEM1024_CIPHERTEXT_BYTES, PkeyCipher,
+    PkeyOperation, RSA_PKCS1_OAEP_PADDING, RSA_PKCS1_PSS_PADDING, SignMode, X25519_SHARED_KEY_LEN,
     chacha20_poly1305, constant_time_eq,
 };
 use bun_core::{RacyBytes, SensitiveBytes};
 
 use super::algorithm::{MAX_BUFFER_LENGTH, aes_key_index, check_max_length};
-use super::error::{MUST_BE_PRIVATE, MUST_BE_PUBLIC, NAMED_CURVE_MISMATCH, check};
+use super::error::{NAMED_CURVE_MISMATCH, PRIVATE_KEY_REQUIRED, PUBLIC_KEY_REQUIRED, ensure};
 use super::{
     Algorithm, CryptoKey, Error, ErrorKind, HashAlgorithm, KeyUsage, NormalizedAlgorithm, Params,
     Result,
 };
 use crate::ec::NamedCurve;
 use crate::key::{Key, KeyType};
-use crate::sign::{self, MessageOptions, RsaSignOptions, SignMode};
+use crate::sign::{self, MessageSignOptions, RsaSignOptions};
 
 impl CryptoKey {
-    /// Node starts the message with a capital in some places only.
+    /// Node capitalizes the message inconsistently.
     pub(super) fn check_algorithm(
         &self,
         algorithm: Algorithm,
         message: &'static str,
     ) -> Result<()> {
         let matches = self.algorithm == algorithm;
-        check(matches, ErrorKind::InvalidAccessError, message)
+        ensure(matches, ErrorKind::InvalidAccessError, message)
     }
 
     pub fn check_algorithm_and_usage(&self, algorithm: Algorithm, usage: KeyUsage) -> Result<()> {
@@ -41,13 +41,13 @@ impl CryptoKey {
             .with_message(format!("Unable to use this key to {usage}")))
     }
 
-    fn check_usage(&self, argument: &str, usage: KeyUsage) -> Result<()> {
+    fn check_usage(&self, arg_name: &str, usage: KeyUsage) -> Result<()> {
         if self.usages.contains(usage) {
             return Ok(());
         }
         let usage = usage.name();
         Err(ErrorKind::InvalidAccessError
-            .with_message(format!("{argument} does not have {usage} usage")))
+            .with_message(format!("{arg_name} does not have {usage} usage")))
     }
 }
 
@@ -83,40 +83,47 @@ fn aes_cfb8(
     let mut register = u128::from_be_bytes(iv.try_into().ok()?);
     let mut out = SensitiveBytes::try_zeroed(data.len()).ok()?;
     AesKey::with(CipherDirection::Encrypt, key, |key| {
-        let mut stream = [0; AES_BLOCK_SIZE];
+        let mut keystream = [0; AES_BLOCK_SIZE];
         for (&input, output) in data.iter().zip(out.iter_mut()) {
-            key.encrypt_block(&register.to_be_bytes(), &mut stream);
-            *output = input ^ stream[0];
+            key.encrypt_block(&register.to_be_bytes(), &mut keystream);
+            *output = input ^ keystream[0];
             let ciphertext = match direction {
                 CipherDirection::Encrypt => *output,
                 CipherDirection::Decrypt => input,
             };
             register = register << 8 | u128::from(ciphertext);
         }
-        bun_core::secure_zero(&mut stream);
+        bun_core::secure_zero(&mut keystream);
     })?;
     Some(out)
 }
 
-/// Only the last `bits` of the counter block count, and they wrap around.
-fn aes_ctr(key: &[u8], counter: &[u8], bits: u8, data: &[u8]) -> Option<SensitiveBytes> {
-    let block = u128::from_be_bytes(counter.try_into().ok()?);
-    let mask = u128::MAX.checked_shr(128u32.checked_sub(bits.into())?)?;
+/// Only the last `counter_bits` of the counter block count, and they wrap around.
+fn aes_ctr(key: &[u8], counter: &[u8], counter_bits: u8, data: &[u8]) -> Option<SensitiveBytes> {
+    let counter_block = u128::from_be_bytes(counter.try_into().ok()?);
+    let mask = u128::MAX.checked_shr(128u32.checked_sub(counter_bits.into())?)?;
     let increments = data.len().div_ceil(AES_BLOCK_SIZE).saturating_sub(1) as u128;
     if increments > mask {
         return None;
     }
-    let (head, tail) = match mask - (block & mask) {
-        left if left < increments => data.split_at_checked((left as usize + 1) * AES_BLOCK_SIZE)?,
+    let (head, tail) = match mask - (counter_block & mask) {
+        remaining if remaining < increments => {
+            data.split_at_checked((remaining as usize + 1) * AES_BLOCK_SIZE)?
+        }
         _ => (data, &[][..]),
     };
     let ciphers = [EVP_aes_128_ctr, EVP_aes_192_ctr, EVP_aes_256_ctr];
     SensitiveBytes::try_new_with(data.len(), |mut out| {
-        let mut run = |block: u128, data: &[u8]| {
-            aes_ctx(key, ciphers, CipherDirection::Encrypt, &block.to_be_bytes())
-                .is_some_and(|mut ctx| ctx.update(data.into(), out.reborrow()))
+        let mut encrypt = |counter_block: u128, data: &[u8]| {
+            aes_ctx(
+                key,
+                ciphers,
+                CipherDirection::Encrypt,
+                &counter_block.to_be_bytes(),
+            )
+            .is_some_and(|mut ctx| ctx.update(data.into(), out.reborrow()))
         };
-        run(block, head) && (tail.is_empty() || run(block & !mask, tail))
+        encrypt(counter_block, head) && (tail.is_empty() || encrypt(counter_block & !mask, tail))
     })
 }
 
@@ -125,7 +132,7 @@ fn aes_gcm(
     direction: CipherDirection,
     iv: &[u8],
     additional_data: &[u8],
-    tag_length: usize,
+    tag_len: usize,
     data: &[u8],
 ) -> Option<SensitiveBytes> {
     let ciphers = [EVP_aes_128_gcm, EVP_aes_192_gcm, EVP_aes_256_gcm];
@@ -135,14 +142,14 @@ fn aes_gcm(
     }
     match direction {
         CipherDirection::Encrypt => {
-            let mut out = SensitiveBytes::try_with_capacity(data.len() + tag_length).ok()?;
+            let mut out = SensitiveBytes::try_with_capacity(data.len() + tag_len).ok()?;
             let ok = out.append_with(data.len(), |mut out| {
                 ctx.update(data.into(), out.reborrow()) && ctx.finish(out)
-            }) && out.append_with(tag_length, |out| ctx.write_tag(out));
+            }) && out.append_with(tag_len, |out| ctx.write_tag(out));
             ok.then_some(out)
         }
         CipherDirection::Decrypt => {
-            let (data, tag) = data.split_at(data.len().checked_sub(tag_length)?);
+            let (data, tag) = data.split_at(data.len().checked_sub(tag_len)?);
             SensitiveBytes::try_new_with(data.len(), |mut out| {
                 ctx.set_tag(tag.into())
                     && ctx.update(data.into(), out.reborrow())
@@ -172,16 +179,16 @@ fn rsa_oaep(
     label: &[u8],
     data: &[u8],
 ) -> Option<SensitiveBytes> {
-    let transform = KeyTransform::new(key, operation)?;
-    let ctx = transform.pkey_ctx();
+    let cipher = PkeyCipher::new(key, operation)?;
+    let ctx = cipher.pkey_ctx();
     let ok = ctx.set_rsa_padding(RSA_PKCS1_OAEP_PADDING)
         && ctx.set_rsa_oaep_md(hash.md())
         && ctx.set_rsa_mgf1_md(hash.md())
         && ctx.set_rsa_oaep_label(label.into());
-    ok.then(|| transform.run(data))?
+    ok.then(|| cipher.run(data))?
 }
 
-pub fn check_digest_input(len: usize) -> Result<()> {
+pub fn check_data_length(len: usize) -> Result<()> {
     check_max_length(len, "data", MAX_BUFFER_LENGTH)
 }
 
@@ -221,7 +228,7 @@ impl CipherOperation {
         self.key.algorithm != Algorithm::AesKw
     }
 
-    fn try_run(&self, data: &[u8]) -> Option<SensitiveBytes> {
+    fn run_inner(&self, data: &[u8]) -> Option<SensitiveBytes> {
         let direction = self.direction;
         match (&self.key.key, &self.params, self.key.algorithm) {
             (Key::Public(key), Params::RsaOaep { label }, _) => {
@@ -247,8 +254,8 @@ impl CipherOperation {
                 algorithm,
             ) => match algorithm {
                 Algorithm::AesGcm => {
-                    let tag_length = tag_length.map_or(AES_BLOCK_SIZE, |bits| (bits / 8).into());
-                    aes_gcm(key, direction, iv, additional_data, tag_length, data)
+                    let tag_len = tag_length.map_or(AES_BLOCK_SIZE, |bits| (bits / 8).into());
+                    aes_gcm(key, direction, iv, additional_data, tag_len, data)
                 }
                 _ => {
                     SensitiveBytes::try_new_with(data.len() + CHACHA20_POLY1305_TAG_LENGTH, |out| {
@@ -262,8 +269,8 @@ impl CipherOperation {
     }
 
     pub fn run(&self, data: &[u8]) -> Result<SensitiveBytes> {
-        let _clear = ClearErrorOnReturn::enter();
-        (self.try_run(data)).ok_or_else(|| Error::from_error_queue("Cipher job failed"))
+        let _clear = ClearErrorOnReturn::new();
+        (self.run_inner(data)).ok_or_else(|| Error::from_error_queue("Cipher job failed"))
     }
 }
 
@@ -281,8 +288,8 @@ impl SignOperation {
         key.check_algorithm_and_usage(normalized.algorithm, usage)?;
         if key.key_type() != KeyType::Secret {
             match mode {
-                SignMode::Sign => key.require_private(MUST_BE_PRIVATE)?,
-                SignMode::Verify => key.require_public(MUST_BE_PUBLIC)?,
+                SignMode::Sign => key.require_private(PRIVATE_KEY_REQUIRED)?,
+                SignMode::Verify => key.require_public(PUBLIC_KEY_REQUIRED)?,
             };
         }
         normalized.validate()?;
@@ -292,9 +299,9 @@ impl SignOperation {
         })
     }
 
-    /// `None` if no salt is that long. BoringSSL gives negative lengths a meaning.
-    fn options(&self) -> Option<MessageOptions<'_>> {
-        let mut options = MessageOptions {
+    /// `None` if the salt length overflows `c_int`: negative values are special to BoringSSL.
+    fn options(&self) -> Option<MessageSignOptions<'_>> {
+        let mut options = MessageSignOptions {
             md: self.key.hash.map(HashAlgorithm::md),
             ..Default::default()
         };
@@ -316,7 +323,7 @@ impl SignOperation {
     }
 
     pub fn sign(&self, data: &[u8]) -> Result<Vec<u8>> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let signature = match (&self.key.key, &self.params) {
             (Key::Secret(key), _) => self.hmac(key, data).map(|it| it.to_vec()),
             (Key::Private(key), Params::Hash(hash)) => {
@@ -332,7 +339,7 @@ impl SignOperation {
     }
 
     pub fn verify(&self, signature: &[u8], data: &[u8]) -> Result<bool> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let is_valid = match (&self.key.key, &self.params) {
             (Key::Secret(key), _) => {
                 (self.hmac(key, data)).map(|expected| constant_time_eq(&expected, signature))
@@ -349,10 +356,10 @@ impl SignOperation {
     }
 }
 
-fn check_multiple_of_8(length: Option<u32>) -> Result<u32> {
+fn check_kdf_length(length: Option<u32>) -> Result<u32> {
     let length =
         length.ok_or_else(|| ErrorKind::OperationError.with_message("length cannot be null"))?;
-    check(
+    ensure(
         length % 8 == 0,
         ErrorKind::OperationError,
         "length must be a multiple of 8",
@@ -360,18 +367,18 @@ fn check_multiple_of_8(length: Option<u32>) -> Result<u32> {
     Ok(length)
 }
 
-fn check_derived_length(params: &Params, length: Option<u32>) -> Result<()> {
+fn check_kdf_params(params: &Params, length: Option<u32>) -> Result<()> {
     use ErrorKind::OperationError;
     match *params {
-        Params::Hkdf { hash, .. } => check(
-            check_multiple_of_8(length)? as usize / 8 <= crate::digest::max_hkdf_length(hash.md()),
+        Params::Hkdf { hash, .. } => ensure(
+            check_kdf_length(length)? as usize / 8 <= crate::digest::max_hkdf_length(hash.md()),
             OperationError,
             "length exceeds the maximum derived bit length",
         ),
         Params::Pbkdf2 { iterations, .. } => {
-            let length = check_multiple_of_8(length)?;
-            check(iterations != 0, OperationError, "iterations cannot be zero")?;
-            check(
+            let length = check_kdf_length(length)?;
+            ensure(iterations != 0, OperationError, "iterations cannot be zero")?;
+            ensure(
                 length == 0 || i32::try_from(iterations).is_ok(),
                 OperationError,
                 "iterations exceeds the implementation limit",
@@ -381,13 +388,13 @@ fn check_derived_length(params: &Params, length: Option<u32>) -> Result<()> {
     }
 }
 
-/// For parameters that are valid.
+/// `params` must be valid.
 pub fn can_derive(params: &Params, length: Option<u32>) -> bool {
     let Params::PublicKey(key) = params else {
-        return check_derived_length(params, length).is_ok();
+        return check_kdf_params(params, length).is_ok();
     };
     // https://github.com/nodejs/node/blob/4ff6e3fafbbba8684f61be8f51d4a9445f9d321b/lib/internal/crypto/webcrypto.js#L1955-L1966
-    let max_length = match key.curve() {
+    let max_length = match key.named_curve() {
         None => X25519_SHARED_KEY_LEN as u32 * 8,
         Some(NamedCurve::P256) => 256,
         Some(NamedCurve::P384) => 384,
@@ -414,12 +421,12 @@ impl DeriveBitsOperation {
         key: &CryptoKey,
         length: Option<u32>,
     ) -> Result<Self> {
-        check_derived_length(&normalized.params, length)?;
+        check_kdf_params(&normalized.params, length)?;
         normalized.validate()?;
         if let Params::PublicKey(public) = &normalized.params {
             key.require_private("baseKey must be a private key")?;
-            check(
-                public.curve() == key.curve(),
+            ensure(
+                public.named_curve() == key.named_curve(),
                 ErrorKind::InvalidAccessError,
                 NAMED_CURVE_MISMATCH,
             )?;
@@ -432,7 +439,7 @@ impl DeriveBitsOperation {
     }
 
     pub fn run(&self) -> Result<SensitiveBytes> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let len = self.length.map(|bits| bits.div_ceil(8) as usize);
         let derived = match (&self.key, &self.params, len) {
             (Key::Private(private), Params::PublicKey(public), _) => {
@@ -440,7 +447,7 @@ impl DeriveBitsOperation {
                 let (mut secret, _) = secret.ok_or_else(Error::derive_bits_job_failed)?;
                 if let Some((len, bits)) = len.zip(self.length) {
                     let message = "derived bit length is too small";
-                    check(len <= secret.len(), ErrorKind::OperationError, message)?;
+                    ensure(len <= secret.len(), ErrorKind::OperationError, message)?;
                     secret.truncate(len);
                     if bits % 8 != 0
                         && let Some(last) = secret.last_mut()
@@ -478,8 +485,8 @@ pub fn encapsulate(
 ) -> Result<(Vec<u8>, SensitiveBytes)> {
     key.check_algorithm(algorithm, "key algorithm mismatch")?;
     key.check_usage("encapsulationKey", usage)?;
-    let key = key.require_public(MUST_BE_PUBLIC)?;
-    let _clear = ClearErrorOnReturn::enter();
+    let key = key.require_public(PUBLIC_KEY_REQUIRED)?;
+    let _clear = ClearErrorOnReturn::new();
     (key.encapsulate()).ok_or_else(|| Error::job_failed("Encapsulation failed"))
 }
 
@@ -491,9 +498,9 @@ pub fn decapsulate(
 ) -> Result<SensitiveBytes> {
     key.check_algorithm(algorithm, "key algorithm mismatch")?;
     key.check_usage("decapsulationKey", usage)?;
-    let key = key.require_private(MUST_BE_PRIVATE)?;
-    let _clear = ClearErrorOnReturn::enter();
-    // Anything longer is invalid, so one more byte is enough to copy.
+    let key = key.require_private(PRIVATE_KEY_REQUIRED)?;
+    let _clear = ClearErrorOnReturn::new();
+    // One spare byte keeps overlong input invalid after truncation.
     let mut copy = [0; MLKEM1024_CIPHERTEXT_BYTES + 1];
     ciphertext.copy_to(&mut copy);
     let ciphertext = copy.get(..ciphertext.len()).unwrap_or(&copy);

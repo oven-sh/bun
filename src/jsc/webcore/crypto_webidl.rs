@@ -1,12 +1,12 @@
-//! Arguments and algorithms from JavaScript to `bun_crypto::web`, and its errors back. The messages are those of Node's lib/internal/webidl.js.
+//! Converts JavaScript values to `bun_crypto::web` and its errors back, with the messages of Node's lib/internal/webidl.js.
 
 use core::fmt::{self, Display};
 
 use bun_core::{EncodedSlice, RacyBytes, SensitiveBytes};
 use bun_crypto::ec::NamedCurve;
 use bun_crypto::web::{
-    self, Algorithm, Cause, Dictionary, ErrorKind, HashAlgorithm, JsonWebKey, KeyFormat, KeyOps,
-    KeyUsage, KeyUsages, NormalizedAlgorithm, Operation, Params,
+    self, Algorithm, Cause, DictionaryType, ErrorKind, HashAlgorithm, JsonWebKey, KeyFormat,
+    KeyOps, KeyUsage, KeyUsages, NormalizedAlgorithm, Operation, Params,
 };
 
 use super::CryptoKey;
@@ -37,41 +37,46 @@ fn dom_exception_with_cause<'a>(
 }
 
 #[cold]
-fn to_js_error<'a>(cx: &mut JsScope<'a>, error: web::Error) -> Error<'a> {
+fn into_error<'a>(cx: &mut JsScope<'a>, error: web::Error) -> Error<'a> {
     let (heap, message) = (&cx.heap, &*error.message);
-    let with_code = |code, message: &str| heap.error_with_code(code, format_args!("{message}"));
+    let error_with_code =
+        |code, message: &str| heap.error_with_code(code, format_args!("{message}"));
     let code = match error.kind {
         ErrorKind::NotSupportedError => DOMExceptionCode::NotSupportedError,
         ErrorKind::SyntaxError => DOMExceptionCode::SyntaxError,
         ErrorKind::InvalidAccessError => DOMExceptionCode::InvalidAccessError,
         ErrorKind::DataError => DOMExceptionCode::DataError,
         ErrorKind::OperationError => DOMExceptionCode::OperationError,
-        ErrorKind::InvalidArgValue => return with_code(ErrorCode::INVALID_ARG_VALUE, message),
+        ErrorKind::InvalidArgValue => {
+            return error_with_code(ErrorCode::INVALID_ARG_VALUE, message);
+        }
     };
     let cause = match error.cause {
         None => return heap.dom_exception(code, format_args!("{message}")),
-        Some(Cause::Library(error)) => cx.crypto_error(&error.queue, error.fallback),
+        Some(Cause::Openssl(error)) => cx.crypto_error(&error.queue, error.default_message),
         Some(Cause::OperationFailed(reason)) => {
-            with_code(ErrorCode::CRYPTO_OPERATION_FAILED, reason)
+            error_with_code(ErrorCode::CRYPTO_OPERATION_FAILED, reason)
         }
-        Some(Cause::InvalidJwk(reason)) => with_code(ErrorCode::CRYPTO_INVALID_JWK, reason),
-        Some(Cause::InvalidKeyData) => with_code(ErrorCode::INVALID_ARG_VALUE, "Invalid key data"),
+        Some(Cause::InvalidJwk(reason)) => error_with_code(ErrorCode::CRYPTO_INVALID_JWK, reason),
+        Some(Cause::InvalidKeyData) => {
+            error_with_code(ErrorCode::INVALID_ARG_VALUE, "Invalid key data")
+        }
     };
     dom_exception_with_cause(cx, code, message, cause)
 }
 
-pub(super) trait MapJsError<T> {
-    fn map_js_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T>;
+pub(super) trait MapWebError<T> {
+    fn map_web_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T>;
 }
 
-impl<T> MapJsError<T> for web::Result<T> {
+impl<T> MapWebError<T> for web::Result<T> {
     #[inline]
-    fn map_js_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T> {
-        self.map_err(|error| to_js_error(cx, error))
+    fn map_web_err<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, T> {
+        self.map_err(|error| into_error(cx, error))
     }
 }
 
-/// What `try { .. } catch {}` leaves.
+/// `None` for a caught exception. A termination still propagates.
 pub(super) fn catch_exception<'a, T>(
     cx: &mut JsScope<'a>,
     result: Result<'a, T>,
@@ -83,9 +88,9 @@ pub(super) fn catch_exception<'a, T>(
 }
 
 #[derive(Clone, Copy)]
-enum Origin {
+enum ValueSource {
     Method(&'static str),
-    Normalizing,
+    Normalization,
     KeyObject,
     /// Nothing is inherited, as if it had been parsed in a realm of its own.
     ParsedJson,
@@ -100,11 +105,11 @@ enum Context<'p> {
     Element(&'p Self, usize),
 }
 
-impl Display for Origin {
+impl Display for ValueSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Method(name) => write!(f, "Failed to execute '{name}' on 'SubtleCrypto': "),
-            Self::Normalizing => f.write_str("Failed to normalize algorithm: "),
+            Self::Normalization => f.write_str("Failed to normalize algorithm: "),
             Self::KeyObject | Self::ParsedJson => Ok(()),
         }
     }
@@ -120,17 +125,16 @@ impl Display for Context<'_> {
             }
             Self::PassedAlgorithm => f.write_str("passed algorithm"),
             Self::Member(key, Self::Value) => f.write_str(key),
-            Self::Member(key, of) => write!(f, "{key} in {of}"),
-            Self::Element(of, index) => write!(f, "{of}[{index}]"),
+            Self::Member(key, parent) => write!(f, "{key} in {parent}"),
+            Self::Element(parent, index) => write!(f, "{parent}[{index}]"),
         }
     }
 }
 
-/// A value, and where it is from.
 #[derive(Clone, Copy)]
 pub(super) struct IdlValue<'a, 'p> {
     pub(super) value: JsLocal<'a>,
-    origin: Origin,
+    source: ValueSource,
     context: Context<'p>,
 }
 
@@ -166,7 +170,7 @@ pub(super) fn copy_bytes<'a>(
     Ok(with_input_bytes(heap, buffer, |it| it.try_to_vec())??)
 }
 
-pub(super) fn copy_sensitive<'a>(
+pub(super) fn copy_sensitive_bytes<'a>(
     heap: &JsHeap<'a>,
     buffer: JsLocal<'a, BufferSource>,
 ) -> Result<'a, SensitiveBytes> {
@@ -175,16 +179,16 @@ pub(super) fn copy_sensitive<'a>(
 
 impl<'a> IdlValue<'a, '_> {
     pub(super) fn for_key_object(value: JsLocal<'a>) -> Self {
-        let (origin, context) = (Origin::KeyObject, Context::Value);
+        let (source, context) = (ValueSource::KeyObject, Context::Value);
         Self {
             value,
-            origin,
+            source,
             context,
         }
     }
 
     fn is_parsed_json(self) -> bool {
-        matches!(self.origin, Origin::ParsedJson)
+        matches!(self.source, ValueSource::ParsedJson)
     }
 
     #[cold]
@@ -194,25 +198,27 @@ impl<'a> IdlValue<'a, '_> {
         code: ErrorCode,
         reason: &dyn Display,
     ) -> Error<'a> {
-        let (origin, context) = (self.origin, self.context);
-        heap.error_with_code(code, format_args!("{origin}{context} {reason}"))
+        let (source, context) = (self.source, self.context);
+        heap.error_with_code(code, format_args!("{source}{context} {reason}"))
     }
 
     #[cold]
-    fn error(self, heap: &JsHeap<'a>, reason: &str) -> Error<'a> {
+    fn invalid_arg_type(self, heap: &JsHeap<'a>, reason: &str) -> Error<'a> {
         self.error_with_code(heap, ErrorCode::INVALID_ARG_TYPE, &reason)
     }
 
-    pub(super) fn boolean(self) -> bool {
+    pub(super) fn to_boolean(self) -> bool {
         self.value.to_boolean()
     }
 
-    pub(super) fn string(self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a, JSString>> {
+    pub(super) fn to_dom_string(self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a, JSString>> {
         if let Some(string) = self.value.as_string() {
             return Ok(string);
         }
         if self.value.to_js().is_symbol() {
-            return Err(self.error(&cx.heap, "is a Symbol and cannot be converted to a string."));
+            return Err(
+                self.invalid_arg_type(&cx.heap, "is a Symbol and cannot be converted to a string.")
+            );
         }
         if self.is_parsed_json() && self.value.to_js().is_object() {
             let message = format_args!("Cannot convert object to primitive value");
@@ -221,31 +227,35 @@ impl<'a> IdlValue<'a, '_> {
         Ok(self.value.to_string(cx)?)
     }
 
-    fn owned_string(self, cx: &mut JsScope<'a>) -> Result<'a, bun_core::String> {
-        let string = self.string(cx)?.to_js();
+    fn to_owned_string(self, cx: &mut JsScope<'a>) -> Result<'a, bun_core::String> {
+        let string = self.to_dom_string(cx)?.to_js();
         Ok(bun_core::String::from_js(string, cx.global())?)
     }
 
     /// With `[EnforceRange]`.
-    fn unsigned(self, cx: &mut JsScope<'a>, max: u32) -> Result<'a, u32> {
+    fn convert_to_int(self, cx: &mut JsScope<'a>, max: u32) -> Result<'a, u32> {
         let value = self.value.to_js();
         if value.is_big_int() {
-            return Err(self.error(&cx.heap, "is a BigInt and cannot be converted to a number."));
+            return Err(
+                self.invalid_arg_type(&cx.heap, "is a BigInt and cannot be converted to a number.")
+            );
         }
         if value.is_symbol() {
-            return Err(self.error(&cx.heap, "is a Symbol and cannot be converted to a number."));
+            return Err(
+                self.invalid_arg_type(&cx.heap, "is a Symbol and cannot be converted to a number.")
+            );
         }
         let number = value.to_number(cx.global())?.trunc();
         if (0.0..=f64::from(max)).contains(&number) {
             return Ok(number as u32);
         }
         if !number.is_finite() {
-            return Err(self.error(&cx.heap, "is not a finite number."));
+            return Err(self.invalid_arg_type(&cx.heap, "is not a finite number."));
         }
-        let (origin, context, heap) = (self.origin, self.context, &cx.heap);
+        let (source, context, heap) = (self.source, self.context, &cx.heap);
         // Node's is a `TypeError`, and `ErrorCode::OUT_OF_RANGE` makes a `RangeError`.
         Err(heap.type_error_with(
-            format_args!("{origin}{context} is outside the expected range of 0 to {max}."),
+            format_args!("{source}{context} is outside the expected range of 0 to {max}."),
             [(
                 heap.create_latin1_atom_string(b"code"),
                 heap.create_latin1_string(b"ERR_OUT_OF_RANGE").as_value(),
@@ -253,27 +263,27 @@ impl<'a> IdlValue<'a, '_> {
         ))
     }
 
-    pub(super) fn unsigned_long(self, cx: &mut JsScope<'a>) -> Result<'a, u32> {
-        self.unsigned(cx, u32::MAX)
+    pub(super) fn to_unsigned_long(self, cx: &mut JsScope<'a>) -> Result<'a, u32> {
+        self.convert_to_int(cx, u32::MAX)
     }
 
-    fn unsigned_short(self, cx: &mut JsScope<'a>) -> Result<'a, u16> {
-        Ok(self.unsigned(cx, u16::MAX.into())? as u16)
+    fn to_unsigned_short(self, cx: &mut JsScope<'a>) -> Result<'a, u16> {
+        Ok(self.convert_to_int(cx, u16::MAX.into())? as u16)
     }
 
-    fn octet(self, cx: &mut JsScope<'a>) -> Result<'a, u8> {
-        Ok(self.unsigned(cx, u8::MAX.into())? as u8)
+    fn to_octet(self, cx: &mut JsScope<'a>) -> Result<'a, u8> {
+        Ok(self.convert_to_int(cx, u8::MAX.into())? as u8)
     }
 
-    fn enumeration<T>(
+    fn to_enumeration<T>(
         self,
         cx: &mut JsScope<'a>,
         name: &str,
         from_name: fn(&bun_core::String) -> Option<T>,
     ) -> Result<'a, T> {
-        let text = self.string(cx)?.view(&cx.heap)?;
+        let text = self.to_dom_string(cx)?.view(&cx.heap)?;
         from_name(&text).ok_or_else(|| {
-            let prefix = format!("{}{} '", self.origin, self.context);
+            let prefix = format!("{}{} '", self.source, self.context);
             let suffix = format!("' is not a valid enum value of type {name}.");
             cx.heap.error_with_code_of_parts(
                 ErrorCode::INVALID_ARG_VALUE,
@@ -286,35 +296,35 @@ impl<'a> IdlValue<'a, '_> {
         })
     }
 
-    pub(super) fn format(self, cx: &mut JsScope<'a>) -> Result<'a, KeyFormat> {
-        self.enumeration(cx, "KeyFormat", KeyFormat::from_name)
+    pub(super) fn to_key_format(self, cx: &mut JsScope<'a>) -> Result<'a, KeyFormat> {
+        self.to_enumeration(cx, "KeyFormat", KeyFormat::from_name)
     }
 
-    fn sequence(
+    fn for_each_element(
         self,
         cx: &mut JsScope<'a>,
-        each: &mut dyn FnMut(&mut JsScope<'a>, IdlValue<'a, '_>) -> Result<'a, ()>,
+        f: &mut dyn FnMut(&mut JsScope<'a>, IdlValue<'a, '_>) -> Result<'a, ()>,
     ) -> Result<'a, ()> {
-        /// A sparse array is as long as it likes, and an iterator does not have to end.
+        /// A sparse array can have any length, and an iterator may never end.
         const MAX_ELEMENTS: usize = 1 << 16;
-        let mut element = |cx: &mut JsScope<'a>, value, index| {
+        let mut visit = |cx: &mut JsScope<'a>, value, index| {
             if index == MAX_ELEMENTS {
-                return Err(self.error(&cx.heap, "has too many elements."));
+                return Err(self.invalid_arg_type(&cx.heap, "has too many elements."));
             }
-            let (origin, context) = (self.origin, Context::Element(&self.context, index));
+            let (source, context) = (self.source, Context::Element(&self.context, index));
             let element = IdlValue {
                 value,
-                origin,
+                source,
                 context,
             };
-            each(cx, element)
+            f(cx, element)
         };
         if self.is_parsed_json() {
             if let Some(array) = self.value.downcast::<JSArray>() {
                 for index in 0..array.length() {
                     let value = JSObject::get_index(array.to_js(), cx.global(), index)?;
                     let value = JsLocal::new(&cx.heap, value);
-                    element(cx, value, index as usize)?;
+                    visit(cx, value, index as usize)?;
                 }
                 return Ok(());
             }
@@ -323,25 +333,29 @@ impl<'a> IdlValue<'a, '_> {
         {
             let mut index = 0;
             return Ok(object.try_for_each_with(cx, method, |cx, value| {
-                element(cx, value, index).map_err(|error| error.into_js_error(cx.global()))?;
+                visit(cx, value, index).map_err(|error| error.into_js_error(cx.global()))?;
                 index += 1;
                 Ok(())
             })?);
         }
-        Err(self.error(&cx.heap, "cannot be converted to sequence."))
+        Err(self.invalid_arg_type(&cx.heap, "cannot be converted to sequence."))
     }
 
-    pub(super) fn usages(self, cx: &mut JsScope<'a>) -> Result<'a, KeyUsages> {
+    pub(super) fn to_key_usages(self, cx: &mut JsScope<'a>) -> Result<'a, KeyUsages> {
         let mut usages = KeyUsages::empty();
-        self.sequence(cx, &mut |cx, usage| {
-            usages |= usage.enumeration(cx, "KeyUsage", KeyUsage::from_name)?;
+        self.for_each_element(cx, &mut |cx, usage| {
+            usages |= usage.to_enumeration(cx, "KeyUsage", KeyUsage::from_name)?;
             Ok(())
         })?;
         Ok(usages)
     }
 
-    pub(super) fn key(self, heap: &JsHeap<'a>) -> Result<'a, WrapperGuard<'a, CryptoKey>> {
-        (self.value.as_class_ref()).ok_or_else(|| self.error(heap, "is not of type CryptoKey."))
+    pub(super) fn to_crypto_key(
+        self,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, WrapperGuard<'a, CryptoKey>> {
+        (self.value.as_class_ref())
+            .ok_or_else(|| self.invalid_arg_type(heap, "is not of type CryptoKey."))
     }
 
     pub(super) fn is_buffer_source(self) -> bool {
@@ -350,12 +364,15 @@ impl<'a> IdlValue<'a, '_> {
     }
 
     /// Neither shared nor resizable.
-    pub(super) fn buffer_source(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, BufferSource>> {
+    pub(super) fn to_buffer_source(
+        self,
+        heap: &JsHeap<'a>,
+    ) -> Result<'a, JsLocal<'a, BufferSource>> {
         let (buffer, is_resizable) = if let Some(view) = self.value.downcast::<JSArrayBufferView>()
         {
             if view.is_shared() {
                 let reason = "is a view on a SharedArrayBuffer, which is not allowed.";
-                return Err(self.error(heap, reason));
+                return Err(self.invalid_arg_type(heap, reason));
             }
             (view.upcast(), view.is_resizable())
         } else if let Some(buffer) = self.value.downcast::<JSArrayBuffer>()
@@ -364,30 +381,33 @@ impl<'a> IdlValue<'a, '_> {
             (buffer.upcast(), buffer.max_byte_length().is_some())
         } else {
             let reason = "is not instance of ArrayBuffer, Buffer, TypedArray, or DataView.";
-            return Err(self.error(heap, reason));
+            return Err(self.invalid_arg_type(heap, reason));
         };
         if is_resizable {
             let reason = "is backed by a resizable ArrayBuffer, which is not allowed.";
-            return Err(self.error(heap, reason));
+            return Err(self.invalid_arg_type(heap, reason));
         }
         Ok(buffer)
     }
 
-    fn uint8_array(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, BufferSource>> {
+    fn to_uint8_array(self, heap: &JsHeap<'a>) -> Result<'a, JsLocal<'a, BufferSource>> {
         match self.value.to_js().js_type() {
-            JSType::Uint8Array => self.buffer_source(heap),
-            _ => Err(self.error(heap, "is not an Uint8Array object.")),
+            JSType::Uint8Array => self.to_buffer_source(heap),
+            _ => Err(self.invalid_arg_type(heap, "is not an Uint8Array object.")),
         }
     }
 
-    pub(super) fn algorithm(self, cx: &mut JsScope<'a>) -> Result<'a, AlgorithmIdentifier<'a>> {
+    pub(super) fn to_algorithm_identifier(
+        self,
+        cx: &mut JsScope<'a>,
+    ) -> Result<'a, AlgorithmIdentifier<'a>> {
         match self.value.downcast() {
             Some(object) => Ok(AlgorithmIdentifier::Object(object)),
-            None => self.string(cx).map(AlgorithmIdentifier::Name),
+            None => self.to_dom_string(cx).map(AlgorithmIdentifier::Name),
         }
     }
 
-    fn member(
+    fn get_member(
         &self,
         cx: &mut JsScope<'a>,
         key: &'static str,
@@ -401,14 +421,19 @@ impl<'a> IdlValue<'a, '_> {
         };
         Ok(value.filter(|it| !it.is_undefined()).map(|value| IdlValue {
             value,
-            origin: self.origin,
+            source: self.source,
             context: Context::Member(key, &self.context),
         }))
     }
 
     #[cold]
-    fn missing_member(self, heap: &JsHeap<'a>, dictionary: Dictionary, key: &str) -> Error<'a> {
-        let name = dictionary.name();
+    fn missing_member(
+        self,
+        heap: &JsHeap<'a>,
+        dictionary_type: DictionaryType,
+        key: &str,
+    ) -> Error<'a> {
+        let name = dictionary_type.name();
         self.error_with_code(
             heap,
             ErrorCode::MISSING_OPTION,
@@ -422,62 +447,62 @@ impl<'a> IdlValue<'a, '_> {
         if self.value.is_undefined_or_null() || self.value.to_js().is_object() {
             return Ok(());
         }
-        Err(self.error(heap, "cannot be converted to a dictionary"))
+        Err(self.invalid_arg_type(heap, "cannot be converted to a dictionary"))
     }
 
-    fn string_member(
+    fn get_string_member(
         &self,
         cx: &mut JsScope<'a>,
         key: &'static str,
     ) -> Result<'a, Option<bun_core::String>> {
-        (self.member(cx, key)?.map(|it| it.owned_string(cx))).transpose()
+        (self.get_member(cx, key)?.map(|it| it.to_owned_string(cx))).transpose()
     }
 
-    pub(super) fn json_web_key(self, cx: &mut JsScope<'a>) -> Result<'a, JsonWebKey> {
+    pub(super) fn to_json_web_key(self, cx: &mut JsScope<'a>) -> Result<'a, JsonWebKey> {
         self.check_dictionary(&cx.heap)?;
         Ok(JsonWebKey {
-            alg: self.string_member(cx, "alg")?,
-            crv: self.string_member(cx, "crv")?,
-            d: self.string_member(cx, "d")?,
-            dp: self.string_member(cx, "dp")?,
-            dq: self.string_member(cx, "dq")?,
-            e: self.string_member(cx, "e")?,
-            ext: self.member(cx, "ext")?.map(IdlValue::boolean),
-            k: self.string_member(cx, "k")?,
-            key_ops: match self.member(cx, "key_ops")? {
+            alg: self.get_string_member(cx, "alg")?,
+            crv: self.get_string_member(cx, "crv")?,
+            d: self.get_string_member(cx, "d")?,
+            dp: self.get_string_member(cx, "dp")?,
+            dq: self.get_string_member(cx, "dq")?,
+            e: self.get_string_member(cx, "e")?,
+            ext: self.get_member(cx, "ext")?.map(IdlValue::to_boolean),
+            k: self.get_string_member(cx, "k")?,
+            key_ops: match self.get_member(cx, "key_ops")? {
                 None => None,
-                Some(operations) => {
-                    let mut all = KeyOps::default();
-                    operations.sequence(cx, &mut |cx, name| {
-                        all.add(name.string(cx)?.as_value().to_wtf_string(cx)?);
+                Some(value) => {
+                    let mut key_ops = KeyOps::default();
+                    value.for_each_element(cx, &mut |cx, name| {
+                        key_ops.add(name.to_dom_string(cx)?.as_value().to_wtf_string(cx)?);
                         Ok(())
                     })?;
-                    Some(all)
+                    Some(key_ops)
                 }
             },
-            kty: self.string_member(cx, "kty")?,
-            n: self.string_member(cx, "n")?,
-            has_oth: match self.member(cx, "oth")? {
+            kty: self.get_string_member(cx, "kty")?,
+            n: self.get_string_member(cx, "n")?,
+            has_oth: match self.get_member(cx, "oth")? {
                 None => false,
                 Some(primes) => {
-                    primes.sequence(cx, &mut |cx, prime| {
+                    primes.for_each_element(cx, &mut |cx, prime| {
                         prime.check_dictionary(&cx.heap)?;
                         for key in ["d", "r", "t"] {
-                            prime.string_member(cx, key)?;
+                            prime.get_string_member(cx, key)?;
                         }
                         Ok(())
                     })?;
                     true
                 }
             },
-            p: self.string_member(cx, "p")?,
-            r#priv: self.string_member(cx, "priv")?,
-            r#pub: self.string_member(cx, "pub")?,
-            q: self.string_member(cx, "q")?,
-            qi: self.string_member(cx, "qi")?,
-            r#use: self.string_member(cx, "use")?,
-            x: self.string_member(cx, "x")?,
-            y: self.string_member(cx, "y")?,
+            p: self.get_string_member(cx, "p")?,
+            r#priv: self.get_string_member(cx, "priv")?,
+            r#pub: self.get_string_member(cx, "pub")?,
+            q: self.get_string_member(cx, "q")?,
+            qi: self.get_string_member(cx, "qi")?,
+            r#use: self.get_string_member(cx, "use")?,
+            x: self.get_string_member(cx, "x")?,
+            y: self.get_string_member(cx, "y")?,
         })
     }
 }
@@ -494,16 +519,16 @@ pub(super) fn parse_jwk<'a>(cx: &mut JsScope<'a>, utf8: &[u8]) -> Result<'a, Jso
         let json = bun_core::StringView::from_bytes(bun_core::strings::without_utf8_bom(utf8));
         let value = json.to_js_by_parse_json(cx.global());
         let value = value.map(|it| JsLocal::new(&cx.heap, it));
-        // The message of the parser quotes the text.
+        // The parser's own message would quote key material.
         let Some(value) = catch_exception(cx, value.map_err(Error::from))? else {
             return Err(cx.heap.syntax_error(format_args!("Failed to parse JSON")));
         };
         IdlValue {
             value,
-            origin: Origin::ParsedJson,
+            source: ValueSource::ParsedJson,
             context: Context::Value,
         }
-        .json_web_key(cx)
+        .to_json_web_key(cx)
     }
     let code = DOMExceptionCode::DataError;
     match parse(cx, utf8) {
@@ -514,13 +539,13 @@ pub(super) fn parse_jwk<'a>(cx: &mut JsScope<'a>, utf8: &[u8]) -> Result<'a, Jso
 }
 
 /// The arguments of a method of `SubtleCrypto`, from left to right.
-pub(super) struct Arguments<'a> {
+pub(super) struct ArgumentReader<'a> {
     method: &'static str,
     args: &'a [JsLocal<'a>],
     index: usize,
 }
 
-impl<'a> Arguments<'a> {
+impl<'a> ArgumentReader<'a> {
     pub(super) fn new(
         heap: &JsHeap<'a>,
         method: &'static str,
@@ -534,10 +559,10 @@ impl<'a> Arguments<'a> {
                 index: 0,
             });
         }
-        let (origin, present) = (Origin::Method(method), args.len());
+        let (source, present) = (ValueSource::Method(method), args.len());
         Err(heap.error_with_code(
             ErrorCode::MISSING_ARGS,
-            format_args!("{origin}{required} arguments required, but only {present} present."),
+            format_args!("{source}{required} arguments required, but only {present} present."),
         ))
     }
 
@@ -546,7 +571,7 @@ impl<'a> Arguments<'a> {
         self.index += 1;
         IdlValue {
             value: (self.args.get(index).copied()).unwrap_or(JsLocal::UNDEFINED),
-            origin: Origin::Method(self.method),
+            source: ValueSource::Method(self.method),
             context: Context::Argument(index),
         }
     }
@@ -556,29 +581,35 @@ impl<'a> Arguments<'a> {
 
 struct IdlDictionary<'a> {
     value: IdlValue<'a, 'static>,
-    dictionary: Dictionary,
+    dictionary_type: DictionaryType,
 }
 
 impl<'a> IdlDictionary<'a> {
-    fn optional(
+    fn optional_member(
         &self,
         cx: &mut JsScope<'a>,
         key: &'static str,
     ) -> Result<'a, Option<IdlValue<'a, '_>>> {
-        self.value.member(cx, key)
+        self.value.get_member(cx, key)
     }
 
-    fn required(&self, cx: &mut JsScope<'a>, key: &'static str) -> Result<'a, IdlValue<'a, '_>> {
-        (self.value.member(cx, key)?)
-            .ok_or_else(|| self.value.missing_member(&cx.heap, self.dictionary, key))
+    fn required_member(
+        &self,
+        cx: &mut JsScope<'a>,
+        key: &'static str,
+    ) -> Result<'a, IdlValue<'a, '_>> {
+        (self.value.get_member(cx, key)?).ok_or_else(|| {
+            self.value
+                .missing_member(&cx.heap, self.dictionary_type, key)
+        })
     }
 
-    fn buffer_source(
+    fn required_buffer_source(
         &self,
         cx: &mut JsScope<'a>,
         key: &'static str,
     ) -> Result<'a, JsLocal<'a, BufferSource>> {
-        self.required(cx, key)?.buffer_source(&cx.heap)
+        self.required_member(cx, key)?.to_buffer_source(&cx.heap)
     }
 
     fn optional_buffer_source(
@@ -586,11 +617,15 @@ impl<'a> IdlDictionary<'a> {
         cx: &mut JsScope<'a>,
         key: &'static str,
     ) -> Result<'a, Option<JsLocal<'a, BufferSource>>> {
-        (self.optional(cx, key)?.map(|it| it.buffer_source(&cx.heap))).transpose()
+        (self
+            .optional_member(cx, key)?
+            .map(|it| it.to_buffer_source(&cx.heap)))
+        .transpose()
     }
 
     fn hash(&self, cx: &mut JsScope<'a>) -> Result<'a, AlgorithmIdentifier<'a>> {
-        self.required(cx, "hash")?.algorithm(cx)
+        self.required_member(cx, "hash")?
+            .to_algorithm_identifier(cx)
     }
 
     /// All members are read before a hash is normalized. That can run script, so buffers are copied last.
@@ -598,78 +633,85 @@ impl<'a> IdlDictionary<'a> {
         let copy_optional = |heap: &JsHeap<'a>, buffer: Option<JsLocal<'a, BufferSource>>| {
             buffer.map_or_else(|| Ok(Vec::new()), |buffer| copy_bytes(heap, buffer))
         };
-        Ok(match self.dictionary {
-            Dictionary::Algorithm => Params::None,
-            Dictionary::RsaHashedKeyGenParams => {
-                let modulus_length = self.required(cx, "modulusLength")?.unsigned_long(cx)?;
-                let exponent = (self.required(cx, "publicExponent")?).uint8_array(&cx.heap)?;
+        Ok(match self.dictionary_type {
+            DictionaryType::Algorithm => Params::None,
+            DictionaryType::RsaHashedKeyGenParams => {
+                let modulus_length = self
+                    .required_member(cx, "modulusLength")?
+                    .to_unsigned_long(cx)?;
+                let exponent =
+                    (self.required_member(cx, "publicExponent")?).to_uint8_array(&cx.heap)?;
                 Params::RsaKeyGen {
                     hash: self.hash(cx)?.normalize_hash(cx)?,
                     modulus_length,
                     public_exponent: copy_bytes(&cx.heap, exponent)?,
                 }
             }
-            Dictionary::RsaHashedImportParams | Dictionary::EcdsaParams => {
+            DictionaryType::RsaHashedImportParams | DictionaryType::EcdsaParams => {
                 Params::Hash(self.hash(cx)?.normalize_hash(cx)?)
             }
-            Dictionary::RsaPssParams => Params::RsaPss {
-                salt_length: self.required(cx, "saltLength")?.unsigned_long(cx)?,
+            DictionaryType::RsaPssParams => Params::RsaPss {
+                salt_length: self
+                    .required_member(cx, "saltLength")?
+                    .to_unsigned_long(cx)?,
             },
-            Dictionary::RsaOaepParams => {
+            DictionaryType::RsaOaepParams => {
                 let label = self.optional_buffer_source(cx, "label")?;
                 Params::RsaOaep {
                     label: copy_optional(&cx.heap, label)?,
                 }
             }
-            Dictionary::EcKeyGenParams | Dictionary::EcKeyImportParams => {
-                let name = self.required(cx, "namedCurve")?.string(cx)?;
+            DictionaryType::EcKeyGenParams | DictionaryType::EcKeyImportParams => {
+                let name = self.required_member(cx, "namedCurve")?.to_dom_string(cx)?;
                 Params::NamedCurve(NamedCurve::from_name(
                     name.view(&cx.heap)?.to_encoded_slice(),
                 ))
             }
-            Dictionary::EcdhKeyDeriveParams => {
-                let key = self.required(cx, "public")?.key(&cx.heap)?;
+            DictionaryType::EcdhKeyDeriveParams => {
+                let key = self
+                    .required_member(cx, "public")?
+                    .to_crypto_key(&cx.heap)?;
                 Params::PublicKey(web::CryptoKey::clone(&key))
             }
-            Dictionary::AesKeyGenParams | Dictionary::AesDerivedKeyParams => {
-                Params::AesLength(self.required(cx, "length")?.unsigned_short(cx)?)
+            DictionaryType::AesKeyGenParams | DictionaryType::AesDerivedKeyParams => {
+                Params::AesLength(self.required_member(cx, "length")?.to_unsigned_short(cx)?)
             }
-            Dictionary::AesCtrParams => {
-                let counter = self.buffer_source(cx, "counter")?;
+            DictionaryType::AesCtrParams => {
+                let counter = self.required_buffer_source(cx, "counter")?;
                 Params::AesCtr {
-                    length: self.required(cx, "length")?.octet(cx)?,
+                    length: self.required_member(cx, "length")?.to_octet(cx)?,
                     counter: copy_bytes(&cx.heap, counter)?,
                 }
             }
-            Dictionary::AesCbcParams | Dictionary::AesCfbParams => {
-                let iv = self.buffer_source(cx, "iv")?;
+            DictionaryType::AesCbcParams | DictionaryType::AesCfbParams => {
+                let iv = self.required_buffer_source(cx, "iv")?;
                 Params::Iv(copy_bytes(&cx.heap, iv)?)
             }
-            Dictionary::AeadParams => {
+            DictionaryType::AeadParams => {
                 let additional_data = self.optional_buffer_source(cx, "additionalData")?;
-                let iv = self.buffer_source(cx, "iv")?;
-                let tag_length = self.optional(cx, "tagLength")?;
+                let iv = self.required_buffer_source(cx, "iv")?;
+                let tag_length = self.optional_member(cx, "tagLength")?;
                 Params::Aead {
-                    tag_length: tag_length.map(|it| it.octet(cx)).transpose()?,
+                    tag_length: tag_length.map(|it| it.to_octet(cx)).transpose()?,
                     additional_data: copy_optional(&cx.heap, additional_data)?,
                     iv: copy_bytes(&cx.heap, iv)?,
                 }
             }
-            Dictionary::HmacKeyGenParams | Dictionary::HmacImportParams => {
+            DictionaryType::HmacKeyGenParams | DictionaryType::HmacImportParams => {
                 let hash = self.hash(cx)?;
-                let length = self.optional(cx, "length")?;
-                let length = length.map(|it| it.unsigned_long(cx)).transpose()?;
+                let length = self.optional_member(cx, "length")?;
+                let length = length.map(|it| it.to_unsigned_long(cx)).transpose()?;
                 let hash = hash.normalize_hash(cx)?;
-                match self.dictionary {
-                    Dictionary::HmacKeyGenParams => Params::HmacKeyGen { hash, length },
+                match self.dictionary_type {
+                    DictionaryType::HmacKeyGenParams => Params::HmacKeyGen { hash, length },
                     _ => Params::HmacImport { hash, length },
                 }
             }
-            Dictionary::HkdfParams => {
+            DictionaryType::HkdfParams => {
                 let hash = self.hash(cx)?;
                 let (info, salt) = (
-                    self.buffer_source(cx, "info")?,
-                    self.buffer_source(cx, "salt")?,
+                    self.required_buffer_source(cx, "info")?,
+                    self.required_buffer_source(cx, "salt")?,
                 );
                 Params::Hkdf {
                     hash: hash.normalize_hash(cx)?,
@@ -677,17 +719,19 @@ impl<'a> IdlDictionary<'a> {
                     salt: copy_bytes(&cx.heap, salt)?,
                 }
             }
-            Dictionary::Pbkdf2Params => {
+            DictionaryType::Pbkdf2Params => {
                 let hash = self.hash(cx)?;
-                let iterations = self.required(cx, "iterations")?.unsigned_long(cx)?;
-                let salt = self.buffer_source(cx, "salt")?;
+                let iterations = self
+                    .required_member(cx, "iterations")?
+                    .to_unsigned_long(cx)?;
+                let salt = self.required_buffer_source(cx, "salt")?;
                 Params::Pbkdf2 {
                     hash: hash.normalize_hash(cx)?,
                     iterations,
                     salt: copy_bytes(&cx.heap, salt)?,
                 }
             }
-            Dictionary::ContextParams => {
+            DictionaryType::ContextParams => {
                 let context = self.optional_buffer_source(cx, "context")?;
                 Params::Context(copy_optional(&cx.heap, context)?)
             }
@@ -696,24 +740,27 @@ impl<'a> IdlDictionary<'a> {
 }
 
 impl<'a> AlgorithmIdentifier<'a> {
-    fn to_dictionary(self, dictionary: Dictionary) -> IdlDictionary<'a> {
+    fn to_dictionary(self, dictionary_type: DictionaryType) -> IdlDictionary<'a> {
         let value = IdlValue {
             value: match self {
                 Self::Object(object) => object.as_value(),
                 Self::Name(_) => JsLocal::UNDEFINED,
             },
-            origin: Origin::Normalizing,
+            source: ValueSource::Normalization,
             context: Context::PassedAlgorithm,
         };
-        IdlDictionary { value, dictionary }
+        IdlDictionary {
+            value,
+            dictionary_type,
+        }
     }
 
     fn name(self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a, JSString>> {
         match self {
             Self::Name(name) => Ok(name),
             Self::Object(_) => {
-                let members = self.to_dictionary(Dictionary::Algorithm);
-                members.required(cx, "name")?.string(cx)
+                let dictionary = self.to_dictionary(DictionaryType::Algorithm);
+                dictionary.required_member(cx, "name")?.to_dom_string(cx)
             }
         }
     }
@@ -726,7 +773,7 @@ impl<'a> AlgorithmIdentifier<'a> {
     }
 
     pub(super) fn normalize_hash(self, cx: &mut JsScope<'a>) -> Result<'a, HashAlgorithm> {
-        self.try_normalize_hash(cx)?.map_js_err(cx)
+        self.try_normalize_hash(cx)?.map_web_err(cx)
     }
 
     fn try_normalize(
@@ -735,9 +782,9 @@ impl<'a> AlgorithmIdentifier<'a> {
         operation: Operation,
     ) -> Result<'a, web::Result<NormalizedAlgorithm>> {
         let name = self.name(cx)?;
-        match name.lookup(&cx.heap, |name| Algorithm::from_name(name, operation))? {
-            Ok((algorithm, dictionary)) => {
-                let params = self.to_dictionary(dictionary).to_params(cx)?;
+        match name.lookup(&cx.heap, |name| Algorithm::lookup(name, operation))? {
+            Ok((algorithm, dictionary_type)) => {
+                let params = self.to_dictionary(dictionary_type).to_params(cx)?;
                 Ok(Ok(NormalizedAlgorithm { algorithm, params }))
             }
             Err(error) => Ok(Err(error)),
@@ -749,7 +796,7 @@ impl<'a> AlgorithmIdentifier<'a> {
         cx: &mut JsScope<'a>,
         operation: Operation,
     ) -> Result<'a, NormalizedAlgorithm> {
-        self.try_normalize(cx, operation)?.map_js_err(cx)
+        self.try_normalize(cx, operation)?.map_web_err(cx)
     }
 
     /// `None` where [`normalize`](Self::normalize) throws.

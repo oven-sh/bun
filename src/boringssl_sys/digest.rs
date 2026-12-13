@@ -77,7 +77,7 @@ pub struct DigestBytes {
 impl DigestBytes {
     /// SAFETY: `write` gets room for `EVP_MAX_MD_SIZE` bytes, and sets the length to what it has written.
     #[inline]
-    pub(crate) unsafe fn new(write: impl FnOnce(*mut u8, *mut c_uint)) -> Self {
+    pub(crate) unsafe fn new_with(write: impl FnOnce(*mut u8, *mut c_uint)) -> Self {
         let mut this = Self {
             bytes: [MaybeUninit::uninit(); _],
             len: 0,
@@ -117,7 +117,7 @@ impl EVP_MD {
     pub fn digest(&self, data: RacyBytes<'_>) -> DigestBytes {
         // SAFETY: BoringSSL reads `data.len()` bytes, whatever they are.
         unsafe {
-            DigestBytes::new(|out, len| {
+            DigestBytes::new_with(|out, len| {
                 EVP_Digest(data.as_ptr().cast(), data.len(), out, len, self, null_mut());
             })
         }
@@ -126,7 +126,7 @@ impl EVP_MD {
     pub fn hmac(&self, key: &[u8], data: &[u8]) -> Option<DigestBytes> {
         // SAFETY: each pointer is valid for the length next to it.
         let hmac = unsafe {
-            DigestBytes::new(|out, len| {
+            DigestBytes::new_with(|out, len| {
                 let (key, key_len) = (key.as_ptr().cast(), key.len());
                 HMAC(self, key, key_len, data.as_ptr(), data.len(), out, len);
             })
@@ -284,7 +284,7 @@ impl DigestCtx {
     pub fn finish(mut self) -> DigestBytes {
         // SAFETY: `new` has initialized the state.
         unsafe {
-            DigestBytes::new(|out, len| {
+            DigestBytes::new_with(|out, len| {
                 EVP_DigestFinal_ex(self.0.as_mut_ptr(), out, len);
             })
         }
@@ -299,7 +299,7 @@ impl Drop for DigestCtx {
     }
 }
 
-/// An HMAC that is being computed. It stays where it is, so that no move leaves behind what is derived from the key.
+/// Heap-allocated, so that a move leaves no key material behind.
 pub struct HmacCtx(NonNull<HMAC_CTX>);
 
 impl HmacCtx {
@@ -323,7 +323,7 @@ impl HmacCtx {
     pub fn finish(self) -> DigestBytes {
         // SAFETY: `new` has initialized the state.
         unsafe {
-            DigestBytes::new(|out, len| {
+            DigestBytes::new_with(|out, len| {
                 HMAC_Final(self.0.as_ptr(), out, len);
             })
         }

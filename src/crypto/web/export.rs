@@ -1,21 +1,23 @@
 //! `exportKey()`
 
-use bun_boringssl_sys::{ClearErrorOnReturn, EVP_PKEY, OpensslBytes, OwnedEvpPkey, PointForm};
+use bun_boringssl_sys::{
+    ClearErrorOnReturn, EVP_PKEY, OpensslBytes, OwnedEvpPkey, PointConversionForm,
+};
 use bun_core::SensitiveBytes;
 
-use super::error::{MUST_BE_PRIVATE, MUST_BE_PUBLIC, check};
+use super::error::{PRIVATE_KEY_REQUIRED, PUBLIC_KEY_REQUIRED, ensure};
 use super::jwk::export_jwk;
-use super::{CryptoKey, Error, ErrorKind, Family, KeyFormat, Result};
+use super::{CryptoKey, Error, ErrorKind, KeyClass, KeyFormat, Result};
 use crate::jwk::Members;
 use crate::key::{self, Key};
 
 pub enum ExportedKey<'k> {
     Bytes(SensitiveBytes),
-    /// In the order of the alphabet.
+    /// Alphabetical.
     Jwk(Members<'k>),
 }
 
-/// With the public key, which is not compressed.
+/// Includes the uncompressed public key.
 pub fn export_pkcs8(key: &EVP_PKEY) -> Option<OpensslBytes> {
     let Some(ec) = key.ec_key() else {
         return key.to_pkcs8_der();
@@ -26,17 +28,17 @@ pub fn export_pkcs8(key: &EVP_PKEY) -> Option<OpensslBytes> {
 }
 
 pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>> {
-    let (name, family) = (key.algorithm.name(), key.algorithm.family());
-    if matches!(family, Family::Kdf) {
+    let (name, class) = (key.algorithm.name(), key.algorithm.key_class());
+    if matches!(class, KeyClass::Kdf) {
         return Err(ErrorKind::NotSupportedError
             .with_message(format!("{name} key export is not supported")));
     }
-    check(
+    ensure(
         key.is_extractable,
         ErrorKind::InvalidAccessError,
         "key is not extractable",
     )?;
-    // A JWK whose modulus is 0 can be imported. These three formats are refused below, for any RSA key.
+    // A zero-modulus RSA key imports from JWK, but cannot be exported. The raw formats get their own error below.
     if !matches!(
         format,
         KeyFormat::RawPublic | KeyFormat::RawPrivate | KeyFormat::RawSeed
@@ -44,32 +46,32 @@ pub fn export_key(format: KeyFormat, key: &CryptoKey) -> Result<ExportedKey<'_>>
     {
         return Err(Error::operation_failed());
     }
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     let copy = |bytes: &[u8]| SensitiveBytes::try_copy(bytes).ok();
-    let bytes = match (format, family, &key.key) {
+    let bytes = match (format, class, &key.key) {
         (KeyFormat::Jwk, ..) => {
             return export_jwk(key)
                 .map(ExportedKey::Jwk)
                 .ok_or_else(Error::operation_failed);
         }
         (KeyFormat::RawSecret, _, Key::Secret(secret))
-        | (KeyFormat::Raw, Family::Aes | Family::Hmac, Key::Secret(secret)) => copy(secret),
+        | (KeyFormat::Raw, KeyClass::Aes | KeyClass::Hmac, Key::Secret(secret)) => copy(secret),
         (KeyFormat::Spki, _, Key::Public(_) | Key::Private(_)) => {
-            (key.require_public(MUST_BE_PUBLIC)?.to_spki_der()).and_then(|it| copy(&it))
+            (key.require_public(PUBLIC_KEY_REQUIRED)?.to_spki_der()).and_then(|it| copy(&it))
         }
         (KeyFormat::Pkcs8, _, Key::Public(_) | Key::Private(_)) => {
-            export_pkcs8(key.require_private(MUST_BE_PRIVATE)?).and_then(|it| copy(&it))
+            export_pkcs8(key.require_private(PRIVATE_KEY_REQUIRED)?).and_then(|it| copy(&it))
         }
-        (KeyFormat::Raw | KeyFormat::RawPublic, Family::Ec | Family::Okp(_), _)
-        | (KeyFormat::RawPublic, Family::Akp(_), _) => {
+        (KeyFormat::Raw | KeyFormat::RawPublic, KeyClass::Ec | KeyClass::Okp(_), _)
+        | (KeyFormat::RawPublic, KeyClass::Akp(_), _) => {
             let raw = key::export_raw_public(
-                key.require_public(MUST_BE_PUBLIC)?,
-                PointForm::Uncompressed,
+                key.require_public(PUBLIC_KEY_REQUIRED)?,
+                PointConversionForm::Uncompressed,
             );
             raw.ok().map(Into::into)
         }
-        (KeyFormat::RawSeed, Family::Akp(_), _) => {
-            key.require_private(MUST_BE_PRIVATE)?.private_seed()
+        (KeyFormat::RawSeed, KeyClass::Akp(_), _) => {
+            key.require_private(PRIVATE_KEY_REQUIRED)?.private_seed()
         }
         _ => {
             let (key_type, format) = (key.key_type().name(), format.name());

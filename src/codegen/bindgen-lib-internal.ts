@@ -3634,8 +3634,8 @@ export interface ClassOptions extends ClassTableColumns {
   errorCodeIfCalled?: string;
   /** With `webIDL`: the prototype of the prototype cannot be changed. */
   immutablePrototype?: boolean;
-  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"exceptFunctions"`, every function goes. */
-  outlivesFeature?: boolean | "exceptFunctions";
+  /** Code that `--trim` leaves makes instances, so only the constructor goes, and the methods of the prototype that the table of built-ins gives a feature. With `"accessorsOnly"`, every function goes. */
+  outlivesFeature?: boolean | "accessorsOnly";
   /** The class inherits from this one, which has `final: false`, as one WebIDL interface does from another. See "extends" in the docs. */
   extends?: ClassType;
   /** The struct is intrusively refcounted and the JS object holds one ref, so it can outlive the object. Every member takes `&self`. */
@@ -4072,7 +4072,7 @@ export class ClassType extends NamedType {
   readonly errorCodeIfCalled: string | undefined;
   readonly inheritsToStringTag: boolean;
   readonly immutablePrototype: boolean;
-  readonly outlivesFeature: boolean | "exceptFunctions";
+  readonly outlivesFeature: boolean | "accessorsOnly";
   readonly refCounted: boolean;
   /** No member has `mutates`, so every member takes `&self`. */
   readonly sharedThis: boolean;

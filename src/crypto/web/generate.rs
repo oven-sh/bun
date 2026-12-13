@@ -3,10 +3,10 @@
 use bun_boringssl_sys::{CHACHA20_POLY1305_KEY_LENGTH, ClearErrorOnReturn, OPENSSL_EC_NAMED_CURVE};
 
 use super::algorithm::exponent_to_u32;
-use super::error::check;
+use super::error::ensure;
 use super::{
-    Algorithm, CryptoKey, Error, ErrorKind, Family, HashAlgorithm, KeyUsages, NormalizedAlgorithm,
-    Params, Result, extract_public_key,
+    Algorithm, CryptoKey, Error, ErrorKind, HashAlgorithm, KeyClass, KeyUsages,
+    NormalizedAlgorithm, Params, Result, extract_public_key,
 };
 use crate::key::{Key, KeyGenParams};
 
@@ -24,7 +24,7 @@ pub struct GenerateKeyOperation {
 }
 
 pub enum GeneratedKey {
-    Key(CryptoKey),
+    Secret(CryptoKey),
     Pair {
         public: CryptoKey,
         private: CryptoKey,
@@ -39,15 +39,15 @@ impl GenerateKeyOperation {
     ) -> Result<Self> {
         let algorithm = normalized.algorithm;
         let allowed = algorithm.allowed_usages();
-        algorithm.check_acceptable_usages(usages, allowed.public | allowed.private)?;
+        algorithm.check_allowed_usages(usages, allowed.public | allowed.private)?;
         normalized.validate()?;
         let message = "Usages cannot be empty when creating a key.";
-        check(
+        ensure(
             !usages.is_disjoint(allowed.private),
             ErrorKind::SyntaxError,
             message,
         )?;
-        let spec = match (&normalized.params, algorithm.family()) {
+        let spec = match (&normalized.params, algorithm.key_class()) {
             (
                 Params::RsaKeyGen {
                     modulus_length,
@@ -63,12 +63,12 @@ impl GenerateKeyOperation {
                 nid: curve.nid(),
                 param_encoding: OPENSSL_EC_NAMED_CURVE,
             }),
-            (_, Family::Okp(it) | Family::Akp(it)) => KeySpec::Pair(KeyGenParams::Other(it)),
+            (_, KeyClass::Okp(it) | KeyClass::Akp(it)) => KeySpec::Pair(KeyGenParams::Nid(it)),
             (Params::AesLength(length), _) => KeySpec::Secret(usize::from(length / 8)),
             (Params::HmacKeyGen { hash, length }, _) => {
                 KeySpec::Secret(length.unwrap_or_else(|| hash.block_bits()) as usize / 8)
             }
-            (_, Family::ChaCha20Poly1305) => KeySpec::Secret(CHACHA20_POLY1305_KEY_LENGTH),
+            (_, KeyClass::ChaCha20Poly1305) => KeySpec::Secret(CHACHA20_POLY1305_KEY_LENGTH),
             _ => return Err(Error::operation_failed()),
         };
         Ok(Self {
@@ -80,13 +80,13 @@ impl GenerateKeyOperation {
         })
     }
 
-    /// An RSA key takes a search for primes.
+    /// RSA searches for primes.
     pub fn should_run_off_thread(&self) -> bool {
         matches!(self.spec, KeySpec::Pair(KeyGenParams::Rsa { .. }))
     }
 
     pub fn run(self) -> Result<GeneratedKey> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let new_key = |key, usages| CryptoKey {
             algorithm: self.algorithm,
             hash: self.hash,
@@ -96,8 +96,8 @@ impl GenerateKeyOperation {
         };
         let allowed = self.algorithm.allowed_usages();
         let generated = match self.spec {
-            KeySpec::Secret(len) => (Key::random_secret(len).ok())
-                .map(|secret| GeneratedKey::Key(new_key(secret, allowed.private))),
+            KeySpec::Secret(len) => (Key::generate_secret(len).ok())
+                .map(|secret| GeneratedKey::Secret(new_key(secret, allowed.private))),
             KeySpec::Pair(params) => params.generate_key().and_then(|private| {
                 Some(GeneratedKey::Pair {
                     public: CryptoKey {

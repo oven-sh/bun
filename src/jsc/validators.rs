@@ -18,19 +18,19 @@ fn argument_or_property(name: &str) -> &'static str {
 }
 
 impl<'a> JsHeap<'a> {
-    /// `name` can be as long as a string gets.
+    /// Does not abort when `string` has the maximum length.
     #[cold]
-    pub fn error_with_name(
+    pub fn error_with_string(
         &self,
         code: ErrorCode,
         prefix: &str,
-        name: JsLocal<'a, JSString>,
+        string: JsLocal<'a, JSString>,
         suffix: &str,
     ) -> Error<'a> {
         let [prefix, suffix] = [prefix, suffix].map(|it| EncodedSlice::latin1(it.as_bytes()));
-        match name.view(self) {
-            Ok(name) => {
-                self.error_with_code_of_parts(code, [prefix, name.to_encoded_slice(), suffix])
+        match string.view(self) {
+            Ok(string) => {
+                self.error_with_code_of_parts(code, [prefix, string.to_encoded_slice(), suffix])
             }
             Err(error) => error,
         }
@@ -58,7 +58,7 @@ impl<'a> JsScope<'a> {
         }
     }
 
-    /// `message`, and `value` as `%s` of `util.format()` has it.
+    /// Appends `value` to `message`, formatted like `%s` in `util.format()`.
     #[cold]
     pub fn error_with_value(
         &mut self,
@@ -67,7 +67,7 @@ impl<'a> JsScope<'a> {
         value: JsLocal<'a>,
     ) -> Error<'a> {
         if let Some(text) = value.as_string() {
-            return self.heap.error_with_name(code, message, text, "");
+            return self.heap.error_with_string(code, message, text, "");
         }
         let message = EncodedSlice::latin1(message.as_bytes());
         match JSGlobalObject::inspect_for_error_message(self.global(), value.to_js()) {

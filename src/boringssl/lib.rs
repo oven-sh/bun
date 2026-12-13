@@ -532,7 +532,7 @@ pub fn check_x509_host(x509: &boring::X509, host: &[u8], flags: u32) -> CheckMat
 
     let mut has_dns_san = false;
     match x509.subject_alt_names() {
-        // As in OpenSSL. TLS clients refuse an invalid one.
+        // As in OpenSSL, an invalid SAN counts as absent here. TLS verification rejects it.
         boring::SanLookup::Absent | boring::SanLookup::Invalid => {}
         boring::SanLookup::Names(names) => {
             for entry in names.subject_alt_names() {

@@ -1,4 +1,4 @@
-//! What is computed at once, or on the work pool for a callback.
+//! Jobs that run synchronously, or on the work pool with a callback.
 
 #![forbid(unsafe_code)]
 
@@ -7,24 +7,24 @@ use bun_jsc::bindgen::{Callable, JsLocal, JsScope, Result};
 use bun_jsc::{Completion, JSObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
 
 pub(super) trait CryptoJob: Send + Sized + 'static {
-    type Outcome: Send;
+    type Output: Send;
     /// The first argument of the callback if there is no error.
     const NO_ERROR: JSValue = JSValue::NULL;
 
     /// On any thread. A search for primes gives up once `should_continue` returns `false`.
-    fn run(self, should_continue: &dyn Fn() -> bool) -> Self::Outcome;
+    fn run(self, should_continue: &dyn Fn() -> bool) -> Self::Output;
 
-    fn outcome_into_js<'a>(
-        outcome: Self::Outcome,
+    fn output_into_js<'a>(
+        output: Self::Output,
         cx: &mut JsScope<'a>,
     ) -> Result<'a, CallbackArgs<'a>>;
 
     fn run_sync<'a>(self, cx: &mut JsScope<'a>) -> Result<'a, CallbackArgs<'a>> {
         let thread = cx.js_thread();
-        let _clear = ClearErrorOnReturn::enter();
-        let outcome = self.run(&|| thread.vm().script_allowed());
+        let _clear = ClearErrorOnReturn::new();
+        let output = self.run(&|| thread.vm().script_allowed());
         cx.heap.check_termination()?;
-        Self::outcome_into_js(outcome, cx)
+        Self::output_into_js(output, cx)
     }
 
     fn run_or_schedule<'a>(
@@ -40,11 +40,11 @@ pub(super) trait CryptoJob: Send + Sized + 'static {
     }
 
     fn schedule<'a>(self, cx: &mut JsScope<'a>, callback: JsLocal<'a, Callable>) {
-        schedule(cx, Box::new(JobState::Waiting(self)), callback);
+        schedule(cx, Box::new(JobState::Pending(self)), callback);
     }
 }
 
-/// What follows the error.
+/// The callback's arguments after `err`.
 pub(super) struct CallbackArgs<'a> {
     pub value: JsLocal<'a>,
     pub extra: Option<JsLocal<'a>>,
@@ -60,12 +60,12 @@ impl<'a, T> From<JsLocal<'a, T>> for CallbackArgs<'a> {
 }
 
 enum JobState<T: CryptoJob> {
-    Waiting(T),
+    Pending(T),
     Running,
-    Done(T::Outcome),
+    Done(T::Output),
 }
 
-/// An object, so that all the jobs share one instantiation of `Job`.
+/// Type-erased, so that all jobs share one instantiation of `Job`.
 trait DynJob: Send {
     fn run(&mut self, should_continue: &dyn Fn() -> bool);
     fn no_error(&self) -> JSValue;
@@ -74,7 +74,7 @@ trait DynJob: Send {
 
 impl<T: CryptoJob> DynJob for JobState<T> {
     fn run(&mut self, should_continue: &dyn Fn() -> bool) {
-        if let Self::Waiting(job) = core::mem::replace(self, Self::Running) {
+        if let Self::Pending(job) = core::mem::replace(self, Self::Running) {
             *self = Self::Done(job.run(should_continue));
         }
     }
@@ -85,8 +85,8 @@ impl<T: CryptoJob> DynJob for JobState<T> {
 
     fn into_js<'a>(self: Box<Self>, cx: &mut JsScope<'a>) -> Option<Result<'a, CallbackArgs<'a>>> {
         match *self {
-            Self::Done(outcome) => Some(T::outcome_into_js(outcome, cx)),
-            Self::Waiting(_) | Self::Running => None,
+            Self::Done(output) => Some(T::output_into_js(output, cx)),
+            Self::Pending(_) | Self::Running => None,
         }
     }
 }
@@ -96,18 +96,18 @@ struct BoxedJob(Box<dyn DynJob>);
 #[derive(bun_jsc::JsAffine)]
 struct CryptoJobJs {
     callback: Strong,
-    /// That of the caller, which need not be the first of the thread.
+    /// The caller's global object, which may not be the thread's default one.
     realm: Strong,
 }
 
-fn schedule<'a>(cx: &mut JsScope<'a>, state: Box<dyn DynJob>, callback: JsLocal<'a, Callable>) {
+fn schedule<'a>(cx: &mut JsScope<'a>, job: Box<dyn DynJob>, callback: JsLocal<'a, Callable>) {
     let global = cx.global();
     let callback = callback.to_js().with_async_context_if_needed(global);
     let js = CryptoJobJs {
         callback: Strong::create(callback, global),
         realm: Strong::create(global.to_js_value(), global),
     };
-    Job::<BoxedJob>::schedule(&cx.js_thread(), BoxedJob(state), js);
+    Job::<BoxedJob>::schedule(&cx.js_thread(), BoxedJob(job), js);
 }
 
 impl JobContext for BoxedJob {
@@ -115,8 +115,8 @@ impl JobContext for BoxedJob {
     type Js = CryptoJobJs;
 
     fn run(this: &mut Self, done: Completion<Self>) -> Option<Completion<Self>> {
-        // The next job on this thread reports what it finds in the queue.
-        let _clear = ClearErrorOnReturn::enter();
+        // Leftover errors would be reported by the next job on this thread.
+        let _clear = ClearErrorOnReturn::new();
         this.0.run(&|| done.ticket().script_allowed());
         Some(done)
     }

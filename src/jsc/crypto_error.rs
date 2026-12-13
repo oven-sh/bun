@@ -1,4 +1,4 @@
-//! What BoringSSL has to say about a failure, as Node reports it.
+//! BoringSSL errors, as Node reports them.
 #![forbid(unsafe_code)]
 
 use bstr::BStr;
@@ -8,19 +8,23 @@ use crate::JSObject;
 use crate::bindgen::{Error, JsLocal, JsScope, Result};
 
 impl<'a> JsScope<'a> {
-    /// With `fallback` for a message if there is no error to report.
+    /// With `default_message` if there is no error to report.
     #[cold]
-    pub fn crypto_error(&mut self, queue: &ErrorQueue, fallback: &str) -> Error<'a> {
-        match self.try_crypto_error(queue, fallback) {
+    pub fn crypto_error(&mut self, queue: &ErrorQueue, default_message: &str) -> Error<'a> {
+        match self.try_create_crypto_error(queue, default_message) {
             Ok(error) => Error::from_value(error),
             Err(error) => error,
         }
     }
 
     /// Node assigns the properties, so an inherited setter runs.
-    fn try_crypto_error(&mut self, queue: &ErrorQueue, fallback: &str) -> Result<'a, JsLocal<'a>> {
+    fn try_create_crypto_error(
+        &mut self,
+        queue: &ErrorQueue,
+        default_message: &str,
+    ) -> Result<'a, JsLocal<'a>> {
         let message = queue.message();
-        let message = BStr::new(message.as_deref().unwrap_or(fallback.as_bytes()));
+        let message = BStr::new(message.as_deref().unwrap_or(default_message.as_bytes()));
         let value = self
             .heap
             .error(format_args!("{message}"))

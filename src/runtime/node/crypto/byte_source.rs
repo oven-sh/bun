@@ -1,4 +1,4 @@
-//! Arguments that stand for bytes: Node's `getArrayBufferOrView()` and `ByteSource`.
+//! String or buffer arguments: Node's `getArrayBufferOrView()` and `ByteSource`.
 
 #![forbid(unsafe_code)]
 
@@ -15,8 +15,8 @@ use bun_jsc::js_array_buffer::BorrowedBytes;
 use bun_jsc::{JSArrayBufferView, JSString, JSStringView};
 use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
-use super::arguments::{
-    EXPECTED_STRING_OR_BUFFER, EXPECTED_STRING_OR_VIEW, Text, check_not_too_big, encoding_by_name,
+use super::util::{
+    EXPECTED_STRING_OR_BUFFER, EXPECTED_STRING_OR_VIEW, Text, check_size_int32, encoding_by_name,
     parse_input_encoding,
 };
 use crate::node::Encoding;
@@ -24,7 +24,7 @@ use crate::node::Encoding;
 const MAX_UTF8_BYTES_PER_LATIN1_UNIT: usize = 2;
 const MAX_UTF8_BYTES_PER_UTF16_UNIT: usize = 3;
 
-/// Node's `_transform()` and `_flush()` go to the handle, past the checks of `update()` and `digest()`.
+/// Node's `_transform()` and `_flush()` call the handle directly, skipping the checks of `update()` and `digest()`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Caller {
     Method,
@@ -42,7 +42,7 @@ impl Caller {
     }
 }
 
-/// JavaScript can detach or resize a buffer, so the bytes are read once it has run.
+/// JavaScript can detach or resize a buffer, so read the bytes only after it has run.
 #[derive(Clone, Copy)]
 pub(super) struct ByteSource<'a> {
     /// A buffer or a string. Two scalars are passed in registers, and an enum is not.
@@ -50,7 +50,7 @@ pub(super) struct ByteSource<'a> {
     encoding: Encoding,
 }
 
-enum Source<'a> {
+enum Kind<'a> {
     Buffer(JsLocal<'a, BufferSource>),
     Text(Text<'a>),
 }
@@ -71,10 +71,10 @@ impl<'a> ByteSource<'a> {
     }
 
     #[inline]
-    fn source(self) -> Source<'a> {
+    fn kind(self) -> Kind<'a> {
         match self.value.as_buffer_source() {
-            Some(buffer) => Source::Buffer(buffer),
-            None => Source::Text(self.value.as_string().unwrap()),
+            Some(buffer) => Kind::Buffer(buffer),
+            None => Kind::Text(self.value.as_string().unwrap()),
         }
     }
 
@@ -95,7 +95,7 @@ impl<'a> ByteSource<'a> {
 
     /// `getArrayBufferOrView()`
     #[inline]
-    pub(super) fn from_js_required(
+    pub(super) fn validate(
         cx: &mut JsScope<'a>,
         value: JsLocal<'a>,
         name: &dyn Display,
@@ -105,15 +105,15 @@ impl<'a> ByteSource<'a> {
             .ok_or_else(|| cx.invalid_arg_type(name, EXPECTED_STRING_OR_BUFFER, value))
     }
 
-    /// As [`from_js_required`](Self::from_js_required), for a function that does not take a detached buffer for an empty one.
+    /// Throws for a detached buffer instead of treating it as empty.
     #[inline]
-    pub(super) fn from_js_attached(
+    pub(super) fn validate_attached(
         cx: &mut JsScope<'a>,
         value: JsLocal<'a>,
         name: &dyn Display,
         encoding: JsLocal<'a>,
     ) -> Result<'a, Self> {
-        Self::from_js_required(cx, value, name, encoding)?.require_attached(&cx.heap)
+        Self::validate(cx, value, name, encoding)?.require_attached(&cx.heap)
     }
 
     #[inline]
@@ -131,7 +131,7 @@ impl<'a> ByteSource<'a> {
         Ok(self)
     }
 
-    /// What an `update()` method takes. An encoding that is not known is UTF-8.
+    /// An unknown encoding is UTF-8.
     #[inline]
     pub(super) fn from_update_args(
         cx: &mut JsScope<'a>,
@@ -154,9 +154,9 @@ impl<'a> ByteSource<'a> {
 
     #[inline]
     pub(super) fn read<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
-        match self.source() {
-            Source::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
-            Source::Text(text) => Ok(Bytes::from_text(text.view(heap)?, self.encoding)?),
+        match self.kind() {
+            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
+            Kind::Text(text) => Ok(Bytes::from_text(text.view(heap)?, self.encoding)?),
         }
     }
 
@@ -169,30 +169,29 @@ impl<'a> ByteSource<'a> {
 
     /// As [`read`](Self::read), with [`Bytes::from_text_bounded`].
     pub(super) fn read_utf8_bounded<'h>(self, heap: &'h JsHeap<'a>) -> Result<'a, Bytes<'h, 'a>> {
-        match self.source() {
-            Source::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
-            Source::Text(text) => Ok(Bytes::from_text_bounded(text.view(heap)?)?),
+        match self.kind() {
+            Kind::Buffer(buffer) => Ok(Bytes::Buffer(buffer.borrow_racy_bytes(heap))),
+            Kind::Text(text) => Ok(Bytes::from_text_bounded(text.view(heap)?)?),
         }
     }
 
-    /// As [`read`](Self::read), for what takes the bytes and is done with them.
     #[inline]
     pub(super) fn with_racy_bytes<R>(
         self,
         heap: &JsHeap<'a>,
         f: impl FnOnce(RacyBytes<'_>) -> R,
     ) -> Result<'a, R> {
-        let (borrowed, read);
-        let bytes = match self.source() {
-            Source::Buffer(buffer) => {
+        let (borrowed, converted);
+        let bytes = match self.kind() {
+            Kind::Buffer(buffer) => {
                 borrowed = buffer.borrow_racy_bytes(heap);
-                borrowed.racy()
+                borrowed.as_racy_bytes()
             }
-            Source::Text(text) => match flat_latin1_if_utf8(text, self.encoding) {
+            Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
                 Some(ascii) if strings::is_all_ascii(ascii) => ascii.into(),
                 _ => {
-                    read = self.read(heap)?;
-                    read.racy()
+                    converted = self.read(heap)?;
+                    converted.as_racy_bytes()
                 }
             },
         };
@@ -201,25 +200,29 @@ impl<'a> ByteSource<'a> {
         Ok(result)
     }
 
-    pub(super) fn copy_checked(self, heap: &JsHeap<'a>, name: &str) -> Result<'a, SensitiveBytes> {
+    pub(super) fn copy_checked(
+        self,
+        heap: &JsHeap<'a>,
+        size_error: &str,
+    ) -> Result<'a, SensitiveBytes> {
         let copy = |bytes: RacyBytes<'_>| {
-            check_not_too_big(heap, bytes.len(), name)?;
+            check_size_int32(heap, bytes.len(), size_error)?;
             Ok(SensitiveBytes::try_copy(bytes)?)
         };
-        let text = match self.source() {
-            Source::Buffer(buffer) => return buffer.with_racy_bytes(heap, copy),
-            Source::Text(text) => text.view(heap)?,
+        let text = match self.kind() {
+            Kind::Buffer(buffer) => return buffer.with_racy_bytes(heap, copy),
+            Kind::Text(text) => text.view(heap)?,
         };
         let units = text.to_encoded_slice();
         if is_encoded_as(units, self.encoding) {
             return copy(units.byte_slice().into());
         }
         let bytes = decode(units, self.encoding)?;
-        check_not_too_big(heap, bytes.len(), name)?;
+        check_size_int32(heap, bytes.len(), size_error)?;
         Ok(bytes)
     }
 
-    /// All of the bytes, in pieces. Nothing fails once `update` has been called.
+    /// Nothing fails once `update` has been called.
     #[inline]
     pub(super) fn for_each_chunk(
         self,
@@ -227,12 +230,12 @@ impl<'a> ByteSource<'a> {
         mut update: impl FnMut(RacyBytes<'_>),
     ) -> Result<'a, ()> {
         let borrowed;
-        let bytes = match self.source() {
-            Source::Buffer(buffer) => {
+        let bytes = match self.kind() {
+            Kind::Buffer(buffer) => {
                 borrowed = buffer.borrow_racy_bytes(heap);
-                borrowed.racy()
+                borrowed.as_racy_bytes()
             }
-            Source::Text(text) => match flat_latin1_if_utf8(text, self.encoding) {
+            Kind::Text(text) => match latin1_fast_path(text, self.encoding) {
                 Some(ascii) if strings::is_all_ascii(ascii) => ascii.into(),
                 Some(latin1) => {
                     latin1_to_utf8_chunks(latin1, &mut |it| update(it.into()));
@@ -251,17 +254,17 @@ impl<'a> ByteSource<'a> {
         Ok(())
     }
 
-    /// As [`for_each_chunk`](Self::for_each_chunk), with copies of what is in a buffer.
+    /// As [`for_each_chunk`](Self::for_each_chunk), but the bytes of a buffer are copied.
     pub(super) fn for_each_stable_chunk(
         self,
         heap: &JsHeap<'a>,
         mut update: impl FnMut(&[u8]),
     ) -> Result<'a, ()> {
-        match self.source() {
-            Source::Buffer(buffer) => {
+        match self.kind() {
+            Kind::Buffer(buffer) => {
                 buffer.with_racy_bytes(heap, |it| for_each_copied_chunk(it, update))
             }
-            Source::Text(text) => for_each_text_chunk(heap, text, self.encoding, &mut update)?,
+            Kind::Text(text) => for_each_text_chunk(heap, text, self.encoding, &mut update)?,
         }
         Ok(())
     }
@@ -287,7 +290,7 @@ fn parse_update_encoding<'a>(
 
 /// The common case, which needs no view of the string.
 #[inline]
-fn flat_latin1_if_utf8(text: Text<'_>, encoding: Encoding) -> Option<&[u8]> {
+fn latin1_fast_path(text: Text<'_>, encoding: Encoding) -> Option<&[u8]> {
     (encoding == Encoding::Utf8).then_some(text.flat_latin1()?.characters())
 }
 
@@ -378,7 +381,7 @@ pub(super) fn to_utf8(text: EncodedSlice<'_>) -> core::result::Result<SensitiveB
 
 const CHUNK_UNITS: usize = 4096;
 
-/// For what reads a byte twice, and counts on it to be the same.
+/// For consumers that read a byte twice and need the same value both times.
 #[inline(never)] // Keeps the 8 KB out of the stack frames of its callers.
 pub(super) fn for_each_copied_chunk(mut bytes: RacyBytes<'_>, mut update: impl FnMut(&[u8])) {
     const CHUNK_SIZE: usize = 8192;
@@ -436,7 +439,7 @@ impl<'a> Bytes<'_, 'a> {
         decode(units, encoding).map(Self::Owned)
     }
 
-    /// It fails before it allocates more bytes than a string can have characters, for what has no use for that many.
+    /// Fails instead of allocating more than `JSString::MAX_LENGTH` bytes.
     pub(super) fn from_text_bounded(
         text: JSStringView<'a>,
     ) -> core::result::Result<Self, AllocError> {
@@ -450,9 +453,9 @@ impl<'a> Bytes<'_, 'a> {
     }
 
     #[inline]
-    pub(super) fn racy(&self) -> RacyBytes<'_> {
+    pub(super) fn as_racy_bytes(&self) -> RacyBytes<'_> {
         match self {
-            Self::Buffer(buffer) => buffer.racy(),
+            Self::Buffer(buffer) => buffer.as_racy_bytes(),
             Self::Text(text) => text.byte_slice().into(),
             Self::Borrowed(bytes) => (*bytes).into(),
             Self::Owned(bytes) => bytes[..].into(),
@@ -461,28 +464,28 @@ impl<'a> Bytes<'_, 'a> {
 
     #[inline]
     pub(super) fn len(&self) -> usize {
-        self.racy().len()
+        self.as_racy_bytes().len()
     }
 
     #[inline]
     pub(super) fn is_empty(&self) -> bool {
-        self.racy().is_empty()
+        self.as_racy_bytes().is_empty()
     }
 
-    /// Replaces the bytes of a buffer by a copy, for what reads a byte twice.
+    /// Copies the bytes of a buffer, for consumers that read a byte twice.
     pub(super) fn make_stable(&mut self) -> core::result::Result<&[u8], AllocError> {
         self.make_stable_prefix(usize::MAX)
     }
 
-    /// The same, for what refuses more than `max_len` bytes, so one more is enough to copy.
+    /// Copies at most `max_len + 1` bytes, enough for the consumer to reject longer input.
     pub(super) fn make_stable_prefix(
         &mut self,
         max_len: usize,
     ) -> core::result::Result<&[u8], AllocError> {
         if let Self::Buffer(buffer) = self {
-            let all = buffer.racy();
-            let prefix = all.split_at(max_len.saturating_add(1));
-            *self = Self::Owned(SensitiveBytes::try_copy(prefix.map_or(all, |it| it.0))?);
+            let bytes = buffer.as_racy_bytes();
+            let prefix = bytes.split_at(max_len.saturating_add(1));
+            *self = Self::Owned(SensitiveBytes::try_copy(prefix.map_or(bytes, |it| it.0))?);
         }
         Ok(match self {
             Self::Buffer(_) => unreachable!(),
@@ -495,7 +498,7 @@ impl<'a> Bytes<'_, 'a> {
     pub(super) fn into_owned(self) -> core::result::Result<SensitiveBytes, AllocError> {
         match self {
             Self::Owned(bytes) => Ok(bytes),
-            _ => SensitiveBytes::try_copy(self.racy()),
+            _ => SensitiveBytes::try_copy(self.as_racy_bytes()),
         }
     }
 }

@@ -250,12 +250,12 @@ test.each([
   [["compressed"], '[ "compressed" ]'],
   [{}, "{}"],
   [Symbol.iterator, "Symbol(Symbol.iterator)"],
-])("ECDH - generateKeys refuses the format %p", (format, shown) => {
+])("ECDH - generateKeys refuses the format %p", (format, inspected) => {
   expect(() => (createECDH("prime256v1") as any).generateKeys(undefined, format)).toThrow(
     expect.objectContaining({
       name: "TypeError",
       code: "ERR_CRYPTO_ECDH_INVALID_FORMAT",
-      message: `Invalid ECDH format: ${shown}`,
+      message: `Invalid ECDH format: ${inspected}`,
     }),
   );
 });

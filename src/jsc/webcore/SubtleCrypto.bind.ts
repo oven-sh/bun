@@ -1,8 +1,8 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 
 const js = { capability: "js", throws: true } as const;
-const member = { invalidThis: "throwAsNode" } as const;
-const cached = { cache: true, passThis: true, capability: "heap", throws: true, ...member } as const;
+const brandCheck = { invalidThis: "throwAsNode" } as const;
+const cached = { cache: true, passThis: true, capability: "heap", throws: true, ...brandCheck } as const;
 
 export const KeyType = b.enumeration(["public", "private", "secret"]);
 const toJS = { toJS: true } as const;
@@ -39,8 +39,8 @@ export const CryptoKey = b.class({
   estimatedSize: true,
   construct: "illegal",
   proto: {
-    type: { getter: KeyType, ...member },
-    extractable: { getter: b.bool, ...member },
+    type: { getter: KeyType, ...brandCheck },
+    extractable: { getter: b.bool, ...brandCheck },
     algorithm: { getter: b.any, ...cached },
     usages: { getter: b.jsArray, ...cached },
     "@@inspectCustom": {
@@ -80,7 +80,7 @@ const method = (length: number) =>
 export const SubtleCrypto = b.class({
   rustPath: "crate::webcore::SubtleCrypto",
   webIDL: true,
-  outlivesFeature: "exceptFunctions",
+  outlivesFeature: "accessorsOnly",
   construct: "illegal",
   static: { supports: { args, length: 2, returns: b.bool, ...js } },
   proto: {

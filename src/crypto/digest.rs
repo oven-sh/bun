@@ -9,7 +9,7 @@ use bun_boringssl_sys::{
 type DigestFn = extern "C" fn() -> &'static EVP_MD;
 
 bun_core::comptime_string_map! {
-    /// At most 64, so that it is a tree of comparisons. The rest is in `LONG_NAMES`.
+    /// Past 64 keys the macro falls back to binary search, so the rest is in `LONG_ALIASES`.
     static DIGESTS: DigestFn = {
         b"blake2b256" => EVP_blake2b256,
         b"blake2b-512" => EVP_blake2b512,
@@ -70,7 +70,7 @@ bun_core::comptime_string_map! {
 }
 
 bun_core::comptime_string_map! {
-    static LONG_NAMES: DigestFn = {
+    static LONG_ALIASES: DigestFn = {
         b"md5withrsaencryption" => EVP_md5,
         b"ripemd160withrsa" => EVP_ripemd160,
         b"sha1withrsaencryption" => EVP_sha1,
@@ -87,7 +87,7 @@ bun_core::comptime_string_map! {
     };
 }
 
-/// Node's `getHashes()`, in its order, for what [`by_name`] finds, and md4, which Node leaves to its legacy provider.
+/// Node's `getHashes()` in its order, limited to what [`by_name`] supports, plus md4.
 pub const NAMES: &[&str] = &[
     "RSA-MD5",
     "RSA-RIPEMD160",
@@ -157,7 +157,7 @@ pub fn by_name(name: &[u8]) -> Option<&'static EVP_MD> {
     // Most names are in lower case, which saves folding them.
     let known = (DIGESTS.get(name))
         .or_else(|| DIGESTS.get_ascii_case_insensitive(name))
-        .or_else(|| LONG_NAMES.get_ascii_case_insensitive(name));
+        .or_else(|| LONG_ALIASES.get_ascii_case_insensitive(name));
     if let Some(get) = known {
         return Some(get());
     }

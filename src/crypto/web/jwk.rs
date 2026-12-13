@@ -7,9 +7,9 @@ use bun_boringssl_sys::RsaPrivateComponents;
 use bun_core::{SensitiveBytes, String, WTFString};
 use bun_sort::SortByNumber as _;
 
-use super::error::{INVALID_KEY_DATA, check};
+use super::error::{INVALID_KEY_DATA, ensure};
 use super::{
-    Algorithm, Cause, CryptoKey, Error, ErrorKind, Family, KeyUsage, KeyUsages,
+    Algorithm, Cause, CryptoKey, Error, ErrorKind, KeyClass, KeyUsage, KeyUsages,
     NormalizedAlgorithm, Params, Result,
 };
 use crate::jwk::{self, Member, Members, Value};
@@ -86,14 +86,14 @@ fn member_equals(member: Option<&String>, expected: &str) -> bool {
     member.is_some_and(|it| it.eq_ascii(expected.as_bytes()))
 }
 
-fn decode(member: Option<&String>) -> Option<SensitiveBytes> {
-    jwk::decode(member?.to_encoded_slice()).ok()
+fn decode_member(member: Option<&String>) -> Option<SensitiveBytes> {
+    jwk::decode_base64url(member?.to_encoded_slice()).ok()
 }
 
-/// `None` if it is there, and cannot be decoded.
-fn decode_optional(member: Option<&String>) -> Option<Option<SensitiveBytes>> {
+/// `None` if it is present but invalid.
+fn decode_optional_member(member: Option<&String>) -> Option<Option<SensitiveBytes>> {
     match member {
-        Some(_) => decode(member).map(Some),
+        Some(_) => decode_member(member).map(Some),
         None => Some(None),
     }
 }
@@ -106,26 +106,26 @@ impl JsonWebKey {
         usages: KeyUsages,
     ) -> Result<()> {
         use ErrorKind::DataError;
-        let (kty, required): (_, &[_]) = match algorithm.family() {
-            Family::Rsa if self.d.is_none() => ("RSA", &[&self.n, &self.e]),
-            Family::Rsa => (
+        let (kty, required): (_, &[_]) = match algorithm.key_class() {
+            KeyClass::Rsa if self.d.is_none() => ("RSA", &[&self.n, &self.e]),
+            KeyClass::Rsa => (
                 "RSA",
                 &[
                     &self.n, &self.e, &self.p, &self.q, &self.dp, &self.dq, &self.qi,
                 ],
             ),
-            Family::Ec => ("EC", &[&self.crv, &self.x, &self.y]),
-            Family::Okp(_) => ("OKP", &[&self.crv, &self.x]),
-            Family::Akp(_) => ("AKP", &[&self.alg, &self.r#pub]),
+            KeyClass::Ec => ("EC", &[&self.crv, &self.x, &self.y]),
+            KeyClass::Okp(_) => ("OKP", &[&self.crv, &self.x]),
+            KeyClass::Akp(_) => ("AKP", &[&self.alg, &self.r#pub]),
             _ => ("oct", &[&self.k]),
         };
-        check(self.kty.is_some(), DataError, INVALID_KEY_DATA)?;
-        check(
+        ensure(self.kty.is_some(), DataError, INVALID_KEY_DATA)?;
+        ensure(
             member_equals(self.kty.as_ref(), kty),
             DataError,
             "Invalid JWK \"kty\" Parameter",
         )?;
-        check(
+        ensure(
             required.iter().all(|it| it.is_some()),
             DataError,
             INVALID_KEY_DATA,
@@ -135,26 +135,22 @@ impl JsonWebKey {
         } else {
             "enc"
         };
-        check(
+        ensure(
             usages.is_empty()
                 || self.r#use.is_none()
                 || member_equals(self.r#use.as_ref(), expected_use),
             DataError,
             "Invalid JWK \"use\" Parameter",
         )?;
-        if let Some(operations) = &self.key_ops {
-            check(
-                !operations.has_duplicate,
-                DataError,
-                "Duplicate key operation",
-            )?;
-            check(
-                operations.known.is_superset(usages),
+        if let Some(key_ops) = &self.key_ops {
+            ensure(!key_ops.has_duplicate, DataError, "Duplicate key operation")?;
+            ensure(
+                key_ops.known.is_superset(usages),
                 DataError,
                 "Key operations and usage mismatch",
             )?;
         }
-        check(
+        ensure(
             !is_extractable || self.ext != Some(false),
             DataError,
             "JWK \"ext\" Parameter and extractable mismatch",
@@ -165,15 +161,18 @@ impl JsonWebKey {
         let matches =
             self.alg.is_none() || expected.is_some_and(|it| member_equals(self.alg.as_ref(), it));
         let message = "JWK \"alg\" does not match the requested algorithm";
-        check(matches, ErrorKind::DataError, message)
+        ensure(matches, ErrorKind::DataError, message)
     }
 
     pub(super) fn to_secret(&self) -> Result<SensitiveBytes> {
-        decode(self.k.as_ref()).ok_or_else(Error::operation_failed)
+        decode_member(self.k.as_ref()).ok_or_else(Error::operation_failed)
     }
 
     fn to_rsa_key(&self) -> Option<Key> {
-        let (n, e) = (decode(self.n.as_ref())?, decode(self.e.as_ref())?);
+        let (n, e) = (
+            decode_member(self.n.as_ref())?,
+            decode_member(self.e.as_ref())?,
+        );
         // RFC 7518, 6.3.1.1
         let n = n.strip_prefix(&[0]).unwrap_or(&n);
         // BoringSSL has no multi-prime RSA.
@@ -183,16 +182,16 @@ impl JsonWebKey {
         if self.d.is_none() {
             return jwk::import_rsa(n, &e, None);
         }
-        let part = |member| decode(member).filter(|it| !it.is_empty());
+        let component = |member| decode_member(member).filter(|it| !it.is_empty());
         let (d, p, q) = (
-            part(self.d.as_ref())?,
-            part(self.p.as_ref())?,
-            part(self.q.as_ref())?,
+            component(self.d.as_ref())?,
+            component(self.p.as_ref())?,
+            component(self.q.as_ref())?,
         );
         let (dp, dq, qi) = (
-            part(self.dp.as_ref())?,
-            part(self.dq.as_ref())?,
-            part(self.qi.as_ref())?,
+            component(self.dp.as_ref())?,
+            component(self.dq.as_ref())?,
+            component(self.qi.as_ref())?,
         );
         let components = RsaPrivateComponents {
             d: &*d,
@@ -208,10 +207,10 @@ impl JsonWebKey {
     pub(super) fn to_asymmetric_key(&self, normalized: &NormalizedAlgorithm) -> Result<Key> {
         use ErrorKind::DataError;
         let algorithm = normalized.algorithm;
-        let (key, invalid) = match (algorithm.family(), &normalized.params) {
-            (Family::Okp(key_algorithm), _) => {
+        let (key, error_message) = match (algorithm.key_class(), &normalized.params) {
+            (KeyClass::Okp(key_algorithm), _) => {
                 let message = "JWK \"crv\" Parameter and algorithm name mismatch";
-                check(
+                ensure(
                     member_equals(self.crv.as_ref(), algorithm.name()),
                     DataError,
                     message,
@@ -220,35 +219,38 @@ impl JsonWebKey {
                     self.check_alg(Some("Ed25519"))?;
                 }
                 let import = || {
-                    let (x, d) = (decode(self.x.as_ref())?, decode_optional(self.d.as_ref())?);
+                    let (x, d) = (
+                        decode_member(self.x.as_ref())?,
+                        decode_optional_member(self.d.as_ref())?,
+                    );
                     // Other libraries append the public key to the seed.
                     let seed = (d.as_deref()).and_then(|it| it.strip_suffix(&x[..]));
                     let seed = seed.filter(|it| {
                         it.len() == OKP_PRIVATE_KEY_LENGTH && algorithm == Algorithm::Ed25519
                     });
-                    jwk::import_raw(key_algorithm, &x, seed.or(d.as_deref()))
+                    jwk::import_okp_or_akp(key_algorithm, &x, seed.or(d.as_deref()))
                 };
                 (import(), "Invalid JWK OKP key")
             }
-            (Family::Akp(key_algorithm), _) => {
+            (KeyClass::Akp(key_algorithm), _) => {
                 let message = "JWK \"alg\" Parameter and algorithm name mismatch";
-                check(
+                ensure(
                     member_equals(self.alg.as_ref(), algorithm.name()),
                     DataError,
                     message,
                 )?;
                 let import = || {
                     let (public, seed) = (
-                        decode(self.r#pub.as_ref())?,
-                        decode_optional(self.r#priv.as_ref())?,
+                        decode_member(self.r#pub.as_ref())?,
+                        decode_optional_member(self.r#priv.as_ref())?,
                     );
-                    jwk::import_raw(key_algorithm, &public, seed.as_deref())
+                    jwk::import_okp_or_akp(key_algorithm, &public, seed.as_deref())
                 };
                 (import(), "Invalid JWK AKP key")
             }
             (_, &Params::NamedCurve(Some(curve))) => {
                 let message = "JWK \"crv\" does not match the requested algorithm";
-                check(
+                ensure(
                     member_equals(self.crv.as_ref(), curve.name()),
                     DataError,
                     message,
@@ -258,9 +260,9 @@ impl JsonWebKey {
                 }
                 let import = || {
                     let (x, y, d) = (
-                        decode(self.x.as_ref())?,
-                        decode(self.y.as_ref())?,
-                        decode_optional(self.d.as_ref())?,
+                        decode_member(self.x.as_ref())?,
+                        decode_member(self.y.as_ref())?,
+                        decode_optional_member(self.d.as_ref())?,
                     );
                     jwk::import_ec(curve.nid(), &x, &y, d.as_deref())
                 };
@@ -271,11 +273,11 @@ impl JsonWebKey {
                 (self.to_rsa_key(), "Invalid JWK RSA key")
             }
         };
-        key.ok_or_else(|| Error::invalid_key_data(Cause::InvalidJwk(invalid)))
+        key.ok_or_else(|| Error::invalid_key_data(Cause::InvalidJwk(error_message)))
     }
 }
 
-/// In the order of the alphabet.
+/// Alphabetical.
 pub(super) fn export_jwk(key: &CryptoKey) -> Option<Members<'_>> {
     let len = match &key.key {
         Key::Secret(secret) => secret.len(),
@@ -290,15 +292,15 @@ pub(super) fn export_jwk(key: &CryptoKey) -> Option<Members<'_>> {
     Some(members)
 }
 
-/// With spaces up to a multiple of `block` bytes.
-pub fn jwk_to_json(members: &Members<'_>, block: usize) -> Result<SensitiveBytes> {
+/// Padded with spaces to a multiple of `block_size`.
+pub fn jwk_to_json(members: &Members<'_>, block_size: usize) -> Result<SensitiveBytes> {
     const MAX_USAGES_LENGTH: usize = 192;
     const MAX_MEMBER_OVERHEAD: usize = 32;
-    let bytes = members.iter().filter_map(|it| it.1.bytes());
-    let capacity = bytes.map(jwk::encoded_len).sum::<usize>()
+    let bytes = members.iter().filter_map(|it| it.1.as_bytes());
+    let capacity = bytes.map(jwk::base64url_len).sum::<usize>()
         + members.len() * MAX_MEMBER_OVERHEAD
         + MAX_USAGES_LENGTH
-        + block;
+        + block_size;
     let mut json = SensitiveBytes::try_with_capacity(capacity)?;
     json.append_with(capacity, |mut to| {
         for (index, (member, value)) in members.iter().enumerate() {
@@ -321,15 +323,15 @@ pub fn jwk_to_json(members: &Members<'_>, block: usize) -> Result<SensitiveBytes
                     to.append(text.as_bytes());
                     to.append(b"\"");
                 }
-                Value::Bytes(_) | Value::Secret(_) => {
+                Value::Bytes(_) | Value::BorrowedBytes(_) => {
                     to.append(b"\"");
-                    jwk::encode(value.bytes().unwrap_or_default(), to.reborrow());
+                    jwk::encode_base64url(value.as_bytes().unwrap_or_default(), to.reborrow());
                     to.append(b"\"");
                 }
             }
         }
         to.append(b"}");
-        while !(capacity - to.capacity()).is_multiple_of(block) {
+        while !(capacity - to.capacity()).is_multiple_of(block_size) {
             to.append(b" ");
         }
     });

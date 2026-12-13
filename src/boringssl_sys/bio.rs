@@ -1,4 +1,4 @@
-//! Memory for what BoringSSL encodes or prints, and passphrases for what it encrypts or decrypts.
+//! Memory BIOs and PEM passphrases.
 
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{NonNull, null, null_mut};
@@ -12,7 +12,7 @@ use crate::{
 };
 
 type ReadFn<T, R> = unsafe extern "C" fn(*mut BIO, *mut *mut T, pem_password_cb, *mut c_void) -> R;
-type WriteEncryptedFn<T> = unsafe extern "C" fn(
+type WritePrivateKeyFn<T> = unsafe extern "C" fn(
     &BIO,
     &T,
     Option<&'static EVP_CIPHER>,
@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn BIO_write_all(bio: *mut BIO, data: *const c_void, len: usize) -> c_int;
 }
 
-/// What BoringSSL has written. It is zeroed before it is freed.
+/// A memory BIO that is zeroed before it is freed.
 pub struct BioBytes(NonNull<BIO>);
 
 impl BioBytes {
@@ -79,7 +79,6 @@ pub enum Asn1Format {
     Pem,
 }
 
-/// How to encrypt a private key.
 #[derive(Clone, Copy)]
 pub struct KeyEncryption<'a> {
     pub cipher: &'static EVP_CIPHER,
@@ -91,10 +90,10 @@ pub(crate) fn write_bio<T>(value: &T, write: extern "C" fn(&BIO, &T) -> c_int) -
 }
 
 /// SAFETY: `write` takes its arguments as `PEM_write_bio_PrivateKey` does.
-pub(crate) unsafe fn write_encrypted<T>(
+pub(crate) unsafe fn write_private_key<T>(
     key: &T,
     encryption: Option<KeyEncryption<'_>>,
-    write: WriteEncryptedFn<T>,
+    write: WritePrivateKeyFn<T>,
 ) -> Option<BioBytes> {
     let (cipher, passphrase) = encryption.map(|it| (it.cipher, it.passphrase)).unzip();
     let passphrase = passphrase.unwrap_or_default();
@@ -104,7 +103,7 @@ pub(crate) unsafe fn write_encrypted<T>(
     BioBytes::new_with(|bio| unsafe { write(bio, key, cipher, pass, len, None, null_mut()) == 1 })
 }
 
-unsafe extern "C" fn copy_passphrase(
+unsafe extern "C" fn password_callback(
     buf: *mut c_char,
     size: c_int,
     _: c_int,
@@ -121,12 +120,12 @@ unsafe extern "C" fn copy_passphrase(
     passphrase.len() as c_int
 }
 
-/// The arguments of `read` belong together, and are not to be kept.
+/// `read` gets a password callback and its userdata, valid only during the call.
 fn with_passphrase<R>(
     mut passphrase: Option<&[u8]>,
     read: impl FnOnce(pem_password_cb, *mut c_void) -> R,
 ) -> R {
-    read(copy_passphrase, (&raw mut passphrase).cast())
+    read(password_callback, (&raw mut passphrase).cast())
 }
 
 /// SAFETY: `read` takes its arguments as `PEM_read_bio_PrivateKey` does, and `R` is an `Option` of what owns its result.
@@ -136,12 +135,12 @@ pub(crate) unsafe fn read_with_passphrase<T, R>(
     read: ReadFn<T, R>,
 ) -> R {
     // SAFETY: it reads from `bio`, and keeps nothing.
-    with_passphrase(passphrase, |cb, user| unsafe {
-        read(bio.as_ptr(), null_mut(), cb, user)
+    with_passphrase(passphrase, |cb, userdata| unsafe {
+        read(bio.as_ptr(), null_mut(), cb, userdata)
     })
 }
 
-/// Parses the payload of the first block of that name. If there is none, the error queue stays as it is.
+/// Parses the payload of the first `name` block. If there is none, the error queue is left alone.
 pub fn parse_pem<T>(
     pem: RacyBytes<'_>,
     name: CStrRef<'_>,
@@ -149,13 +148,21 @@ pub fn parse_pem<T>(
 ) -> Option<T> {
     let bio = MemBio::new(pem)?;
     let (mut der, mut len): (_, c_long) = (null_mut(), 0);
-    let errors = MarkPopErrorOnReturn::enter();
+    let mark = MarkPopErrorOnReturn::new();
     // SAFETY: it allocates `len` bytes, or leaves `der` as it is.
-    let (found, der) = with_passphrase(None, |cb, user| unsafe {
+    let (found, der) = with_passphrase(None, |cb, userdata| unsafe {
         let (name, bio, cb) = (name.as_ptr(), bio.as_ptr(), Some(cb));
-        let found = PEM_bytes_read_bio(&raw mut der, &raw mut len, null_mut(), name, bio, cb, user);
+        let found = PEM_bytes_read_bio(
+            &raw mut der,
+            &raw mut len,
+            null_mut(),
+            name,
+            bio,
+            cb,
+            userdata,
+        );
         (found == 1, OpensslBytes::from_raw(der, len as usize))
     });
-    drop(errors);
+    drop(mark);
     found.then(|| parse(der.as_deref().unwrap_or_default()))?
 }

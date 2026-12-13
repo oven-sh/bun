@@ -276,7 +276,7 @@ pub mod vec {
         Ok(unsafe { zeroed.assume_init() }.into_vec())
     }
 
-    /// `extend_from_slice` for each part. It reports a refusal.
+    /// Fallible `extend_from_slice` for each part.
     #[inline]
     pub fn try_extend(v: &mut Vec<u8>, parts: &[&[u8]]) -> Result<(), bun_alloc::AllocError> {
         let len = parts.iter().map(|it| it.len()).sum();
@@ -285,10 +285,10 @@ pub mod vec {
         Ok(())
     }
 
-    /// `parts.concat()` that reports a refusal.
+    /// Fallible `parts.concat()`.
     pub fn try_concat(parts: &[&[u8]]) -> Result<Vec<u8>, bun_alloc::AllocError> {
-        let mut all = Vec::new();
-        try_extend(&mut all, parts).map(|()| all)
+        let mut out = Vec::new();
+        try_extend(&mut out, parts).map(|()| out)
     }
 
     /// Zeros, for what holds input: see [`bun_alloc::ApartBox`].
@@ -1494,10 +1494,10 @@ pub(crate) mod strings_impl {
         let mut buf = [core::mem::MaybeUninit::uninit(); CHUNK_UNITS];
         let used = rest.len().min(CHUNK_UNITS);
         while !rest.is_empty() {
-            let ill_formed;
-            (ill_formed, rest) = split_utf16_at_char_boundary(rest, CHUNK_UNITS);
+            let input;
+            (input, rest) = split_utf16_at_char_boundary(rest, CHUNK_UNITS);
             let mut chunk = BorrowedBuf::from(&mut buf[..]);
-            simdutf::convert::utf16::to::well_formed_le(ill_formed, chunk.unfilled());
+            simdutf::convert::utf16::to::well_formed_le(input, chunk.unfilled());
             let chunk = WithUtf8Len::utf16_worst_case(chunk.filled(), to.capacity())
                 .unwrap_or_else(|| WithUtf8Len::utf16(chunk.filled()));
             simdutf::convert::utf16::to::utf8::with_errors::le(chunk, to.reborrow());

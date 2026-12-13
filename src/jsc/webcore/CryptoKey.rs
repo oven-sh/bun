@@ -3,9 +3,9 @@
 use bun_core::WTFString;
 use bun_crypto::jwk;
 use bun_crypto::key::{self, Key};
-use bun_crypto::web::{self, Family, KeyData, Operation};
+use bun_crypto::web::{self, KeyClass, KeyData, Operation};
 
-use super::crypto_webidl::{IdlValue, MapJsError as _};
+use super::crypto_webidl::{IdlValue, MapWebError as _};
 use super::inspect;
 use crate::JSArray;
 use crate::bindgen::{JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
@@ -116,11 +116,13 @@ impl<'a> JsHeap<'a> {
                 }
                 jwk::Value::True => JsLocal::boolean(true),
                 jwk::Value::KeyOps(usages) => create_usages(self, *usages)?.as_value(),
-                jwk::Value::Bytes(_) | jwk::Value::Secret(_) => {
-                    let bytes = value.bytes().unwrap_or_default();
-                    let len = jwk::encoded_len(bytes);
-                    (self.try_create_latin1_string_with(len, |to| jwk::encode(bytes, to))?)
-                        .as_value()
+                jwk::Value::Bytes(_) | jwk::Value::BorrowedBytes(_) => {
+                    let bytes = value.as_bytes().unwrap_or_default();
+                    let len = jwk::base64url_len(bytes);
+                    (self.try_create_latin1_string_with(len, |to| {
+                        jwk::encode_base64url(bytes, to)
+                    })?)
+                    .as_value()
                 }
             };
             let name = JwkMember::from(*member).to_js_string(self);
@@ -143,12 +145,12 @@ impl CryptoKey {
         extractable: JsLocal<'a>,
         usages: JsLocal<'a>,
     ) -> Result<'a, Object<'a>> {
-        let algorithm = IdlValue::for_key_object(algorithm).algorithm(cx)?;
+        let algorithm = IdlValue::for_key_object(algorithm).to_algorithm_identifier(cx)?;
         let algorithm = algorithm.normalize(cx, Operation::ImportKey)?;
-        let usages = IdlValue::for_key_object(usages).usages(cx)?;
+        let usages = IdlValue::for_key_object(usages).to_key_usages(cx)?;
         let is_extractable = extractable.to_boolean();
-        let key = web::import_key(KeyData::Key(key), &algorithm, is_extractable, usages);
-        let key = key.map_js_err(cx)?;
+        let key = web::import_key(KeyData::KeyObject(key), &algorithm, is_extractable, usages);
+        let key = key.map_web_err(cx)?;
         Ok(Self::create(&cx.heap, key))
     }
 
@@ -178,7 +180,7 @@ impl CryptoKey {
             }
             None => JsLocal::UNDEFINED,
         };
-        if let Some(curve) = self.curve() {
+        if let Some(curve) = self.named_curve() {
             let named_curve = atom(curve.name());
             return EcKeyAlgorithm { name, named_curve }.into_js(heap);
         }
@@ -196,9 +198,9 @@ impl CryptoKey {
             return KeyAlgorithm { name }.into_js(heap);
         };
         let length = secret.len() as f64 * 8.0;
-        match self.algorithm().family() {
-            Family::Aes => AesKeyAlgorithm { name, length }.into_js(heap),
-            Family::Hmac => HmacKeyAlgorithm { name, hash, length }.into_js(heap),
+        match self.algorithm().key_class() {
+            KeyClass::Aes => AesKeyAlgorithm { name, length }.into_js(heap),
+            KeyClass::Hmac => HmacKeyAlgorithm { name, hash, length }.into_js(heap),
             _ => KeyAlgorithm { name }.into_js(heap),
         }
     }
@@ -219,7 +221,7 @@ impl CryptoKey {
         create_usages(this.realm(heap), self.usages())
     }
 
-    /// From the key itself: script can change what the getters keep.
+    /// Built from the key, since script can mutate the cached getter values.
     pub(crate) fn inspect_custom<'a>(
         this: JsLocal<'a>,
         cx: &mut JsScope<'a>,

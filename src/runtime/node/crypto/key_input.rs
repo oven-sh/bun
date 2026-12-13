@@ -1,4 +1,4 @@
-//! What stands for a key where a function takes one.
+//! Key arguments: `prepareSecretKey()` and `prepareAsymmetricKey()` of Node's lib/internal/crypto/keys.js.
 
 #![forbid(unsafe_code)]
 
@@ -13,13 +13,13 @@ use bun_jsc::webcore::{CryptoDeprecation, CryptoKey, GlobalScope};
 use bun_jsc::{BuiltinName, ErrorCode, JSObject};
 use bun_ptr::RefPtr;
 
-use super::arguments::{
-    EXPECTED_BUFFER, EXPECTED_STRING_OR_BUFFER, check_not_too_big, curve_by_name, error_with_code,
-    is_keyword, lookup_keyword,
-};
 use super::byte_source::{ByteSource, Bytes};
-use super::key_encoding::{FormatType, incompatible_with_key_type, parse_input_encoding_options};
+use super::key_encoding::{FormatType, incompatible_key_encoding, parse_input_key_encoding};
 use super::key_object::KeyObject;
+use super::util::{
+    EXPECTED_BUFFER, EXPECTED_STRING_OR_BUFFER, check_size_int32, curve_by_name, error_with_code,
+    lookup_keyword, string_equals,
+};
 use crate::node::Encoding;
 
 const EXPECTED_KEY: &str = "of type string or an instance of ArrayBuffer, Buffer, TypedArray, DataView, KeyObject, or CryptoKey";
@@ -35,7 +35,7 @@ pub(super) fn invalid_key_object_type<'a>(
     heap.error_with_code(ErrorCode::CRYPTO_INVALID_KEY_OBJECT_TYPE, message)
 }
 
-/// Of a `KeyObject` or a `CryptoKey`.
+/// From a `KeyObject` or a `CryptoKey`.
 fn key_from_js<'a>(cx: &mut JsScope<'a>, value: JsLocal<'a>) -> Result<'a, Option<Key>> {
     if let Some(object) = value.as_class_ref::<KeyObject>() {
         return Ok(Some(object.key().clone()));
@@ -62,7 +62,7 @@ impl<'a> PreparedSecretKey<'a> {
 
     /// `prepareSecretKey()`
     #[inline]
-    pub(super) fn new(
+    pub(super) fn from_js(
         cx: &mut JsScope<'a>,
         value: JsLocal<'a>,
         encoding: JsLocal<'a>,
@@ -85,7 +85,7 @@ impl<'a> PreparedSecretKey<'a> {
             Self::Key(secret) => Bytes::Borrowed(secret),
             Self::Bytes(input) => input.read(heap)?,
         };
-        check_not_too_big(heap, bytes.len(), "key")?;
+        check_size_int32(heap, bytes.len(), "key is too big")?;
         Ok(bytes)
     }
 
@@ -96,7 +96,7 @@ impl<'a> PreparedSecretKey<'a> {
         f: impl FnOnce(RacyBytes<'_>) -> Result<'a, R>,
     ) -> Result<'a, R> {
         let f = |key: RacyBytes<'_>| {
-            check_not_too_big(heap, key.len(), "key")?;
+            check_size_int32(heap, key.len(), "key is too big")?;
             f(key)
         };
         match self {
@@ -105,10 +105,10 @@ impl<'a> PreparedSecretKey<'a> {
         }
     }
 
-    pub(super) fn into_shared(self, heap: &JsHeap<'a>) -> Result<'a, RefPtr<SecretKey>> {
+    pub(super) fn into_secret_key(self, heap: &JsHeap<'a>) -> Result<'a, RefPtr<SecretKey>> {
         match self {
             Self::Key(secret) => Ok(secret),
-            Self::Bytes(input) => Ok(SecretKey::new(input.copy_checked(heap, "key")?)),
+            Self::Bytes(input) => Ok(SecretKey::new(input.copy_checked(heap, "key is too big")?)),
         }
     }
 }
@@ -168,7 +168,7 @@ pub(super) enum PreparedAsymmetricKey<'a> {
 
 impl<'a> PreparedAsymmetricKey<'a> {
     /// `prepareAsymmetricKey()`
-    pub(super) fn new(
+    pub(super) fn from_js(
         cx: &mut JsScope<'a>,
         value: JsLocal<'a>,
         context: KeyInputContext,
@@ -214,7 +214,7 @@ impl<'a> PreparedAsymmetricKey<'a> {
                     return Err(cx.invalid_arg_type(&data_name, context.expected_type(), data));
                 };
                 let key_type = context.needs_private_key().then_some(KeyType::Private);
-                let (format, passphrase) = parse_input_encoding_options(cx, value, key_type, name)?;
+                let (format, passphrase) = parse_input_key_encoding(cx, value, key_type, name)?;
                 Ok(Self::Encoded {
                     data,
                     format,
@@ -225,7 +225,7 @@ impl<'a> PreparedAsymmetricKey<'a> {
         }
     }
 
-    pub(super) fn load(self, cx: &mut JsScope<'a>) -> Result<'a, OwnedEvpPkey> {
+    pub(super) fn into_pkey(self, cx: &mut JsScope<'a>) -> Result<'a, OwnedEvpPkey> {
         let (data, format, passphrase, context) = match self {
             Self::Key(key) => return Ok(key),
             Self::Encoded {
@@ -242,26 +242,26 @@ impl<'a> PreparedAsymmetricKey<'a> {
         };
         let parsed = {
             let data = data.read(&cx.heap)?;
-            check_not_too_big(&cx.heap, data.len(), "keyData")?;
-            parse(data.racy(), format, passphrase.as_deref())
+            check_size_int32(&cx.heap, data.len(), "keyData is too big")?;
+            parse(data.as_racy_bytes(), format, passphrase.as_deref())
         };
         parsed.map_err(|error| match error {
             ParseKeyError::NeedsPassphrase => {
                 (cx.heap).error_with_code(ErrorCode::MISSING_PASSPHRASE, format_args!("{error}"))
             }
-            ParseKeyError::Library(error) => cx.crypto_error(&error.queue, error.fallback),
+            ParseKeyError::Openssl(error) => cx.crypto_error(&error.queue, error.default_message),
             ParseKeyError::Alloc(error) => error.into(),
         })
     }
 }
 
-pub(super) fn load<'a>(
+pub(super) fn load_asymmetric_key<'a>(
     cx: &mut JsScope<'a>,
     value: JsLocal<'a>,
     context: KeyInputContext,
     name: &str,
 ) -> Result<'a, OwnedEvpPkey> {
-    PreparedAsymmetricKey::new(cx, value, context, name)?.load(cx)
+    PreparedAsymmetricKey::from_js(cx, value, context, name)?.into_pkey(cx)
 }
 
 fn get_jwk_members<'a, const N: usize>(
@@ -276,7 +276,7 @@ fn get_jwk_members<'a, const N: usize>(
     Ok(values)
 }
 
-/// `None` if one of them is no string.
+/// `None` if one of them is not a string.
 fn decode_members<'a, const N: usize>(
     heap: &JsHeap<'a>,
     values: [JsLocal<'a>; N],
@@ -286,12 +286,12 @@ fn decode_members<'a, const N: usize>(
         let Some(text) = value.as_string() else {
             return Ok(None);
         };
-        *bytes = jwk::decode(text.view(heap)?.to_encoded_slice())?;
+        *bytes = jwk::decode_base64url(text.view(heap)?.to_encoded_slice())?;
     }
     Ok(Some(decoded))
 }
 
-/// The outer `None` is for what is neither a string nor `undefined`.
+/// The outer `None` if it is neither a string nor `undefined`.
 fn decode_optional<'a>(
     heap: &JsHeap<'a>,
     value: JsLocal<'a>,
@@ -316,11 +316,12 @@ fn import_jwk<'a>(
     ];
     const CODE: ErrorCode = ErrorCode::CRYPTO_INVALID_JWK;
     let kty = jwk.get_named(cx, "kty")?;
-    let Some((import, invalid)) = lookup_keyword(&cx.heap, kty, &TYPES)? else {
+    let Some((import, invalid_message)) = lookup_keyword(&cx.heap, kty, &TYPES)? else {
         return Err(match kty.as_string() {
-            Some(kty) => cx
-                .heap
-                .error_with_name(CODE, "", kty, " is not a supported JWK key type"),
+            Some(kty) => {
+                cx.heap
+                    .error_with_string(CODE, "", kty, " is not a supported JWK key type")
+            }
             None => error_with_code(&cx.heap, CODE, "Invalid JWK format"),
         });
     };
@@ -332,7 +333,7 @@ fn import_jwk<'a>(
             CODE,
             "JWK does not contain private key material",
         )),
-        None => Err(error_with_code(&cx.heap, CODE, invalid)),
+        None => Err(error_with_code(&cx.heap, CODE, invalid_message)),
     }
 }
 
@@ -345,15 +346,15 @@ fn import_rsa_jwk<'a>(cx: &mut JsScope<'a>, jwk: JsLocal<'a, JSObject>) -> Resul
     ) else {
         return Ok(None);
     };
-    // BoringSSL has no keys of more than two primes.
+    // BoringSSL has no multi-prime RSA.
     if !oth.is_undefined() {
         return Ok(None);
     }
     let Some(d) = d else {
         return Ok(jwk::import_rsa(&n, &e, None));
     };
-    let rest = get_jwk_members(cx, jwk, ["p", "q", "dp", "dq", "qi"])?;
-    let Some([p, q, dp, dq, qi]) = decode_members(&cx.heap, rest)? else {
+    let crt_members = get_jwk_members(cx, jwk, ["p", "q", "dp", "dq", "qi"])?;
+    let Some([p, q, dp, dq, qi]) = decode_members(&cx.heap, crt_members)? else {
         return Ok(None);
     };
     let components = RsaPrivateComponents::<&[u8]> {
@@ -386,7 +387,7 @@ fn import_ec_jwk<'a>(cx: &mut JsScope<'a>, jwk: JsLocal<'a, JSObject>) -> Result
 fn import_okp_jwk<'a>(cx: &mut JsScope<'a>, jwk: JsLocal<'a, JSObject>) -> Result<'a, Option<Key>> {
     let [name, public, private] = get_jwk_members(cx, jwk, ["crv", "x", "d"])?;
     match algorithm_by_jwk_name(&cx.heap, name)?.filter(|it| it.is_okp()) {
-        Some(algorithm) => import_raw_jwk(&cx.heap, algorithm, public, private),
+        Some(algorithm) => import_okp_or_akp_jwk(&cx.heap, algorithm, public, private),
         None => Ok(None),
     }
 }
@@ -394,7 +395,7 @@ fn import_okp_jwk<'a>(cx: &mut JsScope<'a>, jwk: JsLocal<'a, JSObject>) -> Resul
 fn import_akp_jwk<'a>(cx: &mut JsScope<'a>, jwk: JsLocal<'a, JSObject>) -> Result<'a, Option<Key>> {
     let [name, public, private] = get_jwk_members(cx, jwk, ["alg", "pub", "priv"])?;
     match algorithm_by_jwk_name(&cx.heap, name)?.filter(|it| it.is_pqc()) {
-        Some(algorithm) => import_raw_jwk(&cx.heap, algorithm, public, private),
+        Some(algorithm) => import_okp_or_akp_jwk(&cx.heap, algorithm, public, private),
         None => {
             let message = "Unsupported JWK AKP \"alg\"";
             Err(error_with_code(
@@ -417,7 +418,7 @@ fn algorithm_by_jwk_name<'a>(
 }
 
 /// https://github.com/nodejs/node/blob/v26.12.1/src/crypto/crypto_keys.cc#L229
-fn import_raw_jwk<'a>(
+fn import_okp_or_akp_jwk<'a>(
     heap: &JsHeap<'a>,
     algorithm: AsymmetricAlgorithm,
     public: JsLocal<'a>,
@@ -429,29 +430,33 @@ fn import_raw_jwk<'a>(
     ) else {
         return Ok(None);
     };
-    Ok(jwk::import_raw(algorithm, &public, private.as_deref()))
+    Ok(jwk::import_okp_or_akp(
+        algorithm,
+        &public,
+        private.as_deref(),
+    ))
 }
 
 enum RawKeyType {
-    Available(AsymmetricAlgorithm),
+    Supported(AsymmetricAlgorithm),
     /// `ed448` and `x448`
-    UnavailableOkp,
-    UnavailablePqc,
+    UnsupportedOkp,
+    UnsupportedPqc,
     RsaPss,
 }
 
 impl RawKeyType {
-    fn by_name(name: &[u8]) -> Option<Self> {
+    fn from_name(name: &[u8]) -> Option<Self> {
         if let Some(algorithm) = AsymmetricAlgorithm::from_key_type_name(name) {
-            return Some(Self::Available(algorithm));
+            return Some(Self::Supported(algorithm));
         }
         let slh_dsa = (name.strip_prefix(b"slh-dsa-sha2-"))
             .or_else(|| name.strip_prefix(b"slh-dsa-shake-"))
             .and_then(|rest| rest.strip_suffix(b"f").or_else(|| rest.strip_suffix(b"s")));
         match (name, slh_dsa) {
             (b"rsa-pss", _) => Some(Self::RsaPss),
-            (b"ed448" | b"x448", _) => Some(Self::UnavailableOkp),
-            (b"ml-kem-512", _) | (_, Some(b"128" | b"192" | b"256")) => Some(Self::UnavailablePqc),
+            (b"ed448" | b"x448", _) => Some(Self::UnsupportedOkp),
+            (b"ml-kem-512", _) | (_, Some(b"128" | b"192" | b"256")) => Some(Self::UnsupportedPqc),
             _ => None,
         }
     }
@@ -467,7 +472,7 @@ fn import_raw<'a>(
     const CODE: ErrorCode = ErrorCode::INVALID_ARG_VALUE;
     let type_name = options.get_named(cx, "asymmetricKeyType")?;
     let type_name = cx.validate_string(type_name, &format_args!("{name}.asymmetricKeyType"))?;
-    let curve = if is_keyword(&cx.heap, type_name.as_value(), "ec")? {
+    let curve = if string_equals(&cx.heap, type_name.as_value(), "ec")? {
         let curve = options.get_named(cx, "namedCurve")?;
         Some(cx.validate_string(curve, &format_args!("{name}.namedCurve"))?)
     } else {
@@ -475,31 +480,31 @@ fn import_raw<'a>(
     };
     let heap = &cx.heap;
     let mut data = data.read(heap)?;
-    check_not_too_big(heap, data.len(), "keyData")?;
-    let algorithm = match type_name.lookup(heap, RawKeyType::by_name)? {
-        Some(RawKeyType::Available(
+    check_size_int32(heap, data.len(), "keyData is too big")?;
+    let algorithm = match type_name.lookup(heap, RawKeyType::from_name)? {
+        Some(RawKeyType::Supported(
             AsymmetricAlgorithm::Rsa | AsymmetricAlgorithm::Dsa | AsymmetricAlgorithm::Dh,
         ))
-        | Some(RawKeyType::RsaPss) => return Err(incompatible_with_key_type(heap)),
-        Some(RawKeyType::Available(it)) => Some(it),
-        Some(RawKeyType::UnavailableOkp) => None,
-        Some(RawKeyType::UnavailablePqc) => {
+        | Some(RawKeyType::RsaPss) => return Err(incompatible_key_encoding(heap)),
+        Some(RawKeyType::Supported(it)) => Some(it),
+        Some(RawKeyType::UnsupportedOkp) => None,
+        Some(RawKeyType::UnsupportedPqc) => {
             return Err(error_with_code(heap, CODE, "Unsupported key type"));
         }
         None => {
             let prefix = "Invalid asymmetricKeyType: ";
-            return Err(heap.error_with_name(CODE, prefix, type_name, ""));
+            return Err(heap.error_with_string(CODE, prefix, type_name, ""));
         }
     };
     let is_public = format == FormatType::RawPublic;
     let has_seed = algorithm.is_some_and(AsymmetricAlgorithm::is_pqc);
     if !is_public && has_seed != (format == FormatType::RawSeed) {
-        return Err(incompatible_with_key_type(heap));
+        return Err(incompatible_key_encoding(heap));
     }
     let curve = curve.map(|it| curve_by_name(heap, it)).transpose()?;
     // No raw key is longer.
     let data = data.make_stable_prefix(MLDSA87_PUBLIC_KEY_BYTES)?;
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let key = match (curve, algorithm) {
         (Some(nid), _) if is_public => ec::import_raw_public(nid, data),
         (Some(nid), _) => ec::import_raw_private(nid, data),

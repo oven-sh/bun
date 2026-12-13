@@ -48,7 +48,6 @@ pub use bun_jsc_macros::{JsAffine, host_call};
 // ──────────────────────────────────────────────────────────────────────────
 pub mod error;
 pub use error::{Error as CrateError, Result as CrateResult};
-mod argument_validation;
 #[path = "CommonAbortReason.rs"]
 pub mod common_abort_reason;
 mod crypto_error;
@@ -89,6 +88,7 @@ pub mod script_execution_status;
 pub mod sizes;
 #[path = "SourceProvider.rs"]
 pub mod source_provider;
+mod validators;
 #[path = "WebAssembly.rs"]
 pub mod web_assembly;
 #[path = "WTF.rs"]

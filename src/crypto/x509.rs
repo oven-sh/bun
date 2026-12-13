@@ -1,4 +1,4 @@
-//! Certificates, as Node.js spells them out.
+//! Certificates, as Node.js prints them.
 
 use core::ffi::{c_int, c_ulong};
 use std::borrow::Cow;
@@ -18,7 +18,7 @@ use bun_boringssl_sys::{
 use bun_core::RacyBytes;
 use bun_core::vec::{try_concat, try_extend};
 
-use crate::{ErrorQueue, ParseCertificatesError, PrintError};
+use crate::{ErrorQueue, ParseCertificatesError, SubjectAltNameError};
 
 const UNSUPPORTED: &[u8] = b"<unsupported>";
 
@@ -30,36 +30,36 @@ pub enum Charset {
 
 /// DER or PEM.
 pub fn parse(data: RacyBytes<'_>) -> Result<OwnedX509, ErrorQueue> {
-    let _clear = ClearErrorOnReturn::enter();
+    let _clear = ClearErrorOnReturn::new();
     let data = crate::without_utf8_bom(data);
     let der = crate::der::first_sequence(data);
     let cert = match der.filter(|it| it.len() == data.len()) {
-        Some(all) => OwnedX509::from_der(all).ok_or(ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE)),
+        Some(der) => OwnedX509::from_der(der).ok_or(ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE)),
         None => (OwnedX509::from_pem(data).or_else(|| OwnedX509::from_der(der?)))
             .ok_or_else(ERR_get_error),
     };
-    cert.map_err(ErrorQueue::take_without_stack)
+    cert.map_err(ErrorQueue::from_packed_error)
 }
 
-/// For all the certificates in `pems`, skipping what is something else.
+/// Skips PEM blocks that are not certificates.
 pub fn parse_all(
     pems: RacyBytes<'_>,
-    each: impl FnMut(OwnedX509) -> Result<(), AllocError>,
+    f: impl FnMut(OwnedX509) -> Result<(), AllocError>,
 ) -> Result<(), ParseCertificatesError> {
-    let _clear = ClearErrorOnReturn::enter();
-    OwnedX509::iter_from_pem(MemBio::new(pems).ok_or(AllocError)?).try_for_each(each)?;
+    let _clear = ClearErrorOnReturn::new();
+    OwnedX509::iter_from_pem(MemBio::new(pems).ok_or(AllocError)?).try_for_each(f)?;
     let error = ERR_peek_last_error();
     if error == 0 || error == ERR_PACK(ERR_LIB_PEM, PEM_R_NO_START_LINE) {
         return Ok(());
     }
-    Err(ParseCertificatesError::Library(
-        ErrorQueue::take_without_stack(error),
+    Err(ParseCertificatesError::Openssl(
+        ErrorQueue::from_packed_error(error),
     ))
 }
 
-/// `digits` are those of base 128. It takes quadratic time.
+/// `digits` are base 128. Takes quadratic time.
 fn write_large_component(digits: &[u8], mut offset: u64, text: &mut Vec<u8>) {
-    /// The largest power of 10 of which 128 fit in 64 bits.
+    /// The largest power of 10 with `BASE * 128 <= u64::MAX`.
     const BASE: u64 = 10u64.pow(17);
     let mut limbs = Vec::new();
     for &digit in digits {
@@ -87,11 +87,11 @@ pub fn oid_to_text(object: &ASN1_OBJECT) -> Cow<'static, [u8]> {
     /// OpenSSL's limit: 128 components of 32 bits (RFC 2578, 3.5).
     const MAX_LENGTH: usize = (128 * 32usize).div_ceil(7);
     const MAX_DIGITS_IN_U64: usize = 64 / 7;
-    if object.contents().len() > MAX_LENGTH {
+    if object.as_bytes().len() > MAX_LENGTH {
         return UNSUPPORTED.into();
     }
     let mut text = Vec::new();
-    for digits in object.contents().split_inclusive(|&it| it < 0x80) {
+    for digits in object.as_bytes().split_inclusive(|&it| it < 0x80) {
         let value = (digits.len() <= MAX_DIGITS_IN_U64)
             .then(|| (digits.iter()).fold(0, |acc, &it| acc << 7 | u64::from(it & 0x7f)));
         let mut offset = 0;
@@ -111,16 +111,16 @@ pub fn oid_to_text(object: &ASN1_OBJECT) -> Cow<'static, [u8]> {
 
 fn name_or_oid(
     object: &ASN1_OBJECT,
-    name: impl Fn(c_int) -> Option<bun_core::CStrRef<'static>>,
+    nid_to_name: impl Fn(c_int) -> Option<bun_core::CStrRef<'static>>,
 ) -> Cow<'static, [u8]> {
-    match object.nid().and_then(name) {
+    match object.nid().and_then(nid_to_name) {
         Some(name) => name.to_cstr().to_bytes().into(),
         None => oid_to_text(object),
     }
 }
 
 /// Like `CN`, or the object identifier if it has no name.
-pub fn attribute_key(entry: &X509_NAME_ENTRY) -> Cow<'static, [u8]> {
+pub fn attribute_type(entry: &X509_NAME_ENTRY) -> Cow<'static, [u8]> {
     name_or_oid(entry.object(), OBJ_nid2sn)
 }
 
@@ -128,7 +128,7 @@ pub fn attribute_key(entry: &X509_NAME_ENTRY) -> Cow<'static, [u8]> {
 pub fn attribute_value(
     entry: &X509_NAME_ENTRY,
 ) -> Result<Option<(Cow<'_, [u8]>, Charset)>, AllocError> {
-    fn utf8(
+    fn encode_utf8(
         code_points: impl ExactSizeIterator<Item = u32>,
     ) -> Result<(Cow<'static, [u8]>, Charset), AllocError> {
         let mut text = String::new();
@@ -151,16 +151,16 @@ pub fn attribute_value(
             text,
         ) => (text.into(), Charset::Latin1),
         (V_ASN1_UNIVERSALSTRING, text) => {
-            utf8((text.as_chunks().0.iter()).map(|&it| u32::from_be_bytes(it)))?
+            encode_utf8((text.as_chunks().0.iter()).map(|&it| u32::from_be_bytes(it)))?
         }
         (V_ASN1_BMPSTRING, text) => {
-            utf8((text.as_chunks().0.iter()).map(|&it| u16::from_be_bytes(it).into()))?
+            encode_utf8((text.as_chunks().0.iter()).map(|&it| u16::from_be_bytes(it).into()))?
         }
         _ => return Ok(None),
     }))
 }
 
-/// `X509_NAME_print_ex`, but for the object identifiers that it cuts or leaves out.
+/// `X509_NAME_print_ex`, without truncating or omitting long OIDs.
 fn print_name<'a>(
     entries: impl Iterator<Item = &'a X509_NAME_ENTRY>,
     multi_value_separator: &[u8],
@@ -176,7 +176,7 @@ fn print_name<'a>(
             Some(previous) if previous == rdn => out.append(multi_value_separator)?,
             Some(_) => out.append(rdn_separator)?,
         }
-        out.append(&attribute_key(entry))?;
+        out.append(&attribute_type(entry))?;
         out.append(b"=")?;
         entry.print_value(&mut out, flags(entry))?;
     }
@@ -184,13 +184,13 @@ fn print_name<'a>(
 }
 
 pub fn print_name_multiline(name: &X509_NAME) -> Option<BioBytes> {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     print_name(name.entries(), b" + ", b"\n", |_| {
         ASN1_STRFLGS_ESC_2253 | ASN1_STRFLGS_ESC_CTRL | ASN1_STRFLGS_UTF8_CONVERT
     })
 }
 
-/// `XN_FLAG_RFC2253`, but for the escapes that are left to JSON.
+/// `XN_FLAG_RFC2253` minus the escapes that JSON quoting adds later.
 fn print_name_rfc2253_within_json(name: &X509_NAME) -> Option<BioBytes> {
     print_name(name.entries().rev(), b"+", b",", |entry| {
         ASN1_STRFLGS_ESC_2253
@@ -210,7 +210,7 @@ pub struct AltName<'a> {
 }
 
 impl<'a> AltName<'a> {
-    /// `None` if it cannot be spelled out.
+    /// `None` if it cannot be printed.
     fn from_general_name(name: &'a GENERAL_NAME) -> Result<Option<Self>, AllocError> {
         let unsupported = Cow::from(UNSUPPORTED);
         let (prefix, text) = match name.value() {
@@ -226,7 +226,7 @@ impl<'a> AltName<'a> {
                 }));
             }
             GeneralName::RegisteredId(id) => ("Registered ID", oid_to_text(id)),
-            GeneralName::Ip(octets) => ("IP Address", print_ip_address(octets)),
+            GeneralName::Ip(octets) => ("IP Address", ip_to_text(octets)),
             GeneralName::OtherName => ("othername", unsupported),
             GeneralName::X400 => ("X400Name", unsupported),
             GeneralName::EdiParty => ("EdiPartyName", unsupported),
@@ -239,7 +239,7 @@ impl<'a> AltName<'a> {
         }))
     }
 
-    /// The text is a JSON string, if it could be taken for something else otherwise.
+    /// JSON-quotes the text if it has unsafe characters.
     fn print(&self, out: &mut Vec<u8>) -> Result<(), AllocError> {
         try_extend(out, &[self.prefix.as_bytes(), b":"])?;
         let is_printable =
@@ -248,8 +248,8 @@ impl<'a> AltName<'a> {
         if self.text.iter().all(is_safe) {
             return try_extend(out, &[&self.text]);
         }
-        let escaped = self.text.iter().filter(|it| !is_safe(it)).count();
-        (out.try_reserve(2 + self.text.len() + 5 * escaped)).map_err(|_| AllocError)?;
+        let escaped_count = self.text.iter().filter(|it| !is_safe(it)).count();
+        (out.try_reserve(2 + self.text.len() + 5 * escaped_count)).map_err(|_| AllocError)?;
         out.push(b'"');
         for &byte in &*self.text {
             match byte {
@@ -263,7 +263,7 @@ impl<'a> AltName<'a> {
     }
 }
 
-fn print_ip_address(octets: &[u8]) -> Cow<'static, [u8]> {
+fn ip_to_text(octets: &[u8]) -> Cow<'static, [u8]> {
     let mut text = Vec::new();
     if let [a, b, c, d] = octets {
         _ = write!(text, "{a}.{b}.{c}.{d}");
@@ -278,11 +278,11 @@ fn print_ip_address(octets: &[u8]) -> Cow<'static, [u8]> {
     text.into()
 }
 
-pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, PrintError> {
-    let _pop = MarkPopErrorOnReturn::enter();
+pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, SubjectAltNameError> {
+    let _pop = MarkPopErrorOnReturn::new();
     let names = match cert.subject_alt_names() {
         SanLookup::Absent => return Ok(None),
-        SanLookup::Invalid => return Err(PrintError),
+        SanLookup::Invalid => return Err(SubjectAltNameError),
         SanLookup::Names(names) => names,
     };
     let mut text = Vec::new();
@@ -291,45 +291,44 @@ pub fn print_subject_alt_name(cert: &X509) -> Result<Option<Vec<u8>>, PrintError
             try_extend(&mut text, &[b", "])?;
         }
         AltName::from_general_name(name)?
-            .ok_or(PrintError)?
+            .ok_or(SubjectAltNameError)?
             .print(&mut text)?;
     }
     Ok(Some(text))
 }
 
-/// `false` if there is no method, or if one cannot be spelled out.
-pub fn for_each_access_method(
+/// `false` if there is no entry, or one cannot be printed.
+pub fn for_each_info_access(
     cert: &X509,
-    mut each: impl FnMut(&[u8], AltName<'_>) -> Result<(), AllocError>,
+    mut f: impl FnMut(&[u8], AltName<'_>) -> Result<(), AllocError>,
 ) -> Result<bool, AllocError> {
-    let _pop = MarkPopErrorOnReturn::enter();
-    let methods = cert.info_access();
+    let _pop = MarkPopErrorOnReturn::new();
+    let info_access = cert.info_access();
     let mut has_any = false;
-    for (method, location) in methods.iter().flat_map(|it| it.iter()) {
+    for (method, location) in info_access.iter().flat_map(|it| it.iter()) {
         let Some(location) = AltName::from_general_name(location)? else {
             return Ok(false);
         };
-        let name = |nid| OBJ_nid2ln(nid).or_else(|| OBJ_nid2sn(nid));
-        each(&name_or_oid(method, name), location)?;
+        let nid_to_name = |nid| OBJ_nid2ln(nid).or_else(|| OBJ_nid2sn(nid));
+        f(&name_or_oid(method, nid_to_name), location)?;
         has_any = true;
     }
     Ok(has_any)
 }
 
-/// A line for each method.
 pub fn print_info_access(cert: &X509) -> Result<Option<Vec<u8>>, AllocError> {
     let mut text = Vec::new();
-    let has_any = for_each_access_method(cert, |method, location| {
+    let ok = for_each_info_access(cert, |method, location| {
         try_extend(&mut text, &[method, b" - "])?;
         location.print(&mut text)?;
         try_extend(&mut text, &[b"\n"])
     })?;
-    Ok(has_any.then_some(text))
+    Ok(ok.then_some(text))
 }
 
 /// Two digits for each byte.
 pub fn serial_number_hex(cert: &X509) -> Option<OpensslBytes> {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     let mut hex = cert.serial_number()?.to_hex()?;
     hex.make_ascii_uppercase();
     Some(hex)
@@ -347,6 +346,6 @@ pub fn to_minimal_hex(number: &BIGNUM) -> Option<Vec<u8>> {
 
 /// BoringSSL also answers 1 for a v1 root, where OpenSSL answers 3.
 pub fn is_ca(cert: &X509) -> bool {
-    let _pop = MarkPopErrorOnReturn::enter();
+    let _pop = MarkPopErrorOnReturn::new();
     cert.check_ca() && cert.extension_flags() & EXFLAG_BCONS != 0
 }

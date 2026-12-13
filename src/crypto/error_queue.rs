@@ -1,15 +1,15 @@
-//! What BoringSSL has to say about a failure.
+//! BoringSSL's error queue.
 
 use core::ffi::c_int;
 
 use bun_boringssl_sys::{
-    ERR_GET_LIB, ERR_LIB_SSL, ERR_PACK, ERR_clear_error, ERR_func_error_string, ERR_get_error,
-    ERR_lib_error_string, ERR_peek_error, error_string, reason_error_string,
+    ERR_GET_LIB, ERR_LIB_SSL, ERR_PACK, ERR_func_error_string, ERR_get_error, ERR_lib_error_string,
+    ERR_peek_error, error_string, reason_error_string,
 };
 
-use crate::LibraryError;
+use crate::OpensslError;
 
-/// The error queue of a thread, to be reported on any.
+/// A snapshot of a thread's error queue, which another thread can report.
 #[derive(Debug)]
 pub struct ErrorQueue {
     /// 0 if there is none.
@@ -90,9 +90,7 @@ impl ErrorQueue {
         Self::capture(0)
     }
 
-    /// Drops what is in the queue.
-    pub(crate) fn take_without_stack(packed_error: u32) -> Self {
-        ERR_clear_error();
+    pub(crate) fn from_packed_error(packed_error: u32) -> Self {
         let stack = Vec::new();
         Self {
             packed_error,
@@ -100,9 +98,12 @@ impl ErrorQueue {
         }
     }
 
-    pub fn with_fallback(self, fallback: &'static str) -> LibraryError {
+    pub fn with_default_message(self, default_message: &'static str) -> OpensslError {
         let queue = self;
-        LibraryError { queue, fallback }
+        OpensslError {
+            queue,
+            default_message,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -132,8 +133,8 @@ impl ErrorQueue {
         let library = ERR_GET_LIB(error);
         let reason = reason_error_string(error);
         let prefix = if library == ERR_LIB_SSL { "" } else { "OSSL_" };
-        let name = library_prefix(library);
-        let mut code = [b"ERR_", prefix.as_bytes(), name.as_bytes()].concat();
+        let lib = library_prefix(library);
+        let mut code = [b"ERR_", prefix.as_bytes(), lib.as_bytes()].concat();
         code.extend(reason.iter().map(|&byte| match byte {
             b' ' => b'_',
             byte => byte.to_ascii_uppercase(),

@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use bun_alloc::AllocError;
 use bun_boringssl_sys::ERR_peek_error;
 
-use crate::{ErrorQueue, LibraryError};
+use crate::{ErrorQueue, OpensslError};
 
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorKind {
@@ -20,7 +20,7 @@ pub enum ErrorKind {
 
 #[derive(Debug)]
 pub enum Cause {
-    Library(LibraryError),
+    Openssl(OpensslError),
     /// `ERR_CRYPTO_OPERATION_FAILED`
     OperationFailed(&'static str),
     InvalidJwk(&'static str),
@@ -38,8 +38,8 @@ pub struct Error {
 pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 pub(super) const INVALID_KEY_DATA: &str = "Invalid keyData";
-pub(super) const MUST_BE_PRIVATE: &str = "Key must be a private key";
-pub(super) const MUST_BE_PUBLIC: &str = "Key must be a public key";
+pub(super) const PRIVATE_KEY_REQUIRED: &str = "Key must be a private key";
+pub(super) const PUBLIC_KEY_REQUIRED: &str = "Key must be a public key";
 pub(super) const NAMED_CURVE_MISMATCH: &str = "Named curve mismatch";
 
 impl ErrorKind {
@@ -54,8 +54,8 @@ impl ErrorKind {
 }
 
 impl Cause {
-    pub(super) fn take_error_queue(fallback: &'static str) -> Self {
-        Self::Library(ErrorQueue::take().with_fallback(fallback))
+    pub(super) fn from_error_queue(default_message: &'static str) -> Self {
+        Self::Openssl(ErrorQueue::take().with_default_message(default_message))
     }
 }
 
@@ -66,9 +66,9 @@ impl Error {
     }
 
     #[cold]
-    pub(super) fn from_error_queue(fallback: &'static str) -> Self {
+    pub(super) fn from_error_queue(default_message: &'static str) -> Self {
         Self {
-            cause: Some(Cause::take_error_queue(fallback)),
+            cause: Some(Cause::from_error_queue(default_message)),
             ..Self::operation_failed()
         }
     }
@@ -110,8 +110,8 @@ impl From<AllocError> for Error {
     }
 }
 
-pub(super) fn check(is_ok: bool, kind: ErrorKind, message: &'static str) -> Result<()> {
-    if is_ok {
+pub(super) fn ensure(condition: bool, kind: ErrorKind, message: &'static str) -> Result<()> {
+    if condition {
         return Ok(());
     }
     Err(kind.with_message(message))

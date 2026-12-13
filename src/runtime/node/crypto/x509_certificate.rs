@@ -19,16 +19,16 @@ use bun_jsc::ErrorCode;
 use bun_jsc::bindgen::{Error, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use bun_jsc::js_object::Identifier;
 
-use super::arguments::{
-    Buffer, EXPECTED_STRING_OR_VIEW, Text, error_with_code, lookup_keyword, no_error_string,
-    operation_failed, take_crypto_error, validate_optional_object,
-};
 use super::byte_source::{ByteSource, Bytes};
 use super::key_object::KeyObject;
+use super::util::{
+    Buffer, EXPECTED_STRING_OR_VIEW, Text, default_error_message, error_with_code, lookup_keyword,
+    operation_failed, take_crypto_error, validate_options,
+};
 
 pub(crate) struct X509Certificate {
     x509: OwnedX509,
-    /// Kept, because it takes encoding the certificate.
+    /// Cached: computing it encodes the certificate.
     estimated_size: usize,
 }
 
@@ -88,10 +88,10 @@ fn parse_check_flags<'a>(cx: &mut JsScope<'a>, options: JsLocal<'a>) -> Result<'
             host_check::SINGLE_LABEL_SUBDOMAINS,
         ),
     ];
-    let Some(options) = validate_optional_object(cx, options)? else {
+    let Some(options) = validate_options(cx, options)? else {
         return Ok(0);
     };
-    // What `{ ...options }` has.
+    // Node reads them from `{ ...options }`.
     let mut get_own = |name: &str| {
         let name = Identifier::new(&cx.heap, EncodedSlice::latin1(name.as_bytes()));
         let value = options.get_if_own_enumerable(cx, &name);
@@ -144,10 +144,10 @@ impl X509Certificate {
         let Some(input) = ByteSource::from_js(&cx.heap, buffer, JsLocal::UNDEFINED)? else {
             return Err(cx.invalid_arg_type(&"buffer", EXPECTED_STRING_OR_VIEW, buffer));
         };
-        let parsed = x509::parse(input.read_utf8_bounded(&cx.heap)?.racy());
+        let parsed = x509::parse(input.read_utf8_bounded(&cx.heap)?.as_racy_bytes());
         match parsed {
             Ok(x509) => Ok(Self::new(x509)),
-            Err(queue) => Err(cx.crypto_error(&queue, &no_error_string())),
+            Err(queue) => Err(cx.crypto_error(&queue, &default_error_message())),
         }
     }
 
@@ -164,8 +164,8 @@ impl X509Certificate {
         let email = cx.validate_string(email, &"email")?;
         let flags = parse_check_flags(cx, options)?;
         let heap = &cx.heap;
-        let _clear = ClearErrorOnReturn::enter();
-        // What is too long to convert is not in the certificate.
+        let _clear = ClearErrorOnReturn::new();
+        // A string too long to convert cannot be in the certificate.
         let Ok(mut utf8) = Bytes::from_text_bounded(email.view(heap)?) else {
             return Ok(None);
         };
@@ -181,12 +181,12 @@ impl X509Certificate {
     ) -> Result<'a, Option<Text<'a>>> {
         let name = cx.validate_string(name, &"name")?;
         let flags = parse_check_flags(cx, options)?;
-        // Neither the empty string nor what is too long to convert is in the certificate.
+        // An empty string, or one too long to convert, cannot be in the certificate.
         if name.is_empty() {
             return Ok(None);
         }
         let heap = &cx.heap;
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let Ok(mut utf8) = Bytes::from_text_bounded(name.view(heap)?) else {
             return Ok(None);
         };
@@ -201,10 +201,10 @@ impl X509Certificate {
         options: JsLocal<'a>,
     ) -> Result<'a, Option<Text<'a>>> {
         let ip = cx.validate_string(ip, &"ip")?;
-        // None of them changes the result.
+        // The options are validated, but do not affect the result.
         parse_check_flags(cx, options)?;
         let heap = &cx.heap;
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let result = match ip.lookup(heap, bun_core::ip_address::parse_strict)? {
             Some(IpAddr::V4(address)) => self.x509.check_ip(&address.octets()),
             Some(IpAddr::V6(address)) => self.x509.check_ip(&address.octets()),
@@ -216,12 +216,16 @@ impl X509Certificate {
     pub(crate) fn check_issued<'a>(
         &self,
         cx: &mut JsScope<'a>,
-        other: JsLocal<'a>,
+        other_cert: JsLocal<'a>,
     ) -> Result<'a, bool> {
-        let Some(issuer) = other.as_class_ref::<Self>() else {
-            return Err(cx.invalid_arg_type(&"otherCert", "an instance of X509Certificate", other));
+        let Some(issuer) = other_cert.as_class_ref::<Self>() else {
+            return Err(cx.invalid_arg_type(
+                &"otherCert",
+                "an instance of X509Certificate",
+                other_cert,
+            ));
         };
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         Ok(self.x509.is_issued_by(&issuer.x509))
     }
 
@@ -230,7 +234,7 @@ impl X509Certificate {
         cx: &mut JsScope<'a>,
         pkey: JsLocal<'a>,
     ) -> Result<'a, bool> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         match KeyObject::validate(cx, pkey, &"pkey")?.key() {
             Key::Private(key) => Ok(self.x509.check_private_key(key)),
             _ => Err(cx.invalid_arg_value(&"pkey", pkey)),
@@ -238,7 +242,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn verify<'a>(&self, cx: &mut JsScope<'a>, pkey: JsLocal<'a>) -> Result<'a, bool> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         match KeyObject::validate(cx, pkey, &"pkey")?.key() {
             Key::Public(key) => Ok(self.x509.verify(key)),
             _ => Err(cx.invalid_arg_value(&"pkey", pkey)),
@@ -279,7 +283,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_public_key<'a>(&self, cx: &mut JsScope<'a>) -> Result<'a, JsLocal<'a>> {
-        let _clear = ClearErrorOnReturn::enter();
+        let _clear = ClearErrorOnReturn::new();
         let key = self.x509.public_key().map(OwnedEvpPkey::retain);
         let key = key.ok_or_else(|| take_crypto_error(cx))?;
         let key = KeyObject::create(&cx.heap, Key::Public(key));
@@ -327,8 +331,12 @@ impl X509Certificate {
         heap.create_legacy_certificate(&self.x509)
     }
 
-    fn create_time<'a>(&self, heap: &JsHeap<'a>, bound: ValidityBound) -> Result<'a, Text<'a>> {
-        let _clear = ClearErrorOnReturn::enter();
+    fn create_time_string<'a>(
+        &self,
+        heap: &JsHeap<'a>,
+        bound: ValidityBound,
+    ) -> Result<'a, Text<'a>> {
+        let _clear = ClearErrorOnReturn::new();
         create_ascii_string(heap, self.x509.print_time(bound).as_deref())
     }
 
@@ -337,7 +345,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_valid_from<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
-        self.create_time(heap, ValidityBound::NotBefore)
+        self.create_time_string(heap, ValidityBound::NotBefore)
     }
 
     pub(crate) fn get_valid_from_date(&self) -> f64 {
@@ -345,7 +353,7 @@ impl X509Certificate {
     }
 
     pub(crate) fn get_valid_to<'a>(&self, heap: &JsHeap<'a>) -> Result<'a, Text<'a>> {
-        self.create_time(heap, ValidityBound::NotAfter)
+        self.create_time_string(heap, ValidityBound::NotAfter)
     }
 
     pub(crate) fn get_valid_to_date(&self) -> f64 {
@@ -370,12 +378,12 @@ fn add_ca_certificates<'a>(
         if i32::try_from(cert.len()).is_err() {
             return Err(heap.type_error(format_args!("certificate is too large")));
         }
-        x509::parse_all(cert.racy(), |x509| {
+        x509::parse_all(cert.as_racy_bytes(), |x509| {
             pems.insert(&x509.to_pem().ok_or(AllocError)?)
         })
     };
     parsed.map_err(|error| match error {
-        ParseCertificatesError::Library(queue) => cx.crypto_error(&queue, &no_error_string()),
+        ParseCertificatesError::Openssl(queue) => cx.crypto_error(&queue, &default_error_message()),
         ParseCertificatesError::Alloc(error) => error.into(),
     })
 }

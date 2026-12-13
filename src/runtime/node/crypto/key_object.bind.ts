@@ -2,7 +2,7 @@ import * as b from "../../../codegen/bindgen-lib.ts";
 
 const js = { capability: "js", throws: true } as const;
 const method = { enumerable: false, invalidThis: "throwAsNode", ...js } as const;
-/** The message names the base class for what is no key, and the subclass for a key of another kind. */
+/** Rust checks `this`: the error names `KeyObject` for a non-key, and the subclass for the wrong kind. */
 const accessor = { invalidThis: "accept", capability: "heap", throws: true } as const;
 /** https://github.com/nodejs/node/blob/95b0f9d448832eeb75586c89fab0777a1a4b0610/lib/internal/crypto/keys.js#L146 */
 const subclass = { configurable: true, inheritsToStringTag: true } as const;

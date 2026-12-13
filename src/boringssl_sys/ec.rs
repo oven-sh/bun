@@ -1,4 +1,4 @@
-//! The elliptic curves of NIST.
+//! NIST elliptic curves.
 
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::mem::MaybeUninit;
@@ -8,7 +8,7 @@ use bun_core::vec::BorrowedBuf;
 use bun_core::{CStrRef, RacyBytes, SensitiveBytes};
 
 use crate::asn1::checked_nid;
-use crate::bio::{write_bio, write_encrypted};
+use crate::bio::{write_bio, write_private_key};
 use crate::{
     BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OpensslBytes, OwnedBignum, output,
     pem_password_cb,
@@ -28,7 +28,7 @@ bun_opaque::opaque_handle! {
     pub struct EC_GROUP;
     /// `struct ec_point_st`
     pub struct EC_POINT;
-    /// `struct ec_key_st`. There is none without a group.
+    /// `struct ec_key_st`. Always has a group.
     pub struct EC_KEY;
     /// `struct ecdsa_sig_st`
     pub struct ECDSA_SIG;
@@ -43,7 +43,7 @@ bun_opaque::owned_handle! {
 /// `point_conversion_form_t`
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub enum PointForm {
+pub enum PointConversionForm {
     Compressed = 2,
     Uncompressed = 4,
     Hybrid = 6,
@@ -59,7 +59,7 @@ struct EC_builtin_curve {
 bun_opaque::assert_ffi_layout!(EC_builtin_curve, 16, 8; nid @ 0);
 
 unsafe extern "C" {
-    /// The groups that have a name are static.
+    /// Named groups are static.
     safe fn EC_GROUP_new_by_curve_name(nid: c_int) -> Option<&'static EC_GROUP>;
     safe fn EC_GROUP_get_curve_name(group: &EC_GROUP) -> c_int;
     safe fn EC_GROUP_get_degree(group: &EC_GROUP) -> c_uint;
@@ -80,7 +80,7 @@ unsafe extern "C" {
     fn EC_POINT_point2oct(
         group: &EC_GROUP,
         point: &EC_POINT,
-        form: PointForm,
+        form: PointConversionForm,
         buf: *mut u8,
         max_out: usize,
         ctx: *mut c_void,
@@ -121,7 +121,7 @@ unsafe extern "C" {
     safe fn EC_KEY_get_enc_flags(key: &EC_KEY) -> c_uint;
     fn EC_KEY_set_enc_flags(key: &EC_KEY, flags: c_uint);
     safe fn EC_KEY_get_conv_form(key: &EC_KEY) -> c_uint;
-    fn EC_KEY_set_conv_form(key: &EC_KEY, form: PointForm);
+    fn EC_KEY_set_conv_form(key: &EC_KEY, form: PointConversionForm);
     fn ECDH_compute_key(
         out: *mut c_void,
         outlen: usize,
@@ -169,7 +169,6 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// The NIDs of the curves there are.
 pub fn builtin_curves() -> impl Iterator<Item = c_int> {
     // SAFETY: it writes as many as it is told at most.
     let count = unsafe { EC_get_builtin_curves(null_mut(), 0) };
@@ -189,7 +188,7 @@ pub fn nid_by_nist_name(name: CStrRef<'_>) -> Option<c_int> {
 }
 
 impl EC_GROUP {
-    pub fn by_curve_name(nid: c_int) -> Option<&'static Self> {
+    pub fn from_curve_nid(nid: c_int) -> Option<&'static Self> {
         EC_GROUP_new_by_curve_name(nid)
     }
 
@@ -197,7 +196,7 @@ impl EC_GROUP {
         EC_GROUP_get_curve_name(self)
     }
 
-    /// The bytes of a coordinate.
+    /// In bytes.
     pub fn field_size(&self) -> usize {
         EC_GROUP_get_degree(self).div_ceil(8) as usize
     }
@@ -207,7 +206,7 @@ impl EC_GROUP {
     }
 
     pub fn decode_point(&self, bytes: RacyBytes<'_>) -> Option<OwnedEcPoint> {
-        // Anything longer is invalid, so one more byte is enough to copy.
+        // One spare byte keeps overlong input invalid after truncation.
         let mut buf = [MaybeUninit::uninit(); EC_MAX_UNCOMPRESSED + 1];
         let mut copy = BorrowedBuf::from(&mut buf[..]);
         bytes.copy_to_buf(copy.unfilled());
@@ -218,10 +217,10 @@ impl EC_GROUP {
         })
     }
 
-    pub fn encode_point(&self, point: &EC_POINT, form: PointForm) -> Option<Vec<u8>> {
-        // SAFETY: given null, it returns the room it needs. Otherwise, it is told the room.
+    pub fn encode_point(&self, point: &EC_POINT, form: PointConversionForm) -> Option<Vec<u8>> {
+        // SAFETY: given null, it reports the length it needs. Otherwise it writes at most `len` bytes.
         let encoded = unsafe {
-            output::measure_and_collect(|out, len| {
+            output::with_queried_capacity(|out, len| {
                 *len = EC_POINT_point2oct(self, point, form, out, *len, null_mut());
                 (*len != 0).into()
             })
@@ -243,7 +242,7 @@ impl EC_GROUP {
         (ok == 1).then_some((x, y))
     }
 
-    pub fn multiply_generator(&self, n: &BIGNUM) -> Option<OwnedEcPoint> {
+    pub fn mul_generator(&self, n: &BIGNUM) -> Option<OwnedEcPoint> {
         // SAFETY: nothing else has the point.
         EC_POINT_new(self)
             .filter(|point| unsafe { EC_POINT_mul(self, point, n, None, None, null_mut()) == 1 })
@@ -251,7 +250,7 @@ impl EC_GROUP {
 }
 
 impl OwnedEcKey {
-    pub fn new_by_curve_name(nid: c_int) -> Option<Self> {
+    pub fn from_curve_nid(nid: c_int) -> Option<Self> {
         EC_KEY_new_by_curve_name(nid)
     }
 
@@ -275,7 +274,7 @@ impl OwnedEcKey {
         // SAFETY: nothing else has the key.
         unsafe {
             EC_KEY_set_enc_flags(self, EC_KEY_get_enc_flags(self) & !EC_PKEY_NO_PUBKEY);
-            EC_KEY_set_conv_form(self, PointForm::Uncompressed);
+            EC_KEY_set_conv_form(self, PointConversionForm::Uncompressed);
         }
     }
 }
@@ -298,11 +297,11 @@ impl EC_KEY {
     }
 
     /// BoringSSL does not parse the hybrid form.
-    pub fn point_form(&self) -> PointForm {
-        if EC_KEY_get_conv_form(self) == PointForm::Compressed as c_uint {
-            PointForm::Compressed
+    pub fn point_form(&self) -> PointConversionForm {
+        if EC_KEY_get_conv_form(self) == PointConversionForm::Compressed as c_uint {
+            PointConversionForm::Compressed
         } else {
-            PointForm::Uncompressed
+            PointConversionForm::Uncompressed
         }
     }
 
@@ -312,9 +311,9 @@ impl EC_KEY {
 
     /// ECDH
     pub fn compute_key(&self, peer: &EC_POINT) -> Option<SensitiveBytes> {
-        // SAFETY: it is told the room.
+        // SAFETY: it writes at most `capacity` bytes.
         unsafe {
-            output::collect(self.group().field_size(), |out, capacity| {
+            output::with_capacity(self.group().field_size(), |out, capacity| {
                 let written = ECDH_compute_key(out.cast(), capacity, peer, self, null());
                 usize::try_from(written).ok().filter(|&len| len == capacity)
             })
@@ -324,7 +323,7 @@ impl EC_KEY {
     pub fn sign_p1363(&self, digest: &[u8]) -> Option<Vec<u8>> {
         // SAFETY: each pointer is valid for the length next to it.
         let signature = unsafe {
-            output::collect(ECDSA_size_p1363(self), |out, capacity| {
+            output::with_capacity(ECDSA_size_p1363(self), |out, capacity| {
                 let mut len = 0;
                 let ok =
                     ECDSA_sign_p1363(digest.as_ptr(), digest.len(), out, &mut len, capacity, self);
@@ -345,8 +344,8 @@ impl EC_KEY {
     }
 
     pub fn to_sec1_pem(&self, encryption: Option<KeyEncryption<'_>>) -> Option<BioBytes> {
-        // SAFETY: it is a function of that kind.
-        unsafe { write_encrypted(self, encryption, PEM_write_bio_ECPrivateKey) }
+        // SAFETY: it takes its arguments like `PEM_write_bio_PrivateKey`.
+        unsafe { write_private_key(self, encryption, PEM_write_bio_ECPrivateKey) }
     }
 }
 

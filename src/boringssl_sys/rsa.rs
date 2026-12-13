@@ -3,7 +3,7 @@
 use core::ffi::{c_int, c_uint, c_void};
 use core::ptr::NonNull;
 
-use crate::bio::{write_bio, write_encrypted};
+use crate::bio::{write_bio, write_private_key};
 use crate::{
     Asn1Format, BIGNUM, BIO, BioBytes, EVP_CIPHER, KeyEncryption, OwnedBignum, RSA, RSA_free,
     pem_password_cb,
@@ -17,7 +17,7 @@ pub const RSA_PSS_SALTLEN_AUTO: c_int = -2;
 const OPENSSL_RSA_MAX_MODULUS_BITS: u32 = 16384;
 
 bun_opaque::owned_handle! {
-    /// It has a modulus and a public exponent once it leaves this crate.
+    /// Always has `n` and `e` outside this crate.
     pub OwnedRsa(RSA) => RSA_free;
 }
 
@@ -60,7 +60,7 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
-/// What only a private key has, by the names of RFC 7518.
+/// Named as in RFC 7518.
 pub struct RsaPrivateComponents<T> {
     pub d: T,
     pub p: T,
@@ -97,7 +97,7 @@ impl OwnedRsa {
         let bits = n.num_bits();
         if bits > OPENSSL_RSA_MAX_MODULUS_BITS
             || p.num_bits().max(q.num_bits()) > bits
-            || p.mul(&q)?.compare(&n).is_ne()
+            || p.mul(&q)?.cmp(&n).is_ne()
         {
             return None;
         }
@@ -157,7 +157,7 @@ impl RSA {
         &self,
         encryption: Option<KeyEncryption<'_>>,
     ) -> Option<BioBytes> {
-        // SAFETY: it is a function of that kind.
-        unsafe { write_encrypted(self, encryption, PEM_write_bio_RSAPrivateKey) }
+        // SAFETY: it takes its arguments like `PEM_write_bio_PrivateKey`.
+        unsafe { write_private_key(self, encryption, PEM_write_bio_RSAPrivateKey) }
     }
 }

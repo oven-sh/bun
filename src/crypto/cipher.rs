@@ -7,13 +7,13 @@ use bun_boringssl_sys::{
 };
 
 pub fn by_name(name: &[u8]) -> Option<&'static EVP_CIPHER> {
-    let is = |alias: &[u8]| name.eq_ignore_ascii_case(alias);
+    let eq = |alias: &[u8]| name.eq_ignore_ascii_case(alias);
     // OpenSSL's aliases, which BoringSSL does not know.
     match name.len() {
-        4 if is(b"des3") => Some(EVP_des_ede3_cbc()),
-        6 if is(b"aes128") => Some(EVP_aes_128_cbc()),
-        6 if is(b"aes192") => Some(EVP_aes_192_cbc()),
-        6 if is(b"aes256") => Some(EVP_aes_256_cbc()),
+        4 if eq(b"des3") => Some(EVP_des_ede3_cbc()),
+        6 if eq(b"aes128") => Some(EVP_aes_128_cbc()),
+        6 if eq(b"aes192") => Some(EVP_aes_192_cbc()),
+        6 if eq(b"aes256") => Some(EVP_aes_256_cbc()),
         _ => crate::with_cstr(name, EVP_get_cipherbyname),
     }
 }

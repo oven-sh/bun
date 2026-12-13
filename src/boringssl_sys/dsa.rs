@@ -3,7 +3,7 @@
 use crate::BIGNUM;
 
 bun_opaque::opaque_handle! {
-    /// `struct dsa_st`. There is none without parameters.
+    /// `struct dsa_st`. Always has parameters.
     pub struct DSA;
 }
 

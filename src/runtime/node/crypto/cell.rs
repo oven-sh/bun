@@ -1,4 +1,4 @@
-//! The value of an object that JavaScript holds.
+//! Cells for the native state of JavaScript objects.
 
 #![forbid(unsafe_code)]
 
@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use bun_jsc::JsCell;
 use bun_jsc::bindgen::JsHeap;
 
-/// A borrow of it is tied to one of the heap, so no JavaScript runs while it lasts.
+/// Borrows are tied to a `&JsHeap`, so no JavaScript runs while one is live.
 pub(super) struct HeapBoundCell<T>(JsCell<T>);
 
 impl<T> HeapBoundCell<T> {
@@ -37,11 +37,11 @@ impl<T> HeapBoundCell<T> {
     }
 }
 
-/// What an object lets go of once it has given its result.
+/// State that `digest()`, `final()`, `sign()` or `verify()` takes out and frees.
 pub(super) struct TakeCell<T> {
     value: HeapBoundCell<Option<T>>,
-    /// The collector's threads read it too. To them it is a hint, so it is relaxed.
-    is_some: AtomicBool,
+    /// GC threads read it as a hint, so relaxed ordering is enough.
+    is_taken: AtomicBool,
 }
 
 impl<T> TakeCell<T> {
@@ -49,17 +49,17 @@ impl<T> TakeCell<T> {
     pub(super) fn new(value: T) -> Self {
         Self {
             value: HeapBoundCell::new(Some(value)),
-            is_some: AtomicBool::new(true),
+            is_taken: AtomicBool::new(false),
         }
     }
 
     #[inline]
-    pub(super) fn is_some(&self) -> bool {
-        self.is_some.load(Ordering::Relaxed)
+    pub(super) fn is_taken(&self) -> bool {
+        self.is_taken.load(Ordering::Relaxed)
     }
 
     pub(super) fn estimated_size(&self, size: usize) -> usize {
-        usize::from(self.is_some()) * size
+        if self.is_taken() { 0 } else { size }
     }
 
     #[inline]
@@ -74,7 +74,7 @@ impl<T> TakeCell<T> {
 
     #[inline]
     pub(super) fn take(&self) -> Option<T> {
-        self.is_some.store(false, Ordering::Relaxed);
+        self.is_taken.store(true, Ordering::Relaxed);
         self.value.replace(None)
     }
 }

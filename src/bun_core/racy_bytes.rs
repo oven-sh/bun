@@ -96,8 +96,8 @@ impl RacyBytes<'_> {
         if count != 0 {
             // SAFETY: both have `count` bytes, which this initializes, and what `to` borrows is not racy.
             unsafe {
-                let end = to.as_mut().as_mut_ptr().cast();
-                core::ptr::copy_nonoverlapping(self.start, end, count);
+                let dst = to.as_mut().as_mut_ptr().cast();
+                core::ptr::copy_nonoverlapping(self.start, dst, count);
                 to.advance(count);
             }
         }

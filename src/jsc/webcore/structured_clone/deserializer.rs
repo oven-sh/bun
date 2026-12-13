@@ -1718,7 +1718,7 @@ impl<'h, 'a, 'i> Deserializer<'_, 'h, 'a, 'i> {
                 self.pooled_since_14(blob)
             }
             tag::CERTIFICATE => {
-                let _clear = ClearErrorOnReturn::enter();
+                let _clear = ClearErrorOnReturn::new();
                 let x509 = OwnedX509::from_der(self.input.counted()?).ok_or(Failure::Invalid)?;
                 self.pooled_since_14(serializable::create_x509_certificate(heap, x509))
             }

@@ -3287,7 +3287,7 @@ impl SensitiveBytes {
         }
     }
 
-    /// Gives back the room that is not used, if that is most of it and there is memory for a copy.
+    /// Reallocates to fit if more than half of the capacity is unused.
     pub fn shrink(&mut self) {
         if self.0.len() < self.0.capacity() / 2
             && let Ok(copy) = Self::try_copy(&self.0[..])
@@ -3296,7 +3296,7 @@ impl SensitiveBytes {
         }
     }
 
-    /// For a new owner, which does not zero them.
+    /// The new owner does not zero them.
     pub fn into_vec(mut self) -> Vec<u8> {
         core::mem::take(&mut self.0)
     }

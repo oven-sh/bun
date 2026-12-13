@@ -2101,12 +2101,11 @@ impl<'a> Serializer<'_, 'a> {
                 }
             }
             serializable::Class::KeyObject if leaves_memory => {
-                let key = serializable::key_from_key_object(value).ok_or(Failure::DataClone)?;
+                let key = serializable::key_from_js(value).ok_or(Failure::DataClone)?;
                 key::write_key_object(&mut self.out.writer, &key)?;
             }
             serializable::Class::X509Certificate => {
-                let der =
-                    serializable::x509_from_x509_certificate(value).and_then(|it| it.to_der());
+                let der = serializable::x509_from_js(value).and_then(|it| it.to_der());
                 self.out.writer.u8(tag::CERTIFICATE);
                 self.out.writer.counted(&der.ok_or(Failure::DataClone)?);
             }

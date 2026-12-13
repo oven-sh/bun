@@ -906,3 +906,10 @@ test.concurrent.each([
   expect(JSON.parse(stdout)).toEqual({ before: false, error, after: false });
   expect(exitCode).toBe(0);
 });
+
+test("tls.passphrase with a null byte is rejected", () => {
+  const listen = (passphrase: string) =>
+    Bun.listen({ hostname: "127.0.0.1", port: 0, tls: { ...tlsCert, passphrase }, socket: { data() {} } }).stop();
+  listen("abcd");
+  expect(() => listen("abcd\0ignored")).toThrow("TLSOptions.passphrase must not contain null bytes");
+});

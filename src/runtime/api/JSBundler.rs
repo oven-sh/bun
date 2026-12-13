@@ -722,9 +722,10 @@ pub(crate) mod js_bundler {
             {
                 let slice = executable_path.to_utf8(global_this)?;
                 let path_z = bun_core::ZBox::from_bytes(slice.slice());
-                if bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
-                    .unwrap_or(bun_sys::ExistsAtType::Directory)
-                    != bun_sys::ExistsAtType::File
+                if bun_core::strings::contains_char(slice.slice(), 0)
+                    || bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
+                        .unwrap_or(bun_sys::ExistsAtType::Directory)
+                        != bun_sys::ExistsAtType::File
                 {
                     return Err(global_this.throw_invalid_arguments(format_args!(
                         "executablePath must be a valid path to a Bun executable"
@@ -751,9 +752,10 @@ pub(crate) mod js_bundler {
                 {
                     let slice = windows_icon_path.to_utf8(global_this)?;
                     let path_z = bun_core::ZBox::from_bytes(slice.slice());
-                    if bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
-                        .unwrap_or(bun_sys::ExistsAtType::Directory)
-                        != bun_sys::ExistsAtType::File
+                    if bun_core::strings::contains_char(slice.slice(), 0)
+                        || bun_sys::exists_at_type(bun_sys::Fd::cwd(), path_z.as_zstr())
+                            .unwrap_or(bun_sys::ExistsAtType::Directory)
+                            != bun_sys::ExistsAtType::File
                     {
                         return Err(global_this.throw_invalid_arguments(format_args!(
                             "windows.icon must be a valid path to an ico file"

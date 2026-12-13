@@ -168,7 +168,17 @@ impl ParsedTls {
         };
         let mut result = bun_http::ssl_config::Builder::default();
 
-        result.passphrase = generated.passphrase.as_ref().map(from_string);
+        if let Some(passphrase) = &generated.passphrase {
+            if passphrase.index_of_ascii_char(0).is_some() {
+                return Err(global
+                    .err(
+                        jsc::ErrorCode::INVALID_ARG_VALUE,
+                        format_args!("TLSOptions.passphrase must not contain null bytes"),
+                    )
+                    .throw());
+            }
+            result.passphrase = Some(from_string(passphrase));
+        }
         result.dh_params_file_name = path("dhParamsFile", &generated.dh_params_file)?;
         if let Some(server_name) = &generated.server_name {
             let server_name = server_name.to_utf8();

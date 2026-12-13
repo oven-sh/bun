@@ -914,6 +914,23 @@ impl Drop for StringArray {
     }
 }
 
+fn to_c_string(
+    global_this: &JSGlobalObject,
+    property: &str,
+    string: &bun_core::String,
+) -> JsResult<ZBox> {
+    let owned = string.to_owned_slice_z();
+    if bun_core::strings::contains_char(owned.as_bytes(), 0) {
+        return Err(global_this
+            .err(
+                jsc::ErrorCode::INVALID_ARG_VALUE,
+                format_args!("\"{property}\" must not contain null bytes"),
+            )
+            .throw());
+    }
+    Ok(owned)
+}
+
 impl StringArray {
     pub(crate) fn from_js_array(
         global_this: &JSGlobalObject,
@@ -936,7 +953,7 @@ impl StringArray {
             if str.is_empty() {
                 continue;
             }
-            items.push(str.to_owned_slice_z());
+            items.push(to_c_string(global_this, property, &str)?);
         }
 
         Ok(StringArray { items })
@@ -961,7 +978,7 @@ impl StringArray {
         if str.is_empty() {
             return Ok(StringArray::default());
         }
-        let items: Vec<ZBox> = vec![str.to_owned_slice_z()];
+        let items: Vec<ZBox> = vec![to_c_string(global_this, property, &str)?];
         Ok(StringArray { items })
     }
 
@@ -1069,12 +1086,13 @@ impl FFI {
                             value,
                         ));
                     }
-                    let slice = value.to_utf8(global_this)?;
-                    if slice.slice().is_empty() {
+                    let flag =
+                        to_c_string(global_this, "flags", &value.to_bun_string(global_this)?)?;
+                    if flag.as_bytes().is_empty() {
                         continue;
                     }
                     flags.push(b' ');
-                    flags.extend_from_slice(slice.slice());
+                    flags.extend_from_slice(flag.as_bytes());
                 }
                 flags.push(0);
                 compile_c.flags = ZBox::from_vec_with_nul(flags);
@@ -1089,7 +1107,7 @@ impl FFI {
 
                 let str = flags_value.to_bun_string(global_this)?;
                 if !str.is_empty() {
-                    compile_c.flags = str.to_owned_slice_z();
+                    compile_c.flags = to_c_string(global_this, "flags", &str)?;
                 }
             }
         }
@@ -1139,7 +1157,8 @@ impl FFI {
                             value,
                         ));
                     }
-                    files.push(value.to_bun_string(global_this)?.to_owned_slice_z());
+                    let file = value.to_bun_string(global_this)?;
+                    files.push(to_c_string(global_this, "source", &file)?);
                 }
                 if files.is_empty() {
                     return Err(global_this.throw_invalid_argument_value_custom(
@@ -1156,8 +1175,8 @@ impl FFI {
                     source_value,
                 ));
             } else {
-                let source_path = source_value.to_bun_string(global_this)?.to_owned_slice_z();
-                compile_c.source = Source::File(source_path);
+                let source_path = source_value.to_bun_string(global_this)?;
+                compile_c.source = Source::File(to_c_string(global_this, "source", &source_path)?);
             }
         }
 
@@ -1910,11 +1929,18 @@ pub(super) fn generate_symbols(
             )));
         }
 
+        let base_name = prop.to_owned_slice_z();
+        if bun_core::strings::contains_char(base_name.as_bytes(), 0) {
+            return Ok(Some(global.to_type_error(
+                jsc::ErrorCode::INVALID_ARG_VALUE,
+                format_args!("A symbol name must not contain null bytes"),
+            )));
+        }
+
         let mut function = Function::default();
         if let Some(val) = generate_symbol_for_function(global, value, &mut function)? {
             return Ok(Some(val));
         }
-        let base_name = prop.to_owned_slice_z();
         let key = base_name.as_bytes().to_vec().into_boxed_slice();
         function.base_name = base_name;
 

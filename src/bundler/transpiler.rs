@@ -2665,6 +2665,7 @@ impl<'a> Transpiler<'a> {
         opts.source = bun_css::css_parser::WarningSource::new(file_path_text, &contents);
         opts.filename = file_path_pretty;
         opts.css_modules = bun_css::CssModuleConfig::for_file(loader, file_path_text);
+        opts.keep_comments_for(self.options.legal_comments());
 
         let alloc = self.arena;
 

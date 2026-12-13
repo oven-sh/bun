@@ -7,6 +7,7 @@ use bun_ast::trivia::{
 use bun_ast::{Loc, Range};
 
 use crate::SourceLocation;
+use crate::css_parser::ParserFlags;
 
 pub(crate) struct LegalComment<'bump> {
     pub(crate) text: &'bump [u8],
@@ -29,6 +30,14 @@ pub struct Comments<'bump> {
     pub(crate) legal_comments: Vec<LegalComment<'bump>>,
     last_comment_end: usize,
     has_seen_rule: bool,
+    pub(crate) keeps_all: bool,
+}
+
+impl crate::ParserOptions<'_> {
+    pub fn keep_comments_for(&mut self, mode: LegalComments) {
+        let keeps_all = !matches!(mode, LegalComments::MarkedInline | LegalComments::None);
+        self.flags.set(ParserFlags::ALL_LEGAL_COMMENTS, keeps_all);
+    }
 }
 
 impl<'bump> Comments<'bump> {
@@ -58,7 +67,9 @@ impl<'bump> Comments<'bump> {
         };
         if let Some(url) = source_map_url_in_comment(text, loc) {
             self.source_map_comment = Some(url);
-        } else if is_legal_comment(text) {
+        } else if (!self.has_seen_rule && is_marked_comment(text))
+            || (self.keeps_all && is_legal_comment(text))
+        {
             self.legal_comments.push(LegalComment {
                 text: comment_text_without_indent(arena, before, text),
                 loc: end_loc,

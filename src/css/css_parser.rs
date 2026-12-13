@@ -2573,6 +2573,8 @@ mod stylesheet_impl {
             let mut local_properties = LocalPropertyUsage::default();
 
             let mut input = ParserInput::new(code, arena);
+            input.tokenizer.comments.keeps_all =
+                options.flags.contains(ParserFlags::ALL_LEGAL_COMMENTS);
             let mut parser = Parser::new(
                 &mut input,
                 import_records,
@@ -2978,6 +2980,8 @@ bitflags::bitflags! {
         const CUSTOM_MEDIA = 0b010;
         /// Whether to enable the non-standard >>> and /deep/ selector combinators used by Vue and Angular.
         const DEEP_SELECTOR_COMBINATOR = 0b100;
+        /// Whether to collect more legal comments than the leading `/*!` ones.
+        const ALL_LEGAL_COMMENTS = 0b1000;
     }
 }
 

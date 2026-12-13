@@ -1260,6 +1260,7 @@ pub mod parse_worker {
                     parseropts.filename = source.path.pretty;
                     parseropts.css_modules =
                         bun_css::CssModuleConfig::for_file(loader, source.path.text);
+                    parseropts.keep_comments_for(topts.legal_comments());
                     parseropts
                 };
 

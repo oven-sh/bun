@@ -1008,10 +1008,10 @@ new Array(x, y)
 
 **Mode:** `--minify-syntax`
 
-Inlines property access on an object literal.
+Inlines property access on an object literal. When bundling, the object must have a single property.
 
 ```ts Input
-({a: 1, b: 2}).a
+({a: 1}).a
 ```
 
 ```js Output

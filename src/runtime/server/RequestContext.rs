@@ -3475,6 +3475,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             && (given_type.map(|it| MimeType::init(it.slice()).category))
                 .or_else(|| inferred_type.as_ref().map(|it| it.category))
                 .is_some_and(|it| it.autoset_filename());
+        // An empty `Content-Type` is not in `given_type`, but it is still written.
+        let inferred_type = inferred_type
+            .filter(|_| !headers.is_some_and(|it| it.fast_has(jsc::HTTPHeaderName::ContentType)));
         let mut has_content_range = false;
         if let Some(headers_) = response.swap_init_headers() {
             has_content_range =

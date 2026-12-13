@@ -769,7 +769,8 @@ const cases = {
 
   async "no built-in module changes the stack traces of other threads"() {
     // Or each thread would have its own copies.
-    Object.defineProperties(Error, { stackTraceLimit: { enumerable: false }, prepareStackTrace: { enumerable: true } });
+    for (const writable of [false, true])
+      Object.defineProperties(Error, { stackTraceLimit: { writable }, prepareStackTrace: { writable } });
     const { stackTraceLimit, prepareStackTrace } = Error;
     await race(function caller() {
       for (let i = 0; i < 100; i++) {

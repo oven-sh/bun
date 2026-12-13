@@ -49,6 +49,8 @@ fn mangle_rules<'bump, R>(list: &mut CssRuleList<'bump, R>, context: &Context<'_
     list.v.retain_mut(|rule| {
         mangle_contents(rule, context);
         match rule {
+            // Without a dead rule between them, `minify` can merge nested rules again and again.
+            CssRule::Style(style) if context.is_in_style_rule => !style.is_empty(),
             CssRule::Style(style) => !style.is_empty() && !is_dead(style),
             // `minify` starts over on the rules that it merges across one that it drops.
             CssRule::Media(media) => !media.rules.v.is_empty() && !media.query.never_matches(),

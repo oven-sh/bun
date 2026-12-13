@@ -27,22 +27,15 @@
 "bool_cluster:src/bundler/defines.rs" = 2
 "bool_picks_one_of_two:src/bundler/options.rs" = 1
 "bool_tags_result:src/bundler/ParseTask.rs" = 2
-"bound_checked_only_in_debug:src/bundler/Chunk.rs" = 3
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
-"narrowed_two_ways:src/bundler/bundle_v2.rs" = 1
 "options_as_enum:src/bundler/bundled_ast.rs" = 1
-"safe_fn_returns_shared_mut:src/bundler/ThreadPool.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
-[bun_collections]
-"unused_pub:src/collections/StaticHashMap.rs" = 4
-
 [bun_core]
 "const_param_copies_code:src/bun_core/string/immutable/unicode.rs" = 1
-"defaulted_failure:src/bun_core/string/immutable.rs" = 1
 "duplicate_body:src/bun_core/util.rs" = 1
 
 [bun_css]
@@ -85,9 +78,6 @@
 [bun_icu]
 "generic_body_not_generic:src/icu/capi/ffi/status.rs" = 1
 
-[bun_install]
-"interchangeable_aliases:src/install/lockfile/Tree.rs" = 1
-
 [bun_io]
 "generic_body_not_generic:src/io/PipeWriter.rs" = 1
 
@@ -101,7 +91,6 @@
 "bool_picks_one_of_two:src/js_parser/react_compiler_host.rs" = 1
 "bool_tags_result:src/js_parser/visit/visit_stmt.rs" = 1
 "bound_checked_only_in_debug:src/js_parser/p.rs" = 3
-"bound_checked_only_in_debug:src/js_parser/parse/parse_skip_typescript.rs" = 2
 "const_param_copies_code:src/js_parser/p.rs" = 1
 "const_param_copies_code:src/js_parser/visit/mod.rs" = 1
 "duplicate_body:src/js_parser/parse/parse_prefix.rs" = 1
@@ -142,14 +131,6 @@
 "bool_tags_result:src/options_types/compile_target.rs" = 1
 "field_valid_only_when:src/options_types/context.rs" = 2
 
-[bun_parsers]
-"parallel_vecs:src/parsers/xml.rs" = 1
-"unused_pub:src/parsers/yaml.rs" = 2
-
-[bun_ptr]
-"bound_checked_only_in_debug:src/ptr/weak_ptr.rs" = 1
-"unused_pub:src/ptr/ref_count.rs" = 2
-
 [bun_react_compiler]
 "bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1
 "bool_picks_one_of_two:src/react_compiler/validation/validate_exhaustive_dependencies.rs" = 2
@@ -176,38 +157,23 @@
 "field_valid_only_when:src/router/lib.rs" = 1
 
 [bun_runtime]
-"always_unwrapped_option:src/runtime/bake/production/per_thread.rs" = 1
-"always_unwrapped_option:src/runtime/cli/init_command.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/dev_server/serialized_failure.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/router/pattern.rs" = 1
 "const_param_copies_code:src/runtime/server/RequestContext.rs" = 1
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
-"discarded_error:src/runtime/ffi/mod.rs" = 1
 "duplicate_body:src/runtime/api/bun/h2_frame_parser.rs" = 1
 "duplicate_body:src/runtime/node/node_fs.rs" = 1
 "duplicate_body:src/runtime/node/types.rs" = 1
 "duplicate_body:src/runtime/socket/tls_socket_functions.rs" = 1
 "duplicate_body:src/runtime/socket/uws_jsc.rs" = 1
 "duplicate_body:src/runtime/test_runner/expect/addEqualityTesters.rs" = 1
-"error_collapsed_to_bool:src/runtime/api/bun/Terminal.rs" = 1
-"error_collapsed_to_bool:src/runtime/ffi/ffi_body.rs" = 1
 "generic_body_not_generic:src/runtime/crypto/CryptoHasher.rs" = 1
 "reimplemented_helper:src/runtime/api/MarkdownObject.rs" = 1
 "reimplemented_helper:src/runtime/api/XMLObject.rs" = 2
 "reimplemented_helper:src/runtime/api/YAMLObject.rs" = 1
 "reimplemented_helper:src/runtime/cli/pm_licenses_command.rs" = 1
-"reimplemented_helper:src/runtime/hw_exports.rs" = 1
 "reimplemented_helper:src/runtime/node/node_fs.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/api/JSBundler.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/cli/pack_command.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/node/node_cluster_binding.rs" = 1
-"same_match_twice:src/runtime/webcore/Blob.rs" = 1
-"unchecked_construction:src/runtime/api/js_bundle_completion_task.rs" = 1
-"unchecked_construction:src/runtime/cli/pack_command.rs" = 2
-"unchecked_construction:src/runtime/server/HTMLBundle.rs" = 3
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
-"unsafe_send_covers_more_than_pointers:src/runtime/node/fs_events.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/runtime/node/node_fs.rs" = 1
 
 [bun_s3_signing]
 "const_param_copies_code:src/s3_signing/credentials.rs" = 1
@@ -222,9 +188,6 @@
 [bun_sema_parser]
 "const_param_copies_code:src/sema/parser/parser/mod.rs" = 1
 
-[bun_simdutf_sys]
-"unused_pub:src/simdutf_sys/simdutf.rs" = 1
-
 [bun_sourcemap]
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
 "bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 1
@@ -238,15 +201,7 @@
 "field_valid_only_when:src/spawn_sys/spawn_process.rs" = 1
 
 [bun_standalone_graph]
-"field_valid_only_when:src/standalone_graph/StandaloneModuleGraph.rs" = 1
 "field_valid_only_when:src/standalone_graph/executable_request.rs" = 1
-
-[bun_sys]
-"unused_pub:src/sys/lib.rs" = 2
-"unused_pub:src/sys/windows/mod.rs" = 1
-
-[bun_websocket]
-"bound_checked_only_in_debug:src/websocket/frame.rs" = 1
 
 [bun_zlib]
 "bool_cluster:src/zlib/inflate/mod.rs" = 1

@@ -81,4 +81,11 @@ said.push(new Reader().read().join(), new Writer().write(), Object.keys(Object.g
 export function seen() { return SEEN; }
 export var SEEN = 'seen';
 said.push(seen());
+export var shown;
+var shown = String('shown');
+export var one = 1, two;
+var two = 2;
+export var { three } = {};
+var three = 3;
+said.push(shown, one + two + three);
 console.log(said.join(' | '));

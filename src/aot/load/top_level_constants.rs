@@ -60,6 +60,7 @@ impl Finder<'_, '_> {
             && !bound.runtime.is_stored_by_function_of_block(symbol);
         (is_declared_once
             && bound.is_stable_binding(symbol)
+            && bound.symbol(symbol).parent.is_none()
             && !bound.is_exported_by_container(Decl::Var(pattern))
             && !self.seen_outside.contains(&symbol))
         .then_some(symbol)

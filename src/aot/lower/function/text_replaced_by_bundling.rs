@@ -715,7 +715,14 @@ impl Finder<'_, '_> {
 
     fn print_data(&self, data: DataValue<'_>, printed: &mut Vec<u8>) -> Option<()> {
         match data {
-            DataValue::Undefined => printed.extend_from_slice(b"undefined"),
+            DataValue::Undefined => {
+                let mut symbols = self.bound.symbols.iter();
+                let is_name_of_variable = symbols.any(|symbol| symbol.name == known::undefined);
+                printed.extend_from_slice(match is_name_of_variable {
+                    true => &b"(void 0)"[..],
+                    false => b"undefined",
+                });
+            }
             DataValue::Null => printed.extend_from_slice(b"null"),
             DataValue::Boolean(value) => printed.extend_from_slice(value.to_string().as_bytes()),
             DataValue::Number(number)

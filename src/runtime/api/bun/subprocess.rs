@@ -658,14 +658,10 @@ impl Subprocess<'_> {
             }
         }
 
-        let mut stdin: Option<NonNull<FileSink>> = if matches!(self.stdin.get(), Writable::Pipe(_))
+        let mut stdin: Option<NonNull<FileSink>> = if let Writable::Pipe(pipe) = self.stdin.get()
             && self.flags.get().contains(Flags::IS_STDIN_A_READABLE_STREAM)
         {
-            if let Writable::Pipe(pipe) = self.stdin.get() {
-                Some(pipe.as_non_null())
-            } else {
-                unreachable!()
-            }
+            Some(pipe.as_non_null())
         } else {
             self.weak_file_sink_stdin_ptr.get()
         };
@@ -773,24 +769,20 @@ impl Subprocess<'_> {
                         did_update_has_pending_activity = true;
                     }
 
+                    let promise = promise.as_any_promise().unwrap();
                     match status {
                         Status::Exited(exited) => {
                             let _ = promise
-                                .as_any_promise()
-                                .unwrap()
                                 .resolve(global_this, JSValue::js_number(exited.code as f64));
                             // TODO: properly propagate exception upwards
                         }
                         Status::Err(err) => {
                             let js_err = err.to_js(global_this);
-                            let _ = promise
-                                .as_any_promise()
-                                .unwrap()
-                                .reject_with_async_stack(global_this, js_err);
+                            let _ = promise.reject_with_async_stack(global_this, js_err);
                             // TODO: properly propagate exception upwards
                         }
                         Status::Signaled(signaled) => {
-                            let _ = promise.as_any_promise().unwrap().resolve(
+                            let _ = promise.resolve(
                                 global_this,
                                 JSValue::js_number(
                                     bun_sys::SignalCode(*signaled).to_exit_code() as f64
@@ -873,13 +865,8 @@ impl Subprocess<'_> {
         let called = self.has_called_getter(getter);
 
         match io {
-            StdioKind::Stdin => {
-                if !called {
-                    Writable::finalize(self);
-                } else {
-                    Writable::close(&self.stdin);
-                }
-            }
+            // The getter has taken the pipe out, if it ran.
+            StdioKind::Stdin => Writable::finalize(self),
             StdioKind::Stdout => {
                 if !called {
                     self.stdout.with_mut(|s| s.finalize());

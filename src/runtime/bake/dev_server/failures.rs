@@ -162,7 +162,7 @@ impl DevServer {
             let route_bundle::Data::Html(html) = &route_bundle.data else {
                 continue;
             };
-            if html.bundled_html_text.is_some() {
+            if html.bundled_html.is_some() {
                 continue;
             }
             let file_index = html.bundled_file;

@@ -471,22 +471,10 @@ impl CreateCommand {
                 };
 
                 {
-                    // The overwrite list boxes its keys itself: a view of the path is enough.
-                    struct OverwriteListAppender {
-                        buf: Vec<u8>,
-                    }
-                    impl bun_archive::ArchiveAppender for OverwriteListAppender {
-                        fn append(&mut self, path: &[u8]) -> Result<&[u8], bun_archive::Error> {
-                            self.buf.clear();
-                            self.buf.extend_from_slice(path);
-                            Ok(&self.buf)
-                        }
-                    }
-                    Archiver::get_overwriting_file_list::<OverwriteListAppender, 1>(
+                    Archiver::get_overwriting_file_list::<1>(
                         &tarball_buf_list,
                         destination,
                         &mut archive_context,
-                        &mut OverwriteListAppender { buf: Vec::new() },
                         &mut |path: &[u8]| {
                             template_has_dot_gitignore |= path == b".gitignore";
                             leaves_destination(destination, path, create_options.overwrite)
@@ -765,11 +753,11 @@ impl CreateCommand {
                     }
                 };
                 let indentation = parsed.indentation;
-                let mut package_json_expr = parsed.root;
+                let package_json_expr = parsed.root;
 
-                if package_json_expr.data.e_object().is_none() {
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
                     break 'process_package_json;
-                }
+                };
 
                 if log.has_errors() {
                     let _ = log.print(Output::error_writer());
@@ -793,21 +781,13 @@ impl CreateCommand {
                     }
                 }
 
-                package_json_expr
-                    .data
-                    .e_object_mut()
-                    .expect("infallible: variant checked")
-                    .is_single_line = false;
+                root_object.is_single_line = false;
 
                 {
                     use bun_ast::ExprData as LExprData;
                     let mut i: usize = 0;
                     let mut property_i: usize = 0;
-                    let props = &mut package_json_expr
-                        .data
-                        .e_object_mut()
-                        .expect("infallible: variant checked")
-                        .properties;
+                    let props = &mut root_object.properties;
                     while i < props.len_u32() as usize {
                         let key_expr = props.slice()[i].key.unwrap();
                         let key = key_expr
@@ -1251,43 +1231,42 @@ fn file_copier_copy(
         {
             use bun_sys::windows::Win32ErrorExt as _;
 
-            if entry.kind != bun_sys::FileKind::File && entry.kind != bun_sys::FileKind::Directory {
-                continue;
-            }
+            let is_directory = match entry.kind {
+                bun_sys::FileKind::Directory => true,
+                bun_sys::FileKind::File => false,
+                _ => continue,
+            };
 
             let dst: &bun_core::WStr = &destination.push_scoped(entry.path);
             let src: &bun_core::WStr = &template.push_scoped(entry.path);
 
-            match entry.kind {
-                bun_sys::FileKind::Directory => {
-                    if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
-                    }
+            if is_directory {
+                if bun_sys::windows::CreateDirectoryExW(src, dst).is_err() {
+                    let _ = bun_sys::make_path::make_path(destination_dir_, entry.path);
                 }
-                bun_sys::FileKind::File => {
-                    scopeguard::defer! { progress.complete_one(NodeId::Root) }
-                    let mut result = bun_sys::windows::CopyFileW(src, dst, false);
-                    if result.is_err()
-                        && let Some(entry_dirname) = bun_paths::dirname(entry.path)
-                    {
-                        let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
-                        result = bun_sys::windows::CopyFileW(src, dst, false);
-                    }
-                    if let Err(err) = result {
-                        Output::err(
-                            err.to_e(),
-                            "failed to copy file {}",
-                            format_args!(
-                                "{}",
-                                bun_core::fmt::fmt_os_path(entry.path, Default::default())
-                            ),
-                        );
-                        progress.end();
-                        progress.refresh();
-                        Global::crash();
-                    }
-                }
-                _ => unreachable!(),
+                continue;
+            }
+
+            scopeguard::defer! { progress.complete_one(NodeId::Root) }
+            let mut result = bun_sys::windows::CopyFileW(src, dst, false);
+            if result.is_err()
+                && let Some(entry_dirname) = bun_paths::dirname(entry.path)
+            {
+                let _ = bun_sys::make_path::make_path(destination_dir_, entry_dirname);
+                result = bun_sys::windows::CopyFileW(src, dst, false);
+            }
+            if let Err(err) = result {
+                Output::err(
+                    err.to_e(),
+                    "failed to copy file {}",
+                    format_args!(
+                        "{}",
+                        bun_core::fmt::fmt_os_path(entry.path, Default::default())
+                    ),
+                );
+                progress.end();
+                progress.refresh();
+                Global::crash();
             }
 
             continue;

@@ -29,6 +29,7 @@ pub use threads::{
 
 use self::effects::ProgramOrigins;
 pub use self::effects::says_that_name_is_not_found;
+use self::load::reach_by_imports;
 #[cfg(test)]
 use crate::RoundReport;
 use crate::{CompilerOption, Diagnostic, Incomplete, Libs, Progress};
@@ -36,9 +37,10 @@ use bun_sema::atom::Interner;
 use bun_sema::check::aot::{Effect, FileOrigin, LeftOutBodies};
 use bun_sema::check::commit::CyclesEntered;
 use bun_sema::check::{Checker, Program, Requested};
+use bun_sema::config::{Roots, SplitFilePath};
 use bun_sema::fold::FoldInputs;
 use bun_sema::program::{FileId, FileRole, Files, FindsEntryPoints, IN_CONFIGURATION, Sym};
-use bun_sema::resolve::{CodeFailure, CodeOptions};
+use bun_sema::resolve::{CodeFailure, CodeOptions, Host};
 use bun_sema::session::SessionSlot;
 use bun_sema::util::SharedSort;
 use bun_threading::Guarded;
@@ -83,6 +85,7 @@ pub struct LoadedProgram<'s> {
     bun_types: BunTypes,
     has_configuration_file: bool,
     files_that_project_excludes: Vec<FileId>,
+    roots_of_project: Option<Roots>,
     files_left_to_loader: OnceLock<Box<[FileId]>>,
 }
 
@@ -218,6 +221,21 @@ impl<'s> LoadedProgram<'s> {
         self.files_that_project_excludes
             .binary_search(&file)
             .is_ok()
+    }
+
+    pub fn find_files_checked_by_project(
+        &self,
+        host: &dyn Host,
+        is_named_by_program: impl Fn(FileId) -> bool,
+    ) -> Vec<bool> {
+        let is_listed = |file: FileId| {
+            let path = SplitFilePath::new(self.files.module(file).file_name());
+            let roots = self.roots_of_project.as_ref();
+            roots.is_some_and(|roots| roots.has(&path, &|it| host.is_file(it)))
+        };
+        let file_ids = (0..self.files.modules.len()).map(|index| FileId(index as u32));
+        let roots = file_ids.filter(|&file| is_named_by_program(file) || is_listed(file));
+        reach_by_imports(self.files, roots.collect())
     }
 
     fn program_origins(&self) -> ProgramOrigins<'_, 's> {

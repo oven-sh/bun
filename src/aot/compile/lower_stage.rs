@@ -51,6 +51,7 @@ use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
@@ -435,7 +436,7 @@ impl Build<'_> {
         let unit_count = checked.application.lowered.len() + checked.runtime.lowered.len();
         let mut units = Vec::with_capacity(unit_count);
         checked.map(|project, checked| {
-            self.report_project(loaded, project, &decided, checked, &mut units);
+            self.report_project(loaded, bound, project, &decided, checked, &mut units);
         });
         units
     }
@@ -674,6 +675,7 @@ impl Build<'_> {
     fn report_project(
         &mut self,
         loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
         project: ProjectId,
         decided: &PerProject<DecidedProject>,
         checked: CheckedProgram<Option<LoweredUnit>>,
@@ -756,6 +758,13 @@ impl Build<'_> {
                 || it.effect == Effect::StopsBuild && !type_errors_warn
                 || REPEATED_NAME_CODES.contains(&it.diagnostic.code)
                 || file.is_some_and(|file| files.hir(file).script_for_project.is_some())
+        });
+        let graph = &bound.projects.get(project).graph;
+        let is_named = |file| !graph.is_found_by_computed_names_alone(file);
+        let checked_by_project = OnceCell::new();
+        warn_of_type_errors_where(&mut found, |file| {
+            let find = || program.find_files_checked_by_project(host, is_named);
+            !is_named(file) && !checked_by_project.get_or_init(find)[file.idx()]
         });
         self.report_check_diagnostics(found, &checked.incomplete, &packages);
         self.diagnostics.add_load_messages(loaded.messages);
@@ -1389,6 +1398,20 @@ fn drop_reports_on_unloadable_modules(
                 Some(file) => !lowered.contains(&file),
                 None => !paths.contains(&reported.diagnostic.path[..]),
             });
+    }
+}
+
+fn warn_of_type_errors_where(
+    diagnostics: &mut [BuildDiagnostic],
+    is_found: impl Fn(FileId) -> bool,
+) {
+    for reported in diagnostics {
+        if reported.effect == Effect::StopsBuild
+            && reported.diagnostic.class != DiagnosticClass::EarlyError
+            && reported.diagnostic.file.is_some_and(&is_found)
+        {
+            reported.effect = Effect::Warns;
+        }
     }
 }
 

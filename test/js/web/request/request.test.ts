@@ -373,7 +373,7 @@ describe("Request signal", () => {
     expect(calls).toBe(40);
   });
 
-  test.concurrent("removes the listeners and aborts the pipes that it was given to, after its Request is gone", async () => {
+  test.concurrent("removes the listeners and aborts the pipes it was given to after its Request is gone", async () => {
     const result = await run(`
       const controller = new AbortController();
       const target = new EventTarget();

@@ -618,7 +618,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// `reject_unauthorized` is set to `false`.
     ///
     /// If `tunnel` is non-null, the socket carries an established CONNECT
-    /// tunnel.
+    /// tunnel. The caller has checked `get_error`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn release_socket(
         &mut self,
@@ -651,7 +651,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         debug_assert!(transport == Transport::Unix || port > 0);
 
         if hostname.len() <= MAX_KEEPALIVE_HOSTNAME
-            && !(socket.is_closed() || socket.is_shutdown() || socket.get_error() != 0)
+            && !(socket.is_closed() || socket.is_shutdown())
             && socket.is_established()
         {
             let owner: *mut Self = self;
@@ -765,7 +765,6 @@ impl<const SSL: bool> HTTPContext<SSL> {
             socket,
             ActiveSocket::<SSL>::init(slot.addr().as_ptr().cast_const()),
         );
-        socket.flush();
         // The sweep runs every 4 seconds, so this only closes the socket. `reuse_deadline_ns` is the exact bound on reuse.
         socket.set_timeout(pooled.idle_timeout_seconds);
         slot.write(pooled);

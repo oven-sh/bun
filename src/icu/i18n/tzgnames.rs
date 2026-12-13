@@ -18,7 +18,8 @@ use crate::common::utypes::UErrorCode;
 use crate::i18n::gregoimp::{ONE_DAY, UDate};
 use crate::i18n::locale_cache::LocaleCache;
 use crate::i18n::timezone::{Key, TimeZone, ZID_KEY_MAX, is_same, preloaded_zone_id};
-use crate::i18n::tznames::{NameType, TimeZoneNames};
+use crate::i18n::tznames::{NameLength, NameType, TimeZoneNames};
+use crate::i18n::tzrule::TimeType;
 use crate::i18n::zonemeta;
 use std::sync::Arc;
 
@@ -26,8 +27,8 @@ const DST_CHECK_RANGE: f64 = 184.0 * ONE_DAY;
 /// A location name of this length or more is dropped.
 const NAME_LIMIT: usize = 2000;
 
-/// A zone, and for a partial location name the meta zone and whether the name is long.
-type NameKey = (&'static [u16], Option<(&'static [u16], bool)>);
+/// A zone, and for a partial location name the meta zone and the length of its name.
+type NameKey = (&'static [u16], Option<(&'static [u16], NameLength)>);
 
 pub(crate) struct TimeZoneGenericNames {
     locale: Locale,
@@ -50,13 +51,13 @@ fn target_region(locale: &Locale) -> Result<Key, UErrorCode> {
 
 /// In the key of a partial location name the empty ID stands for all IDs that the data do not list.
 fn merge_unlisted_ids((tzid, partial): NameKey) -> NameKey {
-    let Some((mzid, is_long)) = partial else {
+    let Some((mzid, length)) = partial else {
         return (tzid, None);
     };
     let or_empty = |id, is_listed| if is_listed { id } else { &[][..] };
     (
         or_empty(tzid, TimeZone::find_id(tzid).is_some()),
-        Some((or_empty(mzid, zonemeta::is_listed_meta_zone(mzid)), is_long)),
+        Some((or_empty(mzid, zonemeta::is_listed_meta_zone(mzid)), length)),
     )
 }
 
@@ -104,13 +105,11 @@ impl TimeZoneGenericNames {
             if golden_id.is_some_and(|id| is_same(id, tzid)) {
                 continue;
             }
-            for (is_long, name_type) in [
-                (true, NameType::LongGeneric),
-                (false, NameType::ShortGeneric),
-            ] {
+            for length in [NameLength::Long, NameLength::Short] {
+                let name_type = NameType::generic(length);
                 let mz_name = self.time_zone_names.meta_zone_display_name(mzid, name_type);
                 if !mz_name.is_empty() {
-                    self.append_cached((tzid, Some((mzid, is_long))), unused, &|new| {
+                    self.append_cached((tzid, Some((mzid, length))), unused, &|new| {
                         self.partial_location_name(tzid, mzid, mz_name, new)
                     });
                 }
@@ -122,7 +121,7 @@ impl TimeZoneGenericNames {
     pub(crate) fn display_name(
         &self,
         tz: &TimeZone,
-        is_long: bool,
+        length: NameLength,
         date: UDate,
         name: &mut Vec<u16>,
     ) {
@@ -130,7 +129,7 @@ impl TimeZoneGenericNames {
             return;
         };
         let start = name.len();
-        self.format_generic_non_location_name(tz, tzid, is_long, date, name);
+        self.format_generic_non_location_name(tz, tzid, length, date, name);
         if name.len() == start {
             self.generic_location_name(tzid, name);
         }
@@ -180,15 +179,12 @@ impl TimeZoneGenericNames {
         &self,
         tz: &TimeZone,
         tzid: &'static [u16],
-        is_long: bool,
+        length: NameLength,
         date: UDate,
         name: &mut Vec<u16>,
     ) {
-        let (generic_type, standard_type) = if is_long {
-            (NameType::LongGeneric, NameType::LongStandard)
-        } else {
-            (NameType::ShortGeneric, NameType::ShortStandard)
-        };
+        let generic_type = NameType::generic(length);
+        let standard_type = NameType::specific(length, TimeType::Standard);
         let names = &self.time_zone_names;
         let own = names.time_zone_display_name(tzid, generic_type);
         if !own.is_empty() {
@@ -238,7 +234,7 @@ impl TimeZoneGenericNames {
             };
             if golden != offsets {
                 if !tzid.is_empty() {
-                    self.append_cached((tzid, Some((mzid, is_long))), name, &|new| {
+                    self.append_cached((tzid, Some((mzid, length))), name, &|new| {
                         self.partial_location_name(tzid, mzid, mz_name, new)
                     });
                 }

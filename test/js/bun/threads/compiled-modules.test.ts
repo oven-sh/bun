@@ -28,8 +28,84 @@ const four = <T>(value: T) => [value, value, value, value];
 const cycle = isDebug || isASAN ? 200 : 3000;
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
+/** With a require() of its importer, even one that never runs, a graph goes through the loader that all threads share. */
+const throughLoader = (name: string, ofCommonJS = "", ofModule = "") => ({
+  [`${name}.mjs`]: `import "./${name}.cjs"; export const thread = Thread.current.id; ${ofModule}`,
+  [`${name}.cjs`]: `exports.ran = true; ${ofCommonJS}; if (process.env.NEVER) require("./${name}.mjs");`,
+});
+const stays = `const stays = async load => { const { id } = Thread.current; await load(); return Thread.current.id === id; };`;
+type Case = [name: string, files: Record<string, string>, expected: unknown];
+
+const casesOfSharedLoader = [
+  ["the main thread", "run()"],
+  ["a Thread", "new Thread(run).asyncJoin()"],
+].flatMap(([who, run]): Case[] => [
+  [
+    `imports through the loader settle on their threads while ${who} joins`,
+    {
+      "main.mjs": `${stays}
+        const loads = [() => import("./a.mjs"), () => import("./b.mjs"), () => import("./throws.mjs").catch(() => ran("catch"))];
+        const run = () => Promise.all([stays(loads[0]), ...loads.map(load => new Thread(stays, load).join())]);
+        export default [await ${run}, runs];`,
+      ...throughLoader("a"),
+      ...throughLoader("b"),
+      ...throughLoader("throws", "", "throw new Error();"),
+    },
+    [four(true), { catch: 1 }],
+  ],
+  [
+    `no other thread goes on with a load that ${who} has left halfway`,
+    {
+      "main.mjs": `
+        const isOwn = async load => { const { id } = Thread.current; return (await load()).thread === id && Thread.current.id === id; };
+        async function run() {
+          const own = isOwn(() => import("./a.mjs"));
+          // One task, in the queue that the steps of the load are in.
+          const word = new Int32Array(new SharedArrayBuffer(4));
+          await [Atomics.waitAsync(word, 0, 0).value, Atomics.notify(word, 0)][0];
+          return Promise.all([own, new Thread(isOwn, () => import("./b.mjs")).join()]);
+        }
+        export default await ${run};`,
+      ...throughLoader("a"),
+      ...throughLoader("b"),
+    },
+    [true, true],
+  ],
+  [
+    `an import does not settle behind one of ${who}`,
+    {
+      "main.mjs": `${stays}
+        const other = new Thread(() => (until("loading"), [stays(() => import("./a.mjs")), signal("asked")][0]));
+        const run = () => stays(() => import("./a.mjs"));
+        export default [await ${run}, await other.asyncJoin()];`,
+      // Lets the other thread overtake at each job.
+      ...throughLoader(
+        "a",
+        `signal("loading"); until("asked")`,
+        `(async () => { for (let i = 0; i < 20; i++) await Bun.sleepSync(2); })();`,
+      ),
+    },
+    [true, true],
+  ],
+  [
+    `two imports by ${who} settle in the order of the calls`,
+    {
+      "main.mjs": `
+        new Thread(() => {}).join();
+        const order = [];
+        const load = index => import("./a.mjs").then(() => order.push(index));
+        const run = () => Promise.all([load(1), new Promise(resolve => (globalThis.again = () => resolve(load(2))))]);
+        await ${run};
+        export default order;`,
+      ...throughLoader("a", "queueMicrotask(globalThis.again)"),
+    },
+    [1, 2],
+  ],
+]);
+
 /** The default export of main.mjs is compared. Every file has the helpers. */
-const cases: [name: string, files: Record<string, string>, expected: unknown][] = [
+const cases: Case[] = [
+  ...casesOfSharedLoader,
   [
     "a CommonJS module is evaluated once",
     {
@@ -433,6 +509,28 @@ afterAll(() => dir[Symbol.dispose]());
 test.concurrent.each(cases)("%s", async (name, _, expected) => {
   expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
 });
+
+test.concurrent(
+  "threads import through the loader at once in a test run",
+  async () => {
+    const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
+    using tests = tempDir("threads-compiled-loader", {
+      ...Object.assign({}, ...names.map(name => throughLoader(name))),
+      "helpers.cjs": helpers,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        const loads = [${names.map(name => `() => import("./${name}.mjs")`)}];
+        const work = part => (signal("all"), until("all", 4), Promise.all(loads.filter((_, i) => i % 4 === part).map(load => load())));
+        test("imports", async () => {
+          const loaded = await Promise.all([...[1, 2, 3].map(part => new Thread(work, part).asyncJoin()), work(0)]);
+          expect(new Set(loaded.flat()).size).toBe(loads.length);
+        }, 60_000);`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
 
 test.concurrent(
   "threads wait for the factory of a mock, in each realm of a test run",

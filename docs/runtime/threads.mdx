@@ -290,6 +290,8 @@ An `import()` settles on the thread that called it, so it can't settle while tha
 
 In a compiled program, two things about `import()` change on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. And an import of a CommonJS file that threw can reject with the same error instead of running the file again.
 
+In a compiled program, threads share the loading of some modules, such as a CommonJS file that has a `require()` of an ES module that imports it. If two threads import such files at once, either thread can run the other's modules, and a thread that blocks before its `import()` has settled holds up the other. Under `bun test --aot`, the code after such an `import()` can also continue on the other thread. Import those modules before you start your threads.
+
 ### Async module mocks
 
 Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.

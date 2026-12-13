@@ -1216,14 +1216,15 @@ describe("stringWidth SIMD fast paths", () => {
     });
 
     test("ASCII stored in a 16-bit string", () => {
-      // Slicing off the emoji keeps the UTF-16 backing store, so the pure-ASCII
-      // remainder exercises the UTF-16 bulk-count path.
-      const ascii16 = ("😀" + "hello world").slice(2);
+      // Pure ASCII in a 16-bit string exercises the UTF-16 bulk-count path.
+      const ascii16 = Buffer.from("hello world", "utf16le").toString("utf16le");
+      expect(ascii16).toBeUTF16String();
       expect(ascii16).toBe("hello world");
       expect(Bun.stringWidth(ascii16)).toBe(11);
       expect(Bun.stringWidth(ascii16, { countAnsiEscapeCodes: true })).toBe(11);
 
-      const long16 = ("😀" + repeat("y", 257)).slice(2);
+      const long16 = Buffer.from(repeat("y", 257), "utf16le").toString("utf16le");
+      expect(long16).toBeUTF16String();
       expect(Bun.stringWidth(long16)).toBe(257);
     });
   });

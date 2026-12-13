@@ -60,6 +60,17 @@ static OTHER_RULE: Rule = Rule {
 /// An end of a range that has not been parsed yet.
 const UNSET: i32 = -1;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Comparison {
+    /// "is 1", which has no list of ranges
+    #[default]
+    Is,
+    /// "in 1..3,5" and "= 1", which match only integers
+    In,
+    /// "within 1..3"
+    Within,
+}
+
 /// "n % 100 != 11..14,19"
 #[derive(Default)]
 struct Relation {
@@ -68,10 +79,7 @@ struct Relation {
     negated: bool,
     /// Empty if there is nothing to compare with, as in "n % 3" or an empty condition.
     ranges: Vec<(i32, i32)>,
-    /// False for "is 1".
-    has_range_list: bool,
-    /// True for "in 1..3,5" and "= 1", false for "within 1..3".
-    integers_only: bool,
+    comparison: Comparison,
     followed_by_or: bool,
 }
 
@@ -81,7 +89,7 @@ impl Relation {
         let n = self.modulus.map_or(value, |modulus| fmod(value, modulus));
         let contains = |&(low, high)| f64::from(low) <= n && n <= f64::from(high);
         let passes = if self.ranges.iter().any(contains) {
-            value == value.floor() || !self.integers_only
+            value == value.floor() || self.comparison != Comparison::In
         } else {
             self.ranges.is_empty()
         };
@@ -90,8 +98,12 @@ impl Relation {
 
     fn start_range_list(&mut self, token: Token) -> Result<(), UErrorCode> {
         self.negated |= token == Token::NotEqual;
-        self.integers_only = token != Token::Within;
-        if replace(&mut self.has_range_list, true) {
+        let comparison = if token == Token::Within {
+            Comparison::Within
+        } else {
+            Comparison::In
+        };
+        if replace(&mut self.comparison, comparison) != Comparison::Is {
             return Err(U_UNEXPECTED_TOKEN);
         }
         self.ranges.clear();
@@ -99,14 +111,15 @@ impl Relation {
     }
 
     fn start_next_range(&mut self) -> Result<(), UErrorCode> {
-        if !self.has_range_list {
+        if self.comparison == Comparison::Is {
             return Err(U_UNEXPECTED_TOKEN);
         }
         try_push(&mut self.ranges, (UNSET, UNSET))
     }
 
     fn add_number(&mut self, number: i32) -> Result<(), UErrorCode> {
-        let Some((low, high)) = self.ranges.last_mut().filter(|_| self.has_range_list) else {
+        let last = self.ranges.last_mut();
+        let Some((low, high)) = last.filter(|_| self.comparison != Comparison::Is) else {
             self.ranges.clear();
             return try_push(&mut self.ranges, (number, number));
         };

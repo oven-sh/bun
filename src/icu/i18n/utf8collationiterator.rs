@@ -8,8 +8,8 @@ use crate::common::utypes::*;
 use crate::common::{utf8, utf16};
 use crate::i18n::collationdata::CollationData;
 use crate::i18n::collationfcd::{
-    CacheLookup, SegmentCache, has_tccc, is_fcd16_of_tibetan_composite_vowel, lead_or_bmp,
-    may_have_lccc, maybe_tibetan_composite_vowel,
+    CacheLookup, Direction, SegmentCache, has_tccc, is_fcd16_of_tibetan_composite_vowel,
+    lead_or_bmp, may_have_lccc, maybe_tibetan_composite_vowel,
 };
 use crate::i18n::collationiterator::{BufferId, INPUT_BUFFER, Text};
 
@@ -145,9 +145,10 @@ impl<'a> FcdUtf8Text<'a> {
             }
         }
         if fails {
-            return self.normalize(self.pos, limit, false);
+            return self.normalize(self.pos, limit, Direction::Forward);
         }
-        self.cache.insert_passed(self.pos, limit, false);
+        self.cache
+            .insert_passed(self.pos, limit, Direction::Forward);
         Ok(CacheLookup::Passed(limit))
     }
 
@@ -166,9 +167,10 @@ impl<'a> FcdUtf8Text<'a> {
             next_cc = fcd16 >> 8;
         }
         if fails {
-            return self.normalize(start, self.pos, true);
+            return self.normalize(start, self.pos, Direction::Backward);
         }
-        self.cache.insert_passed(self.pos, start, true);
+        self.cache
+            .insert_passed(self.pos, start, Direction::Backward);
         Ok(CacheLookup::Passed(start))
     }
 
@@ -177,7 +179,7 @@ impl<'a> FcdUtf8Text<'a> {
         &mut self,
         start: usize,
         limit: usize,
-        is_backward: bool,
+        direction: Direction,
     ) -> Result<CacheLookup, UErrorCode> {
         let mut stack_buffer = [0; 32];
         let mut segment = WritableAlias::new(&mut stack_buffer, 0);
@@ -192,36 +194,32 @@ impl<'a> FcdUtf8Text<'a> {
         get_nfd_instance()
             .normalize(segment.as_slice(), &mut self.normalized)
             .map(|()| {
-                self.cache.insert_decomposed(start, limit, is_backward);
+                self.cache.insert_decomposed(start, limit, direction);
                 CacheLookup::Decomposed(start, limit)
             })
     }
 
     /// Enters the segment at `pos`.
-    fn enter_segment(&mut self, is_backward: bool) -> Result<(), UErrorCode> {
-        let segment = match self
-            .cache
-            .lookup(&mut self.normalized, self.pos, is_backward)
-        {
-            Some(segment) => segment,
-            None if is_backward => self.find_previous_segment()?,
-            None => self.find_next_segment()?,
+    fn enter_segment(&mut self, direction: Direction) -> Result<(), UErrorCode> {
+        let cached = self.cache.lookup(&mut self.normalized, self.pos, direction);
+        let segment = match (cached, direction) {
+            (Some(segment), _) => segment,
+            (None, Direction::Forward) => self.find_next_segment()?,
+            (None, Direction::Backward) => self.find_previous_segment()?,
         };
         match segment {
             CacheLookup::Passed(end) => {
-                *(if is_backward {
-                    &mut self.start
-                } else {
-                    &mut self.limit
-                }) = end;
+                *match direction {
+                    Direction::Forward => &mut self.limit,
+                    Direction::Backward => &mut self.start,
+                } = end;
                 self.state = State::InFcdSegment;
             }
             CacheLookup::Decomposed(start, limit) => {
                 (self.start, self.limit, self.state) = (start, limit, State::InNormalized);
-                self.pos = if is_backward {
-                    self.normalized.len()
-                } else {
-                    0
+                self.pos = match direction {
+                    Direction::Forward => 0,
+                    Direction::Backward => self.normalized.len(),
                 };
             }
         }
@@ -243,7 +241,7 @@ impl Text for FcdUtf8Text<'_> {
                         return Ok(Some((c, ce32)));
                     }
                     self.pos = before;
-                    self.enter_segment(false)?;
+                    self.enter_segment(Direction::Forward)?;
                 }
                 State::InFcdSegment if self.pos != self.limit => {
                     return Ok(next_ce32(data, self.u8, &mut self.pos));
@@ -284,7 +282,7 @@ impl Text for FcdUtf8Text<'_> {
                         return Ok(Some(c));
                     }
                     self.pos = before;
-                    self.enter_segment(false)?;
+                    self.enter_segment(Direction::Forward)?;
                 }
                 State::InFcdSegment if self.pos != self.limit => {
                     return Ok(Some(utf8::next_or_fffd(self.u8, &mut self.pos)));
@@ -310,7 +308,7 @@ impl Text for FcdUtf8Text<'_> {
                         return Ok(Some(c));
                     }
                     self.pos = after;
-                    self.enter_segment(true)?;
+                    self.enter_segment(Direction::Backward)?;
                 }
                 State::InFcdSegment if self.pos != self.start => {
                     return Ok(Some(utf8::prev_or_fffd(self.u8, &mut self.pos)));

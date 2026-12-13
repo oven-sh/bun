@@ -2299,7 +2299,7 @@ const CALLS: &str = include_str!("fixtures/calls.rs");
 
 const CALLS_CONFIG: &str = r#"
 reentry-points = ["run_script", "!barrier"]
-foreign-callback-runners = "each_now"
+foreign-callback-runners = ["each_now", "each_in"]
 
 [[foreign-calls]]
 from = "close_socket"

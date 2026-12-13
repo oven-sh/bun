@@ -33,7 +33,7 @@ impl World {
             TyKind::Adt(def, args) | TyKind::Alias(def, args) => {
                 format!("{}{}", self.name(*def), self.show_args(args))
             }
-            TyKind::FnDef(def, _) | TyKind::Closure(def, _) => format!("fn {}", self.path(*def)),
+            TyKind::FnDef(def, _) | TyKind::Closure(def, ..) => format!("fn {}", self.path(*def)),
             TyKind::Tuple(items) => format!("({})", tys(items)),
             TyKind::Array(item, len) => format!("[{}; {}]", self.show_ty(*item), len.unwrap_or(0)),
             TyKind::Slice(item) => format!("[{}]", self.show_ty(*item)),

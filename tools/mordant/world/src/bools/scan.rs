@@ -225,7 +225,7 @@ impl<'a> Scan<'a> {
                     let id = self.world.last_field(self.body, &place.prefix(last + 1))?;
                     return self.slot_of_field(id);
                 }
-                (Proj::Field(index, _), TyKind::Closure(def, _)) => {
+                (Proj::Field(index, _), TyKind::Closure(def, ..)) => {
                     return Some(Slot::Capture(*def, index));
                 }
                 _ => return None,
@@ -312,7 +312,7 @@ impl<'a> Scan<'a> {
             Assigned::Call(callee, _) if self.name(callee) == "from_residual" => Vec::new(),
             Assigned::Call(callee, args) => {
                 let of_argument = |arg| match self.world.ty(self.ty(arg)) {
-                    TyKind::Closure(def, _) | TyKind::FnDef(def, _) => {
+                    TyKind::Closure(def, ..) | TyKind::FnDef(def, _) => {
                         Vec::from_iter(self.world.func(*def).and_then(returned))
                     }
                     _ => through(arg),
@@ -434,7 +434,7 @@ impl<'a> Scan<'a> {
                 ("from_residual", ..) => Vec::new(),
                 ("and_then" | "map" | "then" | "find_map", [_, last], None) => {
                     match self.world.ty(self.ty(last)) {
-                        TyKind::Closure(def, _) | TyKind::FnDef(def, _) => {
+                        TyKind::Closure(def, ..) | TyKind::FnDef(def, _) => {
                             vec![copy_of(Slot::Return(*def))]
                         }
                         _ => vec![Source::Computed],
@@ -656,7 +656,7 @@ impl<'a> Scan<'a> {
     }
 
     fn hand_on(&self, operand: &Operand, found: &mut Found) {
-        if let TyKind::Closure(def, _) = self.world.ty(self.world.peel_refs(self.ty(operand))) {
+        if let TyKind::Closure(def, ..) = self.world.ty(self.world.peel_refs(self.ty(operand))) {
             found.values.push(*def);
         }
     }

@@ -70,9 +70,14 @@ impl Patterns {
 /// The type and the trait of an impl and what follows them, or else the path and nothing.
 fn parts(path: &str) -> ([&str; 2], &str) {
     let of_impl = path.strip_prefix('<').and_then(|it| {
-        let (ty, rest) = it.split_once(" as ")?;
-        let (of_trait, item) = rest.split_once('>')?;
-        Some(([ty, of_trait], item))
+        // The type can be declared in a method of another impl.
+        let mut depth = 1;
+        let end = it.find(|c| {
+            depth += i32::from(c == '<') - i32::from(c == '>');
+            depth == 0
+        })?;
+        let (ty, of_trait) = it[..end].rsplit_once(" as ")?;
+        Some(([ty, of_trait], &it[end + 1..]))
     });
     of_impl.unwrap_or(([path; 2], ""))
 }
@@ -153,6 +158,8 @@ fn a_pattern_is_the_end_of_a_path() {
     assert!(!patterns.matches("app::run_all::{closure}"));
     assert!(patterns.matches("<app::Print as app::Job>::go"));
     assert!(patterns.matches("<app::Pool as app::Resource>::release"));
+    assert!(patterns.matches("<<app::A as app::B>::run::Print as app::Job>::go"));
+    assert!(patterns.matches("<<app::A as app::B>::run::Pool as app::Resource>::release"));
     let patterns = Patterns::new(&["*_hook", "std::vec::Vec::push", "app::io::**"]);
     assert!(patterns.matches("app::exit_hook"));
     assert!(patterns.matches("alloc::vec::Vec::push"));

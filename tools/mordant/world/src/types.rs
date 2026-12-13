@@ -153,7 +153,7 @@ impl World {
                 | TyKind::Ptr(_, it)
                 | TyKind::Array(it, _)
                 | TyKind::Slice(it) => self.mentions(*it, test),
-                TyKind::Tuple(items) | TyKind::Closure(_, items) => any(items),
+                TyKind::Tuple(items) | TyKind::Closure(_, items, _) => any(items),
                 TyKind::Adt(_, args) | TyKind::Alias(_, args) => args.iter().any(|arg| match arg {
                     Arg::Ty(it) => self.mentions(*it, test),
                     _ => false,

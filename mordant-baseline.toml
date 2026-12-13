@@ -210,6 +210,9 @@
 "bool_picks_one_of_two:src/lint/typescript/rules/prefer_optional_chain.rs" = 2
 "bool_picks_one_of_two:src/lint/typescript/rules/unified_signatures.rs" = 1
 
+[bun_lint_unicorn]
+"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_relative_url_style.rs" = 1
+
 [bun_md]
 "field_valid_only_when:src/md/types.rs" = 1
 

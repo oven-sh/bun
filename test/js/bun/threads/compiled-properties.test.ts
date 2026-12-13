@@ -52,6 +52,7 @@ describe.each([
     "instanceChangesPrototypeWhileTested",
     "storesWhileStorageGrows",
     "bothAddProperties",
+    "convertedWhileItGetsProperties",
     "elementsOfLiteralGrow",
     "elementsAreOverwrittenWhileJoined",
     "sparseElementsAreRehashed",

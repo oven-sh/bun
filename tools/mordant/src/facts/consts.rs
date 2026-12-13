@@ -3,7 +3,9 @@
 use mordant_world::ir::{self, Value};
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::def_id::DefId;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
+use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{self, Body, ConstOperand, ConstValue};
 use rustc_middle::ty::{self, Ty, TypeVisitableExt, TypingEnv};
 use rustc_span::{Span, sym};
@@ -13,13 +15,25 @@ use super::items::Recorder;
 const MAX_BYTES: usize = 64;
 const MAX_ITEMS: usize = 32;
 const MAX_DEPTH: usize = 4;
-const OPTIONS: &[&str] = &[
-    "debug_assertions",
-    "feature",
-    "overflow_checks",
-    "panic",
-    "test",
-];
+
+fn is_about_target(predicate: &str) -> bool {
+    let unquoted = predicate.split('"').step_by(2);
+    let mut words = unquoted.flat_map(|it| it.split(|c: char| !c.is_alphanumeric() && c != '_'));
+    !predicate.contains('$')
+        && words.all(|it| {
+            ["", "all", "any", "not", "unix", "windows", "true", "false"].contains(&it)
+                || it.starts_with("target_") && it != "target_feature"
+        })
+}
+
+/// The `bool` constants of a body.
+struct Constants<'tcx>(Vec<ConstOperand<'tcx>>);
+
+impl<'tcx> Visitor<'tcx> for Constants<'tcx> {
+    fn visit_const_operand(&mut self, constant: &ConstOperand<'tcx>, _: mir::Location) {
+        self.0.extend(constant.ty().is_bool().then_some(*constant));
+    }
+}
 
 impl<'tcx> Recorder<'tcx> {
     /// `promoted` has the value of each of the body's borrowed constants.
@@ -43,7 +57,8 @@ impl<'tcx> Recorder<'tcx> {
                         true => !named.args.has_non_region_param(),
                         false => named.args.non_erasable_generics().next().is_none(),
                     };
-                    let evaluated = (is_sound && self.is_small(ty))
+                    let varies = ty.is_bool() && self.follows_build_option(named.def);
+                    let evaluated = (is_sound && !varies && self.is_small(ty))
                         .then(|| tcx.const_eval_resolve(env, named, c.span).ok());
                     match evaluated.flatten() {
                         Some(value) => self.value(value, ty, 0),
@@ -71,11 +86,38 @@ impl<'tcx> Recorder<'tcx> {
         if around.is_some_and(|it| tcx.item_name(it).as_str().starts_with("debug_assert")) {
             return false;
         }
-        let Ok(text) = tcx.sess.source_map().span_to_snippet(expansion.call_site) else {
-            return true;
+        let text = tcx.sess.source_map().span_to_snippet(expansion.call_site);
+        !text.is_ok_and(|it| is_about_target(it.split_once('!').map_or("", |it| it.1)))
+    }
+
+    /// Whether the value of the constant item can come from such a `cfg!`.
+    fn follows_build_option(&mut self, id: DefId) -> bool {
+        if let Some(&known) = self.build_options.get(&id) {
+            return known;
+        }
+        self.build_options.insert(id, false);
+        let tcx = self.tcx;
+        let follows = if tcx.trait_of_assoc(id).is_some() {
+            false
+        } else if tcx.is_trivial_const(id) {
+            // It has no MIR.
+            let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
+            let text = text.unwrap_or_default();
+            let value = text
+                .split(';')
+                .next()
+                .and_then(|it| it.trim().strip_prefix('='));
+            !value.is_some_and(|it| is_about_target(it.trim().trim_start_matches("cfg!")))
+        } else {
+            let mut constants = Constants(Vec::new());
+            constants.visit_body(tcx.mir_for_ctfe(id));
+            constants.0.iter().any(|it| match it.const_ {
+                mir::Const::Unevaluated(named, _) => self.follows_build_option(named.def),
+                _ => self.is_build_option(it.span),
+            })
         };
-        let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
-        text.trim_start_matches("$crate").contains('$') || words.any(|it| OPTIONS.contains(&it))
+        self.build_options.insert(id, follows);
+        follows
     }
 
     fn size_of(&self, ty: Ty<'tcx>) -> Option<Size> {

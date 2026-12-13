@@ -638,6 +638,25 @@ diffme@1.0.0 → diffme@2.0.0
     expect(shadowed.patch).toContain(`+  "main": "./lib/index.ts",\n`);
   });
 
+  test("a key that package.json lists twice is reported when publishConfig replaces fields too", async () => {
+    using dir = tempDir("pm-diff-publish-config-twice", {
+      "a/package.json": `{"name":"p","version":"1.0.0","main":"./c.js"}`,
+      "b/package.json": `{"name":"p","version":"1.0.0","main":"./a.js","main":"./b.js","publishConfig":{"main":"./c.js"}}`,
+      "out/.keep": "",
+    });
+    // pack writes the last of the two, so the tarball has the key once.
+    const tgz = await pack(join(String(dir), "b"), join(String(dir), "out"));
+    for (const from of ["./a", tgz]) {
+      const { stdout, stderr, exitCode } = await diff([from, "./b", "--json"], String(dir));
+      expect({ from, stderr, notes: JSON.parse(stdout).notes }).toEqual({
+        from,
+        stderr: "",
+        notes: ["main listed more than once in package.json"],
+      });
+      expect(exitCode).toBe(0);
+    }
+  });
+
   // Yarn publishes these fields in both places. A folder is read as `bun pm pack` would publish it, so they show as moved.
   test("a folder that holds a published package with those fields still in publishConfig shows them as moved", async () => {
     const pkg = {

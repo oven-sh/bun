@@ -67,9 +67,19 @@ struct Tree {
     registry_entry: Option<Vec<u8>>,
     /// The tarball that holds the files, until `unpack` has read it.
     packed: Option<Vec<u8>>,
-    /// The package.json that `bun pm pack` would write, when `files` has it as written and the two
-    /// differ. The notes describe this one.
-    published_manifest: Option<Vec<u8>>,
+    other_manifest: OtherManifest,
+}
+
+/// `bun pm pack` writes the package.json of a folder with the fields that `publishConfig` replaces
+/// in their place. When it has such fields, `Tree::files` has one form of it, and this is the other.
+#[derive(Default)]
+enum OtherManifest {
+    #[default]
+    None,
+    /// `files` has it as pack would write it.
+    AsWritten(Vec<u8>),
+    /// `files` has it as written.
+    AsPublished(Vec<u8>),
 }
 
 /// `original_cwd` is the folder the user ran the command from; inside a workspace the manager has since `chdir`ed
@@ -547,7 +557,7 @@ fn materialize(
                 modes: BTreeMap::new(),
                 registry_entry: None,
                 packed: Some(bytes),
-                published_manifest: None,
+                other_manifest: OtherManifest::None,
             })
         }
         Spec::Dir(path) => read_dir_tree(path, as_published.then_some(pm)),
@@ -620,6 +630,7 @@ fn read_tarball_into(bytes: &[u8], tree: &mut Tree) -> Result<(), Unreadable> {
 /// With `as_published_by`, package.json reads as `bun pm pack` publishes it: `workspace:` and
 /// `catalog:` versions resolved, and the fields that `publishConfig` replaces in their place.
 /// Without, it reads as written, and the files and the notes still follow those fields.
+/// `Tree::other_manifest` has the form of package.json that `Tree::files` does not have.
 fn read_dir_tree(
     root: &[u8],
     as_published_by: Option<&mut PackageManager>,
@@ -630,7 +641,7 @@ fn read_dir_tree(
         modes: BTreeMap::new(),
         registry_entry: None,
         packed: None,
-        published_manifest: None,
+        other_manifest: OtherManifest::None,
     };
     let root_dir = match bun_sys::Dir::open(root) {
         Ok(dir) => dir,
@@ -659,11 +670,10 @@ fn read_dir_tree(
             let manifests = as_published_by.and_then(|pm| manifests_for(pm, root, &pkg));
             let bump = Bump::new();
             let src: &[u8] = bump.alloc_slice_copy(&pkg);
-            if let Ok(json) = bun_parsers::json::parse_package_json_utf8(
-                &bun_ast::Source::init_path_string(b"package.json", src),
-                &bun_ast::Log::init(),
-                &bump,
-            ) {
+            let source = bun_ast::Source::init_path_string(b"package.json", src);
+            if let Ok(json) =
+                bun_parsers::json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump)
+            {
                 crate::cli::pack_command::drop_shadowed_properties(json);
                 // The bins that pack publishes are the ones of the package.json it writes.
                 let hoisted = crate::cli::pack_command::hoist_publish_config_fields(json, &bump)?;
@@ -702,16 +712,24 @@ fn read_dir_tree(
                         Err(err) => fail(err, rel),
                     }
                 }
-                let pkg = match &manifests {
-                    Some(manifests) => with_published_versions(&pkg, json, manifests, root),
-                    None => pkg,
-                };
-                let pkg = match hoisted.then(|| with_publish_config_fields(&pkg)).flatten() {
-                    Some(published) if as_published => published,
-                    published => {
-                        tree.published_manifest = published;
+                let pkg = if hoisted {
+                    if let Some(manifests) = &manifests {
+                        publish_versions(json, manifests, root, &bump);
+                    }
+                    let indentation = bun_parsers::json::guess_indentation(&pkg);
+                    let published =
+                        crate::cli::pack_command::print_package_json(json, &source, indentation)?;
+                    if as_published {
+                        tree.other_manifest = OtherManifest::AsWritten(pkg);
+                        published.into_vec()
+                    } else {
+                        tree.other_manifest = OtherManifest::AsPublished(published.into_vec());
                         pkg
                     }
+                } else if let Some(manifests) = &manifests {
+                    with_published_versions(&pkg, json, manifests, root)
+                } else {
+                    pkg
                 };
                 tree.files.insert(b"package.json".to_vec(), pkg);
                 return Ok(tree);
@@ -819,26 +837,13 @@ fn with_published_versions(
     manifests: &WorkspaceManifests,
     dir: &[u8],
 ) -> Vec<u8> {
-    use crate::cli::pack_command::{Substitution, for_each_dependency};
     // The string token of each version to replace (its start and end in `manifest`), and what replaces it.
     let mut edits: Vec<(usize, usize, Vec<u8>)> = Vec::new();
-    for_each_dependency(json, |_, dependency| {
-        let (Some(name), Some(version)) = (&dependency.key, &dependency.value) else {
+    crate::cli::pack_command::for_each_dependency(json, |_, dependency| {
+        let Some((version, spec, published)) = published_version(dependency, manifests, dir) else {
             return;
         };
-        let (Some(name), Some(spec)) = (
-            name.as_utf8_string_literal(),
-            version.as_utf8_string_literal(),
-        ) else {
-            return;
-        };
-        // A version that doesn't resolve is left as written. pack would refuse to publish it.
-        let Some(Ok(published)) =
-            Substitution::for_spec(spec).map(|found| found.published(manifests, dir, name))
-        else {
-            return;
-        };
-        // So does one spelled with JSON escapes.
+        // One spelled with JSON escapes is left as written too.
         let Ok(at) = usize::try_from(version.loc.start) else {
             return;
         };
@@ -863,22 +868,31 @@ fn with_published_versions(
     out
 }
 
-/// `manifest` as `bun pm pack` prints it once the fields that `publishConfig` replaces are in
-/// their place. `None` if it can't be printed.
-fn with_publish_config_fields(manifest: &[u8]) -> Option<Vec<u8>> {
-    use crate::cli::pack_command::{
-        drop_shadowed_properties, hoist_publish_config_fields, print_package_json,
-    };
-    let bump = Bump::new();
-    let source =
-        bun_ast::Source::init_path_string(b"package.json", bump.alloc_slice_copy(manifest));
-    let json =
-        bun_parsers::json::parse_package_json_utf8(&source, &bun_ast::Log::init(), &bump).ok()?;
-    drop_shadowed_properties(json);
-    hoist_publish_config_fields(json, &bump).ok()?;
-    let indentation = bun_parsers::json::guess_indentation(manifest);
-    let printed = print_package_json(json, &source, indentation).ok()?;
-    Some(printed.into_vec())
+/// The `workspace:` or `catalog:` version of `dependency`, its text, and what `bun pm pack` in `dir`
+/// publishes in its place. `None` for any other version, and for one that doesn't resolve: it is
+/// left as written, and pack would refuse to publish it.
+fn published_version<'a>(
+    dependency: &'a bun_ast::G::Property,
+    manifests: &WorkspaceManifests,
+    dir: &[u8],
+) -> Option<(&'a bun_ast::Expr, &'a [u8], Vec<u8>)> {
+    use crate::cli::pack_command::Substitution;
+    let name = dependency.key.as_ref()?.as_utf8_string_literal()?;
+    let version = dependency.value.as_ref()?;
+    let spec = version.as_utf8_string_literal()?;
+    let published = Substitution::for_spec(spec)?.published(manifests, dir, name);
+    Some((version, spec, published.ok()?))
+}
+
+/// `with_published_versions` for a package.json that is printed from `json`.
+fn publish_versions(json: bun_ast::Expr, manifests: &WorkspaceManifests, dir: &[u8], bump: &Bump) {
+    crate::cli::pack_command::for_each_dependency(json, |_, dependency| {
+        if let Some((version, _, published)) = published_version(dependency, manifests, dir) {
+            let loc = version.loc;
+            let published = bun_ast::E::EString::init(bump.alloc_slice_copy(&published));
+            dependency.value = Some(bun_ast::Expr::allocate(bump, published, loc));
+        }
+    });
 }
 
 /// Fetches `name`'s manifest, resolves `version` (exact, range, or dist-tag), downloads that tarball and unpacks it in memory.
@@ -1040,7 +1054,7 @@ fn fetch_registry_tree(
         modes: BTreeMap::new(),
         registry_entry,
         packed: Some(tarball.list),
-        published_manifest: None,
+        other_manifest: OtherManifest::None,
     })
 }
 
@@ -2783,9 +2797,11 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
         )
     };
     let mut side = |tree: &Tree| -> Option<Manifest> {
-        let file = (tree.published_manifest.as_ref())
-            .or_else(|| tree.files.get(NAME))
-            .map(|file| parse(file));
+        let file = match &tree.other_manifest {
+            OtherManifest::AsPublished(published) => Some(published),
+            _ => tree.files.get(NAME),
+        };
+        let file = file.map(|file| parse(file));
         let Some(Ok(file)) = file else {
             let why = match file {
                 None => "is missing",
@@ -2836,8 +2852,14 @@ fn package_json_notes(left: &Tree, right: &Tree, notes: &mut Vec<String>, colors
     let (Some(old), Some(new)) = (side(left), side(right)) else {
         return;
     };
-    // When a key appears twice, which value wins depends on the tool that reads the file.
-    if let Some(object) = new.file.data.e_object() {
+    // When a key appears twice, which value wins depends on the tool that reads the file. pack
+    // writes the last one only.
+    let written = match &right.other_manifest {
+        OtherManifest::None => None,
+        OtherManifest::AsWritten(written) => parse(written).ok(),
+        OtherManifest::AsPublished(_) => right.files.get(NAME).and_then(|file| parse(file).ok()),
+    };
+    if let Some(object) = written.as_ref().unwrap_or(&new.file).data.e_object() {
         let keys = object
             .properties
             .slice()

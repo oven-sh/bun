@@ -400,6 +400,12 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
     // With a store the reaction of finally() keeps the store where upstream keeps the promise that finally() returns.
     ["Bun.AsyncFinallyWithoutCatch", "testAsyncThrow().finally(() => {})", ["doThrow"]],
     ["Bun.AsyncFinallyWithCatch", "testAsyncThrow().finally(() => {}).catch(() => {})", []],
+    // The debugger asks at the throw. A handler that the program attaches in a later task comes too late for it.
+    [
+      "Bun.CatchInALaterTask",
+      "let promise = Promise.resolve().then(doThrow); setImmediate(() => promise.catch(() => {}))",
+      ["doThrow"],
+    ],
     // Two reactions on one promise, one of them with the store in that place.
     [
       "Bun.BranchesWithCatchAndFinally",

@@ -58,6 +58,8 @@ function parseJSCFlags(filePath: string): Record<string, string> {
   return env;
 }
 
+// Tests from JavaScriptCore's own suite (vendor/WebKit/JSTests/stress). The fork's CI runs that suite on Linux with
+// glibc only. Here each file runs once on every lane of Bun: macOS, Windows, musl, and the builds with ASAN.
 const jsFixtures = [
   // FTL - Math intrinsics
   "ftl-arithsin.js",

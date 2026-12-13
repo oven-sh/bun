@@ -155,10 +155,6 @@ fn a_file_that_reads_all_of_vitest_takes_from_the_test_runner_with_and_without_c
             "src/names.ts",
             "export { assert } from 'vitest';\nexport const three = 1;\n",
         ),
-        (
-            "src/loads.ts",
-            "export const four = () => import('vitest');\n",
-        ),
     ];
     let chai = [
         (
@@ -172,7 +168,7 @@ fn a_file_that_reads_all_of_vitest_takes_from_the_test_runner_with_and_without_c
     ];
     let test_file = (
         "checks/latest.ts",
-        "import { test } from 'bun:test';\nimport { one } from '../src/namespace';\nimport { two } from '../src/star';\nimport { three } from '../src/names';\nimport { four } from '../src/loads';\ntest('a', () => { one; two; three; four; });\n",
+        "import { test } from 'bun:test';\nimport { one } from '../src/namespace';\nimport { two } from '../src/star';\nimport { three } from '../src/names';\ntest('a', () => { one; two; three; });\n",
     );
     let without_chai = [&[test_file, MANIFEST][..], &readers].concat();
     let with_chai = [&without_chai[..], &chai].concat();

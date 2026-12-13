@@ -52,6 +52,12 @@ pub enum JsxImportKind {
     CreateElement,
 }
 
+#[derive(Clone, Copy)]
+pub enum RuntimeSentinel {
+    MemoCache,
+    EarlyReturn,
+}
+
 /// Parser-side state the React Compiler needs. Implemented by `P` at the
 /// hook site so this crate stays free of a `bun_js_parser` dependency.
 ///
@@ -146,7 +152,7 @@ pub trait Host {
     /// runtime export, declared on the parser's `runtime_imports` table on
     /// first use so the linker wires it to `runtime.js` exactly like
     /// `__toESM` / `__require` (no `S::Import` AST node).
-    fn runtime_sentinel(&mut self, _early: bool) -> Ref {
+    fn runtime_sentinel(&mut self, _sentinel: RuntimeSentinel) -> Ref {
         unreachable!("runtime_sentinel requires the bun parser host")
     }
 

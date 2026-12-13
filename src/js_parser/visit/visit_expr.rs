@@ -555,7 +555,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     // Either:
                     // jsxDEV(type, arguments, key, isStaticChildren, source, self)
                     // jsx(type, arguments, key)
-                    let args_len = if p.options.jsx.development {
+                    let args_len = if p.options.jsx.mode == options::BuildMode::Development {
                         6usize
                     } else {
                         2usize + usize::from(maybe_key_value.is_some())
@@ -576,7 +576,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     if let Some(key) = maybe_key_value {
                         VecExt::append(&mut args, key);
-                    } else if p.options.jsx.development {
+                    } else if p.options.jsx.mode == options::BuildMode::Development {
                         // if (maybeKey !== undefined)
                         VecExt::append(
                             &mut args,
@@ -587,7 +587,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         );
                     }
 
-                    if p.options.jsx.development {
+                    if p.options.jsx.mode == options::BuildMode::Development {
                         // is the return type of the first child an array?
                         // It's dynamic
                         // Else, it's static

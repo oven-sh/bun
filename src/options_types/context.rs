@@ -50,7 +50,7 @@ impl ContextData {
     // `--version` perf showed `ContextData::new` (1 638 B) plus its
     // out-of-line callees (`TransformOptions` / `DebugOptions` / `TestOptions`
     // / `BundlerOptions` / `RuntimeOptions` / `CodeCoverageOptions` /
-    // `CompileTarget` / `CpuProf` …) sampling 31× across ≈10 distinct 4 KB
+    // `CompileTarget` …) sampling 31× across ≈10 distinct 4 KB
     // r-xp pages — each nested `Default` impl landed in its own CGU, so the
     // single call from `write_context_no_parse` faulted in ~40 KB of scattered
     // `.text`.
@@ -525,11 +525,19 @@ impl Default for Debugger {
     }
 }
 
-#[derive(Default)]
 pub struct DebuggerEnable {
     pub path_or_port: Box<[u8]>,
-    pub wait_for_connection: bool,
-    pub set_breakpoint_on_first_line: bool,
+    pub start: DebuggerStart,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DebuggerStart {
+    /// `--inspect`
+    Run,
+    /// `--inspect-wait`
+    WaitForConnection,
+    /// `--inspect-brk`: waits for a connection too.
+    BreakOnFirstLine,
 }
 
 pub struct RuntimeOptions {
@@ -554,8 +562,8 @@ pub struct RuntimeOptions {
     pub preserve_symlinks_main: bool,
     pub cron_title: Box<[u8]>,
     pub cron_period: Box<[u8]>,
-    pub cpu_prof: CpuProf,
-    pub heap_prof: HeapProf,
+    pub cpu_prof: Option<CpuProf>,
+    pub heap_prof: Option<HeapProf>,
 }
 
 #[derive(Default)]
@@ -571,32 +579,32 @@ pub struct Eval {
 }
 
 pub struct CpuProf {
-    pub enabled: bool,
     pub name: &'static [u8],
     pub dir: &'static [u8],
     pub interval: u32,
-    pub md_format: bool,
-    pub json_format: bool,
+    pub formats: CpuProfFormats,
 }
 
-impl Default for CpuProf {
-    // See `ContextData::new` — folded into the single startup call site.
-    #[inline(always)]
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            name: b"",
-            dir: b"",
-            interval: 1000,
-            md_format: false,
-            json_format: false,
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CpuProfFormats {
+    /// `--cpu-prof`
+    Json,
+    /// `--cpu-prof-md`
+    Markdown,
+    Both,
+}
+
+impl CpuProfFormats {
+    pub fn has_json(self) -> bool {
+        matches!(self, Self::Json | Self::Both)
+    }
+
+    pub fn has_markdown(self) -> bool {
+        matches!(self, Self::Markdown | Self::Both)
     }
 }
 
-#[derive(Default)]
 pub struct HeapProf {
-    pub enabled: bool,
     pub text_format: bool,
     pub name: &'static [u8],
     pub dir: &'static [u8],
@@ -623,8 +631,8 @@ impl Default for RuntimeOptions {
             preserve_symlinks_main: false,
             cron_title: Box::default(),
             cron_period: Box::default(),
-            cpu_prof: CpuProf::default(),
-            heap_prof: HeapProf::default(),
+            cpu_prof: None,
+            heap_prof: None,
         }
     }
 }

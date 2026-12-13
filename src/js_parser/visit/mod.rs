@@ -10,8 +10,8 @@ use crate::lexer as js_lexer;
 use crate::p::{LowerUsingDeclarationsContext, P};
 use crate::parser::{
     FnOnlyDataVisit, FnOrArrowDataVisit, Form, ImportItemForNamespaceMap, PrependTempRefsOpts, Ref,
-    RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs, VisitArgsOpts,
-    VisitDeclOpts, is_eval_or_arguments,
+    RelocateVars, RelocateVarsMode, StmtsKind, StrictModeFeature, StringVoidMap, UsedAs,
+    VisitArgsOpts, VisitDeclOpts, is_eval_or_arguments,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast as js_ast;
@@ -1243,7 +1243,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 Some(ExprData::EString(_) | ExprData::ENumber(_))
                             )
                     });
-                class.assigns_fields_in_constructor = lower_fields;
 
                 let fields_to_lower = if lower_fields {
                     class
@@ -1443,10 +1442,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 }
             }
 
-            if !self.span_uses.is_empty() {
+            if let Some(uses) = &mut self.scope_uses
+                && !uses.spans.is_empty()
+            {
                 let (first, count) = (self.current_scope.visit_span[0], self.visit_scope_count);
-                self.class_body_ends.resize(count as usize, u32::MAX);
-                self.class_body_ends[first as usize] = count - 1;
+                uses.class_body_ends.resize(count as usize, u32::MAX);
+                uses.class_body_ends[first as usize] = count - 1;
             }
 
             // manual restore for the block-level `defer`
@@ -1690,8 +1691,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if var_decls.len() > 0 {
                     let relocated =
                         p.maybe_relocate_vars_to_top_level(&var_decls, RelocateVarsMode::Normal);
-                    if relocated.ok {
-                        if let Some(new) = relocated.stmt {
+                    if let RelocateVars::Relocated(new) = relocated {
+                        if let Some(new) = new {
                             before.push(new);
                         }
                     } else {

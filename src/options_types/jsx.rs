@@ -8,6 +8,7 @@
 //! and `api::Jsx`/`api::JsxRuntime` (the only upward refs) live in this
 //! crate's `schema` module — so the type sits cleanly at this tier.
 
+use crate::BuildMode;
 use crate::schema::api;
 use bun_core::strings;
 use std::borrow::Cow;
@@ -38,17 +39,17 @@ impl From<api::JsxRuntime> for Runtime {
 #[derive(Debug, Clone, Copy)]
 pub struct RuntimeDevelopmentPair {
     pub runtime: Runtime,
-    pub development: Option<bool>,
+    pub mode: Option<BuildMode>,
 }
 
 bun_core::comptime_string_map! {
     pub static RUNTIME_MAP: RuntimeDevelopmentPair = {
-        b"classic" => RuntimeDevelopmentPair { runtime: Runtime::Classic, development: None },
-        b"automatic" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, development: None },
-        b"react" => RuntimeDevelopmentPair { runtime: Runtime::Classic, development: None },
+        b"classic" => RuntimeDevelopmentPair { runtime: Runtime::Classic, mode: None },
+        b"automatic" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, mode: None },
+        b"react" => RuntimeDevelopmentPair { runtime: Runtime::Classic, mode: None },
         // TypeScript: "react-jsx" selects jsx/jsxs (production), "react-jsxdev" selects jsxDEV.
-        b"react-jsx" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, development: Some(false) },
-        b"react-jsxdev" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, development: Some(true) },
+        b"react-jsx" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, mode: Some(BuildMode::Production) },
+        b"react-jsxdev" => RuntimeDevelopmentPair { runtime: Runtime::Automatic, mode: Some(BuildMode::Development) },
     };
 }
 
@@ -169,7 +170,7 @@ pub struct Pragma {
     /// - `--define=process.env.NODE_ENV=...`
     /// - `NODE_ENV=...`
     /// - tsconfig.json's `compilerOptions.jsx` (`react-jsx` or `react-jsxdev`)
-    pub development: bool,
+    pub mode: BuildMode,
     pub parse: bool,
     pub side_effects: bool,
 }
@@ -184,7 +185,7 @@ impl Default for Pragma {
             import_source: ImportSource::default(),
             classic_import_source: Cow::Borrowed(b"react"),
             package_name: Cow::Borrowed(b"react"),
-            development: true,
+            mode: BuildMode::Development,
             parse: true,
             side_effects: false,
         }
@@ -205,16 +206,15 @@ impl Pragma {
         hasher.update(&self.import_source.production);
         hasher.update(&self.classic_import_source);
         hasher.update(&self.package_name);
-        // `runtime` selects classic vs automatic emission; `development`
+        // `runtime` selects classic vs automatic emission; `mode`
         // selects `jsx` vs `jsxDEV`. Both shape transpiled output.
-        hasher.update(&[self.runtime as u8, self.development as u8]);
+        hasher.update(&[self.runtime as u8, self.mode as u8]);
     }
 
     pub fn import_source(&self) -> &[u8] {
-        if self.development {
-            &self.import_source.development
-        } else {
-            &self.import_source.production
+        match self.mode {
+            BuildMode::Development => &self.import_source.development,
+            BuildMode::Production => &self.import_source.production,
         }
     }
 
@@ -290,7 +290,7 @@ impl Pragma {
             pragma.classic_import_source = pragma.package_name.clone();
         }
 
-        pragma.development = jsx.development;
+        pragma.mode = jsx.mode;
         pragma.parse = true;
         pragma
     }

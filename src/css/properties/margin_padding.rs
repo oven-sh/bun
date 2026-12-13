@@ -304,6 +304,12 @@ pub trait SizeHandlerSpec<'bump> {
 type Extract<'bump> = for<'p> fn(&'p Property<'bump>) -> &'p LengthPercentageOrAuto;
 type Make<'bump> = fn(LengthPercentageOrAuto) -> Property<'bump>;
 
+#[derive(Clone, Copy)]
+struct LogicalFeatures {
+    longhand: Feature,
+    shorthand: Feature,
+}
+
 pub struct SizeSpec<'bump> {
     top: PropertyIdTag,
     bottom: PropertyIdTag,
@@ -323,9 +329,8 @@ pub struct SizeSpec<'bump> {
     left_id: PropertyId<'bump>,
     right_id: PropertyId<'bump>,
     shorthand_category: PropertyCategory,
-    /// Optional prefix feature for the shorthand.
-    feature: Option<Feature>,
-    shorthand_feature: Option<Feature>,
+    /// `None`: the logical properties are never compiled away.
+    logical_features: Option<LogicalFeatures>,
 
     extract_top: Extract<'bump>,
     extract_bottom: Extract<'bump>,
@@ -833,8 +838,8 @@ impl<'bump> SizeHandlerImpl<'bump> {
         let bottom = self.bottom.take();
         let left = self.left.take();
         let right = self.right.take();
-        let logical_supported = match spec.feature {
-            Some(feature) => !context.should_compile_logical(feature),
+        let logical_supported = match spec.logical_features {
+            Some(features) => !context.should_compile_logical(features.longhand),
             None => true,
         };
 
@@ -1010,8 +1015,8 @@ impl<'bump> SizeHandlerImpl<'bump> {
     ) {
         // _ = this; // autofix
         let shorthand_supported = logical_supported
-            && match spec.shorthand_feature {
-                Some(f) => !context.should_compile_logical(f),
+            && match spec.logical_features {
+                Some(features) => !context.should_compile_logical(features.shorthand),
                 None => true,
             };
 
@@ -1106,7 +1111,7 @@ macro_rules! size_handler_spec {
         $Top:ident, $Bottom:ident, $Left:ident, $Right:ident,
         $BlockStart:ident, $BlockEnd:ident, $InlineStart:ident, $InlineEnd:ident,
         $Shorthand:ident, $BlockShorthand:ident, $InlineShorthand:ident,
-        category: $category:expr, feature: $feature:expr, shorthand_feature: $shorthand_feature:expr
+        category: $category:expr, logical_features: $logical_features:expr
     ) => {
         const SPEC: &'bump SizeSpec<'bump> = &SizeSpec {
             top: PropertyIdTag::$Top,
@@ -1125,8 +1130,7 @@ macro_rules! size_handler_spec {
             left_id: PropertyId::$Left,
             right_id: PropertyId::$Right,
             shorthand_category: $category,
-            feature: $feature,
-            shorthand_feature: $shorthand_feature,
+            logical_features: $logical_features,
             extract_top: |p| match p {
                 Property::$Top(v) => v,
                 _ => unreachable!(),
@@ -1209,7 +1213,8 @@ impl<'bump> SizeHandlerSpec<'bump> for MarginSpec {
         MarginTop, MarginBottom, MarginLeft, MarginRight,
         MarginBlockStart, MarginBlockEnd, MarginInlineStart, MarginInlineEnd,
         Margin, MarginBlock, MarginInline,
-        category: PropertyCategory::Physical, feature: Some(Feature::LogicalMargin), shorthand_feature: Some(Feature::LogicalMarginShorthand)
+        category: PropertyCategory::Physical,
+        logical_features: Some(LogicalFeatures { longhand: Feature::LogicalMargin, shorthand: Feature::LogicalMarginShorthand })
     );
 }
 
@@ -1219,7 +1224,8 @@ impl<'bump> SizeHandlerSpec<'bump> for PaddingSpec {
         PaddingTop, PaddingBottom, PaddingLeft, PaddingRight,
         PaddingBlockStart, PaddingBlockEnd, PaddingInlineStart, PaddingInlineEnd,
         Padding, PaddingBlock, PaddingInline,
-        category: PropertyCategory::Physical, feature: Some(Feature::LogicalPadding), shorthand_feature: Some(Feature::LogicalPaddingShorthand)
+        category: PropertyCategory::Physical,
+        logical_features: Some(LogicalFeatures { longhand: Feature::LogicalPadding, shorthand: Feature::LogicalPaddingShorthand })
     );
 }
 
@@ -1229,7 +1235,8 @@ impl<'bump> SizeHandlerSpec<'bump> for ScrollMarginSpec {
         ScrollMarginTop, ScrollMarginBottom, ScrollMarginLeft, ScrollMarginRight,
         ScrollMarginBlockStart, ScrollMarginBlockEnd, ScrollMarginInlineStart, ScrollMarginInlineEnd,
         ScrollMargin, ScrollMarginBlock, ScrollMarginInline,
-        category: PropertyCategory::Physical, feature: None, shorthand_feature: None
+        category: PropertyCategory::Physical,
+        logical_features: None
     );
 }
 
@@ -1239,7 +1246,8 @@ impl<'bump> SizeHandlerSpec<'bump> for InsetSpec {
         Top, Bottom, Left, Right,
         InsetBlockStart, InsetBlockEnd, InsetInlineStart, InsetInlineEnd,
         Inset, InsetBlock, InsetInline,
-        category: PropertyCategory::Physical, feature: Some(Feature::LogicalInset), shorthand_feature: Some(Feature::LogicalInset)
+        category: PropertyCategory::Physical,
+        logical_features: Some(LogicalFeatures { longhand: Feature::LogicalInset, shorthand: Feature::LogicalInset })
     );
 }
 

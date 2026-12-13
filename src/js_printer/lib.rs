@@ -872,7 +872,7 @@ const ASCII_ONLY_ALWAYS_ON_UNLESS_MINIFYING: bool = true;
 
 // Callers widen to i32 at the boundary.
 // PERF: `ascii_only` is a *runtime* arg so the large
-// callers (`write_pre_quoted_string_inner`, `estimate_length_for_utf8`) collapse to a
+// callers (`write_pre_quoted_string`, `estimate_length_for_utf8`) collapse to a
 // single monomorphization instead of one per (ascii_only × quote_char × …) combo —
 // see the comment on `write_pre_quoted_string`.
 #[inline]
@@ -994,46 +994,41 @@ macro_rules! ws {
 // PERF: `ascii_only`/`quote_char` are runtime args — collapses
 // the monomorphization fan-out; the inner branches are cheap and well-predicted.
 
-/// Thin const-generic facade kept for source-stable call sites (and external
-/// callers in other crates that pass literal const args). It forwards to the
-/// single non-generic-over-(quote/ascii/json) [`write_pre_quoted_string_inner`]
-/// so the large escaping loop is monomorphized once per `(W, ENCODING)` instead
-/// of once per `(W, QUOTE_CHAR, ASCII_ONLY, JSON, ENCODING)` — that fan-out was a
-/// meaningful slice of this crate's `.text`. `#[inline]` so the wrapper itself
-/// (a single tail call) costs nothing.
+/// The characters of a JSON string, without the quotes around them.
 #[inline]
-pub fn write_pre_quoted_string<
-    W,
-    const QUOTE_CHAR: u8,
-    const ASCII_ONLY: bool,
-    const JSON: bool,
-    const ENCODING: Encoding,
->(
+pub fn write_pre_quoted_json_string<W, const ENCODING: Encoding>(
     text_in: &[u8],
     writer: &mut W,
 ) -> crate::Result<()>
 where
     W: Write + ?Sized,
 {
-    write_pre_quoted_string_inner::<W, ENCODING>(text_in, writer, QUOTE_CHAR, ASCII_ONLY, JSON)
+    write_pre_quoted_string::<W, ENCODING>(text_in, writer, b'"', false, StringSyntax::Json)
 }
 
-/// `quote_char` / `ascii_only` / `json` are runtime args (were `const`): the
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringSyntax {
+    JavaScript,
+    Json,
+}
+
+/// `quote_char` / `ascii_only` / `syntax` are runtime args: the
 /// branches on them are cheap and well-predicted, and collapsing the
-/// monomorphizations keeps the hot transpile pages dense (see the facade above).
+/// monomorphizations keeps the hot transpile pages dense.
 /// `ENCODING` stays `const` — it changes the code-unit indexing structure of the
 /// loop, so a per-encoding copy is genuinely different code.
 #[inline(never)]
-pub fn write_pre_quoted_string_inner<W, const ENCODING: Encoding>(
+fn write_pre_quoted_string<W, const ENCODING: Encoding>(
     text_in: &[u8],
     writer: &mut W,
     quote_char: u8,
     ascii_only: bool,
-    json: bool,
+    syntax: StringSyntax,
 ) -> crate::Result<()>
 where
     W: Write + ?Sized,
 {
+    let json = syntax == StringSyntax::Json;
     debug_assert!(
         !(json && quote_char != b'"'),
         "for json, quote_char must be '\"'"
@@ -1227,14 +1222,20 @@ pub fn quote_for_json(
     //
     // Heuristic reservation (~12.5% slack) instead of `estimate_length_for_utf8`,
     // which would do a full SIMD scan + per-escape rune decode over `text` just
-    // to size the buffer — the same work `write_pre_quoted_string_inner` repeats
+    // to size the buffer — the same work `write_pre_quoted_string` repeats
     // immediately below. Tab-indented JS (e.g. three.js) has ~9.4% of bytes
     // needing 2-byte escapes (tabs + newlines + quotes/backslashes), so 6.25%
     // slack would under-shoot and force a 2x doubling memcpy of the whole
     // source. The writer still grows on demand if this under-shoots.
     bytes.grow_if_needed(text.len() + (text.len() >> 3) + 8)?;
     bytes.append_char(b'"')?;
-    write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(text, bytes, b'"', ascii_only, true)?;
+    write_pre_quoted_string::<_, { Encoding::Utf8 }>(
+        text,
+        bytes,
+        b'"',
+        ascii_only,
+        StringSyntax::Json,
+    )?;
     bytes.append_char(b'"').expect("unreachable");
     Ok(())
 }
@@ -1244,7 +1245,7 @@ pub fn write_json_string<W: Write + ?Sized, const ENCODING: Encoding>(
     writer: &mut W,
 ) -> crate::Result<()> {
     writer.write_all(b"\"")?;
-    write_pre_quoted_string_inner::<_, ENCODING>(input, writer, b'"', false, true)?;
+    write_pre_quoted_json_string::<_, ENCODING>(input, writer)?;
     writer.write_all(b"\"")?;
     Ok(())
 }
@@ -1284,6 +1285,13 @@ impl OnSourceMapChunk for core::cell::Cell<Option<SourceMap::Chunk>> {
 // ───────────────────────────────────────────────────────────────────────────
 use js_ast::{CommonJSNamedExports, TsEnumsMap};
 
+#[derive(Clone, Copy)]
+pub struct CommonJSNamedExportsToPrint<'a> {
+    /// Borrowed from `BundledAst.commonjs_named_exports`.
+    pub exports: &'a CommonJSNamedExports,
+    pub deoptimized: bool,
+}
+
 pub struct Options<'a> {
     pub bundling: bool,
     pub to_commonjs_ref: Ref,
@@ -1305,10 +1313,7 @@ pub struct Options<'a> {
     pub module_info: Option<&'a mut analyze_transpiled_module::ModuleInfo>,
     pub input_files_for_dev_server: Option<&'a [bun_ast::Source<'a>]>,
 
-    /// Borrowed from `BundledAst.commonjs_named_exports`; the printer only
-    /// reads from it.
-    pub commonjs_named_exports: Option<&'a CommonJSNamedExports>,
-    pub commonjs_named_exports_deoptimized: bool,
+    pub commonjs_named_exports: Option<CommonJSNamedExportsToPrint<'a>>,
     pub commonjs_module_exports_assigned_deoptimized: bool,
     pub commonjs_named_exports_ref: Ref,
     pub commonjs_module_ref: Ref,
@@ -1387,7 +1392,6 @@ impl<'a> Default for Options<'a> {
             module_info: None,
             input_files_for_dev_server: None,
             commonjs_named_exports: None,
-            commonjs_named_exports_deoptimized: false,
             commonjs_module_exports_assigned_deoptimized: false,
             commonjs_named_exports_ref: Ref::NONE,
             commonjs_module_ref: Ref::NONE,
@@ -1573,6 +1577,16 @@ pub(crate) mod __gated_printer {
         /// For Bun itself, which loads the text as Latin-1: identifiers and strings are ASCII.
         BunJs,
         Json,
+    }
+
+    impl Dialect {
+        #[inline]
+        fn string_syntax(self) -> StringSyntax {
+            match self {
+                Dialect::Js | Dialect::BunJs => StringSyntax::JavaScript,
+                Dialect::Json => StringSyntax::Json,
+            }
+        }
     }
 
     pub(crate) struct Printer<'a, W> {
@@ -2539,12 +2553,12 @@ pub(crate) mod __gated_printer {
         pub(crate) fn print_string_characters_utf8(&mut self, text: &[u8], quote: u8) {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, { Encoding::Utf8 }>(
+            let _ = write_pre_quoted_string::<_, { Encoding::Utf8 }>(
                 text,
                 &mut writer,
                 quote,
                 self.dialect == Dialect::BunJs,
-                self.dialect == Dialect::Json,
+                self.dialect.string_syntax(),
             );
         }
 
@@ -2552,12 +2566,12 @@ pub(crate) mod __gated_printer {
             debug_assert!(matches!(quote, b'\'' | b'"' | b'`'));
             let slice = bun_core::slice_as_bytes(text);
             let mut writer = self.writer.std_writer();
-            let _ = write_pre_quoted_string_inner::<_, { Encoding::Utf16 }>(
+            let _ = write_pre_quoted_string::<_, { Encoding::Utf16 }>(
                 slice,
                 &mut writer,
                 quote,
                 self.dialect == Dialect::BunJs,
-                self.dialect == Dialect::Json,
+                self.dialect.string_syntax(),
             );
         }
 
@@ -4566,7 +4580,11 @@ pub(crate) mod __gated_printer {
             self.print_space_before_identifier();
             self.add_source_mapping(loc);
 
-            let Some(exports) = self.options.commonjs_named_exports else {
+            let Some(CommonJSNamedExportsToPrint {
+                exports,
+                deoptimized,
+            }) = self.options.commonjs_named_exports
+            else {
                 return;
             };
             let Some(idx) = exports
@@ -4585,7 +4603,7 @@ pub(crate) mod __gated_printer {
                     .get_const(id.ref_)
                     .is_some_and(|symbol| symbol.called_as_method() && !symbol.call_ignores_this());
 
-            if !(self.options.commonjs_named_exports_deoptimized || needs_decl || call_needs_this) {
+            if !(deoptimized || needs_decl || call_needs_this) {
                 self.print_symbol(binding);
                 return;
             }

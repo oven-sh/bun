@@ -320,16 +320,16 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.option("--max-concurrency", Some(opts.max_concurrency));
     argv.pairs("-t", opts.test_filter_pattern.as_deref());
     // No `--cpu-prof-name` or `--heap-prof-name`: every worker writes a profile, and the default names have the pid in them.
-    if runtime.cpu_prof.enabled {
-        argv.flag("--cpu-prof", runtime.cpu_prof.json_format);
-        argv.flag("--cpu-prof-md", runtime.cpu_prof.md_format);
-        argv.pairs("--cpu-prof-dir", unless_empty(runtime.cpu_prof.dir));
-        argv.option("--cpu-prof-interval", Some(runtime.cpu_prof.interval));
+    if let Some(cpu_prof) = &runtime.cpu_prof {
+        argv.flag("--cpu-prof", cpu_prof.formats.has_json());
+        argv.flag("--cpu-prof-md", cpu_prof.formats.has_markdown());
+        argv.pairs("--cpu-prof-dir", unless_empty(cpu_prof.dir));
+        argv.option("--cpu-prof-interval", Some(cpu_prof.interval));
     }
-    if runtime.heap_prof.enabled {
-        argv.flag("--heap-prof-md", runtime.heap_prof.text_format);
-        argv.flag("--heap-prof", !runtime.heap_prof.text_format);
-        argv.pairs("--heap-prof-dir", unless_empty(runtime.heap_prof.dir));
+    if let Some(heap_prof) = &runtime.heap_prof {
+        argv.flag("--heap-prof-md", heap_prof.text_format);
+        argv.flag("--heap-prof", !heap_prof.text_format);
+        argv.pairs("--heap-prof-dir", unless_empty(heap_prof.dir));
     }
     argv.pairs("--preload", ctx.preloads.iter().map(|it| &**it));
     if let Some(define) = &args.define {

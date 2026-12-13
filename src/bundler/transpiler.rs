@@ -366,14 +366,18 @@ impl<'a> Transpiler<'a> {
 
         match mode {
             options::ForceNodeEnv::Development => {
-                self.options.set_production(false);
-                self.resolver.opts.set_production(false);
+                self.options.set_build_mode(options::BuildMode::Development);
+                self.resolver
+                    .opts
+                    .set_build_mode(options::BuildMode::Development);
                 self.options.force_node_env = options::ForceNodeEnv::Development;
                 self.resolver.opts.force_node_env = options::ForceNodeEnv::Development;
             }
             options::ForceNodeEnv::Production => {
-                self.options.set_production(true);
-                self.resolver.opts.set_production(true);
+                self.options.set_build_mode(options::BuildMode::Production);
+                self.resolver
+                    .opts
+                    .set_build_mode(options::BuildMode::Production);
             }
             options::ForceNodeEnv::Unspecified => {}
         }
@@ -484,18 +488,14 @@ impl<'a> Transpiler<'a> {
                 // unconditionally before attempting directory traversal, so
                 // that inherited environment variables are always available
                 // even when a parent directory is not readable.
-                let was_production = self.options.production;
+                let was_production = self.options.build_mode == options::BuildMode::Production;
                 env.load_process()?;
                 let has_production_env = env.is_production();
                 if !was_production && has_production_env {
-                    self.options.set_production(true);
-                    // The resolver's FORWARD_DECL `BundleOptions` now exposes
-                    // `set_production` (flips `production` + `jsx.development`
-                    // and self-guards on `force_node_env`; resolver/lib.rs).
-                    // Call it directly so resolver-side production gating
-                    // (conditional-export `"production"` matching) stays in
-                    // sync, instead of the partial single-field write.
-                    self.resolver.opts.set_production(true);
+                    self.options.set_build_mode(options::BuildMode::Production);
+                    self.resolver
+                        .opts
+                        .set_build_mode(options::BuildMode::Production);
                 }
 
                 // Load the project root for .env file discovery. If the cwd
@@ -537,7 +537,7 @@ impl<'a> Transpiler<'a> {
 
                 let suffix = if self.options.is_test() || env.is_test() {
                     dot_env::DotEnvFileSuffix::Test
-                } else if self.options.production {
+                } else if self.options.build_mode == options::BuildMode::Production {
                     dot_env::DotEnvFileSuffix::Production
                 } else {
                     dot_env::DotEnvFileSuffix::Development
@@ -547,9 +547,10 @@ impl<'a> Transpiler<'a> {
             DotEnvBehavior::disable => {
                 env.load_process()?;
                 if env.is_production() {
-                    self.options.set_production(true);
-                    // See note in the `.prefix` arm.
-                    self.resolver.opts.set_production(true);
+                    self.options.set_build_mode(options::BuildMode::Production);
+                    self.resolver
+                        .opts
+                        .set_build_mode(options::BuildMode::Production);
                 }
             }
             DotEnvBehavior::_none => {}
@@ -636,7 +637,7 @@ impl ParseOptions<'_, '_> {
     /// What a package with the "aot" condition says about JSX, decorators and class fields, in place of what the program says.
     pub fn apply_aot_package_config(&mut self, own: &TSConfigJSON) {
         self.jsx = own.merge_jsx(crate::options_impl::jsx::Pragma {
-            development: self.jsx.development,
+            mode: self.jsx.mode,
             ..Default::default()
         });
         self.emit_decorator_metadata = own.emit_decorator_metadata;
@@ -842,7 +843,6 @@ pub(crate) fn resolver_bundle_options_subset(
         rewrite_jest_for_tests: src.rewrite_jest_for_tests,
         tsconfig_override: src.tsconfig_override.clone(),
         tsconfig_override_json: None,
-        production: src.production,
         force_node_env: src.force_node_env,
         // FORWARD_DECL: bundler-only fields read via `c.resolver.opts` in
         // `linker_context/*`. Project them so the linker sees the same values

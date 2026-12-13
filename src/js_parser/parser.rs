@@ -672,17 +672,16 @@ pub(crate) enum Substitution {
 /// If we are currently in a hoisted child of the module scope, relocate these
 /// declarations to the top level and return an equivalent assignment statement.
 /// Make sure to check that the declaration kind is "var" before calling this.
-/// And make sure to check that the returned statement is not the zero value.
 ///
 /// This is done to make some transformations non-destructive
 /// Without relocating vars to the top level, simplifying this:
 /// if (false) var foo = 1;
 /// to nothing is unsafe
 /// Because "foo" was defined. And now it's not.
-#[derive(Default)]
-pub struct RelocateVars {
-    pub(crate) stmt: Option<Stmt>,
-    pub(crate) ok: bool,
+pub enum RelocateVars {
+    LeftInPlace,
+    /// `None`: there is nothing to assign.
+    Relocated(Option<Stmt>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -691,7 +690,6 @@ pub enum RelocateVarsMode {
     ForInOrForOf,
 }
 
-#[derive(Default)]
 pub struct VisitArgsOpts<'a> {
     pub(crate) body: &'a [Stmt],
     pub(crate) has_rest_arg: bool,
@@ -853,23 +851,17 @@ impl<'a> JSXTag<'a> {
     }
 }
 
-pub struct ExprOrLetStmt {
-    pub(crate) stmt_or_expr: js_ast::StmtOrExpr,
-    // `decls` borrows the heap buffer that was just moved into `S::Local`.
-    // The buffer pointer is stable across
-    // the move, but borrowck can't see that — store as `RawSlice` to record the
-    // outlives-holder invariant without a per-site unsafe cast. Read by the
-    // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
-    pub(crate) decls: bun_collections::RawSlice<G::Decl>,
-}
-
-impl Default for ExprOrLetStmt {
-    fn default() -> Self {
-        Self {
-            stmt_or_expr: js_ast::StmtOrExpr::default(),
-            decls: bun_collections::RawSlice::EMPTY,
-        }
-    }
+pub enum ExprOrLetStmt {
+    Expr(Expr),
+    Stmt {
+        stmt: Stmt,
+        // `decls` borrows the heap buffer that was just moved into `S::Local`.
+        // The buffer pointer is stable across
+        // the move, but borrowck can't see that — store as `RawSlice` to record the
+        // outlives-holder invariant without a per-site unsafe cast. Read by the
+        // for-loop parser so for-in/for-of heads can validate "let"/"using" decls.
+        decls: bun_collections::RawSlice<G::Decl>,
+    },
 }
 
 #[repr(u8)]

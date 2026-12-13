@@ -439,18 +439,12 @@ pub mod defines {
 
     impl Define {
         /// A table with only the globals that are known to have no side effects.
-        pub fn with_pure_globals(
-            drop_debugger: bool,
-            omit_unused_global_calls: bool,
-        ) -> Box<Define> {
+        pub fn with_pure_globals(omit_unused_global_calls: bool) -> Box<Define> {
             use crate::defines_table::{
                 GLOBAL_NO_SIDE_EFFECT_FUNCTION_CALLS_SAFE_FOR_TO_STRING,
                 GLOBAL_NO_SIDE_EFFECT_PROPERTY_ACCESSES,
             };
-            let mut define = Box::new(Define {
-                drop_debugger,
-                ..Default::default()
-            });
+            let mut define = Box::<Define>::default();
             define.dots.reserve(124);
 
             let value_define = DefineData::init(Options {

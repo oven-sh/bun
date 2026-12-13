@@ -24,17 +24,18 @@ type ResolveAlias =
 /// Not a `link_interface!`: some test binaries link the parser without the resolver.
 #[derive(Clone, Copy)]
 pub struct ImportMetaGlobHost<'a> {
+    aliases: Option<AliasResolver<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct AliasResolver<'a> {
     resolver: *mut (),
-    resolver_log: Option<&'a Log>,
+    resolver_log: &'a Log,
     resolve_alias: ResolveAlias,
 }
 
 impl<'a> ImportMetaGlobHost<'a> {
-    pub const WITHOUT_ALIASES: Self = Self {
-        resolver: std::ptr::null_mut(),
-        resolver_log: None,
-        resolve_alias: |_, _, _, _| None,
-    };
+    pub const WITHOUT_ALIASES: Self = Self { aliases: None };
 
     /// # Safety
     /// `resolve_alias` must be safe to call with `resolver` for as long as the parse runs.
@@ -44,16 +45,20 @@ impl<'a> ImportMetaGlobHost<'a> {
         resolve_alias: ResolveAlias,
     ) -> Self {
         Self {
-            resolver,
-            resolver_log: Some(resolver_log),
-            resolve_alias,
+            aliases: Some(AliasResolver {
+                resolver,
+                resolver_log,
+                resolve_alias,
+            }),
         }
     }
 
     fn resolve_alias(self, importer_dir: &[u8], glob: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-        let log = self.resolver_log?;
+        let aliases = self.aliases?;
         // SAFETY: the contract of `new`.
-        unsafe { (self.resolve_alias)(self.resolver, log, importer_dir, glob) }
+        unsafe {
+            (aliases.resolve_alias)(aliases.resolver, aliases.resolver_log, importer_dir, glob)
+        }
     }
 }
 

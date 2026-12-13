@@ -127,7 +127,8 @@ impl DefineExt for Define {
         omit_unused_global_calls: bool,
     ) -> Result<Box<Define>, bun_alloc::AllocError> {
         // Step 1. Load the globals into the hash tables
-        let mut define = Define::with_pure_globals(drop_debugger, omit_unused_global_calls);
+        let mut define = Define::with_pure_globals(omit_unused_global_calls);
+        define.drop_debugger = drop_debugger;
 
         // Step 3. Load user data into hash tables
         // At this stage, user data has already been validated.
@@ -183,14 +184,32 @@ fn const_default_define_value(value_str: &[u8]) -> Option<ExprData> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum DefineInput<'a> {
+    /// `--define`: the text that replaces the key.
+    Value(&'a [u8]),
+    /// `--drop`
+    Drop,
+}
+
+impl DefineInput<'_> {
+    fn flags(self, can_be_removed_if_unused: bool) -> Flags {
+        Flags::new(
+            /* valueless: */ matches!(self, DefineInput::Drop),
+            can_be_removed_if_unused,
+            /* call_can_be_unwrapped_if_unused: */ bun_ast::E::CallUnwrap::Never,
+            /* method_call_must_be_replaced_with_undefined: */
+            matches!(self, DefineInput::Drop),
+        )
+    }
+}
+
 /// Extension surface for the canonical `DefineData` — `parse` / `from_input`
 /// need `bun_parsers::json_parser` / `js_lexer::Keywords`.
 pub trait DefineDataExt: Sized {
     fn parse(
         key: &[u8],
-        value_str: &[u8],
-        value_is_undefined: bool,
-        method_call_must_be_replaced_with_undefined_: bool,
+        input: DefineInput<'_>,
         log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
     ) -> Result<DefineData, crate::Error>;
@@ -198,9 +217,7 @@ pub trait DefineDataExt: Sized {
     fn from_mergeable_input_entry(
         user_defines: &mut UserDefines,
         key: &[u8],
-        value_str: &[u8],
-        value_is_undefined: bool,
-        method_call_must_be_replaced_with_undefined_: bool,
+        input: DefineInput<'_>,
         log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
     ) -> Result<(), crate::Error>;
@@ -240,34 +257,25 @@ impl DefineDataExt for DefineData {
     fn from_mergeable_input_entry(
         user_defines: &mut UserDefines,
         key: &[u8],
-        value_str: &[u8],
-        value_is_undefined: bool,
-        method_call_must_be_replaced_with_undefined_: bool,
+        input: DefineInput<'_>,
         log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
     ) -> Result<(), crate::Error> {
-        user_defines.put_assume_capacity(
-            key,
-            <Self as DefineDataExt>::parse(
-                key,
-                value_str,
-                value_is_undefined,
-                method_call_must_be_replaced_with_undefined_,
-                log,
-                bump,
-            )?,
-        );
+        user_defines
+            .put_assume_capacity(key, <Self as DefineDataExt>::parse(key, input, log, bump)?);
         Ok(())
     }
 
     fn parse(
         key: &[u8],
-        value_str: &[u8],
-        value_is_undefined: bool,
-        method_call_must_be_replaced_with_undefined_: bool,
+        input: DefineInput<'_>,
         log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
     ) -> Result<DefineData, crate::Error> {
+        let value_str: &[u8] = match input {
+            DefineInput::Value(value) => value,
+            DefineInput::Drop => b"",
+        };
         let mut key_splitter = strings::split(key, b".");
         while let Some(part) = key_splitter.next() {
             if !js_lexer::is_identifier(part) {
@@ -309,7 +317,7 @@ impl DefineDataExt for DefineData {
         if is_ident {
             // Special-case undefined. it's not an identifier here
             // https://github.com/evanw/esbuild/issues/1407
-            let value = if value_is_undefined || value_str == b"undefined" {
+            let value = if matches!(input, DefineInput::Drop | DefineInput::Value(b"undefined")) {
                 ExprData::EUndefined(bun_ast::E::Undefined)
             } else {
                 ExprData::EIdentifier(
@@ -328,13 +336,7 @@ impl DefineDataExt for DefineData {
                 } else {
                     None
                 },
-                flags: Flags::new(
-                    /* valueless: */ value_is_undefined,
-                    /* can_be_removed_if_unused: */ true,
-                    /* call_can_be_unwrapped_if_unused: */ bun_ast::E::CallUnwrap::Never,
-                    /* method_call_must_be_replaced_with_undefined: */
-                    method_call_must_be_replaced_with_undefined_,
-                ),
+                flags: input.flags(/* can_be_removed_if_unused: */ true),
             });
         }
 
@@ -356,13 +358,7 @@ impl DefineDataExt for DefineData {
                 } else {
                     None
                 },
-                flags: Flags::new(
-                    /* valueless: */ value_is_undefined,
-                    /* can_be_removed_if_unused: */ can_be_removed_if_unused,
-                    /* call_can_be_unwrapped_if_unused: */ bun_ast::E::CallUnwrap::Never,
-                    /* method_call_must_be_replaced_with_undefined: */
-                    method_call_must_be_replaced_with_undefined_,
-                ),
+                flags: input.flags(can_be_removed_if_unused),
             });
         }
 
@@ -399,13 +395,7 @@ impl DefineDataExt for DefineData {
             } else {
                 None
             },
-            flags: Flags::new(
-                /* valueless: */ value_is_undefined,
-                /* can_be_removed_if_unused: */ can_be_removed_if_unused,
-                /* call_can_be_unwrapped_if_unused: */ bun_ast::E::CallUnwrap::Never,
-                /* method_call_must_be_replaced_with_undefined: */
-                method_call_must_be_replaced_with_undefined_,
-            ),
+            flags: input.flags(can_be_removed_if_unused),
         })
     }
 
@@ -421,9 +411,7 @@ impl DefineDataExt for DefineData {
             <Self as DefineDataExt>::from_mergeable_input_entry(
                 &mut user_defines,
                 key,
-                value,
-                false,
-                false,
+                DefineInput::Value(value),
                 log,
                 bump,
             )?;
@@ -434,9 +422,7 @@ impl DefineDataExt for DefineData {
                 <Self as DefineDataExt>::from_mergeable_input_entry(
                     &mut user_defines,
                     drop_item,
-                    b"",
-                    true,
-                    true,
+                    DefineInput::Drop,
                     log,
                     bump,
                 )?;

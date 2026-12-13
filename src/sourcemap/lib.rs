@@ -91,8 +91,8 @@ pub enum ParseUrlResultHint {
 
 #[derive(Default)]
 pub struct ParseUrl {
-    pub map: Option<std::sync::Arc<ParsedSourceMap>>,
-    pub mapping: Option<Mapping>,
+    /// With the mapping at the position that `ParseUrlResultHint::All` names.
+    pub map: Option<(std::sync::Arc<ParsedSourceMap>, Option<Mapping>)>,
     pub source_contents: Option<Box<[u8]>>,
 }
 
@@ -542,7 +542,7 @@ pub(crate) fn get_source_map_impl<P: SourceProvider + ?Sized>(
 
         return None;
     };
-    if let Some(ptr) = parsed.map.as_mut() {
+    if let Some((ptr, _)) = parsed.map.as_mut() {
         // The Arc is freshly created in `parse_json` and we hold the only ref
         // here, so `Arc::get_mut` succeeds. (PORTING.md §Pointers — no raw
         // *mut cast through Arc::as_ptr.)
@@ -1013,8 +1013,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
     };
 
     Ok(ParseUrl {
-        map,
-        mapping: found_mapping,
+        map: map.map(|map| (map, found_mapping)),
         source_contents: content_slice,
     })
 }

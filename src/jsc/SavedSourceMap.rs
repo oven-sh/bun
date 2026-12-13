@@ -119,13 +119,13 @@ impl SavedSourceMap {
                 let result = Arc::new(ParsedSourceMap::from_internal(blob.into()));
                 *mapping = Value::Parsed(Arc::clone(&result));
                 return SourceMap::ParseUrl {
-                    map: Some(result),
+                    map: Some((result, None)),
                     ..Default::default()
                 };
             }
             Value::Parsed(parsed) => {
                 return SourceMap::ParseUrl {
-                    map: Some(Arc::clone(parsed)),
+                    map: Some((Arc::clone(parsed), None)),
                     ..Default::default()
                 };
             }
@@ -135,7 +135,7 @@ impl SavedSourceMap {
 
         // Not under the lock: this parses JSON. The handle's owner unregisters it before freeing it.
         if let Some(parse) = provider.get_source_map(path, Default::default(), hint) {
-            if let Some(ref parsed_map) = parse.map {
+            if let Some((parsed_map, _)) = &parse.map {
                 self.put_parsed(path, Arc::clone(parsed_map));
 
                 return parse;
@@ -152,8 +152,8 @@ impl SavedSourceMap {
     }
 
     pub fn get(&self, path: &[u8]) -> Option<std::sync::Arc<ParsedSourceMap>> {
-        self.get_with_content(path, SourceMap::ParseUrlResultHint::MappingsOnly)
-            .map
+        let parse = self.get_with_content(path, SourceMap::ParseUrlResultHint::MappingsOnly);
+        parse.map.map(|(map, _)| map)
     }
 
     pub(crate) fn resolve_mapping(
@@ -178,9 +178,9 @@ impl SavedSourceMap {
                 }
             },
         );
-        let map = parse.map?;
+        let (map, mapping) = parse.map?;
 
-        let mapping = match parse.mapping {
+        let mapping = match mapping {
             Some(m) => m,
             // Pass `line`/`column` straight
             // through. `SourceMap::Ordinal` is a re-export of `bun_core::Ordinal`;

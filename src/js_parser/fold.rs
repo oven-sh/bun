@@ -57,19 +57,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let p = self;
         // Only do this when the scope is not already top-level and when we're not inside a function.
         if p.is_in_module_scope() {
-            return RelocateVars {
-                ok: false,
-                ..Default::default()
-            };
+            return RelocateVars::LeftInPlace;
         }
 
         let scope = p.open_scopes().find(|s| s.kind_stops_hoisting()).unwrap();
 
         if scope.loc != js_parser::LOC_MODULE_SCOPE {
-            return RelocateVars {
-                ok: false,
-                ..Default::default()
-            };
+            return RelocateVars::LeftInPlace;
         }
 
         let mut value: Expr = Expr::EMPTY;
@@ -84,22 +78,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         if matches!(value.data, js_ast::ExprData::EMissing(_)) {
-            return RelocateVars {
-                ok: true,
-                ..Default::default()
-            };
+            return RelocateVars::Relocated(None);
         }
 
-        RelocateVars {
-            stmt: Some(p.s(
-                S::SExpr {
-                    value,
-                    does_not_affect_tree_shaking: false,
-                },
-                value.loc,
-            )),
-            ok: true,
-        }
+        RelocateVars::Relocated(Some(p.s(
+            S::SExpr {
+                value,
+                does_not_affect_tree_shaking: false,
+            },
+            value.loc,
+        )))
     }
 
     /// A package that is CommonJS has no `import.meta`. The printer puts an object in `import_meta_ref`.

@@ -14,7 +14,7 @@ use bun_js_parser::{
     Define, ExpandedImportMetaGlob, ImportMetaGlobHost, Parser, ParserOptions,
     record_import_meta_globs,
 };
-use bun_options_types::jsx;
+use bun_options_types::{BuildMode, jsx};
 use bun_react_compiler::{Observer, observe};
 use bun_sema::atom::Interner;
 use bun_sema::fold::FoldOptions;
@@ -343,7 +343,10 @@ pub fn apply_jsx_settings(pragma: &mut jsx::Pragma, settings: &JsxSettings) {
         JsxRuntime::Classic => jsx::Runtime::Classic,
         JsxRuntime::Automatic => jsx::Runtime::Automatic,
     };
-    pragma.development = settings.is_development;
+    pragma.mode = match settings.is_development {
+        true => BuildMode::Development,
+        false => BuildMode::Production,
+    };
     if !settings.factory.is_empty() {
         pragma.factory = members(&settings.factory).into();
     }
@@ -418,7 +421,7 @@ fn parse_without_bundler(
     let define = match define {
         Some(define) => define,
         None => {
-            default_define = Define::with_pure_globals(false, true);
+            default_define = Define::with_pure_globals(true);
             &*default_define
         }
     };

@@ -108,9 +108,7 @@ pub(crate) fn write_escaped_json<W: Write + ?Sized>(
 ) -> Result<(), crate::Error> {
     let mut bytes: Vec<u8> = Vec::new();
     write(index, bundle, linker_graph, chunks, &mut bytes)?;
-    bun_js_printer::write_pre_quoted_string::<_, b'"', false, true, { Encoding::Utf8 }>(
-        &bytes, writer,
-    )?;
+    bun_js_printer::write_pre_quoted_json_string::<_, { Encoding::Utf8 }>(&bytes, writer)?;
     Ok(())
 }
 

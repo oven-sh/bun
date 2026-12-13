@@ -4,7 +4,7 @@
 //! wraps the parse in [`observe`] and copies each function out before the parser minifies it.
 
 use crate::diagnostics::CompilerError;
-use crate::program::{Host, JsxImportKind};
+use crate::program::{Host, JsxImportKind, RuntimeSentinel};
 use bun_ast::expr::Data as ExprData;
 use bun_ast::stmt::Data as StmtData;
 use bun_ast::{
@@ -295,13 +295,13 @@ impl Host for RecordingHost<'_> {
         let reference = self.host.new_import_item(name);
         self.add(reference, SymbolOrigin::ImportItem)
     }
-    fn runtime_sentinel(&mut self, early: bool) -> Ref {
-        let reference = self.host.runtime_sentinel(early);
+    fn runtime_sentinel(&mut self, sentinel: RuntimeSentinel) -> Ref {
+        let reference = self.host.runtime_sentinel(sentinel);
         self.add(
             reference,
-            match early {
-                true => SymbolOrigin::EarlyReturnSentinel,
-                false => SymbolOrigin::MemoCacheSentinel,
+            match sentinel {
+                RuntimeSentinel::EarlyReturn => SymbolOrigin::EarlyReturnSentinel,
+                RuntimeSentinel::MemoCache => SymbolOrigin::MemoCacheSentinel,
             },
         )
     }

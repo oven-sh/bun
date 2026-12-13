@@ -285,7 +285,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             has_decorators: has_any_decorators,
             should_lower_standard_decorators: p.options.features.standard_decorators
                 && (has_any_decorators || has_auto_accessor),
-            assigns_fields_in_constructor: false,
             inner_class_ref: js_ast::Ref::NONE,
         })
     }
@@ -796,10 +795,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let token_range = p.lexer.range();
 
         if p.lexer.token != T::TIdentifier {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(ExprOrLetStmt::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         let raw = p.lexer.raw();
@@ -818,8 +814,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         let decls = p.parse_and_declare_decls(js_ast::symbol::Kind::Other, opts)?;
                         let decls_slice = bun_collections::RawSlice::new(decls.slice());
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
+                        return Ok(ExprOrLetStmt::Stmt {
+                            stmt: p.s(
                                 S::Local {
                                     kind: js_ast::LocalKind::KLet,
                                     decls,
@@ -827,7 +823,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     ..Default::default()
                                 },
                                 token_range.loc,
-                            )),
+                            ),
                             decls: decls_slice,
                         });
                     }
@@ -868,8 +864,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 } else if !opts.is_for_loop_init {
                     p.require_initializers(js_ast::LocalKind::KUsing, decls.slice())?;
                 }
-                return Ok(ExprOrLetStmt {
-                    stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
+                return Ok(ExprOrLetStmt::Stmt {
+                    stmt: p.s(
                         S::Local {
                             kind: js_ast::LocalKind::KUsing,
                             decls,
@@ -877,7 +873,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             ..Default::default()
                         },
                         token_range.loc,
-                    )),
+                    ),
                     decls: decls_slice,
                 });
             }
@@ -923,8 +919,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         } else if !opts.is_for_loop_init {
                             p.require_initializers(js_ast::LocalKind::KAwaitUsing, decls.slice())?;
                         }
-                        return Ok(ExprOrLetStmt {
-                            stmt_or_expr: js_ast::StmtOrExpr::Stmt(p.s(
+                        return Ok(ExprOrLetStmt::Stmt {
+                            stmt: p.s(
                                 S::Local {
                                     kind: js_ast::LocalKind::KAwaitUsing,
                                     decls,
@@ -932,7 +928,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                     ..Default::default()
                                 },
                                 token_range.loc,
-                            )),
+                            ),
                             decls: decls_slice,
                         });
                     }
@@ -956,33 +952,22 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.parse_suffix(&mut value, Level::Prefix, None, EFlags::None)?;
             let mut expr = p.new_expr(E::Await { value }, token_range.loc);
             p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(expr),
-                ..Default::default()
-            });
+            return Ok(ExprOrLetStmt::Expr(expr));
         } else {
-            return Ok(ExprOrLetStmt {
-                stmt_or_expr: js_ast::StmtOrExpr::Expr(p.parse_expr(Level::Lowest)?),
-                ..Default::default()
-            });
+            return Ok(ExprOrLetStmt::Expr(p.parse_expr(Level::Lowest)?));
         }
 
         // Parse the remainder of this expression that starts with an identifier
         let ref_ = p.store_name_in_ref(raw);
-        let mut result = ExprOrLetStmt {
-            stmt_or_expr: js_ast::StmtOrExpr::Expr(p.new_expr(
-                E::Identifier {
-                    ref_,
-                    ..Default::default()
-                },
-                token_range.loc,
-            )),
-            ..Default::default()
-        };
-        if let js_ast::StmtOrExpr::Expr(ref mut e) = result.stmt_or_expr {
-            p.parse_suffix(e, Level::Lowest, None, EFlags::None)?;
-        }
-        Ok(result)
+        let mut expr = p.new_expr(
+            E::Identifier {
+                ref_,
+                ..Default::default()
+            },
+            token_range.loc,
+        );
+        p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
+        Ok(ExprOrLetStmt::Expr(expr))
     }
 
     pub(crate) fn parse_binding(&mut self, opts: ParseBindingOptions) -> Result<Binding, Error> {

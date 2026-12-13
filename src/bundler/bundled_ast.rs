@@ -251,49 +251,43 @@ impl<'arena> BundledAst<'arena> {
         }
     }
 
+    /// A large asset gets no data URL, it is copied.
+    pub(crate) fn add_asset_url_for_css(
+        &mut self,
+        bump: &'arena bun_alloc::Arena,
+        source: &bun_ast::Source,
+        force_inline: bool,
+    ) {
+        // TODO: make this configurable
+        const COPY_THRESHOLD: usize = 128 * 1024; // 128kb
+        if !force_inline && source.contents.len() >= COPY_THRESHOLD {
+            return;
+        }
+        let mime_type = bun_http_types::MimeType::by_extension(strings::trim_leading_char(
+            bun_paths::extension(source.path.text),
+            b'.',
+        ));
+        self.add_url_for_css(bump, source, &mime_type.value);
+    }
+
     /// TODO: Move this from being done on all parse tasks into the start of the linker. This currently allocates base64 encoding for every small file loaded thing.
     pub(crate) fn add_url_for_css(
         &mut self,
         bump: &'arena bun_alloc::Arena,
         source: &bun_ast::Source,
-        mime_type_: Option<&[u8]>,
-        unique_key: Option<&[u8]>,
-        force_inline: bool,
+        mime_type: &[u8],
     ) {
-        {
-            // `by_extension` returns an owned MimeType whose `.value` is a Cow; bind it
-            // so the borrow in the else-arm outlives the `mime_type` slice.
-            let mime_type_owned;
-            let mime_type: &[u8] = if let Some(m) = mime_type_ {
-                m
-            } else {
-                mime_type_owned = bun_http_types::MimeType::by_extension(
-                    strings::trim_leading_char(bun_paths::extension(source.path.text), b'.'),
-                );
-                &mime_type_owned.value
-            };
-            let contents: &[u8] = &source.contents;
-            // TODO: make this configurable
-            const COPY_THRESHOLD: usize = 128 * 1024; // 128kb
-            let should_copy =
-                !force_inline && contents.len() >= COPY_THRESHOLD && unique_key.is_some();
-            if should_copy {
-                return;
-            }
-            self.url_for_css = 'url_for_css: {
-                // Encode as base64
-                let encode_len = bun_base64::encode_len(contents);
-                let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
-                let total_buffer_len = data_url_prefix_len + encode_len;
-                let encoded: &mut [u8] = bump.alloc_slice_fill_copy(total_buffer_len, 0u8);
-                // Write raw bytes directly; BStr's Display would emit 3-byte
-                // U+FFFD for non-UTF-8 input and overflow the fixed prefix slice.
-                encoded[..5].copy_from_slice(b"data:");
-                encoded[5..5 + mime_type.len()].copy_from_slice(mime_type);
-                encoded[5 + mime_type.len()..data_url_prefix_len].copy_from_slice(b";base64,");
-                let len = bun_base64::encode(&mut encoded[data_url_prefix_len..], contents);
-                break 'url_for_css &encoded[0..data_url_prefix_len + len];
-            };
-        }
+        let contents: &[u8] = &source.contents;
+        let encode_len = bun_base64::encode_len(contents);
+        let data_url_prefix_len = b"data:".len() + mime_type.len() + b";base64,".len();
+        let total_buffer_len = data_url_prefix_len + encode_len;
+        let encoded: &mut [u8] = bump.alloc_slice_fill_copy(total_buffer_len, 0u8);
+        // Write raw bytes directly; BStr's Display would emit 3-byte
+        // U+FFFD for non-UTF-8 input and overflow the fixed prefix slice.
+        encoded[..5].copy_from_slice(b"data:");
+        encoded[5..5 + mime_type.len()].copy_from_slice(mime_type);
+        encoded[5 + mime_type.len()..data_url_prefix_len].copy_from_slice(b";base64,");
+        let len = bun_base64::encode(&mut encoded[data_url_prefix_len..], contents);
+        self.url_for_css = &encoded[0..data_url_prefix_len + len];
     }
 }

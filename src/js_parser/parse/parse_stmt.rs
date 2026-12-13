@@ -13,8 +13,8 @@ use js_lexer::T;
 
 use crate::parser::fs;
 use crate::parser::{
-    AwaitOrYield, DeferredTsDecorators, Export, LexicalDecl, ParseStatementOptions, ParsedPath,
-    Ref, StatementScope, StmtList,
+    AwaitOrYield, DeferredTsDecorators, Export, ExprOrLetStmt, LexicalDecl, ParseStatementOptions,
+    ParsedPath, Ref, StatementScope, StmtList,
 };
 use crate::typescript;
 use bun_ast::{ImportKind, ImportRecordFlags, ImportRecordTag};
@@ -601,17 +601,16 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         ..Default::default()
                     };
 
-                    let res = p.parse_expr_or_let_stmt(&mut stmt_opts)?;
-                    match res.stmt_or_expr {
-                        js_ast::StmtOrExpr::Stmt(stmt) => {
+                    match p.parse_expr_or_let_stmt(&mut stmt_opts)? {
+                        ExprOrLetStmt::Stmt { stmt, decls } => {
                             bad_let_range = None;
                             bad_async_range = None;
                             // Keep the "let"/"using" declarations visible to the for-in/for-of
                             // checks below ("forbid_initializers"), like the "var"/"const" arms.
-                            decls_ptr = bun_ast::StoreSlice::new(res.decls.slice());
+                            decls_ptr = bun_ast::StoreSlice::new(decls.slice());
                             init_ = Some(stmt);
                         }
-                        js_ast::StmtOrExpr::Expr(expr) => {
+                        ExprOrLetStmt::Expr(expr) => {
                             if !matches!(expr.data, js_ast::ExprData::EIdentifier(_)) {
                                 bad_async_range = None;
                             }
@@ -1739,13 +1738,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             expr = p.parse_async_prefix_expr(async_range, Level::Lowest, EFlags::None)?;
             p.parse_suffix(&mut expr, Level::Lowest, None, EFlags::None)?;
         } else {
-            let expr_or_let = p.parse_expr_or_let_stmt(opts)?;
-            match expr_or_let.stmt_or_expr {
-                js_ast::StmtOrExpr::Stmt(stmt) => {
+            match p.parse_expr_or_let_stmt(opts)? {
+                ExprOrLetStmt::Stmt { stmt, .. } => {
                     p.lexer.expect_or_insert_semicolon()?;
                     return Ok(stmt);
                 }
-                js_ast::StmtOrExpr::Expr(_expr) => {
+                ExprOrLetStmt::Expr(_expr) => {
                     expr = _expr;
                 }
             }

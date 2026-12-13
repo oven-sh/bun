@@ -2,6 +2,7 @@ use core::ffi::c_int;
 
 use crate::VM;
 use bun_core::String as BunString;
+use bun_options_types::context::CpuProfFormats;
 use bun_paths::{NameTooLong, Path};
 use bun_sys::{self, Errno, Fd};
 
@@ -24,8 +25,7 @@ pub struct CPUProfilerConfig {
     // process-lifetime, so `&'static` is sound (no struct lifetime params).
     pub name: &'static [u8],
     pub dir: &'static [u8],
-    pub md_format: bool,
-    pub json_format: bool,
+    pub formats: CpuProfFormats,
     pub interval: u32,
 }
 
@@ -100,16 +100,16 @@ pub(crate) fn stop_and_write_profile(
     // Call the unified C++ function with optional out-params for requested formats.
     Bun__stopCPUProfiler(
         vm,
-        config.json_format.then_some(&mut json_string),
-        config.md_format.then_some(&mut text_string),
+        config.formats.has_json().then_some(&mut json_string),
+        config.formats.has_markdown().then_some(&mut text_string),
     );
     // Write JSON format if requested and not empty
-    if config.json_format && !json_string.is_empty() {
+    if config.formats.has_json() && !json_string.is_empty() {
         write_profile_to_file(&json_string, config, ProfileFormat::Json)?;
     }
 
     // Write text format if requested and not empty
-    if config.md_format && !text_string.is_empty() {
+    if config.formats.has_markdown() && !text_string.is_empty() {
         write_profile_to_file(&text_string, config, ProfileFormat::Markdown)?;
     }
 
@@ -135,7 +135,7 @@ fn write_profile_to_file(
     };
     let mut name = config.name.to_vec();
     // Both formats would get the same custom name, so add the extension.
-    if !name.is_empty() && config.md_format && config.json_format {
+    if !name.is_empty() && config.formats == CpuProfFormats::Both {
         name.extend_from_slice(extension.as_bytes());
     }
     let path = build_output_path(config.dir, &name, "CPU", extension)?;

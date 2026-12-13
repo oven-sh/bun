@@ -6,6 +6,7 @@
 
 use bun_ast as js_ast;
 use bun_collections::VecExt;
+use bun_react_compiler::RuntimeSentinel;
 
 use crate::JSXImport;
 use crate::p::P;
@@ -88,7 +89,7 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
     }
 
     fn is_jsx_dev(&self) -> bool {
-        self.p.options.jsx.development
+        self.p.options.jsx.mode == crate::parser::options::BuildMode::Development
     }
 
     fn is_jsx_classic(&self) -> bool {
@@ -163,12 +164,11 @@ impl<'a, const TS: bool> bun_react_compiler::Host for ReactCompilerHost<'_, 'a, 
         ref_
     }
 
-    fn runtime_sentinel(&mut self, early: bool) -> js_ast::Ref {
+    fn runtime_sentinel(&mut self, sentinel: RuntimeSentinel) -> js_ast::Ref {
         let p = &mut *self.p;
-        let name: &'static [u8] = if early {
-            b"__EARLY_RETURN_SENTINEL"
-        } else {
-            b"__MEMO_CACHE_SENTINEL"
+        let name: &'static [u8] = match sentinel {
+            RuntimeSentinel::EarlyReturn => b"__EARLY_RETURN_SENTINEL",
+            RuntimeSentinel::MemoCache => b"__MEMO_CACHE_SENTINEL",
         };
         p.runtime_identifier_ref(name)
     }

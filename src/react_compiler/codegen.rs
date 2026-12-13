@@ -50,7 +50,7 @@ use crate::reactive_scopes::{
 };
 
 use crate::imports::ProgramContext;
-use crate::program::{Host, JsxImportKind};
+use crate::program::{Host, JsxImportKind, RuntimeSentinel};
 
 /// Result of code generation for a single function.
 pub struct CodegenFunction {
@@ -161,13 +161,15 @@ impl<'h> Codegen<'h> {
         r
     }
 
-    fn sentinel_expr(&mut self, w: WellKnown, loc: Loc) -> Expr {
+    fn sentinel_expr(&mut self, sentinel: RuntimeSentinel, loc: Loc) -> Expr {
+        let w = match sentinel {
+            RuntimeSentinel::MemoCache => WellKnown::MemoCacheSentinel,
+            RuntimeSentinel::EarlyReturn => WellKnown::EarlyReturnSentinel,
+        };
         let r = if let Some(r) = self.well_known[w as usize] {
             r
         } else {
-            let r = self
-                .host
-                .runtime_sentinel(matches!(w, WellKnown::EarlyReturnSentinel));
+            let r = self.host.runtime_sentinel(sentinel);
             self.well_known[w as usize] = Some(r);
             r
         };
@@ -795,7 +797,7 @@ fn codegen_reactive_scope(
             E::Binary {
                 op: OpCode::BinStrictEq,
                 left: cache_slot(first_idx),
-                right: cx.cg.sentinel_expr(WellKnown::MemoCacheSentinel, loc),
+                right: cx.cg.sentinel_expr(RuntimeSentinel::MemoCache, loc),
             },
             loc,
         )
@@ -899,7 +901,7 @@ fn codegen_reactive_scope(
                     E::Binary {
                         op: OpCode::BinStrictNe,
                         left: name_expr,
-                        right: cx.cg.sentinel_expr(WellKnown::EarlyReturnSentinel, loc),
+                        right: cx.cg.sentinel_expr(RuntimeSentinel::EarlyReturn, loc),
                     },
                     loc,
                 ),
@@ -1913,7 +1915,7 @@ fn codegen_base_instruction_value(
             }
             if let NonLocalKind::ModuleLocal { name } = &binding.kind {
                 if binding.ref_().is_none() && name.slice() == b"$rc_early" {
-                    return Ok(cx.cg.sentinel_expr(WellKnown::EarlyReturnSentinel, loc));
+                    return Ok(cx.cg.sentinel_expr(RuntimeSentinel::EarlyReturn, loc));
                 }
             }
             match binding.ref_() {

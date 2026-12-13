@@ -9,6 +9,7 @@ use bun_aot::options::{
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
 use bun_glob::{BunGlobWalker, detect_glob_syntax, walk};
+use bun_options_types::BuildMode;
 use bun_options_types::aot_options::AotOptions;
 use bun_paths::{MAX_PATH_BYTES, Path};
 use bun_sema::resolve::{CodeOptions, JsxRuntime, JsxSettings};
@@ -102,7 +103,7 @@ fn report_unsupported_options(options: &BundleOptions<'_>, log: &Log) -> bool {
         keep_names: _, css_chunking: _, code_splitting: _, split_require: _, min_chunk_size: _,
         fold_chunks: _, module_preload: _, react_fast_refresh: _, emit_dce_annotations: _,
         tree_shaking: _, tree_shaking_override: _, dead_code_elimination: _, inlining: _,
-        optimize_imports: _, out_extensions: _, compile_mode: _, production: _, env: _,
+        optimize_imports: _, out_extensions: _, compile_mode: _, build_mode: _, env: _,
         origin: _, output_dir: _, preserve_extensions: _,
         entry_points: _, import_path_format: _, defines_loaded: _, mark_builtins_as_external: _,
         polyfill_node_globals: _, load_tsconfig_json: _, load_package_json: _, conditions: _,
@@ -249,7 +250,7 @@ fn code_options(input: &OptionsInput<'_, '_, '_>) -> CodeOptions {
     .collect();
 
     code.jsx = jsx_settings(&options.jsx);
-    code.forced_jsx_development = Some(options.forced_jsx_development());
+    code.forced_jsx_development = Some(options.forced_jsx_mode() == BuildMode::Development);
     code
 }
 
@@ -259,7 +260,7 @@ fn jsx_settings(pragma: &jsx::Pragma) -> JsxSettings {
             jsx::Runtime::Classic => JsxRuntime::Classic,
             jsx::Runtime::Automatic | jsx::Runtime::_None => JsxRuntime::Automatic,
         },
-        is_development: pragma.development,
+        is_development: pragma.mode == BuildMode::Development,
         factory: pragma.factory.iter().map(<[u8]>::to_vec).collect(),
         fragment: pragma.fragment.iter().map(<[u8]>::to_vec).collect(),
         import_source: pragma.package_name.to_vec(),

@@ -2379,42 +2379,10 @@ pub struct NthSelectorData {
 }
 
 impl NthSelectorData {
-    /// Returns selector data for :only-{child,of-type}
-    pub(crate) fn only(of_type: bool) -> NthSelectorData {
+    /// Returns selector data for :{first,last,only}-{child,of-type}
+    pub(crate) fn keyword(ty: NthType) -> NthSelectorData {
         NthSelectorData {
-            ty: if of_type {
-                NthType::OnlyOfType
-            } else {
-                NthType::OnlyChild
-            },
-            is_function: false,
-            a: 0,
-            b: 1,
-        }
-    }
-
-    /// Returns selector data for :first-{child,of-type}
-    pub(crate) fn first(of_type: bool) -> NthSelectorData {
-        NthSelectorData {
-            ty: if of_type {
-                NthType::OfType
-            } else {
-                NthType::Child
-            },
-            is_function: false,
-            a: 0,
-            b: 1,
-        }
-    }
-
-    /// Returns selector data for :last-{child,of-type}
-    pub(crate) fn last(of_type: bool) -> NthSelectorData {
-        NthSelectorData {
-            ty: if of_type {
-                NthType::LastOfType
-            } else {
-                NthType::LastChild
-            },
+            ty,
             is_function: false,
             a: 0,
             b: 1,
@@ -3608,18 +3576,18 @@ pub(crate) fn parse_simple_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
 
     if state.allows_tree_structural_pseudo_classes() {
         crate::match_ignore_ascii_case! { name, {
-            b"first-child" => return Ok(GenericComponent::Nth(NthSelectorData::first(false))),
-            b"last-child" => return Ok(GenericComponent::Nth(NthSelectorData::last(false))),
-            b"only-child" => return Ok(GenericComponent::Nth(NthSelectorData::only(false))),
+            b"first-child" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::Child))),
+            b"last-child" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::LastChild))),
+            b"only-child" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::OnlyChild))),
             b"root" => return Ok(GenericComponent::Root),
             b"empty" => return Ok(GenericComponent::Empty),
             b"scope" => return Ok(GenericComponent::Scope),
             b"host" => if parser.parse_host() {
                 return Ok(GenericComponent::Host(None));
             },
-            b"first-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::first(true))),
-            b"last-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::last(true))),
-            b"only-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::only(true))),
+            b"first-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::OfType))),
+            b"last-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::LastOfType))),
+            b"only-of-type" => return Ok(GenericComponent::Nth(NthSelectorData::keyword(NthType::OnlyOfType))),
             _ => {},
         } }
     }
@@ -3628,7 +3596,9 @@ pub(crate) fn parse_simple_pseudo_class<'bump, Impl: BunSelectorImpl<'bump>>(
     // https://w3c.github.io/csswg-drafts/css-view-transitions-1/#pseudo-root
     if state.contains(SelectorParsingState::AFTER_VIEW_TRANSITION) {
         if strings::eql_case_insensitive_ascii_check_length(name, b"only-child") {
-            return Ok(GenericComponent::Nth(NthSelectorData::only(false)));
+            return Ok(GenericComponent::Nth(NthSelectorData::keyword(
+                NthType::OnlyChild,
+            )));
         }
     }
 

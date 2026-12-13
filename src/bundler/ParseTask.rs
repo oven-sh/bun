@@ -9,6 +9,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::Error as AnyError;
 use bun_alloc::Arena as Bump; // bumpalo::Bump re-export
+use bun_aot::load::source_provider::SourceOrigin;
 use bun_ast::ImportRecord;
 use bun_ast::{Loc, Location, Log, Msg, Source};
 use bun_collections::VecExt;
@@ -156,7 +157,7 @@ pub(crate) struct Success<'a> {
     pub(crate) stylesheet: Option<Box<bun_css::BundlerStyleSheet<'a>>>,
     pub(crate) source: Source<'a>,
     pub(crate) log: Log,
-    pub(crate) use_directive: UseDirective,
+    pub(crate) boundary: Option<Boundary>,
     pub(crate) side_effects: bun_ast::SideEffects,
 
     /// Used by "file" loader files.
@@ -168,9 +169,13 @@ pub(crate) struct Success<'a> {
 
     /// The package name from package.json, used for barrel optimization.
     pub(crate) package_name: ast::StoreStr,
+}
 
-    /// Set for a "use client" file, which is parsed once more for another graph.
-    pub(crate) client_copy_options: Option<Box<TsconfigOptions>>,
+pub(crate) enum Boundary {
+    /// "use client": the file is parsed once more for another graph.
+    Client(Box<TsconfigOptions>),
+    /// "use server"
+    Server,
 }
 
 /// The options of one file that its tsconfig.json decides.
@@ -994,13 +999,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/plain"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, b"text/plain");
                 return Ok(ast);
             }
             Loader::Md => {
@@ -1035,13 +1034,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/html"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, b"text/html");
                 return Ok(ast);
             }
 
@@ -1386,13 +1379,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    None,
-                    Some(unique_key),
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_asset_url_for_css(bump, source, topts.compile_mode.is_standalone_html());
                 return Ok(ast);
             }
         }
@@ -1531,8 +1518,7 @@ pub mod parse_worker {
         bump: &'bump Bump,
         file_path: &mut Fs::Path,
         loader: &mut Loader,
-        from_plugin: &mut bool,
-    ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
+    ) -> core::result::Result<(CacheEntry<'bump>, SourceOrigin), AnyError> {
         let might_have_on_parse_plugins = 'brk: {
             if task.source_index.is_runtime() {
                 break 'brk false;
@@ -1552,7 +1538,8 @@ pub mod parse_worker {
         };
 
         if !might_have_on_parse_plugins {
-            return get_code_for_parse_task_without_plugins(task, log, bump, file_path, *loader);
+            return get_code_for_parse_task_without_plugins(task, log, bump, file_path, *loader)
+                .map(|entry| (entry, SourceOrigin::File));
         }
 
         let should_continue_running = core::cell::Cell::new(1i32);
@@ -1571,7 +1558,7 @@ pub mod parse_worker {
 
         let bundle = ctx.task.ctx.expect("ParseTask.ctx unset");
         let plugins = bundle.plugins_ref().expect("unreachable");
-        ctx.run(plugins, from_plugin)
+        ctx.run(plugins)
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -1912,8 +1899,7 @@ pub mod parse_worker {
         pub(crate) fn run(
             &mut self,
             plugin: &bundler::JSBundlerPlugin,
-            from_plugin: &mut bool,
-        ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
+        ) -> core::result::Result<(CacheEntry<'bump>, SourceOrigin), AnyError> {
             let mut args = OnBeforeParseArguments {
                 // `context` is filled in immediately before the FFI call below —
                 // deriving it here would create a raw from `&mut self` that gets
@@ -2020,7 +2006,6 @@ pub mod parse_worker {
                 if !wrapper.result.source_ptr.is_null() {
                     let ptr = wrapper.result.source_ptr;
                     self.task.external_free_function = user_context;
-                    *from_plugin = true;
                     *self.loader = wrapper.result.loader;
                     // An unchanged pointer keeps the length that was read, whatever `source_len` says now.
                     let len = if ptr == wrapper.original_source {
@@ -2028,12 +2013,13 @@ pub mod parse_worker {
                     } else {
                         wrapper.result.source_len
                     };
-                    return Ok(CacheEntry {
+                    let entry = CacheEntry {
                         // SAFETY: what `fetch_source_code` read, or the plugin's buffer, which
                         // `external_free_function` frees after the last read.
                         contents: unsafe { core::slice::from_raw_parts(ptr, len) },
                         file: self.original_file.take(),
-                    });
+                    };
+                    return Ok((entry, SourceOrigin::Plugin));
                 }
             }
 
@@ -2044,6 +2030,7 @@ pub mod parse_worker {
                 self.file_path,
                 *self.loader,
             )
+            .map(|entry| (entry, SourceOrigin::File))
         }
     }
 
@@ -2065,19 +2052,11 @@ pub mod parse_worker {
             .or_else(|| file_path.loader(&transpiler.options.loaders))
             .unwrap_or(Loader::File);
 
-        let mut contents_came_from_plugin: bool = false;
-        let result = get_code_for_parse_task(
-            task,
-            log,
-            bump,
-            &mut file_path,
-            &mut loader,
-            &mut contents_came_from_plugin,
-        );
+        let result = get_code_for_parse_task(task, log, bump, &mut file_path, &mut loader);
         if result.is_err() {
             transpiler.reset_store();
         }
-        result
+        result.map(|(entry, _)| entry)
     }
 
     // ───────────────────────────────────────────────────────────────────────────
@@ -2480,19 +2459,20 @@ pub mod parse_worker {
             stylesheet,
             source: source.clone(),
             log: core::mem::take(log),
-            use_directive,
-            unique_key_for_additional_file: unique_key_for_additional_file.key,
-            side_effects: task.side_effects,
-            loader,
-            package_name: task.package_name,
-            client_copy_options: (use_directive == UseDirective::Client).then(|| {
-                Box::new(TsconfigOptions {
+            boundary: match use_directive {
+                UseDirective::Client => Some(Boundary::Client(Box::new(TsconfigOptions {
                     jsx: task.jsx.clone(),
                     emit_decorator_metadata: task.emit_decorator_metadata,
                     experimental_decorators: task.experimental_decorators,
                     use_define_for_class_fields: task.use_define_for_class_fields,
-                })
-            }),
+                }))),
+                UseDirective::Server => Some(Boundary::Server),
+                UseDirective::None => None,
+            },
+            unique_key_for_additional_file: unique_key_for_additional_file.key,
+            side_effects: task.side_effects,
+            loader,
+            package_name: task.package_name,
 
             // Hash the files in here so that we do it in parallel.
             content_hash_for_additional_file: unique_key_for_additional_file.content_hash,

@@ -45,6 +45,27 @@ fn return_pooled_arena(arena: Arena) {
     drop(ARENA_POOL.replace(Some(arena)));
 }
 
+/// Where the `AstAlloc` state of an allocator's scope is.
+enum AstState {
+    /// No scope is active. `None` until one has been, and once the state is taken.
+    Owned(Option<Box<AstAllocState>>),
+    /// In the `AST_ALLOC` thread-local.
+    Installed,
+}
+
+impl AstState {
+    fn is_installed(&self) -> bool {
+        matches!(self, AstState::Installed)
+    }
+
+    fn take_owned(&mut self) -> Option<Box<AstAllocState>> {
+        match self {
+            AstState::Owned(state) => state.take(),
+            AstState::Installed => None,
+        }
+    }
+}
+
 pub struct ASTMemoryAllocator {
     arena: Arena,
     /// When non-null, allocations route to this caller-owned arena instead of
@@ -58,12 +79,7 @@ pub struct ASTMemoryAllocator {
     /// for the per-module callers, each of which takes a freshly-pooled (clean)
     /// arena and arms it exactly once.
     arena_dirty: bool,
-    /// The `AstAlloc` state for this allocator's scope. Owned here while no
-    /// scope is active; in the `AST_ALLOC` thread-local while pushed
-    /// (`ast_pushed` disambiguates).
-    ast_state: Option<Box<AstAllocState>>,
-    /// `true` while `ast_state` is installed in the `AST_ALLOC` thread-local.
-    ast_pushed: bool,
+    ast_state: AstState,
     previous: *mut ASTMemoryAllocator,
     previous_logger: *const Arena,
     /// The `AST_ALLOC` occupant displaced by `push()`, restored by `pop()`.
@@ -76,8 +92,7 @@ impl Default for ASTMemoryAllocator {
             arena: take_pooled_arena(),
             external_arena: ptr::null(),
             arena_dirty: false,
-            ast_state: None,
-            ast_pushed: false,
+            ast_state: AstState::Owned(None),
             previous: ptr::null_mut(),
             previous_logger: ptr::null(),
             previous_ast_state: None,
@@ -90,10 +105,10 @@ impl Drop for ASTMemoryAllocator {
         // Recycle the AstAlloc state (whose spill pointer targets the arena's
         // heap) before the arena can be reset/destroyed below.
         debug_assert!(
-            !self.ast_pushed,
+            !self.ast_state.is_installed(),
             "ASTMemoryAllocator dropped while its AstAllocState is still installed"
         );
-        if let Some(state) = self.ast_state.take() {
+        if let Some(state) = self.ast_state.take_owned() {
             ast_alloc::release_state(state);
         }
         if !self.external_arena.is_null() {
@@ -136,8 +151,7 @@ impl ASTMemoryAllocator {
             arena: Arena::borrowing_default(),
             external_arena: ptr::from_ref(arena),
             arena_dirty: false,
-            ast_state: None,
-            ast_pushed: false,
+            ast_state: AstState::Owned(None),
             previous: ptr::null_mut(),
             previous_logger: ptr::null(),
             previous_ast_state: None,
@@ -172,14 +186,16 @@ impl ASTMemoryAllocator {
     /// state, wherever the state currently lives (owned here, or installed by
     /// a `push()` that has not been `pop()`ed).
     fn reset_ast_state(&mut self) {
-        if let Some(state) = self.ast_state.as_deref_mut() {
-            state.reset();
-        } else if self.ast_pushed {
-            debug_assert!(
-                self.ast_state_is_active(),
-                "ASTMemoryAllocator::reset while another AstAllocState is installed"
-            );
-            ast_alloc::reset_active_state();
+        match &mut self.ast_state {
+            AstState::Owned(Some(state)) => state.reset(),
+            AstState::Owned(None) => {}
+            AstState::Installed => {
+                debug_assert!(
+                    self.ast_state_is_active(),
+                    "ASTMemoryAllocator::reset while another AstAllocState is installed"
+                );
+                ast_alloc::reset_active_state();
+            }
         }
     }
 
@@ -188,17 +204,14 @@ impl ASTMemoryAllocator {
     /// allocator's scope are read, then drops it.
     pub fn take_ast_state(&mut self) -> Option<Box<AstAllocState>> {
         debug_assert!(
-            !self.ast_pushed,
+            !self.ast_state.is_installed(),
             "take_ast_state while the AstAllocState is still installed"
         );
-        if self.ast_pushed {
-            return None;
-        }
-        self.ast_state.take()
+        self.ast_state.take_owned()
     }
 
     /// Debug-only: is the installed `AST_ALLOC` state the one this allocator
-    /// pushed? Only meaningful while `ast_pushed`.
+    /// pushed? Only meaningful while [`AstState::Installed`].
     fn ast_state_is_active(&self) -> bool {
         !ast_alloc::active_state_id().is_null()
     }
@@ -273,19 +286,16 @@ impl ASTMemoryAllocator {
         stmt::data::Store::set_memory_allocator(std::ptr::from_mut::<Self>(self));
         expr::data::Store::set_memory_allocator(std::ptr::from_mut::<Self>(self));
         let spill = self.arena().heap_ptr();
-        if !self.ast_pushed {
+        if let AstState::Owned(state) = &mut self.ast_state {
             // Capture the outer override only on the first (un-popped) push so
             // a re-arming `push()` doesn't clobber the saved outer value.
             self.previous_logger = crate::data_store_override();
             crate::set_data_store_override(arena);
-            let mut state = self
-                .ast_state
-                .take()
-                .unwrap_or_else(ast_alloc::acquire_state);
+            let mut state = state.take().unwrap_or_else(ast_alloc::acquire_state);
             // `AstVec` spill allocations share this allocator's arena.
             state.set_spill_heap(spill);
             self.previous_ast_state = ast_alloc::swap_state(Some(state));
-            self.ast_pushed = true;
+            self.ast_state = AstState::Installed;
         } else {
             // Re-arming push (no intervening `pop()`, e.g. `MiniStore`):
             // re-publish the override and re-point the spill at the (possibly
@@ -301,15 +311,15 @@ impl ASTMemoryAllocator {
         stmt::data::Store::set_memory_allocator(prev);
         expr::data::Store::set_memory_allocator(prev);
         crate::set_data_store_override(self.previous_logger);
-        if self.ast_pushed {
+        if self.ast_state.is_installed() {
             // Take the state back; its contents stay alive until the owner
             // resets or drops this allocator.
-            self.ast_state = ast_alloc::swap_state(self.previous_ast_state.take());
-            self.ast_pushed = false;
+            let installed = ast_alloc::swap_state(self.previous_ast_state.take());
             debug_assert!(
-                self.ast_state.is_some(),
+                installed.is_some(),
                 "ASTMemoryAllocator::pop: the pushed AstAllocState was uninstalled by someone else"
             );
+            self.ast_state = AstState::Owned(installed);
         }
         self.previous = ptr::null_mut();
         self.previous_logger = ptr::null();
@@ -360,15 +370,18 @@ impl<'a> Scope<'a> {
         let (current, arena): (*mut ASTMemoryAllocator, *const Arena) = match &mut self.current {
             Some(r) => {
                 debug_assert!(
-                    !r.ast_pushed,
+                    !r.ast_state.is_installed(),
                     "ASTMemoryAllocator::enter while its AstAllocState is already installed (push without pop)"
                 );
                 let arena: *const Arena = r.arena_raw();
                 // Install this allocator's `AstAlloc` state; spill shares its arena.
-                let mut state = r.ast_state.take().unwrap_or_else(ast_alloc::acquire_state);
+                let mut state = r
+                    .ast_state
+                    .take_owned()
+                    .unwrap_or_else(ast_alloc::acquire_state);
                 state.set_spill_heap(r.arena().heap_ptr());
                 self.previous_ast_state = ast_alloc::swap_state(Some(state));
-                r.ast_pushed = true;
+                r.ast_state = AstState::Installed;
                 (std::ptr::from_mut::<ASTMemoryAllocator>(*r), arena)
             }
             None => {
@@ -406,8 +419,7 @@ impl<'a> Scope<'a> {
                     installed.is_some(),
                     "ASTMemoryAllocator::Scope::exit: the installed AstAllocState was taken by someone else"
                 );
-                r.ast_state = installed;
-                r.ast_pushed = false;
+                r.ast_state = AstState::Owned(installed);
             }
             None => {
                 // `Scope::default()` installed nothing, so nothing should come back out.

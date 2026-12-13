@@ -298,7 +298,7 @@ impl TSConfigJSON {
         }
 
         if self.jsx_flags.contains(JsxField::Development) {
-            out.development = self.jsx.development;
+            out.mode = self.jsx.mode;
         }
 
         out
@@ -540,8 +540,8 @@ impl TSConfigJSON {
                             result.jsx.runtime = runtime.runtime;
                             result.jsx_flags.insert(JsxField::Runtime);
 
-                            if let Some(dev) = runtime.development {
-                                result.jsx.development = dev;
+                            if let Some(mode) = runtime.mode {
+                                result.jsx.mode = mode;
                                 result.jsx_flags.insert(JsxField::Development);
                             }
                         }

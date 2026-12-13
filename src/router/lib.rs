@@ -153,11 +153,8 @@ impl RouteIndexList {
 
 pub struct Routes {
     pub(crate) list: RouteIndexList,
-    /// Index into `list`'s columns where dynamic routes begin (sorted after
-    /// static). Stored as an offset+len instead of materialized slices to avoid
-    /// a self-referential struct; we re-slice on each `match_dynamic` call.
-    pub(crate) dynamic_start: Option<usize>,
-    pub(crate) dynamic_len: usize,
+    /// The dynamic routes in `list`'s columns (sorted after static).
+    pub(crate) dynamic: core::ops::Range<usize>,
 
     /// completely static children of indefinite depth
     /// `"blog/posts"`
@@ -174,8 +171,7 @@ impl Default for Routes {
     fn default() -> Self {
         Self {
             list: RouteIndexList::default(),
-            dynamic_start: None,
-            dynamic_len: 0,
+            dynamic: 0..0,
             static_: StringHashMap::new(),
             index: None,
         }
@@ -251,9 +247,7 @@ impl Routes {
 
     fn match_dynamic(&self, path: &[u8], params: &mut route_param::List) -> Option<&Route> {
         // its cleaned, so now we search the big list of strings
-        let start = self.dynamic_start?;
-        let end = start + self.dynamic_len;
-        for route in &self.list.items_route()[start..end] {
+        for route in &self.list.items_route()[self.dynamic.clone()] {
             if Pattern::match_::<true>(path, &route.name[1..], &route.match_name, params) {
                 return Some(route);
             }
@@ -431,22 +425,21 @@ impl<'a> RouteLoader<'a> {
             route_list.push(route);
         }
 
-        let mut dynamic_len: usize = 0;
+        let mut dynamic = 0..0;
         if let Some(dynamic_i) = dynamic_start {
-            dynamic_len = route_list.len() - dynamic_i;
+            dynamic = dynamic_i..route_list.len();
             if let Some(index_i) = index_id {
                 if index_i > dynamic_i {
                     // Due to the sorting order, the index route can be the last route.
                     // We don't want to attempt to match the index route or different stuff will break.
-                    dynamic_len -= 1;
+                    dynamic.end -= 1;
                 }
             }
         }
 
         Routes {
             list: route_list,
-            dynamic_start,
-            dynamic_len,
+            dynamic,
             static_: this.static_list,
             index: this.index,
         }

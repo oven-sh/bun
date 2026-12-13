@@ -4,8 +4,8 @@ use crate::lexer as js_lexer;
 use crate::p::{P, ReactRefreshExportKind};
 use crate::parser::Runtime::ReplaceableExport;
 use crate::parser::{
-    Form, PrependTempRefsOpts, ReactRefresh, Ref, RelocateVarsMode, SideEffects, StmtsKind,
-    StrictModeFeature, statement_cares_about_scope,
+    Form, PrependTempRefsOpts, ReactRefresh, Ref, RelocateVars, RelocateVarsMode, SideEffects,
+    StmtsKind, StrictModeFeature, statement_cares_about_scope,
 };
 use bun_alloc::{ArenaVec as BumpVec, ArenaVecExt as _};
 use bun_ast::ast_result::CommonJSExportValue;
@@ -1290,8 +1290,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if kind == S::Kind::KVar && !data.is_export {
             let relocated =
                 p.maybe_relocate_vars_to_top_level(data.decls.slice(), RelocateVarsMode::Normal);
-            if relocated.ok {
-                if let Some(new_stmt) = relocated.stmt {
+            if let RelocateVars::Relocated(new_stmt) = relocated {
+                if let Some(new_stmt) = new_stmt {
                     stmts.push(new_stmt);
                 }
 
@@ -1472,10 +1472,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if p.options.bundle {
             match bare_statement_namespace(data.value.data) {
                 BareStatementNamespace::Import(ns) => p.note_tracked_namespace_use(ns),
-                BareStatementNamespace::Require(req, awaited) => {
-                    if let Some(ns) = p.require_namespace_ref(req)
-                        && awaited
-                    {
+                BareStatementNamespace::Require(req) => {
+                    p.require_namespace_ref(req);
+                }
+                BareStatementNamespace::AwaitedRequire(req) => {
+                    if let Some(ns) = p.require_namespace_ref(req) {
                         p.import_items_for_namespace
                             .get_mut(&ns)
                             .unwrap()
@@ -2026,7 +2027,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local.decls.slice(),
                         RelocateVarsMode::Normal,
                     );
-                    if let Some(relocated) = relocate.stmt {
+                    if let RelocateVars::Relocated(Some(relocated)) = relocate {
                         data.init = Some(relocated);
                     }
                 }
@@ -2075,7 +2076,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local.decls.slice(),
                         RelocateVarsMode::ForInOrForOf,
                     );
-                    if let Some(relocated_stmt) = relocate.stmt {
+                    if let RelocateVars::Relocated(Some(relocated_stmt)) = relocate {
                         data.init = relocated_stmt;
                     }
                 }
@@ -2106,7 +2107,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         local.decls.slice(),
                         RelocateVarsMode::ForInOrForOf,
                     );
-                    if let Some(relocated_stmt) = relocate.stmt {
+                    if let RelocateVars::Relocated(Some(relocated_stmt)) = relocate {
                         data.init = relocated_stmt;
                     }
                 }
@@ -2565,8 +2566,10 @@ enum BareStatementNamespace {
     None,
     /// `import(x);`, `await import(x);`, `[await] import(x).catch/finally(..);`
     Import(js_ast::Ref),
-    /// `require(x);` / `await require(x);` (the bool: awaited)
-    Require(E::RequireString, bool),
+    /// `require(x);`
+    Require(E::RequireString),
+    /// `await require(x);`
+    AwaitedRequire(E::RequireString),
 }
 
 /// Classify an expression statement whose value is a discarded
@@ -2588,7 +2591,10 @@ fn bare_statement_namespace(value: js_ast::ExprData) -> BareStatementNamespace {
         js_ast::ExprData::EImport(im) if im.namespace_ref.is_valid() => {
             BareStatementNamespace::Import(im.namespace_ref)
         }
-        js_ast::ExprData::ERequireString(req) => BareStatementNamespace::Require(req, awaited),
+        js_ast::ExprData::ERequireString(req) if awaited => {
+            BareStatementNamespace::AwaitedRequire(req)
+        }
+        js_ast::ExprData::ERequireString(req) => BareStatementNamespace::Require(req),
         _ => BareStatementNamespace::None,
     }
 }

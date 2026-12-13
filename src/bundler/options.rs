@@ -1217,7 +1217,7 @@ pub struct BundleOptions<'a> {
 
     pub(crate) preserve_symlinks: bool,
     pub(crate) preserve_extensions: bool,
-    pub production: bool,
+    pub build_mode: BuildMode,
 
     // only used by bundle_v2
     pub output_format: Format,
@@ -1391,7 +1391,7 @@ pub struct BundleOptions<'a> {
 // (resolver carried a second FORWARD_DECL copy). Canonical type now lives in
 // bun_options_types; re-exported here so `options::ForceNodeEnv` call sites in
 // bundle_v2.rs / transpiler.rs are unchanged.
-pub use bun_options_types::ForceNodeEnv;
+pub use bun_options_types::{BuildMode, ForceNodeEnv};
 
 /// Manual deep clone for `MacroRemap` (= `StringArrayHashMap<StringArrayHashMap<Box<[u8]>>>`).
 /// The inner map's `clone()` is an inherent fallible method (not `impl Clone`),
@@ -1410,18 +1410,18 @@ impl<'a> BundleOptions<'a> {
         self.rewrite_jest_for_tests
     }
 
-    pub(crate) fn set_production(&mut self, value: bool) {
+    pub(crate) fn set_build_mode(&mut self, mode: BuildMode) {
         if self.force_node_env == ForceNodeEnv::Unspecified {
-            self.production = value;
-            self.jsx.development = !value;
+            self.build_mode = mode;
+            self.jsx.mode = mode;
         }
     }
 
-    pub(crate) fn forced_jsx_development(&self) -> bool {
+    pub(crate) fn forced_jsx_mode(&self) -> BuildMode {
         match self.force_node_env {
-            ForceNodeEnv::Development => true,
-            ForceNodeEnv::Production => false,
-            ForceNodeEnv::Unspecified => self.jsx.development,
+            ForceNodeEnv::Development => BuildMode::Development,
+            ForceNodeEnv::Production => BuildMode::Production,
+            ForceNodeEnv::Unspecified => self.jsx.mode,
         }
     }
 
@@ -1477,7 +1477,7 @@ impl<'a> BundleOptions<'a> {
             root_dir: self.root_dir.clone(),
             preserve_symlinks: self.preserve_symlinks,
             preserve_extensions: self.preserve_extensions,
-            production: self.production,
+            build_mode: self.build_mode,
             output_format: self.output_format,
             tsconfig_override: self.tsconfig_override.clone(),
             target: self.target,
@@ -1620,11 +1620,10 @@ impl<'a> BundleOptions<'a> {
                 break 'node_env Some(Cow::Borrowed(b"\"test\"".as_slice()));
             }
 
-            if self.production {
-                break 'node_env Some(Cow::Borrowed(b"\"production\"".as_slice()));
-            }
-
-            Some(Cow::Borrowed(b"\"development\"".as_slice()))
+            Some(Cow::Borrowed(match self.build_mode {
+                BuildMode::Production => b"\"production\"".as_slice(),
+                BuildMode::Development => b"\"development\"".as_slice(),
+            }))
         };
         self.define = defines_from_transform_options(
             log,
@@ -1717,7 +1716,7 @@ impl<'a> BundleOptions<'a> {
             root_dir: Box::default(),
             preserve_symlinks: false,
             preserve_extensions: false,
-            production: false,
+            build_mode: BuildMode::Development,
             output_format: Format::Esm,
             tsconfig_override: None,
             main_fields: owned_string_list(Target::default_main_fields_map()[Target::Browser]),
@@ -1907,7 +1906,7 @@ impl<'a> BundleOptions<'a> {
 
         opts.packages = PackagesOption::from_api(transform.packages);
 
-        opts.tree_shaking = opts.target.is_bun() || opts.production;
+        opts.tree_shaking = opts.target.is_bun() || opts.build_mode == BuildMode::Production;
         opts.inlining = opts.tree_shaking;
         if opts.inlining {
             opts.minify_syntax = true;

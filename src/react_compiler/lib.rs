@@ -37,6 +37,6 @@ pub use observer::{
 };
 pub use options::ReactCompilerOptions;
 pub use program::{
-    CompileResult, Host, JsxImportKind, PendingCompile, ReactCompilerState,
+    CompileResult, Host, JsxImportKind, PendingCompile, ReactCompilerState, RuntimeSentinel,
     collect_import_bindings, finish, has_module_scope_opt_out, maybe_compile_pending,
 };

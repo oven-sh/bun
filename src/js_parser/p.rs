@@ -206,6 +206,16 @@ pub struct StartsForParseOnly {
     pub(crate) class_elements: bun_collections::HashMap<i32, i32>,
 }
 
+/// Becomes `Ast::scope_uses`.
+#[derive(Default)]
+pub(crate) struct ScopeUseTracker {
+    pub(crate) points: Vec<js_ast::ast_result::ScopeUse>,
+    /// `last` is filled in from `class_body_ends` at the end.
+    pub(crate) spans: Vec<js_ast::ast_result::ScopeUseSpan>,
+    /// Indexed by `visit_span[0]`: `visit_span[1]` of a class body, else `u32::MAX` as in `ScopeUseSpan::whole_file`.
+    pub(crate) class_body_ends: Vec<u32>,
+}
+
 #[derive(Clone, Copy)]
 pub struct ReactRefreshImportClause<'a> {
     pub(crate) name: &'a [u8],
@@ -522,20 +532,14 @@ pub struct P<'a, 'log, const TYPESCRIPT: bool> {
     /// with them, also in JavaScript, where an unused import otherwise stays for its side effects.
     /// Few: the data functions of a page and what they use.
     pub(crate) used_by_deleted_exports: Vec<u32>,
-    /// Fill `scope_uses` (bundling with the number renamer).
-    pub(crate) track_scope_uses: bool,
+    /// `Some` when bundling with the number renamer.
+    pub(crate) scope_uses: Option<ScopeUseTracker>,
     /// Next `Scope::visit_span` pre-order index. The module scope is 0.
     pub(crate) visit_scope_count: u32,
     /// Class body scopes (`visit_span[0]`) whose field initializer is being visited. Lowering
     /// may move the initializer into the constructor, so its uses count as
     /// uses anywhere in the class body.
     pub(crate) field_init_class_bodies: Vec<u32>,
-    /// Becomes `Ast::scope_uses`.
-    pub(crate) scope_uses: Vec<js_ast::ast_result::ScopeUse>,
-    /// Becomes `Ast::scope_uses.spans` once `last` is filled in from `class_body_ends`.
-    pub(crate) span_uses: Vec<js_ast::ast_result::ScopeUseSpan>,
-    /// Indexed by `visit_span[0]`: `visit_span[1]` of a class body, else `u32::MAX` as in `ScopeUseSpan::whole_file`.
-    pub(crate) class_body_ends: Vec<u32>,
     /// Indexed by `visit_span[0]`: `Scope::contains_direct_eval`. Filled only when bundling.
     pub(crate) scope_contains_direct_eval: Vec<bool>,
 
@@ -1738,15 +1742,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     fn take_scope_uses(&mut self) -> js_ast::ast_result::ScopeUseList {
         use js_ast::ast_result::{ScopeUseList, ScopeUseSpan};
-        if !self.track_scope_uses {
+        let Some(ScopeUseTracker {
+            points,
+            mut spans,
+            class_body_ends,
+        }) = self.scope_uses.take()
+        else {
             return ScopeUseList::default();
-        }
+        };
         // The module scope is never popped.
         self.module_scope_mut().visit_span[1] = self.visit_scope_count.saturating_sub(1);
         let file = ScopeUseSpan::whole_file;
-        let mut spans = core::mem::take(&mut self.span_uses);
         for span in &mut spans {
-            if let Some(&last) = self.class_body_ends.get(span.first as usize) {
+            if let Some(&last) = class_body_ends.get(span.first as usize) {
                 span.last = last;
             }
         }
@@ -1770,13 +1778,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         spans.sort_numbers();
         spans.dedup();
 
-        let list = ScopeUseList {
+        ScopeUseList {
             tracked: true,
-            points: bun_alloc::AstAlloc::vec_from_slice(&self.scope_uses),
+            points: bun_alloc::AstAlloc::vec_from_slice(&points),
             spans: bun_alloc::AstAlloc::vec_from_slice(&spans),
-        };
-        self.scope_uses = Vec::new();
-        list
+        }
     }
 
     fn compute_character_frequency(&mut self) -> Option<js_ast::CharFreq> {
@@ -1924,9 +1930,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
     pub(crate) fn record_scope_use(&mut self, ref_: Ref) {
         use js_ast::ast_result::ScopeUseSpan;
-        if !self.track_scope_uses {
+        let Some(uses) = &mut self.scope_uses else {
             return;
-        }
+        };
         let symbol = ref_.inner_index();
         let scope = &*self.current_scope;
         let class_body = |first| ScopeUseSpan {
@@ -1937,26 +1943,26 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if scope.visit_span[0] == u32::MAX {
             // The parse pass (TypeScript decorator metadata resolves type
             // names then): no scope numbering yet.
-            self.span_uses.push(ScopeUseSpan::whole_file(symbol));
+            uses.spans.push(ScopeUseSpan::whole_file(symbol));
         } else if scope.kind == js_ast::scope::Kind::ClassBody {
             // A field initializer is visited in the class body scope but may
             // be printed inside the constructor.
             let span = class_body(scope.visit_span[0]);
-            if self.span_uses.last() != Some(&span) {
-                self.span_uses.push(span);
+            if uses.spans.last() != Some(&span) {
+                uses.spans.push(span);
             }
         } else {
             let point = js_ast::ast_result::ScopeUse {
                 scope: scope.visit_span[0],
                 symbol,
             };
-            if self.scope_uses.last().copied() != Some(point) {
-                self.scope_uses.push(point);
+            if uses.points.last().copied() != Some(point) {
+                uses.points.push(point);
             }
         }
         for &first in &self.field_init_class_bodies {
-            if self.span_uses.last() != Some(&class_body(first)) {
-                self.span_uses.push(class_body(first));
+            if uses.spans.last() != Some(&class_body(first)) {
+                uses.spans.push(class_body(first));
             }
         }
     }
@@ -3253,8 +3259,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             let text = runtime.text.slice();
             if let Some(jsx_runtime) = options::JSX::RUNTIME_MAP.get(text) {
                 self.options.jsx.runtime = jsx_runtime.runtime;
-                if let Some(dev) = jsx_runtime.development {
-                    self.options.jsx.development = dev;
+                if let Some(mode) = jsx_runtime.mode {
+                    self.options.jsx.mode = mode;
                 }
             } else {
                 // make this a warning instead of an error because we don't support "preserve" right now
@@ -3291,7 +3297,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if self.is_jsx_enabled() {
             generated_symbols_count += 7;
-            if self.options.jsx.development {
+            if self.options.jsx.mode == options::BuildMode::Development {
                 generated_symbols_count += 1;
             }
         }
@@ -6242,11 +6248,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn jsx_import_automatic(&mut self, loc: bun_ast::Loc, is_static: bool) -> Expr {
         self.jsx_import(
             if is_static
-                && !self.options.jsx.development
+                && self.options.jsx.mode == options::BuildMode::Production
                 && bun_core::feature_flags::SUPPORT_JSXS_IN_JSX_TRANSFORM
             {
                 JSXImport::Jsxs
-            } else if self.options.jsx.development {
+            } else if self.options.jsx.mode == options::BuildMode::Development {
                 JSXImport::JsxDEV
             } else {
                 JSXImport::Jsx
@@ -8585,7 +8591,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let _ = ImportScanner::scan(
                     self,
                     part.stmts.slice_mut(),
-                    wrap_mode != WrapMode::None,
+                    wrap_mode,
                     Some(&mut hmr_transform_ctx),
                 )?;
             }
@@ -8595,7 +8601,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let _ = ImportScanner::scan(
                     self,
                     last_stmts.slice_mut(),
-                    wrap_mode != WrapMode::None,
+                    wrap_mode,
                     Some(&mut hmr_transform_ctx),
                 )?;
             }
@@ -8617,12 +8623,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 self.import_records_for_current_part.clear();
                 self.declared_symbols.clear_retaining_capacity();
 
-                let result = ImportScanner::scan(
-                    self,
-                    part.stmts.slice_mut(),
-                    wrap_mode != WrapMode::None,
-                    None,
-                )?;
+                let result = ImportScanner::scan(self, part.stmts.slice_mut(), wrap_mode, None)?;
 
                 part.stmts = bun_ast::StoreSlice::new_mut(result.stmts);
                 if part.stmts.is_empty() {
@@ -9197,7 +9198,8 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
         };
 
         lexer.track_comments = opts.features.minify_identifiers;
-        let track_scope_uses = opts.bundle && !opts.features.minify_identifiers;
+        let scope_uses =
+            (opts.bundle && !opts.features.minify_identifiers).then(ScopeUseTracker::default);
         lexer.track_react_suppressions = opts.features.react_compiler.is_enabled();
 
         if !TYPESCRIPT {
@@ -9378,12 +9380,9 @@ impl<'a, 'log, const TYPESCRIPT: bool> P<'a, 'log, TYPESCRIPT> {
             is_control_flow_dead: false,
             in_deleted_export: false,
             used_by_deleted_exports: Default::default(),
-            track_scope_uses,
+            scope_uses,
             visit_scope_count: 0,
             field_init_class_bodies: Vec::new(),
-            scope_uses: Vec::new(),
-            span_uses: Vec::new(),
-            class_body_ends: Vec::new(),
             scope_contains_direct_eval: Vec::new(),
             is_inside_single_stmt_body: false,
             is_revisit_for_substitution: false,

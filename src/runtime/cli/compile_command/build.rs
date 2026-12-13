@@ -22,7 +22,7 @@ use bun_resolver::compiled_program::{
 };
 use bun_sema::util::FxHashSet;
 use bun_standalone_graph::StandaloneModuleGraph::{
-    CompileResult, ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
+    ExecutableRequest, Flags, GraphRequest, target_base_public_path, to_graph_bytes,
     write_executable,
 };
 use bun_standalone_graph::executable_request::ExecutableDetails;
@@ -376,40 +376,32 @@ fn write_product(
         executable_path: settings.executable_path,
         trim: product.plan,
     };
-    let written = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-    if let CompileResult::Err(error) = written.result {
-        return Err(CompileFailure::Executable(error));
-    }
+    let mut details = write_executable(&mut executable_request)
+        .map_err(CompileFailure::Graph)?
+        .map_err(CompileFailure::Executable)?;
     if let Some((untrimmed_outfile, plan)) = product.untrimmed {
         executable_request.outfile = untrimmed_outfile;
         executable_request.trim = plan;
-        let untrimmed = write_executable(&mut executable_request).map_err(CompileFailure::Graph)?;
-        if let CompileResult::Err(error) = untrimmed.result {
-            return Err(CompileFailure::Executable(error));
-        }
+        write_executable(&mut executable_request)
+            .map_err(CompileFailure::Graph)?
+            .map_err(CompileFailure::Executable)?;
     }
     if options.obfuscates {
         let (directory, path) = executable_location(settings.root_dir, outfile);
-        let build_id = written.details.as_ref().and_then(|it| it.build_id.as_ref());
-        reports::write_obfuscation_map(build, directory, path, build_id)?;
+        reports::write_obfuscation_map(build, directory, path, details.build_id.as_ref())?;
     }
-    let mut details = written.details;
     // Nobody asked for what every executable leaves out, so the build says nothing about it.
-    if !options.trim.is_enabled()
-        && let Some(details) = &mut details
-    {
+    if !options.trim.is_enabled() {
         details.trim_summary = None;
     }
-    if let Some(details) = &details
-        && let Some(summary) = &details.trim_summary
-    {
+    if let Some(summary) = &details.trim_summary {
         let write_lines = match options.trim.logs {
             true => bun_trim::write_log_lines,
             false => bun_trim::write_warning_lines,
         };
         write_lines(summary, &mut outcome.trim_log_lines);
     }
-    outcome.executable = details;
+    outcome.executable = Some(details);
     // The main entry point's file stands for the executable among the artifacts.
     build.output_files.truncate(1);
     outcome.output_files = core::mem::take(&mut build.output_files);

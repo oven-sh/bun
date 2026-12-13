@@ -708,12 +708,14 @@ pub trait AtRuleParser<'bump> {
 
 pub type BundlerAtRule = DefaultAtRule;
 
-/// The at-rule hooks for both `StyleSheet::parse` (`track_layers_and_imports`
-/// off: every hook is a no-op) and `parse_bundler`, so the rule parsers are
-/// instantiated once.
+/// The at-rule hooks for both `StyleSheet::parse` (`tracking` is `None`: every
+/// hook is a no-op) and `parse_bundler`, so the rule parsers are instantiated once.
 pub struct BundlerAtRuleParser<'bump> {
+    pub(crate) tracking: Option<LayerAndImportTracking<'bump>>,
+}
+
+pub(crate) struct LayerAndImportTracking<'bump> {
     pub(crate) arena: &'bump Bump,
-    pub(crate) track_layers_and_imports: bool,
     pub(crate) layer_names: Vec<LayerName<'bump>>,
     /// `layer_names` as it was at the first `@import`. `None` until then.
     pub(crate) layers_pre_import: Option<Vec<LayerName<'bump>>>,
@@ -764,9 +766,9 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
         start_position: usize,
         end_position: usize,
     ) -> Maybe<(), ()> {
-        if !this.track_layers_and_imports {
+        let Some(this) = &mut this.tracking else {
             return Ok(());
-        }
+        };
         if this.layers_pre_import.is_none() {
             this.layers_pre_import = Some(core::mem::take(&mut this.layer_names));
         }
@@ -782,7 +784,10 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
     }
 
     fn on_layer_rule(this: &mut Self, layers: &SmallList<LayerName<'bump>, 1>) {
-        if !this.track_layers_and_imports || this.anon_layer_count > 0 {
+        let Some(this) = &mut this.tracking else {
+            return;
+        };
+        if this.anon_layer_count > 0 {
             return;
         }
         this.layer_names
@@ -805,32 +810,41 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
     }
 
     fn enclosing_layer_length(this: &mut Self) -> u32 {
-        this.enclosing_layer.v.len()
+        this.tracking
+            .as_ref()
+            .map_or(0, |this| this.enclosing_layer.v.len())
     }
 
     fn push_to_enclosing_layer(this: &mut Self, name: LayerName<'bump>) {
-        if !this.track_layers_and_imports {
-            return;
+        if let Some(this) = &mut this.tracking {
+            this.enclosing_layer.v.append_slice(name.v.slice());
         }
-        this.enclosing_layer.v.append_slice(name.v.slice());
     }
 
     fn take_layer_names(this: &mut Self) -> Vec<LayerName<'bump>> {
-        core::mem::take(&mut this.layer_names)
+        this.tracking
+            .as_mut()
+            .map(|this| core::mem::take(&mut this.layer_names))
+            .unwrap_or_default()
     }
 
     fn take_layers_pre_import(this: &mut Self) -> Vec<LayerName<'bump>> {
-        this.layers_pre_import.take().unwrap_or_default()
+        this.tracking
+            .as_mut()
+            .and_then(|this| this.layers_pre_import.take())
+            .unwrap_or_default()
     }
 
     fn reset_enclosing_layer(this: &mut Self, len: u32) {
-        this.enclosing_layer.v.truncate(len);
+        if let Some(this) = &mut this.tracking {
+            this.enclosing_layer.v.truncate(len);
+        }
     }
 
     fn bump_anon_layer_count(this: &mut Self, amount: i32) {
-        if !this.track_layers_and_imports {
+        let Some(this) = &mut this.tracking else {
             return;
-        }
+        };
         if amount > 0 {
             this.anon_layer_count += u32::try_from(amount).expect("int cast");
         } else {
@@ -968,7 +982,6 @@ impl<'a, 'bump, AtRuleParserT: CustomAtRuleParser<'bump>>
             rules: &mut *self.rules,
             is_in_style_rule: false,
             is_in_scope_rule: false,
-            allow_declarations: false,
             composes_state: ComposesState::DisallowEntirely,
             composes: &mut *self.composes,
             local_properties: &mut *self.local_properties,
@@ -1030,7 +1043,6 @@ pub struct NestedRuleParser<'a, 'bump, T: CustomAtRuleParser<'bump>> {
     pub(crate) is_in_style_rule: bool,
     /// In an `@scope` with no style rule in between.
     pub(crate) is_in_scope_rule: bool,
-    pub(crate) allow_declarations: bool,
 
     pub(crate) composes_state: ComposesState,
     pub(crate) composes: &'a mut ComposesMap<'bump>,
@@ -1421,10 +1433,6 @@ mod rule_parsers {
                 rules: &mut rules,
                 is_in_style_rule: self.is_in_style_rule || is_style_rule,
                 is_in_scope_rule: self.is_in_scope_rule && !is_style_rule,
-                allow_declarations: self.allow_declarations
-                    || self.is_in_style_rule
-                    || self.is_in_scope_rule
-                    || is_style_rule,
                 composes_state,
                 composes: &mut *self.composes,
                 local_properties: &mut *self.local_properties,
@@ -2069,7 +2077,7 @@ mod rule_parsers {
             true
         }
         fn parse_declarations(this: &Self) -> bool {
-            this.allow_declarations
+            this.is_in_style_rule || this.is_in_scope_rule
         }
     }
 
@@ -2503,14 +2511,7 @@ mod stylesheet_impl {
         > {
             // Returns the concrete `StyleSheet<DefaultAtRule>`. Callers that
             // need a custom at-rule call `parse_with` directly.
-            let mut at_rule_parser = BundlerAtRuleParser {
-                arena,
-                track_layers_and_imports: false,
-                layer_names: Vec::new(),
-                layers_pre_import: None,
-                anon_layer_count: 0,
-                enclosing_layer: LayerName::default(),
-            };
+            let mut at_rule_parser = BundlerAtRuleParser { tracking: None };
             StyleSheet::<DefaultAtRule>::parse_with(
                 arena,
                 code,
@@ -2696,12 +2697,13 @@ mod stylesheet_impl {
             source_index: SrcIndex,
         ) -> Maybe<(Self, StylesheetExtra<'bump>), Err<ParserError<'bump>>> {
             let mut at_rule_parser = BundlerAtRuleParser {
-                arena,
-                track_layers_and_imports: true,
-                layer_names: Vec::new(),
-                layers_pre_import: None,
-                anon_layer_count: 0,
-                enclosing_layer: LayerName::default(),
+                tracking: Some(LayerAndImportTracking {
+                    arena,
+                    layer_names: Vec::new(),
+                    layers_pre_import: None,
+                    anon_layer_count: 0,
+                    enclosing_layer: LayerName::default(),
+                }),
             };
             Self::parse_with(
                 arena,
@@ -4095,7 +4097,7 @@ impl<'bump> Tokenizer<'bump> {
         let token: Token = match b {
             b' ' | b'\t' => self.consume_whitespace::<false>(),
             b'\n' | FORM_FEED_BYTE | b'\r' => self.consume_whitespace::<true>(),
-            b'"' => self.consume_string::<false>(),
+            b'"' => self.consume_quoted_string::<false>(),
             b'#' => {
                 self.advance(1);
                 if self.is_ident_start() {
@@ -4116,7 +4118,7 @@ impl<'bump> Tokenizer<'bump> {
                     Token::Delim(u32::from(b'$'))
                 }
             }
-            b'\'' => self.consume_string::<true>(),
+            b'\'' => self.consume_quoted_string::<true>(),
             b'(' => {
                 self.advance(1);
                 Token::OpenParen
@@ -4443,15 +4445,6 @@ impl<'bump> Tokenizer<'bump> {
         Token::Whitespace(self.slice_from(start_position))
     }
 
-    pub(crate) fn consume_string<const SINGLE_QUOTE: bool>(&mut self) -> Token<'bump> {
-        let (str, bad) = self.consume_quoted_string::<SINGLE_QUOTE>();
-        if bad {
-            Token::BadString(str)
-        } else {
-            Token::QuotedString(str)
-        }
-    }
-
     pub(crate) fn consume_ident_like(&mut self) -> Token<'bump> {
         let value = self.consume_name();
         if !self.is_eof() && self.next_byte_unchecked() == b'(' {
@@ -4529,16 +4522,14 @@ impl<'bump> Tokenizer<'bump> {
         value_bytes.to_slice()
     }
 
-    pub(crate) fn consume_quoted_string<const SINGLE_QUOTE: bool>(
-        &mut self,
-    ) -> (&'bump [u8], bool) {
+    pub(crate) fn consume_quoted_string<const SINGLE_QUOTE: bool>(&mut self) -> Token<'bump> {
         self.advance(1); // Skip the initial quote
         let start_pos = self.position;
         let mut string_bytes: CopyOnWriteStr;
 
         loop {
             if self.is_eof() {
-                return (self.slice_from(start_pos), false);
+                return Token::QuotedString(self.slice_from(start_pos));
             }
             // todo_stuff.match_byte
             match self.next_byte_unchecked() {
@@ -4546,7 +4537,7 @@ impl<'bump> Tokenizer<'bump> {
                     if !SINGLE_QUOTE {
                         let value = self.slice_from(start_pos);
                         self.advance(1);
-                        return (value, false);
+                        return Token::QuotedString(value);
                     }
                     self.advance(1);
                 }
@@ -4554,7 +4545,7 @@ impl<'bump> Tokenizer<'bump> {
                     if SINGLE_QUOTE {
                         let value = self.slice_from(start_pos);
                         self.advance(1);
-                        return (value, false);
+                        return Token::QuotedString(value);
                     }
                     self.advance(1);
                 }
@@ -4564,7 +4555,7 @@ impl<'bump> Tokenizer<'bump> {
                     break;
                 }
                 b'\n' | b'\r' | FORM_FEED_BYTE => {
-                    return (self.slice_from(start_pos), true);
+                    return Token::BadString(self.slice_from(start_pos));
                 }
                 0x80..=0xBF => self.consume_continuation_byte(),
                 0xF0..=0xFF => self.consume_4byte_intro(),
@@ -4578,7 +4569,7 @@ impl<'bump> Tokenizer<'bump> {
             let b = self.next_byte_unchecked();
             // todo_stuff.match_byte
             match b {
-                b'\n' | b'\r' | FORM_FEED_BYTE => return (string_bytes.to_slice(), true),
+                b'\n' | b'\r' | FORM_FEED_BYTE => return Token::BadString(string_bytes.to_slice()),
                 b'"' => {
                     self.advance(1);
                     if !SINGLE_QUOTE {
@@ -4618,7 +4609,7 @@ impl<'bump> Tokenizer<'bump> {
             string_bytes.append(self.arena, &[b]);
         }
 
-        (string_bytes.to_slice(), false)
+        Token::QuotedString(string_bytes.to_slice())
     }
 
     pub(crate) fn consume_unquoted_url(&mut self) -> Option<Token<'bump>> {

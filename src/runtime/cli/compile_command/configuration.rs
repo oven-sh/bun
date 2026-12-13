@@ -534,7 +534,7 @@ fn finish(
 
     this_transpiler.options.compile_target_builtins = options::CompileTargetBuiltins::Host;
 
-    if !this_transpiler.options.production {
+    if this_transpiler.options.build_mode == options::BuildMode::Development {
         this_transpiler
             .options
             .conditions
@@ -553,8 +553,8 @@ fn finish(
     }
 
     if ctx.bundler_options.production {
-        this_transpiler.options.jsx.development = false;
-        this_transpiler.resolver.opts.jsx.development = false;
+        this_transpiler.options.jsx.mode = options::BuildMode::Production;
+        this_transpiler.resolver.opts.jsx.mode = options::BuildMode::Production;
     }
 
     match &ctx.debug.macros {

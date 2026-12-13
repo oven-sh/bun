@@ -434,12 +434,12 @@ impl<V: CalcValue> Calc<V> {
                     parse_ident,
                 )
             }),
-            CalcUnit::Sin => Self::parse_trig(input, TrigFnKind::Sin, false, parse_ident),
-            CalcUnit::Cos => Self::parse_trig(input, TrigFnKind::Cos, false, parse_ident),
-            CalcUnit::Tan => Self::parse_trig(input, TrigFnKind::Tan, false, parse_ident),
-            CalcUnit::Asin => Self::parse_trig(input, TrigFnKind::Asin, true, parse_ident),
-            CalcUnit::Acos => Self::parse_trig(input, TrigFnKind::Acos, true, parse_ident),
-            CalcUnit::Atan => Self::parse_trig(input, TrigFnKind::Atan, true, parse_ident),
+            CalcUnit::Sin => Self::parse_trig(input, TrigFnKind::Sin, parse_ident),
+            CalcUnit::Cos => Self::parse_trig(input, TrigFnKind::Cos, parse_ident),
+            CalcUnit::Tan => Self::parse_trig(input, TrigFnKind::Tan, parse_ident),
+            CalcUnit::Asin => Self::parse_trig(input, TrigFnKind::Asin, parse_ident),
+            CalcUnit::Acos => Self::parse_trig(input, TrigFnKind::Acos, parse_ident),
+            CalcUnit::Atan => Self::parse_trig(input, TrigFnKind::Atan, parse_ident),
             CalcUnit::Atan2 => input.parse_nested_block(|i| {
                 let res = Self::parse_atan2(i, parse_ident)?;
                 if let Some(v) = V::try_from_angle(res) {
@@ -689,9 +689,12 @@ impl<V: CalcValue> Calc<V> {
     pub(crate) fn parse_trig<'bump>(
         input: &mut css::Parser<'_, 'bump>,
         trig_fn_kind: TrigFnKind,
-        to_angle: bool,
         parse_ident: ParseIdent<'_, V>,
     ) -> CssResult<'bump, Self> {
+        let to_angle = match trig_fn_kind {
+            TrigFnKind::Sin | TrigFnKind::Cos | TrigFnKind::Tan => false,
+            TrigFnKind::Asin | TrigFnKind::Acos | TrigFnKind::Atan => true,
+        };
         let trig_fn = move |x: f32| -> f32 {
             match trig_fn_kind {
                 TrigFnKind::Sin => x.sin(),

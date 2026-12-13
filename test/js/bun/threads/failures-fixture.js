@@ -78,13 +78,8 @@ function exitWhileCallbacks(callback) {
 // The exit goes on once the test has seen the error.
 function failDuringExit() {
   const isExiting = new Latch();
-  return {
-    failLater: () => void setImmediate(() => (isExiting.wait(), fail())),
-    exit() {
-      process.on("exit", () => (isExiting.open(), fs.readSync(0, new Uint8Array(1))));
-      process.exit(42);
-    },
-  };
+  process.on("exit", () => (isExiting.open(), fs.readSync(0, new Uint8Array(1))));
+  return () => void setImmediate(() => (isExiting.wait(), fail()));
 }
 
 function stallWithFinalizers(afterCollection) {
@@ -261,14 +256,12 @@ const scenarios = {
   "callbacks await a thread": () => exitWhileCallbacks(first => void first.asyncJoin()),
   "callbacks wait for the lock of a thread": () => exitWhileCallbacks((_, lock) => lock.hold(fail)),
   "a thread fails while the main thread exits"() {
-    const { failLater, exit } = failDuringExit();
-    new Thread(failLater);
-    exit();
+    new Thread(failDuringExit());
+    process.exit(42);
   },
   "the main thread fails while a thread exits"() {
-    const { failLater, exit } = failDuringExit();
-    failLater();
-    new Thread(exit);
+    failDuringExit()();
+    new Thread(() => process.exit(42));
   },
   "in a finalizer": () => stallWithFinalizers(() => {}),
   "in a callback": () => stallWithFinalizers(stall => stall()),

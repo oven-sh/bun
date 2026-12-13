@@ -13,15 +13,6 @@
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Threading.h>
-#if OS(WINDOWS)
-#include <wtf/threads/BinarySemaphore.h>
-#else
-#include <fcntl.h>
-#include <sys/select.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <unistd.h>
-#endif
 
 extern "C" int32_t bun_stdio_tty[3];
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
@@ -77,9 +68,6 @@ public:
     }
 
     JSC::ThreadScheduler::Lane lane;
-    // Of those under the console's lock, so it is odd during one.
-    std::atomic<unsigned> startsAndEndsOfWrites { 0 };
-    std::atomic<unsigned> startsAndEndsAtLastCheck { 0 };
 
     bool isEmpty()
     {
@@ -204,45 +192,6 @@ static JSC::VM* sharedVM()
     return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
 }
 
-#if !OS(WINDOWS)
-// A program can close the descriptor, and get its number for something that is never writable.
-static bool canHaveReader(int fd)
-{
-    struct stat status;
-    if (fstat(fd, &status) || (fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
-        return false;
-    struct sockaddr_storage peer;
-    socklen_t length = sizeof(peer);
-    return S_ISFIFO(status.st_mode) || isatty(fd) || !getpeername(fd, reinterpret_cast<struct sockaddr*>(&peer), &length);
-}
-#endif
-
-extern "C" bool Bun__SharedStandardOutput__isFull()
-{
-    for (int fd : { 1, 2 }) {
-        auto& backlog = OutputBacklog::of(fd);
-        unsigned count = backlog.startsAndEndsOfWrites.load();
-        bool isInWrite = count % 2;
-#if OS(WINDOWS)
-        // Asking a synchronous pipe whether it has room would wait behind the write.
-        if (isInWrite)
-            return true;
-#else
-        // A reader in splice() blocks writes to a pipe that has room.
-        if (isInWrite && backlog.startsAndEndsAtLastCheck.exchange(count) == count)
-            return true;
-        // poll() does not take a terminal on macOS.
-        fd_set writable;
-        FD_ZERO(&writable);
-        FD_SET(fd, &writable);
-        struct timeval noWait = {};
-        if (!::select(fd + 1, nullptr, &writable, nullptr, &noWait) && canHaveReader(fd))
-            return true;
-#endif
-    }
-    return false;
-}
-
 extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
 {
     auto write = [&] { call(function); };
@@ -256,10 +205,7 @@ static void withLockOfStream(int fd, const ScopedLambda<void()>& function)
 {
     auto locked = [&] {
         Bun__ConsoleObject__lockStream(fd == 2);
-        auto& count = OutputBacklog::of(fd).startsAndEndsOfWrites;
-        ++count;
         function();
-        ++count;
         Bun__ConsoleObject__unlockStream(fd == 2);
     };
     JSC::VM* vm = sharedVM();
@@ -279,37 +225,6 @@ static void behindBacklog(int fd, const ScopedLambda<void()>& function)
 extern "C" void Bun__SharedStandardOutput__runBehindBacklog(bool isStderr, void* function, void (*call)(void*))
 {
     behindBacklog(isStderr ? 2 : 1, [&] { call(function); });
-}
-
-// Gives a full stderr one second at most. The process exits next.
-extern "C" void Bun__SharedStandardOutput__writeLastWords(const char* bytes, size_t length)
-{
-    std::span text { bytes, length };
-#if OS(WINDOWS)
-    auto* isWritten = new BinarySemaphore;
-    auto write = [=] {
-        writeToStandardDescriptor(2, text);
-        isWritten->signal();
-    };
-    if (WTF::Thread::tryCreate("Standard output"_s, WTF::move(write)))
-        isWritten->waitFor(1_s);
-#else
-    struct stat status;
-    if (fstat(2, &status))
-        return;
-    if (!S_ISFIFO(status.st_mode) && !S_ISSOCK(status.st_mode)) {
-        // A terminal has no other way to write without waiting.
-        int flags = fcntl(2, F_GETFL);
-        fcntl(2, F_SETFL, flags | O_NONBLOCK);
-        std::ignore = ::write(2, bytes, length);
-        fcntl(2, F_SETFL, flags);
-        return;
-    }
-    auto kind = S_ISSOCK(status.st_mode) ? StandardOutputKind::Socket : StandardOutputKind::Pipe;
-    auto deadline = MonotonicTime::now() + 1_s;
-    for (size_t written = 0; writeWhatFits(2, kind, text, written) == EAGAIN && MonotonicTime::now() < deadline;)
-        WTF::sleep(1_ms);
-#endif
 }
 
 void writeAllToSharedStandardError(std::span<const char> bytes)

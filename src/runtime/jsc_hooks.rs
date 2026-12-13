@@ -988,7 +988,6 @@ fn print_exception(
         // `defer formatter.deinit()` → Drop.
     }
 
-    let _writing = vm_ref.will_write_error();
     if !collected.is_empty() {
         let _ = stderr.write_all(&collected);
     }

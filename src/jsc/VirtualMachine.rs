@@ -774,6 +774,11 @@ impl ExitCode {
     pub fn set(&self, code: u8) {
         self.0.store(code, core::sync::atomic::Ordering::Relaxed);
     }
+
+    pub(crate) fn set_if_zero(&self, code: u8) {
+        use core::sync::atomic::Ordering::SeqCst;
+        let _ = self.0.compare_exchange(0, code, SeqCst, SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -845,9 +850,7 @@ impl ExitHandler {
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
-        if !vm.is_too_late_to_set_exit_code() {
-            vm.store_exit_code(code);
-        }
+        vm.store_exit_code(code);
     }
 
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
@@ -6959,7 +6962,6 @@ impl VirtualMachine {
         let top_frame = frames.first();
         let dir = bun_core::env_var::GITHUB_WORKSPACE::get()
             .unwrap_or_else(|| bun_bundler::bun_fs::FileSystem::get().top_level_dir());
-        let _writing = Self::get().will_write_error();
         bun_core::Output::flush();
 
         let writer = bun_core::Output::error_writer();

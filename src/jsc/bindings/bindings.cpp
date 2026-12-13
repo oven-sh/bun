@@ -6657,9 +6657,7 @@ bool Bun::takeTerminationOutsideScript(JSC::VM& vm, JSC::TopExceptionScope& scop
     auto* exception = scope.exception();
     if (!exception || !vm.isTerminationException(exception))
         return false;
-    if (JSC::threadsEnabled())
-        Bun__JSThreads__didUnwind(WebCore::clientData(vm)->bunVM);
-    // Every other termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
+    // Every termination that unwinds past the outermost script frame is the VM's stop (node:vm withdraws its own
     // beneath script), and the stop closed the gate before firing the trap.
     ASSERT(!WebCore::clientData(vm)->scriptAllowed() || vm.isThreadVM());
     scope.clearException();

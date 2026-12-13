@@ -39,20 +39,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
-    safe fn Bun__JSThreads__tryIgnoreTimeout(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__sleepUntilTerminated(vm: &VM);
-    safe fn Bun__JSThreads__trySleepInExit(vm: &VM, seconds: f64) -> bool;
-    safe fn Bun__SharedStandardOutput__isFull() -> bool;
-    fn Bun__SharedStandardOutput__writeLastWords(bytes: *const u8, length: usize);
-    fn Bun__JSThreads__setAlarm(vm: &VM, seconds: f64, ring: Option<Alarm>, group: *const c_void);
-    safe fn Bun__JSThreads__defersTermination(vm: &VM) -> bool;
-    safe fn Bun__JSThreads__hasAsyncHolds(root: &VM) -> bool;
-    safe fn Bun__JSThreads__askRootToUnwind(vm: &VM);
-    safe fn Bun__JSThreads__stopAskingRootToUnwind(vm: &VM);
-    safe fn Bun__JSThreads__standInFor(vm: &VM, thread: u64);
-    safe fn Bun__GlobalObject__clearExceptionsForExit(global: &JSGlobalObject);
-    safe fn Process__hasExitListenersLeft(global: &JSGlobalObject) -> bool;
-    safe fn Process__runExitListenersLeft(global: &JSGlobalObject, code: u8);
+    safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
@@ -65,9 +52,6 @@ unsafe extern "C" {
         function: *const (),
     ) -> CppTask;
 }
-
-/// Returns the seconds until it is to be called again, or zero.
-type Alarm = unsafe extern "C" fn(*const c_void) -> f64;
 
 /// What a root and its threads have in common. Made when the root starts its first thread.
 pub struct Group {
@@ -82,34 +66,10 @@ pub struct Group {
     pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
     exiting: AtomicU64,
-    /// Counts the starts and ends of that thread's writes of a fatal error.
-    fatal_writes: AtomicU64,
-    offer: Guarded<Offer>,
-    ticks_until_overdue: AtomicU8,
-    code_if_overdue: AtomicU8,
     /// The exit code for the main thread's fatal error, or zero.
     failure_of_root: AtomicU8,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
-}
-
-/// Of an exiting Thread to the main thread, to run the rest of the `exit` listeners.
-#[derive(Clone, Copy, PartialEq)]
-enum Offer {
-    None,
-    /// The Thread is running its own listeners.
-    Planned,
-    Open,
-    Taken,
-    Withdrawn,
-}
-
-pub struct FatalWrite<'a>(&'a Group);
-
-impl Drop for FatalWrite<'_> {
-    fn drop(&mut self) {
-        self.0.fatal_writes.fetch_add(1, Ordering::SeqCst);
-    }
 }
 
 // The threads get it through C++, where nothing would check this.
@@ -120,7 +80,7 @@ const _: () = {
 
 struct Root(NonNull<VirtualMachine>);
 
-// SAFETY: only the VMs of the root and its threads read it. The root owns it, so it can have no
+// SAFETY: only the VMs of the root and its threads hold it. The root owns it, so it can have no
 // `Ticket`. Instead the root's teardown waits until each thread has its own tickets back
 // (`shut_down_js_threads`), and joins the threads when it destroys its `JSC::VM`, which is before
 // the root is freed. It is read only as `VirtualMachine::root_vm` says.
@@ -153,20 +113,10 @@ impl Group {
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
             exiting: AtomicU64::new(NO_THREAD),
-            fatal_writes: AtomicU64::new(0),
-            offer: Guarded::new(Offer::None),
-            ticks_until_overdue: AtomicU8::new(0),
-            code_if_overdue: AtomicU8::new(0),
             failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
-    }
-
-    fn try_take_turn_to_exit(&self, thread: u64) -> bool {
-        self.exiting
-            .compare_exchange(NO_THREAD, thread, Ordering::Acquire, Ordering::Relaxed)
-            .map_or_else(|holder| holder == thread, |_| true)
     }
 
     pub fn root_is_main_thread(&self) -> bool {
@@ -226,23 +176,11 @@ impl VirtualMachine {
     pub fn set_exit_code_unless_another_thread_exits(&self, code: u8) {
         if let Some(group) = self.js_thread_group() {
             let exiting = group.exiting.load(Ordering::Acquire);
-            if exiting != NO_THREAD
-                && exiting != Bun__JSThreads__currentID(self.jsc_vm())
-                && (self.exit_handler.exit_code.get() != 0 || *group.offer.lock() == Offer::None)
-            {
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
                 return;
             }
         }
         self.store_exit_code(code);
-    }
-
-    /// The threads that run on during an [`Offer`] can report a failure, but not change one.
-    pub(crate) fn is_too_late_to_set_exit_code(&self) -> bool {
-        self.js_thread_group().is_some_and(|group| {
-            self.exit_handler.exit_code.get() != 0
-                && *group.offer.lock() != Offer::None
-                && group.exiting.load(Ordering::Acquire) != Bun__JSThreads__currentID(self.jsc_vm())
-        })
     }
 
     /// Around a handler that may swallow the error. If the main thread prints it, it is fatal.
@@ -254,8 +192,7 @@ impl VirtualMachine {
 
     /// If it is the main thread's fatal error, a Thread's exit no longer ends with 0.
     pub fn will_format_error(&self, exit_code: u8) {
-        if !self.is_printing_fatal_error.get() || self.is_js_thread() || !self.is_main_thread.get()
-        {
+        if !self.is_printing_fatal_error.get() || !self.is_main_thread.get() {
             return;
         }
         let exit_code = exit_code.max(self.code_of_fatal_error.get());
@@ -270,7 +207,7 @@ impl VirtualMachine {
         }
     }
 
-    /// A Thread cannot turn the main thread's fatal error into success.
+    /// Only the main thread can turn its fatal error into success.
     pub(crate) fn store_exit_code(&self, code: u8) {
         match self.js_thread_group() {
             Some(group) if code == 0 && self.is_js_thread() => {
@@ -278,39 +215,30 @@ impl VirtualMachine {
                 fence(Ordering::SeqCst);
                 self.keep_failure_of_root();
             }
-            _ => self.exit_handler.exit_code.set(code),
+            group => {
+                if code == 0
+                    && self.code_of_fatal_error.replace(0) != 0
+                    && let Some(group) = group
+                {
+                    group.failure_of_root.store(0, Ordering::SeqCst);
+                }
+                self.exit_handler.exit_code.set(code);
+            }
         }
     }
 
     fn keep_failure_of_root(&self) {
-        if let Some(group) = self.js_thread_group()
-            && let code @ 1.. = group.failure_of_root.load(Ordering::SeqCst)
-            && self.exit_handler.exit_code.get() == 0
-        {
-            self.exit_handler.exit_code.set(code);
+        if let Some(group) = self.js_thread_group() {
+            let code = group.failure_of_root.load(Ordering::SeqCst);
+            self.exit_handler.exit_code.set_if_zero(code);
         }
     }
 
     /// The caller exits next.
     pub fn print_fatal_error(&self, error: JSValue, exit_code: u8) {
-        let _fatal = self.is_printing_fatal_error.raise_for_scope();
+        let _fatal = (!self.is_js_thread()).then(|| self.is_printing_fatal_error.raise_for_scope());
         self.will_format_error(exit_code);
         self.run_error_handler(error, None);
-    }
-
-    /// If it is a Thread's fatal error, later exits wait for as long as stderr takes. They do not
-    /// wait for the formatting, since a getter can be waiting for them.
-    #[must_use]
-    pub fn will_write_error(&self) -> Option<FatalWrite<'_>> {
-        let group = self.js_thread_group()?;
-        let is_first = self.is_js_thread()
-            && self.is_printing_fatal_error.get()
-            && self.script_allowed()
-            && group.try_take_turn_to_exit(Bun__JSThreads__currentID(self.jsc_vm()));
-        is_first.then(|| {
-            group.fatal_writes.fetch_add(1, Ordering::SeqCst);
-            FatalWrite(group)
-        })
     }
 
     /// The root is exiting and its `exit` listeners have run.
@@ -353,64 +281,18 @@ impl VirtualMachine {
         Bun__JSThreads__shutDown(self.jsc_vm());
     }
 
-    /// Only the main thread can kill its children and stop its servers. False if it does not answer.
-    fn offer_exit_to_root(&self, group: &Group) -> bool {
-        const TIME_TO_FINISH_TASK: Duration = Duration::from_millis(50);
+    /// Ends the process, or the Worker, from one of its threads. The `exit` listeners run here,
+    /// unless they have run. The root does the rest, and this thread unwinds.
+    pub fn exit_from_js_thread(&self) {
+        // The main thread can be in a system call or in WebAssembly for any time.
+        const PATIENCE: Duration = Duration::from_secs(1);
 
-        plan_to_offer_exit(self);
-        let is_planned = *group.offer.lock() == Offer::Planned;
-        if !is_planned || Bun__JSThreads__defersTermination(self.jsc_vm()) {
-            return false;
-        }
-        self.flush_before_exit();
-        bun_core::Output::flush();
-        // Flushing can run script that exits.
-        if !self.script_allowed() {
-            return true;
-        }
-        *group.offer.lock() = Offer::Open;
-        let start = Instant::now();
-        loop {
-            group.root_handle.wake();
-            // Not parked: the other Threads of this VM could keep it from asking.
-            super::blocking(|| std::thread::sleep(Duration::from_millis(1)));
-            let mut offer = group.offer.lock();
-            if *offer == Offer::Taken {
-                return true;
-            }
-            if start.elapsed() > PATIENCE_WITH_ROOT {
-                Bun__JSThreads__stopAskingRootToUnwind(self.jsc_vm());
-                *offer = Offer::Withdrawn;
-                return false;
-            }
-            if start.elapsed() > TIME_TO_FINISH_TASK {
-                Bun__JSThreads__askRootToUnwind(self.jsc_vm());
-            }
-        }
-    }
-
-    /// Ends the process, or the Worker, from one of its threads. The root does most of it, and
-    /// this thread unwinds.
-    pub fn exit_from_js_thread(&self, code: u8) {
         let group = self.js_thread_group().expect("a thread has a group");
         take_turn_to_exit(self);
         if !self.script_allowed() {
             return;
         }
-        self.store_exit_code(code);
         ExitHandler::dispatch_on_exit(self);
-        if Process__hasExitListenersLeft(self.global()) {
-            if self.offer_exit_to_root(group) {
-                Bun__JSThreads__sleepUntilTerminated(self.jsc_vm());
-                return self.handle_ref().request_termination();
-            }
-            if Bun__JSThreads__tryIgnoreTimeout(self.jsc_vm()) {
-                Process__runExitListenersLeft(self.global(), self.exit_handler.exit_code.get());
-            }
-        } else if !self.script_allowed() && *group.offer.lock() == Offer::Taken {
-            // A listener has been here.
-            return;
-        }
         self.flush_before_exit();
         bun_core::Output::flush();
         self.handle_ref().request_termination();
@@ -422,57 +304,19 @@ impl VirtualMachine {
         group.root_handle.request_termination();
         Bun__JSThreads__terminate(self.jsc_vm());
 
-        let is_root_exiting = || group.is_root_exiting.load(Ordering::Acquire);
-        if !wait_until(PATIENCE_WITH_ROOT, &is_root_exiting) {
+        if !wait_until(PATIENCE, &|| group.is_root_exiting.load(Ordering::Acquire)) {
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()));
         }
     }
 }
 
 const NO_THREAD: u64 = u64::MAX;
-/// The main thread can be in a system call or in WebAssembly for any time.
-const PATIENCE_WITH_ROOT: Duration = Duration::from_secs(1);
-
-/// Sets a deadline: a listener can wait for what the exiting or the main thread is in the middle of.
-// HOST_EXPORT(Bun__JSThreads__planToOfferExit, c)
-pub fn plan_to_offer_exit(vm: &VirtualMachine) {
-    const SECONDS_PER_TICK: f64 = 0.1;
-    const TICKS: u8 = 100;
-
-    unsafe extern "C" fn tick(group: *const c_void) -> f64 {
-        // SAFETY: see below.
-        let group = unsafe { &*group.cast::<Group>() };
-        if *group.offer.lock() == Offer::None
-            || group.is_exit_requested.load(Ordering::Acquire)
-            || group.is_root_exiting.load(Ordering::Acquire)
-        {
-            return 0.0;
-        }
-        // Whoever writes: a listener can be waiting for another thread, a Worker or a child process.
-        if Bun__SharedStandardOutput__isFull()
-            || group.ticks_until_overdue.fetch_sub(1, Ordering::SeqCst) > 1
-        {
-            return SECONDS_PER_TICK;
-        }
-        let text = b"error: \"exit\" listeners did not finish in 10 seconds\n";
-        // SAFETY: it is static.
-        unsafe { Bun__SharedStandardOutput__writeLastWords(text.as_ptr(), text.len()) };
-        bun_core::Global::exit(u32::from(group.code_if_overdue.load(Ordering::SeqCst)));
-    }
-
-    let group = vm.js_thread_group().expect("a thread has a group");
-    if *group.offer.lock() != Offer::None {
-        return;
-    }
-    (group.code_if_overdue).store(vm.exit_handler.exit_code.get().max(1), Ordering::SeqCst);
-    group.ticks_until_overdue.store(TICKS, Ordering::SeqCst);
-    *group.offer.lock() = Offer::Planned;
-    let argument = Arc::as_ptr(group).cast();
-    // SAFETY: the root has the group until it has destroyed its `JSC::VM`, which joins the monitor.
-    unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), SECONDS_PER_TICK, Some(tick), argument) };
-}
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
+    extern "C" fn let_others_run() {
+        seats::let_others_run(VirtualMachine::get());
+    }
+
     let vm = VirtualMachine::get();
     let blocking = (!super::shares_vm() || !vm.script_allowed()).then(Blocking::enter);
     let start = Instant::now();
@@ -482,9 +326,7 @@ fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
         }
         match blocking {
             Some(_) => std::thread::sleep(Duration::from_millis(1)),
-            None if Bun__JSThreads__trySleepInExit(vm.jsc_vm(), 0.001) => {}
-            None if vm.is_js_thread_being_ended() => vm.handle_ref().stop(),
-            None => super::blocking(|| std::thread::sleep(Duration::from_millis(1))),
+            None => Bun__JSThreads__waitWithLocksSetAside(vm.jsc_vm(), let_others_run),
         }
     }
     true
@@ -496,30 +338,20 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     // An `exit` listener can be waiting for this thread.
     const PATIENCE: Duration = Duration::from_secs(5);
 
-    let Some(group) = vm.js_thread_group() else {
+    let Some(Group { exiting, .. }) = vm.js_thread_group().map(Arc::as_ref) else {
         return false;
     };
     let this = Bun__JSThreads__currentID(vm.jsc_vm());
-    if group.exiting.load(Ordering::Relaxed) == this {
+    if exiting.load(Ordering::Relaxed) == this {
         return false;
     }
-    let may_go_on = || !vm.script_allowed() || group.try_take_turn_to_exit(this);
-    let may_take_offer = !vm.is_js_thread() && !Bun__JSThreads__defersTermination(vm.jsc_vm());
-    let is_offered = || may_take_offer && *group.offer.lock() == Offer::Open;
-    while !may_go_on() {
-        if may_take_offer {
-            finish_exit_if_offered(vm);
-        }
-        let writes = group.fatal_writes.load(Ordering::SeqCst);
-        if !wait_until(PATIENCE, &|| may_go_on() || is_offered())
-            && writes == group.fatal_writes.load(Ordering::SeqCst)
-            && writes.is_multiple_of(2)
-            // An offer has a deadline of its own.
-            && *group.offer.lock() == Offer::None
-        {
-            group.exiting.store(this, Ordering::Relaxed);
-            break;
-        }
+    let may_go_on = || {
+        !vm.script_allowed()
+            || (exiting.compare_exchange(NO_THREAD, this, Ordering::Acquire, Ordering::Relaxed))
+                .is_ok()
+    };
+    if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
+        exiting.store(this, Ordering::Relaxed);
     }
     if vm.is_js_thread() && vm.script_allowed() {
         fence(Ordering::SeqCst);
@@ -528,71 +360,12 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     true
 }
 
-// HOST_EXPORT(Bun__JSThreads__idIfItMayOfferExit, c)
-pub fn id_if_it_may_offer_exit(global: &JSGlobalObject) -> u64 {
-    let vm = global.bun_vm();
-    if let Some(group) = vm.js_thread_group()
-        && group.root_is_main_thread
-        && core::ptr::eq(global, vm.global())
-        && !isBunTest.load(Ordering::Relaxed)
-        && !Bun__JSThreads__defersTermination(vm.jsc_vm())
-    {
-        return Bun__JSThreads__currentID(vm.jsc_vm());
-    }
-    0
-}
-
-fn finish_exit_if_offered(vm: &VirtualMachine) {
-    let Some(group) = vm.js_thread_group() else {
-        return;
-    };
-    if vm.is_js_thread() || group.exiting.load(Ordering::Acquire) == NO_THREAD {
-        return;
-    }
-    let mut offer = group.offer.lock();
-    if *offer != Offer::Open {
-        return;
-    }
-    *offer = Offer::Taken;
-    drop(offer);
-    let thread = (group.exiting).swap(Bun__JSThreads__currentID(vm.jsc_vm()), Ordering::SeqCst);
-    Bun__JSThreads__standInFor(vm.jsc_vm(), thread);
-    Bun__GlobalObject__clearExceptionsForExit(vm.global());
-    Process__runExitListenersLeft(vm.global(), vm.exit_handler.exit_code.get());
-    finish_exit(vm, group);
-}
-
-fn finish_exit(vm: &VirtualMachine, group: &Group) {
-    if !group.is_root_exiting.swap(true, Ordering::AcqRel) {
-        vm.exit_handler.requested.set(true);
-        vm.on_exit();
-        vm.global_exit();
-    }
-}
-
-/// A termination has left the outermost script. Does not return if it came with an [`Offer`].
-// HOST_EXPORT(Bun__JSThreads__didUnwind, c)
-pub fn did_unwind(vm: &VirtualMachine) {
-    finish_exit_if_offered(vm);
-    if let Some(group) = vm.js_thread_group().filter(|_| !vm.is_js_thread()) {
-        let is_too_late = *group.offer.lock() == Offer::Withdrawn;
-        if is_too_late && vm.script_allowed() {
-            take_turn_to_exit(vm);
-            finish_exit(vm, group);
-        }
-    }
-}
-
 /// `process.exit()` is returning. Script goes on if it threw, or if `process.reallyExit` was replaced.
 // HOST_EXPORT(Bun__JSThreads__didNotExit, c)
 pub fn did_not_exit(vm: &VirtualMachine) {
     if let Some(group) = vm.js_thread_group()
         && vm.script_allowed()
-        && group.exiting.load(Ordering::Acquire) == Bun__JSThreads__currentID(vm.jsc_vm())
     {
-        // SAFETY: nothing is called.
-        unsafe { Bun__JSThreads__setAlarm(vm.jsc_vm(), f64::INFINITY, None, core::ptr::null()) };
-        *group.offer.lock() = Offer::None;
         (group.exiting).store(NO_THREAD, Ordering::Release);
     }
 }
@@ -610,8 +383,11 @@ fn exit_if_requested(vm: &VirtualMachine) {
     if let Some(group) = vm.js_thread_group()
         && group.is_exit_requested.load(Ordering::Acquire)
         && !vm.is_js_thread()
+        && !group.is_root_exiting.swap(true, Ordering::AcqRel)
     {
-        finish_exit(vm, group);
+        vm.exit_handler.requested.set(true);
+        vm.on_exit();
+        vm.global_exit();
     }
 }
 
@@ -623,9 +399,6 @@ pub(crate) fn will_run_tasks(vm: &VirtualMachine) {
     }
     exit_if_requested(vm);
     if !vm.jsc_vm().is_entered() {
-        if !Bun__JSThreads__hasAsyncHolds(vm.jsc_vm()) {
-            finish_exit_if_offered(vm);
-        }
         vm.take_realm_settings();
     }
 }
@@ -841,7 +614,7 @@ pub(super) fn with_thread_set_aside<R>(vm: &VirtualMachine, f: impl FnOnce() -> 
 
 /// What the running Thread has in the `VirtualMachine` that it shares with others.
 struct StateSetAside {
-    flags: [bool; 8],
+    flags: [bool; 7],
     entered_context: Option<ContextId>,
     entered_event_loop_count: isize,
     shell_depth: Option<usize>,
@@ -851,7 +624,7 @@ struct StateSetAside {
 }
 
 impl StateSetAside {
-    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 8] {
+    fn flags_of(vm: &VirtualMachine) -> [&Cell<bool>; 7] {
         [
             &vm.is_inside_deferred_task_queue,
             &vm.deferred_task_called_js,
@@ -859,7 +632,6 @@ impl StateSetAside {
             &vm.is_handling_uncaught_exception,
             &vm.is_in_on_resolve,
             &vm.is_ending_js_thread,
-            &vm.is_printing_fatal_error,
             &vm.had_errors,
         ]
     }
@@ -1064,13 +836,14 @@ fn on_unhandled_error(vm: &VirtualMachine, global: &JSGlobalObject, error: JSVal
             Ok(())
         });
     }
+    vm.run_error_handler(error, None);
     if group.root_outlives_errors {
-        return vm.run_error_handler(error, None);
+        return;
     }
-    vm.print_fatal_error(error, 1);
+    take_turn_to_exit(vm);
     if vm.script_allowed() {
-        vm.set_exit_code_unless_another_thread_exits(1);
-        vm.exit_from_js_thread(1);
+        vm.exit_handler.exit_code.set(1);
+        vm.exit_from_js_thread();
     }
 }
 

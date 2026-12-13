@@ -377,37 +377,11 @@ static bool runWhatRunsWhenProcessExits(JSC::JSGlobalObject* globalObject, Proce
     return !thrown || scope.tryClearException();
 }
 
-extern "C" bool Process__hasExitListenersLeft(Zig::GlobalObject* globalObject)
+static void dispatchExitInternal(JSC::JSGlobalObject* globalObject, Process* process, int exitCode)
 {
-    return globalObject->hasProcessObject() && globalObject->processObject()->m_threadThatLeftExitListeners.load();
-}
-
-extern "C" void Process__runExitListenersLeft(Zig::GlobalObject* globalObject, uint8_t exitCode)
-{
-    auto* process = globalObject->processObject();
-    auto& vm = JSC::getVM(globalObject);
-    uint64_t exitingThread = vm.hasTerminationRequest() ? 0 : process->m_threadThatLeftExitListeners.exchange(0);
-    if (!exitingThread)
+    if (process->m_isExiting)
         return;
-    // The main thread has run on, and may have added or removed some.
-    auto event = Identifier::fromString(vm, "exit"_s);
-    auto others = process->wrapped().copyListeners(event);
-    others.removeAllMatching([&](auto& listener) { return listener->thread() == exitingThread; });
-    MarkedArgumentBuffer arguments;
-    arguments.append(jsNumber(exitCode));
-    process->wrapped().fireCopiedListeners(event, WTF::move(others), arguments);
-}
-
-static void dispatchExitInternal(Zig::GlobalObject* globalObject, Process* process, int exitCode, bool isSureToExit)
-{
-    if (exitCode > 0)
-        process->m_isExitCodeObservable = true;
-    if (process->m_isExiting.exchange(true)) {
-        // A Thread's process.exit() has thrown behind its own listeners.
-        if (JSC::threadsEnabled() && !JSC::getVM(globalObject).isThreadVM())
-            Process__runExitListenersLeft(globalObject, exitCode);
-        return;
-    }
+    process->m_isExiting = true;
     auto& emitter = process->wrapped();
     auto& vm = JSC::getVM(globalObject);
 
@@ -423,16 +397,7 @@ static void dispatchExitInternal(Zig::GlobalObject* globalObject, Process* proce
     if (emitter.hasEventListeners(event)) {
         MarkedArgumentBuffer arguments;
         arguments.append(jsNumber(exitCode));
-        if (uint64_t exitingThread = JSC::threadsEnabled() && isSureToExit ? Bun__JSThreads__idIfItMayOfferExit(globalObject) : 0) {
-            // The others clean up what this Thread may not use. See offer_exit_to_root().
-            auto listeners = emitter.copyListeners(event);
-            if (listeners.removeAllMatching([&](auto& listener) { return listener->thread() != exitingThread; })) {
-                Bun__JSThreads__planToOfferExit(bunVM(globalObject));
-                process->m_threadThatLeftExitListeners.store(exitingThread);
-            }
-            emitter.fireCopiedListeners(event, WTF::move(listeners), arguments);
-        } else
-            emitter.emit(event, arguments);
+        emitter.emit(event, arguments);
     }
 
     // A handler of 'uncaughtException' may exit: the listeners of 'exit' have run by now.
@@ -946,18 +911,10 @@ extern "C" void Process__dispatchOnExit(Zig::GlobalObject* globalObject, uint8_t
         return;
     }
 
-    dispatchExitInternal(globalObject, globalObject->processObject(), exitCode, true);
-}
-
-JSC_DECLARE_HOST_FUNCTION(Process_functionReallyExit);
-
-static bool isReallyExitReplaced(VM& vm, Process* process)
-{
-    JSValue value = process->getDirect(vm, Identifier::fromString(vm, "reallyExit"_s));
-    if (!value)
-        return process->staticPropertiesReified();
-    auto* function = dynamicDowncast<JSFunction>(value);
-    return !function || !function->isHostFunction() || function->nativeFunction() != toTagged(NativeFunction(Process_functionReallyExit));
+    auto* process = globalObject->processObject();
+    if (exitCode > 0)
+        process->m_isExitCodeObservable = true;
+    dispatchExitInternal(globalObject, process, exitCode);
 }
 
 JSC_DEFINE_HOST_FUNCTION(Process_functionUptime, (JSC::JSGlobalObject * lexicalGlobalObject, JSC::CallFrame* callFrame))
@@ -982,12 +939,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionExit, (JSC::JSGlobalObject * globalObje
     setProcessExitCodeInner(globalObject, process, code);
     RETURN_IF_EXCEPTION(throwScope, {});
 
-    dispatchExitInternal(zigGlobal, process, Bun__getExitCode(bunVM(zigGlobal)), !JSC::threadsEnabled() || !isReallyExitReplaced(vm, process));
+    Process__dispatchOnExit(zigGlobal, Bun__getExitCode(bunVM(zigGlobal)));
     RETURN_IF_EXCEPTION(throwScope, {});
-    if (process->m_threadThatLeftExitListeners.load() && isReallyExitReplaced(vm, process)) [[unlikely]] {
-        Process__runExitListenersLeft(zigGlobal, Bun__getExitCode(bunVM(zigGlobal)));
-        RETURN_IF_EXCEPTION(throwScope, {});
-    }
 
     // process.reallyExit(process.exitCode) — re-read: an 'exit' listener may have set it.
     auto reallyExitVal = process->get(globalObject, Identifier::fromString(vm, "reallyExit"_s));
@@ -2413,9 +2366,6 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionExecve, __attribute__((
         RETURN_IF_EXCEPTION(scope, {});
     }
 
-    TurnToExit turn { vm };
-    RETURN_IF_EXCEPTION(scope, {});
-
     // Build the null-terminated argv/envp pointer arrays only after the
     // backing storage is fully populated so there is no risk of pointers
     // becoming stale across any intermediate Vector growth.
@@ -2695,9 +2645,7 @@ JSC_DEFINE_CUSTOM_GETTER(processExitCode, (JSC::JSGlobalObject * lexicalGlobalOb
     if (!process) {
         return JSValue::encode(jsUndefined());
     }
-    // Another thread can fail during the exit.
-    bool hasFailed = JSC::threadsEnabled() && process->m_isExiting && Bun__getExitCode(bunVM(process->globalObject()));
-    if (!process->m_isExitCodeObservable && !hasFailed) {
+    if (!process->m_isExitCodeObservable) {
         return JSValue::encode(jsUndefined());
     }
 
@@ -5008,7 +4956,7 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionReallyExit, (JSGlobalObject * globalObj
     // m_isExiting so dispatchExitInternal (via Bun__Process__exit) skips them
     // while native shutdown (profiles, cleanup hooks, SQLite close) still runs.
     auto* process = zigGlobal->processObject();
-    if (!process->m_isExiting.exchange(true)) {
+    if (!std::exchange(process->m_isExiting, true)) {
         JSC::Exception* thrown = nullptr;
         if (runWhatRunsWhenProcessExits(zigGlobal, process, thrown) && thrown) [[unlikely]] {
             Bun__setExitCode(bunVM(zigGlobal), exitCode);

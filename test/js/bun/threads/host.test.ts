@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isWindows, libcPathForDlopen, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
 
 type Options = {
@@ -417,11 +417,9 @@ describe.each([
     { env },
   );
 
-  const serve = `Bun.serve({ port: 0, fetch: () => new Response() })`;
-  const cleansUp = `${gate}
-    const server = ${serve}, isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
-    const child = Bun.spawn([${JSON.stringify(bunExe())}, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
-    process.on("exit", code => (child.kill(), server.stop(true), console.log("cleaned up", code)));`;
+  const logsExit = `${gate}
+    const isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
+    process.on("exit", code => console.log("exit", code));`;
   const failed = (stdout: string[], exitCode = 1) => ({
     stdout,
     stderr: expect.stringContaining("error: boom"),
@@ -438,14 +436,14 @@ describe.each([
     "calls process.exit()": "for (isReady.open(); !process._exiting; ) Bun.sleepSync(1); process.exit(0);",
   })) {
     check(
-      `listeners clean up after a thread's error while the main thread ${state}`,
-      `${cleansUp} const thread = new Thread(() => (isReady.wait(), setTimeout(fail))); ${wait}`,
-      failed(["cleaned up 1"]),
+      `listeners run after a thread's error while the main thread ${state}`,
+      `${logsExit} const thread = new Thread(() => (isReady.wait(), setTimeout(fail))); ${wait}`,
+      failed(["exit 1"]),
       { env },
     );
   }
 
-  for (const [cause, start, exitCode] of [
+  for (const [cause, start, exitCode, seen = exitCode] of [
     ["a rejection", "void Promise.resolve().then(fail)", 1],
     ["a handler that throws", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
     [
@@ -453,144 +451,29 @@ describe.each([
       `process.on("uncaughtException", e => (console.error(e), process.exit(4))), setTimeout(fail)`,
       4,
     ],
-    ["its own listener that exits", `process.on("exit", () => process.exit(3)), setTimeout(fail)`, 3],
+    ["its own listener that exits", `process.on("exit", () => process.exit(3)), setTimeout(fail)`, 3, 1],
   ] as const) {
     check(
-      `listeners clean up after a thread has ${cause}`,
-      `${cleansUp} new Thread(() => (${start}));`,
-      failed([`cleaned up ${exitCode}`], exitCode),
+      `listeners run after a thread has ${cause}`,
+      `${logsExit} new Thread(() => (${start}));`,
+      failed([`exit ${seen}`], exitCode),
       { env },
     );
   }
-
-  prints(
-    "an exiting thread runs its own listeners",
-    `${cleansUp}
-     new Thread(() => {
-       const own = ${serve};
-       process.once("exit", () => (own.stop(true), console.log("own"), process.exitCode++));
-       process.exit(5);
-     });`,
-    ["own", "cleaned up 6"],
-    { env, exitCode: 6 },
-  );
-
-  prints(
-    "a listener on the main thread can wait for any thread but the exiting one",
-    `${cleansUp}
-     const lock = new Lock(), mayEnd = gate(), other = new Thread(() => (mayEnd.wait(), "joined"));
-     process.on("exit", () => {
-       try { thread.join(); } catch (error) { console.log(error.message); }
-       try { lock.hold(() => {}); } catch (error) { console.log(error.message); }
-       mayEnd.open(), console.log(other.join()), process.exit(9);
-     });
-     const thread = new Thread(() => (isReady.wait(), lock.hold(() => process.exit(5))));
-     isReady.open();`,
-    [
-      "cleaned up 5",
-      "The thread that is exiting cannot be joined",
-      "Lock is held by the thread that is exiting",
-      "joined",
-    ],
-    { env, exitCode: 9 },
-  );
-
-  // The thread's own listener waits for it, so it comes between the choice of the code and the main thread's turn.
-  for (const [name, action, stderr] of [
-    ["resets it", "process.exitCode = 0", ""],
-    ["changes it", "process.exitCode = 1", ""],
-    ...(isWindows
-      ? []
-      : [["calls execve()", `isReady.open(), process.execve("/bin/sh", ["sh", "-c", ":"], {})`, expect.any(String)]]),
-    ["fails", "fail()", expect.stringContaining("error: boom")],
-    [
-      "adds a listener",
-      `process.on("exit", process.listeners("exit")[0].bind()).off("exit", process.listeners("exit")[0])`,
-      "",
-    ],
-  ]) {
-    check(
-      `a thread's exit keeps its code and cleans up if the main thread ${name}`,
-      `${cleansUp}
-       const isExiting = gate();
-       setImmediate(() => {
-         new Thread(() => (process.on("exit", () => (isExiting.open(), isReady.wait())), process.exit(5)));
-         try { isExiting.wait(), ${action}; } finally { isReady.open(); }
-       });`,
-      { stdout: ["cleaned up 5"], stderr, exitCode: 5 },
-      { env },
-    );
-  }
-
-  // Nothing shows that the main thread is being asked to stop. That starts after 50 ms and goes on for a second.
-  const spin = "for (const end = Date.now() + 200; Date.now() < end; );";
-  for (const [name, hold, work] of [
-    ["hold()", "lock.hold(", spin],
-    ["a short hold()", "lock.hold(", "for (let i = 0; i < numbers.length; i++) numbers[i] += i;"],
-    ["asyncHold()", "await lock.asyncHold(", spin],
-    ["an asyncHold() that awaits", "await lock.asyncHold(async ", "await Bun.sleep(200);"],
-  ]) {
-    prints(
-      `the main thread is not stopped inside of ${name}`,
-      `${cleansUp}
-       const lock = new Lock(), numbers = new Float64Array(10_000);
-       let isWhole = true;
-       process.on("exit", () => console.log(new Thread(() => lock.hold(() => isWhole)).join()));
-       new Thread(() => (isReady.wait(), process.exit(5)));
-       for (;;) ${hold}() => { isWhole = false, isReady.open(); ${work} isWhole = true; });`,
-      ["cleaned up 5", "true"],
-      { env, exitCode: 5 },
-    );
-  }
-
-  prints(
-    "an asyncHold() that has ended does not keep the main thread from cleaning up",
-    `${cleansUp}
-     const lock = new Lock(), condition = new Condition();
-     const notify = () => new Thread(() => lock.hold(() => condition.notify()));
-     (await lock.asyncHold())();
-     await lock.asyncHold(fail).catch(() => {});
-     await lock.asyncHold(() => (notify(), condition.wait(lock)));
-     await lock.asyncHold(() => (notify(), condition.asyncWait(lock)));
-     new Thread(await lock.asyncHold()).join();
-     new Thread(() => process.exit(5));`,
-    ["cleaned up 5"],
-    { env, exitCode: 5 },
-  );
-
-  prints(
-    "listeners run in front of a process.reallyExit() that the thread's own one installs",
-    `${onExit}
-     const { reallyExit } = process;
-     const replace = () => (process.reallyExit = code => (console.log("replaced"), reallyExit(code)));
-     new Thread(() => process.on("exit", replace).exit(5));`,
-    ["exit 5", "replaced"],
-    { env, exitCode: 5 },
-  );
-
-  for (const exit of ["process.exit()", "process.exit(0)"])
-    check(
-      `an error during another thread's ${exit} fails the process`,
-      `${cleansUp}
-     process.on("exit", () => { for (new Thread(() => void Promise.resolve().then(fail)); !process.exitCode; ) Bun.sleepSync(1); });
-     new Thread(() => ${exit});`,
-      failed(["cleaned up 0"]),
-      { env },
-    );
 
   check(
     "a listener and the handler both throw",
-    `${cleansUp} process.on("uncaughtException", fail).on("exit", fail); new Thread(() => process.exit(5));`,
-    failed(["cleaned up 5"], 7),
+    `${logsExit} process.on("uncaughtException", fail).on("exit", fail); new Thread(() => process.exit(5));`,
+    failed(["exit 5"], 7),
     { env },
   );
 
   check(
     "a listener throws and the handler emits an error",
-    `${cleansUp}
+    `${logsExit}
      process.on("uncaughtException", error => process.emit("error", error)).on("exit", fail);
      new Thread(() => process.exit(5));`,
-    failed(["cleaned up 5"], 7),
+    failed(["exit 5"], 7),
     { env },
   );
 
@@ -608,6 +491,15 @@ describe.each([
     );
   }
 
+  check(
+    "the main thread can reset the code of its error before a thread's process.exit(0)",
+    `new Thread(() => {}).join();
+     reportError(new Error("bo" + "om")), (process.exitCode = 0);
+     new Thread(() => process.exit(0)).join();`,
+    failed([""], 0),
+    { env },
+  );
+
   prints(
     "a rejection that a matcher takes does not fail a thread's process.exit(0)",
     `new Thread(() => {}).join();
@@ -619,26 +511,16 @@ describe.each([
 
   const oneCarrier = { env: { ...env, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
   // The listener leaves the native thread to the other one for many turns.
-  const exitsSlowly = `${cleansUp}
+  const exitsSlowly = `${logsExit}
     const isNext = gate();
     new Thread(() => process.on("exit", () => { isReady.open(), isNext.wait(); for (let i = 0; i < 100; i++) Bun.sleepSync(1); }).exit(5));`;
-
-  check(
-    "a thread that has failed runs no callback while another one exits",
-    `${exitsSlowly}
-     const lock = new Lock(), isHeld = gate();
-     new Thread(() => lock.hold(() => { isHeld.open(), isNext.wait(); for (let i = 0; i < 20; i++) Bun.sleepSync(1); }));
-     new Thread(() => { isReady.wait(), isHeld.wait(), lock.asyncHold(() => console.log("went on")), Promise.resolve().then(fail), isNext.open(); });`,
-    failed(["cleaned up 5"], 5),
-    oneCarrier,
-  );
 
   prints(
     "a timeout of node:vm expires while a thread waits for its turn to exit",
     `${exitsSlowly}
      globalThis.exitNext = () => (isNext.open(), process.exit(0));
      new Thread(() => { for (isReady.wait(); ; ) try { require("node:vm").runInThisContext("exitNext()", { timeout: 20 }); } catch {} });`,
-    ["cleaned up 5"],
+    ["exit 5"],
     { ...oneCarrier, exitCode: 5 },
   );
 
@@ -667,17 +549,6 @@ describe.each([
   );
 
   prints(
-    "the main thread is not stopped in a module that a thread waits for",
-    `${gate}
-     const isInModule = (globalThis.isInModule = gate());
-     const waiter = new Thread(() => (isInModule.wait(), new Thread(() => process.exit(5)), require("./slow.cjs").a));
-     process.on("exit", () => console.log(waiter.join()));
-     require("./slow.cjs");`,
-    ["1"],
-    { env: { ...env }, exitCode: 5, files: { "slow.cjs": `isInModule.open(); ${spin} exports.a = 1;` } },
-  );
-
-  prints(
     "a thread that a listener joins can set the code",
     `process.on("exit", () => new Thread(() => (process.exitCode = 3)).join()); new Thread(() => process.exit(0));`,
     [""],
@@ -685,7 +556,7 @@ describe.each([
   );
 
   prints(
-    "the exiting thread runs the listeners if the main thread stays in a Lock",
+    "the exiting thread runs the listeners while the main thread stays in a Lock",
     `${gate}
      const isHeld = gate(), mayLeave = gate(), hasLeft = gate();
      process.on("exit", code => (mayLeave.open(), hasLeft.wait(), console.log(code, Thread.current.id !== 0)));
@@ -706,114 +577,6 @@ describe.each([
     { env, exitCode: 5 },
   );
 });
-
-test.concurrent.each([
-  ["on the main thread", `process.on("exit", () => new Thread(() => process.exit(0)).join()); exit(5);`, 5],
-  [
-    "on the exiting thread",
-    `const lock = new Lock(); process.on("exit", () => lock.hold(() => {})); lock.hold(() => exit(0).join());`,
-    1,
-  ],
-  [
-    "while a listening socket has the number of stdout",
-    `process.on("exit", () => {
-       require("node:fs").closeSync(1);
-       const { fd } = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-       while (fd === 1 || ${isWindows}) Bun.sleepSync(1000);
-     });
-     exit(5);`,
-    5,
-  ],
-])(
-  "a thread's exit ends listeners that wait for good %s",
-  async (_, source, exitCode) => {
-    const result = await run(`const exit = code => new Thread(() => process.exit(code)); ${source}`, {
-      exitsWithLiveVM: true,
-    });
-    expect(result).toEqual({
-      stdout: [""],
-      stderr: expect.stringContaining(`"exit" listeners did not finish in 10 seconds`),
-      exitCode,
-    });
-  },
-  60_000,
-);
-
-test.concurrent(
-  "the time that a thread's exit waits for the reader of its output does not count",
-  async () => {
-    await using all = new AsyncDisposableStack();
-    async function start(write: string, name: "stdout" | "stderr" = "stdout") {
-      const other = name === "stdout" ? "stderr" : "stdout";
-      const source = `
-        const fs = require("node:fs"), bytes = Buffer.alloc(4_000_000, "a");
-        process.on("exit", () => { process.${other}.write("!"); ${write} });
-        new Thread(() => process.exit(0));`;
-      const cmd = [bunExe(), "--useJSThreads", "-e", source];
-      const proc = all.use(Bun.spawn({ cmd, env: { ...bunEnv, ...withoutLeakCheck }, stderr: "pipe", lazy: true }));
-      const notes = proc[other].getReader();
-      expect([write, Buffer.from((await notes.read()).value ?? []).toString()]).toEqual([write, "!"]);
-      notes.releaseLock();
-      return async (exitCode: number) => {
-        const text = (await proc[name].text()).trim();
-        const note = Buffer.concat(await Array.fromAsync(proc[other])).toString();
-        expect([write, note]).toEqual([
-          write,
-          exitCode ? `error: "exit" listeners did not finish in 10 seconds\n` : "",
-        ]);
-        expect([write, text.replace(/a+/, ""), text.length, await proc.exited]).toEqual([
-          write,
-          "",
-          4_000_000,
-          exitCode,
-        ]);
-      };
-    }
-    // Its limit goes on once its output has been read.
-    const readStuck = await start(`for (console.log(String(bytes)); ; ) Bun.sleepSync(1000);`);
-    const readers = await Promise.all([
-      start(`console.log(String(bytes))`),
-      start(`console.error(String(bytes))`, "stderr"),
-      start(`process.stdout.write(bytes), console.log("")`),
-      start(`new Thread(() => console.log(String(bytes))).join()`),
-      start(`new Thread(() => void process.stdout.write(bytes)).join()`),
-      ...(isWindows
-        ? []
-        : [
-            start(`new Thread(() => void Bun.stdout.writer().write(bytes)).join()`),
-            start(`new Thread(() => void Bun.write(Bun.stdout, bytes)).join()`),
-            start(`fs.writeSync(1, bytes)`),
-            start(`Bun.spawnSync(["cat"], { stdin: bytes, stdout: "inherit" })`),
-          ]),
-    ]);
-    // Its end shows that ten seconds have passed for the others.
-    const readLast = await start(`for (fs.writeSync(1, bytes); ; ) Bun.sleepSync(1000);`);
-    await Promise.all([readStuck(1), readLast(1)]);
-    await Promise.all(readers.map(read => read(0)));
-  },
-  60_000,
-);
-
-// The allocator of ASAN aborts at such a limit.
-test.concurrent.skipIf(!isLinux || isASAN)(
-  "a thread exits with just enough memory for the stack of another",
-  async () => {
-    const result = await run(
-      `${gate}
-    const { setrlimit } = require("bun:ffi").dlopen(${JSON.stringify(libcPathForDlopen())}, { setrlimit: { args: ["int", "ptr"], returns: "int" } }).symbols;
-    const { readFileSync, writeSync } = require("node:fs"), hasStarted = gate(), isLimited = gate(), RLIMIT_DATA = 2;
-    process.on("exit", code => writeSync(1, "exit " + code));
-    new Thread(() => (writeSync(1, ""), hasStarted.open(), isLimited.wait(), process.exit(5)));
-    hasStarted.wait();
-    const limit = (BigInt(readFileSync("/proc/self/status", "utf8").match(/VmData:\\s+(\\d+)/)[1]) + 1024n) * 1024n;
-    if (setrlimit(RLIMIT_DATA, new BigUint64Array([limit, limit]))) throw new Error("no limit");
-    isLimited.open();`,
-      { env: { BUN_DESTRUCT_VM_ON_EXIT: "0" } },
-    );
-    // A build with assertions logs each helper thread that it cannot start.
-    expect(result).toMatchObject({ stdout: ["exit 5"], exitCode: 5 });
-  },
-);
 
 describe("uncaught errors", () => {
   const onExit = `process.on("exit", code => console.log("exit", code));`;

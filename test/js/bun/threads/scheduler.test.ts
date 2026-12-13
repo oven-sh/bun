@@ -659,67 +659,27 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
     });
 
     test.each([
-      ["a timer", "setTimeout(fail)", 1, {}],
-      ["a promise", "void Promise.resolve().then(fail)", 1, {}],
-      ["a listener", `process.on("uncaughtException", fail), setTimeout(fail)`, 7, {}],
-      ["a capture callback", "process.setUncaughtExceptionCaptureCallback(fail), setTimeout(fail)", 1, {}],
-      ["a timer in GitHub Actions", "setTimeout(fail)", 1, { GITHUB_ACTIONS: "true", AGENT: "0" }],
-    ])("process.exit(0) waits while the fatal error of %s is written", async (_, start, exitCode, variables) => {
-      const script = `${setup()}
-        const message = String(line(400_000)).trim() + "y", fail = () => { throw new Error(message); };
-        Bun.spawn(["sh", "-c", "read start; exec grep -c '^e*rror: x*y$' <&3"], { stdio: [sockets[1], "inherit", "ignore", pipe[0]] });
-        process.on("exit", code => console.log(code));
-        all(() => (${start}));
-        read(pipe[0], 1), writeSync(sockets[0], "\\n");
-        process.exit(0);`;
-      const env = { BUN_FEATURE_FLAG_NO_ORPHANS: "0", ...variables };
-      expect(await runScript(script, { env })).toEqual({ stdout: `${exitCode}\n1\n`, stderr: "", exitCode });
-    });
-
-    test.each([
       ["the entry point", "fail()", 1],
       ["a timer", "setTimeout(fail)", 1],
       ["a promise", "Promise.resolve().then(fail)", 1],
       ["a listener", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
       ["a capture callback", "process.setUncaughtExceptionCaptureCallback(fail), setTimeout(fail)", 1],
       ["a Thread that nobody joins", "new Thread(fail)", 1],
-    ])("a Thread calls process.exit(0) while the main thread writes the error of %s", async (_, start, exitCode) => {
+    ])("a Thread calls process.exit(0) while the main thread writes the error of %s", async (name, start, exitCode) => {
+      // The error of a listener is written under the lock of the emitter, which the exit waits for.
+      const beforeExit = name === "a listener" ? "startReader()" : "0";
       const script = `${setup()}
         const message = String(line(400_000)), fail = () => { throw new Error(message); };
         Bun.spawn(["sh", "-c", "read start; exec cat <&3"], { stdio: [sockets[1], "ignore", "ignore", pipe[0]] });
-        all(() => (read(pipe[0], 1), process.on("exit", code => (console.log(code), writeSync(sockets[0], "\\n"))).exit(CODE)));
+        const startReader = () => writeSync(sockets[0], "\\n");
+        process.on("exit", code => (console.log(code), startReader()));
+        all(() => (read(pipe[0], 1), ${beforeExit}, process.exit(CODE)));
         ${start};`;
       for (const code of ["0", ""]) {
         const result = await runScript(script.replace("CODE", code), { env: { BUN_JSC_jsThreadCarriers: "2" } });
         expect(result).toEqual({ stdout: `${exitCode}\n`, stderr: "", exitCode });
       }
     });
-
-    test.each([
-      ["pipe", "const end = pipe[0];"],
-      [
-        "terminal",
-        `const end = openSync("/dev/ptmx", "r+"); libc.unlockpt(end), libc.dup2(openSync(String(libc.ptsname(end)), "w"), 2);`,
-      ],
-    ])(
-      "the deadline of an exit waits for the reader of a full %s",
-      async (_, redirect) => {
-        const result = await runScript(
-          `${setup()} ${redirect}
-        process.on("exit", () => {
-          const text = String(Buffer.alloc(200_000, "x"));
-          // Nothing shows that the ten seconds would have run out.
-          const reader = new Thread(() => (Bun.sleepSync(12_000), read(end, text.length)));
-          writeSync(2, text);
-          console.log(reader.join() === text);
-        });
-        all(() => process.exit(5));`,
-          { env: { ASAN_OPTIONS: "detect_leaks=0:allow_user_segv_handler=1" } },
-        );
-        expect(result).toEqual({ stdout: "true\n", stderr: "", exitCode: 5 });
-      },
-      60_000,
-    );
 
     test("a FileSink of a terminal", async () => {
       const result = await runScript(`${setup()}

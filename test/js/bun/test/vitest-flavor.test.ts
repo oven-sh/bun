@@ -3693,7 +3693,7 @@ describe.concurrent("exports", () => {
         "undefined 1",
         "undefined 1",
         "[]",
-        "TestRunner assertType inject onTestFailed suite vitest",
+        "TestRunner assert assertType inject onTestFailed should suite vitest",
         "true false false",
         "a suite > test",
       ],
@@ -3852,8 +3852,8 @@ describe.concurrent("exports", () => {
         import * as own from "./own.js";
         test("test", () => {
           const found = [all.assert, ofPackage, named, exported.assert, own.assert];
-          console.log(found.map(it => it === assert && it === fromChai.assert).join(" "));
-          console.log(all.should === should, exported === all, all.test === test, exportedTest === test, own.should);
+          console.log(found.map(it => it === all.assert && it() === assert() && it.equal === fromChai.assert.equal).join(" "));
+          console.log(all.should() === should(), exported === all, all.test === test, exportedTest === test, own.should);
           console.log(Object.keys(all).filter(name => !(name in bun)).sort().join(" "));
         });
       `,
@@ -3868,7 +3868,7 @@ describe.concurrent("exports", () => {
     });
   });
 
-  test(`chai loads for a file that can read "assert" or "should", and for no other`, async () => {
+  test(`chai loads when "assert" or "should" is used, and not before`, async () => {
     const loudChai = {
       ...chai,
       "node_modules/chai/index.js": `console.log("chai loads");` + chai["node_modules/chai/index.js"],
@@ -3881,6 +3881,9 @@ describe.concurrent("exports", () => {
       "namespace.test.js": `import * as all from "vitest"; all.test("test", () => {});`,
       "import.test.js": `test("test", async () => { await import("vitest"); });`,
       "package.test.js": `import { test } from "wrap"; test("test", () => {});`,
+      "listed.test.js": `import * as all from "vitest"; all.test("test", () => Bun.inspect([{ ...all }, typeof all.assert]));`,
+      "called.test.js": `import { assert, test } from "wrap"; test("test", () => { console.log("first"); assert(); assert(); });`,
+      "read.test.js": `import { assert, test } from "wrap"; test("test", () => { console.log("first"); assert.equal; });`,
     };
     const runs = Object.entries(files).map(async ([name, text]) => {
       const { log, results } = await runTests({ ...loudChai, ...wrap, [name]: text });
@@ -3891,9 +3894,12 @@ describe.concurrent("exports", () => {
       "default.test.js": "(pass) test",
       "unused.test.ts": "(pass) test",
       "export.test.js": "(pass) test",
-      "namespace.test.js": "chai loads, (pass) test",
+      "namespace.test.js": "(pass) test",
       "import.test.js": "(pass) test",
-      "package.test.js": "chai loads, (pass) test",
+      "package.test.js": "(pass) test",
+      "listed.test.js": "(pass) test",
+      "called.test.js": "first, chai loads, (pass) test",
+      "read.test.js": "first, chai loads, (pass) test",
     });
   });
 
@@ -3911,15 +3917,15 @@ describe.concurrent("exports", () => {
         "with-default.js",
         `import whole, * as all from "vitest"; export const found = typeof all.should + " " + typeof whole.should;`,
         "it.found",
-        "function undefined",
+        "function function",
       ],
-      ["default.js", `import whole from "vitest"; export const found = typeof whole.assert;`, "it.found", "undefined"],
+      ["default.js", `import whole from "vitest"; export const found = typeof whole.assert;`, "it.found", "function"],
       ["star.js", `export * from "vitest";`, "typeof it.assert", "function"],
       ["star-as.js", `export * as all from "vitest";`, "typeof it.all.assert", "function"],
       ["named.js", `export { assert as again, test } from "vitest";`, "typeof it.again", "function"],
       ["renamed.js", `export { test as assert } from "vitest";`, "typeof it.assert.skip", "function"],
-      ["import.js", `export const found = typeof (await import("vitest")).assert;`, "it.found", "undefined"],
-      ["required.cjs", `exports.found = typeof require("vitest").assert;`, "it.found", "undefined"],
+      ["import.js", `export const found = typeof (await import("vitest")).assert;`, "it.found", "function"],
+      ["required.cjs", `exports.found = typeof require("vitest").assert;`, "it.found", "function"],
       [
         "namespace.ts",
         `import * as all from "vitest"; import type * as types from "vitest"; export const found: string = typeof all.assert;`,
@@ -3956,7 +3962,7 @@ describe.concurrent("exports", () => {
     expect({ results, exitCode }).toEqual({ results: ["(pass) test"], exitCode: 0 });
   });
 
-  test(`a file of the project that tsconfig.json names "chai" is not asked for "assert" and "should"`, async () => {
+  test(`a file of the project that tsconfig.json names "chai" can import "vitest"`, async () => {
     const { log, errors, exitCode } = await runTests({
       "tsconfig.json": `{ "compilerOptions": { "paths": { "chai": ["./shim.ts"] } } }`,
       "shim.ts": `export { expect } from "vitest";`,
@@ -3965,10 +3971,10 @@ describe.concurrent("exports", () => {
         import * as all from "vitest";
         import * as star from "./star.ts";
         import { expect } from "chai";
-        all.test("test", () => console.log(typeof all.assert, typeof star.should, star.test === all.test, expect === all.expect));
+        all.test("test", () => console.log(all.assert.equal, star.test === all.test, expect === all.expect));
       `,
     });
-    expect({ log, errors, exitCode }).toEqual({ log: ["undefined undefined true true"], errors: [], exitCode: 0 });
+    expect({ log, errors, exitCode }).toEqual({ log: ["undefined true true"], errors: [], exitCode: 0 });
   });
 
   test(`"assert" is there with --disallow-code-generation-from-strings=strict`, async () => {
@@ -3987,7 +3993,7 @@ describe.concurrent("exports", () => {
     expect({ log, exitCode }).toEqual({ log: ["the project's assert true"], exitCode: 0 });
   });
 
-  test(`the chai of the importing file comes before the chai next to vitest`, async () => {
+  test(`the chai of the test file comes before any other`, async () => {
     const store = "node_modules/.pnpm/vitest@1.0.0/node_modules";
     const packageOfChai = chai["node_modules/chai/package.json"];
     const chaiOf = (owner: string) => `export const assert = () => "${owner}'s assert"; export const should = assert;`;
@@ -4007,12 +4013,8 @@ describe.concurrent("exports", () => {
         import * as all from "vitest";
         import { assert as ofPackage } from "wrap";
         import { assert as ofNested } from "nested";
-        import { join } from "node:path";
         test("test", () => {
           console.log([assert(), all.assert(), ofPackage(), ofNested()].join(", "));
-          // A folder can stand for the importing file.
-          const ofFolder = Bun.resolveSync("bun:test/vitest-with-chai", join(import.meta.dir, "node_modules", "nested"));
-          console.log(decodeURIComponent(ofFolder).endsWith(join("nested", "node_modules", "chai", "index.js")));
         });
       `,
     });
@@ -4027,48 +4029,67 @@ describe.concurrent("exports", () => {
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toContain("(pass) test");
     expect(stdout).toContain(
-      "the project's assert, the project's assert, the project's assert, the package's assert\ntrue\n",
+      "the project's assert, the project's assert, the project's assert, the project's assert\n",
     );
     expect(exitCode).toBe(0);
   });
 
-  test(`without chai, a file fails only if it takes "assert" or "should"`, async () => {
-    const [loads, ofPackage, byName] = await Promise.all([
-      runTests({
-        ...wrap,
-        "a.test.js": `
-          import { test } from "wrap";
-          import * as all from "vitest";
-          test("test", () => console.log(typeof all.assert, "should" in all));
-        `,
-      }),
-      runTests({
-        ...wrap,
-        "a.test.js": `import { assert, test } from "wrap"; test("test", () => assert(true));`,
-      }),
-      runTests({
-        "names.js": `export { assert, test } from "vitest";`,
-        "a.test.js": `import { assert, test } from "./names.js"; test("test", () => assert(true));`,
-      }),
-    ]);
-    expect({ log: loads.log, results: loads.results, exitCode: loads.exitCode }).toEqual({
-      log: ["undefined false"],
-      results: ["(pass) test"],
+  test(`each test file gets the chai that it finds`, async () => {
+    const files = (name: string) => ({
+      [`${name}/node_modules/chai/package.json`]: chai["node_modules/chai/package.json"],
+      [`${name}/node_modules/chai/index.js`]: `export const assert = () => "${name}";`,
+      [`${name}/a.test.js`]: `import { assert, test } from "wrap"; test("test", () => console.log(assert()));`,
+    });
+    const { log, exitCode } = await runTests({ ...wrap, ...files("a"), ...files("b") });
+    expect({ log: log.toSorted(), exitCode }).toEqual({ log: ["a", "b"], exitCode: 0 });
+  });
+
+  test(`the properties of "assert" are those of chai's`, async () => {
+    const { log, exitCode } = await runTests({
+      ...chai,
+      ...wrap,
+      // A function declaration has a "prototype" that can't be reconfigured.
+      "node_modules/chai/index.js": `export function assert() { return this; } assert.equal = () => "real";`,
+      "a.test.js": `
+        import { assert, test, vi } from "wrap";
+        import { assert as real } from "chai";
+        test("test", () => {
+          console.log(Object.keys(assert).join(), Reflect.ownKeys(assert).includes("prototype"), "equal" in assert, assert.call("this"));
+          real.plugin = 1;
+          assert.set = 2;
+          Object.defineProperty(assert, "defined", { value: 3 });
+          console.log(assert.plugin, real.set, real.defined, delete assert.set, "set" in real);
+          const spy = vi.spyOn(assert, "equal").mockReturnValue("spied");
+          console.log(assert.equal(), (spy.mockRestore(), assert.equal()));
+        });
+      `,
+    });
+    expect({ log, exitCode }).toEqual({
+      log: ["equal true true this", "1 2 3 true false", "spied real"],
       exitCode: 0,
     });
-    expect({ errors: ofPackage.errors, exitCode: ofPackage.exitCode }).toEqual({
-      errors: [
-        `SyntaxError: Export named 'assert' not found in module '${join("<dir>", "node_modules", "wrap", "index.js")}'.`,
-      ],
-      exitCode: 1,
+  });
+
+  test(`without chai, only a call of "assert" or "should" fails`, async () => {
+    const { log, results, errors, exitCode } = await runTests({
+      ...wrap,
+      "a.test.js": `
+        import { assert, should, test, vi } from "wrap";
+        test("reads", async () => {
+          console.log(Object.keys(assert).length, assert.equal, (await assert) === assert, typeof vi.mockObject({ should }).should);
+        });
+        test("calls", () => assert(true));
+      `,
     });
-    expect({ errors: byName.errors, exitCode: byName.exitCode }).toEqual({
-      errors: [`SyntaxError: export 'assert' not found in 'bun:test/vitest-with-chai'`],
+    expect({ log, results, errors, exitCode }).toEqual({
+      log: ["0 undefined true function"],
+      results: ["(pass) reads", "(fail) calls"],
+      errors: [`error: "assert" and "should" from "vitest" need the package "chai"`],
       exitCode: 1,
     });
   });
 
-  test(`a mock of "vitest" is seen through a namespace and a re-export, and "assert" stays chai's`, async () => {
+  test(`a mock of "vitest" is seen through a namespace and a re-export`, async () => {
     const files = {
       ...chai,
       ...wrap,
@@ -4084,7 +4105,7 @@ describe.concurrent("exports", () => {
           mock.module("vitest", () => ({ test: "mocked", assert: "mocked" }));
           test("before the module loads", async () => {
             const [{ all }, ofPackage, { assert }] = [await import("./namespace.js"), await import("wrap"), await import("./direct.js")];
-            console.log(all.test, ofPackage.test, all.assert === assert, ofPackage.assert === assert, assert());
+            console.log(all.test, ofPackage.test, all.assert, ofPackage.assert, assert());
           });
         `,
       }),
@@ -4097,14 +4118,14 @@ describe.concurrent("exports", () => {
           import { assert } from "./direct.js";
           test("after the module loaded", () => {
             mock.module("vitest", () => ({ vi: "mocked", assert: "mocked" }));
-            console.log(all.vi, ofPackage.vi, all.assert === assert, ofPackage.assert === assert, assert());
+            console.log(all.vi, ofPackage.vi, all.assert, ofPackage.assert, assert());
           });
         `,
       }),
     ]);
     expect({ before: before.log, later: later.log, exitCodes: [before.exitCode, later.exitCode] }).toEqual({
-      before: ["mocked mocked true true the project's assert"],
-      later: ["mocked mocked true true the project's assert"],
+      before: ["mocked mocked mocked mocked the project's assert"],
+      later: ["mocked mocked mocked mocked the project's assert"],
       exitCodes: [0, 0],
     });
   });
@@ -4117,9 +4138,9 @@ describe.concurrent("exports", () => {
       "direct.js": `import { assert } from "vitest"; export { assert };`,
       "named.js": `export { assert, should } from "vitest";`,
     };
-    const mocked = `mock.module("chai", () => ({ assert: "mocked assert", should: "mocked should" }));`;
-    const printed = `console.log([all.assert, ofPackage.assert, named.assert, direct.assert, all.should, ofPackage.should, named.should].join(", "));`;
-    const [before, later, partial] = await Promise.all([
+    const mocked = `mock.module("chai", () => ({ assert: () => "mocked assert", should: () => "mocked should" }));`;
+    const printed = `console.log([all.assert, ofPackage.assert, named.assert, direct.assert, all.should, ofPackage.should, named.should].map(it => it()).join(", "));`;
+    const [before, later] = await Promise.all([
       runTests({
         ...files,
         "a.test.js": `
@@ -4145,64 +4166,18 @@ describe.concurrent("exports", () => {
           });
         `,
       }),
-      // A mock without "should" still loads the files that can read it.
-      runTests({
-        ...files,
-        "a.test.js": `
-          import { mock, test } from "bun:test";
-          mock.module("chai", () => ({ assert: "mocked assert" }));
-          test("a mock of one name", async () => {
-            const [{ all }, ofPackage] = [await import("./namespace.js"), await import("wrap")];
-            console.log([all.assert, typeof all.should, ofPackage.assert, typeof ofPackage.should].join(", "));
-          });
-        `,
-      }),
     ]);
     const replaced =
       "mocked assert, mocked assert, mocked assert, mocked assert, mocked should, mocked should, mocked should";
     expect({
       before: before.log,
       later: later.log,
-      partial: partial.log,
-      exitCodes: [before.exitCode, later.exitCode, partial.exitCode],
+      exitCodes: [before.exitCode, later.exitCode],
     }).toEqual({
       before: [replaced],
       later: [replaced],
-      partial: ["mocked assert, undefined, mocked assert, undefined"],
-      exitCodes: [0, 0, 0],
+      exitCodes: [0, 0],
     });
-  });
-
-  test(`a file that exports all of "vitest" has a transpiler cache entry of its own under bun test`, async () => {
-    using cache = tempDir("vitest-flavor-chai-cache", {});
-    using dir = tempDir("vitest-flavor-chai-cached", {
-      ...chai,
-      "node_modules/vitest/package.json": `{ "name": "vitest", "type": "module", "main": "index.js" }`,
-      "node_modules/vitest/index.js": `export const assert = () => "the package's assert";`,
-      // The transpiler cache skips small files.
-      "names.js": `export * from "vitest";\n// ` + Buffer.alloc(8192, "-").toString(),
-      "a.test.js": `import { assert, test } from "./names.js"; test("test", () => console.log(assert()));`,
-      "main.js": `import { assert } from "./names.js"; console.log(assert());`,
-    });
-    const printed: string[] = [];
-    for (const args of [["test"], ["main.js"], ["test"], ["main.js"]]) {
-      await using proc = Bun.spawn({
-        cmd: [bunExe(), ...args],
-        env: { ...bunEnv, BUN_RUNTIME_TRANSPILER_CACHE_PATH: String(cache) },
-        cwd: String(dir),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-      printed.push(stdout.split("\n").filter(line => line && !line.startsWith("bun test ")) + ` (${exitCode})`);
-    }
-    expect(readdirSync(String(cache))).not.toBeEmpty();
-    expect(printed).toEqual([
-      "the project's assert (0)",
-      "the package's assert (0)",
-      "the project's assert (0)",
-      "the package's assert (0)",
-    ]);
   });
 
   test(`after vi.resetModules(), "vitest" has the "assert" of the same chai`, async () => {
@@ -4216,20 +4191,11 @@ describe.concurrent("exports", () => {
           const before = await import("./names.js");
           vi.resetModules();
           const [after, { all }] = [await import("./names.js"), await import("./namespace.js")];
-          console.log(before !== after, before.assert === assert, after.assert === assert, all.assert === assert);
+          console.log(before !== after, before.assert.equal === assert.equal, after.assert === before.assert, all.assert === before.assert);
         });
       `,
     });
     expect({ log, exitCode }).toEqual({ log: ["true true true true"], exitCode: 0 });
-  });
-
-  test(`an unused import of "assert" leaves no import behind in TypeScript`, async () => {
-    const { log, results, exitCode } = await runTests({
-      ...chai,
-      "only.ts": `import { assert, should } from "vitest"; module.exports = { check: () => "checked" };`,
-      "a.test.js": `test("test", () => console.log(require("./only.ts").check()));`,
-    });
-    expect({ log, results, exitCode }).toEqual({ log: ["checked"], results: ["(pass) test"], exitCode: 0 });
   });
 
   const globals = {

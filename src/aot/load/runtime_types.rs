@@ -15,11 +15,6 @@ pub(crate) const OTHER_NAMES_OF_TEST_RUNNER: &[u8] = b"declare module \"@jest/gl
 declare module \"vitest\" {
   export * from \"bun:test\";
 }
-declare module \"bun:test/vitest-with-chai\" {
-  export * from \"bun:test\";
-  export const assert: any;
-  export const should: any;
-}
 ";
 
 pub(crate) const GLOBALS_THAT_NOTHING_DECLARES_PATH: &[u8] = b"/$bun/types/globals.d.ts";
@@ -163,15 +158,6 @@ mod tests {
                 BStr::new(name)
             );
         }
-        let with_chai = bun_ast::import_record::VITEST_WITH_CHAI;
-        assert!(is_test_module(with_chai));
-        let module = [
-            &b"declare module \""[..],
-            with_chai,
-            b"\" {\n  export * from \"bun:test\";\n  export const assert: any;\n  export const should: any;\n}\n",
-        ]
-        .concat();
-        assert!(contains(OTHER_NAMES_OF_TEST_RUNNER, &module));
     }
 
     #[test]

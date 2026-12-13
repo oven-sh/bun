@@ -9,4 +9,3 @@ pub use HardcodedModule::{
     set_stream_iter_enabled, stream_iter_enabled,
 };
 pub mod node_builtins;
-pub mod vitest_with_chai;

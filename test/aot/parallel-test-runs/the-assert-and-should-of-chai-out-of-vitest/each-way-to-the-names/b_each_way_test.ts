@@ -6,16 +6,16 @@ import { again, every, should } from "./names.ts";
 import * as own from "./own.ts";
 
 test("each way to the names gives those of chai", () => {
-  console.log("a namespace: " + (all.assert === chai.assert) + ", " + (all.should === chai.should));
-  console.log("a namespace beside a default: " + (beside.assert === assert) + ", " + typeof whole);
-  console.log("export { assert as again }: " + (again === assert) + ", " + (should === chai.should));
-  console.log("export * as every: " + (every.assert === assert) + ", " + (every.test === test));
+  console.log("a namespace: " + all.assert.from + ", " + all.should());
+  console.log("a namespace beside a default: " + (beside.assert === all.assert) + ", " + (whole.assert === all.assert));
+  console.log("export { assert as again }: " + (again === all.assert) + ", " + (should === all.should));
+  console.log("export * as every: " + (every.assert === all.assert) + ", " + (every.test === test));
   console.log("one module: " + (every === all) + ", " + (beside === all));
   console.log(
     "export * beside the file's own name: " +
       own.assert +
       ", " +
-      (own.should === chai.should) +
+      (own.should === all.should) +
       ", " +
       (own.test === test),
   );
@@ -26,4 +26,5 @@ test("each way to the names gives those of chai", () => {
         .join(" "),
   );
   expect(all.test).toBe(test);
+  expect(assert).toBe(chai.assert);
 });

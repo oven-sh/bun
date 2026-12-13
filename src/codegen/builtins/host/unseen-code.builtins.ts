@@ -23,6 +23,8 @@ const moduleLoaders = [
   "%PrivateGlobals%.createInternalModuleById",
   "Bun.ModuleGraph",
   "Bun.plugin",
+  "bun:test/vitest.assert",
+  "bun:test/vitest.should",
   "node:module._extensions",
   "node:module._load",
   "node:module.runMain",

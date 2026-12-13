@@ -12,8 +12,9 @@ test("a file that takes neither name loads without chai", async () => {
   expect(loaded.test).toBe(test);
 });
 
-test("a file that takes a name fails as it is loaded", async () => {
+test("only a named import fails as it is loaded", async () => {
   console.log("out of the package: " + (await import("./takes-of-package.js").then(() => "loaded", said)));
   console.log("export { assert }: " + (await import("./takes-of-export.js").then(() => "loaded", said)));
   console.log("a named import: " + (await import("./takes-by-name.js").then(() => "loaded", said)));
+  expect(() => all.assert(true)).toThrow('need the package "chai"');
 });

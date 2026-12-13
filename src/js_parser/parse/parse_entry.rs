@@ -2399,19 +2399,17 @@ impl<'a, 'log> Parser<'a, 'log> {
             }
         }
 
-        if !p.chai_imports.names.is_empty() {
+        if !p.chai_imports.0.is_empty() {
             let chai_imports = core::mem::take(&mut p.chai_imports);
             p.generate_import_stmt(
                 b"chai",
-                &chai_imports.names,
+                &chai_imports.0,
                 &mut before,
                 None,
                 b"import_",
                 js_ast::PartTag::None,
             )
             .expect("unreachable");
-            // The scanner drops what is left of a statement whose names are all unused.
-            p.chai_imports = chai_imports;
         }
 
         if p.server_components_wrap_ref.is_valid() {

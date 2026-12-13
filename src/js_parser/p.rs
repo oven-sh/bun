@@ -4193,8 +4193,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 && path.text == b"vitest"
                 && let Some(name) = crate::parser::ChaiImports::name(alias)
             {
-                self.chai_imports
-                    .push(stmt.import_record_index, name, r#ref);
+                self.chai_imports.0.push((name, r#ref));
                 self.did_apply_test_feature = true;
                 continue;
             }

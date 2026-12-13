@@ -518,14 +518,10 @@ In `bun test`, `"vitest"` is a built-in module, like `"bun:test"` and `"@jest/gl
 
 `"vitest"` also exports `suite`, `vitest`, `onTestFailed`, `assertType` and `TestRunner.getCurrentTest()`, which returns the running test's [`task`](#test-context). `TestRunner.getCurrentSuite()` returns the collector of the `describe` block whose callback is running, or of the file: its `tasks` are the tests and the collectors of the blocks registered in it so far. Of Vitest's collector, it has `type`, `name`, `mode`, `suite`, `file` and `tasks`. `tasks` is a view: a change to the array doesn't change which tests run. A test that `-t` filters out is listed with the mode `"skip"` as soon as it is registered. `"vitest"` exports `inject` too, which always returns `undefined`, because `bun test` has no `provide` option or global setup file to provide a value.
 
-`"vitest"` also exports chai's `assert` and `should`. They come from the `chai` package in your `node_modules`, which Vitest depends on. If `chai` isn't there, as with pnpm, Bun looks next to the installed `vitest`. A named import has them, and so do `import * as` and a re-export such as `export * from "vitest"`, also when the re-export is in a package.
+`"vitest"` also exports chai's `assert` and `should`. They come from the `chai` package in your `node_modules`, which Vitest depends on. If `chai` isn't there, as with pnpm, Bun uses the copy next to `vitest`.
 
-- Each file gets the chai that it resolves itself. A package that re-exports `"vitest"` resolves chai from its own folder, so with two versions of chai installed it can get another one than your test file.
-- A named import of other names never loads chai. A file with `import * as`, `export * from "vitest"` or `export { assert } from "vitest"` loads chai if it's installed, even if nothing reads `assert` or `should`.
-- Without chai, `import { assert } from "vitest"` fails with `Cannot find package 'chai'`, and `export { assert } from "vitest"` with `export 'assert' not found`. The other ways to import `"vitest"` still load, and have no `assert` and `should`.
-- `import("vitest")`, `require("vitest")`, the default export and `vi.importActual("vitest")` don't have them.
-- If `node_modules/chai` is a link to a folder outside of a `node_modules/chai`, only a named import has them.
-- A `mock.module("vitest", ...)` factory doesn't replace them. A mock of `"chai"` that returns both does.
+- `import { assert } from "vitest"` gives chai's own function, and fails if chai isn't installed.
+- Any other import, such as `import * as` or a package that re-exports `"vitest"`, gives a proxy that loads the test file's chai when you first use it. It behaves the same, but isn't `===` to chai's function.
 
 In a file that imports from `"vitest"`, the globals (`test`, `describe`, `beforeEach`, ...) come from `"vitest"` too. Set [`globals = "vitest"`](/test/configuration#globals) in `bunfig.toml` to do that for every file.
 
@@ -556,7 +552,7 @@ A directive in one file of your project does the same as the `types` entry:
 - Load an entry only after you uninstall `vitest`. The entry and the package declare the same module, and their declarations conflict.
 - The types follow Vitest 5, where `Matchers` and `Assertion` have two type parameters, `R` and `T`. TypeScript rejects a `declare module "vitest"` block that declares them with Vitest 4's `<T = any>`.
 - The types declare what `bun test` implements. Vitest's other entry points, such as `vitest/node` and `vitest/config`, have no types, because Bun doesn't have those modules.
-- `assert` and `should` get their types from `@types/chai`. Without it, they are `any`. TypeScript also accepts them on `import("vitest")` and `require("vitest")`, where they are `undefined` at run time.
+- `assert` and `should` get their types from `@types/chai`. Without it, they are `any`.
 - `inject()` has the type `ProvidedContext[key] | undefined`, because it returns `undefined`.
 
 ## Promises

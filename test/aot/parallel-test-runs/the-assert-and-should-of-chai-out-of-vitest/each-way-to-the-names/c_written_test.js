@@ -7,5 +7,5 @@ test("a file that is written while the tests run gets the same module", async ()
   const text = 'export * as all from "vitest";\nexport { assert } from "vitest";\n';
   writeFileSync(join(import.meta.dir, "written.mjs"), text);
   const written = await import("./written" + ".mjs");
-  console.log("its namespace: " + (written.all === all) + ", its assert: " + (written.assert === assert));
+  console.log("its namespace: " + (written.all === all) + ", its assert: " + (written.assert.from === assert.from));
 });

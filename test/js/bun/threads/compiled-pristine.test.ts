@@ -98,11 +98,16 @@ const common = `
   }
   const oddValuesFor = (key, inherited) => key === "constructor" ? [{ [Symbol.species]: OddSpecies }] : typeof inherited === "function" ? oddMethods : [false];
 
+  // Plain accesses may be reordered, but not on x64, where a fence would only hide a short race.
+  const isOrdered = process.arch === "x64";
+  function keepOrder() { if (!isOrdered) Atomics.store(signals, delay, 0), Atomics.load(signals, delay); }
+
   const thread = new Thread(() => {
     for (let round = 0; !isOver; ) {
       const object = next;
       if (!object) continue;
       next = null;
+      keepOrder();
       for (let i = round++ % 64; i--; ) Atomics.load(signals, delay);
       Reflect.defineProperty(object, hook.key, { value: hook.value, writable: true });
       Atomics.store(signals, isChanged, 1);
@@ -117,6 +122,7 @@ const common = `
         // With too few cores each round takes a time slice.
         for (let round = 0, end = Date.now() + 100; round < 256 && Date.now() < end; round++, races++) {
           Atomics.store(signals, isChanged, (uses = 0));
+          keepOrder();
           try { form(round); } catch (error) { if (!Object.hasOwn(current, hook.key)) throw error; }
           while (!Atomics.load(signals, isChanged));
           if (!isRight) { console.log(text, "does not expect", String(hook.key)); process.exit(1); }

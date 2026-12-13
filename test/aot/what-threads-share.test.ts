@@ -529,3 +529,37 @@ test.concurrent("no object hides among the elements of a typed array or a built-
     console.log(new Thread(() => stores.findIndex(store => succeeds(store, false) || succeeds(store, true))).join());`;
   expect((await analyze(program)).run).toEqual({ ...passed, stdout: "-1\n" });
 });
+
+test.concurrent(
+  "a local list is not shared if the only thread is behind an option that no caller turns on",
+  async () => {
+    const program = `
+    function alone(n) { const list = []; for (let i = 0; i < n; i++) list.push({ i }); return list.length; }
+    function inParallel(n) { const threads = [0, 1].map(() => new Thread(() => n / 2)); return threads[0].join() + threads[1].join(); }
+    function run(n, isParallel) { if (isParallel) return inParallel(n); return alone(n); }
+    console.log(run(process.argv.length * 5, false)); // either`;
+    expect(await analyze(program)).toEqual({
+      missed: [],
+      needless: [],
+      untracked: ["aot: sharing: untracked code may start a thread"],
+      run: { ...passed, stdout: "10\n" },
+    });
+  },
+);
+
+test.concurrent.each([
+  ["the build asks for threads", "", "event.target[name]", ["--compile-exec-argv=--useJSThreads"]],
+  ["the program names only Lock", "new Lock().hold(() => {});", "Atomics.load(event.target, name)", []],
+  ["the thread in sight runs a bound function", "new Thread((() => 1).bind(null)).join();", "event.target[name]", []],
+])("threads that are started out of sight lose no write if %s", async (_, start, read, flags) => {
+  const program = `${start}
+    const name = String.fromCharCode(84, 104, 114, 101, 97, 100).slice(Date.now() < 0), event = new Event("any");
+    dispatchEvent(event);
+    const list = [];
+    const threads = [0, 1, 2, 3].map(() => new (${read})(() => {
+      for (let i = 0; i < 20000; i++) list.push(i); // shared
+    }));
+    for (const thread of threads) thread.join();
+    console.log(list.length);`;
+  expect(await analyze(program, ...flags)).toMatchObject({ missed: [], run: { ...passed, stdout: "80000\n" } });
+});

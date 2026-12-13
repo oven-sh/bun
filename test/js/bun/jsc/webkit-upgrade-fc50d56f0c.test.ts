@@ -284,7 +284,8 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
   // upstream's. Bun keeps the async context of a reaction where upstream keeps the promise that the reaction settles,
   // so every row runs without and with an AsyncLocalStorage store.
   const uncaughtCases: [name: string, start: string, pausesIn: string[]][] = [
-    // The Promise constructor catches what its executor throws before that becomes a rejection: no pause (a FIXME upstream).
+    // The Promise constructor catches what its executor throws before that becomes a rejection: no pause. Upstream's
+    // test names this as a gap.
     ["Promise.ExceptionInPromiseConstructor", "testThrowingInPromise()", []],
     ["Promise.ExceptionInPromiseThenWithoutCatch", "testThrowingInPromiseThen()", ["doThrow"]],
     ["Promise.ExceptionInPromiseThenWithCatch", "testThrowingInPromiseThenWithCatch()", []],

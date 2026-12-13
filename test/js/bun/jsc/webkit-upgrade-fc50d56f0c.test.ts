@@ -259,7 +259,10 @@ describe.concurrent("WebKit fc50d56f0c upgrade", () => {
     });
     await using proc = Bun.spawn({
       cmd: [bunExe(), "--inspect-wait=ws://127.0.0.1:0/uncaught-in-promise", "entry.mjs"],
-      env: bunEnv,
+      // A pause of the debugger at a throw leaves the check of an exception scope open (Debugger::pauseIfNeeded(), under
+      // VM::throwException()), in the engine before this sync too. The lane that validates those checks would stop the
+      // process at its first pause.
+      env: { ...bunEnv, BUN_JSC_validateExceptionChecks: undefined },
       cwd: String(dir),
       stdout: "pipe",
       stderr: "pipe",

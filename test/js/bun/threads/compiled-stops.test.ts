@@ -199,3 +199,46 @@ test.concurrent(
       console.log(count + (await load()\`echo $WHEN\`.text()).trim() === "0late");`),
   120_000,
 );
+
+async function compileAndRunEach(text: string, names: string[]) {
+  using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
+  expect(compiled).toMatchObject({ exitCode: 0 });
+  const results = [];
+  for (const name of names) results.push(await run([executable, name]));
+  return results;
+}
+
+// One thread lists Crypto.prototype, which holds up a second in the first read of `crypto`. The store waits for the second, behind its tests.
+test.concurrent.each(["Object.freeze", "Thread.restrict"])(
+  "a store that is the first to use a built-in is not made after %s() has returned",
+  async change => {
+    const text = `
+      class Box { value = null; }
+      for (let i = 0; i < 20000; i++) Crypto.prototype["p" + i] = i;
+      const box = new Box(), arrived = new Int32Array(new SharedArrayBuffer(4)), name = process.argv[2], n = process.argv.length;
+      function beginAfter(milliseconds) {
+        for (Atomics.add(arrived, 0, 1); Atomics.load(arrived, 0) < 4; );
+        for (const end = performance.now() + milliseconds; performance.now() < end; );
+      }
+      function replaces() { for (let i = 0; i < 100 * n; i++) if (i === n) box.value = crypto; }
+      function adds() { for (let i = 0; i < 100 * n; i++) if (i === n) box.added = crypto; }
+      const threads = [
+        new Thread(() => { beginAfter(0); return Object.getOwnPropertyDescriptors(Crypto.prototype); }),
+        new Thread(() => { beginAfter(0.5); return crypto; }),
+        new Thread(() => { beginAfter(1); try { name === "adds" ? adds() : replaces(); } catch {} }),
+      ];
+      const untyped = JSON.parse("0", () => box), count = () => Object.values(box).filter(Boolean).length;
+      beginAfter(2);
+      ${change}(untyped);
+      const before = count();
+      for (const thread of threads) thread.join();
+      console.log(name, count() - before);`;
+    const names = ["replaces", "adds"].flatMap(name => Array(5).fill(name));
+    expect(await compileAndRunEach(text, names)).toEqual(
+      names.map(name => ({ stdout: name + " 0\n", stderr: "", exitCode: 0 })),
+    );
+  },
+  120_000,
+);

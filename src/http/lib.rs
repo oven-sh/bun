@@ -138,8 +138,8 @@ pub enum RedirectCredentialsPolicy {
 
 pub use bun_http_types::Encoding::Encoding;
 pub use header_value_iterator::{
-    HeaderValueIterator, connection_header_keep_alive, fold_transfer_encoding, header_has_token,
-    upgrade_header_is_not_h2,
+    ConnectionPersistence, HeaderValueIterator, connection_persistence, fold_transfer_encoding,
+    header_has_token, upgrade_header_is_not_h2,
 };
 pub use init_error::InitError;
 
@@ -783,7 +783,7 @@ pub struct HTTPClient<'a> {
     pub progress: Option<&'a mut bun_core::Progress::Progress>,
 
     pub flags: Flags,
-    /// Delivers the body in chunks even without `Signals::body_receive_mode`.
+    /// Delivers the body in chunks even without `Signals::WithBackpressure`.
     pub is_streaming_response_body: bool,
 
     /// Per-request override of the global [`IDLE_TIMEOUT_SECONDS`], set from
@@ -899,6 +899,7 @@ use bun_uws as uws;
 use bun_wyhash::Wyhash;
 
 use crate::http_context::HTTPSocket as HttpSocket;
+use crate::http_request_body::StreamFraming;
 use crate::internal_state::{RequestStage, ResponseStage, TransportEnd, WaitingFor};
 use crate::proxy_tunnel::TunnelClosed;
 use crate::ssl_wrapper::SSLWrapper;
@@ -2332,11 +2333,10 @@ impl<'a> HTTPClient<'a> {
                 }
                 Some(KnownHeader::Connection) => {
                     override_connection_header = true;
-                    match connection_header_keep_alive(header_str(header_values[i])) {
-                        Some(false) => {
-                            self.flags.disable_keepalive = true;
-                        }
-                        _ => {}
+                    if connection_persistence(header_str(header_values[i]))
+                        == ConnectionPersistence::Close
+                    {
+                        self.flags.disable_keepalive = true;
                     }
                 }
                 Some(KnownHeader::IfModifiedSince) => {
@@ -2395,16 +2395,19 @@ impl<'a> HTTPClient<'a> {
                     HTTPRequestBody::Stream(stream) => stream.framing,
                     _ => Default::default(),
                 };
-                if let Some(content_length) = framing.content_length {
-                    let value = itoa(&mut buffer.content_length, content_length);
-                    append(Header::new(CONTENT_LENGTH_HEADER_NAME, value));
-                } else if self.flags.upgrade_state == HTTPUpgradeState::None {
-                    append(match framing.transfer_encoding {
-                        Some(value) => {
-                            Header::new(CHUNKED_ENCODED_HEADER.name(), header_str(value))
-                        }
-                        None => CHUNKED_ENCODED_HEADER,
-                    });
+                match framing {
+                    StreamFraming::ContentLength(content_length) => {
+                        let value = itoa(&mut buffer.content_length, content_length);
+                        append(Header::new(CONTENT_LENGTH_HEADER_NAME, value));
+                    }
+                    _ if self.flags.upgrade_state != HTTPUpgradeState::None => {}
+                    StreamFraming::TransferEncoding(value) => {
+                        append(Header::new(
+                            CHUNKED_ENCODED_HEADER.name(),
+                            header_str(value),
+                        ));
+                    }
+                    StreamFraming::Chunked => append(CHUNKED_ENCODED_HEADER),
                 }
             } else {
                 let value = itoa(&mut buffer.content_length, body_len);
@@ -3762,13 +3765,13 @@ impl<'a> HTTPClient<'a> {
     /// Otherwise the consumer takes `decoded_body` itself, with the last result.
     #[inline]
     fn streams_response_body(&self) -> bool {
-        self.is_streaming_response_body || self.signals.body_receive_mode.is_some()
+        self.is_streaming_response_body || self.signals.has_backpressure()
     }
 
     /// `fetch()` and S3. The CLI's requests, which nothing aborts, decode what arrives in one go.
     #[inline]
     fn decodes_in_passes(&self) -> bool {
-        self.state.encoding.is_compressed() && self.signals.aborted.is_some()
+        self.state.encoding.is_compressed() && self.signals.can_abort()
     }
 
     /// Returns whether nobody will read the body. What is held of it goes, and the framing has already counted what arrived.
@@ -4224,8 +4227,7 @@ impl<'a> HTTPClient<'a> {
         self.report_progress(total_received);
 
         // done or streaming
-        let is_done =
-            content_length.is_some() && self.state.total_body_received >= content_length.unwrap();
+        let is_done = content_length.is_some_and(|len| self.state.total_body_received >= len);
         let is_streaming = self.streams_response_body();
         if is_done || is_streaming || content_length.is_none() {
             let processed = self.process_received_body(is_done)?;
@@ -4295,7 +4297,7 @@ impl<'a> HTTPClient<'a> {
 
     /// Fails the body at a malformed chunk. A `fetch()` reader still gets the chunks decoded ahead of it, like in Node.
     fn on_malformed_chunk(&mut self) -> crate::Error {
-        self.state.flags.has_body_ahead_of_failure = self.signals.body_receive_mode.is_some()
+        self.state.flags.has_body_ahead_of_failure = self.signals.has_backpressure()
             && !self.state.encoding.is_compressed()
             // If the head wasn't reported yet, the Response is built from the failure and has no readable body.
             && self.state.metadata.is_none()
@@ -4379,10 +4381,10 @@ impl<'a> HTTPClient<'a> {
                 }
                 Some(KnownHeader::Connection) => {
                     // `close` on any field line, any status, is sticky (RFC 9110 §5.3, RFC 9112 §9.6).
-                    match connection_header_keep_alive(header.value()) {
-                        Some(false) => self.state.flags.allow_keepalive = false,
-                        Some(true) => has_keep_alive_token = true,
-                        None => {}
+                    match connection_persistence(header.value()) {
+                        ConnectionPersistence::Close => self.state.flags.allow_keepalive = false,
+                        ConnectionPersistence::KeepAlive => has_keep_alive_token = true,
+                        ConnectionPersistence::Unspecified => {}
                     }
                 }
                 Some(KnownHeader::KeepAlive) => {
@@ -4642,9 +4644,7 @@ impl<'a> HTTPClient<'a> {
         // alone. `Connection: close` only means the socket won't be reused, so a
         // `Content-Length: 0` response is still complete.
         if self.method.has_body()
-            && (content_length.is_none()
-                || content_length.unwrap() > 0
-                || self.state.transfer_encoding == Encoding::Chunked)
+            && (content_length != Some(0) || self.state.transfer_encoding == Encoding::Chunked)
         {
             if follows_redirect {
                 // WHATWG HTTP-redirect fetch runs on the response head; the 3xx

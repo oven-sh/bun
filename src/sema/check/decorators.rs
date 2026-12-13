@@ -41,6 +41,16 @@ pub(super) struct DecoratorInProgress {
     reported_by_nested: Option<Vec<Reported>>,
 }
 
+/// `getDiagnosticHeadMessageForDecoratorResolution`
+pub(super) fn head_message_for_decorator_resolution(hir: &File, owner: DecoratorOwner) -> u32 {
+    match owner {
+        DecoratorOwner::Class(_) => 1238,
+        DecoratorOwner::Param(_) => 1239,
+        DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
+        DecoratorOwner::Member(_) => 1241,
+    }
+}
+
 impl<'p, 's> Checker<'p, 's> {
     fn class_of_decorated(
         &self,
@@ -382,13 +392,13 @@ impl<'p, 's> Checker<'p, 's> {
         &self,
         name_type: TypeId,
         is_private: bool,
-        is_static: bool,
+        side: ClassSide,
     ) -> TypeId {
         let boolean = |b: bool| if b { TypeId::TRUE } else { TypeId::FALSE };
         let members = [
             (&b"name"[..], name_type),
             (b"private", boolean(is_private)),
-            (b"static", boolean(is_static)),
+            (b"static", boolean(side == ClassSide::Static)),
         ]
         .into_iter()
         .map(|(name, ty)| Prop {
@@ -415,7 +425,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> TypeId {
         let hir = self.hir(file);
         let member = hir[node];
-        let is_static = member.flags.contains(Flags::STATIC);
+        let side = ClassSide::of(member.flags);
         let (key, name_kind) = hir.key_of(hir.node(node));
         let is_private = matches!(key, PropKey::Private(_));
         let name_type = match key {
@@ -437,7 +447,7 @@ impl<'p, 's> Checker<'p, 's> {
         };
         let context_type = self.try_create_type_reference(context, &[this_type, value_type]);
         let override_type =
-            self.get_class_member_decorator_context_override_type(name_type, is_private, is_static);
+            self.get_class_member_decorator_context_override_type(name_type, is_private, side);
         self.intersection(&[context_type, override_type])
     }
 
@@ -775,12 +785,6 @@ impl<'p, 's> Checker<'p, 's> {
         if self.is_untyped_function_call(function, apparent, sigs.len(), constructs) {
             return any_signature;
         }
-        let head = match owner {
-            DecoratorOwner::Class(_) => 1238,
-            DecoratorOwner::Param(_) => 1239,
-            DecoratorOwner::Member(m) if hir[m].kind == MemberKind::Property => 1240,
-            DecoratorOwner::Member(_) => 1241,
-        };
         if self
             .decorator_signatures_in_progress
             .contains(&(file, owner))
@@ -821,7 +825,7 @@ impl<'p, 's> Checker<'p, 's> {
                 e,
                 apparent,
                 (SignatureKind::Call, false),
-                Some(head),
+                Some(head_message_for_decorator_resolution(hir, owner)),
             );
             return any_signature;
         }
@@ -840,7 +844,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             ExpectsReturn::Yes,
-            Some(head),
         );
         // A decorator has no entry in `calls`.
         if let Some(reported) = self.call_resolution_errors.take() {

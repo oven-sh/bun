@@ -5,9 +5,10 @@ use std::hash::Hash;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::calls::Calls;
+use crate::calls::{Calls, Foreign};
 use crate::codec::{Codec, Maps, Reader};
 use crate::ir::*;
+use crate::may_call::MayCall;
 use crate::unit::facts_start;
 use crate::{FastMap, FastSet, Location};
 
@@ -28,6 +29,8 @@ pub struct World {
     pub target: String,
     /// The directory that the names of files start from, if it is not the current one.
     pub root: std::path::PathBuf,
+    /// To be set before the first use of [`World::calls`].
+    pub foreign: Foreign,
     syms: Interned<String>,
     expns: Interned<Box<[Sym]>>,
     tys: Interned<TyKind>,
@@ -39,11 +42,14 @@ pub struct World {
     pub impls: Vec<Impl>,
     funcs: Vec<(Func, usize)>,
     func_of: FastMap<Def, usize>,
+    generics: FastMap<Def, Generics>,
     implementors: FastMap<Def, Vec<Def>>,
     exports: FastMap<Sym, Def>,
     members: FastSet<Sym>,
     units: Vec<Loaded>,
+    pub(crate) by_segment: OnceLock<Vec<(u64, Def)>>,
     calls: OnceLock<Calls>,
+    may_call: OnceLock<MayCall>,
 }
 
 struct Interned<T> {
@@ -174,6 +180,7 @@ impl World {
             self.func_of.insert(it.def, self.funcs.len());
             self.funcs.push((it, unit));
         });
+        each!(|it: Generics| self.generics.insert(it.def, it));
         each!(|it: LevelAt| levels.push(it));
         self.units.push(Loaded {
             index,
@@ -202,7 +209,9 @@ impl World {
         for unit in &mut self.units {
             (unit.bytes, unit.maps) = Default::default();
         }
-        (self.funcs, self.func_of, self.tys, self.adts, self.calls) = Default::default();
+        (self.funcs, self.func_of, self.tys, self.adts) = Default::default();
+        (self.calls, self.may_call) = Default::default();
+        self.generics = Default::default();
     }
 
     pub fn str(&self, sym: Sym) -> &str {
@@ -244,6 +253,10 @@ impl World {
         &self.tys.items[ty.0 as usize]
     }
 
+    pub fn find_ty(&self, kind: &TyKind) -> Option<Ty> {
+        self.tys.numbers.get(kind).map(|&n| Ty(n))
+    }
+
     pub fn tys(&self) -> impl Iterator<Item = Ty> + use<> {
         (0..self.tys.items.len() as u32).map(Ty)
     }
@@ -269,8 +282,16 @@ impl World {
         self.funcs.iter().map(|it| &it.0)
     }
 
+    pub fn generics(&self, def: Def) -> Option<&Generics> {
+        self.generics.get(&def)
+    }
+
     pub fn calls(&self) -> &Calls {
         self.calls.get_or_init(|| Calls::new(self))
+    }
+
+    pub fn may_call(&self) -> &MayCall {
+        self.may_call.get_or_init(|| MayCall::new(self))
     }
 
     /// Decoded on each call.
@@ -344,28 +365,32 @@ impl World {
 
 /// `items.iter().map(visit).collect()`, on every core.
 pub fn parallel<I: Sync, T: Send>(items: &[I], visit: impl Fn(&I) -> T + Sync) -> Vec<T> {
-    const CHUNK: usize = 64;
+    const MAX_CHUNK: usize = 64;
+    const CHUNKS_PER_THREAD: usize = 4;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let size = (items.len() / (threads * CHUNKS_PER_THREAD)).clamp(1, MAX_CHUNK);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
         loop {
-            let start = next.fetch_add(CHUNK, Ordering::Relaxed);
+            let start = next.fetch_add(size, Ordering::Relaxed);
             if start >= items.len() {
                 return done;
             }
-            let chunk = &items[start..items.len().min(start + CHUNK)];
+            let chunk = &items[start..items.len().min(start + size)];
             done.push((start, chunk.iter().map(&visit).collect::<Vec<T>>()));
         }
     };
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
     let mut done: Vec<(usize, Vec<T>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let handles: Vec<_> = (1..threads.min(items.len()))
+            .map(|_| scope.spawn(work))
+            .collect();
         let join = |handle: std::thread::ScopedJoinHandle<'_, _>| {
             handle
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         };
-        handles.into_iter().flat_map(join).collect()
+        (work().into_iter().chain(handles.into_iter().flat_map(join))).collect()
     });
     done.sort_by_key(|it| it.0);
     done.into_iter().flat_map(|it| it.1).collect()

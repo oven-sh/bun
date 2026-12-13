@@ -185,8 +185,9 @@ impl DirectoryRoute {
         }
 
         let (body_offset, body_len): (u64, u64) = match range {
-            RangeRequest::Result::Satisfiable { .. } => {
-                write_content_range(resp, range, size).unwrap()
+            RangeRequest::Result::Satisfiable { start, end } => {
+                write_content_range(resp, range, size);
+                (start, end - start + 1)
             }
             RangeRequest::Result::Unsatisfiable => {
                 write_content_range(resp, range, size);
@@ -220,7 +221,6 @@ impl DirectoryRoute {
             resp: unsafe { StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type: FileType::File,
-            pollable: false,
             offset: body_offset,
             length: Some(body_len),
             owner: StreamOwner::DirectoryRoute(route),

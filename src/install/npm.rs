@@ -54,9 +54,8 @@ pub fn whoami(manager: &mut PackageManager) -> Result<Vec<u8>, WhoamiError> {
     let registry = &manager.options.scope;
     let registry_url = registry.url.url();
 
-    if !registry.user.is_empty() {
-        let sep = strings::index_of_char(&registry.user, b':').unwrap();
-        return Ok(registry.user[..sep as usize].to_vec());
+    if let Some((username, _)) = strings::split_once_char(&registry.user, b':') {
+        return Ok(username.to_vec());
     }
 
     if !registry_url.username.is_empty() {
@@ -2410,7 +2409,7 @@ impl PackageManifest {
                 let sliced_version = SlicedString::init(version_name, version_name);
                 let parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     // Not an error: an error fails the install. npm skips such a key in silence.
                     if PackageManager::verbose_install() {
                         log.add_warning_fmt(
@@ -2687,7 +2686,7 @@ impl PackageManifest {
                 let mut sliced_version = SlicedString::init(version_name, version_name);
                 let mut parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     continue;
                 }
                 // We only need to copy the version tags if it contains pre and/or build
@@ -2695,7 +2694,7 @@ impl PackageManifest {
                     let version_string = string_builder.append::<SemverString>(version_name);
                     sliced_version = version_string.sliced(string_builder.allocated_slice());
                     parsed_version = Semver::Version::parse(sliced_version);
-                    debug_assert!(parsed_version.valid);
+                    debug_assert!(parsed_version.is_valid());
                     debug_assert!(
                         parsed_version.version.tag.has_build()
                             || parsed_version.version.tag.has_pre()
@@ -2771,17 +2770,15 @@ impl PackageManifest {
                         match bin {
                             JSON::E::JsonValue::Object(obj) => {
                                 // npm (normalize-package-bin) skips a value that is not a string.
-                                let mut entries = obj
+                                let entries = obj
                                     .get()
                                     .properties()
                                     .iter()
                                     .filter_map(|p| Some((p.key.slice(), p.value.as_str()?)));
-                                match entries.clone().count() {
-                                    0 => {}
-                                    1 => {
-                                        let (bin_name, value) =
-                                            entries.next().expect("counted: one entry");
-
+                                let mut counted = entries.clone();
+                                match (counted.next(), counted.count()) {
+                                    (None, _) => {}
+                                    (Some((bin_name, value)), 0) => {
                                         package_version.bin = Bin {
                                             tag: bin::Tag::NamedFile,
                                             _padding_tag: [0; 3],
@@ -2791,14 +2788,13 @@ impl PackageManifest {
                                             ]),
                                         };
                                     }
-                                    len => {
+                                    (Some(_), others) => {
                                         let group_start = extern_strings_bin_entries_cursor;
-                                        let group_len = len * 2;
+                                        let group_len = (others + 1) * 2;
 
-                                        let mut is_identical = match &prev_extern_bin_group {
-                                            Some(r) => r.len() == group_len,
-                                            None => false,
-                                        };
+                                        let mut identical_to = prev_extern_bin_group
+                                            .clone()
+                                            .filter(|prev| prev.len() == group_len);
 
                                         // The boxed slice is fully initialised
                                         // (`vec![Default; n].into_boxed_slice()` in the counting
@@ -2812,16 +2808,16 @@ impl PackageManifest {
                                             let cur = string_builder.append::<ExternalString>(s);
                                             all_extern_strings_bin_entries[group_start + group_i] =
                                                 cur;
-                                            if is_identical {
-                                                let prev = prev_extern_bin_group.as_ref().unwrap();
-                                                let prev_item = all_extern_strings_bin_entries
-                                                    [prev.start + group_i];
-                                                is_identical = cur.hash == prev_item.hash;
-                                            }
+                                            identical_to = identical_to.filter(|prev| {
+                                                cur.hash
+                                                    == all_extern_strings_bin_entries
+                                                        [prev.start + group_i]
+                                                        .hash
+                                            });
                                         }
 
-                                        let final_range = if is_identical {
-                                            prev_extern_bin_group.clone().unwrap()
+                                        let final_range = if let Some(prev) = identical_to {
+                                            prev
                                         } else {
                                             let r = group_start..group_start + group_len;
                                             prev_extern_bin_group = Some(r.clone());

@@ -12,6 +12,7 @@ use crate::hir::{
     TypeNodeId, TypeParamId, VarDeclId, is_parenthesized,
 };
 use crate::program::FileId;
+use crate::resolve::ScriptKind;
 use bun_core::lexer;
 use bun_core::strings::wtf8_byte_sequence_length;
 use std::borrow::Cow;
@@ -218,20 +219,26 @@ pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: 
 
 /// `GetLeadingCommentRanges`
 pub(super) fn get_leading_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, false)
+    iterate_comment_ranges(text, pos, CommentSide::Leading)
 }
 
 /// `GetTrailingCommentRanges`
 pub(super) fn get_trailing_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, true)
+    iterate_comment_ranges(text, pos, CommentSide::Trailing)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CommentSide {
+    Leading,
+    Trailing,
 }
 
 /// `iterateCommentRanges`: the spans of the comments that follow `pos`. A `//` comment extends to
 /// its line break. Comments on `pos`'s line are trailing comments of the preceding token. They're
-/// skipped unless `trailing` is set, which also stops the scan at the end of that line.
-fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(usize, usize)> {
+/// skipped unless `side` is `Trailing`, which also stops the scan at the end of that line.
+fn iterate_comment_ranges(text: &[u8], mut pos: usize, side: CommentSide) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut collecting = trailing;
+    let mut collecting = side == CommentSide::Trailing;
     if pos == 0 {
         collecting = true;
         // `isShebangTrivia`, `scanShebangTrivia`
@@ -247,7 +254,7 @@ fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(u
                 } else {
                     1
                 };
-                if trailing {
+                if side == CommentSide::Trailing {
                     break;
                 }
                 collecting = true;
@@ -1049,9 +1056,11 @@ impl<'a, 's> Spans<'a, 's> {
     }
 
     fn language_variant(self) -> LanguageVariant {
-        match matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js {
-            true => LanguageVariant::Jsx,
-            false => LanguageVariant::Standard,
+        match self.hir.kind {
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx | ScriptKind::Tsx) | FileKind::Json => {
+                LanguageVariant::Jsx
+            }
+            FileKind::Code(ScriptKind::Ts) | FileKind::Declaration => LanguageVariant::Standard,
         }
     }
 
@@ -1091,7 +1100,7 @@ impl<'a, 's> Spans<'a, 's> {
             end if end != 0 && (end >= start || self.hir.kind == FileKind::Json) => end,
             // `jsErrorAtRange`: so does a missing node, which starts after the trivia it precedes.
             end if end != 0
-                && self.hir.is_js
+                && self.hir.is_js()
                 && self.skip_trivia(end as usize) == start as usize =>
             {
                 end

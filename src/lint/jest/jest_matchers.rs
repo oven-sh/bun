@@ -376,7 +376,7 @@ pub(crate) mod prefer_to_have_been_called_times {
             .matcher()
             .is_some_and(|it| it.is_name_equal("toHaveLength"))
             && let Some(matcher_argument) =
-                parsed_expect_call.matcher_arguments.and_then(List::first)
+                parsed_expect_call.matcher_arguments().and_then(List::first)
             && let Some(expect_argument) = parsed_expect_call.expect_arguments.and_then(List::first)
             && let Some((calls, Some(name))) = member_with_name(expect_argument)
             && name.is("calls")

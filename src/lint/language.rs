@@ -2,7 +2,7 @@
 
 use crate::linter::globals::{ConfigGlobals, Tables, environment};
 use crate::options::Json;
-use bun_sema::resolve::{Dialect, ParserFamily, ScriptKind};
+use bun_sema::resolve::{Dialect, ParserFamily, ScriptKind, SummaryOptions};
 use rustc_hash::FxHashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -289,17 +289,6 @@ pub struct LanguageOptions {
     /// Computed lazily from the fields above, which must not change afterwards.
     #[doc(hidden)]
     pub config_globals: OnceLock<ConfigGlobals>,
-}
-
-/// The per-file parser settings, passed to `bun_sema_parser::summarize_as`.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub struct ParseOptions {
-    /// The parser whose behavior to follow where parsers disagree about syntax. For espree that's acorn.
-    pub dialect: Dialect,
-    /// The language, if it differs from what the file name implies.
-    pub script_kind: Option<ScriptKind>,
-    pub experimental_decorators: bool,
-    pub every_file_is_a_module: bool,
 }
 
 fn is_truthy(value: Option<&Json>) -> bool {
@@ -677,7 +666,7 @@ impl LanguageOptions {
     }
 
     /// The parser settings for the file at `path`.
-    pub fn parse_options(&self, path: &[u8]) -> ParseOptions {
+    pub fn parse_options(&self, path: &[u8]) -> SummaryOptions {
         let by_name = ScriptKind::from_file_name(path);
         let script_kind = match self.parser {
             // typescript-estree's `getScriptKind`
@@ -700,7 +689,7 @@ impl LanguageOptions {
             },
         };
         let is_script = self.scope_source_type() != SourceType::Module;
-        ParseOptions {
+        SummaryOptions {
             dialect: Dialect {
                 family: match self.rejects_what_parser_rejects {
                     true => ParserFamily::Estree,

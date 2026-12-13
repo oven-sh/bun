@@ -556,8 +556,10 @@ fn finalize_bundle_inner(
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
         // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point
@@ -1014,10 +1016,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }

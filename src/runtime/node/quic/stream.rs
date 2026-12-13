@@ -11,7 +11,7 @@ use bun_jsc::{
 use bun_lsquic_sys as lsquic;
 
 use super::endpoint::alloc_exposed_array_buffer;
-use super::session::{H3_INTERNAL_ERROR, QuicSession, SessionEvent};
+use super::session::{H3_INTERNAL_ERROR, Initiator, QuicSession, SessionEvent};
 
 const QUIC_STREAM_HEADERS_KIND_HINTS: u32 = 0;
 const QUIC_STREAM_HEADERS_KIND_INITIAL: u32 = 1;
@@ -114,13 +114,29 @@ impl Outbound {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum InboundState {
+    #[default]
+    Open,
+    Ended,
+    Errored,
+}
+
 #[derive(Default)]
 pub(super) struct Inbound {
     pub chunks: VecDeque<Vec<u8>>,
     pub unread: usize,
     pub window_held: bool,
-    pub ended: bool,
-    pub errored: bool,
+    pub state: InboundState,
+}
+
+impl Inbound {
+    /// An error outlasts the end.
+    fn end(&mut self) {
+        if self.state == InboundState::Open {
+            self.state = InboundState::Ended;
+        }
+    }
 }
 
 /// `#[repr(C)]` so `vtable` is at offset 0 — the C shim reads it via
@@ -291,7 +307,7 @@ impl QuicStream {
                 self.with_state(|s| s.write_ended = 1);
                 s.want_read(true);
             } else {
-                self.inbound.with_mut(|i| i.ended = true);
+                self.inbound.with_mut(Inbound::end);
                 self.with_state(|s| s.read_ended = 1);
             }
         } else {
@@ -494,7 +510,7 @@ impl QuicStream {
                 inbound.unread += data.len();
             }
             if fin {
-                inbound.ended = true;
+                inbound.end();
             }
         });
         if !data.is_empty() {
@@ -590,8 +606,7 @@ impl QuicStream {
         self.inbound.with_mut(|inbound| {
             inbound.chunks.clear();
             inbound.unread = 0;
-            inbound.errored = true;
-            inbound.ended = true;
+            inbound.state = InboundState::Errored;
         });
         self.with_state(|s| {
             s.reset = 1;
@@ -763,7 +778,7 @@ impl QuicStream {
     }
 
     pub(super) fn end_read_side(&self, global: &JSGlobalObject) {
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
             let vm = global.bun_vm();
@@ -798,7 +813,7 @@ impl QuicStream {
         self.outbound.with_mut(Outbound::free);
         self.pending_headers.set(Vec::new());
         // Received bytes stay readable, as in Node. Only a peer's reset discards them.
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| s.read_ended = 1);
         if let Some(wakeup) = self.take_wakeup() {
             let vm = global.bun_vm();
@@ -845,12 +860,12 @@ impl QuicStream {
             return Ok(());
         }
         let (status, buffer) = self.inbound.with_mut(|inbound| {
-            if inbound.errored {
+            if inbound.state == InboundState::Errored {
                 (PULL_STATUS_ERROR, None)
             } else if let Some(chunk) = inbound.chunks.pop_front() {
                 inbound.unread -= chunk.len();
                 (PULL_STATUS_DATA, Some(chunk))
-            } else if inbound.ended {
+            } else if inbound.state == InboundState::Ended {
                 (PULL_STATUS_EOS, None)
             } else {
                 (PULL_STATUS_BLOCKED, None)
@@ -1060,7 +1075,7 @@ impl QuicStream {
             Some(s) => s.stop_sending(code),
             None => self.stop_sending_at_open.set(Some(code)),
         }
-        self.inbound.with_mut(|i| i.ended = true);
+        self.inbound.with_mut(Inbound::end);
         self.with_state(|s| {
             s.read_ended = 1;
             // Mirrors Node treating the local stop as the close error.
@@ -1088,7 +1103,7 @@ impl QuicStream {
         let reset =
             (!reset_code.is_empty_or_undefined_or_null()).then(|| error_code_arg(reset_code));
         if let Some(code) = stop {
-            self.inbound.with_mut(|i| i.ended = true);
+            self.inbound.with_mut(Inbound::end);
             self.with_state(|s| {
                 s.read_ended = 1;
                 if s.reset_code == 0 {
@@ -1233,7 +1248,11 @@ pub(super) unsafe extern "C" fn on_new_stream(
     let id = s.id();
     let is_local = (id & 1 == 0) != session.is_server();
     let qs = if is_local {
-        let Some(qs) = session.take_pending_local_stream(id & STREAM_ID_UNI_BIT as u64 != 0) else {
+        let kind = match id & STREAM_ID_UNI_BIT as u64 {
+            0 => lsquic::StreamKind::Bidirectional,
+            _ => lsquic::StreamKind::Unidirectional,
+        };
+        let Some(qs) = session.take_pending_local_stream(kind) else {
             s.shutdown_internal();
             return null_mut();
         };
@@ -1251,7 +1270,7 @@ pub(super) unsafe extern "C" fn on_new_stream(
     if is_local {
         session.push_event(SessionEvent::StreamReady {
             stream: qs.key,
-            remote: false,
+            initiator: Initiator::Local,
         });
     } else {
         session.on_remote_stream(qs, id);

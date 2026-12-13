@@ -1,49 +1,8 @@
 [bun_aot]
-"bool_cluster:src/aot/compile/load_stage.rs" = 1
-"bool_cluster:src/aot/compile/program_reach.rs" = 1
-"bool_cluster:src/aot/load/contents.rs" = 1
-"bool_cluster:src/aot/load/test_runner_names.rs" = 1
-"bool_cluster:src/aot/lower/commonjs/variables.rs" = 1
-"bool_cluster:src/aot/lower/scope/walk.rs" = 1
-"bool_picks_one_of_two:src/aot/lower/module/library.rs" = 1
-"bool_picks_one_of_two:src/aot/report/outline/tree.rs" = 1
-"bool_tags_result:src/aot/lower/quoted_source.rs" = 1
-"derived_field:src/aot/load/contents/worker_entries.rs" = 1
-"enum_collapsed_to_bool:src/aot/lower/fragment.rs" = 1
-"field_valid_only_when:src/aot/compile.rs" = 1
-"field_valid_only_when:src/aot/compile/runtime_reach.rs" = 1
-"field_valid_only_when:src/aot/ir/builder.rs" = 2
-"field_valid_only_when:src/aot/known_helpers/canonical.rs" = 1
-"field_valid_only_when:src/aot/lower/class.rs" = 2
-"field_valid_only_when:src/aot/lower/context/function.rs" = 1
-"field_valid_only_when:src/aot/lower/control.rs" = 2
-"field_valid_only_when:src/aot/lower/function/text_read_back.rs" = 1
-"field_valid_only_when:src/aot/lower/scope/eval.rs" = 1
-"field_valid_only_when:src/aot/lower/scope/plan.rs" = 1
-"field_valid_only_when:src/aot/modules/commonjs_exports.rs" = 2
-"field_valid_only_when:src/aot/modules/commonjs_exports/summary.rs" = 1
-"field_valid_only_when:src/aot/modules/evicted.rs" = 2
-"field_valid_only_when:src/aot/modules/imports.rs" = 1
-"field_valid_only_when:src/aot/modules/namespace_members.rs" = 1
-"field_valid_only_when:src/aot/modules/plan.rs" = 1
-"field_valid_only_when:src/aot/report/obfuscation_map.rs" = 1
-"option_bool_as_enum:src/aot/modules/commonjs_exports.rs" = 1
-"options_as_enum:src/aot/ir/builder.rs" = 1
-"options_as_enum:src/aot/known_helpers/resolve.rs" = 1
-"options_as_enum:src/aot/lower/known_call.rs" = 1
-"options_as_enum:src/aot/lower/module/test_run_ways.rs" = 1
-"options_as_enum:src/aot/test_runs/texts.rs" = 1
+"field_valid_only_when:src/aot/lower/class.rs" = 1
 
 [bun_aot_builtins]
-"bool_cluster:src/aot/builtins/resolve.rs" = 1
 "bool_cluster:src/aot/builtins/table/entries.rs" = 1
-"enum_collapsed_to_bool:src/aot/builtins/runtime_uses.rs" = 1
-"field_valid_only_when:src/aot/builtins/resolve/resolver.rs" = 2
-"options_as_enum:src/aot/builtins/resolve/resolver.rs" = 3
-"options_as_enum:src/aot/builtins/resolve/written_members.rs" = 1
-
-[bun_aot_interface]
-"field_valid_only_when:src/aot/options.rs" = 1
 
 [bun_ast]
 "bool_cluster:src/ast/g.rs" = 1
@@ -52,125 +11,46 @@
 "field_valid_only_when:src/ast/ast_memory_allocator.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
-[bun_boringssl]
-"derived_field:src/boringssl/lib.rs" = 1
-
 [bun_brotli]
 "field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
-"field_valid_only_when:src/brotli/encoder/windowed.rs" = 1
 
 [bun_bundler]
 "bool_cluster:src/bundler/defines.rs" = 2
 "bool_picks_one_of_two:src/bundler/options.rs" = 1
 "bool_tags_result:src/bundler/ParseTask.rs" = 2
-"bound_checked_only_in_debug:src/bundler/Chunk.rs" = 3
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
-"field_valid_only_when:src/bundler/aot/plugins.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
 "generic_body_not_generic:src/bundler/ParseTask.rs" = 1
 "generic_body_not_generic:src/bundler/linker_context/generateChunksInParallel.rs" = 1
-"narrowed_two_ways:src/bundler/bundle_v2.rs" = 1
-"options_as_enum:src/bundler/aot/plugins.rs" = 1
 "options_as_enum:src/bundler/bundled_ast.rs" = 1
-"safe_fn_returns_shared_mut:src/bundler/ThreadPool.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
-[bun_collections]
-"unused_pub:src/collections/StaticHashMap.rs" = 4
-
 [bun_core]
-"bare_bool_args:src/bun_core/string/immutable.rs" = 1
-"bare_bool_args:src/bun_core/string/mod.rs" = 1
-"bare_bool_args:src/bun_core/util.rs" = 1
-"bool_cluster:src/bun_core/string/immutable/unicode.rs" = 1
-"bool_picks_one_of_two:src/bun_core/fmt.rs" = 1
-"defaulted_failure:src/bun_core/string/immutable.rs" = 1
-"derived_field:src/bun_core/env_var.rs" = 1
-"field_valid_only_when:src/bun_core/Progress.rs" = 1
-"field_valid_only_when:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/string/mod.rs" = 1
 
 [bun_css]
 "bool_cluster:src/css/css_parser.rs" = 1
 "bool_cluster:src/css/printer.rs" = 1
-"bool_cluster:src/css/properties/font.rs" = 1
-"bool_cluster:src/css/properties/transition.rs" = 1
 "bool_picks_one_of_two:src/css/css_parser.rs" = 1
 "bool_picks_one_of_two:src/css/selectors/parser.rs" = 3
 "bound_checked_only_in_debug:src/css/css_parser.rs" = 1
 "derived_field:src/css/values/calc.rs" = 1
 "field_valid_only_when:src/css/css_parser.rs" = 2
-"field_valid_only_when:src/css/properties/border_image.rs" = 1
-"field_valid_only_when:src/css/properties/transform.rs" = 1
-"field_valid_only_when:src/css/properties/transition.rs" = 1
 "generic_body_not_generic:src/css/media_query.rs" = 2
 "generic_body_not_generic:src/css/values/color.rs" = 3
 "options_as_enum:src/css/properties/margin_padding.rs" = 1
 
-[bun_deflate]
-"bare_bool_args:src/deflate/encoder/parser.rs" = 1
-
 [bun_dotenv]
 "generic_body_not_generic:src/dotenv/env_loader.rs" = 1
-
-[bun_format]
-"bool_beside_option:src/format/css/doc.rs" = 1
-"bool_cluster:src/format/html/lexer.rs" = 1
-"bool_cluster:src/format/html/parse.rs" = 1
-"bool_cluster:src/format/js/settled/parser/mod.rs" = 1
-"bool_cluster:src/format/js/utils/tailwindcss.rs" = 1
-"bool_cluster:src/format/svelte/ast.rs" = 1
-"bool_cluster:src/format/svelte/doc.rs" = 1
-"bool_picks_one_of_two:src/format/js/settled/parser/jsx.rs" = 2
-"bool_picks_one_of_two:src/format/svelte/parser.rs" = 1
-"derived_field:src/format/css/value_parser.rs" = 1
-"derived_field:src/format/handlebars/parser.rs" = 2
-"derived_field:src/format/html/lexer.rs" = 1
-"derived_field:src/format/html/parse.rs" = 3
-"derived_field:src/format/yaml/ast.rs" = 1
-"enum_collapsed_to_bool:src/format/css/doc.rs" = 1
-"enum_collapsed_to_bool:src/format/css/misc.rs" = 3
-"enum_collapsed_to_bool:src/format/css/printer.rs" = 1
-"enum_collapsed_to_bool:src/format/handlebars/printer.rs" = 1
-"enum_collapsed_to_bool:src/format/ir/builders.rs" = 1
-"enum_collapsed_to_bool:src/format/js/settled/emit/follow.rs" = 1
-"enum_collapsed_to_bool:src/format/js/settled/emit/mod.rs" = 1
-"enum_collapsed_to_bool:src/format/js/settled/parser/mod.rs" = 3
-"enum_collapsed_to_bool:src/format/yaml/printer.rs" = 1
-"field_valid_only_when:src/format/css/postcss.rs" = 2
-"field_valid_only_when:src/format/css/sink.rs" = 1
-"field_valid_only_when:src/format/css/value_parser.rs" = 1
-"field_valid_only_when:src/format/ir/builders.rs" = 1
-"field_valid_only_when:src/format/ir/printer/measure.rs" = 1
-"field_valid_only_when:src/format/js/print/union_type.rs" = 1
-"field_valid_only_when:src/format/js/sort_imports/oxfmt/run.rs" = 1
-"field_valid_only_when:src/format/markdown/parse.rs" = 2
-"field_valid_only_when:src/format/syntax_error.rs" = 1
-"field_valid_only_when:src/format/yaml/printer.rs" = 1
-"option_bool_as_enum:src/format/html/angular.rs" = 1
-"option_bool_as_enum:src/format/html/js.rs" = 3
-"option_bool_as_enum:src/format/js/print/statements.rs" = 1
-
-[bun_glob]
-"bare_bool_args:src/glob/GlobWalker.rs" = 1
-"bool_tags_result:src/glob/GlobWalker.rs" = 3
-"field_valid_only_when:src/glob/GlobWalker.rs" = 2
-"options_as_enum:src/glob/matcher.rs" = 1
 
 [bun_highway]
 "option_bool_as_enum:src/highway/brotli_decoder.rs" = 2
 
 [bun_http]
-"bool_cluster:src/http/h3_client/ClientSession.rs" = 1
-"field_valid_only_when:src/http/HTTPRequestBody.rs" = 1
-"field_valid_only_when:src/http/InternalState.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
-"generic_body_not_generic:src/http/lib.rs" = 2
-"option_bool_as_enum:src/http/HeaderValueIterator.rs" = 1
-"options_as_enum:src/http/Signals.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 1
 "safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 1
@@ -179,45 +59,11 @@
 "safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 3
 "safe_fn_returns_shared_mut:src/http/lib.rs" = 3
 
-[bun_icu]
-"bool_cluster:src/icu/i18n/calendar.rs" = 1
-"bool_cluster:src/icu/i18n/plurrule.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/collationfcd.rs" = 4
-"bool_picks_one_of_two:src/icu/i18n/dcfmtsym.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/dtfmtsym.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_compact.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/number_fluent.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_patternstring.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_rounding.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/smpdtfmt.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/timezone.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/tzfmt.rs" = 6
-"bool_picks_one_of_two:src/icu/i18n/tzgnames.rs" = 2
-"bool_picks_one_of_two:src/icu/i18n/utf16collationiterator.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/utf8collationiterator.rs" = 2
-"field_valid_only_when:src/icu/common/messagepattern.rs" = 1
-"options_as_enum:src/icu/i18n/number_formatimpl.rs" = 1
-
 [bun_install]
-"bare_bool_args:src/install/windows-shim/BinLinkingShim.rs" = 1
-"bool_beside_option:src/install/PackageManifestMap.rs" = 1
-"bool_beside_option:src/install/lockfile/printer/tree_printer.rs" = 1
-"bool_cluster:src/install/audit_fix.rs" = 1
-"bool_cluster:src/install/lockfile/reachable.rs" = 1
-"enum_collapsed_to_bool:src/install/lockfile/Tree.rs" = 1
-"field_valid_only_when:src/install/PackageInstaller.rs" = 1
-"field_valid_only_when:src/install/TarballStream.rs" = 1
-"field_valid_only_when:src/install/lockfile/Tree.rs" = 1
-"field_valid_only_when:src/install/lockfile/reachable.rs" = 1
-"field_valid_only_when:src/install/update_scope.rs" = 1
 "generic_body_not_generic:src/install/bin.rs" = 1
 "generic_body_not_generic:src/install/extract_tarball.rs" = 1
 "generic_body_not_generic:src/install/lockfile/Tree.rs" = 1
 "generic_body_not_generic:src/install/lockfile/printer/Yarn.rs" = 1
-"interchangeable_aliases:src/install/lockfile/Tree.rs" = 1
-
-[bun_io]
-"options_as_enum:src/io/source/pipe_server.rs" = 1
 
 [bun_js_parser]
 "bare_bool_args:src/js_parser/lib.rs" = 1
@@ -229,11 +75,10 @@
 "bool_picks_one_of_two:src/js_parser/react_compiler_host.rs" = 1
 "bool_tags_result:src/js_parser/visit/visit_stmt.rs" = 1
 "bound_checked_only_in_debug:src/js_parser/p.rs" = 3
-"bound_checked_only_in_debug:src/js_parser/parse/parse_skip_typescript.rs" = 2
 "enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
 "field_valid_only_when:src/js_parser/lower/import_meta_glob.rs" = 1
 "field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 5
+"field_valid_only_when:src/js_parser/parser.rs" = 4
 "generic_body_not_generic:src/js_parser/fold.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_decorators.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_esm_exports_hmr.rs" = 2
@@ -247,115 +92,13 @@
 
 [bun_js_printer]
 "bare_bool_args:src/js_printer/lib.rs" = 1
-"bool_picks_one_of_two:src/js_printer/lib.rs" = 3
 "field_valid_only_when:src/js_printer/lib.rs" = 1
 
 [bun_jsc]
-"bare_bool_args:src/jsc/JSPropertyIterator.rs" = 1
-"bool_beside_option:src/jsc/ConsoleObject.rs" = 1
-"bool_cluster:src/jsc/ConsoleObject.rs" = 1
-"bool_named_like_variant:src/jsc/VirtualMachine.rs" = 1
-"bool_picks_one_of_two:src/jsc/VirtualMachine.rs" = 1
 "defaulted_failure:src/jsc/ConsoleObject.rs" = 4
-"field_valid_only_when:src/jsc/CallFrame.rs" = 1
-"field_valid_only_when:src/jsc/webcore/worker_options.rs" = 1
 "generic_body_not_generic:src/jsc/ConsoleObject.rs" = 5
 "generic_body_not_generic:src/jsc/JSPropertyIterator.rs" = 1
-"options_as_enum:src/jsc/MarkedArgumentBuffer.rs" = 1
-"options_as_enum:src/jsc/NodeCompileCache.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
-
-[bun_lint]
-"bare_bool_args:src/lint/types/utils/contains_all_types_by_name.rs" = 1
-"bool_cluster:src/lint/code_path/state.rs" = 1
-"bool_cluster:src/lint/ignore.rs" = 1
-"bool_picks_one_of_two:src/lint/ast/mod.rs" = 1
-"bool_picks_one_of_two:src/lint/linter/config/oxlint_options.rs" = 1
-"bool_picks_one_of_two:src/lint/linter/syntax/oxc/names.rs" = 2
-"bool_picks_one_of_two:src/lint/regex/ast.rs" = 1
-"bool_picks_one_of_two:src/lint/regex/parser.rs" = 1
-"bool_picks_one_of_two:src/lint/selector/mod.rs" = 1
-"derived_field:src/lint/linter/syntax/oxc/targets.rs" = 1
-"derived_field:src/lint/selector/parse.rs" = 1
-"derived_field:src/lint/semantic/scopes.rs" = 1
-"field_valid_only_when:src/lint/code_path/state.rs" = 1
-"field_valid_only_when:src/lint/linter/config/mod.rs" = 1
-"field_valid_only_when:src/lint/linter/message.rs" = 1
-"field_valid_only_when:src/lint/linter/syntax/oxc/keywords.rs" = 1
-"field_valid_only_when:src/lint/regex/validator.rs" = 1
-"field_valid_only_when:src/lint/rule.rs" = 2
-"field_valid_only_when:src/lint/semantic/scopes.rs" = 1
-"options_as_enum:src/lint/code_path/mod.rs" = 1
-"options_as_enum:src/lint/linter/config/eslintrc.rs" = 1
-"options_as_enum:src/lint/linter/mod.rs" = 1
-"options_as_enum:src/lint/rule.rs" = 1
-
-[bun_lint_driver]
-"bool_cluster:src/lint/driver/fmt/config.rs" = 1
-"bool_tags_result:src/lint/driver/configs.rs" = 1
-"enum_collapsed_to_bool:src/lint/driver/fmt/mod.rs" = 1
-"field_valid_only_when:src/lint/driver/fmt/config.rs" = 2
-"field_valid_only_when:src/lint/driver/results.rs" = 1
-"field_valid_only_when:src/lint/driver/typed.rs" = 1
-"option_bool_as_enum:src/lint/driver/configs.rs" = 1
-"option_bool_as_enum:src/lint/driver/eslintrc.rs" = 1
-"option_bool_as_enum:src/lint/driver/format/mod.rs" = 1
-"option_bool_as_enum:src/lint/driver/native.rs" = 2
-"option_bool_as_enum:src/lint/driver/run.rs" = 1
-
-[bun_lint_eslint]
-"bool_picks_one_of_two:src/lint/eslint/rules/operator_assignment.rs" = 1
-"bool_tags_result:src/lint/eslint/rules/callback_return.rs" = 1
-
-[bun_lint_jest]
-"options_as_enum:src/lint/jest/jest.rs" = 2
-
-[bun_lint_markdown]
-"field_valid_only_when:src/lint/markdown/document.rs" = 1
-
-[bun_lint_oxlint]
-"bool_named_like_variant:src/lint/oxlint/module_record.rs" = 1
-
-[bun_lint_plugins]
-"bool_named_like_variant:src/lint/plugins/rules/import_extensions.rs" = 2
-"bool_picks_one_of_two:src/lint/plugins/rules/import_order.rs" = 1
-"bool_tags_result:src/lint/plugins/import_export_map.rs" = 1
-
-[bun_lint_react]
-"bool_cluster:src/lint/react/util_components_list.rs" = 1
-"bool_cluster:src/lint/react/util_prop_types_declaration.rs" = 1
-"bool_picks_one_of_two:src/lint/react/rules/react_display_name.rs" = 3
-"bool_picks_one_of_two:src/lint/react/rules/react_jsx_equals_spacing.rs" = 1
-"bool_picks_one_of_two:src/lint/react/rules/react_no_typos.rs" = 1
-"bool_picks_one_of_two:src/lint/react/rules/react_sort_prop_types.rs" = 1
-"bool_picks_one_of_two:src/lint/react/rules/react_static_property_placement.rs" = 1
-"field_valid_only_when:src/lint/react/util_components_list.rs" = 1
-
-[bun_lint_react_compiler]
-"field_valid_only_when:src/lint/react_compiler/finding.rs" = 1
-
-[bun_lint_typescript]
-"bool_picks_one_of_two:src/lint/typescript/rules/naming_convention.rs" = 1
-"bool_picks_one_of_two:src/lint/typescript/rules/prefer_optional_chain.rs" = 2
-"bool_picks_one_of_two:src/lint/typescript/rules/unified_signatures.rs" = 1
-"option_bool_as_enum:src/lint/typescript/rules/no_unnecessary_type_assertion.rs" = 1
-
-[bun_lint_unicorn]
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_import_style.rs" = 1
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_no_useless_spread.rs" = 1
-"bool_picks_one_of_two:src/lint/unicorn/rules/unicorn_relative_url_style.rs" = 2
-
-[bun_lsquic_sys]
-"bool_picks_one_of_two:src/lsquic_sys/lib.rs" = 2
-
-[bun_md]
-"bool_cluster:src/md/helpers.rs" = 1
-"field_valid_only_when:src/md/helpers.rs" = 1
-"field_valid_only_when:src/md/parser.rs" = 1
-"field_valid_only_when:src/md/types.rs" = 1
-
-[bun_node_path]
-"bool_picks_one_of_two:src/node_path/lib.rs" = 2
 
 [bun_options_types]
 "bool_cluster:src/options_types/context.rs" = 1
@@ -365,33 +108,11 @@
 "field_valid_only_when:src/options_types/context.rs" = 2
 
 [bun_parsers]
-"bool_picks_one_of_two:src/parsers/xml.rs" = 2
-"bool_picks_one_of_two:src/parsers/yaml.rs" = 2
-"bool_tags_result:src/parsers/json_stage2.rs" = 1
-"bool_tags_result:src/parsers/toml.rs" = 1
-"derived_field:src/parsers/xml.rs" = 1
-"field_valid_only_when:src/parsers/json.rs" = 1
-"field_valid_only_when:src/parsers/json_index.rs" = 1
-"field_valid_only_when:src/parsers/xml.rs" = 3
 "generic_body_not_generic:src/parsers/xml.rs" = 1
-"parallel_vecs:src/parsers/xml.rs" = 1
-"unused_pub:src/parsers/yaml.rs" = 2
-
-[bun_png]
-"field_valid_only_when:src/png/decoder.rs" = 1
-
-[bun_ptr]
-"bound_checked_only_in_debug:src/ptr/weak_ptr.rs" = 1
-"unused_pub:src/ptr/ref_count.rs" = 2
 
 [bun_react_compiler]
 "bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1
-"bool_cluster:src/react_compiler/validation/validate_no_ref_access_in_render.rs" = 1
-"bool_picks_one_of_two:src/react_compiler/codegen.rs" = 1
-"bool_picks_one_of_two:src/react_compiler/lowering/build_hir/expr.rs" = 1
 "bool_picks_one_of_two:src/react_compiler/validation/validate_exhaustive_dependencies.rs" = 2
-"bool_tags_result:src/react_compiler/hir/cfg_utils.rs" = 1
-"derived_field:src/react_compiler/inference/infer_mutation_aliasing_ranges.rs" = 1
 "derived_field:src/react_compiler/lowering/build_hir/function.rs" = 1
 "enum_collapsed_to_bool:src/react_compiler/hir/reactive.rs" = 1
 "field_valid_only_when:src/react_compiler/hir/object_shape.rs" = 1
@@ -413,76 +134,9 @@
 "field_valid_only_when:src/router/lib.rs" = 1
 
 [bun_runtime]
-"always_unwrapped_option:src/runtime/bake/production/per_thread.rs" = 1
-"always_unwrapped_option:src/runtime/cli/init_command.rs" = 1
-"bool_beside_option:src/runtime/socket/UpgradedDuplex.rs" = 1
-"bool_cluster:src/runtime/api/JSBundler.rs" = 1
-"bool_cluster:src/runtime/cli/filter_run.rs" = 1
-"bool_cluster:src/runtime/cli/pm_diff_command.rs" = 1
-"bool_cluster:src/runtime/cli/run_command.rs" = 1
-"bool_cluster:src/runtime/image/exif.rs" = 1
-"bool_cluster:src/runtime/node/quic/stream.rs" = 1
-"bool_cluster:src/runtime/node/quic/tls.rs" = 1
-"bool_cluster:src/runtime/node/util/parse_args.rs" = 1
-"bool_cluster:src/runtime/node/zlib/NativeZstd.rs" = 1
-"bool_cluster:src/runtime/test_runner/dom_format.rs" = 1
-"bool_cluster:src/runtime/webcore/FileReader.rs" = 1
-"bool_cluster:src/runtime/webcore/fetch/FetchRequestBodySink.rs" = 1
-"bool_cluster:src/runtime/webcore/streams.rs" = 1
-"bool_cluster:src/runtime/webcore/websocket/websocket_client.rs" = 1
-"bool_named_like_variant:src/runtime/server/server_body.rs" = 1
-"bool_picks_one_of_two:src/runtime/api/XMLObject.rs" = 1
-"bool_picks_one_of_two:src/runtime/api/bun/h2/connection.rs" = 1
-"bool_picks_one_of_two:src/runtime/image/backend_coregraphics.rs" = 1
-"bool_picks_one_of_two:src/runtime/image/codecs.rs" = 1
-"bool_picks_one_of_two:src/runtime/node/Stat.rs" = 1
-"bool_picks_one_of_two:src/runtime/node/StatFS.rs" = 1
-"bool_picks_one_of_two:src/runtime/node/quic/session.rs" = 4
-"bool_picks_one_of_two:src/runtime/server/HTMLBundle.rs" = 1
-"bool_picks_one_of_two:src/runtime/server/ServerConfig.rs" = 1
-"bool_picks_one_of_two:src/runtime/server/mod.rs" = 1
-"bool_picks_one_of_two:src/runtime/socket/SocketAddress.rs" = 1
-"bool_picks_one_of_two:src/runtime/socket/udp_socket.rs" = 2
-"bool_picks_one_of_two:src/runtime/test_runner/vi_utils.rs" = 1
-"bool_picks_one_of_two:src/runtime/webcore/Request.rs" = 1
-"bool_tags_result:src/runtime/server/StaticRoute.rs" = 1
-"bool_tags_result:src/runtime/shell/subproc.rs" = 1
-"bool_tags_result:src/runtime/webcore/Blob.rs" = 4
-"bool_tags_result:src/runtime/webcore/fetch/FetchTasklet.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/dev_server/serialized_failure.rs" = 1
 "bound_checked_only_in_debug:src/runtime/bake/router/pattern.rs" = 1
 "defaulted_failure:src/runtime/test_runner/pretty_format.rs" = 4
-"derived_field:src/runtime/api/cron_os.rs" = 2
-"derived_field:src/runtime/node/util/parse_args.rs" = 1
-"derived_field:src/runtime/server/FileResponseStream.rs" = 2
-"derived_field:src/runtime/server/FileRoute.rs" = 1
-"derived_field:src/runtime/server/RequestContext.rs" = 1
-"discarded_error:src/runtime/ffi/mod.rs" = 1
-"enum_collapsed_to_bool:src/runtime/bake/dev_server/incremental_graph.rs" = 1
-"enum_collapsed_to_bool:src/runtime/cli/pm_diff_normalize.rs" = 1
-"enum_collapsed_to_bool:src/runtime/node/node_zip_binding.rs" = 2
-"error_collapsed_to_bool:src/runtime/api/bun/Terminal.rs" = 1
-"error_collapsed_to_bool:src/runtime/ffi/ffi_body.rs" = 1
-"field_valid_only_when:src/runtime/JSONLineBuffer.rs" = 1
-"field_valid_only_when:src/runtime/api/bun/h2/outbound_fields.rs" = 1
-"field_valid_only_when:src/runtime/bake/dev_server/incremental_graph.rs" = 1
-"field_valid_only_when:src/runtime/cli/compile_options.rs" = 1
-"field_valid_only_when:src/runtime/cli/filter_run.rs" = 1
-"field_valid_only_when:src/runtime/cli/publish_command.rs" = 1
-"field_valid_only_when:src/runtime/image/Image.rs" = 1
-"field_valid_only_when:src/runtime/ipc.rs" = 1
-"field_valid_only_when:src/runtime/node/memory_pressure.rs" = 1
-"field_valid_only_when:src/runtime/node/node_zlib_binding.rs" = 1
-"field_valid_only_when:src/runtime/node/zlib/NativeBrotli.rs" = 1
-"field_valid_only_when:src/runtime/node/zlib/NativeZlib.rs" = 1
-"field_valid_only_when:src/runtime/server/FileRoute.rs" = 1
-"field_valid_only_when:src/runtime/shell/interpreter.rs" = 1
-"field_valid_only_when:src/runtime/test_runner/environment.rs" = 1
-"field_valid_only_when:src/runtime/test_runner/expect.rs" = 1
-"field_valid_only_when:src/runtime/test_runner/pretty_format.rs" = 1
-"field_valid_only_when:src/runtime/webcore/CompressionStreamCoder.rs" = 1
-"field_valid_only_when:src/runtime/webcore/fetch/RequestInit.rs" = 1
-"field_valid_only_when:src/runtime/webcore/url_pattern/parser.rs" = 1
 "generic_body_not_generic:src/runtime/api/bun/h2_frame_parser.rs" = 1
 "generic_body_not_generic:src/runtime/bake/dev_server/incremental_graph.rs" = 2
 "generic_body_not_generic:src/runtime/cli/multi_run.rs" = 1
@@ -490,7 +144,7 @@
 "generic_body_not_generic:src/runtime/cli/test_command.rs" = 2
 "generic_body_not_generic:src/runtime/jsc_hooks.rs" = 1
 "generic_body_not_generic:src/runtime/server/RequestContext.rs" = 6
-"generic_body_not_generic:src/runtime/server/mod.rs" = 2
+"generic_body_not_generic:src/runtime/server/mod.rs" = 1
 "generic_body_not_generic:src/runtime/server/server_body.rs" = 1
 "generic_body_not_generic:src/runtime/socket/Listener.rs" = 1
 "generic_body_not_generic:src/runtime/socket/socket_body.rs" = 3
@@ -498,102 +152,12 @@
 "generic_body_not_generic:src/runtime/webcore/TextDecoder.rs" = 1
 "generic_body_not_generic:src/runtime/webcore/websocket/WebSocketUpgradeClient.rs" = 1
 "generic_body_not_generic:src/runtime/webcore/websocket/websocket_client.rs" = 6
-"options_as_enum:src/runtime/api/JSBundler.rs" = 1
-"options_as_enum:src/runtime/cli/pack_command.rs" = 1
-"options_as_enum:src/runtime/cli/pm_diff_command.rs" = 1
-"options_as_enum:src/runtime/cli/pm_diff_normalize.rs" = 1
-"options_as_enum:src/runtime/node/memory_pressure.rs" = 1
-"options_as_enum:src/runtime/node/quic/tls.rs" = 1
-"options_as_enum:src/runtime/node/util/validators.rs" = 2
-"options_as_enum:src/runtime/socket/Listener.rs" = 1
-"options_as_enum:src/runtime/test_runner/Order.rs" = 1
-"options_as_enum:src/runtime/test_runner/expect.rs" = 1
-"options_as_enum:src/runtime/test_runner/pretty_format.rs" = 1
-"options_as_enum:src/runtime/test_runner/snapshot.rs" = 1
-"options_as_enum:src/runtime/webcore/WebSocket.rs" = 2
-"reimplemented_helper:src/runtime/hw_exports.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/api/JSBundler.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/cli/pack_command.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/node/node_cluster_binding.rs" = 1
-"same_match_twice:src/runtime/webcore/Blob.rs" = 1
-"unchecked_construction:src/runtime/api/js_bundle_completion_task.rs" = 1
-"unchecked_construction:src/runtime/cli/pack_command.rs" = 2
-"unchecked_construction:src/runtime/server/HTMLBundle.rs" = 3
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
-"unsafe_send_covers_more_than_pointers:src/runtime/node/fs_events.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/runtime/node/node_fs.rs" = 1
 
 [bun_sema]
-"bare_bool_args:src/sema/node.rs" = 3
-"bool_beside_option:src/sema/check/errors_declaration_emit.rs" = 1
-"bool_cluster:src/sema/bind/runtime/references.rs" = 1
-"bool_cluster:src/sema/check/aot/queries.rs" = 1
-"bool_cluster:src/sema/check/expr.rs" = 1
-"bool_cluster:src/sema/check/flow.rs" = 1
-"bool_cluster:src/sema/check/mod.rs" = 1
-"bool_cluster:src/sema/check/shape.rs" = 2
-"bool_cluster:src/sema/fold/inputs.rs" = 1
-"bool_cluster:src/sema/hir.rs" = 1
-"bool_cluster:src/sema/program.rs" = 2
-"bool_cluster:src/sema/standalone/questions.rs" = 1
-"bool_named_like_variant:src/sema/check/infer.rs" = 1
-"bool_picks_one_of_two:src/sema/check/decl.rs" = 2
-"bool_picks_one_of_two:src/sema/check/decorators.rs" = 1
-"bool_picks_one_of_two:src/sema/check/errors_modules.rs" = 1
-"bool_picks_one_of_two:src/sema/check/errors_unused.rs" = 1
-"bool_picks_one_of_two:src/sema/check/regexp_scanner.rs" = 2
-"bool_picks_one_of_two:src/sema/check/shape.rs" = 1
-"bool_picks_one_of_two:src/sema/check/spans.rs" = 1
-"bool_picks_one_of_two:src/sema/hir.rs" = 2
 "bool_picks_one_of_two:src/sema/import_sites/jsx.rs" = 1
-"bool_picks_one_of_two:src/sema/program.rs" = 1
-"bool_picks_one_of_two:src/sema/resolve.rs" = 4
 "bool_picks_one_of_two:src/sema/resolve/code/config.rs" = 1
-"bool_picks_one_of_two:src/sema/standalone/symbol_writer.rs" = 1
-"bool_tags_result:src/sema/check/aot/inferred_from_use.rs" = 1
-"bool_tags_result:src/sema/import_sites/changed_files.rs" = 1
-"derived_field:src/sema/bind/binder.rs" = 1
-"derived_field:src/sema/fold/folder_operators.rs" = 1
-"field_valid_only_when:src/sema/bind/static_referent.rs" = 1
-"field_valid_only_when:src/sema/check/aot/answers.rs" = 1
-"field_valid_only_when:src/sema/check/aot/type_shape/intersections.rs" = 1
-"field_valid_only_when:src/sema/check/call.rs" = 1
-"field_valid_only_when:src/sema/check/errors_declaration_emit.rs" = 2
 "field_valid_only_when:src/sema/check/jsdoc.rs" = 1
-"field_valid_only_when:src/sema/check/shape.rs" = 1
-"field_valid_only_when:src/sema/check/union_property.rs" = 1
-"field_valid_only_when:src/sema/check/unions.rs" = 1
-"field_valid_only_when:src/sema/erasure/type_ranges.rs" = 1
-"field_valid_only_when:src/sema/import_sites/alternatives.rs" = 2
-"field_valid_only_when:src/sema/import_sites/alternatives/execution.rs" = 1
-"field_valid_only_when:src/sema/import_sites/changed_files.rs" = 1
-"option_bool_as_enum:src/sema/check/context.rs" = 1
-"option_bool_as_enum:src/sema/check/flow.rs" = 1
-"options_as_enum:src/sema/check/symbols.rs" = 1
-"options_as_enum:src/sema/import_sites/changed_files.rs" = 1
-"options_as_enum:src/sema/program.rs" = 1
-
-[bun_sema_driver]
-"options_as_enum:src/sema/driver/compile.rs" = 1
-
-[bun_sema_parser]
-"bare_bool_args:src/sema/parser/summarize.rs" = 1
-"bool_cluster:src/sema/parser/parser/declared.rs" = 1
-"bool_picks_one_of_two:src/sema/parser/parser/declared.rs" = 2
-"bool_picks_one_of_two:src/sema/parser/parser/oxc.rs" = 1
-"bool_picks_one_of_two:src/sema/parser/summarize.rs" = 1
-"enum_collapsed_to_bool:src/sema/parser/lib.rs" = 1
-"enum_collapsed_to_bool:src/sema/parser/summarize/compile.rs" = 1
-"field_valid_only_when:src/sema/parser/summarize.rs" = 1
-
-[bun_semver]
-"bool_cluster:src/semver/Version.rs" = 1
-
-[bun_shell_parser]
-"options_as_enum:src/shell_parser/braces.rs" = 1
-
-[bun_simdutf_sys]
-"unused_pub:src/simdutf_sys/simdutf.rs" = 1
 
 [bun_sourcemap]
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
@@ -602,63 +166,16 @@
 "field_valid_only_when:src/sourcemap/lib.rs" = 1
 
 [bun_spawn]
-"field_valid_only_when:src/spawn/process.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/spawn/process.rs" = 1
 
 [bun_spawn_sys]
 "field_valid_only_when:src/spawn_sys/spawn_process.rs" = 1
 
-[bun_sql]
-"field_valid_only_when:src/sql/mysql/Session.rs" = 1
-
-[bun_sql_jsc]
-"bool_picks_one_of_two:src/sql_jsc/mysql/protocol/ResultSet.rs" = 1
-"field_valid_only_when:src/sql_jsc/postgres/DataCell.rs" = 1
-"options_as_enum:src/sql_jsc/shared/CachedStructure.rs" = 1
-
 [bun_standalone_graph]
-"field_valid_only_when:src/standalone_graph/StandaloneModuleGraph.rs" = 1
 "field_valid_only_when:src/standalone_graph/executable_request.rs" = 1
 
-[bun_sys]
-"field_valid_only_when:src/sys/lib.rs" = 1
-"options_as_enum:src/sys/lib.rs" = 1
-"options_as_enum:src/sys/linux_syscall.rs" = 1
-"options_as_enum:src/sys/windows/pipe.rs" = 2
-"unused_pub:src/sys/lib.rs" = 2
-"unused_pub:src/sys/windows/mod.rs" = 1
-
-[bun_tar]
-"enum_collapsed_to_bool:src/tar/gzip.rs" = 1
-
 [bun_text_diff]
-"bool_tags_result:src/text_diff/lib.rs" = 1
 "generic_body_not_generic:src/text_diff/lib.rs" = 3
-
-[bun_uws]
-"bool_picks_one_of_two:src/uws/lib.rs" = 1
-
-[bun_uws_sys]
-"bare_bool_args:src/uws_sys/WebSocket.rs" = 1
-"bool_picks_one_of_two:src/uws_sys/Response.rs" = 1
-"bool_picks_one_of_two:src/uws_sys/udp.rs" = 2
-"unused_pub:src/uws_sys/Loop.rs" = 2
-
-[bun_valkey]
-"derived_field:src/valkey/client.rs" = 1
-
-[bun_webp]
-"bool_cluster:src/webp/lossless/encoder/analysis.rs" = 1
-
-[bun_websocket]
-"bound_checked_only_in_debug:src/websocket/frame.rs" = 1
-
-[bun_zip]
-"field_valid_only_when:src/zip/contents.rs" = 1
 
 [bun_zlib]
 "bool_cluster:src/zlib/inflate/mod.rs" = 1
-
-[bun_zstd_encoder]
-"field_valid_only_when:src/zstd/encoder/entropy/literals.rs" = 1
-"field_valid_only_when:src/zstd/encoder/matches/ladder.rs" = 1

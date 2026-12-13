@@ -2972,6 +2972,11 @@ JSC::EncodedJSValue SystemError__toErrorInstanceWithInfoObject(const SystemError
     return JSC::JSValue::encode(result);
 }
 
+extern "C" bool JSC__JSValue__isArray(JSC::EncodedJSValue value, JSC::JSGlobalObject* globalObject)
+{
+    return JSC::isArray(globalObject, JSC::JSValue::decode(value));
+}
+
 bool JSC__JSValue__hasOwnPropertyValue(JSC::EncodedJSValue value, JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue ownKey)
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());

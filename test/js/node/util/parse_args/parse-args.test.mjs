@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, nodeExeAtLeast } from "harness";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 describe("parseArgs", () => {
@@ -1147,6 +1148,167 @@ describe("parseArgs extra tests", () => {
         }),
       ).toEqual({ values: { __proto__: null, flag: true, a: true }, positionals: [p] });
     }
+  });
+});
+
+describe("parseArgs does what Node.js does", () => {
+  test.each([
+    [
+      ["--no-bar", "x"],
+      { allowNegative: true, options: { "no-bar": { type: "string" } } },
+      { "values": { "no-bar": "x" }, "positionals": [] },
+    ],
+    [
+      ["-a"],
+      { allowNegative: true, options: { "no-foo": { type: "boolean", short: "a" } } },
+      { "values": { "foo": false }, "positionals": [] },
+    ],
+    [
+      ["--no-foo=x"],
+      { allowNegative: true, options: { foo: { type: "boolean" } } },
+      { "code": "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", "message": "Option '--foo' does not take an argument" },
+    ],
+    [
+      ["-a-b", "-c"],
+      { allowPositionals: true, options: { a: { type: "boolean" } } },
+      { "values": { "a": true }, "positionals": ["-b", "-c"] },
+    ],
+    [["--=a=b"], { strict: false }, { "values": { "": "a=b" }, "positionals": [] }],
+    [
+      ["-ab"],
+      { options: { a: { type: "boolean" } } },
+      { "code": "ERR_PARSE_ARGS_UNKNOWN_OPTION", "message": "Unknown option '-b'" },
+    ],
+    [
+      ['--a"b'],
+      { allowPositionals: true },
+      {
+        "code": "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+        "message":
+          "Unknown option '--a\"b'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"--a\\\"b\"",
+      },
+    ],
+    [
+      ["-😀"],
+      { allowPositionals: true },
+      {
+        "code": "ERR_PARSE_ARGS_UNKNOWN_OPTION",
+        "message":
+          "Unknown option '-\ud83d'. To specify a positional argument starting with a '-', place it at the end of the command after '--', as in '-- \"-\\ud83d\"",
+      },
+    ],
+    [[-5, "x"], { strict: false }, { "values": {}, "positionals": ["x"] }],
+    [
+      ["--a", new String("x")],
+      { options: { a: { type: "string" } } },
+      { "code": "ERR_PARSE_ARGS_INVALID_OPTION_VALUE", "message": "Option '--a <value>' argument missing" },
+    ],
+    [
+      [{}],
+      {},
+      {
+        "code": "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL",
+        "message": "Unexpected argument '{}'. This command does not take positional arguments",
+      },
+    ],
+    [
+      ["--", Symbol("s")],
+      {},
+      {
+        "code": "ERR_PARSE_ARGS_UNEXPECTED_POSITIONAL",
+        "message": "Unexpected argument 'Symbol(s)'. This command does not take positional arguments",
+      },
+    ],
+    [new Proxy(["-a"], {}), { strict: false }, { "values": { "a": true }, "positionals": [] }],
+    [
+      1,
+      {},
+      {
+        "code": "ERR_INVALID_ARG_TYPE",
+        "message": 'The "args" argument must be an instance of Array. Received type number (1)',
+      },
+    ],
+    [
+      [],
+      { options: () => {} },
+      {
+        "code": "ERR_INVALID_ARG_TYPE",
+        "message": 'The "options" argument must be of type object. Received function options',
+      },
+    ],
+    [
+      [],
+      { options: { a: null } },
+      { "code": "ERR_INVALID_ARG_TYPE", "message": 'The "options.a" property must be of type object. Received null' },
+    ],
+    [
+      [],
+      { options: { a: { type: "number" } } },
+      {
+        "code": "ERR_INVALID_ARG_TYPE",
+        "message": "The \"options.a.type\" property must be ('string|boolean'). Received type string ('number')",
+      },
+    ],
+    [
+      [],
+      { options: { a: { type: "string", short: "ab" } } },
+      {
+        "code": "ERR_INVALID_ARG_VALUE",
+        "message": "The property 'options.a.short' must be a single character. Received 'ab'",
+      },
+    ],
+    [
+      [],
+      { options: { a: { type: "string", multiple: undefined } } },
+      {
+        "code": "ERR_INVALID_ARG_TYPE",
+        "message": 'The "options.a.multiple" property must be of type boolean. Received undefined',
+      },
+    ],
+    [
+      [],
+      { options: { a: { type: "string", multiple: true, default: ["x", 1] } } },
+      {
+        "code": "ERR_INVALID_ARG_TYPE",
+        "message": 'The "options.a.default[1]" property must be of type string. Received type number (1)',
+      },
+    ],
+  ])("%#", (args, config, expected) => {
+    let result;
+    try {
+      const { values, positionals } = parseArgs({ ...config, args });
+      result = { values: { ...values }, positionals };
+    } catch ({ code, message }) {
+      result = { code, message };
+    }
+    expect(result).toEqual(expected);
+  });
+
+  test("null, undefined and a hole are not arguments", () => {
+    for (const args of [[undefined], [null], ["--a", null], ["x", , "y"], ["--", , "y"], new Array(2 ** 32 - 1)]) {
+      expect(() => parseArgs({ args, strict: false, options: { a: { type: "string" } } })).toThrow(TypeError);
+    }
+    expect(parseArgs({ args: ["--", undefined, null], strict: false }).positionals).toEqual([undefined, null]);
+  });
+
+  test("the elements are read before the first one is converted", () => {
+    const args = [{ toString: () => ((args.length = 0), Bun.gc(true), "x") }, "-a", ["y", "z"].join("")];
+    const { values, positionals } = parseArgs({ args, strict: false });
+    expect([{ ...values }, positionals.slice(1)]).toEqual([{ a: true }, ["yz"]]);
+  });
+
+  const nodeExe = nodeExeAtLeast("24.0.0");
+  test.skipIf(!nodeExe)("for generated cases", async () => {
+    const [bun, node] = await Promise.all(
+      [bunExe(), nodeExe].map(async exe => {
+        const cmd = [exe, join(import.meta.dir, "parse-args-cases.fixture.cjs")];
+        await using proc = Bun.spawn({ cmd, env: bunEnv, stdout: "pipe", stderr: "inherit" });
+        const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+        return { lines: stdout.split("\n"), exitCode };
+      }),
+    );
+    expect(node.lines.length).toBeGreaterThan(1000);
+    expect(bun).toEqual(node);
   });
 });
 

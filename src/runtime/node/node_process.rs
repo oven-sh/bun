@@ -65,6 +65,12 @@ pub(crate) fn get_argv(global: &JSGlobalObject) -> JsResult<JSValue> {
     bun_jsc::call_zero_is_throw(global, || Bun__Process__getArgv(global))
 }
 
+/// `-e` and `-p`: `process.argv` has no script to name.
+pub(crate) fn main_is_eval(vm: &bun_jsc::virtual_machine::VirtualMachine) -> bool {
+    let suffix = bun_paths::path_literal!("/[eval]").as_bytes();
+    vm.main().is_some_and(|main| main.ends_with(suffix))
+}
+
 pub(crate) fn get_exec_argv(global: &JSGlobalObject) -> JsResult<JSValue> {
     bun_jsc::call_zero_is_throw(global, || Bun__Process__getExecArgv(global))
 }
@@ -431,10 +437,9 @@ mod _impl {
             });
         }
 
-        const EVAL_SUFFIX: &[u8] = bun_paths::path_literal!("/[eval]").as_bytes();
         const STDIN_SUFFIX: &[u8] = bun_paths::path_literal!("/[stdin]").as_bytes();
         if let Some(main) = vm.main()
-            && !strings::ends_with(main, EVAL_SUFFIX)
+            && !super::main_is_eval(vm)
             && !strings::ends_with(main, STDIN_SUFFIX)
         {
             if worker.is_some_and(|w| w.eval_mode()) {

@@ -483,6 +483,11 @@ impl JSGlobalObject {
         Ok(str)
     }
 
+    /// `util.format("%s", value)`
+    pub fn format_as_string(&self, value: JSValue) -> JsResult<bun_core::String> {
+        crate::call_zero_is_throw(self, || Bun__formatAsString(self, value))?.to_bun_string(self)
+    }
+
     pub fn throw_incompatible_option_pair(&self, opt1: &[u8], opt2: &[u8]) -> JsError {
         self.err(
             JscError::INCOMPATIBLE_OPTION_PAIR,
@@ -1382,6 +1387,8 @@ unsafe extern "C" {
         global: &JSGlobalObject,
         value: JSValue,
     ) -> BunString;
+
+    safe fn Bun__formatAsString(global: &JSGlobalObject, value: JSValue) -> JSValue;
 
     safe fn Bun__ErrorCode__inspectForErrorMessage(
         global: &JSGlobalObject,

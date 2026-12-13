@@ -1258,6 +1258,14 @@ impl JSValue {
             JSC__JSValue__hasOwnPropertyValue(self, global, key)
         })
     }
+    /// `Array.isArray`, which throws for a revoked Proxy.
+    #[track_caller]
+    pub fn is_array_or_proxy_of_one(self, global: &JSGlobalObject) -> JsResult<bool> {
+        if !self.is_cell() || self.js_type() != JSType::ProxyObject {
+            return Ok(self.is_array());
+        }
+        host_fn::from_js_host_call_generic(global, || JSC__JSValue__isArray(self, global))
+    }
     /// `Function.prototype.bind` (via `Bun__JSValue__bind`,
     /// bindings.cpp:6305). Creates a bound-function
     /// object whose `name`/`length` are fixed up to the supplied values; `args`
@@ -1949,6 +1957,7 @@ unsafe extern "C" {
         buf: &mut [u8; 64],
     ) -> i32;
     safe fn JSC__JSValue__isPrimitive(this: JSValue) -> bool;
+    safe fn JSC__JSValue__isArray(this: JSValue, global: &JSGlobalObject) -> bool;
     safe fn JSC__JSValue__hasOwnPropertyValue(
         this: JSValue,
         global: &JSGlobalObject,

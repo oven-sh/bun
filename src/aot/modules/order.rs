@@ -4,7 +4,7 @@ mod tests;
 use super::exports::{ExportTables, Resolution};
 use super::interop::{ImportPhase, ModuleKind, RequireResult};
 use super::module_set::ModuleSet;
-use super::quiet_files::runs_its_own_code_alone;
+use super::quiet_files::{inner_module_runs_its_own_code_alone, runs_its_own_code_alone};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::spelled_files::{
     TextThatSpellsFile, find_texts_that_spell_files, is_every_file_found_by_name,
@@ -755,6 +755,7 @@ fn find_files_that_let_others_run(
     input: &BindInput<'_, '_>,
     scans: &Scans,
     modules: &ModuleSet,
+    numbers: &ModuleNumbers,
     edges: &[Vec<u32>],
     is_exposed: &[bool],
 ) -> Vec<bool> {
@@ -765,6 +766,14 @@ fn find_files_that_let_others_run(
     for &file in &modules.compiled_files {
         if is_exposed[file.idx()] {
             lets_others_run[file.idx()] = !runs_its_own_code_alone(input, scans.of(file), file);
+        }
+    }
+    for (number, &(file, callback)) in (numbers.file_count..).zip(&numbers.inner_modules) {
+        if is_exposed[number]
+            && let Some(inner) = modules.wrapped.of_callback(file, callback)
+        {
+            lets_others_run[number] =
+                !inner_module_runs_its_own_code_alone(input, &modules.wrapped, file, inner);
         }
     }
     let mut importers = vec![Vec::new(); edges.len()];
@@ -1244,7 +1253,7 @@ pub(super) fn compute_order(
     let is_exposed = started_by_runner.find_reached(&edges, late_targets.collect());
     let (is_on_cycle, component_of) = find_modules_on_cycles(&edges);
     let lets_others_run =
-        find_files_that_let_others_run(input, scans, modules, &edges, &is_exposed);
+        find_files_that_let_others_run(input, scans, modules, &numbers, &edges, &is_exposed);
     let is_found_half_done = is_exposed.iter().zip(&lets_others_run);
     let is_half = is_on_cycle.iter().zip(is_found_half_done);
     let mut is_half: Vec<bool> = is_half

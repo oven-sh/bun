@@ -2,6 +2,7 @@
 
 use super::interop::ModuleKind;
 use super::requests::{FileScan, ScannedSite};
+use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules};
 use super::{BindInput, ModuleRef};
 use crate::builtins::id::BuiltinId;
 use crate::known_helpers::Quiet;
@@ -9,9 +10,9 @@ use crate::load::SourceKind;
 use crate::load::loaders::gives_data;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
-use bun_sema::bind::{Binding, Bound, CommonJsVariable};
+use bun_sema::bind::{Binding, Bound, CommonJsVariable, SymbolId};
 use bun_sema::hir::{
-    self, CallId, Chain, ClassId, ExprId, ExprKind, Flags, FnId, MemberKey, MemberKind,
+    self, CallId, Chain, ClassId, ExprId, ExprKind, Flags, FnBody, FnId, MemberKey, MemberKind,
     ModifierKind, NodeData, PropKey, PropKind, StmtId, StmtKind,
 };
 use bun_sema::import_sites::ImportSiteKind;
@@ -27,14 +28,52 @@ pub(super) fn runs_its_own_code_alone(
         return input.sources.kind(file) == SourceKind::Data
             && gives_data(input.sources.loader(file));
     }
+    if scan.interop.kind != ModuleKind::CommonJs {
+        return false;
+    }
+    let analysis = input.files.analysis(file);
+    let sites = analysis.import_sites.iter().zip(&scan.sites);
+    let required = sites.filter_map(|(site, answer)| match (site.kind, answer) {
+        (ImportSiteKind::Require(call), ScannedSite::Module(ModuleRef::File(_))) => Some(call),
+        _ => None,
+    });
+    is_quiet_body(input, file, None, required)
+}
+
+/// The same of a module in a bundler's wrapper.
+pub(super) fn inner_module_runs_its_own_code_alone(
+    input: &BindInput<'_, '_>,
+    wrapped: &WrappedModules,
+    file: FileId,
+    inner: &InnerModule,
+) -> bool {
+    inner.kind == InnerModuleKind::CommonJs
+        && !inner.exposes_first_exports()
+        && input.sources.kind(file) == SourceKind::Program
+        && is_quiet_body(
+            input,
+            file,
+            Some(inner),
+            wrapped.calls_in(file).map(|it| it.0),
+        )
+}
+
+fn is_quiet_body(
+    input: &BindInput<'_, '_>,
+    file: FileId,
+    inner: Option<&InnerModule>,
+    required: impl Iterator<Item = ExprId>,
+) -> bool {
     let files = input.files;
     let Some(source) = parsed_source(files, file) else {
         return false;
     };
-    if scan.interop.kind != ModuleKind::CommonJs {
-        return false;
-    }
     let (hir, bound, analysis) = (files.hir(file), files.bound(file), files.analysis(file));
+    let statements = match inner.map(|inner| hir[inner.callback].body) {
+        None => hir.body,
+        Some(FnBody::Block(statements)) => statements,
+        Some(FnBody::Expr(_) | FnBody::None) => return false,
+    };
     let quiet = Quiet {
         atoms: &files.atoms,
         hir,
@@ -44,11 +83,6 @@ pub(super) fn runs_its_own_code_alone(
         allows_reads_of_open_globals: false,
         runs_nothing: &|_| false,
     };
-    let sites = analysis.import_sites.iter().zip(&scan.sites);
-    let required = sites.filter_map(|(site, answer)| match (site.kind, answer) {
-        (ImportSiteKind::Require(call), ScannedSite::Module(ModuleRef::File(_))) => Some(call),
-        _ => None,
-    });
     let required: Vec<CallId> = required
         .filter_map(|call| match hir[call].kind {
             ExprKind::Call(call) => Some(call),
@@ -78,8 +112,10 @@ pub(super) fn runs_its_own_code_alone(
             ..quiet
         },
         exports_take_any_name: true,
+        exports_parameter: inner.and_then(|inner| inner.exports_parameter),
+        module_parameter: inner.and_then(|inner| inner.module_parameter),
     };
-    let mut statements = hir.ids::<StmtId>(hir.body);
+    let mut statements = hir.ids::<StmtId>(statements);
     statements.all(|statement| body.is_quiet_statement(statement))
 }
 
@@ -90,6 +126,9 @@ struct Body<'a, 'i, 's> {
     quiet: Quiet<'a, 's>,
     /// No setter can stand on what `module.exports` holds.
     exports_take_any_name: bool,
+    /// Of a wrapped module.
+    exports_parameter: Option<SymbolId>,
+    module_parameter: Option<SymbolId>,
 }
 
 impl Body<'_, '_, '_> {
@@ -115,8 +154,18 @@ impl Body<'_, '_, '_> {
 
     fn is_variable(&self, expression: ExprId, variable: CommonJsVariable) -> bool {
         let expression = self.hir.skip_type_assertions(expression);
+        let parameter = match variable {
+            CommonJsVariable::Exports => self.exports_parameter,
+            CommonJsVariable::Module => self.module_parameter,
+            _ => None,
+        };
+        let is_named = |binding: Binding| match binding {
+            Binding::CommonJs(named) => named == variable,
+            Binding::Symbol(symbol) => parameter == Some(symbol),
+            _ => false,
+        };
         matches!(self.hir[expression].kind, ExprKind::Ident(_))
-            && self.bound.binding(expression) == Binding::CommonJs(variable)
+            && is_named(self.bound.binding(expression))
             && (self.bound)
                 .dynamic_lookup_scope(NodeData::Expr(expression))
                 .is_none()

@@ -1185,6 +1185,54 @@ fn a_wrapped_module_whose_error_may_be_caught_can_be_required_again() {
 }
 
 #[test]
+fn a_literal_that_a_wrapped_module_exports_under_a_name_shows_its_names() {
+    let bodies = [
+        ("var keys = { a: 1 }; module.exports = keys;", true),
+        (
+            "var keys = { a: 1 }; globalThis.k = keys; module.exports = keys;",
+            false,
+        ),
+        ("module.exports = { a: 1 };", true),
+    ];
+    for (body, expected) in bodies {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ {body} }});
+console.log(require_x().a);
+"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.shape(x) == Shape::Names, expected, "{body}");
+        });
+    }
+}
+
+#[test]
+fn a_wrapped_module_that_runs_its_own_code_alone_is_never_found_half_done() {
+    let bodies = [
+        ("module.exports = { a: 1 };", false),
+        ("exports.a = 1; exports.b = () => 2;", false),
+        ("module.exports = { a: globalThis.f() };", true),
+    ];
+    for (body, expected) in bodies {
+        let main = format!(
+            "{WRAPPERS}var require_x = __commonJS((exports, module) => {{ {body} }});
+export function f() {{ return require_x(); }}
+console.log(require_x().a);
+"
+        );
+        with_plan(&[("main.mjs", main.as_str())], |plan| {
+            let file = plan.file("main.mjs");
+            let callback = plan.graph.inner_modules(file)[0];
+            let x = ModuleRef::Inner { file, callback };
+            assert_eq!(plan.graph.half(x), expected, "{body}");
+        });
+    }
+}
+
+#[test]
 fn a_wrapped_module_that_is_left_out_is_asked_for_by_nobody() {
     let main = format!(
         "{WRAPPERS}var require_x = __commonJS((exports) => {{ exports.n = 1; }});

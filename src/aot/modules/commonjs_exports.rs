@@ -1328,7 +1328,15 @@ pub(crate) fn find_literal_exported_under_name(
     if declarations.len != 1 {
         return None;
     }
-    let statements = hir.ids::<StmtId>(hir.body);
+    let statements = match bound.parent_of_stmt(declared_at) {
+        Parent::File => hir.body,
+        Parent::FnBody(function) => match hir[function].body {
+            FnBody::Block(statements) => statements,
+            FnBody::Expr(_) | FnBody::None => return None,
+        },
+        _ => return None,
+    };
+    let statements = hir.ids::<StmtId>(statements);
     let mut statements = statements.skip_while(|&statement| statement != declared_at);
     statements.next()?;
     let StmtKind::Expr(store) = hir[statements.next()?].kind else {
@@ -3826,7 +3834,7 @@ impl CommonJsExports {
                 let accesses = text.own_accesses.iter();
                 let accesses = accesses.map(|access| ((file, access.node), number));
                 exports.accesses_of_inner_modules.extend(accesses);
-                let statements = text.erased.iter();
+                let statements = text.erased.iter().chain(&text.evaluated_at_store);
                 let statements = statements.map(|&statement| ((file, statement), number));
                 exports.statements_of_inner_modules.extend(statements);
             }

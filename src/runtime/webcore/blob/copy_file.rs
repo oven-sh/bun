@@ -37,7 +37,7 @@ impl jsc::JobContext for CopyFile {
     type OffThread = Self;
     type Js = jsc::JSPromiseStrong;
 
-    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, _: (), _: &jsc::Ticket) {
         this.copied = this.copy();
     }
 

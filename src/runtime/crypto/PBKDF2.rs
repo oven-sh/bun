@@ -1,7 +1,7 @@
 use bun_boringssl_sys as boringssl;
 use bun_core::Utf8Bytes;
-use bun_jsc::job::WithInput;
-use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong};
+use bun_jsc::job::WithArg;
+use bun_jsc::{JSGlobalObject, JSValue, Job, JobContext, JsResult, JsThread, Strong, Ticket};
 
 pub(crate) struct PBKDF2 {
     iteration_count: u32,
@@ -73,9 +73,9 @@ pub(crate) struct Pbkdf2Job {
 impl JobContext for Pbkdf2Job {
     type OffThread = Self;
     /// The password and the salt, and the user callback, invoked as `(err)` or `(null, buffer)`.
-    type Js = WithInput<(Utf8Bytes<'static>, Utf8Bytes<'static>), Strong>;
+    type Js = WithArg<(Utf8Bytes<'static>, Utf8Bytes<'static>), Strong>;
 
-    fn run(this: &mut Self, (password, salt): (&[u8], &[u8]), _: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, (password, salt): (&[u8], &[u8]), _: &Ticket) {
         let len = this.pbkdf2.length;
         // `Vec` allocation aborts on OOM; use try_reserve to surface an error instead.
         let mut buf = Vec::new();
@@ -95,16 +95,17 @@ impl JobContext for Pbkdf2Job {
 
     fn then(
         mut this: Self,
-        WithInput(_input, callback): Self::Js,
+        WithArg(_password_and_salt, callback): Self::Js,
         cx: &JsThread<'_>,
     ) -> JsResult<()> {
         let global_this = cx.global();
         let event_loop = global_this.bun_vm().event_loop();
+        let callback = callback.get();
         if this.err {
             let err = global_this.create_error_instance(format_args!("PBKDF2 derivation failed"));
             event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback.get(),
+                callback,
                 global_this,
                 JSValue::UNDEFINED,
                 &[err],
@@ -116,7 +117,7 @@ impl JobContext for Pbkdf2Job {
         match JSValue::create_buffer(global_this, core::mem::take(&mut this.output)) {
             Ok(buffer_value) => event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback.get(),
+                callback,
                 global_this,
                 JSValue::UNDEFINED,
                 &[JSValue::NULL, buffer_value],
@@ -125,7 +126,7 @@ impl JobContext for Pbkdf2Job {
             // derivation's error.
             Err(err) => event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback.get(),
+                callback,
                 global_this,
                 JSValue::UNDEFINED,
                 &[global_this.take_error(err)],
@@ -152,6 +153,6 @@ pub(crate) fn create_job(
             output: Vec::new(),
             err: false,
         },
-        WithInput((password, salt), callback),
+        WithArg((password, salt), callback),
     );
 }

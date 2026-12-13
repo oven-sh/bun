@@ -77,7 +77,7 @@ type BlobSizeType = u64;
 const BLOB_SIZE_MAX: u64 = (1u64 << 52) - 1;
 
 use bun_jsc::PendingAbortSignal;
-use bun_jsc::job::SharedJob;
+use bun_jsc::job::RefCountedJob;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
@@ -1533,7 +1533,7 @@ mod _async_tasks {
         const SHOULD_RUN_DURING_TEARDOWN: bool =
             cfg!(windows) && (Self::IS_WRITE || matches!(F, NodeFSFunctionEnum::Close));
 
-        fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
+        fn run(this: &mut Self, _: (), _: &bun_jsc::Ticket) {
             let mut node_fs = NodeFS {
                 sync_error_buf: POOL_PATH_BUF.take(),
                 vm: None,
@@ -2262,8 +2262,7 @@ mod _async_tasks {
                 }
             }
             let root_dir = sys::File::from_fd(this.root_fd);
-            let this = job.into_shared(root_dir);
-            this.perform_work(None);
+            job.into_ref_counted(root_dir).perform_work(None);
         }
 
         /// Runs when the last subtask is done.
@@ -2327,8 +2326,8 @@ mod _async_tasks {
 
     bun_core::intrusive_field!(ResultListEntry, next: bun_threading::Link<Self>);
 
-    pub(super) struct ReaddirSubtask {
-        scan: SharedJob<AsyncReaddirRecursiveTask>,
+    struct ReaddirSubtask {
+        readdir_task: RefCountedJob<AsyncReaddirRecursiveTask>,
         basename: ZBox,
         task: WorkPoolTask,
     }
@@ -2337,17 +2336,17 @@ mod _async_tasks {
 
     impl bun_threading::work_pool::OwnedTask for ReaddirSubtask {
         fn run(self: Box<Self>) {
-            self.scan.perform_work(Some(&self.basename));
+            self.readdir_task.perform_work(Some(&self.basename));
         }
     }
 
     impl AsyncReaddirRecursiveTask {
-        pub(crate) fn enqueue(self: &SharedJob<Self>, basename: &ZStr) {
+        pub(crate) fn enqueue(self: &RefCountedJob<Self>, basename: &ZStr) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
             WorkPool::schedule_new(ReaddirSubtask {
-                scan: self.clone(),
+                readdir_task: self.clone(),
                 basename: basename.to_zbox(),
                 task: WorkPoolTask::default(),
             });
@@ -2393,7 +2392,7 @@ mod _async_tasks {
             value
         }
 
-        fn perform_work(self: &SharedJob<Self>, subdir: Option<&ZStr>) {
+        fn perform_work(self: &RefCountedJob<Self>, subdir: Option<&ZStr>) {
             if self.has_error.load(Ordering::Relaxed) {
                 return;
             }
@@ -5902,7 +5901,7 @@ impl NodeFS {
     }
 
     pub(crate) fn readdir_with_entries_recursive_async<T: ReaddirEntry>(
-        async_task: &SharedJob<AsyncReaddirRecursiveTask>,
+        async_task: &RefCountedJob<AsyncReaddirRecursiveTask>,
         subdir: Option<&ZStr>,
         entries: &mut Vec<T>,
     ) -> Maybe<()> {

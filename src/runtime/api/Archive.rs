@@ -2028,7 +2028,7 @@ impl bun_jsc::JobContext for Task {
 
     #[inline(never)]
     #[optimize(size)]
-    fn run(task: &mut Self, (): (), _: &bun_jsc::Ticket) {
+    fn run(task: &mut Self, _: (), _: &bun_jsc::Ticket) {
         task.outcome = task.work().map_err(|error| task.name_in(error));
         if let Ok(Outcome::Bytes(bytes)) = &mut task.outcome {
             let _ = bytes.try_shrink_to_fit();

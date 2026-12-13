@@ -22,7 +22,7 @@ use bun_core::EncodedSlice;
 use bun_core::vec::{BorrowedCursor, append_with};
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::bindgen::PinnedBytes;
-use bun_jsc::job::WithInput;
+use bun_jsc::job::WithArg;
 use bun_jsc::{ErrorCode, JSGlobalObject, JSUint8Array, JSValue, Strong};
 
 use crate::node::node_zlib_binding::{Loan, OutputScratch, SpareCodecMemory};
@@ -725,7 +725,7 @@ struct CompressionAsyncCtx {
 impl bun_jsc::JobContext for CompressionAsyncCtx {
     type OffThread = Self;
     /// The chunk, and the `JSTransformStream` cell, whose `m_codecPromise` keeps the pending promise alive.
-    type Js = WithInput<PinnedBytes, Strong>;
+    type Js = WithArg<PinnedBytes, Strong>;
 
     /// `input` is empty on a continuation step: the coder holds the chunk's tail.
     fn run(this: &mut Self, input: &[u8], _: &bun_jsc::Ticket) {
@@ -737,7 +737,7 @@ impl bun_jsc::JobContext for CompressionAsyncCtx {
 
     fn then(
         this: Self,
-        WithInput(_input, stream): Self::Js,
+        WithArg(_input, stream): Self::Js,
         cx: &bun_jsc::JsThread<'_>,
     ) -> bun_jsc::JsResult<()> {
         let global = cx.global();
@@ -802,6 +802,6 @@ pub(crate) unsafe extern "C" fn CompressionStreamCoder__transformAsync(
             more: false,
             error: None,
         },
-        WithInput(input, Strong::create(stream_cell, global)),
+        WithArg(input, Strong::create(stream_cell, global)),
     );
 }

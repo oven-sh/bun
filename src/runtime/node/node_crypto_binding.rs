@@ -7,17 +7,16 @@ use bun_boringssl as boringssl;
 use bun_core::vec::BorrowedBuf;
 use bun_core::{String as BunString, Utf8Bytes};
 use bun_jsc::bindgen::{self, BufferSource, Callable, JsHeap, JsLocal, JsScope, StringOrJsBytes};
-use bun_jsc::job::WithInput;
-use bun_jsc::vm_handle::VmStateRef;
+use bun_jsc::job::WithArg;
+use bun_jsc::vm_handle::VmHandleState;
 use bun_jsc::{
     self as jsc, ArrayBuffer, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsResult,
-    JsThread, ProtectedJSValue, Strong, UUID, UUID7, UninitBuffer,
+    JsThread, ProtectedJSValue, Strong, Ticket, UUID, UUID7, UninitBuffer,
 };
 use core::mem::MaybeUninit;
 
 use crate::crypto::pbkdf2::{self, PBKDF2};
 use crate::generated_bindgen::node_crypto_binding::{RandomUUIDOptions, ScryptOptions};
-use crate::node::report_extra_memory_if_owned;
 
 // `&JSGlobalObject` is ABI-identical to a non-null pointer; remaining params
 // are by-value `JSValue`, so no caller-side preconditions remain.
@@ -44,7 +43,7 @@ impl JSValueCryptoExt for JSValue {
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// OwnedCtx — carries a `Bun::NodeCryptoJob` to the work pool and back.
+// OwnedNodeCryptoJob — carries a `Bun::NodeCryptoJob` to the work pool and back.
 // ───────────────────────────────────────────────────────────────────────────
 
 /// Completion-callback arguments produced by a job ctx's JS-thread half
@@ -70,7 +69,7 @@ impl JsCallbackArgs {
 bun_opaque::opaque_handle! { struct NodeCryptoJob; }
 
 unsafe extern "C" {
-    safe fn Bun__NodeCryptoJob__runTask(job: &NodeCryptoJob, vm_state: VmStateRef<'_>);
+    safe fn Bun__NodeCryptoJob__runTask(job: &NodeCryptoJob, vm_handle_state: VmHandleState<'_>);
     safe fn Bun__NodeCryptoJob__runFromJS(
         job: &NodeCryptoJob,
         global: &JSGlobalObject,
@@ -81,19 +80,19 @@ unsafe extern "C" {
 
 bun_opaque::owned_handle! {
     /// The `std::unique_ptr<NodeCryptoJob>` C++ hands over: plain data, freed wherever the job ends.
-    OwnedCtx(NodeCryptoJob) => Bun__NodeCryptoJob__destroy;
+    OwnedNodeCryptoJob(NodeCryptoJob) => Bun__NodeCryptoJob__destroy;
 }
 // SAFETY: an owned C++ heap object with no thread affinity.
-unsafe impl Send for OwnedCtx {}
+unsafe impl Send for OwnedNodeCryptoJob {}
 
-impl JobContext for OwnedCtx {
+impl JobContext for OwnedNodeCryptoJob {
     type OffThread = Self;
     type Js = Strong;
 
-    fn run(this: &mut Self, (): (), ticket: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, _: (), ticket: &Ticket) {
         // Jobs report what they find on the error queue of a thread they share.
         boringssl::c::ERR_clear_error();
-        Bun__NodeCryptoJob__runTask(this, ticket.vm_state());
+        Bun__NodeCryptoJob__runTask(this, ticket.vm_handle_state());
         boringssl::c::ERR_clear_error();
     }
 
@@ -105,7 +104,7 @@ impl JobContext for OwnedCtx {
         let produced = jsc::from_js_host_call_generic(global, || {
             Bun__NodeCryptoJob__runFromJS(&this, global, &mut args);
         });
-        // `runFromJS` never sees the callback: free the ctx first, then invoke.
+        // `runFromJS` never sees the callback: free the job first, then invoke.
         drop(this);
         produced?;
         global.bun_vm().event_loop().run_callback(
@@ -122,30 +121,30 @@ impl JobContext for OwnedCtx {
 #[unsafe(no_mangle)]
 extern "C" fn Bun__NodeCryptoJob__schedule(
     global: &JSGlobalObject,
-    ctx: OwnedCtx,
+    job: OwnedNodeCryptoJob,
     callback: JSValue,
 ) {
     let cx = global.js_thread_of_caller();
     let callback = callback.with_async_context_if_needed(global);
-    Job::<OwnedCtx>::schedule(&cx, ctx, Strong::create(callback, global));
+    Job::<OwnedNodeCryptoJob>::schedule(&cx, job, Strong::create(callback, global));
 }
 
 // ───────────────────────────────────────────────────────────────────────────
-// CryptoJob<Ctx>
+// random*
 // ───────────────────────────────────────────────────────────────────────────
 
 /// `crypto.randomBytes` off the JS thread.
 struct RandomBytesJob;
 
 impl JobContext for RandomBytesJob {
-    type OffThread = ();
-    type Js = WithInput<UninitBuffer<'static, Strong>, Strong>;
+    type OffThread = Self;
+    type Js = WithArg<UninitBuffer<'static, Strong>, Strong>;
 
-    fn run((): &mut (), bytes: &mut [MaybeUninit<u8>], _: &bun_jsc::Ticket) {
+    fn run(_: &mut Self, bytes: &mut [MaybeUninit<u8>], _: &Ticket) {
         boringssl::c::rand_bytes_buf(BorrowedBuf::from(bytes).unfilled());
     }
 
-    fn then((): (), WithInput(buffer, callback): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(_: Self, WithArg(buffer, callback): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
         // SAFETY: `run` filled it. A job that did not run is released, not completed.
         let buffer = unsafe { buffer.assume_init() };
         cx.vm().event_loop().run_callback(
@@ -187,7 +186,7 @@ impl JobContext for RandomFillJob {
     type OffThread = Self;
     type Js = RandomFillJs;
 
-    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, _: (), _: &Ticket) {
         bun_core::vec::append_with(&mut this.scratch, this.size, boringssl::c::rand_bytes_buf);
         assert!(this.scratch.len() == this.size);
     }
@@ -453,15 +452,15 @@ pub(crate) fn random_bytes<'a>(
 
     let Some(callback) = callback else {
         // sync
-        boringssl::c::rand_bytes_buf(BorrowedBuf::from(buffer.bytes_mut()).unfilled());
+        boringssl::c::rand_bytes_buf(BorrowedBuf::from(buffer.slice_mut()).unfilled());
         // SAFETY: `rand_bytes_buf` filled it.
         return Ok(Some(unsafe { buffer.assume_init() }.0));
     };
 
     let callback = callback.to_js().with_async_context_if_needed(global);
     let callback = Strong::create(callback, global);
-    let js = WithInput(buffer.root(global), callback);
-    Job::<RandomBytesJob>::schedule(&cx.js_thread(), (), js);
+    let js = WithArg(buffer.root(global), callback);
+    Job::<RandomBytesJob>::schedule(&cx.js_thread(), RandomBytesJob, js);
     Ok(None)
 }
 
@@ -731,23 +730,24 @@ type PasswordAndSalt = (Utf8Bytes<'static>, Utf8Bytes<'static>);
 
 impl JobContext for ScryptJob {
     type OffThread = Self;
-    type Js = WithInput<(PasswordAndSalt, UninitBuffer<'static, Strong>), Strong>;
+    type Js = WithArg<(PasswordAndSalt, UninitBuffer<'static, Strong>), Strong>;
 
     fn run(
         this: &mut Self,
         ((password, salt), key): ((&[u8], &[u8]), &mut [MaybeUninit<u8>]),
-        _: &bun_jsc::Ticket,
+        _: &Ticket,
     ) {
         this.err = this.params.run_task_impl(password, salt, key);
     }
 
     fn then(
         this: Self,
-        WithInput((_password_and_salt, buf), callback): Self::Js,
+        WithArg((_password_and_salt, buf), callback): Self::Js,
         cx: &JsThread<'_>,
     ) -> JsResult<()> {
         let global = cx.global();
         let event_loop = global.bun_vm().event_loop();
+        let callback = callback.get();
 
         if let Some(err) = this.err {
             let exception = if err != 0 {
@@ -769,7 +769,7 @@ impl JobContext for ScryptJob {
             };
             event_loop.run_callback(
                 bun_event_loop::ContextId::NONE,
-                callback.get(),
+                callback,
                 global,
                 JSValue::UNDEFINED,
                 &[exception],
@@ -781,7 +781,7 @@ impl JobContext for ScryptJob {
         let buf = unsafe { buf.assume_init() };
         event_loop.run_callback(
             bun_event_loop::ContextId::NONE,
-            callback.get(),
+            callback,
             global,
             JSValue::UNDEFINED,
             &[JSValue::NULL, buf.get()],
@@ -791,25 +791,24 @@ impl JobContext for ScryptJob {
 }
 
 /// For a work-pool job: the bytes of a buffer, as they are now, are copied.
-fn job_input<'a>(cx: &mut JsScope<'a>, input: StringOrJsBytes<'a>) -> JsResult<Utf8Bytes<'static>> {
+fn to_job_arg<'a>(
+    cx: &mut JsScope<'a>,
+    input: StringOrJsBytes<'a>,
+) -> JsResult<Utf8Bytes<'static>> {
     let bytes = match input {
-        StringOrJsBytes::String(string) => {
-            return Ok(report_extra_memory_if_owned(
-                cx.global(),
-                string.into_utf8(),
-            ));
+        StringOrJsBytes::String(string) => string.into_utf8(),
+        StringOrJsBytes::Bytes(bytes) => {
+            let bytes = bytes.get(&cx.heap);
+            let mut copy = Vec::new();
+            if copy.try_reserve_exact(bytes.len()).is_err() {
+                return Err(cx.global().throw_out_of_memory());
+            }
+            copy.extend_from_slice(bytes);
+            Utf8Bytes::Owned(copy)
         }
-        StringOrJsBytes::Bytes(bytes) => bytes.get(&cx.heap),
     };
-    let mut copy = Vec::new();
-    if copy.try_reserve_exact(bytes.len()).is_err() {
-        return Err(cx.global().throw_out_of_memory());
-    }
-    copy.extend_from_slice(bytes);
-    Ok(report_extra_memory_if_owned(
-        cx.global(),
-        Utf8Bytes::Owned(copy),
-    ))
+    cx.global().vm().report_extra_memory_if_owned(&bytes);
+    Ok(bytes)
 }
 
 pub(crate) fn pbkdf2<'a>(
@@ -830,8 +829,8 @@ pub(crate) fn pbkdf2<'a>(
     };
     let digest = pbkdf2::digest_by_name(cx.global(), digest)?;
 
-    let password = job_input(cx, password)?;
-    let salt = job_input(cx, salt)?;
+    let password = to_job_arg(cx, password)?;
+    let salt = to_job_arg(cx, salt)?;
     let data = PBKDF2::new(
         cx.global(),
         password.slice(),
@@ -920,8 +919,8 @@ pub(crate) fn scrypt<'a>(
 ) -> JsResult<()> {
     let params = Scrypt::new(cx.global(), keylen, options)?;
 
-    let password = job_input(cx, password)?;
-    let salt = job_input(cx, salt)?;
+    let password = to_job_arg(cx, password)?;
+    let salt = to_job_arg(cx, salt)?;
     let cx = cx.js_thread();
     let global = cx.global();
     if params.keylen as usize > jsc::virtual_machine::synthetic_allocation_limit() {
@@ -933,7 +932,7 @@ pub(crate) fn scrypt<'a>(
     Job::<ScryptJob>::schedule(
         &cx,
         ScryptJob { params, err: None },
-        WithInput(((password, salt), buf.root(global)), callback),
+        WithArg(((password, salt), buf.root(global)), callback),
     );
     Ok(())
 }
@@ -966,7 +965,7 @@ pub(crate) fn scrypt_sync(
     let global = unsafe { heap.global() };
     let ctx = Scrypt::new(global, keylen, options)?;
     let mut buf = UninitBuffer::alloc(global, ctx.keylen)?;
-    if ctx.run_task_impl(password, salt, buf.bytes_mut()).is_some() {
+    if ctx.run_task_impl(password, salt, buf.slice_mut()).is_some() {
         return Err(global
             .err(
                 ErrorCode::CRYPTO_OPERATION_FAILED,
@@ -1059,7 +1058,7 @@ impl JobContext for Argon2<Vec<u8>> {
     type OffThread = Self;
     type Js = Argon2Js;
 
-    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, _: (), _: &Ticket) {
         this.run();
     }
 

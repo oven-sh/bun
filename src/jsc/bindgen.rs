@@ -1318,14 +1318,14 @@ pub struct PinnedBytes(Pinned);
 
 enum Pinned {
     /// The UTF-8 of a string, or a copy of other bytes.
-    Bytes(bun_core::Utf8Bytes<'static>),
+    Utf8(bun_core::Utf8Bytes<'static>),
     /// GC-rooted too. A resizable one is copied.
     Buffer(PinnedArrayBuffer),
 }
 
 // SAFETY: see the impl for `Utf8Bytes`. A buffer comes from `root_read_only`, and its pointer and length are
 // fields of `self`.
-unsafe impl crate::job::JobInput for PinnedBytes {
+unsafe impl crate::job::JobArg for PinnedBytes {
     type Borrowed<'a> = &'a [u8];
     fn borrow_off_thread(&mut self) -> &[u8] {
         self
@@ -1334,7 +1334,7 @@ unsafe impl crate::job::JobInput for PinnedBytes {
 
 impl From<Vec<u8>> for PinnedBytes {
     fn from(bytes: Vec<u8>) -> Self {
-        Self(Pinned::Bytes(bun_core::Utf8Bytes::Owned(bytes)))
+        Self(Pinned::Utf8(bun_core::Utf8Bytes::Owned(bytes)))
     }
 }
 
@@ -1358,10 +1358,8 @@ impl PinnedBytes {
                 .ok_or_else(|| global.throw_out_of_memory().into()),
             StringOrJsBytes::String(string) => {
                 let utf8 = string.into_utf8();
-                if utf8.is_owned() {
-                    global.vm().report_extra_memory(utf8.len());
-                }
-                Ok(Self(Pinned::Bytes(utf8)))
+                global.vm().report_extra_memory_if_owned(&utf8);
+                Ok(Self(Pinned::Utf8(utf8)))
             }
         }
     }
@@ -1377,7 +1375,7 @@ impl core::ops::Deref for PinnedBytes {
     #[inline]
     fn deref(&self) -> &[u8] {
         match &self.0 {
-            Pinned::Bytes(bytes) => bytes,
+            Pinned::Utf8(bytes) => bytes,
             Pinned::Buffer(buffer) => buffer.slice(),
         }
     }

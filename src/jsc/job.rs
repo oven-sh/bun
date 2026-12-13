@@ -11,7 +11,7 @@
 //! [`JobContext::OffThread`] is what the pool body gets (`Send`);
 //! [`JobContext::Js`] is the completion's JS-thread state (promise, callback,
 //! wrapper refs, pins, protected buffers) and is only ever touched on the JS
-//! thread, except for the input of a [`WithInput`], which the body borrows. An [`OwnedJob`] can
+//! thread, except for the argument of a [`WithArg`], which the body borrows. An [`OwnedJob`] can
 //! also leave the pool to wait, and shares with the JS thread what cancels it.
 //!
 //! Node's equivalent is `ThreadPoolWork` + `req_wrap`; WebCore's is
@@ -91,7 +91,7 @@ impl JSGlobalObject {
 // ── JsAffine ──────────────────────────────────────────────────────────────
 
 /// A value that may only be used and dropped on its VM's JS thread: GC
-/// handles, keep-alives, wrapper back-pointers, pins, GC protection, and
+/// handles, back-pointers, GC protection, and
 /// anything built from them. In a job it lives on the [`Js`](JobContext::Js)
 /// side, which the carrier only uses and drops there. Derive it
 /// (`#[derive(bun_jsc::JsAffine)]`) for aggregates; the derive checks every
@@ -123,19 +123,19 @@ unsafe impl<A: JsAffine, B: JsAffine> JsAffine for (A, B) {}
 // SAFETY: see the group note above.
 unsafe impl JsAffine for crate::ProtectedJSValue {}
 
-/// The input of a job, which the body reads or fills in place. Created and dropped on the JS thread.
+/// An argument of a job, which the body reads or fills in place. Created and dropped on the JS thread.
 ///
 /// SAFETY: `borrow_off_thread` can be called on a pool thread, while the VM is alive and script and the GC run.
 /// An impl does not call into JSC or change a refcount, and reads only values that no other thread changes.
 /// The borrowed memory is static or owned by `Self`, or the refcount, pin or GC root that the engine offers for it
 /// is held until `Self` is dropped. The contract does not stop script from writing to the contents of a buffer.
-pub unsafe trait JobInput: 'static {
+pub unsafe trait JobArg: 'static {
     type Borrowed<'a>: Send;
     fn borrow_off_thread(&mut self) -> Self::Borrowed<'_>;
 }
 
 // SAFETY: forwards to the impls for `A` and `B`.
-unsafe impl<A: JobInput, B: JobInput> JobInput for (A, B) {
+unsafe impl<A: JobArg, B: JobArg> JobArg for (A, B) {
     type Borrowed<'a> = (A::Borrowed<'a>, B::Borrowed<'a>);
     fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
         (self.0.borrow_off_thread(), self.1.borrow_off_thread())
@@ -144,17 +144,17 @@ unsafe impl<A: JobInput, B: JobInput> JobInput for (A, B) {
 // SAFETY: static bytes, owned bytes, or a refcounted pointer to a `WTF::StringImpl`,
 // whose length, data pointer, characters and 8-bit flag do not change after construction.
 // Only a debug assertion reads that flag, which shares a word with bits that do change.
-unsafe impl JobInput for bun_core::Utf8Bytes<'static> {
+unsafe impl JobArg for bun_core::Utf8Bytes<'static> {
     type Borrowed<'a> = &'a [u8];
     fn borrow_off_thread(&mut self) -> &[u8] {
         self
     }
 }
 
-/// The [`Js`](JobContext::Js) half of a job whose body borrows an input.
-pub struct WithInput<I: JobInput, J: JsAffine>(pub I, pub J);
+/// The [`Js`](JobContext::Js) half of a job whose body borrows an argument.
+pub struct WithArg<A: JobArg, J: JsAffine>(pub A, pub J);
 
-/// A pointer to a value that the JS thread owns, for a task to take to another thread.
+/// A `Send` pointer to a value that is freed on the JS thread.
 #[repr(transparent)]
 pub struct JsPtr<T>(NonNull<T>);
 // SAFETY: no method dereferences the pointer.
@@ -203,7 +203,7 @@ pub trait JobContext: Sized + 'static {
     /// Pool thread, VM not yet in its final wait when the pool reached the job
     /// (a job reached later is handed back unrun, as Node's environment
     /// cleanup `uv_cancel`s queued work), unless `SHOULD_RUN_DURING_TEARDOWN` is set.
-    fn run(off: &mut Self::OffThread, input: <Self::Js as JsHalf>::Input<'_>, ticket: &Ticket);
+    fn run(off: &mut Self::OffThread, arg: <Self::Js as JsHalf>::Borrowed<'_>, ticket: &Ticket);
 
     /// JS thread, VM still running script: the completion. Both halves are
     /// handed over to use and drop normally.
@@ -231,7 +231,7 @@ pub trait OwnedJob: Sized + 'static {
 
     /// Pool thread, or the caller of `Job::run_inline`. See `SHOULD_RUN_DURING_TEARDOWN`.
     fn run(job: Running<Self>);
-    /// Pool thread, or the thread that drops the last [`SharedJob`].
+    /// Pool thread, or the thread that drops the last [`RefCountedJob`].
     fn resume(job: Running<Self>, with: Self::Resume);
     /// As [`JobContext::then`].
     fn then(off: Self::OffThread, js: Self::Js, cx: &JsThread<'_>) -> JsResult<()>;
@@ -240,23 +240,23 @@ pub trait OwnedJob: Sized + 'static {
 }
 
 mod sealed {
-    use super::{JobInput, JsAffine, WithInput};
+    use super::{JobArg, JsAffine, WithArg};
     use crate::StopReason;
 
-    /// A [`JsAffine`] value or a [`WithInput`]. Sealed: `input` can be called on a pool thread.
+    /// A [`JsAffine`] value or a [`WithArg`]. Sealed: `borrow_arg` can be called on a pool thread.
     pub trait JsHalf: 'static {
-        type Input<'a>;
-        fn input(&mut self) -> Self::Input<'_>;
+        type Borrowed<'a>;
+        fn borrow_arg(&mut self) -> Self::Borrowed<'_>;
     }
 
     impl<J: JsAffine + 'static> JsHalf for J {
-        type Input<'a> = ();
-        fn input(&mut self) {}
+        type Borrowed<'a> = ();
+        fn borrow_arg(&mut self) {}
     }
 
-    impl<I: JobInput, J: JsAffine + 'static> JsHalf for WithInput<I, J> {
-        type Input<'a> = I::Borrowed<'a>;
-        fn input(&mut self) -> I::Borrowed<'_> {
+    impl<A: JobArg, J: JsAffine + 'static> JsHalf for WithArg<A, J> {
+        type Borrowed<'a> = A::Borrowed<'a>;
+        fn borrow_arg(&mut self) -> A::Borrowed<'_> {
             self.0.borrow_off_thread()
         }
     }
@@ -324,8 +324,8 @@ impl<C: JobContext> OwnedJob for C {
     }
 
     fn run(mut job: Running<Self>) {
-        let (off, input) = job.job.off_and_input();
-        <C as JobContext>::run(off, input, &job.ticket);
+        let (off, arg) = job.job.off_and_arg();
+        <C as JobContext>::run(off, arg, &job.ticket);
         job.finish();
     }
     fn resume(_: Running<Self>, with: Infallible) {
@@ -611,35 +611,37 @@ impl<S, R> Suspended<S, R> {
     }
 }
 
-/// The reference count of a [`SharedJob`].
+/// The reference count of a [`RefCountedJob`].
 #[derive(Default)]
 pub struct JobRefCount(AtomicUsize);
 
 /// A refcounted handle to a job that several pool tasks work on. Dropping the last one calls [`OwnedJob::resume`].
-pub struct SharedJob<C: OwnedJob<Shared = JobRefCount>>(ManuallyDrop<Unfinished<Job<C>>>);
+pub struct RefCountedJob<C: OwnedJob<Shared = JobRefCount>>(ManuallyDrop<Unfinished<Job<C>>>);
 
 impl<C: OwnedJob<Shared = JobRefCount, OffThread: Sync>> Running<C> {
-    pub fn into_shared(self, with: C::Resume) -> SharedJob<C> {
+    pub fn into_ref_counted(self, with: C::Resume) -> RefCountedJob<C> {
+        // Relaxed: no other thread has a handle.
         self.shared().0.store(1, Ordering::Relaxed);
         let job = self.job.0;
         self.suspend(with).job.hand_on();
-        SharedJob(ManuallyDrop::new(Unfinished(job)))
+        RefCountedJob(ManuallyDrop::new(Unfinished(job)))
     }
 }
-impl<C: OwnedJob<Shared = JobRefCount>> core::ops::Deref for SharedJob<C> {
+impl<C: OwnedJob<Shared = JobRefCount>> core::ops::Deref for RefCountedJob<C> {
     type Target = C::OffThread;
     fn deref(&self) -> &C::OffThread {
-        // SAFETY: see `Unfinished`. Nothing borrows `off` mutably until the last `SharedJob` is dropped.
+        // SAFETY: see `Unfinished`. Nothing borrows `off` mutably until the last `RefCountedJob` is dropped.
         unsafe { &(*self.0.0).off }
     }
 }
-impl<C: OwnedJob<Shared = JobRefCount>> Clone for SharedJob<C> {
+impl<C: OwnedJob<Shared = JobRefCount>> Clone for RefCountedJob<C> {
     fn clone(&self) -> Self {
+        // Relaxed: as in `Arc::clone`, `self` keeps the count above zero.
         self.0.shared().0.fetch_add(1, Ordering::Relaxed);
         Self(ManuallyDrop::new(Unfinished(self.0.0)))
     }
 }
-impl<C: OwnedJob<Shared = JobRefCount>> Drop for SharedJob<C> {
+impl<C: OwnedJob<Shared = JobRefCount>> Drop for RefCountedJob<C> {
     fn drop(&mut self) {
         if self.0.shared().0.fetch_sub(1, Ordering::AcqRel) == 1 {
             // The last handle. `AcqRel` orders the other handles' accesses before `resume`.
@@ -648,17 +650,17 @@ impl<C: OwnedJob<Shared = JobRefCount>> Drop for SharedJob<C> {
     }
 }
 
-/// The one handle to a job, from the pool's call until the job is queued for the pool or the JS
+/// A handle to a job, from the pool's call until the job is queued for the pool or the JS
 /// thread again. The job is live, and the JS thread touches only `header` and `shared`.
-/// A shared job has one such handle per [`SharedJob`].
+/// It is unique, except that each [`RefCountedJob`] contains one.
 struct Unfinished<T>(*mut T);
 // SAFETY: `off` and `next_turn` are `Send`, `shared` is `Sync`, and the tasks go to thread-safe queues.
-// `js` is used only through `JsHalf::input`. `Running::into_shared` requires `off` to be `Sync`.
+// `js` is used only through `JsHalf::borrow_arg`. `Running::into_ref_counted` requires `off` to be `Sync`.
 unsafe impl<C: OwnedJob> Send for Unfinished<Job<C>> {}
 impl<C: JobContext> Unfinished<Job<C>> {
-    fn off_and_input(&mut self) -> (&mut C::OffThread, <C::Js as JsHalf>::Input<'_>) {
-        // SAFETY: see the type. The job of a `JobContext` is never shared.
-        unsafe { (&mut (*self.0).off, (*self.0).js.input()) }
+    fn off_and_arg(&mut self) -> (&mut C::OffThread, <C::Js as JsHalf>::Borrowed<'_>) {
+        // SAFETY: see the type. The job of a `JobContext` is never refcounted.
+        unsafe { (&mut (*self.0).off, (*self.0).js.borrow_arg()) }
     }
 }
 impl<C: OwnedJob> Unfinished<Job<C>> {
@@ -736,7 +738,7 @@ pub enum Never {}
 impl JobContext for Never {
     type OffThread = ();
     type Js = ();
-    fn run(_: &mut (), (): (), _: &Ticket) {}
+    fn run(_: &mut (), _: (), _: &Ticket) {}
     fn then(_: (), _: (), _: &JsThread<'_>) -> JsResult<()> {
         Ok(())
     }

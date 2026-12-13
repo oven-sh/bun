@@ -643,10 +643,10 @@ impl Drop for PinnedArrayBuffer {
 
 /// A new Node.js `Buffer` with uninitialized bytes. `R` keeps it alive. It must not outlive its VM.
 pub struct UninitBuffer<'a, R> {
-    root: R,
+    value: R,
     ptr: *mut u8,
     len: usize,
-    _call: PhantomData<&'a JSGlobalObject>,
+    _global: PhantomData<&'a JSGlobalObject>,
 }
 
 impl<'a> UninitBuffer<'a, EnsureStillAlive> {
@@ -656,41 +656,41 @@ impl<'a> UninitBuffer<'a, EnsureStillAlive> {
             Bun__allocArrayBufferForCopy(global, len, &mut ptr)
         })?;
         Ok(Self {
-            root: EnsureStillAlive(value),
+            value: EnsureStillAlive(value),
             ptr,
             len,
-            _call: PhantomData,
+            _global: PhantomData,
         })
     }
 
     /// Adds a GC root, so that the buffer can outlive the call.
     pub fn root(self, global: &JSGlobalObject) -> UninitBuffer<'static, Strong> {
         UninitBuffer {
-            root: Strong::create(self.root.0, global),
+            value: Strong::create(self.value.0, global),
             ptr: self.ptr,
             len: self.len,
-            _call: PhantomData,
+            _global: PhantomData,
         }
     }
 }
 
-// SAFETY: see `bytes_mut`, which reads only `ptr` and `len`. `root` is a GC root.
-unsafe impl crate::job::JobInput for UninitBuffer<'static, Strong> {
+// SAFETY: see `slice_mut`, which reads only `ptr` and `len`. `value` is a GC root.
+unsafe impl crate::job::JobArg for UninitBuffer<'static, Strong> {
     type Borrowed<'a> = &'a mut [MaybeUninit<u8>];
     fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
-        self.bytes_mut()
+        self.slice_mut()
     }
 }
 
 impl<R> UninitBuffer<'_, R> {
-    pub fn bytes_mut(&mut self) -> &mut [MaybeUninit<u8>] {
-        // SAFETY: the `len` bytes of the `Buffer` that `root` keeps alive. No method but `assume_init` exposes it.
+    pub fn slice_mut(&mut self) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: the `len` bytes of the `Buffer` that `value` keeps alive. No method but `assume_init` exposes it.
         unsafe { bun_core::ffi::slice_mut(self.ptr.cast(), self.len) }
     }
 
     /// SAFETY: every byte is initialized.
     pub unsafe fn assume_init(self) -> R {
-        self.root
+        self.value
     }
 }
 

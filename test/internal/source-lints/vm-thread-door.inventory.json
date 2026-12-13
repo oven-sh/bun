@@ -51,12 +51,12 @@
     ]
   },
   "src/jsc/array_buffer.rs": {
-    "unsafe impl JobInput": [
+    "unsafe impl JobArg": [
       "UninitBuffer<'static, Strong>"
     ]
   },
   "src/jsc/bindgen.rs": {
-    "unsafe impl JobInput": [
+    "unsafe impl JobArg": [
       "PinnedBytes"
     ]
   },
@@ -97,7 +97,7 @@
     ]
   },
   "src/runtime/api/JSTranspiler.rs": {
-    "unsafe impl JobInput": [
+    "unsafe impl JobArg": [
       "RootedConfig"
     ],
     "unsafe impl Send": [
@@ -161,8 +161,8 @@
     ]
   },
   "src/runtime/image/Image.rs": {
-    "unsafe impl JobInput": [
-      "PendingSource"
+    "unsafe impl JobArg": [
+      "PipelineInput"
     ]
   },
   "src/runtime/napi/napi_body.rs": {
@@ -201,7 +201,7 @@
   },
   "src/runtime/node/node_crypto_binding.rs": {
     "unsafe impl Send": [
-      "OwnedCtx"
+      "OwnedNodeCryptoJob"
     ]
   },
   "src/runtime/node/node_fs.rs": {
@@ -223,13 +223,8 @@
       "InitialStatTask"
     ]
   },
-  "src/runtime/node/node_zip_binding.rs": {
-    "unsafe impl JobInput": [
-      "Input"
-    ]
-  },
   "src/runtime/node/node_zlib_binding.rs": {
-    "unsafe impl JobInput": [
+    "unsafe impl JobArg": [
       "PendingBuffers"
     ]
   },

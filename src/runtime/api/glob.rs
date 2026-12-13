@@ -3,7 +3,8 @@ use bun_glob::walk;
 use bun_jsc::bindgen::{self, IntoError, JsHeap, JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{
-    JSGlobalObject, JSPromiseStrong, JSValue, Job, JobContext, JsResult, JsThread, SysErrorJsc as _,
+    JSGlobalObject, JSPromiseStrong, JSValue, Job, JobContext, JsResult, JsThread,
+    SysErrorJsc as _, Ticket,
 };
 use bun_paths::MAX_PATH_BYTES;
 use bun_sys as syscall;
@@ -285,7 +286,7 @@ impl JobContext for WalkTask {
     type OffThread = Self;
     type Js = WalkJs;
 
-    fn run(this: &mut Self, (): (), _: &bun_jsc::Ticket) {
+    fn run(this: &mut Self, _: (), _: &Ticket) {
         let result = match this.walker.walk() {
             Ok(r) => r,
             Err(err) => {

@@ -23,7 +23,7 @@ use bun_core::zstr;
 use bun_core::{EncodedSlice, ZStr, strings};
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::job::{JobInput, WithInput};
+use bun_jsc::job::{JobArg, WithArg};
 use bun_jsc::{
     self as jsc, ArrayBuffer, EncodedSliceJsc as _, JSGlobalObject, JSPromise, JSValue, JsCell,
     JsClass as _, JsRef, JsResult, StringJsc as _, Strong, SysErrorJsc as _,
@@ -708,28 +708,30 @@ impl Image {
                 // tells us whether anything actually needs pinning.
                 let mut ptr: *const u8 = core::ptr::null();
                 let mut len: usize = 0;
-                let kind = JSC__JSValue__borrowBytesForOffThread(v, &mut ptr, &mut len);
-                let pinned = if kind == 2 { v } else { JSValue::ZERO };
-                let in_place = JsBufferBytes::InPlace { ptr, len, pinned };
-                if kind == 0 || len == 0 {
-                    // Dropping `in_place` unpins an empty buffer.
-                    return Err(PinError::Detached);
-                }
-                match kind {
+                let bytes = match JSC__JSValue__borrowBytesForOffThread(v, &mut ptr, &mut len) {
+                    0 => return Err(PinError::Detached),
                     // FastTypedArray (≤ fastSizeLimit elements, GC-movable): tiny
                     // by definition — dupe instead of forcing JSC to copy via
                     // tryCreate(span()) + allocate a butterfly.
                     1 => {
                         // SAFETY: classifier guarantees `ptr[0..len]` is
                         // valid for the duration of this call (JS thread).
-                        let copied = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-                        Ok(Some(JsBufferBytes::Copied(copied)))
+                        JsBufferBytes::Copied(unsafe { bun_core::ffi::slice(ptr, len) }.to_vec())
                     }
                     // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
+                    2 => JsBufferBytes::Pinned {
+                        ptr,
+                        len,
+                        buffer: v,
+                    },
                     // 3: OversizeTypedArray held without adopting an ArrayBuffer; nothing to unpin.
-                    2 | 3 => Ok(Some(in_place)),
+                    3 => JsBufferBytes::Held { ptr, len },
                     _ => unreachable!(),
+                };
+                if len == 0 {
+                    return Err(PinError::Detached);
                 }
+                Ok(Some(bytes))
             }
             Some(Source::Owned(_) | Source::Path(_)) | None => Ok(None),
         }
@@ -738,7 +740,12 @@ impl Image {
     /// `js_bytes` is the result of `pin_for_task`.
     fn input<'a>(&'a self, js_bytes: &'a Option<JsBufferBytes>) -> Input<'a> {
         match self.source.get().expect("a Blob is read first") {
-            Source::JsBuffer => Input::Bytes(js_bytes.as_ref().expect("pinned").bytes()),
+            Source::JsBuffer => Input::Bytes(
+                js_bytes
+                    .as_ref()
+                    .expect("pin_for_task returns the bytes of a JsBuffer")
+                    .bytes(),
+            ),
             Source::Owned(bytes) => Input::Bytes(bytes),
             Source::Path(path) => Input::Path(path),
         }
@@ -1102,11 +1109,8 @@ impl Image {
         };
         let promise = jsc::JSPromiseStrong::init(cx.global());
         let promise_value = promise.value();
-        let source = PendingSource {
-            js_bytes,
-            image: pending,
-        };
-        let js = WithInput(source, PipelineJs { promise, deliver });
+        let input = PipelineInput { js_bytes, pending };
+        let js = WithArg(input, PipelineJs { promise, deliver });
         jsc::Job::<PipelineTask>::schedule(cx, work, js);
         Ok(promise_value)
     }
@@ -1199,7 +1203,7 @@ impl Image {
 /// read+decode+ops+encode. After the first read, subsequent terminals on the
 /// same instance reuse the `.owned` bytes without re-reading.
 struct BlobReadChain {
-    image: PendingTask,
+    pending: PendingTask,
     global: bun_ptr::BackRef<JSGlobalObject>,
     /// The context of the script that asked: the task the read is followed by is that script's.
     context: jsc::ContextId,
@@ -1233,7 +1237,7 @@ impl BlobReadChain {
         }
 
         let chain = Box::new(BlobReadChain {
-            image: pending,
+            pending,
             global: bun_ptr::BackRef::new(cx.global()),
             context: cx.context().id(),
             kind,
@@ -1265,9 +1269,9 @@ impl BlobReadChain {
             ReadBytesResult::Ok(bytes) => {
                 let cx = global.js_thread(global.bun_vm().context_of(self.context));
                 // Concurrent terminals can each have started a read.
-                let image = self.image.image();
+                let image = self.pending.image();
                 image.set_source(image.this_ref.get().get(), global, Source::Owned(bytes));
-                let inner = Image::schedule_pipeline(&cx, self.image, kind, deliver);
+                let inner = Image::schedule_pipeline(&cx, self.pending, kind, deliver);
                 outer.settle(global, inner)
             }
             ReadBytesResult::Err(e) => {
@@ -1302,51 +1306,54 @@ pub(crate) struct PipelineJs {
 }
 
 /// The input of a scheduled `PipelineTask`.
-pub(crate) struct PendingSource {
+pub(crate) struct PipelineInput {
     js_bytes: Option<JsBufferBytes>,
-    image: PendingTask,
+    pending: PendingTask,
 }
 // SAFETY: see `PendingTask::image` and `JsBufferBytes::bytes`. The GC does not move or write the `Image`.
 // `input` reads only `source`, which is set once, before the job is created.
-unsafe impl JobInput for PendingSource {
+unsafe impl JobArg for PipelineInput {
     type Borrowed<'a> = Input<'a>;
     fn borrow_off_thread(&mut self) -> Input<'_> {
-        self.image.image().input(&self.js_bytes)
+        self.pending.image().input(&self.js_bytes)
     }
 }
 
 /// The bytes of the buffer in the wrapper's `sourceJS` slot.
 enum JsBufferBytes {
     Copied(Vec<u8>),
-    /// `pinned` is empty if `JSC__JSValue__borrowBytesForOffThread` had no ArrayBuffer to pin.
-    InPlace {
+    Pinned {
         ptr: *const u8,
         len: usize,
-        pinned: JSValue,
+        buffer: JSValue,
+    },
+    Held {
+        ptr: *const u8,
+        len: usize,
     },
 }
 impl JsBufferBytes {
     fn bytes(&self) -> &[u8] {
         match self {
             Self::Copied(bytes) => bytes,
-            // SAFETY: the range that `borrowBytesForOffThread` returned. The wrapper keeps the buffer alive,
-            // and a `PendingTask` or the caller's frame keeps the wrapper alive.
-            Self::InPlace { ptr, len, .. } => unsafe { bun_core::ffi::slice(*ptr, *len) },
+            Self::Pinned { ptr, len, .. } | Self::Held { ptr, len } => {
+                // SAFETY: the range that `borrowBytesForOffThread` returned. The wrapper keeps the buffer alive,
+                // and a `PendingTask` or the caller's frame keeps the wrapper alive.
+                unsafe { bun_core::ffi::slice(*ptr, *len) }
+            }
         }
     }
 }
 impl Drop for JsBufferBytes {
     fn drop(&mut self) {
-        if let Self::InPlace { pinned, .. } = self
-            && !pinned.is_empty()
-        {
-            pinned.unpin_array_buffer();
+        if let Self::Pinned { buffer, .. } = self {
+            buffer.unpin_array_buffer();
         }
     }
 }
 
 /// One pending operation's hold on its `Image`: keeps the wrapper Strong while
-/// any are pending, and lets the completion reach the `Image` (JS thread).
+/// any are pending, and gives access to the `Image`.
 pub(crate) struct PendingTask(NonNull<Image>);
 impl PendingTask {
     fn new(this_value: JsWrapper<'_, Image>, global: &JSGlobalObject) -> Self {
@@ -1375,12 +1382,12 @@ impl Drop for PendingTask {
 
 impl jsc::JobContext for PipelineTask {
     type OffThread = Self;
-    type Js = WithInput<PendingSource, PipelineJs>;
-    fn run(this: &mut Self, input: Input<'_>, _: &bun_jsc::Ticket) {
+    type Js = WithArg<PipelineInput, PipelineJs>;
+    fn run(this: &mut Self, input: Input<'_>, _: &jsc::Ticket) {
         this.run(input);
     }
-    fn then(this: Self, WithInput(source, js): Self::Js, cx: &jsc::JsThread<'_>) -> JsResult<()> {
-        PipelineTask::then(this, js, source.image.image(), cx)
+    fn then(this: Self, WithArg(input, js): Self::Js, cx: &jsc::JsThread<'_>) -> JsResult<()> {
+        PipelineTask::then(this, js, input.pending.image(), cx)
     }
 }
 

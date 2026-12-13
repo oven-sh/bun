@@ -1056,17 +1056,9 @@ fn shared_or_utf8<T>(
     if utf8.is_shared() {
         return shared(utf8);
     }
-    owned(report_extra_memory_if_owned(global, utf8.into_utf8()))
-}
-
-pub(crate) fn report_extra_memory_if_owned<'a>(
-    global: &JSGlobalObject,
-    utf8: Utf8Bytes<'a>,
-) -> Utf8Bytes<'a> {
-    if let Utf8Bytes::Owned(transcoded) = &utf8 {
-        global.vm().report_extra_memory(transcoded.len());
-    }
-    utf8
+    let utf8 = utf8.into_utf8();
+    global.vm().report_extra_memory_if_owned(&utf8);
+    owned(utf8)
 }
 
 // ──────────────────────────────────────────────────────────────────────────

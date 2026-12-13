@@ -11,11 +11,11 @@ use bun_jsc::bindgen::{
     self, BufferSource, JsHeap, JsLocal, JsPayload, JsScope, JsWrapper, PinnedBytes, StrongWrapper,
 };
 use bun_jsc::bun_string_jsc;
-use bun_jsc::job::{JobInput, WithInput};
+use bun_jsc::job::{JobArg, WithArg};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     ArrayBuffer, ErrorCode, JSGlobalObject, JSValue, Job, JobContext, JsError, JsResult, JsThread,
-    PinnedArrayBuffer, Strong,
+    PinnedArrayBuffer, Strong, Ticket,
 };
 
 use crate::node::util::validators;
@@ -530,7 +530,7 @@ enum BorrowedInput<'a> {
 }
 
 // SAFETY: by the safety contract of `pin`. The pointers and lengths are fields of `self`.
-unsafe impl JobInput for PendingBuffers {
+unsafe impl JobArg for PendingBuffers {
     type Borrowed<'a> = (BorrowedInput<'a>, &'a mut [u8]);
 
     fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
@@ -594,16 +594,12 @@ struct PendingWrite<T: CompressionStreamImpl> {
 
 impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
     type OffThread = Self;
-    type Js = WithInput<PendingBuffers, StrongWrapper<T>>;
+    type Js = WithArg<PendingBuffers, StrongWrapper<T>>;
 
     /// The handle needs its stream back, and the callbacks carry their own context.
     const OUTLIVES_SCRIPT: bool = true;
 
-    fn run(
-        write: &mut Self,
-        (input, out): (BorrowedInput<'_>, &mut [u8]),
-        ticket: &bun_jsc::Ticket,
-    ) {
+    fn run(write: &mut Self, (input, out): (BorrowedInput<'_>, &mut [u8]), ticket: &Ticket) {
         if ticket.script_allowed() {
             let stream = &mut *write.stream;
             let input = match input {
@@ -635,7 +631,7 @@ impl<T: CompressionStreamImpl> JobContext for PendingWrite<T> {
         }
     }
 
-    fn then(write: Self, WithInput(buffers, handle): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
+    fn then(write: Self, WithArg(buffers, handle): Self::Js, cx: &JsThread<'_>) -> JsResult<()> {
         let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
         let Self {
             mut stream,
@@ -712,12 +708,12 @@ impl<T: CompressionStreamImpl> PendingWriteAll<T> {
 
 impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
     type OffThread = Self;
-    type Js = WithInput<PinnedBytes, (StrongWrapper<T>, Strong)>;
+    type Js = WithArg<PinnedBytes, (StrongWrapper<T>, Strong)>;
 
     /// As for [`PendingWrite`].
     const OUTLIVES_SCRIPT: bool = true;
 
-    fn run(write: &mut Self, input: &[u8], ticket: &bun_jsc::Ticket) {
+    fn run(write: &mut Self, input: &[u8], ticket: &Ticket) {
         if ticket.script_allowed() && write.result.is_none() {
             write.work(input, write.max);
         }
@@ -725,7 +721,7 @@ impl<T: CompressionStreamImpl> JobContext for PendingWriteAll<T> {
 
     fn then(
         write: Self,
-        WithInput(input, (handle, callback)): Self::Js,
+        WithArg(input, (handle, callback)): Self::Js,
         cx: &JsThread<'_>,
     ) -> JsResult<()> {
         let (global, this, this_value) = (handle.global(), handle.payload(), handle.to_js());
@@ -1005,7 +1001,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
             result: stream.context.write_result(),
             stream: ScopeGuard::into_inner(stream),
         };
-        let js = WithInput(buffers, StrongWrapper::new(this_value, global_this));
+        let js = WithArg(buffers, StrongWrapper::new(this_value, global_this));
         if is_short || is_done {
             Job::<PendingWrite<Self>>::run_inline(&thread, write, js);
         } else {
@@ -1153,7 +1149,7 @@ pub(crate) trait CompressionStreamImpl: JsPayload {
         }
         let thread = global_this.js_thread(global_this.bun_vm().root_context());
         let handle = StrongWrapper::new(this_value, global_this);
-        let js = WithInput(input, (handle, Strong::create(callback, global_this)));
+        let js = WithArg(input, (handle, Strong::create(callback, global_this)));
         if write.result.is_some() {
             write.stream.end_loan();
             write.stream.context.free_state();

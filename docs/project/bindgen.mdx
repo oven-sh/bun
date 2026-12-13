@@ -630,7 +630,7 @@ gets either `String`, in Latin-1 or UTF-16, or `Bytes`, the handle. That also te
 from a buffer.
 
 **Copied** bytes are the body's. **Pinned** bytes are for a job on another thread to read after
-the call returns: an ASCII string is referenced, any other is converted to UTF-8, a buffer is a
+the call returns: a string stored as ASCII is referenced, any other is converted to UTF-8, a buffer is a
 GC-rooted `PinnedArrayBuffer`, and a resizable one is copied. A `PinnedBytes` stays on the JS
 thread and derefs to the `[u8]` that the job borrows.
 

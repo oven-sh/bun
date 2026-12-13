@@ -59,6 +59,12 @@ impl VM {
         JSC__VM__reportExtraMemory(self, size)
     }
 
+    pub fn report_extra_memory_if_owned(&self, bytes: &bun_core::Utf8Bytes<'_>) {
+        if bytes.is_owned() {
+            self.report_extra_memory(bytes.len());
+        }
+    }
+
     /// Alias for the "deprecated" GC accounting hook (the underlying C++ is
     /// `Heap::deprecatedReportExtraMemory`). Forwards to [`report_extra_memory`].
     #[inline]

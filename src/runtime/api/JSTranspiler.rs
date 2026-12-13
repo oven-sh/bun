@@ -12,7 +12,7 @@ use crate::generated_bindgen::transpiler::{
     TranspilerExternal, TranspilerMinify, TranspilerOptions, TranspilerSourcemap,
 };
 use crate::node::types::Buffer;
-use crate::node::{Encoding, StringOrBuffer, report_extra_memory_if_owned};
+use crate::node::{Encoding, StringOrBuffer};
 use crate::removed_feature::throw_for_removed_feature;
 use bun_alloc::{Arena, ArenaVec}; // bumpalo::Bump / bumpalo::collections::Vec re-exports
 use bun_ast::Expr;
@@ -27,7 +27,7 @@ use bun_js_parser::parser::ScanPassResult;
 use bun_js_printer as JSPrinter;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsWrapper, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
-use bun_jsc::job::{JobInput, WithInput};
+use bun_jsc::job::{JobArg, WithArg};
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::{
     self as jsc, JSArrayIterator, JSGlobalObject, JSPromise, JSPropertyIterator,
@@ -587,7 +587,7 @@ impl Config {
 // This is going to be hard to not leak
 /// `transpiler.transform()` off the JS thread. The parse/print state points
 /// into the owning `JSTranspiler`'s config (its `Transpiler` is bit-copied),
-/// which the job's Js side keeps alive and the pool borrow keeps valid.
+/// which the job's Js side keeps alive.
 pub(crate) struct TransformTask {
     pub output_code: BunString,
     pub transpiler: core::mem::ManuallyDrop<Transpiler::Transpiler<'static>>,
@@ -596,8 +596,8 @@ pub(crate) struct TransformTask {
     pub loader: Loader,
     pub replace_exports: bun_ast::runtime::ReplaceableExportMap,
 }
-// SAFETY: see the type doc — VM-owned config is read only under the pool
-// borrow; `run` replaces the copy's `resolver.log` before using it; everything else is owned.
+// SAFETY: see the type doc. Only `run` reads the copy, while the job holds its ticket and after replacing
+// `resolver.log`; everything else is owned.
 unsafe impl Send for TransformTask {}
 
 /// The config of the `JSTranspiler` that scheduled a `TransformTask`.
@@ -608,7 +608,7 @@ pub(crate) struct RootedConfig {
 }
 
 // SAFETY: nothing writes `tsconfig` or `macro_map` after construction.
-unsafe impl JobInput for RootedConfig {
+unsafe impl JobArg for RootedConfig {
     type Borrowed<'a> = (Option<&'a TSConfigJSON>, &'a MacroMap);
     fn borrow_off_thread(&mut self) -> Self::Borrowed<'_> {
         // SAFETY: `_transpiler` keeps `config` alive until the VM closes, and the VM waits for the job's ticket.
@@ -622,13 +622,13 @@ type TransformInput<'a> = (&'a [u8], (Option<&'a TSConfigJSON>, &'a MacroMap));
 
 impl jsc::JobContext for TransformTask {
     type OffThread = Self;
-    type Js = WithInput<(Utf8Bytes<'static>, RootedConfig), jsc::JSPromiseStrong>;
-    fn run(this: &mut Self, input: TransformInput<'_>, _: &bun_jsc::Ticket) {
+    type Js = WithArg<(Utf8Bytes<'static>, RootedConfig), jsc::JSPromiseStrong>;
+    fn run(this: &mut Self, input: TransformInput<'_>, _: &jsc::Ticket) {
         TransformTask::run(this, input);
     }
     fn then(
         mut this: Self,
-        WithInput(_input, mut promise): Self::Js,
+        WithArg(_input, mut promise): Self::Js,
         cx: &jsc::JsThread<'_>,
     ) -> JsResult<()> {
         TransformTask::then(&mut this, promise.swap(), cx.global())
@@ -670,7 +670,7 @@ impl TransformTask {
             config: NonNull::from(config),
             _transpiler: jsc::Strong::create(transpiler_js, cx.global()),
         };
-        jsc::Job::<TransformTask>::schedule(cx, task, WithInput((input_code, config), promise));
+        jsc::Job::<TransformTask>::schedule(cx, task, WithArg((input_code, config), promise));
         value
     }
 
@@ -1121,7 +1121,7 @@ impl JSTranspiler {
             }
             StringOrJsBytes::String(text) => text.into_utf8(),
         };
-        let code = report_extra_memory_if_owned(global, code);
+        global.vm().report_extra_memory_if_owned(&code);
 
         let loader: Option<Loader> = loader_from_js(global, loader_arg.to_js())?;
 

@@ -238,7 +238,7 @@ impl EventLoopDelayMonitor {
 
     /// Arms the timer for the interval that is due first.
     fn schedule(&self) {
-        let next = self.enabled.with_taken(|list| {
+        let next = self.enabled.read(|list| {
             let next = list.iter().map(|enabled| enabled.next);
             next.min_by(Timespec::order)
         });

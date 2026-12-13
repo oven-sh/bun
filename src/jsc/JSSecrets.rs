@@ -48,7 +48,7 @@ impl crate::JobContext for SecretsJob {
     type OffThread = Self;
     type Js = Strong;
 
-    fn run(this: &mut Self, (): (), _: &crate::Ticket) {
+    fn run(this: &mut Self, _: (), _: &crate::Ticket) {
         Bun__SecretsJobOptions__runTask(&this.options);
     }
 

@@ -98,8 +98,7 @@ impl<T: Copy> ByName<T> {
         key: impl Fn(&T) -> Key<'a>,
         name: impl Fn(Key<'a>) -> Option<Cow<'a, [u8]>>,
     ) -> SmallVec<[T; 8]> {
-        const SHORT_LIST: usize = 16;
-        if len <= SHORT_LIST {
+        if len <= utils::LINEAR_SEARCH_MAX {
             return accessors.collect();
         }
         let hash = |key: Key<'a>| match key.kind() {

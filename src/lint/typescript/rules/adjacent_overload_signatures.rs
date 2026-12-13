@@ -78,7 +78,7 @@ fn check_body_for_overload_methods<'a, T: Handle<'a>, M: Eq + Hash>(
     if members.len() < 3 {
         return;
     }
-    let is_long = members.len() > 16;
+    let is_long = members.len() > utils::LINEAR_SEARCH_MAX;
     let mut seen_methods: SmallVec<[M; 8]> = SmallVec::new();
     // In place of `seen_methods`.
     let mut index_of: FxHashMap<M, usize> = FxHashMap::default();

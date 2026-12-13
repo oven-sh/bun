@@ -23,9 +23,8 @@ type MemberNames<'a> = FxHashMap<Span, FxHashSet<&'a [u8]>>;
 fn is_self_enum_member<'a>(declaration: Enum<'a>, e: Expr<'a>, names: &mut MemberNames<'a>) -> bool {
     let is_the_enum = |obj: Expr<'a>| obj.as_ident() == Some(declaration.name().name());
     let mut has_enum_member = |name: &[u8]| {
-        const SHORT_ENUM: usize = 16;
         let mut all = declaration.members().iter().filter_map(|member| Some(member.key()?.name()?.bytes()));
-        if declaration.members().len() <= SHORT_ENUM {
+        if declaration.members().len() <= utils::LINEAR_SEARCH_MAX {
             return all.any(|it| it == name);
         }
         names.entry(declaration.name().span()).or_insert_with(|| all.collect()).contains(name)

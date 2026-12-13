@@ -2,7 +2,7 @@
 //! may call.
 
 use super::static_value::{Eval, PropertyKey, StaticSymbol, StaticValue, Stop};
-use crate::utils::sort;
+use crate::utils::{LINEAR_SEARCH_MAX, sort};
 use bun_core::strings;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
@@ -464,14 +464,12 @@ fn own_property<'a>(
 pub(super) struct ObjectBuilder<'a> {
     /// In insertion order.
     properties: Vec<(PropertyKey<'a>, StaticValue<'a>)>,
-    /// The index of each string key after the first [`Self::FEW`] properties.
+    /// The index of each string key after the first [`LINEAR_SEARCH_MAX`] properties.
     indices: FxHashMap<Cow<'a, [u8]>, usize>,
     symbols: Vec<usize>,
 }
 
 impl<'a> ObjectBuilder<'a> {
-    const FEW: usize = 16;
-
     /// `object[key] = value`
     pub(super) fn set(&mut self, key: PropertyKey<'a>, value: StaticValue<'a>) -> Eval<()> {
         // This sets the prototype, to an object or to `null`.
@@ -484,16 +482,18 @@ impl<'a> ObjectBuilder<'a> {
         }
         let len = self.properties.len();
         let is_key = |&at: &usize| self.properties[at].0 == key;
-        let found = (0..len.min(Self::FEW)).find(is_key).or_else(|| match &key {
-            PropertyKey::String(key) => self.indices.get(key).copied(),
-            PropertyKey::Symbol(_) => self.symbols.iter().copied().find(is_key),
-        });
+        let found = (0..len.min(LINEAR_SEARCH_MAX))
+            .find(is_key)
+            .or_else(|| match &key {
+                PropertyKey::String(key) => self.indices.get(key).copied(),
+                PropertyKey::Symbol(_) => self.symbols.iter().copied().find(is_key),
+            });
         if let Some(at) = found {
             self.properties[at].1 = value;
             return Ok(());
         }
         match &key {
-            _ if len < Self::FEW => {}
+            _ if len < LINEAR_SEARCH_MAX => {}
             PropertyKey::String(key) => _ = self.indices.insert(key.clone(), len),
             PropertyKey::Symbol(_) => self.symbols.push(len),
         }

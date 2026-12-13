@@ -54,7 +54,7 @@ fn each_self_assignment<'a>(left: Expr<'a>, right: Expr<'a>, props: bool, report
                     start = i + 1;
                 }
             }
-            if values.len() - start > 16 {
+            if values.len() - start > utils::LINEAR_SEARCH_MAX {
                 let mut by_name: FxHashMap<Cow<'a, [u8]>, SmallVec<[Prop<'a>; 1]>> = FxHashMap::default();
                 for value in values.iter().skip(start) {
                     if let Some(name) = ast_utils::get_static_property_name(value) {

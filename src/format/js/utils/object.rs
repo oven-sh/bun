@@ -13,6 +13,7 @@ use crate::js::format::format_name;
 use crate::prelude::*;
 use crate::write;
 use bun_lint::linter::is_flow_file;
+use bun_lint::utils::LINEAR_SEARCH_MAX;
 use std::borrow::Cow;
 
 /// Prettier's `printKey`, without a computed key's brackets, with the comments around it. Quotes are added and removed
@@ -272,12 +273,13 @@ fn number_in_quotes_requires_them(f: &Formatter<'_>) -> bool {
 ///
 /// Objects, classes, interfaces and enums have already cached the answer in the context.
 fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
-    let cached = |pattern: Span, len: usize, answer: &dyn Fn() -> bool| match len > 16 {
-        true => *(f.context().quote_needed_in_patterns.borrow_mut())
-            .entry(pattern)
-            .or_insert_with(answer),
-        false => answer(),
-    };
+    let cached =
+        |pattern: Span, len: usize, answer: &dyn Fn() -> bool| match len > LINEAR_SEARCH_MAX {
+            true => *(f.context().quote_needed_in_patterns.borrow_mut())
+                .entry(pattern)
+                .or_insert_with(answer),
+            false => answer(),
+        };
     match parent {
         AstNodes::ObjectProperty(_)
         | AstNodes::TSPropertySignature(_)

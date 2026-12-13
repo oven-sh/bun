@@ -72,3 +72,6 @@ pub use estree_compat::{
     sequence_root, type_annotation_span,
 };
 pub use estree_type_at::estree_type_at;
+
+/// A list of up to this many names is searched faster than it is hashed.
+pub const LINEAR_SEARCH_MAX: usize = 16;

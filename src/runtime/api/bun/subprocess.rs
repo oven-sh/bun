@@ -658,14 +658,10 @@ impl Subprocess<'_> {
             }
         }
 
-        let mut stdin: Option<NonNull<FileSink>> = if matches!(self.stdin.get(), Writable::Pipe(_))
+        let mut stdin: Option<NonNull<FileSink>> = if let Writable::Pipe(pipe) = self.stdin.get()
             && self.flags.get().contains(Flags::IS_STDIN_A_READABLE_STREAM)
         {
-            if let Writable::Pipe(pipe) = self.stdin.get() {
-                Some(pipe.as_non_null())
-            } else {
-                unreachable!()
-            }
+            Some(pipe.as_non_null())
         } else {
             self.weak_file_sink_stdin_ptr.get()
         };

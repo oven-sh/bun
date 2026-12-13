@@ -5141,7 +5141,7 @@ impl NodeFS {
             target_os = "android",
             windows
         )))]
-        unreachable!()
+        compile_error!("unsupported platform for copy_file_inner");
     }
 
     pub(crate) fn exists(&mut self, args: &args::Exists, _: Flavor) -> Maybe<ret::Exists> {
@@ -7144,15 +7144,12 @@ impl NodeFS {
                 sys::O::WRONLY | flags,
                 0o644,
             );
-            let Ok(fd) = file else {
-                let Err(e) = file else { unreachable!() };
-                return Err(sys::Error {
-                    errno: e.errno,
-                    path: path.slice().into(),
-                    syscall: sys::Tag::truncate,
-                    ..Default::default()
-                });
-            };
+            let fd = file.map_err(|e| sys::Error {
+                errno: e.errno,
+                path: path.slice().into(),
+                syscall: sys::Tag::truncate,
+                ..Default::default()
+            })?;
             let file = sys::File::from_fd(fd);
             return match sys::ftruncate(file.fd(), len_i64) {
                 Ok(r) => Ok(r),

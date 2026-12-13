@@ -276,7 +276,7 @@ pub fn install_on_event_loop(handle: EventLoopCtx) {
         let poll: OwnedFilePoll =
             unsafe { OwnedFilePoll::new(handle, Fd::from_native(original_ppid), owner) };
         // Watches until the process exits.
-        match core::mem::ManuallyDrop::new(poll).register(crate::file_poll::Flags::Process, true) {
+        match core::mem::ManuallyDrop::new(poll).register(crate::PollKind::Process, true) {
             bun_sys::Result::Ok(()) => {
                 // Do not keep the event loop alive on this poll's behalf — the
                 // watchdog must never prevent Bun from exiting when there is no

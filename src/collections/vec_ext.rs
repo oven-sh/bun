@@ -23,7 +23,7 @@ use bun_core::strings;
 pub fn recycle_vec<T, U>(mut list: Vec<T>) -> Vec<U> {
     const { assert!(size_of::<T>() == size_of::<U>() && align_of::<T>() == align_of::<U>()) };
     list.clear();
-    list.into_iter().map(|_| unreachable!()).collect()
+    list.into_iter().filter_map(|_| None).collect()
 }
 
 pub trait VecExt<T>: Sized {

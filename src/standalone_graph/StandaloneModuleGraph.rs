@@ -2482,30 +2482,23 @@ pub(crate) fn inject(
 
     let cloned_executable_fd = temporary.file.fd();
     if !temporary.is_clone {
-        let template = 'brk2: {
-            for retry in 0..3 {
-                match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
-                    Ok(res) => break 'brk2 Syscall::CloseOnDrop::new(res),
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
-                            err
-                        );
-                        return None;
-                    }
+        let mut retries = 0..2;
+        let template = loop {
+            match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
+                Ok(res) => break Syscall::CloseOnDrop::new(res),
+                Err(err)
+                    if matches!(
+                        err.get_errno(),
+                        bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY
+                    ) && retries.next().is_some() => {}
+                Err(err) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
+                        err
+                    );
+                    return None;
                 }
             }
-            unreachable!()
         };
 
         // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.

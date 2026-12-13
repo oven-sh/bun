@@ -670,17 +670,16 @@ impl<'a> AnsiRenderer<'a> {
                     self.image_depth -= 1;
                 }
             }
-            SpanType::Wikilink | SpanType::Latexmath | SpanType::LatexmathDisplay => {
-                self.write_no_wrap(match span_type {
-                    SpanType::Wikilink => b"]]",
-                    SpanType::Latexmath => b"$",
-                    SpanType::LatexmathDisplay => b"$$",
-                    _ => unreachable!(),
-                });
-                self.write_styled(b"\x1b[39m", b"");
-                self.reapply_styles();
-            }
+            SpanType::Wikilink => self.leave_delimited_span(b"]]"),
+            SpanType::Latexmath => self.leave_delimited_span(b"$"),
+            SpanType::LatexmathDisplay => self.leave_delimited_span(b"$$"),
         }
+    }
+
+    fn leave_delimited_span(&mut self, closer: &[u8]) {
+        self.write_no_wrap(closer);
+        self.write_styled(b"\x1b[39m", b"");
+        self.reapply_styles();
     }
 
     // ========================================

@@ -94,18 +94,13 @@ impl Decompressor {
         }
     }
 
-    fn init(
-        &mut self,
-        encoding: Encoding,
-        body_start: &[u8],
-        is_done: bool,
-    ) -> crate::Result<bool> {
+    fn init(&mut self, encoding: Encoding, body_start: &[u8], is_done: bool) -> crate::Result<()> {
         match encoding {
             Encoding::Gzip | Encoding::Deflate => {
                 let container = if encoding == Encoding::Gzip {
                     Container::Gzip
                 } else if body_start.len() < 2 && !is_done {
-                    return Ok(false);
+                    return Ok(());
                 } else if has_zlib_header(body_start) {
                     Container::Zlib
                 } else {
@@ -129,7 +124,7 @@ impl Decompressor {
             }
             _ => unreachable!("Invalid encoding. This code should not be reachable"),
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Feed one body chunk `buffer` through the decoder, appending the
@@ -149,8 +144,8 @@ impl Decompressor {
         if !encoding.is_compressed() {
             return Ok(buffer.len());
         }
-        if matches!(self, Decompressor::None) && !self.init(encoding, buffer, is_done)? {
-            return Ok(0);
+        if matches!(self, Decompressor::None) {
+            self.init(encoding, buffer, is_done)?;
         }
         let out = &mut body_out_str.list;
         // A decoder that is not told of the end keeps asking for input.
@@ -161,9 +156,8 @@ impl Decompressor {
                 Ok(reader.decompress(buffer, out, max_output, is_done)?)
             }
             Decompressor::Zstd(reader) => Ok(reader.decompress(buffer, out, max_output, is_done)?),
-            Decompressor::None => {
-                unreachable!("Invalid encoding. This code should not be reachable")
-            }
+            // `init` waits for two bytes to tell zlib from raw deflate.
+            Decompressor::None => Ok(0),
         }
     }
 }

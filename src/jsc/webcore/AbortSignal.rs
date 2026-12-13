@@ -4,6 +4,7 @@ use core::cell::{Cell, OnceCell, RefCell};
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::rc::{Rc, Weak};
 
+use bun_collections::smallvec::SmallVec;
 use bun_core::Timespec;
 use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 
@@ -55,17 +56,30 @@ struct Links {
     listeners_to_remove: RefCell<Ordered<ListenerToRemove, 1>>,
     algorithms: RefCell<Ordered<Algorithm, 0>>,
     is_dependent: Cell<bool>,
-    /// Each with the id of this signal among its `dependents`. It holds them, so one with a timer stays armed.
-    sources: RefCell<Vec<(AbortSignalRef, u64)>>,
+    sources: RefCell<SmallVec<[Source; 1]>>,
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
-    /// While it has a listener: what aborts a source aborts this signal, and script would notice.
-    kept_by: RefCell<Vec<KeptBy>>,
     /// How many objects of `dependents` the object keeps.
     kept_dependents: Cell<u32>,
+    /// How many objects it has had since there was one to keep. A slot of an earlier one is gone.
+    objects: Cell<u32>,
 }
 
-/// The object of a source, and the slot in which it keeps the object of a dependent.
-type KeptBy = (WeakWrapper<EventTarget>, Slot);
+/// A signal that aborts a dependent one, which holds it: a source with a timer stays armed for as long.
+struct Source {
+    signal: AbortSignalRef,
+    /// The dependent signal among the `dependents` of `signal`.
+    id: u64,
+    /// While the dependent signal has a listener: what aborts a source aborts it, and script would notice.
+    kept: Option<Kept>,
+}
+
+/// Where the object of a source keeps that of a dependent signal.
+#[derive(Clone, Copy)]
+struct Kept {
+    slot: Slot,
+    /// `Links::objects` of the source when it took the slot.
+    object: u32,
+}
 
 impl Links {
     fn next_id(&self) -> u64 {
@@ -84,24 +98,15 @@ struct Algorithm {
     slot: Slot,
     context: WeakDomContext,
     /// The sources' objects keep this one's, each in a slot: what aborts them aborts this signal.
-    kept_by: Vec<KeptBy>,
+    kept_by: SmallVec<[(AbortSignalRef, Kept); 1]>,
 }
 
 impl Algorithm {
     fn release<'a>(&self, this: Target<'a>, heap: &JsHeap<'a>) {
         EventTarget::release(this, heap, self.slot);
-        self.kept_by.iter().for_each(|it| release_dependent(heap, it));
-    }
-}
-
-fn release_dependent(heap: &JsHeap<'_>, (source, slot): &KeptBy) {
-    let Some(source) = source.get(heap) else {
-        return;
-    };
-    EventTarget::release(source, heap, *slot);
-    if let Some(signal) = source.downcast::<AbortSignalRef>().map(JsWrapper::payload_guard) {
-        signal.links().kept_dependents.update(|it| it - 1);
-        signal.did_lose_observer();
+        for (source, kept) in &self.kept_by {
+            source.release_dependent(heap, *kept);
+        }
     }
 }
 
@@ -298,8 +303,9 @@ impl AbortSignal {
         self.has_js_listener.set(false);
         if let Some(links) = self.links.get() {
             links.algorithms.take();
-            links.kept_by.take();
+            links.sources.borrow_mut().iter_mut().for_each(|it| it.kept = None);
             links.kept_dependents.set(0);
+            links.objects.update(|it| it.wrapping_add(1));
         }
         let reason = self.reason.borrow().get(heap);
         let target = EventTarget::new(self.context.clone(), &OVERRIDES);
@@ -316,13 +322,10 @@ impl AbortSignal {
         self.has_js_listener.get() || !self.followers.is_empty()
     }
 
-    /// Its object, which is made for native code that can abort it and has none.
-    fn object_to_keep_dependents<'a>(&self, heap: &JsHeap<'a>) -> Option<Object<'a>> {
-        let has_timeout = || (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some());
-        if self.pending.get() > 0 || has_timeout() {
-            return Some(self.object_in(self.context.realm(heap).unwrap_or(heap)));
-        }
-        self.object(heap)
+    /// Native code can abort it, whether script has its object or not.
+    fn is_aborted_by_native_code(&self) -> bool {
+        self.pending.get() > 0
+            || (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some())
     }
 
     /// Its object keeps `dependent`, unless only script can abort it and has lost it.
@@ -330,33 +333,53 @@ impl AbortSignal {
         &self,
         heap: &JsHeap<'a>,
         dependent: JsLocal<'a, JSObject>,
-    ) -> Result<'a, Option<KeptBy>> {
-        let Some(object) = self.object_to_keep_dependents(heap) else {
-            return Ok(None);
+    ) -> Result<'a, Option<Kept>> {
+        let is_rooted = self.is_aborted_by_native_code();
+        let object = match self.object(heap) {
+            Some(object) => object,
+            None if is_rooted => self.object_in(self.context.realm(heap).unwrap_or(heap)),
+            None => return Ok(None),
         };
         let slot = EventTarget::keep(object.base(), heap, dependent)?;
-        self.links().kept_dependents.update(|it| it + 1);
-        self.did_gain_observer();
-        Ok(Some((object.base().downgrade(), slot)))
+        let links = self.links();
+        links.kept_dependents.update(|it| it + 1);
+        if is_rooted {
+            self.did_gain_observer();
+        }
+        let object = links.objects.get();
+        Ok(Some(Kept { slot, object }))
     }
 
-    fn sources(&self) -> Vec<AbortSignalRef> {
+    fn release_dependent(&self, heap: &JsHeap<'_>, kept: Kept) {
+        let links = self.links();
+        if let Some(object) = self.object(heap).filter(|_| links.objects.get() == kept.object) {
+            EventTarget::release(object.base(), heap, kept.slot);
+            links.kept_dependents.update(|it| it - 1);
+            self.did_lose_observer();
+        }
+    }
+
+    fn sources(&self) -> SmallVec<[AbortSignalRef; 2]> {
         let sources = self.links.get().map(|it| it.sources.borrow());
-        (sources.iter().flat_map(|it| it.iter())).map(|it| AbortSignalRef::clone(&it.0)).collect()
+        let sources = sources.iter().flat_map(|it| it.iter());
+        sources.map(|it| AbortSignalRef::clone(&it.signal)).collect()
     }
 
     fn join_objects_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) {
-        for source in self.sources() {
+        for (index, source) in self.sources().iter().enumerate() {
             // Without memory for the slot, script has to keep the signal.
-            if let Ok(Some(kept_by)) = source.keep_dependent(heap, this.as_value()) {
-                self.links().kept_by.borrow_mut().push(kept_by);
+            if let Ok(Some(kept)) = source.keep_dependent(heap, this.as_value()) {
+                self.links().sources.borrow_mut()[index].kept = Some(kept);
             }
         }
     }
 
     fn leave_objects_of_sources(&self, heap: &JsHeap<'_>) {
-        let kept_by = self.links.get().map(|it| it.kept_by.take());
-        (kept_by.iter().flatten()).for_each(|it| release_dependent(heap, it));
+        for (index, source) in self.sources().iter().enumerate() {
+            if let Some(kept) = self.links().sources.borrow_mut()[index].kept.take() {
+                source.release_dependent(heap, kept);
+            }
+        }
     }
 
     /// Something that script cannot reach from it can abort it, and that would be noticed.
@@ -481,13 +504,18 @@ impl AbortSignal {
         let id = of_source.next_id();
         dependents.push(id, Weak::clone(&self.this));
         drop(dependents);
-        (self.links().sources.borrow_mut()).push((source.ref_(), id));
+        let (signal, kept) = (source.ref_(), None);
+        (self.links().sources.borrow_mut()).push(Source { signal, id, kept });
     }
 
-    fn leave_sources(&self) {
+    /// `heap` is `None` once the object is gone, and with it the objects that kept it.
+    fn leave_sources(&self, heap: Option<&JsHeap<'_>>) {
         let sources = self.links.get().map(|it| it.sources.take());
-        for (source, id) in sources.into_iter().flatten() {
-            source.links().dependents.borrow_mut().remove(id);
+        for source in sources.into_iter().flatten() {
+            if let (Some(heap), Some(kept)) = (heap, source.kept) {
+                source.signal.release_dependent(heap, kept);
+            }
+            source.signal.links().dependents.borrow_mut().remove(source.id);
         }
     }
 
@@ -628,8 +656,7 @@ impl Aborting {
         }
         signal.is_aborting.set(true);
         signal.is_aborted.store(true, Ordering::Relaxed);
-        signal.leave_objects_of_sources(heap);
-        signal.leave_sources();
+        signal.leave_sources(Some(heap));
         signal.set_reason(heap, reason);
         signal.cancel_timeout();
         let event = Progress::default();
@@ -748,19 +775,20 @@ fn run_algorithm<'a>(
 
 impl Drop for AbortSignal {
     fn drop(&mut self) {
-        self.leave_sources();
+        self.leave_sources(None);
     }
 }
 
 impl AbortSignalRef {
     pub(crate) fn memory_cost(&self) -> usize {
         let links = self.links.get().map_or(0, |it| {
+            let sources = it.sources.borrow();
+            let sources = if sources.spilled() { sources.capacity() } else { 0 };
             size_of::<Links>()
                 + it.listeners_to_remove.borrow().bytes_on_heap()
                 + it.algorithms.borrow().bytes_on_heap()
                 + it.dependents.borrow().bytes_on_heap()
-                + size_of_val(it.sources.borrow().as_slice())
-                + size_of_val(it.kept_by.borrow().as_slice())
+                + sources * size_of::<Source>()
         });
         size_of::<AbortSignal>() + links
     }
@@ -860,11 +888,11 @@ impl AbortSignalRef {
         let mut algorithm = Algorithm {
             slot: EventTarget::keep(this.base(), heap, function)?,
             context: WeakDomContext::current(heap),
-            kept_by: Vec::new(),
+            kept_by: SmallVec::new(),
         };
         for source in self.sources() {
             match source.keep_dependent(heap, this.as_value()) {
-                Ok(kept_by) => algorithm.kept_by.extend(kept_by),
+                Ok(kept) => algorithm.kept_by.extend(kept.map(|it| (source, it))),
                 Err(error) => {
                     algorithm.release(this.base(), heap);
                     return Err(error);

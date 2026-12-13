@@ -117,7 +117,6 @@ struct Listeners {
     groups: RefCell<SmallVec<[Group; 1]>>,
     next_id: Cell<u64>,
     has_had_capture: Cell<bool>,
-    first_is_taken: Cell<bool>,
     others_taken: Cell<u32>,
     /// An index in `otherKept`. What is there is the index of the next free one, or nothing if none from here on has been used.
     first_free: Cell<u32>,
@@ -232,12 +231,13 @@ impl EventTarget {
         heap: &JsHeap<'a>,
         value: Callback<'a>,
     ) -> Result<'a, Slot> {
-        let target = this.payload_guard();
-        let listeners = target.listeners();
-        if !listeners.first_is_taken.replace(true) {
+        // An object that keeps one value and has no listener does without the list.
+        if js::first_kept(this, heap).is_none() {
             js::set_first_kept(this, heap, value.as_value());
             return Ok(Slot(0));
         }
+        let target = this.payload_guard();
+        let listeners = target.listeners();
         let index = listeners.first_free.get();
         let slots = match js::other_kept(this, heap) {
             Some(slots) if index < slots.count() => slots,
@@ -290,12 +290,11 @@ impl EventTarget {
     }
 
     pub(super) fn release<'a>(this: Target<'a>, heap: &JsHeap<'a>, slot: Slot) {
-        let target = this.payload_guard();
-        let listeners = target.listeners();
         let Some(index) = slot.0.checked_sub(1) else {
-            listeners.first_is_taken.set(false);
             return js::clear_first_kept(this);
         };
+        let target = this.payload_guard();
+        let listeners = target.listeners();
         let Some(slots) = js::other_kept(this, heap) else {
             return;
         };

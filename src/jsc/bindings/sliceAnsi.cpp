@@ -1001,10 +1001,12 @@ static std::optional<WTF::String> emitSliceStreaming(
         specHyperlinkClosePrefix = activeHyperlinkClosePrefix;
         specHyperlinkTerminator = activeHyperlinkTerminator;
     };
+    // length() asserts once `result` has recorded an overflow. The walk goes on and the function returns std::nullopt.
+    auto resultMark = [&]() -> unsigned { return result.hasOverflowed() ? 0 : result.length(); };
     auto enterSpecZone = [&]() {
         if (inSpecZone) return;
         inSpecZone = true;
-        specZoneMark = result.length();
+        specZoneMark = resultMark();
         snapshotStyles();
     };
     const size_t specEnd = (ellipsisEndBudget > 0) ? end + ellipsisEndBudget : end;
@@ -1012,7 +1014,7 @@ static std::optional<WTF::String> emitSliceStreaming(
     // With an ellipsis, a kept cluster that ends past `contentEnd` makes the result too wide: it opens the zone at its own start.
     const bool clusterMustFit = (needStartEllipsis || needEndEllipsis) && !endUnbounded;
     size_t contentEnd = SIZE_MAX; // set with the first kept cluster: `end`, plus the columns a cluster straddling `start` left unused
-    unsigned clusterMark = 0; // result.length() before the open cluster's first codepoint
+    unsigned clusterMark = 0; // resultMark() before the open cluster's first codepoint
     unsigned stylesSavedForCluster = std::numeric_limits<unsigned>::max(); // clusterMark whose pre-ANSI snapshot is in spec*
     auto checkClusterFit = [&]() { // `position` just passed `contentEnd`; `gs` still holds the cluster that did it
         if (inSpecZone || position - gs.width() >= end) return;
@@ -1097,7 +1099,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                 flushPending(/*filterCloseOnly=*/false);
                 if (!endUnbounded && position >= end && ellipsisEndBudget > 0)
                     enterSpecZone();
-                clusterMark = result.length();
+                clusterMark = resultMark();
                 result.append(std::span { p, charLen });
             } else {
                 pending.clear();

@@ -12,8 +12,8 @@ use crate::import_sites::{AutomaticJsx, JsxMode, find_exported_requires};
 use crate::module_format::{DeclaredModuleType, ModuleFormat, find_format_by_syntax};
 use crate::resolve::{
     CodeImportForm, CodeImportKind, CodeParseRequest, CodeRequest, CodeResolution,
-    EarlyTransformRequest, HostPayload, HostResolution, JsxRuntime, JsxSettings, MacroRequest,
-    ParsedCode, TransformRequest, TranspileSettings, TreeChange, basename,
+    EarlyTransformRequest, HostPayload, HostResolution, JsDocComments, JsxRuntime, JsxSettings,
+    MacroRequest, ParsedCode, TransformRequest, TranspileSettings, TreeChange, basename,
 };
 use std::cmp::Ordering;
 
@@ -339,7 +339,10 @@ fn accept_tree<'s, 'r>(
         path,
         loader: key.loader,
         options: parse_options_of(context, path, settings, is_javascript),
-        reads_jsdoc: is_javascript,
+        jsdoc: match is_javascript {
+            true => JsDocComments::Read,
+            false => JsDocComments::Ignored,
+        },
         settings,
         declared_module_type: declared_module_type_of(context, path, is_only_imported),
     };
@@ -477,7 +480,8 @@ fn analyze<'s, 'r>(
         is_package_type_module: resolver.is_package_type_module(path),
         package: resolver.enclosing_package(path),
         side_effects: resolver.declared_side_effects(path),
-        is_aot_source: !tree.request.reads_jsdoc && resolver.is_in_aot_package(path),
+        is_aot_source: tree.request.jsdoc == JsDocComments::Ignored
+            && resolver.is_in_aot_package(path),
         import_meta_main,
     };
     (bound, analyzed)

@@ -423,7 +423,10 @@ impl WatcherContext for RestartOnChange {
         }
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(CLEARS_TERMINAL.load(Ordering::Relaxed), false);
+            bun_core::reload_process(
+                CLEARS_TERMINAL.load(Ordering::Relaxed),
+                bun_core::OnReloadFailure::Exit,
+            );
         });
     }
 

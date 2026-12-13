@@ -613,7 +613,7 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     let constructor = match plan.constructor {
         Some(written) => PrintedConstructor::Written(written),
         None if waits_for_field => PrintedConstructor::Made,
-        None => PrintedConstructor::Absent,
+        None => PrintedConstructor::None,
     };
     let stands_at_statement = constructor == PrintedConstructor::Made
         || !fields_given_a_value.is_empty()

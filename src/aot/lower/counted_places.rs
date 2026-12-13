@@ -571,7 +571,7 @@ impl Finder<'_, '_> {
                 let range = (brace, brace + 1);
                 (self.add_function(b'f', range, around, brace), brace)
             }
-            PrintedConstructor::Absent => (self.add(b'b', brace, brace + 1, None), brace),
+            PrintedConstructor::None => (self.add(b'b', brace, brace + 1, None), brace),
         };
         if !matches!(printed.constructor, PrintedConstructor::Written(_)) {
             self.places.made_constructors.insert(class, counter);

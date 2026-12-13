@@ -1276,7 +1276,7 @@ impl Parser<'_> {
                         || !self.has(ctx::BEFORE_COLON)
                         || (head.0 == NONE && self.can_only_be_parameters(head.1)),
                 )?;
-                if self.style.avoids_arrow_parentheses && self.node(head.1).len == 1 {
+                if self.style.arrow_parentheses.is_as_needed() && self.node(head.1).len == 1 {
                     self.odd_if(self.tree.can_avoid_parentheses(head));
                 }
                 self.odd_if(self.kind(head.2) == K::FnType);
@@ -1337,7 +1337,7 @@ impl Parser<'_> {
         self.push(param);
         let params = self.add(K::Params, T::Ident, 0, node.start, [NONE; 4]);
         self.take_list(params, base)?;
-        self.odd_if(!self.style.avoids_arrow_parentheses);
+        self.odd_if(self.style.arrow_parentheses == ArrowParentheses::Always);
         self.arrow_body(start, flags, (NONE, params, NONE))
     }
 

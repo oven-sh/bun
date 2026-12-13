@@ -45,7 +45,7 @@ pub(in crate::lower) enum ClassTransform {
 
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub(in crate::lower) enum PrintedConstructor {
-    Absent,
+    None,
     Written(FnId),
     Made,
 }

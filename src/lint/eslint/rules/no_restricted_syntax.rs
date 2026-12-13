@@ -1,5 +1,5 @@
 use bun_lint::prelude::*;
-use bun_lint::selector::{self, EsNode, Selector};
+use bun_lint::selector::{self, EsNode, Phase, Selector};
 
 /// Disallow specified syntax.
 pub struct NoRestrictedSyntax {
@@ -79,7 +79,8 @@ impl Rule for NoRestrictedSyntax {
     fn finish<'a>(&self, cx: &mut Cx<'a, Self>) {
         let mut found = std::mem::take(&mut cx.state);
         if self.restrictions.len() > 1 {
-            selector::sort_as_called(&mut found, |i| self.restrictions.get(i).is_some_and(|it| it.selector.is_exit()));
+            let phase = |i: usize| self.restrictions.get(i).map_or(Phase::Enter, |it| it.selector.phase());
+            selector::sort_as_called(&mut found, phase);
         }
         for (node, i) in found {
             if let Some(restriction) = self.restrictions.get(i) {

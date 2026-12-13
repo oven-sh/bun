@@ -468,8 +468,13 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
     }
 
+    fn parse_string(&mut self) -> PResult<E::EString> {
+        let open = self.pos_at(self.cursor);
+        Ok(E::EString::init(self.parse_string_utf8_at(open)?.slice()))
+    }
+
     #[inline(always)]
-    fn string_body_at(&mut self, open: usize) -> PResult<(&'s [u8], bool)> {
+    fn parse_string_utf8_at(&mut self, open: usize) -> PResult<E::Str> {
         let i = self.cursor;
         debug_assert_eq!(open, self.pos_at(i));
         let close = self.pos_at(i + 1);
@@ -481,20 +486,7 @@ impl<'a, 's, 'i, 't> Parser<'a, 's, 'i, 't> {
         }
         self.cursor = i + 2;
         let body = &self.contents[open + 1..close];
-        let dirty =
-            self.any_string_needs_scan() && self.idx.is_dirty(open + 1, close.max(open + 1));
-        Ok((body, dirty))
-    }
-
-    fn parse_string(&mut self) -> PResult<E::EString> {
-        let open = self.pos_at(self.cursor);
-        Ok(E::EString::init(self.parse_string_utf8_at(open)?.slice()))
-    }
-
-    #[inline(always)]
-    fn parse_string_utf8_at(&mut self, open: usize) -> PResult<E::Str> {
-        let (body, dirty) = self.string_body_at(open)?;
-        if dirty {
+        if self.any_string_needs_scan() && self.idx.is_dirty(open + 1, close.max(open + 1)) {
             return Ok(self.parse_string_slow(body)?.data);
         }
         Ok(E::Str::new(body))

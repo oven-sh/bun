@@ -727,7 +727,7 @@ pub(crate) fn migrate_yarn_lockfile(
                 let version = sbuf!(this).append(entry.version)?;
                 let result =
                     Semver::Version::parse(version.sliced(this.buffers.string_bytes.as_slice()));
-                if !result.valid {
+                if !result.is_valid() {
                     // An off-registry tarball (codeload and the like) installs from its URL.
                     if let Some(resolved) = resolved_url
                         && Entry::is_remote_tarball(resolved)
@@ -764,7 +764,7 @@ pub(crate) fn migrate_yarn_lockfile(
             if verbose {
                 let reason: Cow<str> = if entry.version.is_empty() {
                     "missing \"version\" field".into()
-                } else if !Semver::Version::parse_utf8(entry.version).valid {
+                } else if !Semver::Version::parse_utf8(entry.version).is_valid() {
                     format!(
                         "invalid version \"{}\"",
                         bun_core::fmt::escape_control_chars(entry.version)

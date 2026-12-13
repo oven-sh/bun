@@ -171,10 +171,9 @@ fn check<'a>(name: Name<'a>, at: Span, source: Name<'a>, name_use: NameUse, cx: 
     let Some(imports) = imports else {
         return;
     };
-    let (found, path) = maps.has_deep(imports, name.bytes());
-    if found {
+    let Err(path) = maps.has_deep(imports, name.bytes()) else {
         return;
-    }
+    };
     let Some(modules) = file.modules().filter(|_| path.len() > 1) else {
         cx.report(at, NOT_FOUND).data("name", name).data("source", source);
         return;

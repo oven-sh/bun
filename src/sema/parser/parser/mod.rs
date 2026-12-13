@@ -27,9 +27,8 @@ use crate::token::T;
 use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
 use bun_sema::hir::*;
-use bun_sema::resolve::ParserFamily;
 use bun_sema::util::SharedSort;
-pub(crate) use declared::{Declared, DeclaredNames};
+pub(crate) use declared::Declared;
 pub(crate) use recover::ListKind;
 pub use recover::keyword_suggestion;
 
@@ -440,7 +439,7 @@ pub(crate) fn run<'a>(
     let mut stacks = std::mem::take(&mut scratch.stacks);
     stacks.clear();
     let mut declared = std::mem::take(&mut scratch.declared);
-    declared.begin(text.len(), declared_names(&options));
+    declared.begin(text.len(), &options);
     let stops = scratch.stops.find_again(text);
     let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
     if let Some(part) = options.part {
@@ -538,14 +537,6 @@ pub(crate) fn run<'a>(
     })
 }
 
-fn declared_names(options: &Options) -> DeclaredNames {
-    DeclaredNames {
-        are_collected: options.dialect.family == ParserFamily::Oxc { tracks_names: true },
-        need_table: options.dialect.is_oxc() && options.language.is_javascript(),
-        are_of_javascript: options.language.is_javascript(),
-    }
-}
-
 fn set_up_lexer(lx: &mut Lexer<'_>, options: &Options) {
     set_language(lx, options);
     lx.recovers = options.recovers;
@@ -617,12 +608,7 @@ pub(crate) fn run_appended(
         let mut stacks = std::mem::take(&mut scratch.stacks);
         stacks.clear();
         let mut declared = std::mem::take(&mut scratch.declared);
-        let names = DeclaredNames {
-            are_collected: false,
-            need_table: false,
-            are_of_javascript: true,
-        };
-        declared.begin(text.len(), names);
+        declared.begin(text.len(), &options);
         let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
         lx.start_at(expression.start);
         lx.set_src(text.get(..expression.end as usize).unwrap_or(text));
@@ -906,7 +892,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.type_syntax != TypeSyntax::Untyped
     }
 
-    /// `Options::reads_jsdoc`, in a file whose comments are read.
+    /// `JsDocComments::Read`, in a file whose comments are read.
     #[inline(always)]
     pub(crate) fn reads_jsdoc(&self) -> bool {
         GENERAL && self.reads_jsdoc

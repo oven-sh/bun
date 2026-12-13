@@ -1918,7 +1918,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Tuple(elems) = hir[node].kind else {
             return None;
         };
-        (!elems.is_empty() && elems.iter().all(|e| !hir[e].optional && !hir[e].rest))
+        (!elems.is_empty() && elems.iter().all(|e| !hir[e].optional && !hir[e].is_rest()))
             .then(|| elems.iter().count())
     }
 

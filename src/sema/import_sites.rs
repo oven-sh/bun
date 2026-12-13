@@ -31,7 +31,8 @@ pub(crate) use call_sites::{
 };
 pub use call_sites::{is_load_found_late, is_site_of_handed_url};
 pub use changed_files::{
-    TextsOfFile, find_texts_of_exports, write_from_other_folder, write_start_from_other_folder,
+    FoundPath, TextsOfFile, find_texts_of_exports, write_from_other_folder,
+    write_start_from_other_folder,
 };
 pub use encoders::{ENCODERS, Encoder};
 pub use exported_paths::ExportedPath;

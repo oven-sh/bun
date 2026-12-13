@@ -21,7 +21,7 @@ import {
   tmpdirSync,
 } from "harness";
 import { join, sep } from "path";
-import { npmAtOneMoment } from "../../../_util/npm-at-one-moment";
+import { TestRegistry } from "registry";
 import { createTestBuilder, sortedShellOutput } from "./util";
 const TestBuilder = createTestBuilder(import.meta.path);
 
@@ -3001,30 +3001,30 @@ if [[ "123abc" == *?(a)bc ]]; then echo ok 43; else echo bad 43; fi
 });
 
 describe("subshell", () => {
-  const sharppkgjson = /* json */ `{
-    "name": "sharp-test",
+  const registry = new TestRegistry().start();
+  afterAll(() => registry.stop());
+
+  const pkgjson = /* json */ `{
+    "name": "install-test",
     "module": "index.ts",
     "type": "module",
     "dependencies": {
-      "sharp": "0.33.3"
+      "no-deps": "1.0.0"
     }
   }`;
 
-  const sharpEnv = { ...bunEnv };
-  beforeAll(() => void Object.assign(sharpEnv, npmAtOneMoment()));
-
   TestBuilder.command /* sh */ `
-  mkdir sharp-test
-  cd sharp-test
-  echo ${sharppkgjson} > package.json
+  mkdir install-test
+  cd install-test
+  echo ${pkgjson} > package.json
   ${BUN} i
   `
     .ensureTempDir()
-    .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
+    .stdout(out => expect(out).toInclude("+ no-deps@1.0.0"))
     .stderr(() => {})
     .exitCode(0)
-    .env(sharpEnv)
-    .runAsTest("sharp");
+    .env({ ...bunEnv, BUN_CONFIG_REGISTRY: registry.url })
+    .runAsTest("install");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");
   TestBuilder.command /* sh */ `(

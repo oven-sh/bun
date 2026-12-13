@@ -6,8 +6,15 @@ import { createServer } from "net";
 import { join } from "path";
 import process from "process";
 import { RawSocket } from "./raw-peer";
-const TEST_WEBSOCKET_HOST = process.env.TEST_WEBSOCKET_HOST || "wss://ws.postman-echo.com/raw";
 const COMMON_CERT = { ...tls };
+
+const serveEcho = () =>
+  Bun.serve({
+    port: 0,
+    tls: COMMON_CERT,
+    fetch: (req, server) => void server.upgrade(req),
+    websocket: { message: (ws, message) => void ws.send(message) },
+  });
 
 describe.concurrent("WebSocket", () => {
   it("should connect", async () => {
@@ -41,7 +48,8 @@ describe.concurrent("WebSocket", () => {
   });
 
   it("should connect over https", async () => {
-    const ws = new WebSocket(TEST_WEBSOCKET_HOST.replaceAll("wss:", "https:"));
+    using server = serveEcho();
+    const ws = new WebSocket(server.url.href, { tls: { ca: COMMON_CERT.cert } });
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
       ws.onerror = reject;
@@ -422,7 +430,8 @@ describe.concurrent("WebSocket", () => {
   });
 
   it("should send and receive messages", async () => {
-    const ws = new WebSocket(TEST_WEBSOCKET_HOST);
+    using server = serveEcho();
+    const ws = new WebSocket(`wss://${server.url.host}`, { tls: { ca: COMMON_CERT.cert } });
     await new Promise((resolve, reject) => {
       ws.onopen = resolve;
       ws.onerror = reject;
@@ -482,7 +491,7 @@ describe.concurrent("WebSocket", () => {
   // If this test fails locally, check that ATT DNS error assist is disabled
   // or, make sure that your DNS server is pointed to a DNS server that does not mitm your requests
   it("should report failing websocket connection in onerror and onclose for DNS resolution error", async () => {
-    const url = `ws://aposdkpaosdkpasodk.com`;
+    const url = `ws://aposdkpaosdkpasodk.invalid`;
     const { promise, resolve, reject } = Promise.withResolvers();
     const { promise: promise2, resolve: resolve2, reject: reject2 } = Promise.withResolvers();
 

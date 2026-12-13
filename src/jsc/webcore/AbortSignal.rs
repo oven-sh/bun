@@ -303,7 +303,9 @@ impl AbortSignal {
         self.has_js_listener.set(false);
         if let Some(links) = self.links.get() {
             links.algorithms.take();
-            links.sources.borrow_mut().iter_mut().for_each(|it| it.kept = None);
+            for source in links.sources.borrow_mut().iter_mut() {
+                source.kept = None;
+            }
             links.kept_dependents.set(0);
             links.objects.update(|it| it.wrapping_add(1));
         }
@@ -324,8 +326,7 @@ impl AbortSignal {
 
     /// Native code can abort it, whether script has its object or not.
     fn is_aborted_by_native_code(&self) -> bool {
-        self.pending.get() > 0
-            || (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some())
+        self.pending.get() > 0 || (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some())
     }
 
     /// Its object keeps `dependent`, unless only script can abort it and has lost it.
@@ -352,7 +353,8 @@ impl AbortSignal {
 
     fn release_dependent(&self, heap: &JsHeap<'_>, kept: Kept) {
         let links = self.links();
-        if let Some(object) = self.object(heap).filter(|_| links.objects.get() == kept.object) {
+        let has_the_slot = links.objects.get() == kept.object;
+        if let Some(object) = self.object(heap).filter(|_| has_the_slot) {
             EventTarget::release(object.base(), heap, kept.slot);
             links.kept_dependents.update(|it| it - 1);
             self.did_lose_observer();
@@ -361,8 +363,8 @@ impl AbortSignal {
 
     fn sources(&self) -> SmallVec<[AbortSignalRef; 2]> {
         let sources = self.links.get().map(|it| it.sources.borrow());
-        let sources = sources.iter().flat_map(|it| it.iter());
-        sources.map(|it| AbortSignalRef::clone(&it.signal)).collect()
+        let signals = sources.iter().flat_map(|it| it.iter()).map(|it| &it.signal);
+        signals.map(AbortSignalRef::clone).collect()
     }
 
     fn join_objects_of_sources<'a>(&self, this: Object<'a>, heap: &JsHeap<'a>) {
@@ -376,7 +378,8 @@ impl AbortSignal {
 
     fn leave_objects_of_sources(&self, heap: &JsHeap<'_>) {
         for (index, source) in self.sources().iter().enumerate() {
-            if let Some(kept) = self.links().sources.borrow_mut()[index].kept.take() {
+            let kept = self.links().sources.borrow_mut()[index].kept.take();
+            if let Some(kept) = kept {
                 source.release_dependent(heap, kept);
             }
         }
@@ -515,7 +518,8 @@ impl AbortSignal {
             if let (Some(heap), Some(kept)) = (heap, source.kept) {
                 source.signal.release_dependent(heap, kept);
             }
-            source.signal.links().dependents.borrow_mut().remove(source.id);
+            let of_source = source.signal.links();
+            of_source.dependents.borrow_mut().remove(source.id);
         }
     }
 
@@ -783,7 +787,7 @@ impl AbortSignalRef {
     pub(crate) fn memory_cost(&self) -> usize {
         let links = self.links.get().map_or(0, |it| {
             let sources = it.sources.borrow();
-            let sources = if sources.spilled() { sources.capacity() } else { 0 };
+            let sources = usize::from(sources.spilled()) * sources.capacity();
             size_of::<Links>()
                 + it.listeners_to_remove.borrow().bytes_on_heap()
                 + it.algorithms.borrow().bytes_on_heap()

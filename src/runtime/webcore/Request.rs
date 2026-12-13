@@ -1029,7 +1029,8 @@ impl Unwrapped {
         self,
         heap: &JsHeap<'a>,
     ) -> (RefPtr<Request>, Option<JsWrapper<'a, AbortSignalRef>>) {
-        let signal = self.source.map(|source| AbortSignal::following(heap, &source));
+        let source = self.source.as_deref();
+        let signal = source.map(|it| AbortSignal::following(heap, it));
         let own = signal.map(|it| AbortSignalRef::clone(&it.payload_guard()));
         self.request.signal.set(own);
         (RefPtr::new(self.request), signal)

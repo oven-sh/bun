@@ -307,6 +307,7 @@ impl Finder<'_, '_> {
         let defined = decided.filter(|entry| match entry.1 {
             Decision::Data(_) | Decision::Constant(Constant::String(_)) => true,
             Decision::Constant(Constant::Number(number)) => number < 0.0,
+            Decision::Constant(Constant::Undefined) => self.may_hide_undefined,
             _ => false,
         });
         let values: Vec<ExprId> = self.values_first_in_text.iter().map(|it| it.0).collect();

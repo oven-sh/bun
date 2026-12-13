@@ -1169,7 +1169,10 @@ impl Checker<'_, '_> {
                 AfterAwait::Continues => false,
                 AfterAwait::Ends => true,
             };
-            if let Some(s) = self.statement_with_await_identifier(file, e) {
+            if let Some(s) = self.statement_with_await_identifier(file, e)
+                // The first parse read it in the await context too, so it was never an identifier.
+                && hir.await_context(hir.node(e)) != Ok(true)
+            {
                 flagged.push((s, ends));
             }
         }
@@ -1217,7 +1220,13 @@ impl Checker<'_, '_> {
                 | Kind::ExportAssignment => true,
                 // `parseFunctionBlock`
                 Kind::Block => above.part() == Some(Part::Body),
-                Kind::ClassDeclaration => hir.flags(above).contains(Flags::AMBIENT),
+                // `parseClassDeclarationOrExpression`: the decorators are parsed before the flag is saved.
+                Kind::ClassDeclaration | Kind::ClassExpression => {
+                    !matches!(hir.data(below), NodeData::Modifier(_))
+                        && (hir.classes.get(hir.class_of(above).idx())).is_some_and(|c| {
+                            hir.find_modifier(c.modifiers, Flags::AMBIENT).is_some()
+                        })
+                }
                 _ => {
                     kind.is_function_like()
                         && hir.flags(above).contains(Flags::ASYNC)

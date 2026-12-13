@@ -182,7 +182,8 @@ pub struct Options {
     /// `following_node` of `hir::Comment`, and the HTML-like comments of a script.
     pub attach_comments: bool,
     /// Accepts `a ** b as T ** c`, `-a as T ** b` and a `#name` as a JSX name, which TypeScript rejects since 7.1, as
-    /// `Dialect::is_typescript_5` does.
+    /// `Dialect::is_typescript_5` does. Also holds the parse back on what it was before it read the modifiers behind
+    /// the decorator of a class expression. The checker isn't held back.
     pub is_before_typescript_7_1: bool,
     /// Parsing for `bun compile`.
     pub compiles: bool,
@@ -474,6 +475,26 @@ mod entries_tests {
             assert_eq!(count(rest), without_await, "{rest}");
         }
         assert_ne!(count("await (a);"), without_await);
+    }
+
+    #[test]
+    fn a_class_expression_is_parsed_again_only_for_export_or_declare_behind_a_decorator() {
+        let count = |text: &str| count_entries(text, false).0;
+        for text in [
+            "const c = class { [k] = 1 };",
+            "const c = @f class { [k] = 1 };",
+            "const c = @f abstract class { [k] = 1 };",
+            "export class A { h = async () => await f(); }",
+            "export declare class A {}",
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        for text in [
+            "const c = @f export class {};",
+            "const c = @f declare class {};",
+        ] {
+            assert_eq!(count(text), 2, "{text}");
+        }
     }
 
     #[test]

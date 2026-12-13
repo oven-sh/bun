@@ -511,6 +511,130 @@ declare module 'm' { import q = await.b; }
     "`${//\nawait[}`b``await(import{/\n@await",
     ["(2,7) TS1137", "(2,18) TS1135", "(2,25) TS1003", "(3,2) TS1109", "(3,7) TS1146", "(3,7) TS1160"],
   ],
+  // `parseClassDeclarationOrExpression` reads the modifiers behind the decorator of a class expression as it reads
+  // those of a declaration. After `export`, the rest of a class that isn't in a block is in the await context.
+  [
+    "a class expression with an export modifier",
+    `declare const f: any;
+export {};
+const c = @f export class { [await] = 1 };
+`,
+    ["(3,35) TS1109"],
+  ],
+  [
+    "such a class in a script",
+    `declare const f: any;
+var notAModule;
+const c = @f export class { [await] = 1 };
+`,
+    ["(3,35) TS1109"],
+  ],
+  [
+    "such a class in a file that isn't checked",
+    `// @ts-nocheck
+declare const f: any;
+export {};
+const c = @f export class { [await] = 1 };
+`,
+    ["(4,35) TS1109"],
+  ],
+  [
+    "such a class as the default of a parameter",
+    `declare const f: any;
+export {};
+function g(c = @f export class { [await] = 1 }) {}
+`,
+    ["(3,40) TS1109"],
+  ],
+  [
+    "such a class as the value of a property",
+    `declare const f: any;
+export {};
+class Q { x = @f export class { [await] = 1 }; }
+`,
+    ["(3,39) TS1109"],
+  ],
+  [
+    "such a class in the body of a function",
+    `declare const f: any;
+export {};
+function g() { const c = @f export class extends (await (f)) {}; }
+`,
+    ["(3,29) TS1184", "(3,51) TS2311"],
+  ],
+  // The test of a `case` isn't in the clause's list of statements.
+  [
+    "such a class in the test of a case, in a script",
+    `declare const f: any;
+var notAModule;
+switch (0) { case (@f export class { [await f] = 1 }, 0): break; }
+`,
+    ["(3,20) TS2695", "(3,23) TS1184", "(3,38) TS1166"],
+  ],
+  // The default of the type parameter is in front of the await context. In a module its `await` gets the statement
+  // parsed again, and then nothing in the parameter is in the await context.
+  [
+    "such a class with an await in front of its heritage clauses, in a script",
+    `declare const f: any;
+var notAModule;
+function g(c = @f export class K<T = typeof await> { [await f] = 1 }) {}
+`,
+    ["(3,19) TS1184", "(3,45) TS2304", "(3,54) TS1166", "(3,55) TS2524"],
+  ],
+  [
+    "such a class with an await in front of its heritage clauses, in a module",
+    `declare const f: any;
+export {};
+function g(c = @f export class K<T = typeof await> { [await f] = 1 }) {}
+`,
+    ["(3,19) TS1184", "(3,45) TS2304", "(3,54) TS1166", "(3,55) TS1308", "(3,55) TS2524"],
+  ],
+  // The statement with the class isn't parsed again for the `await` of another statement.
+  [
+    "such a class in front of a statement that is parsed again",
+    `declare const f: any;
+export {};
+function g(c = @f export class { [await f] = 1 }) {}
+const y = await (f);
+`,
+    ["(3,19) TS1184", "(3,34) TS1166", "(3,35) TS2524"],
+  ],
+  [
+    "such a class between two statements that are parsed again",
+    `declare const f: any;
+export {};
+const x = await (f);
+function g(c = @f export class { [await f] = 1 }) {}
+const y = await (f);
+`,
+    ["(4,19) TS1184", "(4,34) TS1166", "(4,35) TS2524"],
+  ],
+  [
+    "such a class in a clause of a switch, in a script",
+    `declare const f: any;
+var notAModule;
+switch (0) { case 0: const c = @f export class extends (await (f)) {}; }
+`,
+    ["(3,35) TS1184", "(3,57) TS2311"],
+  ],
+  // After `declare`, an `await` in the class doesn't get the statement parsed again.
+  [
+    "a class expression with a declare modifier",
+    `declare const f: any;
+export {};
+const c = @f declare class extends (await) {};
+`,
+    ["(3,14) TS1184", "(3,37) TS1262", "(3,37) TS2304"],
+  ],
+  [
+    "a class expression with both modifiers",
+    `declare const f: any;
+export {};
+const c = @f export declare class { [await] = 1 };
+const d = @f declare export class { [await] = 1 };
+`,
+    ["(3,43) TS1109", "(4,43) TS1109"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

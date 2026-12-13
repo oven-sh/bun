@@ -440,6 +440,129 @@ exports.e = (a);
     },
     ["other.js(8,19) TS2307", "other.js(10,19) TS2307", "other.js(11,1) TS2322"],
   ],
+  // `checkJSSyntax` of a class expression. `export` is a modifier of JavaScript.
+  [
+    "modifiers behind the decorator of a class expression",
+    {},
+    {
+      "main.js": `/** @type {any} */ var f;
+export {};
+const a = @f declare class extends (await) {};
+const b = @f abstract class {};
+const c = @f export declare class {};
+const d = @f export class {};
+`,
+    },
+    ["main.js(3,14) TS8009", "main.js(4,14) TS8009", "main.js(5,21) TS8009"],
+  ],
+  [
+    "the same in a file that isn't checked",
+    { checkJs: false, allowJs: true },
+    {
+      "main.js": `/** @type {any} */ var f;
+export {};
+const a = @f declare class extends (await) {};
+const b = @f abstract class {};
+const c = @f export declare class {};
+const d = @f export class {};
+`,
+    },
+    ["main.js(3,14) TS8009", "main.js(4,14) TS8009", "main.js(5,21) TS8009"],
+  ],
+  [
+    "such a modifier in a statement that is parsed again",
+    {},
+    {
+      "main.js": `/** @type {any} */ var f;
+export {};
+const a = [@f declare class {}, await f, (await)];
+`,
+    },
+    ["main.js(3,15) TS8009", "main.js(3,48) TS1109"],
+  ],
+  // No `declare` or `export` here, so the parser that doesn't recover reads the file.
+  [
+    "modifiers of TypeScript behind the decorator of a class expression, without one that changes the parse",
+    { checkJs: false, allowJs: true },
+    {
+      "main.js": `/** @type {any} */ var f;
+export {};
+const a = @f abstract class {};
+const b = @f public class {};
+const c = @f readonly class {};
+const d = @f static class {};
+const e = @f class {};
+`,
+    },
+    ["main.js(3,14) TS8009", "main.js(4,14) TS8009", "main.js(5,14) TS8009"],
+  ],
+  // A JSON file has no errors of JavaScript files, and no list of statements.
+  [
+    "such a class in a JSON file",
+    { resolveJsonModule: true },
+    {
+      "main.ts": `import a from "./a.json";\nimport b from "./b.json";\nexport const v = [a, b];\n`,
+      "a.json": `{ "a": @f export class { [await] = 1 } }\n`,
+      "b.json": `[@f abstract class {}, @f declare class {}, @f public class {}]\n`,
+    },
+    ["a.json(1,8) TS1328", "b.json(1,2) TS1328", "b.json(1,24) TS1328", "b.json(1,45) TS1328"],
+  ],
+  // The lists around a JSDoc comment stay open in it.
+  [
+    "such a class in a JSDoc type in the body of a function",
+    {},
+    {
+      "globals.d.ts": `declare const f: any;\n`,
+      "main.js": `export {};
+function g() {
+  /** @type {{ [@f export class { [await] = 1 }]: 1 }} */
+  var x1;
+}
+`,
+    },
+    ["main.js(3,16) TS1170", "main.js(3,16) TS2464", "main.js(3,20) TS1184", "main.js(3,36) TS2304"],
+  ],
+  // What an importer reads from a file that isn't checked.
+  [
+    "the type of such a class in files that aren't checked",
+    { checkJs: false, allowJs: true },
+    {
+      "globals.d.ts": `declare const d: any;
+declare function await(x: any): new () => { x: boolean };
+declare const f: Promise<new () => { x: number }>;
+`,
+      "a.js": `export function g(c = @d export class extends (await (f)) {}) { return c; }\n`,
+      "b.ts": `// @ts-nocheck\nexport const C = @d declare class extends (await (f)) {};\n`,
+      "c.d.ts": `export const D = @d export class extends (await (f)) {};\n`,
+      "main.ts": `import { g } from "./a.js";
+import { C } from "./b";
+import { D } from "./c";
+export const s: [number, boolean, number] = [new (g())().x, new C().x, new D().x];
+export const t: [boolean, number, boolean] = [new (g())().x, new C().x, new D().x];
+`,
+    },
+    ["main.ts(5,47) TS2322", "main.ts(5,62) TS2322", "main.ts(5,73) TS2322"],
+  ],
+  // In a declaration file the rule applies when the parser that recovers reads the file.
+  [
+    "an exported class in a declaration file with a syntax error",
+    { skipLibCheck: false },
+    {
+      "main.d.ts": `export class C { [await]: 1 }\nlet x = ;\n`,
+    },
+    ["main.d.ts(1,24) TS1109", "main.d.ts(2,9) TS1109"],
+  ],
+  [
+    "a class expression with an export modifier in a declaration file",
+    { skipLibCheck: false },
+    {
+      "main.d.ts": `declare const f: any;
+export {};
+const c = @f export class { [await] = 1 };
+`,
+    },
+    ["main.d.ts(3,35) TS1109"],
+  ],
 ])("%s", async (_, options, files, errors) => {
   using dir = tempDir("check-javascript-and-declaration-files", {
     "tsconfig.json": JSON.stringify({ compilerOptions: { ...compilerOptions, ...options }, include: ["**/*"] }),

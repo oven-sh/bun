@@ -407,6 +407,64 @@ const o = {
       "main.ts(5,19): TS2303: Circular definition of import alias 'E'.",
     ],
   ],
+  // `checkGrammarModifiers` reports the first modifier of a class expression before it looks at a decorator.
+  [
+    "an export behind the decorator of a class expression, with experimentalDecorators",
+    { experimentalDecorators: true },
+    `declare const f: any;
+export {};
+const a = @f export class {};
+const b = @f abstract class {};
+const c = @f declare class {};
+const d = @f public class {};
+const e = @(missing) export default class {};
+const g = @f class {};
+const h = class { m(@f ...a: any[], b: any) {} };
+`,
+    [
+      "main.ts(3,14): TS1184: Modifiers cannot appear here.",
+      "main.ts(4,14): TS1184: Modifiers cannot appear here.",
+      "main.ts(5,14): TS1184: Modifiers cannot appear here.",
+      "main.ts(6,14): TS1184: Modifiers cannot appear here.",
+      "main.ts(7,22): TS1184: Modifiers cannot appear here.",
+      "main.ts(8,11): TS1206: Decorators are not valid here.",
+      "main.ts(9,21): TS1206: Decorators are not valid here.",
+      "main.ts(9,24): TS1014: A rest parameter must be last in a parameter list.",
+    ],
+  ],
+  // An `await` that was read in the await context of such a class doesn't get its statement parsed again. After
+  // `declare`, an `await` in the class doesn't either, but one in a decorator of the class does.
+  [
+    "an export or a declare behind the decorator of a class expression, beside an await in a CommonJS module",
+    { module: "commonjs", moduleResolution: undefined },
+    `declare const f: any;
+declare const g: any;
+const a = [@f export class extends (await (f)) {}, await g];
+@(await g) export class C extends (await (f)) {}
+const b = [@f declare class extends (await) {}, await g];
+const c = [@(await (f)) declare class {}, await g];
+`,
+    [
+      "main.ts(3,15): TS1184: Modifiers cannot appear here.",
+      "main.ts(3,52): TS1378: Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.",
+      "main.ts(4,3): TS1378: Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.",
+      "main.ts(5,15): TS1184: Modifiers cannot appear here.",
+      "main.ts(5,38): TS1262: Identifier expected. 'await' is a reserved word at the top-level of a module.",
+      "main.ts(5,38): TS2304: Cannot find name 'await'.",
+      "main.ts(5,49): TS1378: Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.",
+      "main.ts(6,25): TS1184: Modifiers cannot appear here.",
+    ],
+  ],
+  [
+    "a declared class with an await in its decorator, behind such a class expression",
+    {},
+    `declare const f: any; declare const g: any;
+export {};
+const c = @f export class {};
+@(await (g)) declare class C extends (await (f)) {}
+`,
+    ["main.ts(3,14): TS1184: Modifiers cannot appear here."],
+  ],
   [
     "a member of a type-only import that isn't found",
     {},

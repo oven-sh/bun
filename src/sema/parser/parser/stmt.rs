@@ -627,6 +627,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
                 && self.token() == T::Class
                 && !flags.contains(Flags::EXPORT)
                 && self.has_context(ctx::TOP_LEVEL)
+                && (self.first_parse_is_off() || !self.reads_modifiers_of_class_expression())
             {
                 self.context &= !ctx::AWAIT;
             }

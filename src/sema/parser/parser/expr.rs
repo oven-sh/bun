@@ -301,11 +301,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// Call for an `await` that the parse of a module's text in the await context can read in another way.
     #[cold]
     pub(crate) fn leave_await_to_recovery(&mut self) {
-        if !self.recovers()
-            && !self.names_are_in_context_of_module()
-            && !self.options.dialect.is_oxc()
-            && !self.is_ecmascript
-        {
+        if !self.recovers() && self.follows_typescript_7() {
             self.reject(Rejection::Unsupported);
         }
     }
@@ -2818,6 +2814,15 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     fn names_are_in_context_of_module(&self) -> bool {
         self.options.dialect.is_typescript_5() || self.options.compiles
+    }
+
+    /// True if the text is read as TypeScript 7 reads it where the other parsers differ: an `await` that can be a
+    /// name, and the modifiers behind the decorator of a class expression.
+    #[inline(always)]
+    pub(crate) fn follows_typescript_7(&self) -> bool {
+        !self.names_are_in_context_of_module()
+            && !self.options.dialect.is_oxc()
+            && !self.is_ecmascript
     }
 
     /// Call after the computed name that starts at `open`, which was parsed outside that context. See

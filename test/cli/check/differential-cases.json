@@ -18961,5 +18961,64 @@
       "c.ts": "import c = a.I;\nnamespace a { export interface I { x: number } }\nimport a = bbbbbbbbbbbb.I;\nlet v: c = { x: \"\" };\nenum E { A = a as any }\nexport {};\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "export-behind-the-decorator-of-a-class-expression": {
+    "files": {
+      "globals.d.ts": "declare const f: any;\n",
+      "module.ts": "export {};\nconst c = @f export class { [await] = 1 };\n",
+      "script.ts": "const inScript = @f export class { [await] = 1 };\n",
+      "parameter.ts": "export {};\nfunction g(c = @f export class { [await] = 1 }) {}\n",
+      "property.ts": "export {};\nclass Q { x = @f export class { [await] = 1 }; }\n",
+      "both.ts": "export {};\nconst c = @f export declare class { [await] = 1 };\nconst d = @f declare export class { [await] = 1 };\n",
+      "unchecked.ts": "// @ts-nocheck\nexport {};\nconst c = @f export class { [await] = 1 };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "export-behind-the-decorator-of-a-class-expression-in-a-declaration-file": {
+    "files": {
+      "a.d.ts": "declare const f: any;\nexport {};\nconst c = @f export class { [await] = 1 };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "await-in-a-class-expression-with-export-behind-a-decorator": {
+    "files": {
+      "globals.d.ts": "declare const f: any;\n",
+      "block.ts": "export {};\nfunction g() { const c = @f export class extends (await (f)) {}; }\n",
+      "case.ts": "switch (0) { case (@f export class { [await f] = 1 }, 0): break; }\n",
+      "module.ts": "export {};\nfunction g(c = @f export class K<T = typeof await> { [await f] = 1 }) {}\n",
+      "script.ts": "function inScript(c = @f export class K<T = typeof await> { [await f] = 1 }) {}\n",
+      "unchecked.ts": "// @ts-nocheck\nexport {};\nconst c = @f export class { [await f] = 1 };\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "declare-behind-the-decorator-of-a-class-expression": {
+    "files": {
+      "globals.d.ts": "declare const f: any;\n",
+      "heritage.ts": "export {};\nconst c = @f declare class extends (await) {};\n",
+      "decorator.ts": "export {};\nconst c = @(await (f)) declare class {};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "await-beside-a-class-expression-with-modifiers-in-commonjs": {
+    "files": {
+      "globals.d.ts": "declare const f: any;\ndeclare const g: any;\n",
+      "list.ts": "export {};\nconst d = [@f export class extends (await (f)) {}, await f];\n",
+      "declaration.ts": "@(await g) export class C extends (await (f)) {}\n",
+      "declared.ts": "export {};\nconst c = @f declare class extends (await (f)) {};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"commonjs\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
+    }
+  },
+  "modifiers-of-a-class-expression-with-experimental-decorators": {
+    "files": {
+      "globals.d.ts": "declare const f: any;\n",
+      "a.ts": "export {};\nconst a = @f export class {};\nconst b = @f abstract class {};\nconst c = @f declare class {};\nconst d = @f public class {};\nconst e = @(missing) export default class {};\nconst g = @f class {};\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[],\"experimentalDecorators\":true}}\n"
+    }
+  },
+  "modifiers-of-a-class-expression-in-javascript": {
+    "files": {
+      "a.js": "/** @type {any} */ var f;\nexport {};\nconst a = @f declare class extends (await) {};\nconst b = @f abstract class {};\nconst c = @f export declare class {};\nconst d = @f export class {};\nconst e = [@f declare class {}, await f, (await)];\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"lib\":[\"esnext\"],\"types\":[],\"allowJs\":true,\"checkJs\":true}}\n"
+    }
   }
 }

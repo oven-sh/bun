@@ -944,7 +944,7 @@ test.skipIf(isASAN || !isLinux)("sendMany(): a sparse array with a huge length t
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "TypeError: Expected ArrayBufferView or string as payload\n",
+    stdout: "RangeError: Out of memory\n",
     stderr: "",
     exitCode: 0,
   });

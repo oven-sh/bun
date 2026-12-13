@@ -2609,7 +2609,8 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
-    /// An established session and a plain pipe take up to `i32::MAX` bytes before script runs, or close the socket.
+    /// Whether one send can both run script and leave bytes unsent. A transport that runs script takes a whole write of
+    /// up to `i32::MAX` bytes or closes the socket, except during a handshake.
     fn send_can_leave_a_tail_after_script(&self, len: usize) -> bool {
         let socket = self.socket.get();
         socket.write_runs_js()

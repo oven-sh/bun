@@ -1050,10 +1050,13 @@ impl UDPSocket {
                 .throw_invalid_arguments(format_args!("Expected 3 arguments for each packet")));
         }
 
+        let len = if connected { array_len } else { array_len / 3 };
+        let mut payload_vals: Vec<JSValue> = Vec::new();
+        let mut addrs: Vec<sockaddr_storage> = Vec::new();
         // The length of a sparse array costs the script nothing.
-        let expected = if connected { array_len } else { array_len / 3 }.min(64);
-        let mut payload_vals: Vec<JSValue> = Vec::with_capacity(expected);
-        let mut addrs: Vec<sockaddr_storage> = Vec::with_capacity(expected);
+        if payload_vals.try_reserve(len).is_err() || addrs.try_reserve(len).is_err() {
+            return Err(global_this.throw_out_of_memory());
+        }
 
         let mut iter = packets.array_iterator(global_this)?;
 
@@ -1134,7 +1137,6 @@ impl UDPSocket {
         let empty: &'static [u8] = b"";
         // Collect the strings' UTF-8 bytes into a Vec so they live until
         // `socket.send()` (a ref for 8-bit ASCII strings, a transcode otherwise).
-        let len = payload_vals.len();
         let mut string_slices: Vec<Utf8Bytes<'static>> = Vec::with_capacity(len);
         let mut datagrams = Vec::with_capacity(len);
         for (val, addr) in payload_vals.iter().zip(&addrs) {

@@ -1535,6 +1535,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         ctx_log!("onWritableResponseStream({})", write_offset);
         let pinned = RequestContextRef::pin(this);
         let this = pinned.ctx();
+        // `pull()` runs to its end before its microtasks.
         let _entered = jsc::VirtualMachine::get().enter_event_loop_scope_without_checkpoint();
         if let Some(sink) = this.sink_mut() {
             return sink.on_writable(write_offset, _resp);

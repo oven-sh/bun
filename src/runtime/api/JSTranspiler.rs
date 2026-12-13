@@ -430,46 +430,18 @@ impl Config {
                     )));
                 }
 
-                let mut string_count: u32 = 0;
-                {
-                    let mut length_iter = JSArrayIterator::init(eliminate, global)?;
-                    while let Some(value) = length_iter.next()? {
-                        if value.is_string() {
-                            string_count += (value.get_length(global)? > 0) as u32;
-                        }
+                let mut name: Vec<u8> = Vec::new();
+                let mut iter = JSArrayIterator::init(eliminate, global)?;
+                while let Some(value) = iter.next()? {
+                    if !value.is_string() {
+                        continue;
                     }
-                }
-
-                if string_count > 0 {
-                    let mut buf: Vec<u8> = Vec::new();
-                    bun_core::handle_oom(
-                        replacements.ensure_unused_capacity(string_count as usize),
-                    );
-                    {
-                        let mut length_iter = JSArrayIterator::init(eliminate, global)?;
-                        while let Some(value) = length_iter.next()? {
-                            if !value.is_string() {
-                                continue;
-                            }
-                            let str = value.to_js_string_view(global)?;
-                            if str.is_empty() {
-                                continue;
-                            }
-                            buf.clear();
-                            let start = buf.len();
-                            let _ = write!(&mut buf, "{}", str);
-                            let name_len = buf.len() - start;
-                            // `replacements.put_assume_capacity` boxes the key on insert
-                            // (`Box::from(key)`), so the map owns its bytes and `buf`
-                            // can drop normally at end of scope.
-                            let name_slice = &buf[start..start + name_len];
-                            if name_len > 0 {
-                                replacements.put_assume_capacity(
-                                    name_slice,
-                                    bun_ast::runtime::ReplaceableExport::Delete,
-                                );
-                            }
-                        }
+                    name.clear();
+                    let _ = write!(&mut name, "{}", value.to_js_string_view(global)?);
+                    if !name.is_empty() {
+                        bun_core::handle_oom(
+                            replacements.put(&name, bun_ast::runtime::ReplaceableExport::Delete),
+                        );
                     }
                 }
             }

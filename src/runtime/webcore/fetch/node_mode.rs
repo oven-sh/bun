@@ -15,7 +15,7 @@ pub(crate) struct Route {
     /// A `Bun.FetchSession`.
     pub(crate) session: JSValue,
     /// Of an `EnvHttpProxyAgent`, whose session names no proxy.
-    pub(crate) proxies: Option<Box<ProxySettings>>,
+    pub(crate) proxies: Option<ProxySettings<'static>>,
 }
 
 /// The route of the request's `dispatcher`, or else of the global one.

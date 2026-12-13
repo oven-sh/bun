@@ -5,7 +5,7 @@
 // packages whose own package.json declares `file:` folder dependencies.
 // Everything is local: a bare repo on disk (served over git's dumb HTTP
 // protocol by Bun.serve when an http URL is needed) or tarballs built in memory.
-import { afterAll, beforeAll, test as bunTest, expect } from "bun:test";
+import { afterAll, beforeAll, expect, test } from "bun:test";
 import {
   chmodSync,
   existsSync,
@@ -25,40 +25,27 @@ import {
   bunEnv,
   bunExe,
   hostedGitRepository,
-  isBuildKite,
   isCI,
   isLinux,
   isWindows,
   normalizeBunSnapshot,
+  pathWithGit,
   tempDir,
+  testsAtOnce,
 } from "harness";
+import { availableParallelism } from "os";
 import { dirname, join, resolve } from "path";
 import { pathToFileURL } from "url";
 
 // CI has a limit of its own.
 const timeout = isCI ? undefined : 30_000;
 
-// git is slow to start on Windows. Run together on Buildkite's four cores there, these tests reach its time limits,
-// so this file and bun-install-git-deps-{2..8}.test.ts each take every eighth one. Elsewhere this file has all.
-const parts = isBuildKite && isWindows ? 8 : 1;
-const part = Number(new URL(import.meta.url).searchParams.get("part") ?? 1);
-let declared = 0;
-const isInPart = () => (declared++ % parts) + 1 === part;
-const onlyPart = (declare: any, takes = isInPart): typeof bunTest =>
-  new Proxy(declare, {
-    apply: (_, __, args) => takes() && declare(...args),
-    get(_, key) {
-      if (key === "each") return (rows: unknown[]) => declare.each(rows.filter(takes));
-      // Skipped tests are not counted: how many there are depends on the machine's git (`gitKnowsReftable`).
-      if (key === "skipIf") return (skip: boolean) => onlyPart(declare.skipIf(skip), skip ? () => part === 1 : takes);
-      if (/^if$|If$/.test(String(key))) return (condition: boolean) => onlyPart(declare[key](condition), takes);
-      return onlyPart(declare[key], takes);
-    },
-  });
-const test = parts === 1 && part === 1 ? bunTest : onlyPart(bunTest);
+// On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+if (isWindows) testsAtOnce(2 * availableParallelism());
 
 const gitEnv: NodeJS.Dict<string> = {
   ...bunEnv,
+  PATH: pathWithGit(),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@example.com",
@@ -332,7 +319,6 @@ let sharedCommits: Record<string, string>;
 let sharedTransitive: Record<string, string>;
 
 beforeAll(async () => {
-  if (part > parts) return;
   sharedRoot = tempDir("git-deps-shared", {});
   sharedServer = serveStatic(String(sharedRoot));
   sharedRepoUrl = `git+http://localhost:${sharedServer.port}/shared-repo.git`;

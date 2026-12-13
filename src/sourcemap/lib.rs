@@ -1052,7 +1052,7 @@ pub fn parse_json(
         }
 
         let mut psm = map_data;
-        psm.external_source_names = source_paths_slice.unwrap();
+        psm.external_source_names = source_paths_slice.unwrap().into_boxed_slice();
         psm.has_resolved_source_names = matches!(policy, ParsePolicy::Node { .. });
         Some(Arc::new(psm))
     } else {

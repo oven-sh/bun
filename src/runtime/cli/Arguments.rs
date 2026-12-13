@@ -1657,8 +1657,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     });
 
     opts.main_fields = slice_to_owned(args.options(b"--main-fields"));
-    // we never actually supported inject.
-    // opts.inject = args.options(b"--inject");
     opts.env_files = slice_to_owned(args.options(b"--env-file"));
     if cmd != CommandTag::RunAsNodeCommand
         && takes_node_options

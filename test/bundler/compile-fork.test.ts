@@ -1,9 +1,16 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir, testsAtOnce } from "harness";
+import { availableParallelism } from "os";
 import { join } from "path";
 import { unsupported } from "../aot/harness/compiler";
 
 const TIMEOUT = 120_000;
+
+// A build keeps every processor busy, so twenty at once starve the files beside this one. It also writes a copy of Bun,
+// which is removed before it reaches the disk unless there are more than Linux keeps in memory. Then whatever writes a
+// file waits. A CI machine with 4 processors keeps three, for three files side by side.
+const processors = availableParallelism();
+testsAtOnce(isLinux && !isASAN ? Math.ceil(processors / 4) : Math.max(2, processors >> 1));
 
 const program = {
   "main.ts": `

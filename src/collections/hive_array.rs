@@ -260,7 +260,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         debug_assert!(self.ptr_at(index as usize).cast_const() == value.cast_const());
 
         // Several `T` carry owned heap data (e.g. `NumberScope.name_counts:
-        // StringHashMap`, `NetworkTask.url_buf: Box<[u8]>`); drop the slot
+        // StringHashMap`); drop the slot
         // before recycling so the put/get cycle does not leak it.
         // SAFETY: caller contract — `value` is a fully-initialized `T` in `buffer`.
         unsafe { core::ptr::drop_in_place(value) };

@@ -3793,7 +3793,7 @@ fn render_ops(
                 quiet = 0;
             } else {
                 quiet += 1;
-                if quiet > 2 * context {
+                if quiet > context.saturating_mul(2) {
                     break;
                 }
             }

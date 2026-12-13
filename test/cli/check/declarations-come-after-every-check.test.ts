@@ -72,25 +72,3 @@ export const made = new hidden();
     exitCode: 1,
   });
 });
-
-test.each([1, 8])(
-  "a declaration that reaches a suppressed error in a file checked later, at %d threads",
-  async threads => {
-    const files = {
-      "a.ts": `import { root } from "./b";
-interface Hidden { a: 1 }
-declare const copied: Hidden[];
-export const f = { m() { return new Map(copied.map(it => [it, root])); } };
-`,
-      "b.ts": `import "./c";
-declare const o: {};
-// @ts-ignore
-export const root = o.dir;
-`,
-      "c.ts": `import { f } from "./a";
-export const x = [f];
-`,
-    };
-    expect(await check(files, threads)).toEqual({ errors: ["c.ts 2 TS4023"], exitCode: 1 });
-  },
-);

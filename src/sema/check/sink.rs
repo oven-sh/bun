@@ -1026,11 +1026,6 @@ impl Checker<'_, '_> {
         }
         self.mark_tainted_from(0);
         self.rejected_at = self.work;
-        // A call that's being resolved loses the first look at its arguments, so the answer in progress is wrong.
-        if self.is_printing_declarations {
-            self.leave_declaration(0);
-            self.discard_task_unless_first();
-        }
     }
 
     /// A build requests `Types` for some of its files only.

@@ -2161,6 +2161,8 @@ impl VirtualMachine {
             self.close_sqlite_databases_for_exit();
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()))
         }
+        // SAFETY: no frame of this thread resumes.
+        unsafe { Self::abandon_thread_locks() };
         let this = Self::get_mut_ptr();
         // SAFETY: main-thread VM on the main thread; exit handlers have run.
         let can_drop = unsafe { self.teardown(Teardown::MainThreadExit) };

@@ -137,3 +137,23 @@ test.concurrent(
   },
   120_000,
 );
+
+// With threads the compiler expects a throw from any function of the host that has an operand. For the others it goes by the row.
+test.concurrent(
+  "a function of Bun without operands that is declared not to throw does not throw on a Thread",
+  async () => {
+    const text = `
+    const neverThrows = ({ mode, throws, receiver, parameters }) => mode === "Call" && !throws && !receiver && !parameters.length;
+    const paths = require("bun:internal-for-testing").aotBuiltinEntries().entries
+      .filter(({ path, overloads }) => /^Bun\\.(?!unsafe)[\\w.]+$/.test(path) && overloads.some(neverThrows))
+      .map(({ path }) => path);
+    const throws = path => { try { eval(path + "()"); } catch { return true; } };
+    console.log(paths.length > 0, new Thread(() => paths.filter(throws)).join());`;
+    expect(await run([bunExe(), "--useJSThreads", "-e", text])).toEqual({
+      stdout: "true []\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);

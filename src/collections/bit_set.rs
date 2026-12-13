@@ -505,6 +505,16 @@ impl DynamicBitSet {
     }
 }
 
+impl<Masks: FromIterator<usize>> DynamicBitSet<Masks> {
+    /// `init_empty` for masks that are not boxed, such as a `SmallVec`.
+    pub fn collect_empty(bit_length: usize) -> Self {
+        Self {
+            bit_length,
+            masks: core::iter::repeat_n(0, num_masks_for(bit_length)).collect(),
+        }
+    }
+}
+
 impl<Masks: Deref<Target = [usize]>> DynamicBitSet<Masks> {
     /// Returns the number of bits in this bit set
     #[inline(always)]

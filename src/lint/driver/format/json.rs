@@ -86,10 +86,11 @@ fn write_result(out: &mut Vec<u8>, result: &FileResult) {
 }
 
 pub(super) fn write_results(out: &mut Vec<u8>, results: &[FileResult], meta: &Meta) {
-    // The output includes the text of every file with a problem, so it's built on all threads.
+    // The output includes the text of every file with a problem, so it's built on all threads, and not all at once.
+    const FILES_AT_ONCE: usize = 512;
     out.push(b'[');
     let mut separator: &[u8] = b"";
-    for results in results.chunks(512) {
+    for results in results.chunks(FILES_AT_ONCE) {
         let mut pieces: Guarded<Vec<Vec<u8>>> =
             Guarded::new(results.iter().map(|_| Vec::new()).collect());
         meta.pool.for_each(results.len(), 8, &|index| {

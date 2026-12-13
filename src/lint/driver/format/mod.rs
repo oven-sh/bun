@@ -203,7 +203,8 @@ impl Meta<'_> {
     /// Prints and clears `out` if it's long. Call it before a write, so that `out` keeps the end of the report.
     #[inline]
     fn make_room(&self, out: &mut Vec<u8>) {
-        if out.len() >= 1 << 20
+        const BYTES_HELD_BACK: usize = 1024 * 1024;
+        if out.len() >= BYTES_HELD_BACK
             && let Some(print) = self.print_early
         {
             print(out);

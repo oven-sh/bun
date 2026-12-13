@@ -228,6 +228,7 @@ pub struct LintMessage {
     pub reported: u32,
 }
 
+// A field that few messages have goes in `Extras`.
 const _: () = assert!(size_of::<LintMessage>() <= 160);
 
 impl LintMessage {

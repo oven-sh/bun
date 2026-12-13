@@ -1,3 +1,4 @@
+use bun_collections::DynamicBitSet;
 use bun_lint::code_path::{Event, Step};
 use bun_lint::prelude::*;
 use bun_lint::types::IdMap;
@@ -151,38 +152,8 @@ fn is_local_variable_without_escape(variable: Variable, is_member_access: bool) 
 }
 
 /// One bit per variable, because every segment has a copy of the sets of the segments before it.
-#[derive(Default)]
-struct Variables(SmallVec<[u64; 2]>);
+type Variables = DynamicBitSet<SmallVec<[usize; 2]>>;
 
-impl Variables {
-    fn contains(&self, number: usize) -> bool {
-        (self.0.get(number / 64)).is_some_and(|word| word >> (number % 64) & 1 != 0)
-    }
-
-    fn insert(&mut self, number: usize) {
-        if self.0.len() <= number / 64 {
-            self.0.resize(number / 64 + 1, 0);
-        }
-        self.0[number / 64] |= 1 << (number % 64);
-    }
-
-    fn remove(&mut self, number: usize) {
-        if let Some(word) = self.0.get_mut(number / 64) {
-            *word &= !(1 << (number % 64));
-        }
-    }
-
-    fn add(&mut self, other: &Variables) {
-        if self.0.len() < other.0.len() {
-            self.0.resize(other.0.len(), 0);
-        }
-        for (word, other) in self.0.iter_mut().zip(&other.0) {
-            *word |= other;
-        }
-    }
-}
-
-#[derive(Default)]
 struct SegmentInfo {
     outdated_read_variables: Variables,
     fresh_read_variables: Variables,
@@ -352,19 +323,18 @@ impl RequireAtomicUpdates {
 
     fn on_segment_start<'a>(&self, segment: Segment<'a>, _: Node<'a>, cx: &mut Cx<'a, Self>) {
         let state = &mut cx.state;
-        if !state
-            .stack
-            .last()
-            .is_some_and(|it| it.reference_map.is_some())
-        {
+        let Some(frame) = (state.stack.last()).filter(|it| it.reference_map.is_some()) else {
             return;
-        }
-        let mut info = SegmentInfo::default();
+        };
+        let mut info = SegmentInfo {
+            outdated_read_variables: Variables::collect_empty(frame.numbers.len()),
+            fresh_read_variables: Variables::collect_empty(frame.numbers.len()),
+        };
         for prev_segment in segment.prev_segments() {
             if let Some(prev) = state.segment_info.get(prev_segment) {
                 info.outdated_read_variables
-                    .add(&prev.outdated_read_variables);
-                info.fresh_read_variables.add(&prev.fresh_read_variables);
+                    .set_union(&prev.outdated_read_variables);
+                info.fresh_read_variables.set_union(&prev.fresh_read_variables);
             }
         }
         state.segment_info.insert(segment, info);
@@ -402,9 +372,9 @@ impl RequireAtomicUpdates {
         if reference.is_read() && !write_expr.is_some_and(is_right_of_plain_assignment) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.fresh_read_variables.insert(number);
+                    info.fresh_read_variables.set(number);
                     // A variable that's freshly read again is no longer outdated.
-                    info.outdated_read_variables.remove(number);
+                    info.outdated_read_variables.unset(number);
                 }
             }
         }
@@ -437,8 +407,8 @@ impl RequireAtomicUpdates {
         if matches!(e.tag(), ExprTag::Await | ExprTag::Yield) {
             for segment in code_path.current_segments() {
                 if let Some(info) = state.segment_info.get_mut(segment) {
-                    info.outdated_read_variables.add(&info.fresh_read_variables);
-                    info.fresh_read_variables.0.clear();
+                    info.outdated_read_variables.set_union(&info.fresh_read_variables);
+                    info.fresh_read_variables.set_all(false);
                 }
             }
         }
@@ -466,7 +436,7 @@ impl RequireAtomicUpdates {
             };
             let is_outdated = segments.iter().any(|segment| {
                 let info = cx.state.segment_info.get(*segment);
-                info.is_some_and(|it| it.outdated_read_variables.contains(number))
+                info.is_some_and(|it| it.outdated_read_variables.is_set(number))
             });
             if !is_outdated {
                 continue;

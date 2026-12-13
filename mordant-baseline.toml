@@ -56,6 +56,7 @@
 "derived_field:src/boringssl/lib.rs" = 1
 
 [bun_brotli]
+"field_valid_only_when:src/brotli/decoder/context_map.rs" = 1
 "field_valid_only_when:src/brotli/encoder/windowed.rs" = 1
 
 [bun_bundler]

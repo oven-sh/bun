@@ -4424,8 +4424,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 _ => unreachable!(),
             }
 
-            // Note: `Query` is a packed `u32` (`index: u29`, `kind: u3`);
-            // construct via `new` rather than field-init.
             pieces.push(OutputPiece::init(
                 &output[0..boundary],
                 crate::chunk::Query::new(u32::try_from(index).expect("int cast"), kind),

@@ -109,7 +109,7 @@ impl MayCall {
                 let own = (of_adt.entry(*def)).or_insert_with(|| declared_drops(world, *def));
                 held.flatten().chain(own.iter()).copied().collect()
             }
-            TyKind::Tuple(items) | TyKind::Closure(_, items) => {
+            TyKind::Tuple(items) | TyKind::Closure(_, items, _) => {
                 let held = items.iter().flat_map(|&it| self.drops(it));
                 held.copied().collect()
             }

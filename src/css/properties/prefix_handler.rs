@@ -114,8 +114,8 @@ impl FallbackHandler {
                     }
 
                     if $self_field.last.is_none()
-                        || (context.targets.browsers.is_some()
-                            && !($ic)(&val, &context.targets.browsers.unwrap()))
+                        || (context.targets.browsers.as_ref())
+                            .is_some_and(|browsers| !($ic)(&val, browsers))
                     {
                         $self_field.push(dest.len());
                         dest.push(Property::$Variant(val));
@@ -232,7 +232,11 @@ impl FallbackHandler {
         }
         self.overridden.sort_numbers();
         let mut overridden = self.overridden.drain(..).peekable();
-        let mut indices = 0..;
-        declarations.retain(|_| overridden.next_if_eq(&indices.next().unwrap()).is_none());
+        let mut index = 0;
+        declarations.retain(|_| {
+            let keep = overridden.next_if_eq(&index).is_none();
+            index += 1;
+            keep
+        });
     }
 }

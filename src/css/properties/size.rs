@@ -410,7 +410,7 @@ bitflags::bitflags! {
 }
 
 impl SizeProperty {
-    fn try_from_property_id_tag(property_id: PropertyIdTag) -> Option<SizeProperty> {
+    fn try_from_physical_tag(property_id: PropertyIdTag) -> Option<SizeProperty> {
         match property_id {
             PropertyIdTag::Width => Some(SizeProperty::WIDTH),
             PropertyIdTag::Height => Some(SizeProperty::HEIGHT),
@@ -418,12 +418,6 @@ impl SizeProperty {
             PropertyIdTag::MinHeight => Some(SizeProperty::MIN_HEIGHT),
             PropertyIdTag::MaxWidth => Some(SizeProperty::MAX_WIDTH),
             PropertyIdTag::MaxHeight => Some(SizeProperty::MAX_HEIGHT),
-            PropertyIdTag::BlockSize => Some(SizeProperty::BLOCK_SIZE),
-            PropertyIdTag::InlineSize => Some(SizeProperty::INLINE_SIZE),
-            PropertyIdTag::MinBlockSize => Some(SizeProperty::MIN_BLOCK_SIZE),
-            PropertyIdTag::MinInlineSize => Some(SizeProperty::MIN_INLINE_SIZE),
-            PropertyIdTag::MaxBlockSize => Some(SizeProperty::MAX_BLOCK_SIZE),
-            PropertyIdTag::MaxInlineSize => Some(SizeProperty::MAX_INLINE_SIZE),
             _ => None,
         }
     }
@@ -483,13 +477,11 @@ macro_rules! property_helper {
 }
 
 macro_rules! logical_unparsed_helper {
-    ($this:expr, $unparsed:expr, $physical_id:expr, $physical_flag:expr, $logical_supported:expr, $dest:expr, $context:expr) => {{
+    ($this:expr, $unparsed:expr, $flag:expr, $physical_id:expr, $physical_flag:expr, $logical_supported:expr, $dest:expr, $context:expr) => {{
         $this.flush($dest, $context);
         let bump = $dest.bump();
         if $logical_supported {
-            $this.flushed_properties.insert(
-                SizeProperty::try_from_property_id_tag($unparsed.property_id.tag()).unwrap(),
-            );
+            $this.flushed_properties.insert($flag);
             // The matched payload is `Unparsed`, so reconstruct directly.
             $dest.push(Property::Unparsed($unparsed.deep_clone(bump)));
         } else {
@@ -740,22 +732,16 @@ impl SizeHandler {
                 )
             }
             Property::Unparsed(unparsed) => match unparsed.property_id.tag() {
-                PropertyIdTag::Width
-                | PropertyIdTag::Height
-                | PropertyIdTag::MinWidth
-                | PropertyIdTag::MaxWidth
-                | PropertyIdTag::MinHeight
-                | PropertyIdTag::MaxHeight => {
+                tag if let Some(flag) = SizeProperty::try_from_physical_tag(tag) => {
                     self.flush(dest, context);
-                    self.flushed_properties.insert(
-                        SizeProperty::try_from_property_id_tag(unparsed.property_id.tag()).unwrap(),
-                    );
+                    self.flushed_properties.insert(flag);
                     let bump = dest.bump();
                     dest.push(Property::Unparsed(unparsed.deep_clone(bump)));
                 }
                 PropertyIdTag::BlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::BLOCK_SIZE,
                     PropertyId::Height,
                     SizeProperty::HEIGHT,
                     logical_supported,
@@ -765,6 +751,7 @@ impl SizeHandler {
                 PropertyIdTag::MinBlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MIN_BLOCK_SIZE,
                     PropertyId::MinHeight,
                     SizeProperty::MIN_HEIGHT,
                     logical_supported,
@@ -774,6 +761,7 @@ impl SizeHandler {
                 PropertyIdTag::MaxBlockSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MAX_BLOCK_SIZE,
                     PropertyId::MaxHeight,
                     SizeProperty::MAX_HEIGHT,
                     logical_supported,
@@ -783,6 +771,7 @@ impl SizeHandler {
                 PropertyIdTag::InlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::INLINE_SIZE,
                     PropertyId::Width,
                     SizeProperty::WIDTH,
                     logical_supported,
@@ -792,6 +781,7 @@ impl SizeHandler {
                 PropertyIdTag::MinInlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MIN_INLINE_SIZE,
                     PropertyId::MinWidth,
                     SizeProperty::MIN_WIDTH,
                     logical_supported,
@@ -801,6 +791,7 @@ impl SizeHandler {
                 PropertyIdTag::MaxInlineSize => logical_unparsed_helper!(
                     self,
                     unparsed,
+                    SizeProperty::MAX_INLINE_SIZE,
                     PropertyId::MaxWidth,
                     SizeProperty::MAX_WIDTH,
                     logical_supported,

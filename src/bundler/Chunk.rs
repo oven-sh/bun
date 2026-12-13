@@ -941,39 +941,27 @@ impl OutputPiece {
     }
 }
 
-/// packed struct(u32) { index: u29, kind: Kind(u3) }
-#[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Query(u32);
+pub struct Query {
+    index: u32,
+    kind: QueryKind,
+}
 
 impl Query {
-    const INDEX_MASK: u32 = (1 << 29) - 1;
+    pub(crate) const NONE: Query = Query::new(0, QueryKind::None);
 
-    pub(crate) const NONE: Query = Query(0);
-
-    pub(crate) fn new(index: u32, kind: QueryKind) -> Query {
-        debug_assert!(index <= Self::INDEX_MASK);
-        Query((index & Self::INDEX_MASK) | ((kind as u32) << 29))
+    pub(crate) const fn new(index: u32, kind: QueryKind) -> Query {
+        Query { index, kind }
     }
 
     #[inline]
     pub(crate) fn index(self) -> u32 {
-        self.0 & Self::INDEX_MASK
+        self.index
     }
 
     #[inline]
     pub(crate) fn kind(self) -> QueryKind {
-        // Tags 5..=7 are never assigned; match exhaustively
-        // (an out-of-range tag would be a bug, not UB).
-        match (self.0 >> 29) as u8 {
-            0 => QueryKind::None,
-            1 => QueryKind::Asset,
-            2 => QueryKind::Chunk,
-            3 => QueryKind::Scb,
-            4 => QueryKind::HtmlImport,
-            5 => QueryKind::ChunkId,
-            _ => unreachable!("Query: invalid kind tag"),
-        }
+        self.kind
     }
 }
 
@@ -1052,52 +1040,53 @@ impl fmt::Display for UniqueKey {
     }
 }
 
-/// packed struct(u64) { source_index: u32, entry_point_id: u30, is_entry_point: bool, _: u1 }
-#[repr(transparent)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct EntryPoint(u64);
+pub struct EntryPoint {
+    source_index: u32,
+    entry_point_id: EntryPointId,
+    is_entry_point: bool,
+}
 
-/// so `EntryPoint` can be a u64
 pub(crate) type EntryPointId = u32;
 
 impl EntryPoint {
-    const ENTRY_POINT_ID_MASK: u64 = (1 << 30) - 1;
-    const IS_ENTRY_POINT_BIT: u64 = 1 << 62;
-
     /// The chunk that entry point `entry_point_id` itself produces.
     pub(crate) fn entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
-        EntryPoint(Self::non_entry_point(source_index, entry_point_id).0 | Self::IS_ENTRY_POINT_BIT)
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: true,
+        }
     }
 
     /// A chunk generated on behalf of `entry_point_id` (code-split, dev-server
     /// CSS/HTML) that is not itself an entry point.
     pub(crate) fn non_entry_point(source_index: u32, entry_point_id: EntryPointId) -> Self {
-        debug_assert!((entry_point_id as u64) <= Self::ENTRY_POINT_ID_MASK);
-        EntryPoint(
-            (source_index as u64) | (((entry_point_id as u64) & Self::ENTRY_POINT_ID_MASK) << 32),
-        )
+        EntryPoint {
+            source_index,
+            entry_point_id,
+            is_entry_point: false,
+        }
     }
 
     #[inline]
     pub fn source_index(self) -> u32 {
-        self.0 as u32
+        self.source_index
     }
 
     #[inline]
     pub fn entry_point_id(self) -> u32 {
-        ((self.0 >> 32) & Self::ENTRY_POINT_ID_MASK) as u32
+        self.entry_point_id
     }
 
     #[inline]
     pub(crate) fn is_entry_point(self) -> bool {
-        self.0 & Self::IS_ENTRY_POINT_BIT != 0
+        self.is_entry_point
     }
 
     #[inline]
     pub fn set_entry_point_id(&mut self, v: EntryPointId) {
-        debug_assert!((v as u64) <= Self::ENTRY_POINT_ID_MASK);
-        self.0 = (self.0 & !(Self::ENTRY_POINT_ID_MASK << 32))
-            | (((v as u64) & Self::ENTRY_POINT_ID_MASK) << 32);
+        self.entry_point_id = v;
     }
 }
 

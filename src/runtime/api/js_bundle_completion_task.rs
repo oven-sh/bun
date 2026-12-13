@@ -1029,22 +1029,8 @@ impl JSBundleCompletionTask {
                 drops_source_maps,
             });
         }
-        let compile_to_standalone_html = 'brk: {
-            if config.compile.is_none() || config.target != bun_ast::Target::Browser {
-                break 'brk false;
-            }
-            // Only activate standalone HTML when all entrypoints are HTML files
-            for ep in config.entry_points.keys() {
-                if !ep.ends_with(b".html") {
-                    break 'brk false;
-                }
-            }
-            config.entry_points.count() > 0
-        };
-        // When compiling to standalone HTML, don't use the bun executable compile path
-        if compile_to_standalone_html {
+        if config.take_standalone_html() {
             transpiler.options.compile_mode = options::CompileMode::StandaloneHtml;
-            config.compile = None;
         }
         let config: &'a JSBundlerConfig = config;
         if let Some(compile) = &config.compile {

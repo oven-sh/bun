@@ -600,13 +600,9 @@ pub(crate) use reserved_command as ReservedCommand;
 pub(crate) mod command {
     use super::*;
 
-    /// Collect `bun::argv()` into an indexable slice of `&'static ZStr`.
-    /// `Argv` only exposes `.get(i)` / `.iter() -> &[u8]`; several call
-    /// sites need a sliceable `&[&ZStr]`.
     #[inline]
     fn argv_zslice() -> Vec<&'static bun_core::ZStr> {
-        let a = bun::argv();
-        (0..a.len()).map(|i| a.get(i).unwrap()).collect()
+        bun::argv().to_vec()
     }
 
     pub(crate) use bun_options_types::command_tag::Tag;

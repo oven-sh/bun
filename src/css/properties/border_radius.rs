@@ -181,8 +181,8 @@ macro_rules! maybe_flush {
         }
 
         if $self.$prop.is_some()
-            && $ctx.targets.browsers.is_some()
-            && !size2d_lp_is_compatible($val, &$ctx.targets.browsers.unwrap())
+            && let Some(browsers) = &$ctx.targets.browsers
+            && !size2d_lp_is_compatible($val, browsers)
         {
             $self.flush($d, $ctx);
         }

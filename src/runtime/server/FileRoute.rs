@@ -11,7 +11,6 @@ use bun_resolver::fs::StatHash;
 use bun_sys::{self, Fd};
 use bun_uws::{AnyRequest, AnyResponse, StoredResponse};
 
-use crate::node::types::PathOrFileDescriptor;
 use crate::server::file_response_stream::{
     StartOptions as FileResponseStreamOptions, StreamFd, StreamOwner,
 };
@@ -169,17 +168,10 @@ impl FileRoute {
             body_value.to_blob_if_possible();
             let needs_read = matches!(body_value, BodyValue::Blob(b) if b.needs_to_read_file());
             if needs_read {
-                // `needs_to_read_file()` ⇒ `store` is Some and `data` is `File`.
-                let is_fd = matches!(
-                    body_value,
-                    BodyValue::Blob(b)
-                        if matches!(
-                            b.store.get().as_ref().unwrap().data,
-                            StoreData::File(ref f)
-                                if matches!(f.pathlike, PathOrFileDescriptor::Fd(_))
-                        )
-                );
-                if is_fd {
+                if let BodyValue::Blob(blob) = body_value
+                    && let Some(StoreData::File(file)) = blob.store().map(|store| &store.data)
+                    && file.pathlike.is_fd()
+                {
                     return Err(global.throw_todo(
                         b"Support serving files from a file descriptor. Please pass a path instead.",
                     ));
@@ -370,11 +362,11 @@ impl FileRoute {
         }
 
         let body = match range {
-            RangeRequest::Result::Satisfiable { .. } => {
-                let (start, length) = write_content_range(resp, range, size).unwrap();
+            RangeRequest::Result::Satisfiable { start, end } => {
+                write_content_range(resp, range, size);
                 Serve::File {
                     offset: offset + start,
-                    length,
+                    length: end - start + 1,
                 }
             }
             RangeRequest::Result::Unsatisfiable => {
@@ -475,21 +467,12 @@ pub(crate) fn status_for_preconditions(
     }
 }
 
-/// Write a 206/416 `Content-Range` header plus `Accept-Ranges: bytes`, and
-/// return the `(offset, length)` to stream for a 206, or `None` for 416.
-pub(crate) fn write_content_range(
-    resp: AnyResponse,
-    range: RangeRequest::Result,
-    size: u64,
-) -> Option<(u64, u64)> {
+/// Write a 206/416 `Content-Range` header plus `Accept-Ranges: bytes`.
+pub(crate) fn write_content_range(resp: AnyResponse, range: RangeRequest::Result, size: u64) {
     let mut crbuf = [0u8; RangeRequest::CONTENT_RANGE_BUF];
     resp.write_header(
         b"content-range",
         RangeRequest::format_content_range(&mut crbuf, range, Some(size)),
     );
     resp.write_header(b"accept-ranges", b"bytes");
-    match range {
-        RangeRequest::Result::Satisfiable { start, end } => Some((start, end - start + 1)),
-        _ => None,
-    }
 }

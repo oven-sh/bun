@@ -1811,8 +1811,10 @@ impl<'p, 's> Checker<'p, 's> {
             TypeNodeKind::Heritage { args, .. } => list(self, args, out),
             TypeNodeKind::Keyword(keyword) => out.this |= keyword == Keyword::This,
             TypeNodeKind::Ref { name, args } => {
-                if name.len() == 1 && args.is_empty() {
-                    let name = hir.texts(name).next().unwrap();
+                if name.len() == 1
+                    && args.is_empty()
+                    && let Some(name) = hir.texts(name).next()
+                {
                     // `getSymbolFromTypeReference`: an inner type parameter can shadow an outer one
                     // of the same name.
                     if out.candidates.contains(&name) {

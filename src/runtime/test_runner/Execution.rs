@@ -46,7 +46,7 @@ use bun_ptr::CellExt as _;
 
 use super::debug::group as group_log; // bun_test.debug.group
 use super::bun_test::{
-    group_begin, AddedInPhase, Around, AroundPhase, BunTest, BunTestPtr, Calling, EntryData, EntryId, ExecutionEntry,
+    group_begin, AddedInPhase, Around, AroundPhase, BunTest, BunTestPtr, Calling, EntryData, ExecutionEntry,
     ExecutionEntryCfg, HandleUncaughtExceptionResult, Order, RefDataValue, ScopeMode, SequenceEntry, SequenceEntryId,
     StepResult,
 };
@@ -147,8 +147,6 @@ pub(crate) struct ExecutionSequence {
     /// The entry that is not started or currently running
     pub(crate) active_entry: Cell<Option<SequenceEntryId>>,
     pub(crate) test_entry: Option<SequenceEntryId>,
-    /// The `ExecutionEntry` of `test_entry`, which keeps the test's context.
-    test_id: Option<EntryId>,
     pub(crate) remaining_repeat_count: Cell<u32>,
     pub(crate) remaining_retry_count: Cell<u32>,
     pub(crate) attempt: Cell<u32>,
@@ -176,18 +174,16 @@ pub(crate) struct ExecutionSequence {
 }
 
 impl ExecutionSequence {
-    /// `test` is the test's place in the sequence, and its entry.
     pub(crate) fn init(
         first_entry: Option<SequenceEntryId>,
-        test: Option<(SequenceEntryId, EntryId)>,
+        test_entry: Option<SequenceEntryId>,
         retry_count: u32,
         repeat_count: u32,
     ) -> ExecutionSequence {
         ExecutionSequence {
             first_entry,
             active_entry: Cell::new(first_entry),
-            test_entry: test.map(|(test_entry, _)| test_entry),
-            test_id: test.map(|(_, test_id)| test_id),
+            test_entry,
             remaining_repeat_count: Cell::new(repeat_count),
             remaining_retry_count: Cell::new(retry_count),
             // defaults:
@@ -209,7 +205,7 @@ impl ExecutionSequence {
     }
 
     pub(crate) fn test<'a>(&self, buntest: &'a BunTest) -> Option<&'a ExecutionEntry> {
-        Some(buntest.entry(self.test_id?))
+        Some(buntest.entry_of(self.test_entry?))
     }
 
     pub(crate) fn set_result_if_pending(&self, result: Result) {
@@ -236,9 +232,10 @@ impl ExecutionSequence {
         group_index: usize,
         sequence_index: usize,
     ) -> JsResult<Option<JSValue>> {
-        let Some(test) = self.test_id else {
+        let Some(test_entry) = self.test_entry else {
             return Ok(None);
         };
+        let test = buntest.sequence_entry(test_entry).entry;
         let entry = buntest.entry(test);
         let Some(context) = entry.context.get() else {
             self.has_context.set(true);
@@ -886,7 +883,6 @@ impl Execution {
             first_entry,
             active_entry,
             test_entry: _,
-            test_id: _,
             // Preserve retry/repeat counts across reset
             remaining_repeat_count: _,
             remaining_retry_count: _,

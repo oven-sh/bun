@@ -220,7 +220,7 @@ impl<'a> Order<'a> {
         let sequences_start = self.sequences.len();
         self.sequences.push(ExecutionSequence::init(
             first,
-            Some((current, test)),
+            Some(current),
             entry.retry_count,
             entry.repeat_count,
         )); // add sequence to concurrentgroup

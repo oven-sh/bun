@@ -491,6 +491,48 @@ describe.each([
     );
   }
 
+  for (const [who, exit] of [
+    ["the main thread", "exit()"],
+    ["another thread", "new Thread(exit)"],
+  ]) {
+    for (const [cause, start, exitCode] of [
+      ["a callback", "setTimeout(fail)", 1],
+      ["a rejection", "void Promise.resolve().then(fail)", 1],
+      ["a handler", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
+    ] as const) {
+      for (const [order, first] of [
+        ["before", "failThread()"],
+        ["during", `process.on("exit", failThread)`],
+      ]) {
+        // The message is never finished, so the exit does not wait for it.
+        check(
+          `a thread's error in ${cause} ${order} process.exit(0) of ${who} fails the process`,
+          `${gate}
+           const isPrinting = gate(), get = () => (isPrinting.open(), gate().wait());
+           const fail = () => { throw Object.defineProperty(new Error(), "message", { get }); };
+           const failThread = () => (new Thread(() => (${start})), isPrinting.wait(), console.log("failed"));
+           const exit = () => (${first}, process.exit(0));
+           new Thread(() => {}).join();
+           ${exit};`,
+          { stdout: ["failed"], stderr: expect.any(String), exitCode },
+          { env },
+        );
+      }
+    }
+  }
+
+  for (const [who, reset, exitCode] of [
+    ["its own listener can", "process.exitCode = 0", 0],
+    ["another thread cannot", "new Thread(() => (process.exitCode = 0)).join()", 1],
+  ] as const) {
+    check(
+      `${who} reset the code of a thread's error`,
+      `${logsExit} process.on("exit", () => (${reset})); new Thread(() => void setTimeout(fail));`,
+      failed(["exit 1"], exitCode),
+      { env },
+    );
+  }
+
   check(
     "the main thread can reset the code of its error before a thread's process.exit(0)",
     `new Thread(() => {}).join();

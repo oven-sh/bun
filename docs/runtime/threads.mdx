@@ -93,13 +93,13 @@ A thread ends the process when it calls `process.exit()`, or when one of its cal
 
 A listener that never returns hangs the process, as in Node.js. The other threads keep running until the listeners are done. If one of them exits or fails too, it waits for the first exit, and after 5 seconds it takes over and can replace the exit code.
 
-Once the main thread has started to print a fatal error, a thread can't set the exit code to 0, and its `process.exit(0)` exits with the code of that error. That exit can cut the message short.
+Once a thread has started to print a fatal error, other threads can't set the exit code to 0, and their `process.exit(0)` exits with the code of that error. That exit doesn't wait for the message, which can be cut short or missing.
 
 An exit from a thread has these limits:
 
 - **Listeners can't clean up for other threads.** Calling `kill()` on a subprocess or `stop()` on a server of the main thread throws a `ConcurrentAccessError`. Have the thread that owns them call `process.exit()`.
 - **It can cut the main thread's output short.** After the listeners, the main thread has one second to shut down. If it stays in a native call, such as a `console.log()` that waits for a slow reader, the process ends without it, even with code 0. The exit does wait for the message of an error that a listener of `process` has thrown.
-- **It can hide another thread's error.** If a callback of a `Thread` throws while another thread calls `process.exit(0)`, the process can exit with 0.
+- **It can hide some failures of other threads.** A `process.exit(0)` that is under way wins over a later `process.exit(1)`, even one in an `"uncaughtException"` handler, and over `--unhandled-rejections=warn-with-error-code`. Inside a `Worker`, it also wins over an uncaught error.
 
 ## Share objects
 

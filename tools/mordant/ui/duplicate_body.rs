@@ -162,3 +162,30 @@ pub fn record_a_remark_with_a_very_long_name_and_many_parameters(
 }
 
 fn main() {}
+
+// Fine: the same with long texts.
+pub fn help_for_reading(digit: u16, capitalized: bool) -> Option<String> {
+    let help = match digit {
+        0 => "read 0: a text that is longer than the sixty-four bytes that are recorded",
+        1 => "read 1: a text that is longer than the sixty-four bytes that are recorded",
+        2 => "read 2: a text that is longer than the sixty-four bytes that are recorded",
+        3 => "read 3: a text that is longer than the sixty-four bytes that are recorded",
+        4 => "read 4: a text that is longer than the sixty-four bytes that are recorded",
+        5 => "read 5: a text that is longer than the sixty-four bytes that are recorded",
+        _ => return None,
+    };
+    Some(if capitalized { help.to_uppercase() } else { help.to_string() })
+}
+
+pub fn help_for_writing(digit: u16, capitalized: bool) -> Option<String> {
+    let help = match digit {
+        0 => "write 0: a text that is longer than the sixty-four bytes that are recorded",
+        1 => "write 1: a text that is longer than the sixty-four bytes that are recorded",
+        2 => "write 2: a text that is longer than the sixty-four bytes that are recorded",
+        3 => "write 3: a text that is longer than the sixty-four bytes that are recorded",
+        4 => "write 4: a text that is longer than the sixty-four bytes that are recorded",
+        5 => "write 5: a text that is longer than the sixty-four bytes that are recorded",
+        _ => return None,
+    };
+    Some(if capitalized { help.to_uppercase() } else { help.to_string() })
+}

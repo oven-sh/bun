@@ -125,10 +125,12 @@ impl<'a> Reader<'a> {
         self.out.shape = hash((self.out.shape, it));
     }
 
-    /// What is not known differs from what any other function has.
+    /// What is not known differs from what any other place has.
     fn value(&mut self, it: Option<u64>) {
-        let own = || hash(self.names.world.def(self.root).hash);
-        self.out.values.push(it.unwrap_or_else(own));
+        let root = self.names.world.def(self.root).hash;
+        let own = || hash((root, self.out.shape, self.out.values.len()));
+        let value = it.unwrap_or_else(own);
+        self.out.values.push(value);
     }
 
     fn shape_ty(&mut self, ty: Ty) {

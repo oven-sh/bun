@@ -151,9 +151,9 @@ impl FileSlice {
         bytes
             .try_reserve_exact(len)
             .map_err(|_| sys::Error::oom())?;
-        bytes.resize(len, 0);
-        let read = file.pread_all(&mut bytes, self.offset)?;
-        bytes.truncate(read);
+        bun_core::vec::append_with(&mut bytes, len, |spare| {
+            file.pread_all_buf(spare, self.offset)
+        })?;
         Ok(bytes)
     }
 }

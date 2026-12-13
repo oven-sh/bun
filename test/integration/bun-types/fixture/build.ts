@@ -22,6 +22,49 @@ Bun.build({
   compile: {},
 });
 
+Bun.build({ entrypoints: ["hey"], check: true });
+Bun.build({ entrypoints: ["hey"], check: {} });
+Bun.build({ entrypoints: ["hey"], check: { runExternalCode: true } });
+// @ts-expect-error
+Bun.build({ entrypoints: ["hey"], check: { runExternalCode: "yes" } });
+
+Bun.build({
+  entrypoints: ["hey"],
+  compile: { aot: true, explain: ["guards", "guards-json"] },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  compile: { aot: true, explain: "guards-json" },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  compile: { aot: true, explain: ["allocations", "guards", "forms", "statistics"] },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  compile: { aot: true, aotHarden: ["proof-checks"] },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  compile: { aot: true, aotHarden: "proof-checks,bounds-checks" },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  // @ts-expect-error
+  compile: { aot: true, explain: "decline" },
+});
+
+Bun.build({
+  entrypoints: ["hey"],
+  // @ts-expect-error
+  compile: { aot: true, aotTypeErrors: "warn" },
+});
+
 Bun.build({
   entrypoints: ["hey"],
   plugins: [

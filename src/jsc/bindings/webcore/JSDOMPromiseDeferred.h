@@ -28,7 +28,7 @@
 #include "ExceptionOr.h"
 #include "JSDOMConvert.h"
 #include "JSDOMGuardedObject.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/JSPromise.h>
 
@@ -163,7 +163,7 @@ private:
     {
     }
 
-    bool shouldIgnoreRequestToFulfill() const { return isEmpty(); }
+    bool shouldIgnoreRequestToFulfill() const { return isEmpty() || !canInvokeCallback(); }
 
     JSC::JSPromise* deferred() const { return guarded(); }
 

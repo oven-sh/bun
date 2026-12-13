@@ -397,6 +397,8 @@ async function handleReload() {
   }
 }
 
+let styleSheetsLoaded;
+
 // Extract page loading logic to a reusable function
 async function loadPage() {
   let response;
@@ -430,6 +432,17 @@ async function loadPage() {
     process.exit(exitCodeMap.reloadFailed);
   }
   window.document.write(html);
+  // A browser holds the scripts back until these are there. happy-dom does not.
+  styleSheetsLoaded = Promise.all(
+    Array.from(
+      window.document.querySelectorAll("link[rel=stylesheet][href]"),
+      link =>
+        new Promise(resolve => {
+          link.addEventListener("load", resolve);
+          link.addEventListener("error", resolve);
+        }),
+    ),
+  );
 }
 
 // Listen for control messages from the test harness
@@ -501,6 +514,7 @@ process.on("message", async message => {
   }
   if (message.type === "get-style") {
     const [messageId, selector] = message.args;
+    await styleSheetsLoaded;
     try {
       for (const sheet of [...window.document.styleSheets, ...window.document.adoptedStyleSheets]) {
         if (sheet.disabled) continue;
@@ -560,8 +574,9 @@ process.on("message", async message => {
       const buildErrors = overlay.shadowRoot.querySelectorAll(".b-msg");
       for (const message of buildErrors) {
         const fileName = message.closest(".b-group").querySelector(".file-name").textContent;
-        const label = message.querySelector(".log-label").textContent;
-        const text = message.querySelector(".log-text").textContent;
+        // Errors of the same kind share a card; each one still carries its level and message.
+        const label = message.dataset.level;
+        const text = message.dataset.message;
 
         const lineNumElem = message.querySelector(".gutter");
         const spaceElem = message.querySelector(".highlight-wrap > .space");

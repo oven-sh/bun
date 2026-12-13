@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunRun } from "harness";
+import { bunRun, isLinux } from "harness";
 import path from "path";
 
 // Pass by not hanging
@@ -17,24 +17,24 @@ const pass = [
 ];
 
 describe("fail", () => {
-  test.concurrent.each(fail)(
-    "%s",
-    async fixture => {
-      const { exitCode } = await bunRun(path.join(import.meta.dir, fixture));
-      expect(exitCode).not.toBe(0);
-    },
-    700,
-  );
+  test.concurrent.each(fail)("%s", async fixture => {
+    const { exitCode } = await bunRun(path.join(import.meta.dir, fixture));
+    expect(exitCode).not.toBe(0);
+  });
 });
 
 describe("pass", () => {
-  test.concurrent.each(pass)(
-    "%s",
-    async fixture => {
-      const { stderr, exitCode } = await bunRun(path.join(import.meta.dir, fixture));
-      if (exitCode !== 0) console.error(stderr);
-      expect(exitCode).toBe(0);
-    },
-    700,
-  );
+  test.concurrent.each(pass)("%s", async fixture => {
+    const { stderr, exitCode } = await bunRun(path.join(import.meta.dir, fixture));
+    if (exitCode !== 0) console.error(stderr);
+    expect(exitCode).toBe(0);
+  });
+});
+
+// Signal 40 is a Linux real-time signal, which Bun's signal table has no name
+// for. The command's exit code is still 128 + the signal; the shell used to
+// wait for it forever.
+test.skipIf(!isLinux)("a command killed by a signal with no name still completes", async () => {
+  const { exitCode } = await Bun.$`sh -c "kill -40 $$"`.nothrow().quiet();
+  expect(exitCode).toBe(128 + 40);
 });

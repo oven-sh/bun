@@ -5,10 +5,10 @@
 #include "ipc_protocol.h"
 #include "ZigGlobalObject.h"
 #include "BunClientData.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "BunString.h"
-#include "../bindings/webcore/WebSocket.h"
-#include "../bindings/webcore/MessageEvent.h"
+#include "GeneratedBlob.h"
+#include "OwnedFd.h"
 #include <JavaScriptCore/ConsoleClient.h>
 #include <JavaScriptCore/ScriptArguments.h>
 #include <JavaScriptCore/Strong.h>
@@ -25,6 +25,7 @@
 #include <wtf/text/MakeString.h>
 #include <wtf/text/Base64.h>
 
+#include <cmath>
 #include <errno.h>
 #include <mutex>
 #include <stdio.h>
@@ -34,6 +35,7 @@
 #include <unistd.h>
 #include <sys/mman.h>
 #include <fcntl.h>
+#include <wtf/MmapSpan.h>
 #endif
 
 #if OS(LINUX)
@@ -92,7 +94,6 @@ extern "C" void Bun__Chrome__writePipe(const char* data, size_t len);
 // Unpublishes and kills the spawned Chrome without reporting its exit back here.
 extern "C" void Bun__Chrome__retire();
 extern "C" void* Blob__fromBytesWithType(JSC::JSGlobalObject*, const uint8_t* ptr, size_t len, const char* mime);
-extern "C" JSC::EncodedJSValue SYSV_ABI Blob__create(Zig::GlobalObject*, void* impl);
 extern "C" void Bun__EventLoop__enter(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__exit(Zig::GlobalObject*);
 extern "C" void Bun__EventLoop__runCallback2(JSGlobalObject*, EncodedJSValue cb,
@@ -266,7 +267,6 @@ static constexpr us_socket_vtable_t s_cdpVTable = {
     .on_writable = cdpOnWritable,
     .on_close = cdpOnClose,
     .on_timeout = nullptr,
-    .on_long_timeout = nullptr,
     .on_end = cdpOnEnd,
     .on_connect_error = nullptr,
     .on_connecting_error = nullptr,
@@ -290,19 +290,19 @@ bool Transport::ensureSpawned(Zig::GlobalObject* zig, const WTF::String& userDat
     // Empty string ≠ null. WTF::String() utf8's to an empty CString (not
     // isNull), which the spawner passes as "" into --user-data-dir= and
     // Chrome falls back to the default profile → ProcessSingleton abort.
-    WTF::CString dir = userDataDir.utf8();
-    WTF::CString pathC = path.utf8();
+    WTF::UTF8CString dir = WTF::makeUTF8CString(userDataDir);
+    WTF::UTF8CString pathC = WTF::makeUTF8CString(path);
     // Two-level pack: CString owns the bytes, ptrVec holds data() pointers.
     // Both live until Bun__Chrome__ensure returns (spawn copies argv).
-    WTF::Vector<WTF::CString, 8> argvC;
+    WTF::Vector<WTF::UTF8CString, 8> argvC;
     WTF::Vector<const char*, 8> argvPtrs;
     for (auto& s : extraArgv) {
-        argvC.append(s.utf8());
-        argvPtrs.append(argvC.last().data());
+        argvC.append(WTF::makeUTF8CString(s));
+        argvPtrs.append(argvC.last().legacyCStringPointer());
     }
     int32_t rc = Bun__Chrome__ensure(zig,
-        dir.length() ? dir.data() : nullptr,
-        pathC.length() ? pathC.data() : nullptr,
+        dir.length() ? dir.legacyCStringPointer() : nullptr,
+        pathC.length() ? pathC.legacyCStringPointer() : nullptr,
         argvPtrs.isEmpty() ? nullptr : argvPtrs.span().data(),
         static_cast<uint32_t>(argvPtrs.size()),
         stdoutInherit, stderrInherit);
@@ -320,7 +320,7 @@ bool Transport::ensureSpawned(Zig::GlobalObject* zig, const WTF::String& userDat
     // fd 3 and fd 4; read(3)+write(4) both hit our socketpair peer. usockets'
     // bsd_recv calls recv() which needs a real socket (pipe fds broke here
     // with ENOTSOCK silently misread as EOF).
-    int fd = rc;
+    OwnedFd fd { rc };
 
     if (!s_cdpGroup.loop) {
         us_socket_group_init(&s_cdpGroup, uws_get_loop(), &s_cdpVTable, nullptr);
@@ -330,12 +330,12 @@ bool Transport::ensureSpawned(Zig::GlobalObject* zig, const WTF::String& userDat
     // care about READABLE — writable events on a read-end pipe fire
     // constantly, but onWritable is a no-op when m_txQueue is empty so
     // they're harmless. kind=1 (.dynamic) → dispatch via s_cdpVTable.
-    m_readSock = us_socket_from_fd(&s_cdpGroup, BUN_SOCKET_KIND_DYNAMIC, nullptr, sizeof(void*), fd, 0, 0);
+    m_readSock = us_socket_from_fd(&s_cdpGroup, BUN_SOCKET_KIND_DYNAMIC, nullptr, sizeof(void*), fd.get(), 0, 0);
     if (!m_readSock) {
-        ::close(fd);
         m_dead = true;
         return false;
     }
+    fd.leak();
     return true;
 #endif
 }
@@ -344,14 +344,14 @@ void Transport::send(uint32_t cdpId, Command&& cmd)
 {
     if (m_mode == TransportMode::WebSocket) {
         // WS text frame per CDP message — the framing IS the delimiter.
-        // If the handshake hasn't completed, queue with the id; wsOnOpen
-        // drains, skipping ids that Ops::close already erased from
+        // If the handshake hasn't completed, queue with the id; the open
+        // callback drains, skipping ids that Ops::close already erased from
         // m_pending (view closed before open = don't create its target).
-        // sendTextNative is a no-op when m_state != OPEN, so queuing is
+        // Sending is a no-op until the socket is open, so queuing is
         // mandatory here or commands silently drop.
         auto body = cmd.finishToString();
         if (m_wsOpen) {
-            m_ws->sendTextNative(body);
+            m_ws->send(m_global, body);
         } else {
             m_wsPending.append({ cdpId, WTF::move(body) });
         }
@@ -361,15 +361,13 @@ void Transport::send(uint32_t cdpId, Command&& cmd)
 }
 
 // --- WebSocket transport ----------------------------------------------------
-// Native-callback trampolines. Plain C function pointers (not capturing
-// lambdas) — the ctx arg is the Transport* singleton. The CppWebSocket
-// wrapper already does eventLoop.enter()/exit() around the extern "C"
-// call, so any JS these end up running (settle → resolve → .then()) is
-// already in the right execution context.
+// The WebSocket already does eventLoop.enter()/exit() around these calls, so
+// any JS they end up running (settle → resolve → .then()) is already in the
+// right execution context.
 
-static void wsOnOpen(void* ctx)
+void ChromeSocket::didOpen(JSGlobalObject* globalObject)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     t.m_wsOpen = true;
     // Drain commands queued during the handshake, skipping ids whose
     // Pending entry was erased (Ops::close → m_pending.removeIf). A
@@ -379,30 +377,29 @@ static void wsOnOpen(void* ctx)
     // always send those — they don't create targets.
     for (auto& cmd : t.m_wsPending) {
         if (cmd.id && !t.m_pending.contains(cmd.id)) continue;
-        t.m_ws->sendTextNative(cmd.body);
+        t.m_ws->send(globalObject, cmd.body);
     }
     t.m_wsPending.clear();
 }
 
-static void wsOnMessage(void* ctx, std::span<const char> utf8)
+void ChromeSocket::didReceive(JSGlobalObject*, std::span<const uint8_t> utf8)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     // One text frame = one CDP message. handleMessage is mode-agnostic
     // — same JSON parsing as the pipe's NUL-delimited frames. The span
-    // is valid until this callback returns (UTF8View's storage on the
-    // caller's stack); handleMessage doesn't stash it.
+    // is valid until this callback returns; handleMessage doesn't stash it.
     auto& vm = t.m_global->vm();
     auto catchScope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-    t.handleMessage(utf8);
+    t.handleMessage(byteCast<char>(utf8));
     if (auto* ex = catchScope.exception()) [[unlikely]] {
         catchScope.clearExceptionExceptTermination();
         t.m_global->reportUncaughtExceptionAtEventLoop(t.m_global, ex);
     }
 }
 
-static void wsOnClose(void* ctx, unsigned short code)
+void ChromeSocket::didClose(JSGlobalObject*, uint16_t code)
 {
-    auto& t = *static_cast<Transport*>(ctx);
+    auto& t = transport();
     bool neverOpened = !t.m_wsOpen;
     bool wasAutoDetected = std::exchange(t.m_wasAutoDetected, false);
     t.m_wsOpen = false;
@@ -428,13 +425,17 @@ static void wsOnClose(void* ctx, unsigned short code)
         auto pending = std::exchange(t.m_wsPending, {});
         if (t.ensureSpawned(t.m_global, t.m_fallbackUserDataDir, {}, {},
                 t.m_fallbackStdoutInherit, t.m_fallbackStderrInherit)) {
-            // Replay over the pipe. Same cancellation check as wsOnOpen
+            // Replay over the pipe. Same cancellation check as on open
             // — skip ids close() already removed. Append the NUL
             // terminator the pipe protocol needs.
             for (auto& cmd : pending) {
                 if (cmd.id && !t.m_pending.contains(cmd.id)) continue;
-                Bun::UTF8View view(cmd.body);
-                auto s = view.span();
+                auto view = Bun::UTF8View::tryCreate(cmd.body);
+                if (!view) [[unlikely]] {
+                    t.rejectAllAndMarkDead("Chrome command is too long to send"_s);
+                    return;
+                }
+                auto s = view->span();
                 t.writeRaw(s.data(), s.size());
                 t.writeRaw("\0", 1);
             }
@@ -474,25 +475,12 @@ bool Transport::ensureConnected(Zig::GlobalObject* zig, const WTF::String& wsUrl
         m_fallbackStderrInherit = stderrInherit;
     }
 
-    auto* ctx = zig->scriptExecutionContext();
-    auto result = WebCore::WebSocket::create(*ctx, wsUrl);
-    if (result.hasException()) {
+    m_ws = ChromeSocket::connect(zig, wsUrl);
+    if (!m_ws) {
         m_dead = true;
         m_mode = TransportMode::None;
         return false;
     }
-    m_ws = result.releaseReturnValue();
-    // setNativeCallbacks swaps the MessageEvent/dispatchEvent path for
-    // direct C++ calls BEFORE the upgrade completes — handshake is async
-    // (queued on the event loop, can't fire before this returns). If we
-    // raced, the normal path would dispatch via EventTarget into an
-    // empty listener map and the message would silently drop.
-    m_ws->setNativeCallbacks({
-        .ctx = this,
-        .onOpen = wsOnOpen,
-        .onMessage = wsOnMessage,
-        .onClose = wsOnClose,
-    });
     return true;
 }
 
@@ -503,7 +491,7 @@ bool Transport::ensureConnected(Zig::GlobalObject* zig, const WTF::String& wsUrl
 void Transport::writeRaw(const char* data, size_t len)
 {
 #if OS(WINDOWS)
-    // libuv queues the chunks in order; m_txQueue/onWritable are unused.
+    // ChromeProcess.rs queues the chunks in order; m_txQueue/onWritable are unused.
     if (!m_dead) Bun__Chrome__writePipe(data, len);
 #else
     if (m_dead || !m_readSock) return;
@@ -600,6 +588,14 @@ static std::span<const char> sidSpan(const WTF::String& s)
     ASSERT(s.is8Bit());
     auto span = s.span8();
     return { reinterpret_cast<const char*>(span.data()), span.size() };
+}
+
+// Session ids are ASCII, and sidSpan relies on that. Returns the empty string (never null) for an invalid id.
+static WTF::String decodeSessionId(std::span<const char> bytes)
+{
+    auto chars = byteCast<Latin1Character>(bytes);
+    if (chars.empty() || !charactersAreAllASCII(chars)) return WTF::emptyString();
+    return WTF::String(chars);
 }
 
 // Bun click button → CDP button enum string. CDP's Input.dispatchMouseEvent
@@ -709,7 +705,7 @@ static void rejectViewSlotsAsHandled(JSGlobalObject* g, JSWebView* view, JSValue
 static JSValue errorFromExceptionDetails(JSGlobalObject* g, std::span<const char> excDetails)
 {
     auto root = JSON::Value::parseJSON(
-        StringView::fromLatin1(std::span<const Latin1Character>(
+        StringView(std::span<const Latin1Character>(
             reinterpret_cast<const Latin1Character*>(excDetails.data()), excDetails.size())));
     auto d = root ? root->asObject() : nullptr;
     if (!d) return createError(g, "JavaScript exception"_s);
@@ -787,8 +783,14 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     }
     case Method::TargetAttachToTarget: {
         // {"sessionId":"<base64ish>"}
-        auto sid = jsonString(jsonField(result, { "sessionId", 9 }));
-        view->m_sessionId = WTF::String::fromUTF8(sid);
+        auto session = decodeSessionId(jsonString(jsonField(result, { "sessionId", 9 })));
+        if (session.isEmpty()) {
+            // Commands can't reach the page without a session id, so the load can't finish.
+            settleFailure(g, view, entry.slot, entry.method,
+                createError(g, "malformed attach response"_s));
+            return;
+        }
+        view->m_sessionId = WTF::move(session);
         // Route events to this view via its viewId — m_views holds the one
         // Weak per view. A view with a slot set is rooted via the owner
         // predicate reading m_pendingActivityCount.
@@ -797,8 +799,8 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
 
         // Page.enable lets us receive frameNavigated / loadEventFired.
         // sessionId now available — the remaining chain goes to the page.
-        auto ss = view->m_sessionId.utf8();
-        std::span<const char> sidSpan(ss.data(), ss.length());
+        auto ss = WTF::makeUTF8CString(view->m_sessionId);
+        std::span<const char> sidSpan = byteCast<char>(ss.span());
         uint32_t cid = nextId();
         m_pending.add(cid, Pending { Method::PageEnable, entry.slot, entry.viewId });
         send(cid, Command(cid, "Page.enable"_s, sidSpan));
@@ -807,8 +809,8 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
     case Method::PageEnable: {
         // Chain into Runtime.enable (for consoleAPICalled later) then
         // Page.navigate to the stashed url.
-        auto ss = view->m_sessionId.utf8();
-        std::span<const char> sidSpan(ss.data(), ss.length());
+        auto ss = WTF::makeUTF8CString(view->m_sessionId);
+        std::span<const char> sidSpan = byteCast<char>(ss.span());
 
         // Runtime.enable — fire-and-forget, untracked. We don't need to
         // wait for its reply before navigating.
@@ -825,14 +827,6 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         view->m_pendingChromeNavigateUrl = WTF::String();
         return;
     }
-    case Method::RuntimeEnable:
-    case Method::TargetCloseTarget:
-        // Untracked fire-and-forget — close() sends TargetCloseTarget
-        // without adding to m_pending (the view is going away). Chrome's
-        // reply finds no entry, handleResponse's find()==end() drops it.
-        // This case arm is unreachable; present for switch completeness.
-        return;
-
     case Method::PageNavigate: {
         // {"frameId":"...","loaderId":"..."} or {"frameId":"...","errorText":"..."}
         // errorText present → navigation failed synchronously (bad URL,
@@ -842,8 +836,11 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // sessionId — actually the event handler uses m_sessions, not
         // m_pending, so we just drop here.
         auto err = jsonString(jsonField(result, { "errorText", 9 }));
-        if (!err.empty())
-            settleFailure(g, view, entry.slot, entry.method, createError(g, WTF::String::fromUTF8(err)));
+        if (!err.empty()) {
+            auto errStr = WTF::String::fromUTF8(err); // null if not valid UTF-8
+            settleFailure(g, view, entry.slot, entry.method,
+                createError(g, errStr.isEmpty() ? "navigation failed"_s : errStr));
+        }
         // Else: don't settle — Page.loadEventFired does.
         return;
     }
@@ -867,7 +864,7 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         // navigateToHistoryEntry. WTF::JSON parses to a C++ tree — no
         // JSValue allocation for a structure we only read once.
         auto root = JSON::Value::parseJSON(
-            StringView::fromLatin1(std::span<const Latin1Character>(
+            StringView(std::span<const Latin1Character>(
                 reinterpret_cast<const Latin1Character*>(result.data()), result.size())));
         auto o = root ? root->asObject() : nullptr;
         if (!o) {
@@ -971,32 +968,29 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
             static uint32_t shmSeq = 0;
             char name[48];
             snprintf(name, sizeof(name), "/bun-chrome-%d-%u", getpid(), ++shmSeq);
-            int fd = BUN_SHM_OPEN(name, O_CREAT | O_RDWR | O_EXCL, 0600);
-            if (fd < 0) {
+            OwnedFd fd { BUN_SHM_OPEN(name, O_CREAT | O_RDWR | O_EXCL, 0600) };
+            if (!fd) {
                 settle(g, view, entry.slot, false,
                     createError(g, makeString("shm_open: "_s, WTF::String::fromUTF8(strerror(errno)))));
                 return;
             }
             size_t sz = decoded->size();
-            if (ftruncate(fd, static_cast<off_t>(sz)) != 0) {
-                int err = errno; // close/unlink can clobber errno
-                ::close(fd);
+            if (ftruncate(fd.get(), static_cast<off_t>(sz)) != 0) {
+                int err = errno; // unlink can clobber errno
                 BUN_SHM_UNLINK(name);
                 settle(g, view, entry.slot, false,
                     createError(g, makeString("ftruncate: "_s, WTF::String::fromUTF8(strerror(err)))));
                 return;
             }
-            void* map = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-            int mmap_err = (map == MAP_FAILED) ? errno : 0;
-            ::close(fd);
-            if (map == MAP_FAILED) {
+            auto map = MmapSpan<uint8_t>::mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get());
+            if (!map) {
+                int mmap_err = errno;
                 BUN_SHM_UNLINK(name);
                 settle(g, view, entry.slot, false,
                     createError(g, makeString("mmap: "_s, WTF::String::fromUTF8(strerror(mmap_err)))));
                 return;
             }
-            memcpy(map, decoded->span().data(), sz);
-            munmap(map, sz);
+            memcpySpan(map.mutableSpan(), decoded->span());
             // Don't unlink — the name IS the return value. User (Kitty)
             // unlinks after shm_open'ing.
             auto* obj = constructEmptyObject(g);
@@ -1009,20 +1003,19 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
         }
 #endif
 
-        // Blob — the default. Blob__fromBytes copies via mimalloc
+        // Blob — the default. Blob__fromBytesWithType copies via mimalloc
         // (handleOom crashes on failure, no JS exception). m_screenshotFormat
         // picks the MIME so `Bun.write(path, blob)` / `new Response(blob)`
         // don't need the user to remember what format they asked for.
         void* impl = Blob__fromBytesWithType(g, decoded->span().data(), decoded->size(),
             screenshotMimeType(view->m_screenshotFormat));
         settle(g, view, entry.slot, true,
-            JSValue::decode(Blob__create(defaultGlobalObject(g), impl)));
+            Bun::Bindgen::createWrapper<Bun::Bindgen::Generated::JSBlob>(g, impl));
         return;
     }
 
     case Method::InputDispatchMouseEvent:
     case Method::InputDispatchKeyEvent:
-    case Method::InputDispatchScrollEvent:
     case Method::InputInsertText:
     case Method::EmulationSetDeviceMetricsOverride:
         // Input.* / Emulation.* reply with empty result on success. Sync-
@@ -1049,26 +1042,24 @@ void Transport::handleResponse(uint32_t id, std::span<const char> result, std::s
             settle(g, view, entry.slot, false, errorFromExceptionDetails(g, excDetails));
             return;
         }
-        // result.result.value = [cx, cy]. jsonField gives us the array
-        // slice "[<cx>,<cy>]"; scan for the comma.
+        // result.result.value = [cx, cy] from kActionabilityIIFE.
         auto inner = jsonField(result, { "result", 6 });
         auto value = jsonField(inner, { "value", 5 });
-        // Skip leading '['
-        const char* p = value.data();
-        const char* end = p + value.size();
-        while (p < end && (*p == '[' || *p == ' '))
-            ++p;
-        // Parse cx (float until comma)
-        char* ep;
-        float cx = strtof(p, &ep);
-        p = ep;
-        while (p < end && (*p == ',' || *p == ' '))
-            ++p;
-        float cy = strtof(p, nullptr);
+        auto root = value.empty() ? nullptr : JSON::Value::parseJSON(StringView(byteCast<Latin1Character>(value)));
+        auto point = root ? root->asArray() : nullptr;
+        auto px = point && point->length() == 2 ? point->get(0)->asDouble() : std::nullopt;
+        auto py = px ? point->get(1)->asDouble() : std::nullopt;
+        // "1e999" parses to infinity, which can't be serialized back to JSON.
+        if (!py || !std::isfinite(*px) || !std::isfinite(*py)) {
+            settle(g, view, entry.slot, false, createError(g, "malformed click response"_s));
+            return;
+        }
+        double cx = *px;
+        double cy = *py;
 
         // Chain into dispatchMouseEvent. Same down+up pair as Ops::click.
-        auto ss = view->m_sessionId.utf8();
-        std::span<const char> sid(ss.data(), ss.length());
+        auto ss = WTF::makeUTF8CString(view->m_sessionId);
+        std::span<const char> sid = byteCast<char>(ss.span());
 
         auto btn = cdpButton(view->m_selButton);
         int32_t mods = cdpModifiers(view->m_selModifiers);
@@ -1110,8 +1101,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
     if (sessionId.empty()) {
         if (method.size() != 25 || memcmp(method.data(), "Target.detachedFromTarget", 25) != 0)
             return;
-        auto sid = jsonString(jsonField(params, { "sessionId", 9 }));
-        auto sidStr = WTF::String::fromUTF8(sid);
+        auto sidStr = decodeSessionId(jsonString(jsonField(params, { "sessionId", 9 })));
         auto it = m_sessions.find(sidStr);
         if (it == m_sessions.end()) return;
         uint32_t vid = it->value;
@@ -1126,7 +1116,7 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
         updateKeepAlive();
         return;
     }
-    auto sidStr = WTF::String::fromUTF8(sessionId);
+    auto sidStr = decodeSessionId(sessionId);
     auto it = m_sessions.find(sidStr);
     if (it == m_sessions.end()) return;
     JSWebView* view = viewFor(it->value);
@@ -1274,29 +1264,23 @@ void Transport::handleEvent(std::span<const char> method, std::span<const char> 
     }
 
     // Unhandled CDP event — dispatch to the view's EventTarget if it has
-    // a listener for this method name. Check hasEventListeners first:
+    // a listener for this method name. Check for listeners first:
     // Chrome is chatty (frameScheduledNavigation, lifecycleEvent, etc.)
     // and most events won't have listeners; skipping the JSONParse saves
     // an alloc per unwanted event. The listener was added via
     // view.addEventListener("Network.responseReceived", e => e.data.response).
-    auto methodAtom = AtomString::fromUTF8(method);
-    if (!view->wrapped().hasEventListeners(methodAtom)) return;
-
+    auto name = WTF::String::fromUTF8(method);
+    if (name.isNull()) return;
     auto scope = DECLARE_THROW_SCOPE(vm);
+    JSValue type = jsString(vm, name);
+    JSValue hasListeners = view->hasListenersFor(g, type);
+    RETURN_IF_EXCEPTION(scope, void());
+    if (!hasListeners.asBoolean()) return;
+
     JSValue data = JSONParse(g, WTF::String::fromUTF8(params));
     RETURN_IF_EXCEPTION(scope, void());
-    if (!data) data = jsUndefined();
-    // MessageEvent::m_jsData is a JSValueInWrappedObject (Weak<>). The
-    // wrapper's visitAdditionalChildren roots it AFTER wrapper creation;
-    // dispatchEvent allocates that wrapper which can GC in between. Keep
-    // the parsed object alive across the gap.
-    JSC::EnsureStillAliveScope dataRoot { data };
-
-    WebCore::MessageEvent::Init init;
-    init.data = data;
-    auto event = WebCore::MessageEvent::create(methodAtom, WTF::move(init), WebCore::Event::IsTrusted::Yes);
     scope.release();
-    view->wrapped().dispatchEvent(event);
+    view->fireMessageEvent(g, type, data ? data : jsUndefined());
 }
 
 void Transport::onClose()
@@ -1315,16 +1299,9 @@ void Transport::rejectAllAndMarkDead(const WTF::String& reason)
     // synchronously; the m_dead guard above short-circuits that reentrant
     // call so the caller's `reason` survives.
     if (auto* s = std::exchange(m_readSock, nullptr)) us_socket_close(s, 0, nullptr);
-    // WebSocket mode: drop our ref. The WS's native onClose calls us
-    // (wsOnClose → rejectAllAndMarkDead); that path nulls m_ws after
-    // this returns. If WE'RE initiating (closeAll), close() kicks off the
-    // closing handshake; we don't wait for it, just drop. The m_dead
-    // guard prevents wsOnClose from re-entering.
-    if (m_ws) {
-        auto ws = std::exchange(m_ws, nullptr);
-        ws->setNativeCallbacks({}); // prevent wsOnClose re-entry
-        ws->close(std::nullopt, WTF::String());
-    }
+    // WebSocket mode: if WE'RE initiating (closeAll), this kicks off the
+    // closing handshake; we don't wait for it.
+    m_ws = nullptr;
     m_mode = TransportMode::None;
     m_wsOpen = false;
     m_wsPending.clear();
@@ -1353,7 +1330,7 @@ void Transport::updateKeepAlive()
     if (want == m_sockRefd || !m_global) return;
     m_sockRefd = want;
     Bun__VmHandle__refKeepAlive(
-        WebCore::clientData(m_global->vm())->vmHandle, BunLoopKind::Regular, want ? 1 : -1);
+        WebCore::clientData(m_global->vm())->vmHandle.get(), want ? 1 : -1);
 
     // WebSocket mode: close the connection when the last view is gone.
     // We're connected to the USER'S Chrome — keeping the WS open after
@@ -1364,12 +1341,9 @@ void Transport::updateKeepAlive()
     // m_mode reset to None means the next `new Bun.WebView()` re-runs
     // auto-detect → reconnect (pops the Allow dialog again, which is
     // correct — it's a new session). The close handshake is async but
-    // we don't wait; setNativeCallbacks({}) prevents wsOnClose from
-    // re-entering rejectAllAndMarkDead on the ack.
+    // we don't wait.
     if (!want && m_mode == TransportMode::WebSocket && m_ws) {
-        auto ws = std::exchange(m_ws, nullptr);
-        ws->setNativeCallbacks({});
-        ws->close(std::nullopt, WTF::String());
+        m_ws = nullptr;
         m_wsOpen = false;
         m_wasAutoDetected = false;
         m_mode = TransportMode::None;

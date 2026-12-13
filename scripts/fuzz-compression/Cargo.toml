@@ -1,0 +1,30 @@
+[package]
+name = "fuzz-compression"
+version = "0.0.0"
+edition = "2024"
+
+# Built by build.ts, with flags of its own.
+[workspace]
+
+[dependencies]
+libc = "0.2"
+bun_brotli = { path = "../../src/brotli" }
+bun_core = { path = "../../src/bun_core" }
+bun_deflate = { path = "../../src/deflate" }
+bun_highway = { path = "../../src/highway" }
+bun_pod = { path = "../../src/pod" }
+bun_zlib = { path = "../../src/zlib" }
+bun_zstd = { path = "../../src/zstd" }
+bun_zstd_decoder = { path = "../../src/zstd/decoder" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(counted_assembly, guard_pages, memory_sanitizer, racing_loads, round_trips, thread_sanitizer, unguided)"] }
+
+[profile.release]
+debug = "line-tables-only"
+panic = "abort"
+
+[profile.checked]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true

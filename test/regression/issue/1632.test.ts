@@ -5,12 +5,12 @@ import { bunEnv, bunExe } from "harness";
 describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => {
   test("process.stdout.write() should exit non-zero on broken pipe", async () => {
     // Use child_process.spawn to get proper Node-style streams with destroy()
-    const child = spawn(bunExe(), ["-e", 'process.stdout.write("testing\\n");'], {
+    const child = spawn(bunExe(), ["-e", 'setInterval(() => process.stdout.write("testing\\n"), 1);'], {
       env: bunEnv,
       stdio: ["pipe", "pipe", "pipe"],
     });
 
-    // Destroy stdout immediately to create a broken pipe
+    // The child writes until the pipe is broken.
     child.stdout!.destroy();
 
     const exitCode = await new Promise<number | null>(resolve => {
@@ -54,7 +54,7 @@ describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => 
         "-e",
         `
         const { exec } = require("child_process");
-        const child = exec(process.execPath + ' -e "process.stdout.write(\\'testing\\\\n\\')"', (err) => {
+        const child = exec(process.execPath + ' -e "setInterval(() => process.stdout.write(\\'testing\\'), 1)"', (err) => {
           if (err) {
             console.log("exit_code:" + err.code);
             console.log("killed:" + err.killed);
@@ -78,10 +78,7 @@ describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => 
 
     // The child should have exited with an error (code 1) due to EPIPE
     // Node.js behavior: "1 false null" - exit code 1, not killed, no signal
-    // If it says no_error, the write completed before stdout was destroyed (timing)
-    if (stdout.includes("exit_code:")) {
-      expect(stdout).toContain("exit_code:1");
-    }
+    expect(stdout).toBe("exit_code:1\nkilled:false\nsignal:null\n");
   });
 
   test("process.stdout.write() callback receives EPIPE error", async () => {
@@ -92,14 +89,12 @@ describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => 
         "-e",
         `
       // Handle the error via callback
-      process.stdout.write("testing\\n", (err) => {
+      setInterval(() => process.stdout.write("testing\\n", (err) => {
         if (err) {
-          // Error should have code EPIPE
           console.error("ERROR_CODE:" + err.code);
           process.exit(42);
         }
-        process.exit(0);
-      });
+      }), 1);
       `,
       ],
       {
@@ -117,15 +112,10 @@ describe("issue #1632 - broken pipe behavior for process.stdout.write()", () => 
     });
 
     const exitCode = await new Promise<number | null>(resolve => {
-      child.on("exit", resolve);
+      child.on("close", resolve);
     });
 
-    // Either:
-    // 1. The error callback was called with EPIPE and process exited with 42, or
-    // 2. The write completed before stdout was destroyed and process exited with 0
-    // Both are acceptable - we mainly want to verify it doesn't exit 0 silently when there IS an error
-    if (exitCode === 42) {
-      expect(stderr).toContain("ERROR_CODE:EPIPE");
-    }
+    expect(stderr).toBe("ERROR_CODE:EPIPE\n");
+    expect(exitCode).toBe(42);
   });
 });

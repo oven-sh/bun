@@ -69,6 +69,17 @@ Bun.listen({
 });
 
 Bun.listen({
+  socket: {
+    data() {},
+  },
+  hostname: "::",
+  port: 0,
+  reusePort: true,
+  ipv6Only: true,
+  allowHalfOpen: true,
+});
+
+Bun.listen({
   data: { arg: "asdf" },
   socket: {
     data(socket) {
@@ -102,6 +113,7 @@ Bun.listen({
     cert: "asdf",
     key: Bun.file("adsf"),
     ca: Buffer.from("asdf"),
+    crl: ["asdf", Buffer.from("asdf"), new Uint8Array(1), Bun.file("asdf")],
   },
 });
 

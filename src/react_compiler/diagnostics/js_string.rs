@@ -67,7 +67,7 @@ impl JsString {
     #[inline]
     pub fn as_bytes(&self) -> Option<&[u8]> {
         let s = self.0.get();
-        (!s.is_utf16).then(|| s.slice8())
+        (!s.is_utf16()).then(|| s.slice8())
     }
 
     #[inline]
@@ -81,12 +81,8 @@ impl JsString {
         if let Some(n) = s.javascript_length() {
             return n as usize;
         }
-        // 8-bit non-ASCII WTF-8: count code units by lead byte.
-        s.slice8()
-            .iter()
-            .filter(|&&b| b & 0xC0 != 0x80)
-            .map(|&b| if b >= 0xF0 { 2 } else { 1 })
-            .sum()
+        // 8-bit non-ASCII WTF-8
+        strings::element_length_utf8_into_utf16(s.slice8())
     }
 }
 
@@ -108,7 +104,7 @@ impl fmt::Display for JsString {
     /// rendered as lowercase `\udXXX` escapes (matches `JSON.stringify`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let s = self.0.get();
-        if !s.is_utf16 {
+        if !s.is_utf16() {
             return BStr::new(s.slice8()).fmt(f);
         }
         for r in char::decode_utf16(s.slice16().iter().copied()) {

@@ -28,6 +28,7 @@ enum Values {
     One,
     Many,
     OneOptional,
+    ManyOptional,
 }
 
 #[derive(Default)]
@@ -225,11 +226,20 @@ fn parse_param_rest(line: &[u8]) -> Param {
             break 'blk;
         };
         let after = &line[len + 1..];
-        let takes_many = after.starts_with(b"...");
-        let takes_one_optional = after.starts_with(b"?");
-        let help_start = len + 1 + 3 * (takes_many as usize) + (takes_one_optional as usize);
+        let takes_many_optional = after.starts_with(b"?...");
+        let takes_many = !takes_many_optional && after.starts_with(b"...");
+        let takes_one_optional = !takes_many_optional && after.starts_with(b"?");
+        let help_start = len
+            + 1
+            + if takes_many_optional {
+                4
+            } else {
+                3 * (takes_many as usize) + (takes_one_optional as usize)
+            };
         return Param {
-            takes_value: if takes_many {
+            takes_value: if takes_many_optional {
+                Values::ManyOptional
+            } else if takes_many {
                 Values::Many
             } else if takes_one_optional {
                 Values::OneOptional
@@ -265,13 +275,7 @@ fn byte_str_b(s: &[u8]) -> LitByteStr {
     LitByteStr::new(s, Span::call_site())
 }
 
-/// 1:1 port of `bun_core::output::pretty_fmt_runtime` — rewrites Bun's `<tag>`
-/// colour markup to ANSI escape sequences when `is_enabled`, or strips it when
-/// not. Run here at macro-expansion time with `is_enabled = false` so each param
-/// description's tag-stripped form (`Help::msg_plain`) is a `const` byte literal
-/// in rodata. The ANSI form is *not* baked in — it is rare (only `bun --help` on
-/// a colour TTY) and would otherwise roughly triple the help-string rodata, so
-/// `bun_clap::pretty_help_desc` derives it from `Help::msg` on demand instead.
+/// Rewrites Bun's `<tag>` colour markup to ANSI escape sequences when `is_enabled`, or strips it when not.
 fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
     use bun_output_tags::{RESET, color_for_bytes};
     let mut out: Vec<u8> = Vec::with_capacity(fmt.len() * 2);
@@ -320,11 +324,7 @@ fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
                     is_reset = true;
                     ""
                 } else {
-                    // Unknown tag: `pretty_fmt_runtime` (the path this replaces)
-                    // drops it silently. Match
-                    // the lenient runtime behaviour — a compile error would be
-                    // stricter than what shipped, and param specs don't carry
-                    // unknown tags anyway.
+                    // Unknown tags are dropped.
                     ""
                 };
                 if is_enabled {
@@ -345,10 +345,7 @@ fn pretty_rewrite(fmt: &[u8], is_enabled: bool) -> Vec<u8> {
 }
 
 fn emit_param(krate: &Path, p: &Param) -> TokenStream2 {
-    let msg = byte_str(&p.id.msg);
-    // Precompute only the tag-stripped form (the non-TTY help path needs it ready
-    // without a TTY check); the ANSI form is derived lazily from `msg` by
-    // `bun_clap::pretty_help_desc`, so it stays out of rodata.
+    let msg = byte_str_b(&pretty_rewrite(p.id.msg.as_bytes(), true));
     let msg_plain = byte_str_b(&pretty_rewrite(p.id.msg.as_bytes(), false));
     let value = byte_str(&p.id.value);
 
@@ -383,6 +380,7 @@ fn emit_param(krate: &Path, p: &Param) -> TokenStream2 {
         Values::One => quote! { #krate::Values::One },
         Values::Many => quote! { #krate::Values::Many },
         Values::OneOptional => quote! { #krate::Values::OneOptional },
+        Values::ManyOptional => quote! { #krate::Values::ManyOptional },
     };
 
     quote! {

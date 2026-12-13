@@ -1,7 +1,7 @@
 /**
  * @see https://nodejs.org/api/net.html#class-netsocketaddress
  */
-import { rss } from "harness";
+import { expectRssDeltaBelow, rss } from "harness";
 import { SocketAddress, SocketAddressInitOptions } from "node:net";
 
 let v4: SocketAddress;
@@ -30,8 +30,9 @@ describe("SocketAddress constructor", () => {
   });
 
   describe.each([
+    // @ts-expect-error -- types are wrong.
     new SocketAddress(),
-    new SocketAddress(undefined),
+    new SocketAddress(undefined as any),
     new SocketAddress({}),
     new SocketAddress({ family: undefined }),
     new SocketAddress({ family: "ipv4" }),
@@ -91,6 +92,14 @@ describe("SocketAddress constructor", () => {
     },
   );
 
+  it.each([
+    { address: "nope" },
+    { address: "::1", family: "ipv4" },
+    { address: "127.0.0.1", family: "ipv6" },
+  ] as SocketAddressInitOptions[])("given %j, throws ERR_INVALID_ADDRESS", options => {
+    expect(() => new SocketAddress(options)).toThrowWithCode(Error, "ERR_INVALID_ADDRESS");
+  });
+
   // ===========================================================================
   // ============================= LEAK DETECTION ==============================
   // ===========================================================================
@@ -132,13 +141,49 @@ describe("SocketAddress constructor", () => {
 
     expect(after).toBeLessThanOrEqual(before * growthFactor);
   });
+
+  it("does not leak the address string on validation-error paths", async () => {
+    // Each case reads options.address into a native string and then throws
+    // from a later validator. The string is 512 KiB, so a leaked ref pins
+    // about 50 MiB per case over 100 iterations.
+    const code = /* js */ `
+      const net = require("node:net");
+      const big = Buffer.alloc(512 * 1024, "a").toString();
+      const cases = {
+        // Options::from_js: a later option validator throws after the address was read
+        bad_family:      i => new net.SocketAddress({ address: big + i, family: "bad!" }),
+        bad_port:        i => new net.SocketAddress({ address: big + i, port: NaN }),
+        bad_flow_type:   i => new net.SocketAddress({ address: big + i, family: "ipv6", flowlabel: "x" }),
+        bad_flow_range:  i => new net.SocketAddress({ address: big + i, family: "ipv6", flowlabel: -1 }),
+        // init_js: pton rejects an invalid IP after the options were accepted
+        pton_reject:     i => new net.SocketAddress({ address: big + i, family: "ipv4" }),
+        // init_from_addr_family: AF::from_js throws after the address was read
+        blocklist_bad_family: i => new net.BlockList().addAddress(big + i, "bad!"),
+      };
+      for (const fn of Object.values(cases))
+        for (let i = 0; i < 20; i++) try { fn(i); } catch {}
+      Bun.gc(true);
+      const out = {};
+      for (const [name, fn] of Object.entries(cases)) {
+        const before = process.memoryUsage.rss();
+        for (let i = 0; i < 100; i++) try { fn(i); } catch {}
+        Bun.gc(true);
+        out[name] = (process.memoryUsage.rss() - before) / 1024 / 1024;
+      }
+      console.log(JSON.stringify(out));
+      console.log(JSON.stringify({ deltaMiB: Math.max(...Object.values(out)) }));
+    `;
+
+    // Unfixed: about 50 MiB on every path. Fixed: allocator slack only.
+    await expectRssDeltaBelow(["--smol", "-e", code], { release: 20, debug: 30 });
+  });
 }); // </SocketAddress constructor>
 
 describe("SocketAddress.isSocketAddress", () => {
   it("is a function that takes 1 argument", () => {
     expect(SocketAddress).toHaveProperty("isSocketAddress");
-    expect(SocketAddress.isSocketAddress).toBeInstanceOf(Function);
-    expect(SocketAddress.isSocketAddress).toHaveLength(1);
+    expect((SocketAddress as any).isSocketAddress).toBeInstanceOf(Function);
+    expect((SocketAddress as any).isSocketAddress).toHaveLength(1);
   });
 
   it("has the correct property descriptor", () => {
@@ -152,8 +197,8 @@ describe("SocketAddress.isSocketAddress", () => {
   });
 
   it("returns true for a SocketAddress instance", () => {
-    expect(SocketAddress.isSocketAddress(v4)).toBeTrue();
-    expect(SocketAddress.isSocketAddress(v6)).toBeTrue();
+    expect((SocketAddress as any).isSocketAddress(v4)).toBeTrue();
+    expect((SocketAddress as any).isSocketAddress(v6)).toBeTrue();
   });
 
   it("returns false for POJOs that look like a SocketAddress", () => {
@@ -163,7 +208,7 @@ describe("SocketAddress.isSocketAddress", () => {
       family: "ipv4",
       flowlabel: 0,
     };
-    expect(SocketAddress.isSocketAddress(notASocketAddress)).toBeFalse();
+    expect((SocketAddress as any).isSocketAddress(notASocketAddress)).toBeFalse();
   });
 
   it("returns false for faked SocketAddresses", () => {
@@ -172,12 +217,13 @@ describe("SocketAddress.isSocketAddress", () => {
       fake[key] = v4[key];
     }
     expect(fake instanceof SocketAddress).toBeTrue();
-    expect(SocketAddress.isSocketAddress(fake)).toBeFalse();
+    expect((SocketAddress as any).isSocketAddress(fake)).toBeFalse();
   });
 
   it("returns false for subclasses", () => {
     class NotASocketAddress extends SocketAddress {}
-    expect(SocketAddress.isSocketAddress(new NotASocketAddress())).toBeFalse();
+    // @ts-expect-error -- types are wrong.
+    expect((SocketAddress as any).isSocketAddress(new NotASocketAddress())).toBeFalse();
   });
 }); // </SocketAddress.isSocketAddress>
 
@@ -210,12 +256,23 @@ describe("SocketAddress.parse", () => {
   ])("(%s) == %o", (input, expected) => {
     const sa = SocketAddress.parse(input);
     expect(sa).toBeDefined();
-    expect(sa.toJSON()).toMatchObject(expected);
+    expect((sa as any).toJSON()).toMatchObject(expected);
+  });
+
+  it.each([
+    ["1.2.3.4:81/", { address: "1.2.3.4", port: 81, family: "ipv4" }],
+    ["[::1]:81/", { address: "::1", port: 81, family: "ipv6" }],
+  ])("(%s as a 16-bit string) == %o", (input, expected) => {
+    const sa = SocketAddress.parse(Buffer.from(input, "utf16le").toString("utf16le"));
+    expect((sa as any)?.toJSON()).toMatchObject(expected);
   });
 
   it.each([
     "",
     "invalid",
+    "x",
+    "a:80",
+    ".",
     "1.2.3.4.5.6",
     "0.0.0.9999",
     "1.2.3.4:-1",
@@ -239,6 +296,7 @@ describe("SocketAddress.prototype.address", () => {
   });
 
   it("is read-only", () => {
+    // @ts-expect-error -- types are wrong.
     const addr = new SocketAddress();
     // @ts-expect-error -- ofc it's read-only
     expect(() => (addr.address = "1.2.3.4")).toThrow();
@@ -284,8 +342,8 @@ describe("SocketAddress.prototype.flowlabel", () => {
 describe("SocketAddress.prototype.toJSON", () => {
   it("is a function that takes 0 arguments", () => {
     expect(SocketAddress.prototype).toHaveProperty("toJSON");
-    expect(SocketAddress.prototype.toJSON).toBeInstanceOf(Function);
-    expect(SocketAddress.prototype.toJSON).toHaveLength(0);
+    expect((SocketAddress.prototype as any).toJSON).toBeInstanceOf(Function);
+    expect((SocketAddress.prototype as any).toJSON).toHaveLength(0);
   });
 
   it("has the correct property descriptor", () => {
@@ -299,13 +357,13 @@ describe("SocketAddress.prototype.toJSON", () => {
   });
 
   it("returns an object with address, port, family, and flowlabel", () => {
-    expect(v4.toJSON()).toEqual({
+    expect((v4 as any).toJSON()).toEqual({
       address: "127.0.0.1",
       port: 0,
       family: "ipv4",
       flowlabel: 0,
     });
-    expect(v6.toJSON()).toEqual({
+    expect((v6 as any).toJSON()).toEqual({
       address: "::",
       port: 0,
       family: "ipv6",
@@ -317,11 +375,11 @@ describe("SocketAddress.prototype.toJSON", () => {
     let address: Record<string, any>;
 
     beforeEach(() => {
-      address = v4.toJSON();
+      address = (v4 as any).toJSON();
     });
 
     it("SocketAddress.isSocketAddress() returns false", () => {
-      expect(SocketAddress.isSocketAddress(address)).toBeFalse();
+      expect((SocketAddress as any).isSocketAddress(address)).toBeFalse();
     });
 
     it("does not have SocketAddress as its prototype", () => {

@@ -834,8 +834,12 @@ function nodeProcessAborted(exitCode, signal) {
 }
 
 function isAlive(pid) {
+  // Upstream sends SIGCONT, which Windows does not have, so no process has ever counted as alive there.
+  if (isWindows) return false;
   try {
-    process.kill(pid, 'SIGCONT');
+    // Not SIGCONT: it takes back the SIGSTOP by which LeakSanitizer stops each thread of an exiting process, and
+    // LeakSanitizer waits for that stop forever.
+    process.kill(pid, 0);
     return true;
   } catch {
     return false;
@@ -1475,6 +1479,11 @@ function installBunExposeInternalsShim() {
         // TIMEOUT_MAX mirrors Node's internal/timers (2 ** 31 - 1) so vendored
         // tests exercising the > TIMEOUT_MAX clamp use the real threshold.
         exports: { kTimeout: Symbol.for("::buntimeout::"), TIMEOUT_MAX: 2 ** 31 - 1 },
+      }));
+      // BoringSSL has no OpenSSL security levels. Tests only read this to pick between OpenSSL expectations.
+      build.module("internal/crypto/util", () => ({
+        loader: "object",
+        exports: { getOpenSSLSecLevel: () => 0 },
       }));
       build.module("internal/webstreams/util", () => ({
         loader: "object",

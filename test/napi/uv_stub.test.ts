@@ -1,29 +1,48 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isWindows, makeTree, tempDirWithFiles } from "harness";
+import { readFileSync } from "node:fs";
 import path from "node:path";
-import { symbols, test_skipped } from "../../src/jsc/bindings/libuv/generate_uv_posix_stubs_constants";
 import goodSource from "./uv-stub-stuff/good_plugin.c";
 import source from "./uv-stub-stuff/plugin.c";
+
+const symbols = Array.from(
+  readFileSync(path.join(import.meta.dir, "../../src/runtime/napi/uv_stubs.rs"), "utf8").matchAll(/^ +(uv_\w+),/gm),
+  match => match[1],
+);
+const test_skipped = [
+  "uv_getrusage_thread",
+  "uv_thread_detach",
+  "uv_thread_getname",
+  "uv_thread_getpriority",
+  "uv_thread_setname",
+  "uv_udp_try_send2",
+  "uv_utf16_length_as_wtf8",
+  "uv_utf16_to_wtf8",
+  "uv_wtf8_length_as_utf16",
+  "uv_wtf8_to_utf16",
+  "uv_thread_setpriority",
+];
 
 const all_symbols_to_test = symbols.filter(s => !test_skipped.includes(s));
 // Each per-symbol test spawns a fresh bun subprocess that aborts in the stub.
 // Under asan, process startup is ~2.3s and the CI agent exposes 2 vCPUs, so
-// the full ~294-symbol set is ~11 minutes of CPU-bound work regardless of
+// the full set is ~11 minutes of CPU-bound work regardless of
 // concurrency and overruns the file timeout. All stubs route through the
-// same CrashHandler__unsupportedUVFunction formatter, so a strided sample
+// same unsupported_uv_function formatter, so a strided sample
 // exercises the mechanism on asan while every non-asan lane still runs the
 // full set.
 const symbols_to_test = isASAN ? all_symbols_to_test.filter((_, i) => i % 6 === 0) : all_symbols_to_test;
 
-// We use libuv on Windows
-describe.if(!isWindows)("uv stubs", () => {
+describe("uv stubs", () => {
   const cwd = process.cwd();
   let tempdir: string = "";
   let outdir: string = "";
 
   beforeAll(async () => {
+    expect(all_symbols_to_test).toContain("uv_accept");
     const files = {
       "plugin.c": await Bun.file(source).text(),
+      "symbols.h": all_symbols_to_test.map(symbol => `SYMBOL(${symbol})\n`).join(""),
       "good_plugin.c": await Bun.file(goodSource).text(),
       "package.json": JSON.stringify({
         "name": "fake-plugin",
@@ -39,7 +58,7 @@ describe.if(!isWindows)("uv stubs", () => {
           "build:napi": "node-gyp configure && node-gyp build",
         },
         "dependencies": {
-          "node-gyp": "10.2.0",
+          "node-gyp": "11.2.0",
         },
       }),
       "index.ts": `const symbol = process.argv[2]; const foo = require("./build/Release/xXx123_foo_counter_321xXx.node"); foo.callUVFunc(symbol)`,
@@ -74,7 +93,9 @@ describe.if(!isWindows)("uv stubs", () => {
 
     const libuvDir = path.join(__dirname, "../../src/jsc/bindings/libuv");
     await Bun.$`cp -R ${libuvDir} ${path.join(tempdir, "libuv")}`;
-    await Bun.$`${bunExe()} i && ${bunExe()} build:napi`.env(bunEnv).cwd(tempdir);
+    // node-gyp copies the flags that node was built with, and MSVC rejects the ones for clang-cl.
+    const flags = isWindows ? ["--bun"] : [];
+    await Bun.$`${bunExe()} i --ignore-scripts && ${bunExe()} ${flags} build:napi`.env(bunEnv).cwd(tempdir);
     console.log("tempdir:", tempdir);
   });
 

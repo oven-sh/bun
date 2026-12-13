@@ -24,7 +24,8 @@ import { quote } from "../shell.ts";
 import type { Dependency, DirectBuild } from "../source.ts";
 import { LIBC_ALLOCATION_SYMBOLS, depSourceDir } from "../source.ts";
 
-const BORINGSSL_COMMIT = "41bf9b59c2ebf277a7aa427e1ecad5cc80dd4d4f";
+const BORINGSSL_COMMIT = "3b0ec9f1c48faf732ff266a876053a503da3cb2d";
+const BORINGSSL_SHA256 = "93ea7767b03f92a8ce1abab9c7c6b03750652ac8bb2efc6e84924b5a358cf1c5";
 
 export const boringssl: Dependency = {
   name: "boringssl",
@@ -34,7 +35,15 @@ export const boringssl: Dependency = {
     kind: "github-archive",
     repo: "oven-sh/boringssl",
     commit: BORINGSSL_COMMIT,
+    sha256: BORINGSSL_SHA256,
   }),
+
+  patches: [
+    "patches/boringssl/ip-name-constraints.patch",
+    "patches/boringssl/credentials-inherit-sigalgs.patch",
+    "patches/boringssl/record-buffer-allocator.patch",
+    "patches/boringssl/psk-cipher-aliases.patch",
+  ],
 
   build: cfg => {
     // win-x64 uses NASM-syntax .asm; everything else (including win-aarch64)
@@ -67,9 +76,8 @@ export const boringssl: Dependency = {
         }),
       },
       cflags: cfg.windows
-        ? ["/std:c++17", "/GR-", "/clang:-fno-strict-aliasing"]
+        ? ["/GR-", "/clang:-fno-strict-aliasing"]
         : [
-            "-std=c++17",
             "-fno-exceptions",
             "-fno-rtti",
             "-fno-strict-aliasing",
@@ -77,7 +85,10 @@ export const boringssl: Dependency = {
             "-fvisibility=hidden",
             // GNU_STACK note is ELF-only.
             ...(cfg.linux || cfg.freebsd ? ["-Wa,--noexecstack"] : []),
+            // A peer chooses the bytes of TLS records (c-bindings.cpp).
+            ...(cfg.hardenedMalloc && !cfg.asan ? ["-DBORINGSSL_RECORD_BUFFER_MALLOC=Bun__allocateBytes"] : []),
           ],
+      cxxflags: [cfg.windows ? "/std:c++17" : "-std=c++17"],
       // nasm needs -I with a trailing slash and CodeView debug info to
       // match cmake's `-gcv8`. Absolute path quoted — a checkout root
       // with a space (C:\Users\John Doe\bun) would otherwise split argv.
@@ -91,7 +102,7 @@ export const boringssl: Dependency = {
       // With the hooks on, nothing in BoringSSL may allocate from libc any
       // more (mem.cc's fallback is dead code the compiler drops); under ASAN
       // the fallbacks are live and libc is the point.
-      ...(!cfg.asan && { forbidUndefined: { symbols: LIBC_ALLOCATION_SYMBOLS } }),
+      ...(!cfg.asan && { forbidUndefined: LIBC_ALLOCATION_SYMBOLS }),
     };
     return spec;
   },
@@ -137,7 +148,7 @@ const CRYPTO_SRCS = [
   "crypto/cpu_aarch64_fuchsia.cc", "crypto/cpu_aarch64_linux.cc", "crypto/cpu_aarch64_openbsd.cc",
   "crypto/cpu_aarch64_sysreg.cc", "crypto/cpu_aarch64_win.cc", "crypto/cpu_arm_freebsd.cc",
   "crypto/cpu_arm_linux.cc", "crypto/cpu_intel.cc", "crypto/crypto.cc",
-  "crypto/curve25519/curve25519.cc", "crypto/curve25519/curve25519_64_adx.cc",
+  "crypto/curve25519/cpace.cc", "crypto/curve25519/curve25519.cc", "crypto/curve25519/curve25519_64_adx.cc",
   "crypto/curve25519/spake25519.cc", "crypto/des/des.cc", "crypto/dh/dh_asn1.cc",
   "crypto/dh/params.cc", "crypto/digest/digest_extra.cc", "crypto/dsa/dsa.cc",
   "crypto/dsa/dsa_asn1.cc", "crypto/ec/ec_asn1.cc", "crypto/ec/ec_derive.cc",
@@ -145,8 +156,9 @@ const CRYPTO_SRCS = [
   "crypto/ecdsa/ecdsa_p1363.cc", "crypto/engine/engine.cc", "crypto/err/err.cc",
   "crypto/evp/evp.cc", "crypto/evp/evp_asn1.cc", "crypto/evp/evp_ctx.cc", "crypto/evp/evp_kem.cc",
   "crypto/evp/p_dh.cc", "crypto/evp/p_dsa.cc", "crypto/evp/p_ec.cc", "crypto/evp/p_ed25519.cc",
-  "crypto/evp/p_hkdf.cc", "crypto/evp/p_mldsa.cc", "crypto/evp/p_mlkem.cc", "crypto/evp/p_rsa.cc",
-  "crypto/evp/p_x25519.cc", "crypto/evp/p_xwing.cc", "crypto/evp/pbkdf.cc", "crypto/evp/print.cc", "crypto/evp/scrypt.cc",
+  "crypto/evp/p_hkdf.cc", "crypto/evp/p_keccak.cc", "crypto/evp/p_mldsa.cc", "crypto/evp/p_mlkem.cc",
+  "crypto/evp/p_rsa.cc", "crypto/evp/p_slhdsa.cc", "crypto/evp/p_x25519.cc", "crypto/evp/p_xwing.cc",
+  "crypto/evp/pbkdf.cc", "crypto/evp/print.cc", "crypto/evp/scrypt.cc",
   "crypto/evp/sign.cc", "crypto/ex_data.cc", "crypto/fipsmodule/fips_shared_support.cc",
   "crypto/fuzzer_mode.cc", "crypto/hpke/hpke.cc", "crypto/hrss/hrss.cc",
   "crypto/lhash/lhash.cc", "crypto/md4/md4.cc", "crypto/md5/md5.cc", "crypto/mem.cc",

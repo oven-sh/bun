@@ -119,7 +119,8 @@ pub enum SystemErrno {
 }
 
 impl SystemErrno {
-    pub const MAX: u16 = 99;
+    #[cfg(test)]
+    pub(crate) const MAX: u16 = 99;
 
     /// On FreeBSD `ENOTSUP` is not a distinct errno; libc aliases it to
     /// `EOPNOTSUPP` (45). Provide the alias so cross-platform call sites that
@@ -127,28 +128,27 @@ impl SystemErrno {
     pub const ENOTSUP: SystemErrno = SystemErrno::EOPNOTSUPP;
 }
 
-#[allow(non_upper_case_globals)]
 pub mod uv_e {
     // Native `SystemErrno::$e as i32`; libuv-synthetic fallback for codes
     // FreeBSD lacks (ECHARSET / ENONET / ENOTSUP / EREMOTEIO / ENODATA / EUNATCH).
     macro_rules! __v {
         (CHARSET,  $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (NONET,    $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (NOTSUP,   $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (REMOTEIO, $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (NODATA,   $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         (UNATCH,   $e:tt, $uv:tt) => {
-            -::bun_libuv_sys::$uv
+            -crate::uv::$uv
         };
         ($i:tt,    $e:tt, $uv:tt) => {
             super::SystemErrno::$e as i32

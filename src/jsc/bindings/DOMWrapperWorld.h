@@ -27,27 +27,8 @@
 
 namespace WebCore {
 
-DOMWrapperWorld& currentWorld(JSC::JSGlobalObject&);
-DOMWrapperWorld& worldForDOMObject(JSC::JSObject&);
-
-// Helper function for code paths that must not share objects across isolated DOM worlds.
-bool isWorldCompatible(JSC::JSGlobalObject&, JSC::JSValue);
-
-inline DOMWrapperWorld& currentWorld(JSC::JSGlobalObject& lexicalGlobalObject);
-inline DOMWrapperWorld& worldForDOMObject(JSC::JSObject& object);
-
-inline bool isWorldCompatible(JSC::JSGlobalObject& lexicalGlobalObject, JSC::JSValue value)
-{
-    return true;
-    // return !value.isObject() || &worldForDOMObject(*value.getObject()) == &currentWorld(lexicalGlobalObject);
-}
-
 inline DOMWrapperWorld& currentWorld(JSC::JSGlobalObject& lexicalGlobalObject)
 {
     return uncheckedDowncast<Zig::GlobalObject>(&lexicalGlobalObject)->world();
 }
-inline DOMWrapperWorld& worldForDOMObject(JSC::JSObject& object)
-{
-    return uncheckedDowncast<Zig::GlobalObject>(object.globalObject())->world();
-};
 }

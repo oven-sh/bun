@@ -2,16 +2,49 @@ use crate::css_parser as css;
 
 use css::css_rules::media::MediaRule;
 
-use css::css_properties::custom::UnparsedProperty;
+use css::css_properties::custom::{ColorFallbacks, UnparsedProperty};
+use css::css_properties::longhands::Longhands;
+use css::css_values::color::ColorFallbackKind;
 use css::media_query::{MediaCondition, MediaFeature, MediaFeatureId, MediaList, MediaQuery};
 
 use bun_alloc::{Arena as Bump, ArenaPtr};
 use bun_collections::ArrayHashMap;
 
-pub struct SupportsEntry {
-    pub(crate) condition: css::SupportsCondition,
-    pub(crate) declarations: Vec<css::Property>,
-    pub(crate) important_declarations: Vec<css::Property>,
+/// The declarations of a rule that is generated next to the style rule in hand.
+#[derive(Default)]
+pub struct StagedDeclarations<'bump> {
+    declarations: Vec<css::Property<'bump>>,
+    important_declarations: Vec<css::Property<'bump>>,
+}
+
+impl<'bump> StagedDeclarations<'bump> {
+    fn list(&mut self, important: bool) -> &mut Vec<css::Property<'bump>> {
+        if important {
+            &mut self.important_declarations
+        } else {
+            &mut self.declarations
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.declarations.is_empty() && self.important_declarations.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.declarations.clear();
+        self.important_declarations.clear();
+    }
+
+    pub(crate) fn append(&mut self, other: &mut Self) {
+        self.declarations.append(&mut other.declarations);
+        self.important_declarations
+            .append(&mut other.important_declarations);
+    }
+}
+
+pub struct SupportsEntry<'bump> {
+    pub(crate) condition: css::SupportsCondition<'bump>,
+    pub(crate) declarations: StagedDeclarations<'bump>,
 }
 
 // No explicit deinit — all fields own their storage and drop automatically.
@@ -23,60 +56,75 @@ pub enum DeclarationContext {
     StyleAttribute,
 }
 
-pub struct PropertyHandlerContext<'a> {
-    // `arena` is the parser arena that owns the AST being
-    // minified; bound to `'a` alongside the other borrowed inputs.
-    pub(crate) arena: &'a Bump,
+pub struct PropertyHandlerContext<'a, 'bump> {
+    /// The parser arena that owns the AST being minified.
+    pub(crate) arena: &'bump Bump,
     pub(crate) targets: css::targets::Targets,
     pub(crate) is_important: bool,
-    pub(crate) supports: Vec<SupportsEntry>,
-    pub(crate) ltr: Vec<css::Property>,
-    pub(crate) rtl: Vec<css::Property>,
-    pub(crate) dark: Vec<css::Property>,
+    pub(crate) supports: Vec<SupportsEntry<'bump>>,
+    /// By importance, then by the index of the declaration in the block being minified.
+    color_fallbacks: [Vec<ColorFallbacks<'bump>>; 2],
+    pub(crate) ltr: StagedDeclarations<'bump>,
+    pub(crate) rtl: StagedDeclarations<'bump>,
+    pub(crate) dark: StagedDeclarations<'bump>,
     pub(crate) context: DeclarationContext,
     pub(crate) unused_symbols: &'a ArrayHashMap<Box<[u8]>, ()>,
 }
 
-impl<'a> PropertyHandlerContext<'a> {
+impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
     pub(crate) fn new(
-        arena: &'a Bump,
+        arena: &'bump Bump,
         targets: &css::targets::Targets,
         unused_symbols: &'a ArrayHashMap<Box<[u8]>, ()>,
-    ) -> PropertyHandlerContext<'a> {
+    ) -> Self {
         PropertyHandlerContext {
             arena,
             targets: *targets,
             is_important: false,
             supports: Vec::new(),
-            ltr: Vec::new(),
-            rtl: Vec::new(),
-            dark: Vec::new(),
+            color_fallbacks: Default::default(),
+            ltr: StagedDeclarations::default(),
+            rtl: StagedDeclarations::default(),
+            dark: StagedDeclarations::default(),
             context: DeclarationContext::None,
             unused_symbols,
         }
     }
 
-    pub(crate) fn child(&self, context: DeclarationContext) -> PropertyHandlerContext<'a> {
+    pub(crate) fn child(&self, context: DeclarationContext) -> Self {
         PropertyHandlerContext {
             arena: self.arena,
             targets: self.targets,
             is_important: false,
             supports: Vec::new(),
-            ltr: Vec::new(),
-            rtl: Vec::new(),
-            dark: Vec::new(),
+            color_fallbacks: Default::default(),
+            ltr: StagedDeclarations::default(),
+            rtl: StagedDeclarations::default(),
+            dark: StagedDeclarations::default(),
             context,
             unused_symbols: self.unused_symbols,
         }
     }
 
-    pub(crate) fn add_dark_rule(&mut self, property: css::Property) {
-        self.dark.push(property);
+    pub(crate) fn add_dark_rule(&mut self, property: css::Property<'bump>) {
+        self.dark.list(self.is_important).push(property);
     }
 
-    pub(crate) fn add_logical_rule(&mut self, ltr: css::Property, rtl: css::Property) {
-        self.ltr.push(ltr);
-        self.rtl.push(rtl);
+    pub(crate) fn add_logical_rule(
+        &mut self,
+        ltr: css::Property<'bump>,
+        rtl: css::Property<'bump>,
+    ) {
+        self.ltr.list(self.is_important).push(ltr);
+        self.rtl.list(self.is_important).push(rtl);
+    }
+
+    /// Whether `get_supports_rules` or `get_additional_rules` would build a rule.
+    pub(crate) fn has_staged_rules(&self) -> bool {
+        !(self.supports.is_empty()
+            && self.ltr.is_empty()
+            && self.rtl.is_empty()
+            && self.dark.is_empty())
     }
 
     pub(crate) fn should_compile_logical(&self, feature: css::compat::Feature) -> bool {
@@ -92,56 +140,57 @@ impl<'a> PropertyHandlerContext<'a> {
 
 // ─── heavy rule-building helpers ──────────────────────────────────────────
 
-impl<'a> PropertyHandlerContext<'a> {
-    /// `'static`-erased arena handle for building `DeclarationBlock<'static>` /
-    /// `DeclarationList<'static>` (see rules/mod.rs `decl_block_static`).
-    ///
-    /// SAFETY: `StyleRule.declarations: DeclarationBlock<'static>` is a
-    /// crate-wide `'bump`-erasure placeholder until `CssRule<'bump, R>`
-    /// re-threads the arena lifetime. The arena outlives every rule built
-    /// from it; centralized here so call-sites below don't open-code the
-    /// lifetime erasure.
+impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
+    /// Clone a std-Vec property list into a bump-allocated `DeclarationList`.
     #[inline]
-    fn bump_static(&self) -> &'static Bump {
-        // SAFETY: the arena outlives every rule built from it; `'static` is the
-        // crate-wide `'bump`-erasure placeholder documented on this fn.
-        unsafe { bun_collections::detach_ref(self.arena) }
+    fn clone_decls(&self, list: &[css::Property<'bump>]) -> css::DeclarationList<'bump> {
+        let bump = self.arena;
+        bun_alloc::vec_from_iter_in(list.iter().map(|p| p.deep_clone(bump)), bump)
     }
 
-    /// Clone a std-Vec property list into a bump-allocated `DeclarationList`.
-    /// (`'static` per crate-wide `'bump`-erasure; see rules/mod.rs decl_block_static.)
-    #[inline]
-    fn clone_decls(&self, list: &[css::Property]) -> css::DeclarationList<'static> {
-        let bump: &'static Bump = self.bump_static();
-        bun_alloc::vec_from_iter_in(list.iter().map(|p| p.deep_clone(bump)), bump)
+    /// A style rule for the staged declarations, or with no selectors a nested declarations rule.
+    fn staged_rule<T>(
+        &self,
+        selectors: Option<css::SelectorList<'bump>>,
+        staged: &StagedDeclarations<'bump>,
+        loc: css::Location,
+    ) -> css::CssRule<'bump, T> {
+        let declarations = css::DeclarationBlock {
+            declarations: self.clone_decls(&staged.declarations),
+            important_declarations: self.clone_decls(&staged.important_declarations),
+        };
+        match selectors {
+            Some(selectors) => css::CssRule::Style(css::StyleRule {
+                selectors,
+                vendor_prefix: css::VendorPrefix::NONE,
+                declarations,
+                rules: css::CssRuleList::default(),
+                loc,
+            }),
+            None => {
+                css::CssRule::NestedDeclarations(css::NestedDeclarationsRule { declarations, loc })
+            }
+        }
     }
 
     pub(crate) fn get_supports_rules<T>(
         &self,
-        style_rule: &css::StyleRule<T>,
-    ) -> Vec<css::CssRule<T>> {
-        if self.supports.is_empty() {
-            return Vec::new();
-        }
-
+        selectors: Option<&css::SelectorList<'bump>>,
+        loc: css::Location,
+    ) -> Vec<css::CssRule<'bump, T>> {
         let mut dest: Vec<css::CssRule<T>> = Vec::with_capacity(self.supports.len());
 
         for entry in &self.supports {
             dest.push(css::CssRule::Supports(css::SupportsRule {
                 condition: entry.condition.deep_clone(self.arena),
                 rules: css::CssRuleList {
-                    v: vec![css::CssRule::Style(css::StyleRule {
-                        selectors: style_rule.selectors.deep_clone(),
-                        vendor_prefix: css::VendorPrefix::NONE,
-                        declarations: css::DeclarationBlock {
-                            declarations: self.clone_decls(&entry.declarations),
-                            important_declarations: self.clone_decls(&entry.important_declarations),
-                        },
-                        rules: css::CssRuleList::default(),
-                        loc: style_rule.loc,
-                    })],
+                    v: vec![self.staged_rule(
+                        selectors.map(|list| list.deep_clone()),
+                        &entry.declarations,
+                        loc,
+                    )],
                 },
-                loc: style_rule.loc,
+                loc,
             }));
         }
 
@@ -150,17 +199,30 @@ impl<'a> PropertyHandlerContext<'a> {
 
     pub(crate) fn get_additional_rules<T>(
         &self,
-        style_rule: &css::StyleRule<T>,
-    ) -> Vec<css::CssRule<T>> {
+        selectors: &css::SelectorList<'bump>,
+        loc: css::Location,
+    ) -> Vec<css::CssRule<'bump, T>> {
         // TODO: :dir/:lang raises the specificity of the selector. Use :where to lower it?
         let mut dest: Vec<css::CssRule<T>> = Vec::new();
+        self.get_logical_rules(selectors, loc, &mut dest);
+        self.get_dark_rule(Some(selectors), loc, &mut dest);
+        dest
+    }
 
+    /// The `:dir(ltr)` and `:dir(rtl)` rules for the staged logical properties.
+    pub(crate) fn get_logical_rules<T>(
+        &self,
+        selectors: &css::SelectorList<'bump>,
+        loc: css::Location,
+        dest: &mut Vec<css::CssRule<'bump, T>>,
+    ) {
         if !self.ltr.is_empty() {
             self.get_additional_rules_helper(
                 css::selector::parser::Direction::Ltr,
                 &self.ltr,
-                style_rule,
-                &mut dest,
+                selectors,
+                loc,
+                dest,
             );
         }
 
@@ -168,18 +230,27 @@ impl<'a> PropertyHandlerContext<'a> {
             self.get_additional_rules_helper(
                 css::selector::parser::Direction::Rtl,
                 &self.rtl,
-                style_rule,
-                &mut dest,
+                selectors,
+                loc,
+                dest,
             );
         }
+    }
 
+    /// The `prefers-color-scheme: dark` rule for the staged `color-scheme` variables.
+    pub(crate) fn get_dark_rule<T>(
+        &self,
+        selectors: Option<&css::SelectorList<'bump>>,
+        loc: css::Location,
+        dest: &mut Vec<css::CssRule<'bump, T>>,
+    ) {
         if !self.dark.is_empty() {
             dest.push(css::CssRule::Media(MediaRule {
                 query: MediaList {
                     media_queries: {
                         // Arena-backed to match `MediaList.media_queries: Vec<_, ArenaPtr>`.
                         let mut list: Vec<MediaQuery, ArenaPtr> =
-                            Vec::with_capacity_in(1, ArenaPtr::new(self.bump_static()));
+                            Vec::with_capacity_in(1, ArenaPtr::new(self.arena));
 
                         list.push(MediaQuery {
                             qualifier: None,
@@ -193,69 +264,45 @@ impl<'a> PropertyHandlerContext<'a> {
                                         v: b"dark",
                                     }),
                                 },
-                                ArenaPtr::new(self.bump_static()),
+                                ArenaPtr::new(self.arena),
                             ))),
                         });
 
                         list
                     },
                 },
-                rules: {
-                    let mut list: css::CssRuleList<T> = css::CssRuleList::default();
-
-                    list.v.push(css::CssRule::Style(css::StyleRule {
-                        selectors: style_rule.selectors.deep_clone(),
-                        vendor_prefix: css::VendorPrefix::NONE,
-                        declarations: css::DeclarationBlock {
-                            declarations: self.clone_decls(&self.dark),
-                            important_declarations: css::DeclarationList::new_in(
-                                self.bump_static(),
-                            ),
-                        },
-                        rules: css::CssRuleList::default(),
-                        loc: style_rule.loc,
-                    }));
-
-                    list
+                rules: css::CssRuleList {
+                    v: vec![self.staged_rule(
+                        selectors.map(|list| list.deep_clone()),
+                        &self.dark,
+                        loc,
+                    )],
                 },
-                loc: style_rule.loc,
+                loc,
             }));
         }
-
-        dest
     }
 
-    // Takes the Direction value and a borrow of the decls Vec directly.
-    pub(crate) fn get_additional_rules_helper<T>(
+    fn get_additional_rules_helper<T>(
         &self,
         dir: css::selector::parser::Direction,
-        decls: &[css::Property],
-        sty: &css::StyleRule<T>,
-        dest: &mut Vec<css::CssRule<T>>,
+        decls: &StagedDeclarations<'bump>,
+        selectors: &css::SelectorList<'bump>,
+        loc: css::Location,
+        dest: &mut Vec<css::CssRule<'bump, T>>,
     ) {
-        let mut selectors = sty.selectors.deep_clone();
+        let mut selectors = selectors.deep_clone();
         for selector in selectors.v.slice_mut() {
             selector.append(css::Component::NonTsPseudoClass(css::PseudoClass::Dir {
                 direction: dir,
             }));
         }
 
-        let rule = css::StyleRule {
-            selectors,
-            vendor_prefix: css::VendorPrefix::NONE,
-            declarations: css::DeclarationBlock {
-                declarations: self.clone_decls(decls),
-                important_declarations: css::DeclarationList::new_in(self.bump_static()),
-            },
-            rules: css::CssRuleList::default(),
-            loc: sty.loc,
-        };
-
-        dest.push(css::CssRule::Style(rule));
+        dest.push(self.staged_rule(Some(selectors), decls, loc));
     }
 }
 
-impl<'a> PropertyHandlerContext<'a> {
+impl PropertyHandlerContext<'_, '_> {
     pub(crate) fn reset(&mut self) {
         // Per-element `deinit()` calls dropped — Vec::clear drops each element,
         // and SupportsEntry / Property own their resources via Drop.
@@ -266,51 +313,13 @@ impl<'a> PropertyHandlerContext<'a> {
     }
 }
 
-impl<'a> PropertyHandlerContext<'a> {
-    pub(crate) fn add_conditional_property(
-        &mut self,
-        condition: css::SupportsCondition,
-        property: css::Property,
-    ) {
-        if self.context != DeclarationContext::StyleRule {
-            return;
-        }
-
-        let found = 'brk: {
-            for supp in self.supports.iter_mut() {
-                if condition.eql(&supp.condition) {
-                    break 'brk Some(supp);
-                }
-            }
-            break 'brk None;
-        };
-
-        if let Some(entry) = found {
-            if self.is_important {
-                entry.important_declarations.push(property);
-            } else {
-                entry.declarations.push(property);
-            }
-        } else {
-            let mut important_declarations: Vec<css::Property> = Vec::new();
-            let mut declarations: Vec<css::Property> = Vec::new();
-            if self.is_important {
-                important_declarations.push(property);
-            } else {
-                declarations.push(property);
-            }
-            self.supports.push(SupportsEntry {
-                condition,
-                declarations,
-                important_declarations,
-            });
-        }
-    }
-
+impl<'a, 'bump> PropertyHandlerContext<'a, 'bump> {
+    /// `index` is where `unparsed` goes in the list of declarations.
     pub(crate) fn add_unparsed_fallbacks(
         &mut self,
-        bump: &bun_alloc::Arena,
-        unparsed: &mut UnparsedProperty,
+        bump: &'bump bun_alloc::Arena,
+        unparsed: &mut UnparsedProperty<'bump>,
+        index: usize,
     ) {
         if self.context != DeclarationContext::StyleRule
             && self.context != DeclarationContext::StyleAttribute
@@ -319,17 +328,100 @@ impl<'a> PropertyHandlerContext<'a> {
         }
 
         let fallbacks = unparsed.value.get_fallbacks(bump, &self.targets);
-        // `SmallList`
-        // has no `IntoIterator`, so spill to a Vec to preserve P3-before-LAB order.
-        for condition_and_fallback in fallbacks.to_owned_slice().into_vec() {
-            self.add_conditional_property(
-                condition_and_fallback.0,
-                css::Property::Unparsed(UnparsedProperty {
-                    // `PropertyId` is `Copy`.
-                    property_id: unparsed.property_id,
-                    value: condition_and_fallback.1,
-                }),
-            );
+        if self.context == DeclarationContext::StyleRule && fallbacks.iter().any(Option::is_some) {
+            let list = &mut self.color_fallbacks[usize::from(self.is_important)];
+            list.resize_with(list.len().max(index + 1), Default::default);
+            list[index] = fallbacks;
         }
+    }
+
+    /// The declaration meant for index `from` replaces the earlier one at `to`.
+    pub(crate) fn move_unparsed_fallbacks(&mut self, from: usize, to: usize) {
+        let list = &mut self.color_fallbacks[usize::from(self.is_important)];
+        let moved = list.get_mut(from).map(core::mem::take);
+        if let Some(replaced) = list.get_mut(to) {
+            *replaced = moved.unwrap_or_default();
+        }
+    }
+
+    /// The `:dir()` rules print after the rule, so they would beat the `all` that resets them.
+    pub(crate) fn remove_logical_rules(&mut self) {
+        // No context: a merged rule, minified again while the next rule's `:dir()` rules are staged.
+        if self.context == DeclarationContext::StyleRule {
+            self.ltr.list(self.is_important).clear();
+            self.rtl.list(self.is_important).clear();
+        }
+    }
+
+    /// The `@supports` rules print after the rule, so they repeat what overrides a part of them.
+    pub(crate) fn stage_supports_rules(&mut self, block: &css::DeclarationBlock<'bump>) {
+        if self.color_fallbacks.iter().all(Vec::is_empty) {
+            return;
+        }
+        let mut color_fallbacks = core::mem::take(&mut self.color_fallbacks);
+        let lists = [&block.declarations, &block.important_declarations];
+
+        for (list, fallbacks) in lists.into_iter().zip(&mut color_fallbacks) {
+            let mut overridden = Longhands::default();
+            for (index, declaration) in list.iter().enumerate().rev() {
+                if overridden.contains(Longhands::of(declaration.property_id()))
+                    && let Some(fallbacks) = fallbacks.get_mut(index)
+                {
+                    *fallbacks = Default::default();
+                }
+                overridden.insert(Longhands::always_set_by(declaration));
+            }
+        }
+
+        for (level, kind) in [ColorFallbackKind::P3, ColorFallbackKind::LAB]
+            .into_iter()
+            .enumerate()
+        {
+            let [declarations, important_declarations] = [0, 1].map(|importance| {
+                self.supports_declarations(lists[importance], &color_fallbacks[importance], level)
+            });
+            let declarations = StagedDeclarations {
+                declarations,
+                important_declarations,
+            };
+            if !declarations.is_empty() {
+                self.supports.push(SupportsEntry {
+                    condition: kind.supports_condition(),
+                    declarations,
+                });
+            }
+        }
+    }
+
+    fn supports_declarations(
+        &self,
+        list: &[css::Property<'bump>],
+        fallbacks: &[ColorFallbacks<'bump>],
+        level: usize,
+    ) -> Vec<css::Property<'bump>> {
+        use crate::generics::DeepClone as _;
+
+        let mut staged = Vec::new();
+        let mut staged_longhands = Longhands::default();
+        for (index, declaration) in list.iter().enumerate() {
+            let property_id = declaration.property_id();
+            let longhands = Longhands::of(property_id).in_any_writing_mode();
+            let fallbacks = fallbacks.get(index).map_or(&[][..], |all| &all[..=level]);
+            if !matches!(fallbacks.last(), Some(Some(_))) && !staged_longhands.intersects(longhands)
+            {
+                continue;
+            }
+
+            staged_longhands.insert(longhands);
+            // No browser has `lab()` without P3.
+            staged.push(match fallbacks.iter().flatten().next_back() {
+                Some(value) => css::Property::Unparsed(UnparsedProperty {
+                    property_id,
+                    value: value.deep_clone(self.arena),
+                }),
+                None => declaration.deep_clone(self.arena),
+            });
+        }
+        staged
     }
 }

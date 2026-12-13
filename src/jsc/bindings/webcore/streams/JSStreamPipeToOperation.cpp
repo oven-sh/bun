@@ -1,11 +1,9 @@
 #include "config.h"
 #include "JSStreamPipeToOperation.h"
 
-#include "AbortSignal.h"
 #include "DOMClientIsoSubspaces.h"
 #include "DOMIsoSubspaces.h"
-#include "JSAbortAlgorithm.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 #include "JSDOMBinding.h"
 #include "JSDOMGlobalObject.h"
 #include "JSReadRequest.h"
@@ -315,8 +313,7 @@ void JSStreamPipeToOperation::finalize(JSGlobalObject* globalObject)
     writer->m_pipeOperation.clear();
     reader->m_pipeOperation.clear();
     if (m_abortAlgorithmId) {
-        auto& signal = downcast<JSAbortSignal>(this->signal())->wrapped();
-        AbortSignal::removeAbortAlgorithmFromSignal(signal, m_abortAlgorithmId);
+        downcast<Bun::Bindgen::Generated::JSAbortSignal>(this->signal())->removeAbortAlgorithm(globalObject, m_abortAlgorithmId);
         m_abortAlgorithmId = 0;
     }
     auto* promise = this->promise();
@@ -566,9 +563,9 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
     auto* runtime = JSStreamsRuntime::from(globalObject);
 
     if (JSObject* signalObject = op->signal()) {
-        auto& signal = downcast<WebCore::JSAbortSignal>(signalObject)->wrapped();
-        if (signal.aborted()) {
-            JSValue reason = signal.jsReason(*globalObject);
+        auto* signal = downcast<Bindgen::Generated::JSAbortSignal>(signalObject);
+        if (signal->isAborted()) {
+            JSValue reason = signal->abortReason(globalObject);
             RETURN_IF_EXCEPTION(scope, );
             RELEASE_AND_RETURN(scope, op->onSignalAbort(globalObject, reason));
         }
@@ -578,8 +575,9 @@ void startPipeToOperation(JSGlobalObject* globalObject, JSStreamPipeToOperation*
         auto sourceCode = makeSource("pipeToAbortAlgorithm"_s, SourceOrigin(), SourceTaintedOrigin::Untainted);
         auto* boundAlgorithm = JSBoundFunction::create(vm, globalObject, runtime->boundPipeAbortAlgorithm(), jsUndefined(), ArgList(boundArguments), 1, nullptr, sourceCode);
         RETURN_IF_EXCEPTION(scope, );
-        op->m_abortAlgorithmId = WebCore::AbortSignal::addAbortAlgorithmToSignal(signal, WebCore::JSAbortAlgorithm::create(vm, boundAlgorithm));
+        JSValue algorithmId = signal->addAbortAlgorithm(globalObject, boundAlgorithm);
         RETURN_IF_EXCEPTION(scope, );
+        op->m_abortAlgorithmId = algorithmId.asNumber();
     }
 
     const auto* reader = op->reader();

@@ -6,7 +6,7 @@
 # `mod` declarations from there. `vendor/lolhtml` (the `lol_html` crate) is
 # reachable as a direct path dependency of `bun_runtime`/`bun_bundler`; `test/`
 # has Rust test fixtures (e.g. the tonic gRPC server) with their own
-# out-of-workspace `Cargo.toml`; `build/` is the gitignored ninja output dir
+# out-of-workspace `Cargo.toml`; `build/` is the gitignored output dir
 # (codegen .rs, cargo target dir). None should be reformatted by CI even if a
 # future change makes them reachable.
 #

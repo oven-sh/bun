@@ -1,5 +1,5 @@
 // Local UDP DNS server that answers every query with TC=1 (truncated) so
-// c-ares retries over TCP on the same port, plus a TCP DNS server that
+// the resolver retries over TCP on the same port, plus a TCP DNS server that
 // returns a single TXT "hello" record. The Resolver query then exercises
 // FilePoll with both .poll_readable and .poll_writable set on one fd.
 import dgram from "node:dgram";
@@ -42,7 +42,7 @@ const txtAnswer = Buffer.from([
 function onTcpConnection(socket: net.Socket) {
   let buf = Buffer.alloc(0);
   socket.on("data", chunk => {
-    buf = Buffer.concat([buf, chunk]);
+    buf = Buffer.concat([buf, chunk as Buffer]);
     while (buf.length >= 2) {
       const len = buf.readUInt16BE(0);
       if (buf.length < 2 + len) break;
@@ -59,17 +59,18 @@ function onTcpConnection(socket: net.Socket) {
   socket.on("error", () => {});
 }
 
-// c-ares talks to one server address on both UDP and TCP, so both listeners
+// The resolver talks to one server address on both UDP and TCP, so both listeners
 // must share a port. Bind UDP on an ephemeral port and then try TCP on the
 // same number; the kernel only guarantees that port was free for UDP, so if
-// TCP is already taken (EADDRINUSE) drop both and pick another.
+// TCP is already taken (EADDRINUSE) or Windows reserves the port (EACCES), drop
+// both and pick another.
 async function bindPair(): Promise<{ udp: dgram.Socket; tcp: net.Server; port: number }> {
   let lastErr: unknown;
   for (let i = 0; i < 32; i++) {
     const udp = dgram.createSocket("udp4");
     udp.bind(0, "127.0.0.1");
     await once(udp, "listening");
-    const port = (udp.address() as dgram.AddressInfo).port;
+    const port = (udp.address() as net.AddressInfo).port;
 
     const tcp = net.createServer(onTcpConnection);
     try {
@@ -81,7 +82,8 @@ async function bindPair(): Promise<{ udp: dgram.Socket; tcp: net.Server; port: n
       lastErr = e;
       udp.close();
       tcp.close();
-      if ((e as NodeJS.ErrnoException).code === "EADDRINUSE") continue;
+      const { code } = e as NodeJS.ErrnoException;
+      if (code === "EADDRINUSE" || code === "EACCES") continue;
       throw e;
     }
     return { udp, tcp, port };

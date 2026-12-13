@@ -21,12 +21,12 @@ use crate::program::Host;
     clippy::disallowed_types,
     reason = "vendored react_compiler_hir HashSet<BindingId> contract"
 )]
-type RefSet = std::collections::HashSet<Ref>;
+type RefSet = crate::collections::FxHashSet<Ref>;
 #[allow(
     clippy::disallowed_types,
     reason = "vendored react_compiler_hir HashMap<BindingId, _> contract"
 )]
-type RefMap<V> = std::collections::HashMap<Ref, V>;
+type RefMap<V> = crate::collections::FxHashMap<Ref, V>;
 
 #[derive(Default)]
 struct BindingInfo {
@@ -41,7 +41,7 @@ struct ContextIdentifierVisitor<'a> {
     /// Lexical scope stack for resolving `RefTag::SourceContentsSlice`
     /// references to their declaring `Symbol` ref (this pass runs before the
     /// parser's visit pass that would normally rewrite them).
-    scope_stack: Vec<&'a ast::Scope>,
+    scope_stack: Vec<&'a ast::scope::Members<'a>>,
     /// Stack of inner function scopes encountered during traversal.
     /// Empty when at the top level of the function being compiled.
     function_stack: Vec<()>,
@@ -76,7 +76,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
     fn push_scope(&mut self, loc: Loc) {
         let next = self
             .host
-            .scope_for_loc(loc)
+            .members_for_loc(loc)
             .unwrap_or_else(|| self.current_scope());
         self.scope_stack.push(next);
     }
@@ -86,7 +86,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
         self.scope_stack.pop();
     }
 
-    fn current_scope(&self) -> &'a ast::Scope {
+    fn current_scope(&self) -> &'a ast::scope::Members<'a> {
         *self.scope_stack.last().expect("scope_stack never empty")
     }
 
@@ -96,14 +96,9 @@ impl<'a> ContextIdentifierVisitor<'a> {
             return ref_;
         }
         let name = self.host.ref_name(ref_);
-        let mut scope = Some(self.current_scope());
-        while let Some(s) = scope {
-            if let Some(member) = s.members.get(name) {
-                return member.ref_;
-            }
-            scope = s.parent.as_deref();
-        }
-        ref_
+        self.current_scope()
+            .get(name)
+            .map_or(ref_, |member| member.ref_)
     }
 
     fn record_decl(&mut self, ref_: Ref) {
@@ -137,6 +132,9 @@ impl<'a> ContextIdentifierVisitor<'a> {
     }
 
     fn walk_binding_decl(&mut self, binding: &ast::Binding) {
+        if !self.env.has_stack() {
+            return;
+        }
         match &binding.data {
             B::BIdentifier(id) => self.record_decl(id.r#ref),
             B::BArray(arr) => {
@@ -230,6 +228,9 @@ impl<'a> ContextIdentifierVisitor<'a> {
     }
 
     fn walk_stmt(&mut self, stmt: &Stmt) {
+        if !self.env.has_stack() {
+            return;
+        }
         let stmt_loc = stmt.loc;
         match &stmt.data {
             StmtData::SBlock(b) => {
@@ -378,10 +379,13 @@ impl<'a> ContextIdentifierVisitor<'a> {
     }
 
     #[allow(
-        clippy::large_stack_frames,
+        clippy::large_unopt_stack_frames,
         reason = "expr::Data variants are arena-backed StoreRef; live residency is bounded"
     )]
     fn walk_expr(&mut self, e: &Expr) {
+        if !self.env.has_stack() {
+            return;
+        }
         match &e.data {
             Data::EObjectJSON(_) | Data::EArrayJSON(_) => {}
             Data::EIdentifier(id) => self.check_captured_reference(id.ref_),
@@ -485,7 +489,7 @@ impl<'a> ContextIdentifierVisitor<'a> {
             }
             Data::ETemplate(t) => {
                 if let Some(tag) = &t.tag {
-                    self.walk_expr(tag);
+                    self.walk_expr(&tag.expr);
                 }
                 for part in t.parts() {
                     self.walk_expr(&part.value);
@@ -546,6 +550,9 @@ fn walk_lval_for_reassignment(
     visitor: &mut ContextIdentifierVisitor<'_>,
     pattern: &Expr,
 ) -> Result<(), CompilerError> {
+    if !visitor.env.has_stack() {
+        return Ok(());
+    }
     match &pattern.data {
         Data::EIdentifier(ident) => {
             visitor.handle_reassignment_identifier(ident.ref_);
@@ -656,7 +663,7 @@ pub(crate) fn find_context_identifiers(
     let mut visitor = ContextIdentifierVisitor {
         host,
         env,
-        scope_stack: vec![host.module_scope()],
+        scope_stack: vec![host.module_members()],
         function_stack: Vec::new(),
         binding_info: RefMap::default(),
         decl_depth: RefMap::default(),
@@ -671,6 +678,9 @@ pub(crate) fn find_context_identifiers(
     visitor.walk_args(func.args());
     visitor.walk_stmts(func.body().stmts.slice());
 
+    if !visitor.env.has_stack() {
+        return Err(super::nested_too_deeply().into());
+    }
     if let Some(error) = visitor.error {
         return Err(error);
     }

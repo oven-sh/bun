@@ -3,9 +3,10 @@
 // JSWebView::createAndSend (JSWebView.cpp).
 
 #include "root.h"
+#include "RemovableFeatures.h"
 #include "JSWebView.h"
 #include "ZigGlobalObject.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include "ErrorCode.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/InternalFunction.h>
@@ -71,7 +72,7 @@ InternalFunction* createJSWebViewConstructor(VM& vm, JSGlobalObject* globalObjec
     // EventTarget. Lets static-method lookup fall through, and `extends
     // Bun.WebView` in user code transitively picks up EventTarget's own
     // static Symbol.hasInstance-less instanceof behavior.
-    auto* etCtor = WebCore::JSEventTarget::getConstructor(vm, globalObject).getObject();
+    auto* etCtor = JSWebView::Base::getConstructor(vm, globalObject).getObject();
     auto* structure = JSWebViewConstructor::createStructure(vm, globalObject, etCtor);
     return JSWebViewConstructor::create(vm, structure, prototype);
 }
@@ -93,12 +94,14 @@ JSC_DEFINE_HOST_FUNCTION(callWebView, (JSGlobalObject * globalObject, CallFrame*
 // ESRCH, discarded).
 JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject*, CallFrame*))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, jsWebViewConstructorCloseAll);
     Bun__WebView__closeAllForTermination();
     return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, constructWebView);
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

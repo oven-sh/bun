@@ -4,7 +4,19 @@ use helloworld::{HelloRequest, HelloReply};
 use tokio::net::TcpListener;
 
 pub mod helloworld {
-    tonic::include_proto!("helloworld");
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct HelloRequest {
+        #[prost(string, tag = "1")]
+        pub name: String,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    pub struct HelloReply {
+        #[prost(string, tag = "1")]
+        pub message: String,
+    }
+
+    include!(concat!(env!("OUT_DIR"), "/helloworld.Greeter.rs"));
 }
 
 #[derive(Default)]

@@ -1,5 +1,5 @@
 # Ensures that commands run in a Visual Studio environment.
-# This is required to run commands like cmake and ninja on Windows.
+# This is required to run commands like msbuild on Windows.
 
 $ErrorActionPreference = "Stop"
 
@@ -15,7 +15,8 @@ if($env:VSINSTALLDIR -eq $null) {
     throw "Command not found: vswhere (did you install Visual Studio?)"
   }
 
-  $vsDir = (& $vswhere -prerelease -latest -property installationPath)
+  # -products *: without it vswhere leaves out Build Tools, which is what CI's images have.
+  $vsDir = (& $vswhere -products * -prerelease -latest -property installationPath)
   if ($vsDir -eq $null) {
     # Check common VS installation paths
     $searchPaths = @(
@@ -38,7 +39,19 @@ if($env:VSINSTALLDIR -eq $null) {
     $vsShell = (Join-Path -Path $vsDir -ChildPath "Common7\Tools\Launch-VsDevShell.ps1")
     # -HostArch only accepts "x86" or "amd64" — even on native ARM64, use "amd64"
     $hostArch = if ($script:VsArch -eq "arm64") { "amd64" } else { $script:VsArch }
-    . $vsShell -Arch $script:VsArch -HostArch $hostArch
+    # Launch-VsDevShell.ps1 reads the new environment back one line at a time, as NAME=VALUE. A value of several
+    # lines (BUILDKITE_MESSAGE is the commit message) reads as several variables, some with names that cannot be set.
+    $multilineVariables = @(Get-ChildItem Env: | Where-Object { $_.Value -match "[\r\n]" })
+    foreach ($variable in $multilineVariables) {
+      Remove-Item -LiteralPath "Env:$($variable.Name)"
+    }
+    try {
+      . $vsShell -Arch $script:VsArch -HostArch $hostArch 6>&1 | Out-String -Stream | Where-Object { $_ -notmatch '^\*\*' } | Write-Host
+    } finally {
+      foreach ($variable in $multilineVariables) {
+        Set-Item -LiteralPath "Env:$($variable.Name)" -Value $variable.Value
+      }
+    }
 
     # VS dev shell with -HostArch amd64 sets PROCESSOR_ARCHITECTURE=AMD64,
     # which causes CMake to misdetect the system as x64. Restore it on ARM64.
@@ -47,6 +60,11 @@ if($env:VSINSTALLDIR -eq $null) {
     }
   } finally {
     Pop-Location
+  }
+
+  # Launch-VsDevShell.ps1 only prints a message when it fails.
+  if ($env:VSINSTALLDIR -eq $null) {
+    throw "Launch-VsDevShell.ps1 did not load the Visual Studio environment."
   }
 }
 
@@ -61,25 +79,6 @@ if ($args.Count -gt 0) {
     $commandArgs = @($args[1..($args.Count - 1)] | % {$_})
   }
 
-  # Don't print the full command as it may contain sensitive information like certificates
-  # Just show the command name and basic info
-  $displayArgs = @()
-  foreach ($arg in $commandArgs) {
-    if ($arg -match "^-") {
-      # Include flags
-      $displayArgs += $arg
-    } elseif ($arg -match "\.(mjs|js|ts|cmake|zig|cpp|c|h|exe)$") {
-      # Include file names
-      $displayArgs += $arg
-    } elseif ($arg.Length -gt 100) {
-      # Truncate long arguments (likely certificates or encoded data)
-      $displayArgs += "[REDACTED]"
-    } else {
-      $displayArgs += $arg
-    }
-  }
-
-  Write-Host "$ $command $displayArgs"
   & $command $commandArgs
   exit $LASTEXITCODE
 }

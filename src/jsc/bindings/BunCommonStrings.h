@@ -6,7 +6,6 @@
     macro(require, require) \
     macro(resolve, resolve) \
     macro(mockedFunction, mockedFunction) \
-    macro(binaryTypeBlob, blob) \
     macro(close, close) \
     macro(end, end) \
     macro(flush, flush) \
@@ -23,6 +22,26 @@
 // These ones don't need to be in BunBuiltinNames.h
 // If we don't use it as an identifier name, but we want to avoid allocating the string frequently, put it in this list.
 #define BUN_COMMON_STRINGS_EACH_NAME_NOT_BUILTIN_NAMES(macro) \
+    macro(envALL_PROXY, "ALL_PROXY") \
+    macro(envAllProxy, "all_proxy") \
+    macro(envHTTPS_PROXY, "HTTPS_PROXY") \
+    macro(envHttpsProxy, "https_proxy") \
+    macro(envHTTP_PROXY, "HTTP_PROXY") \
+    macro(envHttpProxy, "http_proxy") \
+    macro(envNO_PROXY, "NO_PROXY") \
+    macro(envNoProxy, "no_proxy") \
+    macro(fetchOptionCompress, "compress") \
+    macro(fetchOptionDecompress, "decompress") \
+    macro(fetchOptionKeepalive, "keepalive") \
+    macro(fetchOptionMaxRedirects, "maxRedirects") \
+    macro(fetchOptionProtocol, "protocol") \
+    macro(fetchOptionProxy, "proxy") \
+    macro(fetchOptionS3, "s3") \
+    macro(fetchOptionSession, "session") \
+    macro(fetchOptionTimeout, "timeout") \
+    macro(fetchOptionTls, "tls") \
+    macro(fetchOptionUnix, "unix") \
+    macro(fetchOptionVerbose, "verbose") \
     macro(httpACL, "ACL") \
     macro(httpBIND, "BIND") \
     macro(httpCHECKOUT, "CHECKOUT") \
@@ -73,9 +92,9 @@
     macro(base64, "base64") \
     macro(base64url, "base64url") \
     macro(binaryTypeArrayBuffer, "arraybuffer") \
-    macro(binaryTypeNodeBuffer, "nodebuffer") \
     macro(binaryTypeUint8Array, "uint8array") \
     macro(buffer, "buffer") \
+    macro(fetchBasic, "basic") \
     macro(fetchCors, "cors") \
     macro(fetchFollow, "follow") \
     macro(fetchForceCache, "force-cache") \
@@ -93,16 +112,13 @@
     macro(ipv6Lower, "ipv6") \
     macro(keyTypeSecret, "secret") \
     macro(latin1, "latin1") \
-    macro(lax, "lax") \
     macro(mockResultIncomplete, "incomplete") \
-    macro(none, "none") \
-    macro(protocolHttp, "http") \
-    macro(protocolHttps, "https") \
     macro(quicDatagramAbandoned, "abandoned") \
     macro(quicDatagramAcknowledged, "acknowledged") \
     macro(quicDatagramLost, "lost") \
     macro(s3Error, "S3Error") \
-    macro(strict, "strict") \
+    macro(mySQLError, "MySQLError") \
+    macro(postgresError, "PostgresError") \
     macro(jwkCrv, "crv") \
     macro(jwkD, "d") \
     macro(jwkDp, "dp") \

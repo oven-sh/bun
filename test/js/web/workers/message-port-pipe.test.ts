@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug } from "harness";
 import { receiveMessageOnPort } from "node:worker_threads";
 
-// Exercises the MessagePortPipe layer that backs MessagePort/MessageChannel:
+// Exercises the pipe that backs MessagePort/MessageChannel:
 // cross-thread wakeup coalescing, per-pipe isolation (no global registry),
 // and thread-safety under concurrent channel churn.
 
@@ -366,7 +366,7 @@ describe("MessagePort pipe", () => {
 });
 
 // worker.postMessage / parentPort.postMessage go through the same coalesced
-// inbox+batch-drain path as MessagePortPipe. Verify the observable ordering
+// inbox+batch-drain path as a MessagePort. Verify the observable ordering
 // matches Node: messages arrive in order with a microtask checkpoint between
 // each, for both directions.
 describe("Worker postMessage inbox", () => {
@@ -479,3 +479,111 @@ describe("Worker postMessage inbox", () => {
     expect(exitCode).toBe(0);
   });
 });
+
+test("a listening port that is collected before it hears of its peer's close lets the process exit", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `(() => {
+        for (let i = 0; i < 20; i++) {
+          const { port1, port2 } = new MessageChannel();
+          port1.addEventListener("message", () => {});
+          port2.close();
+        }
+      })();
+      Bun.gc(true);
+      if (require("bun:jsc").heapStats().objectTypeCounts.MessagePort >= 40) console.log("nothing was collected");`,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "", stderr: "", exitCode: 0 });
+});
+
+test("the last messages of a closed peer wait while nobody listens", async () => {
+  const { port1, port2 } = new MessageChannel();
+  const closed = new Promise(resolve => port1.addEventListener("close", resolve));
+  for (let i = 0; i < 3; i++) port2.postMessage(i);
+  port2.close();
+  const first = new Promise<any>(resolve => port1.addEventListener("message", resolve, { once: true }));
+  expect((await first).data).toBe(0);
+  await closed;
+  expect([receiveMessageOnPort(port1 as any), receiveMessageOnPort(port1 as any)]).toEqual([
+    { message: 1 },
+    { message: 2 },
+  ]);
+  port1.close();
+});
+
+test("a backlog keeps its order when its port is transferred again and again", () => {
+  const carrier = new MessageChannel();
+  let { port1: receiver, port2: sender } = new MessageChannel();
+  const received: number[] = [];
+  let sent = 0;
+  for (const [toSend, toRead] of [
+    [100, 40],
+    [50, 1],
+    [0, 70],
+    [1, 0],
+    [200, 239],
+    [33, 34],
+  ]) {
+    for (let i = 0; i < toSend; i++) sender.postMessage(sent++);
+    for (let i = 0; i < toRead; i++) received.push(receiveMessageOnPort(receiver as any)!.message);
+    carrier.port1.postMessage(receiver, [receiver]);
+    receiver = receiveMessageOnPort(carrier.port2 as any)!.message;
+  }
+  expect(receiveMessageOnPort(receiver as any)).toBeUndefined();
+  expect(received).toEqual(Array.from({ length: sent }, (_, i) => i));
+  for (const port of [receiver, carrier.port1]) port.close();
+});
+
+test("close() closes the ports in a backlog, and a listener that calls it gets all of the backlog", async () => {
+  const [dropped, flushed] = [new MessageChannel(), new MessageChannel()];
+  const peers = Array.from({ length: 100 }, () => {
+    const { port1, port2 } = new MessageChannel();
+    dropped.port1.postMessage(port1, [port1]);
+    return new Promise(resolve => port2.addEventListener("close", resolve));
+  });
+  receiveMessageOnPort(dropped.port2 as any)!.message.close();
+  dropped.port2.close();
+  await Promise.all(peers);
+
+  let received = 0;
+  for (let i = 0; i < 1500; i++) flushed.port1.postMessage(i);
+  flushed.port2.onmessage = () => {
+    if (!received++) flushed.port2.close();
+  };
+  await new Promise(resolve => flushed.port2.addEventListener("close", resolve));
+  expect(received).toBe(1500);
+});
+
+// Roots come in blocks of 960. To allocate one collects here, and finalizes the peer of the port that it is for.
+test("a port gets a listener while its peer is collected", async () => {
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `const listener = () => {};
+      const [ports, peers] = [[], []];
+      for (let i = 0; i < 40; i++) {
+        const { port1, port2 } = new MessageChannel();
+        ports.push(port1), peers.push(port2);
+      }
+      for (let i = 0; i < 930; i++) setTimeout(listener, 1e9);
+      ports.pop().addEventListener("close", listener);
+      peers.fill(null);
+      for (let i = 0; i < ports.length; i++) ports[i].addEventListener("close", listener);
+      console.log("done");
+      process.exit(0);`,
+    ],
+    env: { ...bunEnv, BUN_JSC_slowPathAllocsBetweenGCs: "1" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "done\n", stderr: "", exitCode: 0 });
+}, 60_000);

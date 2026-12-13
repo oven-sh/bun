@@ -1,0 +1,33 @@
+[package]
+name = "mordant"
+version = "0.1.0"
+authors = ["Alistair Smith"]
+description = "Lints that find code where the type system is not enforcing the invariants the code depends on"
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Links the compiler's own crates, so it stays out of the workspace that it lints.
+[workspace]
+members = ["world"]
+
+[lints.rust]
+# `mordant-driver` sets `--cfg mordant` while it lints, and a plain `cargo build`
+# or `cargo clippy` does not. That is what lets this pack `allow` one of its own
+# lints in its own source without `unknown_lints` firing when the pack is
+# compiled off-driver.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(mordant)'] }
+
+[dependencies]
+annotate-snippets = "0.12"
+clippy_utils = { git = "https://github.com/rust-lang/rust-clippy", rev = "ab650f430a436892e88820e2058d6b987961812c" }
+mordant_world = { path = "world" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[dev-dependencies]
+compiletest_rs = "0.11"
+
+[package.metadata.rust-analyzer]
+rustc_private = true

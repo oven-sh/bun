@@ -1,6 +1,6 @@
 import { serve } from "bun";
 import { describe, expect, test } from "bun:test";
-import { isWindows, tmpdirSync } from "../../../harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, isLinux, isWindows, tempDir, tls, tmpdirSync } from "../../../harness";
 
 const defaultHostname = "localhost";
 
@@ -217,6 +217,191 @@ describe("Bun.serve websocket options", () => {
     });
     server.stop();
   });
+
+  test("idleTimeout above 960 throws instead of wrapping at 2^16", () => {
+    // 65536 and 65566 used to wrap to 0 and 30 as u16 and be accepted.
+    for (const idleTimeout of [961, 65536, 65566, 2 ** 32 + 30]) {
+      expect(() =>
+        serve({
+          port: 0,
+          websocket: { message() {}, idleTimeout },
+          fetch() {
+            return new Response("ok");
+          },
+        }),
+      ).toThrow("websocket expects idleTimeout to be 960 or less");
+    }
+
+    // 960 itself is still accepted.
+    using server = serve({
+      port: 0,
+      websocket: { message() {}, idleTimeout: 960 },
+      fetch() {
+        return new Response("ok");
+      },
+    });
+    server.stop();
+  });
+
+  test("maxPayloadLength above 2^32 clamps instead of wrapping to a tiny limit", async () => {
+    // 2^32 + 16 used to truncate to 16, so every message over 16 bytes
+    // killed the connection.
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: {
+        maxPayloadLength: 2 ** 32 + 16,
+        message(ws, message) {
+          ws.send(`echo:${message.length}`);
+        },
+      },
+      fetch(req, server) {
+        if (server.upgrade(req)) {
+          return;
+        }
+        return new Response("Not a websocket", { status: 400 });
+      },
+    });
+
+    const { promise, resolve, reject } = Promise.withResolvers<string>();
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    ws.onopen = () => ws.send(Buffer.alloc(100, "x").toString());
+    ws.onmessage = e => resolve(e.data as string);
+    ws.onerror = () => reject(new Error("websocket errored before echo"));
+    ws.onclose = e => reject(new Error(`closed before echo: code ${e.code}`));
+    try {
+      expect(await promise).toBe("echo:100");
+    } finally {
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+      server.stop(true);
+    }
+  });
+
+  test("backpressureLimit above 2^32 clamps instead of wrapping to a tiny limit", async () => {
+    // 2^32 + 1 used to truncate to 1 byte, so once a send left anything
+    // buffered, the next send was dropped (returned 0).
+    const { promise, resolve, reject } = Promise.withResolvers<number[]>();
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket: {
+        backpressureLimit: 2 ** 32 + 1,
+        open(ws) {
+          const data = new Uint8Array(4 * 1024 * 1024);
+          const results: number[] = [];
+          for (let i = 0; i < 6; i++) {
+            results.push(ws.send(data));
+          }
+          resolve(results);
+        },
+        message() {},
+      },
+      fetch(req, server) {
+        if (server.upgrade(req)) {
+          return;
+        }
+        return new Response("Not a websocket", { status: 400 });
+      },
+    });
+
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    ws.onerror = () => reject(new Error("websocket errored before open"));
+    ws.onclose = e => reject(new Error(`closed before open: code ${e.code}`));
+    try {
+      const results = await promise;
+      // 0 means dropped for exceeding backpressureLimit; a ~4 GiB limit must
+      // never drop 24 MB of queued sends (-1 backpressure and >0 sent are fine).
+      expect(results.filter(r => r === 0)).toEqual([]);
+    } finally {
+      ws.onerror = null;
+      ws.onclose = null;
+      ws.close();
+      server.stop(true);
+    }
+  });
+
+  test.each([
+    ["{}", {}],
+    ["{ perMessageDeflate: true }", { perMessageDeflate: true }],
+    ["{ idleTimeout: 30 }", { idleTimeout: 30 }],
+    ["{ error() {} }", { error() {} }],
+  ])("websocket: %s works without a message handler", async (_label, websocket) => {
+    using server = serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      websocket,
+      fetch(req, server) {
+        if (server.upgrade(req)) {
+          return;
+        }
+        return new Response("Not a websocket", { status: 400 });
+      },
+    });
+
+    const { promise, resolve, reject } = Promise.withResolvers<number>();
+    const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    ws.onopen = () => {
+      ws.send("ignored");
+      ws.close(1000);
+    };
+    ws.onerror = () => reject(new Error("websocket errored"));
+    ws.onclose = e => resolve(e.code);
+    expect(await promise).toBe(1000);
+  });
+
+  test.each(["compress", "decompress"])("throws on an invalid perMessageDeflate.%s", key => {
+    for (const value of ["1KB", "Shared", 1, {}]) {
+      expect(() =>
+        serve({
+          port: 0,
+          websocket: { message() {}, perMessageDeflate: { [key]: value } as any },
+          fetch() {
+            return new Response("ok");
+          },
+        }),
+      ).toThrow(`websocket expects a valid ${key} option`);
+    }
+  });
+
+  test.each(["open", "message", "ping", "pong", "close"])(
+    "websocket.error is called with (error, ws) when %s throws",
+    async name => {
+      let handlerSocket: unknown;
+      const { promise, resolve } = Promise.withResolvers<unknown[]>();
+      using server = serve({
+        port: 0,
+        hostname: "127.0.0.1",
+        websocket: {
+          [name](ws: unknown) {
+            handlerSocket = ws;
+            throw new Error(`thrown by ${name}`);
+          },
+          error(...args: unknown[]) {
+            resolve(args);
+          },
+        },
+        fetch(req, server) {
+          if (server.upgrade(req)) {
+            return;
+          }
+          return new Response("Not a websocket", { status: 400 });
+        },
+      });
+
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+      ws.onopen = () => {
+        ws.send("x");
+        ws.ping();
+        ws.pong();
+        ws.close();
+      };
+      const args = await promise;
+      expect(args).toEqual([new Error(`thrown by ${name}`), handlerSocket]);
+      expect(args[1]).toBe(handlerSocket);
+    },
+  );
 });
 
 describe("Bun.serve development options", () => {
@@ -261,12 +446,59 @@ describe("Bun.serve development options", () => {
     expect(server.development).toBe(false);
     server.stop();
   });
+
+  describe.each(["NODE_ENV", "BUN_ENV"])("the default follows process.env.%s at the time of the call", key => {
+    async function run(atLaunch: string | undefined) {
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const key = ${JSON.stringify(key)};
+           const development = options => {
+             using server = Bun.serve({ port: 0, fetch: () => new Response("ok"), ...options });
+             return server.development;
+           };
+           const results = { atLaunch: development() };
+           process.env[key] = "production";
+           results.production = development();
+           results.productionWithOption = development({ development: true });
+           process.env[key] = "development";
+           results.development = development();
+           delete process.env[key];
+           results.deleted = development();
+           console.log(JSON.stringify(results));`,
+        ],
+        env: { ...bunEnv, NODE_ENV: undefined, BUN_ENV: undefined, [key]: atLaunch },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      return { stdout: stdout && JSON.parse(stdout), stderr, exitCode };
+    }
+
+    test.concurrent("when it's unset at launch", async () => {
+      expect(await run(undefined)).toEqual({
+        stdout: { atLaunch: true, production: false, productionWithOption: true, development: true, deleted: true },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+
+    test.concurrent("but a process launched in production stays in production", async () => {
+      expect(await run("production")).toEqual({
+        stdout: { atLaunch: false, production: false, productionWithOption: true, development: false, deleted: false },
+        stderr: "",
+        exitCode: 0,
+      });
+    });
+  });
 });
 
 describe("Bun.serve static routes", () => {
   test("static route handling", () => {
     using server = serve({
       port: 0,
+      // @ts-expect-error deprecated alias of routes
       static: {
         "/": new Response("Home"),
         "/about": new Response("About"),
@@ -306,6 +538,51 @@ describe("Bun.serve unix socket", () => {
   });
 });
 
+describe("Bun.serve unix socket url", () => {
+  // A relative path's first segment is the URL's host, which forbids more bytes than a path does.
+  test.skipIf(isWindows)("percent-encodes what the URL parser can't keep", () => {
+    using dir = tempDir("unix-url", { "sub dir": {} });
+    const cwd = process.cwd();
+    process.chdir(String(dir));
+    try {
+      for (const [path, href] of [
+        ["C:\\test", "unix://C%3A%5Ctest"],
+        ["a#b?c.sock", "unix://a%23b%3Fc.sock"],
+        ["[a b]@c%d.sock", "unix://%5Ba%20b%5D%40c%25d.sock"],
+        ["a+b=c,d.sock", "unix://a+b=c,d.sock"],
+        ["sub dir/a:b@c.sock", "unix://sub%20dir/a:b@c.sock"],
+        [`${dir}/a b#c%d.sock`, `unix://${dir}/a%20b%23c%25d.sock`],
+        [`${dir}/a+b=c@d:e.sock`, `unix://${dir}/a+b=c@d:e.sock`],
+        // Not a string, so its path is "[object Bun]".
+        [Bun, "unix://%5Bobject%20Bun%5D"],
+      ] as [string, string][]) {
+        using server = serve({ unix: path, fetch: () => new Response("ok") });
+        const url = server.url;
+        expect({ href: url.href, decoded: decodeURIComponent(url.hostname + url.pathname) }).toEqual({
+          href,
+          decoded: String(path),
+        });
+      }
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+
+  // https://github.com/oven-sh/bun/issues/40182
+  test.skipIf(!isWindows)("parses for a path with a drive letter and backslashes", () => {
+    using dir = tempDir("unix-url-drive", {});
+    const path = String(dir).replaceAll("/", "\\") + "\\test.sock";
+    using server = serve({ unix: path, fetch: () => new Response("ok") });
+    expect(decodeURIComponent(server.url.hostname)).toBe(path);
+  });
+
+  test.skipIf(!isLinux)("percent-encodes an abstract socket name", () => {
+    const name = "bun url test/" + Math.random().toString(36).slice(2);
+    using server = serve({ unix: "\0" + name, fetch: () => new Response("ok") });
+    expect(server.url.href).toBe(`abstract://${encodeURIComponent(name)}/`);
+  });
+});
+
 describe("Bun.serve hostname and port validation", () => {
   test("hostname with port 0 gets random port", () => {
     using server = serve({
@@ -334,15 +611,15 @@ describe("Bun.serve hostname and port validation", () => {
 
   test("hostname with unix should throw", () => {
     expect(() =>
+      // @ts-expect-error - Testing invalid combination
       serve({
-        // @ts-expect-error - Testing invalid combination
         hostname: defaultHostname,
         unix: "test.sock",
         fetch() {
           return new Response("ok");
         },
       }),
-    ).toThrow();
+    ).toThrow("Cannot specify both hostname and unix");
   });
 
   test("unix with no hostname/port is valid", () => {
@@ -445,7 +722,7 @@ describe("Bun.serve hostname and port validation", () => {
       let thrown: unknown;
       try {
         server.reload({
-          // @ts-expect-error - Testing invalid port values
+          // Testing invalid port values
           port: 65536,
           fetch() {
             return new Response("ok");
@@ -652,15 +929,56 @@ describe("Bun.serve hostname coercion", () => {
 describe("Bun.serve unix socket validation", () => {
   test("unix socket with hostname should throw", () => {
     expect(() =>
+      // @ts-expect-error - Testing invalid combination
       serve({
         unix: "/tmp/test.sock",
-        // @ts-expect-error - Testing invalid combination
         hostname: defaultHostname, // Cannot combine with unix
         fetch() {
           return new Response("ok");
         },
       }),
-    ).toThrow();
+    ).toThrow("Cannot specify both hostname and unix");
+  });
+
+  // HTTP/3 is the only protocol left, and it needs a UDP socket.
+  test("unix socket with http3 and no http1 or http2 should throw", () => {
+    expect(() =>
+      // @ts-expect-error - Testing invalid combination
+      serve({
+        unix: "bun-serve-args-http3-only.sock",
+        http1: false,
+        http3: true,
+        tls,
+        fetch() {
+          return new Response("ok");
+        },
+      }),
+    ).toThrow("Cannot disable http1 with a unix socket");
+  });
+
+  test("unix option does not leak the string", async () => {
+    // Both calls throw before binding a socket. The first rejects hostname + unix. The second accepts
+    // the unix path and throws for the missing handler.
+    const code = /* js */ `
+      const base = Buffer.alloc(512 * 1024, "x").toString();
+      function expectThrow(fn, fragment) {
+        try { fn(); } catch (e) { if (e.message.includes(fragment)) return; throw e; }
+        throw new Error("expected Bun.serve() to throw: " + fragment);
+      }
+      function once(i) {
+        expectThrow(() => Bun.serve({ hostname: "127.0.0.1", unix: "/tmp/a" + i + base, fetch() {} }), "both hostname and unix");
+        expectThrow(() => Bun.serve({ unix: "/tmp/b" + i + base }), "fetch");
+      }
+      for (let i = 0; i < 20; i++) once(i);
+      Bun.gc(true);
+      const before = process.memoryUsage.rss();
+      for (let i = 0; i < 200; i++) once(i);
+      Bun.gc(true);
+      console.log(JSON.stringify({ deltaMiB: (process.memoryUsage.rss() - before) / 1024 / 1024 }));
+    `;
+
+    // A leak keeps 200 copies of the 512 KiB path per call site, so at least 100 MiB.
+    await expectRssDeltaBelow(["--smol", "-e", code], { release: 40, debug: 55 });
   });
 
   describe("invalid unix socket paths should throw", () => {

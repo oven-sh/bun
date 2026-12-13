@@ -1,0 +1,2 @@
+[test]
+preload = ["./load_price.ts", "./mock_price.ts"]

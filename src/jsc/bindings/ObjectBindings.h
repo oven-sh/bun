@@ -1,5 +1,6 @@
 #pragma once
 #include "root.h"
+#include "headers-handwritten.h"
 #include <JavaScriptCore/IteratorOperations.h>
 #include <utility>
 
@@ -26,12 +27,39 @@ ALWAYS_INLINE JSC::JSValue getIfPropertyExistsPrototypePollutionMitigation(JSC::
     return getIfPropertyExistsPrototypePollutionMitigation(JSC::getVM(globalObject), globalObject, object, name);
 }
 
-/**
- * Gets an own property only (no prototype chain lookup).
- * Returns jsUndefined() if property doesn't exist as own property.
- * This is the strictest form of property access - use for security-critical options.
- */
-JSC::JSValue getOwnPropertyIfExists(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, const JSC::PropertyName& name);
+// Does [[DefineOwnProperty]] for a non-index data property and throws if the object rejects it. Plain objects use a direct store.
+ALWAYS_INLINE bool defineOwnDataProperty(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, JSC::PropertyName propertyName, JSC::JSValue value, unsigned attributes)
+{
+    auto& vm = JSC::getVM(globalObject);
+    JSC::Structure* structure = object->structure();
+    if (object->type() == JSC::FinalObjectType && structure->isStructureExtensible() && !JSC::isValidOffset(structure->get(vm, propertyName))) [[likely]] {
+        if (object->putDirect(vm, propertyName, value, attributes)) [[likely]]
+            return true;
+    }
+    JSC::PropertyDescriptor descriptor(value, attributes);
+    return object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, true);
+}
+
+// putDirect() that throws if the object rejects the store, as a read-only built-in object in a compiled executable does.
+ALWAYS_INLINE bool putDirectOrThrow(JSC::JSGlobalObject* globalObject, JSC::JSObject* object, JSC::PropertyName propertyName, JSC::JSValue value, unsigned attributes)
+{
+    if (object->putDirect(JSC::getVM(globalObject), propertyName, value, attributes)) [[likely]]
+        return true;
+    JSC::PropertyDescriptor descriptor(value, attributes);
+    return object->methodTable()->defineOwnProperty(object, globalObject, propertyName, descriptor, true);
+}
+
+// worker_threads.markAsUncloneable() and markAsUntransferable().
+void markAsUncloneable(JSC::VM&, JSC::JSObject&);
+void markAsUntransferable(JSC::VM&, JSC::JSObject&);
+
+// Whether a name gets a place in the cache of identifiers. What it replaces can run the finalizer of an addon.
+enum class NameIs : uint8_t {
+    Common,
+    Rare,
+};
+
+JSC::Identifier toIdentifier(JSC::VM&, const EncodedSlice&, NameIs);
 
 // Whether `getIteratorResult` runs `get(value)` on a result whose `done` is true. IteratorStepValue never does.
 enum class IteratorDoneValue : uint8_t {

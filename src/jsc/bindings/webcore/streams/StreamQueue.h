@@ -27,6 +27,7 @@
 
 #include "root.h"
 #include "StreamsForward.h"
+#include "VectorSizeLimit.h"
 
 #include <JavaScriptCore/ArrayBuffer.h>
 #include <JavaScriptCore/Error.h>
@@ -52,6 +53,19 @@ struct ValueWithSize {
     double size; // "size" — a double, never an integer
 };
 
+} // namespace WebStreams
+} // namespace Bun
+
+namespace WTF {
+// The chunks that scripts enqueue. `size` is a raw double that a script chooses, so they do not lie among other values.
+template<> struct AllocatorOfElements<Bun::WebStreams::ValueWithSize> {
+    using Type = SizedValuesMalloc;
+};
+}
+
+namespace Bun {
+namespace WebStreams {
+
 // One entry of a readable byte stream queue. The buffer is the ArrayBuffer IMPL (always a
 // transferred, exclusively-owned block): no JSArrayBuffer wrapper cell exists for it unless
 // user code reads `.buffer` off a view handed out over it.
@@ -68,6 +82,24 @@ struct ByteQueueEntry {
 struct SourceAlgorithmSlots {
     // Which arm runs pull/cancel.
     SourceKind kind { SourceKind::Nothing };
+    // True if that arm pulls and cancels another stream natively (see streamLinkMustDefer).
+    bool linksAnotherStream() const
+    {
+        switch (kind) {
+        case SourceKind::TeeBranch:
+        case SourceKind::ByteTeeBranch:
+        case SourceKind::TextDecode:
+            return true;
+        case SourceKind::JavaScript:
+        case SourceKind::Nothing:
+        case SourceKind::Transform:
+        case SourceKind::FromIterable:
+        case SourceKind::CrossRealm:
+        case SourceKind::Native:
+            return false;
+        }
+        RELEASE_ASSERT_NOT_REACHED();
+    }
     // TeeBranch / ByteTeeBranch only: which branch this controller is (0 or 1).
     uint8_t teeBranchIndex { 0 };
     // TextDecode kind only: the inline streaming-UTF-8 decode state.
@@ -134,6 +166,11 @@ public:
             JSC::throwRangeError(globalObject, scope, "The queuing strategy's chunk size must be a non-negative, finite number"_s);
             return;
         }
+        // The close sentinel (an empty value) must fit, so values stop a slot early.
+        if (value && m_queue.size() + 1 >= Bun::maxDequeSize<Entry>()) [[unlikely]] {
+            JSC::throwOutOfMemoryError(globalObject, scope);
+            return;
+        }
         WTF::Locker locker { owner->cellLock() };
         m_queue.append(Entry { JSC::WriteBarrier<JSC::Unknown>(vm, owner, value), size });
         m_totalSize += size;
@@ -168,8 +205,11 @@ public:
 
     // Byte-queue manual mutators (the byte controller updates its two slots by hand).
     // Callers adjust [[queueTotalSize]] separately via adjustTotalSize().
+    // A caller checks isFull() and throws before it takes the lock. append() assumes room.
+    bool isFull() const { return m_queue.size() >= Bun::maxDequeSize<Entry>(); }
     void append(const WTF::AbstractLocker&, Entry&& entry)
     {
+        ASSERT(!isFull());
         m_queue.append(WTF::move(entry));
     }
     void prepend(const WTF::AbstractLocker&, Entry&& entry)

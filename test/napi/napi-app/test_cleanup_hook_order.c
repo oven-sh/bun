@@ -12,16 +12,19 @@ static int hook3_executed = -1;
 static void hook1(void* arg) {
     hook1_executed = execution_order++;
     printf("hook1 executed at position %d\n", hook1_executed);
+    fflush(stdout);
 }
 
 static void hook2(void* arg) {
     hook2_executed = execution_order++;
     printf("hook2 executed at position %d\n", hook2_executed);
+    fflush(stdout);
 }
 
 static void hook3(void* arg) {
     hook3_executed = execution_order++;
     printf("hook3 executed at position %d\n", hook3_executed);
+    fflush(stdout);
 }
 
 napi_value test_function(napi_env env, napi_callback_info info) {
@@ -33,6 +36,8 @@ napi_value test_function(napi_env env, napi_callback_info info) {
     
     printf("Added hooks in order: 1, 2, 3\n");
     printf("They should execute in reverse order: 3, 2, 1\n");
+    // On Windows a process can end before it has flushed the buffer of each DLL.
+    fflush(stdout);
     
     return NULL;
 }

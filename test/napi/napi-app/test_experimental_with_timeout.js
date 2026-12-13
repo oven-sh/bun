@@ -16,12 +16,20 @@ console.log('GC triggered - should crash now');
 console.log('ERROR: Did not crash! Test failed!');
 process.exit(1);
 `], {
+  detached: true,
   env: { 
     ...process.env,
     BUN_INTERNAL_SUPPRESS_CRASH_ON_NAPI_ABORT: "1",
     ASAN_OPTIONS: "allow_user_segv_handler=1:disable_coredump=1:symbolize=0"
   }
 });
+
+// With llvm-symbolizer, which has the same pipes.
+function killGroup() {
+  try {
+    process.kill(-proc.pid, 'SIGKILL');
+  } catch {}
+}
 
 let stdout = '';
 let stderr = '';
@@ -38,26 +46,25 @@ proc.stderr.on('data', (data) => {
   process.stderr.write(data);
   
   // Check if we've seen the expected crash messages
-  if (data.toString().includes('FATAL ERROR')) {
+  if (stderr.includes('FATAL ERROR')) {
     sawFatalError = true;
   }
-  if (data.toString().includes('panic(main thread)')) {
+  if (stderr.includes('panic(main thread)')) {
     sawPanic = true;
   }
   
   // If we've seen both messages, kill the process immediately
   // This avoids hanging on llvm-symbolizer
   if (sawFatalError && sawPanic) {
-    proc.kill('SIGKILL');
+    killGroup();
   }
 });
 
 // Fallback timeout
-const timeout = setTimeout(() => {
-  proc.kill('SIGKILL');
-}, 5000);
+const timeout = setTimeout(killGroup, 5000);
 
-proc.on('exit', (code, signal) => {
+// Not 'exit', which can come ahead of what the process printed.
+proc.on('close', (code, signal) => {
   clearTimeout(timeout);
   
   // Check if the test passed

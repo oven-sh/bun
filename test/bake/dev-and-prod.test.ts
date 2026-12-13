@@ -264,12 +264,8 @@ devTest("hmr handles rapid consecutive edits", {
     //
     // Writing IDENTICAL content N times forces same-sourceMapId duplicates
     // on every platform. Use synchronous writeFileSync so truncate + write
-    // + close happen back-to-back on the calling thread; the previous
-    // `Bun.write` here is two separate async libuv ops on Windows with a
-    // JS-thread round-trip in between, giving the bundler a multi-ms window
-    // to read 0 bytes. writeFileSync shrinks that window to microseconds —
-    // usually enough, but the residual race is why allowUnlimitedReloads is
-    // set above.
+    // + close happen back-to-back on the calling thread. The bundler can still
+    // read 0 bytes in between, which is why allowUnlimitedReloads is set above.
     const target = dev.join("index.ts");
     const rapidContent = hmrSelfAcceptingModule("render rapid");
     for (let i = 0; i < 10; i++) {
@@ -327,7 +323,7 @@ devTest("hmr handles rapid consecutive edits", {
 
     // The barrier guarantees ordering of in-flight updates but does not
     // bound how many bundles the server may still start (e.g. a queued
-    // next_bundle.reload_event, or the sentinel write's IN_MODIFY and
+    // next_bundle.has_reload_event, or the sentinel write's IN_MODIFY and
     // IN_CLOSE_WRITE landing in separate inotify reads). Keep a listener
     // active through `await using` disposal that swallows expected values
     // so only genuinely unexpected output trips the unread-messages check.

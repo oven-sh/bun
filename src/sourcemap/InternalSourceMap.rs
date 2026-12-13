@@ -61,20 +61,22 @@
 //! ## Blob layout (single allocation, byte-addressed; no alignment assumed):
 //!
 //! ```text
-//!     [ 0.. 8]  total_len:         u64   -- written by Chunk.Builder.generateChunk
-//!     [ 8..16]  mapping_count:     u64   -- written by Chunk.Builder.generateChunk
-//!     [16..24]  input_line_count:  u64   -- written by Chunk.Builder.generateChunk
+//!     [ 0.. 8]  total_len:         u64
+//!     [ 8..16]  mapping_count:     u64
+//!     [16..20]  unused
+//!     [20..24]  object_brace_count: u32  -- 0 from an older Bun: the high half of its u64 line count
 //!     [24..28]  sync_count:        u32
 //!     [28..32]  stream_offset:     u32   -- byte offset from blob start to stream
 //!     [32..  ]  SyncEntry[sync_count]    -- 24 bytes each
-//!     [stream_offset..total_len-stream_tail_pad]  Window[sync_count]
-//!     [total_len-stream_tail_pad..total_len]      zero bytes (read-past pad)
+//!     [stream_offset..]  Window[sync_count]
+//!     [..total_len-stream_tail_pad]  ObjectBrace[object_brace_count] -- see `Builder::mark_object_brace`
+//!     [total_len-stream_tail_pad..total_len]      zero bytes (see `STREAM_TAIL_PAD`)
 //! ```
 //!
 //! SyncEntry: absolute state of this window's first mapping plus stream offset
 //!            (i32 gen_line/col, u32 byte_offset, i32 orig_line/col/src_idx).
 //!
-//! Window (fixed 32-byte header then variable streams; see `win_hdr`):
+//! Window (fixed 32-byte header then variable streams; see `WindowHeader`):
 //!
 //! ```text
 //!     count: u8, flags: u8 (bit2 has_gen_line_exceptions, bit3 has_src_idx)
@@ -93,12 +95,11 @@
 //! Delta indices are 0..count-2 (first mapping is the seed; only count-1
 //! deltas are encoded).
 
-use core::mem::size_of;
-use core::ptr;
+use core::mem::{MaybeUninit, size_of};
 
 use crate::Ordinal;
-use bun_collections::VecExt as _;
-use bun_core::MutableString;
+use bun_core::vec::{BorrowedBuf, BorrowedCursor, append_with};
+use bun_core::{MutableString, Unaligned};
 
 use crate::vlq::decode as vlq_decode;
 use crate::{LineColumnOffset, Mapping, SourceMapState, append_mapping_to_buffer};
@@ -106,34 +107,57 @@ use crate::{LineColumnOffset, Mapping, SourceMapState, append_mapping_to_buffer}
 /// A sync entry is emitted every `SYNC_INTERVAL` mappings.
 pub(crate) const SYNC_INTERVAL: usize = 64;
 
-pub const HEADER_SIZE: usize = 32;
+const HEADER_SIZE: usize = size_of::<Header>();
 
-/// `read_varint`'s 1-byte fast path reads `bytes[pos]` unconditionally; the
-/// exception cursors in `WindowReader` advance to one byte past their last
-/// varint, so a 1-byte tail pad keeps that read in-bounds for a window at the
-/// very end of the stream.
+/// Trailing zero byte in the blob layout. The reader is bounds-checked and doesn't need it.
 const STREAM_TAIL_PAD: usize = 1;
 
-/// The blob is stored in the SavedSourceMap table as a tagged pointer to its
-/// first byte. This struct is a thin view over that pointer; it owns no
-/// separate allocation.
+/// A view of a blob.
 #[derive(Copy, Clone)]
-pub struct InternalSourceMap {
-    pub data: *const u8,
+pub struct InternalSourceMap<'a> {
+    mapping_count: u64,
+    object_brace_count: u32,
+    sync_entries: &'a [Unaligned<SyncEntry>],
+    stream: &'a [u8],
 }
 
 #[repr(C)]
 #[derive(Copy, Clone)]
-pub struct SyncEntry {
-    pub(crate) generated_line: i32,
-    pub(crate) generated_column: i32,
-    pub(crate) byte_offset: u32,
-    pub(crate) original_line: i32,
-    pub(crate) original_column: i32,
-    pub(crate) source_index: i32,
+struct Header {
+    total_len: u64,
+    mapping_count: u64,
+    unused: u32,
+    object_brace_count: u32,
+    sync_count: u32,
+    stream_offset: u32,
+}
+
+const _: () = assert!(HEADER_SIZE == 32);
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SyncEntry {
+    generated_line: i32,
+    generated_column: i32,
+    byte_offset: u32,
+    original_line: i32,
+    original_column: i32,
+    source_index: i32,
 }
 
 const _: () = assert!(size_of::<SyncEntry>() == 24);
+
+/// A mapping that `Builder::mark_object_brace` marked.
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct ObjectBrace {
+    pub generated: LineColumnOffset,
+    pub original: LineColumnOffset,
+}
+
+const _: () = assert!(size_of::<ObjectBrace>() == 16);
+
+bun_core::impl_pod!(Header, SyncEntry, ObjectBrace);
 
 impl SyncEntry {
     #[inline]
@@ -153,132 +177,40 @@ impl SyncEntry {
     }
 }
 
-impl InternalSourceMap {
-    #[inline]
-    pub(crate) fn total_len(self) -> usize {
-        // SAFETY: blob is at least HEADER_SIZE bytes (validated by is_valid_blob / producer).
-        unsafe { u64::from_ne_bytes(*self.data.cast::<[u8; 8]>()) as usize }
+impl<'a> InternalSourceMap<'a> {
+    /// `None` if the header disagrees with the length. `WindowReader` bounds-checks the rest.
+    pub fn new(blob: &'a [u8]) -> Option<Self> {
+        let header: Header = bun_core::read_prefix(blob)?;
+        let sync_end = HEADER_SIZE + header.sync_count as usize * size_of::<SyncEntry>();
+        let stream_offset = header.stream_offset as usize;
+        if header.total_len != blob.len() as u64
+            || stream_offset < sync_end
+            || blob.len() < stream_offset + STREAM_TAIL_PAD
+        {
+            return None;
+        }
+        Some(InternalSourceMap {
+            mapping_count: header.mapping_count,
+            object_brace_count: header.object_brace_count,
+            sync_entries: Unaligned::slice_of(&blob[HEADER_SIZE..sync_end]),
+            stream: &blob[stream_offset..],
+        })
     }
 
-    #[inline]
     pub fn mapping_count(self) -> usize {
-        // SAFETY: blob is at least HEADER_SIZE bytes.
-        unsafe { u64::from_ne_bytes(*self.data.add(8).cast::<[u8; 8]>()) as usize }
+        self.mapping_count as usize
     }
 
-    #[inline]
-    pub(crate) fn input_line_count(self) -> usize {
-        // SAFETY: blob is at least HEADER_SIZE bytes.
-        unsafe { u64::from_ne_bytes(*self.data.add(16).cast::<[u8; 8]>()) as usize }
-    }
-
-    #[inline]
-    pub(crate) fn sync_count(self) -> u32 {
-        // SAFETY: blob is at least HEADER_SIZE bytes.
-        unsafe { u32::from_ne_bytes(*self.data.add(24).cast::<[u8; 4]>()) }
-    }
-
-    #[inline]
-    pub(crate) fn stream_offset(self) -> u32 {
-        // SAFETY: blob is at least HEADER_SIZE bytes.
-        unsafe { u32::from_ne_bytes(*self.data.add(28).cast::<[u8; 4]>()) }
-    }
-
-    pub(crate) fn sync_entry(self, index: usize) -> SyncEntry {
-        let off = HEADER_SIZE + index * size_of::<SyncEntry>();
-        // SAFETY: index < sync_count, sync entries are laid out contiguously
-        // starting at HEADER_SIZE; blob layout is byte-addressed (no alignment
-        // assumed) so we read unaligned.
-        unsafe { ptr::read_unaligned(self.data.add(off).cast::<SyncEntry>()) }
-    }
-
-    #[inline]
-    pub(crate) fn stream(&self) -> &[u8] {
-        // The slice borrows `self` (a Copy view over the blob); the blob
-        // outlives every view by construction, so tying the slice to the view
-        // borrow is conservative.
-        // SAFETY: stream_offset..total_len is within the blob (validated by
-        // is_valid_blob / producer).
-        unsafe {
-            core::slice::from_raw_parts(
-                self.data.add(self.stream_offset() as usize),
-                self.total_len() - self.stream_offset() as usize,
-            )
+    fn object_braces(self) -> &'a [Unaligned<ObjectBrace>] {
+        let len = self.object_brace_count as usize * size_of::<ObjectBrace>();
+        match self.stream.len().checked_sub(len + STREAM_TAIL_PAD) {
+            Some(start) => Unaligned::slice_of(&self.stream[start..][..len]),
+            None => &[],
         }
-    }
-
-    /// Only call this when the blob was heap-allocated by `Builder`/`from_vlq` (e.g.
-    /// entries in `SavedSourceMap`). Do NOT call on views over the standalone
-    /// module graph section or any other borrowed memory.
-    // Intentionally NOT `impl Drop`: `InternalSourceMap` is a Copy view and
-    // may borrow non-owned memory (e.g. the standalone module graph section),
-    // so ownership is the caller's responsibility here.
-    pub fn free_owned(self) {
-        // SAFETY: caller guarantees the blob was produced by Builder/from_vlq via
-        // the global allocator with this exact length.
-        unsafe {
-            drop(Box::<[u8]>::from_raw(std::ptr::slice_from_raw_parts_mut(
-                self.data.cast_mut(),
-                self.total_len(),
-            )));
-        }
-    }
-
-    pub(crate) fn memory_cost(self) -> usize {
-        self.total_len()
-    }
-
-    /// Sanity-check a blob's outer header against its actual length. See the
-    /// module-level [`is_valid_blob`] for details.
-    ///
-    /// Associated-fn alias so callers can write `InternalSourceMap::is_valid_blob(..)`.
-    #[inline]
-    pub fn is_valid_blob(blob: &[u8]) -> bool {
-        is_valid_blob(blob)
-    }
-
-    /// Decode a standard VLQ "mappings" string and re-encode it as an
-    /// `InternalSourceMap` blob. See the module-level [`from_vlq`] for details.
-    ///
-    /// Associated-fn alias so callers can write `InternalSourceMap::from_vlq(..)`.
-    #[inline]
-    pub fn from_vlq(vlq: &[u8], input_line_count_hint: u32) -> Result<Box<[u8]>, FromVlqError> {
-        from_vlq(vlq, input_line_count_hint)
     }
 }
 
-/// Sanity-check the blob's outer header (total_len, sync_count, stream_offset)
-/// against its actual length so a *truncated* embedded section in a `--compile`
-/// binary degrades to "no sourcemap". This does not walk per-window
-/// `SyncEntry.byte_offset`/section lengths; the blob is self-produced at build
-/// time, and a tampered executable already implies arbitrary execution.
-pub fn is_valid_blob(blob: &[u8]) -> bool {
-    if blob.len() < HEADER_SIZE {
-        return false;
-    }
-    let this = InternalSourceMap {
-        data: blob.as_ptr(),
-    };
-    let total = this.total_len();
-    if total != blob.len() {
-        return false;
-    }
-    let sync_n = this.sync_count();
-    let stream_off = this.stream_offset() as usize;
-    let sync_end = HEADER_SIZE + (sync_n as usize) * size_of::<SyncEntry>();
-    if stream_off < sync_end {
-        return false;
-    }
-    if stream_off > total {
-        return false;
-    }
-    if total < stream_off + STREAM_TAIL_PAD {
-        return false;
-    }
-    true
-}
-
-#[derive(Copy, Clone, Default)]
+#[derive(Copy, Clone)]
 struct State {
     generated_line: i32,
     generated_column: i32,
@@ -294,14 +226,15 @@ impl State {
     }
 
     fn to_mapping(self) -> Mapping {
+        // Don't use `from_zero_based` here, because a corrupt blob can decode to a negative coordinate.
         Mapping {
             generated: LineColumnOffset {
-                lines: Ordinal::from_zero_based(self.generated_line),
-                columns: Ordinal::from_zero_based(self.generated_column),
+                lines: Ordinal(self.generated_line),
+                columns: Ordinal(self.generated_column),
             },
             original: LineColumnOffset {
-                lines: Ordinal::from_zero_based(self.original_line),
-                columns: Ordinal::from_zero_based(self.original_column),
+                lines: Ordinal(self.original_line),
+                columns: Ordinal(self.original_column),
             },
             source_index: self.source_index,
             name_index: -1,
@@ -322,43 +255,33 @@ fn zigzag_decode(value: u32) -> i32 {
 /// Max bytes for a zig-zag-encoded i32 in 7-bit varint form: ceil(32 / 7) = 5.
 const MAX_VARINT_LEN: usize = 5;
 
-// PERF: force-inline so the per-delta loops in `flush_window` see the 1-byte
-// fast path branchlessly and LLVM can hoist the `buf_ptr.add(w)` arithmetic.
-// The hint is needed for inlining across CGUs.
+// PERF: inlined so that the loop in `flush_window` sees the 1-byte fast path.
 #[inline(always)]
-fn write_varint(buf: *mut u8, signed: i32) -> usize {
+fn write_varint(mut lane: BorrowedCursor<'_, u8>, signed: i32) {
     let mut v = zigzag_encode(signed);
-    let mut i: usize = 0;
-    loop {
-        let mut byte: u8 = (v & 0x7f) as u8;
+    while v >= 0x80 {
+        lane.append(&[v as u8 | 0x80]);
         v >>= 7;
-        if v != 0 {
-            byte |= 0x80;
-        }
-        // SAFETY: caller guarantees buf has at least MAX_VARINT_LEN bytes available.
-        unsafe { *buf.add(i) = byte };
-        i += 1;
-        if v == 0 {
-            return i;
-        }
     }
+    lane.append(&[v as u8]);
 }
 
-fn read_varint(bytes: &[u8], pos: &mut usize) -> i32 {
+/// Returns `None` if the varint runs past the end of `bytes`.
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<i32> {
     let mut i = *pos;
-    let first = bytes[i];
+    let first = *bytes.get(i)?;
     i += 1;
     if first < 0x80 {
         *pos = i;
-        return zigzag_decode(first as u32);
+        return Some(zigzag_decode(first as u32));
     }
     let mut result: u32 = (first & 0x7f) as u32;
     let mut shift: u32 = 7;
     loop {
-        if i >= bytes.len() || shift > 28 {
+        if shift > 28 {
             break;
         }
-        let byte = bytes[i];
+        let byte = *bytes.get(i)?;
         i += 1;
         result |= ((byte & 0x7f) as u32) << shift;
         if byte & 0x80 == 0 {
@@ -367,13 +290,19 @@ fn read_varint(bytes: &[u8], pos: &mut usize) -> i32 {
         shift += 7;
     }
     *pos = i;
-    zigzag_decode(result)
+    Some(zigzag_decode(result))
 }
 
+/// Reads a 64-bit mask. Bit `i` of the result is bit `i & 7` of byte `pos + (i >> 3)`.
 #[inline]
-fn test_bit(base: *const u8, idx: usize) -> bool {
-    // SAFETY: caller guarantees base[idx >> 3] is within the window header / mask region.
-    unsafe { (*base.add(idx >> 3) >> (idx & 7)) & 1 != 0 }
+fn read_u64_le(bytes: &[u8], pos: usize) -> Option<u64> {
+    Some(u64::from_le_bytes(*bytes.get(pos..)?.first_chunk()?))
+}
+
+/// `idx` is a delta index, so it's less than `SYNC_INTERVAL - 1` and the shift can't overflow.
+#[inline]
+fn test_bit(mask: u64, idx: u8) -> bool {
+    (mask >> idx) & 1 != 0
 }
 
 const FLAG_HAS_GEN_LINE_EXCEPTIONS: u8 = 1 << 2;
@@ -382,119 +311,112 @@ const FLAG_HAS_SRC_IDX: u8 = 1 << 3;
 /// Fixed window header layout. The three equality masks are always present
 /// and padded to 8 bytes so `parse()` is straight-line; only the rare
 /// gen-line-exception / src-idx sections are conditional.
-mod win_hdr {
-    pub(super) const COUNT_OFF: usize = 0;
-    pub(super) const FLAGS_OFF: usize = 1;
-    pub(super) const GEN_COL_LEN_OFF: usize = 2;
-    pub(super) const ORIG_LINE_LEN_OFF: usize = 4;
-    pub(super) const ORIG_COL_LEN_OFF: usize = 6;
-    pub(super) const GEN_LINE_MASK_OFF: usize = 8;
-    pub(super) const ORIG_LINE_EQ_MASK_OFF: usize = 16;
-    pub(super) const ORIG_COL_EQ_MASK_OFF: usize = 24;
-    pub(super) const GEN_COL_LANE_OFF: usize = 32;
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct WindowHeader {
+    count: u8,
+    flags: u8,
+    gen_col_len: u16,
+    orig_line_len: u16,
+    orig_col_len: u16,
+    gen_line_mask: u64,
+    orig_line_eq_mask: u64,
+    orig_col_eq_mask: u64,
 }
+
+const WINDOW_HEADER_SIZE: usize = size_of::<WindowHeader>();
+const _: () = assert!(WINDOW_HEADER_SIZE == 32 && cfg!(target_endian = "little"));
+
+bun_core::impl_pod!(WindowHeader);
 
 /// Parses a window header and steps through its deltas in order. Exception
 /// streams are consumed in order, so a reader is forward-only.
-// Invariant: `bytes`/`base`/`src_idx_mask` point into the blob and are only
-// valid while the blob is live. They are raw pointers (not lifetimes) because
-// readers are stored in lifetime-less caches (`FindCacheSlot`, `Cursor`) that
-// follow `InternalSourceMap`'s Copy-view design.
 #[derive(Copy, Clone)]
-struct WindowReader {
-    bytes: *const [u8],
-    base: *const u8,
+struct WindowReader<'a> {
+    bytes: &'a [u8],
     gen_col_pos: usize,
     orig_line_exc_pos: usize,
     orig_col_exc_pos: usize,
     gen_line_exc_pos: usize,
-    src_idx_mask: *const u8,
     src_idx_exc_pos: usize,
+    gen_line_mask: u64,
+    orig_line_eq_mask: u64,
+    orig_col_eq_mask: u64,
+    src_idx_eq_mask: u64,
     count: u8,
     flags: u8,
     gen_line_exc_next_idx: u8,
     delta_idx: u8,
 }
 
-impl WindowReader {
-    const DANGLING: WindowReader = WindowReader {
-        bytes: ptr::slice_from_raw_parts(ptr::null(), 0),
-        base: ptr::null(),
-        gen_col_pos: 0,
-        orig_line_exc_pos: 0,
-        orig_col_exc_pos: 0,
-        gen_line_exc_pos: 0,
-        src_idx_mask: ptr::null(),
-        src_idx_exc_pos: 0,
-        count: 0,
-        flags: 0,
-        gen_line_exc_next_idx: 0,
-        delta_idx: 0,
-    };
-
-    #[inline]
-    fn bytes<'a>(&self) -> &'a [u8] {
-        // returns an unbound lifetime so callers can mutate other
-        // `self` fields while holding the slice — `self.bytes` is a raw `*const [u8]`
-        // pointing into the blob, not into `self`, so this is sound.
-        // SAFETY: `bytes` was set from `InternalSourceMap.stream()` which is
-        // valid for the lifetime of the blob; readers are only used while the
-        // blob is live.
-        unsafe { &*self.bytes }
+impl<'a> WindowReader<'a> {
+    /// A reader of `bytes` with an empty window.
+    fn new(bytes: &'a [u8]) -> WindowReader<'a> {
+        WindowReader {
+            bytes,
+            gen_col_pos: 0,
+            orig_line_exc_pos: 0,
+            orig_col_exc_pos: 0,
+            gen_line_exc_pos: 0,
+            src_idx_exc_pos: 0,
+            gen_line_mask: 0,
+            orig_line_eq_mask: 0,
+            orig_col_eq_mask: 0,
+            src_idx_eq_mask: 0,
+            count: 0,
+            flags: 0,
+            gen_line_exc_next_idx: 0,
+            delta_idx: 0,
+        }
     }
 
-    fn parse(&mut self, bytes: &[u8], start: usize) {
-        // SAFETY: `start` is a valid window header offset within `bytes` (came
-        // from a SyncEntry.byte_offset produced by Builder).
-        let b = unsafe { bytes.as_ptr().add(start) };
-        self.bytes = std::ptr::from_ref::<[u8]>(bytes);
-        self.base = b;
-        // Clamp `count` so a corrupted header byte cannot drive `next()` past
-        // `FindCacheSlot.decoded[SYNC_INTERVAL]`. Well-formed blobs never
-        // exceed K; this is defense-in-depth for the standalone-graph path.
-        // SAFETY: window header is 32 bytes within the stream; COUNT_OFF/FLAGS_OFF
-        // are fixed offsets within that 32-byte header at `b`.
-        self.count = unsafe { *b.add(win_hdr::COUNT_OFF) }.min(SYNC_INTERVAL as u8);
-        // SAFETY: same — FLAGS_OFF is within the 32-byte header at `b`.
-        let flags = unsafe { *b.add(win_hdr::FLAGS_OFF) };
-        self.flags = flags;
+    /// Returns `None` if the window at `start` extends past the end of `bytes`. The reader is then `done()`.
+    fn parse(&mut self, start: usize) -> Option<()> {
+        let bytes = self.bytes;
+        // Keep the reader empty until the whole window is validated.
+        self.count = 0;
         self.delta_idx = 0;
+        let header: WindowHeader = bun_core::read_prefix(bytes.get(start..)?)?;
 
-        // SAFETY: u16 LE fields at fixed header offsets within the 32-byte header.
-        let gen_col_len: usize =
-            unsafe { u16::from_ne_bytes(*b.add(win_hdr::GEN_COL_LEN_OFF).cast::<[u8; 2]>()) }
-                as usize;
-        // SAFETY: ORIG_LINE_LEN_OFF is a fixed offset within the 32-byte header at `b`.
-        let orig_line_len: usize =
-            unsafe { u16::from_ne_bytes(*b.add(win_hdr::ORIG_LINE_LEN_OFF).cast::<[u8; 2]>()) }
-                as usize;
-        // SAFETY: ORIG_COL_LEN_OFF is a fixed offset within the 32-byte header at `b`.
-        let orig_col_len: usize =
-            unsafe { u16::from_ne_bytes(*b.add(win_hdr::ORIG_COL_LEN_OFF).cast::<[u8; 2]>()) }
-                as usize;
-
-        self.gen_col_pos = start + win_hdr::GEN_COL_LANE_OFF;
-        self.orig_line_exc_pos = self.gen_col_pos + gen_col_len;
-        self.orig_col_exc_pos = self.orig_line_exc_pos + orig_line_len;
-        let mut pos = self.orig_col_exc_pos + orig_col_len;
+        self.gen_col_pos = start + WINDOW_HEADER_SIZE;
+        self.orig_line_exc_pos = self.gen_col_pos + header.gen_col_len as usize;
+        self.orig_col_exc_pos = self.orig_line_exc_pos + header.orig_line_len as usize;
+        self.gen_line_mask = header.gen_line_mask;
+        self.orig_line_eq_mask = header.orig_line_eq_mask;
+        self.orig_col_eq_mask = header.orig_col_eq_mask;
+        self.flags = header.flags;
         self.gen_line_exc_next_idx = 0xFF;
-        if flags != 0 {
-            if flags & FLAG_HAS_GEN_LINE_EXCEPTIONS != 0 && pos < bytes.len() {
-                self.gen_line_exc_pos = pos;
-                self.gen_line_exc_next_idx = bytes[pos];
-                while pos < bytes.len() && bytes[pos] != 0xFF {
-                    pos += 1;
-                    let _ = read_varint(bytes, &mut pos);
-                }
-                pos += 1;
-            }
-            if flags & FLAG_HAS_SRC_IDX != 0 {
-                // SAFETY: pos is within bytes (mask region is 8 bytes).
-                self.src_idx_mask = unsafe { bytes.as_ptr().add(pos) };
-                pos += 8;
-                self.src_idx_exc_pos = pos;
-            }
+        if header.flags != 0 {
+            let pos = self.orig_col_exc_pos + header.orig_col_len as usize;
+            self.parse_flagged_sections(bytes, pos)?;
         }
+        // Clamp so every delta index is below 64, the masks' width.
+        self.count = header.count.min(SYNC_INTERVAL as u8);
+        Some(())
+    }
+
+    #[cold]
+    fn parse_flagged_sections(&mut self, bytes: &[u8], mut pos: usize) -> Option<()> {
+        if self.flags & FLAG_HAS_GEN_LINE_EXCEPTIONS != 0 {
+            self.gen_line_exc_pos = pos;
+            self.gen_line_exc_next_idx = *bytes.get(pos)?;
+            // A window has at most one pair per delta.
+            let mut pairs = 0;
+            while *bytes.get(pos)? != 0xFF {
+                if pairs == SYNC_INTERVAL - 1 {
+                    return None;
+                }
+                pairs += 1;
+                pos += 1;
+                read_varint(bytes, &mut pos)?;
+            }
+            pos += 1;
+        }
+        if self.flags & FLAG_HAS_SRC_IDX != 0 {
+            self.src_idx_eq_mask = read_u64_le(bytes, pos)?;
+            self.src_idx_exc_pos = pos + 8;
+        }
+        Some(())
     }
 
     #[inline]
@@ -502,53 +424,46 @@ impl WindowReader {
         self.delta_idx + 1 >= self.count
     }
 
+    /// Applies the next delta to `state`. If a lane runs past the end of the stream, `state` is
+    /// unchanged and `count` becomes 0.
     fn next(&mut self, state: &mut State) {
+        if self.apply_next(state).is_none() {
+            self.count = 0;
+        }
+    }
+
+    fn apply_next(&mut self, state: &mut State) -> Option<()> {
         let delta_idx = self.delta_idx;
         self.delta_idx = delta_idx + 1;
-        let b = self.base;
-        let bytes = self.bytes();
+        let bytes = self.bytes;
 
-        let mut d_gen_line: i32 = if test_bit(
-            // SAFETY: header masks are at fixed offsets within the 32-byte header at `b`.
-            unsafe { b.add(win_hdr::GEN_LINE_MASK_OFF) },
-            delta_idx as usize,
-        ) {
-            1
-        } else {
-            0
-        };
-        let d_gen_col = read_varint(bytes, &mut self.gen_col_pos);
-        let mut d_orig_line: i32 = if test_bit(
-            // SAFETY: header masks are at fixed offsets within the 32-byte header at `b`.
-            unsafe { b.add(win_hdr::ORIG_LINE_EQ_MASK_OFF) },
-            delta_idx as usize,
-        ) {
+        let mut d_gen_line: i32 = test_bit(self.gen_line_mask, delta_idx) as i32;
+        let d_gen_col = read_varint(bytes, &mut self.gen_col_pos)?;
+        let mut d_orig_line: i32 = if test_bit(self.orig_line_eq_mask, delta_idx) {
             d_gen_line
         } else {
-            read_varint(bytes, &mut self.orig_line_exc_pos)
+            read_varint(bytes, &mut self.orig_line_exc_pos)?
         };
-        let d_orig_col: i32 = if test_bit(
-            // SAFETY: header masks are at fixed offsets within the 32-byte header at `b`.
-            unsafe { b.add(win_hdr::ORIG_COL_EQ_MASK_OFF) },
-            delta_idx as usize,
-        ) {
+        let d_orig_col: i32 = if test_bit(self.orig_col_eq_mask, delta_idx) {
             d_gen_col
         } else {
-            read_varint(bytes, &mut self.orig_col_exc_pos)
+            read_varint(bytes, &mut self.orig_col_exc_pos)?
         };
 
         if self.flags != 0 {
-            self.next_rare(delta_idx, &mut d_gen_line, &mut d_orig_line, state);
+            self.next_rare(delta_idx, &mut d_gen_line, &mut d_orig_line, state)?;
         }
 
+        // Use wrapping adds so a corrupt delta can't trip the overflow check.
         if d_gen_line != 0 {
-            state.generated_line += d_gen_line;
+            state.generated_line = state.generated_line.wrapping_add(d_gen_line);
             state.generated_column = d_gen_col;
         } else {
-            state.generated_column += d_gen_col;
+            state.generated_column = state.generated_column.wrapping_add(d_gen_col);
         }
-        state.original_line += d_orig_line;
-        state.original_column += d_orig_col;
+        state.original_line = state.original_line.wrapping_add(d_orig_line);
+        state.original_column = state.original_column.wrapping_add(d_orig_col);
+        Some(())
     }
 
     #[cold]
@@ -558,66 +473,39 @@ impl WindowReader {
         d_gen_line: &mut i32,
         d_orig_line: &mut i32,
         state: &mut State,
-    ) {
-        let bytes = self.bytes();
+    ) -> Option<()> {
+        let bytes = self.bytes;
         if self.gen_line_exc_next_idx == delta_idx {
             let mut p = self.gen_line_exc_pos + 1;
-            *d_gen_line = read_varint(bytes, &mut p);
-            if test_bit(
-                // SAFETY: header mask at fixed offset within `base`.
-                unsafe { self.base.add(win_hdr::ORIG_LINE_EQ_MASK_OFF) },
-                delta_idx as usize,
-            ) {
+            *d_gen_line = read_varint(bytes, &mut p)?;
+            if test_bit(self.orig_line_eq_mask, delta_idx) {
                 *d_orig_line = *d_gen_line;
             }
             self.gen_line_exc_pos = p;
-            self.gen_line_exc_next_idx = bytes[p];
+            self.gen_line_exc_next_idx = *bytes.get(p)?;
         }
-        if self.flags & FLAG_HAS_SRC_IDX != 0 && !test_bit(self.src_idx_mask, delta_idx as usize) {
-            state.source_index += read_varint(bytes, &mut self.src_idx_exc_pos);
+        if self.flags & FLAG_HAS_SRC_IDX != 0 && !test_bit(self.src_idx_eq_mask, delta_idx) {
+            let d_src_idx = read_varint(bytes, &mut self.src_idx_exc_pos)?;
+            state.source_index = state.source_index.wrapping_add(d_src_idx);
         }
+        Some(())
     }
 }
 
-impl InternalSourceMap {
-    fn locate_window(self, target_line: i32, target_col: i32) -> Option<u32> {
-        let n_sync = self.sync_count();
-        if n_sync == 0 {
-            return None;
-        }
-        let mut lo: usize = 0;
-        let mut hi: usize = n_sync as usize;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.sync_entry(mid).less_or_equal(target_line, target_col) {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 {
-            return None;
-        }
-        Some(u32::try_from(lo - 1).expect("int cast"))
-    }
-
-    fn seed_window(self, sync_idx: u32, state: &mut State, reader: &mut WindowReader) {
-        let se = self.sync_entry(sync_idx as usize);
-        *state = se.to_state();
-        reader.parse(self.stream(), se.byte_offset as usize);
-    }
-
+impl InternalSourceMap<'_> {
     /// Matches the semantics of `Mapping.List.find`: returns the last mapping with
     /// generated position `<= (line, column)` whose generated line equals `line`.
     pub fn find(self, line: Ordinal, column: Ordinal) -> Option<Mapping> {
         let target_line = line.zero_based();
         let target_col = column.zero_based();
 
-        let sync_idx = self.locate_window(target_line, target_col)?;
+        let after = (self.sync_entries)
+            .partition_point(|entry| entry.get().less_or_equal(target_line, target_col));
+        let entry = self.sync_entries[..after].last()?.get();
 
-        let mut state = State::default();
-        let mut reader = WindowReader::DANGLING;
-        self.seed_window(sync_idx, &mut state, &mut reader);
+        let mut state = entry.to_state();
+        let mut reader = WindowReader::new(self.stream);
+        reader.parse(entry.byte_offset as usize)?;
 
         let mut best = state;
         while !reader.done() {
@@ -630,133 +518,56 @@ impl InternalSourceMap {
             state = nxt;
         }
 
-        if best.generated_line != target_line {
+        // A `count` of 0 means the window is corrupt. Either its header says 0 or a lane overran.
+        if reader.count == 0 || best.generated_line != target_line {
             return None;
         }
         Some(best.to_mapping())
     }
 }
 
-/// Stateful forward cursor. `move_to` is cheap when successive targets are
-/// monotonically non-decreasing in generated position; otherwise it reseeks via
-/// the sync index.
-///
-/// Invariant: when `has_state`, `reader` is positioned such that calling
-/// `advance_one()` produces the mapping immediately after `peek orelse state`.
-pub struct Cursor {
-    map: InternalSourceMap,
-    state: State,
-    peek: Option<State>,
-    reader: WindowReader,
-    sync_idx: u32,
-    has_state: bool,
-}
-
-impl Cursor {
-    pub(crate) fn init(map: InternalSourceMap) -> Cursor {
-        Cursor {
-            map,
-            state: State::default(),
-            peek: None,
-            reader: WindowReader::DANGLING,
-            sync_idx: 0,
-            has_state: false,
-        }
+impl InternalSourceMap<'_> {
+    /// Every mapping, in generated order.
+    pub fn for_each(self, mut each: impl FnMut(Mapping)) {
+        self.for_each_state(|state| each(state.to_mapping()));
     }
 
-    pub fn move_to(&mut self, line: Ordinal, column: Ordinal) -> Option<Mapping> {
-        let target_line = line.zero_based();
-        let target_col = column.zero_based();
-
-        if !self.has_state || !self.state.less_or_equal(target_line, target_col) {
-            if !self.reseek(target_line, target_col) {
-                return None;
+    fn for_each_state(self, mut each: impl FnMut(&State)) {
+        for entry in self.sync_entries {
+            let mut state = entry.get().to_state();
+            let mut reader = WindowReader::new(self.stream);
+            if reader.parse(entry.get().byte_offset as usize).is_none() {
+                return;
             }
-        }
-
-        loop {
-            if let Some(p) = self.peek {
-                if !p.less_or_equal(target_line, target_col) {
-                    break;
+            each(&state);
+            while !reader.done() {
+                reader.next(&mut state);
+                if reader.count == 0 {
+                    return;
                 }
-                self.state = p;
-                self.peek = None;
-            }
-            let Some(nxt) = self.advance_one() else { break };
-            if nxt.less_or_equal(target_line, target_col) {
-                self.state = nxt;
-            } else {
-                self.peek = Some(nxt);
-                break;
+                each(&state);
             }
         }
+    }
 
-        if self.state.generated_line != target_line {
-            return None;
+    pub fn for_each_object_brace(self, mut each: impl FnMut(ObjectBrace)) {
+        for brace in self.object_braces() {
+            each(brace.get());
         }
-        Some(self.state.to_mapping())
-    }
-
-    fn advance_one(&mut self) -> Option<State> {
-        if self.reader.done() {
-            let n_sync = self.map.sync_count();
-            if self.sync_idx + 1 >= n_sync {
-                return None;
-            }
-            self.sync_idx += 1;
-            let mut seed = State::default();
-            self.map
-                .seed_window(self.sync_idx, &mut seed, &mut self.reader);
-            return Some(seed);
-        }
-        let mut nxt = self.peek.unwrap_or(self.state);
-        self.reader.next(&mut nxt);
-        Some(nxt)
-    }
-
-    fn reseek(&mut self, target_line: i32, target_col: i32) -> bool {
-        let Some(idx) = self.map.locate_window(target_line, target_col) else {
-            self.has_state = false;
-            return false;
-        };
-        self.sync_idx = idx;
-        self.map.seed_window(idx, &mut self.state, &mut self.reader);
-        self.peek = None;
-        self.has_state = true;
-        true
-    }
-}
-
-impl InternalSourceMap {
-    pub(crate) fn cursor(self) -> Cursor {
-        Cursor::init(self)
     }
 
     /// Re-encode the full mapping stream as a standard VLQ "mappings" string. Only
     /// the inspector's inline-sourcemap path needs this.
     pub fn append_vlq_to(self, out: &mut MutableString) {
-        let n_sync = self.sync_count();
         // A 4-field VLQ segment averages ~5 bytes plus a separator. Cap by the
         // structural bound so a crafted header can't force an unbounded reserve.
         let count = self
             .mapping_count()
-            .min((n_sync as usize).saturating_mul(SYNC_INTERVAL));
+            .min(self.sync_entries.len().saturating_mul(SYNC_INTERVAL));
         let _ = out.grow_if_needed(count.saturating_mul(6));
         let mut prev = SourceMapState::default();
         let mut generated_line: i32 = 0;
-
-        let mut idx: u32 = 0;
-        while idx < n_sync {
-            let mut state = State::default();
-            let mut reader = WindowReader::DANGLING;
-            self.seed_window(idx, &mut state, &mut reader);
-            emit_vlq(&state, &mut prev, &mut generated_line, out);
-            while !reader.done() {
-                reader.next(&mut state);
-                emit_vlq(&state, &mut prev, &mut generated_line, out);
-            }
-            idx += 1;
-        }
+        self.for_each_state(|state| emit_vlq(state, &mut prev, &mut generated_line, out));
     }
 }
 
@@ -785,8 +596,7 @@ fn emit_vlq(
 }
 
 // `#[repr(C)]` pins declaration order so the per-mapping read/modify/write set
-// (`generated_line`, `pending_generated_line_delta`, `count`, `pending_n` —
-// 13 bytes) lands at offset 0 in the head cache line, with `sync_entries`'
+// (12 bytes) lands at offset 0 in the head cache line, with `sync_entries`'
 // NonNull ptr (the `Option<Builder>` niche) immediately after in the *same*
 // line. The inlined `VLQSourceMap::append`/`append_line_separator`
 // thus touch one line on the fast path instead of
@@ -796,7 +606,7 @@ fn emit_vlq(
 // lanes rather than one `[State; SYNC_INTERVAL]` array of 20-byte rows. So
 // `append_mapping`'s per-mapping store is five naturally-aligned i32 writes that
 // never straddle a cache line, and `flush_window`'s `cur - prev` deltas walk
-// each lane as a contiguous, prefetcher-friendly stream. Only `[0..pending_n]`
+// each lane as a contiguous, prefetcher-friendly stream. Only the unflushed entries
 // of each lane are live; the rest hold stale/zero values that nothing reads.
 #[repr(C)]
 pub struct Builder {
@@ -806,7 +616,6 @@ pub struct Builder {
     generated_line: i32,
     pending_generated_line_delta: i32,
     count: u32,
-    pending_n: u8,
     sync_entries: Vec<SyncEntry>,
     win_stream: Vec<u8>,
     pending_generated_line: [i32; SYNC_INTERVAL],
@@ -814,7 +623,7 @@ pub struct Builder {
     pending_source_index: [i32; SYNC_INTERVAL],
     pending_original_line: [i32; SYNC_INTERVAL],
     pending_original_column: [i32; SYNC_INTERVAL],
-    finalized: Option<MutableString>,
+    object_braces: Vec<ObjectBrace>,
 }
 
 impl Default for Builder {
@@ -823,7 +632,6 @@ impl Default for Builder {
             generated_line: 0,
             pending_generated_line_delta: 0,
             count: 0,
-            pending_n: 0,
             sync_entries: Vec::new(),
             win_stream: Vec::new(),
             pending_generated_line: [0; SYNC_INTERVAL],
@@ -831,7 +639,7 @@ impl Default for Builder {
             pending_source_index: [0; SYNC_INTERVAL],
             pending_original_line: [0; SYNC_INTERVAL],
             pending_original_column: [0; SYNC_INTERVAL],
-            finalized: None,
+            object_braces: Vec::new(),
         }
     }
 }
@@ -840,8 +648,6 @@ impl Builder {
     pub(crate) fn init() -> Builder {
         Builder::default()
     }
-
-    // `deinit` deleted: Vec/Option<MutableString> fields drop automatically.
 
     #[inline(always)]
     pub(crate) fn append_line_separator(&mut self) {
@@ -854,291 +660,162 @@ impl Builder {
         self.generated_line = generated_line;
         self.pending_generated_line_delta = 0;
 
-        let i = self.pending_n as usize;
-        debug_assert!(i < SYNC_INTERVAL);
-        // SAFETY: invariant `pending_n < SYNC_INTERVAL` between flushes — the
-        // tail of this fn flushes (resetting to 0) the moment it would reach
-        // SYNC_INTERVAL, so on entry `pending_n <= SYNC_INTERVAL-1`. Elides the
-        // per-mapping bounds check.
-        unsafe {
-            *self.pending_generated_line.get_unchecked_mut(i) = generated_line;
-            *self.pending_generated_column.get_unchecked_mut(i) = current.generated_column;
-            *self.pending_source_index.get_unchecked_mut(i) = current.source_index;
-            *self.pending_original_line.get_unchecked_mut(i) = current.original_line;
-            *self.pending_original_column.get_unchecked_mut(i) = current.original_column;
-        }
-        self.pending_n += 1;
+        let i = self.count as usize % SYNC_INTERVAL;
         self.count += 1;
+        self.pending_generated_line[i] = generated_line;
+        self.pending_generated_column[i] = current.generated_column;
+        self.pending_source_index[i] = current.source_index;
+        self.pending_original_line[i] = current.original_line;
+        self.pending_original_column[i] = current.original_column;
 
-        if self.pending_n as usize == SYNC_INTERVAL {
-            self.flush_window();
+        if i + 1 == SYNC_INTERVAL {
+            self.flush_window(SYNC_INTERVAL);
         }
     }
 
-    fn flush_window(&mut self) {
-        let n = self.pending_n;
+    /// Marks `last`, the last mapping. The printer does at a brace of an object literal, which is
+    /// code. A block's is not, and coverage sees the same character.
+    pub(crate) fn mark_object_brace(&mut self, last: &SourceMapState) {
+        self.object_braces.push(ObjectBrace {
+            generated: LineColumnOffset {
+                lines: Ordinal(self.generated_line),
+                columns: Ordinal(last.generated_column),
+            },
+            original: LineColumnOffset {
+                lines: Ordinal(last.original_line),
+                columns: Ordinal(last.original_column),
+            },
+        });
+    }
+
+    /// Encodes the first `n` pending mappings.
+    fn flush_window(&mut self, n: usize) {
         if n == 0 {
             return;
         }
-        // The pending window, column-wise: `[0..n]` of each lane is live (written
-        // by `append_mapping` before `pending_n` advanced past them).
-        let nn = n as usize;
-        let gen_line = &self.pending_generated_line[..nn];
-        let gen_col = &self.pending_generated_column[..nn];
-        let src_idx = &self.pending_source_index[..nn];
-        let orig_line = &self.pending_original_line[..nn];
-        let orig_col = &self.pending_original_column[..nn];
+        let gen_line = &self.pending_generated_line[..n];
+        let gen_col = &self.pending_generated_column[..n];
+        let src_idx = &self.pending_source_index[..n];
+        let orig_line = &self.pending_original_line[..n];
+        let orig_col = &self.pending_original_column[..n];
         // win_stream is bounded by total mapping count × ~5B/mapping;
         // u32 overflow would mean a >4 GiB sourcemap stream, unreachable in practice.
-        debug_assert!(self.win_stream.len() <= u32::MAX as usize);
-        let start_off: u32 = self.win_stream.len() as u32;
+        let start = self.win_stream.len();
+        debug_assert!(start <= u32::MAX as usize);
         self.sync_entries.push(SyncEntry {
             generated_line: gen_line[0],
             generated_column: gen_col[0],
-            byte_offset: start_off,
+            byte_offset: start as u32,
             original_line: orig_line[0],
             original_column: orig_col[0],
             source_index: src_idx[0],
         });
 
-        let n_deltas: usize = n as usize - 1;
+        let n_deltas = n - 1;
+        // At most five varints and an index per delta, the 0xFF terminator and the src_idx mask.
+        let cap = WINDOW_HEADER_SIZE + n_deltas * (5 * MAX_VARINT_LEN + 1) + 1 + 8;
+        self.win_stream.reserve(cap);
 
-        // PERF: worst-case capacity assuming *every* optional section is present
-        // and every varint is maximal. Reserving up front lets us grab `buf_ptr`
-        // before the delta loop and emit *all* lanes in a single pass: each lane
-        // gets its own worst-case sub-range of the spare buffer, written through a
-        // dedicated cursor, and once the loop is done — true lengths now known —
-        // the lanes are compacted into the on-disk (contiguous) layout. This
-        // removes the post-loop re-walks (orig_line / orig_col / src_idx / gen_line
-        // exceptions) of a materialized `Delta` array, and the array itself.
-        //
-        // Sub-range bases relative to `buf_ptr` (MV == MAX_VARINT_LEN):
-        //   gen_col_lane : [GEN_COL_LANE_OFF              .. + nd*MV)
-        //   orig_line    : [orig_line_base               .. + nd*MV)
-        //   orig_col     : [orig_col_base                .. + nd*MV)
-        //   gen_line exc : [gen_line_base                .. + nd*(1+MV) + 1)   (+1 = 0xFF terminator)
-        //   src_idx      : [src_idx_base                 .. + 8 + nd*MV)       (8 = leading bitmask)
-        // `cap` is the sum, identical to the previous "all flags set" bound.
-        // Each cursor stays inside its sub-range: a lane emits <= nd varints of
-        // <= MV bytes, gen_line adds a 1-byte index per pair plus the terminator,
-        // src_idx adds the 8-byte mask. The compaction destinations are always
-        // <= the corresponding source base (each preceding lane's true length is
-        // <= its reserved width), so `ptr::copy` (memmove) is sound even though
-        // regions abut, and the runs are copied in layout order so a copy never
-        // clobbers a not-yet-copied source. `commit_spare(w)` exposes only the
-        // compacted prefix, so over-reserving costs nothing committed.
-        let gen_col_base = win_hdr::GEN_COL_LANE_OFF;
-        let orig_line_base = gen_col_base + n_deltas * MAX_VARINT_LEN;
-        let orig_col_base = orig_line_base + n_deltas * MAX_VARINT_LEN;
-        let gen_line_base = orig_col_base + n_deltas * MAX_VARINT_LEN;
-        let src_idx_base = gen_line_base + n_deltas * (1 + MAX_VARINT_LEN) + 1;
-        let cap: usize = src_idx_base + 8 + n_deltas * MAX_VARINT_LEN;
-        let buf_ptr: *mut u8 = self.win_stream.reserve_spare(cap).as_mut_ptr().cast();
-        // SAFETY: `cap >= GEN_COL_LANE_OFF` bytes were just reserved as spare.
-        unsafe { buf_ptr.write_bytes(0, win_hdr::GEN_COL_LANE_OFF) };
-        // SAFETY: COUNT_OFF is within the zeroed 32-byte header.
-        unsafe { *buf_ptr.add(win_hdr::COUNT_OFF) = n };
-        // The src_idx lane starts with an 8-byte "d_src_idx == 0" bitmask; zero
-        // it up front so the loop can OR bits in as it goes.
-        // SAFETY: [src_idx_base, src_idx_base + 8) is within the reserved `cap`.
-        unsafe { buf_ptr.add(src_idx_base).write_bytes(0, 8) };
+        // Scratch buffers for the lanes after gen_col, whose offsets are only known after the loop.
+        let mut lanes = [[MaybeUninit::uninit(); SYNC_INTERVAL * (1 + MAX_VARINT_LEN)]; 4];
+        let [
+            mut orig_line_exc,
+            mut orig_col_exc,
+            mut gen_line_exc,
+            mut src_idx_exc,
+        ] = lanes
+            .each_mut()
+            .map(|lane| BorrowedBuf::from(&mut lane[..]));
+        let mut header = WindowHeader::default();
+        let mut src_idx_eq_mask = 0u64;
 
-        let mut flags: u8 = 0;
-        let mut w_gen_col = gen_col_base;
-        let mut w_orig_line = orig_line_base;
-        let mut w_orig_col = orig_col_base;
-        let mut w_gen_line = gen_line_base;
-        let mut w_src_idx = src_idx_base + 8;
-        // Each lane is a contiguous stream; `gen_line[k+1] - gen_line[k]` etc.
-        // are strided loads the prefetcher handles. `k < n_deltas == nn - 1`, so
-        // both `[k]` and `[k+1]` are in bounds of the `[..nn]` slices.
-        for k in 0..n_deltas {
-            let d_gen_line = gen_line[k + 1] - gen_line[k];
-            let d_gen_col = if d_gen_line != 0 {
-                gen_col[k + 1]
-            } else {
-                gen_col[k + 1] - gen_col[k]
-            };
-            let d_orig_line = orig_line[k + 1] - orig_line[k];
-            let d_orig_col = orig_col[k + 1] - orig_col[k];
-            let d_src_idx = src_idx[k + 1] - src_idx[k];
-
-            let bit = 1u8 << (k & 7);
-            if d_gen_line >= 1 {
-                // SAFETY: k < n_deltas <= SYNC_INTERVAL-1 == 63, so `k >> 3 <= 7`
-                // and the header mask byte offset is within the zeroed 32-byte header.
-                unsafe { *buf_ptr.add(win_hdr::GEN_LINE_MASK_OFF + (k >> 3)) |= bit };
-            }
-
-            // gen_col lane: one zig-zag varint per delta.
-            // SAFETY: `w_gen_col` stays within [gen_col_base, gen_col_base + nd*MAX_VARINT_LEN).
-            w_gen_col += write_varint(unsafe { buf_ptr.add(w_gen_col) }, d_gen_col);
-
-            // orig_line: a bit in the eq-mask when it equals d_gen_line, else one varint.
-            if d_orig_line == d_gen_line {
-                // SAFETY: mask byte within the zeroed 32-byte header.
-                unsafe { *buf_ptr.add(win_hdr::ORIG_LINE_EQ_MASK_OFF + (k >> 3)) |= bit };
-            } else {
-                // SAFETY: `w_orig_line` stays within [orig_line_base, orig_line_base + nd*MAX_VARINT_LEN).
-                w_orig_line += write_varint(unsafe { buf_ptr.add(w_orig_line) }, d_orig_line);
-            }
-
-            // orig_col: a bit in the eq-mask when it equals d_gen_col, else one varint.
-            if d_orig_col == d_gen_col {
-                // SAFETY: mask byte within the zeroed 32-byte header.
-                unsafe { *buf_ptr.add(win_hdr::ORIG_COL_EQ_MASK_OFF + (k >> 3)) |= bit };
-            } else {
-                // SAFETY: `w_orig_col` stays within [orig_col_base, orig_col_base + nd*MAX_VARINT_LEN).
-                w_orig_col += write_varint(unsafe { buf_ptr.add(w_orig_col) }, d_orig_col);
-            }
-
-            // gen_line exceptions: (idx:u8, varint) pair when d_gen_line does not
-            // round-trip through the single mask bit (i.e. > 1 or < 0).
-            if d_gen_line > 1 || d_gen_line < 0 {
-                flags |= FLAG_HAS_GEN_LINE_EXCEPTIONS;
-                // SAFETY: `w_gen_line` stays within
-                // [gen_line_base, gen_line_base + nd*(1+MAX_VARINT_LEN)); the trailing
-                // +1 byte (for the 0xFF terminator) is written after the loop.
-                unsafe { *buf_ptr.add(w_gen_line) = k as u8 };
-                w_gen_line += 1;
-                // SAFETY: same sub-range bound as above; after the +1 advance still within
-                // [gen_line_base, gen_line_base + nd*(1+MAX_VARINT_LEN)).
-                w_gen_line += write_varint(unsafe { buf_ptr.add(w_gen_line) }, d_gen_line);
-            }
-
-            // src_idx: a bit in the leading mask when zero, else one varint after it.
-            if d_src_idx == 0 {
-                // SAFETY: [src_idx_base, src_idx_base + 8) was zeroed; k >> 3 <= 7.
-                unsafe { *buf_ptr.add(src_idx_base + (k >> 3)) |= bit };
-            } else {
-                flags |= FLAG_HAS_SRC_IDX;
-                // SAFETY: `w_src_idx` stays within
-                // [src_idx_base + 8, src_idx_base + 8 + nd*MAX_VARINT_LEN).
-                w_src_idx += write_varint(unsafe { buf_ptr.add(w_src_idx) }, d_src_idx);
-            }
-        }
-
-        // 0xFF terminator closes the gen_line exception stream when present.
-        if flags & FLAG_HAS_GEN_LINE_EXCEPTIONS != 0 {
-            // SAFETY: the reserved +1 slot past nd*(1+MAX_VARINT_LEN) in the gen_line sub-range.
-            unsafe { *buf_ptr.add(w_gen_line) = 0xFF };
-            w_gen_line += 1;
-        }
-
-        // SAFETY: FLAGS_OFF is within the zeroed 32-byte header.
-        unsafe { *buf_ptr.add(win_hdr::FLAGS_OFF) = flags };
-
-        // True lane lengths. gen_line/src_idx are 0 unless their flag bit is set
-        // (the cursors never advance past their base in that case).
-        let gen_col_len = w_gen_col - gen_col_base;
-        let orig_line_len = w_orig_line - orig_line_base;
-        let orig_col_len = w_orig_col - orig_col_base;
-        let gen_line_len = w_gen_line - gen_line_base;
-        let src_idx_len = if flags & FLAG_HAS_SRC_IDX != 0 {
-            w_src_idx - src_idx_base // includes the leading 8-byte mask
-        } else {
-            0
-        };
-        // n_deltas <= 63, MAX_VARINT_LEN == 5, so each
-        // length field is <= 315 bytes < u16::MAX. Drop the panic edge so the hot
-        // window-emit path has no unwind landing pads.
-        debug_assert!(gen_col_len <= u16::MAX as usize);
-        debug_assert!(orig_line_len <= u16::MAX as usize);
-        debug_assert!(orig_col_len <= u16::MAX as usize);
-        // SAFETY: GEN_COL_LEN_OFF/ORIG_LINE_LEN_OFF/ORIG_COL_LEN_OFF are fixed
-        // offsets within the zeroed 32-byte header at `buf_ptr`.
-        unsafe {
-            buf_ptr
-                .add(win_hdr::GEN_COL_LEN_OFF)
-                .cast::<[u8; 2]>()
-                .write_unaligned((gen_col_len as u16).to_ne_bytes());
-            buf_ptr
-                .add(win_hdr::ORIG_LINE_LEN_OFF)
-                .cast::<[u8; 2]>()
-                .write_unaligned((orig_line_len as u16).to_ne_bytes());
-            buf_ptr
-                .add(win_hdr::ORIG_COL_LEN_OFF)
-                .cast::<[u8; 2]>()
-                .write_unaligned((orig_col_len as u16).to_ne_bytes());
-        }
-
-        // Compact: gen_col is already in place; pull each later lane left so the
-        // streams sit back-to-back, the layout the reader (`WindowReader::parse`)
-        // walks. Destinations are <= sources and runs are moved in order, so
-        // `ptr::copy` is sound (see the cap/sub-range comment above).
-        let mut w = gen_col_base + gen_col_len;
-        // SAFETY: every copy stays within the reserved `cap` and never reads past
-        // a lane's written prefix; `dst <= src` for each so overlap is fine.
-        unsafe {
-            ptr::copy(buf_ptr.add(orig_line_base), buf_ptr.add(w), orig_line_len);
-            w += orig_line_len;
-            ptr::copy(buf_ptr.add(orig_col_base), buf_ptr.add(w), orig_col_len);
-            w += orig_col_len;
-            ptr::copy(buf_ptr.add(gen_line_base), buf_ptr.add(w), gen_line_len);
-            w += gen_line_len;
-            ptr::copy(buf_ptr.add(src_idx_base), buf_ptr.add(w), src_idx_len);
-            w += src_idx_len;
-        }
-
-        debug_assert!(w <= cap);
-        // SAFETY: w <= cap (reserved); all bytes in spare[..w] were written above.
-        unsafe { bun_core::vec::commit_spare(&mut self.win_stream, w) };
-        self.pending_n = 0;
-    }
-
-    /// Serialize into the single-allocation blob layout. The first 24 header
-    /// bytes are left for `Chunk.Builder.generateChunk` to fill in (length,
-    /// count, input line count) so this path flows through the existing
-    /// `Chunk.buffer` plumbing unchanged.
-    pub(crate) fn finalize(&mut self) -> &mut MutableString {
-        if self.finalized.is_none() {
-            self.flush_window();
-
-            let sync_bytes = self.sync_entries.len() * size_of::<SyncEntry>();
-            let stream_offset: u32 = u32::try_from(HEADER_SIZE + sync_bytes).expect("int cast");
-            let total: usize = stream_offset as usize + self.win_stream.len() + STREAM_TAIL_PAD;
-
-            let mut out = MutableString::init_empty();
-            // Every byte in [0..total) is written below: [0..24] zero-filled,
-            // [24..32] header u32s, [32..32+sync_bytes] sync table memcpy,
-            // [stream_offset..stream_offset+win_stream.len()] stream memcpy,
-            // [total-STREAM_TAIL_PAD..total] zero-filled. These ranges are
-            // contiguous (HEADER_SIZE==32, stream_offset==32+sync_bytes), so
-            // no uninit bytes are exposed by set_len.
-            // SAFETY: every byte in [0..total) is written below (see comment above).
-            let blob = unsafe { out.list.writable_slice_exact(total) };
-
-            blob[0..24].fill(0);
-            blob[24..28].copy_from_slice(
-                &u32::try_from(self.sync_entries.len())
-                    .expect("int cast")
-                    .to_ne_bytes(),
-            );
-            blob[28..32].copy_from_slice(&stream_offset.to_ne_bytes());
-            if sync_bytes > 0 {
-                // SAFETY: SyncEntry is #[repr(C)] POD with no padding (size==24,
-                // 6×4-byte fields); reinterpreting as bytes is sound.
-                let src = unsafe {
-                    core::slice::from_raw_parts(self.sync_entries.as_ptr().cast::<u8>(), sync_bytes)
+        append_with(&mut self.win_stream, cap, |mut out| {
+            out.append(&[0; WINDOW_HEADER_SIZE]);
+            for k in 0..n_deltas {
+                let d_gen_line = gen_line[k + 1] - gen_line[k];
+                let d_gen_col = if d_gen_line != 0 {
+                    gen_col[k + 1]
+                } else {
+                    gen_col[k + 1] - gen_col[k]
                 };
-                blob[HEADER_SIZE..HEADER_SIZE + sync_bytes].copy_from_slice(src);
+                let d_orig_line = orig_line[k + 1] - orig_line[k];
+                let d_orig_col = orig_col[k + 1] - orig_col[k];
+                let d_src_idx = src_idx[k + 1] - src_idx[k];
+
+                let bit = 1u64 << k;
+                if d_gen_line >= 1 {
+                    header.gen_line_mask |= bit;
+                }
+                write_varint(out.reborrow(), d_gen_col);
+                if d_orig_line == d_gen_line {
+                    header.orig_line_eq_mask |= bit;
+                } else {
+                    write_varint(orig_line_exc.unfilled(), d_orig_line);
+                }
+                if d_orig_col == d_gen_col {
+                    header.orig_col_eq_mask |= bit;
+                } else {
+                    write_varint(orig_col_exc.unfilled(), d_orig_col);
+                }
+                // `gen_line_mask` only encodes a delta of 0 or 1.
+                if d_gen_line > 1 || d_gen_line < 0 {
+                    gen_line_exc.unfilled().append(&[k as u8]);
+                    write_varint(gen_line_exc.unfilled(), d_gen_line);
+                }
+                if d_src_idx == 0 {
+                    src_idx_eq_mask |= bit;
+                } else {
+                    write_varint(src_idx_exc.unfilled(), d_src_idx);
+                }
             }
-            blob[stream_offset as usize..stream_offset as usize + self.win_stream.len()]
-                .copy_from_slice(&self.win_stream);
-            blob[total - STREAM_TAIL_PAD..total].fill(0);
 
-            self.win_stream = Vec::new();
-            self.sync_entries = Vec::new();
+            header.count = n as u8;
+            // Each length is at most 63 * MAX_VARINT_LEN, so it fits in a u16.
+            header.gen_col_len = (out.written() - WINDOW_HEADER_SIZE) as u16;
+            header.orig_line_len = orig_line_exc.len() as u16;
+            header.orig_col_len = orig_col_exc.len() as u16;
+            out.append(orig_line_exc.filled());
+            out.append(orig_col_exc.filled());
+            if gen_line_exc.len() != 0 {
+                header.flags |= FLAG_HAS_GEN_LINE_EXCEPTIONS;
+                out.append(gen_line_exc.filled());
+                out.append(&[0xFF]);
+            }
+            if src_idx_exc.len() != 0 {
+                header.flags |= FLAG_HAS_SRC_IDX;
+                out.append(&src_idx_eq_mask.to_le_bytes());
+                out.append(src_idx_exc.filled());
+            }
+        });
 
-            self.finalized = Some(out);
-        }
-        self.finalized.as_mut().unwrap()
+        self.win_stream[start..][..WINDOW_HEADER_SIZE].copy_from_slice(bun_core::bytes_of(&header));
     }
 
-    /// Move the finalized buffer out.
-    pub(crate) fn finalize_take(&mut self) -> MutableString {
-        let _ = self.finalize();
-        self.finalized.take().unwrap()
+    /// Serialize into the single-allocation blob layout. Call once.
+    pub(crate) fn finalize(&mut self) -> MutableString {
+        self.flush_window(self.count as usize % SYNC_INTERVAL);
+
+        let sync_entries = bun_core::slice_as_bytes(&self.sync_entries);
+        let object_braces = bun_core::slice_as_bytes(&self.object_braces);
+        let stream_offset = HEADER_SIZE + sync_entries.len();
+        let total = stream_offset + self.win_stream.len() + object_braces.len() + STREAM_TAIL_PAD;
+
+        let mut out = MutableString::init_empty();
+        out.list.reserve_exact(total);
+        out.list.extend_from_slice(bun_core::bytes_of(&Header {
+            total_len: total as u64,
+            mapping_count: u64::from(self.count),
+            unused: 0,
+            object_brace_count: u32::try_from(self.object_braces.len()).expect("int cast"),
+            sync_count: u32::try_from(self.sync_entries.len()).expect("int cast"),
+            stream_offset: u32::try_from(stream_offset).expect("int cast"),
+        }));
+        out.list.extend_from_slice(sync_entries);
+        out.list.extend_from_slice(&self.win_stream);
+        out.list.extend_from_slice(object_braces);
+        out.list.extend_from_slice(&[0; STREAM_TAIL_PAD]);
+        debug_assert_eq!(out.list.len(), total);
+        out
     }
 }
 
@@ -1155,7 +832,7 @@ pub enum FromVlqError {
 /// 1-field segments are skipped (no original location). The 5th field
 /// (`name_index`) is decoded but discarded; nothing in the stack-trace remap
 /// path reads it.
-pub fn from_vlq(vlq: &[u8], input_line_count_hint: u32) -> Result<Box<[u8]>, FromVlqError> {
+pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
     /// Accumulate a VLQ delta into an absolute value. Like `Mapping::parse`,
     /// reject streams whose absolute value overflows `i32` or goes negative —
     /// both make the mapping meaningless, and unchecked garbage here would
@@ -1174,7 +851,6 @@ pub fn from_vlq(vlq: &[u8], input_line_count_hint: u32) -> Result<Box<[u8]>, Fro
     let mut source_index: i32 = 0;
     let mut original_line: i32 = 0;
     let mut original_column: i32 = 0;
-    let mut max_original_line: i32 = 0;
 
     let mut remain = vlq;
     while !remain.is_empty() {
@@ -1235,7 +911,6 @@ pub fn from_vlq(vlq: &[u8], input_line_count_hint: u32) -> Result<Box<[u8]>, Fro
             remain = &remain[1..];
         }
 
-        max_original_line = max_original_line.max(original_line);
         builder.append_mapping(&SourceMapState {
             generated_column,
             source_index,
@@ -1245,19 +920,5 @@ pub fn from_vlq(vlq: &[u8], input_line_count_hint: u32) -> Result<Box<[u8]>, Fro
         });
     }
 
-    // reshaped for borrowck — capture `builder.count` before borrowing
-    // `builder.finalized` mutably.
-    let mapping_count: u64 = builder.count as u64;
-    let out = builder.finalize();
-    let blob = out.list.as_mut_slice();
-    let total_len: u64 = blob.len() as u64;
-    let input_lines: u64 =
-        (input_line_count_hint as u64).max(u64::try_from(max_original_line).expect("int cast") + 1);
-    blob[0..8].copy_from_slice(&total_len.to_ne_bytes());
-    blob[8..16].copy_from_slice(&mapping_count.to_ne_bytes());
-    blob[16..24].copy_from_slice(&input_lines.to_ne_bytes());
-
-    let owned = core::mem::take(&mut out.list).into_boxed_slice();
-    builder.finalized = None;
-    Ok(owned)
+    Ok(builder.finalize().list.into_boxed_slice())
 }

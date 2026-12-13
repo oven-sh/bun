@@ -1,7 +1,6 @@
 #pragma once
 
-#include "JSAbortController.h"
-#include "JSAbortSignal.h"
+#include "GeneratedEventTarget.h"
 
 using namespace JSC;
 using namespace WebCore;
@@ -17,8 +16,8 @@ inline void generateNativeModule_AbortControllerModule(
     Zig::GlobalObject* globalObject = static_cast<Zig::GlobalObject*>(lexicalGlobalObject);
     auto& vm = JSC::getVM(globalObject);
 
-    auto* abortController = WebCore::JSAbortController::getConstructor(vm, globalObject).getObject();
-    JSValue abortSignal = WebCore::JSAbortSignal::getConstructor(vm, globalObject);
+    auto* abortController = Bun::Bindgen::Generated::JSAbortController::getConstructor(vm, globalObject).getObject();
+    JSValue abortSignal = Bun::Bindgen::Generated::JSAbortSignal::getConstructor(vm, globalObject);
 
     const auto controllerIdent = Identifier::fromString(vm, "AbortController"_s);
     const auto signalIdent = Identifier::fromString(vm, "AbortSignal"_s);

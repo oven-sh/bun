@@ -1,4 +1,4 @@
-bun_opaque::opaque_ffi! { pub struct GetterSetter; }
+bun_opaque::opaque_handle! { pub struct GetterSetter; }
 
 impl GetterSetter {
     pub(crate) fn is_getter_null(&self) -> bool {

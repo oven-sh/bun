@@ -1,6 +1,6 @@
 // The spawn-mode transport (Chrome's --remote-debugging-pipe: commands on the
-// child's fd 3, replies on fd 4; one socketpair on POSIX, two pipes driven by
-// libuv on Windows) exercised without a browser: fake-chrome-fixture.ts is
+// child's fd 3, replies on fd 4; one socketpair on POSIX, two pipes
+// on Windows) exercised without a browser: fake-chrome-fixture.ts is
 // spawned in Chrome's place, so this runs on every platform, including CI
 // agents that cannot start a real browser. webview-chrome.test.ts covers the
 // real thing where one is installed.
@@ -72,6 +72,22 @@ test.concurrent("navigate, events and evaluate cross the pipes", async () => {
     value: { answer: 42, text: "from the fake" },
     undef: "undefined",
   });
+});
+
+test.concurrent("a command reaches the browser while the event loop is blocked", async () => {
+  using dir = tempDir("webview-blocked-loop", {});
+  const result = await runScenario(`
+    const marker = ${JSON.stringify(join(String(dir), "marker"))};
+    const view = newView();
+    await view.navigate("http://fake/");
+    const written = view.evaluate("Bun.write(" + JSON.stringify(marker) + ", 'x')");
+    const { existsSync } = require("fs");
+    for (const deadline = Date.now() + 3000; !existsSync(marker) && Date.now() < deadline; ) Bun.sleepSync(1);
+    print(existsSync(marker));
+    await written;
+    view.close();
+  `);
+  expect(result).toBe(true);
 });
 
 test.concurrent("a reply larger than the read buffer is reassembled", async () => {
@@ -157,6 +173,17 @@ test.concurrent("the browser exiting rejects what it owed, and the next WebView 
     second.close();
   `);
   expect(result).toEqual({ death: transportLost, second: "alive again" });
+});
+
+test.concurrent("closeAll() in a Worker kills the main thread's browser", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/");
+    const pending = outcome(view.evaluate("__fake_no_reply()"));
+    new Worker(URL.createObjectURL(new Blob(["Bun.WebView.closeAll();"])));
+    print(await pending);
+  `);
+  expect(result).toEqual(transportLost);
 });
 
 // close() is a user-initiated teardown, so the rejection of an in-flight
@@ -255,6 +282,27 @@ test.concurrent("a navigation that Chrome fails with errorText rejects and fires
   });
 });
 
+test.concurrent("navigate() rejects with a generic message when errorText isn't valid UTF-8", async () => {
+  const result = await runScenario(`
+    const view = new Bun.WebView({
+      backend: { ...backend, argv: [...backend.argv, "--malformed=navigate-bad-utf8"] },
+      width: 100,
+      height: 100,
+    });
+    let failedMessage;
+    view.onNavigationFailed = e => { failedMessage = e.message; };
+    const held = await outcome(view.navigate("http://fake/"));
+    const loadingAfterFail = view.loading;
+    view.close();
+    print({ held, failedMessage, loadingAfterFail });
+  `);
+  expect(result).toEqual({
+    held: { rejected: "navigation failed" },
+    failedMessage: "navigation failed",
+    loadingAfterFail: false,
+  });
+});
+
 // A CDP protocol error ({"error":{"code":-32000}}) can fail a navigation at
 // any stage: the attach chain, or Page.navigate itself (real Chrome answers
 // "Cannot navigate to invalid URL" this way). The constructor url has no
@@ -335,6 +383,71 @@ test.concurrent("onNavigationFailed can retry navigate() immediately", async () 
   `);
   expect(result).toBe("retry was accepted and failed too");
 });
+
+// Commands are routed to a page by the sessionId that Target.attachToTarget returns. CDP session ids are ASCII.
+for (const kind of ["attach-no-session-id", "attach-bad-utf8", "attach-non-ascii"]) {
+  test.concurrent(`an attach reply without a usable sessionId fails the navigation (${kind})`, async () => {
+    const result = await runScenario(`
+      const view = new Bun.WebView({
+        backend: { ...backend, argv: [...backend.argv, "--malformed=${kind}"] },
+        width: 100,
+        height: 100,
+      });
+      const held = await outcome(view.navigate("http://fake/"));
+      const loadingAfterFail = view.loading;
+      view.close();
+      print({ held, loadingAfterFail });
+    `);
+    expect(result).toEqual({ held: { rejected: "malformed attach response" }, loadingAfterFail: false });
+  });
+}
+
+for (const kind of ["detach-no-session-id", "event-bad-utf8"]) {
+  test.concurrent(`ignores an event without a usable sessionId (${kind})`, async () => {
+    const result = await runScenario(`
+      const view = new Bun.WebView({
+        backend: { ...backend, argv: [...backend.argv, "--malformed=${kind}"] },
+        width: 100,
+        height: 100,
+      });
+      await view.navigate("http://fake/");
+      print({ url: view.url, value: await view.evaluate("6 * 7") });
+      view.close();
+    `);
+    expect(result).toEqual({ url: "http://fake/", value: 42 });
+  });
+}
+
+// click(selector) waits for the element in the page, which returns the element's center as [cx, cy].
+test.concurrent("click(selector) clicks at the position the page reported", async () => {
+  const result = await runScenario(`
+    const view = newView();
+    await view.navigate("http://fake/");
+    await view.click("#target", { timeout: 100 });
+    print(await view.evaluate("__fake_mouse_events()"));
+    view.close();
+  `);
+  expect(result).toEqual([
+    { type: "mousePressed", x: 12, y: 34 },
+    { type: "mouseReleased", x: 12, y: 34 },
+  ]);
+});
+
+for (const kind of ["click-no-value", "click-huge-value"]) {
+  test.concurrent(`click() rejects when the reply has no usable position (${kind})`, async () => {
+    const result = await runScenario(`
+      const view = new Bun.WebView({
+        backend: { ...backend, argv: [...backend.argv, "--malformed=${kind}"] },
+        width: 100,
+        height: 100,
+      });
+      await view.navigate("http://fake/");
+      print(await outcome(view.click("#target", { timeout: 100 })));
+      view.close();
+    `);
+    expect(result).toEqual({ rejected: "malformed click response" });
+  });
+}
 
 // `bun test --isolate` replaces the global object between files. The transport
 // is bound to the global that spawned the browser, so it has to go with that

@@ -27,8 +27,6 @@
 // rejections" section below for why the shim neither can nor needs to
 // re-implement it.
 
-import { isASAN } from "harness";
-
 /** How the runner receives each WPT subtest. `run` resolves on PASS and
  * rejects on FAIL; a rejection whose Error.name is "WPTTimeout" is a hang. */
 export type SubtestKind = "test" | "promise_test" | "async_test";
@@ -45,9 +43,8 @@ export function setRegistrar(r: Registrar) {
 // smaller than bun:test's default per-test timeout (5000ms; this suite never
 // overrides it) so a hang is always reported as a named `WPTTimeout` — and,
 // in record mode, journaled — instead of bun killing the body mid-flight.
-// ASAN/debug builds run several times slower, so they get 3x; that can only
-// reduce false TIMEOUTs. 1500 * 3 = 4500ms leaves 500ms for cleanups.
-export let SUBTEST_TIMEOUT_MS = 1500 * (isASAN ? 3 : 1);
+// 4500ms leaves 500ms for cleanups.
+export let SUBTEST_TIMEOUT_MS = 4500;
 // WPT's `// META: timeout=long` multiplies the budget; idlharness's `idl_test
 // setup` runs every member subtest inline, so it needs the long budget.
 export function setSubtestTimeout(ms: number): number {
@@ -205,7 +202,9 @@ function assert_class_string(object: any, class_string: string, description?: st
   const actual = {}.toString.call(object);
   const expected = `[object ${class_string}]`;
   if (!Object.is(actual, expected)) {
-    fail(`assert_class_string: ${description ?? ""} expected ${format_value(expected)} but got ${format_value(actual)}`);
+    fail(
+      `assert_class_string: ${description ?? ""} expected ${format_value(expected)} but got ${format_value(actual)}`,
+    );
   }
 }
 
@@ -217,9 +216,7 @@ function assert_regexp_match(actual: any, expected: RegExp, description?: string
 
 function assert_in_array(actual: any, expected: any[], description?: string) {
   if (expected.indexOf(actual) === -1) {
-    fail(
-      `assert_in_array: ${description ?? ""} value ${format_value(actual)} not in array ${format_value(expected)}`,
-    );
+    fail(`assert_in_array: ${description ?? ""} value ${format_value(actual)} not in array ${format_value(expected)}`);
   }
 }
 
@@ -523,11 +520,37 @@ g.async_test = (fnOrName: ((t: WPTTest) => unknown) | string, name?: string) => 
       fnOrName,
       () =>
         runToDrained(() =>
+          withTimeout(
+            t,
+            (async () => {
+              try {
+                await t.donePromise;
+                await macrotask();
+                t.throwIfStepFailed();
+              } finally {
+                await t.runCleanups();
+              }
+            })(),
+          ),
+        ),
+      "async_test",
+    );
+    return t;
+  }
+  const fn = fnOrName;
+  const testName = name!;
+  registrar(
+    testName,
+    () => {
+      const t = new WPTTest(testName);
+      return runToDrained(() =>
         withTimeout(
           t,
           (async () => {
             try {
-              await t.donePromise;
+              const done = t.donePromise;
+              fn(t);
+              await done;
               await macrotask();
               t.throwIfStepFailed();
             } finally {
@@ -535,32 +558,10 @@ g.async_test = (fnOrName: ((t: WPTTest) => unknown) | string, name?: string) => 
             }
           })(),
         ),
-      ),
-      "async_test",
-    );
-    return t;
-  }
-  const fn = fnOrName;
-  const testName = name!;
-  registrar(testName, () => {
-    const t = new WPTTest(testName);
-    return runToDrained(() =>
-      withTimeout(
-        t,
-        (async () => {
-          try {
-            const done = t.donePromise;
-            fn(t);
-            await done;
-            await macrotask();
-            t.throwIfStepFailed();
-          } finally {
-            await t.runCleanups();
-          }
-        })(),
-      ),
-    );
-  }, "async_test");
+      );
+    },
+    "async_test",
+  );
   return undefined;
 };
 

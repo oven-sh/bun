@@ -1,10 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { once } from "events";
 import { bunEnv, bunExe, tls as tlsCert } from "harness";
-import { createServer, request } from "http";
+import { Agent, ClientRequest, createServer, get, IncomingMessage, request, ServerResponse } from "http";
+import { createSecureServer } from "http2";
 import { createServer as createHttpsServer } from "https";
-import { AddressInfo, connect, Server } from "net";
+import { AddressInfo, connect, createServer as createNetServer, Server, type Socket } from "net";
+import type { Duplex } from "stream";
+import { text } from "stream/consumers";
 import { connect as tlsConnect } from "tls";
+// The HTTPParser binding. It has no type declarations, like in node-http-parser.test.ts.
+const { HTTPParser, calculateLenientFlags } = require("node:_http_common");
 
 const fixture = "node-http-transfer-encoding-fixture.ts";
 test(`should not duplicate transfer-encoding header in request`, async () => {
@@ -169,6 +174,74 @@ test("empty Transfer-Encoding with Content-Length frames the body like node", as
   expect(response).toStartWith("HTTP/1.1 200");
 });
 
+// llhttp checks a Transfer-Encoding field against an already-seen Content-Length
+// when the field name completes, before it reads the value. So the leniency
+// above is one-directional: an empty field before Content-Length is ignored,
+// the same field after Content-Length fails the request, and no 'request' is
+// emitted because the head never completes.
+describe("empty Transfer-Encoding field relative to Content-Length", () => {
+  // The pipelined GET carries Connection: close so the socket closes (and the
+  // test finishes) whether the POST is rejected or wrongly served.
+  async function send(headers: string[], options: { insecureHTTPParser?: boolean } = {}) {
+    const events: string[] = [];
+    await using server = createServer(options, (req, res) => {
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        events.push(`request ${req.url} body=${body}`);
+        res.end("ok");
+      });
+    });
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    const { promise, resolve } = Promise.withResolvers<string>();
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(
+        `POST /p HTTP/1.1\r\nHost: x\r\n${headers.join("\r\n")}\r\n\r\nhello` +
+          "GET /after HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+      );
+    });
+    let raw = "";
+    socket.on("data", chunk => (raw += chunk.toString()));
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(raw));
+    const response = await promise;
+    return { events, statuses: response.match(/HTTP\/1\.1 \d+/g) ?? [] };
+  }
+
+  test.each([
+    ["empty", ["Content-Length: 5", "Transfer-Encoding:"]],
+    ["whitespace-only", ["Content-Length: 5", "Transfer-Encoding:   "]],
+    ["a second empty", ["Transfer-Encoding:", "Content-Length: 5", "Transfer-Encoding:"]],
+  ])("%s Transfer-Encoding after Content-Length fires clientError like node", async (name, headers) => {
+    expect(await send(headers)).toEqual({
+      events: ["clientError HPE_INVALID_TRANSFER_ENCODING"],
+      statuses: [],
+    });
+  });
+
+  test("two empty Transfer-Encoding fields before Content-Length are ignored like node", async () => {
+    expect(await send(["Transfer-Encoding:", "Transfer-Encoding:", "Content-Length: 5"])).toEqual({
+      events: ["request /p body=hello", "request /after body="],
+      statuses: ["HTTP/1.1 200", "HTTP/1.1 200"],
+    });
+  });
+
+  // kLenientAll (insecureHTTPParser) includes LENIENT_CHUNKED_LENGTH, which
+  // skips llhttp's name check, so the empty value is ignored in either order.
+  test("insecureHTTPParser ignores an empty Transfer-Encoding after Content-Length like node", async () => {
+    expect(await send(["Content-Length: 5", "Transfer-Encoding:"], { insecureHTTPParser: true })).toEqual({
+      events: ["request /p body=hello", "request /after body="],
+      statuses: ["HTTP/1.1 200", "HTTP/1.1 200"],
+    });
+  });
+});
+
 // An empty field followed by "Transfer-Encoding: chunked" combines to just
 // "chunked" (RFC 9110 5.6.1). llhttp frames the body as chunked and node
 // delivers it. The has-body decision must look at every Transfer-Encoding
@@ -245,9 +318,401 @@ test("comma-only Transfer-Encoding value still fires clientError like node", asy
   expect(urls).toEqual(["/a"]);
 });
 
-// Value lengths landing parseTrailerFields' 8-byte field-value scan on the
-// alignments where its last load reaches past the terminating CRLF CRLF: that
-// read leaves the heap allocation without the section's post-padding (ASAN).
+test.concurrent.each([
+  ["Content-Length:", "HPE_INVALID_CONTENT_LENGTH", "Empty Content-Length"],
+  ["Content-Length: abc", "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length"],
+  ["Content-Length: 5, 5", "HPE_INVALID_CONTENT_LENGTH", "Invalid character in Content-Length"],
+  ["Content-Length: 12345678901234567890123", "HPE_INVALID_CONTENT_LENGTH", "Content-Length overflow"],
+  ["Content-Length: 5\r\nContent-Length: 6", "HPE_UNEXPECTED_CONTENT_LENGTH", "Duplicate Content-Length"],
+])("clientError reports %j with Node's code and reason", async (header, code, reason) => {
+  const { promise, resolve, reject } = Promise.withResolvers<any>();
+  await using server = createServer(() => reject(new Error("the request was dispatched")));
+  server.on("clientError", (err, socket) => {
+    socket.destroy();
+    resolve(err);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const socket = connect((server.address() as AddressInfo).port, "127.0.0.1", () => {
+    socket.write(`POST / HTTP/1.1\r\nHost: x\r\n${header}\r\n\r\nhello`);
+  });
+  socket.on("error", () => {});
+  const err = await promise;
+  socket.destroy();
+  expect({ code: err.code, reason: err.reason, message: err.message }).toEqual({
+    code,
+    reason,
+    message: `Parse Error: ${reason}`,
+  });
+});
+
+// llhttp flags a request as an upgrade when it is a CONNECT, or when it has an Upgrade header and
+// the "upgrade" token in Connection. It takes that verdict before it checks Transfer-Encoding, so
+// such a request with no chunked coding and no Content-Length ends at its head. Node raises no
+// HPE_INVALID_TRANSFER_ENCODING for it, whether or not the server accepts the upgrade.
+// The events below are Node v26.3.0's.
+describe("Transfer-Encoding without chunked on a CONNECT or Upgrade request", () => {
+  type ServerOptions = { insecureHTTPParser?: boolean; httpValidation?: "relaxed" };
+  const connectHead = (te: string, version = "1.1") =>
+    `CONNECT example.com:80 HTTP/${version}\r\nHost: example.com:80\r\nTransfer-Encoding: ${te}\r\n\r\n`;
+  const upgradeHead = (te: string, connection: string, upgrade = "Upgrade: x", version = "1.1") =>
+    `GET /a HTTP/${version}\r\nHost: x\r\n${connection}\r\n${upgrade}\r\nTransfer-Encoding: ${te}\r\n\r\n`;
+
+  // HTTPParser's verdict on a head, so that each table below is checked against the parser it
+  // mirrors: the upgrade flag that it passes to kOnHeadersComplete, and the error of execute().
+  function parserVerdict(head: string, options: ServerOptions = {}) {
+    const parser = new HTTPParser();
+    parser.initialize(
+      HTTPParser.REQUEST,
+      {},
+      0,
+      calculateLenientFlags(options.httpValidation, options.insecureHTTPParser),
+    );
+    let upgrade: boolean | undefined;
+    parser[HTTPParser.kOnHeadersComplete] = (...args: unknown[]) => {
+      upgrade = args[7] as boolean;
+      return 0;
+    };
+    const result = parser.execute(Buffer.from(head));
+    parser.close();
+    return { upgrade, error: result instanceof Error ? (result as NodeJS.ErrnoException).code : undefined };
+  }
+
+  type Handoff = {
+    name: string;
+    event: "connect" | "upgrade";
+    head: string;
+    options?: ServerOptions;
+    // The client writes a whole GET first, in the same write as the head.
+    behindGet?: boolean;
+    // With behindGet: that write stops this many bytes into the head. The client sends the rest
+    // once the GET is answered, so the head reaches the parser in two reads.
+    splitAt?: number;
+  };
+
+  async function handoff({ event, head, options = {}, behindGet, splitAt }: Handoff) {
+    const events: string[] = [];
+    await using server = createServer(options, (req, res) => {
+      events.push(`request ${req.url}`);
+      res.end(`answer ${req.url}`);
+    });
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    const accepted =
+      event === "connect"
+        ? "HTTP/1.1 200 Connection established\r\n\r\n"
+        : "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n";
+    const afterAccepted = "sent after the response";
+    let tunneled = "";
+    server.on(event, (req, socket, head) => {
+      events.push(`${event} head=${head}`);
+      socket.on("data", chunk => {
+        tunneled += chunk;
+        if (tunneled.length >= afterAccepted.length) socket.end();
+      });
+      socket.on("error", () => {});
+      // A connection that served a request before is handed over corked, and the write below
+      // stays buffered: https://github.com/oven-sh/bun/issues/43342
+      if (behindGet) socket.uncork();
+      socket.write(accepted);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    // Every outcome closes the client: the handed-over socket ends once it has all the bytes,
+    // and a 'clientError' destroys it.
+    const { promise, resolve } = Promise.withResolvers<string>();
+    const get = behindGet ? "GET /first HTTP/1.1\r\nHost: x\r\n\r\n" : "";
+    const withHead = head + "sent with the head";
+    let raw = "";
+    let sentRest = splitAt === undefined;
+    let sentAfterAccepted = false;
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(get + (splitAt === undefined ? withHead : withHead.slice(0, splitAt)));
+    });
+    socket.on("data", chunk => {
+      raw += chunk;
+      if (!sentRest && raw.endsWith("answer /first")) {
+        sentRest = true;
+        socket.write(withHead.slice(splitAt));
+      }
+      if (!sentAfterAccepted && raw.endsWith(accepted)) {
+        sentAfterAccepted = true;
+        socket.write(afterAccepted);
+      }
+    });
+    socket.on("error", () => {});
+    socket.on("end", () => socket.end());
+    socket.on("close", () => resolve(raw));
+
+    const received = await promise;
+    const afterGet = behindGet ? received.slice(received.indexOf("answer /first") + "answer /first".length) : received;
+    return { afterGet, tunneled, events, accepted, afterAccepted };
+  }
+
+  const handoffs: Handoff[] = [
+    { name: "CONNECT, gzip", event: "connect", head: connectHead("gzip") },
+    { name: "CONNECT, identity", event: "connect", head: connectHead("identity") },
+    { name: "CONNECT, two codings", event: "connect", head: connectHead("gzip, deflate") },
+    { name: "CONNECT, two fields", event: "connect", head: connectHead("gzip\r\nTransfer-Encoding: deflate") },
+    { name: "CONNECT, HTTP/1.0", event: "connect", head: connectHead("gzip", "1.0") },
+    {
+      name: "CONNECT, insecureHTTPParser",
+      event: "connect",
+      head: connectHead("gzip"),
+      options: { insecureHTTPParser: true },
+    },
+    { name: "CONNECT pipelined behind a GET", event: "connect", head: connectHead("gzip"), behindGet: true },
+    {
+      name: "CONNECT after a GET, head split across two reads",
+      event: "connect",
+      head: connectHead("gzip"),
+      behindGet: true,
+      splitAt: 10,
+    },
+    { name: "Upgrade, gzip", event: "upgrade", head: upgradeHead("gzip", "Connection: Upgrade") },
+    {
+      name: "Upgrade, identity, Connection list",
+      event: "upgrade",
+      head: upgradeHead("identity", "Connection: keep-alive, Upgrade"),
+    },
+    { name: "Upgrade, comma-only value", event: "upgrade", head: upgradeHead(",", "Connection: upgrade") },
+    {
+      name: "Upgrade, empty field before the value",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade", "Upgrade:\r\nUpgrade: x"),
+    },
+    {
+      name: "Upgrade, tab before the Connection token",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: keep-alive,\tUpgrade"),
+    },
+    {
+      name: "Upgrade, space after the Connection token",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade "),
+    },
+    {
+      name: "Upgrade, control byte after the token's comma, relaxed",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: upgrade, x\x01"),
+      options: { httpValidation: "relaxed" },
+    },
+    {
+      name: "Upgrade, HTTP/1.0",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade", "Upgrade: x", "1.0"),
+    },
+    {
+      name: "Upgrade, insecureHTTPParser",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade"),
+      options: { insecureHTTPParser: true },
+    },
+    {
+      name: "Upgrade pipelined behind a GET",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade"),
+      behindGet: true,
+    },
+    {
+      name: "Upgrade after a GET, head split across two reads",
+      event: "upgrade",
+      head: upgradeHead("gzip", "Connection: Upgrade"),
+      behindGet: true,
+      splitAt: 10,
+    },
+  ];
+
+  async function expectHandoff(row: Handoff) {
+    expect(parserVerdict(row.head, row.options)).toEqual({ upgrade: true, error: undefined });
+    const { afterGet, tunneled, events, accepted, afterAccepted } = await handoff(row);
+    expect({ afterGet, tunneled, events }).toEqual({
+      afterGet: accepted,
+      tunneled: afterAccepted,
+      events: [...(row.behindGet ? ["request /first"] : []), `${row.event} head=sent with the head`],
+    });
+  }
+
+  test.concurrent.each(handoffs)(
+    "$name: the listener gets the head and a working socket, no clientError",
+    expectHandoff,
+  );
+
+  // llhttp reads the token from Proxy-Connection too.
+  test.concurrent.each<Handoff>([
+    { name: "Upgrade, Proxy-Connection", event: "upgrade", head: upgradeHead("gzip", "Proxy-Connection: upgrade") },
+  ])("$name: the listener gets the head and a working socket, no clientError", expectHandoff);
+
+  test.concurrent.each([
+    { name: "Connection", head: upgradeHead("gzip", "Connection: Upgrade") },
+    { name: "Proxy-Connection", head: upgradeHead("gzip", "Proxy-Connection: upgrade") },
+  ])("a declined upgrade ($name) is a request with no body and the last one of its connection", async ({ head }) => {
+    expect(parserVerdict(head)).toEqual({ upgrade: true, error: undefined });
+
+    const events: string[] = [];
+    // No 'upgrade' listener: the request goes to 'request'.
+    await using server = createServer((req, res) => {
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        events.push(`request ${req.url} body=${body}`);
+        res.end(`answer ${req.url}`);
+      });
+    });
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    const { promise, resolve } = Promise.withResolvers<string>();
+    let raw = "";
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(head);
+    });
+    socket.on("data", chunk => (raw += chunk));
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(raw));
+
+    expect(await promise).toMatch(/\r\nConnection: close\r\n.*answer \/a$/s);
+    expect(events).toEqual(["request /a body="]);
+  });
+
+  // The boundary. llhttp does not flag these heads as upgrades, so node dispatches 'request' and
+  // then fails the framing. A coding after chunked fails before any dispatch.
+  type Boundary = { name: string; head: string; options?: ServerOptions; expected?: string[] };
+  const dispatched = ["request /a", "clientError HPE_INVALID_TRANSFER_ENCODING"];
+  const notUpgrades: Boundary[] = [
+    { name: "an Upgrade header without the Connection token", head: upgradeHead("gzip", "Connection: keep-alive") },
+    {
+      name: "the Connection token without an Upgrade header",
+      head: "GET /a HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nTransfer-Encoding: gzip\r\n\r\n",
+    },
+    {
+      name: "a CONNECT that names a coding after chunked",
+      head: connectHead("chunked, gzip"),
+      expected: ["clientError HPE_INVALID_TRANSFER_ENCODING"],
+    },
+    // The parser and the dispatcher share one upgrade verdict: https://github.com/oven-sh/bun/issues/43297
+    {
+      name: "an Upgrade header with an empty value",
+      head: upgradeHead("gzip", "Connection: Upgrade", "Upgrade:"),
+    },
+    {
+      name: "the Connection token inside a longer token",
+      head: upgradeHead("gzip", "Connection: upgrade-x"),
+    },
+    {
+      name: "the Connection token after another word",
+      head: upgradeHead("gzip", "Connection: foo upgrade"),
+    },
+    {
+      name: "a control byte before the Connection token, relaxed",
+      head: upgradeHead("gzip", "Connection: keep-alive\x01, upgrade"),
+      options: { httpValidation: "relaxed" },
+    },
+  ];
+
+  async function eventsFor({ head, options = {} }: Boundary, withListeners: boolean) {
+    const events: string[] = [];
+    await using server = createServer(options, (req, res) => {
+      events.push(`request ${req.url}`);
+      res.end("ok");
+    });
+    for (const event of withListeners ? ["connect", "upgrade"] : []) {
+      server.on(event, (req, socket) => {
+        events.push(event);
+        socket.destroy();
+      });
+    }
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    // Every outcome closes the client. If the header is wrongly ignored, the pipelined /b is
+    // served with Connection: close, and a listener or the server destroys a handed-over socket.
+    const { promise: closed, resolve: resolveClosed } = Promise.withResolvers<void>();
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(head + "GET /b HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    });
+    socket.resume();
+    socket.on("error", () => {});
+    socket.on("close", () => resolveClosed());
+    await closed;
+    return events;
+  }
+
+  test.concurrent.each<Boundary>([
+    { name: "strict", head: upgradeHead("gzip", "Connection: Upgrade") },
+    { name: "insecure", head: upgradeHead("gzip", "Connection: Upgrade"), options: { insecureHTTPParser: true } },
+  ])("a declined upgrade is the last request of its read ($name)", async row => {
+    const events = await eventsFor(row, false);
+    expect(events.filter(event => event.startsWith("request"))).toEqual(["request /a"]);
+  });
+
+  test.concurrent("an 'upgrade' listener that answers with a ServerResponse keeps the socket", async () => {
+    await using server = createServer();
+    server.on("upgrade", (req, socket) => {
+      const res = new ServerResponse(req);
+      res.assignSocket(socket as Socket);
+      res.writeHead(101, { Connection: "Upgrade", Upgrade: "x" }).end();
+      socket.once("data", data => socket.end(data));
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    const reads = socket[Symbol.asyncIterator]();
+    socket.write(upgradeHead("gzip", "Connection: Upgrade"));
+    expect(await reads.next()).toEqual({ value: expect.stringMatching(/^HTTP\/1.1 101 /), done: false });
+    socket.write("a");
+    expect(await reads.next()).toEqual({ value: "a", done: false });
+    expect(await reads.next()).toEqual({ value: undefined, done: true });
+  });
+
+  test.concurrent.each(notUpgrades)("still fires clientError with $name", async row => {
+    expect(parserVerdict(row.head, row.options).error).toBe("HPE_INVALID_TRANSFER_ENCODING");
+    expect(await eventsFor(row, false)).toEqual(row.expected ?? dispatched);
+  });
+
+  test.concurrent.each(notUpgrades)(
+    "still fires clientError with $name, with 'connect' and 'upgrade' listeners",
+    async row => {
+      expect(await eventsFor(row, true)).toEqual(row.expected ?? dispatched);
+    },
+  );
+});
+
+// llhttp sets F_CONNECTION_CLOSE from either field, so nothing behind this request is served.
+test.each(["Connection", "Proxy-Connection"])("%s: close ends the connection after the response", async field => {
+  const urls: string[] = [];
+  const server = createServer((req, res) => {
+    urls.push(req.url!);
+    res.end("ok");
+  });
+  server.on("clientError", (_err, socket) => socket.destroy());
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+    let received = "";
+    socket.on("data", chunk => (received += chunk));
+    socket.write(`GET /a HTTP/1.1\r\nHost: x\r\n${field}: close\r\n\r\nGET /b HTTP/1.1\r\nHost: x\r\n\r\n`);
+    await once(socket, "close");
+    expect({ urls, head: received.split("\r\n").filter(line => /^(HTTP|Connection)/.test(line)) }).toEqual({
+      urls: ["/a"],
+      head: ["HTTP/1.1 200 OK", "Connection: close"],
+    });
+  } finally {
+    server.close();
+  }
+});
+
+// The scan of a field value loads several bytes at a time, and must not read past the section (ASAN).
 test("chunked request trailers parse at every field-value scan boundary", async () => {
   const seen: { trailers: Record<string, string | string[] | undefined>; raw: string[] }[] = [];
   await using server = createServer((req, res) => {
@@ -306,6 +771,49 @@ test("bare-LF in trailer section fires clientError instead of hanging", async ()
   const err = await promise;
   socket.destroy();
   expect(err.code).toMatch(/^HPE_/);
+});
+
+const manyTrailers = Buffer.alloc(8 * 200, "X-T: 1\r\n").toString();
+test.each([
+  ["a CR without LF, before the section ends", "strict", "\rX", "HPE_STRICT"],
+  ["a CR in a name", "strict", "a\rb: c\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR in the second name", "strict", "a: b\r\nc\rd: e\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR behind an empty name", "strict", ":a\rb\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a CR in place of a value", "strict", "a:\rc\r\n\r\n", "HPE_STRICT"],
+  ["a CR in place of the second value", "strict", "a: b\r\nc:\t\rd\r\n\r\n", "HPE_STRICT"],
+  ["a CR in a value", "strict", "a: b\rc\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a CR in the second value", "strict", "a: b\r\nc: d\re\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a malformed line ahead of a CR", "strict", "a b: c\r\nd: e\rf\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["a control character ahead of a CR", "strict", "a: \x01\rb\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  ["an allowed control character ahead of a CR", "relaxed", "a: \x01\rb\r\n\r\n", "HPE_LF_EXPECTED"],
+  ["a malformed line behind 200 fields", "strict", manyTrailers + "justtext\r\n\r\n", "HPE_INVALID_HEADER_TOKEN"],
+  [
+    "Transfer-Encoding behind 200 fields",
+    "strict",
+    manyTrailers + "Transfer-Encoding: chunked\r\n\r\n",
+    "HPE_INVALID_TRANSFER_ENCODING",
+  ],
+])("%s in the trailer section fires clientError", async (_name, httpValidation, trailers, code) => {
+  const { promise, resolve, reject } = Promise.withResolvers<any>();
+  await using server = createServer({ httpValidation } as any, (req, res) => {
+    req.resume();
+    req.on("end", () => reject(new Error("request completed despite a malformed trailer")));
+  });
+  server.on("clientError", (err, socket) => {
+    socket.destroy();
+    resolve(err);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const { port } = server.address() as AddressInfo;
+
+  const socket = connect(port, "127.0.0.1", () => {
+    socket.write("POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n" + trailers);
+  });
+  socket.on("error", () => {});
+  socket.on("close", () => reject(new Error("connection closed without clientError")));
+  const err = await promise;
+  socket.destroy();
+  expect(err.code).toBe(code);
 });
 
 test("bare-LF between trailer fields is rejected, not silently accepted", async () => {
@@ -494,6 +1002,36 @@ test("insecureHTTPParser accepts Content-Length / Transfer-Encoding in trailers 
   }
 });
 
+// llhttp gates these on LENIENT_CHUNKED_LENGTH and LENIENT_TRANSFER_ENCODING, which "relaxed" does not set.
+test.each([
+  ["Content-Length", "5", "HPE_INVALID_CONTENT_LENGTH"],
+  ["Transfer-Encoding", "chunked", "HPE_INVALID_TRANSFER_ENCODING"],
+])('httpValidation: "relaxed" rejects %s in trailers', async (field, value, code) => {
+  const { promise, resolve } = Promise.withResolvers<string>();
+  await using server = createServer({ httpValidation: "relaxed" } as any, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      resolve("request completed");
+      res.end("ok");
+    });
+  });
+  server.on("clientError", (err: NodeJS.ErrnoException, socket) => {
+    socket.destroy();
+    resolve(err.code!);
+  });
+  await once(server.listen(0, "127.0.0.1"), "listening");
+  const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+  socket.on("error", () => {});
+  socket.write(
+    `POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nHELLO\r\n0\r\n${field}: ${value}\r\n\r\n`,
+  );
+  try {
+    expect(await promise).toBe(code);
+  } finally {
+    socket.destroy();
+  }
+});
+
 test("createServer({maxHeaderSize:0}) still bounds trailer section", async () => {
   const { promise, resolve, reject } = Promise.withResolvers<any>();
   await using server = createServer({ maxHeaderSize: 0 }, (req, res) => {
@@ -578,7 +1116,10 @@ test("pipelined non-chunked request does not read prior request's trailers", asy
 // body framing. Bun's server frames the body natively and never sets
 // `res.chunkedEncoding`, so the check has to recompute that decision instead of reading
 // it, or it rejects every `Trailer` header.
-function collectResponse(handler: (req: any, res: any) => void) {
+function collectResponse(
+  handler: (req: any, res: any) => void,
+  request = "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+) {
   const done = Promise.withResolvers<{ raw: Buffer; thrown: string | null }>();
   let thrown: string | null = null;
   const server = createServer((req, res) => {
@@ -592,10 +1133,10 @@ function collectResponse(handler: (req: any, res: any) => void) {
   once(server.listen(0, "127.0.0.1"), "listening").then(() => {
     const { port } = server.address() as AddressInfo;
     const socket = connect(port, "127.0.0.1", () => {
-      socket.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      socket.write(request);
     });
     const chunks: Buffer[] = [];
-    socket.on("data", c => chunks.push(c));
+    socket.on("data", (c: Buffer) => chunks.push(c));
     socket.on("error", done.reject);
     socket.on("end", () => {
       server.close();
@@ -651,6 +1192,75 @@ test("Trailer response header on a body-less status throws ERR_HTTP_TRAILER_INVA
     expect(thrown).toBe("ERR_HTTP_TRAILER_INVALID");
     expect(raw.toString("latin1")).not.toMatch(/^trailer:/im);
   }
+});
+
+// Node v26 frames these the same way, with two differences: it merges same-tick writes into one chunk, and it
+// answers "identity" with keep-alive, so the client never finds the end of that body.
+test.concurrent.each([
+  [
+    "chunked frames the body of an HTTP/1.0 request",
+    "GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+    (res: any) => {
+      res.setHeader("Transfer-Encoding", "chunked");
+      res.write("hel");
+      res.end("lo");
+    },
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+  ],
+  [
+    "chunked sends trailers to an HTTP/1.0 request",
+    "GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+    (res: any) => {
+      res.writeHead(200, { "Transfer-Encoding": "chunked" });
+      res.addTrailers({ "X-Foo": "bar" });
+      res.end("hello");
+    },
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\nX-Foo: bar\r\n\r\n",
+  ],
+  [
+    "chunked wins over Content-Length",
+    undefined,
+    (res: any) => {
+      res.setHeader("Content-Length", "5");
+      res.setHeader("Transfer-Encoding", "chunked");
+      res.end("hello");
+    },
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+  ],
+  [
+    "identity sends a raw body and closes the connection",
+    "GET / HTTP/1.1\r\nHost: x\r\n\r\n",
+    (res: any) => {
+      res.setHeader("Transfer-Encoding", "identity");
+      res.write("hel");
+      res.end("lo");
+    },
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: identity\r\nConnection: close\r\n\r\nhello",
+  ],
+] as const)("response Transfer-Encoding: %s", async (_, request, respond, expected) => {
+  const { raw, thrown } = await collectResponse((req, res) => {
+    res.sendDate = false;
+    respond(res);
+  }, request);
+  expect({ raw: raw.toString("latin1"), thrown }).toEqual({ raw: expected, thrown: null });
+});
+
+test.concurrent.each([
+  ["a HEAD request", "HEAD / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 200, undefined],
+  ["an HTTP/1.0 request", "GET / HTTP/1.0\r\nHost: x\r\n\r\n", 200, undefined],
+  ["a 204 response", undefined, 204, undefined],
+  ["a Content-Length response", undefined, 200, { "Content-Length": "0" }],
+] as const)("writeHead() after addTrailers() drops the trailers of %s", async (_, request, status, headers) => {
+  const { raw, thrown } = await collectResponse((req, res) => {
+    res.addTrailers({ "X-Foo": "bar" });
+    res.writeHead(status, headers);
+    res.end();
+  }, request);
+  expect(thrown).toBeNull();
+  const text = raw.toString("latin1");
+  expect(text).toStartWith(`HTTP/1.1 ${status} `);
+  expect(text).toEndWith("\r\n\r\n");
+  expect(text).not.toContain("X-Foo");
 });
 
 // The trailer section is captured on the CONNECTION during the parse. Both
@@ -893,3 +1503,1019 @@ describe("tearing down a response with its headers on the wire adds no bytes", (
     expect(exitCode).toBe(0);
   });
 });
+
+// The destroys run from setImmediate: a destroy inside the request listener takes a different native path.
+describe("destroying a response before its head is sent", () => {
+  async function bytesReceivedByClient({
+    listener,
+    https = false,
+    onData,
+  }: {
+    listener: (req: IncomingMessage, res: ServerResponse) => void;
+    https?: boolean;
+    onData?: (received: string) => void;
+  }) {
+    let dispatched = false;
+    const dispatch = (req: IncomingMessage, res: ServerResponse) => {
+      dispatched = true;
+      listener(req, res);
+    };
+    await using server = https ? createHttpsServer(tlsCert, dispatch) : createServer(dispatch);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const rawRequest = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+    const socket = https
+      ? tlsConnect({ port, host: "127.0.0.1", servername: "localhost", ca: tlsCert.cert }, () =>
+          socket.write(rawRequest),
+        )
+      : connect(port, "127.0.0.1", () => socket.write(rawRequest));
+    const closed = Promise.withResolvers<void>();
+    let received = "";
+    socket.on("data", (chunk: Buffer) => {
+      received += chunk.toString("latin1");
+      onData?.(received);
+    });
+    // The teardown may surface as ECONNRESET; what matters is what arrived before 'close'.
+    socket.on("error", () => {});
+    socket.on("close", () => closed.resolve());
+    await closed.promise;
+    expect(dispatched).toBe(true);
+    return received;
+  }
+
+  test.concurrent.each([
+    ["res.destroy() on an untouched response", false, (req, res) => res.destroy()],
+    ["res.destroy() after writeHead(500)", false, (req, res) => void res.writeHead(500).destroy()],
+    ["req.destroy() after writeHead(200)", false, (req, res) => void (res.writeHead(200), req.destroy())],
+    ["res.destroy() over https", true, (req, res) => res.destroy()],
+  ] as [string, boolean, (req: IncomingMessage, res: ServerResponse) => void][])(
+    "%s sends nothing",
+    async (_name, https, destroy) => {
+      const received = await bytesReceivedByClient({
+        https,
+        listener: (req, res) => void setImmediate(destroy, req, res),
+      });
+      expect(received).toBe("");
+    },
+  );
+
+  test.concurrent("drops a chunk written in the same tick as the destroy()", async () => {
+    const inFlight = Promise.withResolvers<ServerResponse>();
+    const received = await bytesReceivedByClient({
+      listener(req, res) {
+        res.writeHead(200, { "content-length": "10" });
+        res.write("first");
+        inFlight.resolve(res);
+      },
+      onData(received) {
+        if (!received.endsWith("first")) return;
+        inFlight.promise.then(res => {
+          res.write("later");
+          res.destroy();
+        });
+      },
+    });
+    expect(received).toStartWith("HTTP/1.1 200 OK\r\n");
+    expect(received).toEndWith("\r\n\r\nfirst");
+  });
+
+  test.concurrent("closes the pipelined responses queued behind the destroyed one", async () => {
+    const events: string[] = [];
+    const allClosed = Promise.withResolvers<void>();
+    let first: ServerResponse | undefined;
+    let closes = 0;
+    await using server = createServer((req, res) => {
+      req.on("error", () => {});
+      res.on("finish", () => events.push(`finish ${req.url}`));
+      res.on("close", () => {
+        events.push(`close ${req.url}`);
+        if (++closes === 3) allClosed.resolve();
+      });
+      first ??= res;
+      if (req.url === "/3") setImmediate(() => first!.destroy());
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write(["/1", "/2", "/3"].map(url => `GET ${url} HTTP/1.1\r\nHost: x\r\n\r\n`).join(""));
+    });
+    const closed = Promise.withResolvers<void>();
+    let received = "";
+    socket.on("data", (chunk: Buffer) => (received += chunk.toString("latin1")));
+    socket.on("error", () => {});
+    socket.on("close", () => closed.resolve());
+    await Promise.all([closed.promise, allClosed.promise]);
+    expect({ received, events: events.sort() }).toEqual({ received: "", events: ["close /1", "close /2", "close /3"] });
+  });
+
+  test.concurrent("http.get() reports a socket hang up", async () => {
+    await using server = createServer((req, res) => void setImmediate(() => res.destroy()));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const outcome = await new Promise<unknown>(resolve => {
+      get({ port, host: "127.0.0.1" }, res => {
+        res.resume();
+        resolve({ statusCode: res.statusCode });
+      }).on("error", (err: NodeJS.ErrnoException) => resolve({ code: err.code, message: err.message }));
+    });
+    expect(outcome).toEqual({ code: "ECONNRESET", message: "socket hang up" });
+  });
+});
+
+// llhttp under LENIENT_TRANSFER_ENCODING (insecureHTTPParser: true, httpValidation: "insecure")
+// accepts any Transfer-Encoding list. Its chunked verdict is the last element's. When that is not
+// "chunked", the request has no body framing: every byte until the client ends the connection is
+// the body (llhttp__after_headers_complete returns 4), and the body bytes are raw. The strict
+// parser keeps rejecting such requests. The event sequences below are Node v26.3.0's.
+//
+// The client's FIN completes the unframed body, so the server answers after 'end' and needs
+// server.httpAllowHalfOpen (without it Node ends the socket at the FIN and the response is lost).
+describe("insecureHTTPParser: Transfer-Encoding without a final chunked coding", () => {
+  const rawBody = "5\r\nHELLO\r\n0\r\n\r\n";
+
+  async function run(
+    teFields: string,
+    options: { insecure?: boolean; httpValidation?: "insecure"; splitHead?: boolean; bodyAfterRequest?: boolean },
+  ) {
+    const events: string[] = [];
+    const dispatched = Promise.withResolvers<void>();
+    const serverOptions: any = {};
+    if (options.insecure) serverOptions.insecureHTTPParser = true;
+    if (options.httpValidation) serverOptions.httpValidation = options.httpValidation;
+    await using server = createServer(serverOptions, (req, res) => {
+      if (req.url === "/barrier") {
+        res.end();
+        return;
+      }
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        events.push(`end body=${JSON.stringify(body)}`);
+        res.end("ok");
+      });
+      events.push(`request ${req.method} ${req.url}`);
+      dispatched.resolve();
+    });
+    (server as any).httpAllowHalfOpen = true;
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+      dispatched.resolve();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    let raw = "";
+    socket.on("data", chunk => (raw += chunk.toString("latin1")));
+    const closed = new Promise<void>(resolve => socket.on("close", () => resolve()));
+    await once(socket, "connect");
+
+    const head = `POST /p HTTP/1.1\r\nHost: x\r\n${teFields}\r\n\r\n`;
+    if (options.splitHead) {
+      // A partial head emits nothing on the server, so a whole request on a second connection
+      // is the barrier: the server has read the first part once it has answered and closed
+      // that connection. Then the second part reaches the parser in its own read.
+      socket.write(head.slice(0, 20));
+      const barrier = connect(port, "127.0.0.1");
+      barrier.resume();
+      barrier.end("GET /barrier HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      await once(barrier, "close");
+      socket.write(head.slice(20) + rawBody.slice(0, 4));
+    } else if (options.bodyAfterRequest) {
+      socket.write(head);
+    } else {
+      socket.write(head + rawBody.slice(0, 4));
+    }
+    await dispatched.promise;
+    // A chunked body ends at its 0-size chunk, an unframed one at the FIN.
+    socket.end(options.bodyAfterRequest ? rawBody : rawBody.slice(4));
+    await closed;
+    return { events, raw };
+  }
+
+  const okEvents = (body: string) => ["request POST /p", `end body=${JSON.stringify(body)}`];
+
+  test.concurrent.each([
+    ["gzip", "Transfer-Encoding: gzip", rawBody],
+    ["identity", "Transfer-Encoding: identity", rawBody],
+    ["chunkedchunked", "Transfer-Encoding: chunkedchunked", rawBody],
+    ["chunked, gzip", "Transfer-Encoding: chunked, gzip", rawBody],
+    ["chunked, (trailing comma)", "Transfer-Encoding: chunked,", rawBody],
+    ["chunked field then gzip field", "Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip", rawBody],
+    [
+      "chunked field, empty field, gzip field",
+      "Transfer-Encoding: chunked\r\nTransfer-Encoding:\r\nTransfer-Encoding: gzip",
+      rawBody,
+    ],
+    ["chunked, chunked", "Transfer-Encoding: chunked, chunked", "HELLO"],
+    ["chunked, gzip, chunked", "Transfer-Encoding: chunked, gzip, chunked", "HELLO"],
+    ["chunked field then chunked field", "Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked", "HELLO"],
+    ["chunked field then empty field", "Transfer-Encoding: chunked\r\nTransfer-Encoding:", "HELLO"],
+    ["gzip, chunked", "Transfer-Encoding: gzip, chunked", "HELLO"],
+  ])("insecureHTTPParser reads the body of %s like node", async (_name, teFields, body) => {
+    const { events, raw } = await run(teFields, { insecure: true });
+    expect(events).toEqual(okEvents(body));
+    expect(raw).toStartWith("HTTP/1.1 200");
+    expect(raw).toEndWith("\r\n\r\nok");
+  });
+
+  test.concurrent('httpValidation: "insecure" reads the unframed body like node', async () => {
+    const { events, raw } = await run("Transfer-Encoding: gzip", { httpValidation: "insecure" });
+    expect(events).toEqual(okEvents(rawBody));
+    expect(raw).toEndWith("\r\n\r\nok");
+  });
+
+  test.concurrent("the unframed body arrives in a read after the head", async () => {
+    const { events, raw } = await run("Transfer-Encoding: chunked, gzip", { insecure: true, bodyAfterRequest: true });
+    expect(events).toEqual(okEvents(rawBody));
+    expect(raw).toEndWith("\r\n\r\nok");
+  });
+
+  test.concurrent("the head arrives in two reads", async () => {
+    const { events, raw } = await run("Transfer-Encoding: gzip", { insecure: true, splitHead: true });
+    expect(events).toEqual(okEvents(rawBody));
+    expect(raw).toEndWith("\r\n\r\nok");
+  });
+
+  test.concurrent("a large unframed body is delivered whole", async () => {
+    const big = Buffer.alloc(256 * 1024, "x").toString();
+    const events: string[] = [];
+    await using server = createServer({ insecureHTTPParser: true }, (req, res) => {
+      let size = 0;
+      req.on("data", d => (size += d.length));
+      req.on("end", () => {
+        events.push(`end size=${size}`);
+        res.end("ok");
+      });
+    });
+    (server as any).httpAllowHalfOpen = true;
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    let raw = "";
+    socket.on("data", chunk => (raw += chunk.toString("latin1")));
+    const closed = new Promise<void>(resolve => socket.on("close", () => resolve()));
+    await once(socket, "connect");
+    socket.write(`POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n`);
+    socket.end(big);
+    await closed;
+    expect(events).toEqual([`end size=${big.length}`]);
+    expect(raw).toEndWith("\r\n\r\nok");
+  });
+
+  // The FIN can arrive before the application reads the body. The native body reader is armed
+  // at dispatch (not at the first _read), so the fin is recorded and a later reader still gets
+  // the body and 'end'.
+  test.concurrent("a FIN that arrives before the application reads the body still ends the request", async () => {
+    const events: string[] = [];
+    const ended = Promise.withResolvers<void>();
+    await using server = createServer({ insecureHTTPParser: true }, async (req, res) => {
+      events.push(`request ${req.method} ${req.url}`);
+      // The recorded fin is the pushed EOF: wait for it before the first reader attaches.
+      while (!(req as any)._readableState.ended) {
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        events.push(`end body=${JSON.stringify(body)}`);
+        res.end("ok");
+        ended.resolve();
+      });
+    });
+    (server as any).httpAllowHalfOpen = true;
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+      ended.resolve();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    socket.resume();
+    await once(socket, "connect");
+    // Head, body and FIN in one write: the server sees the FIN before the handler's reader exists.
+    socket.end(`POST /p HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked, gzip\r\n\r\n${rawBody}`);
+    await ended.promise;
+    expect(events).toEqual(["request POST /p", `end body=${JSON.stringify(rawBody)}`]);
+  });
+
+  // The message boundary: bytes after the head that spell a whole request are body, never a
+  // second request. Before the fix, "chunked, gzip" was framed as no body and these bytes were
+  // dispatched as GET /smuggled.
+  test.concurrent.each([
+    ["gzip", "Transfer-Encoding: gzip"],
+    ["chunked, gzip", "Transfer-Encoding: chunked, gzip"],
+  ])("a request line in the unframed body of %s is not dispatched as a second request", async (_name, teFields) => {
+    const smuggled = "GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n";
+    const events: string[] = [];
+    await using server = createServer({ insecureHTTPParser: true }, (req, res) => {
+      if (req.url === "/barrier") {
+        res.end();
+        return;
+      }
+      let body = "";
+      req.on("data", d => (body += d));
+      req.on("end", () => {
+        events.push(`end body=${JSON.stringify(body)}`);
+        res.end("ok");
+      });
+      events.push(`request ${req.method} ${req.url}`);
+    });
+    (server as any).httpAllowHalfOpen = true;
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    let raw = "";
+    socket.on("data", chunk => (raw += chunk.toString("latin1")));
+    const closed = new Promise<void>(resolve => socket.on("close", () => resolve()));
+    await once(socket, "connect");
+    socket.write(`POST /p HTTP/1.1\r\nHost: x\r\n${teFields}\r\n\r\n`);
+    // In its own read, so a parser that ends the first message at its head sees a clean request.
+    const barrier = connect(port, "127.0.0.1");
+    barrier.resume();
+    barrier.end("GET /barrier HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    await once(barrier, "close");
+    socket.end(smuggled);
+    await closed;
+    expect(events).toEqual(["request POST /p", `end body=${JSON.stringify(smuggled)}`]);
+    expect(raw.match(/HTTP\/1\.1 200/g)).toHaveLength(1);
+  });
+
+  test.concurrent.each([
+    ["gzip", "Transfer-Encoding: gzip", ["request POST /p", "clientError HPE_INVALID_TRANSFER_ENCODING"]],
+    ["chunked, gzip", "Transfer-Encoding: chunked, gzip", ["clientError HPE_INVALID_TRANSFER_ENCODING"]],
+    ["chunked, (trailing comma)", "Transfer-Encoding: chunked,", ["clientError HPE_INVALID_TRANSFER_ENCODING"]],
+    ["chunked , (space, comma, space)", "Transfer-Encoding: chunked , ", ["clientError HPE_INVALID_TRANSFER_ENCODING"]],
+  ])("the strict parser still rejects %s", async (_name, teFields, expected) => {
+    const { events } = await run(teFields, {});
+    expect(events).toEqual(expected);
+  });
+
+  // Bun's lenient mode implements llhttp's LENIENT_TRANSFER_ENCODING but not LENIENT_CHUNKED_LENGTH
+  // (HttpContextData.h), so the Transfer-Encoding plus Content-Length conflict still rejects here.
+  // Node's kLenientAll includes both bits and reads such a request until EOF.
+  test.concurrent("insecureHTTPParser still rejects Transfer-Encoding with Content-Length (Bun)", async () => {
+    const { events } = await run("Transfer-Encoding: gzip\r\nContent-Length: 5", { insecure: true });
+    expect(events).toEqual(["clientError HPE_INVALID_TRANSFER_ENCODING"]);
+  });
+
+  // llhttp takes its upgrade verdict before the Transfer-Encoding one, so a CONNECT or an accepted
+  // Upgrade never reads a body until EOF: the bytes after the head belong to the tunnel. Bun still
+  // fires the deferred clientError for them (Node does not, that is a separate divergence); what this
+  // guards is that the tunnel starts and the connection settles without a FIN from the client.
+  test.concurrent.each([
+    [
+      "CONNECT",
+      "connect",
+      "CONNECT example.com:80 HTTP/1.1\r\nHost: example.com:80\r\nTransfer-Encoding: gzip\r\n\r\n",
+      [`connect example.com:80 head=${JSON.stringify(rawBody)}`, "tunnel data:4"],
+    ],
+    [
+      "Upgrade",
+      "upgrade",
+      "GET /u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+      [`upgrade /u head=${JSON.stringify(rawBody)}`, "tunnel data:4"],
+    ],
+  ])("insecureHTTPParser does not read a %s request's body until EOF", async (_name, event, head, expected) => {
+    const events: string[] = [];
+    await using server = createServer({ insecureHTTPParser: true }, (req, res) => {
+      events.push(`request ${req.method} ${req.url}`);
+      req.on("end", () => events.push("end"));
+    });
+    (server as any).httpAllowHalfOpen = true;
+    // llhttp takes its upgrade verdict before it looks at Transfer-Encoding: the tunnel starts and stays open.
+    const { promise: tunnelData, resolve: onTunnelData } = Promise.withResolvers<void>();
+    let tunnel: Duplex | undefined;
+    server.on(event, (req, socket, tunnelHead: Buffer) => {
+      tunnel = socket;
+      events.push(`${event} ${req.url} head=${JSON.stringify(tunnelHead.toString())}`);
+      socket.write("HTTP/1.1 200 OK\r\n\r\n");
+      socket.on("data", (chunk: Buffer) => {
+        events.push(`tunnel data:${chunk.length}`);
+        onTunnelData();
+      });
+    });
+    server.on("clientError", (err: any, socket) => {
+      events.push(`clientError ${err.code}`);
+      socket.destroy();
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+    const socket = connect(port, "127.0.0.1");
+    socket.on("error", () => {});
+    const { promise: accepted, resolve: onAccepted } = Promise.withResolvers<void>();
+    socket.on("data", () => onAccepted());
+    await once(socket, "connect");
+    socket.write(head + rawBody);
+    await accepted;
+    socket.write("more");
+    await tunnelData;
+    socket.destroy();
+    // server.close() waits for a tunnel socket, and httpAllowHalfOpen keeps this one open after the client left.
+    tunnel!.destroy();
+    expect(events).toEqual(expected);
+  });
+});
+
+// `res.useChunkedEncodingByDefault = false` is Node's switch for serving an
+// HTTP/1.1 body with neither Content-Length nor chunked framing: _storeHeader
+// takes its `!useChunkedEncodingByDefault` branch before it would write either
+// framing header, the body runs until the connection closes, and the response
+// advertises `Connection: close`. The expected heads and bodies below are what
+// node v26.3.0 puts on the wire for the same handlers.
+describe("res.useChunkedEncodingByDefault = false makes the response close-delimited", () => {
+  type Exchange = {
+    head: string;
+    body: string;
+    framing: "content-length" | "chunked" | "close-delimited";
+    connection: "closed" | "reused";
+  };
+
+  // Sends `request` and reads the response the way a client frames it. A
+  // body-less, Content-Length or chunked message is complete on its own, so
+  // once it is in, a second request probes whether the server kept the
+  // connection: either a second response arrives ("reused") or the server's
+  // FIN does ("closed"). With neither framing header the body is everything up
+  // to the FIN.
+  async function exchange(handler: (req: any, res: any) => void, request: string): Promise<Exchange> {
+    await using server = createServer(handler);
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    const done = Promise.withResolvers<Exchange>();
+    const socket = connect(port, "127.0.0.1", () => socket.write(request));
+    let raw = "";
+    let head: string | undefined;
+    let framing: Exchange["framing"] = "close-delimited";
+    let firstMessageEnd = -1;
+    socket.on("data", (chunk: Buffer) => {
+      raw += chunk.toString("latin1");
+      const headerEnd = raw.indexOf("\r\n\r\n");
+      if (headerEnd === -1) return;
+      const bodyStart = headerEnd + 4;
+      if (head === undefined) {
+        head = raw.slice(0, headerEnd).replace(/^Date: .*$/m, "Date: <D>");
+        if (/^content-length:/im.test(head)) framing = "content-length";
+        else if (/^transfer-encoding: .*chunked/im.test(head)) framing = "chunked";
+      }
+      if (firstMessageEnd === -1) {
+        if (request.startsWith("HEAD ") || /^HTTP\/1\.1 (?:1\d\d|204|304) /.test(head)) {
+          // RFC 9112 6.3: ends at the blank line whatever the header fields say.
+          firstMessageEnd = bodyStart;
+        } else if (framing === "content-length") {
+          const end = bodyStart + Number(/^content-length: *(\d+)/im.exec(head)![1]);
+          if (raw.length >= end) firstMessageEnd = end;
+        } else if (framing === "chunked") {
+          const terminator = raw.indexOf("0\r\n\r\n", bodyStart);
+          if (terminator !== -1) firstMessageEnd = terminator + 5;
+        }
+        if (firstMessageEnd !== -1) socket.write("GET /probe HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+      } else if (raw.indexOf("HTTP/1.1 ", firstMessageEnd) === firstMessageEnd) {
+        done.resolve({ head: head!, body: raw.slice(bodyStart, firstMessageEnd), framing, connection: "reused" });
+        socket.destroy();
+      }
+    });
+    const onClosed = () => {
+      const bodyStart = raw.indexOf("\r\n\r\n") + 4;
+      done.resolve({
+        head: head ?? raw,
+        body: raw.slice(bodyStart, firstMessageEnd === -1 ? raw.length : firstMessageEnd),
+        framing,
+        connection: "closed",
+      });
+    };
+    // The probe written after the server's close may be answered with an RST.
+    socket.on("error", onClosed);
+    socket.on("close", onClosed);
+    // Settle before `server` is disposed: server.close() ends the open connection.
+    return await done.promise;
+  }
+
+  const GET11 = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+
+  test.concurrent.each([
+    [
+      "write() + end()",
+      (res: any) => {
+        res.write("hel");
+        res.end("lo");
+      },
+    ],
+    ["end(data) with a known length", (res: any) => res.end("hello")],
+    [
+      "flushHeaders() first",
+      (res: any) => {
+        res.flushHeaders();
+        res.write("hel");
+        res.end("lo");
+      },
+    ],
+    [
+      "writeHead() first",
+      (res: any) => {
+        res.writeHead(200);
+        res.end("hello");
+      },
+    ],
+  ])("%s", async (_, respond) => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      respond(res);
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: close",
+      body: "hello",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  test.concurrent("a user Connection: keep-alive header still gets a close-delimited body", async () => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      res.setHeader("connection", "keep-alive");
+      res.write("hel");
+      res.end("lo");
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\nconnection: keep-alive\r\nDate: <D>",
+      body: "hello",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  test.concurrent("a removed Connection header still gets a close-delimited body", async () => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      res.setHeader("connection", "keep-alive");
+      res.removeHeader("connection");
+      res.end("hello");
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\nDate: <D>",
+      body: "hello",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  // Node's shouldSendKeepAlive is `shouldKeepAlive && (contLen || useChunkedEncodingByDefault)`:
+  // an explicit Transfer-Encoding keeps its chunked framing but the connection
+  // is not reused, a body-less response closes too, and only an explicit
+  // Content-Length keeps the connection alive.
+  test.concurrent("an explicit Transfer-Encoding: chunked stays chunked but closes the connection", async () => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      res.setHeader("transfer-encoding", "chunked");
+      res.write("hel");
+      res.end("lo");
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\nDate: <D>\r\nConnection: close",
+      body: "3\r\nhel\r\n2\r\nlo\r\n0\r\n\r\n",
+      framing: "chunked",
+      connection: "closed",
+    });
+  });
+
+  test.concurrent.each([
+    ["HEAD", "HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", (res: any) => res.end("hello"), "HTTP/1.1 200 OK"],
+    [
+      "204",
+      GET11,
+      (res: any) => {
+        res.statusCode = 204;
+        res.end();
+      },
+      "HTTP/1.1 204 No Content",
+    ],
+  ])("a body-less %s response advertises and performs the close", async (_, request, respond, statusLine) => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      respond(res);
+    }, request);
+    expect(result).toEqual({
+      head: `${statusLine}\r\nDate: <D>\r\nConnection: close`,
+      body: "",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  test.concurrent("an explicit Content-Length keeps the connection reusable", async () => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      res.setHeader("content-length", "5");
+      res.end("hello");
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\ncontent-length: 5\r\nDate: <D>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5",
+      body: "hello",
+      framing: "content-length",
+      connection: "reused",
+    });
+  });
+
+  // HTTP/1.0 clears the flag in the ServerResponse constructor, so the same
+  // branch applies: node writes no Content-Length even for a one-shot end().
+  test.concurrent("HTTP/1.0 one-shot end(data) carries no Content-Length, like node", async () => {
+    const result = await exchange((req, res) => res.end("hello"), "GET / HTTP/1.0\r\nHost: x\r\n\r\n");
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: close",
+      body: "hello",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  test.concurrent("write() followed by an empty end() is close-delimited too", async () => {
+    const result = await exchange((req, res) => {
+      res.useChunkedEncodingByDefault = false;
+      res.write("hello");
+      res.end();
+    }, GET11);
+    expect(result).toEqual({
+      head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: close",
+      body: "hello",
+      framing: "close-delimited",
+      connection: "closed",
+    });
+  });
+
+  // The body below is larger than the loopback socket buffers, so end() leaves
+  // part of it queued in the server while the pipelined request behind it is
+  // parsed from the same read. That request must not be answered (its bytes
+  // would land inside the close-delimited body) and the close must still come.
+  test.concurrent("a request pipelined behind a close-delimited response is not answered", async () => {
+    const body = Buffer.alloc(8 * 1024 * 1024, "a");
+    await using server = createServer((req, res) => {
+      if (req.url === "/first") {
+        res.useChunkedEncodingByDefault = false;
+        res.end(body);
+      } else {
+        res.end("SECOND");
+      }
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const { port } = server.address() as AddressInfo;
+
+    const done = Promise.withResolvers<{ head: string; bodyLength: number; tail: string; closedByServer: boolean }>();
+    const socket = connect(port, "127.0.0.1", () => {
+      socket.write("GET /first HTTP/1.1\r\nHost: x\r\n\r\nGET /second HTTP/1.1\r\nHost: x\r\n\r\n");
+    });
+    const chunks: Buffer[] = [];
+    let received = 0;
+    let headBytes: Buffer = Buffer.alloc(0);
+    let headLength = -1;
+    const settle = (closedByServer: boolean) => {
+      const raw = Buffer.concat(chunks);
+      done.resolve({
+        head: headBytes.toString("latin1").replace(/^Date: .*$/m, "Date: <D>"),
+        bodyLength: raw.length - headLength,
+        tail: raw.subarray(raw.length - 8).toString("latin1"),
+        closedByServer,
+      });
+      socket.destroy();
+    };
+    socket.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+      received += chunk.length;
+      if (headLength === -1) {
+        const soFar = chunks.length === 1 ? chunk : Buffer.concat(chunks);
+        const headEnd = soFar.indexOf("\r\n\r\n");
+        if (headEnd === -1) return;
+        headBytes = soFar.subarray(0, headEnd);
+        headLength = headEnd + 4;
+      }
+      // More than head + body can only be a second response inside the body.
+      if (received > headLength + body.length) settle(false);
+    });
+    socket.on("end", () => settle(true));
+    socket.on("error", done.reject);
+
+    expect(await done.promise).toEqual({
+      head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: close",
+      bodyLength: body.length,
+      tail: "aaaaaaaa",
+      closedByServer: true,
+    });
+  });
+
+  // Node's _send("") writes the rendered head, so the framing is fixed before end() knows the body length.
+  test.concurrent.each([
+    [
+      "write('') + end(data) is chunked",
+      GET11,
+      (res: any) => {
+        res.write("");
+        res.end("hello");
+      },
+      {
+        head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTransfer-Encoding: chunked",
+        body: "5\r\nhello\r\n0\r\n\r\n",
+        framing: "chunked",
+        connection: "reused",
+      },
+    ],
+    [
+      "write('') + end() is chunked",
+      GET11,
+      (res: any) => {
+        res.write("");
+        res.end();
+      },
+      {
+        head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5\r\nTransfer-Encoding: chunked",
+        body: "0\r\n\r\n",
+        framing: "chunked",
+        connection: "reused",
+      },
+    ],
+    [
+      "write('') keeps an explicit Content-Length",
+      GET11,
+      (res: any) => {
+        res.setHeader("Content-Length", "5");
+        res.write("");
+        res.end("hello");
+      },
+      {
+        head: "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nDate: <D>\r\nConnection: keep-alive\r\nKeep-Alive: timeout=5",
+        body: "hello",
+        framing: "content-length",
+        connection: "reused",
+      },
+    ],
+    [
+      "write('') + end(data) on HTTP/1.0 is close-delimited",
+      "GET / HTTP/1.0\r\nHost: x\r\n\r\n",
+      (res: any) => {
+        res.write("");
+        res.end("hello");
+      },
+      {
+        head: "HTTP/1.1 200 OK\r\nDate: <D>\r\nConnection: close",
+        body: "hello",
+        framing: "close-delimited",
+        connection: "closed",
+      },
+    ],
+  ] as const)("%s", async (_, request, respond, expected) => {
+    expect(await exchange((req, res) => respond(res), request)).toEqual(expected);
+  });
+});
+
+describe("a chunked request body written under req.cork()", () => {
+  async function echo(send: (req: ClientRequest) => void | Promise<void>, afterConnect: boolean) {
+    const server = createServer(async (req, res) => res.end(await text(req)));
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    try {
+      const req = request({
+        host: "127.0.0.1",
+        port: (server.address() as AddressInfo).port,
+        method: "POST",
+        agent: false,
+      });
+      if (afterConnect) {
+        req.flushHeaders();
+        const [socket] = await once(req, "socket");
+        await once(socket, "connect");
+      }
+      const response = once(req, "response");
+      await send(req);
+      return await text((await response)[0]);
+    } finally {
+      server.close();
+    }
+  }
+
+  describe.each([
+    ["before the socket connects", false],
+    ["on a connected socket", true],
+  ])("%s", (_, afterConnect) => {
+    test.concurrent.each<[string, (req: ClientRequest) => void]>([
+      [
+        "cork, write, write, end",
+        req => {
+          req.cork();
+          req.write("aaaa");
+          req.write("bbbbbb");
+          req.end();
+        },
+      ],
+      [
+        "write, cork, write, end(chunk)",
+        req => {
+          req.write("aaaa");
+          req.cork();
+          req.write("bbbb");
+          req.end("bb");
+        },
+      ],
+      [
+        "cork, cork, write, write, uncork, end",
+        req => {
+          req.cork();
+          req.cork();
+          req.write("aaaa");
+          req.write("bbbbbb");
+          req.uncork();
+          req.end();
+        },
+      ],
+    ])("%s sends every chunk before the last chunk", async (_, send) => {
+      expect(await echo(send, afterConnect)).toBe("aaaabbbbbb");
+    });
+  });
+
+  test.each(["before", "after"])(
+    "a 'drain' listener added %s uncork() runs when a corked write() returned false",
+    async when => {
+      const body = Buffer.alloc(64 * 1024, "a").toString();
+      const echoed = await echo(async req => {
+        req.cork();
+        expect(req.write(body)).toBe(false);
+        let drained = when === "before" ? once(req, "drain") : undefined;
+        req.uncork();
+        drained ??= once(req, "drain");
+        await drained;
+        req.end();
+      }, true);
+      expect(echoed).toBe(body);
+    },
+  );
+
+  test("uncork() with nothing corked doesn't hold the next chunk back", async () => {
+    const echoed = await echo(async req => {
+      req.uncork();
+      await new Promise(resolve => req.write("x", resolve));
+      req.end("y");
+    }, true);
+    expect(echoed).toBe("xy");
+  });
+
+  test("'drain' comes before the callbacks of the writes that a corked request or a reused socket flushes", async () => {
+    const body = Buffer.alloc(64 * 1024, "a").toString();
+    const corked: string[] = [];
+    await echo(async req => {
+      req.on("drain", () => corked.push("drain"));
+      req.cork();
+      req.write(body, () => corked.push("callback"));
+      const drained = once(req, "drain");
+      req.uncork();
+      await drained;
+      req.end();
+    }, true);
+    expect(corked).toEqual(["drain", "callback"]);
+
+    const server = createServer(async (req, res) => res.end(await text(req)));
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    try {
+      const options = { host: "127.0.0.1", port: (server.address() as AddressInfo).port, method: "POST", agent };
+      const free = once(agent, "free");
+      const first = request(options).end("first");
+      await text((await once(first, "response"))[0]);
+      await free;
+
+      const reused: string[] = [];
+      const req = request(options);
+      req.on("drain", () => reused.push("drain"));
+      expect(req.write(body, () => reused.push("callback"))).toBe(false);
+      await once(req, "drain");
+      req.end();
+      expect(await text((await once(req, "response"))[0])).toBe(body);
+      expect({ reusedSocket: req.reusedSocket, reused }).toEqual({ reusedSocket: true, reused: ["drain", "callback"] });
+    } finally {
+      agent.destroy();
+      server.close();
+    }
+  });
+});
+
+describe.each(["listen()", "emit('connection')", "allowHTTP1"] as const)(
+  "res.uncork() with nothing corked doesn't hold the next chunks back, over %s",
+  path => {
+    // `arrived` resolves when the client has the first chunk of the body.
+    type Handler = (res: ServerResponse, arrived: Promise<unknown>) => Promise<unknown>;
+    const written = (res: ServerResponse, chunk: string) => new Promise(resolve => res.write(chunk, resolve));
+
+    test.each<[string, string, Handler]>([
+      [
+        "flushHeaders(), uncork(), write()",
+        "xy",
+        async res => {
+          res.flushHeaders();
+          res.uncork();
+          await written(res, "x");
+          res.end("y");
+        },
+      ],
+      [
+        "uncork(), flushHeaders(), write()",
+        "xy",
+        async res => {
+          res.uncork();
+          res.flushHeaders();
+          await written(res, "x");
+          res.end("y");
+        },
+      ],
+      [
+        "write(), uncork(), write()",
+        "wxy",
+        async (res, arrived) => {
+          res.write("w");
+          await arrived;
+          res.uncork();
+          await written(res, "x");
+          res.end("y");
+        },
+      ],
+      [
+        "flushHeaders(), uncork(), a write() that arrives before end()",
+        "xy",
+        async (res, arrived) => {
+          res.flushHeaders();
+          res.uncork();
+          res.write("x");
+          await arrived;
+          res.end("y");
+        },
+      ],
+      [
+        "write(''), uncork(), cork(), and a write() in a later tick",
+        "xy",
+        async res => {
+          res.write("");
+          res.uncork();
+          res.cork();
+          await new Promise(resolve => setImmediate(resolve));
+          await written(res, "x");
+          res.end("y");
+        },
+      ],
+      [
+        "flushHeaders(), uncork(), then cork(), write(), write(), uncork()",
+        "abxy",
+        async (res, arrived) => {
+          res.flushHeaders();
+          res.uncork();
+          res.cork();
+          res.write("a");
+          res.write("b");
+          res.uncork();
+          await arrived;
+          await written(res, "x");
+          res.end("y");
+        },
+      ],
+    ])("%s", async (_name, body, handler) => {
+      const arrived = Promise.withResolvers<unknown>();
+      const listener = (_req: IncomingMessage, res: ServerResponse) => void handler(res, arrived.promise);
+      const server =
+        path === "allowHTTP1"
+          ? createSecureServer({ ...tlsCert, allowHTTP1: true }, listener as never)
+          : createServer(listener);
+      const front =
+        path === "emit('connection')" ? createNetServer(socket => void server.emit("connection", socket)) : server;
+      await once(front.listen(0, "127.0.0.1"), "listening");
+      const { port } = front.address() as AddressInfo;
+      const client =
+        path === "allowHTTP1"
+          ? tlsConnect({ port, host: "127.0.0.1", servername: "localhost", ca: tlsCert.cert })
+          : connect(port, "127.0.0.1");
+      try {
+        let raw = "";
+        client.on("data", chunk => {
+          raw += chunk;
+          if (/\r\n\r\n[0-9a-f]+\r\n/.test(raw)) arrived.resolve(undefined);
+        });
+        client.write("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        await once(client, "close");
+        const chunks = raw.slice(raw.indexOf("\r\n\r\n") + 4).split("\r\n");
+        expect(chunks.filter((_, index) => index % 2 === 1).join("")).toBe(body);
+      } finally {
+        client.destroy();
+        front.close();
+        if (front !== server) server.close();
+      }
+    });
+  },
+);

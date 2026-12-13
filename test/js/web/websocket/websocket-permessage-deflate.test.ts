@@ -244,13 +244,8 @@ test("WebSocket client handles context takeover options", async () => {
   server.stop();
 });
 
-test.skip("WebSocket client rejects compressed control frames", async () => {
-  // This test would require a custom server that sends invalid compressed control frames
-  // Skip for now as it requires low-level WebSocket frame manipulation
-});
-
-// Every WebSocket client on a thread inflates through one shared libdeflate
-// handle and one shared output buffer. Interleaving compressed messages across
+// Every WebSocket client on a thread inflates its messages into one
+// shared output buffer. Interleaving compressed messages across
 // clients must not let one client's payload leak into another's.
 test("clients on one thread share the inflater without mixing up their messages", async () => {
   const clientCount = 6;
@@ -324,10 +319,9 @@ test("clients on one thread share the inflater without mixing up their messages"
   }
 });
 
-// A payload too large for the one-shot libdeflate path is inflated by the
-// connection's zlib stream into the same shared buffer, growing it. Messages
+// A large message grows the buffer that the connections share. Messages
 // after it, on this and on another connection, must still arrive intact.
-test("a message that outgrows the libdeflate buffer does not disturb later messages", async () => {
+test("a message that outgrows the shared buffer does not disturb later messages", async () => {
   const large = Buffer.alloc(200 * 1024, "0123456789abcdef").toString();
   const small = (tag: string) => `${tag}: ${Buffer.alloc(1000, tag).toString()}`;
   const expected = {
@@ -401,9 +395,6 @@ test("a message that outgrows the libdeflate buffer does not disturb later messa
 // The "dedicated" decompressor is the only server mode whose handshake response
 // omits client_no_context_takeover, so a compliant client may let message N's
 // deflate stream back-reference message N-1's sliding window (RFC 7692 7.2.1).
-// Such a stream must go through the server's stateful inflater; the stateless
-// 4096-byte libdeflate fast path can neither resolve those back-references nor
-// keep the zlib stream's window in sync for later messages.
 const takeoverBody = Buffer.alloc(1040, "abcdefghijklmnopqrstuvwxyz").toString();
 const takeoverLargeBody = Buffer.alloc(8320, "abcdefghijklmnopqrstuvwxyz").toString();
 test.each([

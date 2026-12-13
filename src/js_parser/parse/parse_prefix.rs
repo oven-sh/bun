@@ -1,4 +1,3 @@
-#![allow(clippy::single_match)]
 #![warn(unused_must_use)]
 use bun_collections::VecExt;
 
@@ -19,7 +18,7 @@ type PResult<T> = crate::CrateResult<T>;
 // The 30+ per-token `t_*` helpers are private; only `parse_prefix` is surfaced. Helper
 // names pfx_-prefixed to avoid colliding with parseStmt.rs / parseSuffix.rs mixins on the same `P`.
 
-impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_ONLY> {
+impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     fn pfx_t_super(p: &mut Self, level: Level) -> PResult<Expr> {
         let loc = p.lexer.loc();
         let super_range = p.lexer.range();
@@ -260,15 +259,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if p.lexer.token == T::TEqualsGreaterThan && level.lte(Level::Assign) {
             let ref_ = p.store_name_in_ref(name);
             // reshaped for borrowck — build binding before borrowing arena.
-            // `Arg` is non-Copy (owns Vec) → use fill_iter instead of alloc_slice_copy.
             let binding = p.b(B::Identifier { r#ref: ref_ }, loc);
-            let args = p.arena.alloc_slice_fill_iter([Arg {
+            let args = p.arena.alloc_slice_copy(&[Arg {
                 binding,
                 ..Default::default()
             }]);
 
-            let _ = p
-                .push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
+            p.push_scope_for_parse_pass(scope::Kind::FunctionArgs, loc)
                 .expect("unreachable");
             // pop_scope runs before `?` propagates
             let mut fn_or_arrow_data = FnOrArrowDataParse {
@@ -546,8 +543,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
             .expect("unreachable");
 
         // Parse an optional class name
@@ -609,8 +605,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         p.lexer.next()?;
         let mut name: Option<js_ast::LocRef> = None;
 
-        let _ = p
-            .push_scope_for_parse_pass(scope::Kind::ClassName, loc)
+        p.push_scope_for_parse_pass(scope::Kind::ClassName, loc)
             .expect("unreachable");
 
         // Parse an optional class name
@@ -643,19 +638,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             )?;
         }
 
-        // spec passes the arena-backed `[]ExprNodeIndex` slice directly into
-        // `ParseClassOptions{.ts_decorators = ts_decorators}`. `ParseClassOptions::ts_decorators`
-        // is currently typed `&'a [Expr]` (parser.rs), so until that field is widened to
-        // `ExprNodeList` we copy into the arena (Expr is `Copy`) and let `ts_decorators` drop
-        // normally — no `mem::forget` / `from_raw_parts` lifetime laundering (forbidden per
-        // PORTING.md §Forbidden patterns; would leak heap when origin is `Owned`).
-        let ts_decorators_slice: &'a [Expr] = p.arena.alloc_slice_copy(ts_decorators.slice());
-
         let class = p.parse_class(
             class_keyword,
             name,
             &ParseClassOptions {
-                ts_decorators: ts_decorators_slice,
+                ts_decorators,
                 allow_ts_decorators: true,
                 ..Default::default()
             },
@@ -694,7 +681,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         if Self::IS_TYPESCRIPT_ENABLED {
             // Skip over TypeScript type arguments here if there are any
             if p.lexer.token == T::TLessThan {
-                let _ = p.try_skip_type_script_type_arguments_with_backtracking();
+                let _ = p.try_skip_type_script_type_arguments_with_backtracking()?;
             }
         }
 
@@ -963,7 +950,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
             // "<T>(x)"
             // "<T>(x) => {}"
-            match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking() {
+            match p.try_skip_type_script_type_parameters_then_open_paren_with_backtracking()? {
                 SkipTypeParameterResult::DidNotSkipAnything => {}
                 result => {
                     p.lexer.expect(T::TOpenParen)?;

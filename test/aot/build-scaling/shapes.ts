@@ -4586,6 +4586,15 @@ console.log(typeof outmost.inner);
     }),
   },
   {
+    name: "returns of one generator that each hand back a value from in front",
+    counted: "returns",
+    size: 4000,
+    entry: "main.js",
+    write: size => ({
+      "main.js": `function* run(a, v) {\n  const x = a.b;\n${lines(size, index => `  if (v === ${index}) return x;`)}  yield 1;\n}\nlet sum = 0;\nfor (const value of run({ b: 1 }, process.argv.length + 5)) sum += value;\nconsole.log(sum);\n`,
+    }),
+  },
+  {
     name: "lists that each spread one written list and are read at the end",
     counted: "lists",
     size: 4000,

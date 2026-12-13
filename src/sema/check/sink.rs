@@ -1021,8 +1021,21 @@ impl Checker<'_, '_> {
 
     /// Nothing that's in progress is stored, and no loop that's being analyzed gets into `flowLoopCache`.
     pub(super) fn store_nothing_in_progress(&mut self) {
+        if !self.are_type_errors_read() {
+            return;
+        }
         self.mark_tainted_from(0);
         self.rejected_at = self.work;
+        // A call that's being resolved loses the first look at its arguments, so the answer in progress is wrong.
+        if self.is_printing_declarations {
+            self.leave_declaration(0);
+            self.discard_task_unless_first();
+        }
+    }
+
+    /// A build requests `Types` for some of its files only.
+    pub(super) fn are_type_errors_read(&self) -> bool {
+        self.expected != Requested::Types || self.files().is_compile_build()
     }
 
     /// Takes the diagnostics reported from index `from` on, for a caller that stores or rewrites

@@ -142,6 +142,9 @@ impl<'p, 's> Checker<'p, 's> {
         // never. Rule queries aren't inside any block, so they start with the analysis enabled. Results the check
         // stored while it was disabled stay.
         let flow_analysis_was_disabled = std::mem::take(&mut self.flow_analysis_disabled);
+        // The task reports what a rule is the first to find in a later file, so it can store what it resolves there.
+        let logged = self.task.diagnostics.len();
+        self.save_deferred_diagnostics = self.task.is_planned() && self.are_type_errors_read();
         let mut services = Services {
             flow_analysis_was_disabled,
             c: self,
@@ -162,7 +165,13 @@ impl<'p, 's> Checker<'p, 's> {
             many_children: FxHashMap::default(),
             symbols_of_declarations: OnceCell::new(),
         };
-        then(&mut services)
+        let result = then(&mut services);
+        drop(services);
+        if self.save_deferred_diagnostics {
+            self.reported.clear();
+            self.call_deferred_diagnostics(logged);
+        }
+        result
     }
 }
 

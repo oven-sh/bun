@@ -49,7 +49,7 @@ impl Rule for NoRelativeParentImports {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // oxlint never touches the disk.
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             return Visitor::of(OXLINT_SYSTEMS).may_visit(file).then_some(());
         }
         let is_on_the_disk = file.modules().is_some() && file.path() != b"<text>";
@@ -58,7 +58,7 @@ impl Rule for NoRelativeParentImports {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         let file = cx.file();
-        if file.language().is_oxlint {
+        if file.language().is_oxlint() {
             // oxlint uses the specifier as written. It rejects a parenthesized one, and finds `require` inside
             // TypeScript wrappers.
             let visited = Visitor::of(Systems { commonjs: false, ..OXLINT_SYSTEMS }).visit(file);
@@ -78,7 +78,7 @@ impl Rule for NoRelativeParentImports {
         let cwd = modules.cwd();
         let directory = paths::resolve(cwd, paths::dirname(&paths::portable(file.path(), file.path())));
         for it in self.visitor.visit(file) {
-            let resolved = types.resolvers().resolve(file, it.specifier, it.is_require);
+            let resolved = types.resolvers().resolve(file, it.specifier, it.module_system);
             let Some(abs_dep_path) = resolved.file() else {
                 continue;
             };
@@ -87,7 +87,7 @@ impl Rule for NoRelativeParentImports {
             }
             let rel_dep_path = paths::relative(&directory, &paths::resolve(cwd, abs_dep_path));
             // Only a path that starts with `..` can be in a parent, and classifying a name can require resolving it.
-            if rel_dep_path.starts_with(b"..") && types.of_name(&rel_dep_path, it.is_require) == ImportType::Parent {
+            if rel_dep_path.starts_with(b"..") && types.of_name(&rel_dep_path, it.module_system) == ImportType::Parent {
                 let filename = paths::basename(file.path());
                 cx.report(it.source, FROM_PARENT).data("filename", filename).data("depPath", it.specifier);
             }

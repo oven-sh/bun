@@ -1,6 +1,7 @@
 use bun_sema::bind::{Bound, ClassOwner, PrivateMembers, PrivateName};
 use bun_sema::hir::{
-    self, ClassId, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId, PropKey, Span,
+    self, ClassId, ClassSide, ExprId, Flags, FnId, Member, MemberId, MemberKind, ModifierId,
+    PropKey, Span,
 };
 use bun_sema::program::{CompiledModule, FileId};
 use smallvec::{SmallVec, smallvec};
@@ -76,9 +77,9 @@ pub(in crate::lower) fn brand_is_of_methods(
     class: ClassId,
 ) -> bool {
     let has_private_method = bound.runtime.is_computed()
-        && bound
-            .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static && !matches!(name.members, PrivateMembers::Field(_)));
+        && bound.private_names_of_class(class).any(|(_, name)| {
+            name.side == ClassSide::Instance && !matches!(name.members, PrivateMembers::Field(_))
+        });
     has_private_method
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];
@@ -96,7 +97,7 @@ pub(in crate::lower) fn has_instance_brand(
     let has_private_name = bound.runtime.is_computed()
         && bound
             .private_names_of_class(class)
-            .any(|(_, name)| !name.is_static);
+            .any(|(_, name)| name.side == ClassSide::Instance);
     has_private_name
         || runtime_members(hir, class).any(|member| {
             let node = hir[member];

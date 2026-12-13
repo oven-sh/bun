@@ -20,7 +20,6 @@ pub(crate) struct ParseResult<'a> {
     /// Its children are the `rootNodes`.
     pub(crate) root: Id,
     pub(crate) errors: Vec<SyntaxError<'a>>,
-    pub(crate) is_nested_too_deeply: bool,
 }
 
 struct TreeBuilder<'a, 't, 'k> {
@@ -443,11 +442,11 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 }
                 TokenType::InElementComment => {
                     let token = self.advance();
-                    if let Parts::Comment(content, is_single_line) = token.parts {
+                    if let Parts::Comment(content, kind) = token.parts {
                         self.tree.start_tag_comments.push(StartTagComment {
                             span: token.span,
                             value: content.of(self.text),
-                            is_single_line,
+                            kind,
                         });
                     }
                 }
@@ -684,13 +683,13 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 }
 
-/// `new HtmlParser().parse(..)`, for the part of `text` from `start` on.
+/// `new HtmlParser().parse(..)`, for the part of `text` from `start` on. Returns `None` if it's nested too deeply.
 pub(crate) fn parse<'a>(
     tree: &mut Tree<'a>,
     text: &'a [u8],
     start: usize,
     options: Options<'_>,
-) -> ParseResult<'a> {
+) -> Option<ParseResult<'a>> {
     let is_case_sensitive = options.is_tag_name_case_sensitive;
     let get_tag_content_type = |name: &[u8], has_parent: bool, attrs: &[LexedAttribute<'_>]| {
         let is_raw =
@@ -739,9 +738,5 @@ pub(crate) fn parse<'a>(
     if (ended as usize) < text.len() {
         errors.push(SyntaxError::new(ended, ErrorKind::TextAfterNul, b""));
     }
-    ParseResult {
-        root,
-        errors,
-        is_nested_too_deeply: builder.is_nested_too_deeply,
-    }
+    (!builder.is_nested_too_deeply).then_some(ParseResult { root, errors })
 }

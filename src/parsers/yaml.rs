@@ -1663,13 +1663,13 @@ fn yaml_merge_key_expr_eql(l: &Expr, r: &Expr) -> bool {
         (ast::ExprData::ENumber(ln), ast::ExprData::ENumber(rn)) => ln.value() == rn.value(),
         (ast::ExprData::EString(ls), ast::ExprData::EString(rs)) => {
             // UTF-8/UTF-16-aware string equality.
-            if ls.is_utf16 != rs.is_utf16 {
-                if ls.is_utf16 {
+            if ls.is_utf16() != rs.is_utf16() {
+                if ls.is_utf16() {
                     rs.eql_bytes(ls.data.slice())
                 } else {
                     ls.eql_bytes(rs.data.slice())
                 }
-            } else if ls.is_utf16 {
+            } else if ls.is_utf16() {
                 ls.slice16() == rs.slice16()
             } else {
                 ls.data == rs.data

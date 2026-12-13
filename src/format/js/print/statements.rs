@@ -6,7 +6,7 @@ use crate::js::comments::OwnedComments;
 use crate::js::format::{identifier, name_without_comments};
 use crate::js::parentheses::expression::expression_needs_parentheses;
 use crate::js::trivia::comments_stay_between_head_and_body;
-use crate::js::utils::expression::ExpressionLeftSide;
+use crate::js::utils::expression::{ExpressionLeftSide, LeftSideKind};
 use crate::js::utils::format_node_without_trailing_comments::FormatNodeWithoutTrailingComments;
 use crate::js::utils::statement_body::{
     FormatStatementBody, TrailingComments, write_comments_before_keyword,
@@ -54,7 +54,7 @@ fn can_follow_a_statement(statement: Stmt<'_>) -> bool {
 pub(crate) fn parenthesis_before_needs_semicolon<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
     let in_html = f.options().in_html;
     if !f.options().semicolons.is_as_needed()
-        || in_html.is_inline_event_handler
+        || in_html.place == HtmlPlace::EventHandler
         || in_html.root == HtmlRoot::VueEventBinding
     {
         return false;
@@ -106,7 +106,7 @@ pub(crate) fn expression_statement_needs_semicolon<'a>(
         {
             return true;
         }
-        if current.is_assignment_target {
+        if current.kind == LeftSideKind::AssignmentTarget {
             return matches!(
                 e.kind(),
                 ExprKind::Array(_)
@@ -170,13 +170,13 @@ fn semicolon_for_only_statement_in_html<'a>(
     f: &Formatter<'a>,
 ) -> Option<bool> {
     let in_html = f.options().in_html;
-    if !(in_html.is_inline_event_handler || in_html.root == HtmlRoot::VueEventBinding)
+    if !(in_html.place == HtmlPlace::EventHandler || in_html.root == HtmlRoot::VueEventBinding)
         || f.file().body().len() != 1
         || !matches!(statement.ast_parent(), AstNodes::Program(_))
     {
         return None;
     }
-    if in_html.is_inline_event_handler {
+    if in_html.place == HtmlPlace::EventHandler {
         return Some(false);
     }
     // `unwrapVueEventBindingTsNode`

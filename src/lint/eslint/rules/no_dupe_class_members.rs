@@ -70,11 +70,11 @@ pub fn check<'a, R: Rule>(
     let seen = &mut seen.defined;
     seen.clear();
     seen.reserve(members.len());
-    let is_oxlint = cx.language().is_oxlint;
+    let tool = cx.language().tool();
     for member in members {
         // Skip overloads, and members that are neither a `MethodDefinition` nor a `PropertyDefinition`. oxlint doesn't
         // make that distinction.
-        if !is_oxlint && member.flags().intersects(Flags::ABSTRACT | Flags::ACCESSOR)
+        if tool == Tool::Eslint && member.flags().intersects(Flags::ABSTRACT | Flags::ACCESSOR)
             || member.func().is_some_and(|func| !func.has_body())
         {
             continue;
@@ -93,9 +93,9 @@ pub fn check<'a, R: Rule>(
                 if ignores_computed && key.is_computed() {
                     continue;
                 }
-                let name = match is_oxlint {
-                    true => utils::oxlint::property_key_name(key).map(Cow::Borrowed),
-                    false => ast_utils::get_static_key_name(key),
+                let name = match tool {
+                    Tool::Oxlint => utils::oxlint::property_key_name(key).map(Cow::Borrowed),
+                    Tool::Eslint => ast_utils::get_static_key_name(key),
                 };
                 let Some(name) = name else {
                     continue;
@@ -116,14 +116,14 @@ pub fn check<'a, R: Rule>(
         if !has_key {
             continue;
         }
-        let before = if is_oxlint { last.replace(member) } else { None };
-        let is_duplicate = match is_oxlint {
-            true => before.is_some_and(|before| oxlint_redeclares(member, before)),
-            false => is_defined,
+        let before = if tool == Tool::Oxlint { last.replace(member) } else { None };
+        let is_duplicate = match tool {
+            Tool::Oxlint => before.is_some_and(|before| oxlint_redeclares(member, before)),
+            Tool::Eslint => is_defined,
         };
         if is_duplicate && let Some(key) = key_span(member) {
             // oxlint reports at the earlier member.
-            let report_span = if is_oxlint { before.and_then(key_span).unwrap_or_default() } else { key };
+            let report_span = if tool == Tool::Oxlint { before.and_then(key_span).unwrap_or_default() } else { key };
             cx.report(report_span, UNEXPECTED)
                 .hint("The last one wins.")
                 .labels_with(|labels| {

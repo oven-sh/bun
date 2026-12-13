@@ -253,11 +253,11 @@ pub(crate) fn address_space_left(mapped: Option<usize>) -> usize {
     let limit = |resource| {
         let mut limit = MaybeUninit::<libc::rlimit>::zeroed();
         // SAFETY: `limit` is writable, and all zeros is an `rlimit`.
-        let (is_known, limit) = unsafe {
-            let is_known = libc::getrlimit(resource, limit.as_mut_ptr()) == 0;
-            (is_known, limit.assume_init().rlim_cur)
-        };
-        (is_known && limit != libc::RLIM_INFINITY).then_some(limit as usize)
+        let limit = unsafe {
+            (libc::getrlimit(resource, limit.as_mut_ptr()) == 0)
+                .then(|| limit.assume_init().rlim_cur)
+        }?;
+        (limit != libc::RLIM_INFINITY).then_some(limit as usize)
     };
     // With the fields of `/proc/self/statm` that count towards them.
     let limits = [(limit(libc::RLIMIT_AS), 0), (limit(libc::RLIMIT_DATA), 5)];

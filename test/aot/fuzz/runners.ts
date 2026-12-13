@@ -494,6 +494,8 @@ export class ProductRunner implements Runner {
         ...(drawn & 1 ? ["BUN_JSC_useEdenCollectionsAtSlowPathAllocs=1"] : []),
       );
     if (this.options.isFenced && below(2)) set.push("BUN_JSC_forceFencedBarrier=1");
+    // A load that meets another one gives its modules their records and promises at steps that this seed picks.
+    if (below(2)) set.push(`BUN_JSC_seedForCellsOfLoads=${1 + below(1000)}`);
     return set.map(each => runEnvFlag + each);
   }
 

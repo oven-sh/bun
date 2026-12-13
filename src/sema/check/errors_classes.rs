@@ -476,11 +476,8 @@ impl<'p> Checker<'p, '_> {
                 [crate::atom::SYMBOL_NAME_PREFIX, description, &b"@00"[..]].concat()
             });
         let text = late_bound.as_deref().unwrap_or(source_name);
-        let ty = self.reduced(ty);
-        let apparent = self.apparent_type(ty);
-        let members = self.members(apparent)?;
         let mut candidates = Vec::new();
-        for prop in &members.shape().props {
+        for prop in self.properties_of_type(ty) {
             // `getCandidateName`: an internal name is never suggested, and only `SymbolFlagsClassMember` counts, which
             // excludes the exports of a namespace merged with the class.
             let candidate = self.written_name(prop.name);

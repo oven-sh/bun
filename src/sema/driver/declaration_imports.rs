@@ -11,7 +11,9 @@ use bun_sema::hir::{
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Sym};
-use bun_sema::resolve::{Dialect, is_relative, join, parent_directory, remove_file_extension};
+use bun_sema::resolve::{
+    SummaryOptions, is_relative, join, parent_directory, remove_file_extension,
+};
 use bun_sema::session::Session;
 use bun_sort::SortByNumber;
 
@@ -215,9 +217,15 @@ impl Declarations {
     }
 }
 
+fn as_module() -> SummaryOptions {
+    SummaryOptions {
+        every_file_is_a_module: true,
+        ..SummaryOptions::default()
+    }
+}
+
 fn parse<'s>(session: &'s Session, atoms: &Interner<'s>, text: &[u8]) -> File<'s> {
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    bun_sema_parser::summarize_as(dialect, arena, b"a.d.ts", None, text, atoms, false, true)
+    bun_sema_parser::summarize_as(as_module(), session.arena(), b"a.d.ts", text, atoms)
 }
 
 /// `from`: the files that `text` was written for, and the one that it stands for.
@@ -448,9 +456,7 @@ fn loads_a_module(parsed: &File<'_>, statement: StmtId) -> bool {
 pub fn declares_globals(path: &[u8], text: &[u8]) -> bool {
     let session = Session::new();
     let atoms = Interner::new_in(&session);
-    let (dialect, arena) = (Dialect::default(), session.arena());
-    let parsed =
-        bun_sema_parser::summarize_as(dialect, arena, path, None, text, &atoms, false, true);
+    let parsed = bun_sema_parser::summarize_as(as_module(), session.arena(), path, text, &atoms);
     has_globals(&parsed, &atoms)
 }
 

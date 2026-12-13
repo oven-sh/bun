@@ -1,10 +1,10 @@
 use super::guessed_workers::refuse_guessed_file;
 use super::runtime_reach::{
-    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode,
+    Application, KeptCodeInput, LoadedLibrary, ReachInput, ReachedRuntimeCode, UsesReached,
     find_reached_runtime_code, find_uses_of_kept_code,
 };
 use super::summary::find_origin_and_package;
-use super::{BoundBuild, Build, LoadedBuild, LoadedProject};
+use super::{BoundBuild, Build, CodeLoadedAtRunTime, LoadedBuild, LoadedProject};
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
 use crate::diagnostics::{
@@ -561,16 +561,18 @@ impl Build<'_> {
             names: loaded.builtin_names,
             platform: self.platform,
             used_at_start: &used_at_start,
-            holds_what_unseen_code_finds: loaded.holds_what_unseen_code_finds
-                && uses_of_kept_code.is_none(),
-            uses_of_kept_code: uses_of_kept_code.as_ref(),
-            can_load_code_at_run_time: loaded.can_load_code_at_run_time
-                && !(loaded.loads_code_by_unknown_names_alone
-                    && bound
-                        .projects
-                        .application
-                        .left_out
-                        .holds_every_load_by_unknown_name),
+            uses: match (&uses_of_kept_code, loaded.holds_what_unseen_code_finds) {
+                (Some(uses), _) => UsesReached::OfKeptCode(uses),
+                (None, true) => UsesReached::OfFilesAndUnseenCode,
+                (None, false) => UsesReached::OfFiles,
+            },
+            can_load_code_at_run_time: match loaded.code_loaded_at_run_time {
+                CodeLoadedAtRunTime::None => false,
+                CodeLoadedAtRunTime::Announced => true,
+                CodeLoadedAtRunTime::ByUnknownNamesAlone => {
+                    !(bound.projects.application.left_out).holds_every_load_by_unknown_name
+                }
+            },
         };
         let known = (loaded.known_library_regions)();
         find_reached_runtime_code(&reach_input, known, &self.parallel_runner())
@@ -1163,7 +1165,7 @@ impl Build<'_> {
         let erases_types = self.options.aot.erases_types && project == ProjectId::Application;
         let lowering_roles = roles_for_lowering(&roles.roles, files, erases_types);
         let may_replace_evaluators = project == ProjectId::Application
-            && may_replace_evaluators(files, loaded.can_load_code_at_run_time);
+            && may_replace_evaluators(files, loaded.can_load_code_at_run_time());
         let library = Library {
             project: LinkedProject {
                 files: loaded.project(ProjectId::Runtime).loaded.files(),
@@ -1203,7 +1205,7 @@ impl Build<'_> {
         files_of_dependencies.sort_numbers();
         let mut lowered_files = file_inputs.iter().flatten();
         let makes_registries = project == ProjectId::Application
-            && (loaded.can_load_code_at_run_time
+            && (loaded.can_load_code_at_run_time()
                 || lowered_files.any(|file| {
                     file.makes_registries()
                         || file.builtins.mentions_evaluator()

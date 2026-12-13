@@ -100,9 +100,9 @@ fn check<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUselessSpread>) {
         return;
     }
     // The rest only applies to `[...argument]` and `{...argument}`.
-    let is_array = match list.kind() {
-        ExprKind::Array(elements) if elements.len() == 1 => true,
-        ExprKind::Object(properties) if properties.len() == 1 => false,
+    let literal = match list.kind() {
+        ExprKind::Array(elements) if elements.len() == 1 => LiteralKind::Array,
+        ExprKind::Object(properties) if properties.len() == 1 => LiteralKind::Object,
         _ => return,
     };
     let outer_list = match list.parent() {
@@ -114,8 +114,8 @@ fn check<'a>(spread: Spread<'a>, cx: &mut Cx<'a, NoUselessSpread>) {
     if matches!(outer_list, Node::Expr(outer_list) if is_useless_spread_in_list(list.tag(), outer_list.tag())) {
         return;
     }
-    if !(is_array && check_useless_iterable_to_array(spread, cx)) {
-        check_useless_clone(spread, is_array, cx);
+    if !(literal == LiteralKind::Array && check_useless_iterable_to_array(spread, cx)) {
+        check_useless_clone(spread, literal, cx);
     }
 }
 
@@ -282,10 +282,19 @@ fn diagnostic_name(target: Expr<'_>) -> Option<&[u8]> {
     (snippet.len() <= 50 && !strings::contains_char(snippet, b'\n')).then_some(snippet)
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum LiteralKind {
+    Array,
+    Object,
+}
+
 /// `spread` is the only element of an array or an object.
-fn check_useless_clone<'a>(spread: Spread<'a>, is_array: bool, cx: &Cx<'a, NoUselessSpread>) {
+fn check_useless_clone<'a>(spread: Spread<'a>, literal: LiteralKind, cx: &Cx<'a, NoUselessSpread>) {
     let target = get_inner_expression(spread.argument);
-    let (wanted, noun) = if is_array { (ValueHint::NewArray, "array") } else { (ValueHint::NewObject, "object") };
+    let (wanted, noun) = match literal {
+        LiteralKind::Array => (ValueHint::NewArray, "array"),
+        LiteralKind::Object => (ValueHint::NewObject, "object"),
+    };
     if matches!(target.tag(), ExprTag::Array | ExprTag::Object)
         || const_eval(spread.argument) != wanted
         || spread.list.is_assignment_target()

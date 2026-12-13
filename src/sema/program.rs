@@ -477,17 +477,39 @@ pub struct ContentMapped {
     pub virtual_file_name: Vec<u8>,
     /// `OriginalText`: the text of the file on disk. Empty for a supplemental file, whose canonical file has it.
     pub original_text: Cow<'static, [u8]>,
-    /// `None` if the transform failed (`IsContentMapperFailureStub`). The generated text is empty then.
-    pub span_map: Option<SpanMap>,
+    pub transform: Transform,
     pub directives: Vec<DiagnosticDirective>,
     /// The mapper's syntax errors in the original text.
     pub diagnostics: Vec<ExternalDiagnostic>,
-    /// Why the transform failed, unless that's reported elsewhere.
-    pub error: Option<Problem>,
     /// `CanonicalSourceFile`: for a supplemental file, the name of the file on disk that it was generated from.
     pub canonical_file_name: Option<Vec<u8>>,
     /// `SupplementalSourceFiles`: their names.
     pub supplemental_file_names: Vec<Vec<u8>>,
+}
+
+pub enum Transform {
+    Succeeded(SpanMap),
+    /// `IsContentMapperFailureStub`. The generated text is empty.
+    Failed {
+        /// Why, unless that's reported elsewhere.
+        error: Option<Problem>,
+    },
+}
+
+impl Transform {
+    pub fn span_map(&self) -> Option<&SpanMap> {
+        match self {
+            Transform::Succeeded(span_map) => Some(span_map),
+            Transform::Failed { .. } => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&Problem> {
+        match self {
+            Transform::Succeeded(_) => None,
+            Transform::Failed { error } => error.as_ref(),
+        }
+    }
 }
 
 /// A file that a content mapper produced and that isn't loaded yet.
@@ -567,10 +589,9 @@ impl<'a> Mapping<'a> {
                         mapper,
                         virtual_file_name: [path, b".ts"].concat(),
                         original_text,
-                        span_map: None,
+                        transform: Transform::Failed { error },
                         directives: Vec::new(),
                         diagnostics: Vec::new(),
-                        error,
                         canonical_file_name: None,
                         supplemental_file_names: Vec::new(),
                     },
@@ -587,10 +608,9 @@ impl<'a> Mapping<'a> {
                     mapper,
                     virtual_file_name: name.clone(),
                     original_text: Cow::default(),
-                    span_map: Some(output.span_map),
+                    transform: Transform::Succeeded(output.span_map),
                     directives: output.directives,
                     diagnostics: Vec::new(),
-                    error: None,
                     canonical_file_name: Some(path.to_vec()),
                     supplemental_file_names: Vec::new(),
                 },
@@ -605,10 +625,9 @@ impl<'a> Mapping<'a> {
                 mapper,
                 virtual_file_name: [path, canonical.virtual_extension].concat(),
                 original_text,
-                span_map: Some(canonical.span_map),
+                transform: Transform::Succeeded(canonical.span_map),
                 directives: canonical.directives,
                 diagnostics: transformed.diagnostics,
-                error: None,
                 canonical_file_name: None,
                 supplemental_file_names,
             },
@@ -6438,8 +6457,10 @@ fn output_path_errors(
 /// its text, which isn't JSON, from a file on disk.
 fn has_module_format_check(module: &Module) -> bool {
     module.facts.kind != FileKind::Json
-        && (module.content_mapped)
-            .is_some_and(|mapped| mapped.span_map.is_some() && mapped.canonical_file_name.is_none())
+        && (module.content_mapped).is_some_and(|mapped| {
+            matches!(mapped.transform, Transform::Succeeded(_))
+                && mapped.canonical_file_name.is_none()
+        })
 }
 
 /// `getContentMapperModuleFormatDiagnostic` for every file: TS18125 for a file whose `VirtualFileName` has another
@@ -8869,7 +8890,8 @@ impl<'s> Files<'s> {
                 BindTime::Now,
             );
             rename_private_names(&mut hir, &bound, atoms, path);
-            hir.has_parse_diagnostics |= info.error.is_some() || !info.diagnostics.is_empty();
+            hir.has_parse_diagnostics |=
+                info.transform.error().is_some() || !info.diagnostics.is_empty();
             let mut loaded = Self::load_parsed(
                 arena,
                 host,

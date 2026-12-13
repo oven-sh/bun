@@ -1,6 +1,7 @@
 //! Prettier's `print/misc.js`, plus the Prettier utilities it uses for strings, numbers and units.
 
 use crate::html::in_js::PLACEHOLDER_START;
+use crate::options::QuoteStyle;
 use crate::text::make_string;
 use bun_core::strings;
 use std::borrow::Cow;
@@ -91,13 +92,9 @@ fn string_len(text: &[u8]) -> Option<usize> {
 }
 
 /// Prettier's `printString`. `raw` includes its quotes.
-pub(crate) fn print_string(raw: &[u8], single_quote: bool, out: &mut Vec<u8>) {
+pub(crate) fn print_string(raw: &[u8], quote_style: QuoteStyle, out: &mut Vec<u8>) {
     let content = raw.get(1..raw.len().saturating_sub(1)).unwrap_or_default();
-    let (preferred, alternate) = if single_quote {
-        (b'\'', b'"')
-    } else {
-        (b'"', b'\'')
-    };
+    let (preferred, alternate) = (quote_style.as_byte(), quote_style.other().as_byte());
     let count = |quote: u8| bun_core::strings::count_char(content, quote);
     let enclosing_quote = if count(preferred) > count(alternate) {
         alternate
@@ -111,7 +108,7 @@ pub(crate) fn print_string(raw: &[u8], single_quote: bool, out: &mut Vec<u8>) {
 }
 
 /// `adjustStrings`
-pub(crate) fn adjust_strings(value: &[u8], single_quote: bool) -> Cow<'_, [u8]> {
+pub(crate) fn adjust_strings(value: &[u8], quote_style: QuoteStyle) -> Cow<'_, [u8]> {
     if !strings::contains_any(value, b"\"'") {
         return Cow::Borrowed(value);
     }
@@ -120,7 +117,7 @@ pub(crate) fn adjust_strings(value: &[u8], single_quote: bool) -> Cow<'_, [u8]> 
     while let Some(&byte) = value.get(at) {
         match string_len(&value[at..]) {
             Some(len) => {
-                print_string(&value[at..at + len], single_quote, &mut out);
+                print_string(&value[at..at + len], quote_style, &mut out);
                 at += len;
             }
             None => {
@@ -234,7 +231,10 @@ pub(crate) fn adjust_numbers(value: &[u8]) -> Cow<'_, [u8]> {
 }
 
 /// `quoteAttributeValue`
-pub(crate) fn quote_attribute_value(value: Cow<'_, [u8]>, single_quote: bool) -> Cow<'_, [u8]> {
+pub(crate) fn quote_attribute_value(
+    value: Cow<'_, [u8]>,
+    quote_style: QuoteStyle,
+) -> Cow<'_, [u8]> {
     // `/^(?<value>.+?)\s+(?<flag>[a-z])$/i`, where `.` doesn't match a line break.
     let flag = value
         .last()
@@ -256,7 +256,7 @@ pub(crate) fn quote_attribute_value(value: Cow<'_, [u8]>, single_quote: bool) ->
     if has_quotes && flag.is_none() {
         return value;
     }
-    let quote = if single_quote { b'\'' } else { b'"' };
+    let quote = quote_style.as_byte();
     let mut out = Vec::with_capacity(value.len() + 2);
     if !has_quotes {
         out.push(quote);

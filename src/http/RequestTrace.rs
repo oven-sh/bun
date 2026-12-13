@@ -12,7 +12,7 @@ use bun_threading::Guarded;
 use bun_url::URL;
 
 use crate::http_context::HTTPSocket;
-use crate::internal_state::{RequestStage, WaitingFor};
+use crate::internal_state::{RequestStage, Traced, WaitingFor};
 use crate::{
     AsyncHTTP, Carrier, HTTPClient, HTTPRequestBody, HTTPThread, Headers, InFlightRequest, Method,
     Protocol, Request, RequestOwner, headers, signals,
@@ -255,8 +255,9 @@ impl HTTPClient<'_> {
         let (stage, flags) = (self.state.request_stage, &mut self.state.flags);
         let is_done = stage == RequestStage::Done;
         if (is_done || matches!(stage, RequestStage::Body | RequestStage::ProxyBody))
-            && !core::mem::replace(&mut flags.traced_head, true)
+            && flags.traced == Traced::Nothing
         {
+            flags.traced = Traced::Head;
             let head = core::mem::take(&mut tracing.head);
             tracing.emit(
                 &mut self.owner,
@@ -272,7 +273,8 @@ impl HTTPClient<'_> {
                 tracing.emit(&mut self.owner, Event::BodyChunkSent(body.into()));
             }
         }
-        if is_done && !core::mem::replace(&mut flags.traced_body, true) {
+        if is_done && flags.traced == Traced::Head {
+            flags.traced = Traced::HeadAndBody;
             tracing.emit(&mut self.owner, Event::BodySent);
         }
     }
@@ -306,7 +308,7 @@ impl HTTPClient<'_> {
         let headers = Headers::copy_of(own.clone().chain(defaults));
 
         let (has_body, content_length) = match body {
-            HTTPRequestBody::Stream(stream) => (true, stream.framing.content_length),
+            HTTPRequestBody::Stream(stream) => (true, stream.framing.content_length()),
             HTTPRequestBody::Bytes([]) => {
                 let declares_zero = self.method.known().is_some_and(Method::has_request_body);
                 (false, declares_zero.then_some(0))

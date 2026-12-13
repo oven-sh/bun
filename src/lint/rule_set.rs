@@ -6,7 +6,7 @@
 //! [`RuleSet`].
 
 use crate::options::Options;
-use crate::rule::{Meta, On, Plugin, Rule};
+use crate::rule::{Meta, On, Plugin, Rule, TypeUse};
 use crate::runner::Starts;
 use bun_core::strings::const_str_eq;
 
@@ -90,7 +90,7 @@ impl Pairs {
         let mut typed = 0;
         while typed < metas.len() {
             let with_types = match metas[typed] {
-                Some(it) if it.requires_types && matches!(it.plugin, Plugin::TypeScript) => it,
+                Some(it) if it.needs_types() && matches!(it.plugin, Plugin::TypeScript) => it,
                 _ => {
                     typed += 1;
                     continue;
@@ -98,15 +98,13 @@ impl Pairs {
             };
             let mut number = 0;
             while number < metas.len() {
-                if let Some(it) = metas[number]
-                    && !it.requires_types
-                {
-                    let is_pair = match (it.with_types, with_types.extends_base_rule) {
-                        (Some(name), _) => const_str_eq(name, with_types.name),
-                        (None, Some(base)) => {
+                if let Some(it) = metas[number] {
+                    let is_pair = match (it.types, with_types.extends_base_rule) {
+                        (TypeUse::LeftTo(name), _) => const_str_eq(name, with_types.name),
+                        (TypeUse::None | TypeUse::Optional, Some(base)) => {
                             matches!(it.plugin, Plugin::Eslint) && const_str_eq(base, it.name)
                         }
-                        (None, None) => false,
+                        (TypeUse::Required, _) | (_, None) => false,
                     };
                     if is_pair {
                         pairs.without_types.insert(number as u16);

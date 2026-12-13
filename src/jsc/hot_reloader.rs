@@ -207,7 +207,7 @@ impl HotReloader {
             Output::flush();
             self.changed_paths.write_trigger_file();
             bun_removable_features::removable_body!(HotReload, Abort, {
-                bun_core::reload_process(self.clear_screen, false);
+                bun_core::reload_process(self.clear_screen, bun_core::OnReloadFailure::Exit);
             });
             unreachable!();
         }
@@ -243,7 +243,7 @@ fn arm_watch_reload_grace_timer(clear_screen: bool) {
         crate::node_compile_cache::persist_now();
         Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(clear_screen, false);
+            bun_core::reload_process(clear_screen, bun_core::OnReloadFailure::Exit);
         });
         unreachable!();
     };

@@ -26,7 +26,6 @@ pub(crate) struct FetchRequestBodySink {
     /// Bytes written since last on_drain; >0 guarantees a drain ack is owed.
     pending_bytes: Cell<BlobSizeType>,
     pub ended: Cell<bool>,
-    pub done: Cell<bool>,
 }
 
 impl FetchRequestBodySink {
@@ -40,7 +39,6 @@ impl FetchRequestBodySink {
             pending: WritablePending::default(),
             pending_bytes: Cell::new(0),
             ended: Cell::new(false),
-            done: Cell::new(false),
         }
     }
 
@@ -122,7 +120,7 @@ impl FetchRequestBodySink {
         if self.pending.is_pending() {
             return bun_sys::Result::Ok(self.pending.promise(cx));
         }
-        if self.done.get() || self.ended.get() {
+        if self.ended.get() {
             return bun_sys::Result::Ok(JSPromise::resolved_promise_value(
                 cx.global(),
                 JSValue::js_number(0.0),

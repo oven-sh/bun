@@ -120,21 +120,15 @@ impl<'a> Queue<'a> {
 
 // ───────────────────────────── what the stages store ─────────────────────────────
 
-/// `type` of a declared prop type.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PropTypeKind {
-    Shape,
-    Exact,
-    Object,
-    Union,
-}
-
-/// `children` of a declared prop type.
+/// `type` of a declared prop type, with its `children`.
 #[derive(Clone, Default)]
-pub(crate) enum Children<'a> {
+pub(crate) enum PropTypeKind<'a> {
+    /// Neither is set.
     #[default]
-    None,
-    Named(DeclaredPropTypes<'a>),
+    Any,
+    Shape(DeclaredPropTypes<'a>),
+    Exact(DeclaredPropTypes<'a>),
+    Object(DeclaredPropTypes<'a>),
     Union(Vec<DeclaredPropType<'a>>),
 }
 
@@ -160,8 +154,7 @@ impl Requirement {
 /// default is `{}`, which accepts everything.
 #[derive(Clone, Default)]
 pub(crate) struct DeclaredPropType<'a> {
-    pub(crate) kind: Option<PropTypeKind>,
-    pub(crate) children: Children<'a>,
+    pub(crate) kind: PropTypeKind<'a>,
     pub(crate) full_name: Option<Cow<'a, [u8]>>,
     pub(crate) name: Option<Cow<'a, [u8]>>,
     pub(crate) node: Option<Node<'a>>,

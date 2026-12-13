@@ -26,7 +26,7 @@ use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
 use crate::cli::compile_command::RequestOrigin;
-use crate::cli::compile_options::{self, CompileFlags, OptionError, TrimFlags};
+use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
 // `CompileTarget.fromJS` / `.fromSlice` are JSC-aware option parsers shared
 // with the CLI build path; live in `bun_bundler_jsc::options_jsc`.
@@ -633,8 +633,11 @@ pub(crate) mod js_bundler {
         ) -> CompileFlags<'a> {
             CompileFlags {
                 is_executable: true,
-                aot: self.aot,
-                no_aot: false,
+                aot: if self.aot {
+                    AotRequest::On
+                } else {
+                    AotRequest::Off
+                },
                 explain: self.explain.iter().map(Vec::as_slice).collect(),
                 has_huge_heap: false,
                 is_in_place: false,

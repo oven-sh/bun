@@ -1,7 +1,9 @@
 use super::guessed_workers::{describe_excluded_names, find_guessed_files};
 use super::runtime_reach::ReachWhileLoading;
 use super::thread_use::ThreadUse;
-use super::{Build, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options};
+use super::{
+    Build, CodeLoadedAtRunTime, CodeOfWorkers, EntryPointPaths, LoadedBuild, LoadedProject, Options,
+};
 use crate::builtins::table::{self, BuiltinId};
 use crate::builtins::{BuiltinNames, ResolvedBuiltins, RuntimeModule};
 use crate::diagnostic_codes::Code;
@@ -13,7 +15,7 @@ use crate::load::contents::entry_points::{NameLeftOut, NameOfLoad};
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::contents::{
     ContentsInput, EntryPointFinder, FinderInput, FoundEntryPoint, ProgramContents,
-    collect_program_contents, find_named_workers,
+    WorkerConstructorUse, collect_program_contents, find_named_workers,
 };
 use crate::load::fold_inputs::{
     ProgramFacts, create_application_fold_inputs, create_runtime_fold_inputs,
@@ -521,13 +523,12 @@ fn find_missing_node_workers(files: &Files<'_>, contents: &ProgramContents) -> V
 }
 
 fn code_of_workers(contents: &ProgramContents) -> CodeOfWorkers {
-    match (
-        contents.names_worker_constructor,
-        contents.hands_worker_constructor_on || contents.starts_worker_out_of_sight,
-    ) {
-        (false, _) => CodeOfWorkers::NoneNamed,
-        (true, true) => CodeOfWorkers::Unseen,
-        (true, false) => CodeOfWorkers::Compiled,
+    match contents.worker_constructor {
+        WorkerConstructorUse::None => CodeOfWorkers::NoneNamed,
+        WorkerConstructorUse::Named if !contents.starts_worker_out_of_sight => {
+            CodeOfWorkers::Compiled
+        }
+        WorkerConstructorUse::Named | WorkerConstructorUse::HandedOn => CodeOfWorkers::Unseen,
     }
 }
 
@@ -663,8 +664,7 @@ struct RuntimeLoadInputs<'c, 's> {
     fold: FoldInputs<'s>,
     code: CodeOptions,
     host: RuntimeHost<'c>,
-    can_load_code_at_run_time: bool,
-    loads_code_by_unknown_names_alone: bool,
+    code_loaded_at_run_time: CodeLoadedAtRunTime,
 }
 
 fn create_runtime_modules(archive: &'static Archive, options: &Options<'_>) -> RuntimeModules {
@@ -995,8 +995,7 @@ impl<'a> Build<'a> {
         let runtime_request = self.create_runtime_request(shared, &inputs, &roots.paths);
         let RuntimeLoadInputs {
             host: ref runtime_host,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             ..
         } = inputs;
         let mut input =
@@ -1109,8 +1108,7 @@ impl<'a> Build<'a> {
             messages: shared.messages,
             builtin_names: shared.builtin_names,
             contents: &contents,
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
             keeps_library_code_without_names: roots.keeps_code_without_names,
             holds_what_unseen_code_finds: roots.holds_what_unseen_code_finds,
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
@@ -1138,9 +1136,14 @@ impl<'a> Build<'a> {
         let makes_names = evaluates_text
             || contents.loads_by_unknown_path
             || (contents.loads_by_unknown_name && !options.load.runs_tests);
-        let loads_code_by_unknown_names_alone =
-            !is_told_of_code && makes_names && options.aot.loads_code_from_disk;
-        let can_load_code_at_run_time = is_told_of_code || loads_code_by_unknown_names_alone;
+        let code_loaded_at_run_time = if is_told_of_code {
+            CodeLoadedAtRunTime::Announced
+        } else if makes_names && options.aot.loads_code_from_disk {
+            CodeLoadedAtRunTime::ByUnknownNamesAlone
+        } else {
+            CodeLoadedAtRunTime::None
+        };
+        let can_load_code_at_run_time = code_loaded_at_run_time != CodeLoadedAtRunTime::None;
         let reads_all_that_files_ask_for =
             can_load_code_at_run_time || roots.holds_what_unseen_code_finds;
         RuntimeLoadInputs {
@@ -1189,8 +1192,7 @@ impl<'a> Build<'a> {
                 reach: (!reads_all_that_files_ask_for).then(|| ReachWhileLoading::new(&roots.asks)),
                 reads_types: reads_all_that_files_ask_for || !roots.asks.is_empty(),
             },
-            can_load_code_at_run_time,
-            loads_code_by_unknown_names_alone,
+            code_loaded_at_run_time,
         }
     }
 

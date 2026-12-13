@@ -5778,7 +5778,7 @@ impl<'p, 's> Checker<'p, 's> {
             stacks.into_iter().filter_map(first).min()
         };
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun {
+        if self.questions.have_begun() {
             return self.compare_ids(t, last).is_ge();
         }
         if t == last || self.is_reached_through_checked_type_node(t, last, stacks) {

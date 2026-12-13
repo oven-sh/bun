@@ -9,7 +9,9 @@ use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Application, KnownRegions, Library, LibraryTree, ReachInput, SiteTarget, Walk};
+use super::{
+    Application, KnownRegions, Library, LibraryTree, ReachInput, SiteTarget, UsesReached, Walk,
+};
 use crate::builtins::{BuiltinNames, Platforms, RuntimeFunction, RuntimeModule, RuntimeUses};
 use crate::ir::InParallel;
 use crate::load::runtime_modules::{RuntimeFileKind, RuntimeModules};
@@ -212,8 +214,7 @@ impl<'a> ReachWhileLoading<'a> {
             names: input.names,
             platform: input.platform,
             used_at_start: &[],
-            holds_what_unseen_code_finds: false,
-            uses_of_kept_code: None,
+            uses: UsesReached::OfFiles,
             can_load_code_at_run_time: false,
             rereads_files_with_threads: false,
         };

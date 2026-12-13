@@ -1345,7 +1345,6 @@ impl<'p, 's> Checker<'p, 's> {
                 &args,
                 this_arg,
                 ExpectsReturn::Yes,
-                None,
             );
         }
         if let ExprKind::Binary {
@@ -1464,7 +1463,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             None,
             ExpectsReturn::Yes,
-            None,
         )
     }
 
@@ -1588,7 +1586,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             this_arg,
             expects_return,
-            None,
         );
         // `checkCallExpression`: `new` on something that isn't a constructor yields `any`.
         if is_call_by_new {
@@ -1686,7 +1683,6 @@ impl<'p, 's> Checker<'p, 's> {
             &args,
             Some(right),
             ExpectsReturn::Yes,
-            Some(2860),
         )
     }
 
@@ -1802,7 +1798,6 @@ impl<'p, 's> Checker<'p, 's> {
         args: &[Arg],
         this_arg: Option<ExprId>,
         expects_return: ExpectsReturn,
-        head_message: Option<u32>,
     ) -> ResolvedCall {
         let candidates = self.candidates_in_order(signatures);
         // `unknownSignature`
@@ -1891,7 +1886,7 @@ impl<'p, 's> Checker<'p, 's> {
                 self.calls_with_own_instantiation.push((file, call));
             }
             let since = self.reported.len();
-            self.report_call_resolution_errors(&s, signatures, head_message);
+            self.report_call_resolution_errors(&s, signatures);
             self.calls_with_own_instantiation.truncate(marked);
             self.pop_resolved_meanwhile();
             if is_decorator {
@@ -2326,7 +2321,7 @@ impl<'p, 's> Checker<'p, 's> {
             // declaration that comes earlier has been checked, so that type is resolved.
             ExprKind::Ident(_) => {
                 let symbol = bound.symbol_of_expr(e);
-                symbol.is_some() && self.target_kind(file, e).definite && {
+                symbol.is_some() && self.target_kind(file, e) == AssignmentKind::Definite && {
                     let declarations = bound.symbol(symbol).decls;
                     !declarations.is_empty()
                         && declarations.iter().all(|&declaration| {

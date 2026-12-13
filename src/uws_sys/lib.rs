@@ -136,14 +136,8 @@ impl create_bun_socket_error_t {
     }
 }
 
+pub use bun_boringssl_sys::TlsRole;
 pub use bun_websocket::frame::Opcode;
-
-/// Which side of the TLS handshake a socket takes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum TlsRole {
-    Client,
-    Server,
-}
 
 /// From best to worst.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]

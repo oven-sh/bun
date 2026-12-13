@@ -243,7 +243,7 @@ impl Parser<'_> {
             && vline.beg <= vline.end
             && vline.end <= self.size
         {
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines.push((0, vline.beg));
             }
             let text = self.text;
@@ -263,7 +263,7 @@ impl Parser<'_> {
             if !self.buffer.is_empty() {
                 self.buffer.push(b'\n');
             }
-            if self.track {
+            if self.track.is_some() {
                 self.inline_lines
                     .push((self.buffer.len() as u32, vline.beg));
             }
@@ -802,7 +802,7 @@ impl Parser<'_> {
     /// inline content is in the document.
     #[inline]
     pub(crate) fn at(&mut self, beg: usize, end: usize) {
-        if self.track {
+        if self.track.is_some() {
             self.tell_inline_source(beg, end);
         }
     }

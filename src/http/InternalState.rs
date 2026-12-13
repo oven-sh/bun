@@ -120,8 +120,15 @@ pub struct InternalStateFlags {
     pub(crate) is_consumer_known: bool,
     /// `decoded_body` has chunks that were decoded before a malformed one. Report them before the failure.
     pub(crate) has_body_ahead_of_failure: bool,
-    pub(crate) traced_head: bool,
-    pub(crate) traced_body: bool,
+    pub(crate) traced: Traced,
+}
+
+/// How much of the request has been reported as sent.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Traced {
+    Nothing,
+    Head,
+    HeadAndBody,
 }
 
 impl InternalStateFlags {
@@ -138,8 +145,7 @@ impl InternalStateFlags {
             decompress_output_pending: false,
             is_consumer_known: false,
             has_body_ahead_of_failure: false,
-            traced_head: false,
-            traced_body: false,
+            traced: Traced::Nothing,
         }
     }
 }

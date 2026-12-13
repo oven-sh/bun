@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::builder::{IS_PARAMETER, NO_VALUE};
+use crate::ir::builder::{HandlerRole, IS_PARAMETER, NO_VALUE};
 use crate::ir::ids::optional_id_from_word;
 use crate::ir::testing::{
     build_function, create_blocks, create_builder, create_catch_handler, enter_block,
@@ -90,7 +90,7 @@ fn variable_arguments(builder: &FunctionBuilder, block: BlockId, target: usize) 
 }
 
 fn handler_arguments(builder: &FunctionBuilder, block: BlockId) -> &[ValueId] {
-    let handler = builder.blocks[block.index()].handler.as_ref();
+    let handler = builder.blocks[block.index()].handler_edge();
     let arguments = handler.expect("the block is covered").variable_arguments;
     arguments.items(&builder.listed_values)
 }
@@ -1353,7 +1353,7 @@ fn fill_nested(
                 }
             }
             5 => {
-                let handler = builder.create_handler(BlockRole::CatchHandler, None, covering);
+                let handler = builder.create_handler(HandlerRole::Catch, covering);
                 let inside = builder.create_block(Some(handler));
                 builder.jump(Edge::to(inside));
                 enter(builder, inside);

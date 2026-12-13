@@ -12,7 +12,7 @@ import {
   tempDir,
   tempDirWithFiles,
 } from "harness";
-import { existsSync, mkdirSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { setTimeout as sleep } from "node:timers/promises";
 import { constants } from "os";
 import { join } from "path";
@@ -302,6 +302,7 @@ describe("bun", () => {
   });
 
   test("run in parallel", () => {
+    for (const name of ["x", "y"]) rmSync(join(cwd_packages, `${name}.started`), { force: true });
     runInCwdSuccess({
       cwd: cwd_root,
       pattern: "pkg*",

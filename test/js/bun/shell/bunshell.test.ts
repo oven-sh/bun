@@ -3010,6 +3010,9 @@ describe("subshell", () => {
     }
   }`;
 
+  const sharpEnv = { ...bunEnv };
+  beforeAll(() => void Object.assign(sharpEnv, npmAtOneMoment()));
+
   TestBuilder.command /* sh */ `
   mkdir sharp-test
   cd sharp-test
@@ -3020,7 +3023,7 @@ describe("subshell", () => {
     .stdout(out => expect(out).toInclude("+ sharp@0.33.3"))
     .stderr(() => {})
     .exitCode(0)
-    .env({ ...bunEnv, ...npmAtOneMoment() })
+    .env(sharpEnv)
     .runAsTest("sharp");
 
   TestBuilder.command /* sh */ `( ( ( ( echo HI! ) ) ) )`.stdout("HI!\n").runAsTest("multiple levels");

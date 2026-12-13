@@ -158,10 +158,7 @@ impl<'a> TargetTranspilers<'a> {
         arena: &'a bun_alloc::Arena,
     ) -> &mut Transpiler<'a> {
         let client = self.client.get_or_insert_with(|| {
-            match BundleV2::create_client_transpiler(main, arena) {
-                Ok(client) => ClientTranspiler::Owned(client),
-                Err(e) => panic!("Failed to initialize client transpiler: {}", e.name()),
-            }
+            ClientTranspiler::Owned(BundleV2::create_client_transpiler(main, arena))
         });
         match client {
             ClientTranspiler::Borrowed(client) => client,
@@ -1758,7 +1755,7 @@ pub mod bv2_impl {
         pub(super) fn create_client_transpiler(
             this_transpiler: &Transpiler<'a>,
             arena: &'a bun_alloc::Arena,
-        ) -> Result<Box<Transpiler<'a>>, Error> {
+        ) -> Box<Transpiler<'a>> {
             // Builds a fresh owned `Transpiler` via `Transpiler::for_worker`
             // (per-field deep clone), mutates the browser-specific options with
             // ordinary assignment (every field is owned by the clone, so `Drop` on
@@ -1784,8 +1781,11 @@ pub mod bv2_impl {
                 .iter()
                 .map(|s| s.as_bytes().to_vec().into_boxed_slice())
                 .collect();
-            ct.options.conditions =
-                options::ESMConditions::init(Target::Browser.default_conditions(), false, &[])?;
+            ct.options.conditions = bun_core::handle_oom(options::ESMConditions::init(
+                Target::Browser.default_conditions(),
+                false,
+                &[],
+            ));
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {
@@ -1809,16 +1809,12 @@ pub mod bv2_impl {
             // leak them (bumpalo never drops).
             let mut boxed: Box<Transpiler<'a>> = Box::new(ct);
 
-            // `configure_defines` early-returns on `options.defines_loaded` (cloned
-            // as `true`); kept for spec parity.
-            boxed.configure_defines()?;
-
             // Re-project the resolver subset now that `target`/`conditions` etc.
             // have been overwritten for the browser.
             boxed.sync_resolver_opts();
             boxed.resolver.env_loader = NonNull::new(this_env.cast());
 
-            Ok(boxed)
+            boxed
         }
 
         /// By calling this function, it implies that the returned log *will* be

@@ -869,13 +869,8 @@ impl Subprocess<'_> {
         let called = self.has_called_getter(getter);
 
         match io {
-            StdioKind::Stdin => {
-                if !called {
-                    Writable::finalize(self);
-                } else {
-                    Writable::close(&self.stdin);
-                }
-            }
+            // The getter has taken the pipe out, if it ran.
+            StdioKind::Stdin => Writable::finalize(self),
             StdioKind::Stdout => {
                 if !called {
                     self.stdout.with_mut(|s| s.finalize());

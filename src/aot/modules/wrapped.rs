@@ -6,7 +6,8 @@ use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Quiet, Shape};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, Bound, CodeUnit, Decl, FunctionFlags, Parent, PatParent, SymbolId,
+    Binding, BindingInitializer, Bound, CodeUnit, Decl, FnOwner, FunctionFlags, Parent, PatParent,
+    SymbolId,
 };
 use bun_sema::fold::{Constant, Decisions};
 use bun_sema::hir::{
@@ -139,16 +140,19 @@ struct WrapperShape {
     kind: InnerModuleKind,
     caches_evaluation_error: bool,
     takes_literal: bool,
+    runs_again_after_throw: bool,
 }
 
 fn classify(shape: Shape) -> Option<WrapperShape> {
+    let runs_again_after_throw = matches!(shape, Shape::CommonJsRunsFirstOwnNameAgainAfterThrow);
     let (kind, caches_evaluation_error, takes_literal) = match shape {
         Shape::CommonJsRunsCallbackOnce | Shape::CommonJsRunsCallbackOnceThenDropsIt => {
             (InnerModuleKind::CommonJs, false, false)
         }
         Shape::CommonJsRunsFirstKeyOnce
         | Shape::CommonJsRunsFirstOwnNameOnce
-        | Shape::CommonJsRunsFirstOwnNameOnceThenDropsIt => {
+        | Shape::CommonJsRunsFirstOwnNameOnceThenDropsIt
+        | Shape::CommonJsRunsFirstOwnNameAgainAfterThrow => {
             (InnerModuleKind::CommonJs, false, true)
         }
         Shape::EsmRunsFunctionOnce => (InnerModuleKind::Esm, false, false),
@@ -157,13 +161,13 @@ fn classify(shape: Shape) -> Option<WrapperShape> {
             (InnerModuleKind::Esm, false, true)
         }
         Shape::EsmRunsFirstOwnNameOnceRethrows => (InnerModuleKind::Esm, true, true),
-        Shape::CommonJsRunsFirstOwnNameAgainAfterThrow => return None,
         _ => return None,
     };
     Some(WrapperShape {
         kind,
         caches_evaluation_error,
         takes_literal,
+        runs_again_after_throw,
     })
 }
 
@@ -181,6 +185,55 @@ struct Candidate {
     requests: Vec<ExprId>,
     is_refused: bool,
     exposes_module_object: bool,
+    runs_again_after_throw: bool,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CallingCode {
+    TopLevel,
+    BodyOf(usize),
+}
+
+impl CallingCode {
+    fn is_among(self, bodies: &[bool]) -> bool {
+        match self {
+            CallingCode::TopLevel => true,
+            CallingCode::BodyOf(body) => bodies[body],
+        }
+    }
+}
+
+struct PlaceOfCall {
+    code: CallingCode,
+    is_in_try: bool,
+    is_in_loop: bool,
+}
+
+/// `holds` takes the calls of a body, its number, and what is still true of the bodies.
+fn drop_unless(
+    calls: &[Vec<Option<PlaceOfCall>>],
+    is_true: &mut [bool],
+    holds: &dyn Fn(&[Option<PlaceOfCall>], usize, &[bool]) -> bool,
+) {
+    let mut called_in: Vec<Vec<usize>> = vec![Vec::new(); calls.len()];
+    for (index, calls) in calls.iter().enumerate() {
+        for call in calls.iter().flatten() {
+            if let CallingCode::BodyOf(body) = call.code {
+                called_in[body].push(index);
+            }
+        }
+    }
+    let mut is_settled = vec![false; calls.len()];
+    let mut pending: Vec<usize> = (0..calls.len()).collect();
+    while let Some(index) = pending.pop() {
+        if is_true[index] && holds(&calls[index], index, is_true) {
+            continue;
+        }
+        is_true[index] = false;
+        if !core::mem::replace(&mut is_settled[index], true) {
+            pending.extend(&called_in[index]);
+        }
+    }
 }
 
 impl Candidate {
@@ -473,6 +526,7 @@ impl Finder<'_, '_> {
             requests: Vec::new(),
             is_refused: false,
             exposes_module_object: false,
+            runs_again_after_throw: shape.runs_again_after_throw,
         })
     }
 
@@ -549,7 +603,8 @@ impl Finder<'_, '_> {
             let shape = self
                 .helpers
                 .only_callee(self.files, self.file, site.callee)
-                .and_then(|known| classify(known.shape));
+                .and_then(|known| classify(known.shape))
+                .filter(|shape| !shape.runs_again_after_throw);
             let callback = shape
                 .and_then(|shape| self.find_callback(hir.id_at(site.args, 0), shape.takes_literal));
             if let Some(callback) = callback
@@ -1057,6 +1112,117 @@ impl Finder<'_, '_> {
         }
     }
 
+    fn is_called_where_written(&self, function: FnId) -> bool {
+        let (hir, bound) = (self.hir, self.bound);
+        let is_suspended = hir[function]
+            .flags
+            .intersects(Flags::ASYNC | Flags::GENERATOR);
+        let FnOwner::Expr(written) = bound.fns[function.idx()].owner else {
+            return false;
+        };
+        let Parent::Expr(user) = bound.parent_of_expr(written) else {
+            return false;
+        };
+        let callee = match hir.member_key(user) {
+            Some((object, MemberKey::Name(known::call))) if object == written => user,
+            _ => written,
+        };
+        let Parent::Expr(call) = bound.parent_of_expr(callee) else {
+            return false;
+        };
+        !is_suspended
+            && matches!(hir[call].kind, ExprKind::Call(site) if hir[site].callee == callee)
+    }
+
+    fn find_place_of_call(&self, call: ExprId) -> Option<PlaceOfCall> {
+        let (hir, bound) = (self.hir, self.bound);
+        let (mut is_in_try, mut is_in_loop) = (false, false);
+        let mut parent = bound.parent_of_expr(call);
+        let code = loop {
+            parent = match parent {
+                Parent::Expr(outer) => bound.parent_of_expr(outer.some()?),
+                Parent::Prop(property) | Parent::PropKey(property) => {
+                    Parent::Expr(bound.prop_owner[property.idx()])
+                }
+                Parent::VarInit(declaration) => Parent::Stmt(bound.var_stmt[declaration.idx()]),
+                Parent::Case(case) => Parent::Stmt(bound.case_stmt[case.idx()]),
+                Parent::Stmt(statement) => {
+                    let statement = statement.some()?;
+                    match hir[statement].kind {
+                        StmtKind::Try { .. } => is_in_try = true,
+                        StmtKind::For { .. }
+                        | StmtKind::ForIn { .. }
+                        | StmtKind::ForOf { .. }
+                        | StmtKind::While { .. }
+                        | StmtKind::DoWhile { .. } => is_in_loop = true,
+                        _ => {}
+                    }
+                    bound.parent_of_stmt(statement)
+                }
+                Parent::File => break CallingCode::TopLevel,
+                Parent::FnBody(function) => {
+                    if let Some(body) = self.candidate_of_callback(function) {
+                        break CallingCode::BodyOf(body);
+                    }
+                    let FnOwner::Expr(written) = bound.fns[function.idx()].owner else {
+                        return None;
+                    };
+                    if !self.is_called_where_written(function) {
+                        return None;
+                    }
+                    bound.parent_of_expr(written)
+                }
+                _ => return None,
+            };
+        };
+        Some(PlaceOfCall {
+            code,
+            is_in_try,
+            is_in_loop,
+        })
+    }
+
+    /// Such a body runs again only if somebody catches what it throws and another call follows.
+    fn refuse_bodies_that_may_run_again(&mut self) {
+        let mut candidates = self.candidates.iter();
+        if !candidates.any(|candidate| candidate.runs_again_after_throw) {
+            return;
+        }
+        let find_places = |candidate: &Candidate| -> Vec<Option<PlaceOfCall>> {
+            let calls = candidate.calls.iter();
+            calls.map(|&call| self.find_place_of_call(call)).collect()
+        };
+        let places: Vec<_> = self.candidates.iter().map(find_places).collect();
+        let runs_again: Vec<bool> = self
+            .candidates
+            .iter()
+            .map(|candidate| candidate.runs_again_after_throw)
+            .collect();
+        let is_known =
+            |candidate: &Candidate| !candidate.is_refused && candidate.module.holder.is_some();
+        let mut is_uncaught: Vec<bool> = self.candidates.iter().map(is_known).collect();
+        drop_unless(&places, &mut is_uncaught, &|calls, _, is_uncaught| {
+            calls.iter().flatten().count() == calls.len()
+                && calls
+                    .iter()
+                    .flatten()
+                    .all(|call| !call.is_in_try && call.code.is_among(is_uncaught))
+        });
+        let may_run_once =
+            |candidate: &Candidate| !candidate.runs_again_after_throw || is_known(candidate);
+        let mut runs_once: Vec<bool> = self.candidates.iter().map(may_run_once).collect();
+        drop_unless(&places, &mut runs_once, &|calls, index, runs_once| {
+            let is_only_call = matches!(
+                calls,
+                [Some(call)] if !call.is_in_loop && call.code.is_among(runs_once)
+            );
+            !runs_again[index] || is_uncaught[index] || is_only_call
+        });
+        for (candidate, runs_once) in self.candidates.iter_mut().zip(runs_once) {
+            candidate.is_refused |= candidate.runs_again_after_throw && !runs_once;
+        }
+    }
+
     fn refuse_misfits(&mut self) {
         let first_calls = self.find_first_calls();
         for (candidate, first_call) in self.candidates.iter_mut().zip(first_calls) {
@@ -1216,6 +1382,7 @@ fn find_in_file(
     }
     let end_of_head = finder.find_end_of_head();
     finder.read_mentions(end_of_head);
+    finder.refuse_bodies_that_may_run_again();
     finder.refuse_misfits();
     finder.finish(&once_callbacks)
 }
@@ -1500,6 +1667,43 @@ export default require_b();
             holders_in(body),
             ["require_a", "require_b", "init_c", "init_d!"]
         );
+    }
+
+    #[test]
+    fn a_body_that_runs_again_after_it_throws_is_found_where_nobody_catches() {
+        let helpers = r#"var __getOwnPropNames = Object.getOwnPropertyNames;
+var __commonJS = (cb, mod) => function __require() {
+  try {
+    return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+  } catch (e) {
+    throw mod = 0, e;
+  }
+};
+var require_a = __commonJS({ "a.js"(exports) { exports.a = 1; } });
+var require_b = __commonJS({ "b.js"(exports, module) { (function() { module.exports = require_a(); })(); } });
+"#;
+        let found = |calls: &str| {
+            let main = format!("{helpers}{calls}");
+            holders_of(&[("main.mjs", main.as_str())], "main.mjs").len()
+        };
+        assert_eq!(found("require_b();"), 2);
+        assert_eq!(found("var a = require_a(); var b = require_b();"), 2);
+        assert_eq!(found("if (globalThis.x) { require_b(); }"), 2);
+        assert_eq!(found("try { require_b(); } catch {}"), 2);
+        assert_eq!(found("try { require_b(); } catch {} require_b();"), 0);
+        assert_eq!(found("try { require_a(); } catch {} require_b();"), 1);
+        assert_eq!(
+            found("for (var i = 0; i < 2; i++) try { require_b(); } catch {}"),
+            0
+        );
+        assert_eq!(found("function f() { return require_b(); } f();"), 0);
+        assert_eq!(
+            found("async function f() { require_a(); } f(); require_b();"),
+            1
+        );
+        assert_eq!(found("(async () => { require_b(); })();"), 0);
+        assert_eq!(found("class C { x = require_b(); } new C();"), 0);
+        assert_eq!(found("export { require_a }; require_b();"), 1);
     }
 
     #[test]

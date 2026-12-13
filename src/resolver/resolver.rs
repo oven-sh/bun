@@ -2482,7 +2482,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// Bust the directory cache for the given path, which may end in a separator.
-    pub fn bust_dir_cache(&self, path: &[u8]) -> bool {
+    pub fn bust_dir_cache(&mut self, path: &[u8]) -> bool {
         Self::bust_dir_cache_in(self.rfs(), path)
     }
 
@@ -2505,7 +2505,7 @@ impl<'a> Resolver<'a> {
     /// bust both the named file and a parent directory, because `./hello` can resolve
     /// to `./hello.js` or `./hello/index.js`
     pub fn bust_dir_cache_from_specifier(
-        &self,
+        &mut self,
         import_source_file: &[u8],
         specifier: &[u8],
         kind: ast::ImportKind,
@@ -2524,7 +2524,7 @@ impl<'a> Resolver<'a> {
         self.bust_dir_cache_and_parent(&joined)
     }
 
-    fn bust_dir_cache_and_parent(&self, path: &[u8]) -> bool {
+    fn bust_dir_cache_and_parent(&mut self, path: &[u8]) -> bool {
         let a = bun_paths::dirname(path).is_some_and(|dir| self.bust_dir_cache(dir));
         let b = self.bust_dir_cache(path);
         a || b

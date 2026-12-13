@@ -131,14 +131,16 @@ impl FileSystemRouter {
                         let Some(full_path) = entry.build_abs_path() else {
                             continue 'outer;
                         };
-                        let _ = vm.transpiler.get().resolver.bust_dir_cache(&full_path);
+                        let _ = vm
+                            .transpiler
+                            .with_mut(|t| t.resolver.bust_dir_cache(&full_path));
                         Self::bust_dir_cache_recursive(&full_path);
                     }
                 }
             }
         }
 
-        let _ = vm.transpiler.get().resolver.bust_dir_cache(path);
+        let _ = vm.transpiler.with_mut(|t| t.resolver.bust_dir_cache(path));
     }
 }
 

@@ -129,11 +129,7 @@ pub(super) fn publish_request<'a>(
         .filter(|it| !it.value().is_empty() && request.headers.get(it.name()).is_none());
     let heap = &cx.heap;
     let fields = create_strings(heap, request.headers.iter().chain(defaults))?;
-    let scheme: &[u8] = if request.is_secure {
-        b"https://"
-    } else {
-        b"http://"
-    };
+    let scheme = request.scheme.url_prefix();
     let origin = match url.host().is_empty() {
         true => [scheme, &request.host].concat(),
         false => [scheme, &url.hostname().to_utf8()].concat(),

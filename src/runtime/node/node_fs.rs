@@ -80,7 +80,7 @@ use bun_jsc::PendingAbortSignal;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
-use super::stat::Stats;
+use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
@@ -595,7 +595,7 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
     if bun_standalone_graph::has_descriptors() {
         return fstat_with_descriptors(args);
     }
-    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
+    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind))
 }
 
 #[cfg(not(windows))]
@@ -603,15 +603,14 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
 #[inline(never)]
 fn fstat_with_descriptors(args: &args::Fstat) -> Maybe<ret::Fstat> {
     match compiled_program_graph() {
-        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.big_int)),
-        None => {
-            sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
-        }
+        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.stats_kind)),
+        None => sys::fstat(args.fd)
+            .map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind)),
     }
 }
 
-fn stats_of(result: &sys::Stat, big_int: bool) -> StatOrNotFound {
-    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), big_int)))
+fn stats_of(result: &sys::Stat, kind: StatsKind) -> StatOrNotFound {
+    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), kind)))
 }
 
 /// `Graph::may_answer_for`: asked once in front of the lookups behind the disk, each of which normalizes the path again.
@@ -625,10 +624,10 @@ fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOr
     let written = args.path.slice();
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
-            return Ok(stats_of(&result, args.big_int));
+            return Ok(stats_of(&result, args.stats_kind));
         }
         if err.get_errno() == E::ENOENT
-            && let Some(stats) = source_path_stats(written, args.big_int)
+            && let Some(stats) = source_path_stats(written, args.stats_kind)
         {
             return Ok(stats);
         }
@@ -713,9 +712,9 @@ fn is_source_path(path: &[u8]) -> bool {
     standalone_module_graph().is_some_and(|graph| graph.source_path_kind(path).is_some())
 }
 
-fn source_path_stats(path: &[u8], big_int: bool) -> Option<StatOrNotFound> {
+fn source_path_stats(path: &[u8], kind: StatsKind) -> Option<StatOrNotFound> {
     let result = standalone_module_graph()?.source_path_stat(path)?;
-    Some(stats_of(&result, big_int))
+    Some(stats_of(&result, kind))
 }
 
 /// A read-only descriptor of an unnamed file that holds `contents`.
@@ -2230,7 +2229,7 @@ mod _async_tasks {
                     Ok(None) => break,
                 };
                 let cname = current.name.slice();
-                if current.kind == crate::node::dirent::Kind::Directory {
+                if current.kind() == crate::node::dirent::Kind::Directory {
                     pending.push(src_path, dest_path, cname);
                     continue;
                 }
@@ -2902,7 +2901,7 @@ pub(crate) mod args {
     pub(crate) struct StatFS<'a> {
         pub path: PathLike<'a>,
         pub(crate) path_with_drive: Option<Path>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl StatFS<'static> {
         pub(crate) fn from_js(
@@ -2910,33 +2909,31 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Self> {
             // `Drop for PathLike` covers the
-            // `get_boolean_strict` throw below.
+            // error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(StatFS {
                 path_with_drive: add_current_drive(&path, arguments),
                 path,
-                big_int,
+                stats_kind,
             })
         }
     }
 
     pub(crate) struct Stat<'a> {
         pub path: PathLike<'a>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
         pub(crate) throw_if_no_entry: bool,
     }
     impl Stat<'static> {
@@ -2947,26 +2944,24 @@ pub(crate) mod args {
             // `Drop for PathLike` covers the error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
             let mut throw_if_no_entry = true;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
                         if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
                             throw_if_no_entry = v;
                         }
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(Stat {
                 path,
-                big_int,
+                stats_kind,
                 throw_if_no_entry,
             })
         }
@@ -2981,7 +2976,7 @@ pub(crate) mod args {
             unsafe {
                 ThreadIsolated::new(Stat {
                     path: path.owned_copy(),
-                    big_int: false,
+                    stats_kind: StatsKind::Small,
                     throw_if_no_entry: true,
                 })
             }
@@ -2990,7 +2985,7 @@ pub(crate) mod args {
 
     pub(crate) struct Fstat {
         pub(crate) fd: FD,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl Fstat {
         pub(crate) fn from_js(
@@ -2998,27 +2993,26 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Fstat> {
             let fd = FD::from_js_required(ctx, arguments)?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
-            Ok(Fstat { fd, big_int })
+            Ok(Fstat { fd, stats_kind })
         }
 
         /// `fs.fstat(fd)`, for a work-pool job.
         pub(crate) fn for_fd(fd: FD) -> ThreadIsolated<Self> {
+            let stats_kind = StatsKind::Small;
             // SAFETY: no JS-backed fields.
-            unsafe { ThreadIsolated::new(Fstat { fd, big_int: false }) }
+            unsafe { ThreadIsolated::new(Fstat { fd, stats_kind }) }
         }
     }
 
@@ -5077,8 +5071,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -5098,9 +5091,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -5130,9 +5122,8 @@ impl NodeFS {
                 while size > 0 {
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -5240,7 +5231,7 @@ impl NodeFS {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::IS_FSTATX_DIRECT.load(Ordering::Relaxed) {
             return match sys::fstatx(args.fd, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(Stats::init(&result, args.big_int)),
+                Ok(result) => Ok(Stats::init(&result, args.stats_kind)),
                 Err(err) => Err(err),
             };
         }
@@ -5330,7 +5321,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -5339,7 +5330,7 @@ impl NodeFS {
             return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -5347,7 +5338,7 @@ impl NodeFS {
         match sys::lstat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -5882,13 +5873,13 @@ impl NodeFS {
             let utf8_name = current.name.slice_u8();
             // On filesystems that return DT_UNKNOWN (e.g. FUSE, bind mounts),
             // fall back to lstat to determine the real file kind.
-            let kind = if T::IS_DIRENT && current.kind == sys::FileKind::Unknown {
+            let kind = if T::IS_DIRENT && current.kind() == sys::FileKind::Unknown {
                 match sys::lstatat(fd, current.name.as_zstr()) {
                     Ok(st) => sys::kind_from_mode(st.st_mode as Mode),
-                    Err(_) => current.kind,
+                    Err(_) => current.kind(),
                 }
             } else {
-                current.kind
+                current.kind()
             };
             T::append_entry(entries, utf8_name, &dirent_path, kind, args.encoding);
         }
@@ -5924,13 +5915,13 @@ impl NodeFS {
             }
 
             let utf16_name = current.name.slice();
-            // The u16 Dirent arm uses `current.kind`
+            // The u16 Dirent arm uses `current.kind()`
             // directly — no lstatat fallback (NTFS never returns DT_UNKNOWN).
             T::append_entry_w(
                 entries,
                 utf16_name,
                 &dirent_path,
-                current.kind,
+                current.kind(),
                 args.encoding,
             );
         }
@@ -6006,10 +5997,10 @@ impl NodeFS {
             let name_to_copy = name_to_copy_z.as_bytes();
 
             // Track effective kind - may be resolved from .unknown via stat
-            let mut effective_kind = current.kind;
+            let mut effective_kind = current.kind();
 
             'enqueue: {
-                match current.kind {
+                match current.kind() {
                     // a symlink might be a directory or might not be
                     // if it's not a directory, the task will fail at that point.
                     sys::FileKind::SymLink |
@@ -6120,10 +6111,10 @@ impl NodeFS {
                 let name_to_copy: &[u8] = &entry_path.push_scoped(utf8_name);
 
                 // Track effective kind - may be resolved from .unknown via stat
-                let mut effective_kind = current.kind;
+                let mut effective_kind = current.kind();
 
                 'enqueue: {
-                    match current.kind {
+                    match current.kind() {
                         // a symlink might be a directory or might not be
                         // if it's not a directory, the task will fail at that point.
                         sys::FileKind::SymLink |
@@ -6867,7 +6858,7 @@ impl NodeFS {
                 RealpathVariant::Native => args.path.slice_z(inbuf),
                 RealpathVariant::Emulated => {
                     let parts = [args.path.slice()];
-                    let len = bun_node_path::resolve_buf_len(false, &parts);
+                    let len = bun_node_path::resolve_buf_len(bun_node_path::Style::Posix, &parts);
                     let mut bufs = vec![0u8; 2 * len];
                     let (buf, buf2) = bufs.split_at_mut(len);
                     let resolved = bun_node_path::resolve_posix_t(&parts, buf, buf2);
@@ -7061,7 +7052,7 @@ impl NodeFS {
 
     pub(crate) fn statfs(&mut self, args: &args::StatFS, _: Flavor) -> Maybe<ret::StatFS> {
         match sys::statfs(path_for_statfs(args, &mut self.sync_error_buf)) {
-            Ok(result) => Ok(ret::StatFS::init(&result, args.big_int)),
+            Ok(result) => Ok(ret::StatFS::init(&result, args.stats_kind)),
             Err(err) => Err(err.with_path(args.path.slice())),
         }
     }
@@ -7072,7 +7063,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -7081,7 +7072,7 @@ impl NodeFS {
             return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -7089,7 +7080,7 @@ impl NodeFS {
         match sys::stat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -7492,7 +7483,7 @@ impl NodeFS {
                 Ok(Some(ent)) => ent,
             };
             let name_slice = current.name.slice();
-            if current.kind == sys::FileKind::Directory {
+            if current.kind() == sys::FileKind::Directory {
                 pending.push(src_path, dest_path, name_slice);
                 continue;
             }
@@ -7757,8 +7748,7 @@ impl NodeFS {
 
             let mut out = CopyDest::new(dest_file, stat_.st_mode as Mode);
 
-            let mut off_in_copy: i64 = 0;
-            let mut off_out_copy: i64 = 0;
+            let mut offsets = sys::linux::CopyOffsets::default();
 
             if !sys::copy_file::can_use_copy_file_range_syscall() {
                 return Self::copy_file_using_sendfile_on_linux_with_read_write_fallback(
@@ -7778,9 +7768,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         sys::page_size(),
                         0,
                     );
@@ -7815,9 +7804,8 @@ impl NodeFS {
                     // Not supported in gVisor
                     let written = sys::linux::copy_file_range(
                         src_fd.native(),
-                        Some(&mut off_in_copy),
                         dest_fd.native(),
-                        Some(&mut off_out_copy),
+                        Some(&mut offsets),
                         size,
                         0,
                     );
@@ -8622,7 +8610,7 @@ pub(crate) fn zig_delete_tree(
                 Err(err) => return Err(dt_err(err.get_errno())),
             };
             let entry_name = entry.name.as_zstr();
-            let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+            let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
             // Windows refuses to open a directory whose deletion is pending.
             let is_deleted = || {
                 cfg!(windows)
@@ -8675,7 +8663,7 @@ pub(crate) fn zig_delete_tree(
                         match zig_delete_tree_min_stack_size_with_kind_hint(
                             sys::Dir::borrow(&top_fd),
                             entry_name,
-                            entry.kind,
+                            entry.kind(),
                         ) {
                             Ok(()) => break 'handle_entry false,
                             Err(crate::Error::FileNotFound) => break 'handle_entry true,
@@ -8871,7 +8859,7 @@ fn zig_delete_tree_min_stack_size_with_kind_hint(
                     Err(err) => break 'scan_dir Err(dt_err(err.get_errno())),
                 };
                 let entry_name = entry.name.as_zstr();
-                let mut treat_as_dir = entry.kind == sys::FileKind::Directory;
+                let mut treat_as_dir = entry.kind() == sys::FileKind::Directory;
                 'handle_entry: loop {
                     if treat_as_dir {
                         match dt_open_dir(&dir, entry_name) {

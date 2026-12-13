@@ -32,6 +32,7 @@ use bun_core::strings;
 use bun_http::HeaderValueIterator;
 use bun_http::header_has_token;
 use bun_http_types::ETag::Header;
+use bun_http_types::HttpScheme;
 use bun_http1::{ChunkedDecoder, HeadOptions, Response, ResponseParser};
 use bun_io::KeepAlive;
 use bun_jsc::VirtualMachineRef;
@@ -238,9 +239,12 @@ where
             let authority = HostFormatter {
                 host: &request.host,
                 port: Some(request.port),
-                is_https: request.is_secure,
+                default_port: request.scheme.default_port(),
             };
-            let scheme = if request.is_secure { "wss" } else { "ws" };
+            let scheme = match request.scheme {
+                HttpScheme::Http => "ws",
+                HttpScheme::Https => "wss",
+            };
             let url = format!(
                 "{scheme}://{authority}{}",
                 bstr::BStr::new(&request.resource)
@@ -296,7 +300,7 @@ where
 
             // `SSL` may be true for an HTTPS proxy even with a ws:// target.
             let proxy =
-                WebSocketProxy::init(target_host_dup, request.is_secure, body.into_boxed_slice());
+                WebSocketProxy::init(target_host_dup, request.scheme, body.into_boxed_slice());
             (Some(proxy), connect_request)
         } else {
             (None, body)
@@ -1420,7 +1424,7 @@ fn build_request_body(
         Some(user_host) => write_header_line(&mut body, b"Host", user_host),
         None => {
             let host_fmt = HostFormatter {
-                is_https: request.is_secure,
+                default_port: request.scheme.default_port(),
                 host: &request.host,
                 port: Some(request.port),
             };

@@ -1294,12 +1294,12 @@ pub fn split_host_port(host: &[u8]) -> (&[u8], Option<u16>) {
     }
 }
 
-/// Writes `host`, then `:port` unless `host` already carries one or `port` is the scheme default.
+/// Writes `host`, then `:port` unless `host` already carries one or `port` is `default_port`.
 pub struct HostFormatter<'a> {
     /// `example.com`, `example.com:8080`, `[::1]` or `[::1]:8080`.
     pub host: &'a [u8],
     pub port: Option<u16>,
-    pub is_https: bool,
+    pub default_port: u16,
 }
 
 impl HostFormatter<'_> {
@@ -1321,13 +1321,10 @@ impl Display for HostFormatter<'_> {
             return Ok(());
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.is_https && self.port == Some(443))
-            || (!self.is_https && self.port == Some(80));
-        if !is_port_optional {
-            write!(f, ":{}", self.port.unwrap())?;
+        match self.port {
+            Some(port) if port != self.default_port => write!(f, ":{port}"),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 }
 

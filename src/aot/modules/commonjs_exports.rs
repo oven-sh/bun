@@ -17,7 +17,7 @@ use super::interop::{ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
 use super::namespace_members::find_outermost_type_assertion;
 use super::order::{FileText, SitePosition};
-use super::plan::{Member, Shape};
+use super::plan::{KnownMarker, Member, Shape};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::synthetic_exports::SyntheticExports;
 use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules, parent_of_pattern};
@@ -115,7 +115,7 @@ pub(in crate::modules) struct ModuleEntries {
     pub is_replaced_late: bool,
     pub exports_ordinary_object: bool,
     pub exports_function: bool,
-    pub marker: Option<bool>,
+    pub marker: Option<KnownMarker>,
     pub names: Vec<NameEntry>,
 }
 
@@ -320,11 +320,11 @@ enum Marker {
 }
 
 impl Marker {
-    fn known(self) -> Option<bool> {
+    fn known(self) -> Option<KnownMarker> {
         match self {
             Marker::Unknown | Marker::LeftToStars => None,
-            Marker::Absent => Some(false),
-            Marker::Present { .. } => Some(true),
+            Marker::Absent => Some(KnownMarker::Absent),
+            Marker::Present { .. } => Some(KnownMarker::Present),
         }
     }
 
@@ -2717,27 +2717,29 @@ impl Scan<'_, '_, '_> {
         };
         let written = match &creations[..] {
             _ if found.alias_of(known::__esModule).is_some() => None,
-            [] => Some(false),
+            [] => Some(KnownMarker::Absent),
             [creation] => (creation.is_in_order()
                 && (is_true(creation.value_node) || is_marked_by_call(creation))
                 && text.statement_of(creation.node).is_some()
                 && !is_read_before(creation)
                 && (!found.is_half || self.runs_nothing_else_in_front_of(creation.start)))
-            .then_some(true),
+            .then_some(KnownMarker::Present),
             _ => None,
         };
         let marker = written.filter(|_| written == self.summary.marker);
-        let is_left_to_stars = written == Some(false)
+        let is_left_to_stars = written == Some(KnownMarker::Absent)
             && self.summary.marker.is_none()
             && !(found.stars.is_empty() && found.spreads.is_empty());
         let is_defined_without_store = creations.iter().any(is_marked_by_call)
-            || (written == Some(false) && self.summary.marker != Some(false) && !is_left_to_stars);
-        if is_defined_without_store && marker != Some(true) {
+            || (written == Some(KnownMarker::Absent)
+                && self.summary.marker != Some(KnownMarker::Absent)
+                && !is_left_to_stars);
+        if is_defined_without_store && marker != Some(KnownMarker::Present) {
             self.found.has_names = false;
             return;
         }
         let found = &mut self.found;
-        if let (Some(true), [creation]) = (marker, &creations[..]) {
+        if let (Some(KnownMarker::Present), [creation]) = (marker, &creations[..]) {
             found.marker = Marker::Present {
                 is_fixed: creation.writability == Writability::Fixed,
                 is_hidden_from_loops: !creation.is_enumerable,
@@ -2746,7 +2748,7 @@ impl Scan<'_, '_, '_> {
             found.erased.extend(text.statement_of(creation.node));
             found.creations.retain(|it| it.name != known::__esModule);
             found.defined_values.retain(|it| it.1 != known::__esModule);
-        } else if marker == Some(false) {
+        } else if marker == Some(KnownMarker::Absent) {
             found.marker = Marker::Absent;
         } else if is_left_to_stars {
             found.marker = Marker::LeftToStars;
@@ -3060,7 +3062,7 @@ fn scan_own_text(
             _ => {}
         }
     }
-    if !hir.is_js {
+    if !hir.is_js() {
         for statement in (hir.ids(hir.body)).chain(bound.export_assignments_in_namespaces(hir)) {
             let statement: StmtId = statement;
             if let StmtKind::ExportAssign(value) = hir[statement].kind {
@@ -3476,7 +3478,7 @@ impl CommonJsTexts {
             let copies_hidden_names = matches!(star.form, StarForm::CopiesHiddenNames { .. });
             let is_followed_unmarked =
                 brings_no_marker && !copies_hidden_names && !star.redefines_names();
-            if text.marker.known() != Some(true) && !is_followed_unmarked {
+            if text.marker.known() != Some(KnownMarker::Present) && !is_followed_unmarked {
                 return None;
             }
             let names = create_entries(source).names;
@@ -3639,7 +3641,7 @@ impl CommonJsTexts {
     fn forget_markers_that_may_change(&mut self, modules: &ModuleSet, taken: &TakenObjects) {
         let text_of = |module: ModuleRef| Some(&self.modules[self.index.find(module)?]);
         let lacks_marker = |module: &ModuleRef| {
-            text_of(*module).is_some_and(|text| text.marker.known() != Some(true))
+            text_of(*module).is_some_and(|text| text.marker.known() != Some(KnownMarker::Present))
         };
         let own_calls = self.modules.iter().flat_map(|text| {
             let calls = text.names_called.iter();
@@ -3698,7 +3700,7 @@ impl CommonJsTexts {
         }
     }
 
-    pub(super) fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub(super) fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         self.modules[self.index.find(module)?].marker.known()
     }
 
@@ -3764,7 +3766,7 @@ fn create_entries(text: &ModuleText) -> ModuleEntries {
         exports_ordinary_object: text.exports_ordinary_object,
         exports_function: text.exports_function,
         marker: match text.is_marker_ignored_by_imports {
-            true => Some(false),
+            true => Some(KnownMarker::Absent),
             false => text.marker.known(),
         },
         names: names.into_iter().map(|it| it.1).collect(),
@@ -4140,7 +4142,7 @@ impl CommonJsExports {
 
     pub(super) fn has_default_of_its_own(&self, module: ModuleRef) -> bool {
         let text = self.text_of(module);
-        self.marker_for_imports(module) == Some(true)
+        self.marker_for_imports(module) == Some(KnownMarker::Present)
             && text.is_some_and(|text| text.always_lists(known::default))
     }
 
@@ -4363,11 +4365,13 @@ impl CommonJsExports {
         }
         if name == known::__esModule {
             match self.modules[number].marker.known() {
-                Some(false) if !self.stored_by_other_files.contains_key(&(module, name)) => {
-                    return Some(Member::Marker(false));
+                Some(KnownMarker::Absent)
+                    if !self.stored_by_other_files.contains_key(&(module, name)) =>
+                {
+                    return Some(Member::Marker(KnownMarker::Absent));
                 }
-                Some(true) => return Some(Member::Marker(true)),
-                Some(false) | None => {}
+                Some(KnownMarker::Present) => return Some(Member::Marker(KnownMarker::Present)),
+                Some(KnownMarker::Absent) | None => {}
             }
         }
         let target = self.targets.get(&(module, name)).copied();
@@ -4393,7 +4397,7 @@ impl CommonJsExports {
             return Some(Member::OnObject);
         }
         if entry.kind == OwnAccessKind::StoreOfMarker {
-            return Some(Member::Marker(true));
+            return Some(Member::Marker(KnownMarker::Present));
         }
         if entry.kind != OwnAccessKind::Read && text.alias_of(entry.name).is_some() {
             return Some(Member::Undefined);
@@ -4539,7 +4543,7 @@ impl CommonJsExports {
     }
 
     fn is_import_bound_to_variable(&self, owner: ModuleRef, name: Atom) -> bool {
-        (name != known::default || self.marker_for_imports(owner) == Some(true))
+        (name != known::default || self.marker_for_imports(owner) == Some(KnownMarker::Present))
             && self.settled(owner, name)
     }
 
@@ -4625,15 +4629,15 @@ impl CommonJsExports {
         false
     }
 
-    pub fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         let key = (module, known::__esModule);
         let marker = self.text_of(module)?.marker.known();
         marker.filter(|_| !self.stored_by_other_files.contains_key(&key))
     }
 
-    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.text_of(module)?.is_marker_ignored_by_imports {
-            true => Some(false),
+            true => Some(KnownMarker::Absent),
             false => self.marker(module),
         }
     }

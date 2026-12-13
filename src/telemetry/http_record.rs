@@ -574,11 +574,7 @@ impl Queued {
         // In the order in which they are worth keeping under `attributeCountLimit`.
         a.put(K::METHOD, "http.request.method", x.method.attr_value());
         a.put(K::URL_PATH, "url.path", path);
-        let (scheme, default_port) = match x.scheme {
-            HttpScheme::Http => ("http", 80),
-            HttpScheme::Https => ("https", 443),
-        };
-        a.put(K::SCHEME, "url.scheme", scheme);
+        a.put(K::SCHEME, "url.scheme", x.scheme.as_str());
         if x.status != 0 {
             a.put(K::STATUS_CODE, "http.response.status_code", x.status);
         }
@@ -606,7 +602,8 @@ impl Queued {
             let (address, port) = split_host_port(&host[userinfo.map_or(0, |at| at + 1)..]);
             let address = bun_core::ip_address::strip_ipv6_brackets(address);
             a.put(K::SERVER_ADDRESS, "server.address", address);
-            a.put(K::SERVER_PORT, "server.port", port.unwrap_or(default_port));
+            let port = port.unwrap_or_else(|| x.scheme.default_port());
+            a.put(K::SERVER_PORT, "server.port", port);
         }
         // semconv: the client behind any proxies.
         let client = if client.is_empty() { peer } else { client };

@@ -421,6 +421,26 @@ mod entries_tests {
         (ENTRIES.get() - before, file.stmts.len(), leaves_out)
     }
 
+    /// How often the parser is entered for the text of the file at `path`.
+    fn entries_of(path: &str, text: &str, is_before_typescript_7_1: bool) -> u32 {
+        let session = Session::new();
+        let (arena, atoms) = (session.arena(), Interner::new_in(&session));
+        let (path, text) = (path.as_bytes(), text.as_bytes());
+        let before = ENTRIES.get();
+        summarize(
+            arena,
+            path,
+            None,
+            text,
+            &atoms,
+            false,
+            false,
+            is_before_typescript_7_1,
+            false,
+        );
+        ENTRIES.get() - before
+    }
+
     #[test]
     fn the_short_form_enters_a_text_once_and_says_what_it_left_out() {
         let head = "import a from './a';\n";
@@ -494,6 +514,68 @@ mod entries_tests {
             "const c = @f declare class {};",
         ] {
             assert_eq!(count(text), 2, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_class_declaration_is_parsed_again_only_for_an_await_that_export_or_declare_decides() {
+        let count = |text: &str| entries_of("/project/a.ts", text, false);
+        for text in [
+            "export class A extends (await f) {}",
+            "export class A { m() { return await (f); } }",
+            "export function g(a = await (f)) {}",
+            "class A extends (await (f)) {}\nexport {};",
+            "declare class A { m(a?: number): void }\nexport {};",
+            "declare class A {}\nawait (f);\nexport {};",
+            "declare class A extends (await f) {}\nexport {};",
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        // Behind `declare`, an `await` that isn't in front of a word stays a name.
+        let behind_declare = [
+            "declare class A extends (await (f)) {}\nexport {};",
+            "declare class A { @(await (f)) x: number }\nexport {};",
+        ];
+        for text in behind_declare {
+            assert_eq!(count(text), 2, "{text}");
+        }
+        // A script is read a second time with `await` as a name. Behind `export` that name can be the operator.
+        let in_script = |class: &str| count(&format!("var notAModule;\nif (1) {class}"));
+        assert_eq!(in_script("class A extends (await (f)) {}"), 2);
+        assert_eq!(in_script("export class A extends (await (f)) {}"), 3);
+        // The tree that `bun lint` lints is the one of the first parser.
+        for text in behind_declare {
+            assert_eq!(entries_of("/project/a.ts", text, true), 1, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_file_is_parsed_again_only_for_a_name_await_behind_the_head_of_an_exported_class()
+     {
+        let count = |text: &str| entries_of("/project/a.d.ts", text, false);
+        for text in [
+            "export declare class A { await: number; m(): Promise<void> }",
+            "export declare class A { x: { await: string } }",
+            "export declare class await {}",
+            "export declare class A<await> {}",
+            "declare class A { [await]: number }",
+            "export declare function g(await: number): void;",
+            "export declare const x: typeof await;",
+        ] {
+            assert_eq!(count(text), 1, "{text}");
+        }
+        let in_exported_class = [
+            "export declare class A extends (await) {}",
+            "export declare class A { [await]: number }",
+            "export declare class A implements await {}",
+            "export declare class A { x: [await: string] }",
+            // TypeScript takes these for names too. The parser that recovers reads what the first one read.
+            "export declare class A { m(await: boolean): void }",
+            "export declare class A { x: typeof o.await }",
+        ];
+        for text in in_exported_class {
+            assert_eq!(count(text), 2, "{text}");
+            assert_eq!(entries_of("/project/a.d.ts", text, true), 1, "{text}");
         }
     }
 

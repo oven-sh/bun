@@ -76,6 +76,9 @@ pub(crate) mod ctx {
     pub(crate) const OUTSIDE_BODIES: u32 = 1 << 15;
     /// The node is strict mode code as far as the parser has read: an enclosing class, or a `"use strict"` directive of the file or of an enclosing function.
     pub(crate) const STRICT: u32 = 1 << 16;
+    /// The node is behind the type parameters of a class declaration with `export`. Only set by a parser that doesn't
+    /// recover.
+    pub(crate) const IN_EXPORTED_CLASS: u32 = 1 << 17;
 }
 
 macro_rules! stacks {
@@ -1530,7 +1533,18 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             self.f.keyword_identifier_positions.push(pos);
             if atom == known::r#await {
                 self.note_await_as_a_name();
+                self.note_await_in_exported_class();
             }
+        }
+    }
+
+    /// Call for an `await` that is read as a name. In the rest of a class with `export` it's the operator, unless the
+    /// class is in a block: `enter_class_tail`.
+    #[inline(always)]
+    fn note_await_in_exported_class(&mut self) {
+        let both = ctx::OUTSIDE_BODIES | ctx::IN_EXPORTED_CLASS;
+        if self.context & both == both {
+            self.leave_class_to_recovery();
         }
     }
 
@@ -1542,6 +1556,9 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     fn note_keyword_identifier(&mut self, atom: Atom, pos: u32) {
         self.f.keyword_identifier_positions.push(pos);
         self.names_await_at_top_level |= atom == known::r#await && self.has_context(ctx::TOP_LEVEL);
+        if atom == known::r#await {
+            self.note_await_in_exported_class();
+        }
         if !self.options.dialect.is_oxc() {
             return;
         }

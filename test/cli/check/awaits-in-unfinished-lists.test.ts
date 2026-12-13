@@ -635,6 +635,48 @@ const d = @f declare export class { [await] = 1 };
 `,
     ["(3,43) TS1109", "(4,43) TS1109"],
   ],
+  // A class declaration has the same two rules. The parser that doesn't recover leaves its `await` to the other one.
+  [
+    "a declared class with an await in its heritage clause",
+    `declare const f: any;
+export {};
+declare class C extends (await (f)) {}
+`,
+    ["(3,26) TS2311"],
+  ],
+  [
+    "such a declared class in front of a statement that is parsed again",
+    `declare const f: any;
+export {};
+declare class C extends (await (f)) {}
+const y = await (f);
+`,
+    ["(3,26) TS2311"],
+  ],
+  [
+    "a declared class with an await in the decorator of a member, in front of a type error",
+    `declare const f: any;
+export {};
+declare abstract class C { @(await (f)) x: number }
+const x: string = 1;
+`,
+    ["(3,30) TS2311", "(4,7) TS2322"],
+  ],
+  [
+    "an exported class where a declaration can't stand, in a script",
+    `declare const f: any;
+if (1) export class C extends (await (f)) {}
+`,
+    ["(2,8) TS1184", "(2,21) TS1156"],
+  ],
+  [
+    "an exported class behind a label, in a script",
+    `declare const f: any;
+var notAModule;
+x: export class C extends (await (f)) {}
+`,
+    ["(3,1) TS1344", "(3,4) TS1184"],
+  ],
 ])("%s", async (_, program, errors) => {
   using dir = tempDir("check-awaits-in-unfinished-lists", { "tsconfig.json": tsconfig, "main.ts": program });
   const { stdout, stderr, exitCode } = await run([bunExe(), "check", "--no-pretty", "--all"], String(dir), {

@@ -87,6 +87,20 @@ test.concurrent(
   longLimit,
 );
 
+// A build reads this `await` as the operator, and its error for that is kept only if `bun check` has an error at the
+// same place. `bun check` reads a name, as TypeScript does, and an error about a name that isn't found doesn't take the
+// place of the other one. The class is not in the JavaScript, and the program runs.
+test.concurrent(
+  "bun check --aot reports nothing for an await behind declare, which bun check reads as a name",
+  async () => {
+    const line = "export {};\ndeclare class C extends (await (1)) {}\nconst c = 1;";
+    using dir = tempDir("check-aot-declare", decorated({}, line));
+    expect(await check(String(dir), "main.ts")).toEqual({ errors: ["main.ts(3,26): error TS2311"], exitCode: 1 });
+    expect(await check(String(dir), "--aot", "main.ts")).toEqual({ errors: [], exitCode: 0 });
+  },
+  longLimit,
+);
+
 // lowered.mjs and requires.cjs are not checked, and they come before checked.ts in the program. To add one, requires.cjs needs the
 // type of `level`, so lowering it is the first to evaluate the initializer in checked.ts. The error still belongs to
 // checked.ts, and it is reported once.

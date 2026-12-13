@@ -455,6 +455,25 @@ const c = [@(await (f)) declare class {}, await g];
       "main.ts(6,25): TS1184: Modifiers cannot appear here.",
     ],
   ],
+  // The second parse of a statement doesn't enter the await context behind `export`. In a parameter, the `await` in
+  // the class is then a name.
+  [
+    "such a class expression in a parameter, in a statement that is parsed again",
+    { module: "commonjs", moduleResolution: undefined },
+    `declare const f: any;
+declare const g: any;
+export {};
+function h(c = [await (g), @f export class K<T = typeof await> { [await] = 1 }]) {}
+await g;
+`,
+    [
+      "main.ts(4,17): TS2311: Cannot find name 'await'. Did you mean to write this in an async function?",
+      "main.ts(4,31): TS1184: Modifiers cannot appear here.",
+      "main.ts(4,57): TS2304: Cannot find name 'await'.",
+      "main.ts(4,67): TS2304: Cannot find name 'await'.",
+      "main.ts(5,1): TS1378: Top-level 'await' expressions are only allowed when the 'module' option is set to 'es2022', 'esnext', 'system', 'node16', 'node18', 'node20', 'nodenext', or 'preserve', and the 'target' option is set to 'es2017' or higher.",
+    ],
+  ],
   [
     "a declared class with an await in its decorator, behind such a class expression",
     {},

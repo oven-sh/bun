@@ -3154,9 +3154,9 @@ pub struct Checker<'p, 's> {
     first_early_error: (Vec<u8>, u32),
     /// The output `get_declaration_diagnostics` leaves for `checked`.
     declaration_file: Option<Vec<u8>>,
-    /// `reparseTopLevelAwait`: the statements of that file that end up in an await context. Sorted.
-    /// Computed on first use.
-    reparsed_for_await: Option<Vec<StmtId>>,
+    /// `reparseTopLevelAwait`: a file, and its statements that end up in an await context. Sorted.
+    /// Computed on first use, and again when another file is asked about.
+    reparsed_for_await: Option<(FileId, Vec<StmtId>)>,
     /// The diagnostics `resolveCall` has just reported. `resolved_signature` takes them, and stores
     /// them only together with the entry of `calls`.
     call_resolution_errors: Option<Vec<Reported>>,

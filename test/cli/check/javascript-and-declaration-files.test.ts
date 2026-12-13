@@ -543,7 +543,32 @@ export const t: [boolean, number, boolean] = [new (g())().x, new C().x, new D().
     },
     ["main.ts(5,47) TS2322", "main.ts(5,62) TS2322", "main.ts(5,73) TS2322"],
   ],
-  // In a declaration file the rule applies when the parser that recovers reads the file.
+  [
+    "the type of a class declaration with export or declare in files that aren't checked",
+    {},
+    {
+      "globals.d.ts": `declare function await(x: any): new () => { x: boolean };
+declare const f: Promise<new () => { x: number }>;
+`,
+      "a.d.ts": `export declare class C extends (await (f)) {}\n`,
+      "b.ts": `// @ts-nocheck\ndeclare class D extends (await (f)) {}\nexport { D };\n`,
+      "main.ts": `import { C } from "./a";
+import { D } from "./b";
+export const s: [number, boolean] = [new C().x, new D().x];
+export const t: [boolean, number] = [new C().x, new D().x];
+`,
+    },
+    ["main.ts(4,38) TS2322", "main.ts(4,49) TS2322"],
+  ],
+  // In a declaration file, the rest of an exported class is in the await context too, whichever parser reads the file.
+  [
+    "an exported class in a declaration file",
+    { skipLibCheck: false },
+    {
+      "main.d.ts": `export class C { [await]: 1 }\n`,
+    },
+    ["main.d.ts(1,24) TS1109"],
+  ],
   [
     "an exported class in a declaration file with a syntax error",
     { skipLibCheck: false },
@@ -551,6 +576,15 @@ export const t: [boolean, number, boolean] = [new (g())().x, new C().x, new D().
       "main.d.ts": `export class C { [await]: 1 }\nlet x = ;\n`,
     },
     ["main.d.ts(1,24) TS1109", "main.d.ts(2,9) TS1109"],
+  ],
+  [
+    "exported classes in a declaration file that isn't checked",
+    {},
+    {
+      "main.d.ts": `export declare class C extends (await) {}\nexport declare class D { [await]: number }\n`,
+      "other.ts": `export const n: string = 1;\n`,
+    },
+    ["main.d.ts(1,38) TS1109", "main.d.ts(2,32) TS1109"],
   ],
   [
     "a class expression with an export modifier in a declaration file",

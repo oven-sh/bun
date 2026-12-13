@@ -1,5 +1,6 @@
 // `bun check` reads `export` and `declare` behind the decorator of a class expression as TypeScript 7 does. The trees
-// that `bun lint` lints stay as they were. With `--type-check` it prints the errors of `bun check`.
+// that `bun lint` lints stay as they were. With `--type-check` it prints the errors that the checker finds in those
+// trees.
 import { afterAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
 import { endChildren, spawn } from "../children";
@@ -61,6 +62,31 @@ test.concurrent(
     });
   },
 );
+
+// `bun check` prints TS8009 for this modifier, which is an error of the parser, and stops. The parse that is linted
+// doesn't report it, so the checker reports the modifier as it does in a TypeScript file.
+test.concurrent("with --type-check, a modifier of TypeScript in a JavaScript file is the checker's error", async () => {
+  const files = {
+    "tsconfig.json": JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        target: "esnext",
+        module: "esnext",
+        lib: ["esnext"],
+        checkJs: true,
+      },
+      include: ["*.js"],
+    }),
+    "bunfig.toml": `[lint.rules]\n"typescript/no-floating-promises" = "error"\n`,
+    "a.js": `/** @type {any} */\nconst f = 0;\nexport const b = @f abstract class {};\n`,
+  };
+  const { lines, exitCode } = await lint(files, "--type-aware", "--type-check", "a.js");
+  expect({ codes: lines.flatMap(line => line.match(/TS\d+/) ?? []), exitCode }).toEqual({
+    codes: ["TS1184"],
+    exitCode: 1,
+  });
+});
 
 // TypeScript 7 reads this `await` as the operator, without an operand. The tree that is linted with types has a name.
 test.concurrent("with types, a file with such a class is linted as before", async () => {

@@ -151,9 +151,8 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             return ExprId::NONE;
         }
         let keyword = self.pos();
-        let reads_modifiers = !flags.is_empty() && self.reads_modifiers_of_class_expression();
-        // What `export` does depends on the lists that are open, which only the parser that recovers knows. It also
-        // undoes `has_await_identifier` after `declare`.
+        let reads_modifiers = !flags.is_empty() && self.reads_classes_as_typescript_7_1();
+        // Only the parser that recovers runs the rules of `enter_class_tail` for `export` and `declare`.
         if reads_modifiers && flags.intersects(Flags::EXPORT | Flags::AMBIENT) && !self.recovers() {
             self.reject(Rejection::Unsupported);
         }
@@ -169,10 +168,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         self.finish_expr(ExprKind::Class(class), keyword)
     }
 
-    /// True if the modifiers behind the decorator of a class expression count as in TypeScript's
-    /// `parseClassDeclarationOrExpression` and `checkJSSyntax`. For every other reader the list only has `abstract`.
+    /// True if a class is read as in TypeScript 7.1's `parseClassDeclarationOrExpression` and `checkJSSyntax`: the
+    /// modifiers behind the decorator of a class expression count, and `export` depends on the lists that are open. For
+    /// every other reader the list of an expression only has `abstract`.
     #[inline(always)]
-    pub(super) fn reads_modifiers_of_class_expression(&self) -> bool {
+    pub(super) fn reads_classes_as_typescript_7_1(&self) -> bool {
         self.follows_typescript_7() && !self.options.is_before_typescript_7_1
     }
 
@@ -182,9 +182,13 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[inline(always)]
     fn enter_class_tail(&mut self, base: usize, flags: Flags) -> ClassTail {
         if !self.recovers() {
+            // The rule below needs both parses of a statement. `leave_class_to_recovery` is for an `await` in here.
+            if flags.contains(Flags::EXPORT) {
+                self.context |= ctx::IN_EXPORTED_CLASS;
+            }
             return ClassTail::default();
         }
-        let reads_modifiers = self.reads_modifiers_of_class_expression();
+        let reads_modifiers = self.reads_classes_as_typescript_7_1();
         let mut keywords = flags & (Flags::EXPORT | Flags::AMBIENT);
         if reads_modifiers {
             for modifier in self.s.modifiers.get(base..).unwrap_or_default() {

@@ -143,7 +143,7 @@ extern "C" bool JSC__JSObject__isMarkedAsUntransferable(JSObject* object, JSGlob
 extern "C" bool JSC__JSObject__isOrdinaryData(JSObject* object, JSGlobalObject* globalObject)
 {
     const ClassInfo* info = object->classInfo();
-    if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnvClassInfo(info) || AOT::PropertyWalk::isCompiledObject(object))
+    if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnvClassInfo(info) || AOT::PropertyWalk::isCompiledObject(object) || isRecordedProcessEnv(object))
         return true;
     VM& vm = globalObject->vm();
     if (!vm.hasCompiledCode()) [[likely]]

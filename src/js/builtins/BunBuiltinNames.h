@@ -163,6 +163,7 @@ using namespace JSC;
     macro(rawHeaders) \
     macro(readable) \
     macro(readableType) \
+    macro(recordEnv) \
     macro(redirect) \
     macro(relative) \
     macro(requestListener) \

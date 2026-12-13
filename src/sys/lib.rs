@@ -4101,7 +4101,7 @@ pub fn thread_cpu_usage() -> Option<[u64; 2]> {
 #[path = "PosixStat.rs"]
 pub mod posix_stat;
 pub use posix_stat::PosixStat;
-pub use posix_stat::{stat_atime, stat_mtime};
+pub use posix_stat::{stat_atime, stat_ctime, stat_mtime};
 
 /// `std::io::Write` adapter for `Fd` (used by `File::buffered_writer`).
 /// Port of `File.Writer = std.Io.GenericWriter(File, anyerror, stdIoWrite)`.

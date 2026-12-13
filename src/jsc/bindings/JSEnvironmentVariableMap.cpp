@@ -31,6 +31,7 @@
 #include "SharedEnvStore.h"
 #include "wtf/NeverDestroyed.h"
 #include "WebCoreJSBuiltins.h"
+#include "TestInputRecorder.h"
 
 using namespace JSC;
 
@@ -1011,6 +1012,8 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
 
     // Swap this global's process.env to the shared, write-through variant.
     auto* shared = createSharedEnvironmentVariablesMap(globalObject).getObject();
+    if (TestInputRecorder::enabled()) [[unlikely]]
+        Bun__TestInputRecorder__envIsShared(globalObject->bunVM());
     globalObject->m_processEnvObject.set(vm, globalObject, shared);
 
     auto envIdentifier = JSC::Identifier::fromString(vm, "env"_s);
@@ -1038,6 +1041,65 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
         JSC::AOT::hostDidReplaceProperty(globalObject, envIdentifier.impl());
 
     return store;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsRecordEnvironmentVariable, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    void* bunVM = defaultGlobalObject(globalObject)->bunVM();
+    JSValue name = callFrame->argument(0);
+    if (!name.isString()) {
+        Bun__TestInputRecorder__env(bunVM, nullptr, false);
+        return JSValue::encode(jsUndefined());
+    }
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String string = asString(name)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    BunString borrowed = Bun::toString(string);
+    Bun__TestInputRecorder__env(bunVM, &borrowed, callFrame->argument(1).isTrue());
+    return JSValue::encode(jsUndefined());
+}
+
+JSObject* recordedEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject* env)
+{
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSFunction* wrap = JSC::JSFunction::create(vm, globalObject, processObjectInternalsRecordedEnvCodeGenerator(vm), globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::MarkedArgumentBuffer args;
+    args.append(env);
+    args.append(JSC::JSFunction::create(vm, globalObject, 2, "recordEnvironmentVariable"_s, jsRecordEnvironmentVariable, ImplementationVisibility::Private));
+    JSValue proxy = JSC::profiledCall(globalObject, JSC::ProfilingReason::API, wrap, JSC::getCallData(wrap), globalObject->globalThis(), args);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return asObject(proxy);
+}
+
+// Whether `object` is the Proxy that is `process.env` of a global whose VM records.
+static bool isProxyOfRecordedProcessEnv(JSObject* object)
+{
+    if (object->type() != JSC::ProxyObjectType || !TestInputRecorder::enabled())
+        return false;
+    auto* globalObject = dynamicDowncast<Zig::GlobalObject>(object->globalObject());
+    return globalObject && globalObject->m_processEnvObject.get() == object && TestInputRecorder::recordsEnv(globalObject->bunVM());
+}
+
+bool isRecordedProcessEnv(JSObject* object)
+{
+#if OS(WINDOWS)
+    // There process.env is a Proxy without the recorder too, and structuredClone() refuses it.
+    UNUSED_PARAM(object);
+    return false;
+#else
+    return isProxyOfRecordedProcessEnv(object);
+#endif
+}
+
+// Not isRecordedProcessEnv(): on Windows that is false for structuredClone(), and the formatter calls
+// the inspect function of the target itself, past the `get` trap that would have recorded the call.
+extern "C" void Bun__TestInputRecorder__willReadTargetOf(JSC::EncodedJSValue proxy)
+{
+    JSObject* object = asObject(JSValue::decode(proxy));
+    if (isProxyOfRecordedProcessEnv(object))
+        Bun__TestInputRecorder__env(uncheckedDowncast<Zig::GlobalObject>(object->globalObject())->bunVM(), nullptr, false);
 }
 
 extern "C" SharedEnvStore* Bun__SharedEnvStore__ensure(JSGlobalObject* globalObject) { return ensureSharedEnvStoreForWorker(defaultGlobalObject(globalObject)).leakRef(); }

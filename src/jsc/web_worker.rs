@@ -301,6 +301,7 @@ impl WebWorker {
     ) -> Result<WorkerThread, StartError> {
         jsc::mark_binding();
         log!("[{}] create", plan.id);
+        crate::test_input_recorder::mark(parent, b"worker");
 
         let spec_slice = plan.specifier.to_utf8();
         let temp_log = parent.log.set_for_scope(bun_ast::Log::default());

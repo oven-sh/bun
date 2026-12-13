@@ -1980,7 +1980,6 @@ dependencies = [
  "bun_removable_features",
  "bun_sort",
  "bun_sourcemap",
- "bun_threading",
  "bun_wyhash",
 ]
 

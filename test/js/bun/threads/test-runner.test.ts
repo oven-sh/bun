@@ -50,31 +50,6 @@ test.concurrent("the coverage report is made while threads call functions for th
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("coverage counts a file that only a thread loads", async () => {
-  using dir = tempDir("threads-coverage-of-a-thread", {
-    "counted.cjs": `exports.used = a => a + 1;\nexports.unused = a => {\n  return a - 1;\n};\n`,
-    "one.test.js": `
-      import { expect, test } from "bun:test";
-      test("load", () => {
-        expect(new Thread(() => require("./counted.cjs").used(3)).join()).toBe(4);
-        expect(new Thread(() => require("./helper.test.cjs")).join()).toBe(5);
-      });`,
-    "helper.test.cjs": `module.exports = 5;`,
-    "bunfig.toml": `[test]\ncoverageSkipTestFiles = true`,
-  });
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "test", "--useJSThreads", "--coverage", "./one.test.js"],
-    env: bunEnv,
-    cwd: String(dir),
-    stdout: "ignore",
-    stderr: "pipe",
-  });
-  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-  expect(stderr).toMatch(/^ *counted\.cjs *\| *50\.00 \| *\d+\.\d+ \| 3$/m);
-  expect(stderr).not.toMatch(/helper\.test\.cjs *\|/);
-  expect(exitCode).toBe(0);
-});
-
 const compiledRuns: Record<string, Record<string, string>> = {
   "import() waits for the factory of a mock that takes the original": {
     "value.js": `export const value = 1;`,

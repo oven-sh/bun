@@ -2306,32 +2306,34 @@ impl CommandLineReporter {
         opts: &CodeCoverageOptions,
         mut each: impl FnMut(CodeCoverageReport<'_>),
     ) {
-        let mut byte_ranges = ByteRangeMapping::all();
-        if byte_ranges.is_empty() {
-            return;
-        }
-        let relative_dir = FileSystem::get().top_level_dir();
-        let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
-            .ignore_patterns
-            .iter()
-            .map(|it| bun_glob::Prepared::new(&**it)))
-        .collect();
-        byte_ranges.retain(|entry| {
-            // `is_covered` finds no runner on a `Thread`.
-            !(opts.skip_test_files && is_test_file(&entry.source_url))
-                && !coverage::is_ignored(&ignore_patterns, relative_dir, &entry.source_url)
-        });
-        index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
-            bun_core::order(&a.source_url, &b.source_url)
-        });
-
-        for entry in &byte_ranges {
-            if let Some(report) =
-                CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
-            {
-                each(report);
+        ByteRangeMapping::with_map(|map| {
+            if map.is_empty() {
+                return;
             }
-        }
+            let relative_dir = FileSystem::get().top_level_dir();
+            let ignore_patterns: Vec<bun_glob::Prepared<&[u8]>> = (opts
+                .ignore_patterns
+                .iter()
+                .map(|it| bun_glob::Prepared::new(&**it)))
+            .collect();
+            let mut byte_ranges: Vec<&ByteRangeMapping> = Vec::with_capacity(map.len());
+            for entry in map.values() {
+                if !coverage::is_ignored(&ignore_patterns, relative_dir, entry.source_url.slice()) {
+                    byte_ranges.push(entry);
+                }
+            }
+            index_sort::sort_slice_by(&mut byte_ranges, |a, b| {
+                bun_core::order(a.source_url.slice(), b.source_url.slice())
+            });
+
+            for entry in byte_ranges {
+                if let Some(report) =
+                    CodeCoverageReport::generate(vm.global(), entry, opts.ignore_sourcemap)
+                {
+                    each(report);
+                }
+            }
+        });
     }
 
     /// Returns false if `lcov.info` could not be written.
@@ -2342,7 +2344,7 @@ impl CommandLineReporter {
     ) -> bool {
         let _trace = bun::perf::trace("TestCommand.printCodeCoverage");
         Self::add_compiled_files_to_coverage(vm);
-        if ByteRangeMapping::all().is_empty() {
+        if ByteRangeMapping::with_map(|map| map.is_empty()) {
             return true;
         }
         let mut reports: Vec<CodeCoverageReport<'static>> = Vec::new();
@@ -2568,14 +2570,18 @@ fn is_covered(test_name_str: &bun_core::String) -> bool {
         return false;
     }
 
-    !(jest::Jest::runner().is_some_and(|runner| runner.coverage_skips_test_files)
-        && is_test_file(slice))
-}
+    if let Some(runner) = jest::Jest::runner() {
+        if runner.coverage_skips_test_files {
+            let name_without_extension = &slice[0..slice.len() - ext.len()];
+            for suffix in scanner::TEST_NAME_SUFFIXES {
+                if strings::ends_with(name_without_extension, suffix) {
+                    return false;
+                }
+            }
+        }
+    }
 
-fn is_test_file(path: &[u8]) -> bool {
-    let name_without_extension = &path[..path.len() - bun_path::extension(path).len()];
-    (scanner::TEST_NAME_SUFFIXES.iter())
-        .any(|suffix| strings::ends_with(name_without_extension, suffix))
+    true
 }
 
 pub(crate) struct TestCommand;

@@ -1003,6 +1003,23 @@ impl<'a> JsonTape<'a> {
         (first, rows.len() as u32)
     }
 
+    /// Each value is located at its key.
+    #[inline]
+    pub fn append_props_at_keys(&mut self, rows: &[PropertyJSON]) -> (u32, u32) {
+        let first = self.props.len() as u32;
+        self.props.extend_from_slice(rows);
+        (self.prop_value_locs).extend(rows.iter().map(|row| row.key_loc));
+        (first, rows.len() as u32)
+    }
+
+    #[inline]
+    pub fn append_located_items(&mut self, rows: &[(JsonValue, crate::Loc)]) -> (u32, u32) {
+        let first = self.items.len() as u32;
+        self.items.extend(rows.iter().map(|row| row.0));
+        self.item_locs.extend(rows.iter().map(|row| row.1));
+        (first, rows.len() as u32)
+    }
+
     /// Copy decoded string bytes into the tape; chunks grow only within capacity and so never move.
     pub fn alloc_str(&mut self, bytes: &[u8]) -> Str {
         self.alloc_str_join(bytes, b"")

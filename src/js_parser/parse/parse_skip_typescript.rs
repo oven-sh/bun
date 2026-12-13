@@ -1611,8 +1611,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arrow_data: &FnOrArrowDataParse,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = self.lexer.start as u32;
+        let memo_key = self.lexer.start;
         if let Ok(i) = self
             .ts_conditional_arrow_attempts
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
@@ -1652,7 +1651,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
         {
             self.ts_conditional_arrow_attempts
-                .insert(insert_at, (memo_key << 1) | is_arrow_fn as u32);
+                .insert(insert_at, (memo_key << 1) | is_arrow_fn as usize);
         }
         Ok(is_arrow_fn)
     }
@@ -1696,12 +1695,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // which repeats the attempts nested inside it; without the memo that's
         // exponential for deeply nested `infer X extends` constraints inside
         // template literal types (found by fuzzing).
-        //
-        // Token offsets fit in 31 bits (`Loc` is an `i32`), so the offset and the
-        // flag bit pack into a `u32`.
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = ((self.lexer.start as u32) << 1)
-            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as u32;
+        let memo_key = (self.lexer.start << 1)
+            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as usize;
         if self
             .ts_infer_constraint_backtracks
             .binary_search(&memo_key)

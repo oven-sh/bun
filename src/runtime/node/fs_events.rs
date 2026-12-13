@@ -1,4 +1,3 @@
-use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_int, c_long, c_void};
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -227,7 +226,7 @@ pub(crate) struct FSEventsLoop {
     mutex: Guarded<FSEventsLoopState>,
     sem: Semaphore,
     tasks: UnboundedQueue<Box<ConcurrentTask>>,
-    thread: UnsafeCell<Option<std::thread::JoinHandle<()>>>,
+    thread: Guarded<Option<std::thread::JoinHandle<()>>>,
 }
 
 struct FSEventsLoopState {
@@ -278,8 +277,8 @@ impl Drop for StartedStream {
     }
 }
 
-// SAFETY: cross-thread pointers are `AtomicPtr`; the pointers in `FSEventsLoopState` are only used on the CF thread; `thread` is only touched by `init()`/`shutdown()` on the JS thread.
-unsafe impl Sync for FSEventsLoop {}
+// SAFETY: a stream holds no VM state, and is made, used and dropped on the CF thread.
+unsafe impl Send for StartedStream {}
 
 pub(crate) struct Task {
     pub ctx: &'static FSEventsLoop,
@@ -346,7 +345,7 @@ impl FSEventsLoop {
             loop_: AtomicPtr::new(ptr::null_mut()),
             sem: Semaphore::default(),
             tasks: UnboundedQueue::default(),
-            thread: UnsafeCell::new(None),
+            thread: Guarded::new(None),
             mutex: Guarded::new(FSEventsLoopState {
                 has_scheduled_watchers: false,
                 streams: Vec::new(),
@@ -392,10 +391,7 @@ impl FSEventsLoop {
             }
         };
         owned.into_raw();
-        // SAFETY: `thread` is only touched by `init()`/`shutdown()` on the JS thread; the CF thread never accesses it.
-        unsafe {
-            *this.thread.get() = Some(handle);
-        }
+        *this.thread.lock() = Some(handle);
 
         // sync threads
         this.sem.wait();
@@ -632,8 +628,7 @@ impl FSEventsLoop {
     }
 
     fn shutdown(&'static self) {
-        // SAFETY: `thread` is only touched here and in `init()`, always on the JS thread under `FSEVENTS_DEFAULT_LOOP_MUTEX`.
-        let Some(thread) = (unsafe { (*self.thread.get()).take() }) else {
+        let Some(thread) = self.thread.lock().take() else {
             return; // already shut down
         };
         // signal close and wait

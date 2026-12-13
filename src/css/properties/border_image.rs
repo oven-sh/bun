@@ -520,7 +520,9 @@ impl<'bump> BorderImageHandler<'bump> {
                 self.vendor_prefix |= vp;
             }
             Property::Unparsed(unparsed) => {
-                if is_border_image_property(unparsed.property_id.tag()) {
+                if let Some(flag) =
+                    BorderImageProperty::try_from_property_id(unparsed.property_id.tag())
+                {
                     // Even if we weren't able to parse the value (e.g. due to var() references),
                     // we can still add vendor prefixes to the property itself.
                     let mut unparsed_clone =
@@ -535,10 +537,7 @@ impl<'bump> BorderImageHandler<'bump> {
                         };
 
                     context.add_unparsed_fallbacks(arena, &mut unparsed_clone, dest.len());
-                    self.flushed_properties.insert(
-                        BorderImageProperty::try_from_property_id(unparsed_clone.property_id.tag())
-                            .unwrap(),
-                    );
+                    self.flushed_properties.insert(flag);
                     dest.push(Property::Unparsed(unparsed_clone));
                 } else {
                     return false;

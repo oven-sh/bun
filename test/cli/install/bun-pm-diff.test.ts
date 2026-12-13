@@ -572,6 +572,14 @@ diffme@1.0.0 → diffme@2.0.0
     expect(exitCode).toBe(1);
   });
 
+  test("a -U past the end of the file shows the whole file", async () => {
+    const [whole, huge] = await Promise.all(
+      ["1000", "9223372036854775808"].map(lines => diff(["diffme@1.0.0", "2.0.0", "-U", lines])),
+    );
+    expect(whole.stdout).toContain(" line h\n");
+    expect(huge).toEqual(whole);
+  });
+
   test("on a terminal: per-file headers, a line-number gutter, no patch syntax", async () => {
     await using p = Bun.spawn({
       cmd: [bunExe(), "pm", "diff", "diffme@1.0.0", "2.0.0"],

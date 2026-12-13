@@ -64,6 +64,7 @@ pub mod visible;
 pub mod words;
 
 pub use array::array_sort_by;
+pub use bun_sema::util::is_listed;
 pub use estree_compat::{
     Target, TargetElement, TargetKind, estree_parent, estree_span, estree_type_name,
     get_node_by_range_index, is_assignment_target, is_chain_root, is_expression_statement,

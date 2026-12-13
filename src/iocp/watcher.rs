@@ -18,10 +18,25 @@ pub(crate) struct Watcher {
 }
 
 #[derive(Default)]
+enum Thread {
+    #[default]
+    Absent,
+    /// With the port to watch, until it takes it.
+    Running(Option<Arc<Shared>>),
+}
+
+impl Thread {
+    fn take_port(&mut self) -> Option<Arc<Shared>> {
+        match self {
+            Self::Absent => None,
+            Self::Running(port) => port.take(),
+        }
+    }
+}
+
+#[derive(Default)]
 struct State {
-    has_thread: bool,
-    /// Until the thread takes it.
-    port: Option<Arc<Shared>>,
+    thread: Thread,
     is_dequeuing: bool,
     packet: Option<Packet>,
     /// Called under the lock, so never after `stop`.
@@ -31,15 +46,14 @@ struct State {
 impl Watcher {
     pub(crate) fn try_start(self: &Arc<Self>, port: &Arc<Shared>, notify: Notify) -> bool {
         let mut state = self.state.lock();
-        if !state.has_thread {
+        if matches!(state.thread, Thread::Absent) {
             let this = Arc::clone(self);
             // The system's pool has a limit, behind which a port would not be watched.
             if !blocking::try_spawn_dedicated(move || this.run()) {
                 return false;
             }
-            state.has_thread = true;
         }
-        state.port = Some(Arc::clone(port));
+        state.thread = Thread::Running(Some(Arc::clone(port)));
         state.notify = Some(notify);
         drop(state);
         self.did_change.notify_all();
@@ -51,10 +65,10 @@ impl Watcher {
 
         let mut state = self.state.lock();
         loop {
-            let Some(port) = state.port.take() else {
+            let Some(port) = state.thread.take_port() else {
                 let result = (self.did_change).timed_wait_guarded(&mut state, IDLE_TIMEOUT_NS);
-                if result.is_err() && state.port.is_none() {
-                    state.has_thread = false;
+                if result.is_err() && matches!(state.thread, Thread::Running(None)) {
+                    state.thread = Thread::Absent;
                     return;
                 }
                 continue;
@@ -83,7 +97,7 @@ impl Watcher {
     /// Returns the packet that it has taken from the port.
     pub(crate) fn stop(&self, port: &Shared) -> Option<Packet> {
         let mut state = self.state.lock();
-        state.port = None;
+        drop(state.thread.take_port());
         state.notify = None;
         if state.is_dequeuing {
             sys::post_packet(&port.handle, key::END_OF_WATCH, 0);

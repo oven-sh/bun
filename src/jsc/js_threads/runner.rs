@@ -461,9 +461,9 @@ unsafe extern "C" fn Bun__JSThreads__runNativeThread(group: *const c_void, body:
         env_loader: Some(NonNull::from(&mut env_loader)),
         graph: crate::virtual_machine::standalone_module_graph(),
         thread: VmThread::JsThreads {
+            group: Arc::clone(group),
             context_id: DomContext::generate_identifier().cast_signed(),
         },
-        js_thread_of: Some(Arc::clone(group)),
         ..Default::default()
     };
     drop(seed);

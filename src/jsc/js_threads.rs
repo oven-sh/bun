@@ -5,6 +5,8 @@ use core::marker::PhantomData;
 use core::ptr::NonNull;
 use core::sync::atomic::AtomicU8;
 
+use bun_core::output::Destination;
+
 pub use bun_core::js_threads::{Blocking, enabled};
 pub use owners::Owner;
 pub use runner::{Group, PostedFunction, post, post_to_owner, post_to_root};
@@ -146,7 +148,8 @@ unsafe extern "C" fn call_on_any_thread(function: *mut c_void) {
 ///
 /// # Safety
 /// As for [`blocking_elsewhere`].
-pub(crate) unsafe fn with_standard_stream(is_stderr: bool, mut f: &mut dyn FnMut()) {
+pub(crate) unsafe fn with_standard_stream(stream: Destination, mut f: &mut dyn FnMut()) {
+    let is_stderr = stream == Destination::Stderr;
     let f = (&raw mut f).cast();
     // SAFETY: fn contract. It is not called after this returns.
     unsafe { Bun__SharedStandardOutput__runBehindBacklog(is_stderr, f, call_on_any_thread) };

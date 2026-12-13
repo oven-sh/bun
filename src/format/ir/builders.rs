@@ -31,6 +31,7 @@ use super::element::{
     PrintMode, Tag, TextWidth,
 };
 use super::formatter::{Format, Formatter};
+use crate::options::Expand;
 use bun_lint::span::Span;
 use std::cell::Cell;
 
@@ -422,16 +423,14 @@ pub(crate) fn group<Content: ?Sized>(content: &Content) -> Group<'_, Content> {
     Group {
         content,
         group_id: None,
-        should_expand: false,
-        stays_expanded: false,
+        mode: GroupMode::Flat,
     }
 }
 
 pub(crate) struct Group<'fmt, Content: ?Sized> {
     content: &'fmt Content,
     group_id: Option<GroupId>,
-    should_expand: bool,
-    stays_expanded: bool,
+    mode: GroupMode,
 }
 
 impl<Content: ?Sized> Copy for Group<'_, Content> {}
@@ -451,15 +450,28 @@ impl<Content: ?Sized> Group<'_, Content> {
     /// If true, the group breaks even if it fits.
     #[must_use]
     pub(crate) fn should_expand(mut self, should_expand: bool) -> Self {
-        self.should_expand = should_expand;
+        self.mode = match should_expand {
+            true => GroupMode::Expand,
+            false => GroupMode::Flat,
+        };
         self
     }
 
-    /// Set this if the [`Group::should_expand`] argument depends on how the source is laid out. See
+    /// Instead of [`Group::should_expand`] if that depends on how the source is laid out. See
     /// [`GroupMode::StaysExpanded`].
     #[must_use]
-    pub(crate) fn stays_expanded(mut self, stays_expanded: bool) -> Self {
-        self.stays_expanded = stays_expanded;
+    pub(crate) fn expand_like_source(
+        mut self,
+        expand: Expand,
+        is_broken_in_source: impl FnOnce() -> bool,
+    ) -> Self {
+        self.mode = match expand {
+            Expand::Never => GroupMode::Flat,
+            Expand::Auto => match is_broken_in_source() {
+                true => GroupMode::Expand,
+                false => GroupMode::StaysExpanded,
+            },
+        };
         self
     }
 }
@@ -467,19 +479,16 @@ impl<Content: ?Sized> Group<'_, Content> {
 impl<'a, Content: Format<'a> + ?Sized> Format<'a> for Group<'_, Content> {
     #[inline]
     fn fmt(&self, f: &mut Formatter<'a>) {
-        if let (Some(LineMode::SoftOrSpace), Some(id), false) = (
+        if let (Some(LineMode::SoftOrSpace), Some(id), true) = (
             self.content.as_indented_line(),
             self.group_id,
-            self.should_expand,
+            self.mode.is_flat(),
         ) {
             return f.write_element(FormatElement::IndentedLineGroup(id));
         }
-        let mode = match (self.should_expand, self.stays_expanded) {
-            (true, _) => GroupMode::Expand,
-            (false, true) => GroupMode::StaysExpanded,
-            (false, false) => GroupMode::Flat,
-        };
-        let group = element::Group::new().with_id(self.group_id).with_mode(mode);
+        let group = element::Group::new()
+            .with_id(self.group_id)
+            .with_mode(self.mode);
         f.write_element(FormatElement::Tag(Tag::StartGroup(group)));
         self.content.fmt(f);
         f.write_element(FormatElement::Tag(Tag::EndGroup));

@@ -786,9 +786,6 @@ fn write_import_type_options<'a>(
         options.braces_span(),
     );
     let entries = options.entries();
-    let is_expanded = |f: &Formatter<'a>, before_first: Span| {
-        f.options().expand == Expand::Auto && f.source_text().contains_newline(before_first)
-    };
     let has_space = f.options().bracket_spacing.value();
 
     let attributes = options.object().as_ast_nodes();
@@ -822,8 +819,10 @@ fn write_import_type_options<'a>(
                 soft_block_indent_with_maybe_space(&format_entries, has_space),
                 "}"
             ))
-            .should_expand(is_expanded(f, Span::before(inner.start, first.span())))
-            .stays_expanded(f.options().expand == Expand::Auto)
+            .expand_like_source(f.options().expand, || {
+                f.source_text()
+                    .contains_newline(Span::before(inner.start, first.span()))
+            })
         );
     });
     let format_property = format_with(|f| {
@@ -893,8 +892,10 @@ fn write_import_type_options<'a>(
             soft_block_indent_with_maybe_space(&format_property, has_space),
             "}"
         ))
-        .should_expand(is_expanded(f, Span::before(outer.start, keyword)))
-        .stays_expanded(f.options().expand == Expand::Auto)
+        .expand_like_source(f.options().expand, || {
+            f.source_text()
+                .contains_newline(Span::before(outer.start, keyword))
+        })
     );
 }
 

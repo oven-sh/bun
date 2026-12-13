@@ -22,8 +22,6 @@ pub(crate) struct Printer<'t, 'a> {
     pub(crate) flavor: Flavor,
     /// True if the document being printed is the last one.
     pub(crate) is_last_document: bool,
-    /// True if the first item of the mapping or sequence that's printed next is ignored.
-    pub(crate) is_first_item_ignored: bool,
     /// A comment that's printed after the `[` or `{` at the given position instead of after the key before it.
     pub(crate) comment_in_brackets: Option<(Id, u32)>,
     /// `printedEmptyLineCache`: for each offset, true if the line after a node that ends there was already checked.
@@ -366,19 +364,17 @@ impl<'t, 'a: 't> Printer<'t, 'a> {
             self.out.hard_line();
         }
 
-        let mut is_ignored = self.has_prettier_ignore(node);
-        if self.flavor == Flavor::Oxfmt {
+        let is_ignored = match (self.flavor, node.kind) {
             // In oxfmt the comment applies to a single node. Before a mapping or a sequence, that's its first item.
-            match node.kind {
-                Kind::Mapping | Kind::Sequence => {
-                    self.is_first_item_ignored = std::mem::take(&mut is_ignored);
-                }
-                Kind::MappingItem | Kind::SequenceItem => {
-                    is_ignored |= std::mem::take(&mut self.is_first_item_ignored);
-                }
-                _ => {}
+            (Flavor::Oxfmt, Kind::Mapping | Kind::Sequence) => false,
+            (Flavor::Oxfmt, Kind::MappingItem | Kind::SequenceItem) => {
+                self.has_prettier_ignore(node)
+                    || self.parent(node).is_some_and(|parent| {
+                        parent.children.first() == Some(id) && self.has_prettier_ignore(parent)
+                    })
             }
-        }
+            _ => self.has_prettier_ignore(node),
+        };
         if is_ignored {
             // `replaceEndOfLine`
             for (index, line) in

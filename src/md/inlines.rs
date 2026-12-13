@@ -3,7 +3,7 @@ use crate::compat;
 use crate::helpers;
 use crate::links::{BracketMatches, LabelLeave, LinkKind};
 use crate::parser::{self, MARK_DELIMITER, MARK_EXTENSION, MARK_HIDES, Parser};
-use crate::types::{AutolinkKind, OFF, SpanStart, SpanType, TextType, VerbatimLine};
+use crate::types::{AutolinkKind, OFF, SpanStart, SpanType, Strikethrough, TextType, VerbatimLine};
 
 /// Emphasis delimiter entry for CommonMark emphasis algorithm.
 pub(crate) const MAX_EMPH_MATCHES: usize = 6;
@@ -504,7 +504,10 @@ impl Parser<'_> {
                 }
 
                 // Emphasis/strikethrough with * or _ or ~ — use resolved delimiters
-                if c == b'*' || c == b'_' || (c == b'~' && self.flags.strikethrough) {
+                if c == b'*'
+                    || c == b'_'
+                    || (c == b'~' && self.flags.strikethrough != Strikethrough::Off)
+                {
                     // Find the corresponding resolved delimiter
                     while delim_cursor < resolved.len() && resolved[delim_cursor].pos < i {
                         delim_cursor += 1;
@@ -1102,13 +1105,15 @@ impl Parser<'_> {
                 continue;
             }
             // Strikethrough delimiter (1 or 2 tildes only)
-            if c == b'~' && self.flags.strikethrough {
+            if c == b'~' && self.flags.strikethrough != Strikethrough::Off {
                 let run_start = i;
                 while i < content.len() && content[i] == b'~' {
                     i += 1;
                 }
                 let count = i - run_start;
-                if (count == 1 && !self.flags.no_single_tilde) || count == 2 {
+                if (count == 1 && self.flags.strikethrough == Strikethrough::OneOrTwoTildes)
+                    || count == 2
+                {
                     let flanking = self.flanking(content, run_start, i, is_label);
                     self.emph_delims.push(EmphDelim {
                         pos: run_start,

@@ -6,8 +6,8 @@ use super::ast::{
     Pattern, Span, Tree, Value,
 };
 use super::doc::{
-    Brace, Code, Doc, EMPTY, Js, JsKind, Parser, dedent, group, indent, owned, text, trim_left,
-    trim_right,
+    Brace, Code, Doc, EMPTY, Js, JsKind, JsPlace, Parser, dedent, group, indent, owned, text,
+    trim_left, trim_right,
 };
 use super::parser::{RESERVED_WORDS, closing_tag_omitted};
 use crate::html::embed::infer_parser_by_type_attribute;
@@ -807,11 +807,9 @@ impl<'a, 'o> Printer<'a, 'o> {
         Js {
             text: self.js_text(start, end),
             kind: JsKind::Expression,
-            has_single_quotes: false,
-            is_on_one_line: false,
+            place: JsPlace::Elsewhere,
             remove_parentheses: false,
             forbids_trailing_comment: false,
-            follows: None,
         }
     }
 
@@ -827,7 +825,7 @@ impl<'a, 'o> Printer<'a, 'o> {
     /// `printSvelteBlockJS`
     fn print_block_js(&self, expression: Expression) -> Doc<'a> {
         Self::code(Js {
-            is_on_one_line: true,
+            place: JsPlace::BlockExpression,
             ..self.js(expression)
         })
     }
@@ -837,7 +835,10 @@ impl<'a, 'o> Printer<'a, 'o> {
         Doc::List(vec![
             Doc::Token("{"),
             Self::code(Js {
-                follows: Some(Brace::InValue),
+                place: JsPlace::AfterBrace {
+                    brace: Brace::InValue,
+                    has_single_quotes: false,
+                },
                 ..self.js(expression)
             }),
             Doc::Token("}"),
@@ -1327,8 +1328,10 @@ impl<'a, 'o> Printer<'a, 'o> {
             Kind::ExpressionTag(expression) => Doc::List(vec![
                 Doc::Token("{"),
                 Self::code(Js {
-                    has_single_quotes: self.quoted_depth > 0,
-                    follows: Some(Brace::InValue),
+                    place: JsPlace::AfterBrace {
+                        brace: Brace::InValue,
+                        has_single_quotes: self.quoted_depth > 0,
+                    },
                     ..self.js(*expression)
                 }),
                 Doc::Token("}"),
@@ -1481,7 +1484,10 @@ impl<'a, 'o> Printer<'a, 'o> {
         };
         let js = Self::code(Js {
             remove_parentheses: expression.kind == ExpressionKind::Sequence,
-            follows: Some(Brace::InValue),
+            place: JsPlace::AfterBrace {
+                brace: Brace::InValue,
+                has_single_quotes: false,
+            },
             ..self.js(expression)
         });
         Doc::List(vec![
@@ -2001,8 +2007,10 @@ impl<'a, 'o> Printer<'a, 'o> {
             Kind::ExpressionTag(expression) => tag(
                 "{",
                 Self::code(Js {
-                    has_single_quotes: self.quoted_depth > 0,
-                    follows: Some(Brace::InMarkup),
+                    place: JsPlace::AfterBrace {
+                        brace: Brace::InMarkup,
+                        has_single_quotes: self.quoted_depth > 0,
+                    },
                     ..self.js(expression)
                 }),
             ),
@@ -2013,11 +2021,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 Self::code(Js {
                     text: self.js_text(declarator.start, declarator.end),
                     kind: JsKind::Expression,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: true,
                     forbids_trailing_comment: false,
-                    follows: None,
                 }),
             ),
             Kind::DeclarationTag(declaration) => tag(
@@ -2025,11 +2031,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 Self::code(Js {
                     text: self.js_text(declaration.start, declaration.end),
                     kind: JsKind::Statement,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: false,
                     forbids_trailing_comment: true,
-                    follows: None,
                 }),
             ),
             Kind::DebugTag(identifiers) => {
@@ -2075,7 +2079,7 @@ impl<'a, 'o> Printer<'a, 'o> {
                 // Without an `as`, Svelte resumes where the expression ends, which is before any `)` or comment. The
                 // plugin prints `{#each (a = 1)}`.
                 let list = Self::code(Js {
-                    is_on_one_line: true,
+                    place: JsPlace::BlockExpression,
                     remove_parentheses: context.is_none(),
                     forbids_trailing_comment: context.is_none(),
                     ..self.js(expression)
@@ -2192,11 +2196,9 @@ impl<'a, 'o> Printer<'a, 'o> {
                 let head = Self::code(Js {
                     text: self.js_text(expression.start, end_of_parameters),
                     kind: JsKind::Function,
-                    has_single_quotes: false,
-                    is_on_one_line: false,
+                    place: JsPlace::Elsewhere,
                     remove_parentheses: false,
                     forbids_trailing_comment: false,
-                    follows: None,
                 });
                 Doc::List(vec![
                     Doc::Token("{#snippet "),

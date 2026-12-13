@@ -412,8 +412,8 @@ impl<'a> Context<'a> {
             // Prettier parses `node.params`, where `postcss` has already stripped most comments. It then reads the text
             // of the remaining comments at offsets that assume nothing was stripped: `@a: b /* c */ d/* e */f` becomes
             // `@a: b d  c */ d f`.
-            let mut value = match raw.value_skips {
-                0 => {
+            let mut value = match postcss::leading_colon_len(&clean_params) {
+                None => {
                     let colon_and_whitespace_len = after_name_prefix_len(node.after_name) as u32;
                     self.concat(&[
                         Range::new(
@@ -423,7 +423,7 @@ impl<'a> Context<'a> {
                         raw.params,
                     ])
                 }
-                skips => skip(&clean_params, skips as usize),
+                Some(len) => skip(&clean_params, len),
             };
             if !bun_core::strings::trim_js_whitespace(&value).is_empty() {
                 for directive in [&b"!default"[..], b"!global"] {

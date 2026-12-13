@@ -74,7 +74,6 @@ macro_rules! parser_options {
         parser_options!(
             $given;
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -120,6 +119,9 @@ macro_rules! parser_options {
                     }
                 }
                 None => {}
+            }
+            if given.strikethrough == Some(false) {
+                options.strikethrough = md::Strikethrough::Off;
             }
             $(
                 if let Some(value) = given.$flag {

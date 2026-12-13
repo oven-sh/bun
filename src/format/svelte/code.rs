@@ -1,6 +1,6 @@
 //! Formats the code embedded in a component. This is the plugin's `embed.ts`, from `textToDoc` on.
 
-use super::doc::{self, Brace, Code, Js, JsKind, Parser};
+use super::doc::{self, Brace, Code, Js, JsKind, JsPlace, Parser};
 use super::print::preformatted_body;
 use crate::html::js::{self, Hug, Parse, Piece, SourceType, Syntax};
 use crate::html::writer::Writer;
@@ -136,7 +136,8 @@ fn write_js_expression(
     in_html: InHtml,
     language: ScriptLanguage,
 ) -> Option<bool> {
-    if !js.is_on_one_line && js::write_path(f, &js.text, Hug::Bare) {
+    let is_on_one_line = js.place == JsPlace::BlockExpression;
+    if !is_on_one_line && js::write_path(f, &js.text, Hug::Bare) {
         return Some(false);
     }
     let mut ends_with_line_comment = false;
@@ -170,8 +171,10 @@ fn write_js_expression(
             ends_with_line_comment = (comments.iter())
                 .filter(|it| it.span().start >= e.span().end)
                 .any(|it| it.is_line() || it.has_newline_before());
-            let is_in_parentheses =
-                (js.follows).is_some_and(|brace| starts_like_a_tag(e, brace, f));
+            let is_in_parentheses = match js.place {
+                JsPlace::AfterBrace { brace, .. } => starts_like_a_tag(e, brace, f),
+                JsPlace::BlockExpression | JsPlace::Elsewhere => false,
+            };
             let content = format_with(|f| {
                 if is_in_parentheses {
                     return write!(f, ["(", e, ")"]);
@@ -190,7 +193,7 @@ fn write_js_expression(
             });
             // After removing the line breaks, the plugin prints whatever follows a `//` comment before it:
             // `{#if a && b} // c`.
-            match js.is_on_one_line && !comments.iter().any(|it| it.is_line()) {
+            match is_on_one_line && !comments.iter().any(|it| it.is_line()) {
                 true => f.write_with_lines_removed(&content),
                 false => write!(f, content),
             }
@@ -343,7 +346,13 @@ fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) 
             JsKind::Statement => HtmlRoot::SvelteStatement,
             JsKind::Expression | JsKind::Function => HtmlRoot::SvelteExpression,
         },
-        has_single_quotes: js.has_single_quotes,
+        has_single_quotes: matches!(
+            js.place,
+            JsPlace::AfterBrace {
+                has_single_quotes: true,
+                ..
+            }
+        ),
         has_babel_tree: true,
         ..InHtml::default()
     };
@@ -359,7 +368,7 @@ fn write_js(js: &Js<'_>, out: &mut Writer<'_, '_>, settings: &CodeSettings<'_>) 
         // `catch (e) { return getText(node, options, true); }`
         None => {
             // The text may have lost its parentheses: `{(/a/b)}`.
-            let is_in_parentheses = js.follows.is_some()
+            let is_in_parentheses = matches!(js.place, JsPlace::AfterBrace { .. })
                 && matches!(js.text.trim_ascii_start(), [b'/' | b'#' | b'@' | b':', ..])
                 && !matches!(js.text.trim_ascii_start(), [b'/', b'/' | b'*', ..]);
             match is_in_parentheses {

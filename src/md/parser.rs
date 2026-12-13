@@ -23,7 +23,7 @@ use bun_core::StackCheck;
 use super::helpers;
 use super::html_renderer::HtmlRenderer;
 use super::types::{
-    Align, BlockType, Container, ContainerEnds, Extensions, Flags, OFF, Renderer,
+    Align, BlockType, Container, ContainerEnds, Extensions, Flags, OFF, Renderer, Strikethrough,
     TABLE_MAXCOLCOUNT, VerbatimLine,
 };
 use crate::RenderOptions;
@@ -344,7 +344,7 @@ impl<'a> Parser<'a> {
         if !flags.no_html_spans {
             map[b'<' as usize] = MARK_HIDES;
         }
-        if flags.strikethrough {
+        if flags.strikethrough != Strikethrough::Off {
             map[b'~' as usize] = MARK_DELIMITER;
         }
         if flags.latex_math {

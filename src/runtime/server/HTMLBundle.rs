@@ -127,16 +127,14 @@ pub(crate) enum State {
     Pending,
     /// The plugin load or the `JSBundleCompletionTask` holds a [`PendingBuild`].
     Building,
-    Err(Log),
+    Err,
     Html(RefPtr<StaticRoute>),
 }
 
 impl State {
     fn memory_cost(&self) -> usize {
         match self {
-            State::Pending => 0,
-            State::Building => 0,
-            State::Err(log) => log.memory_cost(),
+            State::Pending | State::Building | State::Err => 0,
             State::Html(html) => html.memory_cost(),
         }
     }
@@ -166,7 +164,7 @@ impl Route {
     pub(crate) fn built_page(&self) -> Option<&RefPtr<StaticRoute>> {
         match self.state.get() {
             State::Html(page) => Some(page),
-            State::Pending | State::Building | State::Err(_) => None,
+            State::Pending | State::Building | State::Err => None,
         }
     }
 
@@ -214,7 +212,7 @@ impl Route {
             }
 
             // Simpler development workflow which rebundles on every request.
-            if matches!(self.state.get(), State::Html(_) | State::Err(_)) {
+            if matches!(self.state.get(), State::Html(_) | State::Err) {
                 self.state.set(State::Pending);
             }
         }
@@ -273,7 +271,7 @@ impl Route {
                     resp.suspend_timeout();
                     req.set_yield(false);
                 }
-                State::Err(_log) => {
+                State::Err => {
                     if bun_core::Environment::ENABLE_LOGS {
                         bun_output::scoped_log!(
                             debug,
@@ -308,7 +306,7 @@ impl Route {
     fn schedule_bundle(self: &RefPtr<Self>, server: AnyServer) -> Result<(), crate::Error> {
         match server.get_or_load_plugins(ServePluginsCallback::HtmlBundleRoute(self)) {
             GetOrStartLoadResult::Err => {
-                self.state.set(State::Err(Log::init()));
+                self.state.set(State::Err);
             }
             GetOrStartLoadResult::Ready(plugins) => {
                 let plugins = plugins.map(NonNull::from);
@@ -324,15 +322,15 @@ impl Route {
     /// The build task will not deliver (the context that started it stopped, or the VM is going):
     /// what waits for the page is answered as for a failed build.
     pub(crate) fn on_build_abandoned(&self) {
-        self.state.set(State::Err(Log::init()));
+        self.state.set(State::Err);
         self.resume_pending_responses();
     }
 
     /// Production only hides the reason from the client, see `end_build_failed`.
-    fn set_build_error(&self, log: Log) {
+    fn set_build_error(&self, log: &Log) {
         let _ = log.print(bun_output::error_writer_buffered());
         bun_output::flush();
-        self.state.set(State::Err(log));
+        self.state.set(State::Err);
     }
 
     pub(crate) fn on_plugins_resolved(
@@ -459,7 +457,7 @@ impl Route {
             "HTMLBundleRoute(0x{:x}) plugins rejected",
             std::ptr::from_ref(self) as usize
         );
-        self.state.set(State::Err(Log::init()));
+        self.state.set(State::Err);
         self.resume_pending_responses();
         Ok(())
     }
@@ -468,7 +466,7 @@ impl Route {
     pub(crate) fn on_complete(
         &self,
         result: bun_bundler::Result<BuildResult>,
-        log: Log,
+        log: &Log,
         started_at_ns: u64,
     ) {
         let server = self.server.get().expect("server set");
@@ -512,7 +510,7 @@ impl Route {
                     output_file.output_kind == bundler_options::OutputKind::EntryPoint
                         && output_file.loader == Loader::Html
                 }) else {
-                    self.set_build_error(self.bundle.no_html_page_log());
+                    self.set_build_error(&self.bundle.no_html_page_log());
                     break 'bundle;
                 };
 
@@ -645,7 +643,7 @@ impl Route {
                         html.clone().on(resp);
                     }
                 }
-                State::Err(_log) => {
+                State::Err => {
                     pending_response.span.set_status(500);
                     Self::end_build_failed(resp);
                 }

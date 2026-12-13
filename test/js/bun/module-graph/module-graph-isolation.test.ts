@@ -153,7 +153,7 @@ const dir = String(
         return rejected;
       }
       // What settles without a turn of the event loop, either way.
-      export async function settlesAtOnce() {
+      export async function prepareCallsThatSettleAtOnce() {
         const { subtle } = crypto, zeros = new Uint8Array(16);
         const key = await subtle.importKey("raw", zeros, "AES-KW", true, ["wrapKey"]);
         const calls = {
@@ -1272,7 +1272,7 @@ const dir = String(
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
       const rejectedInTheGraph = await graph.run(() => app.failingUnwraps(200));
       graph.dispose();
-      // The host's own operations afterwards: many more than the graph's, so their promises reuse those addresses.
+      // The host's own operations afterwards all settle.
       const data = new Uint8Array(64);
       const digests = await Promise.all(Array.from({ length: 2000 }, () => crypto.subtle.digest("SHA-256", data)));
       console.log(JSON.stringify({ rejectedInTheGraph, settledInTheHost: digests.length }));
@@ -1280,7 +1280,7 @@ const dir = String(
     "subtle-called-by-a-disposed-graph.mjs": `
       const graph = new Bun.ModuleGraph();
       const app = await graph.import(import.meta.dir + "/left-behind-tenant.mjs");
-      const start = await graph.run(() => app.settlesAtOnce());
+      const start = await graph.run(() => app.prepareCallsThatSettleAtOnce());
       const [alive, disposed, host] = [[], [], []];
       const turn = () => new Promise(resolve => setImmediate(resolve));
       graph.run(() => start(alive));

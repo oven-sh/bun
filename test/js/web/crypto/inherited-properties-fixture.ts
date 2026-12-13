@@ -21,6 +21,8 @@ const wrappedByGcm = await subtle.wrapKey("jwk", aes, aes, gcm);
 const wrappedByKw = await subtle.wrapKey("jwk", aes, kw, "AES-KW");
 
 const calls: Record<string, () => Promise<unknown>> = {
+  // Shows that a read, a write and the resolution of a promise are seen.
+  "script": async () => Object.assign({}, { kty: JSON.stringify({}) }),
   "digest, short": () => subtle.digest("SHA-256", bytes(4)),
   "digest, long": () => subtle.digest("SHA-256", bytes(1000)),
   "encrypt": () => subtle.encrypt(gcm, aes, bytes(4)),

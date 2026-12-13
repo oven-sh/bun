@@ -322,6 +322,12 @@ test.each([null, 0, -0, false, "", NaN, 0n])("padding: %p is the default padding
   expect(crypto.publicDecrypt({ key: rsaPubPem, padding }, crypto.privateEncrypt(rsaKeyPem, input))).toEqual(input);
 });
 
+test("publicEncrypt throws for a BigInt padding", () => {
+  const encrypt = () => crypto.publicEncrypt({ key: rsaPubPem, padding: 4n }, Buffer.from("data"));
+  expect(encrypt).toThrow(TypeError);
+  expect(encrypt).toThrow("Conversion from 'BigInt' to 'number' is not allowed.");
+});
+
 test(`RSA with hash mismatch`, () => {
   expect(() => {
     test_rsa("RSA_PKCS1_OAEP_PADDING", "sha256", "sha512");

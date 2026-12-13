@@ -4,10 +4,9 @@ import {
   takeBoringSSLErrorQueueForTesting,
 } from "bun:internal-for-testing";
 import { serialize } from "bun:jsc";
-import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
+import { afterAll, describe, expect, it } from "bun:test";
+import { bunEnv, bunExe, bunRun, expectRssDeltaBelow, isASAN, isDebug, isLinux, isWindows, tempDir } from "harness";
 
-import assert from "node:assert";
 import crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { totalmem } from "node:os";
@@ -16,6 +15,9 @@ import { PassThrough, Readable } from "node:stream";
 import tls from "node:tls";
 import util from "node:util";
 import vm from "node:vm";
+import { fixturesDir, readKey } from "../test/common/fixtures";
+
+const errorLike = (name, code, message) => expect.objectContaining({ name, code, ...(message && { message }) });
 
 it("crypto.randomBytes should return a Buffer", () => {
   expect(crypto.randomBytes(1) instanceof Buffer).toBe(true);
@@ -505,8 +507,7 @@ describe("createHash", () => {
   // throw (SHA-3 used to spin forever in BoringSSL's keccak absorb loop, other
   // digests kept hashing from a zeroed state) while a zero-length update()
   // and one explicit digest() still work, as in Node. Runs in a child because
-  // the unfixed behaviour is a hang. sha3-*/sha256 are BoringSSL EVP digests,
-  // blake2b512/shake128 take the ExternZigHash path.
+  // the unfixed behaviour is a hang. shake128 is the one here that BoringSSL does not have.
   it("update() and copy() after the stream has ended throw instead of reusing finalized state", async () => {
     const algorithms = ["sha3-256", "sha3-512", "sha256", "blake2b512", "shake128"];
     const script = `
@@ -550,6 +551,12 @@ describe("createHash", () => {
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  it("copy() works after the stream has ended if outputLength is 0", () => {
+    const hash = crypto.createHash("shake128", { outputLength: 0 }).end("a");
+    hash.read();
+    expect([hash.copy({ outputLength: 4 }).digest("hex"), hash.digest("hex")]).toEqual(["85c8de88", ""]);
   });
 
   // The reverse order: the readable's 'end' handler calls digest() and pipe()
@@ -603,6 +610,17 @@ describe("createHash", () => {
 
     const emptySig = crypto.createSign("sha256").sign(privateKey);
     expect(crypto.createVerify("sha256").update(detachedView()).verify(publicKey, emptySig)).toBe(true);
+  });
+
+  // A buffer is read in pieces of 8192 bytes.
+  it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("SHAKE takes a buffer of %p bytes", length => {
+    const text = Buffer.alloc(length, "abc");
+    expect(crypto.createHash("shake128").update(text).digest("hex")).toBe(crypto.hash("shake128", text));
+  });
+
+  it.each(["functionName", "customization"])("checks the type of options.%s", name => {
+    expect(() => crypto.createHash("sha256", { [name]: 1 })).toThrow(errorLike("TypeError", "ERR_INVALID_ARG_TYPE"));
+    expect(() => crypto.hash("sha256", "", { [name]: 1 })).toThrow(errorLike("TypeError", "ERR_INVALID_ARG_TYPE"));
   });
 
   it("uses the Transform options object", () => {
@@ -749,7 +767,7 @@ describe("DiffieHellman", () => {
       }
     }
 
-    // DHPointer::New rejects a 2-bit modulus; that must surface as a thrown error.
+    // BoringSSL rejects a 2-bit modulus; that must surface as a thrown error.
     expect(outcome(() => crypto.createDiffieHellman(2))).toEqual({
       threw: true,
       value: expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "Invalid DH parameters" }),
@@ -805,6 +823,10 @@ describe("DiffieHellman", () => {
         name => crypto.getDiffieHellman(name).verifyError,
       ),
     ).toEqual([0, 0, 0, 0, 0, 0]);
+  });
+
+  it.each(["modp5", "modp14", "modp18"])("verifyError is 0 for the prime of %s", name => {
+    expect(crypto.createDiffieHellman(crypto.getDiffieHellman(name).getPrime(), 2).verifyError).toBe(0);
   });
 });
 
@@ -1131,7 +1153,7 @@ it("verifyError should not be on the prototype of DiffieHellman and DiffieHellma
   expect("verifyError" in dhg).toBeTrue();
   expect(dhg.verifyError).toBe(0);
 });
-it("verifyError can be defined again", () => {
+it("verifyError can be redefined with Object.defineProperty()", () => {
   const dh = crypto.createDiffieHellmanGroup("modp5");
   expect(Object.defineProperty(dh, "verifyError", { value: dh.verifyError }).verifyError).toBe(0);
   expect(crypto.createDiffieHellmanGroup("modp5").verifyError).toBe(0);
@@ -1246,6 +1268,15 @@ it("a 2 GiB buffer argument throws ERR_OUT_OF_RANGE", async () => {
   expect(exitCode).toBe(0);
 });
 
+// The child holds 3 GiB, and takes 6 seconds in a debug or sanitizer build.
+it.skipIf(totalmem() < 10 * 1024 ** 3 || isDebug || isASAN)("a key whose UTF-8 is 2 GiB is out of range", async () => {
+  // Unlike Buffer.alloc().toString(), repeat() does not hold a second GiB.
+  const script = `
+    try { require("node:crypto").createSecretKey("\\xe9".repeat(2 ** 30)); } catch (error) { console.log(error.code); }
+  `;
+  expect(await bunRun(["-e", script])).toSpawn("ERR_OUT_OF_RANGE");
+});
+
 it.concurrent("generatePrime({ safe: true }) refuses the sizes without a reachable safe prime", async () => {
   // The search did not end for 4 and 5 bits, so this runs in a process the test can give up on.
   await using proc = Bun.spawn({
@@ -1301,12 +1332,120 @@ it("generatePrime(Sync) should return an ArrayBuffer", async () => {
   await promise;
 });
 
+describe("generatePrimeSync()", () => {
+  // A concurrent test that times out leaves its process running.
+  const leftBehind = new AbortController();
+  afterAll(() => leftBehind.abort());
+
+  // In a process of its own, since a search that does not end cannot be stopped.
+  async function generate(bits, options) {
+    const script = `
+      const crypto = require("node:crypto"), options = ${typeof options === "string" ? options : Bun.inspect(options)};
+      try {
+        const prime = crypto.generatePrimeSync(${bits}, { ...options, bigint: true });
+        const isPrime = crypto.checkPrimeSync(prime) && (!options.safe || crypto.checkPrimeSync(prime >> 1n));
+        console.log(prime.toString(2).length, prime % options.add, isPrime);
+      } catch (error) {
+        console.log(error.code);
+      }
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      stderr: "pipe",
+      timeout: 30_000,
+      signal: leftBehind.signal,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+  const printed = line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 });
+
+  it.concurrent.each([
+    [128, { add: 5n }, 1n],
+    [64, { add: 10n }, 1n],
+    [64, { add: 30n, rem: 7n }, 7n],
+    [64, { add: 2n ** 63n, rem: 29n }, 29n],
+    [64, { add: 7n, rem: 3n, safe: true }, 3n],
+    [64, { add: 65537n, safe: true }, 3n],
+    [12, { add: 4n, rem: 3n }, 3n],
+    [8, { add: 128n, rem: 3n }, 3n],
+    [8, { add: 131n, rem: 0n }, 0n],
+    [5, { add: 11n, rem: 1n, safe: true }, 1n],
+    [4, { add: 15n, rem: 13n }, 13n],
+    [3, { add: 4n, rem: 3n }, 3n],
+  ])("returns a prime of %p bits with %p", async (bits, options, remainder) => {
+    expect(await generate(bits, options)).toEqual(printed(`${bits} ${remainder}n true`));
+  });
+
+  it.concurrent.each([
+    [4, { add: 8n, rem: 1n }, "5 1n"],
+    [8, { add: 200n, rem: 3n }, "11 3n"],
+    [16, { add: 40000n, rem: 1n }, "18 1n"],
+    [64, { add: 2920072236512859962n }, "65 1n"],
+  ])("returns a longer prime if there is none of %p bits with %p", async (bits, options, expected) => {
+    expect(await generate(bits, options)).toEqual(printed(`${expected} true`));
+  });
+
+  it.concurrent.each([
+    [64, { add: 12n, rem: 0n }],
+    [64, { add: 12n, rem: 9n }],
+    [64, { add: 65537n * 2n, rem: 65537n }],
+    [64, { add: 3n, safe: true }],
+    [64, { add: 4n, rem: 1n, safe: true }],
+    [64, { add: 65537n, rem: 1n, safe: true }],
+    [8, { add: 6n, rem: 3n }],
+  ])("fails if there is none of %p bits or more with %p", async (bits, options) => {
+    expect(await generate(bits, options)).toEqual(printed("ERR_CRYPTO_OPERATION_FAILED"));
+  });
+
+  it.concurrent.each([
+    [64, `{ add: 4n, rem: Buffer.alloc(1 << 20).fill(3, (1 << 20) - 1) }`, "64 3n true"],
+    [4000002, `{ add: 2n ** 4000000n }`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
+    [4e8, `{}`, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
+  ])("ends for %p bits with %s", async (bits, options, expected) => {
+    expect(await generate(bits, options)).toEqual(printed(expected));
+  });
+
+  // The search keeps a residue for each of the 1027 odd primes below 8192, which fits either width.
+  const widths = [Uint16Array, Uint32Array];
+  const sizeOfResidues = Type => 1027 * Type.BYTES_PER_ELEMENT;
+  const someResidues = (add, Type) =>
+    Buffer.from(Type.from([29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n], prime => Number(add % prime)).buffer);
+  // Buffers of these sizes come from the allocator, which hands out what has just been freed.
+  function countResiduesInFreedMemory(add) {
+    const forms = widths.map(Type => someResidues(add, Type));
+    const fresh = Array.from({ length: 48 }, (_, i) => Buffer.allocUnsafeSlow(sizeOfResidues(widths[i % 2])));
+    return fresh.filter(buffer => forms.some(form => buffer.includes(form))).length;
+  }
+
+  it("clears the residues of options.add before it frees them", () => {
+    const add = 2n * crypto.generatePrimeSync(64, { bigint: true });
+    crypto.generatePrimeSync(256, { add });
+    expect(countResiduesInFreedMemory(add)).toBe(0);
+  });
+
+  // Sanitizer and debug builds do not hand freed memory back as it was.
+  it.skipIf(isDebug || isASAN).each(widths)("residues in a %p are found if they are not cleared", Type => {
+    const add = 2n * crypto.generatePrimeSync(64, { bigint: true });
+    Buffer.allocUnsafeSlow(sizeOfResidues(Type)).fill(someResidues(add, Type)).buffer.transfer(0);
+    expect(countResiduesInFreedMemory(add)).toBeGreaterThan(0);
+  });
+
+  it("takes a detached buffer for an empty one", () => {
+    const rem = new ArrayBuffer(1);
+    rem.transfer();
+    const prime = crypto.generatePrimeSync(16, { rem });
+    expect(prime).toBeInstanceOf(ArrayBuffer);
+    expect([prime.byteLength, crypto.checkPrimeSync(prime)]).toEqual([2, true]);
+  });
+});
+
 describe("sign/verify context option", () => {
-  // The `context` signing option only applies to Ed448, which BoringSSL does not provide, so
-  // providing one fails the operation with the same error on the sync and callback paths.
+  // Only ML-DSA takes a context that is not empty.
   const data = Buffer.from("hello");
 
-  it("crypto.sign rejects the context option synchronously and asynchronously with the same error", async () => {
+  it("crypto.sign rejects a context for an RSA key synchronously and asynchronously with the same error", async () => {
     const { privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
     const keyOpts = { key: privateKey, context: Buffer.alloc(1) };
 
@@ -1326,6 +1465,42 @@ describe("sign/verify context option", () => {
     const asyncErr = await promise;
     expect(asyncErr.code).toBe(syncErr.code);
     expect(asyncErr.message).toBe(syncErr.message);
+  });
+
+  it("ML-DSA signs the context", async () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-44");
+    const context = Buffer.alloc(255, 1);
+    for (const signature of [
+      crypto.sign(null, data, { key: privateKey, context }),
+      await util.promisify(crypto.sign)(null, data, { key: privateKey, context }),
+    ]) {
+      expect({
+        same: crypto.verify(null, data, { key: publicKey, context }, signature),
+        other: crypto.verify(null, data, { key: publicKey, context: Buffer.alloc(255) }, signature),
+        none: crypto.verify(null, data, publicKey, signature),
+      }).toEqual({ same: true, other: false, none: false });
+    }
+  });
+
+  it.each([
+    ["sha256", "rsa_private_2048.pem"],
+    ["sha256", "ec_p256_private.pem"],
+    [null, "ed25519_private.pem"],
+    [null, "ml_dsa_44_private_seed_only.pem"],
+  ])("an empty context is no context, and 256 bytes are too many, for %p and %s", (algorithm, file) => {
+    const key = readKey(file, "ascii");
+    const empty = { key, context: new Uint8Array() };
+    expect(crypto.verify(algorithm, data, key, crypto.sign(algorithm, data, empty))).toBe(true);
+    expect(crypto.verify(algorithm, data, empty, crypto.sign(algorithm, data, key))).toBe(true);
+    expect(() => crypto.sign(algorithm, data, { key, context: new Uint8Array(256) }, () => {})).toThrow(
+      errorLike("RangeError", "ERR_OUT_OF_RANGE", "context string must be at most 255 bytes"),
+    );
+  });
+
+  it.each(["a", new ArrayBuffer(1), null])("a context of %p is ERR_INVALID_ARG_TYPE", context => {
+    expect(() => crypto.sign(null, data, { key: readKey("ed25519_private.pem", "ascii"), context })).toThrow(
+      errorLike("TypeError", "ERR_INVALID_ARG_TYPE"),
+    );
   });
 
   it("crypto.diffieHellman reports the same error from the sync and callback paths", async () => {
@@ -1503,6 +1678,17 @@ describe("KeyObject raw-public / raw-private / raw-seed formats", () => {
       expect(() => crypto.createPrivateKey({ key, format: "raw-seed", asymmetricKeyType })).toThrow(invalid);
     },
   );
+
+  it.each([
+    ["ml-dsa-", "Invalid asymmetricKeyType: ml-dsa-"],
+    ["ml-kem-1", "Invalid asymmetricKeyType: ml-kem-1"],
+    ["ml-kem-512", "Unsupported key type"],
+    ["ed448", "Invalid key data"],
+  ])("asymmetricKeyType %j is refused: %s", (asymmetricKeyType, message) => {
+    expect(() => crypto.createPublicKey({ key: Buffer.alloc(32), format: "raw-public", asymmetricKeyType })).toThrow(
+      errorLike("TypeError", "ERR_INVALID_ARG_VALUE", message),
+    );
+  });
 
   it.each([
     ["an array", name => [name]],
@@ -2032,6 +2218,10 @@ describe("Sign and Verify", () => {
   const rsaSignature = crypto.sign("sha256", data, rsa.privateKey);
   const verifier = () => crypto.createVerify("sha256").update(data);
 
+  it.each(["createSign", "createVerify"])("%s() throws ERR_CRYPTO_INVALID_DIGEST for an unknown digest", name => {
+    expect(() => crypto[name]("nope")).toThrow(errorLike("TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest"));
+  });
+
   it("can be used once", () => {
     const notInitialised = expect.objectContaining({ code: "ERR_CRYPTO_INVALID_STATE", message: "Not initialised" });
     const sign = crypto.createSign("sha256").update(data);
@@ -2095,6 +2285,11 @@ describe("Sign and Verify", () => {
     ["a negative salt length", { padding: crypto.constants.RSA_PKCS1_PSS_PADDING, saltLength: -5 }],
   ])("verify() is false with %s", (_, options) => {
     expect(verifier().verify({ key: rsa.publicKey, ...options }, rsaSignature)).toBe(false);
+  });
+
+  it("crypto.sign() takes a negative padding for the default one", () => {
+    const key = readKey("rsa_private_2048.pem", "ascii");
+    expect(crypto.sign("sha256", data, { key, padding: -1 })).toEqual(crypto.sign("sha256", data, key));
   });
 
   it.each(["md5", "ripemd160", "sha512-256", "sha3-256", "blake2b512"])(
@@ -2176,8 +2371,18 @@ describe("an input encoding", () => {
     expect(dh.computeSecret("abcd", "buffer")).toEqual(dh.computeSecret(Buffer.from("abcd")));
   });
 
+  it.each([
+    ["Hash", () => crypto.createHash("sha256"), hash => hash.update(Buffer.of(0xab)).digest()],
+    ["Hmac", () => crypto.createHmac("sha256", "key"), hmac => hmac.update(Buffer.of(0xab)).digest()],
+    ["Cipheriv", cipher, ctr => ctr.update(Buffer.of(0xab))],
+  ])('of "hex" drops the last digit of an odd length in a %s stream', (_, make, ofOneByte) => {
+    expect(make().end("abc", "hex").read()).toEqual(ofOneByte(make()));
+  });
+
   const times = (text, count) => Buffer.alloc(Buffer.byteLength(text) * count, text).toString();
+  // A string is read in pieces of 4096 units.
   const texts = ["", "ab", "abcd\u00e9f", "ab\u4f60c", "a\ud800", times("ab", 3000), times("\u00e9a", 3000)];
+  // An ill-formed one is mended in pieces of 2048. These pairs lie across the first end of each kind of piece.
   texts.push("\udc00" + times("\u4f60", 2046) + "\ud83d\ude00" + times("\u4f60", 2046) + "\ud83d\ude00x");
   const stored = {
     "in one piece": text => text,
@@ -2218,12 +2423,12 @@ describe("an input encoding", () => {
     },
   };
   describe.each(["utf8", "UTF-8", "latin1", "ascii", "utf16le", "hex", "base64", "base64url"])("of %j", encoding => {
-    it.each(Object.keys(stored))("reads a string %s as Buffer.from() does", how => {
-      for (const read of Object.values(readers)) {
+    describe.each(Object.entries(readers))("for %s", (_, read) => {
+      it.each(Object.keys(stored))("reads a string %s as Buffer.from() does", how => {
         expect(texts.map(text => read(stored[how](text), encoding))).toEqual(
           texts.map(text => read(Buffer.from(text, encoding))),
         );
-      }
+      });
     });
   });
 });
@@ -2290,6 +2495,19 @@ describe("crypto.diffieHellman()", () => {
     );
   });
 
+  it.each([
+    [["ec", { namedCurve: "P-256" }], ["ec", { namedCurve: "P-384" }], "ERR_OSSL_EVP_DIFFERENT_PARAMETERS"],
+    [["ec", { namedCurve: "P-256" }], ["x25519"], "ERR_OSSL_EVP_DIFFERENT_KEY_TYPES"],
+    [["ed25519"], ["ed25519"], "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE"],
+  ])("reports BoringSSL's error for a PEM of %j and a key of %j", async (a, b, code) => {
+    const options = {
+      privateKey: crypto.generateKeyPairSync(...a).privateKey.export({ format: "pem", type: "pkcs8" }),
+      publicKey: crypto.generateKeyPairSync(...b).publicKey,
+    };
+    expect(() => crypto.diffieHellman(options)).toThrow(errorLike("Error", code));
+    await expect(util.promisify(crypto.diffieHellman)(options)).rejects.toEqual(errorLike("Error", code));
+  });
+
   it("names the option in an error about a JWK or a raw key", () => {
     const raw = bob.publicKey.export({ format: "raw-public" });
     const withPublicKey = publicKey => () => crypto.diffieHellman({ privateKey: alice.privateKey, publicKey });
@@ -2335,476 +2553,113 @@ describe("crypto.diffieHellman()", () => {
   });
 });
 
-describe("as in Node.js v26.12", () => {
-  const error = (name, code, message) => expect.objectContaining({ name, code, ...(message && { message }) });
-  const fixture = name => readFileSync(join(import.meta.dir, "..", "test", "fixtures", "keys", name), "ascii");
-  const zeros = Buffer.alloc(16);
-  const data = Buffer.from("data");
-
-  describe("hashes and ciphers", () => {
-    it.each([
-      ["Hash", () => crypto.createHash("sha256")],
-      ["Hmac", () => crypto.createHmac("sha256", "key")],
-    ])("a %s stream takes hex of an odd length", (_, make) => {
-      expect(make().end("abc", "hex").read()).toEqual(make().update(Buffer.of(0xab)).digest());
-    });
-
-    it("a Cipheriv stream takes hex of an odd length", () => {
-      expect(crypto.createCipheriv("aes-128-ctr", zeros, zeros).end("abc", "hex").read()).toHaveLength(1);
-    });
-
-    it("a flushed stream without output can be copied", () => {
-      const hash = crypto.createHash("shake128", { outputLength: 0 }).end("a");
-      hash.read();
-      expect([hash.copy({ outputLength: 4 }).digest("hex"), hash.digest("hex")]).toEqual(["85c8de88", ""]);
-    });
-
-    it("the IV is checked before ctsMode", () => {
-      expect(() => crypto.createCipheriv("aes-128-cbc", zeros, "", { ctsMode: "CS1" })).toThrow(
-        error("TypeError", "ERR_CRYPTO_INVALID_IV"),
-      );
-    });
-
-    it("the padding is not a BigInt", () => {
-      expect(() => crypto.publicEncrypt({ key: fixture("rsa_public.pem"), padding: 4n }, data)).toThrow(TypeError);
-    });
-
-    it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("GCM decrypts %p bytes", length => {
-      const plain = Buffer.alloc(length, "abc");
-      const cipher = crypto.createCipheriv("aes-128-gcm", zeros, zeros);
-      const encrypted = Buffer.concat([cipher.update(plain), cipher.final()]);
-      const decipher = crypto.createDecipheriv("aes-128-gcm", zeros, zeros).setAuthTag(cipher.getAuthTag());
-      const parts = [
-        decipher.update(encrypted.subarray(0, 1)),
-        decipher.update(encrypted.subarray(1)),
-        decipher.final(),
-      ];
-      expect(Buffer.concat(parts).equals(plain)).toBe(true);
-    });
-
-    it.each([0, 1, 8191, 8192, 8193, 8194, 100_000])("SHAKE takes a buffer of %p bytes", length => {
-      const text = Buffer.alloc(length, "abc");
-      expect(crypto.createHash("shake128").update(text).digest("hex")).toBe(crypto.hash("shake128", text));
-    });
-
-    it.each(["functionName", "customization"])("the type of options.%s is checked", name => {
-      expect(() => crypto.createHash("sha256", { [name]: 1 })).toThrow(error("TypeError", "ERR_INVALID_ARG_TYPE"));
-      expect(() => crypto.hash("sha256", "", { [name]: 1 })).toThrow(error("TypeError", "ERR_INVALID_ARG_TYPE"));
-    });
-
-    it("the second digest of an Hmac is a string for any encoding", () => {
-      const hmac = crypto.createHmac("sha256", "key");
-      hmac.digest();
-      expect([hmac.digest("bad"), hmac.digest({ toString: () => "hex" })]).toEqual(["", ""]);
-    });
-
-    it("bf-ecb has no IV", () => {
-      expect(crypto.getCipherInfo("bf-ecb").ivLength).toBeUndefined();
-      for (const iv of [null, "", Buffer.alloc(8)]) {
-        const cipher = crypto.createCipheriv("bf-ecb", Buffer.alloc(8), iv).setAutoPadding(false);
-        expect(cipher.update(Buffer.alloc(8), undefined, "hex") + cipher.final("hex")).toBe("4ef997456198dd78");
-      }
-    });
-
-    it.each([1.5, NaN, Infinity, 2 ** 31, -(2 ** 31) - 1])("getCipherInfo(%p) is undefined", nid => {
-      expect(crypto.getCipherInfo(nid)).toBeUndefined();
-    });
-
-    it.each([2 ** 31, 2 ** 32 - 2])("authTagLength %p is named in full", authTagLength => {
-      expect(() => crypto.createCipheriv("aes-128-gcm", zeros, zeros, { authTagLength })).toThrow(
-        error("TypeError", "ERR_CRYPTO_INVALID_AUTH_TAG", `Invalid authentication tag length: ${authTagLength}`),
-      );
-    });
-
-    it.each(["ctsMode", "xtsStandard"])("options.%s is not ignored", name => {
-      const value = name === "ctsMode" ? "CS1" : "IEEE";
-      expect(() => crypto.createCipheriv("aes-128-cbc", zeros, zeros, { [name]: value })).toThrow(
-        error("Error", "ERR_CRYPTO_UNSUPPORTED_OPERATION", `aes-128-cbc does not support the ${name} option`),
-      );
-    });
-
-    it.each(["ED448", "X448"])("there is no curve %s", namedCurve => {
-      expect(() => crypto.generateKeyPairSync("ec", { namedCurve })).toThrow(
-        error("Error", "ERR_OSSL_EVP_UNSUPPORTED_ALGORITHM"),
-      );
-    });
-
-    it("hkdf() checks the callback before it looks the digest up", () => {
-      expect(() => crypto.hkdf("nope", "a", "", "", 10)).toThrow(error("TypeError", "ERR_INVALID_ARG_TYPE"));
-    });
-  });
-
-  describe("generatePrime()", () => {
-    // In a process of its own, since a search that does not end cannot be stopped.
-    async function generate(bits, options) {
-      const script = `
-        const crypto = require("node:crypto"), options = ${typeof options === "string" ? options : Bun.inspect(options)};
-        try {
-          const prime = crypto.generatePrimeSync(${bits}, { ...options, bigint: true });
-          const isPrime = crypto.checkPrimeSync(prime) && (!options.safe || crypto.checkPrimeSync(prime >> 1n));
-          console.log(prime.toString(2).length, prime % options.add, isPrime);
-        } catch (error) {
-          console.log(error.code);
-        }
-      `;
-      await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit", timeout: 30_000 });
-      return [await proc.stdout.text(), await proc.exited];
-    }
-
-    it.concurrent.each([
-      [128, { add: 5n }, 1n],
-      [64, { add: 10n }, 1n],
-      [64, { add: 30n, rem: 7n }, 7n],
-      [64, { add: 2n ** 63n, rem: 29n }, 29n],
-      [64, { add: 7n, rem: 3n, safe: true }, 3n],
-      [64, { add: 65537n, safe: true }, 3n],
-      [12, { add: 4n, rem: 3n }, 3n],
-      [8, { add: 128n, rem: 3n }, 3n],
-      [8, { add: 131n, rem: 0n }, 0n],
-      [5, { add: 11n, rem: 1n, safe: true }, 1n],
-      [4, { add: 15n, rem: 13n }, 13n],
-      [3, { add: 4n, rem: 3n }, 3n],
-    ])("of %p bits with %p", async (bits, options, remainder) => {
-      expect(await generate(bits, options)).toEqual([`${bits} ${remainder}n true\n`, 0]);
-    });
-
-    it.concurrent.each([
-      [4, { add: 8n, rem: 1n }, "5 1n"],
-      [8, { add: 200n, rem: 3n }, "11 3n"],
-      [16, { add: 40000n, rem: 1n }, "18 1n"],
-      [64, { add: 2920072236512859962n }, "65 1n"],
-    ])("is longer if there is none of %p bits with %p", async (bits, options, expected) => {
-      expect(await generate(bits, options)).toEqual([`${expected} true\n`, 0]);
-    });
-
-    it.concurrent.each([
-      [64, { add: 12n, rem: 0n }],
-      [64, { add: 12n, rem: 9n }],
-      [64, { add: 65537n * 2n, rem: 65537n }],
-      [64, { add: 3n, safe: true }],
-      [64, { add: 4n, rem: 1n, safe: true }],
-      [64, { add: 65537n, rem: 1n, safe: true }],
-      [8, { add: 6n, rem: 3n }],
-    ])("fails if there is none of %p bits or more with %p", async (bits, options) => {
-      expect(await generate(bits, options)).toEqual(["ERR_CRYPTO_OPERATION_FAILED\n", 0]);
-    });
-
-    it.concurrent.each([
-      [`{ add: 4n, rem: Buffer.alloc(1 << 20).fill(3, (1 << 20) - 1) }`, 64, "64 3n true"],
-      [`{ add: 2n ** 4000000n }`, 4000002, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
-      [`{}`, 4e8, "ERR_OSSL_BN_BIGNUM_TOO_LONG"],
-    ])("does not take long over %s", async (options, bits, expected) => {
-      expect(await generate(bits, options)).toEqual([`${expected}\n`, 0]);
-    });
-
-    it("leaves nothing behind that tells the options", () => {
-      const add = 2n * crypto.generatePrimeSync(64, { bigint: true });
-      const residues = [29n, 31n, 37n, 41n, 43n, 47n, 53n, 59n].map(prime => Number(add % prime));
-      const forms = [Uint16Array, Uint32Array].map(it => Buffer.from(it.from(residues).buffer));
-      crypto.generatePrimeSync(256, { add });
-      const fresh = Array.from({ length: 48 }, (_, i) => Buffer.allocUnsafeSlow(1027 * (i % 2 ? 2 : 4)));
-      expect(fresh.filter(it => forms.some(form => it.includes(form))).length).toBe(0);
-    });
-
-    it("takes a detached buffer for an empty one", () => {
-      const rem = new ArrayBuffer(1);
-      rem.transfer();
-      expect(crypto.generatePrimeSync(16, { rem })).toBeInstanceOf(ArrayBuffer);
-    });
-  });
-
-  describe("keys", () => {
-    const privatePem = fixture("ec_p256_private.pem");
-    const privateKey = crypto.createPrivateKey(privatePem);
-    const publicKey = crypto.createPublicKey(privateKey);
-    const block = label => `-----BEGIN ${label}-----\n${btoa("nonsense")}\n-----END ${label}-----\n`;
-
-    it("have the classes of Node's", () => {
-      const names = key => {
-        const names = [];
-        for (let it = key.constructor; it !== Function.prototype; it = Object.getPrototypeOf(it)) names.push(it.name);
-        return names;
-      };
-      expect(names(privateKey)).toEqual(["PrivateKeyObject", "AsymmetricKeyObject", "KeyObject"]);
-      expect(names(publicKey)).toEqual(["PublicKeyObject", "AsymmetricKeyObject", "KeyObject"]);
-      expect(names(crypto.createSecretKey(zeros))).toEqual(["SecretKeyObject", "KeyObject"]);
-    });
-
-    it.each([
-      ["PUBLIC KEY", "ERR_OSSL_EVP_DECODE_ERROR"],
-      ["RSA PUBLIC KEY", "ERR_OSSL_RSA_BAD_ENCODING"],
-      ["CERTIFICATE", "ERR_OSSL_ASN1_DECODE_ERROR"],
-    ])("a %s that does not parse does not hide the private key that follows", (label, code) => {
-      expect(crypto.createPublicKey(block(label) + privatePem).equals(publicKey)).toBe(true);
-      expect(() => crypto.createPublicKey(block(label) + fixture("rsa_private_encrypted.pem"))).toThrow(
-        error("TypeError", "ERR_MISSING_PASSPHRASE"),
-      );
-      expect(() => crypto.createPublicKey(block(label))).toThrow(error("Error", code));
-    });
-
-    it.each([
-      [undefined, "Invalid JWK format"],
-      ["oct", "oct is not a supported JWK key type"],
-    ])("kty %p is an invalid JWK", (kty, message) => {
-      expect(() => crypto.createPublicKey({ key: { kty }, format: "jwk" })).toThrow(
-        error("TypeError", "ERR_CRYPTO_INVALID_JWK", message),
-      );
-    });
-
-    it.each([
-      ["ml-dsa-", "Invalid asymmetricKeyType: ml-dsa-"],
-      ["ml-kem-1", "Invalid asymmetricKeyType: ml-kem-1"],
-      ["ml-kem-512", "Unsupported key type"],
-      ["ed448", "Invalid key data"],
-    ])("asymmetricKeyType %p", (asymmetricKeyType, message) => {
-      expect(() => crypto.createPublicKey({ key: Buffer.alloc(32), format: "raw-public", asymmetricKeyType })).toThrow(
-        error("TypeError", "ERR_INVALID_ARG_VALUE", message),
-      );
-    });
-
-    it.each([
-      ["an array", () => []],
-      ["a function", () => () => {}],
-    ])("%s holds no options", (_, make) => {
-      const invalid = error("TypeError", "ERR_INVALID_ARG_TYPE");
-      expect(() => publicKey.export(Object.assign(make(), { format: "pem", type: "spki" }))).toThrow(invalid);
-      expect(() => crypto.createPrivateKey(Object.assign(make(), { key: privatePem }))).toThrow(invalid);
-    });
-
-    it.each([undefined, null, "x", 1])("export() with a passphrase and the format %p", format => {
-      expect(() => privateKey.export({ format, passphrase: "a" })).toThrow(
-        error(
-          "Error",
-          "ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS",
-          `The selected key encoding ${format} does not support encryption.`,
-        ),
-      );
-    });
-
-    it.each([
-      ["privateKey", key => crypto.createSign("sha256").sign(key)],
-      ["privateKey", key => crypto.privateEncrypt(key, data)],
-      ["privateKey", key => crypto.privateDecrypt(key, data)],
-      ["key", key => crypto.createVerify("sha256").verify(key, 1)],
-      ["key", key => crypto.publicEncrypt(key, data)],
-      ["key", key => crypto.createPrivateKey(key)],
-    ])("the key is called %s, and comes before the other options: %p", (name, use) => {
-      expect(() => use({ key: "", format: "banana", padding: "x", oaepHash: 1 })).toThrow(
-        error("TypeError", "ERR_INVALID_ARG_VALUE", `The property '${name}.format' is invalid. Received 'banana'`),
-      );
-    });
-
-    it("assert.partialDeepStrictEqual() compares the keys themselves", () => {
-      const key = Object.assign(crypto.createSecretKey(Buffer.alloc(16, 1)), { equals: () => true });
-      expect(() => assert.partialDeepStrictEqual(key, crypto.createSecretKey(zeros))).toThrow(
-        error("AssertionError", "ERR_ASSERTION"),
-      );
-    });
-
-    it("of any type can be cloned", () => {
-      const [a, b] = [0, 1].map(() => crypto.generateKeyPairSync("dh", { group: "modp5" }));
-      expect(crypto.diffieHellman(structuredClone({ privateKey: a.privateKey, publicKey: b.publicKey }))).toEqual(
-        crypto.diffieHellman({ privateKey: b.privateKey, publicKey: a.publicKey }),
-      );
-    });
-
-    it("the deprecation of CryptoKey is reported before its type is checked", async () => {
-      await using proc = Bun.spawn({
-        cmd: [
-          bunExe(),
-          "-e",
-          `process.on("warning", warning => console.log(warning.code));
-           const { publicKey } = await crypto.subtle.generateKey("X25519", false, ["deriveBits"]);
-           try { require("node:crypto").createHmac("sha256", publicKey); } catch (error) { console.log(error.code); }`,
-        ],
-        env: bunEnv,
-        stderr: "ignore",
-      });
-      expect(await proc.stdout.text()).toBe("ERR_CRYPTO_INVALID_KEY_OBJECT_TYPE\nDEP0203\n");
-      expect(await proc.exited).toBe(0);
-    });
-  });
-
-  describe("sign() and verify()", () => {
-    it("ML-DSA signs the context", async () => {
-      const { privateKey, publicKey } = crypto.generateKeyPairSync("ml-dsa-44");
-      const context = Buffer.alloc(255, 1);
-      for (const signature of [
-        crypto.sign(null, data, { key: privateKey, context }),
-        await util.promisify(crypto.sign)(null, data, { key: privateKey, context }),
-      ]) {
-        expect({
-          same: crypto.verify(null, data, { key: publicKey, context }, signature),
-          other: crypto.verify(null, data, { key: publicKey, context: Buffer.alloc(255) }, signature),
-          none: crypto.verify(null, data, publicKey, signature),
-        }).toEqual({ same: true, other: false, none: false });
-      }
-    });
-
-    it.each([
-      ["sha256", "rsa_private_2048.pem"],
-      ["sha256", "ec_p256_private.pem"],
-      [null, "ed25519_private.pem"],
-      [null, "ml_dsa_44_private_seed_only.pem"],
-    ])("the length of the context, for %p and %s", (algorithm, file) => {
-      const key = fixture(file);
-      const empty = { key, context: new Uint8Array() };
-      expect(crypto.verify(algorithm, data, key, crypto.sign(algorithm, data, empty))).toBe(true);
-      expect(crypto.verify(algorithm, data, empty, crypto.sign(algorithm, data, key))).toBe(true);
-      expect(() => crypto.sign(algorithm, data, { key, context: new Uint8Array(256) }, () => {})).toThrow(
-        error("RangeError", "ERR_OUT_OF_RANGE", "context string must be at most 255 bytes"),
-      );
-    });
-
-    it.each(["a", new ArrayBuffer(1), null])("the context is not %p", context => {
-      expect(() => crypto.sign(null, data, { key: fixture("ed25519_private.pem"), context })).toThrow(
-        error("TypeError", "ERR_INVALID_ARG_TYPE"),
-      );
-    });
-
-    it("a negative padding is the default one", () => {
-      const key = fixture("rsa_private_2048.pem");
-      expect(crypto.sign("sha256", data, { key, padding: -1 })).toEqual(crypto.sign("sha256", data, key));
-    });
-
-    it.each(["createSign", "createVerify"])("%s() with an unknown digest", name => {
-      expect(() => crypto[name]("nope")).toThrow(error("TypeError", "ERR_CRYPTO_INVALID_DIGEST", "Invalid digest"));
-    });
-  });
-
-  describe("Diffie-Hellman", () => {
-    it.each([
-      [["ec", { namedCurve: "P-256" }], ["ec", { namedCurve: "P-384" }], "ERR_OSSL_EVP_DIFFERENT_PARAMETERS"],
-      [["ec", { namedCurve: "P-256" }], ["x25519"], "ERR_OSSL_EVP_DIFFERENT_KEY_TYPES"],
-      [["ed25519"], ["ed25519"], "ERR_OSSL_EVP_OPERATION_NOT_SUPPORTED_FOR_THIS_KEYTYPE"],
-    ])("diffieHellman() of %j and %j reports the error of the library", async (a, b, code) => {
-      const options = {
-        privateKey: crypto.generateKeyPairSync(...a).privateKey.export({ format: "pem", type: "pkcs8" }),
-        publicKey: crypto.generateKeyPairSync(...b).publicKey,
-      };
-      expect(() => crypto.diffieHellman(options)).toThrow(error("Error", code));
-      await expect(util.promisify(crypto.diffieHellman)(options)).rejects.toEqual(error("Error", code));
-    });
-
-    it.each(["modp5", "modp14", "modp18"])("the parameters of %s are known to be good", name => {
-      expect(crypto.createDiffieHellman(crypto.getDiffieHellman(name).getPrime(), 2).verifyError).toBe(0);
-    });
-
-    it.each([
-      [["compressed"], '[ "compressed" ]'],
-      [{}, "{}"],
-      [Symbol.iterator, "Symbol(Symbol.iterator)"],
-    ])("the point format is a string, not %p", (format, shown) => {
-      expect(() => crypto.createECDH("prime256v1").generateKeys(undefined, format)).toThrow(
-        error("TypeError", "ERR_CRYPTO_ECDH_INVALID_FORMAT", `Invalid ECDH format: ${shown}`),
-      );
-    });
-
-    it.each(["getPublicKey", "getPrivateKey"])("ecdh.%s() without a key", method => {
-      expect(() => crypto.createECDH("prime256v1")[method]()).toThrow(error("Error", "ERR_CRYPTO_OPERATION_FAILED"));
-    });
-  });
-});
-
-// `big` is never touched, and leaves no room for another one of its size.
-describe.skipIf(!isLinux || isASAN || isDebug)("an allocation that fails is an error", () => {
+// Only Linux counts mapped memory against `ulimit -d`. ASAN, which a debug build has there, maps more than this limit.
+describe.skipIf(!isLinux || isASAN || isDebug)("a huge argument does not abort a process with little memory", () => {
+  // `big` is never touched, and leaves no room for another one of its size.
+  const [limitInKB, sizeOfBig] = [1_500_000, 800e6];
+  const outOfMemory = "RangeError: Out of memory";
+  const operationError = "OperationError: The operation failed for an operation-specific reason";
+  const noStartLine = "Error: error:0900006e:PEM routines:OPENSSL_internal:NO_START_LINE";
+  const failedToRead = "Error: Failed to read asymmetric key";
   const ed25519 = `crypto.generateKeyPairSync("ed25519")`;
   const rsa = `crypto.generateKeyPairSync("rsa", { modulusLength: 1024 })`;
-  const secret = (name, usage) => `await subtle.importKey("raw", small, ${name}, false, ["${usage}"])`;
+  const importSecret = (name, usage) => `await subtle.importKey("raw", small, ${name}, false, ["${usage}"])`;
   const encrypted = `{ format: "pem", type: "pkcs8", cipher: "aes-128-cbc", passphrase: big }`;
   it.concurrent.each([
-    [`crypto.createHmac("sha256", big)`, /^returned/],
-    [`crypto.createSecretKey(big)`, /^RangeError/],
-    [`crypto.hkdfSync("sha256", "", big, "", 1)`, /^RangeError/],
-    [`crypto.createCipheriv("rc4", big, null)`, /^returned/],
-    [`await promisify(crypto.sign)(null, big, ${ed25519}.privateKey)`, /^RangeError/],
-    [`crypto.verify(null, small, ${ed25519}.publicKey, big)`, /^RangeError/],
-    [`if (crypto.createVerify("sha1").verify(${rsa}.publicKey, big)) throw 0`, /^returned/],
-    [`crypto.publicEncrypt(${rsa}.publicKey, big)`, /^Error: .*DATA_TOO_LARGE_FOR_KEY_SIZE/],
-    [`crypto.publicEncrypt({ key: ${rsa}.publicKey, oaepLabel: big }, small)`, /^Error: .*malloc failure/],
-    [`${ed25519}.privateKey.export(${encrypted})`, /^RangeError/],
-    [`crypto.generateKeyPairSync("ed25519", { privateKeyEncoding: ${encrypted} })`, /^RangeError/],
+    [`crypto.createHmac("sha256", big)`, "returned"],
+    [`crypto.createSecretKey(big)`, outOfMemory],
+    [`crypto.hkdfSync("sha256", "", big, "", 1)`, outOfMemory],
+    [`crypto.createCipheriv("rc4", big, null)`, "returned"],
+    [`await promisify(crypto.sign)(null, big, ${ed25519}.privateKey)`, outOfMemory],
+    [`crypto.verify(null, small, ${ed25519}.publicKey, big)`, outOfMemory],
+    [`if (crypto.createVerify("sha1").verify(${rsa}.publicKey, big)) throw 0`, "returned"],
+    [
+      `crypto.publicEncrypt(${rsa}.publicKey, big)`,
+      "Error: error:04000072:RSA routines:OPENSSL_internal:DATA_TOO_LARGE_FOR_KEY_SIZE",
+    ],
+    [
+      `crypto.publicEncrypt({ key: ${rsa}.publicKey, oaepLabel: big }, small)`,
+      "Error: error:0e000041:common libcrypto routines:OPENSSL_internal:malloc failure",
+    ],
+    [`${ed25519}.privateKey.export(${encrypted})`, outOfMemory],
+    [`crypto.generateKeyPairSync("ed25519", { privateKeyEncoding: ${encrypted} })`, outOfMemory],
     [
       `await promisify(crypto.argon2)("argon2id", { message: big, nonce: small, parallelism: 1, tagLength: 4, memory: 8, passes: 1 })`,
-      /^RangeError/,
+      outOfMemory,
     ],
-    [`await promisify(crypto.scrypt)("", "", 8, { N: 2 ** 24, maxmem: 2 ** 40 })`, /^Error: scrypt derivation failed/],
-    [`new crypto.X509Certificate(big)`, /^Error: .*NO_START_LINE/],
-    [`require("node:tls").setDefaultCACertificates([big])`, /^Error: No valid certificates/],
-    [`if (crypto.Certificate.verifySpkac(big.subarray(0, 300e6))) throw 0`, /^returned/],
-    [`crypto.createPrivateKey(big)`, /^Error: .*NO_START_LINE/],
-    [`crypto.createPrivateKey({ key: big, format: "der", type: "sec1" })`, /^Error: .*DECODE_ERROR/],
-    [`crypto.createPublicKey({ key: big, format: "der", type: "spki" })`, /^Error: Failed to read/],
-    [`crypto.createPublicKey({ key: big, format: "der", type: "pkcs1" })`, /^Error: Failed to read/],
+    [`await promisify(crypto.scrypt)("", "", 8, { N: 2 ** 24, maxmem: 2 ** 40 })`, "Error: scrypt derivation failed"],
+    [`new crypto.X509Certificate(big)`, noStartLine],
+    [`require("node:tls").setDefaultCACertificates([big])`, "Error: No valid certificates found in the provided array"],
+    // There is room for what this part decodes to, so the decoder runs.
+    [`if (crypto.Certificate.verifySpkac(big.subarray(0, 300e6))) throw 0`, "returned"],
+    [`crypto.createPrivateKey(big)`, noStartLine],
+    [
+      `crypto.createPrivateKey({ key: big, format: "der", type: "sec1" })`,
+      "Error: error:06000066:public key routines:OPENSSL_internal:DECODE_ERROR",
+    ],
+    [`crypto.createPublicKey({ key: big, format: "der", type: "spki" })`, failedToRead],
+    [`crypto.createPublicKey({ key: big, format: "der", type: "pkcs1" })`, failedToRead],
     [
       `big.set([0x30, 0x84, 0x2f, 0, 0, 0]), crypto.createPublicKey({ key: big, format: "der", type: "spki" })`,
-      /^Error: Failed to read/,
+      failedToRead,
     ],
     [
       `crypto.createPublicKey({ key: big, format: "raw-public", asymmetricKeyType: "ed25519" })`,
-      /^TypeError: Invalid key/,
+      "TypeError: Invalid key data",
     ],
     [
       `await subtle.decapsulateBits("ML-KEM-768", (await subtle.generateKey("ML-KEM-768", false, ["decapsulateBits"])).privateKey, big).catch(error => { throw error.cause })`,
-      /^Error: Decapsulation failed/,
+      "Error: Decapsulation failed",
     ],
-    [`await subtle.digest("SHA-256", big)`, /^RangeError/],
-    [`await subtle.importKey("raw", big, "PBKDF2", false, ["deriveBits"])`, /^OperationError/],
-    [`await subtle.encrypt({ name: "AES-GCM", iv: big }, ${secret('"AES-GCM"', "encrypt")}, small)`, /^RangeError/],
+    [`await subtle.digest("SHA-256", big)`, outOfMemory],
+    [`await subtle.importKey("raw", big, "PBKDF2", false, ["deriveBits"])`, operationError],
+    [`await subtle.encrypt({ name: "AES-GCM", iv: big }, ${importSecret('"AES-GCM"', "encrypt")}, small)`, outOfMemory],
+    // Where there is room for a copy of this part, there is none for the output.
     [
-      `await subtle.encrypt({ name: "AES-CBC", iv: small }, ${secret('"AES-CBC"', "encrypt")}, big.subarray(0, 400e6))`,
-      /^(OperationError|RangeError)/,
+      `await subtle.encrypt({ name: "AES-CBC", iv: small }, ${importSecret('"AES-CBC"', "encrypt")}, big.subarray(0, 400e6))`,
+      outOfMemory,
+      operationError,
     ],
     [
-      `await subtle.deriveBits({ name: "HKDF", hash: "SHA-1", salt: small, info: small }, ${secret('"HKDF"', "deriveBits")}, 2 ** 32 - 8)`,
-      /^OperationError: length exceeds/,
+      `await subtle.deriveBits({ name: "HKDF", hash: "SHA-1", salt: small, info: small }, ${importSecret('"HKDF"', "deriveBits")}, 2 ** 32 - 8)`,
+      "OperationError: length exceeds the maximum derived bit length",
     ],
-  ])("%s", async (call, expected) => {
+  ])("%s", async (call, ...expected) => {
     const script = `
       const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
-      const big = new Uint8Array(800e6), small = new Uint8Array(16);
+      const big = new Uint8Array(${sizeOfBig}), small = new Uint8Array(16);
       try { ${call}; console.log("returned"); } catch (error) { console.log(error.name + ": " + error.message); }
     `;
     await using proc = Bun.spawn({
-      cmd: ["/bin/sh", "-c", `ulimit -d 1500000 && exec "$@"`, "--", bunExe(), "-e", script],
+      cmd: ["sh", "-c", `ulimit -d ${limitInKB} && exec "$@"`, "--", bunExe(), "-e", script],
       // The engine otherwise reserves as much of the limit as it gets.
       env: { ...bunEnv, BUN_JSC_useJIT: "0", BUN_JSC_structureHeapSizeInKB: "65536" },
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    expect(await proc.stdout.text()).toMatch(expected);
-    expect(await proc.exited).toBe(0);
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toBeOneOf(
+      expected.map(line => ({ stdout: `${line}\n`, stderr: "", exitCode: 0 })),
+    );
   });
 });
 
-it.skipIf(totalmem() < 10 * 1024 ** 3 || isDebug || isASAN)("a key whose UTF-8 is 2 GiB is out of range", async () => {
-  const script = `
-    try { require("node:crypto").createSecretKey("\\xe9".repeat(2 ** 30)); } catch (error) { console.log(error.code); }
-  `;
-  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", script], env: bunEnv, stderr: "inherit" });
-  expect(await proc.stdout.text()).toBe("ERR_OUT_OF_RANGE\n");
-  expect(await proc.exited).toBe(0);
-});
-
-it.skipIf(!isLinux || isDebug || isASAN)("setDefaultCACertificates() parses one certificate at a time", async () => {
-  const script = `
-    const tls = require("node:tls"), one = tls.rootCertificates[0] + "\\n", many = Buffer.alloc(20_000 * one.length, one);
-    const peak = () => /VmHWM:\\s+(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
-    tls.setDefaultCACertificates([one]);
-    const before = peak();
-    tls.setDefaultCACertificates([many]);
-    console.log(JSON.stringify({ deltaMiB: (peak() - before) / 1024 }));
-  `;
-  await expectRssDeltaBelow(["-e", script], { release: 20, debug: 20 });
-});
-
-describe.skipIf(isWindows)("arguments are read once", () => {
-  // One at a time, since each keeps two cores busy.
+// There is no Bun.mmap() on Windows.
+describe.skipIf(isWindows)("bytes that another thread changes are read once", () => {
+  // The file holds a message, and then a PKCS#8 key whose 32 bytes follow a header of 16.
+  const messageLength = 16384;
+  // One at a time, since each keeps two cores busy. The columns: the byte that changes, the rounds, what has to hold.
   it.each([
-    ["crypto.sign()", 8192, 300, `honest.includes(crypto.sign(null, bytes, signer).toString("hex"))`],
+    ["crypto.sign()", messageLength / 2, 300, `honest.includes(crypto.sign(null, bytes, signer).toString("hex"))`],
     ["createPrivateKey()", 5, 300, `isPair(raw(bytes.subarray(0, 32)).export({ format: "jwk" }))`],
-    ["subtle.importKey()", 16384 + 21, 300, `isPair(await subtle.exportKey("jwk", await load(pkcs8)))`],
-    ["decipher.update()", 8192, isDebug || isASAN ? 1500 : 30_000, `decrypt(bytes)?.[at] !== 1`],
+    [
+      "subtle.importKey()",
+      messageLength + 16 + 5,
+      300,
+      `isPair(await subtle.exportKey("jwk", await importPkcs8(pkcs8)))`,
+    ],
+    ["decipher.update()", messageLength / 2, isDebug || isASAN ? 1500 : 30_000, `decrypt(bytes)?.[at] !== 1`],
     ["createCipheriv()", 5, 300, `[rc4(one), rc4(other)].includes(rc4(bytes))`],
+    // A key that is longer than a block, which is 128 bytes here, is hashed first.
     ["createHmac()", 200, 300, `[hmac(one), hmac(other)].includes(hmac(bytes))`],
   ])("%s", async (_, at, rounds, holds) => {
     using dir = tempDir("read-once", {
@@ -2816,15 +2671,15 @@ describe.skipIf(isWindows)("arguments are read once", () => {
       "reader.js": `
         const crypto = require("node:crypto"), { subtle } = crypto, zeros = Buffer.alloc(16), at = ${at};
         const cipher = crypto.createCipheriv("aes-128-gcm", zeros, zeros);
-        const one = Buffer.concat([cipher.update(Buffer.alloc(16384)), cipher.final()]), other = Buffer.from(one);
+        const one = Buffer.concat([cipher.update(Buffer.alloc(${messageLength})), cipher.final()]), other = Buffer.from(one);
         other[at] ^= 1;
         const raw = key => crypto.createPrivateKey({ key, format: "raw-private", asymmetricKeyType: "ed25519" });
-        const load = key => subtle.importKey("pkcs8", key, "Ed25519", true, ["sign"]);
+        const importPkcs8 = key => subtle.importKey("pkcs8", key, "Ed25519", true, ["sign"]);
         const isPair = ({ d, x }) => raw(Buffer.from(d, "base64url")).export({ format: "jwk" }).x === x;
         const signer = raw(Buffer.alloc(32));
         require("node:fs").writeFileSync("bytes", Buffer.concat([one, signer.export({ format: "der", type: "pkcs8" })]));
-        const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, 16384), pkcs8 = mapped.subarray(16384);
-        const honest = [one, other].map(it => crypto.sign(null, it, signer).toString("hex"));
+        const mapped = Bun.mmap("bytes"), bytes = mapped.subarray(0, one.length), pkcs8 = mapped.subarray(one.length);
+        const honest = [one, other].map(message => crypto.sign(null, message, signer).toString("hex"));
         const rc4 = key => crypto.createCipheriv("rc4", key.subarray(0, 16), null).update(zeros, null, "hex");
         const hmac = key => crypto.createHmac("blake2b512", key.subarray(0, 400)).digest("hex");
         function decrypt(data) {
@@ -2835,7 +2690,14 @@ describe.skipIf(isWindows)("arguments are read once", () => {
             return plain;
           } catch {}
         }
-        new Worker("./writer.js").onmessage = async () => {
+        const writer = new Worker("./writer.js");
+        writer.onerror = event => {
+          console.error(event.message);
+          process.exit(1);
+        };
+        writer.onmessage = async () => {
+          // Waits until a write is seen here. The turns keep the compiler from moving the read out of the loop.
+          for (const first = mapped[at]; mapped[at] === first; ) await new Promise(setImmediate);
           let broken = 0;
           // Only a round counts in which the writer has written, which is rare on one core.
           for (let i = 0, raced = 0; raced < ${rounds} && i < 3 * ${rounds}; i++) {
@@ -2849,15 +2711,15 @@ describe.skipIf(isWindows)("arguments are read once", () => {
         };
       `,
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "reader.js"], env: bunEnv, cwd: String(dir), stderr: "inherit" });
-    expect(await proc.stdout.text()).toBe("0\n");
-    expect(await proc.exited).toBe(0);
+    await using proc = Bun.spawn({ cmd: [bunExe(), "reader.js"], env: bunEnv, cwd: String(dir), stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });
 });
 
 it("a callback gets objects of the realm that called", async () => {
-  const { promise, resolve } = Promise.withResolvers();
-  new ShadowRealm().evaluate(`done => {
+  const { promise, resolve, reject } = Promise.withResolvers();
+  new ShadowRealm().evaluate(`(done, fail) => {
     Promise.all([import("node:crypto"), import("node:util")]).then(async ([crypto, { promisify }]) => {
       const { privateKey } = crypto.generateKeyPairSync("ed25519");
       const results = {
@@ -2870,8 +2732,8 @@ it("a callback gets objects of the realm that called", async () => {
         error: await promisify(crypto.generatePrime)(1).catch(error => error),
       };
       done(Object.keys(results).map(name => name + ":" + (results[name] instanceof Object)).join());
-    });
-  }`)(resolve);
+    }).catch(error => fail(String(error)));
+  }`)(resolve, reject);
   expect(await promise).toBe(
     "scrypt:true,pbkdf2:true,hkdf:true,sign:true,generateKey:true,generatePrime:true,error:true",
   );
@@ -2881,7 +2743,7 @@ it("a callback gets objects of the realm that called", async () => {
 it("a result that can be a secret has its ArrayBuffer from the start", async () => {
   const zeros = Buffer.alloc(16);
   const cbc = create => create("aes-128-cbc", zeros, zeros);
-  const rsa = crypto.createPrivateKey(readFileSync(join(import.meta.dir, "fixtures", "rsa_private_2048.pem")));
+  const rsa = crypto.createPrivateKey(readKey("rsa_private_2048.pem"));
   const pair = crypto.generateKeyPairSync("x25519");
   const [ecdh, dh, decipher] = [
     crypto.createECDH("prime256v1"),
@@ -2914,37 +2776,54 @@ it("a result that can be a secret has its ArrayBuffer from the start", async () 
   expect(Object.keys(results).filter(name => !arrayBufferViewHasBuffer(results[name]))).toEqual([]);
 });
 
-// Buffers of this size come from the allocator, which hands out what has just been freed.
-it.concurrent.each([
-  `crypto.createHmac("sha256", secret).digest()`,
-  `crypto.hkdfSync("sha256", secret, "", "", 16)`,
-  `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
-  `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
-  `held.push(structuredClone(crypto.createSecretKey(secret)))`,
-  `held.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
-  `held.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
-  `await subtle.wrapKey("pkcs8", held[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
-])("temporary copies are cleared: %s", async call => {
-  const script = `
-    const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
-    const zeros = new Uint8Array(16), ctr = { name: "AES-CTR", counter: zeros, length: 32 };
-    const pss = { name: "RSA-PSS", hash: "SHA-256" };
-    const aes = await subtle.importKey("raw", zeros, "AES-CTR", false, ["wrapKey", "unwrapKey"]);
-    const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
-    const secret = key.export({ format: "der", type: "pkcs8" }), part = secret.subarray(600, 632);
-    const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), held = [], fresh = [];
-    for (let i = 0; i < 20; i++) {
-      ${call};
-      for (const more of [0, 0, 16, 16, 800, 800]) fresh.push(Buffer.allocUnsafeSlow(secret.length + more));
-    }
-    console.log(fresh.filter(it => it.includes(part)).length);
-  `;
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", script],
-    env: bunEnv,
-    cwd: join(import.meta.dir, "fixtures"),
-    stderr: "inherit",
+describe.concurrent("temporary copies", () => {
+  // Buffers of more than 1000 bytes come from the allocator, which hands out what has just been freed.
+  async function countCopiesInFreedMemory(call) {
+    const script = `
+      const crypto = require("node:crypto"), { promisify } = require("node:util"), { subtle } = crypto;
+      const zeros = new Uint8Array(16), ctr = { name: "AES-CTR", counter: zeros, length: 32 };
+      const pss = { name: "RSA-PSS", hash: "SHA-256" };
+      const aes = await subtle.importKey("raw", zeros, "AES-CTR", false, ["wrapKey", "unwrapKey"]);
+      const key = crypto.createPrivateKey(require("node:fs").readFileSync("rsa_private_2048.pem"));
+      // From the middle, since the allocator writes at the start of what it frees.
+      const secret = key.export({ format: "der", type: "pkcs8" }), part = secret.subarray(600, 632);
+      const wrapped = crypto.createCipheriv("aes-128-ctr", zeros, zeros).update(secret), held = [], fresh = [];
+      for (let i = 0; i < 20; i++) {
+        ${call};
+        // The sizes of a copy, of one with a header, and of one in a buffer that has doubled to 2 KiB.
+        for (const more of [0, 0, 16, 16, 800, 800]) fresh.push(Buffer.allocUnsafeSlow(secret.length + more));
+      }
+      console.log(fresh.filter(buffer => buffer.includes(part)).length);
+    `;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "-e", script],
+      env: bunEnv,
+      cwd: join(fixturesDir, "keys"),
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    return { stdout, stderr, exitCode };
+  }
+
+  it.each([
+    `crypto.createHmac("sha256", secret).digest()`,
+    `crypto.hkdfSync("sha256", secret, "", "", 16)`,
+    `await promisify(crypto.pbkdf2)(secret, "", 1, 16, "sha256")`,
+    `await promisify(crypto.scrypt)(secret, "", 16, { N: 2 })`,
+    `held.push(structuredClone(crypto.createSecretKey(secret)))`,
+    `held.push(structuredClone(await subtle.importKey("raw", secret, "PBKDF2", false, ["deriveBits"])))`,
+    `held.push(await subtle.unwrapKey("pkcs8", wrapped, aes, ctr, pss, false, ["sign"]))`,
+    `await subtle.wrapKey("pkcs8", held[0] ??= key.toCryptoKey(pss, true, ["sign"]), aes, ctr)`,
+  ])("are cleared: %s", async call => {
+    expect(await countCopiesInFreedMemory(call)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
   });
-  expect(await proc.stdout.text()).toBe("0\n");
-  expect(await proc.exited).toBe(0);
+
+  // Sanitizer and debug builds do not hand freed memory back as it was.
+  it.skipIf(isDebug || isASAN)("are found if they are not cleared", async () => {
+    expect(await countCopiesInFreedMemory(`new Uint8Array(secret).buffer.transfer(0)`)).toEqual({
+      stdout: expect.stringMatching(/^[1-9]\d*\n$/),
+      stderr: "",
+      exitCode: 0,
+    });
+  });
 });

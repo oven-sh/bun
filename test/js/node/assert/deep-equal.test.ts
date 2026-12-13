@@ -1331,6 +1331,13 @@ describe("detached ArrayBuffer", () => {
     ).not.toThrow();
   });
 
+  test("assert.partialDeepStrictEqual compares KeyObjects by what they hold, not by an own equals()", () => {
+    const key = Object.assign(createSecretKey(Buffer.alloc(16, 1)), { equals: () => true });
+    expect(() => assert.partialDeepStrictEqual(key, createSecretKey(Buffer.alloc(16)))).toThrow(
+      expect.objectContaining({ name: "AssertionError", code: "ERR_ASSERTION" }),
+    );
+  });
+
   test("assert.partialDeepStrictEqual compares CryptoKeys by what they hold, then by own properties", () => {
     const partial = (actual: unknown, expected: unknown) => {
       const error = caught(() => assert.partialDeepStrictEqual(actual, expected));

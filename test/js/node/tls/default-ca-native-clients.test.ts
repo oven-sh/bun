@@ -1,6 +1,16 @@
 // fetch and WebSocket are built natively, so tls.setDefaultCACertificates() has to reach them as it does node:tls.
 import { expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tls as serverCert, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  expectRssDeltaBelow,
+  isASAN,
+  isDebug,
+  isLinux,
+  isWindows,
+  tls as serverCert,
+  tempDir,
+} from "harness";
 import { readFileSync } from "node:fs";
 import https from "node:https";
 import { join } from "node:path";
@@ -373,4 +383,17 @@ test.concurrent("a worker has its own default list", async () => {
     console.log(JSON.stringify({ main: await viaFetch(), worker: await promise }));
   `);
   expect(result).toEqual({ main: "OK", worker: "DEPTH_ZERO_SELF_SIGNED_CERT" });
+});
+
+// The peak is read from /proc. A debug or sanitizer build takes 3 seconds to parse 20,000 certificates.
+test.skipIf(!isLinux || isDebug || isASAN).concurrent("the list is parsed one certificate at a time", async () => {
+  const script = `
+    const tls = require("node:tls"), one = tls.rootCertificates[0] + "\\n", many = Buffer.alloc(20_000 * one.length, one);
+    const peak = () => /VmHWM:\\s+(\\d+)/.exec(require("node:fs").readFileSync("/proc/self/status", "utf8"))[1];
+    tls.setDefaultCACertificates([one]);
+    const before = peak();
+    tls.setDefaultCACertificates([many]);
+    console.log(JSON.stringify({ deltaMiB: (peak() - before) / 1024 }));
+  `;
+  await expectRssDeltaBelow(["-e", script], { release: 20, debug: 20 });
 });

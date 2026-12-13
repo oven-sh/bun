@@ -119,7 +119,7 @@ test.skipIf(isDebug && !isLinux).concurrent(
   "server-side getPeerCertificate() does not leak",
   async () => {
     // One iteration calls getPeerCertificate(), (false) and (true). That converts
-    // five certificates: 1 + 1 + 3 for the chain. With the computeRaw leak put
+    // five certificates: 1 + 1 + 3 for the chain. With the `raw` leak put
     // back, one iteration leaks 4.5 KB (6 KB on an ASAN build).
     const maxBytesPerIteration = 1500;
     // The loop has to be long enough that the bound, summed over the run, is

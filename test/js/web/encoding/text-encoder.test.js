@@ -377,15 +377,15 @@ describe("TextEncoder", () => {
 
     it("should keep the pairs of a long string that has an unpaired surrogate", () => {
       const filler = Buffer.alloc(3 * 4100, "你").toString();
+      // An ill-formed string is mended in pieces of 2048 units. These are around the ends of the first two.
       for (const offset of [2045, 2046, 2047, 2048, 4093, 4094, 4095, 4096]) {
         for (const piece of ["🌍", "\ud83c", "\udf0d", "\ud83c🌍", "🌍\udf0d"]) {
           for (const text of [
             "\udc00" + filler.slice(0, offset) + piece,
             filler.slice(0, offset) + piece + "x\ud800",
           ]) {
-            expect(new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(text))).toBe(
-              text.toWellFormed(),
-            );
+            const decoded = new TextDecoder("utf-8", { fatal: true }).decode(new TextEncoder().encode(text));
+            expect({ offset, piece, decoded }).toEqual({ offset, piece, decoded: text.toWellFormed() });
           }
         }
       }

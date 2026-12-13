@@ -40,8 +40,7 @@ xoF/4xgOUMNvA8O5H/sm5QwghflFqkpuvqdeYHLNzb0yWUvPvtTfYiA7+vo=
 // CN=agent1, no subjectAltName, so the subject is the only thing to match against.
 const cnOnlyCertPem = readFileSync(path.join(import.meta.dir, "..", "test", "fixtures", "keys", "agent1-cert.pem"));
 
-// Self-signed, CN=emptysan.test. The subjectAltName extension is present but holds an empty
-// GeneralNames SEQUENCE, so the extension prints as the empty string.
+// Self-signed, CN=emptysan.test. The subjectAltName extension is present but holds an empty GeneralNames SEQUENCE.
 const emptySanCertPem = `-----BEGIN CERTIFICATE-----
 MIIBLDCB0qADAgECAgEJMAoGCCqGSM49BAMCMBgxFjAUBgNVBAMMDWVtcHR5c2Fu
 LnRlc3QwHhcNMjQwMTAxMDAwMDAwWhcNMzQwMTAxMDAwMDAwWjAYMRYwFAYDVQQD
@@ -65,6 +64,46 @@ HRMBAf8EBTADAQH/MAoGCCqGSM49BAMCA0cAMEQCIBssqQu642CLwl1dfD7WoD0D
 qGl/+1Di3abpA8YZOtoyAiAiScaiKhxu48bWQXYW5ZoQNzAfBIwL4krTuLVAKYZc
 Vg==
 -----END CERTIFICATE-----`;
+
+// What follows makes certificates. `new X509Certificate()` does not look at the signature.
+const derLength = (n: number) =>
+  n < 128 ? [n] : n < 256 ? [0x81, n] : n < 65536 ? [0x82, n >> 8, n & 255] : [0x83, n >> 16, (n >> 8) & 255, n & 255];
+const tlv = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag, ...derLength(body.length)]), body]);
+const seq = (...parts: Buffer[]) => tlv(0x30, Buffer.concat(parts));
+const base128 = (value: bigint): number[] =>
+  value < 128n ? [Number(value)] : [...base128(value >> 7n).map(byte => byte | 0x80), Number(value & 0x7fn)];
+const arcs = (text: string) => {
+  const [first, second, ...rest] = text.split(".").map(BigInt);
+  return Buffer.from([first * 40n + second, ...rest].flatMap(base128));
+};
+const oid = (text: string) => tlv(0x06, arcs(text));
+const utf8 = (text: string) => tlv(0x0c, Buffer.from(text));
+const dn = (...attributes: [type: string, value: Buffer][]) =>
+  seq(...attributes.map(([type, value]) => tlv(0x31, seq(oid(type), value))));
+const extension = (type: string, value: Buffer) => seq(oid(type), tlv(0x04, value));
+const [CN, SAN, EKU, AIA] = ["2.5.4.3", "2.5.29.17", "2.5.29.37", "1.3.6.1.5.5.7.1.1"];
+const spki = new X509Certificate(cnOnlyCertPem).publicKey.export({ type: "spki", format: "der" });
+
+function encode({
+  subject = dn([CN, utf8("example.test")]),
+  key = spki,
+  algorithm = seq(oid("1.2.840.10045.4.3.2")),
+  extensions = [] as Buffer[],
+}) {
+  const validity = seq(tlv(0x17, Buffer.from("240101000000Z")), tlv(0x17, Buffer.from("340101000000Z")));
+  const tbs = seq(
+    tlv(0xa0, tlv(0x02, Buffer.of(2))),
+    tlv(0x02, Buffer.of(1)),
+    algorithm,
+    subject,
+    validity,
+    subject,
+    key,
+    extensions.length ? tlv(0xa3, seq(...extensions)) : Buffer.alloc(0),
+  );
+  return seq(tbs, algorithm, tlv(0x03, Buffer.of(0, 0)));
+}
+const certificate = (fields: Parameters<typeof encode>[0]) => new X509Certificate(encode(fields));
 
 describe("new X509Certificate()", () => {
   test.each([
@@ -102,6 +141,33 @@ describe("new X509Certificate()", () => {
     expect(() => new X509Certificate(input)).toThrow(
       expect.objectContaining({ name: "Error", code: `ERR_OSSL_PEM_${reason}`, library: "PEM routines", reason }),
     );
+  });
+
+  // BoringSSL reads no more than 100 KiB of DER from a BIO.
+  test("takes DER of 150 KB", () => {
+    const der = encode({ extensions: [extension("1.2.3.4", Buffer.alloc(150_000))] });
+    expect(new X509Certificate(der).raw.equals(der)).toBe(true);
+  });
+
+  test.each(["0", "0\n", "0é", "0 s:CN = a\n"])("takes PEM after %j", before => {
+    expect(new X509Certificate(`${before}\n${cnOnlyCertPem}`).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
+  });
+
+  test.each(["30b02043", "3094d4", "3082a0"])("takes PEM after the bytes %s, which are not UTF-8", before => {
+    const text = Buffer.concat([Buffer.from(before, "hex"), Buffer.from(`\n${cnOnlyCertPem}`)]);
+    expect(new X509Certificate(text).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
+  });
+
+  test("takes DER with something after it", () => {
+    const { raw } = new X509Certificate(cnOnlyCertPem);
+    expect(new X509Certificate(Buffer.concat([raw, Buffer.from("\n")])).raw).toEqual(raw);
+  });
+
+  // All but the first page stays untouched. The memory gate is for a build that copies the buffer.
+  test.skipIf(totalmem() < 10 * 1024 ** 3)("takes PEM at the start of a 2 GiB buffer", () => {
+    const buffer = new Uint8Array(2 ** 31);
+    buffer.set(Buffer.from(cnOnlyCertPem));
+    expect(new X509Certificate(buffer).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
   });
 });
 
@@ -209,10 +275,6 @@ describe("the arguments of", () => {
   });
 });
 
-const length = (n: number) =>
-  n < 128 ? [n] : n < 256 ? [0x81, n] : n < 65536 ? [0x82, n >> 8, n & 255] : [0x83, n >> 16, (n >> 8) & 255, n & 255];
-const tlv = (tag: number, body: Buffer) => Buffer.concat([Buffer.from([tag, ...length(body.length)]), body]);
-
 describe("X509Certificate validity", () => {
   const element = (der: Buffer, offset: number) => {
     let size = der[offset + 1];
@@ -223,7 +285,7 @@ describe("X509Certificate validity", () => {
     }
     return { start: offset + header, end: offset + header + size };
   };
-  // Swaps the validity of a DER certificate. `new X509Certificate()` does not look at the signature.
+  // Swaps the validity of a DER certificate.
   function withValidity(der: Buffer, from: string, to: string) {
     const outer = element(der, 0);
     const tbs = element(der, outer.start);
@@ -347,6 +409,14 @@ describe("X509Certificate.checkHost()", () => {
   });
 });
 
+test('X509Certificate.checkIP() matches "::" and throws for ":"', () => {
+  const cert = certificate({ extensions: [extension(SAN, seq(tlv(0x87, Buffer.alloc(16))))] });
+  expect(cert.checkIP("::")).toBe("::");
+  expect(() => cert.checkIP(":")).toThrow(
+    expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "Invalid name" }),
+  );
+});
+
 describe("X509Certificate.subjectAltName", () => {
   test("is the printed extension when present", () => {
     const cert = new X509Certificate(wildcardSanCertPem);
@@ -437,51 +507,18 @@ vKS1+tUUY19gsw==
   });
 });
 
-describe("what a certificate holds is spelled out in full", () => {
-  const seq = (...parts: Buffer[]) => tlv(0x30, Buffer.concat(parts));
-  const base128 = (value: bigint): number[] =>
-    value < 128n ? [Number(value)] : [...base128(value >> 7n).map(byte => byte | 0x80), Number(value & 0x7fn)];
-  const arcs = (text: string) => {
-    const [first, second, ...rest] = text.split(".").map(BigInt);
-    return Buffer.from([first * 40n + second, ...rest].flatMap(base128));
-  };
-  const oid = (text: string) => tlv(0x06, arcs(text));
-  const utf8 = (text: string) => tlv(0x0c, Buffer.from(text));
-  const name = (...attributes: [type: string, value: Buffer][]) =>
-    seq(...attributes.map(([type, value]) => tlv(0x31, seq(oid(type), value))));
-  const extension = (type: string, value: Buffer) => seq(oid(type), tlv(0x04, value));
-  const [CN, SAN, EKU, AIA] = ["2.5.4.3", "2.5.29.17", "2.5.29.37", "1.3.6.1.5.5.7.1.1"];
-  const spki = new X509Certificate(cnOnlyCertPem).publicKey.export({ type: "spki", format: "der" });
-
-  // `new X509Certificate()` does not look at the signature.
-  function encode({
-    subject = name([CN, utf8("example.test")]),
-    key = spki,
-    algorithm = seq(oid("1.2.840.10045.4.3.2")),
-    extensions = [] as Buffer[],
-  }) {
-    const validity = seq(tlv(0x17, Buffer.from("240101000000Z")), tlv(0x17, Buffer.from("340101000000Z")));
-    const tbs = seq(
-      tlv(0xa0, tlv(0x02, Buffer.of(2))),
-      tlv(0x02, Buffer.of(1)),
-      algorithm,
-      subject,
-      validity,
-      subject,
-      key,
-      extensions.length ? tlv(0xa3, seq(...extensions)) : Buffer.alloc(0),
-    );
-    return seq(tbs, algorithm, tlv(0x03, Buffer.of(0, 0)));
-  }
-  const certificate = (fields: Parameters<typeof encode>[0]) => new X509Certificate(encode(fields));
+describe("X509Certificate names and object identifiers", () => {
+  // OpenSSL takes an object identifier of up to 586 bytes. The first holds two arcs, the others hold 7 bits each.
+  const longestOid = 586;
 
   describe.each([
     ["a long object identifier", "1.2" + Buffer.alloc(300, ".12345").toString()],
     ["an arc of 128 bits", "2.25.329800735698586629295641978511506172918"],
-    ["an arc of 4088 bits", `1.2.${2n ** 4088n - 1n}`],
+    ["an arc that leaves room for one more", `1.2.${2n ** BigInt(7 * (longestOid - 2)) - 1n}`],
     ["an arc with many zeros", `1.2.${10n ** 51n}.${10n ** 34n + 1n}`],
     ["a second arc of 64 bits", `2.${2n ** 63n}`],
-    ["a second arc that is 80 less than what is stored", `2.${10n ** 34n - 80n + 79n}`],
+    // It is stored as 80 more.
+    ["a second arc that gains a digit when 80 is added", `2.${10n ** 34n - 1n}`],
   ])("%s", (_, id) => {
     const uri = tlv(0x86, Buffer.from("https://example.com/"));
 
@@ -504,7 +541,7 @@ describe("what a certificate holds is spelled out in full", () => {
     });
 
     test("as the type of an attribute", () => {
-      const subject = name([`${id}.1`, utf8("a")], [`${id}.2`, utf8("b")]);
+      const subject = dn([`${id}.1`, utf8("a")], [`${id}.2`, utf8("b")]);
       const cert = certificate({ subject, extensions: [extension(SAN, seq(tlv(0xa4, subject)))] });
       expect<object>(cert.toLegacyObject().subject).toEqual({ [`${id}.1`]: "a", [`${id}.2`]: "b" });
       expect([cert.subject, cert.issuer]).toEqual([`${id}.1=a\n${id}.2=b`, `${id}.1=a\n${id}.2=b`]);
@@ -523,23 +560,23 @@ describe("what a certificate holds is spelled out in full", () => {
     ["BMPString with a byte order mark", tlv(0x1e, Buffer.of(0xfe, 0xff, 0, 120)), "\ufeffx"],
     ["UniversalString", tlv(0x1c, Buffer.of(0, 1, 0xf6, 0)), "\u{1f600}"],
     ["UniversalString with a byte order mark", tlv(0x1c, Buffer.of(0, 0, 0xfe, 0xff, 0, 0, 0, 120)), "\ufeffx"],
-  ])("the value of an attribute is a %s", (_, value, text) => {
-    const subject = name([CN, value], [CN, utf8("second")]);
+  ])("an attribute whose value is a %s is decoded", (_, value, text) => {
+    const subject = dn([CN, value], [CN, utf8("second")]);
     expect<object>(certificate({ subject }).toLegacyObject().subject).toEqual({ CN: [text, "second"] });
   });
 
   test("an attribute whose value has no text is left out of the legacy object", () => {
-    const subject = name([CN, tlv(0x03, Buffer.of(0, 65))], ["2.5.4.10", utf8("o")]);
+    const subject = dn([CN, tlv(0x03, Buffer.of(0, 65))], ["2.5.4.10", utf8("o")]);
     expect<object>(certificate({ subject }).toLegacyObject().subject).toEqual({ O: "o" });
   });
 
   test.each([
-    ["one arc", `1.2.${2n ** 4095n}`],
-    ["many arcs", "1.2" + Buffer.alloc(2 * 586, ".1").toString()],
+    ["one arc", `1.2.${2n ** BigInt(7 * (longestOid - 1))}`],
+    ["many arcs", "1.2" + Buffer.alloc(2 * longestOid, ".1").toString()],
   ])("an object identifier of %s that is longer than OpenSSL takes does not hide what is next to it", (_, id) => {
     const uri = tlv(0x86, Buffer.from("http://a/"));
     const cert = certificate({
-      subject: name([id, utf8("a")]),
+      subject: dn([id, utf8("a")]),
       algorithm: seq(oid(id)),
       extensions: [
         extension(SAN, seq(tlv(0x82, Buffer.from("example.test")), tlv(0x88, arcs(id)))),
@@ -558,7 +595,7 @@ describe("what a certificate holds is spelled out in full", () => {
     expect(checkServerIdentity("example.test", cert.toLegacyObject())).toBeUndefined();
   });
 
-  test("attributes of one relative distinguished name", () => {
+  test("attributes of one relative distinguished name are joined with +", () => {
     const attribute = (type: string, value: string) => seq(oid(type), utf8(value));
     const subject = seq(
       tlv(0x31, Buffer.concat([attribute(CN, "a"), attribute("2.5.4.10", "b")])),
@@ -573,7 +610,7 @@ describe("what a certificate holds is spelled out in full", () => {
     ["an empty sequence", seq()],
     ["a set", tlv(0x31, tlv(0x82, Buffer.from("other.test")))],
     ["NULL", tlv(0x05, Buffer.alloc(0))],
-  ])("the subject alternative names are %s", (_, value) => {
+  ])("subjectAltName throws, and checkServerIdentity() refuses, if the extension holds %s", (_, value) => {
     const cert = certificate({ extensions: [extension(SAN, value)] });
     expect(() => cert.subjectAltName).toThrow("Failed to format subject alternative name");
     expect(checkServerIdentity("example.test", cert.toLegacyObject())).toMatchObject({
@@ -588,48 +625,17 @@ describe("what a certificate holds is spelled out in full", () => {
     const cert = certificate({ extensions: [extension(AIA, seq())] });
     expect([cert.infoAccess, cert.toLegacyObject().infoAccess]).toEqual([undefined, undefined]);
   });
+});
 
-  test("the digits of the exponent are those of the modulus", () => {
+describe("X509Certificate.toLegacyObject()", () => {
+  test("exponent is uppercase hex", () => {
     const { n } = createPublicKey({ key: spki, type: "spki", format: "der" }).export({ format: "jwk" });
     const key = createPublicKey({ key: { kty: "RSA", n, e: "AKvN7w" }, format: "jwk" });
     const cert = certificate({ key: key.export({ type: "spki", format: "der" }) });
     expect(cert.toLegacyObject().exponent).toBe("0xABCDEF");
   });
 
-  test("checkIP() takes what net.isIP() takes", () => {
-    const cert = certificate({ extensions: [extension(SAN, seq(tlv(0x87, Buffer.alloc(16))))] });
-    expect(cert.checkIP("::")).toBe("::");
-    expect(() => cert.checkIP(":")).toThrow(
-      expect.objectContaining({ code: "ERR_INVALID_ARG_VALUE", message: "Invalid name" }),
-    );
-  });
-
-  test("DER of 150 KB", () => {
-    const der = encode({ extensions: [extension("1.2.3.4", Buffer.alloc(150_000))] });
-    expect(new X509Certificate(der).raw.equals(der)).toBe(true);
-  });
-
-  test.each(["0", "0\n", "0é", "0 s:CN = a\n"])("PEM can come after %j", before => {
-    expect(new X509Certificate(`${before}\n${cnOnlyCertPem}`).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
-  });
-
-  test.each(["30b02043", "3094d4", "3082a0"])("PEM can come after the bytes %s, which are not UTF-8", before => {
-    const text = Buffer.concat([Buffer.from(before, "hex"), Buffer.from(`\n${cnOnlyCertPem}`)]);
-    expect(new X509Certificate(text).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
-  });
-
-  test("DER can have something after it", () => {
-    const { raw } = new X509Certificate(cnOnlyCertPem);
-    expect(new X509Certificate(Buffer.concat([raw, Buffer.from("\n")])).raw).toEqual(raw);
-  });
-
-  test.skipIf(totalmem() < 10 * 1024 ** 3)("PEM at the start of 2 GiB", () => {
-    const buffer = new Uint8Array(2 ** 31);
-    buffer.set(Buffer.from(cnOnlyCertPem));
-    expect(new X509Certificate(buffer).raw).toEqual(new X509Certificate(cnOnlyCertPem).raw);
-  });
-
-  test("the legacy object has a raw of its own", () => {
+  test("raw is a copy", () => {
     const cert = certificate({});
     const { raw } = cert.toLegacyObject();
     expect(raw).not.toBe(cert.raw);

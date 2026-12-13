@@ -514,6 +514,42 @@ describe("WebSocket", () => {
     ]);
   });
 
+  test("a socket that was open before start() has its messages traced, without a link", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
+        const spans = [];
+        const server = Bun.serve({
+          port: 0,
+          fetch(req, srv) { srv.upgrade(req); },
+          websocket: { message(ws, m) { ws.send(m); } },
+        });
+        const ws = new WebSocket("ws://127.0.0.1:" + server.port + "/");
+        ws.onerror = ws.onclose = () => process.exit(1);
+        await new Promise(r => (ws.onopen = r));
+        const echo = m => new Promise(r => ((ws.onmessage = r), ws.send(m)));
+        const exporters = [{ export(b) { spans.push(...b); } }];
+        await echo("1");
+        Bun.otel.start({ exporters, instrumentations: { websocket: "always" } });
+        await echo("22");
+        await Bun.otel.forceFlush();
+        Bun.otel.start({ exporters, instrumentations: { websocket: "nested" } });
+        await echo("333");
+        await Bun.otel.forceFlush();
+        console.log(JSON.stringify(spans.map(s => [s.name, s.attributes["websocket.message.length"], s.links])));
+        process.exit(0);
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
+    });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(stdout.trim()).toBe(JSON.stringify([["websocket.message", 2, []]]));
+    expect(exitCode).toBe(0);
+  });
+
   test("message handlers that never settle go with their promise after the socket has closed", async () => {
     await using proc = Bun.spawn({
       cmd: [

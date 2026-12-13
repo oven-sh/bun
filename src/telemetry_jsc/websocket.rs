@@ -9,36 +9,30 @@ use crate::context::Parent;
 use crate::held::HeldSpan;
 use crate::native;
 
-struct Traced {
-    /// Messages link to the request that was upgraded. As its children they would make a trace without an end.
-    upgrade: Option<SpanContext>,
-}
-
-/// One word, null while tracing is off.
-pub struct TracedSocket(Option<Box<Traced>>);
+/// The span of the request that was upgraded, which messages link to: as its children they would make a trace without
+/// an end. One word, null if there was none.
+pub struct TracedSocket(Option<Box<SpanContext>>);
 
 impl TracedSocket {
     /// While the handler of the upgrade runs.
     #[inline(always)]
     pub fn new(global: &JSGlobalObject) -> TracedSocket {
-        TracedSocket(bun_telemetry::enabled(Instrument::WebSocket).then(|| {
-            removable_body_behind_value!(Telemetry, {
-                Box::new(Traced {
-                    upgrade: native::active_span_context(global),
-                })
-            })
-        }))
+        if !bun_telemetry::enabled(Instrument::WebSocket) {
+            return TracedSocket(None);
+        }
+        removable_body_behind_value!(Telemetry, {
+            TracedSocket(native::active_span_context(global).map(Box::new))
+        })
     }
 
     #[inline(always)]
     pub fn begin_message(&self, global: &JSGlobalObject, opcode: Opcode, len: usize) -> HeldSpan {
-        let Some(traced) = &self.0 else {
+        let instrument = Instrument::WebSocket;
+        if !bun_telemetry::enabled(instrument) {
             return HeldSpan::default();
-        };
+        }
         removable_body_behind_value!(Telemetry, {
-            let instrument = Instrument::WebSocket;
-            let is_wanted = bun_telemetry::enabled(instrument)
-                && (traced.upgrade.is_some() || bun_telemetry::allows_root(instrument));
+            let is_wanted = self.0.is_some() || bun_telemetry::allows_root(instrument);
             let Some(data) = is_wanted
                 .then(|| {
                     native::start_under(global, Parent::default(), instrument, SpanKind::Server)
@@ -59,7 +53,7 @@ impl TracedSocket {
                     },
                 );
                 r.attr("websocket.message.length", len as i64);
-                if let Some(upgrade) = &traced.upgrade {
+                if let Some(upgrade) = &self.0 {
                     r.begin_link(upgrade, b"");
                 }
             });

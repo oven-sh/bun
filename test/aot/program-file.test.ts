@@ -1,16 +1,21 @@
 // `--no-compile-runtime` writes the compiled program without Bun, and `bun --aot-program-file` runs that file.
 import { afterAll, expect } from "bun:test";
-import { bunEnv, bunExe, isArm64, isASAN, isWindows, tempDirWithBunTypes as tempDir } from "harness";
+import { bunEnv, bunExe, isArm64, isASAN, isLinux, isWindows, tempDirWithBunTypes as tempDir } from "harness";
 import {
   appendFileSync,
+  closeSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   statSync,
   symlinkSync,
+  truncateSync,
+  utimesSync,
   writeFileSync,
+  writeSync,
 } from "node:fs";
 import { join } from "node:path";
 import "./hardened";
@@ -245,30 +250,55 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
     );
   });
 
-  test.skipIf(isWindows || isASAN).each([
-    ["written-over", (path: string) => appendFileSync(path, "x"), true],
-    ["moved-over", (path: string) => renameSync(join(folder, copyOfApp("moved")), path), false],
-  ])("says so where a crash follows a write to it: %s", async (name, change, isBlamed) => {
-    const path = copyOfApp(name);
-    await using proc = Bun.spawn({
-      cmd: withoutCoreDump([bunExe(), "--aot-program-file", path, "wait"]),
-      cwd: folder,
-      env: { ...runEnv, ...withoutCrashReport },
-      stdin: "pipe",
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    await proc.stdout.getReader().read();
-    change(join(folder, path));
-    proc.kill("SIGSEGV");
-    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-    if (!isBlamed) return expect(stderr).toContain("Segmentation fault at address");
-    expect(stderr).toBe(
-      `error: "${path}" was written over while the program ran from it\n` +
-        "note: replace a program file with mv, which leaves a running program alone\n",
-    );
-    expect(exitCode).toBe(1);
-  });
+  function changeLastByte(path: string) {
+    const descriptor = openSync(path, "r+");
+    writeSync(descriptor, "x", statSync(path).size - 1);
+    closeSync(descriptor);
+  }
+  function copyOverItselfWithItsTimes(path: string) {
+    const bytes = readFileSync(path);
+    truncateSync(path);
+    writeFileSync(path, bytes);
+    utimesSync(path, 1, 1);
+  }
+  const changes: [string, (path: string) => void, boolean][] = [
+    ["appended-to", path => appendFileSync(path, "x"), true],
+    ["changed-in-place", changeLastByte, true],
+    ["touched", path => utimesSync(path, 2, 2), false],
+    ["moved-over", path => renameSync(join(folder, copyOfApp("moved")), path), false],
+  ];
+  if (isLinux) changes.push(["copied-over", copyOverItselfWithItsTimes, true]);
+  test.skipIf(isWindows || isASAN).each(changes)(
+    "says so where a crash follows a write to it: %s",
+    async (name, change, isBlamed) => {
+      const path = copyOfApp(name);
+      utimesSync(join(folder, path), 1, 1);
+      await using proc = Bun.spawn({
+        cmd: withoutCoreDump([bunExe(), "--aot-program-file", path, "wait"]),
+        cwd: folder,
+        env: { ...runEnv, ...withoutCrashReport },
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      await proc.stdout.getReader().read();
+      if (isLinux) {
+        // A thread that runs while the file is cut short ends the process before Bun can speak.
+        proc.kill("SIGSTOP");
+        while (!readFileSync(`/proc/${proc.pid}/stat`, "utf8").includes(") T ")) await Bun.sleep(1);
+      }
+      change(join(folder, path));
+      proc.kill("SIGSEGV");
+      if (isLinux) proc.kill("SIGCONT");
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      if (!isBlamed) return expect(stderr).toContain("Segmentation fault at address");
+      expect(stderr).toBe(
+        `error: "${path}" was written over while the program ran from it\n` +
+          "note: replace a program file with mv, which leaves a running program alone\n",
+      );
+      expect(exitCode).toBe(1);
+    },
+  );
 
   test.each([
     ["other-build", ""],
@@ -443,7 +473,7 @@ console.log(fill(0xe8));
     });
     const result = await build(String(dir), "compile", "--no-compile-runtime", "app.ts");
     expect(result.stderr.split("\n").filter(line => line.startsWith("warn: "))).toEqual([
-      `warn: TS100173: This looks for "tool.sh" on disk, and once the executable is moved, there is nothing there. Ship it with the program file and pass its path in an argument or an environment variable`,
+      `warn: TS100173: This looks for "tool.sh" on disk, and once the program is moved, there is nothing there. Ship it with the program file and pass its path in an argument or an environment variable`,
     ]);
     expect(result.exitCode).toBe(0);
   });

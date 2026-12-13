@@ -2444,7 +2444,7 @@ impl TemporaryExecutable {
             }
             Err(E::EISDIR) => Err(CompileError::is_directory(outfile)),
             Err(err) => Err(CompileError::fmt(format_args!(
-                "failed to move executable to {}: {}",
+                "failed to move the output to {}: {}",
                 bstr::BStr::new(output_path.as_bytes()),
                 err
             ))),

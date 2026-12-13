@@ -2,7 +2,7 @@ use bun_sema::atom::Interner;
 use bun_sema::bind::{Binding, Bound, Decl, SymbolId};
 use bun_sema::hir::{
     ClassId, ExportSpecId, ExprId, ExprKind, File, Flags, FnId, MemberKind, PatId, PatKind,
-    StmtKind, VarDeclId, VarKind,
+    StmtKind, VarDeclId, VarKind, is_moved_to_file_start,
 };
 use bun_sema::resolve::TreeChange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -35,6 +35,7 @@ struct Finder<'f, 's> {
     hir: &'f File<'s>,
     bound: &'f Bound<'s>,
     statements: Vec<(u32, u32)>,
+    moved_to_start: FxHashSet<u32>,
     variables: FxHashMap<SymbolId, Variable>,
     functions: Vec<Function>,
     names_of_functions: FxHashSet<SymbolId>,
@@ -78,7 +79,7 @@ impl Finder<'_, '_> {
         });
     }
 
-    fn add_class(&mut self, statement: u32, class: ClassId, symbol: Option<SymbolId>) {
+    fn add_class(&mut self, created_by: u32, class: ClassId, symbol: Option<SymbolId>) {
         let hir = self.hir;
         let mut members = hir[class].members.iter();
         let runs_at_once = !hir.decorators.is_empty()
@@ -105,7 +106,7 @@ impl Finder<'_, '_> {
             if let Some(start) = start {
                 self.add_function(Function {
                     symbol,
-                    created_by: statement,
+                    created_by,
                     runs_at_once,
                     start,
                     end: member.loc.end,
@@ -123,11 +124,14 @@ impl Finder<'_, '_> {
                 return false;
             }
             self.statements.push((statement.start, statement.loc.end));
+            if is_moved_to_file_start(hir, id) {
+                self.moved_to_start.insert(index);
+            }
             match statement.kind {
                 StmtKind::Fn(function) => self.add_declared_function(index, function),
                 StmtKind::Class(class) => {
                     let symbol = self.bound.declared_symbol(Decl::Class(class)).some();
-                    self.add_class(index, class, symbol);
+                    self.add_class(0, class, symbol);
                 }
                 StmtKind::Var(declarations) => {
                     let mut constants = Vec::new();
@@ -181,7 +185,12 @@ impl Finder<'_, '_> {
         }
         let next = self.statements.partition_point(|it| it.0 <= position);
         match next.checked_sub(1) {
-            Some(index) if position < self.statements[index].1 => Place::Statement(index as u32),
+            Some(index)
+                if position < self.statements[index].1
+                    && !self.moved_to_start.contains(&(index as u32)) =>
+            {
+                Place::Statement(index as u32)
+            }
             _ => Place::Unknown,
         }
     }
@@ -290,6 +299,7 @@ pub(crate) fn declare_constants<'s>(
         hir,
         bound,
         statements: Vec::new(),
+        moved_to_start: FxHashSet::default(),
         variables: FxHashMap::default(),
         functions: Vec::new(),
         names_of_functions: FxHashSet::default(),

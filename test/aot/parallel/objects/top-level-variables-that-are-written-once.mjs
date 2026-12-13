@@ -58,6 +58,12 @@ said.push(recursive(2));
 var args = Symbol("args"), late2 = "top";
 said.push(args.description, late2);
 
+said.push(attempt(() => new Moved().look()));
+var early2 = attempt(() => new Moved().own());
+class Moved { look() { return typeof BEHIND; } own() { return typeof early2; } }
+var BEHIND = Symbol('behind');
+said.push(early2, new Moved().look());
+
 class Reader {
   kind = KIND;
   static made = 0;

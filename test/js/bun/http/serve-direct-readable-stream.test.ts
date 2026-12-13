@@ -84,6 +84,59 @@ test("estimateShallowMemoryUsageOf(controller) includes the sink until the contr
   expect(attached).toBeGreaterThan(detached);
 });
 
+test("HTTPResponseSink pools at most 64 KiB on both first use and reuse", async () => {
+  // A fresh process starts with an empty per-thread ByteListPool.
+  await using proc = Bun.spawn({
+    cmd: [
+      bunExe(),
+      "-e",
+      `
+        import { estimateShallowMemoryUsageOf as size } from "bun:jsc";
+        import { strict as assert } from "node:assert";
+        const before = [], after = [];
+        const limit = 64 * 1024;
+        using server = Bun.serve({
+          port: 0,
+          hostname: "127.0.0.1",
+          fetch(req) {
+            const length = Number(new URL(req.url).pathname.slice(1));
+            return new Response(new ReadableStream({
+              type: "direct",
+              pull(c) {
+                before.push(size(c));
+                // A small prefix makes the next write go through the sink buffer.
+                c.write("a");
+                c.write(Buffer.alloc(length - 1, "b"));
+                after.push(size(c));
+                c.close();
+              },
+            }));
+          },
+        });
+        for (const length of [limit + 1, 2, limit, 2, limit + 1, 2]) {
+          const response = await fetch(new URL("/" + length, server.url));
+          assert.equal(await response.text(), "a" + Buffer.alloc(length - 1, "b").toString());
+        }
+        console.log(JSON.stringify({
+          grew: after[0] > before[0] + limit / 2,
+          freshReleased: before[1] === before[0],
+          keptAtLimit: after[2] > before[2] + limit / 2 && before[3] === after[2],
+          reusedReleased: after[4] > before[4] && before[5] === before[0],
+        }));
+      `,
+    ],
+    env: bunEnv,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim(), stderr, exitCode }).toEqual({
+    stdout: '{"grew":true,"freshReleased":true,"keptAtLimit":true,"reusedReleased":true}',
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 // Sentry BUN-2WJA / BUN-2WKB: JSReadable*Controller.end() ran the onClose
 // callback (via detach()) before calling endWithSink() on the stashed sink
 // pointer. If the stream's pull() promise had already settled, the queued

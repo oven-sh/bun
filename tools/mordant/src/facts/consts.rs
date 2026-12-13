@@ -3,10 +3,13 @@
 use mordant_world::ir::{self, Value};
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashMap;
+use rustc_hir::Node;
+use rustc_hir::TyKind::Array;
+use rustc_hir::def::DefKind;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, Scalar, alloc_range};
 use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mir::{self, Body, ConstOperand, ConstValue};
-use rustc_middle::ty::{self, EarlyBinder, Instance, Ty, TypeVisitableExt, TypingEnv};
+use rustc_middle::ty::{self, EarlyBinder, GenericArgs, Instance, Ty, TypeVisitableExt, TypingEnv};
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, sym};
 
@@ -27,12 +30,12 @@ fn is_about_target(predicate: &str) -> bool {
         })
 }
 
-/// The `bool` constants of a body.
+/// The constants of a body.
 struct Constants<'tcx>(Vec<ConstOperand<'tcx>>);
 
 impl<'tcx> Visitor<'tcx> for Constants<'tcx> {
     fn visit_const_operand(&mut self, constant: &ConstOperand<'tcx>, _: mir::Location) {
-        self.0.extend(constant.ty().is_bool().then_some(*constant));
+        self.0.push(*constant);
     }
 }
 
@@ -59,8 +62,10 @@ impl<'tcx> Recorder<'tcx> {
                         true => !named.args.has_non_region_param(),
                         false => named.args.non_erasable_generics().next().is_none(),
                     };
-                    let varies = ty.is_bool() && self.follows_build_option(named, 0);
-                    let evaluated = (is_sound && !varies && self.is_small(ty))
+                    let item = (named.def, named.args);
+                    let varies =
+                        |this: &mut Self| ty.is_scalar() && this.follows_build_option(item, 0);
+                    let evaluated = (is_sound && self.is_small(ty) && !varies(self))
                         .then(|| tcx.const_eval_resolve(env, named, c.span).ok());
                     match evaluated.flatten() {
                         Some(value) => self.value(value, ty, 0),
@@ -93,18 +98,23 @@ impl<'tcx> Recorder<'tcx> {
         !text.is_ok_and(|it| is_about_target(it.split_once('!').map_or("", |it| it.1)))
     }
 
-    /// Whether the value of the constant can come from such a `cfg!`.
-    fn follows_build_option(&mut self, named: mir::UnevaluatedConst<'tcx>, depth: usize) -> bool {
+    /// Whether the value of the constant or the `const fn` can come from such a `cfg!`.
+    fn follows_build_option(&mut self, mut item: (DefId, GenericArgs<'tcx>), depth: usize) -> bool {
         let tcx = self.tcx;
-        if named.args.has_non_region_param() || depth > MAX_NESTED_CONSTANTS {
+        if matches!(
+            tcx.crate_name(item.0.krate),
+            sym::core | sym::alloc | sym::std
+        ) {
+            return false;
+        }
+        if item.1.has_non_region_param() || depth > MAX_NESTED_CONSTANTS {
             return true;
         }
-        let mut item = (named.def, named.args);
-        if tcx.trait_of_assoc(named.def).is_some() {
+        if tcx.trait_of_assoc(item.0).is_some() {
             let env = TypingEnv::fully_monomorphized();
-            let args = ty::Unnormalized::new_wip(named.args);
+            let args = ty::Unnormalized::new_wip(item.1);
             let resolved = (tcx.try_normalize_erasing_regions(env, args).ok())
-                .and_then(|args| Instance::try_resolve(tcx, env, named.def, args).ok());
+                .and_then(|args| Instance::try_resolve(tcx, env, item.0, args).ok());
             match resolved.flatten() {
                 Some(it) if tcx.defaultness(it.def_id()).has_value() => {
                     item = (it.def_id(), it.args);
@@ -117,17 +127,23 @@ impl<'tcx> Recorder<'tcx> {
         }
         self.build_options.insert(item, false);
         let (id, args) = item;
-        let follows = if tcx.is_trivial_const(id) {
-            self.literal_is_build_option(id)
+        let follows = if let Some((_, ty)) = tcx.trivial_const(id) {
+            ty.is_bool() && self.literal_is_build_option(id)
         } else {
             let mut constants = Constants(Vec::new());
             constants.visit_body(tcx.mir_for_ctfe(id));
-            constants.0.iter().any(|it| match it.const_ {
-                mir::Const::Unevaluated(named, _) => {
-                    let named = EarlyBinder::bind(tcx, named).instantiate(tcx, args);
-                    self.follows_build_option(named.skip_norm_wip(), depth + 1)
-                }
-                _ => self.is_build_option(it.span),
+            constants.0.iter().any(|it| {
+                let (id, inner) = match (it.const_, *it.ty().kind()) {
+                    (mir::Const::Unevaluated(named, _), _) if named.promoted.is_none() => {
+                        (named.def, named.args)
+                    }
+                    (_, ty::FnDef(id, inner)) if tcx.is_const_fn(id) => {
+                        (id, tcx.instantiate_bound_regions_with_erased(inner))
+                    }
+                    _ => return self.is_build_option(it.span),
+                };
+                let inner = EarlyBinder::bind(tcx, inner).instantiate(tcx, args);
+                self.follows_build_option((id, inner.skip_norm_wip()), depth + 1)
             })
         };
         self.build_options.insert(item, follows);
@@ -137,13 +153,35 @@ impl<'tcx> Recorder<'tcx> {
     /// For a `bool` constant without MIR.
     fn literal_is_build_option(&self, id: DefId) -> bool {
         let tcx = self.tcx;
-        let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
+        let text = match tcx.def_kind(id) {
+            DefKind::AnonConst => (tcx.sess.source_map().span_to_snippet(tcx.def_span(id)))
+                .map(|it| format!("={}", it.trim_matches(['{', '}']))),
+            _ => tcx.sess.source_map().span_to_next_source(tcx.def_span(id)),
+        };
         let text = text.unwrap_or_default();
         let value = text
             .split(';')
             .next()
             .and_then(|it| it.trim().strip_prefix('='));
         !value.is_some_and(|it| is_about_target(it.trim().trim_start_matches("cfg!")))
+    }
+
+    /// The bodies that give such a constant as the argument for a `const` parameter. Only their
+    /// calls take it for unknown: in a type, it is what this build makes it.
+    pub(super) fn find_varying_arguments(&mut self) {
+        let tcx = self.tcx;
+        for local in tcx.hir_body_owners() {
+            let id = local.to_def_id();
+            let mut around = tcx.hir_parent_iter(tcx.local_def_id_to_hir_id(local));
+            if tcx.def_kind(id) == DefKind::AnonConst
+                && tcx.anon_const_kind(id) == ty::AnonConstKind::MCG
+                && tcx.type_of(id).skip_binder().is_scalar()
+                && !matches!(around.nth(1), Some((_, Node::Ty(it))) if matches!(it.kind, Array(..)))
+                && self.follows_build_option((id, GenericArgs::empty()), 0)
+            {
+                self.vary_arguments.insert(tcx.parent(id));
+            }
+        }
     }
 
     /// The compiler keeps no MIR for a constant that is only a literal.
@@ -350,6 +388,12 @@ impl<'tcx> Recorder<'tcx> {
         is_whole.then_some(constant.value)
     }
 
+    /// Whether the cast makes a `dyn` value, or an address of a function pointer.
+    fn hides_code(&self, from: Ty<'tcx>, to: Ty<'tcx>) -> bool {
+        let is_dyn = |it: ty::GenericArg<'tcx>| it.as_type().is_some_and(Ty::is_trait);
+        to.walk().any(is_dyn) || (from.is_fn_ptr() && !to.is_fn_ptr())
+    }
+
     /// The value of a borrowed constant that is only literals and constructors.
     pub(super) fn fold_promoted(&mut self, body: &Body<'tcx>) -> Option<Value> {
         let mut values: FxHashMap<mir::Local, Value> = FxHashMap::default();
@@ -365,6 +409,9 @@ impl<'tcx> Recorder<'tcx> {
                     _ => values.get(&it.place()?.as_local()?).cloned(),
                 };
                 let value = match &assign.1 {
+                    mir::Rvalue::Cast(_, it, to) if self.hides_code(it.ty(body, self.tcx), *to) => {
+                        return None;
+                    }
                     mir::Rvalue::Use(it, _)
                     | mir::Rvalue::Cast(mir::CastKind::PointerCoercion(..), it, _) => {
                         operand(self, it)?

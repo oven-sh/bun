@@ -189,8 +189,20 @@ fn is_string(expr: Expr, text: &'static [u8]) -> bool {
     matches!(expr.unwrap_inlined().data, ExprData::EString(string) if string.eql_comptime(text))
 }
 
+/// The body of the `((_a) => class {})()` that `finish_expr` makes. A written call has its parenthesis.
+fn wrapped_class(value: Expr) -> Option<StoreRef<S::Return>> {
+    let call = value
+        .data
+        .e_call()
+        .filter(|it| it.close_paren_loc.is_empty())?;
+    match call.target.data.e_arrow()?.body.stmts.first()?.data {
+        StmtData::SReturn(s) if s.value?.is_anonymous_named() => Some(s),
+        _ => None,
+    }
+}
+
 fn takes_name(value: Expr) -> bool {
-    value.is_anonymous_named()
+    value.is_anonymous_named() || wrapped_class(value).is_some()
 }
 
 fn function_of(prop: &Property) -> Option<StoreRef<E::Function>> {
@@ -534,12 +546,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
         prop: &Property,
         value: &mut Expr,
     ) {
-        // `this.x = class {}` gives no name. Class decorators are told one all the same.
+        // `lower_field` gives the name, if any. Class decorators are told one all the same.
         let analysis = self.info.analyze_property(prop);
         if analysis.kind == ElementKind::Field
             && analysis.may_move_initializer_into_ctor()
             && analysis.decorators != Decorators::Standard
-            && !self.info.names_assigned_functions
+            && (!self.info.names_assigned_functions || matches!(p.name_to_keep, Some([])))
             && matches!(value.data, ExprData::EClass(class) if class.ts_decorators.is_empty())
         {
             p.name_to_keep = None;
@@ -1031,6 +1043,12 @@ impl<'a, const TYPESCRIPT: bool> LowerClassContext<'a, TYPESCRIPT> {
 
     /// `bun run` folds `{ key: value }.key` in a function, unless the object has a second property.
     fn keep_name_in_output(p: &P<'a, '_, TYPESCRIPT>, value: Expr, key: Expr) -> Expr {
+        if let Some(mut body) = wrapped_class(value) {
+            body.value = body
+                .value
+                .map(|class| Self::keep_name_in_output(p, class, key));
+            return value;
+        }
         if p.options.features.commonjs_at_runtime || !value.is_anonymous_named() {
             return Self::keep_function_name(p, value, key);
         }

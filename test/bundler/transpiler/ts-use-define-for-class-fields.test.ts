@@ -266,6 +266,14 @@ describe("tsconfig compilerOptions.useDefineForClassFields", () => {
       [1, "k0", 2, 3, 2],
     ],
     [
+      "each class of a computed field has its own decorators",
+      `let n = 0, k = "k";
+       const dec = value => () => () => value;
+       class A { [k + 1] = class extends Base { @(dec(++n)) x = 0; a = 0; }; }
+       log.push([new A(), new A()].map(({ k1 }) => [k1.name, new k1().x]).join());`,
+      ["set 0", "set 0", "k1,1,k1,2"],
+    ],
+    [
       "an initializer does not see the names of the constructor",
       `class A { a = key("a"); b = typeof Map; constructor(key) { { var Map = key; } this.c = { key, Map }; } }
        log.push(new A(1));`,

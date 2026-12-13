@@ -1172,11 +1172,11 @@ test("parseArgs names an option after the first toString() of its argument", asy
     stdout: [
       "--foo=bar Unknown option '--foo'",
       "--foo=bar --foo,-a",
-      "-ab Unknown option 'b'",
+      "-ab Unknown option '-b'",
       "-ab -a,-b,-a",
       "-afbar -a,-f,-a",
       "-afbar -a,-f,-a",
-      "-af Option 'f' argument is ambiguous.",
+      "-af Option '-f' argument is ambiguous.",
       "-af -a,-f",
     ],
     stderr: "",

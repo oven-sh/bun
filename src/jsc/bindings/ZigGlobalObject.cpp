@@ -1295,7 +1295,7 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
             return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }
 
-    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm)) [[unlikely]]
+    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(globalObject, key)) [[unlikely]]
         RELEASE_AND_RETURN(scope, loadESModuleDirectly(globalObject, loader, key));
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
@@ -1340,7 +1340,7 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
             }
             // The load may only be waiting for a step of an outer one. A plugin would be asked for the text a second time.
             auto& plugins = globalObject->onLoadPlugins;
-            if (hasThreads && !vm.hasCompiledCode() && plugins.isEmpty() && !plugins.hasVirtualModules()) [[unlikely]]
+            if (hasThreads && JSC::canLoadModuleDirectly(globalObject, key) && plugins.isEmpty() && !plugins.hasVirtualModules()) [[unlikely]]
                 RELEASE_AND_RETURN(scope, loadESModuleDirectly(globalObject, loader, key));
         }
         // Only drop the entry we created. If the entry already existed (an
@@ -4406,7 +4406,7 @@ JSC::JSPromise* GlobalObject::moduleLoaderFetch(JSGlobalObject* globalObject,
     auto& plugins = static_cast<Zig::GlobalObject*>(globalObject)->onLoadPlugins;
     bool runsScript = plugins.hasVirtualModules() || !plugins.isEmpty();
     // The entry's promises are for the loads of the main thread.
-    bool loadsDirectly = JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm);
+    bool loadsDirectly = JSC::threadsEnabled() && JSC::loadsModulesDirectly(globalObject, JSC::Identifier::fromString(vm, moduleKey));
     JSC::ModuleRegistryEntry* entry = loadsDirectly ? nullptr : loader->getRegisteredMayBeNull(JSC::Identifier::fromString(vm, moduleKey), parameters ? parameters->type() : ScriptFetchParameters::Type::JavaScript);
     bool isFirstFetch = entry && entry->status() == EntryStatus::New;
     if (isFirstFetch && runsScript)

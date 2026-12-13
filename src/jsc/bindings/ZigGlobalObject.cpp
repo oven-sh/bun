@@ -3418,6 +3418,10 @@ JSC::JSObject* GlobalObject::lazyRequireCacheObject()
     JSValue result = Bun::createRequireCacheObject(this, requireMap());
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSObject* cache = asObject(result);
+    // Another thread may have made one meanwhile.
+    JSC::CellLocker locker { this };
+    if (JSObject* existing = m_lazyRequireCacheObject.get())
+        return existing;
     m_lazyRequireCacheObject.set(vm, this, cache);
     return cache;
 }

@@ -13,7 +13,7 @@ struct StoredLiteral {
 
 impl FileLowering<'_, '_, '_, '_> {
     pub(super) fn find_first_namespace_literal(&mut self, literal: ExprId) -> ExprId {
-        if !self.hir.is_js || !self.is_empty_literal(literal) {
+        if !self.hir.is_js() || !self.is_empty_literal(literal) {
             return literal;
         }
         let stored = self.find_stored_literal(literal);

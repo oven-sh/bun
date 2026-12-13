@@ -527,7 +527,7 @@ impl InitCommand {
                 };
                 let mut it = bun_sys::iterate_dir(dir.fd());
                 while let Some(file) = it.next().map_err(crate::Error::from)? {
-                    if file.kind != bun_sys::FileKind::File {
+                    if file.kind() != bun_sys::FileKind::File {
                         continue;
                     }
                     let ext = bun_paths::extension(file.name.slice_u8());

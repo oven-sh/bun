@@ -459,11 +459,9 @@ fn make_readers<'r, 's>(
             ignores_pure_comments: false,
         },
     };
-    let kind_of_file = match (hir.is_js, hir.kind) {
-        (true, FileKind::Tsx) => ScriptKind::Jsx,
-        (true, _) => ScriptKind::Js,
-        (false, FileKind::Tsx) => ScriptKind::Tsx,
-        (false, _) => ScriptKind::Ts,
+    let kind_of_file = match hir.kind {
+        FileKind::Code(kind) => kind,
+        FileKind::Declaration | FileKind::Json => ScriptKind::Ts,
     };
     Readers {
         of_file: read_as(kind_of_file),

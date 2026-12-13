@@ -1547,13 +1547,13 @@ fn move_entries_aside(from: &mut Path, to: &mut Path, keep_links: bool, log_leve
         if !is_a_linkers(name) || name == to.basename() {
             continue;
         }
-        if keep_links && entry.kind == sys::EntryKind::SymLink {
+        if keep_links && entry.kind() == sys::EntryKind::SymLink {
             continue;
         }
 
         let mut from = from.push_scoped(name);
         let mut to = to.push_scoped(name);
-        let is_scope = entry.kind == sys::EntryKind::Directory && name[0] == b'@';
+        let is_scope = entry.kind() == sys::EntryKind::Directory && name[0] == b'@';
         // A scope that is too long to open falls through, so that the failure is reported.
         if is_scope && from.len() < paths::MAX_PATH_BYTES {
             move_entries_aside(&mut from, &mut to, keep_links, log_level);

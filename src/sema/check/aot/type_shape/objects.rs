@@ -61,7 +61,7 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
     /// Written types name the class that the factory declares. The program creates those of its copies.
     fn is_class_of_copied_factory(&self, class: ClassRef) -> bool {
         let hir = self.c.hir(class.file);
-        !hir.is_js && hir.is_in_factory_with_copies(hir[class.class].start)
+        !hir.is_js() && hir.is_in_factory_with_copies(hir[class.class].start)
     }
 
     fn own_type_arguments(&mut self, ty: TypeId, target: Sym) -> Result<&'c [TypeId], GaveUp> {

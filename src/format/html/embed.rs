@@ -206,25 +206,21 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
         })
     }
 
-    /// Writes the output that `format` appends to its vector, without trailing line breaks.
-    fn write_printed_text(
-        &mut self,
-        is_markdown: bool,
+    /// The output that `format` appends to its vector.
+    fn printed_text(
+        &self,
         format: impl FnOnce(&FormatOptions, &mut Vec<u8>) -> Result<(), FormatError>,
-    ) -> bool {
-        let Some(options) = self.options_for_printed_text() else {
+    ) -> Option<Vec<u8>> {
+        let options = self.options_for_printed_text()?;
+        let mut printed = Vec::new();
+        format(&options, &mut printed).is_ok().then_some(printed)
+    }
+
+    /// Writes `printed` without trailing line breaks.
+    fn write_printed_text(&mut self, printed: Option<Vec<u8>>) -> bool {
+        let Some(printed) = printed else {
             return false;
         };
-        let mut printed = Vec::new();
-        if format(&options, &mut printed).is_err() {
-            return false;
-        }
-        // A line break inside a text, printed as `\r\n` here, doesn't always lead to the same column in Markdown's
-        // output. It's column 0 in code but the current indentation in HTML, and the printed text doesn't tell which.
-        if is_markdown && self.out.indent_level() != Some(0) && strings::contains(&printed, b"\r\n")
-        {
-            return false;
-        }
         let end = printed
             .iter()
             .rposition(|byte| !matches!(byte, b'\n' | b'\r'))
@@ -258,19 +254,15 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 if self.out.indent_level().is_some() && !self.options.has_parent_parser =>
             {
                 let mut scratch = std::mem::take(&mut self.css_scratch);
-                let is_written = self.write_printed_text(false, |options, out| {
+                let printed = self.printed_text(|options, out| {
                     let options = FormatOptions {
                         in_html,
                         ..options.clone()
                     };
-                    css::format(code, parser, &options, &mut scratch, out)?;
-                    match out.is_empty() {
-                        true => Err(FormatError::SyntaxError),
-                        false => Ok(()),
-                    }
+                    css::format(code, parser, &options, &mut scratch, out)
                 });
                 self.css_scratch = scratch;
-                is_written
+                self.write_printed_text(printed.filter(|it| !it.is_empty()))
             }
             EmbeddedParser::Css(parser) => {
                 let options = js::options_in_html(self.options.format, in_html);
@@ -286,9 +278,9 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
             // These parsers treat an empty text as a syntax error.
             EmbeddedParser::Json(parser) => {
                 !strings::trim_js_whitespace(code).is_empty()
-                    && self.write_printed_text(false, |options, out| {
+                    && self.write_printed_text(self.printed_text(|options, out| {
                         json::format(code, parser, options, &mut Default::default(), out)
-                    })
+                    }))
             }
             EmbeddedParser::Html(parser) => self.print_embedded_html(code, parser),
             EmbeddedParser::Script(ScriptLanguage::JavaScript) => program(Syntax::Babel, self),
@@ -302,19 +294,31 @@ impl<'t, 'a> Printer<'t, 'a, '_, '_, '_> {
                 }
             }
             EmbeddedParser::Script(ScriptLanguage::TypeScript) => program(Syntax::TypeScript, self),
-            EmbeddedParser::Yaml => self.write_printed_text(false, |options, out| {
+            EmbeddedParser::Yaml => self.write_printed_text(self.printed_text(|options, out| {
                 crate::yaml::format(code, options, &mut Default::default(), out)
-            }),
-            EmbeddedParser::Markdown(markdown::Parser::Markdown) => self
-                .write_printed_text(true, |options, out| {
+            })),
+            EmbeddedParser::Markdown(markdown::Parser::Markdown) => {
+                let printed = self.printed_text(|options, out| {
                     markdown::format(code, options, &mut Default::default(), out)
-                }),
-            EmbeddedParser::GraphQl => self.write_printed_text(false, |options, out| {
-                crate::graphql::format(code, options, &mut Default::default(), out)
-            }),
-            EmbeddedParser::Handlebars => self.write_printed_text(false, |options, out| {
-                crate::handlebars::format(code, options, &mut Default::default(), out)
-            }),
+                });
+                // A line break inside a text, printed as `\r\n` here, doesn't always lead to the same column in
+                // Markdown's output. It's column 0 in code but the current indentation in HTML, and the printed text
+                // doesn't tell which.
+                let is_indented = self.out.indent_level() != Some(0);
+                self.write_printed_text(
+                    printed.filter(|it| !(is_indented && strings::contains(it, b"\r\n"))),
+                )
+            }
+            EmbeddedParser::GraphQl => {
+                self.write_printed_text(self.printed_text(|options, out| {
+                    crate::graphql::format(code, options, &mut Default::default(), out)
+                }))
+            }
+            EmbeddedParser::Handlebars => {
+                self.write_printed_text(self.printed_text(|options, out| {
+                    crate::handlebars::format(code, options, &mut Default::default(), out)
+                }))
+            }
             EmbeddedParser::Markdown(markdown::Parser::Mdx) | EmbeddedParser::Svelte => false,
         }
     }

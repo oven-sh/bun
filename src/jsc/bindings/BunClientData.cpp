@@ -271,6 +271,7 @@ DOMClientIsoSubspaces::~DOMClientIsoSubspaces()
 void JSVMClientData::reconcileWeakReferencesAtGCEnd(JSC::VM& vm, JSC::CollectionScope)
 {
     Bun::JSCTaskScheduler::cancelWorkOfDeadRealms(this, vm);
+    m_cloneStructures.fill({});
 }
 
 void JSVMClientData::setDecoderStringTable(std::span<const uint8_t> bytes)

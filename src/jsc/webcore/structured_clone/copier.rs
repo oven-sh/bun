@@ -57,8 +57,6 @@ struct Copier<'s, 'h, 'a> {
     substring_bytes: usize,
     /// Of sources whose copies have the same.
     recent_shapes: [Option<Shape<'a>>; 4],
-    /// Of compiled objects, and the shapes of their copies.
-    recent_key_lists: [Option<(u64, Shape<'a>)>; 4],
     sources: MarkedList<'s, JsLocal<'a, JSObject>>,
     /// As `sources`. For a buffer, it can be the typed array that has not been asked for its buffer yet.
     copies: MarkedList<'s, JsLocal<'a, FreshIfFillable<'h>>>,
@@ -136,6 +134,7 @@ fn try_copy_flat<'a>(heap: &JsHeap<'a>, value: Kind<'a>) -> Option<JsLocal<'a>> 
         {
             Some(source.try_copy(heap)?.as_value())
         }
+        Kind::CompiledObject(source) => Some(source.try_copy_flat(heap)?.as_value()),
         _ => None,
     }
 }
@@ -166,7 +165,6 @@ fn try_copy_graph<'a>(heap: &JsHeap<'a>, value: JsLocal<'a>) -> Result<Option<Js
             buffer_bytes: 0,
             substring_bytes: 0,
             recent_shapes: [None; 4],
-            recent_key_lists: [None; 4],
             sources: rooted.sources,
             copies: rooted.copies,
             shapes: rooted.shapes,
@@ -287,13 +285,7 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
         &mut self,
         source: JsLocal<'a, JSCompiledObject>,
     ) -> Copied<'a, Fresh<'h, JSFinalObject>> {
-        let key_list_id = source.key_list_id();
-        let place = (key_list_id.unwrap_or(0).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 62) as usize;
-        if let (Some(key_list_id), Some((recent, shape))) =
-            (key_list_id, self.recent_key_lists[place])
-            && recent == key_list_id
-            && let Some(copy) = source.try_copy(self.heap, key_list_id, shape)
-        {
+        if let Some(copy) = source.try_copy(self.heap) {
             return Ok(copy);
         }
         self.check_cloneable(source.upcast())?;
@@ -301,9 +293,7 @@ impl<'h, 'a> Copier<'_, 'h, 'a> {
             .upcast::<JSObject>()
             .try_copy_enumerable_properties(self.heap);
         let copy = copy.ok_or(GAVE_UP)?;
-        if let (Some(key_list_id), Some(shape)) = (key_list_id, copy.shape()) {
-            self.recent_key_lists[place] = Some((key_list_id, shape));
-        }
+        source.remember_structure_of_copy(self.heap, copy);
         Ok(copy)
     }
 

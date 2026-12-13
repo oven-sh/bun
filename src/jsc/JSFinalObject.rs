@@ -523,13 +523,16 @@ unsafe extern "C" {
         source: JsLocal<'a, JSObject>,
         heap: &'h JsHeap<'a>,
     ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
-    safe fn JSC__CompiledObject__keyListID(object: JsLocal<'_, JSCompiledObject>) -> u64;
     safe fn JSC__CompiledObject__tryCopy<'h, 'a>(
         source: JsLocal<'a, JSCompiledObject>,
         heap: &'h JsHeap<'a>,
-        key_list_id: u64,
-        shape: Shape<'a>,
+        only_if_flat: bool,
     ) -> Maybe<'a, Fresh<'h, JSFinalObject>>;
+    safe fn JSC__CompiledObject__rememberStructureOfCopy(
+        source: JsLocal<'_, JSCompiledObject>,
+        heap: &JsHeap<'_>,
+        copy: New<'_, '_>,
+    );
 }
 
 /// A copy has the values of its source. None is made of an object with accessors.
@@ -554,21 +557,21 @@ impl<'a> JsLocal<'a, JSFinalObject> {
 }
 
 impl<'a> JsLocal<'a, JSCompiledObject> {
-    /// The same for objects with the same enumerable names, in the same order. `None` if that is not quick to tell.
+    /// `None` if it takes [`try_copy_enumerable_properties`](JsLocal::try_copy_enumerable_properties).
     #[inline]
-    pub fn key_list_id(self) -> Option<u64> {
-        Some(JSC__CompiledObject__keyListID(self)).filter(|&it| it != 0)
+    pub fn try_copy<'h>(self, heap: &'h JsHeap<'a>) -> Option<New<'h, 'a>> {
+        JSC__CompiledObject__tryCopy(self, heap, false).get()
     }
 
-    /// `shape` is that of an earlier copy of an object with this one.
+    /// As [`try_copy`](Self::try_copy). `None` as well if a value cannot stay in a clone.
     #[inline]
-    pub fn try_copy<'h>(
-        self,
-        heap: &'h JsHeap<'a>,
-        key_list_id: u64,
-        shape: Shape<'a>,
-    ) -> Option<New<'h, 'a>> {
-        JSC__CompiledObject__tryCopy(self, heap, key_list_id, shape).get()
+    pub fn try_copy_flat<'h>(self, heap: &'h JsHeap<'a>) -> Option<New<'h, 'a>> {
+        JSC__CompiledObject__tryCopy(self, heap, true).get()
+    }
+
+    /// `copy` has its enumerable properties. The next object like it can be copied with [`try_copy`](Self::try_copy).
+    pub fn remember_structure_of_copy(self, heap: &JsHeap<'a>, copy: New<'_, 'a>) {
+        JSC__CompiledObject__rememberStructureOfCopy(self, heap, copy);
     }
 }
 

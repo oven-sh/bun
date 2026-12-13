@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include "BunClientData.h"
 #include "MarkedList.h"
 #include "ObjectBindings.h"
 #include <JavaScriptCore/AOTHost.h>
@@ -335,30 +336,50 @@ extern "C" EncodedJSValue JSC__JSObject__tryCopyEnumerableProperties(JSObject* s
     return JSValue::encode(copy);
 }
 
-extern "C" uint64_t JSC__CompiledObject__keyListID(JSObject* object)
-{
 #if ENABLE(AOT)
-    return AOT::PropertyWalk::ownKeyListID(object);
-#else
-    return 0;
-#endif
+static bool canStayInClone(JSValue value)
+{
+    if (!value.isCell())
+        return !value.isDouble() || !std::isnan(value.asDouble()) || !std::signbit(value.asDouble());
+    if (!value.isString())
+        return value.isHeapBigInt();
+    const StringImpl* impl = asString(value)->tryGetValueImpl();
+    return impl && !impl->isSubString();
 }
+#endif
 
-extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, uint64_t keyListID, Structure* shape)
+extern "C" EncodedJSValue JSC__CompiledObject__tryCopy(JSObject* source, JSGlobalObject* globalObject, bool onlyIfFlat)
 {
 #if ENABLE(AOT)
-    size_t count = slotCount(shape);
-    if (shape->isDictionary() || count > shape->inlineCapacity())
-        return {};
+    VM& vm = globalObject->vm();
     std::array<EncodedJSValue, JSFinalObject::maxInlineCapacity> values;
-    if (!AOT::PropertyWalk::tryReadOwnValues(source, keyListID, std::span { values }.first(count)))
+    size_t count;
+    uint64_t keyListID = AOT::PropertyWalk::tryReadOwnValues(source, values, count);
+    if (!keyListID)
         return {};
-    std::fill(values.begin() + count, values.begin() + shape->inlineCapacity(), EncodedJSValue {});
-    JSObject* copy = JSFinalObject::createWithButterflyCopyingInlineStorage(globalObject->vm(), shape, nullptr, std::bit_cast<const WriteBarrierBase<Unknown>*>(values.data()));
+    const auto& cached = WebCore::clientData(vm)->cloneStructureFor(keyListID);
+    Structure* structure = cached.structure;
+    if (!structure || cached.keyListID != keyListID || structure->realm() != globalObject || slotCount(structure) != count)
+        return {};
+    if (onlyIfFlat && !std::ranges::all_of(std::span { values }.first(count), [](EncodedJSValue value) { return canStayInClone(JSValue::decode(value)); }))
+        return {};
+    std::fill(values.begin() + count, values.begin() + structure->inlineCapacity(), EncodedJSValue {});
+    JSObject* copy = JSFinalObject::createWithButterflyCopyingInlineStorage(vm, structure, nullptr, std::bit_cast<const WriteBarrierBase<Unknown>*>(values.data()));
     ensureStillAliveHere(source);
     return JSValue::encode(copy);
 #else
     return {};
+#endif
+}
+
+extern "C" void JSC__CompiledObject__rememberStructureOfCopy(JSObject* source, JSGlobalObject* globalObject, JSFinalObject* copy)
+{
+#if ENABLE(AOT)
+    Structure* structure = copy->structure();
+    if (!checkStructureForClone(structure) || structure->hasAnyKindOfGetterSetterProperties() || structure->isDictionary() || slotCount(structure) > structure->inlineCapacity())
+        return;
+    if (uint64_t keyListID = AOT::PropertyWalk::ownKeyListID(source))
+        WebCore::clientData(globalObject->vm())->cloneStructureFor(keyListID) = { keyListID, structure };
 #endif
 }
 

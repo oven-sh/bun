@@ -302,6 +302,12 @@ public:
 
     void reconcileWeakReferencesAtGCEnd(JSC::VM&, JSC::CollectionScope) final;
 
+    struct CloneStructure {
+        uint64_t keyListID { 0 };
+        JSC::Structure* structure { nullptr };
+    };
+    CloneStructure& cloneStructureFor(uint64_t keyListID) { return m_cloneStructures[(keyListID * 0x9E3779B97F4A7C15) >> 58]; }
+
     JSC::DecoderStringTable* decoderStringTable() final { return m_decoderStringTable.get(); }
     void setDecoderStringTable(std::span<const uint8_t>);
 
@@ -311,6 +317,8 @@ public:
 
 private:
     bool isWebCoreJSClientData() const final { return true; }
+
+    std::array<CloneStructure, 64> m_cloneStructures {};
     std::unique_ptr<JSC::DecoderStringTable> m_decoderStringTable;
     RefPtr<JSC::PrelinkedModuleGraph> m_prelinkedModuleGraph;
     bool m_prelinkedModuleGraphChecked { false };

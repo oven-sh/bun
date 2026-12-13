@@ -2370,6 +2370,32 @@ export const third: never = o.b;
     expect(exitCode).toBe(1);
   });
 
+  test("doesn't slow down on a package.json with 130,000 `exports` and a repeated name", async () => {
+    const n = isDebug || isASAN ? 13_000 : 130_000;
+    const exports = Array.from({ length: n }, (_, i) => `"./a${i}": "./one.d.ts"`);
+    using dir = project({
+      "node_modules/p/package.json": `{ "name": "p", "exports": { ${exports}, "./a7": "./two.d.ts" } }`,
+      "node_modules/p/one.d.ts": `export const v: 1;\n`,
+      "node_modules/p/two.d.ts": `export const v: 2;\n`,
+      "a.ts": `import { v as a } from "p/a6";\nimport { v as b } from "p/a7";\nexport const probe: never = [a, b] as const;\n`,
+    });
+    const { stdout, exitCode } = await check(dir);
+    expect(stdout).toBe(`a.ts(3,14): error TS2322: Type 'readonly [1, 2]' is not assignable to type 'never'.`);
+    expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(isDebug || isASAN)("doesn't slow down on 200,000 ambient modules in a file", async () => {
+    using dir = project({
+      "modules.d.ts":
+        Array.from({ length: 200_000 }, (_, i) => `declare module "m${i}";\n`).join("") +
+        `declare module "x" { export const a: 1 }\ndeclare module "x" { export const b: 2 }\n`,
+      "a.ts": `import { a, b } from "x";\nexport const probe: never = [a, b] as const;\n`,
+    });
+    const { stdout, exitCode } = await check(dir, ["--all"]);
+    expect(stdout).toBe(`a.ts(2,14): error TS2322: Type 'readonly [1, 2]' is not assignable to type 'never'.`);
+    expect(exitCode).toBe(1);
+  });
+
   // The expected output is tsc's.
   test("a pattern finds a `private` or `protected` property in the reduced type", async () => {
     using dir = project({

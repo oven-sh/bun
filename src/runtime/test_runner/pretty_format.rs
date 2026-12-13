@@ -2078,10 +2078,7 @@ impl<'a> Formatter<'a> {
                             if let Some(children) = children_prop {
                                 let tag = Tag::get(children, this.global_this)?;
 
-                                let print_children =
-                                    matches!(tag.tag, Tag::String | Tag::JSX | Tag::Array);
-
-                                if print_children {
+                                'children: {
                                     'print_children: {
                                         match tag.tag {
                                             Tag::String => {
@@ -2171,7 +2168,7 @@ impl<'a> Formatter<'a> {
                                                 this.write_indent(writer.ctx)
                                                     .expect("unreachable");
                                             }
-                                            _ => unreachable!(),
+                                            _ => break 'children,
                                         }
 
                                         writer.write_all(b"</");

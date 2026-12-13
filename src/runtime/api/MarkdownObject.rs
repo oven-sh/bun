@@ -575,6 +575,15 @@ impl<'a> ParseRenderer<'a> {
         self.stack[0].children
     }
 
+    /// Never pops the root.
+    #[inline]
+    fn pop_entry(&mut self) -> Option<ParseStackEntry> {
+        if self.stack.len() <= 1 {
+            return None;
+        }
+        self.stack.pop()
+    }
+
     /// Creates an element node. In React mode, uses the C++ fast path with
     /// a cached Structure and putDirectOffset. In plain mode, creates a
     /// simple `{ type, props }` object.
@@ -632,10 +641,9 @@ impl<'a> ParseRenderer<'a> {
             return Ok(());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         // Determine HTML tag index for cached string
@@ -777,10 +785,9 @@ impl<'a> ParseRenderer<'a> {
             return Err(self.global_object.throw_stack_overflow());
         }
 
-        if self.stack.len() <= 1 {
+        let Some(entry) = self.pop_entry() else {
             return Ok(());
-        }
-        let entry = self.stack.pop().unwrap();
+        };
         let g = self.global_object;
 
         let tag_index = get_span_type_tag(span_type);

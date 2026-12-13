@@ -6359,7 +6359,7 @@ impl VirtualMachine {
 
                 let trimmed = source.trimmed_text();
 
-                if top_frame.is_none() || top_frame.unwrap().position.is_invalid() {
+                if top_frame.is_none_or(|top| top.position.is_invalid()) {
                     did_print_name = true;
                     let clamped = &trimmed[..trimmed.len().min(MAX_LINE_LENGTH)];
                     let hl = bun_core::fmt::fmt_javascript(

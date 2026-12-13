@@ -392,8 +392,7 @@ impl AnyRoute {
                     )));
                 }
 
-                let style_js = argument.get(global, b"style")?;
-                if style_js.is_none() {
+                let Some(style_js) = argument.get(global, b"style")? else {
                     if strings::index_of_char(path, b':').is_some() {
                         return Err(global.throw_invalid_arguments(format_args!(
                             "Directory routes do not support :parameters; use a fixed prefix ending in `/*`"
@@ -417,7 +416,7 @@ impl AnyRoute {
                     let route =
                         super::DirectoryRoute::create(global, &dir, url_prefix, stat_cache)?;
                     return Ok(Some(AnyRoute::Directory(route)));
-                }
+                };
 
                 if init_ctx.may_start_development_server && is_removed(Feature::Bundler) {
                     return Err(global.throw_invalid_arguments(format_args!(
@@ -425,7 +424,7 @@ impl AnyRoute {
                     )));
                 }
                 let style: FrameworkRouter::Style =
-                    FrameworkRouter::Style::from_js(style_js.unwrap(), global)?;
+                    FrameworkRouter::Style::from_js(style_js, global)?;
                 // Style impls Drop; `?` drops it on the error path.
 
                 // trim the /*

@@ -831,8 +831,8 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
         if !this.track_layers_and_imports {
             return;
         }
-        if amount > 0 {
-            this.anon_layer_count += u32::try_from(amount).expect("int cast");
+        if let Ok(amount) = u32::try_from(amount) {
+            this.anon_layer_count += amount;
         } else {
             this.anon_layer_count -= amount.unsigned_abs();
         }

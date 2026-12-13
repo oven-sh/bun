@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use bun_ast::ImportKind;
+use bun_core::env::{OS, OperatingSystem};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_paths::{Path, SEP, is_sep};
 
@@ -355,7 +356,7 @@ pub fn name_in_plain_executable(
 }
 
 /// The public path a file would have, without a trailing `/`.
-pub fn join_public_path(
+fn join_public_path(
     public_root: &[u8],
     levels_above_root: usize,
     source_dir: &[u8],
@@ -483,13 +484,13 @@ fn normalize_separator(byte: u8) -> u8 {
 }
 
 pub fn compare_source_paths(a: &[u8], b: &[u8]) -> Ordering {
-    compare_source_paths_on(cfg!(windows), a, b)
+    compare_source_paths_on(OS, a, b)
 }
 
 /// `compare_source_paths` of the executable that is being built.
 #[inline]
-pub fn compare_source_paths_on(is_windows: bool, a: &[u8], b: &[u8]) -> Ordering {
-    if is_windows {
+pub fn compare_source_paths_on(os: OperatingSystem, a: &[u8], b: &[u8]) -> Ordering {
+    if os == OperatingSystem::Windows {
         let with_slash = |&byte: &u8| if byte == b'\\' { b'/' } else { byte };
         return a.iter().map(with_slash).cmp(b.iter().map(with_slash));
     }
@@ -1673,8 +1674,8 @@ mod tests {
     #[test]
     fn separator_comparison() {
         assert_eq!(compare_source_paths(b"a\\b", b"a/b").is_eq(), cfg!(windows));
-        assert!(compare_source_paths_on(true, b"B:\\a\\b", b"B:\\aB").is_lt());
-        assert!(compare_source_paths_on(false, b"B:\\a\\b", b"B:\\aB").is_gt());
+        assert!(compare_source_paths_on(OperatingSystem::Windows, b"B:\\a\\b", b"B:\\aB").is_lt());
+        assert!(compare_source_paths_on(OperatingSystem::Linux, b"B:\\a\\b", b"B:\\aB").is_gt());
         assert_eq!(
             &*public_path_with_slashes(b"B:/~BUN/root/", b"B:\\~BUN\\root\\a.js"),
             b"B:/~BUN/root/a.js"

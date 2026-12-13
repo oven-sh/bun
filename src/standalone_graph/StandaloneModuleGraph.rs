@@ -2225,7 +2225,7 @@ pub(crate) fn to_bytes(
             image_ptr,
             entry_point_path_ptrs,
             &module_files,
-            target.os == CompileTargetOs::Windows,
+            target.os,
         )?;
         flags |= Flags::HAS_COMPILED_PROGRAM;
     }

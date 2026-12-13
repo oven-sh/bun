@@ -684,7 +684,7 @@ fn add_assets(
     let mut fs_only_paths = add_data_files_under_root(
         files_for_file_system,
         entry_name,
-        request.executable.target.os == OperatingSystem::Windows,
+        request.executable.target.os,
         root_directory,
         output_files,
     );
@@ -865,7 +865,7 @@ fn modified_at(path: &[u8]) -> Option<i64> {
 fn add_data_files_under_root(
     files_for_file_system: &FilesForFileSystem,
     entry_name: &[u8],
-    is_for_windows: bool,
+    target_os: OperatingSystem,
     root_directory: &[u8],
     output_files: &mut Vec<OutputFile>,
 ) -> Vec<PathForFileSystemAlone> {
@@ -899,7 +899,9 @@ fn add_data_files_under_root(
     });
     let is_outfile = |path: &[u8]| {
         outfile.as_deref().is_some_and(|outfile| {
-            path == outfile || (is_for_windows && path.strip_suffix(b".exe") == Some(outfile))
+            path == outfile
+                || (target_os == OperatingSystem::Windows
+                    && path.strip_suffix(b".exe") == Some(outfile))
         })
     };
     // `bun run` refuses a `.json` file without a byte in it, and the build reads it as an empty object.

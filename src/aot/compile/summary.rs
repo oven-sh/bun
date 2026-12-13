@@ -7,6 +7,7 @@ use crate::load::contents::entry_points::NameOfLoad;
 use crate::load::contents::worker_entries::source_path_of;
 use crate::load::installed_packages::{InstalledPackages, is_loose_in_node_modules};
 use crate::load::loaders::{HostLoaderKind, host_loader_kind, loader_by_path, to_host_loader};
+use crate::load::module_paths::PathStyle;
 use crate::load::sources::{SourceKind, parsed_source};
 use crate::load::{
     EntryPointKind, PerProject, ProgramFile, ProjectId, Sources, file_size, is_host_path,
@@ -58,8 +59,8 @@ pub(super) fn collect_entry_point_paths(
         .collect()
 }
 
-fn folder_of(path: &[u8], is_for_windows: bool) -> &[u8] {
-    let separators: &[u8] = if cfg!(windows) || is_for_windows {
+fn folder_of(path: &[u8], style: PathStyle) -> &[u8] {
+    let separators: &[u8] = if cfg!(windows) || style == PathStyle::Windows {
         b"/\\"
     } else {
         b"/"
@@ -344,14 +345,14 @@ pub(super) fn collect_folder_paths(
     left_out: &[FileId],
 ) -> Vec<FolderPaths> {
     let (files, sources) = (project.loaded.files(), &project.sources);
-    let is_for_windows = (sources.root_of_executable()).is_some_and(|it| it.starts_with(b"B:/"));
+    let style = PathStyle::of_root_of_executable(sources.root_of_executable().unwrap_or_default());
     let compiled = files.compiled_files().iter();
     let mut folders: Vec<(&[u8], &[u8])> = compiled
         .filter(|file| left_out.binary_search(file).is_err())
         .map(|&file| {
             (
-                folder_of(sources.public_path(file), is_for_windows),
-                folder_of(to_native(files.module(file).file_name()), false),
+                folder_of(sources.public_path(file), style),
+                folder_of(to_native(files.module(file).file_name()), PathStyle::Posix),
             )
         })
         .collect();

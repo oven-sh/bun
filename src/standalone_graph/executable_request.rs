@@ -1,4 +1,5 @@
 use bun_bundler::options::OutputFile;
+use bun_core::env::OperatingSystem;
 use bun_core::{StringBuilder, StringPointer};
 use bun_exe_format::macho::MachoFile;
 use bun_options_types::bundle_enums::{Format, WindowsOptions};
@@ -171,7 +172,7 @@ pub(crate) fn append_compiled_program_record(
     image: StringPointer,
     paths: &[EntryPointPathPointers],
     module_files: &[&OutputFile],
-    is_for_windows: bool,
+    target_os: OperatingSystem,
 ) -> crate::Result<()> {
     let mut file_indices: Vec<Option<u32>> = vec![None; program.entry_points.len()];
     for (index, file) in module_files.iter().enumerate() {
@@ -185,14 +186,7 @@ pub(crate) fn append_compiled_program_record(
             return Err(crate::Error::CorruptedCompiledProgram);
         }
     }
-    append_record(
-        builder,
-        program,
-        image,
-        paths,
-        &file_indices,
-        is_for_windows,
-    )
+    append_record(builder, program, image, paths, &file_indices, target_os)
 }
 
 #[cfg(test)]

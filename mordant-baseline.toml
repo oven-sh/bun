@@ -56,20 +56,16 @@
 [bun_bundler]
 "bool_cluster:src/bundler/defines.rs" = 2
 "bound_checked_only_in_debug:src/bundler/Chunk.rs" = 3
-"defaulted_failure:src/bundler/bundle_v2.rs" = 1
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/aot/plugins.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
-"generic_body_not_generic:src/bundler/Chunk.rs" = 3
 "generic_body_not_generic:src/bundler/ParseTask.rs" = 1
 "generic_body_not_generic:src/bundler/linker_context/generateChunksInParallel.rs" = 1
 "narrowed_two_ways:src/bundler/bundle_v2.rs" = 1
 "options_as_enum:src/bundler/aot/plugins.rs" = 1
 "options_as_enum:src/bundler/bundled_ast.rs" = 1
-"safe_fn_returns_shared_mut:src/bundler/ThreadPool.rs" = 2
-"safe_fn_returns_shared_mut:src/bundler/transpiler.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/bundler/Chunk.rs" = 1
+"safe_fn_returns_shared_mut:src/bundler/ThreadPool.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
@@ -84,7 +80,6 @@
 "field_valid_only_when:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/fmt.rs" = 1
 "generic_body_not_generic:src/bun_core/string/mod.rs" = 1
-"unused_pub:src/bun_core/lib.rs" = 1
 
 [bun_css]
 "bool_cluster:src/css/css_parser.rs" = 1
@@ -136,18 +131,16 @@
 "bool_cluster:src/http/h3_client/ClientSession.rs" = 1
 "field_valid_only_when:src/http/HTTPRequestBody.rs" = 1
 "field_valid_only_when:src/http/InternalState.rs" = 1
-"freed_while_borrowed:src/http/AsyncHTTP.rs" = 1
 "generic_body_not_generic:src/http/HTTPContext.rs" = 1
 "generic_body_not_generic:src/http/lib.rs" = 2
 "options_as_enum:src/http/Signals.rs" = 1
 "safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
-"safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 2
-"safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 2
+"safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 1
+"safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 1
 "safe_fn_returns_shared_mut:src/http/h3_client/AltSvc.rs" = 1
 "safe_fn_returns_shared_mut:src/http/h3_client/ClientContext.rs" = 1
-"safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 5
-"safe_fn_returns_shared_mut:src/http/h3_client/callbacks.rs" = 2
-"safe_fn_returns_shared_mut:src/http/lib.rs" = 6
+"safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 3
+"safe_fn_returns_shared_mut:src/http/lib.rs" = 3
 
 [bun_icu]
 "bool_cluster:src/icu/i18n/calendar.rs" = 1
@@ -171,13 +164,9 @@
 "generic_body_not_generic:src/install/lockfile/Tree.rs" = 1
 "generic_body_not_generic:src/install/lockfile/printer/Yarn.rs" = 1
 "interchangeable_aliases:src/install/lockfile/Tree.rs" = 1
-"safe_fn_returns_shared_mut:src/install/PackageManager.rs" = 2
 
 [bun_io]
-"generic_body_not_generic:src/io/pipes.rs" = 1
 "options_as_enum:src/io/source/pipe_server.rs" = 1
-"safe_fn_returns_shared_mut:src/io/lib.rs" = 2
-"unused_pub:src/io/PipeWriter.rs" = 2
 
 [bun_js_parser]
 "bool_cluster:src/js_parser/p.rs" = 1
@@ -191,7 +180,7 @@
 "generic_body_not_generic:src/js_parser/fold.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_decorators.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_esm_exports_hmr.rs" = 2
-"generic_body_not_generic:src/js_parser/p.rs" = 12
+"generic_body_not_generic:src/js_parser/p.rs" = 10
 "generic_body_not_generic:src/js_parser/parse/parse_entry.rs" = 1
 "generic_body_not_generic:src/js_parser/parse/parse_typescript.rs" = 1
 "generic_body_not_generic:src/js_parser/repl_transforms.rs" = 2
@@ -212,8 +201,6 @@
 "generic_body_not_generic:src/jsc/JSPropertyIterator.rs" = 1
 "options_as_enum:src/jsc/MarkedArgumentBuffer.rs" = 1
 "options_as_enum:src/jsc/NodeCompileCache.rs" = 1
-"safe_fn_returns_shared_mut:src/jsc/VirtualMachine.rs" = 2
-"safe_fn_returns_shared_mut:src/jsc/event_loop.rs" = 2
 "unsafe_send_covers_more_than_pointers:src/jsc/webcore_types.rs" = 3
 
 [bun_lint]
@@ -295,17 +282,15 @@
 "field_valid_only_when:src/resolver/result.rs" = 1
 "generic_body_not_generic:src/resolver/data_url.rs" = 1
 "generic_body_not_generic:src/resolver/package_json.rs" = 2
-"safe_fn_returns_shared_mut:src/resolver/lib.rs" = 2
+"safe_fn_returns_shared_mut:src/resolver/lib.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/resolver/fs.rs" = 1
 
 [bun_router]
 "field_valid_only_when:src/router/lib.rs" = 1
-"generic_body_not_generic:src/router/lib.rs" = 1
 
 [bun_runtime]
 "always_unwrapped_option:src/runtime/bake/production/per_thread.rs" = 1
 "always_unwrapped_option:src/runtime/cli/init_command.rs" = 1
-"always_unwrapped_option:src/runtime/node/node_fs.rs" = 1
 "bool_beside_option:src/runtime/socket/UpgradedDuplex.rs" = 1
 "bool_cluster:src/runtime/api/JSBundler.rs" = 1
 "bool_cluster:src/runtime/cli/filter_run.rs" = 1
@@ -332,7 +317,6 @@
 "derived_field:src/runtime/server/RequestContext.rs" = 1
 "discarded_error:src/runtime/ffi/mod.rs" = 1
 "error_collapsed_to_bool:src/runtime/api/bun/Terminal.rs" = 1
-"error_collapsed_to_bool:src/runtime/api/bun/h2_frame_parser.rs" = 29
 "error_collapsed_to_bool:src/runtime/ffi/ffi_body.rs" = 1
 "field_valid_only_when:src/runtime/JSONLineBuffer.rs" = 1
 "field_valid_only_when:src/runtime/api/bun/h2/outbound_fields.rs" = 1
@@ -354,26 +338,17 @@
 "field_valid_only_when:src/runtime/webcore/CompressionStreamCoder.rs" = 1
 "field_valid_only_when:src/runtime/webcore/fetch/RequestInit.rs" = 1
 "field_valid_only_when:src/runtime/webcore/url_pattern/parser.rs" = 1
-"freed_while_borrowed:src/runtime/api/bun/subprocess/SubprocessPipeReader.rs" = 2
-"freed_while_borrowed:src/runtime/node/node_fs.rs" = 1
-"freed_while_borrowed:src/runtime/webcore/fetch/FetchTasklet.rs" = 3
-"generic_body_not_generic:src/runtime/api/bun/h2_frame_parser.rs" = 2
+"generic_body_not_generic:src/runtime/api/bun/h2_frame_parser.rs" = 1
 "generic_body_not_generic:src/runtime/bake/dev_server/incremental_graph.rs" = 2
 "generic_body_not_generic:src/runtime/cli/multi_run.rs" = 1
 "generic_body_not_generic:src/runtime/cli/pm_diff_normalize.rs" = 1
-"generic_body_not_generic:src/runtime/cli/test_command.rs" = 3
+"generic_body_not_generic:src/runtime/cli/test_command.rs" = 2
 "generic_body_not_generic:src/runtime/jsc_hooks.rs" = 1
-"generic_body_not_generic:src/runtime/node/assert/myers_diff.rs" = 1
-"generic_body_not_generic:src/runtime/node/node_fs.rs" = 3
-"generic_body_not_generic:src/runtime/node/node_net_binding.rs" = 1
-"generic_body_not_generic:src/runtime/server/NodeHTTPResponse.rs" = 1
-"generic_body_not_generic:src/runtime/server/RequestContext.rs" = 7
+"generic_body_not_generic:src/runtime/server/RequestContext.rs" = 6
 "generic_body_not_generic:src/runtime/server/mod.rs" = 2
 "generic_body_not_generic:src/runtime/server/server_body.rs" = 1
-"generic_body_not_generic:src/runtime/shell/Builtin.rs" = 1
 "generic_body_not_generic:src/runtime/socket/Listener.rs" = 1
-"generic_body_not_generic:src/runtime/socket/socket_body.rs" = 4
-"generic_body_not_generic:src/runtime/test_runner/expect.rs" = 1
+"generic_body_not_generic:src/runtime/socket/socket_body.rs" = 3
 "generic_body_not_generic:src/runtime/webcore/ReadableStream.rs" = 2
 "generic_body_not_generic:src/runtime/webcore/TextDecoder.rs" = 1
 "generic_body_not_generic:src/runtime/webcore/websocket/WebSocketUpgradeClient.rs" = 1
@@ -392,19 +367,16 @@
 "options_as_enum:src/runtime/test_runner/snapshot.rs" = 1
 "options_as_enum:src/runtime/webcore/WebSocket.rs" = 2
 "reimplemented_helper:src/runtime/hw_exports.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/api/JSBundler.rs" = 2
-"safe_fn_returns_shared_mut:src/runtime/cli/mod.rs" = 1
+"safe_fn_returns_shared_mut:src/runtime/api/JSBundler.rs" = 1
 "safe_fn_returns_shared_mut:src/runtime/cli/pack_command.rs" = 1
 "safe_fn_returns_shared_mut:src/runtime/node/node_cluster_binding.rs" = 1
-"safe_fn_returns_shared_mut:src/runtime/webcore/fetch/FetchTasklet.rs" = 1
-"same_match_twice:src/runtime/webcore/Blob.rs" = 2
+"same_match_twice:src/runtime/webcore/Blob.rs" = 1
 "unchecked_construction:src/runtime/api/js_bundle_completion_task.rs" = 1
 "unchecked_construction:src/runtime/cli/pack_command.rs" = 2
 "unchecked_construction:src/runtime/server/HTMLBundle.rs" = 3
 "unchecked_construction:src/runtime/server/server_body.rs" = 5
 "unsafe_send_covers_more_than_pointers:src/runtime/node/fs_events.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/runtime/node/node_fs.rs" = 1
-"unsafe_send_covers_more_than_pointers:src/runtime/node/path_watcher.rs" = 1
 
 [bun_sema]
 "bool_beside_option:src/sema/check/errors_declaration_emit.rs" = 1
@@ -436,7 +408,6 @@
 "options_as_enum:src/sema/check/symbols.rs" = 1
 "options_as_enum:src/sema/import_sites/changed_files.rs" = 1
 "options_as_enum:src/sema/program.rs" = 1
-"parallel_vecs:src/sema/check/mod.rs" = 1
 
 [bun_sema_driver]
 "options_as_enum:src/sema/driver/compile.rs" = 1
@@ -456,15 +427,12 @@
 
 [bun_sourcemap]
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
-"bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 4
+"bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 1
 "field_valid_only_when:src/sourcemap/Chunk.rs" = 1
 "field_valid_only_when:src/sourcemap/lib.rs" = 1
 
 [bun_spawn]
 "field_valid_only_when:src/spawn/process.rs" = 1
-"freed_while_borrowed:src/spawn/lib.rs" = 1
-"freed_while_borrowed:src/spawn/process.rs" = 2
-"freed_while_borrowed:src/spawn/static_pipe_writer.rs" = 3
 "unsafe_send_covers_more_than_pointers:src/spawn/process.rs" = 1
 
 [bun_spawn_sys]
@@ -475,7 +443,6 @@
 
 [bun_sql_jsc]
 "field_valid_only_when:src/sql_jsc/postgres/DataCell.rs" = 1
-"generic_body_not_generic:src/sql_jsc/postgres/PostgresSQLConnection.rs" = 1
 "options_as_enum:src/sql_jsc/shared/CachedStructure.rs" = 1
 
 [bun_standalone_graph]
@@ -483,13 +450,12 @@
 "field_valid_only_when:src/standalone_graph/executable_request.rs" = 1
 
 [bun_sys]
-"error_collapsed_to_bool:src/sys/lib.rs" = 4
 "field_valid_only_when:src/sys/lib.rs" = 1
 "options_as_enum:src/sys/lib.rs" = 1
 "options_as_enum:src/sys/linux_syscall.rs" = 1
 "options_as_enum:src/sys/windows/pipe.rs" = 2
-"unused_pub:src/sys/lib.rs" = 34
-"unused_pub:src/sys/windows/mod.rs" = 4
+"unused_pub:src/sys/lib.rs" = 2
+"unused_pub:src/sys/windows/mod.rs" = 1
 
 [bun_text_diff]
 "generic_body_not_generic:src/text_diff/lib.rs" = 3

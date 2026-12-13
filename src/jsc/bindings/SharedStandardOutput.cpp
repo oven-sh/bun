@@ -10,10 +10,16 @@
 #include <JavaScriptCore/StrongInlines.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include <JavaScriptCore/VMGroup.h>
+#include <wtf/Box.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
 #include <wtf/Scope.h>
 #include <wtf/Threading.h>
+#include <wtf/threads/BinarySemaphore.h>
+
+#if OS(LINUX)
+#include <sys/wait.h>
+#endif
 
 extern "C" int32_t bun_stdio_tty[3];
 extern "C" void Bun__ConsoleObject__lockStream(bool isStderr);
@@ -198,12 +204,38 @@ static JSC::VM* sharedVM()
     return vm && vm->isThreadVM() && vm->groupMember()->thread && vm->group()->isRunning(*vm) && JSC::ThreadScheduler::hasOtherThreads(*vm) ? vm : nullptr;
 }
 
-extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
+static void runWrite(const auto& write)
 {
-    auto write = [&] { call(function); };
     JSC::VM* vm = sharedVM();
     if (!vm || !tryWriteElsewhere(*vm, nullptr, write))
         JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, write);
+}
+
+extern "C" void Bun__SharedStandardOutput__runWriteOfFileSink(void* function, void (*call)(void*))
+{
+    runWrite([&] { call(function); });
+}
+
+// Not on a helper of the pool: a child inherits the priority and the sandbox of its parent thread, whose end also triggers PR_SET_PDEATHSIG.
+extern "C" void Bun__SharedStandardOutput__runSpawn(void* function, int32_t (*call)(void*))
+{
+    auto didSpawn = WTF::Box<BinarySemaphore>::create();
+    auto spawn = [=] {
+        [[maybe_unused]] int32_t pid = call(function);
+        didSpawn->signal();
+#if OS(LINUX)
+        siginfo_t info;
+        while (pid && waitid(P_PID, pid, &info, WEXITED | WNOWAIT) && errno == EINTR) {
+        }
+#endif
+    };
+    RefPtr<WTF::Thread> parent;
+    if (sharedVM())
+        parent = WTF::Thread::tryCreate("JS Spawn"_s, WTF::move(spawn));
+    if (!parent)
+        return JSC::BlockingScope::run(JSC::WhileBlocked::ChangeAnything, [&] { call(function); });
+    parent->detach();
+    runWrite([&] { didSpawn->wait(); });
 }
 
 // The function may be called on another native thread, while the other Threads of this VM run, or not at all if they are terminated.

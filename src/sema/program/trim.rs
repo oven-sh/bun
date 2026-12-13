@@ -77,7 +77,7 @@ impl<'s> Whole<'s> {
         // As `Files::load_one` parsed it.
         let (language_name, is_lib, specifies_esm) = match module.content_mapped {
             Some(info) => (&info.virtual_file_name[..], false, false),
-            None => (module.file_name(), module.is_lib, module.specifies_esm),
+            None => (module.file_name(), module.is_lib(), module.specifies_esm),
         };
         let (mut hir, bound) = Files::parse_and_bind(
             arena,

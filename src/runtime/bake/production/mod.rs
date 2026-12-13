@@ -718,7 +718,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         bundled_outputs_list,
         module_keys,
         &output_module_map,
-        source_maps,
+        &source_maps,
     )?;
     pt.attach();
 

@@ -14,6 +14,8 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(windows)]
+use bun_sys::windows::process::InheritedHandles;
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
@@ -305,12 +307,9 @@ pub struct SpawnOptions<'a> {
     pub pseudoconsole: Option<&'a bun_sys::windows::PseudoConsole>,
     #[cfg(windows)]
     pub job: Option<BorrowedHandle<'a>>,
-    /// An inheritable handle. The caller tells the child its value.
+    /// `All` is for commands that only run other commands, one spawn at a time.
     #[cfg(windows)]
-    pub inherited_handle: Option<bun_sys::windows::HANDLE>,
-    /// For commands that only run other commands, one spawn at a time.
-    #[cfg(windows)]
-    pub inherits_all_handles: bool,
+    pub inherited_handles: InheritedHandles,
 }
 
 impl Default for SpawnOptions<'_> {
@@ -344,9 +343,7 @@ impl Default for SpawnOptions<'_> {
             #[cfg(windows)]
             job: None,
             #[cfg(windows)]
-            inherited_handle: None,
-            #[cfg(windows)]
-            inherits_all_handles: false,
+            inherited_handles: InheritedHandles::Explicit(None),
         }
     }
 }
@@ -564,6 +561,24 @@ impl Drop for PosixSpawnFdGuard {
             let _ = bun_sys::set_close_on_exec(*fd);
         }
     }
+}
+
+/// The thread that spawns is suspended while the child waits for the other end.
+#[cfg(unix)]
+#[cold]
+fn may_open_fifo(options: &SpawnOptions<'_>) -> bool {
+    let is_fifo = |parts: &[&[u8]]| {
+        let path = bun_core::ZBox::from_vec(parts.concat());
+        bun_sys::stat(&path).is_ok_and(|it| bun_sys::S::ISFIFO(it.st_mode as _))
+    };
+    let standard = [&options.stdin, &options.stdout, &options.stderr];
+    let mut slots = standard.into_iter().chain(options.extra_fds.iter());
+    slots.any(|slot| match slot {
+        Stdio::Path(path) if options.cwd.is_empty() || path.starts_with(b"/") => is_fifo(&[path]),
+        // Whether the child changes its directory first depends on the system.
+        Stdio::Path(path) => is_fifo(&[path]) || is_fifo(&[&options.cwd, b"/", path]),
+        _ => false,
+    })
 }
 
 /// Without `envp`, the child inherits the environment of this process.
@@ -924,7 +939,12 @@ pub fn spawn_process_posix(
 
     let argv0 = options.argv0.or_else(|| argv.first());
     let argv0_cstr = argv0.expect("argv[0] is required").to_cstr();
-    let spawn_result = posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);
+    let spawn = || posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);
+    let spawn_result = if bun_core::js_threads::enabled() && may_open_fifo(options) {
+        bun_core::js_threads::run_spawn(spawn)
+    } else {
+        spawn()
+    };
 
     match spawn_result {
         Err(err) => {

@@ -250,7 +250,7 @@ fn check_with(
     let verdict = match check_file(&mut parser, &mut formatter, file, imports, scratch) {
         Some(true) => Verdict::Formatted,
         Some(false) if !parser.are_statements_linked() && language != Language::Dts => {
-            scratch.has_skipped = parser.has_skipped;
+            scratch.has_skipped = parser.has_skipped();
             scratch.semicolons = options.semicolons;
             scratch.reduce(text)
         }

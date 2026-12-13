@@ -133,7 +133,7 @@ pub trait StandaloneModuleGraph: Send + Sync {
                 false => return None,
             };
             let path = program.public_path_of_source(public_root, &on_build_machine)?;
-            if program.holds_module_at(&path) || bun_sys::exists_z(&on_build_machine) {
+            if bun_sys::exists_z(&on_build_machine) || program.holds_module_at(&path) {
                 return None;
             }
             let file = find_among_files(public_root, &path)?;

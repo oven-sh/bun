@@ -340,7 +340,7 @@ pub(crate) fn refuse_move(from: (FD, &[u8]), to: (FD, &[u8])) -> Option<sys::Err
     if holds_more_than_disk(&old) {
         return Some(error(E::EROFS));
     }
-    (refuses_rename_over(&new) && sys::exists(&old)).then(|| error(E::ENOTEMPTY))
+    (sys::exists(&old) && refuses_rename_over(&new)).then(|| error(E::ENOTEMPTY))
 }
 
 /// Whether the disk has `name`, for a program that may find in the executable what it does not have.
@@ -353,8 +353,8 @@ pub(crate) fn is_on_disk_at(cwd: FD, name: &[u8]) -> bool {
 pub(crate) fn refuse_embedded_write(path: &[u8]) -> Option<sys::Error> {
     let truncates = sys::O::WRONLY | sys::O::CREAT | sys::O::TRUNC;
     refuse_open_for_write(path, truncates).or_else(|| {
-        let is_refused = (is_embedded_source_file(path) || is_embedded_folder(path))
-            && !has_folder_on_disk(path);
+        let is_refused = !has_folder_on_disk(path)
+            && (is_embedded_source_file(path) || is_embedded_folder(path));
         is_refused.then(|| sys::Error::from_code(E::EROFS, sys::Tag::open).with_path(path))
     })
 }
@@ -407,7 +407,7 @@ pub(crate) fn move_waiting_descriptors() {
 fn creation_over_embedded_file(path: &[u8], syscall: sys::Tag) -> Option<sys::Error> {
     let graph = graph_after_disk(path).filter(|graph| graph.may_answer_for(path))?;
     let error = || sys::Error::from_code(E::EEXIST, syscall).with_path(path);
-    (graph.contains_file(path) && has_folder_on_disk(path)).then(error)
+    (has_folder_on_disk(path) && graph.contains_file(path)).then(error)
 }
 
 /// The same for a folder, which can't lie below such a file either: ENOTDIR.
@@ -438,7 +438,7 @@ pub(crate) fn refuse_open_for_write(path: &[u8], flags: i32) -> Option<sys::Erro
     if flags & exclusive == exclusive {
         return creation_over_embedded_file(path, sys::Tag::open);
     }
-    let is_folder = graph.find_dir(path) && has_folder_on_disk(path);
+    let is_folder = has_folder_on_disk(path) && graph.find_dir(path);
     is_folder.then(|| sys::Error::from_code(E::EISDIR, sys::Tag::open).with_path(path))
 }
 

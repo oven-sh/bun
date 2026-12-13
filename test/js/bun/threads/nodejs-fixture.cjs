@@ -381,6 +381,33 @@ const cases = {
 
   async "a thread reads stdin"() {
     assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+    process.stdin.pause().destroy();
+  },
+
+  async "stdin can be tidied up after its reader has destroyed it"() {
+    await new Thread(async () => {
+      for await (const _ of process.stdin) break;
+    }).join();
+    process.stdin.pause().destroy();
+  },
+
+  async "a thread that is refused stdin does not take it"() {
+    Bun.stdin.stream();
+    new Thread(() => assert.throws(() => process.stdin.on("data", assert.fail), ConcurrentAccessError)).join();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a second thread cannot read stdin or pause its reader"() {
+    const { stdin } = process;
+    const expectRefusal = use => new Thread(() => assert.throws(use, ConcurrentAccessError)).join();
+    await require("node:events").once(stdin, "readable");
+    expectRefusal(() => stdin.read());
+    expectRefusal(() => stdin.on("data", assert.fail));
+    expectRefusal(() => stdin.resume());
+    await new Promise(resolve => setImmediate(resolve));
+    const data = require("node:events").once(stdin, "data");
+    expectRefusal(() => stdin.pause());
+    assert.strictEqual(String(await data), "input");
   },
 
   async "an emitter loses no listener"() {

@@ -140,6 +140,12 @@ export function getStdinStream(
   function openSource() {
     source = (native ??= Bun.stdin.stream()).$bunNativePtr;
   }
+  // The source refuses another thread too, but only after that has changed the stream or taken what it has buffered.
+  function checkIsReader() {
+    if (stream.destroyed) return;
+    if (source === undefined) openSource();
+    if (USES_THREADS) require("internal/threads").checkOwner(native, "The reader of process.stdin");
+  }
 
   var reader: import("node:stream/web").ReadableStreamDefaultReader<Uint8Array<ArrayBuffer>> | undefined;
 
@@ -189,6 +195,7 @@ export function getStdinStream(
   let stream_destroyed = false;
   let stream_reachedEof = false;
   stream.addListener = stream.on = function (event, listener) {
+    if (USES_THREADS && (event === "data" || event === "readable")) checkIsReader();
     // Streams don't generally required to present any data when only
     // `readable` events are present, i.e. `readableFlowing === false`
     //
@@ -216,12 +223,14 @@ export function getStdinStream(
   // but we haven't made that work yet. Until then, we need to manually add some of net.Socket's methods
   if (isTTY || fdType !== BunProcessStdinFdType.file) {
     stream.ref = function () {
+      if (USES_THREADS) checkIsReader();
       forceUnref = false;
       own();
       return this;
     };
 
     stream.unref = function () {
+      if (USES_THREADS) checkIsReader();
       forceUnref = true;
       if (USES_THREADS && source === undefined) openSource();
       source?.updateRef?.(false);
@@ -231,17 +240,20 @@ export function getStdinStream(
 
   const originalPause = stream.pause;
   stream.pause = function () {
+    if (USES_THREADS && stream.readableFlowing) checkIsReader();
     return originalPause.$call(this);
   };
 
   const originalResume = stream.resume;
   stream.resume = function () {
+    if (USES_THREADS) checkIsReader();
     own();
     return originalResume.$call(this);
   };
 
   const originalRead = stream.read;
   stream.read = function (size) {
+    if (USES_THREADS && size !== 0) checkIsReader();
     const ret = originalRead.$call(this, size);
     // An explicit read() must acquire the native reader: _read() without one only
     // records needsInternalReadRefresh, which own() replays. Owning afterwards so a

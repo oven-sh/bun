@@ -168,6 +168,25 @@ describe("bun --useJSThreads", () => {
     expect([stdout.replace(/q+/g, "q"), stdout.length, await proc.exited]).toEqual(["q<>q", 4_000_002, 0]);
   });
 
+  test.concurrent("a refused unref() of stdin leaves its reader alive", async () => {
+    const source = `
+      process.stdin.on("data", data => console.log(String(data)));
+      new Thread(() => require("node:assert").throws(() => process.stdin.unref(), ConcurrentAccessError)).join();
+      process.stdin.resume();
+      process.on("beforeExit", () => console.log("ended:", process.stdin.readableEnded));
+      setImmediate(() => console.error("ready"));`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: bunEnv,
+      stdin: "pipe",
+      stderr: "pipe",
+    });
+    expect(Buffer.from((await proc.stderr.getReader().read()).value!).toString()).toBe("ready\n");
+    proc.stdin.write("input");
+    await proc.stdin.end();
+    expect([await proc.stdout.text(), await proc.exited]).toEqual(["input\nended: true\n", 0]);
+  });
+
   test.concurrent("node:cluster is the main thread's", async () => {
     const files = {
       "main.js": `

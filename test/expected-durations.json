@@ -16,6 +16,10 @@
       "windows-aarch64": "windows-aarch64-11-test-bun"
     }
   },
+  "aot/perf/patterns-with-back-references.test.ts": {
+    "default": 60000,
+    "asan": 240000
+  },
   "aot/effects-of-a-method-that-is-only-called-on-another-object.test.ts": {
     "default": 3000,
     "asan": 12000

@@ -730,6 +730,7 @@ pub mod fs {
     /// bookkeeping.
     pub struct RealFS {
         pub entries: Guarded<EntriesMap>,
+        /// `Relaxed`: the value publishes no other memory.
         #[cfg(not(windows))]
         file_limit: core::sync::atomic::AtomicUsize,
     }

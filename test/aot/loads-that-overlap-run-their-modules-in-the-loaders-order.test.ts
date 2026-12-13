@@ -123,13 +123,17 @@ function numbers(seed: number) {
   };
 }
 
-for (const [size, seed] of [
-  [12, 1],
-  [40, 2],
-  [40, 3],
-  [90, 4],
-]) {
-  test.concurrent(`${size} modules whose loads overlap, the ${seed}. graph`, async () => {
+for (const [size, seed, importsMissingPackage] of [
+  [12, 1, false],
+  [40, 2, false],
+  [40, 3, false],
+  [90, 4, false],
+  [12, 5, true],
+  [40, 6, true],
+  [90, 7, true],
+] as const) {
+  const name = importsMissingPackage ? "modules, some of which import a package that is not installed," : "modules";
+  test.concurrent(`${size} ${name} whose loads overlap, the ${seed}. graph`, async () => {
     const below = numbers(seed);
     const files: Record<string, string> = {};
     for (let i = 0; i < size; ++i) {
@@ -137,6 +141,7 @@ for (const [size, seed] of [
       for (let n = below(3) + 1; i && n--;) imports.add(`m${Math.max(0, i - 1 - below(10))}.mjs`);
       if (below(12) == 0) imports.add(`m${below(size)}.mjs`);
       imports.delete(`m${i}.mjs`);
+      if (importsMissingPackage && below(16) == 0) imports.add("missing.mjs");
       if (below(16) == 0) {
         imports.add(`c${i}.cjs`);
         files[`c${i}.cjs`] = `say("c${i}");
@@ -147,8 +152,10 @@ ${below(4) ? "" : `throw new Error("c${i} throws");`}
       }
       files[`m${i}.mjs`] = moduleText(`m${i}`, [...imports], below(20) ? "" : `throw new Error("m${i} throws");\n`);
     }
+    if (importsMissingPackage) files["missing.mjs"] = `import "a-package-that-is-not-installed";\nsay("missing");\n`;
     files["main.mjs"] =
       jobs +
+      (importsMissingPackage ? `if (globalThis.never) import("./missing.mjs");\n` : "") +
       [below(size >> 1), below(size >> 1), size - 1, size - 2, below(size)]
         .map((root, at) => `later(${[0, 0, 1, 7, 20][at]}, "${at}", () => import("./m${root}.mjs"));\n`)
         .join("");

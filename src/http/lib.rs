@@ -4033,6 +4033,10 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.get().href));
+        if socket.is_closed_or_has_error() {
+            GenHttpContext::<IS_SSL>::close_socket(socket);
+            return Break(NextStep::Finish);
+        }
         let ctx = self.get_ssl_ctx::<IS_SSL>();
         Self::ssl_ctx_mut(ctx).release_socket(
             socket,

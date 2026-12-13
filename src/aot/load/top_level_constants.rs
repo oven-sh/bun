@@ -1,8 +1,7 @@
-use bun_sema::atom::Interner;
 use bun_sema::bind::{Binding, Bound, Decl, SymbolId};
 use bun_sema::hir::{
-    ClassId, ExportSpecId, ExprId, ExprKind, File, Flags, FnId, MemberKind, PatId, PatKind,
-    StmtKind, VarDeclId, VarKind, is_moved_to_file_start,
+    BinOp, ClassId, ExportSpecId, ExprId, ExprKind, File, Flags, FnId, MemberKind, PatId, PatKind,
+    StmtKind, VarDeclId, VarKind, is_moved_to_file_start, may_name_lexical_binding,
 };
 use bun_sema::resolve::TreeChange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -31,7 +30,6 @@ enum Place {
 }
 
 struct Finder<'f, 's> {
-    atoms: &'f Interner<'s>,
     hir: &'f File<'s>,
     bound: &'f Bound<'s>,
     statements: Vec<(u32, u32)>,
@@ -53,7 +51,7 @@ impl Finder<'_, '_> {
         let PatKind::Ident(name) = self.hir[pattern].kind else {
             return None;
         };
-        if matches!(self.atoms.bytes(name), b"arguments" | b"let" | b"undefined") {
+        if !may_name_lexical_binding(name) {
             return None;
         }
         let symbol = bound.declared_symbol(Decl::Var(pattern)).some()?;
@@ -65,6 +63,21 @@ impl Finder<'_, '_> {
             && !bound.is_exported_by_container(Decl::Var(pattern))
             && !self.seen_outside.contains(&symbol))
         .then_some(symbol)
+    }
+
+    fn prefers_member_of_this(&self, value: ExprId) -> bool {
+        let ExprKind::Binary {
+            op: BinOp::Or,
+            mut left,
+            ..
+        } = self.hir[value].kind
+        else {
+            return false;
+        };
+        while let ExprKind::Binary { left: inner, .. } = self.hir[left].kind {
+            left = inner;
+        }
+        matches!(self.hir[left].kind, ExprKind::This)
     }
 
     fn add_declared_function(&mut self, statement: u32, function: FnId) {
@@ -156,7 +169,8 @@ impl Finder<'_, '_> {
                             ExprKind::Class(class) => self.add_class(index, class, Some(symbol)),
                             _ => {}
                         }
-                        if written.kind == VarKind::Var && !written.ty.is_some() {
+                        let is_plain = written.kind == VarKind::Var && written.ty.is_none();
+                        if is_plain && !self.prefers_member_of_this(written.init) {
                             constants.push((symbol, declaration, written.loc.end));
                         }
                     }
@@ -283,7 +297,6 @@ impl Finder<'_, '_> {
 }
 
 pub(crate) fn declare_constants<'s>(
-    atoms: &Interner<'s>,
     hir: &mut File<'s>,
     bound: &Bound<'s>,
 ) -> TreeChange {
@@ -299,7 +312,6 @@ pub(crate) fn declare_constants<'s>(
         return TreeChange::Unchanged;
     }
     let mut finder = Finder {
-        atoms,
         hir,
         bound,
         statements: Vec::new(),
@@ -317,7 +329,12 @@ pub(crate) fn declare_constants<'s>(
     let mut change = TreeChange::Unchanged;
     for variable in finder.variables.into_values() {
         if !left.contains(&variable.statement) {
-            hir[variable.declaration].kind = VarKind::Const;
+            let declaration = &mut hir[variable.declaration];
+            declaration.kind = VarKind::Const;
+            let value = declaration.init;
+            if matches!(hir[value].kind, ExprKind::Fn(_)) {
+                hir[variable.declaration].flags |= Flags::INITIALIZED_FIRST;
+            }
             change = TreeChange::Changed;
         }
     }

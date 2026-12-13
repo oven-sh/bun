@@ -518,9 +518,15 @@ impl Bound<'_> {
         (is_shown && self.has_runtime_value(local)).then_some(local)
     }
 
+    fn is_initialized_first(&self, symbol: SymbolId) -> bool {
+        let first = &self.runtime.stability.initialized_first;
+        first.binary_search(&symbol).is_ok()
+    }
+
     pub fn initial_state(&self, symbol: SymbolId) -> InitialState {
         match self.binding_kind(symbol) {
             BindingKind::Var => InitialState::Undefined,
+            BindingKind::Const if self.is_initialized_first(symbol) => InitialState::Undefined,
             BindingKind::TypeScriptContainer => {
                 let scope = self.scopes.get(self.symbol_scope(symbol).idx());
                 match scope.is_none_or(|scope| matches!(scope.kind, ScopeKind::File)) {

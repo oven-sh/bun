@@ -2081,7 +2081,7 @@ impl CodeHost for LoadHost<'_> {
                 let runs_tests = self.input.options.load.runs_tests();
                 let declared = match runs_tests {
                     true => TreeChange::Unchanged,
-                    false => declare_constants(atoms, hir, bound),
+                    false => declare_constants(hir, bound),
                 };
                 match copied_factories::copy_factories(arena, atoms, hir, bound, decisions) {
                     // A test may replace the functions of `Object`.

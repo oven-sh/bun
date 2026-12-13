@@ -237,6 +237,9 @@ define_tables! {
 
 define_tables! {
     pub(in crate::bind) struct BindingStabilitiesIn<S> {
+        sorted {
+            initialized_first: S::Few<SymbolId> = |&symbol| symbol,
+        }
         lists {
             stabilities: S::List<BindingStability>,
             initializers: S::List<Option<Decl>>,

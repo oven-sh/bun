@@ -1,5 +1,3 @@
-use std::io::Write as _;
-
 use bstr::BStr;
 
 use crate::api::bun::process::Status as ProcStatus;
@@ -174,7 +172,7 @@ impl Version {
     }
 
     fn to_bytes(&self) -> Vec<u8> {
-        let mut bytes = fmt_bytes(format_args!("{}.{}.{}", self.major, self.minor, self.patch));
+        let mut bytes = format!("{}.{}.{}", self.major, self.minor, self.patch).into_bytes();
         if !self.prerelease.is_empty() {
             bytes.push(b'-');
             bytes.extend_from_slice(&self.prerelease.join(&b'.'));
@@ -237,12 +235,12 @@ impl PmVersionCommand {
             }
         };
 
-        let mut json = json_result.root;
+        let json = json_result.root;
 
-        if !matches!(json.data, ExprData::EObject(_)) {
+        let Some(mut root_object) = json.data.e_object() else {
             Output::err_generic("Failed to parse package.json: root must be an object", ());
             Global::exit(1);
-        }
+        };
 
         let dry_run = pm.options.dry_run;
         let scripts_obj = (pm.options.do_.run_scripts() && !dry_run)
@@ -320,10 +318,7 @@ impl PmVersionCommand {
 
         run_script(b"preversion")?;
 
-        json.data
-            .e_object_mut()
-            .expect("checked e_object above")
-            .put_string(&json_bump, b"version", &new_version_str)?;
+        root_object.put_string(&json_bump, b"version", &new_version_str)?;
 
         let mut buffer_writer = JSPrinter::BufferWriter::init();
         buffer_writer.append_newline = package_json_contents.ends_with(b"\n");
@@ -494,8 +489,8 @@ impl PmVersionCommand {
         preid: &[u8],
         cwd: &[u8],
     ) -> Vec<u8> {
-        if version_type == VersionType::Specific {
-            return specific_version.unwrap().to_vec();
+        if let Some(version) = specific_version {
+            return version.to_vec();
         }
 
         if version_type == VersionType::FromGit {
@@ -637,7 +632,7 @@ impl PmVersionCommand {
             Global::exit(1);
         }
 
-        let tag_name = fmt_bytes(format_args!("v{}", BStr::new(version)));
+        let tag_name = format!("v{}", BStr::new(version)).into_bytes();
         let commit_message: Vec<u8> = match custom_message {
             Some(msg) => strings::replace_owned(msg, b"%s", version),
             None => tag_name.clone(),
@@ -655,10 +650,4 @@ impl PmVersionCommand {
             Global::exit(1);
         }
     }
-}
-
-fn fmt_bytes(args: core::fmt::Arguments<'_>) -> Vec<u8> {
-    let mut v = Vec::new();
-    v.write_fmt(args).expect("unreachable");
-    v
 }

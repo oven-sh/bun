@@ -172,7 +172,9 @@ impl StreamOwner {
 
 impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
-        let use_sendfile = can_sendfile(opts.resp.get(), opts.file_type, opts.length);
+        let sendfile_length = opts
+            .length
+            .filter(|&length| can_sendfile(opts.resp.get(), opts.file_type, length));
 
         let owned = RefPtr::new(FileResponseStream {
             ref_count: Cell::new(1),
@@ -180,7 +182,7 @@ impl FileResponseStream {
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,
             owner: Cell::new(Some(opts.owner)),
-            mode: Cell::new(if use_sendfile {
+            mode: Cell::new(if sendfile_length.is_some() {
                 Mode::Sendfile
             } else {
                 Mode::Reader
@@ -219,12 +221,12 @@ impl FileResponseStream {
             opts.length
         );
 
-        if use_sendfile {
+        if let Some(remain) = sendfile_length {
             this_ref.sendfile.set(Sendfile {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 socket_fd: resp.get_native_handle(),
                 offset: opts.offset,
-                remain: opts.length.expect("can_sendfile gates None"),
+                remain,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 has_set_on_writable: false,
             });
@@ -400,7 +402,8 @@ impl FileResponseStream {
         loop {
             let (errno, sent, remain) = self.sendfile.with_mut(|sf| {
                 let adjusted = sf.remain.min(i32::MAX as u64);
-                let mut off: i64 = i64::try_from(sf.offset).expect("int cast");
+                let start: i64 = i64::try_from(sf.offset).expect("int cast");
+                let mut off = start;
                 let rc = sys::linux::sendfile(
                     sf.socket_fd.native(),
                     self.fd.get().native(),
@@ -408,9 +411,7 @@ impl FileResponseStream {
                     adjusted as usize,
                 );
                 let errno = sys::get_errno(rc);
-                let sent: u64 =
-                    u64::try_from((off - i64::try_from(sf.offset).expect("int cast")).max(0))
-                        .unwrap();
+                let sent: u64 = (off - start).max(0).unsigned_abs();
                 sf.offset = u64::try_from(off).expect("int cast");
                 sf.remain = sf.remain.saturating_sub(sent);
                 (errno, sent, sf.remain)
@@ -559,7 +560,7 @@ impl FileResponseStream {
     }
 }
 
-fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> bool {
+fn can_sendfile(resp: AnyResponse, file_type: FileType, length: u64) -> bool {
     // Matches the cfg on `on_sendfile`. macOS is excluded: XNU's sendfile can
     // sleep uninterruptibly under mbuf pressure, leaving the process unkillable;
     // the BufferedReader path stays non-blocking.
@@ -578,8 +579,7 @@ fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> 
         if file_type != FileType::File {
             return false;
         }
-        let Some(len) = length else { return false };
         // Below ~1MB the syscall + dual-readiness overhead doesn't pay off.
-        len >= (1 << 20)
+        length >= (1 << 20)
     }
 }

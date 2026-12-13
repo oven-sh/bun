@@ -525,7 +525,7 @@ impl GraphDescriber<'_, '_> {
         json_object([
             ("path", self.path(file)),
             ("role", debug_name(&module.role)),
-            ("isLibrary", Json::Bool(module.is_lib)),
+            ("isLibrary", Json::Bool(module.is_lib())),
             ("isCompiled", Json::Bool(self.files.is_compiled(file))),
             ("isInTypesProgram", Json::Bool(module.is_in_types_program)),
             ("typeEdges", Json::Array(self.paths(module.edges))),

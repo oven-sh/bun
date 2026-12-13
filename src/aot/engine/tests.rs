@@ -16,21 +16,14 @@ const REFUSAL: &[u8] = b"the engine knows no such word";
 const DESCRIPTION_OF_X86_64: &[u8] = b"x86-64";
 const WORD_OF_X86_64: &[u8] = b"cpu=nehalem";
 
-/// SAFETY: `options` is valid for writes, and `target_runtime` for reads.
-pub(super) unsafe fn fake_initialize_options(
-    options: *mut CompileOptions,
-    target_runtime: BunAOTBytes,
-) {
-    let mut record = CompileOptions {
+pub(super) fn fake_initialize_options(options: &mut CompileOptions, target_runtime: FfiSlice<'_>) {
+    *options = CompileOptions {
         size: size_of::<CompileOptions>() as u32,
         ..zeroed()
     };
-    // SAFETY: the caller's promise.
-    if unsafe { target_runtime.as_slice::<u8>() } == DESCRIPTION_OF_X86_64 {
-        record.target.architecture = Architecture::X86_64;
+    if target_runtime.as_slice() == DESCRIPTION_OF_X86_64 {
+        options.target.architecture = Architecture::X86_64;
     }
-    // SAFETY: the caller's promise.
-    unsafe { options.write(record) };
 }
 
 /// SAFETY: `options` is valid for reads and writes, `word` for reads, and `message` for writes of `capacity` bytes.
@@ -525,27 +518,20 @@ fn sections_are_read_as_typed_elements() {
 #[test]
 fn callbacks_return_function_source() {
     let types = bun_sema::erasure::PackedTypeRanges::default();
-    let mut texts = SourceTexts::new(vec![
+    let texts = SourceTexts::new(vec![
         Some(ModuleSource::new(b"/p/a.js", TEXT).with_function_source(Some(types))),
         None,
         Some(ModuleSource::new(b"/p/b.js", TEXT)),
     ]);
-    let mut owner = ProgramOwner {
-        program: None,
-        frees_on_pool_thread: false,
-        texts: &mut texts,
-    };
-    let owner = (&raw mut owner).cast::<c_void>();
-    // SAFETY: `owner` is a `ProgramOwner` that outlives the calls, and nothing changes its `texts`.
-    let sizes = [0, 1, 2, 3].map(|module| unsafe { function_source_size(owner, module) });
+    let sizes = [0, 1, 2, 3].map(|module| function_source_size(&texts, module));
     assert_eq!(sizes, [TEXT.len(), 0, 0, 0]);
     let mut destination = [0u8; TEXT.len()];
     for module in [1, 2, 3] {
-        // SAFETY: as above, and the function source of the module is empty.
-        unsafe { copy_function_source(owner, module, destination.as_mut_ptr()) };
+        // SAFETY: the function source of the module is empty.
+        unsafe { copy_function_source(&texts, module, destination.as_mut_ptr()) };
         assert_eq!(destination, [0; TEXT.len()]);
     }
-    // SAFETY: as above, and `destination` has room for the size that was returned.
-    unsafe { copy_function_source(owner, 0, destination.as_mut_ptr()) };
+    // SAFETY: `destination` has room for the size that was returned.
+    unsafe { copy_function_source(&texts, 0, destination.as_mut_ptr()) };
     assert_eq!(destination, TEXT);
 }

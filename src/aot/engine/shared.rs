@@ -3,7 +3,8 @@ use bun_core::ffi::FfiSlice;
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub struct ExecutableIdentity(pub [u8; 16]);
 
-/// What the executable that runs the program says about its engine, once `describe_difference_of_runtime` has found nothing. Empty: this executable.
+/// The `RuntimeDescription::ENGINE` record of the executable that runs the program, once
+/// `describe_difference_of_runtime` has found nothing in it: the engine aborts on other bytes. Empty: this executable.
 #[derive(Copy, Clone, Default)]
 pub struct TargetRuntime<'a>(pub &'a [u8]);
 
@@ -17,8 +18,7 @@ struct TargetOfEngine {
 
 impl TargetRuntime<'_> {
     fn read(self) -> TargetOfEngine {
-        // SAFETY: the engine reads `self.0.len()` bytes.
-        unsafe { Bun__AOT__readTarget(self.0.as_ptr(), self.0.len()) }
+        Bun__AOT__readTarget(self.0.into())
     }
 
     pub fn image_alignment(self) -> usize {
@@ -103,39 +103,19 @@ pub fn describe_difference_of_runtime(description: &[u8]) -> Option<Vec<u8>> {
     (length > 0).then_some(sentence)
 }
 
-pub fn describe_regexp_syntax_error(pattern: &[u8], flags: &[u8]) -> Option<Vec<u8>> {
+pub fn describe_regexp_syntax_error(pattern: &[u8], flags: &[u8]) -> Option<&'static [u8]> {
     if !has_compiler() {
         return None;
     }
-    let mut sentence = vec![0u8; 128];
-    // SAFETY: the engine reads the bytes of the two slices and writes at most `sentence.len()`.
-    let length = unsafe {
-        Bun__AOT__describeRegExpSyntaxError(
-            pattern.as_ptr(),
-            pattern.len(),
-            flags.as_ptr(),
-            flags.len(),
-            sentence.as_mut_ptr(),
-            sentence.len(),
-        )
-    };
-    sentence.truncate(length);
-    (length > 0).then_some(sentence)
+    let sentence = Bun__AOT__describeRegExpSyntaxError(pattern.into(), flags.into()).as_slice();
+    (!sentence.is_empty()).then_some(sentence)
 }
 
 pub fn classify_regexp_literal(pattern: &[u8], flags: &[u8]) -> RegExpLiteralCreation {
     if !has_compiler() {
         return RegExpLiteralCreation::FromRecord;
     }
-    // SAFETY: the engine reads the bytes of the two slices.
-    let answer = unsafe {
-        Bun__AOT__classifyRegExpLiteral(
-            pattern.as_ptr(),
-            pattern.len(),
-            flags.as_ptr(),
-            flags.len(),
-        )
-    };
+    let answer = Bun__AOT__classifyRegExpLiteral(pattern.into(), flags.into());
     match answer {
         0 => RegExpLiteralCreation::FromRecord,
         1 => RegExpLiteralCreation::NeverBuilt,
@@ -144,27 +124,13 @@ pub fn classify_regexp_literal(pattern: &[u8], flags: &[u8]) -> RegExpLiteralCre
     }
 }
 
-pub fn describe_regexp_construction_error(pattern: &[u8], flags: &[u8]) -> Option<Vec<u8>> {
+pub fn describe_regexp_construction_error(pattern: &[u8], flags: &[u8]) -> Option<&'static [u8]> {
     if !has_compiler() {
         return None;
     }
-    let mut sentence = vec![0u8; 128];
-    // SAFETY: the engine reads the bytes of the two slices and writes at most `sentence.len()`.
-    let length = unsafe {
-        Bun__AOT__describeRegExpConstructionError(
-            pattern.as_ptr(),
-            pattern.len(),
-            flags.as_ptr(),
-            flags.len(),
-            sentence.as_mut_ptr(),
-            sentence.len(),
-        )
-    };
-    if length == 0 || length > sentence.len() {
-        return None;
-    }
-    sentence.truncate(length);
-    Some(sentence)
+    let sentence =
+        Bun__AOT__describeRegExpConstructionError(pattern.into(), flags.into()).as_slice();
+    (!sentence.is_empty()).then_some(sentence)
 }
 
 pub fn relocate_image(image: &mut [u8], address: u64) {
@@ -173,7 +139,7 @@ pub fn relocate_image(image: &mut [u8], address: u64) {
 }
 
 unsafe extern "C" {
-    fn Bun__AOT__readTarget(description: *const u8, size: usize) -> TargetOfEngine;
+    safe fn Bun__AOT__readTarget(description: FfiSlice<'_>) -> TargetOfEngine;
     fn Bun__AOT__relocateImage(image: *mut u8, size: usize, address: u64);
     safe fn Bun__AOT__hasCompiler() -> bool;
     #[expect(improper_ctypes, reason = "C++ only passes `stored` back to `take`")]
@@ -190,26 +156,13 @@ unsafe extern "C" {
         message: *mut u8,
         capacity: usize,
     ) -> usize;
-    fn Bun__AOT__describeRegExpSyntaxError(
-        pattern: *const u8,
-        pattern_size: usize,
-        flags: *const u8,
-        flags_size: usize,
-        message: *mut u8,
-        capacity: usize,
-    ) -> usize;
-    fn Bun__AOT__classifyRegExpLiteral(
-        pattern: *const u8,
-        pattern_size: usize,
-        flags: *const u8,
-        flags_size: usize,
-    ) -> u32;
-    fn Bun__AOT__describeRegExpConstructionError(
-        pattern: *const u8,
-        pattern_size: usize,
-        flags: *const u8,
-        flags_size: usize,
-        message: *mut u8,
-        capacity: usize,
-    ) -> usize;
+    safe fn Bun__AOT__describeRegExpSyntaxError(
+        pattern: FfiSlice<'_>,
+        flags: FfiSlice<'_>,
+    ) -> FfiSlice<'static>;
+    safe fn Bun__AOT__classifyRegExpLiteral(pattern: FfiSlice<'_>, flags: FfiSlice<'_>) -> u32;
+    safe fn Bun__AOT__describeRegExpConstructionError(
+        pattern: FfiSlice<'_>,
+        flags: FfiSlice<'_>,
+    ) -> FfiSlice<'static>;
 }

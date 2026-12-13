@@ -70,16 +70,21 @@ static String stringFromUTF8(BunAOTBytes bytes)
     return String::fromUTF8ReplacingInvalidSequences(std::span { bytes.ptr, bytes.len });
 }
 
-static JSC::AOT::TargetRuntime targetRuntimeOf(std::span<const uint8_t> description)
+static BunAOTBytes bytesFromLiteral(ASCIILiteral literal)
 {
-    return description.empty() ? JSC::AOT::thisRuntimeAsTarget : JSC::AOT::targetRuntimeDescribedBy(description);
+    return { reinterpret_cast<const uint8_t*>(literal.characters()), literal.length() };
+}
+
+static JSC::AOT::TargetRuntime targetRuntimeOf(BunAOTBytes description)
+{
+    return description.len ? JSC::AOT::targetRuntimeDescribedBy({ description.ptr, description.len }) : JSC::AOT::thisRuntimeAsTarget;
 }
 
 extern "C" void Bun__AOT__initializeOptions(Wire::CompileOptions* options, BunAOTBytes targetRuntime)
 {
     WTF::initialize();
 
-    *options = JSC::AOT::makeDefaultCompileOptions(targetRuntimeOf({ targetRuntime.ptr, targetRuntime.len }));
+    *options = JSC::AOT::makeDefaultCompileOptions(targetRuntimeOf(targetRuntime));
 }
 
 extern "C" size_t Bun__AOT__applyOptionWord(Wire::CompileOptions* options, BunAOTBytes word, uint8_t* message, size_t capacity)
@@ -135,7 +140,7 @@ static void ensureHostBindings()
     });
 }
 
-extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::ExternalFunctionBodies* externalBodies, void (*releaseProgram)(void* owner), void (*releaseBytesOfProgram)(void* owner), void* programOwner, const Wire::CompileOptions* options, const JSC::AOT::HostThreadPool* threadPool, size_t (*functionSourceSize)(void* owner, uint32_t module), void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination), const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module), void (*releaseFunctionSources)(void* owner), BunAOTBytes orderFile, BunAOTBytes targetRuntime)
+extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::ExternalFunctionBodies* externalBodies, void (*releaseProgram)(void* owner), void (*releaseBytesOfProgram)(void* owner), void* programOwner, const Wire::CompileOptions* options, const JSC::AOT::HostThreadPool* threadPool, size_t (*functionSourceSize)(void* owner, uint32_t module), void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination), const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module), void (*releaseFunctionSources)(void* owner), void* functionSourceOwner, BunAOTBytes orderFile, BunAOTBytes targetRuntime)
 {
     ensureHostBindings();
 
@@ -145,7 +150,7 @@ extern "C" BunAOTResult* Bun__AOT__compile(BunAOTBytes program, const JSC::AOT::
 #endif
 
     auto* result = new BunAOTResult;
-    result->output = JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileProgram>(std::span { program.ptr, program.len }, *options, threadPool, JSC::AOT::ProgramOwner { releaseProgram, programOwner, externalBodies, { programOwner, functionSourceSize, copyFunctionSource, viewFunctionSource, releaseFunctionSources }, releaseBytesOfProgram, { encodeForBuffer }, { orderFile.ptr, orderFile.len }, { targetRuntime.ptr, targetRuntime.len } });
+    result->output = JSC::callRemovable<JSC::RemovableFeature::ImageCompiler, JSC::RemovedFeatureStub::Abort, JSC::AOT::compileProgram>(std::span { program.ptr, program.len }, *options, threadPool, JSC::AOT::ProgramOwner { releaseProgram, programOwner, externalBodies, { functionSourceOwner, functionSourceSize, copyFunctionSource, viewFunctionSource, releaseFunctionSources }, releaseBytesOfProgram, { encodeForBuffer }, { orderFile.ptr, orderFile.len }, { targetRuntime.ptr, targetRuntime.len } });
     return result;
 }
 
@@ -182,9 +187,9 @@ static const char* nameOfPlatform(JSC::AOT::BuiltinPlatform platform)
     RELEASE_ASSERT_NOT_REACHED();
 }
 
-extern "C" BunAOTTarget Bun__AOT__readTarget(const uint8_t* description, size_t size)
+extern "C" BunAOTTarget Bun__AOT__readTarget(BunAOTBytes description)
 {
-    JSC::AOT::TargetRuntime target = targetRuntimeOf({ description, size });
+    JSC::AOT::TargetRuntime target = targetRuntimeOf(description);
     return { target.imagePageSize, nameOfPlatform(target.platform), target.architecture == Wire::Architecture::ARM64 ? "arm64" : "x64" };
 }
 
@@ -216,19 +221,13 @@ extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t* buffer, siz
 }
 
 // What the parser of JavaScript says of a regular expression literal, which it refuses the whole file for. How deep a pattern may be nested depends on the thread, so that is left to where the literal is evaluated. The front end reads the flags itself.
-extern "C" size_t Bun__AOT__describeRegExpSyntaxError(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize, uint8_t* message, size_t capacity)
+extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags)
 {
     WTF::initialize();
-    String patternText = String::fromUTF8ReplacingInvalidSequences(std::span { pattern, patternSize });
-    String flagsText = String::fromUTF8ReplacingInvalidSequences(std::span { flags, flagsSize });
-    JSC::Yarr::ErrorCode error = JSC::Yarr::checkSyntax(patternText, flagsText);
+    JSC::Yarr::ErrorCode error = JSC::Yarr::checkSyntax(stringFromUTF8(pattern), stringFromUTF8(flags));
     if (!JSC::Yarr::hasHardError(error) || error == JSC::Yarr::ErrorCode::InvalidRegularExpressionFlags)
-        return 0;
-
-    ASCIILiteral sentence = JSC::Yarr::errorMessage(error);
-    if (size_t copiedLength = std::min(capacity, sentence.length()))
-        memcpy(message, sentence.characters(), copiedLength);
-    return sentence.length();
+        return noBytes;
+    return bytesFromLiteral(JSC::Yarr::errorMessage(error));
 }
 
 static JSC::Yarr::ErrorCode errorOfRegExpPattern(StringView pattern, OptionSet<JSC::Yarr::Flags> flags)
@@ -245,12 +244,11 @@ static JSC::Yarr::ErrorCode errorOfRegExpPattern(StringView pattern, OptionSet<J
 
 // What stands against creating the literal /pattern/flags, whose flags are valid, from its record. Both texts come as they do for Bun__AOT__describeRegExpSyntaxError.
 // A hard error: its pattern can never be built. TooManyDisjunctions: it is nested too deep for the build to analyze.
-static JSC::Yarr::ErrorCode errorOfRegExpLiteral(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize)
+static JSC::Yarr::ErrorCode errorOfRegExpLiteral(BunAOTBytes pattern, BunAOTBytes flags)
 {
     WTF::initialize();
-    String patternText = String::fromUTF8ReplacingInvalidSequences(std::span { pattern, patternSize });
-    String flagsText = String::fromUTF8ReplacingInvalidSequences(std::span { flags, flagsSize });
-    std::optional<OptionSet<JSC::Yarr::Flags>> parsedFlags = JSC::Yarr::parseFlags(flagsText);
+    String patternText = stringFromUTF8(pattern);
+    std::optional<OptionSet<JSC::Yarr::Flags>> parsedFlags = JSC::Yarr::parseFlags(stringFromUTF8(flags));
     RELEASE_ASSERT(parsedFlags);
 
     // The literal may stand deep in an expression, and with assertions or ASAN the analysis needs more stack than a thread of the pool is promised.
@@ -264,23 +262,17 @@ static JSC::Yarr::ErrorCode errorOfRegExpLiteral(const uint8_t* pattern, size_t 
 }
 
 // 0: from its record, which cannot throw. 1: its pattern can never be built. 2: whether it can be built depends on the stack of the thread that evaluates it.
-extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize)
+extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(BunAOTBytes pattern, BunAOTBytes flags)
 {
-    JSC::Yarr::ErrorCode error = errorOfRegExpLiteral(pattern, patternSize, flags, flagsSize);
+    JSC::Yarr::ErrorCode error = errorOfRegExpLiteral(pattern, flags);
     if (!JSC::Yarr::hasError(error))
         return 0;
     return JSC::Yarr::hasHardError(error) ? 1 : 2;
 }
 
 // The message of the SyntaxError that a literal of class 1 throws wherever it is evaluated. Nothing for the other two.
-extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize, uint8_t* message, size_t capacity)
+extern "C" BunAOTBytes Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags)
 {
-    JSC::Yarr::ErrorCode error = errorOfRegExpLiteral(pattern, patternSize, flags, flagsSize);
-    if (!JSC::Yarr::hasHardError(error))
-        return 0;
-
-    ASCIILiteral sentence = JSC::Yarr::errorMessage(error);
-    if (size_t copiedLength = std::min(capacity, sentence.length()))
-        memcpy(message, sentence.characters(), copiedLength);
-    return sentence.length();
+    JSC::Yarr::ErrorCode error = errorOfRegExpLiteral(pattern, flags);
+    return JSC::Yarr::hasHardError(error) ? bytesFromLiteral(JSC::Yarr::errorMessage(error)) : noBytes;
 }

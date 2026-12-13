@@ -48,17 +48,18 @@ extern "C" BunAOTResult* Bun__AOT__compile(
     void (*copyFunctionSource)(void* owner, uint32_t module, uint8_t* destination),
     const uint8_t* (*viewFunctionSource)(void* owner, uint32_t module),
     void (*releaseFunctionSources)(void* owner),
+    void* functionSourceOwner,
     BunAOTBytes orderFile,
     BunAOTBytes targetRuntime);
 extern "C" BunAOTBytes Bun__AOT__resultSection(const BunAOTResult*, JSC::AOT::Wire::ResultSection);
 extern "C" void Bun__AOT__freeResult(BunAOTResult*);
-extern "C" BunAOTTarget Bun__AOT__readTarget(const uint8_t* description, size_t size);
+extern "C" BunAOTTarget Bun__AOT__readTarget(BunAOTBytes description);
 extern "C" void Bun__AOT__relocateImage(uint8_t* image, size_t size, uint64_t address);
 #endif
 extern "C" size_t Bun__AOT__describeDifferenceOfRuntime(const uint8_t* description, size_t size, uint8_t* message, size_t capacity);
-extern "C" size_t Bun__AOT__describeRegExpSyntaxError(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize, uint8_t* message, size_t capacity);
-extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize);
-extern "C" size_t Bun__AOT__describeRegExpConstructionError(const uint8_t* pattern, size_t patternSize, const uint8_t* flags, size_t flagsSize, uint8_t* message, size_t capacity);
+extern "C" BunAOTBytes Bun__AOT__describeRegExpSyntaxError(BunAOTBytes pattern, BunAOTBytes flags);
+extern "C" uint32_t Bun__AOT__classifyRegExpLiteral(BunAOTBytes pattern, BunAOTBytes flags);
+extern "C" BunAOTBytes Bun__AOT__describeRegExpConstructionError(BunAOTBytes pattern, BunAOTBytes flags);
 extern "C" size_t Bun__AOT__peakResidentMegabytesOfProcess();
 extern "C" size_t Bun__AOT__describeWhereThisThreadStopped(uint8_t* buffer, size_t capacity);
 extern "C" size_t Bun__AOT__describeWhatThreadsAreCompiling(uint8_t* buffer, size_t capacity);

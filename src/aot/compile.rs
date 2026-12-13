@@ -425,13 +425,13 @@ pub fn compile(
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
     let output = match build.run_front_end() {
         Ok(output) => output,
-        Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
+        Err(stage) => return Err(build.fail_at(stage, log)),
     };
     #[cfg(not(test))]
     let names_added_to_builtins = collect_names_added_to_builtins(&output.program);
     let (bytes, mut output) = match build.emit(output) {
         Ok(emitted) => emitted,
-        Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
+        Err(stage) => return Err(build.fail_at(stage, log)),
     };
     if options.aot.checks_only {
         engine_options.check_only();
@@ -441,7 +441,7 @@ pub fn compile(
     }
     engine_options.limit_threads(build.threads_of_engine(&bytes));
     if let Err(stage) = build.write_program_file(&bytes, &engine_options) {
-        return Err(build.finish::<()>(Err(stage), log).unwrap_err());
+        return Err(build.fail_at(stage, log));
     }
     let engine = build.run_engine(bytes, &engine_options, &mut output);
     build.finish_started_workers(&engine, &output);
@@ -796,7 +796,7 @@ impl<'a> Build<'a> {
 
     fn finish_started_workers(&mut self, engine: &EngineResult, output: &FrontEndOutput) {
         let options = self.options;
-        if options.load.runs_tests {
+        if options.load.runs_tests() {
             return;
         }
         if starts_workers_out_of_sight(engine) {
@@ -876,13 +876,18 @@ impl<'a> Build<'a> {
         result: Result<T, Stage>,
         log: &mut Log,
     ) -> Result<(T, Statistics), BuildFailed> {
-        self.clock.add_to(&mut self.statistics);
         match result {
             Ok(value) => {
+                self.clock.add_to(&mut self.statistics);
                 self.diagnostics.write_to(log);
                 Ok((value, self.statistics))
             }
-            Err(stage) => Err(fail(stage, self.diagnostics, self.statistics, log)),
+            Err(stage) => Err(self.fail_at(stage, log)),
         }
+    }
+
+    fn fail_at(mut self, stage: Stage, log: &mut Log) -> BuildFailed {
+        self.clock.add_to(&mut self.statistics);
+        fail(stage, self.diagnostics, self.statistics, log)
     }
 }

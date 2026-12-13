@@ -491,12 +491,12 @@ impl JSValkeyClient {
                             "Port 0 is not valid for TCP connections",
                         )));
                     }
-                    if port_value > 65535 {
+                    let Ok(port) = u16::try_from(port_value) else {
                         return Err(cx.global().throw_invalid_arguments(format_args!(
                             "Invalid port number in URL. Port must be a number between 0 and 65535",
                         )));
-                    }
-                    break 'brk u16::try_from(port_value).expect("int cast");
+                    };
+                    break 'brk port;
                 }
             }
         };

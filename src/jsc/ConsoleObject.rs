@@ -4715,6 +4715,10 @@ pub mod formatter {
                     pfmt!($s, C)
                 };
             }
+            enum Printed {
+                Message,
+                Error,
+            }
 
             let event_type_value: JSValue = 'brk: {
                 let Some(value_) = value.get(self.global_this, "type")? else {
@@ -4728,11 +4732,12 @@ pub mod formatter {
 
             // `event_type_value` is a JS string or `undefined` (see break-block
             // above); UNDEFINED → "undefined" → not in MAP → `unknown`.
-            let event_type = match EventType::MAP
+            let event_type = EventType::MAP
                 .from_js(self.global_this, event_type_value)?
-                .unwrap_or(EventType::unknown)
-            {
-                evt @ (EventType::MessageEvent | EventType::ErrorEvent) => evt,
+                .unwrap_or(EventType::unknown);
+            let (printed, event_tag_name) = match event_type {
+                EventType::MessageEvent => (Printed::Message, "MessageEvent"),
+                EventType::ErrorEvent => (Printed::Error, "ErrorEvent"),
                 _ => {
                     if *remove_before_recurse {
                         self.visited_remove(value);
@@ -4743,14 +4748,6 @@ pub mod formatter {
                 }
             };
 
-            // `EventType` is a transparent
-            // u8 newtype (non-exhaustive enum), so there is no derived `From<EventType>
-            // for &str`; only the two arms above can reach here.
-            let event_tag_name: &'static str = match event_type {
-                EventType::MessageEvent => "MessageEvent",
-                EventType::ErrorEvent => "ErrorEvent",
-                _ => unreachable!(),
-            };
             if self.depth > self.max_depth {
                 return self.print_depth_exceeded_marker::<C>(writer_, event_tag_name);
             }
@@ -4822,8 +4819,8 @@ pub mod formatter {
                     }
                 }
 
-                match event_type {
-                    EventType::MessageEvent => {
+                match printed {
+                    Printed::Message => {
                         if !self.single_line {
                             self.write_indent(writer_).expect("unreachable");
                         }
@@ -4847,7 +4844,7 @@ pub mod formatter {
                             let _ = writer_.write_all(b"\n");
                         }
                     }
-                    EventType::ErrorEvent => {
+                    Printed::Error => {
                         if let Some(error_value) =
                             value.fast_get(self.global_this, jsc::BuiltinName::Error)?
                         {
@@ -4873,7 +4870,6 @@ pub mod formatter {
                             }
                         }
                     }
-                    _ => unreachable!(),
                 }
             }
 

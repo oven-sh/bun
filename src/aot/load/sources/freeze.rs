@@ -270,7 +270,7 @@ fn freeze_file(
             canonical_path: module.path.text,
             host_loader: compiled.map_or(BY_NAME, |compiled| compiled.loader),
             is_linkable: is_linkable(files, file),
-            is_default_library: module.is_lib,
+            is_default_library: module.is_lib(),
         },
     );
     let (diagnostic_path, display_path): (Box<[u8]>, _) = match (kind, plugin_module) {

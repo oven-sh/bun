@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::scoped::SetForScope;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
@@ -50,6 +51,19 @@ pub struct PendingLifecycleScript {
     pub(crate) optional: bool,
 }
 
+/// What can be in the project's `node_modules`.
+pub(crate) enum RootContents {
+    /// Packages that are replaced unless they have the right version.
+    Verify,
+    /// Packages that are all replaced.
+    Replace,
+    /// Nothing, as this install created it.
+    Empty {
+        /// For `set_outlived_root`: the workspaces whose first tree the install has reached.
+        workspaces_seen: Vec<PackageID>,
+    },
+}
+
 pub struct PackageInstaller<'a> {
     /// BACKREF, never null; not `&'a mut`: `run_tasks(this, &mut installer)` borrows it as well.
     pub(crate) manager: *mut PackageManager,
@@ -59,10 +73,7 @@ pub struct PackageInstaller<'a> {
     /// relative paths from `next` will be copied into this list.
     pub(crate) node_modules: NodeModulesFolder,
 
-    pub(crate) skip_verify_installed_version_number: bool,
-    pub(crate) skip_delete: bool,
-    /// For `set_outlived_root`: the workspaces whose first tree the install has reached.
-    pub(crate) workspaces_seen: Vec<PackageID>,
+    pub(crate) root_contents: RootContents,
     pub(crate) root_node_modules_folder: Dir,
     /// Acquired when the first package is linked, so an install with nothing to link never takes
     /// the lock.
@@ -539,7 +550,7 @@ fn print_package_version<'a>(
     if let Ok(label) = bun_core::fmt::buf_print(buf, args) {
         return label;
     }
-    std::io::Write::write_fmt(spill, args).expect("formatting into a Vec is infallible");
+    spill.push_fmt(args);
     spill
 }
 
@@ -1115,18 +1126,18 @@ impl<'a> PackageInstaller<'a> {
         });
         let open = match kept {
             Some(open) => open,
-            None => {
-                if (tree_dir.as_ref()).is_none_or(|open| open.tree_id != tree_id) {
+            None => match tree_dir {
+                Some(open) if open.tree_id == tree_id => open,
+                _ => {
                     // Closes the other tree's first.
                     *tree_dir = None;
-                    *tree_dir = Some(TreeDir {
+                    tree_dir.insert(TreeDir {
                         tree_id,
                         dir: node_modules.make_and_open_dir(root_node_modules_folder, lockfile)?,
                         scope: Vec::new(),
-                    });
+                    })
                 }
-                tree_dir.as_mut().expect("opened above")
-            }
+            },
         };
 
         if let Some((scope, _)) = strings::split_once_char(alias, b'/')
@@ -1325,9 +1336,9 @@ impl<'a> PackageInstaller<'a> {
         }
     }
 
-    /// When this install creates the project's `node_modules`, `skip_delete` is on, because there's
-    /// nothing to delete before linking a package. A workspace's `node_modules` can still exist
-    /// from an earlier install and contain older packages, so the delete isn't skipped there.
+    /// When this install creates the project's `node_modules`, there's nothing to delete before
+    /// linking a package. A workspace's `node_modules` can still exist from an earlier install and
+    /// contain older packages, so the delete isn't skipped there.
     ///
     /// This has to be decided before any of the workspace's packages are linked, because afterwards
     /// the folder always exists. `path` is the tree's `node_modules`, relative to the working
@@ -1335,16 +1346,19 @@ impl<'a> PackageInstaller<'a> {
     pub(crate) fn set_outlived_root(&mut self, tree_id: lockfile::tree::Id, path: &ZStr) {
         let lockfile = self.lockfile();
         let tree = lockfile.buffers.trees.as_slice()[tree_id as usize];
-        if !self.skip_delete || tree.parent == lockfile::tree::INVALID_ID {
+        let RootContents::Empty { workspaces_seen } = &mut self.root_contents else {
+            return;
+        };
+        if tree.parent == lockfile::tree::INVALID_ID {
             return;
         }
         let outlived = if lockfile.is_importer_tree_id(tree_id) {
             // A workspace that's depended on under two names has two trees for one folder. Whatever
             // the second tree finds there was linked by this install for the first tree.
             let workspace = lockfile.buffers.resolutions[tree.dependency_id as usize];
-            let is_first_tree = !self.workspaces_seen.contains(&workspace);
+            let is_first_tree = !workspaces_seen.contains(&workspace);
             if is_first_tree {
-                self.workspaces_seen.push(workspace);
+                workspaces_seen.push(workspace);
             }
             is_first_tree && bun_sys::directory_exists_at(Fd::cwd(), path).unwrap_or(true)
         } else {
@@ -1642,21 +1656,18 @@ impl<'a> PackageInstaller<'a> {
             b""
         };
 
-        let (patch_contents_hash, patch_name_and_version_hash, remove_patch) = 'brk: {
+        let (patch_hashes, remove_patch) = 'brk: {
             if self.manager().lockfile.patched_dependencies.count() == 0
                 && self.manager().patched_dependencies_to_remove.count() == 0
             {
-                break 'brk (None, None, false);
+                break 'brk (None, false);
             }
-            let mut name_and_version: Vec<u8> = Vec::new();
-            use std::io::Write;
-            write!(
-                &mut name_and_version,
+            let name_and_version = format!(
                 "{}@{}",
                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                 bstr::BStr::new(package_version),
             )
-            .expect("unreachable");
+            .into_bytes();
 
             let name_and_version_hash = bun_semver::string::Builder::string_hash(&name_and_version);
 
@@ -1666,7 +1677,7 @@ impl<'a> PackageInstaller<'a> {
                 .get(&name_and_version_hash)
             else {
                 let to_remove = &self.manager().patched_dependencies_to_remove;
-                break 'brk (None, None, to_remove.contains(&name_and_version_hash));
+                break 'brk (None, to_remove.contains(&name_and_version_hash));
             };
             let Some(patch_contents_hash) = patchdep.patchfile_hash() else {
                 if log_level != Options::LogLevel::Silent {
@@ -1678,12 +1689,9 @@ impl<'a> PackageInstaller<'a> {
                 }
                 return self.fail(is_pending_package_install, log_level);
             };
-            (
-                Some(patch_contents_hash),
-                Some(name_and_version_hash),
-                false,
-            )
+            (Some((patch_contents_hash, name_and_version_hash)), false)
         };
+        let (patch_contents_hash, patch_name_and_version_hash) = patch_hashes.unzip();
 
         // reshaped for borrowck — `PackageInstall` borrows several `self.*`
         // fields while subsequent code also accesses `self.manager` / `self.node_modules`
@@ -1881,7 +1889,7 @@ impl<'a> PackageInstaller<'a> {
         let tree = &self.trees[self.node_modules.tree_id as usize];
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
-        let verifying = needs_verify && !self.skip_verify_installed_version_number;
+        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify);
         let needs_install = !verifying
             || remove_patch
             || inside_replaced_folder
@@ -1968,13 +1976,13 @@ impl<'a> PackageInstaller<'a> {
 
             // above checks if unpatched package is in cache, if not null apply patch in temp directory, copy
             // into cache, then install into node_modules
-            if let Some(patch_contents_hash) = installer.patch.as_ref().map(|p| p.contents_hash) {
+            if let Some((patch_contents_hash, name_and_version_hash)) = patch_hashes {
                 if installer.patched_package_missing_from_cache(self.manager_mut(), package_id) {
                     let mut task = PatchTask::new_apply_patch_hash(
                         self.manager_mut(),
                         package_id,
                         patch_contents_hash,
-                        patch_name_and_version_hash.unwrap(),
+                        name_and_version_hash,
                     );
                     if let patch_install::Callback::Apply(apply) = &mut task.callback {
                         apply.install_context = Some(patch_install::InstallContext {
@@ -2037,7 +2045,8 @@ impl<'a> PackageInstaller<'a> {
                 }
             };
             let destination_dir = Dir::borrow(&destination_fd);
-            let skip_delete = self.skip_delete && !outlived_root;
+            let skip_delete =
+                matches!(self.root_contents, RootContents::Empty { .. }) && !outlived_root;
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => installer

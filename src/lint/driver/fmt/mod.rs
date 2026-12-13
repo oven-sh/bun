@@ -13,6 +13,7 @@ mod for_rules;
 mod prettier;
 mod tailwind;
 
+pub use bun_format::options::Flavor as FormatFlavor;
 pub(crate) use files::Exclusions;
 
 use crate::doctor::{Modules, watching};
@@ -45,7 +46,7 @@ use bun_sema_parser::Summary;
 use bun_threading::Guarded;
 use cli::{LogLevel, Options};
 pub(crate) use config::duplicated_mapping_key;
-use config::{Configs, Conventions, Flavor, May, Resolved};
+use config::{Configs, Conventions, Flavor, Frontend, May, Resolved};
 use files::{Expanded, Ignored, Kind, Language, Target, When};
 pub use for_rules::ForRules;
 use std::borrow::Cow;
@@ -648,7 +649,7 @@ fn format(
         .unwrap_or(path);
     let finish = |done: Result<(), FormatError>, mut out: Vec<u8>, what: &str| match done {
         Ok(()) => {
-            if resolved.omits_final_newline {
+            if resolved.frontend.omits_final_newline() {
                 without_final_newline(&mut out);
             }
             let cursor = bun_format::cursor::cursor_in_formatted_text(text, options, &out);
@@ -855,7 +856,7 @@ fn format(
         false => text,
     };
     if !is_flow
-        && !resolved.omits_final_newline
+        && !resolved.frontend.omits_final_newline()
         && !scratch.ignores_settled
         && feature_flag::BUN_FEATURE_FLAG_DISABLE_SETTLED_FORMAT::get() != Some(true)
     {
@@ -941,10 +942,10 @@ fn print<'a>(
         true => TypesInJavaScript::Tolerated,
         false => TypesInJavaScript::Rejected,
     };
-    let rejection = match options.flavor.is_oxfmt() {
-        true if how.resolved.formats_recoverable_errors && !file.has_parse_errors() => None,
-        true => bun_lint::linter::oxfmt_rejection(file),
-        false => bun_lint::linter::prettier_rejection(file, types),
+    let rejection = match (options.flavor, how.resolved.frontend) {
+        (FormatFlavor::Oxfmt, Frontend::FormatterTests) if !file.has_parse_errors() => None,
+        (FormatFlavor::Oxfmt, _) => bun_lint::linter::oxfmt_rejection(file),
+        (FormatFlavor::Prettier, _) => bun_lint::linter::prettier_rejection(file, types),
     };
     if let Some(why) = rejection {
         return Err(Failure::Syntax(Problem::in_file(
@@ -977,7 +978,7 @@ fn print<'a>(
         Err(FormatError::TooLong) => return Err(Failure::Syntax(Problem::new(TOO_LONG))),
         Err(FormatError::InvalidDocument) => return Err(Failure::Bug),
     };
-    if how.resolved.omits_final_newline {
+    if how.resolved.frontend.omits_final_newline() {
         without_final_newline(&mut out);
     }
     if let Some(program) = program
@@ -1053,8 +1054,7 @@ pub fn format_for_tests(
                 parse_parts: Some(parse_parts),
                 ..options.clone()
             },
-            formats_recoverable_errors: true,
-            ..Resolved::default()
+            frontend: Frontend::FormatterTests,
         };
         let names = Session::new();
         let mut scratch = Scratches {
@@ -1138,13 +1138,10 @@ pub fn debug_comments(
     path: &[u8],
     text: &[u8],
     only_unprinted: bool,
-    is_oxfmt: bool,
+    flavor: FormatFlavor,
 ) -> Option<Vec<u8>> {
     let options = FormatOptions {
-        flavor: match is_oxfmt {
-            true => bun_format::options::Flavor::Oxfmt,
-            false => bun_format::options::Flavor::Prettier,
-        },
+        flavor,
         debug_comments: match only_unprinted {
             true => bun_format::options::DebugComments::Unprinted,
             false => bun_format::options::DebugComments::Owners,

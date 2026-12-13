@@ -8,27 +8,31 @@ use crate::{FastMap, Lint, World};
 /// A call with `true` or `false` does not say which, and neither does `!is_server`. It takes one
 /// of these:
 ///
-/// - every branch on it has two arms, and one picks between two siblings (variants, fields,
-///   functions, constants, strings) that are opposites, or of which one has the flag's name and
-///   the other a name of its own;
+/// - a branch on it picks between two siblings (variants, fields, functions, constants,
+///   strings) of which one has the flag's name and the other a name of its own, or which are
+///   opposites, built in (`client` and `server`) or from `opposite-names`;
+/// - its name is one of two opposites, and the code names the other where the flag is false;
 /// - it only gets literals, from callers whose names differ in the flag's word alone;
-/// - its name is one of two opposites, and the code names the other where the flag is false,
-///   or it only gets literals and every branch on it has two arms;
-/// - its name is `is_<word>`, and the word has one opposite only, such as `client` and `server`
-///   or a pair in `opposite-names`.
+/// - its name is a word with one opposite only, or `is_<word>` only gets literals, always has two
+///   arms, and the word has an opposite. The message then says that it goes by the name.
 ///
 /// Stays quiet when the other thing has a `bool` of its own beside this one, on names that ask
-/// for or describe something (`should_`, `has_`), and on signatures and layouts that the
-/// workspace does not choose.
+/// for or describe something (`should_`, `has_`), on what a function turns into the enum that
+/// it returns, and on signatures and layouts that the workspace does not choose.
 pub const LINT: Lint = Lint {
     name: "bool_picks_one_of_two",
     group: "naming",
     summary: "a bool that stands for one of two named alternatives",
 };
 
+/// Anything longer is a sentence, in which any word turns up.
+const MAX_TERMS_PICKED: usize = 6;
+const MAX_WORDS_NAMED: usize = 8;
+
 struct Evidence {
     yes: String,
     no: String,
+    /// Nothing, if the name is all there is.
     note: Option<(Span, String)>,
 }
 
@@ -52,9 +56,9 @@ pub(super) fn check(
             .max_by_key(|it| it.is_identity);
         let Some(claim) = claim else { continue };
         let others = opposites.of(&claim.joined());
-        let mut uses = cluster.iter().flat_map(|it| &it.1.uses).peekable();
-        let is_two_way = uses.peek().is_some()
-            && uses.all(|it| !matches!(it.0, Use::Skips | Use::Logic | Use::Escapes));
+        let uses = || cluster.iter().flat_map(|it| &it.1.uses);
+        let is_two_way = uses().next().is_some()
+            && uses().all(|it| !matches!(it.0, Use::Skips | Use::Logic | Use::Escapes));
         let is_literal = |it: &&(Slot, &Facts)| {
             let is_set_once = !it.1.changes && !matches!(it.0, Slot::ReturnItem(..));
             is_set_once && origins.get(&it.0).is_some_and(|it| it.are_both_literals())
@@ -86,10 +90,18 @@ pub(super) fn check(
         }
         for &(slot, facts) in flags {
             let name = cx.show(slot, facts);
-            let message = format!(
-                "{name} stands for one of two things, `{yes}` and `{no}`, and a `bool` names neither"
-            );
-            let help = "give it an enum with a variant for each".into();
+            let (message, help) = match note {
+                Some(_) => (
+                    format!(
+                        "{name} stands for one of two things, `{yes}` and `{no}`, and a `bool` names neither"
+                    ),
+                    "give it an enum with a variant for each".into(),
+                ),
+                None => (
+                    format!("{name} is named after one of a pair of words, `{yes}` and `{no}`"),
+                    format!("if `false` means `{no}`, give it an enum with a variant for each"),
+                ),
+            };
             cx.report(&LINT, facts, message, note.as_slice(), help);
         }
     }
@@ -116,7 +128,7 @@ fn picked(
             && !share_a_term(&claimed, &only_no);
         let are_opposites = opposites.between(&only_yes, &only_no);
         (pick[0].is_sibling_of(&pick[1], world)
-            && all.iter().all(|it| it.len() <= 6)
+            && all.iter().all(|it| it.len() <= MAX_TERMS_PICKED)
             && (is_two_way && is_echo || are_opposites && (is_two_way || has_opposite)))
             .then_some((yes, no))
     };
@@ -143,7 +155,7 @@ fn named(
     let all = Vec::from_iter(cluster.iter().flat_map(|it| &it.1.named));
     let says = |named: &Named, word: &String| {
         let mut names = named.atoms.iter().map(|it| words(&it.name(world)));
-        names.any(|it| it.len() <= 8 && it.contains(word))
+        names.any(|it| it.len() <= MAX_WORDS_NAMED && it.contains(word))
     };
     all.iter().filter(|it| !it.value).find_map(|no| {
         let is_counterpart =

@@ -1,4 +1,5 @@
 use core::fmt;
+use core::ops::RangeInclusive;
 
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsError, JsResult};
 
@@ -64,14 +65,11 @@ fn throw_range_error_msg(
     )
 }
 
-// `Option<i64>` is not a valid const-generic type on stable, so the bounds
-// are runtime params + debug_assert.
 pub(crate) fn validate_integer(
     global_this: &JSGlobalObject,
     value: JSValue,
     name: &str,
-    min_value: Option<i64>,
-    max_value: Option<i64>,
+    range: RangeInclusive<i64>,
 ) -> JsResult<i64> {
     if !value.is_number() {
         return Err(global_this.throw_invalid_argument_type_value(name, "number", value));
@@ -86,21 +84,17 @@ pub(crate) fn validate_integer(
         ));
     }
 
-    if let Some(min) = min_value {
-        debug_assert!(
-            min >= jsc::MIN_SAFE_INTEGER,
-            "min_value must be greater than or equal to jsc::MIN_SAFE_INTEGER"
-        );
-    }
-    if let Some(max) = max_value {
-        debug_assert!(
-            max <= jsc::MAX_SAFE_INTEGER,
-            "max_value must be less than or equal to jsc::MAX_SAFE_INTEGER"
-        );
-    }
+    let (min, max) = range.into_inner();
+    debug_assert!(
+        min >= jsc::MIN_SAFE_INTEGER,
+        "min must be greater than or equal to jsc::MIN_SAFE_INTEGER"
+    );
+    debug_assert!(
+        max <= jsc::MAX_SAFE_INTEGER,
+        "max must be less than or equal to jsc::MAX_SAFE_INTEGER"
+    );
 
-    let min: f64 = min_value.unwrap_or(jsc::MIN_SAFE_INTEGER) as f64;
-    let max: f64 = max_value.unwrap_or(jsc::MAX_SAFE_INTEGER) as f64;
+    let (min, max) = (min as f64, max as f64);
 
     let num = value.as_number();
 
@@ -121,12 +115,9 @@ pub(crate) fn validate_int32(
     global_this: &JSGlobalObject,
     value: JSValue,
     name: impl fmt::Display + Copy,
-    min_value: Option<i32>,
-    max_value: Option<i32>,
+    range: RangeInclusive<i32>,
 ) -> JsResult<i32> {
-    let min = min_value.unwrap_or(i32::MIN);
-    let max = max_value.unwrap_or(i32::MAX);
-    // The defaults for min and max correspond to the limits of 32-bit integers.
+    let (min, max) = range.into_inner();
     if !value.is_number() {
         return Err(throw_err_invalid_arg_type(
             global_this,

@@ -50,11 +50,11 @@ impl PendingConnect {
         // session is kept alive by the ref `self` holds for the duration of this
         // fn — `session_mut` centralises the backref upgrade.
         let s = session_mut(session);
-        if s.closed || s.pending.is_empty() {
+        if s.is_closed() || s.pending.is_empty() {
             // Every waiter was aborted while DNS was in flight; don't open a
             // connection nobody will use.
             drop(self.pc);
-            if !s.closed {
+            if !s.is_closed() {
                 Self::fail_session(session, crate::Error::Aborted);
             }
             return;
@@ -92,7 +92,7 @@ impl PendingConnect {
         // Caller guarantees `session` is live (held by an intrusive ref) —
         // `session_mut` centralises the backref upgrade.
         let s = session_mut(session);
-        s.closed = true;
+        s.mark_closed();
         let _registry_ref =
             ClientContext::get().and_then(|ctx| ClientContext::as_mut(ctx).unregister(s));
         while !s.pending.is_empty() {

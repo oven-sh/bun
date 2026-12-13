@@ -192,14 +192,21 @@ pub(crate) struct LoadedProject<'b, 's> {
     pub sources: Sources,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum CodeLoadedAtRunTime {
+    None,
+    /// An option or an import of uncompiled code tells of it.
+    Announced,
+    ByUnknownNamesAlone,
+}
+
 pub(crate) struct LoadedBuild<'b, 's> {
     pub projects: PerProject<LoadedProject<'b, 's>>,
     pub atoms: Interner<'s>,
     pub messages: &'b LoadMessages,
     pub builtin_names: &'b BuiltinNames,
     pub contents: &'b ProgramContents,
-    pub can_load_code_at_run_time: bool,
-    pub loads_code_by_unknown_names_alone: bool,
+    pub code_loaded_at_run_time: CodeLoadedAtRunTime,
     pub keeps_library_code_without_names: bool,
     pub holds_what_unseen_code_finds: bool,
     pub holds_it_for_uses_of_files_alone: bool,
@@ -285,6 +292,10 @@ impl<'s> LoadedProject<'_, 's> {
 impl<'b, 's> LoadedBuild<'b, 's> {
     pub(crate) fn project(&self, project: ProjectId) -> &LoadedProject<'b, 's> {
         self.projects.get(project)
+    }
+
+    pub(crate) fn can_load_code_at_run_time(&self) -> bool {
+        self.code_loaded_at_run_time != CodeLoadedAtRunTime::None
     }
 }
 

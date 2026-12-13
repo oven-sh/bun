@@ -1942,9 +1942,8 @@ impl CharDiff {
         };
         if ma.is_empty() || mb.is_empty() {
             hunks.push(whole);
-        } else if let Some((long_is_a, at)) = contains(ma, mb) {
+        } else if let Some((ga, gb)) = contains(ma, mb) {
             // The shorter side appears verbatim inside the longer one.
-            let (ga, gb) = if long_is_a { (at, 0) } else { (0, at) };
             let common = ma.len().min(mb.len());
             push_nonempty(
                 hunks,
@@ -2001,12 +2000,12 @@ fn push_nonempty(hunks: &mut Vec<Hunk>, h: Hunk) {
     }
 }
 
-/// If the shorter of `a`/`b` occurs inside the longer: (longer is a, offset).
-fn contains(a: &[u8], b: &[u8]) -> Option<(bool, usize)> {
+/// If the shorter of `a`/`b` occurs inside the longer: where it starts in `a` and in `b`.
+fn contains(a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
     if a.len() >= b.len() {
-        index_of_by_start(a, b).map(|i| (true, i))
+        index_of_by_start(a, b).map(|i| (i, 0))
     } else {
-        index_of_by_start(b, a).map(|i| (false, i))
+        index_of_by_start(b, a).map(|i| (0, i))
     }
 }
 

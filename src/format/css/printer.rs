@@ -14,7 +14,7 @@ use super::selector_parser::{Namespace, SelectorId, SelectorKind, Selectors};
 use super::sink::Sink;
 use super::value_parser::{Before, HashPrefix, ValueId, ValueKind, ValueRef, Values};
 use crate::FormatError;
-use crate::options::Flavor;
+use crate::options::{Flavor, QuoteStyle};
 use crate::syntax_error::{Message, SyntaxError};
 use crate::text::{self, has_newline_backwards, is_next_line_empty};
 use std::borrow::Cow;
@@ -101,7 +101,7 @@ impl<'s, 'a> Statement<'s, 'a> {
 
 pub(crate) struct Printer<'a, 'o> {
     pub(crate) context: Context<'a>,
-    pub(crate) single_quote: bool,
+    pub(crate) quote_style: QuoteStyle,
     /// `trailingComma` is `"es5"` or `"all"`.
     pub(crate) trailing_comma: bool,
     /// Part of the memo key, so output cached for one flavor is never reused for the other.
@@ -443,7 +443,7 @@ impl<'a> Printer<'a, '_> {
         let flags = [
             self.syntax() == Syntax::Less,
             self.syntax() == Syntax::Scss,
-            self.single_quote,
+            self.quote_style == QuoteStyle::Single,
             self.trailing_comma,
             self.flavor == Flavor::Oxfmt,
             statement.inside_icss_rule(),
@@ -1136,7 +1136,7 @@ impl<'a> Printer<'a, '_> {
                         && (statement.is_in_keyframes()
                             || matches!(node.name, b"error" | b"warn")) =>
                 {
-                    self.sink.text(&adjust_strings(params, self.single_quote));
+                    self.sink.text(&adjust_strings(params, self.quote_style));
                 }
                 // `${a}-b > c,⏎ .d {` is a rule whose selectors start with a `${}`.
                 Params::Text(params) | Params::Unknown(params)
@@ -1150,7 +1150,7 @@ impl<'a> Printer<'a, '_> {
                         && self.tailwind.is_some()
                         && matches!(node.name, b"plugin" | b"config" | b"source") =>
                 {
-                    self.sink.text(&adjust_strings(params, self.single_quote));
+                    self.sink.text(&adjust_strings(params, self.quote_style));
                 }
                 Params::Text(params) | Params::Unknown(params) => {
                     let is_sorted = node.name == b"apply" && !node.has_block;
@@ -1304,7 +1304,7 @@ impl<'a> Printer<'a, '_> {
                     false => Cow::Borrowed(node.value),
                 };
                 self.sink
-                    .text(&adjust_numbers(&adjust_strings(&value, self.single_quote)));
+                    .text(&adjust_numbers(&adjust_strings(&value, self.quote_style)));
             }
             MediaKind::FeatureExpression => match &node.nodes {
                 None => self.sink.text(node.value),
@@ -1313,7 +1313,7 @@ impl<'a> Printer<'a, '_> {
                     self.sink
                         .text(&adjust_numbers(&maybe_to_lower_case(&adjust_strings(
                             &text,
-                            self.single_quote,
+                            self.quote_style,
                         ))));
                 }
                 Some(children) => {
@@ -1341,7 +1341,7 @@ impl<'a> Printer<'a, '_> {
                 }
                 self.sink.text(&maybe_to_lower_case(&adjust_strings(
                     &value,
-                    self.single_quote,
+                    self.quote_style,
                 )));
             }
             MediaKind::Colon => {
@@ -1350,7 +1350,7 @@ impl<'a> Printer<'a, '_> {
             }
             MediaKind::Keyword => self
                 .sink
-                .text(&adjust_strings(node.value, self.single_quote)),
+                .text(&adjust_strings(node.value, self.quote_style)),
             MediaKind::Url => {
                 // `.replaceAll(/^url\(\s+/gi, "url(").replaceAll(/\s+\)$/g, ")")`
                 let mut value = node.value.to_vec();
@@ -1369,7 +1369,7 @@ impl<'a> Printer<'a, '_> {
                 {
                     value = [bun_core::strings::trim_js_whitespace_end(rest), b")"].concat();
                 }
-                self.sink.text(&adjust_strings(&value, self.single_quote));
+                self.sink.text(&adjust_strings(&value, self.quote_style));
             }
             MediaKind::Unknown => self.sink.text(node.value),
         }
@@ -1400,7 +1400,7 @@ impl<'a> Printer<'a, '_> {
         let selectors = statement.selectors;
         let node = selectors.node(id);
         let value = selectors.text(node.value);
-        let single_quote = self.single_quote;
+        let quote_style = self.quote_style;
         match node.kind {
             SelectorKind::Root | SelectorKind::Pseudo if !self.context.stack.has_room() => {}
             SelectorKind::Root => {
@@ -1451,7 +1451,7 @@ impl<'a> Printer<'a, '_> {
                 self.sink.end_group();
             }
             SelectorKind::Comment | SelectorKind::Nesting => self.sink.text(value),
-            SelectorKind::String => self.sink.text(&adjust_strings(value, single_quote)),
+            SelectorKind::String => self.sink.text(&adjust_strings(value, quote_style)),
             SelectorKind::Tag => {
                 self.print_namespace(selectors, node.namespace);
                 if previous.is_some_and(|it| selectors.node(it).kind == SelectorKind::Nesting) {
@@ -1481,7 +1481,7 @@ impl<'a> Printer<'a, '_> {
                 self.sink.text(&adjust_numbers(number));
             }
             SelectorKind::Class => {
-                match (adjust_strings(value, single_quote), adjust_numbers(value)) {
+                match (adjust_strings(value, quote_style), adjust_numbers(value)) {
                     // Include the `.` before it.
                     (Cow::Borrowed(_), Cow::Borrowed(_)) => self
                         .sink
@@ -1509,10 +1509,10 @@ impl<'a> Printer<'a, '_> {
                     if len < value.len() && ends_with_unescaped_backslash(&value[..len]) {
                         len += 1;
                     }
-                    let adjusted = adjust_strings(&value[..len], single_quote);
+                    let adjusted = adjust_strings(&value[..len], quote_style);
                     // `replaceEndOfLine(.., literallineWithoutBreakParent)`
                     for (index, line) in bun_core::strings::split(
-                        &quote_attribute_value(adjusted, single_quote),
+                        &quote_attribute_value(adjusted, quote_style),
                         b"\n",
                     )
                     .enumerate()
@@ -1572,7 +1572,7 @@ impl<'a> Printer<'a, '_> {
                     self.sink.line();
                 }
                 let adjusted =
-                    adjust_strings(bun_core::strings::trim_js_whitespace(value), single_quote);
+                    adjust_strings(bun_core::strings::trim_js_whitespace(value), quote_style);
                 let adjusted = adjust_numbers(&adjusted);
                 match adjusted.is_empty() {
                     true => self.sink.line(),
@@ -1619,7 +1619,7 @@ impl<'a> Printer<'a, '_> {
             let value = maybe_to_lower_case(value);
             return self
                 .sink
-                .text(&adjust_numbers(&adjust_strings(&value, self.single_quote)));
+                .text(&adjust_numbers(&adjust_strings(&value, self.quote_style)));
         }
         let values = statement.values;
         // Inside the parentheses of `selector()`.
@@ -1696,7 +1696,7 @@ impl<'a> Printer<'a, '_> {
             | ValueKind::CommaGroup
             | ValueKind::ParenGroup
             | ValueKind::Func
-            | ValueKind::Selector
+            | ValueKind::Selector(_)
                 if !self.context.stack.has_room() => {}
             ValueKind::Root | ValueKind::Value => self.print_child_value(statement, id, node.group),
             ValueKind::Comment => {
@@ -1791,7 +1791,7 @@ impl<'a> Printer<'a, '_> {
             }
             ValueKind::String => {
                 self.scratch.clear();
-                print_string(values.raw_string(id), self.single_quote, &mut self.scratch);
+                print_string(values.raw_string(id), self.quote_style, &mut self.scratch);
                 self.sink.text(&self.scratch);
             }
             ValueKind::AtWord => {
@@ -1809,7 +1809,7 @@ impl<'a> Printer<'a, '_> {
                     None => self.sink.text(value),
                 }
             }
-            ValueKind::Selector => self.print_selector(statement, node.selector, None, None),
+            ValueKind::Selector(selector) => self.print_selector(statement, selector, None, None),
         }
     }
 

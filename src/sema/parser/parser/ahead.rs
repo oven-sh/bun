@@ -179,7 +179,7 @@ fn parse_stretch(
     let mut stacks = std::mem::take(&mut scratch.stacks);
     stacks.clear();
     let mut declared = std::mem::take(&mut scratch.declared);
-    declared.begin(text.len(), declared_names(&options));
+    declared.begin(text.len(), &options);
     let mut lx = Lexer::new(text, stops, atoms, &mut scratch.names);
     set_up_lexer(&mut lx, &options);
     lx.start_at(from.at);

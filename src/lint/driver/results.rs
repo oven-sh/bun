@@ -108,15 +108,13 @@ impl FileResult {
         let messages = vec![LintMessage {
             rule_id: None,
             severity,
-            message: message.to_vec(),
+            message: message.to_vec().into(),
             message_id: None,
             line: 0,
             column: 0,
             end: None,
             is_fatal: false,
             fix: None,
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
             ..LintMessage::default()
         }];
         FileResult {

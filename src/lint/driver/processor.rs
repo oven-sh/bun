@@ -343,7 +343,7 @@ impl Context<'_, '_> {
             if !reads_fixes {
                 for message in result.messages.iter_mut().chain(&mut result.suppressed) {
                     message.fix = None;
-                    message.suggestions = Vec::new();
+                    message.take_suggestions();
                 }
             }
             result

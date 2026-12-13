@@ -24,7 +24,7 @@ fn held_back(message: &LintMessage) -> Option<&Suggestion> {
     let is_fix = |it: &&Suggestion| it.kind == SuggestionKind::DangerousFix;
     match message.fix {
         Some(_) => None,
-        None => message.suggestions.iter().find(is_fix),
+        None => message.suggestions().iter().find(is_fix),
     }
 }
 
@@ -105,12 +105,12 @@ impl Reported {
                 None => Some(BString::default()),
             },
             message_id: message.message_id.as_deref().unwrap_or_default().into(),
-            message: message.message.clone().into(),
+            message: message.message.to_vec().into(),
             line: message.line,
             column: message.column,
             end: message.end,
             fix: fix_of(message).map(edit),
-            suggestions: (message.suggestions.iter())
+            suggestions: (message.suggestions().iter())
                 .filter(|it| !held_back(message).is_some_and(|fix| std::ptr::eq(*it, fix)))
                 .map(|it| Suggested {
                     message_id: (*it.message_id).into(),
@@ -260,7 +260,7 @@ pub(crate) fn oxlint_problem(
         let matching = expected.unwrap_or_default().iter().filter(|it| {
             (number_of(it, b"line"), number_of(it, b"column"))
                 == (Some(message.line), Some(message.column))
-                && message_of(it, b"message") == message.message
+                && message_of(it, b"message") == *message.message
         });
         let helps = matching.filter_map(|it| string_of(it.get(b"oxlint")?, b"help"));
         let helps: Vec<&bstr::BStr> = helps.map(bstr::BStr::new).collect();
@@ -293,7 +293,10 @@ pub(crate) fn oxlint_problem(
         // oxlint applies the first of several suggestions.
         let mut fixes: Vec<&Fix> = (messages.iter())
             .filter_map(|it| {
-                let suggested = it.suggestions.first().filter(|it| kinds.contains(&it.kind));
+                let suggested = it
+                    .suggestions()
+                    .first()
+                    .filter(|it| kinds.contains(&it.kind));
                 it.fix.as_ref().or_else(|| suggested.map(|it| &it.fix))
             })
             .collect();

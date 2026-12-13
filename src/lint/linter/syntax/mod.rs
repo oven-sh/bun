@@ -358,7 +358,7 @@ pub(super) fn parse_errors_and_stage<'a>(file: &'a File<'a>) -> (Vec<LintMessage
         && let Some(message) = espree::editions::invalid_parser_options(file)
     {
         let options_error = LintMessage {
-            message: [b"Parsing error: ", &message[..]].concat(),
+            message: [b"Parsing error: ", &message[..]].concat().into(),
             is_fatal: true,
             ..LintMessage::default()
         };
@@ -450,18 +450,15 @@ fn message_of<'a>(file: &'a File<'a>, error: SyntaxError) -> LintMessage {
     LintMessage {
         rule_id: None,
         severity: Severity::Error,
-        message: [b"Parsing error: ", &error.message[..]].concat(),
+        message: [b"Parsing error: ", &error.message[..]].concat().into(),
         message_id: None,
         line: at.line,
         // typescript-estree counts the column of an error from 0, espree from 1.
         column: at.column + u32::from(parser != Parser::TypeScript),
         end,
         is_fatal: true,
-        claim: None,
         fix: None,
-        suggestions: Vec::new(),
-        suppressions: Vec::new(),
-        comments_apply_at: None,
+        extras: None,
         not_numbers: NotNumbers::default(),
         details,
         constant_help: None,

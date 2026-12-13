@@ -1814,7 +1814,7 @@ impl Run<'_> {
         if tool == Tool::Oxlint {
             let messages = results.iter_mut().flat_map(|it| &mut it.messages);
             for message in messages.filter(|it| is_parse_error(it)) {
-                message.message.drain(..b"Parsing error: ".len());
+                message.message.to_mut().drain(..b"Parsing error: ".len());
             }
         }
         // With `--silent`, oxlint's formats print what they print when there are no problems.

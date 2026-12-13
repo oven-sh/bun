@@ -25,7 +25,7 @@ pub struct Diagnostic {
     pub rule: u16,
     pub severity: Severity,
     pub message_id: &'static str,
-    pub message: Vec<u8>,
+    pub message: Cow<'static, [u8]>,
     pub span: Span,
     /// The reported node, or the one passed to [`Report::called_with`] or [`Report::listened_on`]. `None` if a token, a
     /// name or a span was reported.
@@ -321,7 +321,7 @@ impl<'a> CxBase<'a> {
             rule: self.rule,
             severity: self.severity,
             message_id: message.id,
-            message: Vec::new(),
+            message: Cow::Borrowed(b""),
             span,
             node,
             has_explicit_node: false,
@@ -865,7 +865,8 @@ impl<'a> Report<'a> {
                 message: match wants_text {
                     true => interpolate(message, |name| {
                         data.iter().find(|it| it.0 == name).map(|it| it.1)
-                    }),
+                    })
+                    .into_owned(),
                     false => Vec::new(),
                 },
                 data: data.iter().map(|it| (it.0, it.1.to_vec())).collect(),
@@ -904,7 +905,7 @@ impl Drop for Report<'_> {
         }
         for suggestion in &mut diagnostic.suggestions {
             if suggestion.kind == SuggestionKind::DangerousFix {
-                suggestion.message.clone_from(&diagnostic.message);
+                suggestion.message = diagnostic.message.to_vec();
             }
         }
         let mut diagnostics = this.file.sink.diagnostics.borrow_mut();
@@ -914,10 +915,13 @@ impl Drop for Report<'_> {
 
 /// ESLint's `interpolate`: replaces each `{{ name }}` with `data(name)`, or leaves it alone if that's `None`. A name
 /// can't contain braces, so `{{{name}}}` becomes `{`, the value, `}`.
-fn interpolate<'d>(message: &'static Message, data: impl Fn(&str) -> Option<&'d [u8]>) -> Vec<u8> {
+fn interpolate<'d>(
+    message: &'static Message,
+    data: impl Fn(&str) -> Option<&'d [u8]>,
+) -> Cow<'static, [u8]> {
     match message.may_have_placeholders {
-        true => interpolate_text(message.text, data),
-        false => message.text.as_bytes().to_vec(),
+        true => Cow::Owned(interpolate_text(message.text, data)),
+        false => Cow::Borrowed(message.text.as_bytes()),
     }
 }
 

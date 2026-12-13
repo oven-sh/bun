@@ -160,8 +160,8 @@ fn no_rule(_: &RuleId, _: Severity) -> bool {
 pub(crate) fn unused_directives_as_oxlint(result: &mut LintResult, is_script: bool) {
     for message in result.messages.iter_mut().filter(|it| it.rule_id.is_none()) {
         match is_script {
-            true => message.fix = message.suggestions.first().map(|it| it.fix.clone()),
-            false => message.suggestions.clear(),
+            true => message.fix = message.suggestions().first().map(|it| it.fix.clone()),
+            false => drop(message.take_suggestions()),
         }
     }
 }
@@ -243,10 +243,9 @@ impl Context<'_, '_> {
                 message.fix = None;
             }
             if message.fix.is_none()
-                && let Some(at) = message.suggestions.iter().position(is_allowed)
+                && let Some(at) = message.suggestions().iter().position(is_allowed)
             {
-                message.fix = Some(message.suggestions.swap_remove(at).fix);
-                message.suggestions.clear();
+                message.fix = Some(message.take_suggestions().swap_remove(at).fix);
             }
         }
     }
@@ -439,7 +438,7 @@ impl Context<'_, '_> {
             Err(errors) => {
                 self.timing.add(&self.timing.parse, started);
                 let fatal = |it: bun_lint::languages::SyntaxError| LintMessage {
-                    message: [&b"Parsing error: "[..], &it.message].concat(),
+                    message: [&b"Parsing error: "[..], &it.message].concat().into(),
                     line: it.line,
                     column: it.column,
                     ..too_deep()
@@ -463,8 +462,7 @@ impl Context<'_, '_> {
         if mark > 0 {
             result.line_starts = None;
             for message in result.messages.iter_mut().chain(&mut result.suppressed) {
-                let suggested = message.suggestions.iter_mut().map(|it| &mut it.fix);
-                for fix in message.fix.iter_mut().chain(suggested) {
+                for fix in message.fixes_mut() {
                     fix.span.start += mark;
                     fix.span.end += mark;
                 }
@@ -977,15 +975,13 @@ fn too_deep() -> LintMessage {
     LintMessage {
         rule_id: None,
         severity: Severity::Error,
-        message: b"Parsing error: The code is nested too deeply.".to_vec(),
+        message: b"Parsing error: The code is nested too deeply."[..].into(),
         message_id: None,
         line: 1,
         column: 1,
         end: None,
         is_fatal: true,
         fix: None,
-        suggestions: Vec::new(),
-        suppressions: Vec::new(),
         ..LintMessage::default()
     }
 }

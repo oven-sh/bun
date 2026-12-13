@@ -718,7 +718,7 @@ fn write_agent_problem<'r>(
             let _ = writeln!(out, "<{tag}>{text}</{tag}>");
         }
     }
-    for suggestion in &message.suggestions {
+    for suggestion in message.suggestions() {
         let _ = writeln!(
             out,
             "<suggestion>{}</suggestion>",

@@ -403,6 +403,11 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     true
 }
 
+// HOST_EXPORT(Bun__JSThreads__isAnyExiting, c)
+pub fn is_any_exiting(vm: &VirtualMachine) -> bool {
+    (vm.js_thread_group()).is_some_and(|group| group.exiting.load(Ordering::Acquire) != NO_THREAD)
+}
+
 /// `process.exit()` is returning. Script goes on if it threw, or if `process.reallyExit` was replaced.
 // HOST_EXPORT(Bun__JSThreads__didNotExit, c)
 pub fn did_not_exit(vm: &VirtualMachine) {

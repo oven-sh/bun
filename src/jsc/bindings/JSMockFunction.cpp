@@ -3175,7 +3175,11 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
         RETURN_IF_EXCEPTION(scope, {});
     }
     unsigned slotAttributes = hasValue ? slot.attributes() : 0;
-    bool isEasy = access == SpyAccess::Value && (!hasValue || slot.isValue());
+    // With threads Error.stackTraceLimit is a custom value (JSC::ErrorSettings). It comes back as an ordinary one, which takes a single step.
+    bool isLimitWithThreads = (slotAttributes & PropertyAttribute::CustomValue) && propertyKey == vm.propertyNames->stackTraceLimit;
+    if (isLimitWithThreads)
+        slotAttributes &= ~PropertyAttribute::CustomValue;
+    bool isEasy = access == SpyAccess::Value && (!hasValue || slot.isValue() || isLimitWithThreads);
 
     PropertyDescriptor descriptor;
     bool isOpaque = isOpaqueProperty(globalObject, object, propertyKey);
@@ -3326,6 +3330,10 @@ __attribute__((minsize)) static JSC::EncodedJSValue spyOn(JSC::JSGlobalObject* l
     unsigned spyAttributes = 0;
     JSValue storage = getOwnPropertyStorage(globalObject, object, propertyKey, spyAttributes);
     RETURN_IF_EXCEPTION(scope, {});
+    if (isLimitWithThreads && (spyAttributes & PropertyAttribute::CustomValue)) {
+        storage = descriptor.value();
+        spyAttributes &= ~PropertyAttribute::CustomValue;
+    }
     // The object itself answers for an array's `length` or a typed array's elements, so an accessor in its storage would be ignored.
     bool answersForItsElements = object->structure()->typeInfo().interceptsGetOwnPropertySlotByIndexEvenWhenLengthIsNotZero();
 #if ENABLE(AOT)

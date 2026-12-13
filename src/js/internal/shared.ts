@@ -133,6 +133,17 @@ function once<This, Arguments extends any[], Result>(
   let returnValue: Result | undefined;
   return function (this: This, ...args: Arguments): Result | undefined {
     if (called) return returnValue;
+    if (USES_THREADS) {
+      // Several threads can emit an event of process.stdout at the same time.
+      const { lock, unlock } = require("internal/threads");
+      const pending = callback;
+      if (pending === undefined) return returnValue;
+      lock(pending);
+      const wasCalledMeanwhile = called;
+      called = true;
+      unlock(pending);
+      if (wasCalledMeanwhile) return returnValue;
+    }
     called = true;
     const fn = callback!;
     // Drop the reference so the wrapper cannot keep the callback's

@@ -42,6 +42,8 @@ function createStreamOfWorker(
   const send = $newCppFunction("InternalThreads.cpp", "jsFunctionSendOutputOfWorker", 2);
   $newCppFunction("InternalThreads.cpp", "jsFunctionShareOutputOfWorker", 2)(isStderr, port);
   const BufferFrom: Function = Buffer.from;
+  const getLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!.get!;
+  const lengthOf = (chunk: any): number => ($isTypedArrayView(chunk) ? getLength.$call(chunk) : chunk.length);
   const SafeSet = Set;
   const SafeMap = Map;
   const kIsPosted = Symbol("kIsPosted");
@@ -96,7 +98,7 @@ function createStreamOfWorker(
         const chunk = chunks[i];
         let copy = copies.$get(chunk);
         if (copy === undefined) {
-          size += chunk.length;
+          size += lengthOf(chunk);
           if (size > maxSizeOfPart && part.length !== 0) break;
           copies.$set(chunk, (copy = BufferFrom(chunk)));
         }
@@ -120,7 +122,7 @@ function createStreamOfWorker(
         if (entry === undefined) break;
         const { chunk, encoding } = entry;
         if (sentOfFlushing < flushing.length) inBuffer.$add(chunk);
-        if (chunk.length === 0 || sent.$has(chunk)) continue;
+        if (lengthOf(chunk) === 0 || sent.$has(chunk)) continue;
         $arrayPush(chunks, typeof chunk === "string" ? BufferFrom(chunk, encoding) : chunk);
       }
       if (!hasEnded) {

@@ -853,6 +853,10 @@ describe("Workers", () => {
       stdout.cork(), stdout.write(a + b), Object.defineProperty(state, "writelen", { set: exit }), stdout.uncork(), exit()`,
     "after it is restricted with nothing buffered": `stdout.write(a + b), Thread.restrict(stdout), exit()`,
     "after a chunk's buffer is restricted": `const chunk = new TextEncoder().encode(b); stdout.write(a), stdout.write(chunk), Thread.restrict(chunk.buffer), exit()`,
+    "and a chunk has getters": `const chunk = Buffer.from(b), get = () => { throw new Error("called"); };
+      stdout.write(a), stdout.write(chunk);
+      for (const key of ["length", "byteLength", "buffer", "valueOf"]) Object.defineProperty(chunk, key, { get });
+      exit()`,
     "while it is corked": `console.log("a"), stdout.cork(), stdout.write(b), exit()`,
     "and the exit returns": `process.reallyExit = () => {}; console.log("a"), console.log("b"), exit()`,
     "after a chunk is detached": `const chunk = new Uint8Array(1); stdout.write(a), stdout.write(chunk), stdout.write(b), chunk.buffer.transfer(), exit()`,

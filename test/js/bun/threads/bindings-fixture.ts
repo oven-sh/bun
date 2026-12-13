@@ -312,6 +312,27 @@ const cases: Record<string, () => unknown> = {
     repeat(() => assert.equal(new Error().stack, "prepared"));
   },
 
+  async "garbage is collected while Error.prepareStackTrace waits"() {
+    const objects: (object | null)[] = Array.from({ length: 100 }, () => ({}));
+    const references = objects.map(it => new WeakRef(it!));
+    await new Promise(setImmediate);
+    const lock = new Lock();
+    const state = { isInside: 0 };
+    Error.prepareStackTrace = () => {
+      Atomics.store(state, "isInside", 1);
+      Atomics.notify(state, "isInside");
+      return lock.hold(() => "prepared");
+    };
+    const [thread, collected] = lock.hold(() => {
+      const thread = new Thread(() => new Error().stack);
+      Atomics.wait(state, "isInside", 0);
+      objects.fill(null);
+      Bun.gc(true);
+      return [thread, references.some(it => !it.deref())] as const;
+    });
+    assert.deepEqual([thread.join(), collected], ["prepared", true]);
+  },
+
   "mocks"() {
     const double = mock((it: number) => it * 2);
     repeat((_, step) => assert.equal(double(step), step * 2));
@@ -409,6 +430,19 @@ const cases: Record<string, () => unknown> = {
     writeFileSync("exports.js", Array.from({ length: 300 }, (_, i) => `export const name${i} = ${i};`).join(""));
     const builds = Array.from({ length: 10 }, () => Bun.build({ entrypoints: ["./exports.js"], metafile: true }));
     agreeOnFirstReads(await Promise.all(builds), it => it.metafile);
+  },
+
+  async "the metafile of a build stays deleted"() {
+    writeFileSync("empty.js", "");
+    const builds = Array.from({ length: 200 }, () => Bun.build({ entrypoints: ["./empty.js"], metafile: true }));
+    const results = await Promise.all(builds);
+    const calls = { count: 0 };
+    agreeOnFirstReads(results, it => {
+      const call = Atomics.add(calls, "count", 1);
+      if (call < THREADS * results.length && call % THREADS === 1) delete it.metafile;
+      else Reflect.get(it, "metafile");
+    });
+    assert.equal(results.filter(it => "metafile" in it).length, 0);
   },
 
   async "a bundler plugin's promise is settled by another thread"() {

@@ -43,7 +43,7 @@ bun --useJSThreads app.ts
 bun compile ./app.ts && ./app
 ```
 
-An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or a computed name, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
+An executable has threads only if code that's compiled into it uses `Thread`, `Lock`, `Condition` or `ThreadLocal`. A `typeof Thread` check doesn't count. If your program only reaches them through `eval` or `globalThis[name]`, or only uses `Atomics` on properties, build it with `--compile-exec-argv=--useJSThreads`. If compiled code starts threads too, or your code finds `Thread` in another way, such as through an addon, pass it `Thread` as a value instead: `new Thread` throws a `TypeError` where the build didn't see it.
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
@@ -196,6 +196,20 @@ function skipSpaces(text: string, position: number) {
 That lasts until the thread synchronizes: it awaits, returns to the event loop, starts or joins a thread, or uses a `Lock`, a `Condition` or `Atomics`. Then it sees the last value that any thread stored. Use one of those to pass a position between threads.
 
 A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
+
+### Stack trace settings
+
+Many packages save `Error.stackTraceLimit` or `Error.prepareStackTrace`, replace it for one call and restore it. That is safe on any number of threads at once.
+
+Each thread, including the main thread, reads and writes its own copy of both until it returns to the event loop, waits, ends or starts a thread. If it has left a different value by then, that value applies to every thread.
+
+Waiting means calling `join()`, `Atomics.wait()` or a `Condition`'s `wait()`. A `Lock`, `Bun.sleepSync()` or blocking I/O doesn't pass a copy on or refresh it, and `Atomics` operations on these two properties throw. If two threads leave different values, the last to finish wins. Making a property read-only keeps the copy of the thread that does so. Unlike without threads, a new `Error.prepareStackTrace` still takes effect after `Object.seal(Error)`. So set them, or install `source-map-support`, before you start your threads.
+
+Other threads can still see a temporary value in these cases:
+
+- The code awaits, waits, calls something that runs microtasks, or starts a thread before it restores the value.
+- The property has been deleted, spied on, or redefined as read-only or as an accessor. Threads have no copies of it from then on.
+- The property is the `Error.prepareStackTrace` of a `node:vm` context, or the thread uses these properties in more than eight contexts at once.
 
 ### Loops over a shared array
 
@@ -397,6 +411,8 @@ Only the main thread can load or call a native addon, call `process.chdir()`, or
 
 A thread makes its `bun:ffi` calls from one native thread, and a call that blocks doesn't hold up other threads. The calls get slower when there are more threads than cores. There are two exceptions: a call that takes or returns a JavaScript value can run on another native thread, with another `errno`, and it holds up other threads. So can a call that is given a `WebAssembly.Memory` that isn't shared, typically once more than 8 memories exist.
 
+Read `errno` right after the call that sets it, because whatever runs in between can change it. Get its address before that call, as `__errno_location()` gives it on Linux, and read it with `read.i32()`.
+
 Once a thread has been started, `close()` of a `bun:ffi` library leaves its code loaded, because another thread may be running it. Plugins of `bun lint` and `bun fmt` have no threads.
 
 ## Node.js APIs
@@ -406,7 +422,7 @@ Every thread can use the `node:` modules, and they all get the same module objec
 **Shared.** Any thread can use these at any time, without a `Lock`:
 
 - `EventEmitter`. Adding and removing a listener is atomic, and a `once()` listener runs once. A listener runs on the thread that calls `emit()`.
-- `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue.
+- `process.stdout` and `process.stderr`. No other thread's output lands inside a write. When a pipe is full, writes are queued in order, and `console.log()` waits for that queue. If another thread emits their `'error'` event, a `Duplex.from()` that wraps them throws a `ConcurrentAccessError` on that thread and isn't destroyed, `finished()` from `node:stream/promises` with `cleanup: true` can throw there and never settle, and `finished()` with a `signal` leaves its abort listener behind.
 - `AsyncLocalStorage`. Each thread has its own current store, and starts with the store of the code that created the thread.
 - `FileHandle`, and the channels of `node:diagnostics_channel`.
 
@@ -442,4 +458,5 @@ Only the main thread can use `node:cluster`, `node:inspector`, `postMessageToThr
 - **Scheduling.** With more than 512 threads at once, or under `ulimit -v` or `ulimit -d`, threads take turns on each native thread. One long native call, such as a regular expression match or `JSON.parse()`, then holds up the others on it. The number is lower when memory, file descriptors or native threads are scarce, and zero once Bun has run out of one of them. Threads that came to share a native thread can keep sharing it after the others have ended. Native threads stay until the process exits. With any number of threads, an operation that pauses every thread waits for such a call. While every core is busy, a thread that wakes up can wait about 2 ms for each busy thread ahead of it on its native thread.
 - **CPU affinity on Linux.** To move one of its native threads to a free core, Bun briefly narrows the affinity of that native thread and then restores it. It doesn't do this under a seccomp filter.
 - **File descriptors.** Each thread that waits in `Bun.spawnSync()` holds a few descriptors. Many calls at once can fail with `EMFILE`, so limit how many run together or raise `ulimit -n`.
+- **Code coverage.** `bun test --coverage` leaves out a file that only another thread loads. With `--aot` it counts only what the main thread runs.
 - **Nested `require()`.** With threads, each `require()` of an ES module uses more stack. A chain of modules that each `require()` the next can throw a `RangeError` after several hundred modules, where the same program without threads goes deeper.

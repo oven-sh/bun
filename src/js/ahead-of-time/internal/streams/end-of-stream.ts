@@ -148,6 +148,13 @@ function onceWithError(callback: $Node.ErrorCallback | undefined): $Node.ErrorCa
   return function (this: unknown, error?: Error | null) {
     const fn = callback;
     if (fn === undefined) return;
+    if (IS_COMPILED_AHEAD_OF_TIME && USES_THREADS) {
+      $lockForLibrary(fn);
+      const wasCalledMeanwhile = callback === undefined;
+      callback = undefined;
+      $unlockForLibrary(fn);
+      if (wasCalledMeanwhile) return;
+    }
     callback = undefined;
     if (arguments.length === 0) fn.$call(this);
     else fn.$call(this, error);

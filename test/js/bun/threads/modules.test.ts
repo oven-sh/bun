@@ -640,6 +640,21 @@ prints(
 );
 
 prints(
+  "threads that use require.cache first at the same time get one object",
+  {
+    "main.cjs": `
+      const gate = new Int32Array(new SharedArrayBuffer(4));
+      const caches = inParallel(() => {
+        Atomics.add(gate, 0, 1);
+        while (Atomics.load(gate, 0) < 4);
+        return require.cache;
+      });
+      print(new Set([...caches, require.cache]).size);`,
+  },
+  1,
+);
+
+prints(
   "a module that several threads require at once is one child",
   {
     "main.cjs": `

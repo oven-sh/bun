@@ -28,6 +28,8 @@ const helpers = /* js */ `
 
 const four = <T>(value: T) => [value, value, value, value];
 const cycle = isDebug || isASAN ? 200 : 3000;
+// The time to compile it grows faster than its square.
+const commonJSCycle = Math.min(cycle, 1000);
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
@@ -182,13 +184,13 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
         const { times } = require("./index.cjs");
         export default Math.min(...times.slice(-80)) < 4 * Math.min(...times.slice(20, 100));`,
       "index.cjs": `
-        exports.times = [${Array.from({ length: cycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
+        exports.times = [${Array.from({ length: commonJSCycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
           const start = performance.now();
           load();
           return performance.now() - start;
         });`,
       ...Object.fromEntries(
-        Array.from({ length: cycle }, (_, index) => [
+        Array.from({ length: commonJSCycle }, (_, index) => [
           `lib${index}.cjs`,
           `exports.all = [${[1, 2, 3].map(back => `require("./${index < back ? "index" : `lib${index - back}`}.cjs")`)}];`,
         ]),

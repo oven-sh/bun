@@ -27,8 +27,13 @@ function testCases(command: () => string[]) {
 
   test.concurrent.each(cases.filter(name => name.startsWith("open stdin")))("%s", async name => {
     await using proc = Bun.spawn({ cmd: [...command(), name], env: bunEnv, stdin: "pipe", stderr: "pipe" });
-    proc.stdin.write("x");
-    await proc.stdin.flush();
+    try {
+      proc.stdin.write("x");
+      await proc.stdin.flush();
+    } catch (error) {
+      // A case that does not wait for the input can have exited already.
+      expect(error).toMatchObject({ code: "EPIPE" });
+    }
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["", "", 0]);
   });
 

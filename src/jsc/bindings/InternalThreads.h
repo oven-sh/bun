@@ -12,6 +12,7 @@ JSC_DECLARE_HOST_FUNCTION(jsFunctionMarkAsOfThisThread);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionCallOnThreadOf);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionBecomeOwner);
+JSC_DECLARE_HOST_FUNCTION(jsFunctionIsAnyThreadExiting);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionShareOutputOfWorker);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSendOutputOfWorker);
 JSC_DECLARE_HOST_FUNCTION(jsFunctionSourceOfOpenedStream);

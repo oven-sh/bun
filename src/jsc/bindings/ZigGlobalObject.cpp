@@ -73,6 +73,7 @@
 #include "AsyncContextFrame.h"
 #include "BunClientData.h"
 #include "BunJSThreads.h"
+#include <JavaScriptCore/ErrorSettings.h>
 #include <JavaScriptCore/ThreadScheduler.h>
 #include "bun_malloc.h"
 #include "BunObject.h"
@@ -1724,6 +1725,26 @@ JSC_DEFINE_CUSTOM_SETTER(errorConstructorPrepareStackTraceSetter,
         thisObject->m_errorConstructorPrepareStackTraceValue.set(vm, thisObject, value);
     }
 
+    return true;
+}
+
+// There the settings themselves stand for the original function.
+JSC_DEFINE_CUSTOM_GETTER(loadPrepareStackTraceWithThreads, (JSC::JSGlobalObject * realm, JSC::EncodedJSValue, JSC::PropertyName))
+{
+    auto* settings = realm->m_errorSettings.get();
+    JSValue value = JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ErrorSettings::load>(realm, ErrorSettings::PrepareStackTrace);
+    if (value == settings)
+        value = uncheckedDowncast<Zig::GlobalObject>(realm)->m_errorConstructorPrepareStackTraceInternalValue.get(realm);
+    return JSValue::encode(value);
+}
+
+JSC_DEFINE_CUSTOM_SETTER(storePrepareStackTraceWithThreads, (JSC::JSGlobalObject * realm, JSC::EncodedJSValue, JSC::EncodedJSValue encodedValue, JSC::PropertyName))
+{
+    auto* settings = realm->m_errorSettings.get();
+    JSValue value = JSValue::decode(encodedValue);
+    if (value == uncheckedDowncast<Zig::GlobalObject>(realm)->m_errorConstructorPrepareStackTraceInternalValue.get(realm))
+        value = settings;
+    JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ErrorSettings::store>(realm, ErrorSettings::PrepareStackTrace, value);
     return true;
 }
 
@@ -3432,6 +3453,10 @@ JSC::JSObject* GlobalObject::lazyRequireCacheObject()
     JSValue result = Bun::createRequireCacheObject(this, requireMap());
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSObject* cache = asObject(result);
+    // Another thread may have made one meanwhile.
+    JSC::CellLocker locker { this };
+    if (JSObject* existing = m_lazyRequireCacheObject.get())
+        return existing;
     m_lazyRequireCacheObject.set(vm, this, cache);
     return cache;
 }
@@ -3630,7 +3655,10 @@ void GlobalObject::addBuiltinGlobals(JSC::VM& vm)
     JSC::JSObject* errorConstructor = this->errorConstructor();
     errorConstructor->putDirectNativeFunction(vm, this, JSC::Identifier::fromString(vm, "captureStackTrace"_s), 2, errorConstructorFuncCaptureStackTrace, ImplementationVisibility::Public, JSC::NoIntrinsic, PropertyAttribute::DontEnum | 0);
     errorConstructor->putDirectNativeFunction(vm, this, JSC::Identifier::fromString(vm, "appendStackTrace"_s), 2, errorConstructorFuncAppendStackTrace, ImplementationVisibility::Private, JSC::NoIntrinsic, PropertyAttribute::DontEnum | 0);
-    errorConstructor->putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "prepareStackTrace"_s), JSC::CustomGetterSetter::create(vm, errorConstructorPrepareStackTraceGetter, errorConstructorPrepareStackTraceSetter), PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
+    auto* prepareStackTrace = m_errorSettings
+        ? JSC::CustomGetterSetter::create(vm, loadPrepareStackTraceWithThreads, storePrepareStackTraceWithThreads)
+        : JSC::CustomGetterSetter::create(vm, errorConstructorPrepareStackTraceGetter, errorConstructorPrepareStackTraceSetter);
+    errorConstructor->putDirectCustomAccessor(vm, JSC::Identifier::fromString(vm, "prepareStackTrace"_s), prepareStackTrace, PropertyAttribute::DontEnum | PropertyAttribute::CustomValue);
 
     JSC::JSObject* consoleObject = this->get(this, JSC::Identifier::fromString(vm, "console"_s)).getObject();
     scope.assertNoExceptionExceptTermination();
@@ -3978,6 +4006,9 @@ void GlobalObject::handleRejectedPromises()
         // An unhandledRejection handler may itself reject a promise; loop
         // until the list stays empty.
     } while (!queue.isEmpty());
+    // The loop may go to sleep without another microtask checkpoint.
+    if (m_errorSettings && !virtual_machine.entryScope) [[unlikely]]
+        JSC::callRemovable<JSC::RemovableFeature::Threads, JSC::RemovedFeatureStub::Abort, JSC::ErrorSettings::endTurn>(virtual_machine);
 }
 
 DEFINE_VISIT_CHILDREN(GlobalObject);

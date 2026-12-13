@@ -397,6 +397,30 @@ const cases = {
     });
   },
 
+  async "finished() calls back once when threads emit an error of the standard output together"() {
+    const { finished } = require("node:stream");
+    const error = new Error("of stdout");
+    process.stdout.setMaxListeners(0);
+    for (let round = 0; round < 20; round++) {
+      const arrived = new Int32Array(new SharedArrayBuffer(4));
+      const counts = { calls: 0 };
+      const cleanups = [];
+      for (let i = 1; i <= 50; i++) {
+        // Lines the threads up before each listener.
+        process.stdout.on("error", () => {
+          Atomics.add(arrived, 0, 1);
+          for (let spins = 0; spins < 500 && Atomics.load(arrived, 0) < i * 4; spins++);
+        });
+        const options = i % 2 ? {} : { signal: new AbortController().signal };
+        cleanups.push(finished(process.stdout, options, () => Atomics.add(counts, "calls", 1)));
+      }
+      await race(() => process.stdout.emit("error", error));
+      assert.strictEqual(counts.calls, 50);
+      for (const cleanup of cleanups) cleanup();
+      process.stdout.removeAllListeners("error");
+    }
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");
@@ -450,6 +474,16 @@ const cases = {
     new Thread(() => void process.stdin.unref().read()).join();
   },
 
+  async "open stdin: a thread does not keep it in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.on("readable", () => {})).join();
+  },
+
+  async "open stdin: a thread cannot listen to what its reader has destroyed"() {
+    await require("node:events").once(process.stdin.ref().destroy(), "close");
+    new Thread(() => assert.throws(() => process.stdin.on("readable", assert.fail), ConcurrentAccessError)).join();
+  },
+
   async "open stdin: a thread takes it by ref() in the tick in which another destroys it"() {
     process.stdin.destroy();
     new Thread(() => void process.stdin.ref().unref()).join();
@@ -492,6 +526,21 @@ const cases = {
   async "any thread can read stdin once it has ended"() {
     const read = () => new Thread(() => process.stdin.resume().pause().read()).join();
     assert.strictEqual(await new Promise(resolve => process.stdin.on("end", () => resolve(read())).resume()), null);
+  },
+
+  async "open stdin: a listener does not keep what a thread has destroyed"() {
+    const { stdin } = process;
+    await new Promise(setImmediate);
+    new Thread(() => void stdin.destroy()).join();
+    stdin.on("readable", () => {});
+    await assert.rejects(text(stdin), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+  },
+
+  async "a thread cannot pause stdin after an exit that has returned"() {
+    process.stdin.resume();
+    process.reallyExit = () => {};
+    new Thread(() => process.exit()).join();
+    new Thread(() => assert.throws(() => process.stdin.pause(), ConcurrentAccessError)).join();
   },
 
   async "a thread reads stdin"() {
@@ -744,6 +793,9 @@ const cases = {
   },
 
   async "no built-in module changes the stack traces of other threads"() {
+    // Or each thread would have its own copies.
+    for (const writable of [false, true])
+      Object.defineProperties(Error, { stackTraceLimit: { writable }, prepareStackTrace: { writable } });
     const { stackTraceLimit, prepareStackTrace } = Error;
     await race(function caller() {
       for (let i = 0; i < 100; i++) {

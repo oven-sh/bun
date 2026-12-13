@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 940378d19119b215fe960fa2b68561b6c916e5cca55deb1383670a82563589f4.
+// Written against that file with the SHA-256 ba1c6c4ef929b73defa824db0fc913069f9c300a1b50f1c7e4439538dd132700.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -220,6 +220,16 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     }
   }
 
+  // The thread that has destroyed it cannot release a reader of this one. own() refuses a source of another thread.
+  function staysReleased(): boolean {
+    return stream.destroyed && (!isOpen() || isOpenOnThisThread());
+  }
+
+  // process._exiting stays true after a process.exit() that has returned.
+  function isExiting(): boolean {
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsFunctionIsAnyThreadExiting", 0)();
+  }
+
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
     $debug("unref();");
 
@@ -257,7 +267,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
     // Therefore the following hack is only specific to `process.stdin`
     // and does not apply to the underlying Stream implementation.
     if (event === "readable") {
-      own();
+      if (!USES_THREADS || !staysReleased()) own();
     }
     return originalOn.$call(this, event, listener);
   };
@@ -296,7 +306,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   const originalPause = stream.pause;
   stream.pause = function (this: StdinStream) {
     // "exit" listeners run on whichever thread exits.
-    if (USES_THREADS && stream.readableFlowing && !process._exiting) checkIsReader();
+    if (USES_THREADS && stream.readableFlowing && !isExiting()) checkIsReader();
     return originalPause.$call(this);
   };
 
@@ -395,7 +405,7 @@ export function getStdinStream(process: NodeJS.Process, fd: number, isTTY: boole
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
-    if (USES_THREADS && (process._exiting || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
+    if (USES_THREADS && (isExiting() || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
     const wasUnopened = USES_THREADS && !findSource();
     const wasHeldByAnotherReader = !wasUnopened && !reader && native.locked;
     process.nextTick(() => {

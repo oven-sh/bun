@@ -64,6 +64,7 @@ pub mod visible;
 pub mod words;
 
 pub use array::array_sort_by;
+pub use bun_sema::util::is_listed;
 pub use estree_compat::{
     Target, TargetElement, TargetKind, estree_parent, estree_span, estree_type_name,
     get_node_by_range_index, is_assignment_target, is_chain_root, is_expression_statement,
@@ -71,3 +72,6 @@ pub use estree_compat::{
     sequence_root, type_annotation_span,
 };
 pub use estree_type_at::estree_type_at;
+
+/// A list of up to this many names is searched faster than it is hashed.
+pub const LINEAR_SEARCH_MAX: usize = 16;

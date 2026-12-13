@@ -257,15 +257,13 @@ impl ArrayBuffer {
         pinned: false,
     };
 
-    // Via `#![feature(adt_const_params)]`: `JSType` derives `ConstParamTy`, so
-    // `KIND` is a true const-generic and the `match` const-folds (the
-    // unreachable arm becomes a post-mono `panic!`).
     pub fn create<const KIND: JSType>(global: &JSGlobalObject, bytes: &[u8]) -> JsResult<JSValue> {
         crate::mark_binding!();
-        match KIND {
-            JSType::Uint8Array => crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false),
-            JSType::ArrayBuffer => crate::cpp::Bun__createArrayBufferForCopy(global, bytes),
-            _ => panic!("ArrayBuffer::create: KIND not implemented"),
+        const { assert!(matches!(KIND, JSType::Uint8Array | JSType::ArrayBuffer)) };
+        if KIND == JSType::Uint8Array {
+            crate::cpp::Bun__createUint8ArrayForCopy(global, bytes, false)
+        } else {
+            crate::cpp::Bun__createArrayBufferForCopy(global, bytes)
         }
     }
 

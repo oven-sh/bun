@@ -12,6 +12,7 @@ use bun_ast::Loader;
 use bun_bundler::bytecode_order::Goal;
 use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_core::unfinished_file::UnfinishedFile;
 use bun_core::{Environment, Output};
@@ -1575,9 +1576,8 @@ impl StandaloneModuleGraph {
                     } else {
                         b""
                     },
-                    source_hash: source_hashes.map_or(0, |h| {
-                        u32::from_le_bytes(h[i * 4..i * 4 + 4].try_into().expect("4 bytes"))
-                    }),
+                    source_hash: source_hashes
+                        .map_or(0, |h| u32::from_le_bytes(bytes_at(h, i * 4))),
                     module_format: module.module_format,
                     side: module.side,
                     cached_blob: std::sync::OnceLock::new(),
@@ -2116,7 +2116,7 @@ pub(crate) fn to_bytes(
     if linked_payload.is_some() {
         // `u32 count`, then `{ u32 id, StringPointer bytes }` each.
         for record in builtin_bytecode_table[4..].as_chunks_mut::<12>().0 {
-            let entry_offset = u32::from_le_bytes(record[4..8].try_into().expect("4 bytes"));
+            let entry_offset = u32::from_le_bytes(bytes_at(record, 4));
             record[4..8].copy_from_slice(&(linked_payload_ptr.offset + entry_offset).to_le_bytes());
             record[8..12]
                 .copy_from_slice(&(linked_payload_ptr.length - entry_offset).to_le_bytes());
@@ -2482,30 +2482,23 @@ pub(crate) fn inject(
 
     let cloned_executable_fd = temporary.file.fd();
     if !temporary.is_clone {
-        let template = 'brk2: {
-            for retry in 0..3 {
-                match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
-                    Ok(res) => break 'brk2 Syscall::CloseOnDrop::new(res),
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
-                            err
-                        );
-                        return None;
-                    }
+        let mut retries = 0..2;
+        let template = loop {
+            match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
+                Ok(res) => break Syscall::CloseOnDrop::new(res),
+                Err(err)
+                    if matches!(
+                        err.get_errno(),
+                        bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY
+                    ) && retries.next().is_some() => {}
+                Err(err) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
+                        err
+                    );
+                    return None;
                 }
             }
-            unreachable!()
         };
 
         // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
@@ -2774,17 +2767,13 @@ pub(crate) fn inject(
             }
             #[cfg(not(windows))]
             {
-                let seek_position: u64 = u64::try_from('brk: {
-                    let fstat = match Syscall::fstat(cloned_executable_fd) {
-                        Ok(res) => res,
-                        Err(err) => {
-                            bun_core::pretty_errorln!("{}", err);
-                            return None;
-                        }
-                    };
-                    break 'brk fstat.st_size.max(0);
-                })
-                .unwrap();
+                let seek_position: u64 = match Syscall::get_file_size(cloned_executable_fd) {
+                    Ok(size) => size,
+                    Err(err) => {
+                        bun_core::pretty_errorln!("{}", err);
+                        return None;
+                    }
+                };
 
                 total_byte_count = seek_position as usize + bytes.len() + 8;
 

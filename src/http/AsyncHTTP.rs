@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use bun_ast::{Loc, Log};
 use bun_core::FeatureFlags;
 use bun_core::MutableString;
+use bun_core::UnwrapOrOom as _;
 use bun_ptr::{AliasableBox, Unique, UniqueMut};
 use bun_url::{ParsedURL, PercentEncoding, URL};
 use std::borrow::Cow;
@@ -318,7 +319,7 @@ impl<'a> AsyncHTTP<'a> {
             url,
             // Note: the same `headers` value goes in both `AsyncHTTP.request_headers`
             // and `client.header_entries`; `MultiArrayList` owns its allocation, so clone here.
-            headers.clone().expect("OOM"),
+            headers.clone().unwrap_or_oom(),
             headers_buf,
             options.signals.unwrap_or_default(),
             options.proxy_headers,

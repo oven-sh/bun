@@ -27,7 +27,7 @@
 use bun_alloc::Arena as Bump;
 use bun_alloc::ArenaVec;
 use bun_alloc::ArenaVecExt as _;
-use bun_ast::expr::Data;
+use bun_ast::expr::{Data, Store};
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
 use bun_core::vec::{BorrowedBuf, BorrowedCursor};
@@ -1881,17 +1881,13 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         out.into_bump_slice()
     }
 
-    /// The rest of a processing instruction after `<?` (§2.6 [16]): its
-    /// target and data. Returns `None` instead, leaving the
-    /// pseudo-attributes unread, when this is the XML declaration: `<?xml`
-    /// as the very first thing in the document.
-    fn scan_pi(&mut self, start_pos: usize) -> PResult<Option<(&'a [U], &'a [U])>> {
-        let at_document_start = self.in_document() && start_pos == self.content_start;
-        let target =
-            self.scan_name("Expected a processing instruction target after '<?' but found")?;
-        if eq_ascii(target, b"xml") && at_document_start {
-            return Ok(None);
-        }
+    /// The name after `<?`.
+    fn scan_pi_target(&mut self) -> PResult<&'a [U]> {
+        self.scan_name("Expected a processing instruction target after '<?' but found")
+    }
+
+    /// The rest of a processing instruction (§2.6 [16]) after its target.
+    fn finish_pi(&mut self, start_pos: usize, target: &'a [U]) -> PResult<Kind<'a, U>> {
         if eq_ascii_ignore_case(target, b"xml") {
             return Err(self.err(
                 start_pos,
@@ -1900,7 +1896,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
         if self.starts_with(b"?>") {
             self.pos += 2;
-            return Ok(Some((target, &[])));
+            return Ok(Kind::Pi(target, &[]));
         }
         if !is_ws(self.peek()) {
             return Err(self.err_here(
@@ -1917,7 +1913,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             None => Err(self.err(start_pos, "Unterminated processing instruction")),
             Some(end) => {
                 self.pos = end + 2;
-                Ok(Some((target, self.kept(data_start, end))))
+                Ok(Kind::Pi(target, self.kept(data_start, end)))
             }
         }
     }
@@ -1993,10 +1989,12 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     match self.peek_at(self.pos + 1) {
                         b'?' => {
                             self.pos += 2;
-                            match self.scan_pi(pos)? {
-                                None => break (Kind::XmlDecl, pos),
-                                Some((target, data)) => break (Kind::Pi(target, data), pos),
+                            let at_document_start = self.in_document() && pos == self.content_start;
+                            let target = self.scan_pi_target()?;
+                            if eq_ascii(target, b"xml") && at_document_start {
+                                break (Kind::XmlDecl, pos);
                             }
+                            break (self.finish_pi(pos, target)?, pos);
                         }
                         b'/' => {
                             self.pos += 2;
@@ -2326,10 +2324,8 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         let frame = self.frame_id;
                         let kind = if next == b'?' {
                             self.pos += 2;
-                            let Some((target, data)) = self.scan_pi(pos)? else {
-                                unreachable!("content never starts the document");
-                            };
-                            Kind::Pi(target, data)
+                            let target = self.scan_pi_target()?;
+                            self.finish_pi(pos, target)?
                         } else {
                             self.pos += 4;
                             Kind::Comment(self.scan_comment(pos)?)
@@ -2551,10 +2547,7 @@ impl<'a> Tape<'a> {
         self.props.truncate(mark);
         // SAFETY: as above — the tape's own pointer, and it outlives the node.
         let object = unsafe { E::ObjectJSON::new(self.tape, first, count, false, loc) };
-        let Data::EObjectJSON(row) = Expr::init(object, loc).data else {
-            unreachable!()
-        };
-        row
+        Store::append(object)
     }
 
     /// Moves the items staged since `mark` to the tape as one array.
@@ -2582,10 +2575,7 @@ impl<'a> Tape<'a> {
         let (first, count) = unsafe { tape.as_mut() }.append_located_items(items);
         // SAFETY: see `object_from`.
         let array = unsafe { E::ArrayJSON::new(tape, first, count, false, loc) };
-        let Data::EArrayJSON(row) = Expr::init(array, loc).data else {
-            unreachable!()
-        };
-        row
+        Store::append(array)
     }
 
     fn root(object: StoreRef<E::ObjectJSON>, loc: Loc) -> Expr {
@@ -3299,7 +3289,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         // prolog: Misc* (doctypedecl Misc*)?
         let mut seen_doctype = false;
         let mut attlists = AttLists::default();
-        loop {
+        let root = loop {
             match self.scanner.tok.kind {
                 Kind::Comment(_) | Kind::Pi(..) => {}
                 Kind::Decl(DeclKind::Doctype) if !seen_doctype => {
@@ -3312,7 +3302,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                         "Only one document type declaration is allowed",
                     ));
                 }
-                Kind::StartTag(_) => break,
+                Kind::StartTag(name) => break name,
                 Kind::Eof(_) => {
                     return Err(self.scanner.err(
                         self.scanner.tok.pos,
@@ -3328,9 +3318,9 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                 _ => return Err(self.unexpected("the root element")),
             }
             self.advance()?;
-        }
+        };
 
-        self.parse_tree(&attlists)?;
+        self.parse_tree(root, &attlists)?;
 
         // Misc*
         loop {
@@ -3949,8 +3939,8 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// The root `element` (§3.1 [39]) and everything inside it; the current
     /// token is its `<Name`. Iterative: `open` is the element stack.
-    fn parse_tree(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
-        self.open_element(attlists)?;
+    fn parse_tree(&mut self, root: &'a [U], attlists: &AttLists<'a, U>) -> PResult<()> {
+        self.open_element(root, attlists)?;
         while let Some(&(name, frame)) = self.open.last() {
             // The common shapes straight off the index; everything else
             // through `next_content`'s tokens.
@@ -3966,7 +3956,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     let loc = self.scanner.loc(self.scanner.tok.pos);
                     self.sink.text(text, loc);
                 }
-                Kind::StartTag(_) => self.open_element(attlists)?,
+                Kind::StartTag(child) => self.open_element(child, attlists)?,
                 Kind::EndTag(end_name) => {
                     let pos = self.scanner.tok.pos;
                     let end_frame = self.scanner.tok.frame;
@@ -3997,16 +3987,8 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// The start tag whose `<Name` is the current token: attributes, then
     /// push the element (or finish it, for an empty-element tag).
     #[inline]
-    fn open_element(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
-        let Token {
-            kind: Kind::StartTag(name),
-            pos,
-            frame,
-            ..
-        } = self.scanner.tok
-        else {
-            unreachable!("open_element is called on a start tag");
-        };
+    fn open_element(&mut self, name: &'a [U], attlists: &AttLists<'a, U>) -> PResult<()> {
+        let Token { pos, frame, .. } = self.scanner.tok;
         if self.open.len() >= MAX_DEPTH {
             return Err(self.stack_overflow());
         }
@@ -4142,7 +4124,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             frame: sc.frame_id,
             spaced: false,
         };
-        self.open_element(attlists)?;
+        self.open_element(child, attlists)?;
         Ok(Step::Handled)
     }
 

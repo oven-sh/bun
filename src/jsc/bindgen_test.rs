@@ -1291,8 +1291,8 @@ pub(crate) fn present_arguments(
     counter: Option<&TestCounter>,
     options: Option<&TestOtherAsNullOptions<'_>>,
 ) -> Vec<bun_core::String> {
-    let members = options.map(|options| (options.size, options.callback));
-    let (size, callback_member) = members.unwrap_or((None, None));
+    let members = options.map(|options| (options.size, options.callback, options.strict));
+    let (size, callback_member, strict) = members.unwrap_or((None, None, None));
     [
         ("number", number.is_some()),
         ("text", text.is_some()),
@@ -1303,6 +1303,7 @@ pub(crate) fn present_arguments(
         ("options", members.is_some()),
         ("options.size", size.is_some()),
         ("options.callback", callback_member.is_some()),
+        ("options.strict", strict.is_some()),
     ]
     .into_iter()
     .filter(|(_, is_present)| *is_present)

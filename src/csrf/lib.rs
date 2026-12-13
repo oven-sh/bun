@@ -4,6 +4,7 @@
 
 #![warn(unused_must_use)]
 use bun_boringssl_sys as boring;
+use bun_core::bytes_at;
 use bun_core::strings;
 use bun_sha_hmac::hmac;
 
@@ -184,16 +185,12 @@ pub fn verify(options: &VerifyOptions<'_>) -> bool {
     // it could also be a handcrafted token that is invalid
 
     // Extract timestamp (first 8 bytes)
-    let timestamp = u64::from_be_bytes(decoded[0..8].try_into().expect("infallible: size matches"));
+    let timestamp = u64::from_be_bytes(bytes_at(decoded, 0));
 
     // Check if token has expired
     let current_time: u64 = bun_core::time::milli_timestamp() as u64; // @bitCast i64 -> u64
     // Extract expires_in (last 8 bytes)
-    let expires_in = u64::from_be_bytes(
-        decoded[24..32]
-            .try_into()
-            .expect("infallible: size matches"),
-    );
+    let expires_in = u64::from_be_bytes(bytes_at(decoded, 24));
     {
         // respect the token's expiration time
         if expires_in > 0 {

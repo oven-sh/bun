@@ -36,22 +36,17 @@ const BUN_TEST_GLOBALS: [&str; 12] = [
     "vi",
 ];
 
-fn hint(reference: Reference) -> String {
-    let (name, language) = (reference.name(), reference.node().file().language());
+fn hint<'g>(reference: Reference, closest_global: impl FnOnce() -> Option<&'g [u8]>) -> String {
+    let name = reference.name();
     if name.is_any(&BUN_TEST_GLOBALS) {
         return "With bun test, import it from \"bun:test\".".to_owned();
     }
-    let globals = config_globals_in_order(language);
-    let globals = globals
-        .iter()
-        .filter(|it| it.1 != Global::Off)
-        .map(|it| &*it.0);
     let declared = reference
         .scope()
         .chain()
         .flat_map(Scope::symbols)
         .map(|it| it.name().bytes());
-    match text::spelling_suggestion(name.bytes(), declared.chain(globals)) {
+    match text::spelling_suggestion(name.bytes(), declared.chain(closest_global())) {
         Some(close) => format!("Did you mean \"{}\"?", bstr::BStr::new(close)),
         None => {
             "If it's a global, declare it in [lint.globals] in bunfig.toml.".to_owned()
@@ -137,10 +132,18 @@ impl Rule for NoUndef {
             // The sort is stable, so references to the same name stay in source order.
             utils::sort::sort_by_cached_key(&mut found, |it| order.rank(it.name()));
         }
+        let (all_globals, mut closest) = (OnceCell::new(), ByName::default());
         for reference in found {
+            let name = reference.name();
+            let closest_global = || {
+                let all = all_globals.get_or_init(|| config_globals_in_order(file.language()));
+                let on = all.iter().filter(|it| it.1 != Global::Off);
+                text::spelling_suggestion(name.bytes(), on.map(|it| &*it.0))
+            };
+            let closest_global = || closest.get_or_insert_with(name, closest_global);
             cx.report(reference, UNDEF)
-                .data("name", reference.name())
-                .hint_with(|| Some(hint(reference)));
+                .data("name", name)
+                .hint_with(|| Some(hint(reference, closest_global)));
         }
     }
 }

@@ -249,7 +249,7 @@ fn client_session_id_context(
 /// Returns the session of the lsquic conn that owns `ssl`, which must be live.
 unsafe fn session_of<'a>(ssl: *const ssl::SSL) -> Option<&'a super::session::QuicSession> {
     // SAFETY: lsquic keeps the SSL -> conn link for as long as the SSL lives.
-    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl.cast()) }?;
+    let conn = unsafe { bun_lsquic_sys::lsquic_ssl_to_conn(ssl) }?;
     let ctx = bun_lsquic_sys::lsquic_conn_get_ctx(conn);
     // SAFETY: the ctx of a conn is null or its session (`NqVtable`).
     unsafe { ctx.cast::<super::session::QuicSession>().as_ref() }
@@ -454,9 +454,9 @@ impl TlsContext {
     }
 }
 
-pub(super) fn negotiated_alpn(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
-    let alpn = ssl.alpn_selected();
-    (!alpn.is_empty()).then(|| alpn.to_vec())
+pub(super) fn negotiated_alpn(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    let alpn = ssl.alpn_selected_to_vec();
+    (!alpn.is_empty()).then_some(alpn)
 }
 
 unsafe extern "C" {
@@ -507,8 +507,9 @@ pub(super) fn ephemeral_key_info(
     Some(("ECDH", name, bits))
 }
 
-pub(super) fn local_certificate_der(ssl: &mut ssl::SSL) -> Option<Vec<u8>> {
-    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(ssl)?;
+pub(super) fn local_certificate_der(ssl: &ssl::SSL) -> Option<Vec<u8>> {
+    // SAFETY: `SSL` is zero-sized, and the certificate is encoded before another call can change `ssl`.
+    let cert = bun_uws_sys::ssl::us_ssl_get_certificate(unsafe { &mut *ssl.as_mut_ptr() })?;
     Some(cert.to_der()?.to_vec())
 }
 

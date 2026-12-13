@@ -114,6 +114,22 @@ const compiledRuns: Record<string, Record<string, string>> = {
         expect((await import("./data.txt", { with: { type: "text" } })).default).toBe("the text");
       });`,
   },
+  "only the main thread can end a module mock": {
+    "mocked.mjs": `export const value = "real";`,
+    "one.test.js": `
+      import { expect, test, vi } from "bun:test";
+      test("dispose", async () => {
+        const mock = vi.doMock("./mocked.mjs", () => ({ value: "mock" }));
+        expect((await import("./mocked.mjs")).value).toBe("mock");
+        for (const call of [() => mock[Symbol.dispose](), () => Bun.plugin.clearAll()]) {
+          expect(() => new Thread(call).join()).toThrow(ConcurrentAccessError);
+        }
+        expect((await import("./mocked.mjs")).value).toBe("mock");
+        mock[Symbol.dispose]();
+        new Thread(() => Bun.plugin.clearAll()).join();
+        expect((await import("./mocked.mjs")).value).toBe("real");
+      });`,
+  },
   "only the main thread can use fake timers": {
     "one.test.js": `
       import { expect, jest, test, vi } from "bun:test";

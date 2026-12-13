@@ -410,38 +410,22 @@ impl<'a> Lexer<'a> {
         true
     }
 
-    /// Takes the reported errors. "Keywords cannot contain escape characters." about the current token stays behind,
-    /// because `nextToken` only reports it when it moves past the token.
+    /// Takes the reported errors.
     #[cold]
     #[inline(never)]
     pub(crate) fn take_errors(&mut self) -> Vec<Diagnostic> {
-        let mut drained = std::mem::take(&mut self.errors);
-        let is_pending =
-            (drained.last()).is_some_and(|it| it.code == 1260 && it.start == self.start);
-        if is_pending && let Some(pending) = drained.pop() {
-            let origin = self
-                .origins
-                .get(drained.len())
-                .copied()
-                .unwrap_or(self.full_start);
-            self.origins.clear();
-            self.origins.push(origin);
-            self.errors.push(pending);
-        }
-        drained
+        std::mem::take(&mut self.errors)
     }
 
-    /// `nextTokenWithoutCheck`: the token is used as a name, so that error about it is dropped. Returns true if the
-    /// error was still here.
+    /// The check of `nextToken`, at a token that the parser moves past: an escape in a keyword is an error. `has_escape`
+    /// is about the last name or template piece that was scanned, so it only counts if the token is a keyword. A
+    /// `reset` to this token or to an earlier one drops the error, as `rewind` does.
     #[cold]
     #[inline(never)]
-    pub(crate) fn discard_escaped_keyword_error(&mut self) -> bool {
-        let is_pending =
-            (self.errors.last()).is_some_and(|it| it.code == 1260 && it.start == self.start);
-        if is_pending {
-            self.errors.pop();
+    pub(crate) fn report_escape_of_keyword(&mut self) {
+        if self.recovers && self.token.is_keyword() {
+            self.report(1260, (self.start as usize, self.end as usize), &[]);
         }
-        is_pending
     }
 
     /// [`Lexer::error`], for code that only runs with recovery.
@@ -581,7 +565,7 @@ impl<'a> Lexer<'a> {
         self.next();
     }
 
-    /// Scans the next token.
+    /// Scans the next token. It's `nextTokenWithoutCheck`: the parser leaves a word that it makes a name of with it.
     #[inline(always)]
     pub(crate) fn next(&mut self) {
         self.full_start = self.end;
@@ -1122,9 +1106,8 @@ impl<'a> Lexer<'a> {
             return self.set(T::PrivateIdentifier, start, pos);
         }
         if self.has_escape && kind != T::Identifier {
-            // `GetIdentifierToken`. See `take_errors`.
+            // `GetIdentifierToken`. `Parser::next` reports the escape if the parser moves past the keyword.
             if self.recovers {
-                self.report(1260, (start, pos), &[]);
                 return self.set(kind, start, pos);
             }
             if matches!(kind, T::Await | T::Yield | T::Async) {

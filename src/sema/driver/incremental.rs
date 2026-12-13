@@ -666,7 +666,7 @@ const REPORTS_ONCE: &str = "reports once";
 /// `None` if the program doesn't keep the text.
 fn hash_of_text(loaded: &Files<'_>, id: FileId) -> Option<u64> {
     let module = loaded.module(id);
-    (!module.is_lib && !host::is_bundled(module.file_name()))
+    (!module.is_lib() && !host::is_bundled(module.file_name()))
         .then(|| hash_of_bytes(&loaded.hir(id).text))
 }
 

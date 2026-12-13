@@ -352,7 +352,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial) else {
             return;
         };
-        if !self.hir(file).is_js || !self.is_in_cached_expression(file, e) {
+        if !self.hir(file).is_js() || !self.is_in_cached_expression(file, e) {
             return;
         }
         let outermost = self.frames.first().map_or(serial, |frame| frame.serial);
@@ -368,7 +368,7 @@ impl<'p, 's> Checker<'p, 's> {
     fn note_member_cached_in_cycle(&mut self, file: FileId, p: PropId, ty: TypeId) {
         let hir = self.hir(file);
         if let Some(serial) = self.left_frame.as_ref().map(|frame| frame.serial)
-            && hir.is_js
+            && hir.is_js()
             && matches!(hir[p].kind, PropKind::Init | PropKind::Shorthand)
             && hir[p].value.is_some()
             && self.is_in_cached_expression(file, hir[p].value)
@@ -1657,7 +1657,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (cycles_before, work_before) = (self.cycles, self.work);
         // `isThisPropertyAccessInConstructor`. The property is `autoType`, and `getTypeOfSymbol`
         // isn't called.
-        if hir.is_js
+        if hir.is_js()
             && !is_private
             && let Some(initial) = self.auto_this_property(file, e, receiver, name)
         {
@@ -2264,7 +2264,7 @@ impl<'p, 's> Checker<'p, 's> {
         let (cycles_before, work_before) = (self.cycles, self.work);
         // `getPropertyTypeForIndexType`. `isThisPropertyAccessInConstructor` makes the property
         // `autoType`.
-        if hir.is_js
+        if hir.is_js()
             && let Some(name) = self.property_name_of_type(key)
             && let Some(initial) = self.auto_this_property(file, e, receiver, name)
         {
@@ -2866,7 +2866,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `require`.
     pub(super) fn is_commonjs_require(&mut self, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
-        if !hir.is_js || crate::bind::required_specifier(hir, e).is_none() {
+        if !hir.is_js() || crate::bind::required_specifier(hir, e).is_none() {
             return false;
         }
         let ExprKind::Call(c) = hir[e].kind else {
@@ -3112,7 +3112,7 @@ impl<'p, 's> Checker<'p, 's> {
                 }
                 // `RequireSymbol`
                 known::require
-                    if self.hir(file).is_js
+                    if self.hir(file).is_js()
                         && matches!(self.bound(file).parent_of_expr(e), Parent::Expr(call) if crate::bind::require_argument(self.hir(file), call).is_some()) =>
                 {
                     TypeId::ANY
@@ -3168,29 +3168,30 @@ impl<'p, 's> Checker<'p, 's> {
         let target = self.target_kind(file, e);
         if target != AssignmentKind::None {
             let is_variable = flags.intersects(SymFlags::VARIABLE);
-            let assignment_error =
-                if is_variable || self.hir(file).is_js && flags.contains(SymFlags::VALUE_MODULE) {
-                    // `isReadonlySymbol`: `NodeFlagsConstant`, or `CheckFlagsReadonly`, which
-                    // `globalThis` has.
-                    let is_readonly = if is_variable {
-                        flags.contains(SymFlags::CONST)
-                    } else {
-                        sym == self.files().global_this_symbol
-                    };
-                    is_readonly.then_some(if is_variable { 2588 } else { 2540 })
-                } else if flags.intersects(SymFlags::ENUM) {
-                    Some(2628)
-                } else if flags.contains(SymFlags::CLASS) {
-                    Some(2629)
-                } else if flags.intersects(SymFlags::MODULE) {
-                    Some(2631)
-                } else if flags.contains(SymFlags::FUNCTION) {
-                    Some(2630)
-                } else if flags.contains(SymFlags::ALIAS) {
-                    Some(2632)
+            let assignment_error = if is_variable
+                || self.hir(file).is_js() && flags.contains(SymFlags::VALUE_MODULE)
+            {
+                // `isReadonlySymbol`: `NodeFlagsConstant`, or `CheckFlagsReadonly`, which
+                // `globalThis` has.
+                let is_readonly = if is_variable {
+                    flags.contains(SymFlags::CONST)
                 } else {
-                    Some(2539)
+                    sym == self.files().global_this_symbol
                 };
+                is_readonly.then_some(if is_variable { 2588 } else { 2540 })
+            } else if flags.intersects(SymFlags::ENUM) {
+                Some(2628)
+            } else if flags.contains(SymFlags::CLASS) {
+                Some(2629)
+            } else if flags.intersects(SymFlags::MODULE) {
+                Some(2631)
+            } else if flags.contains(SymFlags::FUNCTION) {
+                Some(2630)
+            } else if flags.contains(SymFlags::ALIAS) {
+                Some(2632)
+            } else {
+                Some(2539)
+            };
             if let Some(assignment_error) = assignment_error {
                 let node = self.span_of_token(file, self.hir(file)[e].pos);
                 self.error_at(node, assignment_error, &[Arg::Atom(name)]);
@@ -3396,7 +3397,7 @@ impl<'p, 's> Checker<'p, 's> {
         Self::function_or_class_of(hir, container)
     }
 
-    #[inline]
+    #[inline(never)]
     pub(super) fn class_sym(&self, file: FileId, c: ClassId) -> Sym {
         self.files()
             .sym(file, self.bound(file).class_symbol[c.idx()])
@@ -3611,7 +3612,7 @@ impl<'p, 's> Checker<'p, 's> {
             }
             let this = self.intern(TypeData::ThisParam(sym));
             // Nothing above depends on where `node` is in such a member.
-            if !hir.is_js
+            if !hir.is_js()
                 && matches!(
                     hir.kind(container),
                     Kind::MethodDeclaration | Kind::Constructor
@@ -3693,7 +3694,7 @@ impl<'p, 's> Checker<'p, 's> {
         let this = &hir[f.this_param];
         if self.module_options(file).no_implicit_any
             && !this.flags.contains(Flags::REPARSED)
-            && !(hir.is_js && !self.is_check_js(file))
+            && !(hir.is_js() && !self.is_check_js(file))
             && !self.is_private_within_ambient(file, func)
             && self.full_signature(file, func).is_none()
         {
@@ -3854,7 +3855,7 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return Some(this);
         }
-        if !self.module_options(file).no_implicit_this && !self.hir(file).is_js {
+        if !self.module_options(file).no_implicit_this && !self.hir(file).is_js() {
             return None;
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
@@ -3944,7 +3945,7 @@ impl<'p, 's> Checker<'p, 's> {
                 hir.checked_kind(target)
         {
             // Not in `exports.Point = function (x) { this.x = x }`.
-            if hir.is_js
+            if hir.is_js()
                 && bound.commonjs_indicator.is_some()
                 && !is_parenthesized(hir, obj)
                 && let ExprKind::Ident(name) = hir[obj].kind
@@ -4783,7 +4784,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let (hir, bound) = (self.hir(file), self.bound(file));
         // `isInJSFile(node) && !isInJsonFile(node)`: what a loader has made of data is as closed as a JSON file.
-        if !hir.is_js || self.is_made_by_loader(file) {
+        if !hir.is_js() || self.is_made_by_loader(file) {
             return false;
         }
         let symbol = bound.symbol_of_expr(literal);
@@ -5175,7 +5176,7 @@ impl<'p, 's> Checker<'p, 's> {
             self.late_bound_members(self.files().sym(file, symbol), ClassSide::Static);
         }
         // This creates the signature.
-        if hir.is_js {
+        if hir.is_js() {
             self.is_untyped_signature_in_js_file(file, func);
         }
         let is_inferential = check_mode.contains(CheckMode::INFERENTIAL);
@@ -5184,7 +5185,7 @@ impl<'p, 's> Checker<'p, 's> {
         if let Some(contextual) = contextual_signature {
             if is_context_sensitive {
                 // A type in JavaScript that nothing requests isn't checked either.
-                let read = match hir.is_js && level.is_none() {
+                let read = match hir.is_js() && level.is_none() {
                     true => SmallVec::new(),
                     false => self.types_assigned_from_contextual_signature(file, func, contextual),
                 };
@@ -6310,7 +6311,7 @@ impl<'p, 's> Checker<'p, 's> {
         // FOR SPEED: in any other literal every member is the first declaration of its symbol. The
         // binder adds a declaration to the symbol of that name where it can, and so does
         // `bindThisPropertyAssignment`.
-        if has_repeated_name || hir.is_js && self.bound(file).symbol_of_expr(e).is_some() {
+        if has_repeated_name || hir.is_js() && self.bound(file).symbol_of_expr(e).is_some() {
             self.get_named_members(&mut shape.props);
         }
         shape.index = self.index_infos_of_object_literal(file, props, context.in_const_context);
@@ -6851,7 +6852,7 @@ impl<'p, 's> Checker<'p, 's> {
                     // A JavaScript file reports only `===` and `!==`.
                     if (is_literal_expression_of_object(hir, left)
                         || is_literal_expression_of_object(hir, right))
-                        && (!hir.is_js || matches!(op, BinOp::EqEqEq | BinOp::NotEqEq))
+                        && (!hir.is_js() || matches!(op, BinOp::EqEqEq | BinOp::NotEqEq))
                     {
                         let always = if is_equality { "false" } else { "true" };
                         self.error_at(self.span_of_expr(file, e), 2839, &[Arg::Text(always)]);

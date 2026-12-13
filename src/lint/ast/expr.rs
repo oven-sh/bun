@@ -447,7 +447,7 @@ impl<'a> Expr<'a> {
     }
 
     /// Includes all the parentheses around it.
-    #[inline]
+    #[inline(never)]
     pub fn outer_span(self) -> Span {
         match self.is_parenthesized() {
             true => self.parens().next_back().unwrap_or_else(|| self.span()),

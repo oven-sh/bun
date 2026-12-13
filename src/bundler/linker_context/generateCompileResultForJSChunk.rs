@@ -70,11 +70,11 @@ pub(crate) fn generate_compile_result_for_js_chunk(
 
     // Collects what the printer emits for this part range; `post_process_js_chunk`
     // appends it to the chunk's ModuleInfo, which is the one that gets finalized,
-    // so the `is_typescript` flag of this accumulator is never read.
+    // so the `loader` of this accumulator is never read.
     let mut module_info: Option<Box<ModuleInfo>> = c
         .options
         .generates_module_info()
-        .then(|| ModuleInfo::create(false));
+        .then(|| ModuleInfo::create(bun_ast::Loader::Js));
     let result = generate_code_for_file_in_chunk_js(
         c,
         &mut buffer_writer,

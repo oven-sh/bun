@@ -2156,9 +2156,7 @@ impl Walk<'_, '_> {
                 self.check(x.len() == y.len(), "the number of elements of a tuple")?;
                 for (e, g) in x.iter().zip(y.iter()) {
                     let (e, g) = both!(self, tuple_elems, e, g, "an element of a tuple is missing");
-                    let form = |it: &TupleElem| {
-                        (it.member_type, it.optional, it.dots, it.written == it.ty)
-                    };
+                    let form = |it: &TupleElem| (it.member_type, it.form, it.written == it.ty);
                     self.check(form(&e) == form(&g), "the form of an element of a tuple")?;
                     self.atom(e.name, g.name, "the name of an element of a tuple")?;
                     self.ty(e.written, g.written)?;

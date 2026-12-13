@@ -747,11 +747,12 @@ impl Comparer {
 
 // ───────────────────────────── gatherLogicalOperands.ts ─────────────────────────────
 
-#[derive(Copy, Clone, PartialEq, Eq)]
-enum Yoda {
-    Yes,
-    No,
-    Unknown,
+/// The side of a comparison that the `comparedName` is on.
+#[derive(Copy, Clone)]
+enum Side {
+    Left,
+    /// `isYoda`
+    Right,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -795,7 +796,8 @@ enum ComparisonType {
 struct ValidOperand<'a> {
     compared_name: Compared<'a>,
     comparison_type: NullishComparisonType,
-    is_yoda: bool,
+    /// `None` if `node` isn't a `BinaryExpression`.
+    compared_side: Option<Side>,
     node: Expr<'a>,
     /// The next operand tests the same expression for the other of `null` and `undefined` and isn't in the chain:
     /// `x !== null && x !== undefined`.
@@ -807,7 +809,8 @@ struct LastChainOperand<'a> {
     compared_name: Expr<'a>,
     comparison_type: ComparisonType,
     comparison_value: Expr<'a>,
-    yoda: Yoda,
+    /// `None` for `Yoda.Unknown`, where `compared_name` is the left side until `resolve_operand_subset` decides.
+    compared_side: Option<Side>,
     node: Expr<'a>,
 }
 
@@ -928,15 +931,15 @@ impl PreferOptionalChain {
     ) -> Operand<'a> {
         use NullishComparisonType as T;
         let is_negated = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
-        let (compared_expression, compared_value, is_yoda) = match get_comparison_value_type(right) {
-            Some(value) => (left, Some(value), false),
-            None => (right, get_comparison_value_type(left), true),
+        let (compared_expression, compared_value, compared_side) = match get_comparison_value_type(right) {
+            Some(value) => (left, Some(value), Side::Left),
+            None => (right, get_comparison_value_type(left), Side::Right),
         };
         let valid = |compared_name: Expr<'a>, comparison_type: T| {
             Operand::Valid(ValidOperand {
                 compared_name: Compared::of(compared_name),
                 comparison_type,
-                is_yoda,
+                compared_side: Some(compared_side),
                 node: operand,
                 has_complementary_check: false,
             })
@@ -985,19 +988,19 @@ impl PreferOptionalChain {
             BinOp::NotEqEq => ComparisonType::NotStrictEqual,
             _ => return Operand::Invalid,
         };
-        let (compared_name, comparison_value, yoda) = match (is_member_based_expression(left), is_member_based_expression(right)) {
-            (true, false) => (left, right, Yoda::No),
-            (false, true) => (right, left, Yoda::Yes),
+        let (compared_name, comparison_value, compared_side) = match (is_member_based_expression(left), is_member_based_expression(right)) {
+            (true, false) => (left, right, Some(Side::Left)),
+            (false, true) => (right, left, Some(Side::Right)),
             // tsgolint 7.0 skips it because the fix would change when the other side is evaluated.
             (true, true) if operand.file().language().is_oxlint() => return Operand::Invalid,
-            (true, true) => (left, right, Yoda::Unknown),
+            (true, true) => (left, right, None),
             (false, false) => return Operand::Invalid,
         };
         Operand::Last(LastChainOperand {
             compared_name,
             comparison_type,
             comparison_value,
-            yoda,
+            compared_side,
             node: operand,
         })
     }
@@ -1046,7 +1049,7 @@ impl PreferOptionalChain {
         Operand::Valid(ValidOperand {
             compared_name: Compared::of(compared_name),
             comparison_type,
-            is_yoda: false,
+            compared_side: None,
             node: operand,
             has_complementary_check: false,
         })
@@ -1375,26 +1378,26 @@ fn analyze_operand(comparer: &Comparer, operator: BinOp, index: usize, chain: &[
     }
 }
 
-/// `resolveOperandSubset`: the `comparedName`, the `comparisonValue` and `isYoda`. `None` unless `previous_operand` is
-/// a subset of exactly one side of the comparison.
+/// `resolveOperandSubset`: the `comparedName`, the `comparisonValue` and the side of the first. `None` unless
+/// `previous_operand` is a subset of exactly one side of the comparison.
 fn resolve_operand_subset<'a>(
     comparer: &Comparer,
     previous_operand: ValidOperand<'a>,
     last_chain_operand: LastChainOperand<'a>,
     accepts_equal: bool,
-) -> Option<(Expr<'a>, Expr<'a>, bool)> {
+) -> Option<(Expr<'a>, Expr<'a>, Side)> {
     let (name, value) = (last_chain_operand.compared_name, last_chain_operand.comparison_value);
     let is_subset_of = |e: Expr<'a>| {
         let result = comparer.compare_nodes(previous_operand.compared_name, Compared::of(e));
         result == Subset || (accepts_equal && result == Equal)
     };
     let is_name_subset = is_subset_of(name);
-    if last_chain_operand.yoda != Yoda::Unknown {
-        return is_name_subset.then_some((name, value, last_chain_operand.yoda == Yoda::Yes));
+    if let Some(compared_side) = last_chain_operand.compared_side {
+        return is_name_subset.then_some((name, value, compared_side));
     }
     match (is_name_subset, is_subset_of(value)) {
-        (true, false) => Some((name, value, false)),
-        (false, true) => Some((value, name, true)),
+        (true, false) => Some((name, value, Side::Left)),
+        (false, true) => Some((value, name, Side::Right)),
         _ => None,
     }
 }
@@ -1583,19 +1586,22 @@ fn get_new_code<'a>(file: &'a File<'a>, chain: &[ValidOperand<'a>]) -> Option<Ve
     }
 
     let last_operand = chain.last()?;
-    match last_operand.node.kind() {
+    match (last_operand.node.kind(), last_operand.compared_side) {
         // Keep the comparison at the end: `x && x.a != null`, `x && typeof x.a !== 'undefined'`
-        ExprKind::Binary { op, left, right } if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma) => {
-            let (tested, other) = if last_operand.is_yoda { (right, left) } else { (left, right) };
+        (ExprKind::Binary { op, left, right }, Some(compared_side)) => {
+            let (tested, other) = match compared_side {
+                Side::Left => (left, right),
+                Side::Right => (right, left),
+            };
             let mut tested_code = Vec::new();
             if let Some(operator) = unary_operator(tested) {
                 tested_code.extend_from_slice(operator.as_bytes());
                 tested_code.push(b' ');
             }
             tested_code.extend_from_slice(&new_code);
-            let (left, right) = match last_operand.is_yoda {
-                true => (other.text(), &tested_code[..]),
-                false => (&tested_code[..], other.text()),
+            let (left, right) = match compared_side {
+                Side::Left => (&tested_code[..], other.text()),
+                Side::Right => (other.text(), &tested_code[..]),
             };
             Some([left, b" ", bin_op_text(op).as_bytes(), b" ", right].concat())
         }
@@ -2145,14 +2151,14 @@ impl PreferOptionalChain {
         if let Some(&last_operand) = sub_chain.operands.last()
             && let Some(last_chain_operand) = last_chain_operand
             && !(stops_at_calls && tsgolint_stops_chain_after(operator, last_operand, T::Other))
-            && let Some((compared_name, comparison_value, is_yoda)) =
+            && let Some((compared_name, comparison_value, compared_side)) =
                 resolve_operand_subset(&cx.state, last_operand, last_chain_operand, accepts_equal)
         {
             if is_valid_last_chain_operand(operator, comparison_value, last_chain_operand.comparison_type) {
                 sub_chain.last_chain = Some(ValidOperand {
                     compared_name: Compared::of(compared_name),
                     comparison_type: T::Other,
-                    is_yoda,
+                    compared_side: Some(compared_side),
                     node: last_chain_operand.node,
                     has_complementary_check: false,
                 });

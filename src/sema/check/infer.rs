@@ -3565,7 +3565,7 @@ impl<'p, 's> Checker<'p, 's> {
     }
 
     /// Where `any_type_in` goes on from `ty`. True where it can't tell. `signatures` is empty before and behind.
-    #[inline(always)]
+    #[inline(never)]
     pub(super) fn list_parts(
         &self,
         ty: TypeId,

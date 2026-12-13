@@ -15,6 +15,8 @@ use bun_lint::ast::{
 };
 use bun_lint::span::Span;
 use bun_lint::tokens::TokenKind;
+use rustc_hash::FxHashSet;
+use std::cell::OnceCell;
 use std::cmp::Ordering;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -345,6 +347,8 @@ struct Organizer<'a, 'o> {
     type_order: TypeOrder,
     /// The names that JSX uses, if the file has JSX and it uses any.
     jsx_names: Vec<Vec<u8>>,
+    /// The `m` of each `declare module "m"`.
+    declared_modules: OnceCell<FxHashSet<&'a [u8]>>,
     /// Replacements: a span of the text and its new content.
     changes: Vec<(Span, Vec<u8>)>,
 }
@@ -658,15 +662,17 @@ impl<'a> Organizer<'a, '_> {
 
     /// `hasModuleDeclarationMatchingSpecifier`
     fn has_module_declaration_matching(&self, module: Option<&[u8]>) -> bool {
-        self.file
-            .body()
-            .iter()
-            .any(|statement| match statement.kind() {
-                StmtKind::Module(it) => {
-                    matches!(it.name(), ModuleName::String(name) if Some(name.bytes()) == module)
-                }
-                _ => false,
-            })
+        let declared = self.declared_modules.get_or_init(|| {
+            let names = self.file.body().iter().filter_map(|it| match it.kind() {
+                StmtKind::Module(it) => match it.name() {
+                    ModuleName::String(name) => Some(name.bytes()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            names.collect()
+        });
+        module.is_some_and(|it| declared.contains(it))
     }
 
     /// The key that imports must share to be combined.
@@ -1499,6 +1505,7 @@ pub(super) fn preprocess<'a>(
             .collect(),
         module_comparer: Comparer::IgnoringCase,
         named_comparer: None,
+        declared_modules: OnceCell::new(),
         type_order: TypeOrder::Last,
         jsx_names: Vec::new(),
         changes: Vec::new(),

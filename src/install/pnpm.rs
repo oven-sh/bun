@@ -544,10 +544,10 @@ pub(crate) fn migrate_pnpm_lockfile(
         let key_str = as_str(key).ok_or(InvalidPnpmLockfile)?;
 
         let (hash_str, path_str, config_key) = if let Some(hash_str) = as_str(value) {
-            if config_patch_paths.is_none() {
-                config_patch_paths = Some(read_config_patch_paths(manager, log)?);
-            }
-            let config = config_patch_paths.as_ref().expect("set above");
+            let config = match &config_patch_paths {
+                Some(config) => config,
+                None => config_patch_paths.insert(read_config_patch_paths(manager, log)?),
+            };
             let found = config.get(key_str).map(|path| (path, key_str)).or_else(|| {
                 let bare = Dependency::split_name_and_maybe_version(key_str).0;
                 config.get(bare).map(|path| (path, bare))
@@ -971,10 +971,10 @@ pub(crate) fn migrate_pnpm_lockfile(
             let registry: &[u8] = match registry_name {
                 None => scope_registry,
                 Some(registry_name) => {
-                    if named_registries.is_none() {
-                        named_registries = Some(read_named_registries(log)?);
-                    }
-                    let named = named_registries.as_ref().expect("set above");
+                    let named = match &named_registries {
+                        Some(named) => named,
+                        None => named_registries.insert(read_named_registries(log)?),
+                    };
                     let url = named.get(registry_name).map(|url| &**url);
                     let is_scope_registry = url.is_some_and(|url| {
                         lockfile::bun_lock::url_is_under_registry(url, scope_registry)

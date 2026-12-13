@@ -27,7 +27,7 @@ impl Checker<'_, '_> {
         let property = self.first_declaration_of_property(target, name);
         if property.is_none()
             && let Some(signature) = self.declaration_of_applicable_index_signature(target, name)
-            && !self.files().module(signature.0).is_lib
+            && !self.files().module(signature.0).is_lib()
         {
             return Some(Reported::bare(signature, 6501));
         }
@@ -35,7 +35,7 @@ impl Checker<'_, '_> {
             Some(declaration_span) => declaration_span,
             None => self.first_declaration_of_type_symbol(target)?,
         };
-        if self.files().module(declaration_span.0).is_lib {
+        if self.files().module(declaration_span.0).is_lib() {
             return None;
         }
         let property_name = if self.atoms().is_symbol_name(name) {

@@ -81,15 +81,20 @@ impl AlgorithmValue {
         let invalid = |message: &str| heap.invalid_arguments(format_args!("{message}"));
 
         let algorithm = Algorithm::from_label(heap, "hash", label)?;
-        if let Algorithm::Bcrypt = algorithm {
-            let Some(rounds) = cost(heap, options.cost, "cost")? else {
-                return Ok(Self::with_defaults(algorithm));
-            };
-            if rounds.fract() != 0.0 || !(4.0..=31.0).contains(&rounds) {
-                return Err(invalid("Rounds must be an integer between 4 and 31"));
+        let with_params: fn(Argon2Params) -> AlgorithmValue = match algorithm {
+            Algorithm::Argon2id => AlgorithmValue::Argon2id,
+            Algorithm::Argon2d => AlgorithmValue::Argon2d,
+            Algorithm::Argon2i => AlgorithmValue::Argon2i,
+            Algorithm::Bcrypt => {
+                let Some(rounds) = cost(heap, options.cost, "cost")? else {
+                    return Ok(Self::with_defaults(algorithm));
+                };
+                if rounds.fract() != 0.0 || !(4.0..=31.0).contains(&rounds) {
+                    return Err(invalid("Rounds must be an integer between 4 and 31"));
+                }
+                return Ok(AlgorithmValue::Bcrypt(rounds as u8));
             }
-            return Ok(AlgorithmValue::Bcrypt(rounds as u8));
-        }
+        };
 
         let mut argon = Argon2Params::DEFAULT;
         if let Some(time_cost) = cost(heap, options.time_cost, "timeCost")? {
@@ -116,12 +121,7 @@ impl AlgorithmValue {
             }
             argon.memory_cost = memory_cost as u32;
         }
-        Ok(match algorithm {
-            Algorithm::Argon2id => AlgorithmValue::Argon2id(argon),
-            Algorithm::Argon2d => AlgorithmValue::Argon2d(argon),
-            Algorithm::Argon2i => AlgorithmValue::Argon2i(argon),
-            Algorithm::Bcrypt => unreachable!(),
-        })
+        Ok(with_params(argon))
     }
 }
 
@@ -228,29 +228,25 @@ pub(crate) type HashError = crate::Error;
 impl PasswordObject {
     // This is purposely simple because nobody asked to make it more complicated
     pub(crate) fn hash(password: &[u8], algorithm: AlgorithmValue) -> Result<Box<[u8]>, HashError> {
+        let argon2 = |mode: pwhash::argon2::Mode, argon: Argon2Params| {
+            let mut outbuf = [0u8; 4096];
+            let hash_options = pwhash::argon2::HashOptions {
+                params: argon.to_params(),
+                // allocator dropped — global mimalloc
+                mode,
+                encoding: pwhash::Encoding::Phc,
+            };
+            // warning: argon2's code may spin up threads if paralellism is set to > 0
+            // we don't expose this option
+            // but since it parses from phc format, it's possible that it will be set
+            // eventually we should do something that about that.
+            let out_bytes = pwhash::argon2::str_hash(password, hash_options, &mut outbuf)?;
+            Ok(Box::<[u8]>::from(out_bytes))
+        };
         match algorithm {
-            AlgorithmValue::Argon2i(argon)
-            | AlgorithmValue::Argon2d(argon)
-            | AlgorithmValue::Argon2id(argon) => {
-                let mut outbuf = [0u8; 4096];
-                let hash_options = pwhash::argon2::HashOptions {
-                    params: argon.to_params(),
-                    // allocator dropped — global mimalloc
-                    mode: match algorithm {
-                        AlgorithmValue::Argon2i(_) => pwhash::argon2::Mode::Argon2i,
-                        AlgorithmValue::Argon2d(_) => pwhash::argon2::Mode::Argon2d,
-                        AlgorithmValue::Argon2id(_) => pwhash::argon2::Mode::Argon2id,
-                        _ => unreachable!(),
-                    },
-                    encoding: pwhash::Encoding::Phc,
-                };
-                // warning: argon2's code may spin up threads if paralellism is set to > 0
-                // we don't expose this option
-                // but since it parses from phc format, it's possible that it will be set
-                // eventually we should do something that about that.
-                let out_bytes = pwhash::argon2::str_hash(password, hash_options, &mut outbuf)?;
-                Ok(Box::<[u8]>::from(out_bytes))
-            }
+            AlgorithmValue::Argon2i(argon) => argon2(pwhash::argon2::Mode::Argon2i, argon),
+            AlgorithmValue::Argon2d(argon) => argon2(pwhash::argon2::Mode::Argon2d, argon),
+            AlgorithmValue::Argon2id(argon) => argon2(pwhash::argon2::Mode::Argon2id, argon),
             AlgorithmValue::Bcrypt(cost) => {
                 let mut outbuf = [0u8; 4096];
                 // bcrypt silently truncates passwords longer than 72 bytes

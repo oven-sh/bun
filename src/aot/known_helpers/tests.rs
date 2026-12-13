@@ -1142,6 +1142,28 @@ fn a_definition_in_the_head_holds_from_the_start() {
         "var names = Object.getOwnPropertyNames;\nvar load = import.meta.require;\n{wrapper}export {{}};"
     );
     assert_eq!(holds_in("/a.mjs", &behind_reads), [true]);
+    let behind_a_pattern = |pattern: &str| {
+        let source = format!("var {pattern};\n{wrapper}export {{}};");
+        holds_in("/a.mjs", &source)
+    };
+    for pattern in [
+        "{ getPrototypeOf: __getProtoOf, defineProperty: __defProp } = Object",
+        "{ hasOwnProperty } = Object.prototype, { isArray } = Array",
+    ] {
+        assert_eq!(behind_a_pattern(pattern), [true], "{pattern}");
+    }
+    for pattern in [
+        "{ keys, ...others } = Object",
+        "{ [globalThis.start()]: keys } = Object",
+        "{ madeUp } = Object",
+        "{ keys = globalThis.start() } = Object",
+        "{ keys: { name } } = Object",
+        "{ keys } = globalThis.start()",
+        "{ env } = process",
+        "[first] = globalThis.list",
+    ] {
+        assert_eq!(behind_a_pattern(pattern), [false], "{pattern}");
+    }
     let behind_a_call = format!("globalThis.start();\n{wrapper}export {{}};");
     assert_eq!(holds_in("/a.mjs", &behind_a_call), [false]);
     let in_a_function =

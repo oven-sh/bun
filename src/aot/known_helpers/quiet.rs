@@ -74,19 +74,25 @@ impl Quiet<'_, '_> {
             }
             _ => {
                 let (object, name) = plain_member(hir, expression)?;
-                let holder = self.find_locked_builtin(object)?;
-                let name = table::find_name(self.atoms.bytes(name))?;
-                let MemberLookup::Found(found) = table::member(holder, name) else {
-                    return None;
-                };
-                found
+                return self.find_locked_member(self.find_locked_builtin(object)?, name);
             }
         };
-        let entry = table::entry(found);
-        let is_fixed_value = entry.mutability == Mutability::AlwaysLocked
+        self.is_fixed_value(found).then_some(found)
+    }
+
+    fn find_locked_member(&self, holder: BuiltinId, name: Atom) -> Option<BuiltinId> {
+        let name = table::find_name(self.atoms.bytes(name))?;
+        let MemberLookup::Found(found) = table::member(holder, name) else {
+            return None;
+        };
+        self.is_fixed_value(found).then_some(found)
+    }
+
+    fn is_fixed_value(&self, builtin: BuiltinId) -> bool {
+        let entry = table::entry(builtin);
+        entry.mutability == Mutability::AlwaysLocked
             && entry.kind != BuiltinKind::Accessor
-            && !self.builtins.is_unlocked(found);
-        is_fixed_value.then_some(found)
+            && !self.builtins.is_unlocked(builtin)
     }
 
     pub fn names_locked_object(&self, expression: ExprId) -> bool {
@@ -257,12 +263,36 @@ impl Quiet<'_, '_> {
 
     fn is_quiet_declaration(&self, declaration: VarDeclId) -> bool {
         let declaration = self.hir[declaration];
-        matches!(self.hir[declaration.pat].kind, PatKind::Ident(_))
-            && matches!(
-                declaration.kind,
-                VarKind::Var | VarKind::Let | VarKind::Const
-            )
-            && self.is_quiet_expression(declaration.init)
+        matches!(
+            declaration.kind,
+            VarKind::Var | VarKind::Let | VarKind::Const
+        ) && match self.hir[declaration.pat].kind {
+            PatKind::Ident(_) => self.is_quiet_expression(declaration.init),
+            PatKind::Object(properties) => {
+                !declaration.init.is_none()
+                    && self
+                        .find_locked_builtin(declaration.init)
+                        .is_some_and(|holder| self.reads_locked_members(holder, properties))
+            }
+            PatKind::Array(_) | PatKind::Missing => false,
+        }
+    }
+
+    fn reads_locked_members(
+        &self,
+        holder: BuiltinId,
+        properties: hir::Span<hir::PatPropId>,
+    ) -> bool {
+        properties.iter().all(|property| {
+            let property = &self.hir[property];
+            let PropKey::Name(name) = property.key else {
+                return false;
+            };
+            !property.is_rest
+                && property.default.is_none()
+                && matches!(self.hir[property.value].kind, PatKind::Ident(_))
+                && self.find_locked_member(holder, name).is_some()
+        })
     }
 
     pub fn is_quiet_statement(&self, statement: StmtId) -> bool {

@@ -453,12 +453,11 @@ impl RewriterPipe {
 
     /// With `cancel`, the source is told that its consumer is gone. That re-enters: call [`Self::stop`] first.
     fn detach_input_source(&self, cancel: Option<JSValue>) -> SourceHandle {
-        let mut src = self.input_source.replace(SourceHandle::None);
-        let mut upstream = src;
+        let upstream = self.input_source.take();
         if let (Some(reason), SourceHandle::JSController(_)) = (cancel, upstream) {
             upstream.cancel(reason);
         }
-        src.detach(&self.global);
+        upstream.detach(&self.global);
         if cancel.is_some() {
             match upstream {
                 SourceHandle::ByteStream(_) | SourceHandle::FileReader(_) => {
@@ -692,8 +691,15 @@ impl RewriterPipe {
         }
 
         this.pump_ref.set(Some(this.pin()));
-        let pump =
-            ReadableSinkController::assign_to_stream(cx.global(), stream.value(), this.into());
+        // SAFETY: `pump_ref` keeps the pipe alive until the controller detaches, and frees it inline only in the
+        // heap's last sweep, when no call follows.
+        let controller = unsafe { ReadableSinkController::create(cx.global(), this.into()) };
+        let pump = ReadableSinkController::assign_to_stream(
+            cx.global(),
+            stream.value(),
+            controller,
+            &this.input_source,
+        );
 
         // Neither an error nor a promise: the stream drained inside `assign_to_stream`.
         let mut err = pump.to_error();
@@ -1316,54 +1322,41 @@ impl Drop for PipePin {
 impl crate::webcore::sink::JsSinkType for RewriterPipe {
     const NAME: &'static str = "HTMLRewriterSink";
 
-    type Entered<'a> = &'a Self;
-    unsafe fn enter<'a>(this: NonNull<Self>) -> &'a Self {
-        // SAFETY: trait contract.
-        unsafe { this.as_ref() }
-    }
-
     fn memory_cost(&self) -> usize {
         self.pending_input.get().capacity() + self.output_buffer.bytes.get().capacity()
     }
-    fn write_bytes<'a>(this: &'a mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable<'a> {
-        this.write_copy(data.slice())
+    fn write_bytes(&self, data: &StreamResult<'_>) -> Writable<'_> {
+        self.write_copy(data.slice())
     }
-    fn write_utf16<'a>(this: &'a mut Self::Entered<'_>, text: &[u16]) -> Writable<'a> {
+    fn write_utf16(&self, text: &[u16]) -> Writable<'_> {
         let mut buf = Vec::new();
         let _ = buf.write_utf16(text);
-        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+        self.write(&StreamResult::Temporary(&buf))
     }
-    fn write_latin1<'a>(this: &'a mut Self::Entered<'_>, data: &StreamResult<'_>) -> Writable<'a> {
+    fn write_latin1(&self, data: &StreamResult<'_>) -> Writable<'_> {
         let bytes = data.slice();
         if bun_core::strings::is_all_ascii(bytes) {
-            return RewriterPipe::write(this, data);
+            return self.write(data);
         }
         let mut buf = Vec::new();
         let _ = buf.write_latin1(bytes);
-        RewriterPipe::write(this, &StreamResult::Temporary(&buf))
+        self.write(&StreamResult::Temporary(&buf))
     }
-    fn end(this: &mut Self::Entered<'_>, err: Option<SysError>) -> bun_sys::Result<()> {
-        this.end_from_stream(err.map(StreamError::Error));
+    fn end(&self, err: Option<SysError>) -> bun_sys::Result<()> {
+        self.end_from_stream(err.map(StreamError::Error));
         bun_sys::Result::Ok(())
     }
-    fn end_from_js(
-        this: &mut Self::Entered<'_>,
-        _cx: &bun_jsc::JsThread<'_>,
-    ) -> bun_sys::Result<JSValue> {
-        this.end_from_stream(None);
+    fn end_from_js(&self, _cx: &bun_jsc::JsThread<'_>) -> bun_sys::Result<JSValue> {
+        self.end_from_stream(None);
         bun_sys::Result::Ok(JSValue::js_number(0.0))
     }
-    fn flush_from_js(
-        this: &mut Self::Entered<'_>,
-        cx: &bun_jsc::JsThread<'_>,
-        wait: bool,
-    ) -> bun_sys::Result<JSValue> {
-        if this.flush_waits() {
-            return bun_sys::Result::Ok(this.pending_flush.promise(cx));
+    fn flush_from_js(&self, cx: &bun_jsc::JsThread<'_>, wait: bool) -> bun_sys::Result<JSValue> {
+        if self.flush_waits() {
+            return bun_sys::Result::Ok(self.pending_flush.promise(cx));
         }
-        if wait && !this.is_over() && this.is_blocked() {
-            this.pending_flush.set_result(Ok(0));
-            return bun_sys::Result::Ok(this.pending_flush.promise(cx));
+        if wait && !self.is_over() && self.is_blocked() {
+            self.pending_flush.set_result(Ok(0));
+            return bun_sys::Result::Ok(self.pending_flush.promise(cx));
         }
         bun_sys::Result::Ok(JSPromise::resolved_promise_value(
             cx.global(),
@@ -1371,7 +1364,7 @@ impl crate::webcore::sink::JsSinkType for RewriterPipe {
         ))
     }
     fn start(
-        _this: &mut Self::Entered<'_>,
+        &self,
         _config: Start,
         _context: &bun_jsc::ScriptExecutionContext,
     ) -> bun_sys::Result<()> {
@@ -1388,22 +1381,13 @@ impl crate::webcore::sink::ControlledSink for RewriterPipe {
         self.pump_ref.set(None);
     }
 
-    /// `controller_detached` released the controller's ref: `_this` may already be freed.
-    unsafe fn controller_finalize(_this: *mut Self) {}
-
-    unsafe fn close_with_error(
-        this: *mut Self,
-        global: &JSGlobalObject,
-        reason: JSValue,
-    ) -> bun_sys::Result<()> {
-        // SAFETY: caller contract; `end_from_stream` pins the pipe itself.
-        unsafe { &*this }.end_from_stream(Some(StreamError::JSValue(
-            jsc::strong::Optional::create(reason, global),
-        )));
+    fn close_with_error(&self, global: &JSGlobalObject, reason: JSValue) -> bun_sys::Result<()> {
+        let reason = jsc::strong::Optional::create(reason, global);
+        self.end_from_stream(Some(StreamError::JSValue(reason)));
         bun_sys::Result::Ok(())
     }
-    fn source<'a>(this: &'a mut Self::Entered<'_>) -> &'a Cell<SourceHandle> {
-        &this.input_source
+    fn source(&self) -> &Cell<SourceHandle> {
+        &self.input_source
     }
 }
 

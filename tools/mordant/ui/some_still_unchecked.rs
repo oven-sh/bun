@@ -3,7 +3,7 @@
 // A `Some` (or `Ok`) taken only under a further condition, with the value
 // that fails it dropped into the same handling as `None`: the condition
 // belongs where the value is produced, not at this consumer.
-
+#![allow(reimplemented_helper)]
 struct Job {
     ready: bool,
     id: u32,

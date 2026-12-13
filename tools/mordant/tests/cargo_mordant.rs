@@ -768,6 +768,18 @@ fn cargo_prints_its_warning_count_line_after_the_crates_diagnostics() {
 }
 
 #[test]
+fn unrelated_items_do_not_change_which_bodies_are_grouped() {
+    let fixture = include_str!("../ui/duplicate_body.rs");
+    for count in 0..8 {
+        let unrelated = String::from_iter((0..count).map(|n| format!("struct Unrelated{n};\n")));
+        let main = unrelated + fixture;
+        let root = workspace(&format!("order_{count}"), &[("src/main.rs", &main)]);
+        let stderr = stderr(&cargo_mordant(&root));
+        assert!(stderr.contains("plus` is written 3 times"), "{stderr}");
+    }
+}
+
+#[test]
 fn list_workspace_lints_prints_one_name_on_each_line() {
     let out = Command::new(CARGO_MORDANT)
         .arg("--list-workspace-lints")
@@ -776,8 +788,10 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
-         bool_picks_one_of_two\nbool_tags_result\nderived_field\nenum_collapsed_to_bool\n\
-         field_valid_only_when\noption_bool_as_enum\noptions_as_enum\nunused_pub\n"
+         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\nderived_field\n\
+         duplicate_body\nenum_collapsed_to_bool\nfield_valid_only_when\n\
+         generic_body_not_generic\noption_bool_as_enum\noptions_as_enum\n\
+         reimplemented_helper\nunused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -2269,6 +2283,41 @@ fn an_allow_does_not_let_another_bool_lint_hold_on_one_target_alone() {
 }
 
 #[test]
+fn copied_code_that_differs_between_targets_is_reported_once() {
+    let steps = "    n = n.rotate_left(3) ^ std::hint::black_box(n);\n".repeat(60);
+    let main = format!(
+        "fn mix<const ON: bool>(mut n: u32) -> u32 {{\n    if ON {{\n        n = 1;\n    }}\n\
+         {steps}    #[cfg(windows)]\n    let n = n.rotate_left(1);\n    n\n}}\n\
+         fn main() {{\n    mix::<true>(1);\n    mix::<false>(1);\n}}\n"
+    );
+    let config = "[mordant]\ncopied-code-min-statements = 100\n";
+    let files = [("src/main.rs", &main[..]), ("mordant.toml", config)];
+    let root = workspace("world_copies_once", &files);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert_eq!(out.matches("`ON` makes the compiler").count(), 1, "{out}");
+}
+
+#[test]
+fn copied_code_whose_largest_owner_differs_between_targets_is_reported_once() {
+    let step = "    n = n.rotate_left(3) ^ std::hint::black_box(n);\n";
+    let (steps, more) = (step.repeat(60), step.repeat(20));
+    let main = format!(
+        "fn mix<const ON: bool>(mut n: u32) -> u32 {{\n    if ON {{\n        n = 1;\n    }}\n\
+         {steps}    #[cfg(windows)]\n    {{\n{more}}}\n    end::<ON>(n)\n}}\n\
+         fn end<const ON: bool>(mut n: u32) -> u32 {{\n\
+         {steps}    #[cfg(unix)]\n    {{\n{more}}}\n    n\n}}\n\
+         fn main() {{\n    mix::<true>(1);\n    mix::<false>(1);\n}}\n"
+    );
+    let config = "[mordant]\ncopied-code-min-statements = 100\n";
+    let files = [("src/main.rs", &main[..]), ("mordant.toml", config)];
+    let root = workspace("world_copies_owner_once", &files);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert_eq!(out.matches("`ON` makes the compiler").count(), 1, "{out}");
+}
+
+#[test]
 fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
     let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
                 fn side(is_server: bool) -> &'static str {\n    \
@@ -2299,7 +2348,7 @@ const CALLS: &str = include_str!("fixtures/calls.rs");
 
 const CALLS_CONFIG: &str = r#"
 reentry-points = ["run_script", "!barrier"]
-foreign-callback-runners = ["each_now", "each_in"]
+foreign-callback-runners = ["each_now", "each_in", "each_with", "each_corked"]
 
 [[foreign-calls]]
 from = "close_socket"
@@ -2366,6 +2415,9 @@ fn the_call_graph_knows_what_is_handed_over_and_what_fields_hold() {
     assert!(held.contains(&("demo::QuietHook::run".into(), vec!["quiet"])));
     let cycles = calls.cycles(|_| true);
     assert!(cycles.iter().any(|it| names(it) == ["even", "odd"]));
+    let cycles = calls.cycles(|it| it.edge != Edge::Value && !it.is_passed_in);
+    let is_nested = |it: &&str| ["next", "run", "beside"].contains(it);
+    assert!(!cycles.iter().any(|it| names(it).iter().any(is_nested)));
 }
 
 #[test]

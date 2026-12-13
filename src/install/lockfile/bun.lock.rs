@@ -2177,7 +2177,7 @@ pub(crate) fn parse_into_binary_lockfile(
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
             );
-            if !parsed.valid {
+            if !parsed.is_valid() {
                 fail!(
                     InvalidSemver,
                     at_value(version_expr.loc),

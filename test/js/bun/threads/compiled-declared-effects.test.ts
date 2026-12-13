@@ -4,8 +4,12 @@ import { join } from "node:path";
 import { run } from "./schedules";
 
 // Nothing here races. What an operation does only in a program with threads has to stay within the effects that it declares.
-async function compileAndRun(text: string, ...flags: string[]) {
-  using dir = tempDir("threads-compiled-declared-effects", { "main.mjs": "new Thread(() => {}).join();" + text });
+function compileAndRun(text: string, ...flags: string[]) {
+  return compileAndRunFiles({ "main.mjs": "new Thread(() => {}).join();" + text }, ...flags);
+}
+
+async function compileAndRunFiles(files: Record<string, string>, ...flags: string[]) {
+  using dir = tempDir("threads-compiled-declared-effects", files);
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), ...flags, "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
@@ -25,6 +29,49 @@ test.concurrent.each([
       function byCall(list) { let sum = 0; for (let i = 0; i < list.length; i++) { sum += list[i]; heir = Object.create(list); } return sum; }
       for (let i = 0; i < 2; i++) console.log(byLiteral(frozen()), byCall(frozen()), heir[7]);`;
     expect(await compileAndRun(text, ...flags)).toEqual({ stdout: "36 36 8\n".repeat(2), stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
+  "at() of a shared array runs no other code",
+  async () => {
+    const text = `
+      const two = process.argv.length, list = [], sparse = [1, 2];
+      for (let i = 0; i < 4; i++) list.push(i + 0.5);
+      sparse[1e8] = 3;
+      new Thread(() => { list[0] = sparse[0] = 7; }).join();
+      console.log(list.at(-1), list.at(two / 3), list.at(99), list.at(-99), list.at(two / 0), list.at(), list.at(String(two)), sparse.at(-1), sparse.at(5));
+      let sum = 0;
+      for (let i = 0; i < 100; i++) sum += list.at(i / 25) + sparse.at(i & 1);
+      console.log(sum);`;
+    expect(await compileAndRun(text, "--aot-testing=CheckEffectsAtRunTime")).toEqual({
+      stdout: "3.5 7 undefined undefined undefined 7 2.5 3 undefined\n812.5\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
+// It takes a build with assertions to notice the loader's allocations.
+test.concurrent(
+  "a store to the lastIndex of a shared RegExp does not go on with the load of a module",
+  async () => {
+    const files = {
+      // The first AsyncLocalStorage has the host watch the microtasks that the ticks drain, and the load is one of those.
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        setTimeout(() => process.nextTick(() => { new AsyncLocalStorage().run(1, () => import("./graph.mjs")); }));`,
+      "graph.mjs": `import { name } from "./first.mjs"; import { sum } from "./eager.cjs"; console.log(name, sum);`,
+      "first.mjs": `export const name = "first" + process.argv.length;`,
+      "eager.cjs": `
+        const shared = /a/g;
+        new Thread(() => { shared.lastIndex = 0; }).join();
+        function step(count) { let sum = 0; for (let i = 0; i < count; i++) { shared.lastIndex = i & 3; sum += shared.test("aaaa") + shared.lastIndex; } return sum; }
+        exports.sum = step(process.argv.length + 2) + step(40);`,
+    };
+    expect(await compileAndRunFiles(files)).toEqual({ stdout: "first2 154\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );
@@ -84,6 +131,26 @@ test.concurrent(
       console.log([...new Set([...answers, check()].flat())].join(" "), Object.isFrozen(list), list.join());`;
     expect(await compileAndRun(text, "--aot-testing=ShareEverything")).toEqual({
       stdout: "100,2,99 true 1,2,3\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
+// With threads the compiler expects a throw from any function of the host that has an operand. For the others it goes by the row.
+test.concurrent(
+  "a function of Bun without operands that is declared not to throw does not throw on a Thread",
+  async () => {
+    const text = `
+    const neverThrows = ({ mode, throws, receiver, parameters }) => mode === "Call" && !throws && !receiver && !parameters.length;
+    const paths = require("bun:internal-for-testing").aotBuiltinEntries().entries
+      .filter(({ path, overloads }) => /^Bun\\.(?!unsafe)[\\w.]+$/.test(path) && overloads.some(neverThrows))
+      .map(({ path }) => path);
+    const throws = path => { try { eval(path + "()"); } catch { return true; } };
+    console.log(paths.length > 0, new Thread(() => paths.filter(throws)).join());`;
+    expect(await run([bunExe(), "--useJSThreads", "-e", text])).toEqual({
+      stdout: "true []\n",
       stderr: "",
       exitCode: 0,
     });

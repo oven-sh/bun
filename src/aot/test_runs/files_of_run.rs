@@ -19,7 +19,9 @@ use bun_sema::resolve::{ancestors, basename, inside, parent_directory};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 use bun_sema_driver::host::{from_argument, from_native, to_native};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile, parse_for_compile_in};
+use bun_sema_parser::{
+    CompileParseOptions, JsDocComments, parse_for_compile, parse_for_compile_in,
+};
 
 use super::texts::{inputs_of_file_that_nobody_describes, without_extension};
 use super::{RunInput, WhoseFile};
@@ -92,7 +94,7 @@ impl Manifests {
             script_kind: None,
             experimental_decorators: false,
             every_file_is_a_module: false,
-            reads_jsdoc: false,
+            jsdoc: JsDocComments::Ignored,
             accepts_legacy_octal: false,
             ignores_pure_comments: false,
         };
@@ -482,7 +484,7 @@ fn read_what_file_writes_by(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: true,
         ignores_pure_comments: false,
     };

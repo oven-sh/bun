@@ -18,7 +18,7 @@
 use crate::util_annotations::{is_annotated_function_props_declaration, is_props};
 use crate::util_ast::{get_key_value, get_property_name};
 use crate::util_components::{Components, Instructions, Visit};
-use crate::util_components_list::{Children, DeclaredPropType, DeclaredPropTypes, Requirement};
+use crate::util_components_list::{DeclaredPropType, DeclaredPropTypes, PropTypeKind, Requirement};
 use crate::util_is_create_element::is_member_called;
 use crate::util_is_first_letter_capitalized::is_first_letter_capitalized;
 use crate::util_jsx::Branches;
@@ -272,7 +272,10 @@ impl<'a> PropTypesInstructions<'a> {
             let prop_name = get_property_name(Node::Expr(prop_types)).unwrap_or(UNDEFINED);
             cur_declared_prop_types = match cur.get_mut(prop_name) {
                 Some(DeclaredPropType {
-                    children: Children::Named(children),
+                    kind:
+                        PropTypeKind::Shape(children)
+                        | PropTypeKind::Exact(children)
+                        | PropTypeKind::Object(children),
                     ..
                 }) => Some(children),
                 Some(_) => None,

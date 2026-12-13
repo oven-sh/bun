@@ -308,7 +308,7 @@ impl TestFixtures {
             let entries = jsc::JSPropertyIterator::init(
                 global,
                 first.to_object(global)?,
-                jsc::JSPropertyIteratorOptions::new(false, true),
+                jsc::JSPropertyIteratorOptions::with_values(),
             )?;
             while let Some((name, value)) = entries.next()? {
                 let mut options = JSValue::UNDEFINED;

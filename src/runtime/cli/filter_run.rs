@@ -53,21 +53,41 @@ struct ProcessInfo {
 /// What the callbacks of every script need.
 struct Shared {
     event_loop: &'static MiniEventLoop,
-    pretty_output: bool,
-    /// Buffer for batched output, unless `pretty_output`.
-    print_buf: Cell<Vec<u8>>,
-    /// There is output that `State::redraw` has not drawn.
-    needs_redraw: Cell<bool>,
+    view: View,
     /// A process has exited since `State::finish_exited` last looked.
     has_exits: Cell<bool>,
 }
 
-impl Shared {
-    /// `buf` was taken out of `print_buf`.
+enum View {
+    /// One frame for all scripts, which `State::redraw` draws over the last one.
+    Frame {
+        /// There is output that `State::redraw` has not drawn.
+        needs_redraw: Cell<bool>,
+    },
+    /// Line by line, each with its script in front.
+    Lines(PrintBuf),
+}
+
+impl View {
+    fn needs_redraw(&self) -> bool {
+        matches!(self, View::Frame { needs_redraw } if needs_redraw.get())
+    }
+}
+
+/// Buffer for batched output.
+#[derive(Default)]
+struct PrintBuf(Cell<Vec<u8>>);
+
+impl PrintBuf {
+    fn take(&self) -> Vec<u8> {
+        self.0.take()
+    }
+
+    /// `buf` comes from `take`.
     fn print(&self, mut buf: Vec<u8>) {
         write_to_stdout(&buf);
         buf.clear();
-        self.print_buf.set(buf);
+        self.0.set(buf);
     }
 }
 
@@ -84,12 +104,15 @@ struct ScriptOutput<'a> {
 
 impl ScriptOutput<'_> {
     fn read_chunk(&mut self, chunk: &[u8]) -> crate::Result<()> {
-        if self.shared.pretty_output {
-            self.buffer.extend_from_slice(chunk);
-            self.shared.needs_redraw.set(true);
-            return Ok(());
-        }
-        let mut buf = self.shared.print_buf.take();
+        let print_buf = match &self.shared.view {
+            View::Frame { needs_redraw } => {
+                self.buffer.extend_from_slice(chunk);
+                needs_redraw.set(true);
+                return Ok(());
+            }
+            View::Lines(print_buf) => print_buf,
+        };
+        let mut buf = print_buf.take();
         let mut content = chunk;
         while let Some(i) = strings::index_of_char_usize(content, b'\n') {
             let mut line;
@@ -108,7 +131,7 @@ impl ScriptOutput<'_> {
             self.buffer.clear();
         }
         self.buffer.extend_from_slice(content);
-        self.shared.print(buf);
+        print_buf.print(buf);
         Ok(())
     }
 }
@@ -307,7 +330,7 @@ impl<'a> State<'a> {
         // SAFETY: the process-lifetime DotEnv loader; nothing else reaches it during `start`.
         let env = unsafe { &mut *self.env };
         if let Err(err) = self.handles[index].start(self.shell_bin, env) {
-            if self.shared.needs_redraw.get() {
+            if self.shared.view.needs_redraw() {
                 let _ = self.redraw(false);
             }
             let config = self.handles[index].output.config;
@@ -343,15 +366,15 @@ impl<'a> State<'a> {
                 continue;
             }
             if dependent.skipped {
-                if !self.shared.pretty_output {
-                    let mut buf = self.shared.print_buf.take();
+                if let View::Lines(print_buf) = &self.shared.view {
+                    let mut buf = print_buf.take();
                     let _ = writeln!(
                         buf,
                         "{} {}: Skipped",
                         bun_core::fmt::escape_control_chars(&dependent.output.config.package_name),
                         bun_core::fmt::escape_control_chars(&dependent.output.config.script_name),
                     );
-                    self.shared.print(buf);
+                    print_buf.print(buf);
                 }
                 self.finish(dependent_index);
             } else {
@@ -379,8 +402,8 @@ impl<'a> State<'a> {
         if !self.aborted {
             handle.drain_and_close_pipes();
         }
-        if !self.shared.pretty_output {
-            let mut buf = self.shared.print_buf.take();
+        if let View::Lines(print_buf) = &self.shared.view {
+            let mut buf = print_buf.take();
             // flush any remaining buffer
             if !handle.output.buffer.is_empty() {
                 writeln!(
@@ -413,14 +436,14 @@ impl<'a> State<'a> {
                 }
                 _ => {}
             }
-            self.shared.print(buf);
+            print_buf.print(buf);
         }
         // `start` incremented this. Skipped scripts never start, so `finish` doesn't decrement it.
         self.remaining_scripts -= 1;
         self.finish(index);
         // On abort, `finalize` draws the last frame. Drawing it here too would print everything
         // twice once it no longer fits on the screen.
-        if self.shared.pretty_output && !self.aborted {
+        if !self.aborted {
             let _ = self.redraw(false);
         }
         Ok(())
@@ -475,10 +498,10 @@ impl<'a> State<'a> {
     }
 
     fn redraw(&mut self, is_abort: bool) -> crate::Result<()> {
-        if !self.shared.pretty_output {
+        let View::Frame { needs_redraw } = &self.shared.view else {
             return Ok(());
-        }
-        self.shared.needs_redraw.set(false);
+        };
+        needs_redraw.set(false);
         self.draw_buf.clear();
         self.draw_buf
             .extend_from_slice(Output::SYNCHRONIZED_START.as_bytes());
@@ -880,20 +903,19 @@ pub(crate) fn run_scripts_with_filter(
         None
     };
 
+    #[cfg(windows)]
+    let pretty_output = windows_is_terminal() && Output::enable_ansi_colors_stdout();
+    #[cfg(not(windows))]
+    let pretty_output = Output::enable_ansi_colors_stdout();
     let shared = Shared {
         event_loop,
-        pretty_output: {
-            #[cfg(windows)]
-            {
-                windows_is_terminal() && Output::enable_ansi_colors_stdout()
+        view: if pretty_output {
+            View::Frame {
+                needs_redraw: Cell::new(false),
             }
-            #[cfg(not(windows))]
-            {
-                Output::enable_ansi_colors_stdout()
-            }
+        } else {
+            View::Lines(PrintBuf::default())
         },
-        print_buf: Cell::default(),
-        needs_redraw: Cell::new(false),
         has_exits: Cell::new(false),
     };
 
@@ -985,7 +1007,7 @@ pub(crate) fn run_scripts_with_filter(
     AbortHandler::install();
 
     loop {
-        if shared.needs_redraw.get() {
+        if shared.view.needs_redraw() {
             let _ = state.redraw(false);
         }
         state.finish_exited();

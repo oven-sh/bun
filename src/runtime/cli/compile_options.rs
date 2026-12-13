@@ -205,11 +205,19 @@ impl TrimFlags<'_> {
     }
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AotRequest {
+    #[default]
+    Off,
+    On,
+    /// Both `--aot` and `--no-aot`.
+    Contradicted,
+}
+
 #[derive(Default)]
 pub(crate) struct CompileFlags<'a> {
     pub is_executable: bool,
-    pub aot: bool,
-    pub no_aot: bool,
+    pub aot: AotRequest,
     pub explain: Vec<&'a [u8]>,
     pub has_huge_heap: bool,
     pub is_in_place: bool,
@@ -462,7 +470,7 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
     check_combination(flags)?;
     let explain = explain_set(&flags.explain)?;
     let trim = resolve_trim(flags)?;
-    if !flags.aot {
+    if flags.aot == AotRequest::Off {
         return Ok(CompileSettings { aot: None, trim });
     }
     let embedded = read_exec_argv(flags.exec_argv);
@@ -520,13 +528,13 @@ pub(crate) fn resolve<'a>(flags: &CompileFlags<'a>) -> Result<CompileSettings, O
 }
 
 fn check_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>> {
-    if flags.aot && flags.no_aot {
+    if flags.aot == AotRequest::Contradicted {
         return Err(OptionError::BothAotAndNoAot);
     }
     if !flags.is_executable {
         check_requires_executable(flags)?;
     }
-    if flags.aot {
+    if flags.aot == AotRequest::On {
         check_aot_combination(flags)
     } else {
         check_requires_aot(flags)
@@ -535,7 +543,7 @@ fn check_combination<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>
 
 fn check_requires_executable<'a>(flags: &CompileFlags<'a>) -> Result<(), OptionError<'a>> {
     let trim = &flags.trim;
-    let option = if flags.aot {
+    let option = if flags.aot == AotRequest::On {
         OptionName::Aot
     } else if trim.asks_to_remove_unused() {
         OptionName::Trim
@@ -1010,12 +1018,17 @@ fn read_build_flags<'c>(
     } else {
         WRITES_NO_AOT.load(Ordering::Relaxed)
     };
-    let no_aot = writes_no_aot && args.flag(b"--aot");
+    let aot = if writes_no_aot && args.flag(b"--aot") {
+        AotRequest::Contradicted
+    } else if is_aot_requested(cmd, args) {
+        AotRequest::On
+    } else {
+        AotRequest::Off
+    };
     let locale_lists = args.options(b"--trim-locales");
     CompileFlags {
         is_executable: options.compile,
-        aot: is_aot_requested(cmd, args) || no_aot,
-        no_aot,
+        aot,
         explain: args.options(b"--explain").to_vec(),
         has_huge_heap: args.flag(b"--aot-huge-heap"),
         is_in_place: args.flag(b"--compile-in-place"),

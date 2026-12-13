@@ -11,6 +11,7 @@ mod types;
 
 use super::lexer::{Gap, Lexer, Position, T, trait_of};
 use super::tree::{Id, K, NONE, Node, Tree, flag};
+use crate::options::{ArrowParentheses, AttributePosition, Semicolons};
 use crate::tailwind::Tailwind;
 use bun_core::strings;
 
@@ -114,10 +115,10 @@ impl Language {
 pub(super) struct Style {
     pub(super) quote: u8,
     pub(super) jsx_quote: u8,
-    pub(super) has_semicolons: bool,
+    pub(super) semicolons: Semicolons,
     pub(super) inside_braces: Gap,
-    pub(super) avoids_arrow_parentheses: bool,
-    pub(super) has_one_attribute_per_line: bool,
+    pub(super) arrow_parentheses: ArrowParentheses,
+    pub(super) attribute_position: AttributePosition,
     pub(super) has_consistent_keys: bool,
 }
 
@@ -609,7 +610,7 @@ impl<'a> Parser<'a> {
 
     fn semicolon(&mut self) -> P<()> {
         let has_semicolon = self.eat_suffix(T::Semicolon);
-        self.odd_if(has_semicolon != self.style.has_semicolons);
+        self.odd_if(has_semicolon != self.style.semicolons.is_always());
         require(
             has_semicolon
                 || matches!(self.token(), T::CloseBrace | T::Eof)

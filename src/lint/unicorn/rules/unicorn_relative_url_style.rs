@@ -3,9 +3,15 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Enforce consistent relative URL style.
 pub struct RelativeUrlStyle {
-    always: bool,
+    mode: Mode,
 }
 
 const NEVER: &Message = &Message::new("", "Remove the `./` prefix from the relative URL.");
@@ -19,7 +25,7 @@ impl Rule for RelativeUrlStyle {
     type State<'a> = ();
 
     fn new(options: &Options) -> Self {
-        RelativeUrlStyle { always: options.str(0) == Some("always") }
+        RelativeUrlStyle { mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never } }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
@@ -43,7 +49,7 @@ impl Rule for RelativeUrlStyle {
         let after_quote = first_arg.span().start + 1;
         let dot_slash_span = Span::new(after_quote, after_quote + 2);
         match first_arg.kind() {
-            ExprKind::String(url) if self.always => {
+            ExprKind::String(url) if self.mode == Mode::Always => {
                 if !matches!(url.bytes().first(), Some(b'.' | b'/')) && is_safe_to_add_dot_slash(url.bytes(), base) {
                     cx.report(first_arg, ALWAYS).fix(|fixer| fixer.insert_before(Span::empty(after_quote), "./"));
                 }
@@ -54,7 +60,7 @@ impl Rule for RelativeUrlStyle {
                     cx.report(first_arg, NEVER).fix(|fixer| fixer.remove(dot_slash_span));
                 }
             }
-            ExprKind::Template(template) if !self.always && template.raw(0).starts_with(b"./") => {
+            ExprKind::Template(template) if self.mode == Mode::Never && template.raw(0).starts_with(b"./") => {
                 cx.report(first_arg, NEVER).suggest(REMOVE, |fixer| fixer.remove(dot_slash_span));
             }
             _ => {}

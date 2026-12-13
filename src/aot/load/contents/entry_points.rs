@@ -545,9 +545,8 @@ fn may_mention(code: &dyn CodeView<'_>, file: FileId) -> bool {
     };
     let contents = &source.contents;
     let names = &contents.names;
-    contents.names_worker_constructor
+    contents.worker_constructor.is_named()
         || contents.starts_worker_out_of_sight
-        || contents.hands_worker_constructor_on
         || source.loader == Loader::File
         || !contents.worker_starts.is_empty()
         || !contents.urls_with_code.is_empty()
@@ -719,9 +718,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
             }
             if let Some(source) = parsed_source_in(code, file) {
                 let contents = &source.contents;
-                names_worker_constructor |= contents.names_worker_constructor;
-                starts_out_of_sight |=
-                    contents.starts_worker_out_of_sight || contents.hands_worker_constructor_on;
+                names_worker_constructor |= contents.worker_constructor.is_named();
+                starts_out_of_sight |= contents.starts_worker_out_of_sight
+                    || contents.worker_constructor.is_handed_on();
                 if source.loader == Loader::File {
                     embedded.push(file);
                 }
@@ -1826,7 +1825,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
         let starts_out_of_sight = compiled.any(|&file| {
             parsed_source_in(files, file).is_some_and(|source| {
                 let contents = &source.contents;
-                contents.starts_worker_out_of_sight || contents.hands_worker_constructor_on
+                contents.starts_worker_out_of_sight || contents.worker_constructor.is_handed_on()
             })
         });
         for &file in files.compiled_files() {

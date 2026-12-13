@@ -108,14 +108,14 @@ pub(in super::super) struct Follow {
     not_flat: i32,
     line_width: i32,
     indent_width: u16,
-    uses_tabs: bool,
+    indent_style: IndentStyle,
 }
 
 impl Follow {
     pub(in super::super) fn set_options(&mut self, options: &FormatOptions) {
         self.line_width = options.line_width.value() as i32;
         self.indent_width = options.indent_width.value() as u16;
-        self.uses_tabs = options.indent_style.is_tab();
+        self.indent_style = options.indent_style;
     }
 
     #[inline]
@@ -132,12 +132,12 @@ impl Follow {
     #[inline]
     pub(super) fn indent(&mut self) -> Indentation {
         let current = self.indentation.current;
-        self.push(match self.uses_tabs {
-            true => Indention {
+        self.push(match self.indent_style {
+            IndentStyle::Tab => Indention {
                 tabs: current.tabs.wrapping_add(current.aligns).wrapping_add(1),
                 ..Indention::default()
             },
-            false => Indention {
+            IndentStyle::Space => Indention {
                 spaces: current.spaces.wrapping_add(self.indent_width),
                 ..current
             },
@@ -206,7 +206,10 @@ impl Emitter<'_, '_> {
         follow.measurements.clear();
         follow.expanded.clear();
         (follow.watch, follow.is_waiting) = (Watch::Off, false);
-        let (tabs, spaces) = if follow.uses_tabs { (len, 0) } else { (0, len) };
+        let (tabs, spaces) = match follow.indent_style {
+            IndentStyle::Tab => (len, 0),
+            IndentStyle::Space => (0, len),
+        };
         let current = Indention {
             tabs,
             spaces,

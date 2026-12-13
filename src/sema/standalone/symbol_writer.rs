@@ -117,7 +117,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
                 let (starts_with_global_this, mut chain) =
                     self.c.lookup_symbol_chain_for_symbol_to_string(
                         *module,
-                        true,
+                        EndOfChain::No,
                         Enclosing::at_scope(self.file, scope),
                     );
                 // `hasNonGlobalAugmentationExternalModuleSymbol`: a JSON file isn't an external
@@ -402,7 +402,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
         } else {
             self.c.lookup_symbol_chain_for_symbol_to_string(
                 symbol,
-                false,
+                EndOfChain::Yes,
                 Enclosing::at_scope(self.file, at),
             )
         };
@@ -517,7 +517,7 @@ impl<'c, 'p, 's> SymbolWriter<'c, 'p, 's> {
                 let (starts_with_global_this, chain) =
                     self.c.lookup_symbol_chain_for_symbol_to_string(
                         parent,
-                        true,
+                        EndOfChain::No,
                         Enclosing::at_scope(self.file, at),
                     );
                 if chain.is_empty() {
@@ -604,18 +604,17 @@ fn utf16_length(byte: u8) -> usize {
 impl<'p, 's> Checker<'p, 's> {
     /// `lookupSymbolChain` as `symbolToExpression` calls it for `symbolToStringEx(symbol, enclosingDeclaration, SymbolFlagsNone,
     /// ..)`, without `yieldModuleSymbol`. Returns whether the chain starts with `globalThis`, and the rest of the chain.
-    /// `is_parent` means `symbol` is the parent of a symbol that isn't in any symbol table, so `endOfChain` is false and the
-    /// meaning is `SymbolFlagsNamespace`. The chain is then empty if `symbol` has no printable name.
+    /// `EndOfChain::No` means `symbol` is the parent of a symbol that isn't in any symbol table, so the meaning is
+    /// `SymbolFlagsNamespace`. The chain is then empty if `symbol` has no printable name.
     pub(super) fn lookup_symbol_chain_for_symbol_to_string(
         &mut self,
         symbol: Sym,
-        is_parent: bool,
+        end_of_chain: EndOfChain,
         at: Enclosing,
     ) -> (bool, Vec<Sym>) {
-        let (meaning, end_of_chain) = if is_parent {
-            (Meaning::Namespace, EndOfChain::No)
-        } else {
-            (Meaning::None, EndOfChain::Yes)
+        let meaning = match end_of_chain {
+            EndOfChain::No => Meaning::Namespace,
+            EndOfChain::Yes => Meaning::None,
         };
         let mut chain =
             self.symbol_chain_ex(symbol, at, meaning, YieldModuleSymbol::No, end_of_chain);

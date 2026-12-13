@@ -434,6 +434,70 @@ describe("failures", () => {
   );
 });
 
+test.concurrent("a thread prints the source of a bundled module that another evicts", async () => {
+  // Long enough that the threads are nearly always reading the source map.
+  const bundle = (line: number) => {
+    const source =
+      Buffer.alloc((line - 1) * 64, "//" + Buffer.alloc(61, "x") + "\n") +
+      "export function fail() { throw new Error(); }\n";
+    // That the second line of the output is this one: AA, its number counted from 0, and A.
+    const digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let number = "";
+    for (let rest = (line - 1) << 1; rest; rest >>>= 5) number += digits[(rest & 31) | (rest >>> 5 ? 32 : 0)];
+    const map = { version: 3, sources: ["in.ts"], sourcesContent: [source], names: [], mappings: `;AA${number}A` };
+    return `// @bun
+export function fail() { throw new Error(); }
+loads++;
+//# sourceMappingURL=data:application/json;base64,${Buffer.from(JSON.stringify(map)).toString("base64")}
+`;
+  };
+  using dir = tempDir("threads-evicted-source-map", {
+    "bundled.js": bundle(8001),
+    "changed.js": bundle(8002),
+    "main.mjs": `
+      import { copyFileSync } from "node:fs";
+      import { join } from "node:path";
+      globalThis.loads = 0;
+      const path = join(import.meta.dirname, "bundled.js");
+      const load = () => {
+        delete require.cache[path];
+        return import(path);
+      };
+      const printedLine = fail => {
+        try {
+          fail();
+        } catch (error) {
+          return Number(/^(\\d+) \\| export function fail/m.exec(Bun.inspect(error))?.[1]);
+        }
+      };
+      const { fail } = await load();
+      const state = { isDone: false };
+      const threads = Array.from({ length: 4 }, () => new Thread(() => {
+        let wrong = 0;
+        while (!Atomics.load(state, "isDone")) {
+          if (![8001, 8002].includes(printedLine(fail))) wrong++;
+        }
+        return wrong;
+      }));
+      // The code cache keeps one module of each text, so only if the text stays the same is the one before destroyed.
+      for (let i = 0; i < 30; i++) {
+        await load();
+        Bun.gc(true);
+      }
+      copyFileSync(join(import.meta.dirname, "changed.js"), path);
+      const changed = await load();
+      Atomics.store(state, "isDone", true);
+      const wrong = threads.map(thread => thread.join());
+      console.log(JSON.stringify({ loads, wrong, line: printedLine(changed.fail) }));
+    `,
+  });
+  expect(await spawn(String(dir), bunExe(), "main.mjs")).toEqual({
+    stdout: JSON.stringify({ loads: 32, wrong: [0, 0, 0, 0], line: 8002 }),
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 describe("threads load with the settings of the main thread", () => {
   prints(
     "transpiler and resolver options",
@@ -660,6 +724,36 @@ test.concurrent(
   },
   60_000,
 );
+
+test.concurrent.each([
+  ["the main thread", "install()"],
+  ["another thread", "new Thread(install).join()"],
+])("bun test --isolate forgets the require.extensions that %s has set", async (_, install) => {
+  const file = `
+    import { expect, test } from "bun:test";
+    test("finds the defaults", () => {
+      expect([require("./here.custom"), new Thread(() => require("./there.custom")).join()]).toEqual(["file", "file"]);
+      const install = () => { require.extensions[".custom"] = module => (module.exports = "handler"); };
+      ${install};
+    });`;
+  const text = `module.exports = "file";`;
+  using dir = tempDir("threads-isolate-extensions", {
+    "a.test.js": file,
+    "b.test.js": file,
+    "here.custom": text,
+    "there.custom": text,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--isolate", "./a.test.js", "./b.test.js"],
+    env: { ...bunEnv, BUN_JSC_useJSThreads: "1" },
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toContain(" 2 pass\n 0 fail\n");
+  expect(exitCode).toBe(0);
+});
 
 describe("a top-level await after the first Thread", () => {
   test.concurrent("bun test reports a file that never finishes loading", async () => {

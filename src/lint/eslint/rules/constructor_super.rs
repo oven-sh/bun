@@ -477,7 +477,7 @@ impl ConstructorSuper {
         let Some(code_path) = cx.state.constructor().map(|it| it.code_path) else {
             return;
         };
-        code_path.traverse_segments_between(Some(to_segment), Some(from_segment), |segment, controller| {
+        code_path.traverse_segments_between(to_segment, from_segment, |segment, controller| {
             // A segment that hasn't been seen yet is after the loop.
             match cx.state.seg_info_map.contains_key(&segment.id()) {
                 true => Self::revisit_segment(segment, cx),

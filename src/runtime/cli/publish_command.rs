@@ -109,16 +109,15 @@ pub(crate) struct PublishCommand;
 
 /// A thread that is blocked reading stdin cannot be stopped. When `--recursive` needs another
 /// login, it reuses the thread that is still waiting for ENTER instead of starting a second one.
-struct WebLogin {
-    /// The URL that pressing ENTER opens. `None` once the login has finished.
-    auth_url: Option<&'static [u8]>,
-    waits_for_enter: bool,
+enum WebLogin {
+    Idle,
+    WaitsForEnter {
+        /// The URL that pressing ENTER opens. `None` once the login has finished.
+        auth_url: Option<&'static [u8]>,
+    },
 }
 
-static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin {
-    auth_url: None,
-    waits_for_enter: false,
-});
+static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin::Idle);
 
 /// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
 /// any.
@@ -318,8 +317,7 @@ impl Context {
                 packed_size: tarball_bytes.len(),
                 ..Default::default()
             },
-            Some(&shasum),
-            Some(&integrity),
+            Some((&shasum, &integrity)),
             manager.options.log_level,
         );
 
@@ -897,12 +895,11 @@ impl PublishCommand {
             }
         }
 
-        let auth_url = {
-            let mut login = WEB_LOGIN.lock();
-            login.waits_for_enter = false;
-            login.auth_url.take()
-        };
-        if let Some(auth_url) = auth_url {
+        let login = std::mem::replace(&mut *WEB_LOGIN.lock(), WebLogin::Idle);
+        if let WebLogin::WaitsForEnter {
+            auth_url: Some(auth_url),
+        } = login
+        {
             let _ = bun_core::spawn_sync_inherit(&[open::OPENER, auth_url]);
         }
     }
@@ -982,8 +979,10 @@ impl PublishCommand {
             // on another thread because pressing enter is not required
             if auth_url_is_web {
                 let mut login = WEB_LOGIN.lock();
-                login.auth_url = Some(auth_url_str);
-                if !std::mem::replace(&mut login.waits_for_enter, true)
+                let waits = WebLogin::WaitsForEnter {
+                    auth_url: Some(auth_url_str),
+                };
+                if matches!(std::mem::replace(&mut *login, waits), WebLogin::Idle)
                     && std::thread::Builder::new()
                         .spawn(Self::press_enter_to_open_in_browser)
                         .is_err()
@@ -1022,7 +1021,9 @@ impl PublishCommand {
                         std::thread::sleep(std::time::Duration::from_millis(milliseconds));
                     }
                     200 => {
-                        WEB_LOGIN.lock().auth_url = None;
+                        if let WebLogin::WaitsForEnter { auth_url } = &mut *WEB_LOGIN.lock() {
+                            *auth_url = None;
+                        }
 
                         let done_bump = bun_alloc::Arena::new();
                         let otp_done_source =

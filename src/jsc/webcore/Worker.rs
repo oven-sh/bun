@@ -21,7 +21,7 @@ use super::worker_mailbox::{
     Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
     ToParent, ToParentTask, drain, string_or_empty,
 };
-use super::worker_options::Requested;
+use super::worker_options::{Requested, RequestedEnv};
 use crate::bindgen::{
     Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
 };
@@ -571,10 +571,10 @@ impl Worker {
             };
             // Nothing from here on can be taken back.
             let structure = new_target.structure(cx)?;
-            let env = match requested.env.take() {
-                _ if requested.shares_env => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
-                Some(variables) => ProcessEnv::Given(variables),
-                None => ProcessEnv::OfParent,
+            let env = match core::mem::take(&mut requested.env) {
+                RequestedEnv::Shared => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
+                RequestedEnv::Given(variables) => ProcessEnv::Given(variables),
+                RequestedEnv::OfParent => ProcessEnv::OfParent,
             };
             let mut worker_data = requested.worker_data;
             // The ports that such a context has made are closed, and a worker of it is sent nothing.

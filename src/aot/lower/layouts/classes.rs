@@ -739,12 +739,7 @@ impl FileLowering<'_, '_, '_, '_> {
         for name in self.queries.names_used_off_instances(class) {
             let name = self.name_key(name);
             if can_be_field(self, name) {
-                let parent_is_parameter = parent == UnknownParent::Parameter;
-                self.fragment.note_name_of_heir(NameOfHeir {
-                    heir,
-                    parent_is_parameter,
-                    name,
-                });
+                (self.fragment).note_name_of_heir(NameOfHeir { heir, parent, name });
             }
         }
     }

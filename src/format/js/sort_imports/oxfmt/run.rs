@@ -9,7 +9,7 @@ use crate::pragma::{has_ignore_pragma, has_pragma};
 use crate::prelude::*;
 use crate::write;
 use bun_core::strings;
-use bun_lint::fix::is_file_level_comment;
+use bun_lint::fix::{is_file_level_comment, starts_license, starts_next_line_directive};
 use bun_lint::linter::is_flow_file;
 use std::sync::Arc;
 
@@ -517,39 +517,68 @@ fn is_about_the_file(comment: Comment<'_>) -> bool {
             && (is_flow_file(text, b"") || has_pragma(text) || has_ignore_pragma(text)))
 }
 
+/// Returns how many of `comments`, those before the file's first import, stay above the imports: up to the last one that's
+/// about the file. A license that's written as `//` lines goes on up to the last of them.
+fn count_about_the_file<'a>(comments: CommentList<'a>, f: &Formatter<'a>) -> usize {
+    let mut count = 0;
+    let mut license_end = None;
+    for (index, comment) in comments.iter().enumerate() {
+        let line_of = |offset: u32| f.file().line_of(offset);
+        let continues_license = license_end
+            .is_some_and(|end| line_of(end) + 1 == line_of(comment.span().start))
+            && !starts_next_line_directive(comment.text());
+        let is_in_license =
+            comment.is_line() && (continues_license || starts_license(comment.content()));
+        license_end = is_in_license.then(|| comment.span().end);
+        if is_in_license || is_about_the_file(comment) {
+            count = index + 1;
+        }
+    }
+    count
+}
+
 /// Sorts the runs of imports in a list of statements. The caller that prints the list announces each thing it's about
 /// to print.
 pub(crate) struct ImportRun<'a> {
-    /// `None` if imports aren't sorted this way. Everything here is then a no-op.
-    how: Option<Arc<SortImports>>,
-    /// Where the capture of the current run starts.
-    slot: Option<usize>,
+    how: Arc<SortImports>,
+    place: Place,
     /// True if the next statement can be part of a run, if that's known yet.
     is_next_sortable: Option<bool>,
-    has_seen_import: bool,
     lines: Vec<Line>,
     imports: Vec<PrintedImport<'a>>,
-    /// Where the current line starts.
-    line_start: usize,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Place {
+    BeforeFirstImport,
+    InRun {
+        /// Where the capture of the run starts.
+        slot: usize,
+        /// Where the current line starts.
+        line_start: usize,
+    },
+    BetweenRuns,
+}
+
+fn line_between(start: usize, end: usize) -> Interned {
+    Interned {
+        start: start as u32,
+        len: end.saturating_sub(start) as u32,
+    }
 }
 
 impl<'a> ImportRun<'a> {
+    /// Returns `None` if imports aren't sorted this way.
     #[inline]
-    pub(crate) fn new(f: &Formatter<'a>) -> Self {
-        ImportRun {
-            how: f
-                .options()
-                .sort_imports
-                .as_ref()
-                .filter(|how| how.as_oxfmt().is_some())
-                .map(Arc::clone),
-            slot: None,
+    pub(crate) fn new(f: &Formatter<'a>) -> Option<Self> {
+        let how = (f.options().sort_imports.as_ref()).filter(|how| how.as_oxfmt().is_some())?;
+        Some(ImportRun {
+            how: Arc::clone(how),
+            place: Place::BeforeFirstImport,
             is_next_sortable: None,
-            has_seen_import: false,
             lines: Vec::new(),
             imports: Vec::new(),
-            line_start: 0,
-        }
+        })
     }
 
     /// An import that's copied verbatim from the source ends a run.
@@ -567,47 +596,32 @@ impl<'a> ImportRun<'a> {
         is_plain: bool,
         f: &mut Formatter<'a>,
     ) {
-        if self.how.is_some() {
-            self.end_statement(is_plain.then_some(next), f);
-        }
-    }
-
-    /// Call this before printing `statement` and the comments before it.
-    #[inline]
-    pub(crate) fn before_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
-        if self.how.is_some() {
-            self.start_statement(statement, f);
-        }
+        self.end_statement(is_plain.then_some(next), f);
     }
 
     /// Call this after the last statement.
     #[inline]
     pub(crate) fn finish(&mut self, f: &mut Formatter<'a>) {
-        if self.how.is_some() {
-            self.end_statement(None, f);
-        }
+        self.end_statement(None, f);
     }
 
     #[cold]
     fn end_statement(&mut self, next: Option<Stmt<'a>>, f: &mut Formatter<'a>) {
         let is_next_sortable = next.is_some_and(|next| Self::is_sortable(next, f));
         self.is_next_sortable = Some(is_next_sortable);
-        let Some(slot) = self.slot else {
+        let Place::InRun { slot, line_start } = self.place else {
             return;
         };
         self.lines.push(Line::Import {
-            range: self.line_until(f.elements().len()),
+            range: line_between(line_start, f.elements().len()),
             index: (self.imports.len() as u32).saturating_sub(1),
         });
         if is_next_sortable {
             return;
         }
-        self.slot = None;
+        self.place = Place::BetweenRuns;
         let run = f.end_capture(slot);
-        if let (true, Some(options)) = (
-            self.imports.len() >= 2,
-            self.how.as_deref().and_then(SortImports::as_oxfmt),
-        ) {
+        if let (true, Some(options)) = (self.imports.len() >= 2, self.how.as_oxfmt()) {
             let mut out = f.take_vec();
             transform(&self.lines, &self.imports, options, &mut out);
             out.iter().for_each(|element| f.write_element(*element));
@@ -619,15 +633,9 @@ impl<'a> ImportRun<'a> {
         self.imports.clear();
     }
 
-    fn line_until(&self, end: usize) -> Interned {
-        Interned {
-            start: self.line_start as u32,
-            len: end.saturating_sub(self.line_start) as u32,
-        }
-    }
-
+    /// Call this before printing `statement` and the comments before it.
     #[cold]
-    fn start_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
+    pub(crate) fn before_statement(&mut self, statement: Stmt<'a>, f: &mut Formatter<'a>) {
         let is_sortable = self
             .is_next_sortable
             .take()
@@ -635,8 +643,11 @@ impl<'a> ImportRun<'a> {
         let StmtKind::Import(import) = statement.kind() else {
             return;
         };
-        let is_first_of_file = !std::mem::replace(&mut self.has_seen_import, true)
-            && matches!(statement.parent(), Node::File(_));
+        let is_first = self.place == Place::BeforeFirstImport;
+        if is_first {
+            self.place = Place::BetweenRuns;
+        }
+        let is_first_of_file = is_first && matches!(statement.parent(), Node::File(_));
         if !is_sortable {
             return;
         }
@@ -645,20 +656,21 @@ impl<'a> ImportRun<'a> {
         // printed before the run starts.
         let mut comments = f.comments().of_node(statement.as_ast_nodes()).leading;
         if is_first_of_file {
-            let count = comments.iter().rposition(is_about_the_file);
-            let (about_the_file, others) = comments.split_at(count.map_or(0, |last| last + 1));
+            let (about_the_file, others) = comments.split_at(count_about_the_file(comments, f));
             write!(f, FormatLeadingComments::Comments(about_the_file));
             comments = others;
         }
-        match self.slot {
-            None => self.slot = Some(f.start_capture()),
-            Some(_) if f.elements().last() == Some(&FormatElement::Line(LineMode::Empty)) => {
-                self.lines.push(Line::Empty)
+        let slot = match self.place {
+            Place::BeforeFirstImport | Place::BetweenRuns => f.start_capture(),
+            Place::InRun { slot, .. } => {
+                if f.elements().last() == Some(&FormatElement::Line(LineMode::Empty)) {
+                    self.lines.push(Line::Empty);
+                }
+                slot
             }
-            Some(_) => {}
-        }
+        };
         self.imports.push(PrintedImport::new(statement, import, f));
-        self.line_start = f.elements().len();
+        let mut line_start = f.elements().len();
 
         // One line at a time. What's left for the statement to print is its own line.
         while let Some(first) = comments.first() {
@@ -689,13 +701,14 @@ impl<'a> ImportRun<'a> {
             if let Some(&FormatElement::Line(mode @ (LineMode::Hard | LineMode::Empty))) =
                 f.elements().last()
             {
-                self.lines
-                    .push(Line::Comment(self.line_until(f.elements().len() - 1)));
+                let line = line_between(line_start, f.elements().len() - 1);
+                self.lines.push(Line::Comment(line));
                 if mode == LineMode::Empty {
                     self.lines.push(Line::Empty);
                 }
-                self.line_start = f.elements().len();
+                line_start = f.elements().len();
             }
         }
+        self.place = Place::InRun { slot, line_start };
     }
 }

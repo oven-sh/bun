@@ -4374,6 +4374,7 @@ impl<'p, 's> Types<'p, 's> {
                         | Literalness::EmptyObject
                         | Literalness::OfUnknown
                         | Literalness::AutoArray
+                        | Literalness::OfLiteralKeyof
                         | Literalness::EmptyTypeLiteral
                         | Literalness::SyntheticDefault
                 );

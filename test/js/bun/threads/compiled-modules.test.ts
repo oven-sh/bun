@@ -452,3 +452,40 @@ test.concurrent(
   },
   120_000,
 );
+
+test("Threads of a node:vm context share a VM and end their loads in the order in which they began", async () => {
+  const withSteps = (text: string) => `import { reach, until } from "./steps.cjs"; ${text}`;
+  using dir = tempDir("threads-compiled-modules-of-other-realm", {
+    "steps.cjs": `
+      const state = { step: 0 };
+      exports.reach = step => { Atomics.store(state, "step", step); Atomics.notify(state, "step"); };
+      exports.until = step => { for (let seen; (seen = Atomics.load(state, "step")) < step; ) Atomics.wait(state, "step", seen); };`,
+    "first.mjs": withSteps(`reach(1); until(2); export const value = 1;`),
+    "second.mjs": withSteps(`reach(2); until(3); export const value = 2;`),
+    "third.mjs": withSteps(`reach(4); export const value = 3;`),
+    "main.mjs": withSteps(`
+      import vm from "node:vm";
+      new Thread(() => {}).join();
+      const OtherThread = vm.runInNewContext("Thread"), junk = new Array(20000).fill(1.1);
+      const callBelow = vm.runInNewContext("(fn, junk) => { (() => { fn(); })(...junk); }");
+      const threads = [
+        new OtherThread(() => {
+          const { value } = require("./first.mjs");
+          // This overwrites the frames of that load.
+          callBelow(() => { reach(3); until(4); }, junk);
+          return value;
+        }),
+        new OtherThread(() => { until(1); return [require("./second.mjs").value, require("./third.mjs").value]; }),
+      ];
+      console.log(threads.map(thread => thread.join()).join());`),
+  });
+  const executable = join(String(dir), isWindows ? "main.exe" : "main");
+  const env = { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+  const results = [];
+  for (const cmd of [[bunExe(), "compile", "main.mjs", "--outfile", executable], [executable]]) {
+    await using proc = Bun.spawn({ cmd, cwd: String(dir), env, stderr: "pipe" });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    results.push({ stdout, stderr, exitCode });
+  }
+  expect(results).toMatchObject([{ exitCode: 0 }, { stdout: "1,2,3\n", stderr: "", exitCode: 0 }]);
+}, 120_000);

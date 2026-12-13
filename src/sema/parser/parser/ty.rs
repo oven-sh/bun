@@ -1869,8 +1869,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             member_type: TupleMemberType::Plain,
             name: Atom::NONE,
             optional: false,
-            rest: has_dots,
-            has_dots,
+            dots: match has_dots {
+                true => TupleDots::Rest,
+                false => TupleDots::None,
+            },
             start,
             end: 0,
         };
@@ -1964,11 +1966,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let members = self.f.list(&[operand, undefined]);
             element.ty = self.add_type(TypeNodeKind::Union(members), type_start, element.end);
         }
-        if element.has_dots && element.optional {
+        if element.has_dots() && element.optional {
             let at = (element.start, element.end);
             self.flag(DiagnosticKind::Grammar, 5085, at, &[]);
             // `getTupleElementFlags`: it counts as optional, not as rest.
-            element.rest = false;
+            element.dots = TupleDots::BeforeOptional;
             element.ty = self.rest_element_type(element.ty);
         }
     }

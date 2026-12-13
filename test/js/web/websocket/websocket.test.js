@@ -4,7 +4,6 @@ import { readFileSync } from "fs";
 import { bunEnv, bunExe, gc, isASAN, tempDir, tls } from "harness";
 import { createServer } from "net";
 import { join } from "path";
-import process from "process";
 import { RawSocket } from "./raw-peer";
 const COMMON_CERT = { ...tls };
 

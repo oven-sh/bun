@@ -287,6 +287,8 @@ describe.skipIf(!isDebug && !isASAN)("work that comes back after its worker bega
         env: { ...bunEnv, ...row.env, BUN_DEBUG_TEST_WORKER_TEARDOWN_GATE: "1" },
         stdout: "pipe",
         stderr: "pipe",
+        // If the post never comes, what the host printed is still shown.
+        timeout: 60_000,
       });
       const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
       const lines = stderr.split("\n").filter(l => l.startsWith("[vm] "));

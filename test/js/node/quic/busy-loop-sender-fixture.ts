@@ -5,7 +5,7 @@ import { connect, type SessionOptions } from "node:quic";
 const ITERATIONS = 60;
 const chunk = Buffer.alloc(512 * 1024, "cwnd");
 let iterations = 0;
-let minCwnd = Number.MAX_SAFE_INTEGER;
+let minCwnd = Infinity;
 let shrankWithoutLoss = 0;
 
 // The Initial is on the wire when connect() returns. Blocking here makes the first RTT sample 30 ms.
@@ -25,18 +25,19 @@ function freeRun() {
 const RETRANSMISSION_TIMEOUT = 200;
 let last = { cwnd: 0n, pktLost: 0n, pktRecv: 0n };
 let heardAt = Infinity;
-let wasSilent = false;
 
 function busyLoop() {
   const { cwnd, pktLost, pktRecv } = session.stats;
-  wasSilent ||= performance.now() - heardAt >= RETRANSMISSION_TIMEOUT;
+  if (performance.now() - heardAt >= RETRANSMISSION_TIMEOUT) {
+    // Start over, a few turns behind the one in which the window drops for it.
+    iterations = -5;
+    minCwnd = Infinity;
+  }
   if (pktRecv !== last.pktRecv) heardAt = performance.now();
   iterations++;
-  if (!wasSilent) {
-    // Cubic can go back to the start of its curve, which is a fifth below the top.
-    if (pktLost === last.pktLost && cwnd < (last.cwnd * 4n) / 5n) shrankWithoutLoss++;
-    if (iterations > ITERATIONS / 2) minCwnd = Math.min(minCwnd, Number(cwnd));
-  }
+  // Cubic can go back to the start of its curve, which is a fifth below the top.
+  if (iterations > 0 && pktLost === last.pktLost && cwnd < (last.cwnd * 4n) / 5n) shrankWithoutLoss++;
+  if (iterations > ITERATIONS / 2) minCwnd = Math.min(minCwnd, Number(cwnd));
   last = { cwnd, pktLost, pktRecv };
   if (iterations === ITERATIONS) {
     console.log(JSON.stringify({ shrankWithoutLoss, minCwnd }));

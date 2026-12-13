@@ -1075,14 +1075,17 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__upsertBunStringArray(
     JSC::JSValue newValue = JSC::JSValue::decode(encodedValue);
     auto& vm = global->vm();
     Identifier id = Bun::toIdentifier(vm, *key);
-    auto existingValue = target->getIfPropertyExists(global, id);
+    JSC::PropertySlot slot(target, JSC::PropertySlot::InternalMethodType::GetOwnProperty);
+    bool exists = target->methodTable()->getOwnPropertySlot(target, global, id, slot);
     RETURN_IF_EXCEPTION(scope, {});
 
-    if (!existingValue.isEmpty()) {
+    if (exists) {
+        auto existingValue = slot.getValue(global, id);
+        RETURN_IF_EXCEPTION(scope, {});
         // If existing value is already an array, push to it
         if (existingValue.isObject() && existingValue.getObject()->inherits<JSC::JSArray>()) {
             JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(existingValue.getObject());
-            array->push(global, newValue);
+            array->putDirectIndex(global, array->length(), newValue);
         } else {
             // Create new array with both values
             JSC::JSArray* array = JSC::constructEmptyArray(global, nullptr, 2);

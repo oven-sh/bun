@@ -232,7 +232,7 @@ mod platform {
         }
 
         let graph = bun_standalone_graph::Graph::get_ref();
-        let embedded = |path| Some(graph?.find_library(path)?.contents.as_bytes());
+        let embedded = |path| Some(graph?.find_library(path)?.contents());
         let sources: Vec<Source<'_>> = (request.sources.iter())
             .map(|path| Source {
                 path,

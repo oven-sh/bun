@@ -1065,11 +1065,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {
@@ -3356,7 +3353,7 @@ fn get_loader_and_virtual_source<'a>(
         virtual_source = Some(
             virtual_source_to_use.insert(bun_ast::Source::init_path_string(
                 path.text,
-                file.contents.as_bytes(),
+                file.contents(),
             )),
         );
     } else if let Some(module) = suffix.and_then(|suffix| suffix.module(path.text, specifier)) {
@@ -4243,7 +4240,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let file_contents: &[u8] = file.contents();
 
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
@@ -4340,11 +4337,11 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");

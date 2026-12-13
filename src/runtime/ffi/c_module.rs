@@ -49,7 +49,7 @@ fn parts_of(file: &'static File) -> (&'static [u8], &'static [u8]) {
         true => file.name,
         false => file.name.strip_suffix(b".o").unwrap_or(file.name),
     };
-    (path, file.contents.as_bytes())
+    (path, file.contents())
 }
 
 pub(crate) fn load_embedded(cx: &mut JsScope<'_>, path: &[u8]) -> JsResult<JSValue> {
@@ -92,7 +92,7 @@ pub(crate) fn run_embedded(
     log: &bun_ast::Log,
 ) -> crate::Result<()> {
     let mut files = graph.files.values().iter();
-    match files.find(|it| it.loader == Loader::C && platform::is_program(it.contents.as_bytes())) {
+    match files.find(|it| it.loader == Loader::C && platform::is_program(it.contents())) {
         Some(file) => {
             let (path, contents) = parts_of(file);
             run(path, Some(contents), arguments, log)
@@ -305,7 +305,7 @@ mod platform {
     pub(crate) fn copy_code_of(graph: &'static Graph) {
         let files = graph.files.values().iter();
         for file in files.filter(|it| it.loader == Loader::C) {
-            let contents = file.contents.as_bytes();
+            let contents = file.contents();
             bun_removable_features::call_removable_or!(Ffi, Throw, {}, copy_ahead, contents);
         }
     }
@@ -596,7 +596,7 @@ mod platform {
         let mut files = Graph::get_ref()
             .map_or(&[][..], |it| it.files.values())
             .iter();
-        files.any(|it| it.loader == Loader::C && core::ptr::eq(it.contents.as_bytes(), contents))
+        files.any(|it| it.loader == Loader::C && core::ptr::eq(it.contents(), contents))
     }
 
     fn find_or_compile_if_allowed(

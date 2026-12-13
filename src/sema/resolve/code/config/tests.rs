@@ -616,8 +616,12 @@ fn pragmas_override_one_member_each() {
             _ => atoms.intern(text.as_bytes()),
         });
         let pragmas = JsxPragmas {
-            classic,
-            is_development: None,
+            runtime: classic.map(|classic| match classic {
+                true => JsxRuntimePragma::Classic,
+                false => JsxRuntimePragma::Automatic {
+                    is_development: None,
+                },
+            }),
             factory,
             fragment_factory,
             import_source,
@@ -639,8 +643,9 @@ fn pragma_overrides_development() {
         (None, [false, true]),
     ] {
         let pragmas = JsxPragmas {
-            classic: Some(false),
-            is_development: written,
+            runtime: Some(JsxRuntimePragma::Automatic {
+                is_development: written,
+            }),
             ..JsxPragmas::default()
         };
         let found = [false, true].map(|is_development| {

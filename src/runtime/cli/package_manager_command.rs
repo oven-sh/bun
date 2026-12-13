@@ -153,7 +153,7 @@ impl PackageManagerCommand {
     }
 
     #[cold]
-    pub(crate) fn print_hash(log: &mut bun_ast::Log, file: &File) -> crate::Result<()> {
+    pub(crate) fn print_hash(log: &bun_ast::Log, file: &File) -> crate::Result<()> {
         let bytes = match file.read_to_end() {
             Ok(bytes) => bytes,
             Err(err) => {
@@ -309,7 +309,10 @@ impl PackageManagerCommand {
                         Npm::WhoamiError::OutOfMemory => bun_core::out_of_memory(),
                         Npm::WhoamiError::NeedAuth => {
                             Output::err_generic(
-                                "missing authentication (run <cyan>`bunx npm login`<r>)",
+                                bun_core::pretty_str!(
+                                    stderr,
+                                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                                ),
                                 (),
                             );
                         }
@@ -803,13 +806,13 @@ impl PackageManagerCommand {
             // SAFETY: same split as `PackageManager::load_lockfile_from_cwd`, with the same FIXME.
             let load_lockfile = unsafe {
                 let lockfile: *mut Lockfile = &raw mut *(*pm_raw).lockfile;
-                let log: *mut bun_ast::Log = (*pm_raw).log;
+                let log = (*pm_raw).log;
                 migration::detect_and_load_other_lockfile(
                     &mut *lockfile,
                     Fd::cwd(),
                     bun_core::top_level_dir(),
                     &mut *pm_raw,
-                    &mut *log,
+                    log,
                 )
             };
             if matches!(load_lockfile, LoadResult::NotFound) {

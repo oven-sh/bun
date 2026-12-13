@@ -3,7 +3,7 @@ use bun_sema::bind::{
     Binding, BindingKind, Bound, CodeUnit, Decl, EvalScope, PrivateMembers, ScopeId, ScopeKind,
     SymbolId, is_among_parameters,
 };
-use bun_sema::hir::{self, ClassId, ExprId, MemberId};
+use bun_sema::hir::{self, ClassId, ClassSide, ExprId, MemberId};
 use bun_sema::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -180,7 +180,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             let variables = BindingRef::Slot(file_scope, slot);
             self.file.scopes.placement(variables).is_some()
         });
-        let names = self.file.bound.ids(eval_scope.file_symbols);
+        let names = self.file.bound.ids(eval_scope.names_of_file());
         let (listed_once, handed_over): (Vec<SymbolId>, Vec<SymbolId>) =
             names.partition(|&symbol| {
                 !holds_variables_of_evals && self.file.is_reached_without_operand(symbol)
@@ -190,7 +190,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             context: EvalContext {
                 flags: EvalScopeFlags::default(),
                 this_scope: None,
-                owner: CodeUnit::File,
                 class: None,
             },
             entered_from_parameters: FunctionScopes::new(),
@@ -390,7 +389,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
 
     fn add_owner_bindings(&mut self, scope: ScopeId, depth: u32) {
         let flags = self.context.flags;
-        let owner = self.context.owner;
+        let owner = self.lowering.file.bound.code_unit(scope);
         let arguments_depth = self.compute_parameter_depth(Binding::Arguments(owner), scope, depth);
         self.add_arguments_binding(owner, arguments_depth);
         let new_target = BindingRef::Slot(scope, ScopeSlot::NewTarget);
@@ -446,8 +445,8 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
         let allows_super_call = context.class == Some(class)
             && context.flags.contains(EvalScopeFlags::ALLOWS_SUPER_CALL);
         let names = || bound.private_names_of_class(class);
-        let has_static_name = names().any(|(_, name)| name.is_static);
-        let has_instance_name = names().any(|(_, name)| !name.is_static);
+        let has_static_name = names().any(|(_, name)| name.side == ClassSide::Static);
+        let has_instance_name = names().any(|(_, name)| name.side == ClassSide::Instance);
         if allows_super_call || has_static_name {
             let binding = create_binding(EvalBindingKind::ClassObject, None, depth);
             self.add_stored(binding, stored_class_object);
@@ -550,7 +549,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             }
             return;
         }
-        if self.context.owner == CodeUnit::File {
+        if self.context.this_scope.is_none() {
             self.add_arguments_binding(CodeUnit::File, depth);
         }
         let scope = module::file_scope(self.lowering.file);

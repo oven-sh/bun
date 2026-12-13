@@ -425,6 +425,8 @@ pub(crate) struct EncodeOptions {
     pub(crate) dither: bool,
     /// JPEG only: emit a progressive scan script (coarse-to-fine render).
     pub(crate) progressive: bool,
+    /// JPEG only: lower the quality from `quality` to fit this size.
+    pub(crate) max_bytes: Option<u64>,
 }
 
 impl Default for EncodeOptions {
@@ -438,6 +440,7 @@ impl Default for EncodeOptions {
             colors: 256,
             dither: false,
             progressive: false,
+            max_bytes: None,
         }
     }
 }
@@ -455,7 +458,13 @@ pub(crate) fn encode(
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
     match opts.format {
-        Format::Jpeg => jpeg::encode(rgba, width, height, opts.quality, opts.progressive, icc),
+        Format::Jpeg => {
+            let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
+            match opts.max_bytes {
+                Some(max_bytes) => jpeg::encode_within(max_bytes, opts.quality, at),
+                None => at(opts.quality),
+            }
+        }
         // PNG carries iCCP on both truecolour and indexed images — quantise
         // operates on raw RGB numbers without converting colour spaces, so
         // the palette entries are still in the source space and need the
@@ -673,10 +682,18 @@ pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded
     })
 }
 
-pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u8>, Error> {
+/// The values are the `horizontal` argument of the kernels.
+#[repr(i32)]
+#[derive(Copy, Clone)]
+pub(crate) enum Mirror {
+    Vertical = 0,
+    Horizontal = 1,
+}
+
+pub(crate) fn flip(src: &[u8], w: u32, h: u32, mirror: Mirror) -> Result<Vec<u8>, Error> {
     #[cfg(target_os = "macos")]
     if use_system() {
-        match system_backend::BackendError::split(system_backend::flip(src, w, h, horizontal)) {
+        match system_backend::BackendError::split(system_backend::flip(src, w, h, mirror)) {
             Ok(Some(out)) => return Ok(out),
             Ok(None) => {} // BackendUnavailable → fall through
             Err(e) => return Err(e),
@@ -691,7 +708,7 @@ pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u
             i32::try_from(w).expect("int cast"),
             i32::try_from(h).expect("int cast"),
             out.as_mut_ptr(),
-            horizontal as i32,
+            mirror as i32,
         )
     };
     // SAFETY: the flip kernel is a permutation that stores every one of the w*h dst pixels.

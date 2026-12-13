@@ -2,7 +2,13 @@ import * as b from "bun-builtins-table";
 import { prototypeBehindGlobalListsAllMembers } from "../collect-webcore-tables.ts";
 import { methodsOfSubtleCrypto } from "./methods-of-subtle-crypto.ts";
 import { cookiesOfRequestsCell, parametersOfRequestsCell, parametersOfRoutesWithoutAnyCell } from "./native-cells.ts";
-import { answering, promiseOf } from "./native-code.ts";
+import {
+  answering,
+  generatedClass,
+  promiseOf,
+  prototypeOfGeneratedClass,
+  structureOfGeneratedClass,
+} from "./native-code.ts";
 
 const externalState = ["ExternalState"];
 const objectOrUndefined = b.union(b.object, b.undefined);
@@ -17,8 +23,8 @@ const runsCodeOfOperands = {
 const webCoreClass = (name: string, instanceCppClass: b.CppClassRef, options: b.ClassOptions = {}) =>
   b.class(name, { instanceCppClass, types: [b.viewType(name)], ...options });
 
-const lockedNativeValue = (structureSlot: string): b.ClassOptions => ({
-  instanceStructureCppExpression: `globalObject->domStructure(WebCore::DOMStructureSlot::${structureSlot})`,
+const lockedNativeValue = (name: string): b.ClassOptions => ({
+  instanceStructureCppExpression: structureOfGeneratedClass(name),
   lockedMembers: ["prototype"],
   stateHeap: "ExternalState",
 });
@@ -26,7 +32,7 @@ const lockedNativeValue = (structureSlot: string): b.ClassOptions => ({
 const constructorOnly = (path: b.BuiltinPath, options: b.ClassOptions = {}) =>
   b.class(path, { hasPrototype: false, ...options });
 
-// WorkerMessagingProxy.cpp :334 :339 :464-562 :619, Worker.cpp :217: what native code makes for the listeners of a started Worker and of the worker's own global object. The row of addEventListener says that an Event is made.
+// envelope.rs, Worker.rs, worker_mailbox.rs: what native code makes for the listeners of a started Worker and of the worker's own global object. The row of addEventListener says that an Event is made.
 const eventsOfWorker = ["MessageEvent", "ErrorEvent", "CloseEvent"].map(name =>
   b.createdIn(b.instance(name), b.nativeMemory),
 );
@@ -69,10 +75,9 @@ const codecStream = (name: string) =>
 export default b.declarations(
   b.class("%BunRequest%", {
     extends: "Request",
-    instanceCppClass: b.cppClass("Bun::JSBunRequest", "JSBunRequest.h"),
-    prototypeCppExpression:
-      "globalObject->m_JSBunRequestStructure.getInitializedOnMainThread(globalObject)->storedPrototypeObject()",
-    instanceStructureCppExpression: "globalObject->m_JSBunRequestStructure.getConcurrently()",
+    instanceCppClass: generatedClass("BunRequest", "BunRequest"),
+    prototypeCppExpression: prototypeOfGeneratedClass("BunRequest"),
+    instanceStructureCppExpression: structureOfGeneratedClass("BunRequest"),
     hasConstructor: false,
     lockedMembers: ["prototype"],
     types: [b.viewType("bun.BunRequest")],
@@ -93,7 +98,7 @@ export default b.declarations(
         writes: externalState,
         implementation: b.hostCall,
       },
-      // JSBunRequest.cpp: the map is made of the header at the first read and kept in the request. Another receiver gets undefined.
+      // BunRequest.rs: the map is made of the header at the first read and kept in the request. Another receiver gets undefined.
       cookies: {
         this: b.any,
         getter: b.union(b.instance("Bun.CookieMap"), b.undefined),
@@ -126,7 +131,7 @@ export default b.declarations(
     },
   }),
 
-  // ServerRouteList.cpp: a string under each name of the route. Object.prototype is not above it: createJSBunRequestParamsPrototype()
+  // ServerRouteList.rs: a string under each name of the route. Object.prototype is not above it: request_params_prototype()
   // makes an empty object below an object without a prototype that bears the tag, of which the table says nothing. A route without names gets an object without a prototype.
   b.namespace("%RequestParamsTag%", {}),
   b.inherits("%RequestParamsTag%", null),
@@ -180,11 +185,11 @@ export default b.declarations(
     },
   }),
 
-  webCoreClass("Headers", b.cppClass("JSFetchHeaders"), lockedNativeValue("JSFetchHeaders")),
-  webCoreClass("URL", b.cppClass("JSDOMURL"), lockedNativeValue("JSDOMURL")),
-  webCoreClass("URLSearchParams", b.cppClass("JSURLSearchParams"), lockedNativeValue("JSURLSearchParams")),
+  webCoreClass("Headers", generatedClass("Headers", "FetchHeaders"), lockedNativeValue("Headers")),
+  webCoreClass("URL", generatedClass("URL", "DOMURL"), lockedNativeValue("URL")),
+  webCoreClass("URLSearchParams", generatedClass("URLSearchParams", "DOMURL"), lockedNativeValue("URLSearchParams")),
   b.class("EventTarget", {
-    instanceCppClass: b.cppClass("JSEventTarget"),
+    instanceCppClass: b.cppClass("Bun::Bindgen::Generated::JSEventTarget", "GeneratedEventTarget.h"),
     construct: {
       returns: b.instance("EventTarget").fresh,
       capability: "heap",
@@ -192,7 +197,9 @@ export default b.declarations(
       implementation: b.hostCall,
     },
   }),
-  webCoreClass("AbortSignal", b.cppClass("JSAbortSignal"), { extends: "EventTarget" }),
+  webCoreClass("AbortSignal", b.cppClass("Bun::Bindgen::Generated::JSAbortSignal", "GeneratedEventTarget.h"), {
+    extends: "EventTarget",
+  }),
   // JSReadableStreamPrototype::finishCreation(): the rows of its C++ table, the tag and the method for util.inspect, which are collected, and what stands here. It also lays
   // an accessor under a private name of Bun's, which no text can spell.
   webCoreClass("ReadableStream", b.cppClass("JSReadableStream", "streams/JSReadableStream.h"), {
@@ -234,11 +241,12 @@ export default b.declarations(
   }),
   constructorOnly("CryptoKey"),
   constructorOnly("Bun.Cookie"),
-  b.class("Bun.CookieMap", { instanceCppClass: b.cppClass("JSCookieMap"), ...lockedNativeValue("JSCookieMap") }),
-  // Both constructors stand below Object.prototype.
-  ["Bun.Cookie", "Bun.CookieMap"].flatMap(path => b.inherits(path, "Object.prototype")),
+  b.class("Bun.CookieMap", {
+    instanceCppClass: generatedClass("CookieMap", "Cookie"),
+    ...lockedNativeValue("CookieMap"),
+  }),
 
-  // JSCookie.cpp: they make strings of their operands, and `from` reads the members of its options.
+  // Cookie.rs: they make strings of their operands, and `from` reads the members of its options.
   b.static("Bun.Cookie.parse", {
     ...runsCodeOfOperands,
     args: { text: b.any.optional },

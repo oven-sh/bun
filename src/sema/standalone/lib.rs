@@ -66,31 +66,24 @@ pub fn peak_memory() -> u64 {
 }
 
 /// Returns the process's peak resident memory in bytes.
+#[cfg(unix)]
 fn peak_rss() -> u64 {
-    #[repr(C)]
-    struct Rusage {
-        times: [i64; 4],
-        max_rss: i64,
-        rest: [i64; 13],
-    }
-    unsafe extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    let mut usage = Rusage {
-        times: [0; 4],
-        max_rss: 0,
-        rest: [0; 13],
-    };
-    // SAFETY: `usage` has the layout of `struct rusage` on 64-bit macOS and Linux, and outlives the call.
-    if unsafe { getrusage(0, &raw mut usage) } != 0 {
+    let mut usage: libc::rusage = bun_core::ffi::zeroed();
+    if bun_sys::c::getrusage(libc::RUSAGE_SELF, &mut usage) != 0 {
         return 0;
     }
     // `ru_maxrss` is in bytes on macOS and in kilobytes on Linux.
     if cfg!(target_os = "macos") {
-        usage.max_rss as u64
+        usage.ru_maxrss as u64
     } else {
-        usage.max_rss as u64 * 1024
+        usage.ru_maxrss as u64 * 1024
     }
+}
+
+/// Windows has no `getrusage`.
+#[cfg(windows)]
+fn peak_rss() -> u64 {
+    0
 }
 
 // These tests aren't next to the code they test because only this crate has what a test binary

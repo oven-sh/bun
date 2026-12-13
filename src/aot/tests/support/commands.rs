@@ -109,8 +109,8 @@ pub fn parse_option_words<'a>(
 }
 
 fn create_command_result(log: &Log, statistics: &Statistics) -> CommandResult {
-    let diagnostics = log
-        .msgs
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let diagnostics = msgs
         .iter()
         .map(|message| {
             let name = match message.metadata {
@@ -145,7 +145,8 @@ fn failed_build_outcome(log: &Log, failed: &BuildFailed) -> CommandOutcome {
 }
 
 fn find_places(log: &Log, root: &Path) -> Vec<Option<Place>> {
-    let messages = log.msgs.iter();
+    let msgs = log.msgs.with_taken(|it| it.clone());
+    let messages = msgs.iter();
     messages
         .map(|message| {
             let location = message.data.location.as_ref()?;
@@ -517,7 +518,7 @@ mod tests {
             (b"no entry", Metadata::Build),
             (b"not found", resolve_error),
         ];
-        let mut log = Log::init();
+        let log = Log::init();
         for (text, metadata) in messages {
             log.add_msg(Msg {
                 data: Data {

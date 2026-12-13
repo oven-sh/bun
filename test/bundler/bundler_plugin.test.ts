@@ -3211,7 +3211,6 @@ describe("bundler", () => {
     const entry = `export const hello = "world";\n`;
     const nextTurn = () => new Promise<void>(resolve => setImmediate(resolve));
 
-    // The fixtures run in a subprocess: a Bun.build() call that blocks would hang the test process.
     // A test that times out leaves its fixture running, so the fixtures that are left are killed at the end.
     const fixtures = new Set<Bun.Subprocess>();
     afterAll(() => {
@@ -3474,16 +3473,6 @@ describe("bundler", () => {
       expect(() => Bun.build({ entrypoints: ["./entry.js"], plugins: [{ setup() {} } as any] })).toThrow(
         "Expected plugin to have a name",
       );
-    });
-
-    test("Bun.build() runs no task and no microtask under its caller", async () => {
-      using dir = tempDir("bun-build-setup-reentry", { "entry.js": entry });
-      const ran: string[] = [];
-      setImmediate(() => ran.push("task"));
-      queueMicrotask(() => ran.push("microtask"));
-      const built = Bun.build({ entrypoints: [`${dir}/entry.js`], plugins: [{ name: "slow", setup: nextTurn }] });
-      expect(ran).toEqual([]);
-      expect((await built).success).toBe(true);
     });
 
     test("a setup() that follows a pending one runs in the async context of the call", async () => {

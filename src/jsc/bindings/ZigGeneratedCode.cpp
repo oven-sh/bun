@@ -1,5 +1,6 @@
 #include "root.h"
 #include "headers.h"
+#include "RemovableFeatures.h"
 
 using namespace JSC;
 using namespace WebCore;
@@ -8,12 +9,12 @@ using namespace WebCore;
 
 JSC_DEFINE_HOST_FUNCTION(FFI__ptr__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, FFI__ptr__slowpathWrapper);
     return FFI__ptr__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void FFI__ptr__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void FFI__ptr__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -32,12 +33,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__u8__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__u8__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__u8__slowpathWrapper);
     return Reader__u8__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__u8__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__u8__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -56,12 +57,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__u16__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__u16__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__u16__slowpathWrapper);
     return Reader__u16__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__u16__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__u16__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -78,12 +79,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__u32__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__u32__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__u32__slowpathWrapper);
     return Reader__u32__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__u32__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__u32__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -100,12 +101,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__ptr__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__ptr__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__ptr__slowpathWrapper);
     return Reader__ptr__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__ptr__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__ptr__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -122,12 +123,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__i8__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__i8__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__i8__slowpathWrapper);
     return Reader__i8__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__i8__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__i8__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -144,12 +145,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__i16__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__i16__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__i16__slowpathWrapper);
     return Reader__i16__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__i16__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__i16__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -166,12 +167,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__i32__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__i32__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__i32__slowpathWrapper);
     return Reader__i32__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__i32__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__i32__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -188,12 +189,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__i64__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__i64__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__i64__slowpathWrapper);
     return Reader__i64__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__i64__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__i64__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -210,12 +211,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__u64__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__u64__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__u64__slowpathWrapper);
     return Reader__u64__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__u64__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__u64__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -232,12 +233,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__intptr__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__intptr__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__intptr__slowpathWrapper);
     return Reader__intptr__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__intptr__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__intptr__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -254,12 +255,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__f32__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__f32__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__f32__slowpathWrapper);
     return Reader__f32__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__f32__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__f32__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,
@@ -276,12 +277,12 @@ BUN_DECLARE_HOST_FUNCTION(Reader__f64__slowpathWrapper);
 
 JSC_DEFINE_HOST_FUNCTION(Reader__f64__slowpathWrapper, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* frame))
 {
+    BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(Ffi, Reader__f64__slowpathWrapper);
     return Reader__f64__slowpath(globalObject, JSValue::encode(frame->thisValue()), reinterpret_cast<JSC::EncodedJSValue*>(frame->addressOfArgumentsStart()), frame->argumentCount());
 }
 
-extern "C" void Reader__f64__put(JSC::JSGlobalObject* globalObject, JSC::EncodedJSValue value)
+extern "C" void Reader__f64__put(JSC::JSGlobalObject* globalObject, JSC::JSObject* thisObject)
 {
-    JSC::JSObject* thisObject = uncheckedDowncast<JSC::JSObject>(JSC::JSValue::decode(value));
     JSFunction* function = JSFunction::create(
         globalObject->vm(),
         globalObject,

@@ -1,6 +1,6 @@
 #include "BunClientData.h"
 #include "GeneratedResolveMessage.h"
-#include "JSDOMURL.h"
+#include "GeneratedDOMURL.h"
 #include "JSDOMWrapper.h"
 #include "node/crypto/JSKeyObject.h"
 #include <JavaScriptCore/DateInstance.h>
@@ -14,7 +14,7 @@
 #include <JavaScriptCore/JSSetIterator.h>
 #include <JavaScriptCore/ObjectPrototypeInlines.h>
 #include <cmath>
-#include "JSEventTarget.h"
+#include "GeneratedEventTarget.h"
 #include "JavaScriptCore/TopExceptionScope.h"
 #include "_NativeModule.h"
 
@@ -758,14 +758,18 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
 
-    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<WebCore::JSDOMURL>();
-    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<WebCore::JSDOMURL>();
+    const bool actualIsURL = actual.isCell() && actual.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
+    const bool expectedIsURL = expected.isCell() && expected.asCell()->inherits<Bun::Bindgen::Generated::JSURL>();
     if (actualIsURL || expectedIsURL) {
         if (!actualIsURL || !expectedIsURL)
             return false;
-        auto& actualURL = uncheckedDowncast<WebCore::JSDOMURL>(actual.asCell())->wrapped();
-        auto& expectedURL = uncheckedDowncast<WebCore::JSDOMURL>(expected.asCell())->wrapped();
-        if (actualURL.href() != expectedURL.href())
+        JSValue actualHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(actual.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        JSValue expectedHref = uncheckedDowncast<Bun::Bindgen::Generated::JSURL>(expected.asCell())->href(globalObject);
+        RETURN_IF_EXCEPTION(scope, false);
+        bool isSameHref = JSValue::strictEqual(globalObject, actualHref, expectedHref);
+        RETURN_IF_EXCEPTION(scope, false);
+        if (!isSameHref)
             return false;
         return withCycleGuard(globalObject, gcBuffer, cycles, scope, actual, expected, objectSubset);
     }
@@ -1264,7 +1268,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsEventTarget,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->inherits<WebCore::JSEventTarget>()));
+    return JSValue::encode(jsBoolean(cell->inherits<Bun::Bindgen::Generated::JSEventTarget>()));
 }
 
 namespace Zig {

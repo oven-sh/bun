@@ -168,6 +168,7 @@ async function serve(kind: Kind, count = COUNT): Promise<Server> {
     const p = progress(CHUNK * count);
     const srv = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -731,6 +732,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     const headers = { "content-encoding": "gzip" };
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -745,6 +747,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     const { add, block, api } = progress(Infinity);
     await using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -995,6 +998,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
     test.skipIf(isWindows)("over HTTP/3", async () => {
       await using server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -1508,6 +1512,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       test.skipIf(isWindows)("over HTTP/3", async () => {
         await using server = Bun.serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,
@@ -1644,6 +1649,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       const late: ReadableStreamDefaultController[] = [];
       const server = Bun.serve({
         port: 0,
+        hostname: "127.0.0.1",
         tls,
         http3: true,
         http1: false,
@@ -1869,21 +1875,22 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       });
     });
 
-    test("the upload's cancel() may wait for a body that fails", async () => {
+    test("a body that fails keeps its error when the upload's cancel() aborts the request", async () => {
       await using origin = await http2("content-length", true);
       const { result, exitCode } = await run(
         origin,
-        `import { runEventLoopUntil } from "bun:internal-for-testing";
-         import { readFileSync, writeSync } from "node:fs";
+        `import { readFileSync, writeSync } from "node:fs";
+         const abort = new AbortController();
          const body = new ReadableStream({
            start: controller => controller.enqueue(new Uint8Array(1)),
-           cancel: () => runEventLoopUntil(bytes.then(code => report({ code }))),
+           cancel: () => abort.abort(),
          });
-         const res = await get("damagedInOnePiece", { method: "POST", body, duplex: "half" });
+         const res = await get("damagedInOnePiece", { method: "POST", body, duplex: "half", signal: abort.signal });
          const bytes = res.bytes().catch(e => e.code);
          // Blocks, so the end of the stream and the failure are looked at together.
          writeSync(1, "end\\n");
-         readFileSync(0);`,
+         readFileSync(0);
+         report({ code: await bytes });`,
       );
       expect({ result, exitCode }).toEqual({ result: { code: "ZlibError" }, exitCode: 0 });
     });
@@ -2176,6 +2183,7 @@ describe.concurrent("fetch() receive backpressure — the decompressor does not 
       if (protocol === "http3") {
         const server = Bun.serve({
           port: 0,
+          hostname: "127.0.0.1",
           tls,
           http3: true,
           http1: false,
@@ -2337,6 +2345,7 @@ describe.concurrent("fetch() gives the request slot of an unread body to the nex
   test.skipIf(isWindows)("over HTTP/3", async () => {
     using server = Bun.serve({
       port: 0,
+      hostname: "127.0.0.1",
       tls,
       http3: true,
       http1: false,
@@ -2974,9 +2983,10 @@ describe.concurrent("S3 receive backpressure", () => {
     await (async () => {
       const r = bucket.s3.file("k").stream().getReader();
       await r.read();
+      // Collected earlier, by a test beside this one, it would end the download before that settles.
+      await bucket.settled();
       r.releaseLock();
     })();
-    await bucket.settled();
     await collectUntil(bucket.closed);
     expect(bucket.sent()).toBeLessThan(BODY);
   });

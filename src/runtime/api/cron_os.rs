@@ -7,10 +7,10 @@ use bstr::BStr;
 use bun_core::{CStringList, EncodedSlice, ZBox, strings};
 use bun_cron::{Registration, Title};
 use bun_io::{BufferedReader, IoEvent, JsKeepAlive, Owner, PollTag, ReadResult, ReaderFlags};
-use bun_jsc::bindgen::JsScope;
-use bun_jsc::bun_string_jsc::to_jsdomurl;
+use bun_jsc::bindgen::{JsHeap, JsScope};
 use bun_jsc::call_frame::ArgumentsSlice;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
     EncodedSliceJsc as _, EventLoopHandle, GlobalRef, JSGlobalObject, JSPromiseStrong, JSValue,
     JsCell, JsResult,
@@ -41,8 +41,10 @@ pub(crate) fn register(
     let schedule = super::cron::parse_expression(global, schedule)?;
     let script = match path {
         CronPath::Text(text) if text.starts_with(b"file://") => {
-            let url = to_jsdomurl(&bun_core::String::clone_utf8(text), global)?;
-            resolve_script(global, path_of_url(global, url)?.slice())
+            let href = bun_core::String::clone_utf8(text);
+            let url = DOMURL::create(JsHeap::from_global(global), href)
+                .map_err(|error| error.into_js_error(global))?;
+            resolve_script(global, path_of_url(global, url.to_js())?.slice())
         }
         CronPath::Text(text) => resolve_script(global, text),
         CronPath::Url(url) => resolve_script(global, path_of_url(global, url.to_js())?.slice()),
@@ -117,14 +119,13 @@ fn resolve_script(global: &JSGlobalObject, path: &[u8]) -> Option<Vec<u8>> {
 
 struct Command {
     argv: CStringList,
-    stdout: Stdio,
     step: Step,
 }
 
 impl Command {
-    fn new(argv: &[&[u8]], stdout: Stdio, step: Step) -> Command {
+    fn new(argv: &[&[u8]], step: Step) -> Command {
         let argv = CStringList::from_parts(argv.iter().map(|&arg| [arg]));
-        Command { argv, stdout, step }
+        Command { argv, step }
     }
 }
 
@@ -203,7 +204,9 @@ pub(crate) struct OsJob {
 bun_spawn::link_impl_ProcessExit! {
     Cron for OsJob => |this| {
         // SAFETY: a live job installed the handler, and its handle detaches it.
-        on_process_exit(status, _rusage) => RefPtr::init_ref(this).on_process_exit(status),
+        on_process_exit(status, _rusage) => removable_body_behind_value!(Cron, {
+            RefPtr::init_ref(this).on_process_exit(status)
+        }),
     }
 }
 
@@ -241,7 +244,7 @@ impl OsJob {
         }
     }
 
-    fn spawn(&self, Command { argv, stdout, step }: Command) -> Result<ProcessHandle, Failure> {
+    fn spawn(&self, Command { argv, step }: Command) -> Result<ProcessHandle, Failure> {
         let vm = VirtualMachine::get();
         let event_loop = EventLoopHandle::init(vm.event_loop_ptr());
         #[cfg(windows)]
@@ -255,7 +258,7 @@ impl OsJob {
         };
         let options = SpawnOptions {
             stdin: Stdio::Ignore,
-            stdout,
+            stdout: step.stdout(),
             cwd: FileSystem::get().top_level_dir().into(),
             #[cfg(unix)]
             stderr: Stdio::Ignore,
@@ -433,7 +436,7 @@ mod backend {
     fn list(title: &Title, entry: Option<String>) -> Result<Command, Failure> {
         let title = title.clone();
         let step = Step::List { title, entry };
-        Ok(Command::new(&[&find()?, b"-l"], Stdio::Buffer, step))
+        Ok(Command::new(&[&find()?, b"-l"], step))
     }
 
     fn find() -> Result<Vec<u8>, Failure> {
@@ -443,6 +446,13 @@ mod backend {
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            match self {
+                Step::List { .. } => Stdio::Buffer,
+                Step::Install(_) => Stdio::Ignore,
+            }
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // How `crontab -l` says that there is no table.
             matches!((self, failure), (Step::List { .. }, Failure::Exited(1)))
@@ -464,7 +474,7 @@ mod backend {
             let file = write_temp_file(suffix, &table, errors)?;
             let path = file.to_vec();
             let step = Step::Install(file);
-            Ok(Some(Command::new(&[&find()?, &path], Stdio::Ignore, step)))
+            Ok(Some(Command::new(&[&find()?, &path], step)))
         }
 
         pub(super) fn into_file(self) -> Option<OwnedFile> {
@@ -520,10 +530,14 @@ mod backend {
     fn bootout(title: &Title, step: Step) -> Command {
         let service = format!("gui/{}/bun.cron.{title}", sys::c::getuid());
         let argv = [b"/bin/launchctl", &b"bootout"[..], service.as_bytes()];
-        Command::new(&argv, Stdio::Ignore, step)
+        Command::new(&argv, step)
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            Stdio::Ignore
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // There may be nothing to boot out.
             !matches!(self, Step::Bootstrap)
@@ -541,7 +555,7 @@ mod backend {
                         domain.as_bytes(),
                         &plist,
                     ];
-                    Ok(Some(Command::new(&argv, Stdio::Ignore, Step::Bootstrap)))
+                    Ok(Some(Command::new(&argv, Step::Bootstrap)))
                 }
                 Step::Bootstrap => Ok(None),
                 Step::Bootout(title) => {
@@ -590,16 +604,20 @@ mod backend {
             b"/np",
             b"/f",
         ];
-        Ok(Command::new(&argv, Stdio::Ignore, Step::Create(file)))
+        Ok(Command::new(&argv, Step::Create(file)))
     }
 
     pub(super) fn remove(title: &Title) -> Result<Command, Failure> {
         let name = format!("bun-cron-{title}");
         let argv = [&b"schtasks"[..], b"/delete", b"/tn", name.as_bytes(), b"/f"];
-        Ok(Command::new(&argv, Stdio::Ignore, Step::Delete))
+        Ok(Command::new(&argv, Step::Delete))
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            Stdio::Ignore
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // There may be no such task.
             matches!((self, failure), (Step::Delete, Failure::Exited(_)))

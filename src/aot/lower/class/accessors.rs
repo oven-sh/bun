@@ -1,4 +1,3 @@
-use bun_sema::atom::written_name;
 use bun_sema::bind::PrivateMembers;
 use bun_sema::hir::{MemberId, PropKey};
 use bun_sema::program::FileId;
@@ -124,10 +123,7 @@ fn find_function_name(
 ) -> Option<StringId> {
     match file.hir.runtime_member_key(member) {
         PropKey::Name(name) => Some(file.intern_atom(name)),
-        PropKey::Private(name) => {
-            let text = written_name(file.queries.atom_bytes(name));
-            Some(file.intern_bytes(text))
-        }
+        PropKey::Private(name) => Some(file.intern_private_name_of_member(file.file, member, name)),
         PropKey::Computed(_) => None,
         PropKey::None => {
             debug_assert!(false, "a member with an accessor function has a key");

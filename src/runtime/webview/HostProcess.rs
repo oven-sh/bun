@@ -26,9 +26,7 @@ use {
     bun_core::CStrList,
     bun_jsc::virtual_machine::VirtualMachine,
     bun_ptr::{AliasableBox, CellExt as _},
-    bun_spawn::{
-        EventLoopHandle, ProcessExit, ProcessExitKind, SpawnOptions, SpawnResultExt as _, Stdio,
-    },
+    bun_spawn::{EventLoopHandle, ProcessExit, SpawnOptions, SpawnResultExt as _, Stdio},
     bun_sys::{self, Fd},
 };
 
@@ -112,7 +110,9 @@ bun_spawn::link_impl_ProcessExit! {
         // Child died (EVFILT_PROC). Socket onClose may or may not have fired
         // already (clean FIN vs SIGKILL/SIGSEGV). Tell C++ to reject any
         // pending promises and mark the host dead.
-        on_process_exit(status, _rusage) => HostProcess::on_exit(this, &status),
+        on_process_exit(status, _rusage) => bun_removable_features::removable_body_behind_value!(WebView, {
+            HostProcess::on_exit(this, &status)
+        }),
     }
 }
 
@@ -186,7 +186,7 @@ fn spawn(vm: &VirtualMachine, stdout_inherit: bool, stderr_inherit: bool) -> Res
     });
     let process = &host.process;
     // SAFETY: `host` owns `process`, whose `Drop` detaches the handler.
-    let handler = unsafe { ProcessExit::new(ProcessExitKind::HostProcess, host.as_ptr()) };
+    let handler = unsafe { ProcessExit::of(host.as_ptr()) };
     process.set_exit_handler(handler);
     match process.watch() {
         Ok(()) => {

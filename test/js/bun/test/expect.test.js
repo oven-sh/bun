@@ -413,7 +413,7 @@ describe("expect()", () => {
       expect({ a: { then: 1 } }).not.toEqual({ a: expect.resolvesTo.anything() });
     });
 
-    // Like Bun.$ and Bun.sql. Runs in a child process because the test timeout can't end the wait if one never starts.
+    // Like Bun.$ and Bun.sql.
     test_skipIf(!isBun)("a Promise subclass that starts its work in then()", async () => {
       const { bunEnv, bunExe } = require("harness");
       const src = `

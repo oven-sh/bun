@@ -1,6 +1,6 @@
 use crate::node::{PathLike, PathOrBlob};
 use crate::webcore::blob::store::{S3Ext as _, Store, StoreExt as _};
-use crate::webcore::blob::{self, Blob, BlobExt};
+use crate::webcore::blob::{self, Blob, BlobExt, RefCountedBlob};
 use crate::webcore::s3::client as s3;
 use crate::webcore::s3::client::error_jsc::s3_error_to_js_with_async_stack;
 use crate::webcore::s3_client::S3CredentialsExt as _;
@@ -233,17 +233,17 @@ pub(crate) fn construct_s3_file_with_s3_credentials(
 /// Unlike the write path, a non-string or invalid `type` is ignored here.
 fn finish_s3_blob(
     global: &JSGlobalObject,
-    store: RefPtr<Store>,
+    mut store: Box<Store>,
     aws_options: &s3::S3CredentialsWithOptions,
     options: Option<JSValue>,
 ) -> JsResult<Blob> {
-    let s3 = Store::data_mut(&store).as_s3_mut();
+    let s3 = store.data.as_s3_mut();
     s3.options = aws_options.options;
     s3.acl = aws_options.acl;
     s3.storage_class = aws_options.storage_class;
     s3.request_payer = aws_options.request_payer;
 
-    let blob = Blob::init_with_store(store, global);
+    let blob = Blob::init_with_store(store.into(), global);
     if let Some(opts) = options {
         if opts.is_object() {
             if let Some(file_type) = opts.get_truthy(global, "type")? {
@@ -498,7 +498,10 @@ pub(crate) fn construct_internal_js(
     Ok(construct_s3_file_internal_store(global, path, options)?.into_js(global))
 }
 
-pub(crate) fn to_js_unchecked(global: &JSGlobalObject, this: bun_ptr::RefPtr<Blob>) -> JSValue {
+pub(crate) fn to_js_unchecked(
+    global: &JSGlobalObject,
+    this: bun_ptr::RefPtr<RefCountedBlob>,
+) -> JSValue {
     BUN__createJSS3FileUnsafely(global, this)
 }
 
@@ -514,14 +517,18 @@ pub(crate) mod exports {
     /// returns JSValue).
     #[unsafe(no_mangle)]
     #[bun_jsc::host_call]
-    fn JSS3File__bucket(this: &Blob, global: &JSGlobalObject) -> JSValue {
+    fn JSS3File__bucket(this: &RefCountedBlob, global: &JSGlobalObject) -> JSValue {
         bun_jsc::to_js_host_call(global, || super::get_bucket(this, global))
     }
 
     /// `options` is empty when it was not passed.
     #[unsafe(no_mangle)]
     #[bun_jsc::host_call]
-    fn JSS3File__presign(this: &Blob, global: &JSGlobalObject, options: JSValue) -> JSValue {
+    fn JSS3File__presign(
+        this: &RefCountedBlob,
+        global: &JSGlobalObject,
+        options: JSValue,
+    ) -> JSValue {
         bun_jsc::to_js_host_call(global, || {
             super::get_presign_url_from(this, global, (!options.is_empty()).then_some(options))
         })
@@ -529,7 +536,7 @@ pub(crate) mod exports {
 
     #[unsafe(no_mangle)]
     #[bun_jsc::host_call]
-    fn JSS3File__stat(this: &Blob, global: &JSGlobalObject) -> JSValue {
+    fn JSS3File__stat(this: &RefCountedBlob, global: &JSGlobalObject) -> JSValue {
         bun_jsc::to_js_host_call(global, || {
             S3BlobStatTask::stat(&global.js_thread_of_caller(), this)
         })
@@ -541,6 +548,6 @@ bun_jsc::jsc_abi_extern! {
     #[allow(improper_ctypes)]
     safe fn BUN__createJSS3FileUnsafely(
         global: &JSGlobalObject,
-        blob: bun_ptr::RefPtr<Blob>,
+        blob: bun_ptr::RefPtr<RefCountedBlob>,
     ) -> JSValue;
 }

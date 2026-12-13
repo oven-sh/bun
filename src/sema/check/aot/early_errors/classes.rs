@@ -69,6 +69,7 @@ impl Checker<'_, '_> {
         match member.kind {
             MemberKind::Property => {
                 self.check_grammar_computed_property_name(file, member.key);
+                self.check_decorated_private_declaration(file, m);
             }
             MemberKind::Method
             | MemberKind::Getter
@@ -99,6 +100,28 @@ impl Checker<'_, '_> {
             | MemberKind::CallSignature
             | MemberKind::ConstructSignature
             | MemberKind::IndexSignature => {}
+        }
+    }
+
+    /// `@decorator declare #x`: there is no field that the decorator could be given.
+    fn check_decorated_private_declaration(&mut self, file: FileId, m: MemberId) {
+        let hir = self.hir(file);
+        let member = &hir[m];
+        let modifier: &[u8] = if member.flags.contains(Flags::AMBIENT) {
+            b"declare"
+        } else if member.flags.contains(Flags::ABSTRACT) {
+            b"abstract"
+        } else {
+            return;
+        };
+        let mut modifiers = member.modifiers.iter();
+        if matches!(member.key, PropKey::Private(_))
+            && !member.flags.contains(Flags::ACCESSOR)
+            && modifiers.any(|it| matches!(hir[it].kind, ModifierKind::Decorator(_)))
+            && !hir.is_ambient(hir.parent(hir.node(m)))
+        {
+            let at = self.span_of_token(file, member.name_pos);
+            self.early_error_at(at, 18019, &[Arg::Bytes(modifier)]);
         }
     }
 

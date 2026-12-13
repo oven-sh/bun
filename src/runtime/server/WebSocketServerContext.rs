@@ -1,5 +1,6 @@
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult, VirtualMachine};
 use bun_core::comptime_string_map::ComptimeStringMap;
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_uws as uws;
 
 pub(crate) struct WebSocketServerContext {
@@ -103,7 +104,11 @@ impl Handler {
             return Ok(());
         }
 
-        let _ = VirtualMachine::get().uncaught_exception(global_object, error_value, false);
+        let _ = VirtualMachine::get().uncaught_exception(
+            global_object,
+            error_value,
+            ErrorOrigin::UncaughtException,
+        );
         Ok(())
     }
 

@@ -5,7 +5,7 @@ use core::ffi::c_void;
 
 use crate::bun_string_jsc::{self, ErrorKind};
 use crate::webcore_types::store::Store;
-use crate::{DOMExceptionCode, JSGlobalObject, JSValue, JsResult, cpp};
+use crate::{JSGlobalObject, JSValue, JsResult, cpp};
 use bun_core::{EncodedSlice, StringView};
 use bun_ptr::RefPtr;
 
@@ -27,11 +27,6 @@ unsafe extern "C" fn EncodedSlice__freeGlobal(ptr: *const u8, _len: usize) {
 unsafe extern "C" {
     // safe: `EncodedSlice` is `#[repr(C)]` and read-only across the call; `JSGlobalObject` is an
     // opaque `UnsafeCell`-backed ZST handle. `&T` is ABI-identical to a non-null `*const T`.
-    safe fn EncodedSlice__toDOMExceptionInstance(
-        this: &EncodedSlice,
-        global: &JSGlobalObject,
-        code: u8,
-    ) -> JSValue;
     safe fn EncodedSlice__toValueGC(this: &EncodedSlice, global: &JSGlobalObject) -> JSValue;
     // EncodedSlice__toExternalValue: use the generated `cpp::` re-export (canonical signature).
     fn EncodedSlice__external(
@@ -51,8 +46,6 @@ fn error_instance(slice: &EncodedSlice<'_>, global: &JSGlobalObject, kind: Error
 pub trait EncodedSliceJsc: Sized {
     fn to_error_instance(&self, global: &JSGlobalObject) -> JSValue;
     fn to_syntax_error_instance(&self, global: &JSGlobalObject) -> JSValue;
-    fn to_dom_exception_instance(&self, global: &JSGlobalObject, code: DOMExceptionCode)
-    -> JSValue;
     /// Copies into a GC-managed `JSString`.
     fn to_js(&self, global: &JSGlobalObject) -> JSValue;
     /// Transfers ownership of a globally-allocated buffer to JSC's
@@ -72,13 +65,6 @@ impl EncodedSliceJsc for EncodedSlice<'_> {
     }
     fn to_syntax_error_instance(&self, global: &JSGlobalObject) -> JSValue {
         error_instance(self, global, ErrorKind::SyntaxError)
-    }
-    fn to_dom_exception_instance(
-        &self,
-        global: &JSGlobalObject,
-        code: DOMExceptionCode,
-    ) -> JSValue {
-        EncodedSlice__toDOMExceptionInstance(self, global, code as u8)
     }
     fn to_js(&self, global: &JSGlobalObject) -> JSValue {
         EncodedSlice__toValueGC(self, global)

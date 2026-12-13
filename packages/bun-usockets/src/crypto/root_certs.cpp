@@ -143,6 +143,7 @@ static const us_bundled_roots_t &us_bundled_roots() {
   static std::once_flag once;
   std::call_once(once, []() {
     size_t count = us_bundled_root_cert_count();
+    if (count == 0) return; // compile.trim.remove took them out
     roots.certs.resize(count);
     roots.lens.resize(count);
     for (size_t i = 0; i < count; i++) roots.certs[i] = us_bundled_root_cert(i, &roots.lens[i]);
@@ -303,7 +304,7 @@ static X509_STORE *us_new_store_of_loaded_roots() {
   us_default_ca_sources_t sources = Bun__defaultCASources();
 
   // https://github.com/nodejs/node/blob/v26.3.0/src/crypto/crypto_context.cc#L1099
-  if (sources.bundled) {
+  if (sources.bundled && us_bundled_root_cert_count() > 0) {
     X509_LAZY_CERT_SET *bundled = us_get_bundled_root_cert_set();
     if (bundled == NULL || !X509_STORE_add_lazy_cert_set(store.get(), bundled)) {
       return NULL;

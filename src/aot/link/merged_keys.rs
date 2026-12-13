@@ -6,6 +6,7 @@ use crate::ir::parallel::map_each;
 use crate::ir::{FunctionId, Id, InParallel, LayoutId, TypeTable, VariableId, for_each_mut};
 use bun_sema::atom::Interner;
 use bun_sema::util::SharedSort;
+use bun_sort::SortByNumber;
 use core::cmp::Ordering;
 use core::ops::Range;
 
@@ -158,7 +159,12 @@ fn sort_distinct_keys<K: OrderedKey>(
     let ranges = ranges.map(|start| start..key_count.min(start + RUN_LENGTH));
     let runs = map_each(ranges.collect(), in_parallel, &|range: Range<usize>| {
         let mut run = gather_keys(lists, &starts, range);
-        run.sort_unstable_by(|a, b| a.compare(b, atoms));
+        run.sort_by_number(|it| it.rank);
+        for same in run.chunk_by_mut(|a, b| a.rank == b.rank) {
+            if same.iter().any(|it| it.key != same[0].key) {
+                same.shared_sort_by(|a, b| a.compare(b, atoms));
+            }
+        }
         run.dedup_by(|a, b| a.compare(b, atoms) == Ordering::Equal);
         run
     });

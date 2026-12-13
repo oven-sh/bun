@@ -19,7 +19,7 @@
 #include <JavaScriptCore/JSPromise.h>
 
 // The extern "C" / Rust FFI surface. Every symbol name, signature, and ReadableStreamTag
-// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Direct=3 [never emitted], Bytes=4)
+// discriminant (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4)
 // is frozen by ReadableStream.rs's assert_ffi_discr!.
 
 namespace Bun {

@@ -1,13 +1,11 @@
 import { RedisClient } from "bun";
-import { runEventLoopUntil } from "bun:internal-for-testing";
 import { describe, expect, mock, test } from "bun:test";
 import { bunEnv, bunExe, isIPv6, isWindows, tls as localhostTls, nodeExe, tempDir } from "harness";
 import { once } from "node:events";
 import fs from "node:fs";
-import net, { type AddressInfo } from "node:net";
+import type { AddressInfo } from "node:net";
 import path from "node:path";
 import tls from "node:tls";
-import { loopbackFence } from "../sql/wire-frames";
 
 // Server presents a cert for CN=agent1 (no SAN), signed by ca1.
 // A client connecting to host "localhost" with ca1 trusted will pass chain
@@ -538,49 +536,30 @@ describe("RedisClient tls.checkServerIdentity", () => {
     });
   });
 
-  test.skipIf(!nodeExe())("is asked once, also when the server renegotiates while it runs the event loop", async () => {
+  test.skipIf(!nodeExe())("is asked once, also when the server renegotiates", async () => {
     // Bun's server can't renegotiate.
     await using node = Bun.spawn({
       cmd: [
         nodeExe()!,
         "-e",
-        `const { promise, resolve } = Promise.withResolvers();
-        const secure = require("tls").createServer({ ...JSON.parse(process.env.CERT), maxVersion: "TLSv1.2" }, resolve);
-        const control = require("net").createServer(test => test.once("data", async () => {
-          const socket = await promise;
-          let received = 0;
-          socket.on("data", chunk => (received += chunk.length)).on("error", () => {});
-          socket.on("close", () => test.end(" received " + received));
-          socket.renegotiate({}, () => socket.write("+OK\\r\\n", () => test.write("renegotiated")));
-        }));
-        secure.listen(0, "127.0.0.1", () => control.listen(0, "127.0.0.1", () => {
-          console.log(secure.address().port + " " + control.address().port);
-        }));`,
+        `const server = require("tls").createServer({ ...JSON.parse(process.env.CERT), maxVersion: "TLSv1.2" }, socket => {
+          socket.on("error", () => {}).once("data", () => {
+            socket.write("+OK\\r\\n");
+            socket.once("data", () => socket.renegotiate({}, error => socket.write(error ? "-failed\\r\\n" : "+PONG\\r\\n")));
+          });
+        });
+        server.listen(0, "127.0.0.1", () => console.log(server.address().port));`,
       ],
       env: { ...bunEnv, CERT: JSON.stringify(localhost) },
     });
-    let ports = "";
-    for await (const chunk of node.stdout) if ((ports += Buffer.from(chunk)).includes("\n")) break;
-    const [port, controlPort] = ports.trim().split(" ");
-    const control = net.connect(+controlPort, "127.0.0.1");
-    let heard = "";
-    control.on("data", chunk => (heard += chunk));
-    const ended = once(control, "end");
-    await once(control, "connect");
+    let port = "";
+    for await (const chunk of node.stdout) if ((port += Buffer.from(chunk)).includes("\n")) break;
 
-    let calls = 0;
-    const checkServerIdentity = () => {
-      if (calls++ > 0) return;
-      // Without a timer, the nested loop sleeps up to 1 s per fence.
-      const wake = setInterval(() => {}, 1);
-      control.write("renegotiate");
-      runEventLoopUntil(once(control, "data").then(loopbackFence));
-      clearInterval(wake);
-      return refusal();
-    };
-    expect(await ping(`rediss://127.0.0.1:${port}`, { ca: localhostTls.cert, checkServerIdentity })).toBe("PIN");
-    await ended;
-    expect({ calls, heard }).toEqual({ calls: 1, heard: "renegotiated received 0" });
+    const checkServerIdentity = mock(() => {});
+    expect(await ping(`rediss://127.0.0.1:${port.trim()}`, { ca: localhostTls.cert, checkServerIdentity })).toBe(
+      "PONG",
+    );
+    expect(checkServerIdentity).toHaveBeenCalledTimes(1);
   });
 
   test.concurrent("a duplicate refuses every server once the graph of the function is disposed", async () => {

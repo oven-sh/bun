@@ -40,7 +40,7 @@ pub enum CyclicAliases {
 impl YAML {
     pub fn parse(
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
         bump: &bun_alloc::Arena,
         cyclic_aliases: CyclicAliases,
     ) -> Result<Expr, YamlParseError> {
@@ -825,7 +825,24 @@ impl<'i, Enc: Encoding> StringBuilder<'i, Enc> {
         Ok(())
     }
 
+    /// Appends the source from the unit `append_source` just took, exclusive, up to `end`.
+    fn extend_source(&mut self, off: Pos, end: Pos) {
+        debug_assert!(self.whitespace_buf.is_empty());
+        match &mut self.str {
+            YamlString::Range(range) => {
+                debug_assert!(range.end == off);
+                range.end = end;
+            }
+            YamlString::List(list) => {
+                list.extend_from_slice(&self.input[off.cast()..end.cast()]);
+            }
+        }
+    }
+
     fn drain_whitespace(&mut self) -> Result<(), AllocError> {
+        if self.whitespace_buf.is_empty() {
+            return Ok(());
+        }
         let buf = core::mem::take(&mut self.whitespace_buf);
         let input = self.input;
         for ws in &buf {
@@ -1646,13 +1663,13 @@ fn yaml_merge_key_expr_eql(l: &Expr, r: &Expr) -> bool {
         (ast::ExprData::ENumber(ln), ast::ExprData::ENumber(rn)) => ln.value() == rn.value(),
         (ast::ExprData::EString(ls), ast::ExprData::EString(rs)) => {
             // UTF-8/UTF-16-aware string equality.
-            if ls.is_utf16 != rs.is_utf16 {
-                if ls.is_utf16 {
+            if ls.is_utf16() != rs.is_utf16() {
+                if ls.is_utf16() {
                     rs.eql_bytes(ls.data.slice())
                 } else {
                     ls.eql_bytes(rs.data.slice())
                 }
-            } else if ls.is_utf16 {
+            } else if ls.is_utf16() {
                 ls.slice16() == rs.slice16()
             } else {
                 ls.data == rs.data
@@ -1764,6 +1781,14 @@ pub enum ScalarStyle {
     Block,
     /// [120] single-quoted or [109] double-quoted.
     Quoted,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BlockStyle {
+    /// [170] `|`
+    Literal,
+    /// [174] `>`
+    Folded,
 }
 
 #[derive(Clone, Copy)]
@@ -1959,7 +1984,7 @@ impl ParseResultError {
     pub(crate) fn add_to_log(
         &self,
         source: &bun_ast::Source,
-        log: &mut bun_ast::Log,
+        log: &bun_ast::Log,
     ) -> Result<(), YamlParseError> {
         match self {
             ParseResultError::Oom => return Err(YamlParseError::OutOfMemory),
@@ -4329,6 +4354,23 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         Enc::NUL
     }
 
+    /// Skips the units before the first NUL, line break or `is_special` unit, leaving out the
+    /// whitespace they end with: what follows it decides whether it is content.
+    #[inline]
+    fn skip_scalar_text(&mut self, is_special: impl Fn(u32) -> bool) {
+        let off = self.pos.cast();
+        let mut len = 0;
+        for (i, &unit) in self.input[off..].iter().enumerate() {
+            match Enc::wide(unit) {
+                0 | 0x0A | 0x0D => break,
+                0x20 | 0x09 => {}
+                c if is_special(c) => break,
+                _ => len = i + 1,
+            }
+        }
+        self.inc(len);
+    }
+
     fn fold_lines(&mut self) -> usize {
         let mut total: usize = 0;
         // labeled-switch loop
@@ -4583,6 +4625,18 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                         let start = self.pos;
                         self.inc(1);
                         ctx.append_source(self, c, start)?;
+                        let off = self.pos;
+                        match self.context {
+                            Context::BlockIn | Context::BlockOut => {
+                                self.skip_scalar_text(|c| matches!(c, 0x3A | 0x23 /* : # */));
+                            }
+                            Context::FlowIn | Context::FlowKey => {
+                                self.skip_scalar_text(|c| {
+                                    matches!(c, 0x3A | 0x23 | 0x2C | 0x5B | 0x5D | 0x7B | 0x7D /* : # , [ ] { } */)
+                                });
+                            }
+                        }
+                        ctx.str_builder.extend_source(off, self.pos);
                         __c = Enc::wide(self.next());
                         continue;
                     }
@@ -4855,7 +4909,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         &mut self,
         indent_indicator: IndentIndicator,
         chomp: Chomp,
-        folded: bool,
+        style: BlockStyle,
         start: Pos,
         line: Line,
     ) -> Result<Token<Enc>, ParseError> {
@@ -4867,7 +4921,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
             content_indent: Indent,
             max_leading_indent: Indent,
             line: Line,
-            folded: bool,
+            style: BlockStyle,
             explicit_indent: bool,
             /// Folded: was the previous content line more-indented (started with
             /// space/tab beyond content_indent)? Breaks adjacent to such lines
@@ -4937,7 +4991,10 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 // First content of a new line after one or more line breaks:
                 // flush them, then remember whether *this* line is more-indented
                 // for the next fold decision.
-                if self.folded && !self.prev_more_indented && !self.cur_more_indented {
+                if self.style == BlockStyle::Folded
+                    && !self.prev_more_indented
+                    && !self.cur_more_indented
+                {
                     if self.leading_newlines == 1 {
                         self.text.push(Enc::ch(b' '));
                     } else {
@@ -4970,7 +5027,7 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
         let mut ctx = LiteralScalarCtx::<Enc> {
             chomp,
             text: Vec::new(),
-            folded,
+            style,
             start,
             line,
             leading_newlines: 0,
@@ -5193,6 +5250,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                     let _ = c;
                     ctx.append(unit)?;
                     self.inc(1);
+                    let rest = &self.input[self.pos.cast()..];
+                    let len = rest
+                        .iter()
+                        .position(|&unit| matches!(Enc::wide(unit), 0 | 0x0A | 0x0D))
+                        .unwrap_or(rest.len());
+                    ctx.text.extend_from_slice(&rest[..len]);
+                    self.inc(len);
                     __c = Enc::wide(self.next());
                     continue;
                 }
@@ -5206,8 +5270,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        let result =
-            self.scan_auto_indented_literal_scalar(indent_indicator, chomp, false, start, line);
+        let result = self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Literal,
+            start,
+            line,
+        );
         self.whitespace_buf.clear();
         result
     }
@@ -5218,7 +5287,13 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
 
         let (indent_indicator, chomp) = self.scan_block_header()?;
 
-        self.scan_auto_indented_literal_scalar(indent_indicator, chomp, true, start, line)
+        self.scan_auto_indented_literal_scalar(
+            indent_indicator,
+            chomp,
+            BlockStyle::Folded,
+            start,
+            line,
+        )
     }
 
     fn scan_single_quoted_scalar(&mut self) -> Result<Token<Enc>, ParseError> {
@@ -5298,6 +5373,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| c == 0x27 /* ' */);
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }
@@ -5438,6 +5518,11 @@ impl<'i, Enc: Encoding> Parser<'i, Enc> {
                 _ => {
                     text.push(self.next());
                     self.inc(1);
+                    let off = self.pos;
+                    self.skip_scalar_text(|c| matches!(c, 0x22 | 0x5C /* " \ */));
+                    if self.pos != off {
+                        text.extend_from_slice(self.slice(off, self.pos));
+                    }
                 }
             }
         }

@@ -14,6 +14,7 @@
 //! Caught throws: https://github.com/oxc-project/oxc (Copyright VoidZero Inc. and contributors, MIT License).
 
 use crate::collections::{IdBitSet, IdMap, IndexMap, sort_slice_by};
+use bun_sort::SortByNumber;
 
 use crate::collections::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::rc::Rc;
@@ -1390,7 +1391,7 @@ fn propagate_non_null(
             edges.push((index_of(*pred), *block_id));
         }
     }
-    edges.sort_unstable();
+    edges.sort_by_number(|it| (it.0, it.1.0));
     let mut successor_starts = vec![0; vec_len + 1];
     for &(pred, _) in &edges {
         successor_starts[pred + 1] += 1;

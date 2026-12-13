@@ -25,13 +25,14 @@ fn js_declaration_error(
     })
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     /// `jsErrorAtRange`. An end of 0 means the end of the token at the start. `what` is the message's `{0}`, if it has
     /// one. Nothing inside a type is reported.
     #[cold]
     #[inline(never)]
     pub(crate) fn js_error(&mut self, at: (u32, u32), code: u32, what: &[u8]) {
-        if self.options.is_javascript && !self.has_context(ctx::TYPE) && !self.is_flow() {
+        if self.options.language.is_javascript() && !self.has_context(ctx::TYPE) && !self.is_flow()
+        {
             let args: &[&[u8]] = if what.is_empty() { &[] } else { &[what] };
             self.flag(DiagnosticKind::Js, code, at, args);
         }
@@ -54,7 +55,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
     /// Reports type arguments.
     #[cold]
     pub(crate) fn check_js_type_arguments(&mut self, list: IdList<TypeNodeId>) {
-        if self.options.is_javascript && !list.is_empty() {
+        if self.options.language.is_javascript() && !list.is_empty() {
             let last = self.f.id_at(list, list.len() - 1);
             self.js_error_at_types(self.f.id_at(list, 0), last, 8011);
         }
@@ -142,7 +143,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
         let Some(&stmt) = self.f.stmts.get(id.idx()).filter(|_| !self.has_failed()) else {
             return;
         };
-        if self.options.dialect.oxc && super::is_an_external_module_indicator(&self.f, id) {
+        if self.options.dialect.is_oxc() && super::is_an_external_module_indicator(&self.f, id) {
             self.module_statements.0 += 1;
         }
         match stmt.kind {
@@ -219,7 +220,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
             // oxc accepts a decorator on a constructor.
             kind => self.check_js_modifiers(
                 member.modifiers,
-                kind == MemberKind::Constructor && !self.options.dialect.oxc,
+                kind == MemberKind::Constructor && !self.options.dialect.is_oxc(),
             ),
         }
     }

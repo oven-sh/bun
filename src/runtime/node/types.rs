@@ -3,7 +3,7 @@ use core::ffi::c_int;
 use crate::jsc::{self, JSGlobalObject, JSValue, JsResult};
 use bun_core::ZStr;
 use bun_core::{self, Utf8Bytes, Utf8WithString, fmt as bun_fmt, strings};
-use bun_jsc::bindgen::{JsLocal, JsScope, StringOrJsBytes};
+use bun_jsc::bindgen::{JsHeap, JsLocal, JsScope, StringOrJsBytes};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::{StringJsc as _, Utf8WithStringJsc as _};
 pub(crate) use bun_jsc::{ThreadIsolated, ThreadIsolatedArg};
@@ -689,19 +689,17 @@ impl Encoding {
         }
     }
 
-    pub fn to_js(self, global_object: &JSGlobalObject) -> JSValue {
+    pub fn to_js<'a>(self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         // `Encoding` is `#[repr(u8)]` matching BufferEncodingType.h.
-        WebCore_BufferEncodingType_toJS(global_object, self)
+        JsLocal::new(heap, WebCore_BufferEncodingType_toJS(heap, self))
     }
 }
 
 // Externs stay in this crate per PORTING.md §FFI: "If your file has externs
 // and isn't already *_sys, leave them in place".
 unsafe extern "C" {
-    safe fn WebCore_BufferEncodingType_toJS(
-        global_object: &JSGlobalObject,
-        encoding: Encoding,
-    ) -> JSValue;
+    // Returns a cached string from `Bun::commonStrings`. It can allocate, but it does not throw or run JavaScript.
+    safe fn WebCore_BufferEncodingType_toJS(heap: &JsHeap<'_>, encoding: Encoding) -> JSValue;
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -873,7 +871,7 @@ impl PathLikeExt for PathLike<'_> {
         {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
-            let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
+            let path = path_like_from_string(ctx, str, arguments.will_be_async())?;
             return Valid::path_length(path, ctx, arguments).map(Some);
         }
         Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory)
@@ -894,7 +892,7 @@ impl PathLikeExt for PathLike<'_> {
         arguments: &mut ArgumentsSlice,
         relative_paths: RelativePaths,
     ) -> JsResult<Option<PathLike<'static>>> {
-        let will_be_async = arguments.will_be_async;
+        let will_be_async = arguments.will_be_async();
         let from_string =
             |str: bun_core::String| path_like_resolved_by(ctx, str, relative_paths, will_be_async);
         let Some(arg) = arguments.next() else {
@@ -903,7 +901,7 @@ impl PathLikeExt for PathLike<'_> {
         use jsc::JSType;
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
-                let mut buffer = if arguments.will_be_async {
+                let mut buffer = if arguments.will_be_async() {
                     PinnedArrayBuffer::root(ctx, arg)
                 } else {
                     PinnedArrayBuffer::pin(ctx, arg)
@@ -935,10 +933,12 @@ impl PathLikeExt for PathLike<'_> {
                 from_string(str)?
             }
             _ => {
-                if let Some(domurl) = jsc::DOMURL::cast(&arg) {
-                    use jsc::dom_url::ToFileSystemPathError;
-                    let str = match domurl.file_system_path() {
+                if let Some(domurl) = jsc::webcore::DOMURL::cast(arg, ctx) {
+                    use jsc::webcore::ToFileSystemPathError;
+                    let heap = jsc::bindgen::JsHeap::from_global(ctx);
+                    let str = match domurl.file_system_path(heap) {
                         Ok(s) => s,
+                        Err(ToFileSystemPathError::Js(error)) => return Err(error),
                         Err(ToFileSystemPathError::NotFileUrl) => {
                             return Err(ctx
                                 .err(
@@ -1107,7 +1107,7 @@ impl Valid {
         Some(system_error)
     }
 
-    /// Sync bindings throw; async ones get it as `arguments.deferred_error` and a placeholder path.
+    /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
     pub(crate) fn path_length(
         path: PathLike<'static>,
         ctx: &JSGlobalObject,
@@ -1117,11 +1117,11 @@ impl Valid {
             return Ok(path);
         };
         drop(path);
-        if !arguments.will_be_async {
+        let jsc::CallKind::Async { deferred_error } = &mut arguments.call else {
             return Err(ctx.throw_value(err.to_error_instance(ctx)));
-        }
-        if arguments.deferred_error.is_none() {
-            arguments.deferred_error = Some(Box::new(err));
+        };
+        if deferred_error.is_none() {
+            *deferred_error = Some(Box::new(err));
         }
         Ok(PathLike::default())
     }
@@ -1476,7 +1476,7 @@ impl FileSystemFlags {
             // `syscall/js` bridge reads arguments out of wasm memory with
             // getFloat64, so valid flags like 578 (O_RDWR|O_CREAT|O_TRUNC)
             // arrive double-boxed and must not be rejected.
-            let number = validators::validate_int32(ctx, val, "flags", None, None)?;
+            let number = validators::validate_int32(ctx, val, "flags", i32::MIN..=i32::MAX)?;
             let flags = number.max(0);
             // On Windows, numeric flags from fs.constants (e.g. O_CREAT=0x100)
             // use the platform's native MSVC/libuv values which differ from the

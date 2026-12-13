@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::regex::{self, ast::NodeType};
@@ -48,7 +49,7 @@ fn check_regex<'a>(
         let classes = character_classes.get_or_insert_with(|| {
             let nodes = ast.root().descendants().filter(|it| it.ty() == NodeType::CharacterClass);
             let mut classes: Vec<(u32, u32)> = nodes.map(|it| (it.start(), it.end())).collect();
-            classes.sort_unstable();
+            classes.sort_numbers();
             let mut end = 0;
             for class in &mut classes {
                 end = end.max(class.1);
@@ -192,7 +193,7 @@ impl Rule for NoRegexSpaces {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(e, cx);
         }
         match e.tag() {

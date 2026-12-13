@@ -156,15 +156,14 @@ impl DevServer {
         // TODO: lazy structure caching since we are making these objects a lot
         let global = self.vm().global();
         let params_js_value = {
-            let mut params: router::MatchedParams = Default::default();
             let url_bunstr = match &req {
-                // SAFETY: r is a uws Request ptr valid for the duration of the handler callback
                 SavedRequestUnion::Stack(r) => bun_core::StringView::borrow_utf8((**r).url()),
                 SavedRequestUnion::Saved(data) => bun_core::StringView::new(data.request.url.get()),
             };
             let url = url_bunstr.to_utf8();
             // Extract pathname from URL (remove protocol, host, query, hash)
             let pathname = extract_pathname_from_url(url.slice());
+            let mut params: router::MatchedParams = Default::default();
             if self.router.match_slow(pathname, &mut params).is_some() {
                 params.to_js(global)?
             } else {
@@ -428,16 +427,18 @@ impl DevServer {
                 route_bundle_index: bundle_index,
                 generation,
                 response: ::core::cell::Cell::new(Some(ResponseAndMethod {
-                    response: resp,
+                    // SAFETY: `resp` is open, as no script has run since the caller received it. The abort handler
+                    // clears `response`, and its only reader, `finalize_bundle_cleanup`, responds immediately.
+                    response: unsafe { uws::StoredResponse::new(resp) },
                     method,
                 })),
             });
-            // `script_requests` keeps `deferred` alive until the response removes this handler.
-            resp.on_aborted_ref(
-                |deferred: bun_ptr::RefPtr<DeferredScriptRequest>, _: AnyResponse| {
-                    deferred.response.set(None)
+            resp.on_aborted(
+                |deferred: *mut DeferredScriptRequest, _| {
+                    // SAFETY: `script_requests` keeps `deferred` alive until the response removes this handler.
+                    unsafe { (*deferred).response.set(None) }
                 },
-                &deferred,
+                deferred.as_ptr(),
             );
             resp.suspend_timeout();
             current_bundle.script_requests.push(deferred);
@@ -585,14 +586,17 @@ impl DevServer {
             this.graphs
                 .client
                 .take_js_bundle(&incremental_graph::TakeJSBundleOptionsClient {
-                    kind: crate::bake::dev_server::ChunkKind::InitialResponse,
-                    root: &this.graphs.root,
-                    configuration_hash_key: &this.configuration_hash_key,
-                    initial_response_entry_point: initial_entry,
-                    react_refresh_entry_point: react_fast_refresh_id,
+                    chunk: incremental_graph::ClientChunk::InitialResponse(
+                        incremental_graph::InitialResponse {
+                            root: &this.graphs.root,
+                            configuration_hash_key: &this.configuration_hash_key,
+                            entry_point: initial_entry,
+                            react_refresh_entry_point: react_fast_refresh_id,
+                            console_log: this.should_receive_console_log_from_browser(),
+                            route_page_files: route_page_files.as_ref(),
+                        },
+                    ),
                     script_id,
-                    console_log: this.should_receive_console_log_from_browser(),
-                    route_page_files: route_page_files.as_ref(),
                 })?;
         Ok(client_bundle)
     }

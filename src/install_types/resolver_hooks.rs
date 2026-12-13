@@ -20,6 +20,16 @@ use bun_semver::{
     self as semver, ExternalString, String as SemverString, Version as SemverVersion,
 };
 
+/// Whether the install fails without a package.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum Requirement {
+    /// A failure is not an error.
+    #[default]
+    Optional,
+    /// A failure is an error.
+    Required,
+}
+
 // ─── Identity / sentinel ──────────────────────────────────────────────────
 
 pub type PackageID = u32;
@@ -242,6 +252,14 @@ impl Behavior {
     pub fn is_required(self) -> bool {
         !self.is_optional()
     }
+    #[inline]
+    pub fn requirement(self) -> Requirement {
+        if self.is_optional() {
+            Requirement::Optional
+        } else {
+            Requirement::Required
+        }
+    }
 
     #[inline]
     pub fn add(self, kind: Behavior) -> Behavior {
@@ -384,7 +402,6 @@ impl TarballInfo {
 #[derive(Default, Clone, bun_core::EnumTag)]
 #[enum_tag(existing = DependencyVersionTag)]
 #[repr(u8)]
-#[expect(clippy::large_enum_variant, reason = "`Npm` is the common case")]
 pub enum DependencyVersionValue {
     #[default]
     Uninitialized,
@@ -1068,13 +1085,27 @@ pub enum PreinstallState {
     ApplyingPatch,
 }
 
+/// Whose package.json is parsed.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum PackageKind {
+    Main,
+    Workspace,
+    Folder,
+    Other,
+}
+
+impl PackageKind {
+    #[inline]
+    pub const fn is_project(self) -> bool {
+        matches!(self, PackageKind::Main | PackageKind::Workspace)
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 pub struct Features {
     pub dependencies: bool,
     pub dev_dependencies: bool,
-    pub is_main: bool,
-    pub is_workspace: bool,
-    pub is_folder: bool,
+    pub kind: PackageKind,
     pub optional_dependencies: bool,
     pub peer_dependencies: bool,
     pub trusted_dependencies: bool,
@@ -1089,9 +1120,7 @@ impl Default for Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
+            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1113,9 +1142,7 @@ impl Features {
         Self {
             dependencies: true,
             dev_dependencies: false,
-            is_main: false,
-            is_workspace: false,
-            is_folder: false,
+            kind: PackageKind::Other,
             optional_dependencies: false,
             peer_dependencies: true,
             trusted_dependencies: false,
@@ -1129,7 +1156,7 @@ impl Features {
     pub(crate) const MAIN: Self = Self {
         check_for_duplicate_dependencies: true,
         dev_dependencies: true,
-        is_main: true,
+        kind: PackageKind::Main,
         optional_dependencies: true,
         trusted_dependencies: true,
         patched_dependencies: true,
@@ -1139,14 +1166,14 @@ impl Features {
 
     pub const FOLDER: Self = Self {
         dev_dependencies: true,
-        is_folder: true,
+        kind: PackageKind::Folder,
         optional_dependencies: true,
         ..Self::base()
     };
 
     pub const WORKSPACE: Self = Self {
         dev_dependencies: true,
-        is_workspace: true,
+        kind: PackageKind::Workspace,
         optional_dependencies: true,
         trusted_dependencies: true,
         ..Self::base()
@@ -1321,7 +1348,7 @@ pub trait AutoInstaller {
         name_hash: Option<u64>,
         version: &[u8],
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// A package's own `version`: records nothing.
     fn parse_dependency_with_tag(
@@ -1331,7 +1358,7 @@ pub trait AutoInstaller {
         version: &[u8],
         tag: DependencyVersionTag,
         sliced: &bun_semver::SlicedString,
-        log: Option<&mut bun_ast::Log>,
+        log: Option<&bun_ast::Log>,
     ) -> Option<DependencyVersion>;
     /// Pure string
     /// classification, but the table lives in `bun_install`.

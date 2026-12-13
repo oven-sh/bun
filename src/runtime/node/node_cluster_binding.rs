@@ -54,9 +54,6 @@ pub(crate) fn on_internal_message_child<'a>(
     singleton.worker = StrongOptional::create(worker.to_js(), global);
     singleton.cb = StrongOptional::create(callback.to_js(), global);
     for message in core::mem::take(&mut singleton.messages) {
-        if !is_child_listening() {
-            break; // the channel closed
-        }
         if let Some(message) = message.get() {
             handle_internal_message_child(global, message, JSValue::NULL)?;
         }
@@ -85,7 +82,6 @@ pub(crate) fn handle_internal_message_child(
         crate::hw_exports::close_child_ipc(global);
     }
 
-    // The listener can close the channel, which drops the singleton.
     let singleton = child_singleton();
     let Some((cb, worker)) = singleton.cb.get().zip(singleton.worker.get()) else {
         // Queued messages drop their handle; the cluster listener is
@@ -172,7 +168,9 @@ pub(crate) fn send_helper_primary<'a>(
     }
     let this_seq = ipc_data.internal_msg_queue.with_mut(|q| {
         let seq = q.seq;
-        if let Some(callback) = callback {
+        if let Some(callback) = callback
+            && !ipc_data.close_event_sent.get()
+        {
             let _ = q
                 .callbacks
                 .put(seq, StrongOptional::create(callback.to_js(), global));

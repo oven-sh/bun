@@ -85,7 +85,7 @@ afterAll(() => new Promise<void>(r => simple.server.close(() => r())));
 
 async function runSimple(cols: PgRowDescriptionColumn[], row: (Buffer | null)[]): Promise<any> {
   simpleReply = { cols, row };
-  const sql = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1, connectionTimeout: 2 });
+  const sql = new SQL({ url: `postgres://u@127.0.0.1:${simple.port}/db`, max: 1 });
   try {
     const [r]: any = await sql`select 1`.simple();
     return r;
@@ -146,7 +146,6 @@ async function runExtended(cols: PgRowDescriptionColumn[], row: (Buffer | null)[
     tls: false,
     max: 1,
     prepare: true,
-    connectionTimeout: 2,
   });
   try {
     const [r]: any = await sql`select 1`;

@@ -1,11 +1,14 @@
 // Connect an http2 client to a port nothing listens on and print the shape of the
 // session's 'error'. Run under Node.js and under Bun: the output must be identical.
+const { once } = require("node:events");
 const http2 = require("node:http2");
 const net = require("node:net");
 
-const probe = net.createServer();
-probe.listen(0, "127.0.0.1", () => {
+// The end that closes first stays in TIME_WAIT, which keeps the port from other servers.
+const probe = net.createServer(socket => socket.resume().end());
+probe.listen(0, "127.0.0.1", async () => {
   const port = probe.address().port;
+  await once(net.connect(port, "127.0.0.1").resume(), "close");
   probe.close(() => {
     const client = http2.connect(`http://127.0.0.1:${port}`);
     client.on("connect", () => {

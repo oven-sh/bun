@@ -37,7 +37,6 @@
 #include <wtf/text/StringImpl.h>
 
 namespace WebCore {
-class AbortSignal;
 }
 
 namespace Bun {
@@ -658,8 +657,10 @@ WTF::String withoutUTF8BOM(const WTF::String&); // userJS: no — BunStreamConsu
 // U+FFFD, so the pair always agrees; plain simdutf::utf8_length_from_utf16 does not.
 size_t utf8ByteLengthWithReplacement(WTF::StringView); // userJS: no — BunStreamConsumers.cpp
 size_t writeUTF8WithReplacement(WTF::StringView, std::span<uint8_t> destination); // userJS: no — BunStreamConsumers.cpp
+// The bytes of chunks on their way into one string or buffer. (StringImplMalloc: they lie among bytes.)
+using ChunkBytes = WTF::Vector<uint8_t, 0, WTF::CrashOnOverflow, 16, WTF::StringImplMalloc>;
 // Appends `string` UTF-8 encoded; false = over the string limit or allocation failed.
-bool appendUTF8WithinStringLimit(const WTF::String&, WTF::Vector<uint8_t>& bytes); // userJS: no — BunStreamConsumers.cpp
+bool appendUTF8WithinStringLimit(const WTF::String&, ChunkBytes& bytes); // userJS: no — BunStreamConsumers.cpp
 
 // The three *Direct conversion paths.
 JSC::JSValue readableStreamToTextDirect(JSC::JSGlobalObject*, JSReadableStream*); // userJS: yes — BunStreamConsumers.cpp
@@ -676,7 +677,7 @@ JSC::JSValue consumeDirectStreamToArrayBuffer(JSC::JSGlobalObject*, JSReadableSt
 
 // WebStreamsExports.cpp — the extern "C" / Rust FFI surface. Every symbol keeps its EXACT
 // name and signature; the ReadableStreamTag discriminants are FROZEN by assert_ffi_discr! on
-// the Rust side (Invalid=-1, JavaScript=0, Blob=1, File=2, Direct=3 [never emitted], Bytes=4).
+// the Rust side (Invalid=-1, JavaScript=0, Blob=1, File=2, Bytes=4).
 
 // Builds a DirectPending stream that pulls from an async iterator / async-generator function
 // (the ReadableStreamTag__tagged coercion path). This is Bun's direct-mode wrapper, NOT the

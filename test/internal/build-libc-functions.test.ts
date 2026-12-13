@@ -13,7 +13,6 @@ function conditionOf(macro: string): string {
 }
 
 interface Target {
-  aot: boolean;
   os: "linux" | "freebsd" | "darwin";
   abi: "gnu" | "musl" | "android" | undefined;
   asan: boolean;
@@ -21,7 +20,6 @@ interface Target {
 
 function evaluate(condition: string, target: Target): boolean {
   const values: Record<string, boolean> = {
-    "ENABLE(AOT)": target.aot,
     "OS(LINUX)": target.os === "linux",
     "OS(FREEBSD)": target.os === "freebsd",
     "OS(ANDROID)": target.abi === "android",
@@ -40,25 +38,23 @@ function evaluate(condition: string, target: Target): boolean {
 }
 
 test("the link exports the functions of libc exactly where BunSignalActions.cpp defines them", () => {
-  const targets: Target[] = [true, false].flatMap(aot =>
-    [true, false].flatMap(asan => [
-      { aot, asan, os: "linux", abi: "gnu" },
-      { aot, asan, os: "linux", abi: "musl" },
-      { aot, asan, os: "linux", abi: "android" },
-      { aot, asan, os: "freebsd", abi: undefined },
-      { aot, asan, os: "darwin", abi: undefined },
-    ]),
-  );
+  const targets: Target[] = [true, false].flatMap(asan => [
+    { asan, os: "linux", abi: "gnu" },
+    { asan, os: "linux", abi: "musl" },
+    { asan, os: "linux", abi: "android" },
+    { asan, os: "freebsd", abi: undefined },
+    { asan, os: "darwin", abi: undefined },
+  ]);
   const condition = conditionOf("DEFINES_SIGNAL_FUNCTIONS_OF_LIBC");
   for (const target of targets) {
-    const { aot, asan, abi } = target;
-    expect({ ...target, exports: definesLibcFunctions({ aot, asan, abi, linux: target.os === "linux" }) }).toEqual({
+    const { asan, abi } = target;
+    expect({ ...target, exports: definesLibcFunctions({ asan, abi, linux: target.os === "linux" }) }).toEqual({
       ...target,
       exports: evaluate(condition, target),
     });
   }
   expect(targets.filter(target => evaluate(condition, target))).toEqual([
-    { aot: true, asan: false, os: "linux", abi: "gnu" },
-    { aot: true, asan: false, os: "linux", abi: "musl" },
+    { asan: false, os: "linux", abi: "gnu" },
+    { asan: false, os: "linux", abi: "musl" },
   ]);
 });

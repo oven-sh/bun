@@ -109,16 +109,15 @@ pub(crate) struct PublishCommand;
 
 /// A thread that is blocked reading stdin cannot be stopped. When `--recursive` needs another
 /// login, it reuses the thread that is still waiting for ENTER instead of starting a second one.
-struct WebLogin {
-    /// The URL that pressing ENTER opens. `None` once the login has finished.
-    auth_url: Option<&'static [u8]>,
-    waits_for_enter: bool,
+enum WebLogin {
+    Idle,
+    WaitsForEnter {
+        /// The URL that pressing ENTER opens. `None` once the login has finished.
+        auth_url: Option<&'static [u8]>,
+    },
 }
 
-static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin {
-    auth_url: None,
-    waits_for_enter: false,
-});
+static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin::Idle);
 
 /// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
 /// any.
@@ -250,16 +249,15 @@ impl Context {
 
         let bump = bun_alloc::Arena::new();
         let json_source = bun_ast::Source::init_path_string(b"package.json", package_json_contents);
-        let mut json =
-            match json_mod::parse_package_json_utf8(&json_source, manager.log_mut(), &bump) {
-                Ok(j) => j,
-                Err(bun_parsers::Error::Alloc(_)) => return Err(PackError::OutOfMemory),
-                Err(_) => {
-                    let _ = manager.log_mut().print(Output::error_writer());
-                    Output::err_generic("failed to parse tarball package.json", ());
-                    Global::crash();
-                }
-            };
+        let mut json = match json_mod::parse_package_json_utf8(&json_source, manager.log, &bump) {
+            Ok(j) => j,
+            Err(bun_parsers::Error::Alloc(_)) => return Err(PackError::OutOfMemory),
+            Err(_) => {
+                let _ = manager.log.print(Output::error_writer());
+                Output::err_generic("failed to parse tarball package.json", ());
+                Global::crash();
+            }
+        };
         pack::drop_shadowed_properties(json);
 
         if pack::is_private_package(&json) {
@@ -319,8 +317,7 @@ impl Context {
                 packed_size: tarball_bytes.len(),
                 ..Default::default()
             },
-            Some(&shasum),
-            Some(&integrity),
+            Some((&shasum, &integrity)),
             manager.options.log_level,
         );
 
@@ -683,9 +680,9 @@ impl PublishCommand {
         }
 
         let source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
-        let mut log = bun_ast::Log::init();
+        let log = bun_ast::Log::init();
         let bump = bun_alloc::Arena::new();
-        let Ok(json) = json_mod::parse_utf8(&source, &mut log, &bump) else {
+        let Ok(json) = json_mod::parse_utf8(&source, &log, &bump) else {
             return false;
         };
 
@@ -698,7 +695,13 @@ impl PublishCommand {
 
     fn require_credentials(registry: &Npm::Registry::Scope) {
         if registry.authorization_parts(&registry.url.url()).is_none() {
-            Output::err_generic("missing authentication (run <cyan>`bunx npm login`<r>)", ());
+            Output::err_generic(
+                bun_core::pretty_str!(
+                    stderr,
+                    "missing authentication (run <cyan>`bunx npm login`<r>)"
+                ),
+                (),
+            );
             Global::crash();
         }
     }
@@ -892,12 +895,11 @@ impl PublishCommand {
             }
         }
 
-        let auth_url = {
-            let mut login = WEB_LOGIN.lock();
-            login.waits_for_enter = false;
-            login.auth_url.take()
-        };
-        if let Some(auth_url) = auth_url {
+        let login = std::mem::replace(&mut *WEB_LOGIN.lock(), WebLogin::Idle);
+        if let WebLogin::WaitsForEnter {
+            auth_url: Some(auth_url),
+        } = login
+        {
             let _ = bun_core::spawn_sync_inherit(&[open::OPENER, auth_url]);
         }
     }
@@ -909,7 +911,7 @@ impl PublishCommand {
         response_buf: &mut MutableString,
     ) -> Result<Box<[u8]>, AllocError> {
         let bump = bun_alloc::Arena::new();
-        let manager_log: &mut bun_ast::Log = manager.log_mut();
+        let manager_log: &bun_ast::Log = manager.log;
         let res_source = bun_ast::Source::init_path_string(b"???", response_buf.list.as_slice());
 
         'try_web: {
@@ -977,8 +979,10 @@ impl PublishCommand {
             // on another thread because pressing enter is not required
             if auth_url_is_web {
                 let mut login = WEB_LOGIN.lock();
-                login.auth_url = Some(auth_url_str);
-                if !std::mem::replace(&mut login.waits_for_enter, true)
+                let waits = WebLogin::WaitsForEnter {
+                    auth_url: Some(auth_url_str),
+                };
+                if matches!(std::mem::replace(&mut *login, waits), WebLogin::Idle)
                     && std::thread::Builder::new()
                         .spawn(Self::press_enter_to_open_in_browser)
                         .is_err()
@@ -1017,7 +1021,9 @@ impl PublishCommand {
                         std::thread::sleep(std::time::Duration::from_millis(milliseconds));
                     }
                     200 => {
-                        WEB_LOGIN.lock().auth_url = None;
+                        if let WebLogin::WaitsForEnter { auth_url } = &mut *WEB_LOGIN.lock() {
+                            *auth_url = None;
+                        }
 
                         let done_bump = bun_alloc::Arena::new();
                         let otp_done_source =

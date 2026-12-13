@@ -34,19 +34,13 @@
 // The generator also walks every `unsafe extern "C" {` block under the scan
 // roots and emits a per-file tally as a trailing comment block
 // in the output (audit aid for spotting duplicate declarations).
-//
-// Usage: `bun run src/codegen/generate-host-exports.ts <codegenDir>`
 
-import { existsSync, readFileSync } from "fs";
-import path from "path";
-import { readdirRecursive, writeIfNotChanged } from "./helpers.ts";
+import { existsSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { readOptions, writeOutputs } from "./generator.ts";
+import { readdirRecursive } from "./helpers.ts";
 
-const argv = process.argv.slice(2);
-const outBase = argv.pop();
-if (!outBase) {
-  console.error("usage: generate-host-exports.ts <codegenDir>");
-  process.exit(1);
-}
+const { output } = readOptions({ output: "path" });
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const scanRoots = [
@@ -459,7 +453,7 @@ pub extern "Rust" fn ${e.symbol}(${sig}) -> ${e.ret} {
       const body = retIsJsResult && globalParam ? `host_fn::to_js_host_call(${globalParam.name}, || ${inner})` : inner;
       return `
 // ${loc}
-${emitNoMangle(e, sig, cRet, `${binds}    ${body}`)}`;
+${emitNoMangle({ ...e, isUnsafe: e.isUnsafe || binds !== "" }, sig, cRet, `${binds}    ${body}`)}`;
     }
   }
 }
@@ -518,12 +512,4 @@ const externAudit =
     .join("\n") +
   "\n";
 
-writeIfNotChanged(path.join(outBase, "generated_host_exports.rs"), header + imports + body + "\n" + externAudit);
-
-console.log(
-  `generated_host_exports.rs: ${exportsFound.length} exports ` +
-    `(lazy=${exportsFound.filter(e => e.shape === "lazy").length}, ` +
-    `generic=${exportsFound.filter(e => e.shape === "generic").length}, ` +
-    `rust=${exportsFound.filter(e => e.shape === "rust").length}); ` +
-    `${externTotal} extern-C blocks audited`,
-);
+writeOutputs(new Map([[output, header + imports + body + "\n" + externAudit]]));

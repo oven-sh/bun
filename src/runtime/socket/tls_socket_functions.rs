@@ -9,6 +9,7 @@ use bun_jsc::{
     self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsResult, StringJsc as _,
 };
 use bun_uws as uws;
+use bun_uws_sys::SniAnswer;
 
 use crate::api::bun_x509 as X509;
 
@@ -47,6 +48,29 @@ pub(super) mod ffi {
     pub(crate) const NID_X25519MLKEM768: c_int = 965;
     pub(crate) const NID_ML_KEM_1024: c_int = 966;
     pub(crate) const NID_kx_ecdhe: c_int = 952;
+
+    const LOOP_STATE_SLOTS: usize = 6; // US_SSL_LOOP_STATE_SLOTS
+
+    /// Restored on drop.
+    #[repr(transparent)]
+    pub(crate) struct SavedLoopState([*mut c_void; LOOP_STATE_SLOTS]);
+
+    impl SavedLoopState {
+        pub(crate) fn empty() -> Self {
+            debug_assert_eq!(
+                LOOP_STATE_SLOTS as c_int,
+                us_internal_ssl_loop_state_slots(),
+                "loop-state snapshot size drifted from US_SSL_LOOP_STATE_SLOTS in internal.h"
+            );
+            Self([core::ptr::null_mut(); LOOP_STATE_SLOTS])
+        }
+    }
+
+    impl Drop for SavedLoopState {
+        fn drop(&mut self) {
+            us_internal_ssl_loop_state_restore(self);
+        }
+    }
 
     unsafe extern "C" {
         // ── SSL session/handshake info ───────────────────────────────────
@@ -105,12 +129,11 @@ pub(super) mod ffi {
         pub(crate) safe fn OBJ_nid2sn(nid: c_int) -> Option<bun_core::CStrRef<'static>>;
 
         /// Save/restore the per-loop BIO routing state around in-handshake JS
-        /// callbacks (defined in usockets' openssl.cpp). The caller's snapshot
-        /// array must have exactly `us_internal_ssl_loop_state_slots()`
-        /// elements (US_SSL_LOOP_STATE_SLOTS in internal.h).
-        pub(crate) safe fn us_internal_ssl_loop_state_slots() -> c_int;
-        pub(crate) safe fn us_internal_ssl_loop_state_save(ssl: &SSL, out: *mut *mut c_void);
-        pub(crate) safe fn us_internal_ssl_loop_state_restore(saved: *mut *mut c_void);
+        /// callbacks (defined in usockets' openssl.cpp).
+        safe fn us_internal_ssl_loop_state_slots() -> c_int;
+        /// SAFETY: `out` is dropped before the callback returns to BoringSSL.
+        pub(crate) fn us_internal_ssl_loop_state_save(ssl: &SSL, out: &mut SavedLoopState);
+        safe fn us_internal_ssl_loop_state_restore(saved: &SavedLoopState);
         pub(crate) safe fn SSL_is_server(ssl: &SSL) -> c_int;
         // Swaps the cert/key/chain (and session-related state) this connection
         // serves to those of `ctx`; takes its own reference to `ctx`.
@@ -203,7 +226,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return Ok(JSValue::UNDEFINED);
         };
-        match boringssl::SSL_get_certificate(ssl) {
+        match ffi::us_ssl_get_certificate(ssl) {
             Some(cert) => X509::to_js_object(boringssl::OwnedX509::retain(cert), cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
@@ -371,7 +394,7 @@ impl Members<'_> {
         let Some(ssl) = (unsafe { self.tls_socket().ssl_mut() }) else {
             return Ok(JSValue::UNDEFINED);
         };
-        match boringssl::SSL_get_certificate(ssl) {
+        match ffi::us_ssl_get_certificate(ssl) {
             Some(cert) => X509::to_js(cert, cx.global()),
             None => Ok(JSValue::UNDEFINED),
         }
@@ -576,7 +599,7 @@ impl Members<'_> {
     /// `tlsSocket.setKeyCert(secureContext)` - serve this connection's identity
     /// from the given context: SSL_set_SSL_CTX swaps the cert/key/chain used for
     /// the rest of the handshake (Node calls it from ALPNCallback / SNICallback).
-    /// A server keeps its SSL_CTX and only takes the identity and the CAs (`us_ssl_set_key_cert`).
+    /// A server keeps its SSL_CTX and only takes the identities and the CAs (`us_ssl_set_key_cert`).
     fn set_key_cert(&self, cx: &mut JsScope<'_>, context: JsLocal<'_>) -> JsResult<()> {
         let global = cx.global();
         if self.tls_socket().is_detached() {
@@ -840,10 +863,12 @@ impl Members<'_> {
 
     /// Resumes the handshake that an asynchronous SNICallback suspended. `None` keeps the listener's context.
     fn resume_sni(&self, _: &mut JsScope<'_>, context: Option<&SecureContext>, is_error: bool) {
-        let ctx = context
-            .filter(|_| !is_error)
-            .map(|context| context.ctx.clone());
-        self.tls_socket().sni_resolve(ctx, is_error);
+        let answer = match (is_error, context) {
+            (true, _) => SniAnswer::Abort,
+            (false, Some(context)) => SniAnswer::Context(context.ctx.clone()),
+            (false, None) => SniAnswer::DefaultContext,
+        };
+        self.tls_socket().sni_resolve(answer);
     }
 }
 

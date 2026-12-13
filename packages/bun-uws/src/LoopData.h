@@ -27,6 +27,7 @@
 
 #include <wtf/Assertions.h>
 
+#include "PeerString.h"
 // clang-format off
 
 /* src/uws_sys/WebSocket.rs */
@@ -50,8 +51,16 @@ private:
      * request writing while the outer request is still corked) doesn't force
      * the outer socket down the uncorked slow path. cork() grabs whichever
      * slot is free; uncork() releases the slot you're in. No ordering. */
+    struct CorkBufferDeleter {
+        void operator()(char *buffer) const { us_free(buffer); }
+    };
+    static std::unique_ptr<char[], CorkBufferDeleter> allocateCorkBuffer() {
+        char *buffer = (char *) us_malloc_bytes(CORK_BUFFER_SIZE);
+        if (!buffer) Bun__outOfMemory();
+        return std::unique_ptr<char[], CorkBufferDeleter>(buffer);
+    }
     struct CorkSlot {
-        std::unique_ptr<char[]> buffer;
+        std::unique_ptr<char[], CorkBufferDeleter> buffer;
         void *socket = nullptr;
         unsigned int offset = 0;
         unsigned int ssl : 1 = 0;
@@ -64,21 +73,12 @@ private:
     unsigned int lastTouchedSlot1 : 1 = 0;
 
 public:
-    /* A read whose handlers are on the stack. If one of them ticks the loop, `hold` keeps the socket's next read from overtaking the rest of this one. */
-    struct Read {
-        us_socket_t *socket;
-        void (*hold)(us_socket_t *);
-        Read *outer;
-        bool isHeld = false;
-    };
-    Read *reading = nullptr;
-
     /* INVALID_CORK_SLOT means "not corked with us". */
     static constexpr int INVALID_CORK_SLOT = -1;
 
     LoopData() {
-        corkSlots[0].buffer = std::make_unique_for_overwrite<char[]>(CORK_BUFFER_SIZE);
-        corkSlots[1].buffer = std::make_unique_for_overwrite<char[]>(CORK_BUFFER_SIZE);
+        corkSlots[0].buffer = allocateCorkBuffer();
+        corkSlots[1].buffer = allocateCorkBuffer();
         updateDate();
     }
 

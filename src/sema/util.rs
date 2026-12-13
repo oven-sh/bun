@@ -4,10 +4,10 @@ mod helpers;
 pub mod memory;
 
 pub use helpers::{InParallel, has_helpers, lend_helpers, prefault, with_helpers};
+pub(crate) use memory::out_of_bounds;
 pub use memory::{AppendVec, LocalVec, SmallLocalVec};
 
 use crate::table::Alloc;
-use bun_collections::index_sort;
 use bun_threading::Guarded;
 use memory::{Fixed, FreeWhenUnread, Growing, Newest, Series, free_with_all};
 use smallvec::{SmallVec, smallvec};
@@ -22,93 +22,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// small integers and short tuples of them. Nothing may depend on a map's or a set's iteration order.
 pub use rustc_hash::{FxBuildHasher as FxBuild, FxHashMap, FxHashSet, FxHasher};
 
-/// Slice sorts that are compiled once for the whole program. The standard library's sorts are compiled once per type
-/// and closure, at several KB each. These cost an index list and a call per comparison, so don't use them on hot paths.
-pub trait SharedSort<T> {
-    fn shared_sort(&mut self)
-    where
-        T: Ord;
-    fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering);
-    fn shared_sort_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-    fn shared_sort_by_cached_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-    fn shared_sort_unstable(&mut self)
-    where
-        T: Ord;
-    fn shared_sort_unstable_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering);
-    fn shared_sort_unstable_by_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K);
-}
-
-impl<T> SharedSort<T> for [T] {
-    fn shared_sort(&mut self)
-    where
-        T: Ord,
-    {
-        index_sort::sort_slice_by(self, T::cmp);
-    }
-
-    /// Some of TypeScript's comparisons aren't total orders, and the standard library's sorts may panic on those. The
-    /// checker follows the Go version of TypeScript, and with a comparison like that only Go's own stable sort
-    /// algorithm produces the same order.
-    fn shared_sort_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering) {
-        index_sort::go_stable_sort_slice_by(self, compare);
-    }
-
-    fn shared_sort_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K) {
-        index_sort::sort_slice_by(self, |a, b| key(a).cmp(&key(b)));
-    }
-
-    fn shared_sort_by_cached_key<K: Ord>(&mut self, key: impl FnMut(&T) -> K) {
-        let keys: Vec<K> = self.iter().map(key).collect();
-        let mut order = index_sort::identity(self.len());
-        index_sort::sort_indices(&mut order, &mut |a, b| {
-            keys[a as usize].cmp(&keys[b as usize])
-        });
-        index_sort::apply_permutation_in_place(self, &mut order);
-    }
-
-    fn shared_sort_unstable(&mut self)
-    where
-        T: Ord,
-    {
-        index_sort::sort_slice_unstable_by(self, T::cmp);
-    }
-
-    fn shared_sort_unstable_by(&mut self, compare: impl FnMut(&T, &T) -> std::cmp::Ordering) {
-        index_sort::sort_slice_unstable_by(self, compare);
-    }
-
-    fn shared_sort_unstable_by_key<K: Ord>(&mut self, mut key: impl FnMut(&T) -> K) {
-        index_sort::sort_slice_unstable_by(self, |a, b| key(a).cmp(&key(b)));
-    }
-}
+pub use bun_sort::SharedSort;
 
 #[inline(always)]
 pub fn fx_hash<T: std::hash::Hash + ?Sized>(value: &T) -> u64 {
     let mut h = FxHasher::default();
     value.hash(&mut h);
     h.finish()
-}
-
-/// Returns the numbers below `count` in the order of their decimal text: 0, 1, 10, 100, 11, .., 2, 20, ..
-/// It compares no strings, so it's linear.
-pub fn in_order_of_decimal_text(count: usize) -> impl Iterator<Item = usize> {
-    let mut next = (count > 0).then_some(0);
-    std::iter::from_fn(move || {
-        let current = next?;
-        next = if current == 0 {
-            (count > 1).then_some(1)
-        } else if current * 10 < count {
-            Some(current * 10)
-        } else {
-            // The next number with the same digits in front, or with fewer of them.
-            let mut prefix = current;
-            while prefix % 10 == 9 || prefix + 1 >= count {
-                prefix /= 10;
-            }
-            (prefix > 0).then_some(prefix + 1)
-        };
-        Some(current)
-    })
 }
 
 /// True if `list` has `entry`. Whoever gets `false` adds `entry` to `list`. `listed` starts empty, belongs to `list`, and
@@ -145,6 +65,76 @@ pub fn number_repeated<K: Copy + Eq + std::hash::Hash>(keys: &[K]) -> FxHashMap<
         }
     }
     numbers
+}
+
+/// `orderedSet`: a set that keeps its keys in the order they were added. Up to `FEW` keys are searched one by one. Beyond
+/// that a hash map finds them, so adding `n` keys is never `n * n` steps. tsgo builds an intersection in one. Here it also
+/// replaces the symbol table that makes type parameters with the same name one symbol.
+pub(crate) struct OrderedSet<K> {
+    /// `values`
+    keys: SmallVec<[K; OrderedSet::<()>::FEW]>,
+    /// `valuesByKey`, with the index of each key in `keys`. Empty while there are at most `FEW` keys.
+    indexes: FxHashMap<K, u32>,
+}
+
+impl<K> OrderedSet<K> {
+    /// `orderedSetMapThreshold`
+    const FEW: usize = 16;
+
+    pub(crate) fn into_keys(self) -> SmallVec<[K; OrderedSet::<()>::FEW]> {
+        self.keys
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl<K> Default for OrderedSet<K> {
+    fn default() -> Self {
+        OrderedSet {
+            keys: SmallVec::new(),
+            indexes: FxHashMap::default(),
+        }
+    }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> OrderedSet<K> {
+    /// Returns how many keys were added before `key`, or `None` if it isn't in the set.
+    #[inline]
+    pub(crate) fn index_of(&self, key: K) -> Option<usize> {
+        match self.indexes.is_empty() {
+            true => self.keys.iter().position(|&known| known == key),
+            false => {
+                cold_path();
+                self.indexes.get(&key).map(|&index| index as usize)
+            }
+        }
+    }
+
+    /// Returns `index_of(key)`, and true if this call added the key.
+    #[inline]
+    pub(crate) fn insert_full(&mut self, key: K) -> (usize, bool) {
+        if let Some(index) = self.index_of(key) {
+            return (index, false);
+        }
+        let index = self.keys.len();
+        self.keys.push(key);
+        if index == Self::FEW {
+            cold_path();
+            self.indexes.extend(self.keys.iter().copied().zip(0..));
+        } else if index > Self::FEW {
+            cold_path();
+            self.indexes.insert(key, index as u32);
+        }
+        (index, true)
+    }
+
+    /// Returns true if this call added the key.
+    #[inline]
+    pub(crate) fn insert(&mut self, key: K) -> bool {
+        self.insert_full(key).1
+    }
 }
 
 /// A bit set of positions in a list. Methods that combine two sets expect both to be for lists of the same length. Sets
@@ -204,7 +194,8 @@ impl PositionSet {
 #[derive(Clone, Debug)]
 pub enum List<'p, T> {
     Permanent(&'p [T]),
-    Own(Vec<T>),
+    /// Its items are behind one pointer, as those of `Shared` are. A `Vec` would take more code to drop.
+    Own(Arc<Vec<T>>),
     Shared(Arc<Vec<T>>),
     One(T),
 }
@@ -215,15 +206,19 @@ impl<T> std::ops::Deref for List<'_, T> {
     fn deref(&self) -> &[T] {
         match self {
             List::Permanent(borrowed) => borrowed,
-            List::Own(own) => {
-                cold_path();
-                own
-            }
-            List::Shared(shared) => {
-                cold_path();
-                shared
-            }
             List::One(one) => std::slice::from_ref(one),
+            List::Own(_) | List::Shared(_) => self.heap_items(),
+        }
+    }
+}
+
+impl<T> List<'_, T> {
+    #[cold]
+    #[inline(never)]
+    fn heap_items(&self) -> &[T] {
+        match self {
+            List::Own(items) | List::Shared(items) => items,
+            List::Permanent(_) | List::One(_) => &[],
         }
     }
 }
@@ -233,8 +228,7 @@ impl<T: Clone> List<'_, T> {
     pub fn into_vec(self) -> Vec<T> {
         match self {
             List::Permanent(borrowed) => borrowed.to_vec(),
-            List::Own(own) => own,
-            List::Shared(shared) => Arc::unwrap_or_clone(shared),
+            List::Own(items) | List::Shared(items) => Arc::unwrap_or_clone(items),
             List::One(one) => vec![one],
         }
     }
@@ -250,7 +244,7 @@ impl<T> Default for List<'_, T> {
 impl<T> From<Vec<T>> for List<'_, T> {
     #[inline]
     fn from(own: Vec<T>) -> Self {
-        List::Own(own)
+        List::Own(Arc::new(own))
     }
 }
 
@@ -259,8 +253,7 @@ impl<T: Clone> From<List<'_, T>> for Box<[T]> {
     fn from(list: List<'_, T>) -> Self {
         match list {
             List::Permanent(borrowed) => borrowed.into(),
-            List::Own(own) => own.into(),
-            List::Shared(shared) => shared.as_slice().into(),
+            List::Own(items) | List::Shared(items) => items.as_slice().into(),
             List::One(one) => Box::new([one]),
         }
     }
@@ -709,7 +702,10 @@ impl<A: Allocator + Clone> WindowedSlots<A> {
             Some(free) if !is_too_full(before as usize + 1, slots.len()) => {
                 slots[free].store(slot_value(spread, index), Ordering::Release);
             }
-            _ => self.slot_table.add(window, before as usize, spread, index),
+            _ => {
+                cold_path();
+                self.slot_table.add(window, before as usize, spread, index);
+            }
         }
         // Only the lock holder writes it.
         len.store(before + 1, Ordering::Relaxed);
@@ -895,15 +891,23 @@ impl<K: Eq, V, A: Allocator + Clone> WindowedMap<K, V, A> {
 
 #[cfg(test)]
 mod tests {
-    use super::in_order_of_decimal_text;
+    use super::OrderedSet;
 
     #[test]
-    #[cfg_attr(miri, ignore = "no unsafe code, a string for every comparison")]
-    fn decimal_text_order_matches_a_sort_of_the_strings() {
-        for count in (0..=130).chain([999, 1000, 1001, 1234]) {
-            let mut sorted: Vec<usize> = (0..count).collect();
-            sorted.sort_by_key(usize::to_string);
-            assert_eq!(in_order_of_decimal_text(count).collect::<Vec<_>>(), sorted);
+    fn an_ordered_set_keeps_insertion_order_at_any_length() {
+        let mut keys = OrderedSet::default();
+        assert_eq!(keys.index_of(0u32), None);
+        for round in 0..2 {
+            for key in 0..40u32 {
+                assert_eq!(keys.insert_full(key * 7), (key as usize, round == 0));
+            }
         }
+        assert_eq!(keys.index_of(39 * 7), Some(39));
+        assert!(keys.index_of(1).is_none() && keys.insert(1) && !keys.insert(1));
+        assert!(
+            keys.into_keys()
+                .into_iter()
+                .eq((0..40).map(|key| key * 7).chain([1]))
+        );
     }
 }

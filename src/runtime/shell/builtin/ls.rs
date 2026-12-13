@@ -6,15 +6,15 @@ use bun_paths::Path;
 use bun_ptr::BackRef;
 use bun_sys::{E, O, S, dir_iterator};
 
-use crate::shell::builtin::{BadFlag, Builtin, Kind};
+use crate::shell::builtin::{Arg, BadFlag, Builtin, Kind, split_flags};
 use crate::shell::builtins::batch::Batch;
 use crate::shell::interpreter::{
     Interpreter, NodeId, PoolTask, ShellTask, ShellWork, shell_lstatat, shell_openat, shell_statat,
 };
 use crate::shell::yield_::Yield;
 
-pub(crate) fn start(interp: &Interpreter, cmd: NodeId) -> Yield {
-    let (flags, paths) = Builtin::of(interp, cmd).split_flags();
+pub(crate) fn start(interp: &mut Interpreter, cmd: NodeId, args: &[Arg]) -> Yield {
+    let (flags, paths) = split_flags(args);
     let mut opts = Opts::default();
     if let Err(flag) = flags.iter().try_for_each(|flag| opts.parse(flag)) {
         return Builtin::fail_flag(interp, cmd, flag);
@@ -301,7 +301,7 @@ fn format_time(timestamp: i64, now_secs: u64) -> [u8; 12] {
 
     let secs_of_day = (epoch_secs % 86_400) as u32;
     let days = (epoch_secs / 86_400) as i64;
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = bun_core::time::civil_from_days(days);
     let month_name = MONTH_NAMES[(month as usize).saturating_sub(1).min(11)];
 
     // Check if file is older than 6 months (approximately 180 days).
@@ -326,27 +326,12 @@ fn format_time(timestamp: i64, now_secs: u64) -> [u8; 12] {
     buf
 }
 
-/// Howard Hinnant's `civil_from_days` — converts days-since-1970-01-01 to a
-/// proleptic-Gregorian (year, month[1..=12], day[1..=31]).
-fn civil_from_days(z: i64) -> (i32, u8, u8) {
-    let z = z + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u32; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u8; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8; // [1, 12]
-    ((y + (m <= 2) as i64) as i32, m, d)
-}
-
 impl ShellWork for ShellLsTask {
     const TAG: bun_event_loop::TaskTag = bun_event_loop::task_tag::ShellLsTask;
     fn run_from_thread_pool(&mut self, task: &ShellTask) {
         Self::list(self, task)
     }
-    fn run_from_main_thread(&mut self, interp: &Interpreter) -> Yield {
+    fn run_from_main_thread(&mut self, interp: &mut Interpreter) -> Yield {
         let err = self.err.as_ref().map(|e| Kind::Ls.task_error(e));
         Batch::report(interp, self.cmd, err, core::mem::take(&mut self.output))
     }

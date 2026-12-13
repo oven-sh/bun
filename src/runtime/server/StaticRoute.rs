@@ -16,7 +16,7 @@ use crate::server::file_route::{status_for_preconditions, write_route_headers};
 use crate::server::jsc::{JSGlobalObject, JSValue, JsResult};
 use crate::server::{AnyServer, HTTPStatusText, RangeRequest, write_status};
 use crate::webcore::blob::BodyFacts;
-use crate::webcore::body::Value as BodyValue;
+use crate::webcore::body::{BodyMixin as _, Value as BodyValue};
 use crate::webcore::headers_ref::any_blob_content_type;
 use crate::webcore::{AnyBlob, Blob, FetchHeaders, InternalBlob, Response};
 
@@ -191,10 +191,6 @@ impl StaticRoute {
                         }
                         let blob = body_value.use_();
                         blob.set_global_this(global_this);
-                        debug_assert!(
-                            !blob.is_heap_allocated(),
-                            "expected blob not to be heap-allocated",
-                        );
                         *body_value = BodyValue::Blob(blob.dupe());
 
                         break 'brk AnyBlob::Blob(blob);
@@ -213,11 +209,15 @@ impl StaticRoute {
             // headers so re-registering the same `Response` serves the same type.
             if was_string {
                 let text_mime = bun_http_types::MimeType::TEXT;
-                response.get_or_create_headers(global_this)?.put_default(
+                response.ensure_headers(global_this)?;
+                let headers = response.swap_init_headers().unwrap();
+                let result = headers.put_default(
                     HTTPHeaderName::ContentType,
                     &bun_core::StringView::ascii(text_mime.value.as_ref()),
                     global_this,
-                )?;
+                );
+                response.set_init_headers(Some(headers));
+                result?;
             }
 
             return Ok(Some(Self::init_from_any_blob_with_headers(
@@ -247,8 +247,8 @@ impl StaticRoute {
     }
 
     // HEAD requests have no body.
-    pub(crate) fn on_head_request(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::HEAD, &mut req, resp) {
+    pub(crate) fn on_head_request(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
+        if self.render_precondition(Method::HEAD, &req, resp) {
             return;
         }
 
@@ -289,14 +289,13 @@ impl StaticRoute {
             self.on_head_request(req, resp);
         } else {
             // For other methods, use the original behavior
-            let mut req = req;
             req.set_yield(false);
             self.on(resp);
         }
     }
 
-    pub(crate) fn on_get(self: RefPtr<Self>, mut req: AnyRequest, resp: AnyResponse) {
-        if self.render_precondition(Method::GET, &mut req, resp) {
+    pub(crate) fn on_get(self: RefPtr<Self>, req: AnyRequest, resp: AnyResponse) {
+        if self.render_precondition(Method::GET, &req, resp) {
             return;
         }
 
@@ -308,9 +307,7 @@ impl StaticRoute {
     pub(crate) fn on(self: RefPtr<Self>, resp: AnyResponse) {
         debug_assert!(self.server.get().is_some());
         self.on_response_start();
-        let mut finished = false;
-        self.do_render_blob(resp, &mut finished);
-        if finished {
+        if self.do_render_blob(resp) {
             self.on_response_complete(resp);
             return;
         }
@@ -349,20 +346,23 @@ impl StaticRoute {
         }
     }
 
-    fn do_render_blob(&self, resp: AnyResponse, did_finish: &mut bool) {
+    /// Returns whether the response is finished.
+    fn do_render_blob(&self, resp: AnyResponse) -> bool {
         // We are not corked
         // The body is small
         // Faster to do the memcpy than to do the two network calls
         // We are not streaming
         // This is an important performance optimization
         if self.blob.fast_size() < 16384 - 1024 {
-            resp.corked(|| self.do_render_blob_corked(resp, did_finish));
+            let mut finished = false;
+            resp.corked(|| finished = self.do_render_blob_corked(resp));
+            finished
         } else {
-            self.do_render_blob_corked(resp, did_finish);
+            self.do_render_blob_corked(resp)
         }
     }
 
-    fn do_render_blob_corked(&self, resp: AnyResponse, did_finish: &mut bool) {
+    fn do_render_blob_corked(&self, resp: AnyResponse) -> bool {
         self.render_metadata(resp);
         // A null-body status never puts body bytes on the wire, the same drop
         // `render` and `FileRoute` already do. Writing them here with no
@@ -372,13 +372,11 @@ impl StaticRoute {
             // any but the 200's length).
             if self.status_code == 304 {
                 resp.end_without_body(resp.should_close_connection());
-                *did_finish = true;
-            } else {
-                *did_finish = resp.try_end(b"", 0, resp.should_close_connection());
+                return true;
             }
-            return;
+            return resp.try_end(b"", 0, resp.should_close_connection());
         }
-        self.render_bytes(resp, did_finish);
+        self.on_writable_bytes(0, resp)
     }
 
     fn on_writable(self: RefPtr<Self>, write_offset: u64, resp: AnyResponse) -> bool {
@@ -401,10 +399,6 @@ impl StaticRoute {
         resp.try_end(bytes, all_bytes.len(), resp.should_close_connection())
     }
 
-    fn render_bytes(&self, resp: AnyResponse, did_finish: &mut bool) {
-        *did_finish = self.on_writable_bytes(0, resp);
-    }
-
     fn render_metadata(&self, resp: AnyResponse) {
         write_status(resp, self.status_code);
         write_route_headers(&self.headers, self.server.get(), resp);
@@ -424,7 +418,7 @@ impl StaticRoute {
     }
 
     /// Writes a 412 or 304 response and returns `true` when a precondition short-circuits the request.
-    fn render_precondition(&self, method: Method, req: &mut AnyRequest, resp: AnyResponse) -> bool {
+    fn render_precondition(&self, method: Method, req: &AnyRequest, resp: AnyResponse) -> bool {
         let status = status_for_preconditions(
             req,
             method,
@@ -441,7 +435,7 @@ impl StaticRoute {
         status != self.status_code && self.render_bodiless(req, resp, status)
     }
 
-    fn render_bodiless(&self, req: &mut AnyRequest, resp: AnyResponse, status: u16) -> bool {
+    fn render_bodiless(&self, req: &AnyRequest, resp: AnyResponse, status: u16) -> bool {
         req.set_yield(false);
         self.on_response_start();
         write_status(resp, status);

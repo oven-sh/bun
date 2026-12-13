@@ -9,6 +9,7 @@ use crate::oxlint_help::{Help, Part};
 use crate::rule::{Meta, Plugin};
 use crate::span::Span;
 use bun_core::printer::json_stringify;
+use bun_sort::SharedSort;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -226,7 +227,7 @@ impl LintMessage {
         if with_types.is_empty() {
             return false;
         }
-        with_types.sort_unstable();
+        with_types.shared_sort();
         let mut is_hidden = vec![false; messages.len()];
         for from in 0..messages.len() {
             let Some(claim) = messages[from].claim.filter(|it| !it.with_types) else {
@@ -513,9 +514,8 @@ pub(crate) fn write_js_string(out: &mut Vec<u8>, value: &Json) {
 /// requested in ascending order.
 pub struct Utf16Offsets<'t> {
     text: &'t [u8],
-    is_ascii: bool,
-    /// A byte offset and what it converts to.
-    last: (u32, u32),
+    /// A byte offset and what it converts to. `None` if `text` is ASCII.
+    last: Option<(u32, u32)>,
 }
 
 impl<'t> Utf16Offsets<'t> {
@@ -523,15 +523,14 @@ impl<'t> Utf16Offsets<'t> {
     pub fn new(text: &'t [u8]) -> Self {
         Utf16Offsets {
             text,
-            is_ascii: bun_core::strings::first_non_ascii(text).is_none(),
-            last: (0, 0),
+            last: bun_core::strings::first_non_ascii(text).map(|_| (0, 0)),
         }
     }
 
     pub fn convert(&mut self, offset: u32) -> i64 {
-        if self.is_ascii {
+        let Some(last) = &mut self.last else {
             return i64::from(offset);
-        }
+        };
         let start = if self.text.starts_with(b"\xEF\xBB\xBF") {
             3
         } else {
@@ -543,15 +542,15 @@ impl<'t> Utf16Offsets<'t> {
         // Offsets past the end of the text are carried over one to one.
         let beyond = offset.saturating_sub(self.text.len() as u32);
         let offset = offset - beyond;
-        if offset < self.last.0 || self.last.0 < start {
-            self.last = (start, 0);
+        if offset < last.0 || last.0 < start {
+            *last = (start, 0);
         }
-        let between = &self.text[self.last.0 as usize..offset as usize];
-        self.last = (
+        let between = &self.text[last.0 as usize..offset as usize];
+        *last = (
             offset,
-            self.last.1 + bun_core::strings::utf8_decoded_len_utf16(between),
+            last.1 + bun_core::strings::utf8_decoded_len_utf16(between),
         );
-        i64::from(self.last.1) + i64::from(beyond)
+        i64::from(last.1) + i64::from(beyond)
     }
 }
 

@@ -5,16 +5,17 @@
 
 const EventEmitter = require("node:events");
 
-const {
-  createWebSocket,
-  createWebSocketOverStream,
-  detach,
-  feed,
-  remoteAddress,
-  sendFrame: clientSendFrame,
-  setRef,
-  streamClosed,
-} = $cpp("JSWebSocket.cpp", "createWebSocketBindingForWs") as NativeClientBinding;
+const createWebSocket = $bindgen("WebSocket.bind.ts", "createWebSocket") as NativeClientBinding["createWebSocket"];
+const createWebSocketOverStream = $bindgen(
+  "WebSocket.bind.ts",
+  "createWebSocketOverStream",
+) as NativeClientBinding["createWebSocketOverStream"];
+const detach = $bindgen("WebSocket.bind.ts", "detach") as NativeClientBinding["detach"];
+const feed = $bindgen("WebSocket.bind.ts", "feed") as NativeClientBinding["feed"];
+const remoteAddress = $bindgen("WebSocket.bind.ts", "remoteAddress") as NativeClientBinding["remoteAddress"];
+const clientSendFrame = $bindgen("WebSocket.bind.ts", "sendFrame") as NativeClientBinding["sendFrame"];
+const setRef = $bindgen("WebSocket.bind.ts", "setRef") as NativeClientBinding["setRef"];
+const streamClosed = $bindgen("WebSocket.bind.ts", "streamClosed") as NativeClientBinding["streamClosed"];
 const upgradeSocketToWebSocket = $bindgen("node_http_binding.bind.ts", "upgradeSocketToWebSocket") as (
   server: unknown,
   socketHandle: unknown,
@@ -235,7 +236,7 @@ interface NativeClientBinding {
     fin: boolean,
     compress: boolean,
     // False if the connection has ended, so nothing was sent. Its 'close' is queued behind the current task.
-  ): false | undefined;
+  ): boolean;
   setRef(ws: NativeClient, ref: boolean): void;
   remoteAddress(ws: NativeClient): { address: string; family: "IPv4" | "IPv6"; port: number } | undefined;
 }
@@ -1393,7 +1394,7 @@ class WebSocket extends EventEmitter {
     } else if (transport === NATIVE_CLIENT) {
       const sent = clientSendFrame(this[kNative] as NativeClient, data, opcode, !!fin, !!compress);
       this[kFirstFragment] = !!fin;
-      scheduleSendCallback(this, sent === false || (this[kNative] as NativeClient).bufferedAmount !== 0, cb);
+      scheduleSendCallback(this, !sent || (this[kNative] as NativeClient).bufferedAmount !== 0, cb);
     } else {
       this[kWriteCallback] = cb ? waitingCallback(cb) : undefined;
       try {
@@ -1683,7 +1684,7 @@ function setCloseTimer(websocket: WebSocket): void {
 }
 
 // lib/receiver.js errors by code: [constructor, message, has "Invalid WebSocket frame: " prefix, status code].
-// The native client's codes and status codes come from `ErrorCode::info()` in src/http_jsc/websocket_client.rs.
+// The native client's codes and status codes come from `ErrorCode::info()` in src/runtime/webcore/websocket/websocket_client.rs.
 const receiverErrors = {
   __proto__: null,
   WS_ERR_EXPECTED_FIN: [RangeError, "FIN must be set", true, 1002],
@@ -2012,15 +2013,14 @@ function socketOnClose(this: ServerSocket): void {
 
     // The socket closed with unread data in its buffer, which may include the Close frame.
     const { readableLength } = this;
+    const closeFrameSent = websocket._closeFrameSent;
 
     if (!this.readableEnded && !websocket._closeFrameReceived && !websocket._errorEmitted && readableLength) {
-      const closeFrameSent = websocket._closeFrameSent;
-
       feed(native, this.read(readableLength) as Buffer);
-      websocket._closeFrameSent = closeFrameSent;
     }
 
     streamClosed(native);
+    websocket._closeFrameSent = closeFrameSent;
   }
 
   this[kWebSocket] = undefined;

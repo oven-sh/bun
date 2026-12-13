@@ -1,6 +1,6 @@
 //! Child-side IPC channel state and JS host entry points for `crate::ipc`.
 //!
-//! The VM records only a `PendingIpc { fd, advanced }` at env load; the
+//! The VM records only a `PendingIpc { fd, mode }` at env load; the
 //! channel itself (one per JS thread) lives here.
 
 use crate::ipc::{
@@ -429,12 +429,7 @@ pub(crate) fn get_ipc_instance(
         return None;
     }
     let pending = vm.pending_ipc.take()?;
-    let fd = pending.fd;
-    let mode = if pending.advanced {
-        IPC::Mode::Advanced
-    } else {
-        IPC::Mode::Json
-    };
+    let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
 
     vm.event_loop().ensure_waker();
@@ -456,7 +451,7 @@ pub(crate) fn get_ipc_instance(
     let data = {
         let data = SendQueue::new(mode, Some(IPC::SendQueueOwner::Instance));
         if data.windows_configure_client(fd).is_err() {
-            bun_core::output::warn(&format_args!("Unable to start IPC pipe '{:?}'", fd));
+            bun_core::warn!("Unable to start IPC pipe '{:?}'", fd);
             return None;
         }
 

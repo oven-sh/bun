@@ -15,7 +15,7 @@ Bun reports a Node.js version for compatibility with the Node.js ecosystem. This
 
 ### 1. The CI image spec
 
-- `scripts/build/ci-images/spec.ts` - Update `pins.nodejs.version`. The build system's `NODEJS_VERSION` imports it, and the CI images that change are rebaked by the next build. The macOS test machines get it the next time `scripts/darwin-ci` bakes them.
+- `scripts/build/ci-images/spec.ts` - Update `pins.nodejs.version` and `pins.nodejs.sha256`. The build system's `NODEJS_VERSION` imports it, and the CI images that change are rebaked by the next build. The macOS test machines get it the next time `scripts/darwin-ci` bakes them.
 
 ### 2. The ABI version
 

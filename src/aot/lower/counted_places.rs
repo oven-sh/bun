@@ -4,10 +4,11 @@ use bun_sema::hir::{
     MemberId, MemberKind, ModifierKind, PropKey, Span, StmtId, StmtKind, VarKind,
 };
 use bun_sema::program::CompiledModule;
+use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 
 use super::class::{
-    PrintedForEachObject, decorators_of, find_keys_that_hold_decorators,
+    PrintedConstructor, PrintedForEachObject, decorators_of, find_keys_that_hold_decorators,
     find_what_is_printed_for_each_object, has_decorators, is_printed_as_getter_and_setter,
     runtime_members,
 };
@@ -184,7 +185,7 @@ impl Finder<'_, '_> {
                 ranges.push((start, end, Ok(id)));
             }
         }
-        ranges.sort_unstable_by_key(|&(start, end, _)| (start, u32::MAX - end));
+        ranges.sort_by_number(|&(start, end, _)| (start, u32::MAX - end));
         let mut open: Vec<usize> = Vec::new();
         for (start, end, id) in ranges {
             while open
@@ -256,7 +257,7 @@ impl Finder<'_, '_> {
                 self.suspensions.push(statement.start);
             }
         }
-        self.suspensions.sort_unstable();
+        self.suspensions.sort_numbers();
     }
 
     fn suspends(&self, statement: StmtId) -> bool {
@@ -563,24 +564,23 @@ impl Finder<'_, '_> {
         let Some(first_member) = hir[class].members.iter().next() else {
             return;
         };
-        if !printed.makes_constructor && !printed.stands_at_statement {
+        if printed.constructor != PrintedConstructor::Made && !printed.stands_at_statement {
             return;
         }
         let brace = hir[first_member].loc.pos.saturating_sub(1);
-        let written = printed.written_constructor;
-        let (counter, position) = match written {
-            Some(written) => match self.places.functions.get(&written) {
+        let (counter, position) = match printed.constructor {
+            PrintedConstructor::Written(written) => match self.places.functions.get(&written) {
                 Some(&counter) => (counter, hir[written].text_start),
                 None => return,
             },
-            None if printed.makes_constructor => {
+            PrintedConstructor::Made => {
                 let around = self.function_at(hir[class].start);
                 let range = (brace, brace + 1);
                 (self.add_function(b'f', range, around, brace), brace)
             }
-            None => (self.add(b'b', brace, brace + 1, None), brace),
+            PrintedConstructor::None => (self.add(b'b', brace, brace + 1, None), brace),
         };
-        if written.is_none() {
+        if !matches!(printed.constructor, PrintedConstructor::Written(_)) {
             self.places.made_constructors.insert(class, counter);
         }
         if printed.stands_at_statement {

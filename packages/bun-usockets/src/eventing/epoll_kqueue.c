@@ -240,10 +240,9 @@ struct us_loop_t *us_create_loop(void (*pre_cb)(struct us_loop_t *loop), void (*
     return loop;
 }
 
-/* Dispatches ready_polls[first..]. */
-static void us_internal_dispatch_ready_polls(struct us_loop_t *loop, int first) {
+static void us_internal_dispatch_ready_polls(struct us_loop_t *loop) {
 #ifdef LIBUS_USE_EPOLL
-    for (loop->current_ready_poll = first; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
+    for (loop->current_ready_poll = 0; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
         struct us_poll_t *poll = GET_READY_POLL(loop, loop->current_ready_poll);
         if (LIKELY(poll)) {
             if (CLEAR_POINTER_TAG(poll) != poll) {
@@ -284,7 +283,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop, int first) 
     struct kevent_flags coalesced[LIBUS_MAX_READY_POLLS]; /* no zeroing needed — every index is written in the first pass */
 
     /* First pass: decode kevents and coalesce same-poll entries */
-    for (int i = first; i < loop->num_ready_polls; i++) {
+    for (int i = 0; i < loop->num_ready_polls; i++) {
         struct us_poll_t *poll = GET_READY_POLL(loop, i);
         if (!poll || CLEAR_POINTER_TAG(poll) != poll) {
             coalesced[i] = (struct kevent_flags){ .skip = 1 };
@@ -315,7 +314,7 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop, int first) 
         /* Look backward for a prior entry with the same poll to coalesce into.
          * Kqueue returns at most 2 kevents per fd (READ + WRITE). */
         int merged = 0;
-        for (int j = i - 1; j >= first; j--) {
+        for (int j = i - 1; j >= 0; j--) {
             if (!coalesced[j].skip && GET_READY_POLL(loop, j) == poll) {
                 coalesced[j].readable |= bits.readable;
                 coalesced[j].writable |= bits.writable;
@@ -329,20 +328,13 @@ static void us_internal_dispatch_ready_polls(struct us_loop_t *loop, int first) 
                 break;
             }
         }
-        /* A nested tick resumes an outer pass's batch, and that pass dispatched this entry's bits with its earlier entry. */
-        for (int j = first - 1; !merged && j >= 0; j--) {
-            if (GET_READY_POLL(loop, j) == poll) {
-                coalesced[i] = (struct kevent_flags){ .skip = 1 };
-                merged = 1;
-            }
-        }
         if (!merged) {
             coalesced[i] = bits;
         }
     }
 
     /* Second pass: dispatch everything in order — tagged pointers and coalesced events */
-    for (loop->current_ready_poll = first; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
+    for (loop->current_ready_poll = 0; loop->current_ready_poll < loop->num_ready_polls; loop->current_ready_poll++) {
         struct us_poll_t *poll = GET_READY_POLL(loop, loop->current_ready_poll);
         if (!poll) continue;
 
@@ -419,7 +411,7 @@ static void us_internal_drain_ready_polls(struct us_loop_t *loop) {
             loop->num_ready_polls = 0;
             break;
         }
-        us_internal_dispatch_ready_polls(loop, 0);
+        us_internal_dispatch_ready_polls(loop);
     }
 }
 
@@ -454,17 +446,8 @@ void us_internal_loop_wait(struct us_loop_t *loop, const struct timespec *timeou
     loop->current_ready_poll = 0;
 }
 
-int us_internal_loop_dispatch_rest_of_batch(struct us_loop_t *loop) {
-    const int undispatched = loop->current_ready_poll + 1;
-    if (LIKELY(undispatched >= loop->num_ready_polls)) {
-        return 0;
-    }
-    us_internal_dispatch_ready_polls(loop, undispatched);
-    return 1;
-}
-
 void us_internal_loop_dispatch(struct us_loop_t *loop) {
-    us_internal_dispatch_ready_polls(loop, 0);
+    us_internal_dispatch_ready_polls(loop);
     us_internal_drain_ready_polls(loop);
 }
 
@@ -822,6 +805,8 @@ struct us_internal_async *us_internal_create_async(struct us_loop_t *loop) {
 
     us_free(a->machport_buf);
     us_free(a);
+    /* Mach sets no errno, and the caller of us_create_loop reads one. */
+    errno = ENOMEM;
     return NULL;
 }
 

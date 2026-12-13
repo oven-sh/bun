@@ -34,7 +34,7 @@
 #endif
 
 #if !defined(LIBUS_ASAN)
-#include "mimalloc.h"
+#include "bun_malloc.h"
 #ifndef us_calloc
 #define us_calloc mi_calloc
 #endif
@@ -131,6 +131,23 @@
 #include "stddef.h"
 #include <stdint.h>
 
+/* Memory for bytes that a peer chooses. us_free() frees it. In a build with domains it lies apart from everything that has pointers. */
+#if defined(BUN_HARDENED_MALLOC) && !defined(LIBUS_ASAN)
+#ifdef __cplusplus
+extern "C" {
+#endif
+void *Bun__allocateBytes(size_t size);
+void *Bun__reallocateBytes(void *block, size_t size);
+#ifdef __cplusplus
+}
+#endif
+#define us_malloc_bytes Bun__allocateBytes
+#define us_realloc_bytes Bun__reallocateBytes
+#else
+#define us_malloc_bytes us_malloc
+#define us_realloc_bytes us_realloc
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -184,6 +201,7 @@ struct us_udp_packet_buffer_t;
  * SSL_CTX` / `typedef struct ssl_st SSL`. */
 struct ssl_ctx_st;
 struct ssl_st;
+struct x509_st;
 
 /* Public interface for UDP sockets */
 
@@ -201,7 +219,14 @@ int us_udp_socket_bound_port(struct us_udp_socket_t *s);
 /* Peeks peer addr (sockaddr) of received packet */
 char *us_udp_packet_buffer_peer(struct us_udp_packet_buffer_t *buf, int index);
 
-int us_udp_socket_send(struct us_udp_socket_t *s, void** payloads, size_t* lengths, void** addresses, int num);
+/* address is a sockaddr, or NULL for the peer of a connected socket */
+struct us_udp_datagram_t {
+    void *payload;
+    size_t length;
+    void *address;
+};
+
+int us_udp_socket_send(struct us_udp_socket_t *s, const struct us_udp_datagram_t *datagrams, int num);
 
 /* Creates a (heavy-weight) UDP socket with a user space ring buffer. Again, this one is heavy weight and
  * shoud be reused. One entire QUIC server can be implemented using only one single UDP socket so weight
@@ -405,6 +430,8 @@ int us_ssl_parse_pkcs12(const char *data, size_t len, const char *pass,
 void us_socket_sni_resolve(us_socket_r s, struct ssl_ctx_st *ctx, int error);
 /* For a context that didn't get the digest of its options as session id context (create_ssl_context_with_digest). */
 void us_ssl_ctx_set_own_session_id_context(struct ssl_ctx_st *ctx);
+/* Whether the application named the sessions of `ctx`. Without a name, a server that calls us_ssl_on_psk resumes none. */
+void us_ssl_ctx_set_has_session_name(struct ssl_ctx_st *ctx, int has_name);
 /* 1 iff a client-certificate verification error has to close the connection: request_cert and reject_unauthorized. */
 int us_socket_rejects_unauthorized(us_socket_r s);
 int us_ssl_ctx_reject_unauthorized(struct ssl_ctx_st *ctx);
@@ -421,7 +448,12 @@ int us_ssl_sni_refused(const struct ssl_st *ssl);
 /* For a server-side SSL, before its handshake starts. us_dispatch_alpn_offer then runs before BoringSSL picks the
  * cipher, the certificate and the session: ahead of the server name resolvers on TLS 1.3, after them on TLS 1.2. */
 void us_ssl_on_alpn_offer(struct ssl_st *ssl);
-/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificate, key and CAs, with `sid_ctx` as its session
+/* Before the handshake starts: turns on the PSK suites of the cipher list, whose key us_dispatch_psk then supplies.
+ * A server sends `identity_hint` unless it is empty. Returns 0, with nothing turned on, if that is too long. */
+int us_ssl_on_psk(struct ssl_st *ssl, const char *identity_hint);
+/* The local certificate, borrowed: of several, the one the handshake selected, like OpenSSL's SSL_get_certificate. */
+struct x509_st *us_ssl_get_certificate(struct ssl_st *ssl);
+/* node:tls setKeyCert() on a server: gives this connection `ctx`'s certificates, keys and CAs, with `sid_ctx` as its session
  * id context. A context that SNI selects later replaces them. Returns 0 if `ctx` has no certificate. */
 int us_ssl_set_key_cert(struct ssl_st *ssl, struct ssl_ctx_st *ctx, const unsigned char *sid_ctx, size_t sid_ctx_length);
 
@@ -682,6 +714,8 @@ int us_socket_ssl_close_waits_for_spill(us_socket_r s) nonnull_fn_decl;
 struct us_socket_t *us_socket_close(us_socket_r s, int code, void *reason) __attribute__((nonnull(1)));
 /* Closes before it returns. A TLS socket first sends what the kernel takes now: its unsent ciphertext, then close_notify. */
 struct us_socket_t *us_socket_close_now(us_socket_r s) nonnull_fn_decl;
+/* Linux sends a FIN and resets once that is acknowledged, which leaves no TIME_WAIT. Skips the FIN where it would queue behind unsent bytes, and on other systems. */
+struct us_socket_t *us_socket_close_fin_then_reset(us_socket_r s) nonnull_fn_decl;
 /* How long a socket whose owner let go waits for its peer: to answer the FIN, or over TLS to take the unsent ciphertext and then to answer the close_notify. */
 #define LIBUS_LINGER_SECONDS 10
 /* How much input us_socket_close_lingering drops. Past it the socket stops reading, so the peer's send blocks and it turns to what it hasn't read yet. */
@@ -745,9 +779,6 @@ int us_socket_set_tos(us_socket_r s, int tos);
 int us_socket_get_tos(us_socket_r s);
 void us_socket_resume(us_socket_r s);
 void us_socket_pause(us_socket_r s);
-/* Pause and resume without the writable event that those ask for. */
-void us_socket_hold_reads(us_socket_r s);
-void us_socket_release_reads(us_socket_r s);
 #ifndef WIN32
 void us_socket_read_now(us_socket_r s);
 #endif

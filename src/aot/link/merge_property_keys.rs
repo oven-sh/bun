@@ -2,6 +2,7 @@ use super::numbering::TableIds;
 use super::tables::LinkTables;
 use crate::ir::parallel::map_each;
 use crate::ir::{Id, InParallel, PropertyKey, PropertyKeyId, PropertyKeyTable};
+use bun_sort::SharedSort;
 
 fn find_program_id<I: Id>(id: Option<I>, program_ids: &[Option<I>]) -> Option<Option<I>> {
     match id {
@@ -30,7 +31,7 @@ fn remap_key(key: &PropertyKey, ids: &TableIds) -> Option<PropertyKey> {
 }
 
 fn sort_distinct_keys(keys: &mut Vec<PropertyKey>) {
-    keys.sort();
+    keys.shared_sort();
     keys.dedup();
 }
 

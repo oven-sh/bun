@@ -33,7 +33,9 @@ let serverSocket;
 function ready() {
   if (clientSocket && serverSocket) {
     clientSocket.destroy();
-    serverSocket.write(buf);
+    // Bun: Windows takes the first writes whole. With no write pending, the FIN
+    // closes the socket without an error if it is read ahead of the reset.
+    while (serverSocket.write(buf));
   }
 }
 

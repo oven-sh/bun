@@ -1154,8 +1154,8 @@ nativeTests.test_reference_unref_in_finalizer = async gc => {
     }
   }
 
-  // Wait for async operations
-  await new Promise(resolve => setTimeout(resolve, 50));
+  // Node calls the finalizers ahead of the immediates. A timer that is due comes before both.
+  await new Promise(resolve => setImmediate(resolve));
 
   // Force final GC
   if (gc) {

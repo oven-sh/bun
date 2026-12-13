@@ -65,6 +65,9 @@ pub mod ffi {
         /// Set to 0 when unregistering.
         pub safe static Bun__currentSyncPID: core::sync::atomic::AtomicI64;
 
+        /// `_PATH_DEFPATH`. Never null, never written.
+        pub safe static BUN_DEFAULT_PATH_FOR_SPAWN: bun_core::CStrRef<'static>;
+
         /// Forwards a signal that arrived before the child PID was known.
         /// Call after a `SeqCst` store of the PID.
         pub safe fn Bun__sendPendingSignalIfNecessary();
@@ -72,6 +75,8 @@ pub mod ffi {
         /// `kill(2)`. safe: by-value integers only; a bad pid or signal is an errno, never UB. Async-signal-safe.
         #[cfg(unix)]
         pub safe fn kill(pid: pid_t, sig: c_int) -> c_int;
+        #[cfg(unix)]
+        pub safe fn waitpid(pid: pid_t, status: Option<&mut c_int>, options: c_int) -> pid_t;
     }
 }
 

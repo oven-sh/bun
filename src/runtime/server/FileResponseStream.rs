@@ -17,7 +17,7 @@ use bun_io::{BufferedReader, FileType, IoEvent, Owner, PollTag, ReadResult, Read
 use bun_jsc::JsCell;
 use bun_ptr::RefPtr;
 use bun_sys::{self as sys, Fd, File, MaybeOwnedFile};
-use bun_uws::{AnyResponse, WriteResult};
+use bun_uws::{AnyResponse, StoredResponse, WriteResult};
 
 use crate::server::jsc::VirtualMachine;
 use crate::server::{DirectoryRoute, FileRoute, PendingRequest};
@@ -27,7 +27,8 @@ bun_output::declare_scope!(FileResponseStream, hidden);
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct FileResponseStream {
     ref_count: Cell<u32>,
-    resp: Cell<AnyResponse>,
+    /// Not used after the call that sets `RESPONSE_DONE` has returned. `on_aborted` is one such call.
+    resp: StoredResponse,
     event_loop: bun_io::EventLoopCtx,
     reader: BufferedReader,
     /// After `reader`, whose poll goes first.
@@ -117,10 +118,9 @@ impl Drop for StreamFd {
 
 pub(crate) struct StartOptions {
     pub fd: StreamFd,
-    pub resp: AnyResponse,
+    pub resp: StoredResponse,
     pub vm: bun_ptr::BackRef<VirtualMachine>,
     pub file_type: FileType,
-    pub pollable: bool,
     /// Byte offset into the file to begin reading from.
     pub offset: u64,
     /// Maximum bytes to send; `None` reads to EOF. For regular files this
@@ -172,11 +172,11 @@ impl StreamOwner {
 
 impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
-        let use_sendfile = can_sendfile(opts.resp, opts.file_type, opts.length);
+        let use_sendfile = can_sendfile(opts.resp.get(), opts.file_type, opts.length);
 
         let owned = RefPtr::new(FileResponseStream {
             ref_count: Cell::new(1),
-            resp: Cell::new(opts.resp),
+            resp: opts.resp,
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,
             owner: Cell::new(Some(opts.owner)),
@@ -222,7 +222,7 @@ impl FileResponseStream {
         if use_sendfile {
             this_ref.sendfile.set(Sendfile {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
-                socket_fd: opts.resp.get_native_handle(),
+                socket_fd: resp.get_native_handle(),
                 offset: opts.offset,
                 remain: opts.length.expect("can_sendfile gates None"),
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -238,27 +238,20 @@ impl FileResponseStream {
             opts.offset > 0 || (!this_ref.fd.0.is_owned() && opts.file_type == FileType::File);
         this_ref.start_reader(
             opts.file_type,
-            opts.pollable,
             positional.then_some(opts.offset),
             opts.length,
         );
     }
 
     /// Reads with `pread` from `offset`, or with `read` from the fd's position if `None`.
-    fn start_reader(
-        &self,
-        file_type: FileType,
-        pollable: bool,
-        offset: Option<u64>,
-        length: Option<u64>,
-    ) {
+    fn start_reader(&self, file_type: FileType, offset: Option<u64>, length: Option<u64>) {
         let Some(this) = self.self_ref.get().as_ref().map(RefPtr::as_ptr) else {
             return;
         };
         let reader = &self.reader;
+        let pollable = file_type != FileType::File;
         reader.update_flags(|f| {
-            f.set(ReaderFlags::POLLABLE, pollable);
-            f.set(ReaderFlags::NONBLOCKING, file_type != FileType::File);
+            f.set(ReaderFlags::POLLABLE | ReaderFlags::NONBLOCKING, pollable);
             f.set(ReaderFlags::SOCKET, file_type == FileType::Socket);
         });
         // The reader reports the end of the body as EOF, so `on_read_chunk` ends the response there like at a real EOF.
@@ -437,7 +430,7 @@ impl FileResponseStream {
                 sys::E::EINVAL | sys::E::ENOSYS | sys::E::ENOTSUP | sys::E::EPERM => {
                     self.mode.set(Mode::Reader);
                     let sf = self.sendfile.get();
-                    self.start_reader(FileType::File, false, Some(sf.offset), Some(sf.remain));
+                    self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
                     return true;
                 }
                 _ => {
@@ -491,7 +484,7 @@ impl FileResponseStream {
         // *this* HTTP socket: an upgrade (us_socket_adopt) is only reachable
         // from a live in-flight request, and this one just completed. And if
         // anything in the frame closed it, the shim's leading
-        // us_socket_is_closed check returns before touching the destructed
+        // us_socket_is_closed check returns before touching the
         // ext. Only `finish()` runs after this, and it never touches `resp`.
         resp.close_if_done_and_marked();
         self.finish();

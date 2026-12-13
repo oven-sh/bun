@@ -81,7 +81,7 @@ impl XML {
     /// that does not borrow the source) lives in `bump`.
     pub fn parse<'a>(
         source: &'a Source<'a>,
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         options: Options,
     ) -> crate::Result<Expr> {
@@ -95,7 +95,7 @@ impl XML {
     pub fn parse_utf16<'a>(
         source: &'a Source<'a>,
         units: &'a [u16],
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         mut options: Options,
     ) -> crate::Result<Expr> {
@@ -106,7 +106,7 @@ impl XML {
     fn parse_units<'a, U: Unit>(
         source: &'a Source<'a>,
         contents: &'a [U],
-        log: &mut Log,
+        log: &Log,
         bump: &'a Bump,
         options: Options,
     ) -> crate::Result<Expr> {
@@ -733,9 +733,7 @@ enum Resolved<'a, U: Unit> {
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum FrameKind {
-    /// The document entity. Line ends are normalized while scanning it.
-    Document,
+enum Inclusion {
     /// A general entity included in content (§4.4.2).
     Content,
     /// An entity included in a literal (§4.4.5): quotes inside it are data.
@@ -744,19 +742,47 @@ enum FrameKind {
     Declarations,
 }
 
+#[derive(Copy, Clone)]
+enum FrameKind<'a, U: Unit> {
+    /// The document entity. Line ends are normalized while scanning it.
+    Document,
+    /// The replacement text of an entity.
+    Entity {
+        name: &'a [U],
+        is_parameter: bool,
+        inclusion: Inclusion,
+    },
+}
+
+impl<'a, U: Unit> FrameKind<'a, U> {
+    /// (name, is-parameter)
+    fn entity(self) -> Option<(&'a [U], bool)> {
+        match self {
+            FrameKind::Document => None,
+            FrameKind::Entity {
+                name, is_parameter, ..
+            } => Some((name, is_parameter)),
+        }
+    }
+}
+
 struct Frame<'a, U: Unit> {
     src: &'a [U],
     pos: usize,
     id: u32,
-    kind: FrameKind,
-    /// The entity this frame is the replacement text of: (name, is-parameter).
-    entity: Option<(&'a [U], bool)>,
+    kind: FrameKind<'a, U>,
     /// Where diagnostics for tokens read from this frame point: the position
     /// of the outermost reference in the document.
     report_pos: usize,
 }
 
 // ── scanner ─────────────────────────────────────────────────────────────────
+
+#[derive(Copy, Clone)]
+enum ByteOrder {
+    BigEndian,
+    LittleEndian,
+}
 
 /// Owns the byte cursor, the input-frame stack and the entity tables; the
 /// only component that reads bytes.
@@ -766,8 +792,7 @@ struct Scanner<'a, 'log, U: Unit> {
     src: &'a [U],
     pos: usize,
     frame_id: u32,
-    frame_kind: FrameKind,
-    frame_entity: Option<(&'a [U], bool)>,
+    frame_kind: FrameKind<'a, U>,
     frame_report_pos: usize,
     suspended: Vec<Frame<'a, U>>,
     next_frame_id: u32,
@@ -797,12 +822,9 @@ struct Scanner<'a, 'log, U: Unit> {
     encoding: InputEncoding,
 
     /// The structural index of the document buffer (`src` of frame 0), built
-    /// once the encoding is settled and the input validated; `cursor` is the
+    /// once the encoding is settled and the input validated, and the
     /// scanner's position in it.
-    idx: Option<StructuralIndex<'a, U>>,
-    cursor: usize,
-    /// One byte per character (`InputEncoding::Latin1`).
-    latin1: bool,
+    idx: Option<(StructuralIndex<'a, U>, usize)>,
     /// Comments and processing instructions in element content become
     /// tokens (the node tree keeps them) instead of vanishing inside a text
     /// run.
@@ -821,15 +843,14 @@ struct Scanner<'a, 'log, U: Unit> {
 
     bump: &'a Bump,
     source: &'a Source<'a>,
-    log: &'log mut Log,
+    log: &'log Log,
 }
 
 impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     // ── structural index ───────────────────────────────────────────────────
 
     fn build_index(&mut self) {
-        self.idx = Some(StructuralIndex::new(self.src));
-        self.cursor = 0;
+        self.idx = Some((StructuralIndex::new(self.src), 0));
     }
 
     /// The next position at or after the cursor that the current context
@@ -839,11 +860,11 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     /// next byte whose class is in `scalar_mask`.
     #[inline(always)]
     fn next_stop(&mut self, scalar_mask: u8) -> usize {
-        if self.frame_kind == FrameKind::Document
-            && let Some(idx) = self.idx.as_mut()
+        if self.in_document()
+            && let Some((idx, cursor)) = self.idx.as_mut()
         {
-            let (cursor, p) = idx.seek(self.cursor, self.pos);
-            self.cursor = cursor;
+            let p;
+            (*cursor, p) = idx.seek(*cursor, self.pos);
             if !self.tag_degraded {
                 return p;
             }
@@ -921,7 +942,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     ) -> PErr {
         self.err_fmt(
             pos,
-            format_args!("{} '{}'{}", before, Show(name, self.latin1), after),
+            format_args!("{} '{}'{}", before, Show(name, self.latin1()), after),
         )
     }
 
@@ -930,10 +951,10 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     fn err_here(&mut self, what: &'static str) -> PErr {
         let pos = self.here();
         if self.at_end() {
-            return match self.frame_entity {
+            return match self.frame_kind.entity() {
                 Some((name, _)) => self.err_fmt(
                     pos,
-                    format_args!("{} the end of entity '{}'", what, Show(name, self.latin1)),
+                    format_args!("{} the end of entity '{}'", what, Show(name, self.latin1())),
                 ),
                 None => self.err_fmt(pos, format_args!("{} end of input", what)),
             };
@@ -1013,7 +1034,18 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
 
     #[inline]
     fn in_document(&self) -> bool {
-        self.frame_kind == FrameKind::Document
+        matches!(self.frame_kind, FrameKind::Document)
+    }
+
+    #[inline]
+    fn in_entity(&self, wanted: Inclusion) -> bool {
+        matches!(self.frame_kind, FrameKind::Entity { inclusion, .. } if inclusion == wanted)
+    }
+
+    /// One byte per character.
+    #[inline]
+    fn latin1(&self) -> bool {
+        self.encoding == InputEncoding::Latin1
     }
 
     /// Decodes the UTF-8 sequence at the cursor: (code point, byte length).
@@ -1035,7 +1067,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             }
             return (lead, 1);
         }
-        if self.latin1 {
+        if self.latin1() {
             return (first.value(), 1);
         }
         let first = first.low();
@@ -1058,7 +1090,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     /// length. A malformed sequence can only be met inside the XML
     /// declaration, before the input has been validated.
     fn check_non_ascii_char(&mut self) -> PResult<usize> {
-        if self.latin1 {
+        if self.latin1() {
             return Ok(1);
         }
         let (cp, len) = self.decode_utf8();
@@ -1082,7 +1114,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
     fn push_frame(
         &mut self,
         text: &'a [U],
-        kind: FrameKind,
+        inclusion: Inclusion,
         entity: (&'a [U], bool),
         ref_pos: usize,
     ) -> PResult<()> {
@@ -1090,8 +1122,11 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             return Err(self.err(ref_pos, "Entity references are nested too deeply"));
         }
         // WFC: No Recursion.
-        if self.frame_entity == Some(entity)
-            || self.suspended.iter().any(|f| f.entity == Some(entity))
+        if self.frame_kind.entity() == Some(entity)
+            || self
+                .suspended
+                .iter()
+                .any(|f| f.kind.entity() == Some(entity))
         {
             return Err(self.err_named(ref_pos, "Entity", entity.0, " refers to itself"));
         }
@@ -1112,15 +1147,17 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             pos: self.pos,
             id: self.frame_id,
             kind: self.frame_kind,
-            entity: self.frame_entity,
             report_pos: self.frame_report_pos,
         });
         self.src = text;
         self.pos = 0;
         self.frame_id = self.next_frame_id;
         self.next_frame_id += 1;
-        self.frame_kind = kind;
-        self.frame_entity = Some(entity);
+        self.frame_kind = FrameKind::Entity {
+            name: entity.0,
+            is_parameter: entity.1,
+            inclusion,
+        };
         self.frame_report_pos = report_pos;
         Ok(())
     }
@@ -1134,7 +1171,6 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         self.pos = frame.pos;
         self.frame_id = frame.id;
         self.frame_kind = frame.kind;
-        self.frame_entity = frame.entity;
         self.frame_report_pos = frame.report_pos;
     }
 
@@ -1193,7 +1229,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         self.saw_pe_reference = true;
         match self.entities.parameter.get(name).copied() {
             Some(EntityValue::Internal(text)) => {
-                self.push_frame(text, FrameKind::Declarations, (name, true), ref_pos)
+                self.push_frame(text, Inclusion::Declarations, (name, true), ref_pos)
             }
             Some(_) => {
                 self.saw_unread_pe = true;
@@ -1231,14 +1267,14 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             } else if matches!(self.encoding, InputEncoding::Text | InputEncoding::Latin1) {
                 // A JS string is characters, not bytes: nothing to detect.
             } else if bytes.starts_with(b"\xFE\xFF") {
-                self.transcode_utf16(&bytes[2..], true)?;
+                self.transcode_utf16(&bytes[2..], ByteOrder::BigEndian)?;
             } else if bytes.starts_with(b"\xFF\xFE") {
-                self.transcode_utf16(&bytes[2..], false)?;
+                self.transcode_utf16(&bytes[2..], ByteOrder::LittleEndian)?;
             } else if bytes.starts_with(b"\x00<") {
-                self.transcode_utf16(bytes, true)?;
+                self.transcode_utf16(bytes, ByteOrder::BigEndian)?;
                 self.needs_utf16_declaration = true;
             } else if bytes.starts_with(b"<\x00") {
-                self.transcode_utf16(bytes, false)?;
+                self.transcode_utf16(bytes, ByteOrder::LittleEndian)?;
                 self.needs_utf16_declaration = true;
             }
         }
@@ -1266,19 +1302,16 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
     }
 
-    fn transcode_utf16(&mut self, payload: &[u8], big_endian: bool) -> PResult<()> {
+    fn transcode_utf16(&mut self, payload: &[u8], order: ByteOrder) -> PResult<()> {
         let (pairs, rest) = payload.as_chunks::<2>();
         if !rest.is_empty() {
             return Err(self.err(payload.len(), "UTF-16 input has an odd number of bytes"));
         }
         let units: Vec<u16> = pairs
             .iter()
-            .map(|&p| {
-                if big_endian {
-                    u16::from_be_bytes(p)
-                } else {
-                    u16::from_le_bytes(p)
-                }
+            .map(|&p| match order {
+                ByteOrder::BigEndian => u16::from_be_bytes(p),
+                ByteOrder::LittleEndian => u16::from_le_bytes(p),
             })
             .collect();
         let input = WithUtf8Len::utf16(&units);
@@ -1416,10 +1449,9 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         }
     }
 
-    /// A maximal run of `NameChar`s at the cursor and whether it starts with
-    /// a `NameStartChar` (a `Name`) or not (only an `Nmtoken`); `None` if the
-    /// character at the cursor cannot start either.
-    fn scan_name_run(&mut self) -> Option<(&'a [U], bool)> {
+    /// A maximal run of `NameChar`s at the cursor, as a `Name` or an
+    /// `Nmtoken`; `None` if the character at the cursor cannot start either.
+    fn scan_name_run(&mut self) -> Option<Kind<'a, U>> {
         let start = self.pos;
         let c = self.peek();
         let (is_name, len) = if c < 0x80 {
@@ -1442,7 +1474,12 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
         };
         self.pos += len;
         self.scan_name_chars();
-        Some((&self.src[start..self.pos], is_name))
+        let run = &self.src[start..self.pos];
+        Some(if is_name {
+            Kind::Name(run)
+        } else {
+            Kind::Nmtoken(run)
+        })
     }
 
     /// `Name ';'` after `&` or `%`.
@@ -1505,7 +1542,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             }
             return Ok(());
         }
-        if self.latin1 {
+        if self.latin1() {
             let Ok(byte) = u8::try_from(cp) else {
                 return Err(PErr::NeedsWiderEncoding);
             };
@@ -1645,7 +1682,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         match self.resolve_general_entity(name, ref_pos, true)? {
                             Resolved::Byte(byte) => b.push(U::ascii(byte)),
                             Resolved::Text(text) => {
-                                self.push_frame(text, FrameKind::Literal, (name, false), ref_pos)?
+                                self.push_frame(text, Inclusion::Literal, (name, false), ref_pos)?
                             }
                             Resolved::Unexpanded => Self::push_reference(b, name),
                         }
@@ -1666,7 +1703,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         .push(U::ascii(b' '));
                     self.pos += 1;
                 }
-                _ if c < 0x20 || (c >= 0x80 && !self.latin1) => return Err(self.err_at_entry(c)),
+                _ if c < 0x20 || (c >= 0x80 && !self.latin1()) => return Err(self.err_at_entry(c)),
                 // `>`, `=` or the other quote (or, in Latin-1, a byte the
                 // index took for part of a non-character): plain data here.
                 _ => {
@@ -1718,7 +1755,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     self.saw_pe_reference = true;
                     match self.entities.parameter.get(name).copied() {
                         Some(EntityValue::Internal(text)) => {
-                            self.push_frame(text, FrameKind::Literal, (name, true), ref_pos)?
+                            self.push_frame(text, Inclusion::Literal, (name, true), ref_pos)?
                         }
                         Some(_) => {
                             return Err(self.err_named(
@@ -1787,7 +1824,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 return Ok(());
             }
             let c = self.peek();
-            if (c < 0x20 && !is_ws(c)) || (c >= 0x80 && !self.latin1) {
+            if (c < 0x20 && !is_ws(c)) || (c >= 0x80 && !self.latin1()) {
                 return Err(self.err_at_entry(c));
             }
             self.pos += 1;
@@ -1816,7 +1853,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             return &[];
         }
         let raw = &self.src[start..end];
-        if self.frame_kind != FrameKind::Document {
+        if !self.in_document() {
             return raw;
         }
         let Some(mut i) = find_ascii(raw, b"\r") else {
@@ -1899,7 +1936,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         self.pos += 1;
                     }
                 }
-                c if (c < 0x20 && !is_ws(c)) || (c >= 0x80 && !self.latin1) => {
+                c if (c < 0x20 && !is_ws(c)) || (c >= 0x80 && !self.latin1()) => {
                     return Err(self.err_at_entry(c));
                 }
                 _ => {
@@ -1931,12 +1968,15 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     // ends here, counting as whitespace (§4.4.8); the end of
                     // any other frame is for the parser to reject, or the
                     // end of the document.
-                    if self.frame_kind == FrameKind::Declarations {
+                    if self.in_entity(Inclusion::Declarations) {
                         self.pop_frame();
                         spaced = true;
                         continue;
                     }
-                    break (Kind::Eof(self.frame_entity.map(|(name, _)| name)), pos);
+                    break (
+                        Kind::Eof(self.frame_kind.entity().map(|(name, _)| name)),
+                        pos,
+                    );
                 }
                 b' ' | b'\t' | b'\n' | b'\r' => {
                     self.pos += 1;
@@ -2079,7 +2119,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         break (Kind::PercentName(name), pos);
                     }
                     self.pos += 1;
-                    if self.frame_kind != FrameKind::Declarations {
+                    if !self.in_entity(Inclusion::Declarations) {
                         break (Kind::PeReference(name), pos);
                     }
                     // In replacement text a reference may stand between any
@@ -2090,8 +2130,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 }
                 _ if c < 0x20 => return Err(self.err_invalid_char()),
                 _ => match self.scan_name_run() {
-                    Some((run, true)) => break (Kind::Name(run), pos),
-                    Some((run, false)) => break (Kind::Nmtoken(run), pos),
+                    Some(kind) => break (kind, pos),
                     None => {
                         let len = if c >= 0x80 {
                             self.check_non_ascii_char()?
@@ -2248,7 +2287,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
             let c = self.peek();
             match c {
                 _ if self.at_end() => {
-                    if self.frame_kind == FrameKind::Content {
+                    if self.in_entity(Inclusion::Content) {
                         flush!();
                         self.pop_frame();
                         start = self.pos;
@@ -2259,7 +2298,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         return Ok(());
                     }
                     self.tok = Token {
-                        kind: Kind::Eof(self.frame_entity.map(|(name, _)| name)),
+                        kind: Kind::Eof(self.frame_kind.entity().map(|(name, _)| name)),
                         pos: self.here(),
                         frame: self.frame_id,
                         spaced: false,
@@ -2359,7 +2398,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                         match self.resolve_general_entity(name, ref_pos, false)? {
                             Resolved::Byte(byte) => b.push(U::ascii(byte)),
                             Resolved::Text(text) => {
-                                self.push_frame(text, FrameKind::Content, (name, false), ref_pos)?
+                                self.push_frame(text, Inclusion::Content, (name, false), ref_pos)?
                             }
                             Resolved::Unexpanded => Self::push_reference(b, name),
                         }
@@ -2379,7 +2418,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     }
                     data_byte!(c);
                 }
-                b'\r' if self.frame_kind == FrameKind::Document => {
+                b'\r' if self.in_document() => {
                     flush!().push(U::ascii(b'\n'));
                     self.pos += 1;
                     if self.peek() == b'\n' {
@@ -2388,7 +2427,7 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                     start = self.pos;
                 }
                 b'\r' => data_byte!(c),
-                _ if c >= 0x80 && self.latin1 => data_byte!(c),
+                _ if c >= 0x80 && self.latin1() => data_byte!(c),
                 _ => return Err(self.err_at_entry(c)),
             }
         }
@@ -2485,7 +2524,7 @@ impl<T: Copy> Rows<T> {
 /// until their object or array is complete (a node's rows are contiguous on
 /// the tape, so they can only be appended once all of them are known).
 struct Tape<'a> {
-    tape: core::ptr::NonNull<E::JsonTape>,
+    tape: core::ptr::NonNull<E::JsonTape<'a>>,
     bump: &'a Bump,
     props: Rows<E::PropertyJSON>,
     items: Rows<E::JsonValue>,
@@ -2497,7 +2536,7 @@ struct Tape<'a> {
 
 impl<'a> Tape<'a> {
     fn new_in(bump: &'a Bump, source_len: usize, encoding: E::StrEncoding) -> Self {
-        let alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(bump));
+        let alloc = E::TapeAlloc::Arena(bump);
         let tape = bump.alloc(E::JsonTape::empty_in(alloc));
         tape.encoding = encoding;
         // A first guess so typical documents do not regrow the tape (each
@@ -2584,7 +2623,7 @@ impl<'a> Tape<'a> {
     }
 
     fn array_of(
-        mut tape: core::ptr::NonNull<E::JsonTape>,
+        mut tape: core::ptr::NonNull<E::JsonTape<'a>>,
         items: &[E::JsonValue],
         locs: &[Loc],
         loc: Loc,
@@ -3106,6 +3145,8 @@ impl<'a, U: Unit> AttList<'a, U> {
     }
 }
 
+type AttLists<'a, U> = HashMap<&'a [U], AttList<'a, U>>;
+
 /// Up to this many attributes on one tag, duplicates are found by comparing
 /// names pairwise (`Parser::attribute_first`); beyond it, through
 /// `Parser::attribute_names`.
@@ -3127,7 +3168,6 @@ struct Parser<'a, 'log, U: Unit, S: Sink<'a, U>> {
     scanner: Scanner<'a, 'log, U>,
     /// For the content-model parser, which does recurse.
     stack_check: StackCheck,
-    attlists: HashMap<&'a [U], AttList<'a, U>>,
     /// The open elements: name and the input frame the start tag was in.
     open: Vec<(&'a [U], u32)>,
     /// The current start tag's attribute names: the first few in `first`,
@@ -3144,7 +3184,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     fn new(
         source: &'a Source<'a>,
         contents: &'a [U],
-        log: &'log mut Log,
+        log: &'log Log,
         bump: &'a Bump,
         options: Options,
         sink: S,
@@ -3155,7 +3195,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                 pos: 0,
                 frame_id: 0,
                 frame_kind: FrameKind::Document,
-                frame_entity: None,
                 frame_report_pos: 0,
                 suspended: Vec::new(),
                 next_frame_id: 1,
@@ -3176,8 +3215,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                 content_start: 0,
                 encoding: options.encoding,
                 idx: None,
-                cursor: 0,
-                latin1: options.encoding == InputEncoding::Latin1,
                 keep_markup: !options.compact,
                 tok: Token {
                     kind: Kind::Eof(None),
@@ -3193,7 +3230,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             in_dtd: false,
             stack_check: StackCheck::init(),
             sink,
-            attlists: HashMap::default(),
             open: Vec::new(),
             attribute_first: [&[]; LINEAR_ATTRIBUTE_LIMIT],
             attribute_names: HashMap::default(),
@@ -3251,7 +3287,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             format_args!(
                 "Expected {} but found {}",
                 expected,
-                KindDisplay(tok.kind, self.scanner.latin1)
+                KindDisplay(tok.kind, self.scanner.latin1())
             ),
         )
     }
@@ -3266,7 +3302,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             tok.pos,
             format_args!(
                 "Whitespace is required before {}",
-                KindDisplay(tok.kind, self.scanner.latin1)
+                KindDisplay(tok.kind, self.scanner.latin1())
             ),
         ))
     }
@@ -3315,12 +3351,13 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
         // prolog: Misc* (doctypedecl Misc*)?
         let mut seen_doctype = false;
+        let mut attlists = AttLists::default();
         loop {
             match self.scanner.tok.kind {
                 Kind::Comment(_) | Kind::Pi(..) => {}
                 Kind::Decl(DeclKind::Doctype) if !seen_doctype => {
                     seen_doctype = true;
-                    self.parse_doctype()?;
+                    self.parse_doctype(&mut attlists)?;
                 }
                 Kind::Decl(DeclKind::Doctype) => {
                     return Err(self.scanner.err(
@@ -3346,7 +3383,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             self.advance()?;
         }
 
-        self.parse_tree()?;
+        self.parse_tree(&attlists)?;
 
         // Misc*
         loop {
@@ -3365,7 +3402,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                         tok.pos,
                         format_args!(
                             "Unexpected {} after the root element",
-                            KindDisplay(tok.kind, self.scanner.latin1)
+                            KindDisplay(tok.kind, self.scanner.latin1())
                         ),
                     ));
                 }
@@ -3510,7 +3547,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `doctypedecl` (§2.8 [28]); the current token is `<!DOCTYPE`. Ends on
     /// its `>`.
-    fn parse_doctype(&mut self) -> PResult<()> {
+    fn parse_doctype(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<()> {
         self.in_dtd = true;
         self.advance()?;
         self.expect_name("the document type name")?;
@@ -3525,7 +3562,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         match self.scanner.tok.kind {
             Kind::Gt => {}
             Kind::BracketOpen => {
-                self.parse_internal_subset()?;
+                self.parse_internal_subset(attlists)?;
                 self.advance()?;
                 self.expect_gt("'>' to close the document type declaration")?;
             }
@@ -3577,7 +3614,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `intSubset ::= (markupdecl | DeclSep)*` (§2.8 [28b]); the current
     /// token is `[`. Ends on the matching `]`.
-    fn parse_internal_subset(&mut self) -> PResult<()> {
+    fn parse_internal_subset(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<()> {
         loop {
             self.advance()?;
             let (pos, frame) = (self.scanner.tok.pos, self.scanner.tok.frame);
@@ -3597,7 +3634,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     continue;
                 }
                 Kind::Decl(DeclKind::Element) => self.parse_element_decl()?,
-                Kind::Decl(DeclKind::Attlist) => self.parse_attlist_decl()?,
+                Kind::Decl(DeclKind::Attlist) => self.parse_attlist_decl(attlists)?,
                 Kind::Decl(DeclKind::Entity) => self.parse_entity_decl()?,
                 Kind::Decl(DeclKind::Notation) => self.parse_notation_decl()?,
                 Kind::Decl(DeclKind::Doctype) => {
@@ -3772,7 +3809,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// `AttlistDecl` (§3.3 [52]); the current token is `<!ATTLIST`. Returns
     /// the frame of its `>`.
-    fn parse_attlist_decl(&mut self) -> PResult<u32> {
+    fn parse_attlist_decl(&mut self, attlists: &mut AttLists<'a, U>) -> PResult<u32> {
         self.advance()?;
         let element = self.expect_name("an element name after '<!ATTLIST'")?;
         self.require_spaced()?;
@@ -3849,7 +3886,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             };
 
             if self.processing_declarations() {
-                self.attlists.entry(element).or_default().declare(AttDef {
+                attlists.entry(element).or_default().declare(AttDef {
                     name,
                     cdata,
                     default,
@@ -3963,13 +4000,13 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
 
     /// The root `element` (§3.1 [39]) and everything inside it; the current
     /// token is its `<Name`. Iterative: `open` is the element stack.
-    fn parse_tree(&mut self) -> PResult<()> {
-        self.open_element()?;
+    fn parse_tree(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
+        self.open_element(attlists)?;
         while let Some(&(name, frame)) = self.open.last() {
             // The common shapes straight off the index; everything else
             // through `next_content`'s tokens.
             if self.scanner.in_document() && self.scanner.idx.is_some() {
-                match self.content_step(name, frame)? {
+                match self.content_step(name, frame, attlists)? {
                     Step::Handled => continue,
                     Step::Slow => {}
                 }
@@ -3980,7 +4017,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                     let loc = self.scanner.loc(self.scanner.tok.pos);
                     self.sink.text(text, loc);
                 }
-                Kind::StartTag(_) => self.open_element()?,
+                Kind::StartTag(_) => self.open_element(attlists)?,
                 Kind::EndTag(end_name) => {
                     let pos = self.scanner.tok.pos;
                     let end_frame = self.scanner.tok.frame;
@@ -4011,7 +4048,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// The start tag whose `<Name` is the current token: attributes, then
     /// push the element (or finish it, for an empty-element tag).
     #[inline]
-    fn open_element(&mut self) -> PResult<()> {
+    fn open_element(&mut self, attlists: &AttLists<'a, U>) -> PResult<()> {
         let Token {
             kind: Kind::StartTag(name),
             pos,
@@ -4026,7 +4063,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
         }
         let loc = self.scanner.loc(pos);
         self.sink.begin_element(name, loc);
-        let empty = self.parse_attributes(name)?;
+        let empty = self.parse_attributes(name, attlists)?;
         if empty {
             self.sink.end_element();
         } else if !self.leaf_fast(name, frame)? {
@@ -4081,8 +4118,8 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                 pos,
                 format_args!(
                     "Expected closing tag </{}> but found </{}>",
-                    Show(name, self.scanner.latin1),
-                    Show(end_name, self.scanner.latin1)
+                    Show(name, self.scanner.latin1()),
+                    Show(end_name, self.scanner.latin1())
                 ),
             ));
         }
@@ -4109,7 +4146,12 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// processing instructions, line ends to normalize, errors) is `Slow`
     /// with the cursor back at the start of the run, for `next_content`.
     #[inline(always)]
-    fn content_step(&mut self, name: &'a [U], frame: u32) -> PResult<Step> {
+    fn content_step(
+        &mut self,
+        name: &'a [U],
+        frame: u32,
+        attlists: &AttLists<'a, U>,
+    ) -> PResult<Step> {
         let sc = &mut self.scanner;
         let src = sc.src;
         let start = sc.pos;
@@ -4151,7 +4193,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             frame: sc.frame_id,
             spaced: false,
         };
-        self.open_element()?;
+        self.open_element(attlists)?;
         Ok(Step::Handled)
     }
 
@@ -4160,20 +4202,15 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
     /// their declared type (§3.3.3), declared defaults supplied (§3.3.2).
     /// Returns whether the tag was an empty-element tag.
     #[inline]
-    fn parse_attributes(&mut self, element: &'a [U]) -> PResult<bool> {
+    fn parse_attributes(&mut self, element: &'a [U], attlists: &AttLists<'a, U>) -> PResult<bool> {
         self.attribute_count = 0;
-        // The element's ATTLIST, if any. It is not modified while a start tag
-        // is read (declarations precede the root element), so a raw pointer
-        // sidesteps borrowing `self` for the whole loop.
-        let defs: Option<*const AttList<'a, U>> = if self.attlists.is_empty() {
+        let defs = if attlists.is_empty() {
             None
         } else {
-            self.attlists.get(element).map(core::ptr::from_ref)
+            attlists.get(element)
         };
-        let collapse_for = |_: &HashMap<&'a [U], AttList<'a, U>>, name: &[U]| {
-            // SAFETY: see `defs`.
-            defs.is_some_and(|d| unsafe { &*d }.get(name).is_some_and(|def| !def.cdata))
-        };
+        let collapse_for =
+            |name: &[U]| defs.is_some_and(|d| d.get(name).is_some_and(|def| !def.cdata));
         let empty = loop {
             // The common shapes straight off the bytes; anything else (and
             // so every error) goes through the token path below.
@@ -4189,7 +4226,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
                                 "",
                             ));
                         }
-                        let collapse = collapse_for(&self.attlists, name);
+                        let collapse = collapse_for(name);
                         let value = self.scanner.scan_att_value(quote, collapse)?;
                         self.push_attribute(name, value);
                         continue;
@@ -4213,7 +4250,7 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             if self.scanner.tok.kind != Kind::Eq {
                 return Err(self.unexpected("'=' after the attribute name"));
             }
-            let collapse = collapse_for(&self.attlists, name);
+            let collapse = collapse_for(name);
             self.scanner.next(Literal::AttValue { collapse })?;
             let Kind::Literal(value) = self.scanner.tok.kind else {
                 return Err(self.unexpected("a quoted attribute value"));
@@ -4221,8 +4258,6 @@ impl<'a, 'log, U: Unit, S: Sink<'a, U>> Parser<'a, 'log, U, S> {
             self.push_attribute(name, value);
         };
         if let Some(defs) = defs {
-            // SAFETY: see `defs`.
-            let defs = unsafe { &*defs };
             for def in &defs.defs {
                 if let Some(value) = def.default
                     && !self.has_attribute(def.name)

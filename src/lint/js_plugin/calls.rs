@@ -14,10 +14,11 @@ use super::layouts;
 use super::wire::{self, ask};
 use crate::ast::File;
 use crate::code_path::estree::{self, Tree};
-use crate::estree::{Dialect, NodeType};
-use crate::selector::Selector;
+use crate::estree::{NodeType, is_typescript_estree};
+use crate::selector::{self, Selector};
 use crate::utils::sort;
 use bun_core::strings::Utf16OffsetTable;
+use bun_sort::SortByNumber;
 
 const NONE: u32 = u32::MAX;
 /// Set in a call's first word if the rest of the word is an event's index.
@@ -118,10 +119,9 @@ fn write(tree: Tree, keys: &[Key], events: &[u32], wants_all_events: bool, out: 
             Key::Enter(node_type) => enter.by_type[node_type as usize] = group,
             Key::Exit(node_type) => exit.by_type[node_type as usize] = group,
             Key::Selector(selector, matches) => {
-                let phase = if selector.is_exit() {
-                    &mut exit
-                } else {
-                    &mut enter
+                let phase = match selector.phase() {
+                    selector::Phase::Enter => &mut enter,
+                    selector::Phase::Exit => &mut exit,
                 };
                 let rank = ranks[group as usize];
                 phase
@@ -133,13 +133,15 @@ fn write(tree: Tree, keys: &[Key], events: &[u32], wants_all_events: bool, out: 
         match *key {
             Key::Enter(_) => enter.is_empty = false,
             Key::Exit(_) => exit.is_empty = false,
-            Key::Selector(selector, _) if selector.is_exit() => exit.is_empty = false,
-            Key::Selector(..) => enter.is_empty = false,
+            Key::Selector(selector, _) => match selector.phase() {
+                selector::Phase::Enter => enter.is_empty = false,
+                selector::Phase::Exit => exit.is_empty = false,
+            },
             Key::Event(_) => {}
         }
     }
-    enter.matches.sort_unstable();
-    exit.matches.sort_unstable();
+    enter.matches.sort_numbers();
+    exit.matches.sort_numbers();
 
     let types = tree.types;
     let count = types.len() as u32;
@@ -274,9 +276,7 @@ pub(super) fn listen<'a>(
     wire::words(out, &calls);
     if let Some(writer) = writer.as_ref().filter(|_| sends_tree) {
         let tree_start = out.len();
-        let is_typescript_estree =
-            Dialect::of(file) != Dialect::Espree && !file.language().is_oxlint;
-        let alternates = match is_typescript_estree {
+        let alternates = match is_typescript_estree(file) {
             true => layouts::alternates(writer.view()),
             false => Vec::new(),
         };

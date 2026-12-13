@@ -184,9 +184,10 @@ fn refuse<T>(problem: Problem) -> Result<T, Error> {
 /// Of the last directory, with those who compare it to others: libzip before 1.11 takes the one that spans most of what it approves of.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Standing {
+    /// To a reader.
     Unknown,
     Preferred,
-    Disapproved,
+    Doubtful,
 }
 
 #[optimize(size)]
@@ -254,7 +255,7 @@ pub(crate) fn find<'a>(
         let is_rival = match is_content && (is_convincing || overruns) {
             _ if earlier.position == 0 => earlier.has_zeros(),
             true => {
-                (standing == Standing::Disapproved && can_stand_in(source, &earlier)?)
+                (standing == Standing::Doubtful && can_stand_in(source, &earlier)?)
                     || ends_this_input(source, &earlier)?
             }
             false => leads_to_signature(source, &earlier)? || ends_part_of_it(source, &earlier)?,
@@ -308,6 +309,7 @@ fn is_for(end: &End<'_>, source: &AnySource<'_>, offset: u64) -> Result<bool, Er
     Ok(record_at::<End64Record>(bytes, 0).is_some_and(|record| {
         record.count == end.count.least(stop - start)
             && record.directory_offset == start
+            && (end.shift, end.wrapped) == (0, 0)
             && offset.checked_sub(record.directory_len) == Some(start)
     }))
 }
@@ -318,7 +320,7 @@ fn leads_to_signature(source: &AnySource<'_>, earlier: &Candidate) -> Result<boo
     has(source, offset.into(), CentralRecord::SIGNATURE)
 }
 
-/// See [`Standing::Disapproved`].
+/// See [`Standing::Doubtful`].
 fn can_stand_in(source: &AnySource<'_>, earlier: &Candidate) -> Result<bool, Error> {
     Ok(earlier.locator.is_some()
         || (claim_of_classic(&earlier.record).is_ok()

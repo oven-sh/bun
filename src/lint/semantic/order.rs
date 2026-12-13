@@ -8,10 +8,11 @@
 
 use super::ScopeKind;
 use super::references::{self, RawReference};
-use super::scopes;
+use super::scopes::ScopeManager;
 use crate::ast::File;
 use bun_sema::bind::{MemberOwner, Parent};
 use bun_sema::hir::{self, ExprKind, ExprTag, MemberKind, ModifierKind, UnOp};
+use bun_sort::SortByNumber;
 use smallvec::SmallVec;
 
 /// Consecutive parts of the text.
@@ -272,7 +273,7 @@ impl Moves<'_, '_> {
         let file = self.file;
         file.every_expr_of(&[ExprTag::Index], |it| self.member(it.id()));
         // Without types and decorators, that's all.
-        if scopes::is_javascript_mode(file) {
+        if ScopeManager::of(file) == ScopeManager::EslintScope {
             return;
         }
         file.every_expr_of(&[ExprTag::As], |it| self.assertion(it.id()));
@@ -334,7 +335,7 @@ pub(super) fn in_creation_order<'a>(
     let mut inside_first: Vec<u64> = (found.iter().zip(0..))
         .map(|(it, index)| key(length(it), index))
         .collect();
-    inside_first.sort();
+    inside_first.sort_numbers();
     let first_at = {
         let original_visits = visits.clone();
         move |pos: u32| original_visits.partition_point(|&it| it < pos)

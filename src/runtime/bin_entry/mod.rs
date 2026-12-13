@@ -1,6 +1,6 @@
 //! The process entry point. `bun_runtime` is built as a staticlib
 //! (`cargo build -p bun_runtime`, emitted from `scripts/build/rust.ts`) and
-//! linked into the final `bun-debug` executable by ninja's link step.
+//! linked into the final `bun-debug` executable by the build's link step.
 //! The clang++ driver supplies the
 //! C runtime startup (`_start` → `main`); `main` below is the process entry.
 //!
@@ -10,7 +10,7 @@
 //!   3. argv / start-time capture
 //!   4. `Output.Source.Stdio.init()` — stdout/stderr writers
 //!   5. `StackCheck.configureThread()`
-//!   6. `cli::Cli::start()` → `Global::exit(0)`
+//!   6. `cli::Cli::start()`, which never returns
 //!
 //! ## Layout
 //!
@@ -30,7 +30,7 @@
 //! their translation unit's `.text` instead of interleaving with the
 //! startup chain.
 
-use core::ffi::{c_char, c_int};
+use core::ffi::c_int;
 
 mod c_abi_exports;
 
@@ -43,7 +43,7 @@ use bun_global_allocator as _;
 use bun_icu as _;
 use bun_icu_data as _;
 
-use bun_core::Global;
+use bun_core::CStrRef;
 use bun_core::StackCheck;
 use bun_core::output;
 
@@ -137,7 +137,7 @@ pub(crate) extern "C" fn __lsan_default_suppressions() -> *const core::ffi::c_ch
 /// `argv` must point to `argc` valid NUL-terminated C strings that live for
 /// the entire process — guaranteed by the C runtime that calls this symbol.
 #[unsafe(no_mangle)]
-pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) -> c_int {
+pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const CStrRef<'static>) -> c_int {
     // Before the first allocation. With glibc that one comes before `main`, and so does this call.
     #[cfg(any(
         target_os = "android",
@@ -194,7 +194,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
     // 2/3. Allocator is static above; argv was captured at step 0; start_time
     //      is lazy in `bun_core::start_time()`.
 
-    // 4. Stdio + Output sink. `bun_core::OutputSink[Sys]` is link-time provided
+    // 4. Stdio. `bun_core::__bun_sys_*` is link-time provided
     //    by `bun_sys`; `stdio::init()` calls C's `bun_initialize_process()` and
     //    wires stdout/stderr `Source`s.
     output::stdio::init();
@@ -211,9 +211,7 @@ pub(crate) unsafe extern "C" fn main(argc: c_int, argv: *const *const c_char) ->
     bun_io::ParentDeathWatchdog::install();
 
     // 7. CLI dispatch.
-    crate::cli::Cli::start();
-    // `Global::exit` is `-> !`; it coerces to the `c_int` return type.
-    Global::exit(0)
+    crate::cli::Cli::start()
 }
 
 /// Linux's `expand_fdtable()` waits for an RCU grace period (tens of ms on a

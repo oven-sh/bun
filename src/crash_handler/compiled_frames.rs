@@ -21,7 +21,8 @@ unsafe extern "C" {
 }
 
 const SECONDS_TO_DESCRIBE_FRAMES: u32 = 2;
-const OBJECT_NAME: &[u8] = b"aot";
+/// The object of a frame in compiled code, as the link of a crash report names it.
+pub(crate) const OBJECT_NAME: &[u8] = b"aot";
 const ID_DIGITS_IN_REPORT: usize = 16;
 
 /// The start of a build ID, as a report has it.
@@ -33,12 +34,13 @@ fn own_short_build_id() -> Option<ShortBuildId> {
     Some(digits)
 }
 
-/// The object of a frame in compiled code, as the link of a crash report names it.
-pub(crate) fn object_name(names_build: bool) -> Box<[u8]> {
-    match own_short_build_id().filter(|_| names_build) {
-        Some(id) => [OBJECT_NAME, &id[..]].concat().into_boxed_slice(),
-        None => Box::from(OBJECT_NAME),
-    }
+/// For the first such frame.
+pub(crate) fn object_name_with_build() -> Option<[u8; OBJECT_NAME.len() + ID_DIGITS_IN_REPORT]> {
+    let mut name = [0; OBJECT_NAME.len() + ID_DIGITS_IN_REPORT];
+    let (object, build) = name.split_at_mut(OBJECT_NAME.len());
+    object.copy_from_slice(OBJECT_NAME);
+    build.copy_from_slice(&own_short_build_id()?);
+    Some(name)
 }
 
 pub(crate) fn offset_in_code(address: usize) -> Option<i32> {
@@ -72,18 +74,9 @@ fn describe_or_end_process(addresses: &[usize], buffer: &mut [u8]) -> usize {
     unsafe extern "C" {
         safe fn alarm(seconds: core::ffi::c_uint) -> core::ffi::c_uint;
     }
-    // SAFETY: none of them has preconditions. Whatever the program listens for, SIGALRM ends the process.
-    unsafe {
-        libc::signal(libc::SIGALRM, libc::SIG_DFL);
-        let mut only_alarm: libc::sigset_t = bun_core::ffi::zeroed();
-        libc::sigemptyset(&raw mut only_alarm);
-        libc::sigaddset(&raw mut only_alarm, libc::SIGALRM);
-        libc::pthread_sigmask(
-            libc::SIG_UNBLOCK,
-            &raw const only_alarm,
-            core::ptr::null_mut(),
-        );
-    }
+    // SAFETY: it installs no handler. Whatever the program listens for, SIGALRM ends the process.
+    unsafe { libc::signal(libc::SIGALRM, libc::SIG_DFL) };
+    bun_core::signal::unblock(libc::SIGALRM);
     alarm(SECONDS_TO_DESCRIBE_FRAMES);
     let length = describe(addresses, buffer);
     alarm(0);
@@ -262,13 +255,9 @@ pub fn keep_own_segments() {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn find_own_segments() -> Box<[core::ops::Range<usize>]> {
-    let Some(own) = bun_sys::elf::find_loaded_module(find_own_segments as *const () as usize)
-    else {
+    let Some((own, headers)) = bun_sys::elf::find_own_module() else {
         return Box::default();
     };
-    // SAFETY: the headers of this executable are mapped as long as it runs.
-    let headers =
-        unsafe { core::slice::from_raw_parts(own.program_headers, own.program_header_count) };
     let segments = headers
         .iter()
         .filter(|it| it.p_type == bun_sys::elf::PT_LOAD);
@@ -294,18 +283,12 @@ fn is_in_own_segment(address: usize) -> bool {
 #[cfg(target_os = "macos")]
 fn is_in_own_segment(address: usize) -> bool {
     use bun_sys::macho::{
-        LC_SEGMENT_64, LoadCommandIterator, mach_header_64, offset_in_code, segment_command_64,
+        LC_SEGMENT_64, LoadCommandIterator, MAIN_EXECUTABLE_HEADER as HEADER,
+        main_executable_load_commands, offset_in_code, segment_command_64,
     };
 
-    unsafe extern "C" {
-        #[link_name = "_mh_execute_header"]
-        safe static HEADER: mach_header_64;
-    }
     let header = &raw const HEADER;
-    // SAFETY: the load commands follow the header in the same mapped segment.
-    let commands = unsafe {
-        core::slice::from_raw_parts(header.add(1).cast::<u8>(), HEADER.sizeofcmds as usize)
-    };
+    let commands = main_executable_load_commands();
     let Some(first) = LoadCommandIterator::new(HEADER.ncmds, commands)
         .filter(|command| command.cmd() == LC_SEGMENT_64)
         .filter_map(|command| command.cast::<segment_command_64>())

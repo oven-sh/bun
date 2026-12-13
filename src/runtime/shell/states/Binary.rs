@@ -1,14 +1,13 @@
 use crate::shell::ExitCode;
 use crate::shell::ast;
-use crate::shell::interpreter::{Interpreter, Node, NodeId, ShellExecEnv, log};
+use crate::shell::interpreter::{EnvId, Interpreter, Node, NodeId, log};
 use crate::shell::io::IO;
 use crate::shell::states::base::Base;
 use crate::shell::yield_::Yield;
 
-pub(crate) struct Binary {
+pub(crate) struct Binary<'a> {
     pub(crate) base: Base,
-    shell: *mut ShellExecEnv,
-    pub node: bun_ptr::BackRef<ast::Binary>,
+    pub node: &'a ast::Binary<'a>,
     pub(crate) io: IO,
     /// Once `left` is done, this holds its exit code; `None` while running left.
     pub(crate) left: Option<ExitCode>,
@@ -16,18 +15,17 @@ pub(crate) struct Binary {
     pub(crate) currently_executing: Option<NodeId>,
 }
 
-impl Binary {
+impl<'a> Binary<'a> {
     pub(crate) fn init(
-        interp: &Interpreter,
-        shell: *mut ShellExecEnv,
-        node: &ast::Binary,
+        interp: &mut Interpreter<'a>,
+        shell: EnvId,
+        node: &'a ast::Binary<'a>,
         parent: NodeId,
         io: IO,
     ) -> NodeId {
         interp.alloc_node(Node::Binary(Binary {
-            base: Base::new(parent),
-            shell,
-            node: bun_ptr::BackRef::new(node),
+            base: Base::new(parent, shell),
+            node,
             io,
             left: None,
             right: None,
@@ -40,12 +38,11 @@ impl Binary {
         Yield::Next(this)
     }
 
-    pub(crate) fn next(interp: &Interpreter, this: NodeId) -> Yield {
-        let (left_exit, right_exit, parent, shell, node) = {
+    pub(crate) fn next(interp: &mut Interpreter, this: NodeId) -> Yield {
+        let (left_exit, right_exit, parent, shell, n) = {
             let me = interp.as_binary(this);
-            (me.left, me.right, me.base.parent, me.shell, me.node)
+            (me.left, me.right, me.base.parent, me.base.shell, me.node)
         };
-        let n = node.get();
 
         if let Some(right) = right_exit {
             return interp.child_done(parent, this, right);
@@ -73,7 +70,7 @@ impl Binary {
     }
 
     pub(crate) fn child_done(
-        interp: &Interpreter,
+        interp: &mut Interpreter,
         this: NodeId,
         child: NodeId,
         exit_code: ExitCode,
@@ -92,7 +89,7 @@ impl Binary {
         Yield::Next(this)
     }
 
-    pub(crate) fn deinit(interp: &Interpreter, this: NodeId) {
+    pub(crate) fn deinit(interp: &mut Interpreter, this: NodeId) {
         let exec = interp.as_binary_mut(this).currently_executing.take();
         if let Some(exec) = exec {
             interp.deinit_node(exec);

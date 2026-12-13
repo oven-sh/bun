@@ -575,6 +575,50 @@ describe("endpoint.close() while a session is live", () => {
     await server.closed;
     expect({ announced, resolved }).toEqual({ announced: 1, resolved: true });
   });
+
+  test.each(["close", "destroy"] as const)("%s() refuses a client whose ClientHello is half in", async how => {
+    // This key share takes the ClientHello past one datagram.
+    const groups = "X25519MLKEM768";
+    let announced = 0;
+    await using server = await listen(
+      session => {
+        announced++;
+        session.closed.catch(() => {});
+      },
+      { sni: { "*": { keys: [key], certs: [cert] } }, alpn: ["quic-test"], groups },
+    );
+    const { port } = server.address!;
+    const relay = createSocket("udp4");
+    const secondHalf = Promise.withResolvers<Buffer>();
+    let clientPort = 0;
+    let datagrams = 0;
+    relay.on("message", (datagram, from) => {
+      if (from.port === port) return void relay.send(datagram, clientPort, "127.0.0.1");
+      clientPort = from.port;
+      if (datagrams++ === 0 || server.closing) relay.send(datagram, port, "127.0.0.1");
+      else secondHalf.resolve(datagram);
+    });
+    await once(relay.bind(0, "127.0.0.1"), "listening");
+    try {
+      await using endpoint = new QuicEndpoint();
+      const client = await connect(`127.0.0.1:${relay.address().port}`, {
+        endpoint,
+        alpn: "quic-test",
+        groups,
+        verifyPeer: "manual",
+      } as SessionOptions);
+      client.closed.catch(() => {});
+      const held = await secondHalf.promise;
+      while (server.stats.packetsReceived < 1) await new Promise(setImmediate);
+      server[how]();
+      relay.send(held, port, "127.0.0.1");
+      await expect(client.opened).rejects.toThrow("QUIC transport error 2");
+      await server.closed;
+      expect(announced).toBe(0);
+    } finally {
+      relay.close();
+    }
+  });
 });
 
 // https://github.com/oven-sh/bun/issues/45499
@@ -1276,27 +1320,6 @@ describe.concurrent("the event loop", () => {
     `;
     expect(await run(body)).toEqual(promptly);
   });
-
-  test("keeps serving an endpoint while one of its callbacks runs the loop", async () => {
-    const body = `
-      import { runEventLoopUntil } from "bun:internal-for-testing";
-      const received = Promise.withResolvers();
-      const server = await serve(session => {
-        session.closed.catch(() => {});
-        session.ondatagram = received.resolve;
-      });
-      await dial(server.address, {
-        onhandshake() {
-          const start = performance.now();
-          this.sendDatagram(Uint8Array.of(1));
-          runEventLoopUntil(received.promise);
-          console.log(since(start));
-          process.exit(0);
-        },
-      });
-    `;
-    expect(await run(body)).toEqual(promptly);
-  });
 });
 
 describe.skipIf(isWindows)("endpoint UDP socket options", () => {
@@ -1373,6 +1396,45 @@ describe.skipIf(isWindows)("endpoint UDP socket options", () => {
     if (!second.destroyed) await second.close();
     expect(outcome).toBe(port);
   });
+});
+
+test.concurrent.each([
+  ["in ondatagram", (destroy: () => void) => destroy()],
+  ["a microtask after ondatagram", queueMicrotask],
+])("a session that is destroyed %s sends one packet, its ACK", async (_, when) => {
+  const transportParams = { maxDatagramFrameSize: 1200 };
+  const sentByDestroy = Promise.withResolvers<bigint>();
+  const gotToken = Promise.withResolvers<void>();
+  await using server = await listen(
+    session => {
+      session.ondatagram = () =>
+        when(() => {
+          const before = server.stats.packetsSent;
+          session.destroy();
+          sentByDestroy.resolve(server.stats.packetsSent - before);
+        });
+    },
+    {
+      endpoint: { disableStatelessReset: true },
+      sni: { "*": { keys: [key], certs: [cert] } },
+      alpn: ["quic-test"],
+      transportParams,
+    },
+  );
+  const session = await connect(server.address!, {
+    alpn: "quic-test",
+    verifyPeer: "manual",
+    reuseEndpoint: false,
+    transportParams,
+    onnewtoken: () => gotToken.resolve(),
+    onerror() {},
+  } as SessionOptions);
+  // The last that the server sends on its own.
+  await Promise.all([session.opened, Promise.race([gotToken.promise, session.closed])]);
+  await session.sendDatagram(new Uint8Array([1]));
+  // destroy() without options sends no CONNECTION_CLOSE.
+  expect(await Promise.race([sentByDestroy.promise, session.closed])).toBe(1n);
+  session.destroy();
 });
 
 describe("node:quic in a Worker", () => {

@@ -164,6 +164,7 @@ test.skipIf(!isASAN)(
       ],
       env: {
         ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
         LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
       },
@@ -636,6 +637,7 @@ test.skipIf(!isASAN)(
       ],
       env: {
         ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
         LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
       },
@@ -1587,6 +1589,7 @@ test.skipIf(!isASAN).concurrent.each([
       cwd: String(dir),
       env: {
         ...bunEnv,
+        BUN_DESTRUCT_VM_ON_EXIT: "1",
         ASAN_OPTIONS: [bunEnv.ASAN_OPTIONS, "detect_leaks=1"].filter(Boolean).join(":"),
         LSAN_OPTIONS: `print_suppressions=0:suppressions=${join(import.meta.dirname, "../../../leaksan.supp")}`,
       },
@@ -1653,4 +1656,238 @@ test("a worker can end while system lookups wait for a thread", async () => {
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect({ stdout, stderr, exitCode }).toEqual({ stdout: "exit 0\n", stderr: "", exitCode: 0 });
+});
+
+async function run(parent: string) {
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", parent], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  return { stdout, stderr, exitCode };
+}
+
+describe.concurrent("a worker that ends in a listener", () => {
+  const places = [
+    ["the listener", `const listen = (target, type, end) => target.addEventListener(type, end);`],
+    [
+      "the handler of what it throws",
+      `const listen = (target, type, end) => {
+         process.on("uncaughtException", end);
+         target.addEventListener(type, () => {
+           throw new Error("thrown");
+         });
+       };`,
+    ],
+  ];
+
+  test.each(places)(
+    "terminate() in %s ends a loop around dispatchEvent()",
+    async (_, listen) => {
+      const worker = `
+        ${listen}
+        const target = new EventTarget();
+        listen(target, "a", () => {
+          require("node:worker_threads").parentPort.postMessage("listening");
+          for (;;);
+        });
+        for (;;) target.dispatchEvent(new Event("a"));`;
+      const result = await run(`
+        const worker = new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true });
+        worker.once("message", async () => console.log("exit", await worker.terminate()));`);
+      expect(result).toEqual({ stdout: "exit 1\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+
+  test.each(
+    [
+      [
+        "dispatchEvent()",
+        `const it = new EventTarget(), target = it, fire = () => it.dispatchEvent(new Event("abort"));`,
+      ],
+      ["abort()", `const it = new AbortController(), target = it.signal, fire = () => it.abort();`],
+    ].flatMap(([name, setup]) => places.map(([place, listen]) => [place, name, listen + setup])),
+  )(
+    "process.exit() in %s ends the script that called %s",
+    async (_, __, setup) => {
+      const worker = `
+        const ran = require("node:worker_threads").workerData;
+        ${setup}
+        listen(target, "abort", () => (ran[0]++, process.exit(3)));
+        target.addEventListener("abort", () => ran[1]++);
+        fire();
+        ran[2]++;`;
+      const result = await run(`
+        const workerData = new Int32Array(new SharedArrayBuffer(12));
+        new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true, workerData })
+          .on("exit", code => console.log("exit", code, workerData.join()));`);
+      expect(result).toEqual({ stdout: "exit 3 1,0,0\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+
+  test.each([
+    ["an abort listener", "exit", "undefined"],
+    ["the close handler", "null", "exit"],
+  ])(
+    "process.exit() in %s of a ServerWebSocket still aborts the signals of the others",
+    async (_, onabort, close) => {
+      const worker = `
+        const exit = () => process.exit(3);
+        const cmd = [process.execPath, "-e", "setTimeout(console.log, 3000, 'alive')"];
+        let opened = 0;
+        const server = Bun.serve({
+          port: 0,
+          fetch(request) {
+            request.signal.onabort = ${onabort};
+            Bun.spawn({ cmd, signal: request.signal, stdout: "inherit" });
+            server.upgrade(request);
+          },
+          websocket: { open: () => ++opened === 2 && setImmediate(() => server.stop(true)), message() {}, close: ${close} },
+        });
+        for (let i = 0; i < 2; i++) new WebSocket(server.url.href.replace("http", "ws"));`;
+      const result = await run(`
+        new (require("node:worker_threads").Worker)(${JSON.stringify(worker)}, { eval: true })
+          .on("exit", code => console.log("exit", code));`);
+      expect(result).toEqual({ stdout: "exit 3\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+
+  // `end` never returns if it is called a second time.
+  async function callsOfEnd(worker: string) {
+    const prelude = `
+      const calls = require("node:worker_threads").workerData;
+      const end = () => {
+        if (calls[0]++ === 0) process.exit(3);
+        for (;;);
+      };
+      const upload = (url, signal) =>
+        fetch(url, {
+          method: "POST",
+          signal,
+          body: new ReadableStream({ pull: () => new Promise(() => {}), cancel: end }),
+          tls: { rejectUnauthorized: false },
+        }).catch(() => {});`;
+    return await run(`
+      const workerData = new Int32Array(new SharedArrayBuffer(4));
+      new (require("node:worker_threads").Worker)(${JSON.stringify(prelude + worker)}, { eval: true, workerData })
+        .on("exit", code => console.log("exit", code, workerData[0]));`);
+  }
+
+  test.each([
+    ["a listener of the signal", `signal.onabort = end;`],
+    ["cancel() of a body that fetch() uploads", `upload(url, signal);`],
+  ])(
+    "process.exit() in %s keeps what follows a dependent signal from calling script",
+    async (_, first) => {
+      const result = await callsOfEnd(`
+        const controller = new AbortController();
+        const [{ url }, { signal }] = [Bun.serve({ port: 0, fetch() {} }), controller];
+        ${first}
+        upload(url, AbortSignal.any([signal]));
+        controller.abort();`);
+      expect(result).toEqual({ stdout: "exit 3 1\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+
+  test(
+    "process.exit() in cancel() of a body keeps the next upload with the signal of a request from calling script",
+    async () => {
+      const result = await callsOfEnd(`
+        const net = require("node:net");
+        let client;
+        let handshakes = 0;
+        const mute = net.createServer(socket => {
+          socket.on("error", () => {}).once("data", () => ++handshakes === 2 && client.destroy());
+        });
+        mute.listen(0, "127.0.0.1", () => {
+          const server = Bun.serve({
+            port: 0,
+            hostname: "127.0.0.1",
+            fetch({ signal }) {
+              for (let i = 0; i < 2; i++) upload("https://127.0.0.1:" + mute.address().port, signal);
+              return new Promise(() => {});
+            },
+          });
+          client = net.connect(server.port, "127.0.0.1");
+          client.write("GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n");
+        });`);
+      expect(result).toEqual({ stdout: "exit 3 1\n", stderr: "", exitCode: 0 });
+    },
+    timeout,
+  );
+});
+
+// Optimized code does not look, so a loop around one of these that does not either is hard to stop.
+test(
+  "functions of the web platform do not return to a worker that has been asked to stop",
+  async () => {
+    const calls = {
+      "new Event()": `Reflect.construct.bind(null, Event, ["a"])`,
+      "new EventTarget()": `Reflect.construct.bind(null, EventTarget, [])`,
+      "new AbortController()": `Reflect.construct.bind(null, AbortController, [])`,
+      "new DOMException()": `Reflect.construct.bind(null, DOMException, [])`,
+      "new MessageChannel()": `Reflect.construct.bind(null, MessageChannel, [])`,
+      "addEventListener()": `method(new EventTarget(), "addEventListener", "a", Object)`,
+      "removeEventListener()": `method(new EventTarget(), "removeEventListener", "a", Object)`,
+      "dispatchEvent()": `method(new EventTarget(), "dispatchEvent", new Event("a"))`,
+      "globalThis.dispatchEvent()": `method(globalThis, "dispatchEvent", new Event("a"))`,
+      "abort()": `method(new AbortController(), "abort")`,
+      "AbortSignal.abort()": `method(AbortSignal, "abort")`,
+      "AbortSignal.any()": `method(AbortSignal, "any", [])`,
+      "postMessage()": `method(globalThis, "postMessage", 1)`,
+      "MessagePort.postMessage()": `method(new MessageChannel().port1, "postMessage", 1)`,
+      "BroadcastChannel.postMessage()": `method(new BroadcastChannel("a").unref(), "postMessage", 1)`,
+      "receiveMessageOnPort()": `method(require("node:worker_threads"), "receiveMessageOnPort", new MessageChannel().port1)`,
+      "structuredClone()": `method(globalThis, "structuredClone", 1)`,
+      "serialize()": `method(require("bun:jsc"), "serialize", 1)`,
+      "deserialize()": `method(require("bun:jsc"), "deserialize", require("bun:jsc").serialize(1))`,
+      "performance.clearMarks()": `method(performance, "clearMarks")`,
+      "performance.toJSON()": `method(performance, "toJSON")`,
+      // It does not look, so nothing else between the two lines does.
+      "Math.abs()": `method(Math, "abs", 1)`,
+    };
+    const result = await run(`
+      const returned = [];
+      for (const [name, call] of Object.entries(${JSON.stringify(calls)})) {
+        const workerData = new Int32Array(new SharedArrayBuffer(4));
+        const source = \`
+          const { workerData } = require("node:worker_threads");
+          const method = (object, name, ...args) => object[name].bind(object, ...args);
+          const [call, stop] = [\${call}, reportError.bind(null, 1)];
+          call();
+          stop();
+          call();
+          workerData[0] = 1;\`;
+        new (require("node:worker_threads").Worker)(source, { eval: true, workerData })
+          .on("error", () => {})
+          .on("exit", () => workerData[0] && returned.push(name));
+      }
+      process.on("exit", () => console.log(returned.join()));`);
+    expect(result).toEqual({ stdout: "Math.abs()\n", stderr: "", exitCode: 0 });
+  },
+  timeout,
+);
+
+test("the error event of a worker has what was thrown while its uncaught value was inspected", async () => {
+  using dir = tempDir("worker-inspect-throws", {
+    "main.js": `
+      const worker = new Worker("./worker.js");
+      worker.onmessage = event => console.log("worker", event.data);
+      worker.onerror = () => console.log("parent");`,
+    "worker.js": `
+      addEventListener("error", event => postMessage(event.error.message));
+      throw {
+        [Bun.inspect.custom]() {
+          throw new Error("from inspect");
+        },
+      };`,
+  });
+  await using proc = Bun.spawn({ cmd: [bunExe(), "main.js"], cwd: String(dir), env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ lines: stdout.split("\n").sort(), stderr, exitCode }).toEqual({
+    lines: ["", "parent", "worker from inspect"],
+    stderr: "",
+    exitCode: 0,
+  });
 });

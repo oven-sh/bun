@@ -818,6 +818,76 @@ describe("stream", () => {
   }
 });
 
+describe("ill-formed bytes around long well-formed runs", () => {
+  const errors = [
+    [[0x80], "\ufffd"],
+    [[0xbf, 0xbf], "\ufffd\ufffd"],
+    [[0xc2], "\ufffd"],
+    [[0xc0, 0xaf], "\ufffd\ufffd"],
+    [[0xe3, 0x81], "\ufffd"],
+    [[0xe0, 0x80, 0x80], "\ufffd\ufffd\ufffd"],
+    [[0xed, 0xa0, 0x80], "\ufffd\ufffd\ufffd"],
+    [[0xf0, 0x9f, 0x98], "\ufffd"],
+    [[0xf4, 0x90, 0x80, 0x80], "\ufffd\ufffd\ufffd\ufffd"],
+    [[0xff], "\ufffd"],
+  ];
+  const repeated = (unit, count) => Buffer.alloc(count * Buffer.byteLength(unit), unit);
+  const invalid = expect.objectContaining({ name: "TypeError", code: "ERR_ENCODING_INVALID_ENCODED_DATA" });
+
+  it.each(["a", "é", "あ", "😀", "あa😀"])("%s", unit => {
+    const runs = [0, 1, 10, 11, 16, 32, 86, 300].map(count => repeated(unit, count)).map(run => [run, run.toString()]);
+    const wrong = [];
+    for (const [bytes, replaced] of errors) {
+      const error = Buffer.from(bytes);
+      for (const [first, firstText] of runs) {
+        for (const [second, secondText] of runs) {
+          // "z" keeps two errors from joining into one sequence.
+          const input = Buffer.concat([first, error, Buffer.from("z"), second, error]);
+          const expected = firstText + replaced + "z" + secondText + replaced;
+          const streaming = new TextDecoder();
+          const results = [
+            input.toString(),
+            new TextDecoder().decode(input),
+            streaming.decode(input, { stream: true }) + streaming.decode(),
+          ];
+          if (results.some(result => result !== expected)) {
+            wrong.push({ bytes, first: first.length, second: second.length });
+          }
+        }
+      }
+      const input = Buffer.concat([repeated(unit, 40), error, Buffer.from("z"), repeated(unit, 40)]);
+      const fatal = new TextDecoder("utf-8", { fatal: true });
+      expect(() => fatal.decode(input, { stream: true })).toThrow(invalid);
+      expect(() => fatal.decode(input)).toThrow(invalid);
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  it.each([
+    [[0xe2, 0x82, 0xe2], [0x82, 0xac], "€"],
+    [[0xf0, 0x9f, 0xf0], [0x9f, 0x98, 0x80], "😀"],
+    [[0xe3, 0x81, 0xc3], [0xa9], "é"],
+    [[0xc3, 0xe3, 0x81], [0x82], "あ"],
+  ])("a cut sequence right before the one that is held back: %j", (end, next, completed) => {
+    for (const run of [repeated("あ", 0), repeated("a", 1), repeated("あ", 40)]) {
+      const chunk = Buffer.concat([run, Buffer.from(end)]);
+      const decoder = new TextDecoder();
+      expect(decoder.decode(chunk, { stream: true })).toBe(run.toString() + "\ufffd");
+      expect(decoder.decode(Buffer.from(next))).toBe(completed);
+      expect(() => new TextDecoder("utf-8", { fatal: true }).decode(chunk, { stream: true })).toThrow(invalid);
+    }
+  });
+
+  it.each([false, true])("a long chunk that ends inside a character, fatal: %p", fatal => {
+    const input = repeated("aéあ😀", 20);
+    const text = input.toString();
+    for (let cut = 0; cut <= input.length; cut++) {
+      const decoder = new TextDecoder("utf-8", { fatal });
+      expect(decoder.decode(input.subarray(0, cut), { stream: true }) + decoder.decode(input.subarray(cut))).toBe(text);
+    }
+  });
+});
+
 it("should not crash with a getter that throws", () => {
   expect(() =>
     new TextDecoder().decode(new Uint8Array(32), {

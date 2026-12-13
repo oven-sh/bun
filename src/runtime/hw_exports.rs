@@ -171,6 +171,7 @@ pub(crate) fn close_child_ipc(global: &JSGlobalObject) {
 mod sql_hooks {
     use super::*;
     use bun_sql_jsc::jsc::SqlRuntimeHooks;
+    use bun_uws::TlsRole;
 
     fn ssl_config_from_js(
         global: &JSGlobalObject,
@@ -178,7 +179,7 @@ mod sql_hooks {
     ) -> Option<Box<crate::socket::SSLConfig>> {
         use crate::socket::ssl_config::ParsedTls;
         let vm = global.bun_vm_ref();
-        match ParsedTls::from_js(vm, global, value, false) {
+        match ParsedTls::from_js(vm, global, value, TlsRole::Client) {
             // `sslmode` already asked for TLS, so `tls: {}` is `tls: true`.
             Ok(parsed) => Some(Box::new(parsed.or_defaults(vm))),
             Err(bun_jsc::JsError::OutOfMemory) => {
@@ -189,8 +190,7 @@ mod sql_hooks {
         }
     }
 
-    /// Declared `extern "Rust"` in `bun_sql_jsc::jsc`; link-time resolved.
-    #[unsafe(no_mangle)]
+    #[bun_core::define_linked(bun_sql_jsc)]
     static __BUN_SQL_RUNTIME_HOOKS: SqlRuntimeHooks = SqlRuntimeHooks {
         sql_rare: crate::jsc_hooks::sql_rare,
         ssl_config_from_js,

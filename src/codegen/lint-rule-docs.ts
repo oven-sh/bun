@@ -152,8 +152,8 @@ export function configFor(rule: Rule, written: string): Config | null {
   const schema = rule.schema ?? inferredSchema(documented, examplesOf(pageOf(rule), written, 1).examples);
   const severity = rule.on_by_default || "error";
   // Where the twin's default differs, no value is the default in every file.
-  const unset = (rule.default_options ?? []).flatMap((options, i) => {
-    const other = rule.twin?.default_options?.[i];
+  const unset = (rule.default_options ?? []).flatMap((options: unknown, i) => {
+    const other: unknown = rule.twin?.default_options?.[i];
     if (!isObject(options) || !isObject(other)) return [];
     return Object.keys(options).filter(key => key in other && !Bun.deepEquals(options[key], other[key]));
   });

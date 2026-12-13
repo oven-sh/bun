@@ -1,10 +1,11 @@
+use bun_sort::NumberKey;
 use core::fmt;
 use core::hash::Hash;
 use core::num::NonZeroU32;
 
 pub const ABSENT_WORD: u32 = u32::MAX;
 
-pub trait Id: Copy + Eq + Ord + Hash + Default {
+pub trait Id: Copy + Eq + Ord + Hash + Default + NumberKey {
     #[cfg(any(test, feature = "ir_text"))]
     const PREFIX: &'static str;
 
@@ -95,6 +96,8 @@ macro_rules! id {
                 fmt::Debug::fmt(self, f)
             }
         }
+
+        bun_sort::id_key! { $name, |it| it.to_word(), |number| $name::from_word(number); }
 
         const _: () = assert!(size_of::<Option<$name>>() == 4);
     };

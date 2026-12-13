@@ -6,7 +6,6 @@ export const ActiveTasks = b.dictionary({
   activeTasks: b.usize,
   tasks: b.usize,
   immediateTasks: b.usize,
-  concurrentTasksEmpty: b.bool,
   loopActive: b.bool,
   eventLoopAlive: b.bool,
   concurrentRef: b.i32,
@@ -17,4 +16,3 @@ export const ActiveTasks = b.dictionary({
 });
 
 export const getActiveTasks = b.fn({ returns: ActiveTasks, capability: "heap" });
-export const runUntilSettled = b.fn({ args: { promise: b.any }, capability: "js", throws: true });

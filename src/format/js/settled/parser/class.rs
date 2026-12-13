@@ -188,7 +188,7 @@ impl Parser<'_> {
             let is_second_accessibility =
                 modifier & flag::ACCESSIBILITY != 0 && flags & flag::ACCESSIBILITY != 0;
             require(modifier > flags && !is_second_accessibility)?;
-            require(modifier == flag::STATIC || self.language.is_typescript)?;
+            require(modifier == flag::STATIC || self.language.is_typescript())?;
             flags |= modifier;
             self.pass_keyword();
         }
@@ -322,7 +322,7 @@ impl Parser<'_> {
             value = self.with(ctx | self.ctx & ctx::FOR_INIT, Self::assignment)?;
         }
         self.semicolon()?;
-        self.odd_if(!self.style.has_semicolons);
+        self.odd_if(self.style.semicolons.is_as_needed());
         Some(self.add(
             K::Field,
             T::Unknown,

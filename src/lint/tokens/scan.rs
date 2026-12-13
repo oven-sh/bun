@@ -14,7 +14,7 @@
 
 use super::{RawToken, TokenKind, skip_trivia, skip_trivia_back};
 use crate::ast::File;
-use crate::language::{Parser, SourceType};
+use crate::language::{Parser, SourceType, Tool};
 use bun_core::strings::{ScannerStops, ScannerStopsBuffer};
 use bun_core::{lexer, strings};
 use bun_sema::atom::known;
@@ -22,6 +22,7 @@ use bun_sema::hir::{
     self, BinOp, ExprKind, Flags, MemberKind, ModifierKind, NameKind, PropKey, StmtKind,
     TypeNodeKind,
 };
+use bun_sort::SortByNumber;
 
 /// The parsers agree on where every token is. They disagree on the type of some words.
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -61,7 +62,7 @@ impl Positions {
 
     fn sort(&mut self) {
         if !self.list.is_sorted() {
-            self.list.sort_unstable();
+            self.list.sort_numbers();
         }
     }
 
@@ -186,7 +187,7 @@ impl Marks {
             marks.accesses_in_types(file);
         }
         if !marks.regexes.is_sorted() {
-            marks.regexes.sort_unstable();
+            marks.regexes.sort_numbers();
         }
         for list in [
             &mut marks.elements,
@@ -223,7 +224,7 @@ impl Marks {
             }
         }
         if !operands.is_empty() {
-            operands.sort_unstable();
+            operands.sort_numbers();
             self.accesses
                 .list
                 .retain(|at| operands.binary_search(at).is_err());
@@ -255,7 +256,7 @@ impl Marks {
         let (hir, text) = (&file.hir, file.text());
         for elem in hir.tuple_elems {
             if elem.name.is_some() {
-                let start = if elem.has_dots {
+                let start = if elem.has_dots() {
                     skip_trivia(text, elem.start + 3)
                 } else {
                     elem.start
@@ -611,23 +612,29 @@ pub(super) fn decodes_names(file: &File) -> bool {
 }
 
 fn has_html_comments<'a>(file: &'a File<'a>) -> bool {
-    match file.language().is_oxlint {
+    match file.language().tool() {
         // oxc allows them in TypeScript too.
-        true => crate::utils::oxlint::source_type(file) != SourceType::Module,
-        false => Dialect::for_file(file) != Dialect::TypeScript && !file.is_module(),
+        Tool::Oxlint => crate::utils::oxlint::source_type(file) != SourceType::Module,
+        Tool::Eslint => Dialect::for_file(file) != Dialect::TypeScript && !file.is_module(),
     }
 }
 
 impl Dialect {
     fn for_file(file: &File) -> Dialect {
         match file.is_javascript() && file.language().parser != Parser::TypeScript {
-            _ if file.language().is_oxlint => Dialect::Oxc,
+            _ if file.language().is_oxlint() => Dialect::Oxc,
             true => Dialect::Espree {
                 is_es5: file.language().ecma_version <= 5,
             },
             false => Dialect::TypeScript,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsxTag {
+    Opening,
+    Closing,
 }
 
 impl<'a> Scanner<'a> {
@@ -664,8 +671,8 @@ impl<'a> Scanner<'a> {
         while scanner.at < text.len() {
             mode = match mode {
                 Mode::Code => scanner.code(),
-                Mode::OpeningTag => scanner.tag(false),
-                Mode::ClosingTag => scanner.tag(true),
+                Mode::OpeningTag => scanner.tag(JsxTag::Opening),
+                Mode::ClosingTag => scanner.tag(JsxTag::Closing),
                 Mode::Children => scanner.children(),
             };
         }
@@ -1150,7 +1157,7 @@ impl<'a> Scanner<'a> {
 
     /// Scans a JSX tag's tokens after its `<` or `</`, up to its `>` or to something inside it that isn't scanned like
     /// a tag.
-    fn tag(&mut self, is_closing: bool) -> Mode {
+    fn tag(&mut self, tag: JsxTag) -> Mode {
         let mut is_after_slash = false;
         loop {
             self.trivia();
@@ -1161,7 +1168,7 @@ impl<'a> Scanner<'a> {
             match first {
                 b'>' => {
                     self.punctuator(1);
-                    if !is_closing && !is_after_slash {
+                    if tag == JsxTag::Opening && !is_after_slash {
                         return Mode::Children;
                     }
                     // Only an unfinished element leaves other frames on top of its own.

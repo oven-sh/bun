@@ -14,6 +14,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use bun_core::{String as BunString, StringView};
 use bun_io::KeepAlive;
 use bun_io::js_vm_ctx;
+use bun_options_types::schema::api::TransformOptions;
+use std::sync::Arc;
 
 use crate::virtual_machine::{VirtualMachine, runtime_hooks};
 use crate::{self as jsc, JSGlobalObject, ZigException};
@@ -154,7 +156,7 @@ impl Default for Debugger {
 // in-param C++ only reads. Remaining args are by-value scalars.
 unsafe extern "C" {
     safe fn Bun__createJSDebugger(global: &JSGlobalObject) -> u32;
-    safe fn Bun__ensureDebugger(ctx_id: u32, wait: bool);
+    safe fn Bun__ensureDebugger(global: &JSGlobalObject, wait: bool);
     safe fn Bun__startJSDebuggerThread(
         global: &JSGlobalObject,
         ctx_id: u32,
@@ -173,8 +175,8 @@ static HAS_CREATED_DEBUGGER: AtomicBool = AtomicBool::new(false);
 struct DebuggerThreadInit {
     debuggee: crate::VmHandle,
     ctx_id: u32,
-    is_connect: bool,
-    is_node_inspector: bool,
+    mode: Mode,
+    protocol: Protocol,
     from_env: &'static [u8],
     path_or_port: Option<&'static [u8]>,
 }
@@ -201,10 +203,7 @@ impl Debugger {
         if !dbg.must_block_until_connected.get() {
             return;
         }
-        let (ctx_id, wait) = (
-            dbg.script_execution_context_id.get(),
-            dbg.wait_for_connection.get(),
-        );
+        let wait = dbg.wait_for_connection.get();
         // Reset `must_block_until_connected` on every exit path.
         scopeguard::defer! { dbg.must_block_until_connected.set(false); }
 
@@ -228,7 +227,7 @@ impl Debugger {
             );
         }
 
-        Bun__ensureDebugger(ctx_id, wait != Wait::Off);
+        Bun__ensureDebugger(this.global(), wait != Wait::Off);
 
         // Sleep up to 30ms for automatic inspection.
         const WAIT_FOR_CONNECTION_DELAY_MS: i64 = 30;
@@ -326,11 +325,12 @@ impl Debugger {
             // That includes the environment: the debugger VM builds its
             // `process.env` from this copy, not from this thread's loader.
             let env_map = this.env_loader().map.clone_with_allocator()?;
+            let cli_args = Arc::clone(this.transpiler.get().options.cli_args());
             let init = DebuggerThreadInit {
                 debuggee: this.handle(),
                 ctx_id: dbg.script_execution_context_id.get(),
-                is_connect: dbg.mode == Mode::Connect,
-                is_node_inspector: dbg.protocol == Protocol::NodeInspector,
+                mode: dbg.mode,
+                protocol: dbg.protocol,
                 from_env: dbg.from_environment_variable,
                 path_or_port: dbg.path_or_port,
             };
@@ -340,7 +340,11 @@ impl Debugger {
             std::thread::Builder::new()
                 .name("Debugger".to_string())
                 .stack_size(16 * 1024 * 1024)
-                .spawn(move || Debugger::start_js_debugger_thread(env_map, init))
+                .spawn(move || {
+                    bun_ast::Log::default().with_static(|log| {
+                        Debugger::start_js_debugger_thread(log, env_map, cli_args, init)
+                    })
+                })
                 .map_err(|_| crate::CrateError::ThreadSpawnFailed)?;
             // The `JoinHandle` is dropped here, detaching the thread.
         }
@@ -361,7 +365,12 @@ impl Debugger {
     /// its environment setup: `Transpiler::configure_defines` is not run here.
     /// It would reload the `.env` files and JSON-parse `NODE_ENV`, and its
     /// failure (say a stray `\r` in `NODE_ENV`) would abort the debuggee.
-    fn start_js_debugger_thread(env_map: bun_dotenv::Map, init: DebuggerThreadInit) {
+    fn start_js_debugger_thread(
+        log: &'static bun_ast::Log,
+        env_map: bun_dotenv::Map,
+        cli_args: Arc<TransformOptions>,
+        init: DebuggerThreadInit,
+    ) -> ! {
         // This thread serves the inspector up to (and during) `process.exit()`,
         // so it's never joined and its VM is never torn down.
         bun_core::asan::disable_leak_checks_on_current_thread();
@@ -369,14 +378,14 @@ impl Debugger {
         bun_core::scoped_log!(debugger, "startJSDebuggerThread");
         jsc::mark_binding();
 
-        let mut log = bun_ast::Log::default();
         let mut env_loader = bun_dotenv::Loader::init_with_map(env_map);
         let options = crate::virtual_machine::InitOptions {
+            cli_args: Some(cli_args),
             env_loader: Some(core::ptr::NonNull::from(&mut env_loader)),
-            is_main_thread: false,
+            thread: crate::virtual_machine::VmThread::Auxiliary,
             ..Default::default()
         };
-        let vm = VirtualMachine::init(&raw mut log, options)
+        let vm = VirtualMachine::init(log, options)
             .unwrap_or_else(|_| panic!("Failed to create Debugger VM"));
         vm.event_loop().ensure_waker();
 
@@ -394,8 +403,8 @@ impl Debugger {
         let DebuggerThreadInit {
             debuggee,
             ctx_id,
-            is_connect,
-            is_node_inspector,
+            mode,
+            protocol,
             from_env,
             path_or_port,
         } = init;
@@ -403,23 +412,28 @@ impl Debugger {
         if !from_env.is_empty() {
             let url = StringView::borrow_utf8(from_env);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, is_connect, false);
+            Bun__startJSDebuggerThread(global, ctx_id, &url, 1, mode == Mode::Connect, false);
         }
 
         if let Some(path_or_port) = path_or_port {
             let url = StringView::borrow_utf8(path_or_port);
             let _scope = this.enter_event_loop_scope();
-            Bun__startJSDebuggerThread(global, ctx_id, &url, 0, is_connect, is_node_inspector);
+            Bun__startJSDebuggerThread(
+                global,
+                ctx_id,
+                &url,
+                0,
+                mode == Mode::Connect,
+                protocol == Protocol::NodeInspector,
+            );
         }
 
         let _ = this.global().handle_rejected_promises();
 
-        if let Some(log) = this.log_ref() {
-            if !log.msgs.is_empty() {
-                let _ = log.print(bun_core::Output::error_writer());
-                bun_core::pretty_errorln!("\n");
-                bun_core::Output::flush();
-            }
+        if !this.log.msgs.is_empty() {
+            let _ = this.log.print(bun_core::Output::error_writer());
+            bun_core::pretty_errorln!("\n");
+            bun_core::Output::flush();
         }
 
         bun_core::scoped_log!(debugger, "wake");
@@ -486,7 +500,7 @@ pub fn start_node_inspector_server(url: &mut BunString) -> bool {
 
     // Install Bun's controller before any yield can let a client
     // connectFrontend() to JSC's default one.
-    Bun__ensureDebugger(dbg.script_execution_context_id.get(), false);
+    Bun__ensureDebugger(this.global(), false);
     bun_analytics::features::debugger.fetch_add(1, Ordering::Relaxed);
 
     true

@@ -14,6 +14,7 @@ use bun_jsc::{
     URLJsc as _,
 };
 use bun_ptr::RefPtr;
+use bun_uws::TlsRole;
 
 use super::request_init::HeadersInit;
 use crate::generated_bindgen::ssl_config::TLSOptions;
@@ -46,7 +47,7 @@ pub(crate) fn resolve_tls(
     vm: &VirtualMachine,
     given: http::ssl_config::Builder,
 ) -> http::ssl_config::SharedPtr {
-    http::ssl_config::global_registry::intern(vm.tls_config(given, false))
+    http::ssl_config::global_registry::intern(vm.tls_config(given, TlsRole::Client))
 }
 
 pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOption> {
@@ -74,7 +75,7 @@ pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOp
         }
     }
     // `tls: {}` is a request without TLS options.
-    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, false)?;
+    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, TlsRole::Client)?;
     Ok(parsed)
 }
 
@@ -118,7 +119,7 @@ pub(crate) fn parse_proxy(global: &JSGlobalObject, proxy_arg: JSValue) -> JsResu
         return Ok(ProxyArg::Policy(ProxyOption::Direct));
     }
     // A URL instance has no `.url` own property; treat it as its href.
-    let is_url_instance = bun_jsc::DOMURL::cast_(&proxy_arg, global.vm()).is_some();
+    let is_url_instance = proxy_arg.is::<bun_jsc::webcore::DOMURL>();
     if is_url_instance || (proxy_arg.is_string() && proxy_arg.get_length(global)? > 0) {
         return Ok(ProxyArg::Policy(ProxyOption::Explicit {
             href: proxy_href(global, proxy_arg)?,
@@ -179,7 +180,7 @@ pub(crate) struct FetchSession {
     ref_count: Cell<u32>,
     /// Armed in the context whose script made the session: the connections its pool keeps
     /// alive are that context's, and close with it. (The session itself stays usable.)
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_jsc::impl_abort_handle_owner!(FetchSession, abort_handle, |this, _cause| {

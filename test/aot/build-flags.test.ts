@@ -44,6 +44,12 @@ console.log("called:", called.join());`,
   },
 };
 
+const namesOfExpressions = `const list = [function f() {}, class C {}, function g() { return g; }, class D { static own = D; }, function* h() {}, async function i() {}];
+const key = { k: function l() {}, m: class N {} };
+const held = function o() {};
+const nameOf = (x: any) => x.name;
+console.log(JSON.stringify(list.map(nameOf)), key.k.name, key.m.name, held.name, JSON.stringify(nameOf(function p() {})));`;
+
 const honored: Record<string, { flags: string[]; files: Record<string, string>; prints: string }> = {
   "--define": {
     flags: [
@@ -210,6 +216,37 @@ export declare const jsx: (tag: string, props: object) => string; export declare
       "main.ts": `const a = 1 + 2; function f(x: number) { if (x) { return true; } else { return false; } } console.log(a, f(1), f(0), void 0 === undefined);`,
     },
     prints: "3 true false true\n",
+  },
+  "--minify-syntax, names of expressions that nothing reads": {
+    flags: ["--minify-syntax"],
+    files: { "main.ts": namesOfExpressions },
+    prints: '["","","g","D","",""] k m held ""\n',
+  },
+  "--minify-syntax, names of expressions that are exported as default": {
+    flags: ["--minify-syntax"],
+    files: {
+      "main.ts": `import * as one from "./one"; import * as two from "./two"; import * as three from "./three";
+const nameOf = (x: any) => x.default.name;
+console.log(nameOf(one), nameOf(two), nameOf(three));`,
+      "one.ts": `export default (function f() {});`,
+      "two.ts": `export default (class C {});`,
+      "three.ts": `export default (async function g() {} as any);`,
+    },
+    prints: "f C g\n",
+  },
+  "--minify-syntax, --keep-names": {
+    flags: ["--minify-syntax", "--keep-names"],
+    files: { "main.ts": namesOfExpressions },
+    prints: '["f","C","g","D","h","i"] l N o "p"\n',
+  },
+  "--minify-syntax, names of expressions beside a direct eval()": {
+    flags: ["--minify-syntax"],
+    files: {
+      "main.ts": `const inner = [function r() { eval("1"); }, function t() {}];
+const w = () => [function v() { return () => [function x() {}]; }];
+console.log(inner[0].name, inner[1].name, JSON.stringify(w()[0].name), JSON.stringify(w()[0]()()[0].name));`,
+    },
+    prints: 'r t "" ""\n',
   },
   "--ignore-dce-annotations": {
     flags: ["--ignore-dce-annotations"],

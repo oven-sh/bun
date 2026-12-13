@@ -2,7 +2,6 @@
 #include "JSEventEmitter.h"
 
 #include "IDLTypes.h"
-#include "JSAddEventListenerOptions.h"
 #include "JSDOMBinding.h"
 #include "JSDOMConstructorCallable.h"
 #include "JSDOMConvertBase.h"
@@ -17,11 +16,9 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
-#include "JSEvent.h"
 #include "JSEventListener.h"
-#include "JSEventListenerOptions.h"
 #include "JavaScriptCore/JSCJSValue.h"
-#include "ScriptExecutionContext.h"
+#include "GeneratedDomContext.h"
 #include <JavaScriptCore/Identifier.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <variant>

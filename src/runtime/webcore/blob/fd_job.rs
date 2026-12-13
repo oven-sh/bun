@@ -2,13 +2,12 @@
 
 use bun_io::fd_wait::{FdWait, Interest, JobFd, LazyPoller, Parking, Waiter};
 use bun_jsc::job::{JsAffine, OwnedJob, Running, Suspended};
-use bun_jsc::node_path::{JoinedPath, PathLike};
 use bun_jsc::{Job, JsResult, JsThread, SystemError};
 use bun_sys::{E, Fd, File, O};
 
 use crate::node::fs as node_fs;
 use crate::node::types::PathLikeExt as _;
-use crate::webcore::blob::{Store, creating_parents, sys_error_with_path_like};
+use crate::webcore::blob::{creating_parents, sys_error_with_path_like};
 use crate::webcore::node_types::PathOrFileDescriptor;
 
 pub(crate) enum Step {
@@ -111,31 +110,6 @@ impl<Op: FdOp> FdJob<Op> {
     fn finish(mut job: Running<Self>, result: Result<(), Box<SystemError>>) {
         job.off().result = result;
         job.finish();
-    }
-}
-
-/// What a job opens. A copy, so that no borrow of the store is held across `Store::data_mut`.
-pub(super) enum Target {
-    Fd(Fd),
-    Path(Box<[u8]>),
-    Joined(Box<JoinedPath>),
-}
-
-impl Target {
-    pub(super) fn of(store: &Store) -> Self {
-        match &store.data.as_file().pathlike {
-            PathOrFileDescriptor::Fd(fd) => Self::Fd(*fd),
-            PathOrFileDescriptor::Path(PathLike::Joined(path)) => Self::Joined(path.clone()),
-            PathOrFileDescriptor::Path(path) => Self::Path(path.slice().into()),
-        }
-    }
-
-    pub(super) fn get(&self) -> PathOrFileDescriptor<'_> {
-        match self {
-            Self::Fd(fd) => PathOrFileDescriptor::Fd(*fd),
-            Self::Path(path) => PathOrFileDescriptor::Path(PathLike::borrowed(path)),
-            Self::Joined(path) => PathOrFileDescriptor::Path(PathLike::Joined(path.clone())),
-        }
     }
 }
 

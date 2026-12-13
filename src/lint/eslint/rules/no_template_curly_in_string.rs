@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_core::strings;
 use bun_lint::prelude::*;
 
@@ -10,13 +11,13 @@ const UNEXPECTED_TEMPLATE_EXPRESSION: &Message = &Message::new(
 );
 
 /// `/\$\{[^}]+\}/u.test(value)`. oxlint also accepts empty braces.
-fn has_placeholder(value: &[u8], is_oxlint: bool) -> bool {
+fn has_placeholder(value: &[u8], tool: Tool) -> bool {
     let mut rest = value;
     while let Some(at) = strings::index_of(rest, b"${") {
         rest = rest.get(at + 2..).unwrap_or_default();
         match strings::index_of_char_usize(rest, b'}') {
             None => return false,
-            Some(0) if !is_oxlint => {}
+            Some(0) if tool == Tool::Eslint => {}
             Some(_) => return true,
         }
     }
@@ -54,7 +55,7 @@ fn find_candidates(file: &File) -> Vec<u32> {
         }
     }
     if 0 < escapes && escapes < found.len() {
-        found.sort_unstable();
+        found.sort_numbers();
     }
     found
 }
@@ -73,7 +74,7 @@ fn is_quoted(file: &File, span: Span) -> bool {
 
 /// Checks a name that can be written as a string: an import or export specifier, or a module's name.
 fn check_ident<'a>(name: Ident<'a>, cx: &mut Cx<'a, NoTemplateCurlyInString>) {
-    if name.is_string() && has_placeholder(name.name().bytes(), cx.language().is_oxlint) {
+    if name.is_string() && has_placeholder(name.name().bytes(), cx.language().tool()) {
         cx.report(name, UNEXPECTED_TEMPLATE_EXPRESSION);
     }
 }
@@ -89,7 +90,7 @@ fn check_key<'a>(key: Option<Key<'a>>, cx: &mut Cx<'a, NoTemplateCurlyInString>)
 
 #[inline(never)]
 fn check_string_key<'a>(key: Key<'a>, value: Name<'a>, cx: &Cx<'a, NoTemplateCurlyInString>) {
-    if has_placeholder(value.bytes(), cx.language().is_oxlint) {
+    if has_placeholder(value.bytes(), cx.language().tool()) {
         let span = key.inner_span(cx.file());
         if is_quoted(cx.file(), span) {
             cx.report(span, UNEXPECTED_TEMPLATE_EXPRESSION);
@@ -100,10 +101,10 @@ fn check_string_key<'a>(key: Key<'a>, value: Name<'a>, cx: &Cx<'a, NoTemplateCur
 /// `e` is a string with a candidate in it.
 #[inline(never)]
 fn check_string<'a>(e: Expr<'a>, cx: &Cx<'a, NoTemplateCurlyInString>) {
-    let is_oxlint = cx.language().is_oxlint;
-    let uses_raw_text = is_oxlint && e.is_jsx_attribute_string();
+    let tool = cx.language().tool();
+    let uses_raw_text = tool == Tool::Oxlint && e.is_jsx_attribute_string();
     let value = e.as_string().map(|it| if uses_raw_text { e.text() } else { it.bytes() });
-    let has_match = value.is_some_and(|it| has_placeholder(it, is_oxlint));
+    let has_match = value.is_some_and(|it| has_placeholder(it, tool));
     if has_match && !e.is_jsx_text() && !e.is_jsx_tag_name() {
         cx.report(e, UNEXPECTED_TEMPLATE_EXPRESSION);
     }
@@ -176,7 +177,7 @@ impl Rule for NoTemplateCurlyInString {
             }
             _ => None,
         };
-        if specifier.is_some_and(|it| has_placeholder(it.bytes(), cx.language().is_oxlint))
+        if specifier.is_some_and(|it| has_placeholder(it.bytes(), cx.language().tool()))
             && let Some(span) = stmt.module_specifier_span()
         {
             cx.report(span, UNEXPECTED_TEMPLATE_EXPRESSION);
@@ -185,7 +186,7 @@ impl Rule for NoTemplateCurlyInString {
 
     fn ty<'a>(&self, ty: TypeNode<'a>, cx: &mut Cx<'a, Self>) {
         if has_candidate(&cx.state, ty.span())
-            && matches!(ty.kind(), TypeKind::StringLit(value) if has_placeholder(value.bytes(), cx.language().is_oxlint))
+            && matches!(ty.kind(), TypeKind::StringLit(value) if has_placeholder(value.bytes(), cx.language().tool()))
             && is_quoted(cx.file(), ty.span())
         {
             cx.report(ty, UNEXPECTED_TEMPLATE_EXPRESSION);

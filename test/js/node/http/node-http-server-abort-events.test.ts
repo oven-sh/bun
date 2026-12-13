@@ -1641,8 +1641,9 @@ describe("pipelined requests behind a response that waits for the client to read
       if (requests.push(req) === 1) closed.push(untilClose(req.socket));
       closed.push(untilClose(req));
       if (req.url === "/first") {
-        const handle = (req.socket as any)._handle;
-        unsent = () => handle.writeQueueSize;
+        const { _handle: handle, _writableState: state } = req.socket as any;
+        // A net.Socket keeps what follows a write, however little is left of that.
+        unsent = () => handle.writeQueueSize + state.length - state.writelen;
         // A chunk per turn of the loop until one has to wait: Winsock takes a first send of any size whole, and the writes of one tick can leave as one send.
         const fill = () => {
           if (first === "one chunk") {

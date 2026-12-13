@@ -156,7 +156,7 @@ fn join<'a>(parts: impl Iterator<Item = TypeFlagsWithName<'a>>) -> Vec<u8> {
 
 fn describe_literal_type(ty: Type) -> Vec<u8> {
     // tsgolint prints the type. A string's printed form already has quotes, and tsgolint quotes that again.
-    if ty.file().language().is_oxlint {
+    if ty.file().language().is_oxlint() {
         let text = ty.to_text();
         return if ty.flags().intersects(TypeFlags::STRING_LITERAL) { json_stringify_alloc(&text) } else { text };
     }
@@ -195,7 +195,7 @@ fn describe_literal_type(ty: Type) -> Vec<u8> {
 }
 
 fn describe_literal_type_node(type_node: TypeNode) -> Vec<u8> {
-    let is_oxlint = type_node.file().language().is_oxlint;
+    let is_oxlint = type_node.file().language().is_oxlint();
     let description: &[u8] = match type_node.kind() {
         // tsgolint prints a string without quotes and a template as written, and doesn't say which boolean it is.
         TypeKind::StringLit(value) if is_oxlint => return value.bytes().to_vec(),
@@ -256,12 +256,12 @@ fn get_type_node_type_part_flags<'a>(
     parts: &mut SmallVec<[TypeFlagsWithName<'a>; 8]>,
 ) {
     let file = type_node.file();
-    let is_oxlint = file.language().is_oxlint;
+    let tool = file.language().tool();
     // tsgolint gets the type of everything except seven keywords and four literals. That's an error for `this` outside
     // a class and for everything in a `with` statement. For tsgolint `(A)` is a `ParenthesizedType`, which isn't one of
     // those.
-    let is_parenthesized_type = is_oxlint && type_node.is_parenthesized();
-    let has_with_statements = is_oxlint && file.has_with_statements();
+    let is_parenthesized_type = tool == Tool::Oxlint && type_node.is_parenthesized();
+    let has_with_statements = tool == Tool::Oxlint && file.has_with_statements();
     let type_flags = match type_node.kind() {
         _ if is_parenthesized_type => None,
         TypeKind::Keyword(keyword) => match keyword {
@@ -272,13 +272,13 @@ fn get_type_node_type_part_flags<'a>(
             Keyword::Number => Some(TypeFlags::NUMBER),
             Keyword::String => Some(TypeFlags::STRING),
             Keyword::Unknown => Some(TypeFlags::UNKNOWN),
-            Keyword::This if is_oxlint => None,
+            Keyword::This if tool == Tool::Oxlint => None,
             _ if has_with_statements => None,
             // One part, with none of the flags we look for.
             _ => Some(TypeFlags::empty()),
         },
         // For tsgolint a template without substitutions isn't a `StringLiteral`.
-        TypeKind::StringLit(_) if is_oxlint && type_node.text().starts_with(b"`") => None,
+        TypeKind::StringLit(_) if tool == Tool::Oxlint && type_node.text().starts_with(b"`") => None,
         TypeKind::StringLit(_) => Some(TypeFlags::STRING_LITERAL),
         TypeKind::NumberLit(_) => Some(TypeFlags::NUMBER_LITERAL),
         TypeKind::BigIntLit { .. } => Some(TypeFlags::BIG_INT_LITERAL),
@@ -309,7 +309,7 @@ fn get_type_node_type_part_flags<'a>(
             };
             let node_type = type_node.ty();
             // tsgolint 7.0 prints an unresolved type with its qualifiers and its type arguments.
-            if type_node.file().language().is_oxlint
+            if type_node.file().language().is_oxlint()
                 && node_type.is_error()
                 && let Some(alias_symbol) = node_type.alias_symbol()
                 && let Some(reference) = unresolved_reference(type_node, node_type, alias_symbol.escaped_name())
@@ -322,9 +322,9 @@ fn get_type_node_type_part_flags<'a>(
             }
             // `unionTypePartsUnlessBoolean`: `boolean` is the union `false | true`. For tsgolint that's only true of
             // the keyword's type, and an alias of `true | false` is a different union.
-            let is_boolean_type = match is_oxlint {
-                true => node_type == file.type_checker().get_boolean_type(),
-                false => node_type.has_flags(TypeFlags::BOOLEAN),
+            let is_boolean_type = match tool {
+                Tool::Oxlint => node_type == file.type_checker().get_boolean_type(),
+                Tool::Eslint => node_type.has_flags(TypeFlags::BOOLEAN),
             };
             match is_boolean_type {
                 true => parts.push(part_from_type(node_type)),
@@ -345,9 +345,9 @@ fn is_node_inside_return_type(node: TypeNode) -> bool {
     };
     // tsgolint's `ast.IsFunctionLike(node.Parent)`. It includes an index signature, and it doesn't see through the
     // parentheses of `(A | B)`.
-    match node.file().language().is_oxlint {
-        true => !node.is_parenthesized(),
-        false => is_function_or_function_type(func),
+    match node.file().language().tool() {
+        Tool::Oxlint => !node.is_parenthesized(),
+        Tool::Eslint => is_function_or_function_type(func),
     }
 }
 
@@ -365,7 +365,7 @@ fn report_any<'a>(
 
 /// oxlint's span includes the parentheses around a constituent.
 fn report_span(type_node: TypeNode) -> Span {
-    if type_node.file().language().is_oxlint { type_node.outer_span() } else { type_node.span() }
+    if type_node.file().language().is_oxlint() { type_node.outer_span() } else { type_node.span() }
 }
 
 impl NoRedundantTypeConstituents {
@@ -416,17 +416,19 @@ impl NoRedundantTypeConstituents {
                 if let Some(primitive) = type_values.last().and_then(primitive_of)
                     && type_values.iter().all(|it| primitive_of(it).is_some())
                 {
-                    let is_oxlint = cx.language().is_oxlint;
+                    let tool = cx.language().tool();
                     // For every union, tsgolint prints the parts of the first one it reported.
-                    let literal = match is_oxlint {
-                        true => type_values_literal.get_or_insert_with(|| join(type_values.iter().copied())).clone(),
-                        false => join(type_values.iter().copied()),
+                    let literal = match tool {
+                        Tool::Oxlint => {
+                            type_values_literal.get_or_insert_with(|| join(type_values.iter().copied())).clone()
+                        }
+                        Tool::Eslint => join(type_values.iter().copied()),
                     };
                     let report = cx.report(report_span(type_ref), PRIMITIVE_OVERRIDDEN);
                     // tsgolint swaps the two here.
-                    match is_oxlint {
-                        true => report.data("literal", primitive.name()).data("primitive", literal),
-                        false => report.data("literal", literal).data("primitive", primitive.name()),
+                    match tool {
+                        Tool::Oxlint => report.data("literal", primitive.name()).data("primitive", literal),
+                        Tool::Eslint => report.data("literal", literal).data("primitive", primitive.name()),
                     };
                 }
             }

@@ -119,11 +119,33 @@ pub struct Process {
     exit_signal: Cell<u8>,
     pub(crate) ref_count: bun_ptr::ThreadSafeRefCount<Process>,
     exit_handler: Cell<ProcessExitHandler>,
-    event_loop: EventLoopHandle,
-    /// How the waiter thread delivers this process's exit to a JS VM
-    /// (`None` when owned by a mini event loop, which it posts to directly).
     #[cfg(unix)]
-    pub(crate) js_poster: Option<bun_event_loop::JsPoster>,
+    event_loop: OwnerLoop,
+    #[cfg(windows)]
+    event_loop: EventLoopHandle,
+}
+
+/// An [`EventLoopHandle`] that the waiter thread can deliver an exit to.
+#[cfg(unix)]
+pub enum OwnerLoop {
+    Js {
+        owner: bun_event_loop::JsEventLoop,
+        poster: bun_event_loop::JsPoster,
+    },
+    Mini(&'static bun_event_loop::MiniEventLoop::MiniEventLoop),
+}
+
+#[cfg(unix)]
+impl From<EventLoopHandle> for OwnerLoop {
+    fn from(handle: EventLoopHandle) -> Self {
+        match handle {
+            EventLoopHandle::Js { owner } => Self::Js {
+                owner,
+                poster: owner.js_poster(),
+            },
+            EventLoopHandle::Mini(mini) => Self::Mini(mini),
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -199,12 +221,15 @@ impl Process {
         matches!(self.status(), Some(Status::Exited(_) | Status::Signaled(_)))
     }
 
-    /// Bridge `self.event_loop` (`EventLoopHandle`) to `bun_io::EventLoopCtx`
+    /// Bridge `self.event_loop` to `bun_io::EventLoopCtx`
     /// for FilePoll/KeepAlive calls; reconstitutes the aio-level ctx here.
     #[cfg(unix)]
     #[inline]
     fn event_loop_ctx(&self) -> bun_io::EventLoopCtx {
-        event_loop_handle_to_ctx(self.event_loop)
+        event_loop_handle_to_ctx(match self.event_loop {
+            OwnerLoop::Js { owner, .. } => EventLoopHandle::Js { owner },
+            OwnerLoop::Mini(mini) => EventLoopHandle::Mini(mini),
+        })
     }
 }
 
@@ -864,9 +889,7 @@ pub mod waiter_thread_posix {
         /// `jsc::Task` tag for this `T`'s `ResultTask`; callers supply it.
         const TASK_TAG: TaskTag;
         fn pid(&self) -> PidT;
-        fn event_loop(&self) -> EventLoopHandle;
-        /// The poster for a JS-owned process (see `Process::js_poster`).
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster>;
+        fn event_loop(&self) -> &OwnerLoop;
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
             result: &bun_sys::Result<WaitPidResult>,
@@ -881,12 +904,8 @@ pub mod waiter_thread_posix {
             self.pid
         }
         #[inline]
-        fn event_loop(&self) -> EventLoopHandle {
-            self.event_loop
-        }
-        #[inline]
-        fn js_poster(&self) -> Option<&bun_event_loop::JsPoster> {
-            self.js_poster.as_ref()
+        fn event_loop(&self) -> &OwnerLoop {
+            &self.event_loop
         }
         fn on_wait_pid_from_waiter_thread(
             self: RefPtr<Self>,
@@ -944,16 +963,16 @@ pub mod waiter_thread_posix {
         rusage: &Rusage,
     ) {
         match process.event_loop() {
-            EventLoopHandle::Js { .. } => {
+            OwnerLoop::Js { poster, .. } => {
                 // Its own: the JS thread may free the process before `post` has returned.
-                let poster = (process.js_poster().cloned()).expect("JS-owned process has a poster");
+                let poster = std::sync::Arc::clone(poster);
                 poster.post_boxed(Box::new(ResultTask {
                     result,
                     subprocess: process,
                     rusage: *rusage,
                 }));
             }
-            EventLoopHandle::Mini(mini) => {
+            &OwnerLoop::Mini(mini) => {
                 let task = Box::new(ResultTaskMini {
                     result,
                     subprocess: process,
@@ -1167,7 +1186,8 @@ impl SpawnResultExt for SpawnResult {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             pidfd: JsCell::new(self.pidfd),
             #[cfg(unix)]
-            js_poster: event_loop.js_poster(),
+            event_loop: event_loop.into(),
+            #[cfg(windows)]
             event_loop,
             #[cfg(unix)]
             poller: JsCell::new(Poller::Detached),
@@ -1250,7 +1270,7 @@ mod spawn_process_body {
         use bun_sys::windows_format::{crt_descriptors, wtf16};
         use bun_sys::{E, Error, O, Tag};
         use w::{PipeDirection, PipeMode, PipePair};
-        use windows_process::{Command, Console, Descriptor, Invocation};
+        use windows_process::{Command, Console, Descriptor, Invocation, StreamDirection};
 
         bun_analytics::features::spawn.fetch_add(1, Ordering::Relaxed);
 
@@ -1346,7 +1366,11 @@ mod spawn_process_body {
                 (Stdio::Ignore, _) if options.pseudoconsole.is_some() => None,
                 // ipc option inside stdin, stderr or stdout is not supported.
                 (Stdio::Ignore | Stdio::Ipc, _) if is_stdio => {
-                    let null_device = match Descriptor::open_null_device(index == 0) {
+                    let direction = match index {
+                        0 => StreamDirection::Input,
+                        _ => StreamDirection::Output,
+                    };
+                    let null_device = match Descriptor::open_null_device(direction) {
                         // Opening `NUL` can fail in an AppContainer. A pipe without a writer also reads as EOF.
                         Err(_) if index == 0 => {
                             Descriptor::from_pipe(create_pipe(PipeMode::Synchronous)?.theirs)
@@ -1602,7 +1626,7 @@ mod spawn_process_body {
 
         #[cfg(unix)]
         unsafe extern "C" {
-            // All by-value c_int/pid_t args; the kernel validates fd/pid/signal —
+            // All by-value c_int/pid_t args; the kernel validates fd/pid —
             // no memory-safety preconditions, so `safe fn` (Rust 2024) discharges
             // the link-time proof here and callers need no unsafe block.
             safe fn tcgetpgrp(fd: c_int) -> libc::pid_t;
@@ -1611,8 +1635,6 @@ mod spawn_process_body {
             #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
             safe fn getppid() -> libc::pid_t;
             safe fn isatty(fd: c_int) -> c_int;
-            #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-            safe fn raise(sig: c_int) -> c_int;
             /// No args; returns -1/errno on failure. macOS-only caller below.
             #[cfg(target_os = "macos")]
             safe fn kqueue() -> c_int;
@@ -1666,7 +1688,7 @@ mod spawn_process_body {
                 Self::ttou_blocked(self.prev);
                 // SIGTSTP is not in `Bun__registerSignalsForForwarding`'s set, so
                 // default disposition (stop) applies and we suspend right here.
-                let _ = raise(libc::SIGTSTP);
+                bun_core::signal::raise(libc::SIGTSTP);
                 // — resumed by the shell's SIGCONT —
                 if tcgetpgrp(0) == getpgrp() {
                     Self::ttou_blocked(self.script_pgid);

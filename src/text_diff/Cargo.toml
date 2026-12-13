@@ -15,3 +15,4 @@ bun_wyhash.workspace = true
 
 [dev-dependencies]
 bstr.workspace = true
+bun_alloc.workspace = true

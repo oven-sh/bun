@@ -30,7 +30,7 @@ use bun_ptr::{AliasableBox, OptionCellExt as _, RefPtr};
 use bun_sys::{self, Fd, SystemErrno};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport,
+    self as uws, SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport,
     us_bun_verify_error_t,
 };
 
@@ -57,7 +57,7 @@ pub(crate) struct WindowsNamedPipe {
     global_this: GlobalRef,
     is_open: Cell<bool>,
     /// In no uSockets group, so the context that opened it closes it through this when it stops.
-    abort_handle: bun_jsc::AbortHandle,
+    abort_handle: bun_jsc::AbortHandleOf<Self>,
     /// Set before the pipe opens and freed with `self`: a `handle_traffic` frame can be on the stack when the pipe closes.
     wrapper: OnceCell<SSLWrapper>,
     pub(crate) root: Cell<*mut WindowsNamedPipe>,
@@ -166,9 +166,8 @@ impl WindowsNamedPipe {
     /// Holds a ref on `self` until the returned guard drops.
     ///
     /// `self` frees itself from a task it queues when [`on_close`] releases
-    /// the connection's ref. A handler can close the socket and then spin the
-    /// event loop before it returns (`expect().resolves` blocks on a promise
-    /// that way), which runs that task. A callback that uses `self` after it
+    /// the connection's ref, and a VM that is being torn down releases that
+    /// task at once. A callback that uses `self` after it
     /// dispatched to a handler holds this guard, so the free waits until the
     /// callback is done. `inflight_write_ref` does the same around an in-flight write,
     /// and the `PipeConnect` callback around the connect.
@@ -439,19 +438,19 @@ impl WindowsNamedPipe {
     }
 
     pub(crate) fn accept(&self, pipe: Pipe, ssl_ctx: Option<boringssl::OwnedSslCtx>) {
-        self.init_tls_wrapper(ssl_ctx, false);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Server);
         self.start(pipe);
     }
 
     fn open(&self, fd: Fd, ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        self.init_tls_wrapper(ssl_ctx, true);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Client);
         let pipe = Pipe::open_duplex(self.vm.uws_loop().port(), fd)?;
         self.on_connect(Ok(pipe));
         Ok(())
     }
 
     fn connect(&self, path: &[u8], ssl_ctx: Option<boringssl::OwnedSslCtx>) -> bun_sys::Result<()> {
-        self.init_tls_wrapper(ssl_ctx, true);
+        self.init_tls_wrapper(ssl_ctx, TlsRole::Client);
         let this = self.keep_alive();
         let port = self.vm.uws_loop().port();
         let queues = &crate::jsc_hooks::runtime_state_of(self.vm).pipe_connect_queues;
@@ -464,10 +463,10 @@ impl WindowsNamedPipe {
     }
 
     /// Makes the TLS engine if `ssl_ctx` asks for one.
-    fn init_tls_wrapper(&self, ssl_ctx: Option<boringssl::OwnedSslCtx>, is_client: bool) {
+    fn init_tls_wrapper(&self, ssl_ctx: Option<boringssl::OwnedSslCtx>, role: TlsRole) {
         let Some(ctx) = ssl_ctx else { return };
         self.wrapper
-            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, is_client));
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, role));
     }
 
     fn start(&self, pipe: Pipe) {

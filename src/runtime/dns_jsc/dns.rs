@@ -1,14 +1,14 @@
 //! DNS resolver — JSC bindings.
 
+use bun_sort::SortByNumber;
 use core::cell::Cell;
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::mem::{ManuallyDrop, MaybeUninit};
 use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::time::Duration;
 use std::borrow::Cow;
-use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -328,7 +328,7 @@ impl bun_jsc::JobContext for ServiceLookup {
             name: Box::default(),
             outcome: Outcome::Service(this.result),
         };
-        ReadyLookups::new(core::iter::once((answered, lookup, Vec::new()))).complete();
+        complete_together(&mut core::iter::once((answered, lookup, Vec::new())));
         Ok(())
     }
 }
@@ -535,7 +535,6 @@ pub(crate) struct Waiters {
     joined: Vec<DNSLookup>,
     /// Of the event loop, in which it was asked.
     turn: u64,
-    /// Until the answer is there: script that turns the loop would sleep in it with nothing to come.
     _keep_alive: JsKeepAlive,
 }
 
@@ -728,11 +727,12 @@ impl PendingQuery {
 
     /// Runs script. The caller's loop scope or task drains the microtasks.
     fn complete_all(answers: impl ExactSizeIterator<Item = (Self, Outcome)>) {
-        let is_single = answers.len() == 1 && !is_timing_out(VirtualMachine::get());
+        let is_single = answers.len() == 1;
         let mut answers = answers.filter_map(|it| it.0.answer(it.1)).peekable();
         match answers.next_if(|(_, _, joined)| is_single && joined.is_empty()) {
             Some((answered, first, _)) => first.complete(&answered),
-            None if answers.peek().is_some() => ReadyLookups::new(answers).complete(),
+            None if answers.peek().is_some() => complete_together(&mut answers),
+            // `dns_sd` gets here from threads that have no VM.
             None => {}
         }
     }
@@ -747,68 +747,29 @@ impl PendingQuery {
     }
 }
 
-/// The timeout of a `node:vm` run that turns the loop ends whatever script is called next. The
-/// program goes on after that run.
-fn is_timing_out(vm: &VirtualMachine) -> bool {
-    vm.jsc_vm().is_terminating_script() && vm.script_allowed()
-}
-
-/// Lookups that were answered together. Whoever comes first completes them.
-pub(crate) struct ReadyLookups(JsCell<VecDeque<(DNSLookup, Rc<Answered>)>>);
-
-impl ReadyLookups {
-    fn new(answers: impl Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) -> Rc<Self> {
-        let mut ready = VecDeque::new();
-        for (answered, first, joined) in answers {
-            let answered = Rc::new(answered);
-            let lookups = core::iter::once(first).chain(joined);
-            ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
-        }
-        // A callback finds the promises settled.
-        (ready.make_contiguous()).sort_by_key(|it| matches!(it.0.caller, Caller::Node(..)));
-        Rc::new(Self(JsCell::new(ready)))
+/// Lookups that were answered together.
+fn complete_together(answers: &mut dyn Iterator<Item = (Answered, DNSLookup, Vec<DNSLookup>)>) {
+    let mut ready = Vec::new();
+    for (answered, first, joined) in answers {
+        let answered = Rc::new(answered);
+        let lookups = core::iter::once(first).chain(joined);
+        ready.extend(lookups.map(|it| (it, Rc::clone(&answered))));
     }
-
-    fn task(self: &Rc<Self>) -> Box<DeferredAnswers> {
-        Box::new(DeferredAnswers::Shared(Rc::clone(self)))
-    }
-
-    fn complete(self: Rc<Self>) {
-        let vm = VirtualMachine::get();
-        let mut has_task = false;
-        while !vm.is_shutting_down() && !self.0.get().is_empty() {
-            if is_timing_out(vm) {
-                return self.post(vm);
-            }
-            let (lookup, answered) = self.0.with_mut(VecDeque::pop_front).expect("not empty");
-            if !has_task && !self.0.get().is_empty() {
-                // The callback can turn the loop, and wait there for the others.
-                vm.enqueue_task(jsc::Task::from_boxed(self.task()));
-                has_task = true;
-            }
-            lookup.complete(&answered);
-        }
-    }
-
-    /// The loop checks for exceptions before it runs what was posted.
-    fn post(self: &Rc<Self>, vm: &VirtualMachine) {
-        drop((vm.handle()).post_without_waking::<DeferredAnswers>(self.task()));
+    // A callback finds the promises settled.
+    ready.sort_by_number(|it| matches!(it.0.caller, Caller::Node(..)));
+    let vm = VirtualMachine::get();
+    for (lookup, answered) in ready.into_iter().take_while(|_| !vm.is_shutting_down()) {
+        lookup.complete(&answered);
     }
 }
 
-pub(crate) enum DeferredAnswers {
-    /// They were ready before the call from script returned. The queries are detached.
-    Early(Answers<PendingQuery>),
-    Shared(Rc<ReadyLookups>),
-}
+/// They were ready before the call from script returned. The queries are detached.
+pub(crate) struct DeferredAnswers(Answers<PendingQuery>);
 
 impl DeferredAnswers {
     #[allow(clippy::boxed_local, reason = "reclaim point for the boxed task")]
     pub(crate) fn run(self: Box<Self>) {
-        match *self {
-            Self::Early(answers) => PendingQuery::complete_all(PendingQuery::of_client(answers)),
-            Self::Shared(ready) => ready.complete(),
-        }
+        PendingQuery::complete_all(PendingQuery::of_client(self.0));
     }
 }
 
@@ -1376,7 +1337,7 @@ pub(crate) mod internal {
     }
 
     #[cfg(target_os = "macos")]
-    fn lookup_dns_sd(req: Arc<Request>, loop_: *const Loop) -> Result<(), Arc<Request>> {
+    fn lookup_dns_sd(req: Arc<Request>, loop_: &Loop) -> Result<(), Arc<Request>> {
         use bun_uws::InternalLoopDataExt as _;
 
         if env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_DNS_CACHE_LIBINFO
@@ -1389,11 +1350,10 @@ pub(crate) mod internal {
             // Null host: fall through to getaddrinfo(NULL, service) on the work pool.
             return Err(req);
         };
-        // SAFETY: `loop_` is the live uSockets loop; `EventLoopHandle::set_as_parent_of` set its parent.
-        let handle = unsafe {
-            let (tag, ptr) = (*loop_).internal_loop_data.get_parent();
-            jsc::EventLoopHandle::from_tag_ptr(tag, ptr)
-        };
+        let (tag, ptr) = loop_.internal_loop_data.get_parent();
+        // SAFETY: `EventLoopHandle::set_as_parent_of` stored `tag` and `ptr`, and that parent event loop is live
+        // for as long as this thread opens connections.
+        let handle = unsafe { jsc::EventLoopHandle::from_tag_ptr(tag, ptr) };
         let Some(mut shared) = dns_sd::SharedConnection::get(
             crate::api::bun::process::event_loop_handle_to_ctx(handle),
         ) else {
@@ -1552,13 +1512,24 @@ pub(crate) mod internal {
         }
     }
 
-    /// A prefetch passes `None` for `is_cache_hit` and gets no ref.
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Purpose {
+        Prefetch,
+        Connect,
+    }
+
+    enum Lookup {
+        Resolved(Arc<Request>),
+        Pending(Arc<Request>),
+    }
+
+    /// A prefetch gets no ref.
     fn getaddrinfo(
-        loop_: *const Loop,
+        loop_: &Loop,
         host: Option<&[u8]>,
         port: u16,
-        is_cache_hit: Option<&mut bool>,
-    ) -> Option<Arc<Request>> {
+        purpose: Purpose,
+    ) -> Option<Lookup> {
         #[cfg(windows)]
         let ascii_host = host.and_then(bun_dns::to_ascii);
         #[cfg(windows)]
@@ -1574,16 +1545,18 @@ pub(crate) mod internal {
             .unwrap_or(false)
         {
             if let Some(entry) = guard.get(&key, &mut timestamp_to_store) {
-                let is_cache_hit = is_cache_hit?;
+                if purpose == Purpose::Prefetch {
+                    return None;
+                }
 
-                if entry.result.get().is_some() {
-                    *is_cache_hit = true;
+                return Some(if entry.result.get().is_some() {
                     bun_output::scoped_log!(
                         dns,
                         "getaddrinfo({}) = cache hit",
                         bstr::BStr::new(host.unwrap_or(b""))
                     );
                     DNS_CACHE_HITS_COMPLETED.fetch_add(1, Ordering::Relaxed);
+                    Lookup::Resolved(Arc::clone(entry))
                 } else {
                     bun_output::scoped_log!(
                         dns,
@@ -1591,9 +1564,8 @@ pub(crate) mod internal {
                         bstr::BStr::new(host.unwrap_or(b""))
                     );
                     DNS_CACHE_HITS_INFLIGHT.fetch_add(1, Ordering::Relaxed);
-                }
-
-                return Some(Arc::clone(entry));
+                    Lookup::Pending(Arc::clone(entry))
+                });
             }
         }
 
@@ -1609,7 +1581,7 @@ pub(crate) mod internal {
         ));
 
         let _ = guard.try_push(Arc::clone(&req));
-        let caller_ref = is_cache_hit.is_some().then(|| Arc::clone(&req));
+        let caller_ref = (purpose == Purpose::Connect).then(|| Arc::clone(&req));
         DNS_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         DNS_CACHE_SIZE.store(guard.cache.len(), Ordering::Relaxed);
         drop(guard);
@@ -1621,10 +1593,7 @@ pub(crate) mod internal {
                 bstr::BStr::new(host.unwrap_or(b""))
             );
             after_result_entries(req, Err(netc::EAI_NONAME));
-            if let Some(is_cache_hit) = is_cache_hit {
-                *is_cache_hit = true;
-            }
-            return caller_ref;
+            return caller_ref.map(Lookup::Resolved);
         }
 
         if host.is_some_and(is_localhost_name) {
@@ -1634,10 +1603,7 @@ pub(crate) mod internal {
                 bstr::BStr::new(host.unwrap_or(b""))
             );
             after_result_entries(req, Ok(localhost_results(port)));
-            if let Some(is_cache_hit) = is_cache_hit {
-                *is_cache_hit = true;
-            }
-            return caller_ref;
+            return caller_ref.map(Lookup::Resolved);
         }
 
         // if dns_sd is unavailable, fall back to the work pool
@@ -1648,7 +1614,7 @@ pub(crate) mod internal {
                 "getaddrinfo({}) = cache miss (dns_sd)",
                 bstr::BStr::new(host.unwrap_or(b""))
             );
-            return caller_ref;
+            return caller_ref.map(Lookup::Pending);
         };
         #[cfg(not(target_os = "macos"))]
         let _ = loop_;
@@ -1659,7 +1625,7 @@ pub(crate) mod internal {
             bstr::BStr::new(host.unwrap_or(b""))
         );
         run_on_work_pool(req);
-        caller_ref
+        caller_ref.map(Lookup::Pending)
     }
 
     /// getaddrinfo() on `getaddrinfo_pool()`; the result reaches every waiter through
@@ -1675,17 +1641,14 @@ pub(crate) mod internal {
         prefetch(loop_, Some(hostname), port);
     }
 
-    pub(crate) fn prefetch(loop_: *const Loop, hostname: Option<&[u8]>, port: u16) {
-        let _ = getaddrinfo(loop_, hostname, port, None);
+    pub(crate) fn prefetch(loop_: &Loop, hostname: Option<&[u8]>, port: u16) {
+        let _ = getaddrinfo(loop_, hostname, port, Purpose::Prefetch);
     }
 
-    /// `bun_dns::__bun_dns_prefetch` body — declared `extern "Rust"` in the
-    /// lower-tier `bun_dns` crate so `bun_install` can prefetch registry
-    /// hostnames without a crate cycle. Link-time resolved.
-    #[unsafe(no_mangle)]
-    fn __bun_dns_prefetch(loop_: *const c_void, hostname: &[u8], port: u16) {
+    #[bun_core::define_linked(bun_install)]
+    fn __bun_dns_prefetch(loop_: &Loop, hostname: &[u8], port: u16) {
         let host = (!hostname.is_empty()).then_some(hostname);
-        prefetch(loop_.cast::<Loop>(), host, port);
+        prefetch(loop_, host, port);
     }
 
     /// Invalidates every cache entry too: `process_results` packed them, or is about to, in the old order.
@@ -1708,19 +1671,21 @@ pub(crate) mod internal {
         }
     }
 
-    /// Writes a ref to `request`, for `Bun__addrinfo_freeRequest`. SAFETY: `loop_` is live.
+    /// Writes an owned ref into `request`, which `Bun__addrinfo_freeRequest` releases.
     #[unsafe(no_mangle)]
-    unsafe extern "C" fn Bun__addrinfo_get(
-        loop_: *mut Loop,
+    extern "C" fn Bun__addrinfo_get(
+        loop_: &Loop,
         host: Option<bun_core::CStrRef<'_>>,
         port: u16,
         request: &mut MaybeUninit<*const Request>,
     ) -> c_int {
         let host = host.map(|host| host.to_cstr().to_bytes());
-        let mut is_cache_hit = false;
-        let req = getaddrinfo(loop_, host, port, Some(&mut is_cache_hit)).unwrap();
+        let (req, status) = match getaddrinfo(loop_, host, port, Purpose::Connect).unwrap() {
+            Lookup::Resolved(req) => (req, 0),
+            Lookup::Pending(req) => (req, 1),
+        };
         request.write(Arc::into_raw(req));
-        if is_cache_hit { 0 } else { 1 }
+        status
     }
 
     /// SAFETY: on the thread of `socket`'s loop. `socket` lives until it is notified or has cancelled, and
@@ -1816,7 +1781,7 @@ pub(crate) mod internal {
     }
 
     /// QUIC analogue of `Bun__addrinfo_set`, declared in `bun_http`.
-    #[unsafe(no_mangle)]
+    #[bun_core::define_linked(bun_http)]
     fn __bun_dns_register_quic(pc: PendingConnect) {
         // SAFETY: `pc` holds this ref from `Bun__addrinfo_get` until `on_dns_resolved`.
         let request = unsafe { &*pc.addrinfo().cast::<Request>() };
@@ -1852,7 +1817,7 @@ pub(crate) struct Resolver {
     pending: enum_map::EnumMap<QueryKind, PendingCache>,
 
     /// Armed while the client is open: its queries need the context that opened it, which closes it if nobody did before.
-    pub(crate) abort_handle: bun_jsc::AbortHandle,
+    pub(crate) abort_handle: bun_jsc::AbortHandleOf<Self>,
 }
 
 bun_event_loop::impl_timer_owner!(Resolver; from_timer_ptr => event_loop_timer);
@@ -2004,11 +1969,6 @@ impl Resolver {
         }
     }
 
-    #[inline]
-    pub(crate) fn as_ctx_ptr(&self) -> *mut Self {
-        std::ptr::from_ref::<Self>(self).cast_mut()
-    }
-
     // ───────────── timer / pending bookkeeping ─────────────
 
     pub(crate) fn check_timeouts(self: RefPtr<Self>, vm: &VirtualMachine) {
@@ -2051,12 +2011,12 @@ impl Resolver {
         if matches!(&answers[..], [(query, Ok(_))] if query.settles_only_a_promise()) {
             return PendingQuery::complete_all(PendingQuery::of_client(answers));
         }
-        let task = Box::new(DeferredAnswers::Early(answers));
+        let task = Box::new(DeferredAnswers(answers));
         self.vm().enqueue_task(jsc::Task::from_boxed(task));
     }
 
     fn complete_now(self: &RefPtr<Self>, answers: Answers<PendingQuery>) {
-        // First: script can turn the loop or close the client.
+        // First: script can close the client.
         self.update_timer();
         PendingQuery::complete_all(PendingQuery::of_client(answers));
     }
@@ -2106,20 +2066,20 @@ impl Resolver {
     }
 
     /// Opens it if it is closed.
-    fn with_client<T>(&self, call: impl FnOnce(&mut Client) -> T) -> T {
+    fn with_client<T>(self: &RefPtr<Self>, call: impl FnOnce(&mut Client) -> T) -> T {
         self.client
             .with_mut(|client| call(client.get_or_insert_with(|| self.open_client())))
     }
 
     #[cold]
-    fn open_client(&self) -> Client {
+    fn open_client(self: &RefPtr<Self>) -> Client {
         let context = match self.made_in {
             Some(made_in) => self.vm.context_of(made_in),
             None => self.vm.root_context(),
         };
         // SAFETY: it stays in its box, and the handle is disarmed when it drops.
-        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ctx_ptr(), context) };
-        Client::new(Os::new(PollOwner(self.as_ctx_ptr())), self.options)
+        unsafe { bun_jsc::AbortHandle::arm_owner(self.as_ptr(), context) };
+        Client::new(Os::new(PollOwner(self.as_ptr())), self.options)
     }
 
     // ───────────── poll callbacks ─────────────
@@ -2439,7 +2399,7 @@ impl Resolver {
         global_resolver(cx.global()).get_servers(cx)
     }
 
-    pub(crate) fn get_servers(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
+    pub(crate) fn get_servers(self: &RefPtr<Self>, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
         let global_this = cx.global();
         let servers: Vec<SocketAddr> = self.with_client(|client| client.servers().collect());
         let values = JSValue::create_empty_array(global_this, 0)?;
@@ -2462,7 +2422,7 @@ impl Resolver {
 
     /// https://github.com/nodejs/node/blob/v26.12.1/src/cares_wrap.cc#L2207-L2270
     pub(crate) fn set_local_address(
-        &self,
+        self: &RefPtr<Self>,
         cx: &mut JsScope<'_>,
         first: &bun_core::String,
         second: Option<bun_core::String>,

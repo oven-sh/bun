@@ -13,8 +13,7 @@
 //     Block until the image of that name can be booted.
 
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,6 +27,7 @@ import {
   pins,
   windowsBake,
 } from "./build/ci-images/spec.ts";
+import { downloadWithRetry } from "./build/download.ts";
 import { getEnv, getSecret } from "./buildkite.ts";
 
 /**
@@ -199,26 +199,36 @@ async function waitImage(os: "linux" | "windows", name: string, timeoutMinutes: 
   throw new Error(`Image ${name} was not available after ${timeoutMinutes} minutes (last state: ${lastState})`);
 }
 
-/** The pinned Packer, downloaded and checked: whatever `packer` the machine has is not what the image was hashed with. */
-async function downloadPacker(): Promise<string> {
-  const { version, sha256 } = pins.packer;
+async function downloadHashicorp(
+  product: string,
+  { version, sha256 }: { version: string; sha256: Record<"x64" | "aarch64", string> },
+): Promise<string> {
   const arch = getArch();
-  const url = `https://releases.hashicorp.com/packer/${version}/packer_${version}_linux_${arch === "x64" ? "amd64" : "arm64"}.zip`;
-  console.log(`[packer] Downloading Packer ${version}...`);
-  const response = await fetch(url);
-  if (!response.ok) {
-    throw new Error(`Failed to download ${url}: ${response.status}`);
+  const url = `https://releases.hashicorp.com/${product}/${version}/${product}_${version}_linux_${arch === "x64" ? "amd64" : "arm64"}.zip`;
+  console.log(`[packer] Downloading ${product} ${version}...`);
+  const directory = mkdtempSync(join(tmpdir(), `${product}-`));
+  const zipPath = join(directory, "release.zip");
+  await downloadWithRetry(url, zipPath, undefined, sha256[arch]);
+  await run(["unzip", "-q", zipPath, "-d", directory]);
+  return directory;
+}
+
+/** The pinned Packer and its plugin: whatever `packer` the machine has is not what the image was hashed with. */
+async function installPacker(): Promise<string> {
+  const packer = join(await downloadHashicorp("packer", pins.packer), "packer");
+
+  const { source, version } = pins.packerAzurePlugin;
+  const directory = await downloadHashicorp("packer-plugin-azure", pins.packerAzurePlugin);
+  // The name ends with the plugin API's version and the platform.
+  const prefix = `packer-plugin-azure_v${version}_`;
+  const names = readdirSync(directory);
+  const plugin = names.find(name => name.startsWith(prefix));
+  if (!plugin) {
+    throw new Error(`packer-plugin-azure ${version} has no "${prefix}*", only: ${names.join(", ")}`);
   }
-  const zip = Buffer.from(await response.arrayBuffer());
-  const actual = createHash("sha256").update(zip).digest("hex");
-  if (actual !== sha256[arch]) {
-    throw new Error(`${url} has sha256 ${actual}, expected ${sha256[arch]}`);
-  }
-  const zipPath = join(tmpdir(), "packer.zip");
-  writeFileSync(zipPath, zip);
-  await run(["unzip", "-o", "-q", zipPath, "packer", "-d", tmpdir()]);
-  const packer = join(tmpdir(), "packer");
-  chmodSync(packer, 0o755);
+  // `packer build` inherits this too.
+  process.env.PACKER_PLUGIN_PATH = join(directory, "plugins");
+  await run([packer, "plugins", "install", "--path", join(directory, plugin), source]);
   return packer;
 }
 
@@ -284,9 +294,8 @@ async function bakeWindowsImage(key: string, name: string, timeoutMinutes: numbe
     }
   }
 
-  const packer = await downloadPacker();
+  const packer = await installPacker();
   const template = join(directory, "image.pkr.hcl");
-  await run([packer, "init", template]);
 
   const values: Record<(typeof packerVariables)[number], string> = {
     client_id: clientId,

@@ -456,7 +456,7 @@ impl BorderImageProperty {
 
     const BORDER_IMAGE: BorderImageProperty = BorderImageProperty::all();
 
-    fn try_from_property_id(property_id: PropertyIdTag) -> Option<BorderImageProperty> {
+    pub(crate) fn try_from_property_id(property_id: PropertyIdTag) -> Option<BorderImageProperty> {
         match property_id {
             PropertyIdTag::BorderImageSource => Some(BorderImageProperty::SOURCE),
             PropertyIdTag::BorderImageSlice => Some(BorderImageProperty::SLICE),
@@ -537,7 +537,7 @@ impl<'bump> BorderImageHandler<'bump> {
                             unparsed.deep_clone(arena)
                         };
 
-                    context.add_unparsed_fallbacks(arena, &mut unparsed_clone);
+                    context.add_unparsed_fallbacks(arena, &mut unparsed_clone, dest.len());
                     self.flushed_properties.insert(
                         BorderImageProperty::try_from_property_id(unparsed_clone.property_id.tag())
                             .unwrap(),
@@ -618,7 +618,7 @@ impl<'bump> BorderImageHandler<'bump> {
         }
     }
 
-    fn flush(
+    pub(crate) fn flush(
         &mut self,
         dest: &mut css::DeclarationList<'bump>,
         context: &mut css::PropertyHandlerContext<'_, 'bump>,

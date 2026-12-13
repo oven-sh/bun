@@ -1,3 +1,4 @@
+use bun_sort::SortByNumber;
 use bun_lint::code_path::{CurrentSegments, Event, Step, starts_code_path, steps_of_code_path};
 use bun_lint::prelude::*;
 use bun_lint::semantic::DeclarationKinds;
@@ -149,7 +150,7 @@ fn oxlint_declarator(variable: Symbol<'_>) -> Option<VarDecl<'_>> {
 /// `catch` too), a function, a class, a function's `arguments`, a `const`. It doesn't report a variable initialized
 /// with a function either.
 fn oxlint_skips(variable: Symbol) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && oxlint_declarator(variable).is_none_or(|it| {
             it.var_kind() == VarKind::Const
                 || it
@@ -163,7 +164,7 @@ fn oxlint_treats_as_exported<'a>(
     variable: Symbol<'a>,
     exported: &mut Option<FxHashMap<Name<'a>, Span>>,
 ) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && (exported.get_or_insert_with(|| ModuleRecord::new(variable.file()).exported_bindings))
             .contains_key(&variable.name())
 }
@@ -172,7 +173,7 @@ fn oxlint_treats_as_exported<'a>(
 /// declarator with an initializer.
 #[inline(never)]
 fn oxlint_ignores_declarator(variable: Symbol, at: u32) -> bool {
-    variable.file().language().is_oxlint
+    variable.file().language().is_oxlint()
         && oxlint_declarator(variable).is_none_or(|it| !it.span().contains_offset(at))
 }
 
@@ -236,7 +237,7 @@ impl<'a> Binding<'a> {
     fn has(self, reference: Reference<'a>) -> bool {
         let symbol = self.symbol;
         (reference.is_write()
-            || !symbol.file().language().is_oxlint
+            || !symbol.file().language().is_oxlint()
             || !is_type_only_reference(symbol, reference))
             && (!(symbol.declaration_kinds()).contains(DeclarationKinds::CLASS_NAME)
                 || Binding::of(symbol, reference) == self)
@@ -282,7 +283,7 @@ impl<'a, 'v> Variable<'a, 'v> {
                     .map(move |segment| (segment.id(), index as u32))
             })
             .collect();
-        in_segments.sort_unstable();
+        in_segments.sort_numbers();
         Variable {
             assignments,
             reads,
@@ -458,7 +459,7 @@ impl<'a, 'v> Variable<'a, 'v> {
             Some(next) => overwritten(next),
             None => _ = self.is_read_later(self.assignments.get(index)?, overwritten),
         }
-        lines.sort_unstable();
+        lines.sort_numbers();
         lines.dedup();
         let line_list = match lines[..] {
             [] => return Some("Never read after this.".to_owned()),
@@ -507,6 +508,12 @@ enum Flow<'a> {
     Jumps(Stmt<'a>),
     /// None of the above could be proven.
     Unknown,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Jump {
+    Break,
+    Continue,
 }
 
 impl<'a> Flow<'a> {
@@ -1205,9 +1212,9 @@ impl<'a> Uses<'a> {
 
     /// True if the variable can be read after a `break` or a `continue`.
     fn is_read_after_jump(&mut self, jump: Stmt<'a>) -> bool {
-        let (label, is_break) = match jump.kind() {
-            StmtKind::Break(label) => (label, true),
-            StmtKind::Continue(label) => (label, false),
+        let (label, kind) = match jump.kind() {
+            StmtKind::Break(label) => (label, Jump::Break),
+            StmtKind::Continue(label) => (label, Jump::Continue),
             _ => return false,
         };
         let mut inner = jump;
@@ -1236,7 +1243,7 @@ impl<'a> Uses<'a> {
                     },
                     Some(label),
                 ) if it == label => {
-                    if is_break {
+                    if kind == Jump::Break {
                         return self.is_read_after(target);
                     }
                     while let StmtKind::Labeled { body: inner, .. } = body.kind() {
@@ -1244,8 +1251,8 @@ impl<'a> Uses<'a> {
                     }
                     return self.is_read_after_body(body);
                 }
-                (_, None) if is_loop && !is_break => return self.is_read_after_body(target),
-                (_, None) if is_break && (is_loop || target.tag() == StmtTag::Switch) => {
+                (_, None) if is_loop && kind == Jump::Continue => return self.is_read_after_body(target),
+                (_, None) if kind == Jump::Break && (is_loop || target.tag() == StmtTag::Switch) => {
                     return self.is_read_after(target);
                 }
                 _ => {}
@@ -1564,7 +1571,7 @@ impl NoUselessAssignment {
 
     fn check_code_path<'a>(&self, root: Node<'a>, cx: &mut Cx<'a, Self>) {
         let mut statements = NodeTags::from(StmtTag::Try) | StmtTag::ImportEquals.into();
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             statements = statements | StmtTag::While.into() | StmtTag::For.into();
         }
         let enter = statements | NodeTags::EXPORT_SPEC | ExprTag::Ident.into();
@@ -1693,11 +1700,11 @@ impl NoUselessAssignment {
                     }
                     // oxlint reports a declared name without its type annotation.
                     let name = variable.symbol.name();
-                    let end = match cx.language().is_oxlint {
-                        true => identifier
+                    let end = match cx.language().tool() {
+                        Tool::Oxlint => identifier
                             .end
                             .min(identifier.start + name.bytes().len() as u32),
-                        false => identifier.end,
+                        Tool::Eslint => identifier.end,
                     };
                     cx.report(Span::new(identifier.start, end), UNNECESSARY_ASSIGNMENT)
                         .data("name", name)
@@ -1788,7 +1795,7 @@ impl NoUselessAssignment {
             StmtKind::Try {
                 block, finalizer, ..
             } => {
-                let is_finalized = finalizer.is_some() && cx.language().is_oxlint;
+                let is_finalized = finalizer.is_some() && cx.language().is_oxlint();
                 if let Some(top) = cx.state.stack.last_mut() {
                     top.try_statement_blocks.push(block.span());
                     if is_finalized {
@@ -1904,7 +1911,7 @@ impl Rule for NoUselessAssignment {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         // A function's `arguments` isn't among the file's symbols.
-        if !cx.language().is_oxlint && cx.file().mentions("arguments") {
+        if !cx.language().is_oxlint() && cx.file().mentions("arguments") {
             for scope in cx.file().funcs().filter_map(Func::scope) {
                 if let Some(arguments) = scope
                     .symbols()

@@ -1,11 +1,11 @@
 use bun_lint::prelude::*;
-use bun_lint::types::{NameOf, Type};
+use bun_lint::types::Type;
 use bun_lint::types::tsutils::{
     get_well_known_symbol_property_of_type, is_type_reference, union_constituents,
 };
 use bun_lint::types::utils::{
-    Awaitable, get_constrained_type_at_location, is_declared_in_ambient_module, is_promise_aggregator_method,
-    is_type_any_type, needs_to_be_awaited,
+    Awaitable, get_constrained_type_at_location, is_promise_aggregator_method, is_type_any_type,
+    needs_to_be_awaited,
 };
 use bun_lint::utils::ts_utils::{
     FixOrSuggest, get_await_token_removal_range, get_fix_or_suggest, get_for_statement_head_loc,
@@ -67,7 +67,7 @@ fn has_non_awaitable_value_type<'a>(ty: Type<'a>, node: Expr<'a>) -> bool {
         return ty.get_type_arguments().iter().any(|it| contains_non_awaitable_type(it, node));
     }
     // tsgolint uses any type's number index type, and falls back to the type argument only if there isn't one.
-    if node.file().language().is_oxlint {
+    if node.file().language().is_oxlint() {
         if let Some(number_index_type) = ty.get_number_index_type() {
             return contains_non_awaitable_type(number_index_type, node);
         }
@@ -84,25 +84,6 @@ fn is_invalid_promise_aggregator_input<'a>(node: Expr<'a>, ty: Type<'a>) -> bool
     is_iterable(ty) && union_constituents(ty).iter().any(|part| has_non_awaitable_value_type(part, node))
 }
 
-/// True for `expect(promise).resolves.toBe(1)` and `expect(promise).rejects.not.toThrow()` from `bun:test`. In
-/// bun-types these matchers return `void`, like the matchers for a plain value, but tests are conventionally written
-/// with `await`.
-fn is_bun_test_promise_matcher(node: Expr) -> bool {
-    let Some(call) = node.as_call() else {
-        return false;
-    };
-    let mut member = call.callee();
-    while let ExprKind::Dot { obj, name, .. } = member.kind() {
-        if matches!(name.bytes(), b"resolves" | b"rejects")
-            && NameOf(member).ts_symbol().is_some_and(|it| is_declared_in_ambient_module(it, b"bun:test"))
-        {
-            return true;
-        }
-        member = obj;
-    }
-    false
-}
-
 impl AwaitThenable {
     fn check_await<'a>(&self, node: Expr<'a>, cx: &mut Cx<'a, Self>) {
         // `check_variable_declaration` handles that case. Both can report at the same location, the declaration first.
@@ -116,13 +97,11 @@ impl AwaitThenable {
         let ExprKind::Await(argument) = node.kind() else {
             return;
         };
-        if needs_to_be_awaited(argument, argument.ty()) != Awaitable::Never
-            || is_bun_test_promise_matcher(argument)
-        {
+        if needs_to_be_awaited(argument, argument.ty()) != Awaitable::Never {
             return;
         }
         // oxlint points at the awaited expression.
-        let report_span = if cx.language().is_oxlint { argument.outer_span() } else { node.span() };
+        let report_span = if cx.language().is_oxlint() { argument.outer_span() } else { node.span() };
         let keyword = Span::new(node.span().start, node.span().start + "await".len() as u32);
         let labels = |labels: &mut Details| {
             labels.first("This expression is not Promise-like");
@@ -157,7 +136,7 @@ impl AwaitThenable {
             return;
         }
         // In tsgolint a range includes the parentheses.
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         if let ExprKind::Array(elements) = argument.kind() {
             for element in elements.iter().filter(|element| !element.is_missing()) {
                 if is_always_non_awaitable_type(get_constrained_type_at_location(element), element) {
@@ -191,7 +170,7 @@ impl AwaitThenable {
         // The suggestion breaks the code for a sync iterable of promises, because the loop variable isn't awaited.
         // oxlint points at the iterated expression.
         let head = get_for_statement_head_loc(node);
-        cx.report(if cx.language().is_oxlint { right.outer_span() } else { head }, FOR_AWAIT_OF_NON_ASYNC_ITERABLE)
+        cx.report(if cx.language().is_oxlint() { right.outer_span() } else { head }, FOR_AWAIT_OF_NON_ASYNC_ITERABLE)
             .comments_apply_at(head)
             .labels_with(|labels| {
                 labels.first("This value is not async iterable");

@@ -1425,10 +1425,12 @@ it("object property enumeration scales linearly with property count", () => {
 
     // Per-property cost must stay roughly constant as n grows 10x. The previous
     // Vector-based visited-property dedup was O(n^2), giving a ~9x ratio here.
-    // A busy machine gets more rounds.
-    let ratio = Infinity;
-    for (let i = 0; i < 5 && ratio >= 3; i++) ratio = timeInspect(large, 1) / timeInspect(small, 10);
-    expect(ratio).toBeLessThan(3);
+    const fastest = { large: Infinity, small: Infinity };
+    for (let i = 0; i < 3; i++) {
+      fastest.large = Math.min(fastest.large, timeInspect(large, 1));
+      fastest.small = Math.min(fastest.small, timeInspect(small, 10));
+    }
+    expect(fastest.large / fastest.small).toBeLessThan(3);
   });
 });
 
@@ -1792,4 +1794,18 @@ it.skipIf(!isASAN)("prints a substring-rope jsx type after a prop's inspect.cust
   const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   expect(stdout).toEndWith("</div-abcdefghijklmnopqrstuvwxyz>\n");
   expect(exitCode).toBe(0);
+});
+
+it("prints an object that lost many keys in the order in which it got the others", () => {
+  const lostKeys = {};
+  for (let i = 0; i < 100; i++) lostKeys["k" + i] = i;
+  for (let i = 0; i < 100; i++) delete lostKeys["k" + i];
+  const texts = [{}, lostKeys].map(object => {
+    object.first = 0;
+    object[Symbol("s")] = 1;
+    object.after = 2;
+    return Bun.inspect(object);
+  });
+  expect(texts[0]).toBe("{\n  first: 0,\n  [Symbol(s)]: 1,\n  after: 2,\n}");
+  expect(texts[1]).toBe(texts[0]);
 });

@@ -1,7 +1,8 @@
 import * as b from "../../codegen/bindgen-lib.ts";
 import { webSocketDataCell } from "../../codegen/builtins/host/native-cells.ts";
-import { DebugHTTPSServer, DebugHTTPServer, HTTPSServer, HTTPServer, ServerWebSocket } from "../server/server.bind.ts";
+import { HTTPSServer, HTTPServer, ServerWebSocket } from "../server/server.bind.ts";
 import { SocketHandle } from "../socket/socket_body.bind.ts";
+import { DeflateParams } from "../webcore/WebSocket.bind.ts";
 
 export default b.module({ rustPath: "crate::node::node_http_binding" });
 
@@ -13,12 +14,7 @@ export const setMaxHTTPHeaderSize = b.fn({
 });
 export const insecureHTTPParser = b.value({ returns: b.bool, rustPath: "bun_http::insecure_http_parser" });
 
-export const BunServer = b.union({
-  http: HTTPServer,
-  https: HTTPSServer,
-  debugHttp: DebugHTTPServer,
-  debugHttps: DebugHTTPSServer,
-});
+export const BunServer = b.union({ http: HTTPServer, https: HTTPSServer });
 /** `handlers` is `node:net`'s handler table for accepted sockets. Every `req.socket._handle` of `server` calls it, and starts with `data`. `alpnProtocols` is in wire format, empty for none. */
 export const setBunServerSocketHandlers = b.fn({
   args: {
@@ -48,12 +44,6 @@ export const setServerCustomOptions = b.fn({
   capability: "js",
 });
 
-export const DeflateParams = b.dictionary({
-  serverMaxWindowBits: b.f64.loose.nullable.default(15),
-  clientMaxWindowBits: b.f64.loose.nullable.default(15),
-  serverNoContextTakeover: b.bool.loose.default(false),
-  clientNoContextTakeover: b.bool.loose.default(false),
-});
 /** The HTTP side of `socket`'s connection while uWS owns it, and `undefined` for every other value. */
 export const httpConnectionOf = b.fn({ args: { socket: SocketHandle }, returns: b.any, capability: "heap" });
 

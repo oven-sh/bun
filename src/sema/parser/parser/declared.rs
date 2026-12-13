@@ -7,8 +7,10 @@
 //! modules. The linter works out the rest.
 
 use super::Parser;
+use crate::{Language, Options};
 use bun_sema::atom::{Atom, KNOWN_TEXTS, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ParserFamily;
 
 /// oxc's `SymbolFlags`, as far as its `..Excludes` constants distinguish them.
 mod flag {
@@ -145,9 +147,9 @@ pub(crate) struct Mark {
 
 #[derive(Default)]
 pub(crate) struct Declared {
-    /// False unless `Dialect::oxc_names` is set, and false again once the answer is "maybe".
+    /// False unless `ParserFamily::Oxc` tracks names, and false again once the answer is "maybe".
     is_on: bool,
-    is_javascript: bool,
+    language: Language,
     /// How many of the innermost scopes have no level yet. Most blocks don't declare anything, so a block only gets a
     /// level at its first declaration. While `is_on` is false, every scope is counted here.
     unopened: u32,
@@ -174,19 +176,20 @@ pub(crate) struct Declared {
     parameters: (Span<TypeParamId>, Span<ParamId>),
 }
 
-#[derive(Copy, Clone)]
-pub(crate) struct DeclaredNames {
-    pub(crate) are_collected: bool,
-    /// `note_odd_exports` will be called.
-    pub(crate) need_table: bool,
-    pub(crate) are_of_javascript: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScopeKind {
+    /// `var` declarations pass through it.
+    Block,
+    /// A function, static block or namespace body: `var` declarations end here.
+    Var,
 }
 
 impl Declared {
-    pub(crate) fn begin(&mut self, text_len: usize, names: DeclaredNames) {
-        (self.is_on, self.is_javascript, self.unopened) =
-            (names.are_collected, names.are_of_javascript, 0);
-        if !names.are_collected && !names.need_table {
+    pub(crate) fn begin(&mut self, text_len: usize, options: &Options) {
+        self.is_on = options.dialect.family == ParserFamily::Oxc { tracks_names: true };
+        (self.language, self.unopened) = (options.language, 0);
+        let notes_odd_exports = options.dialect.is_oxc() && options.language.is_javascript();
+        if !self.is_on && !notes_odd_exports {
             return;
         }
         // A file with its own atoms numbers them from 0. Beyond a million names, some share a slot.
@@ -224,7 +227,7 @@ impl Declared {
     #[inline(always)]
     fn rule(&self, kind: Declares) -> (u16, u16) {
         let (flags, in_typescript, in_javascript) = RULES[kind as usize];
-        match self.is_javascript {
+        match self.language.is_javascript() {
             true => (flags, in_javascript),
             false => (flags, in_typescript),
         }
@@ -239,7 +242,7 @@ impl Declared {
         let (flags, excludes) = self.rule(kind);
         let table_index = name.0 & self.mask;
         let is_hoisted = (kind == Declares::Var
-            || kind == Declares::Function && self.is_javascript)
+            || kind == Declares::Function && self.language.is_javascript())
             && scope_of(self.stamp) != self.var_scope;
         let Some(entry) = self.table.get_mut(table_index as usize) else {
             return false;
@@ -298,7 +301,7 @@ impl Declared {
 
     /// Returns false if the scope is too deep.
     #[inline(always)]
-    fn open_level(&mut self, is_var_scope: bool) -> bool {
+    fn open_level(&mut self, kind: ScopeKind) -> bool {
         let depth = depth_of(self.stamp) + 1;
         let Some(level) = self.levels.get_mut(depth) else {
             return false;
@@ -310,7 +313,7 @@ impl Declared {
             outer_var_scope: self.var_scope,
         };
         self.stamp = stamp_of(self.last, depth);
-        if is_var_scope {
+        if kind == ScopeKind::Var {
             self.var_scope = self.last;
         }
         true
@@ -320,7 +323,7 @@ impl Declared {
     #[inline(never)]
     fn open_levels(&mut self) -> bool {
         while self.unopened != 0 {
-            if !self.open_level(false) {
+            if !self.open_level(ScopeKind::Block) {
                 return false;
             }
             self.unopened -= 1;
@@ -541,7 +544,7 @@ impl Declared {
     }
 }
 
-impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
+impl<const GENERAL: bool> Parser<'_, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn may_redeclare(&mut self) {
@@ -620,7 +623,7 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     #[inline(never)]
     fn open_level_for_vars(&mut self) {
-        if !(self.declared.open_levels() && self.declared.open_level(true)) {
+        if !(self.declared.open_levels() && self.declared.open_level(ScopeKind::Var)) {
             // The scope will be closed like any other scope without a level.
             self.declared.unopened += 1;
             self.may_redeclare();
@@ -673,7 +676,10 @@ impl<const GENERAL: bool, const COMMENTS: bool> Parser<'_, GENERAL, COMMENTS> {
 
     /// Call at the end of a JavaScript file. Sets `rare::ODD_EXPORT`.
     pub(crate) fn note_odd_exports(&mut self) {
-        if !self.options.dialect.oxc || !self.options.is_javascript || !self.f.has_module_syntax {
+        if !self.options.dialect.is_oxc()
+            || !self.options.language.is_javascript()
+            || !self.f.has_module_syntax
+        {
             return;
         }
         // For a file that doesn't parse, oxlint only prints the parser's errors, and the tree has holes.

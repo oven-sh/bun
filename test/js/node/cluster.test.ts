@@ -2889,21 +2889,25 @@ test.concurrent.skipIf(isWindows).each(
 test.concurrent("a worker that is gone can be collected", async () => {
   using dir = tempDir("cluster-worker-collected", {
     "index.mjs": `
-      import { heapStats } from "bun:jsc";
       import cluster from "node:cluster";
       import { once } from "node:events";
 
       if (cluster.isPrimary) {
+        const workers = [];
         await Promise.all(
           Array.from({ length: 6 }, () => {
             const worker = cluster.fork();
+            workers.push(new WeakRef(worker));
             return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
           }),
         );
-        const alive = () => (Bun.gc(true), heapStats().objectTypeCounts.Subprocess ?? 0);
-        // The prototype has the same name.
-        for (let i = 0; i < 20 && alive() > 1; i++) await new Promise(resolve => setImmediate(resolve));
-        console.log(alive());
+        let alive = workers.length;
+        for (let i = 0; i < 20 && alive > 0; i++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          alive = workers.filter(worker => worker.deref()).length;
+        }
+        console.log(alive);
       } else {
         process.exit(0);
       }
@@ -2917,5 +2921,5 @@ test.concurrent("a worker that is gone can be collected", async () => {
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

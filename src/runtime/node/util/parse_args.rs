@@ -128,12 +128,10 @@ static DASH_AND: [[u8; 2]; 128] = {
 
 impl Arg {
     fn new(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-        if !value.is_string_literal() {
-            return Ok(Self::Other(value));
-        }
-        let text = value.to_bun_string(global)?;
-        Ok(if text.starts_with_ascii(b"-") {
-            Self::Dashed(value, text)
+        Ok(if !value.is_string_literal() {
+            Self::Other(value)
+        } else if value.to_js_string_view(global)?.starts_with_ascii(b"-") {
+            Self::Dashed(value, value.to_bun_string(global)?)
         } else {
             Self::Plain(value)
         })
@@ -225,6 +223,7 @@ impl Arg {
         Ok(self.char_at(global, index)?.0 == Some(DASH))
     }
 
+    #[inline]
     fn slice(&self, global: &JSGlobalObject, start: usize, end: End) -> JsResult<Slice> {
         let of = self.text(global)?.into_owned();
         let length = of.length();
@@ -307,7 +306,16 @@ struct OptionToken<'a> {
     value: Option<Value>,
 }
 
-impl OptionToken<'_> {
+impl<'a> OptionToken<'a> {
+    #[inline]
+    fn new(name: Name<'a>, raw_name: RawName, value: Option<Value>) -> Box<Self> {
+        Box::new(Self {
+            name,
+            raw_name,
+            value,
+        })
+    }
+
     fn raw_name(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
         match &self.raw_name {
             RawName::Arg(arg) => arg.to_js(global),
@@ -554,10 +562,11 @@ fn has_eval_option(global: &JSGlobalObject) -> JsResult<bool> {
     }
     let mut options = exec_argv.array_iterator(global)?;
     while let Some(option) = options.next()? {
-        if let Arg::Dashed(_, option) = Arg::new(global, option)?
-            && (["-e", "--eval", "-p", "--print"].iter()).any(|it| option.eq_ascii(it.as_bytes()))
-        {
-            return Ok(true);
+        if option.is_string_literal() {
+            let option = option.to_js_string_view(global)?;
+            if (["-e", "--eval", "-p", "--print"].iter()).any(|it| option.eq_ascii(it.as_bytes())) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -802,10 +811,10 @@ fn args_to_tokens<'a>(
             remaining.pop_if(is_value).map(Value::NextArg)
         };
 
-        let (name, raw_name, value) = if arg.is_lone_short_option(global)? {
+        let option = if arg.is_lone_short_option(global)? {
             let name = options.by_short(arg.char_at(global, 1)?);
             let value = take_value(&name);
-            (name, RawName::Arg(arg), value)
+            OptionToken::new(name, RawName::Arg(arg), value)
         } else if let Some(first) = arg.first_short_option(global)?
             && !options.by_short(first).takes_string()
         {
@@ -819,35 +828,26 @@ fn args_to_tokens<'a>(
         {
             let short = arg.char_at(global, 1)?;
             let value = Value::Inline(arg.slice(global, 2, End::OfText)?);
-            let name = options.by_short(short);
-            (name, RawName::Short(short), Some(value))
+            OptionToken::new(options.by_short(short), RawName::Short(short), Some(value))
         } else if arg.is_long_option(global)? && !arg.has_inline_value(global)? {
             let name = options.by_long(arg.slice(global, 2, End::OfText)?);
             let value = take_value(&name);
-            (name, RawName::Arg(arg), value)
+            OptionToken::new(name, RawName::Arg(arg), value)
         } else if arg.is_long_option(global)? && arg.has_inline_value(global)? {
             let equal = arg.text(global)?.index_of_ascii_char(b'=');
             let name = arg.slice(global, 2, equal.map_or(End::BeforeLast, End::At))?;
             let value = arg.slice(global, equal.map_or(0, |at| at + 1), End::OfText)?;
-            (
-                options.by_long(name),
-                RawName::Long,
-                Some(Value::Inline(value)),
-            )
+            let value = Value::Inline(value);
+            OptionToken::new(options.by_long(name), RawName::Long, Some(value))
         } else {
             tokens.push((index, positional(arg)?));
             continue;
         };
 
-        if let Some(Value::NextArg(_)) = value {
+        if let Some(Value::NextArg(_)) = option.value {
             seen += 1;
         }
-        let option = OptionToken {
-            name,
-            raw_name,
-            value,
-        };
-        tokens.push((index, Token::Option(Box::new(option))));
+        tokens.push((index, Token::Option(option)));
     }
     match hole {
         Some(_) => Err(cannot_read(global, "undefined", "length")),

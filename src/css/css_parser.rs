@@ -89,7 +89,7 @@ mod gated_shims {
     // Re-export the prelude payload types `AtRulePrelude` carries so the
     // rule-parser impl bodies type-check against the same structs `CssRule`
     // stores.
-    pub use crate::rules::container::{ContainerCondition, ContainerName};
+    pub use crate::rules::container::ContainerQuery;
     pub use crate::rules::keyframes::KeyframesName;
     pub use crate::rules::page::PageSelector;
 
@@ -344,7 +344,7 @@ fn parse_custom_at_rule_prelude<'bump, T: CustomAtRuleParser<'bump>>(
 
     options.warn(&input.new_error(BasicParseErrorKind::at_rule_invalid(name)));
     input.skip_whitespace();
-    let tokens = TokenListFns::parse(input, options, 0)?;
+    let tokens = TokenListFns::parse_unknown_grammar(input, options)?;
     Ok(AtRulePrelude::Unknown { name, tokens })
 }
 
@@ -841,8 +841,8 @@ impl<'bump> CustomAtRuleParser<'bump> for BundlerAtRuleParser<'bump> {
 
 // ───────────────────────────── AtRulePrelude ─────────────────────────────
 //
-// The leaf-module payload types (KeyframesName, PageSelector, ContainerName,
-// ContainerCondition) are re-exported from `rules/` via `gated_shims` above.
+// The leaf-module payload types (KeyframesName, PageSelector, ContainerQuery)
+// are re-exported from `rules/` via `gated_shims` above.
 
 pub enum AtRulePrelude<'bump, T> {
     FontFace,
@@ -877,10 +877,7 @@ pub enum AtRulePrelude<'bump, T> {
     Page(Vec<PageSelector<'bump>>),
     MozDocument,
     Layer(SmallList<LayerName<'bump>, 1>),
-    Container {
-        name: Option<ContainerName<'bump>>,
-        condition: Option<ContainerCondition<'bump>>,
-    },
+    Container(Vec<ContainerQuery<'bump>>),
     StartingStyle,
     Nest(SelectorList<'bump>),
     Scope {
@@ -901,7 +898,7 @@ impl<T> AtRulePrelude<'_, T> {
             self,
             AtRulePrelude::Media(_)
                 | AtRulePrelude::Supports(_)
-                | AtRulePrelude::Container { .. }
+                | AtRulePrelude::Container(_)
                 | AtRulePrelude::MozDocument
                 | AtRulePrelude::Layer(_)
                 | AtRulePrelude::StartingStyle
@@ -1533,11 +1530,11 @@ mod rule_parsers {
                         let keyframes_name =
                             input.try_parse(css_rules::keyframes::KeyframesName::parse)?;
                         if input.flags.css_modules()
-                            && let KeyframesName::Ident(ident) = &keyframes_name
+                            && let Some(local_name) = keyframes_name.as_ident()
                         {
                             // The symbol exports the name. The printer hashes it as the linker does.
                             input.add_symbol_for_name(
-                                ident.v,
+                                local_name,
                                 CssRefTag::empty(),
                                 bun_ast::Loc {
                                     start: i32::try_from(position).expect("int cast"),
@@ -1592,16 +1589,7 @@ mod rule_parsers {
                         break 'brk AtRulePrelude::Layer(names);
                     },
                     b"container" => {
-                        let container_name: Option<ContainerName> =
-                            input.try_parse(css_rules::container::ContainerName::parse).ok();
-                        // `@container sidebar {}`: the query is optional after a name.
-                        let condition: Option<ContainerCondition> =
-                            if container_name.is_some() && input.is_exhausted() {
-                                None
-                            } else {
-                                Some(css_rules::container::ContainerCondition::parse(input)?)
-                            };
-                        break 'brk AtRulePrelude::Container { name: container_name, condition };
+                        break 'brk AtRulePrelude::Container(input.parse_comma_separated(ContainerQuery::parse)?);
                     },
                     b"starting-style" => break 'brk AtRulePrelude::StartingStyle,
                     b"scope" => {
@@ -1728,13 +1716,12 @@ mod rule_parsers {
                         }));
                     Ok(())
                 }
-                AtRulePrelude::Container { name, condition } => {
+                AtRulePrelude::Container(queries) => {
                     let rules = this.parse_style_block(input)?;
                     this.rules
                         .v
                         .push(CssRule::Container(css_rules::container::ContainerRule {
-                            name,
-                            condition,
+                            queries,
                             rules,
                             loc,
                         }));
@@ -1894,7 +1881,7 @@ mod rule_parsers {
                     this.rules.v.push(CssRule::Unknown(UnknownAtRule {
                         name,
                         prelude: tokens,
-                        block: Some(TokenListFns::parse(input, this.options, 0)?),
+                        block: Some(TokenListFns::parse_unknown_grammar(input, this.options)?),
                         loc,
                     }));
                     Ok(())
@@ -2543,29 +2530,9 @@ mod stylesheet_impl {
             let mut parser = Parser::new(
                 &mut input,
                 import_records,
-                if options.css_modules.is_some() {
-                    ParserOpts::CSS_MODULES
-                } else {
-                    ParserOpts::empty()
-                },
+                ParserOpts::from_options(&options),
                 Some(&mut parser_extra),
             );
-
-            let mut license_comments: Vec<&'bump [u8]> = Vec::new();
-            let mut state = parser.state();
-            while let Ok(token) = parser.next_including_whitespace_and_comments() {
-                match *token {
-                    Token::Whitespace(_) => {}
-                    Token::Comment(comment) => {
-                        if comment.first() == Some(&b'!') {
-                            license_comments.push(comment);
-                        }
-                    }
-                    _ => break,
-                }
-                state = parser.state();
-            }
-            parser.reset(&state);
 
             let mut rules = CssRuleList::<AtRule>::default();
             let mut rule_parser = TopLevelRuleParser::new(
@@ -2601,6 +2568,7 @@ mod stylesheet_impl {
             let layer_names = P::take_layer_names(at_rule_parser);
             let layers_pre_import = P::take_layers_pre_import(at_rule_parser);
             let may_revert_rule = parser.input.may_revert_rule;
+            let license_comments = core::mem::take(&mut parser.input.tokenizer.license_comments);
 
             Ok((
                 Self {
@@ -2641,11 +2609,7 @@ mod stylesheet_impl {
             let mut parser = Parser::new(
                 &mut input,
                 Some(import_records),
-                if options.css_modules.is_some() {
-                    ParserOpts::CSS_MODULES
-                } else {
-                    ParserOpts::empty()
-                },
+                ParserOpts::from_options(options),
                 Some(&mut parser_extra),
             );
             Ok(StyleAttribute {
@@ -2913,6 +2877,8 @@ bitflags::bitflags! {
         const CUSTOM_MEDIA = 0b010;
         /// Whether to enable the non-standard >>> and /deep/ selector combinators used by Vue and Angular.
         const DEEP_SELECTOR_COMBINATOR = 0b100;
+        /// A target has no `color()`.
+        const NO_COLOR_FUNCTION = 0b1000;
     }
 }
 
@@ -2926,7 +2892,7 @@ pub enum ParseUntilErrorBehavior {
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, PartialEq, Eq, Default)]
-    pub struct ParserOpts: u8 {
+    pub struct ParserOpts: u16 {
         const CSS_MODULES = 0b1;
         /// Makes `TokenList::parse` keep `url()` as a raw token instead of creating an import record.
         const RAW_URL_TOKENS = 0b10;
@@ -2934,11 +2900,30 @@ bitflags::bitflags! {
         const GLOBAL_SCOPE = 0b100;
         /// For `Bun.color`: clips a relative color or `color-mix()` that a style sheet keeps as written.
         const CLIP_COLORS = 0b1000;
-        /// Lengths and percentages have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
+        /// Numeric values have the range `[0,∞]`: a math function below zero means zero, a literal is invalid.
         const NON_NEGATIVE = 0b10000;
+        /// `LengthPercentageOrAuto` takes no `auto`.
+        const NO_AUTO = 0b100000;
+        const NO_PERCENTAGE = 0b1000000;
+        /// In an unknown at-rule or `--at-apply`, where `#f00` may be no color and `0.50` no number.
+        const UNKNOWN_GRAMMAR = 0b10000000;
+        const IN_GRADIENT = 0b100000000;
+        const NO_COLOR_FUNCTION = 0b1000000000;
+        /// In the value of a custom property, which scripts and style queries read as text.
+        const READ_AS_TEXT = 0b10000000000;
     }
 }
 impl ParserOpts {
+    fn from_options(options: &ParserOptions) -> Self {
+        let mut flags = Self::empty();
+        flags.set(Self::CSS_MODULES, options.css_modules.is_some());
+        flags.set(
+            Self::NO_COLOR_FUNCTION,
+            options.flags.contains(ParserFlags::NO_COLOR_FUNCTION),
+        );
+        flags
+    }
+
     #[inline]
     pub(crate) fn css_modules(self) -> bool {
         self.contains(Self::CSS_MODULES)
@@ -2964,6 +2949,11 @@ impl ParserOpts {
     pub(crate) fn non_negative(self) -> bool {
         self.contains(Self::NON_NEGATIVE)
     }
+}
+
+/// Whether `byte` goes on with the name, number or hash that is right before it.
+pub(crate) fn is_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, 0 | b'-' | b'_' | b'\\' | 0x80..)
 }
 
 pub struct Parser<'a, 'bump> {
@@ -3176,27 +3166,22 @@ impl<'a, 'bump> Parser<'a, 'bump> {
         result
     }
 
-    pub(crate) fn parse_with_raw_url_tokens<R>(
+    pub(crate) fn parse_with_flags<R>(
         &mut self,
+        flags: ParserOpts,
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
-        let saved = self.flags;
-        self.flags.insert(ParserOpts::RAW_URL_TOKENS);
+        let saved = core::mem::replace(&mut self.flags, flags);
         let result = func(self);
         self.flags = saved;
         result
     }
 
-    pub(crate) fn parse_with_non_negative<R>(
+    pub(crate) fn parse_non_negative<R>(
         &mut self,
-        non_negative: bool,
         func: impl FnOnce(&mut Parser<'_, 'bump>) -> CssResult<'bump, R>,
     ) -> CssResult<'bump, R> {
-        let saved = self.flags;
-        self.flags.set(ParserOpts::NON_NEGATIVE, non_negative);
-        let result = func(self);
-        self.flags = saved;
-        result
+        self.parse_with_flags(self.flags | ParserOpts::NON_NEGATIVE, func)
     }
 
     /// Parses the argument of `:global(...)` or `:local(...)`.
@@ -3275,10 +3260,11 @@ impl<'a, 'bump> Parser<'a, 'bump> {
 
     pub(crate) fn expect_percentage(&mut self) -> CssResult<'bump, f32> {
         let start_location = self.current_source_location();
-        let non_negative = self.flags.non_negative();
+        let flags = self.flags;
         let tok = self.next()?;
         if let Token::Percentage { unit_value, .. } = tok
-            && !(non_negative && *unit_value < 0.0)
+            && !(flags.non_negative() && *unit_value < 0.0)
+            && !flags.contains(ParserOpts::NO_PERCENTAGE)
         {
             return Ok(*unit_value);
         }
@@ -3313,8 +3299,11 @@ impl<'a, 'bump> Parser<'a, 'bump> {
     /// Parse a `<number-token>` and return the float value.
     pub(crate) fn expect_number(&mut self) -> CssResult<'bump, f32> {
         let start_location = self.current_source_location();
+        let non_negative = self.flags.non_negative();
         let tok = self.next()?;
-        if let Token::Number(n) = tok {
+        if let Token::Number(n) = tok
+            && !(non_negative && n.value < 0.0)
+        {
             return Ok(n.value);
         }
         let tok = *tok;
@@ -3472,7 +3461,7 @@ impl<'a, 'bump> Parser<'a, 'bump> {
     }
 
     /// The source text of the numeric token `next*` returned last, if an f32 may not hold it
-    /// (`1700000000.25`, `123456.78`) or it touches another number: `5.0.1` is `5.0` and `.1`,
+    /// (`1700000000.25`, `123456.78`) or it touches another token: `5.0.1` is `5.0` and `.1`,
     /// whose values print as `5.1`.
     #[inline]
     pub(crate) fn raw_number_text(&self) -> Option<&'bump [u8]> {
@@ -3484,15 +3473,59 @@ impl<'a, 'bump> Parser<'a, 'bump> {
             return None;
         }
         let text = self.slice_from(cached.start_position);
-        let before = &self.input.tokenizer.src[..cached.start_position];
-        let touches_a_number = self.next_byte() == Some(b'.')
+        let is_part_of_a_word = self.flags.contains(ParserOpts::UNKNOWN_GRAMMAR)
+            || self.next_byte() == Some(b'.')
             || text.starts_with(b"+")
-            || (text.starts_with(b".") && before.last().is_some_and(u8::is_ascii_digit));
+            || self.touches_previous_token();
         let digits = text.strip_prefix(b"-").unwrap_or(text);
         let digits = &digits[digits.iter().take_while(|b| **b == b'0').count()..];
         let integer_digits = digits.iter().take_while(|b| b.is_ascii_digit()).count();
         let is_long = integer_digits > 6 || (integer_digits == 6 && digits.get(6) == Some(&b'.'));
-        (is_long || touches_a_number).then_some(text)
+        (is_long || is_part_of_a_word).then_some(text)
+    }
+
+    /// The source text of the token `next*` returned last, if escaping it would change what scripts read.
+    pub(crate) fn non_ascii_text(&self) -> Option<&'bump [u8]> {
+        if !self.flags.contains(ParserOpts::READ_AS_TEXT) {
+            return None;
+        }
+        let cached = self.input.cached_token.as_ref()?;
+        let text = self.slice_from(cached.start_position);
+        let ends_by_itself = match cached.token {
+            Token::QuotedString(_) => !self.input.tokenizer.is_eof(),
+            Token::Ident(_)
+            | Token::AtKeyword(_)
+            | Token::IdHash(_)
+            | Token::UnrestrictedHash(_)
+            | Token::Dimension(_) => !strings::contains_char(text, b'\\'),
+            _ => false,
+        };
+        (ends_by_itself && !strings::is_all_ascii(text)).then_some(text)
+    }
+
+    /// The source text in the block that was just parsed from `start`, if it can be a part of a utility
+    /// class, as in `shadow-[rgb(0,0,0)_0_1px]`. A blank or another spelling makes it another class.
+    pub(crate) fn bracketed_word(&self, start: &ParserState) -> Option<&'bump [u8]> {
+        if !self.flags.contains(ParserOpts::UNKNOWN_GRAMMAR)
+            || start.at_start_of != Some(BlockType::SquareBracket)
+            || self.input.tokenizer.is_eof()
+            || self.state().import_record_count != start.import_record_count
+        {
+            return None;
+        }
+        let text = self.slice_from(start.position).strip_suffix(b"]")?;
+        (text.iter().all(|byte| *byte > b' ') && !strings::contains(text, b"/*")).then_some(text)
+    }
+
+    /// Whether another spelling of the token `next*` returned last may join the one before it.
+    pub(crate) fn touches_previous_token(&self) -> bool {
+        self.input.cached_token.as_ref().is_some_and(|cached| {
+            self.input.tokenizer.src[..cached.start_position]
+                .last()
+                .is_some_and(|&byte| {
+                    is_name_byte(byte) || matches!(byte, b'.' | b'+' | b'%' | b'#' | b'@')
+                })
+        })
     }
 
     fn parse_empty(_: &mut Parser<'_, 'bump>) -> CssResult<'bump, ()> {
@@ -4008,15 +4041,15 @@ pub struct Tokenizer<'bump> {
     pub(crate) current_line_start_position: usize,
     pub(crate) current_line_number: u32,
     pub(crate) arena: &'bump Bump,
+    /// The text of each `/*! ... */` read so far.
+    pub(crate) license_comments: Vec<&'bump [u8]>,
+    /// Where the last of them starts. The parser backtracks, so it reads a comment more than once.
+    last_license_comment: usize,
 }
 
 const FORM_FEED_BYTE: u8 = 0x0C;
 const REPLACEMENT_CHAR: u32 = 0xFFFD;
 const REPLACEMENT_CHAR_UNICODE: [u8; 3] = [0xEF, 0xBF, 0xBD];
-/// UTF-8 encoding of U+FFFD REPLACEMENT CHARACTER, written by `serializer`
-/// when escaping a NUL byte (css-syntax requires U+0000 → U+FFFD; upstream
-/// rust-cssparser writes `"\u{FFFD}"`).
-const REPLACEMENT_CHAR_UTF8: &[u8] = &REPLACEMENT_CHAR_UNICODE;
 const MAX_ONE_B: u32 = 0x80;
 const MAX_TWO_B: u32 = 0x800;
 const MAX_THREE_B: u32 = 0x10000;
@@ -4029,6 +4062,8 @@ impl<'bump> Tokenizer<'bump> {
             current_line_start_position: 0,
             current_line_number: 0,
             arena,
+            license_comments: Vec::new(),
+            last_license_comment: 0,
         }
     }
 
@@ -4866,6 +4901,18 @@ impl<'bump> Tokenizer<'bump> {
     }
 
     pub(crate) fn consume_comment(&mut self) -> &'bump [u8] {
+        let text_start = self.position + 2;
+        let text = self.consume_comment_text();
+        if text.starts_with(b"!") && text_start > self.last_license_comment {
+            self.last_license_comment = text_start;
+            if self.license_comments.last() != Some(&text) {
+                self.license_comments.push(text);
+            }
+        }
+        text
+    }
+
+    fn consume_comment_text(&mut self) -> &'bump [u8] {
         self.advance(2);
         let start_position = self.position;
         while !self.is_eof() {
@@ -4933,7 +4980,7 @@ impl<'bump> Tokenizer<'bump> {
                     self.has_at_least(1)
                         && match self.byte_at(1) {
                             b'a'..=b'z' | b'A'..=b'Z' | b'-' | b'_' | 0 => true,
-                            b'\\' => !self.has_newline_at(1),
+                            b'\\' => !self.has_newline_at(2),
                             b => !b.is_ascii(),
                         }
                 }
@@ -5178,18 +5225,7 @@ impl Token<'_> {
             }
             Token::Dimension(d) => {
                 serializer::write_numeric(d.num.value, d.num.int_value, d.num.has_sign, writer)?;
-                // Disambiguate with scientific notation.
-                let unit = d.unit;
-                if (unit.len() == 1 && unit[0] == b'e')
-                    || (unit.len() == 1 && unit[0] == b'E')
-                    || unit.starts_with(b"e-")
-                    || unit.starts_with(b"E-")
-                {
-                    writer.write_all(b"\\65 ")?;
-                    serializer::serialize_name(&unit[1..], writer)
-                } else {
-                    serializer::serialize_identifier(unit, writer)
-                }
+                serializer::serialize_unit(d.unit, writer)
             }
             Token::Whitespace(content) => writer.write_all(content),
             Token::Comment(content) => {
@@ -5221,8 +5257,7 @@ impl Token<'_> {
             }
             Token::BadString(value) => {
                 writer.write_byte(b'"')?;
-                let mut sw = serializer::CssStringWriter::new(writer);
-                sw.write_str(value)
+                serializer::serialize_string_contents(value, writer)
             }
             Token::CloseParen => writer.write_all(b")"),
             Token::CloseSquare => writer.write_all(b"]"),
@@ -5581,36 +5616,81 @@ pub mod color {
 pub mod serializer {
     use super::*;
 
+    #[derive(Clone, Copy)]
+    enum Escape {
+        None,
+        Hex,
+        Char,
+    }
+
+    /// Output in ASCII reads the same in whatever encoding a browser takes the style sheet for.
+    /// `is_delimited`: whether a `"` or a `)` follows `value`.
+    #[inline]
+    fn write_escaped<W: WriteAll + ?Sized>(
+        value: &[u8],
+        is_delimited: bool,
+        writer: &mut W,
+        escape: impl Fn(u8) -> Escape,
+    ) -> bun_io::Result<()> {
+        let mut chunk_start: usize = 0;
+        let mut i: usize = 0;
+        while let Some(&byte) = value.get(i) {
+            let (code_point, len) = match escape(byte) {
+                Escape::None if byte.is_ascii() => {
+                    i += 1;
+                    continue;
+                }
+                Escape::Char if byte.is_ascii() => (None, 1),
+                _ if byte == 0 => (Some(char::REPLACEMENT_CHARACTER), 1),
+                _ => match bstr::decode_utf8(&value[i..]) {
+                    (Some(code_point), len) => (Some(code_point), len),
+                    // Not UTF-8: only the browser can know what it is.
+                    (None, len) => {
+                        i += len;
+                        continue;
+                    }
+                },
+            };
+            writer.write_all(&value[chunk_start..i])?;
+            i += len;
+            chunk_start = i;
+            match code_point {
+                Some(code_point) => {
+                    write!(writer, "\\{:x}", u32::from(code_point))?;
+                    if value.get(i).map_or(!is_delimited, |next| {
+                        next.is_ascii_hexdigit() || next.is_ascii_whitespace()
+                    }) {
+                        writer.write_byte(b' ')?;
+                    }
+                }
+                None => writer.write_all(&[b'\\', byte])?,
+            }
+        }
+        writer.write_all(&value[chunk_start..])
+    }
+
     /// Write a CSS name, like a custom property name.
     pub(crate) fn serialize_name<W: WriteAll + ?Sized>(
         value: &[u8],
         writer: &mut W,
     ) -> bun_io::Result<()> {
-        let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
-            let escaped: Option<&[u8]> = match b {
-                b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' => continue,
-                // the unicode replacement character
-                0 => Some(REPLACEMENT_CHAR_UTF8),
-                _ => {
-                    if !b.is_ascii() {
-                        continue;
-                    }
-                    None
-                }
-            };
+        write_escaped(value, false, writer, |byte| match byte {
+            b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_' | b'-' => Escape::None,
+            0..=0x1F | 0x7F => Escape::Hex,
+            _ => Escape::Char,
+        })
+    }
 
-            writer.write_all(&value[chunk_start..i])?;
-            if let Some(esc) = escaped {
-                writer.write_all(esc)?;
-            } else if (b >= 0x01 && b <= 0x1F) || b == 0x7F {
-                hex_escape(b, writer)?;
-            } else {
-                char_escape(b, writer)?;
-            }
-            chunk_start = i + 1;
-        }
-        writer.write_all(&value[chunk_start..])
+    /// Write what goes between the double quotes of a CSS string.
+    pub fn serialize_string_contents<W: WriteAll + ?Sized>(
+        value: &[u8],
+        writer: &mut W,
+    ) -> bun_io::Result<()> {
+        write_escaped(value, true, writer, |byte| match byte {
+            b'"' | b'\\' => Escape::Char,
+            0..=0x1F | 0x7F => Escape::Hex,
+            _ => Escape::None,
+        })
     }
 
     /// Write a double-quoted CSS string token, escaping content as necessary.
@@ -5619,8 +5699,7 @@ pub mod serializer {
         writer: &mut W,
     ) -> bun_io::Result<()> {
         writer.write_all(b"\"")?;
-        let mut sw = CssStringWriter::new(writer);
-        sw.write_str(value)?;
+        serialize_string_contents(value, writer)?;
         writer.write_all(b"\"")
     }
 
@@ -5629,29 +5708,28 @@ pub mod serializer {
         unit: &[u8],
         dest: &mut Printer,
     ) -> Result<(), PrintErr> {
-        let int_value: Option<i32> = if fract(value) == 0.0 {
-            Some(value as i32) // saturating cast
-        } else {
-            None
-        };
-        let token = Token::Dimension(Dimension {
-            num: Num {
-                has_sign: value < 0.0,
-                value,
-                int_value,
-            },
-            unit,
-        });
         if value != 0.0 && value.abs() < 1.0 {
-            // TODO: calculate the actual number of chars here
             let mut buf = [0u8; 64];
             let mut fbs = FixedBufWriter::new(&mut buf);
-            token
-                .to_css_generic(&mut fbs)
-                .map_err(|_| dest.add_fmt_error())?;
-            write_without_leading_zero(fbs.get_written(), dest)
+            write_numeric(value, None, value < 0.0, &mut fbs).map_err(|_| dest.add_fmt_error())?;
+            write_without_leading_zero(fbs.get_written(), dest)?;
         } else {
-            token.to_css_generic(dest).map_err(|_| dest.add_fmt_error())
+            let int_value = (fract(value) == 0.0).then_some(value as i32); // saturating cast
+            write_numeric(value, int_value, value < 0.0, dest).map_err(|_| dest.add_fmt_error())?;
+        }
+        serialize_unit(unit, dest).map_err(|_| dest.add_fmt_error())
+    }
+
+    pub(crate) fn serialize_unit<W: WriteAll + ?Sized>(
+        unit: &[u8],
+        writer: &mut W,
+    ) -> bun_io::Result<()> {
+        // Disambiguate with scientific notation.
+        if let [b'e' | b'E'] | [b'e' | b'E', b'-' | b'0'..=b'9', ..] = unit {
+            writer.write_all(b"\\65 ")?;
+            serialize_name(&unit[1..], writer)
+        } else {
+            serialize_identifier(unit, writer)
         }
     }
 
@@ -5703,22 +5781,26 @@ pub mod serializer {
         value: &[u8],
         writer: &mut W,
     ) -> bun_io::Result<()> {
-        let mut chunk_start: usize = 0;
-        for (i, &b) in value.iter().enumerate() {
-            let hex = match b {
-                0..=b' ' | 0x7F => true,
-                b'(' | b')' | b'"' | b'\'' | b'\\' => false,
-                _ => continue,
-            };
-            writer.write_all(&value[chunk_start..i])?;
-            if hex {
-                hex_escape(b, writer)?;
-            } else {
-                char_escape(b, writer)?;
-            }
-            chunk_start = i + 1;
+        write_escaped(value, true, writer, |byte| match byte {
+            0..=b' ' | 0x7F => Escape::Hex,
+            b'(' | b')' | b'"' | b'\'' | b'\\' => Escape::Char,
+            _ => Escape::None,
+        })
+    }
+
+    /// Write a part of the source as it is, but in ASCII.
+    pub(crate) fn serialize_source(source: &[u8], dest: &mut Printer) -> Result<(), PrintErr> {
+        let mut rest = source;
+        while let Some(start) = strings::first_non_ascii(rest) {
+            let start = start as usize;
+            let len = rest[start..].iter().take_while(|b| !b.is_ascii()).count();
+            let backslashes = rest[..start].iter().rev().take_while(|b| **b == b'\\');
+            // `\é` is `é`.
+            dest.write_bytes(&rest[..start - backslashes.count() % 2])?;
+            dest.serialize_name(&rest[start..start + len])?;
+            rest = &rest[start + len..];
         }
-        writer.write_all(&value[chunk_start..])
+        dest.write_bytes(rest)
     }
 
     pub(crate) fn write_numeric<W: WriteAll + ?Sized>(
@@ -5772,47 +5854,6 @@ pub mod serializer {
             &bytes[0..3]
         };
         writer.write_all(slice)
-    }
-
-    pub(crate) fn char_escape<W: WriteAll + ?Sized>(
-        ascii_byte: u8,
-        writer: &mut W,
-    ) -> bun_io::Result<()> {
-        let bytes = [b'\\', ascii_byte];
-        writer.write_all(&bytes)
-    }
-
-    pub(crate) struct CssStringWriter<'w, W: WriteAll + ?Sized> {
-        inner: &'w mut W,
-    }
-
-    impl<'w, W: WriteAll + ?Sized> CssStringWriter<'w, W> {
-        /// Wrap a text writer to create a `CssStringWriter`.
-        pub(crate) fn new(inner: &'w mut W) -> Self {
-            Self { inner }
-        }
-
-        pub(crate) fn write_str(&mut self, str: &[u8]) -> bun_io::Result<()> {
-            let mut chunk_start: usize = 0;
-            for (i, &b) in str.iter().enumerate() {
-                let escaped: Option<&[u8]> = match b {
-                    b'"' => Some(b"\\\""),
-                    b'\\' => Some(b"\\\\"),
-                    // replacement character
-                    0 => Some(REPLACEMENT_CHAR_UTF8),
-                    0x01..=0x1F | 0x7F => None,
-                    _ => continue,
-                };
-                self.inner.write_all(&str[chunk_start..i])?;
-                if let Some(e) = escaped {
-                    self.inner.write_all(e)?;
-                } else {
-                    hex_escape(b, self.inner)?;
-                }
-                chunk_start = i + 1;
-            }
-            self.inner.write_all(&str[chunk_start..])
-        }
     }
 
     /// Fixed-buffer writer for `serialize_dimension` — alias for the canonical

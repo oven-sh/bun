@@ -12,7 +12,7 @@ use crate::css_properties::font::FontHandler;
 use crate::css_properties::margin_padding::{
     InsetHandler, MarginHandler, PaddingHandler, ScrollMarginHandler,
 };
-use crate::css_properties::prefix_handler::FallbackHandler;
+use crate::css_properties::prefix_handler::{FallbackHandler, push_with_color_fallbacks};
 use crate::css_properties::size::SizeHandler;
 use crate::css_properties::text::Direction;
 use crate::css_properties::transform::TransformHandler;
@@ -75,6 +75,7 @@ impl<'bump> DeclarationBlock<'bump> {
             hndlr: &mut DeclarationHandler<'bump>,
             important: bool,
         ) {
+            let mut added_fallbacks = false;
             for prop in decls.iter_mut() {
                 ctx.is_important = important;
 
@@ -86,13 +87,21 @@ impl<'bump> DeclarationBlock<'bump> {
                         if prop.resets_all() {
                             ctx.remove_logical_rules();
                         }
+                    } else if let css::PropertyId::Custom(CustomPropertyName::Unknown(name)) =
+                        prop.property_id()
+                    {
+                        hndlr.finalize_family_of(name.v, ctx);
                     }
                     // Move the value out and overwrite the slot with a
                     // non-allocating placeholder so the source list's drop is a
                     // no-op.
-                    hndlr
-                        .decls
-                        .push(core::mem::replace(prop, placeholder_property()));
+                    let prop = core::mem::replace(prop, placeholder_property());
+                    push_with_color_fallbacks(
+                        prop,
+                        &mut hndlr.decls,
+                        &ctx.targets,
+                        &mut added_fallbacks,
+                    );
                 }
             }
         }
@@ -409,6 +418,35 @@ impl<'bump> DeclarationHandler<'bump> {
         self.box_shadow.finalize(&mut self.decls, context);
         self.color_scheme.finalize(&mut self.decls, context);
         self.fallback.finalize(&mut self.decls, context);
+    }
+
+    /// An unknown property can be an alias, a shorthand or a longhand of one that a handler holds.
+    fn finalize_family_of(
+        &mut self,
+        name: &[u8],
+        context: &mut css::PropertyHandlerContext<'_, 'bump>,
+    ) {
+        use bun_core::strings::{eql_any_case_insensitive_ascii as is_any, split_once_char};
+        let name = css::VendorPrefix::strip_from(name).1;
+        let (family, rest) = split_once_char(name, b'-').unwrap_or((name, b""));
+        let decls = &mut self.decls;
+        crate::match_ignore_ascii_case! { family, {
+            b"background" => self.background.finalize(decls, context),
+            b"border" if !is_any(rest, &[b"collapse"]) => self.border.finalize(decls, context),
+            b"flex" | b"box" => self.flex.finalize(decls, context),
+            b"align" | b"justify" | b"place" => self.align.finalize(decls, context),
+            b"grid" | b"column" if is_any(rest, &[b"gap", b"row-gap", b"column-gap"]) => {
+                self.align.finalize(decls, context)
+            },
+            // `-webkit-logical-width`, `-webkit-min-logical-width`
+            b"logical" | b"min" | b"max" => self.size.finalize(decls, context),
+            b"margin" => self.margin.finalize(decls, context),
+            b"padding" => self.padding.finalize(decls, context),
+            b"scroll" => self.scroll_margin.finalize(decls, context),
+            b"transition" => self.transition.finalize(decls, context),
+            b"font" => self.font.finalize(decls, context),
+            _ => {},
+        }}
     }
 
     pub(crate) fn handle_property(

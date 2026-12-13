@@ -694,6 +694,26 @@ describe("Bun.build", () => {
     ).toThrow();
   });
 
+  test.each([
+    [1, "Expected cssTarget to be a string or an array of strings"],
+    [null, "Expected cssTarget to be a string or an array of strings"],
+    [["chrome120", 1], "Expected cssTarget to be a string or an array of strings"],
+    [[], "Expected cssTarget to have at least one target"],
+    ["", 'Invalid cssTarget ""'],
+    ["chrome", 'Invalid cssTarget "chrome"'],
+    ["chrome120,", 'Invalid cssTarget ""'],
+    ["chrome120,node20", 'Invalid cssTarget "node20"'],
+    ["safari16.", 'Invalid cssTarget "safari16."'],
+    ["safari16.4.0.1", 'Invalid cssTarget "safari16.4.0.1"'],
+    ["chrome65536", 'Invalid cssTarget "chrome65536"'],
+    ["chrome1_0", 'Invalid cssTarget "chrome1_0"'],
+    ["es2014", 'Invalid cssTarget "es2014"'],
+    ["es2024", 'Invalid cssTarget "es2024"'],
+    ["esnext1", 'Invalid cssTarget "esnext1"'],
+  ])("cssTarget: %j throws", (cssTarget, message) => {
+    expect(() => Bun.build({ entrypoints: ["hello"], cssTarget } as any)).toThrow(message);
+  });
+
   test("returns errors properly", async () => {
     Bun.gc(true);
     const build = await buildNoThrow({

@@ -994,13 +994,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/plain"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/plain"));
                 return Ok(ast);
             }
             Loader::Md => {
@@ -1035,13 +1029,7 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    Some(b"text/html"),
-                    None,
-                    topts.compile_mode.is_standalone_html(),
-                );
+                ast.add_url_for_css(bump, source, Some(b"text/html"));
                 return Ok(ast);
             }
 
@@ -1248,8 +1236,10 @@ pub mod parse_worker {
                 let enable_css_modules = source.path.pretty.len() > CSS_MODULE_SUFFIX.len()
                     && &source.path.pretty[source.path.pretty.len() - CSS_MODULE_SUFFIX.len()..]
                         == CSS_MODULE_SUFFIX;
+                let targets = topts.css_targets(topts.target);
                 let parser_options = {
                     let mut parseropts = bun_css::ParserOptions::default(Some(&temp_log));
+                    parseropts.flags |= targets.parser_flags();
                     if enable_css_modules {
                         parseropts.filename = source.path.pretty;
                         parseropts.css_modules = Some(bun_css::CssModuleConfig::default());
@@ -1282,7 +1272,7 @@ pub mod parse_worker {
                 if let Err(e) = css_ast.minify(
                     bump,
                     &bun_css::MinifyOptions {
-                        targets: bun_css::Targets::for_bundler_target(topts.target),
+                        targets,
                         unused_symbols: Default::default(),
                     },
                     &extra,
@@ -1322,7 +1312,12 @@ pub mod parse_worker {
                 return Ok(ast);
             }
             // TODO:
-            Loader::Dataurl | Loader::Base64 | Loader::Bunsh => {
+            Loader::Dataurl | Loader::Base64 => {
+                let mut ast = get_empty_ast::<E::String>(log, transpiler, opts, bump, source)?;
+                ast.add_url_for_css(bump, source, None);
+                return Ok(ast);
+            }
+            Loader::Bunsh => {
                 return get_empty_ast::<E::String>(log, transpiler, opts, bump, source);
             }
             Loader::File | Loader::Wasm => {
@@ -1386,13 +1381,13 @@ pub mod parse_worker {
                     )?
                     .ok_or(AnyError::ParserError)?,
                 );
-                ast.add_url_for_css(
-                    bump,
-                    source,
-                    None,
-                    Some(unique_key),
-                    topts.compile_mode.is_standalone_html(),
-                );
+                const MAX_INLINE_SIZE: usize = 128 * 1024;
+                // No extension has the `file` loader unless the user says so.
+                let is_small_and_unlisted = source.contents.len() < MAX_INLINE_SIZE
+                    && source.path.loader(&topts.loaders) != Some(Loader::File);
+                if is_small_and_unlisted || topts.compile_mode.is_standalone_html() {
+                    ast.add_url_for_css(bump, source, None);
+                }
                 return Ok(ast);
             }
         }

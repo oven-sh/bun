@@ -59,7 +59,9 @@ impl<'bump> BorderImage<'bump> {
 
         loop {
             if slice.is_none() {
-                if let Ok(value) = input.try_parse(BorderImageSlice::parse) {
+                if let Ok(value) =
+                    input.try_parse(|i| i.parse_non_negative(BorderImageSlice::parse))
+                {
                     slice = Some(value);
                     // Parse border image width and outset, if applicable.
                     let maybe_width_outset = input.try_parse(
@@ -69,13 +71,17 @@ impl<'bump> BorderImage<'bump> {
                         )> {
                             i.expect_delim(b'/')?;
 
-                            let w = i.try_parse(Rect::<BorderImageSideWidth>::parse).ok();
+                            let w = i
+                                .try_parse(|i| {
+                                    i.parse_non_negative(Rect::<BorderImageSideWidth>::parse)
+                                })
+                                .ok();
 
                             let o = i
                                 .try_parse(
                                     |in_: &mut css::Parser| -> Result<Rect<LengthOrNumber>> {
                                         in_.expect_delim(b'/')?;
-                                        Rect::<LengthOrNumber>::parse(in_)
+                                        in_.parse_non_negative(Rect::<LengthOrNumber>::parse)
                                     },
                                 )
                                 .ok();

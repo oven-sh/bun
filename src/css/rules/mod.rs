@@ -342,6 +342,22 @@ pub enum PreviousRule {
 }
 
 impl<'bump, R> CssRuleList<'bump, R> {
+    /// Whether a rule with selectors of its own is in the list, or in an at-rule of it.
+    fn has_style_rule(&self) -> bool {
+        self.v.iter().any(|rule| match rule {
+            CssRule::Style(_) | CssRule::Nesting(_) | CssRule::Scope(_) => true,
+            CssRule::Media(media::MediaRule { rules, .. })
+            | CssRule::Supports(supports::SupportsRule { rules, .. })
+            | CssRule::Container(container::ContainerRule { rules, .. })
+            | CssRule::LayerBlock(layer::LayerBlockRule { rules, .. })
+            | CssRule::MozDocument(document::MozDocumentRule { rules, .. })
+            | CssRule::StartingStyle(starting_style::StartingStyleRule { rules, .. }) => {
+                rules.has_style_rule()
+            }
+            _ => false,
+        })
+    }
+
     pub fn to_css(
         &self,
         dest: &mut Printer,
@@ -562,9 +578,7 @@ impl<'bump, R> CssRuleList<'bump, R> {
                         // untouched preserves them verbatim, matching the
                         // pre-port behavior.
                         nst.style.charge_selector_expansion(context)?;
-                        // 1: its selector list is never split.
-                        nst.style
-                            .minify_nested_rules(context, parent_is_unused, 1)?;
+                        nst.style.minify_nested_rules(context, parent_is_unused)?;
                     }
                     CssRule::StartingStyle(rl) => {
                         // See `Container` above: recurse so nested style rules
@@ -631,8 +645,6 @@ fn minify_style_arm<'bump, R: css::generics::DeepClone<'bump>>(
     context: &mut MinifyContext<'_, 'bump>,
     parent_is_unused: bool,
 ) -> Result<(), MinifyErr> {
-    use css::SmallList;
-    use css::selector::{self, Selector, SelectorList};
     let CssRule::Style(sty) = rule else {
         unreachable!()
     };
@@ -641,35 +653,12 @@ fn minify_style_arm<'bump, R: css::generics::DeepClone<'bump>>(
         return Ok(());
     }
 
-    let split_rule_count = sty.split_rule_count(context.targets);
-    if sty.minify(context, parent_is_unused, split_rule_count)? {
+    if sty.minify(context, parent_is_unused)? {
         return Ok(());
     }
 
-    // If some of the selectors in this rule are not compatible with the targets,
-    // we need to split them into multiple rules.
-    let mut incompatible = SmallList::<Selector, 1>::default();
-    if split_rule_count > 1 {
-        for sel in core::mem::take(&mut sty.selectors.v) {
-            if selector::is_compatible(core::slice::from_ref(&sel), context.targets) {
-                sty.selectors.v.append(sel);
-            } else {
-                incompatible.append(sel);
-            }
-        }
-    }
-
+    let mut nested_rules = sty.split_nested_rules_by_selector(context);
     sty.update_prefix(context);
-
-    // The declaration merge below drains `sty.declarations`, but the rules
-    // built for the partitioned-out incompatible selectors clone it after the
-    // merge. Snapshot it first, or a merge would silently drop the
-    // incompatible selectors' styling.
-    let incompatible_decls: Option<css::DeclarationBlock> = if incompatible.len() > 0 {
-        Some(dc::decl_block(&sty.declarations, context.arena))
-    } else {
-        None
-    };
 
     // Attempt to merge the new rule with the last rule we added.
     let mut merged = false;
@@ -720,63 +709,24 @@ fn minify_style_arm<'bump, R: css::generics::DeepClone<'bump>>(
         flush_pending_style_merge(rules, style_rules, merge_state, context);
     }
 
-    // Create additional rules for logical properties, @supports overrides, and incompatible selectors.
-    // With no compatible selector this rule is left without one, and only the rules below get them.
-    let (supps, logical) = if sty.selectors.v.is_empty() {
-        Default::default()
-    } else {
-        let staged = &context.handler_context;
-        (
-            staged.get_supports_rules::<R>(Some(&sty.selectors), sty.loc),
-            staged.get_additional_rules::<R>(&sty.selectors, sty.loc),
-        )
-    };
-
-    struct IncompatibleRuleEntry<'bump, R> {
-        rule: style::StyleRule<'bump, R>,
-        supports: Vec<CssRule<'bump, R>>,
-        logical: Vec<CssRule<'bump, R>>,
-    }
-    let mut incompatible_rules: SmallList<IncompatibleRuleEntry<R>, 1> =
-        SmallList::init_capacity(incompatible.len());
-    for sel in incompatible {
-        let list = SelectorList {
-            v: SmallList::with_one(sel),
-        };
-        let mut clone = style::StyleRule::<R> {
-            selectors: list,
-            vendor_prefix: sty.vendor_prefix,
-            declarations: dc::decl_block(
-                incompatible_decls.as_ref().unwrap_or(&sty.declarations),
-                context.arena,
-            ),
-            rules: sty.rules.deep_clone(context.arena),
-            loc: sty.loc,
-        };
-        clone.update_prefix(context);
-        let staged = &context.handler_context;
-        let s = staged.get_supports_rules::<R>(Some(&clone.selectors), clone.loc);
-        let l = staged.get_additional_rules::<R>(&clone.selectors, clone.loc);
-        incompatible_rules.append(IncompatibleRuleEntry {
-            rule: clone,
-            supports: s,
-            logical: l,
-        });
-    }
-
+    // Create additional rules for logical properties and @supports overrides.
+    let staged = &context.handler_context;
+    let supps = staged.get_supports_rules::<R>(Some(&sty.selectors), sty.loc);
+    let logical = staged.get_additional_rules::<R>(&sty.selectors, sty.loc);
     context.handler_context.reset();
 
     // If the rule has nested rules, and we have extra rules to insert such as for logical properties,
     // we need to split the rule in two so we can insert the extra rules in between the declarations from
     // the main rule and the nested rules.
-    let nested_rule: Option<style::StyleRule<R>> = if !sty.rules.v.is_empty()
-        && sty.selectors.v.len() > 0
-        && (!logical.is_empty() || !supps.is_empty() || !incompatible_rules.is_empty())
-    {
-        Some(split_off_nested_rules(sty, context.arena))
-    } else {
-        None
-    };
+    if !sty.rules.v.is_empty() && (!logical.is_empty() || !supps.is_empty()) {
+        nested_rules.push(style::StyleRule {
+            selectors: sty.selectors.deep_clone(),
+            declarations: crate::DeclarationBlock::new_in(context.arena),
+            rules: core::mem::take(&mut sty.rules),
+            vendor_prefix: sty.vendor_prefix,
+            loc: sty.loc,
+        });
+    }
 
     if !merged && !sty.is_empty() {
         let source_index = sty.loc.source_index;
@@ -812,11 +762,7 @@ fn minify_style_arm<'bump, R: css::generics::DeepClone<'bump>>(
 
     // Appending anything below ends the current merge run, so settle any
     // pending declaration merge on the last rule first.
-    if !logical.is_empty()
-        || !supps.is_empty()
-        || incompatible_rules.len() > 0
-        || nested_rule.is_some()
-    {
+    if !logical.is_empty() || !supps.is_empty() || !nested_rules.is_empty() {
         flush_pending_style_merge(rules, style_rules, merge_state, context);
         merge_state.last_compat = None;
     }
@@ -827,43 +773,9 @@ fn minify_style_arm<'bump, R: css::generics::DeepClone<'bump>>(
         rules.append(&mut log.v);
     }
     rules.extend(supps);
-    for mut entry in incompatible_rules {
-        // The same split as for `sty` above: the extra rules go before the nested rules.
-        let nested = (!entry.rule.rules.v.is_empty()
-            && (!entry.logical.is_empty() || !entry.supports.is_empty()))
-        .then(|| split_off_nested_rules(&mut entry.rule, context.arena));
-        if !entry.rule.is_empty() {
-            rules.push(CssRule::Style(entry.rule));
-        }
-        if !entry.logical.is_empty() {
-            let mut log = CssRuleList { v: entry.logical };
-            log.minify(context, parent_is_unused)?;
-            rules.append(&mut log.v);
-        }
-        rules.extend(entry.supports);
-        if let Some(nested) = nested {
-            rules.push(CssRule::Style(nested));
-        }
-    }
-    if let Some(nested) = nested_rule {
-        rules.push(CssRule::Style(nested));
-    }
+    rules.extend(nested_rules.into_iter().map(CssRule::Style));
 
     Ok(())
-}
-
-/// Moves the nested rules of `rule` into a second rule with the same selectors and no declarations.
-fn split_off_nested_rules<'bump, R>(
-    rule: &mut style::StyleRule<'bump, R>,
-    arena: &'bump bun_alloc::Arena,
-) -> style::StyleRule<'bump, R> {
-    style::StyleRule {
-        selectors: rule.selectors.deep_clone(),
-        declarations: crate::DeclarationBlock::new_in(arena),
-        rules: core::mem::take(&mut rule.rules),
-        vendor_prefix: rule.vendor_prefix,
-        loc: rule.loc,
-    }
 }
 
 // ─── StyleRuleKey ──────────────────────────────────────────────────────────
@@ -1085,7 +997,6 @@ fn merge_style_rules<'bump, R>(
     src_compat: &mut Option<bool>,
     dst_compat: &mut Option<bool>,
 ) -> bool {
-    use css::VendorPrefix;
     // See `StylesheetExtra::may_revert_rule`.
     if context.extra.may_revert_rule {
         return false;
@@ -1121,20 +1032,20 @@ fn merge_style_rules<'bump, R>(
     }
 
     if src.declarations.eql(&dst.declarations) && src.rules.v.is_empty() && dst.rules.v.is_empty() {
-        // If both selectors are potentially vendor prefixable, and they are
-        // equivalent minus prefixes, add the prefix to the last rule.
-        if !src.vendor_prefix.is_empty()
-            && !dst.vendor_prefix.is_empty()
-            && css::selector::is_equivalent(src.selectors.v.slice(), dst.selectors.v.slice())
+        // The rule without prefixes prints those that the targets need.
+        let (selectors, other) = (src.selectors.v.slice(), dst.selectors.v.slice());
+        if context.targets.should_compile_selectors()
+            && css::selector::is_equivalent(selectors, other)
         {
-            if src.vendor_prefix.contains(VendorPrefix::NONE)
-                && context.targets.should_compile_selectors()
-            {
-                dst.vendor_prefix = src.vendor_prefix;
-            } else {
-                dst.vendor_prefix.insert(src.vendor_prefix);
+            if !css::selector::has_vendor_prefix(other) {
+                return true;
             }
-            return true;
+            if !css::selector::has_vendor_prefix(selectors) {
+                dst.selectors = src.selectors.deep_clone();
+                dst.vendor_prefix = src.vendor_prefix;
+                *dst_compat = *src_compat;
+                return true;
+            }
         }
 
         // Append the selectors to the last rule if the declarations are the same, and all selectors are compatible.
@@ -1154,13 +1065,7 @@ fn merge_style_rules<'bump, R>(
             // Both sides were just proven compatible, so the combined selector
             // list is too.
             *dst_compat = Some(true);
-            if src.vendor_prefix.contains(VendorPrefix::NONE)
-                && context.targets.should_compile_selectors()
-            {
-                dst.vendor_prefix = src.vendor_prefix;
-            } else {
-                dst.vendor_prefix.insert(src.vendor_prefix);
-            }
+            dst.vendor_prefix.insert(src.vendor_prefix);
             return true;
         }
     }
@@ -1185,8 +1090,7 @@ pub struct StyleContext<'a, 'bump> {
 /// Upper bound on the number of selectors that compiling nested rules away for
 /// the configured targets may expand a stylesheet into.
 ///
-/// When the targets don't support CSS nesting (or a rule's selectors need to be
-/// split for compatibility), every nesting level multiplies the parent
+/// When the targets don't support CSS nesting, every nesting level multiplies the parent
 /// selector list into its nested rules. That expansion is exponential in the
 /// nesting depth, so a few hundred bytes of adversarial input (e.g. 20+ levels
 /// of two-selector rules) would otherwise balloon into gigabytes of cloned

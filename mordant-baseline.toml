@@ -30,7 +30,6 @@
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
 "field_valid_only_when:src/bundler/ServerComponentParseTask.rs" = 1
 "field_valid_only_when:src/bundler/bundle_v2.rs" = 2
-"options_as_enum:src/bundler/bundled_ast.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerContext.rs" = 1
 "unsafe_send_covers_more_than_pointers:src/bundler/LinkerGraph.rs" = 1
 
@@ -40,7 +39,6 @@
 
 [bun_css]
 "bool_cluster:src/css/css_parser.rs" = 1
-"bool_cluster:src/css/printer.rs" = 1
 "bool_picks_one_of_two:src/css/css_parser.rs" = 1
 "bool_picks_one_of_two:src/css/selectors/parser.rs" = 3
 "bound_checked_only_in_debug:src/css/css_parser.rs" = 1

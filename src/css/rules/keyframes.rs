@@ -18,32 +18,34 @@ pub enum KeyframesName<'bump> {
     Custom(&'bump [u8]),
 }
 
-impl KeyframesName<'_> {
-    pub fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
-        use bun_core::strings;
-
-        let css_module_animation_enabled = if let Some(css_module) = &dest.css_module {
-            css_module.config.animation
-        } else {
-            false
-        };
-
-        match self {
-            KeyframesName::Ident(ident) => {
-                dest.write_ident(ident.v, css_module_animation_enabled)?;
+impl<'bump> KeyframesName<'bump> {
+    /// The error is a CSS-wide keyword or `none`, which is a name only in quotes.
+    fn to_ident(&self) -> core::result::Result<&'bump [u8], &'bump [u8]> {
+        match *self {
+            KeyframesName::Ident(ident) => Ok(ident.v),
+            KeyframesName::Custom(name)
+                if bun_core::strings::eql_case_insensitive_ascii_check_length(name, b"none")
+                    || is_reserved_custom_ident(name) =>
+            {
+                Err(name)
             }
-            KeyframesName::Custom(s) => {
-                // CSS-wide keywords and `none` cannot remove quotes.
-                if strings::eql_case_insensitive_ascii_check_length(s, b"none")
-                    || is_reserved_custom_ident(s)
-                {
-                    dest.serialize_string(s)?;
-                } else {
-                    dest.write_ident(s, css_module_animation_enabled)?;
-                }
-            }
+            KeyframesName::Custom(name) => Ok(name),
         }
-        Ok(())
+    }
+
+    pub(crate) fn as_ident(&self) -> Option<&'bump [u8]> {
+        self.to_ident().ok()
+    }
+
+    pub fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
+        let is_local = dest
+            .css_module
+            .as_ref()
+            .is_some_and(|css_module| css_module.config.animation);
+        match self.to_ident() {
+            Ok(ident) => dest.write_ident(ident, is_local),
+            Err(keyword) => dest.serialize_string(keyword),
+        }
     }
 }
 

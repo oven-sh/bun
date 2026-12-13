@@ -22,13 +22,25 @@ Bun's CSS parser and bundler is a direct port of LightningCSS, with a bundling a
 
 By default, Bun's CSS bundler targets the following browsers:
 
-- Edge 80+
-- Firefox 78+
-- Chrome 80+
-- Safari 14+
-- Opera 67+
+- Chrome 111+
+- Edge 111+
+- Firefox 114+
+- Safari 16.4+
+- Safari on iOS 16.4+
+
+To target other browsers, set [`cssTarget`](/bundler#csstarget) to the oldest versions you support.
+
+```ts title="build.ts" icon="/icons/typescript.svg"
+await Bun.build({
+  entrypoints: ["./app.css"],
+  outdir: "./out",
+  cssTarget: ["chrome80", "firefox78", "safari14"],
+});
+```
 
 ## Syntax Lowering
+
+Bun rewrites a feature only when one of the target browsers lacks it. The default targets have most of the features in this section.
 
 ### Nesting
 
@@ -69,6 +81,8 @@ Bun's CSS bundler automatically converts this nested syntax into traditional fla
   padding: 1rem;
 }
 ```
+
+If the parent rule has several selectors, Bun wraps them in `:is()`, which keeps the specificity of the nested rule. `:is()` needs Chrome 88, Firefox 78 or Safari 14.
 
 You can also nest media queries and other at-rules inside selectors:
 
@@ -179,6 +193,13 @@ Bun's CSS bundler converts these color formats to backwards-compatible alternati
   background: linear-gradient(to right, oklch(65% 0.25 10deg), oklch(65% 0.25 250deg));
 }
 ```
+
+Bun adds no color fallbacks in these places:
+
+- Custom properties
+- `@keyframes`
+- `mask` and its longhands
+- A value with `var()` or `env()`, except in `color`, `background`, `border`, `box-shadow` and `text-shadow`
 
 ### Color function
 
@@ -352,52 +373,15 @@ For browsers that don't fully support logical properties, Bun's CSS bundler comp
 
 If the `:dir()` selector isn't supported, Bun generates additional fallbacks.
 
+<Warning>
+  No older selector follows the text direction, so this fallback guesses the direction from the language. It ignores the
+  `dir` attribute, the `direction` property and `writing-mode`, in every browser. The generated rules also outrank
+  declarations that come later. The default targets do not need this fallback.
+</Warning>
+
 ### :dir() selector
 
-The `:dir()` pseudo-class styles elements based on their text direction (RTL or LTR), as determined by the document or explicit direction attributes. Use it to write direction-aware styles without JavaScript.
-
-```css title="styles.css" icon="file-code"
-/* Apply different styles based on text direction */
-.nav-arrow:dir(ltr) {
-  transform: rotate(0deg);
-}
-
-.nav-arrow:dir(rtl) {
-  transform: rotate(180deg);
-}
-
-/* Position elements based on text flow */
-.sidebar:dir(ltr) {
-  border-right: 1px solid #ddd;
-}
-
-.sidebar:dir(rtl) {
-  border-left: 1px solid #ddd;
-}
-```
-
-For browsers that don't support the `:dir()` selector, Bun's CSS bundler converts it to the more widely supported `:lang()` selector with appropriate language mappings:
-
-```css title="styles.css" icon="file-code"
-/* Converted to use language-based selectors as fallback */
-.nav-arrow:lang(en, fr, de, es, it, pt, nl) {
-  transform: rotate(0deg);
-}
-
-.nav-arrow:lang(ar, he, fa, ur) {
-  transform: rotate(180deg);
-}
-
-.sidebar:lang(en, fr, de, es, it, pt, nl) {
-  border-right: 1px solid #ddd;
-}
-
-.sidebar:lang(ar, he, fa, ur) {
-  border-left: 1px solid #ddd;
-}
-```
-
-If multiple arguments to `:lang()` aren't supported, Bun generates further fallbacks.
+Bun keeps `:dir()` as written. The only substitute is `:lang()`, which ignores the `dir` attribute. To support browsers without `:dir()` (Chrome before 120, Safari before 16.4), use an attribute selector such as `[dir="rtl"] .nav-arrow`.
 
 ### :lang() selector
 
@@ -602,7 +586,7 @@ Media query range syntax expresses breakpoints with comparison operators (`<`, `
 }
 ```
 
-Bun's CSS bundler converts range queries to traditional media query syntax for compatibility with all browsers:
+For browsers that don't support range syntax, Bun's CSS bundler converts range queries to traditional media query syntax:
 
 ```css title="styles.css" icon="file-code"
 /* Converted to traditional min/max syntax */
@@ -813,6 +797,23 @@ For browsers that don't support `system-ui`, Bun's CSS bundler expands it to a c
 
 The expanded stack includes system fonts for macOS/iOS, Windows, Android, and Linux, plus fallbacks for older browsers.
 
+## Bundling
+
+### Assets
+
+Bun resolves each `url()` that points at a local file.
+
+- A file smaller than 128 KB becomes a `data:` URL. Bun copies a larger file to the output directory.
+- To always copy the files of an extension, set the `file` loader for it: `--loader .woff2:file`. The build then needs `--outdir`.
+- To keep URLs as written, mark them as external: `--external "/fonts/*"`.
+- A URL that starts with `/` resolves as an absolute path, then from the current working directory. If neither is a file, Bun prints a warning and keeps the URL as written.
+
+### Comments and encoding
+
+Bun keeps comments that start with `/*!` and moves them ahead of the rules of their file. Bun removes all other comments.
+
+Bun writes non-ASCII characters as escapes, such as `\2192` for `→`. The output reads the same whatever encoding the page or the server declares. There are two exceptions. Scripts read the values of custom properties as text, so Bun keeps those characters as written. Bun also keeps the brackets of a utility class as written, as in `@apply content-['→']`.
+
 ## CSS Modules
 
 Bun's bundler also supports CSS modules, with the following features:
@@ -954,6 +955,8 @@ You can also compose from a separate CSS module file:
   color: red;
 }
 ```
+
+The path after `from` can also be a package path or a [subpath import](https://nodejs.org/api/packages.html#subpath-imports) such as `"#background"`. The same goes for `@import`.
 
 <Warning>
 When composing classes from separate files, make sure they do not contain the same properties.

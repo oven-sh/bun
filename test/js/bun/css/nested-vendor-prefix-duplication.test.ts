@@ -87,10 +87,10 @@ test("pretty-printed output has no dangling separators when the rule has declara
   );
 });
 
-test("bun build --target=browser does not blow up on deeply nested prefixed selectors", async () => {
-  // Mirrors the fuzzer input: deeply nested `:fullscreen` blocks. The default
-  // browser targets (safari 14) require the `-webkit-` prefix for
-  // `:fullscreen` and don't support CSS nesting, so this hits the same path.
+test("bun build does not blow up on deeply nested prefixed selectors", async () => {
+  // Mirrors the fuzzer input: deeply nested `:fullscreen` blocks. Safari 14
+  // requires the `-webkit-` prefix for `:fullscreen` and doesn't support CSS
+  // nesting, so this hits the same path.
   const depth = 16;
   using dir = tempDir("css-nested-vendor-prefix", {
     "app.css": nestedFullscreen(depth, "color: red;"),
@@ -98,7 +98,15 @@ test("bun build --target=browser does not blow up on deeply nested prefixed sele
   const outdir = path.join(String(dir), "out");
 
   await using proc = Bun.spawn({
-    cmd: [bunExe(), "build", path.join(String(dir), "app.css"), "--target=browser", "--minify", "--outdir", outdir],
+    cmd: [
+      bunExe(),
+      "build",
+      path.join(String(dir), "app.css"),
+      "--css-target=safari14",
+      "--minify",
+      "--outdir",
+      outdir,
+    ],
     env: bunEnv,
     cwd: String(dir),
     stdout: "pipe",
@@ -123,58 +131,35 @@ test("bun build --target=browser does not blow up on deeply nested prefixed sele
 // Regression for a CSS-minifier output bomb found by fuzzing: a ~1.5 KB input
 // minified to ~884 MB (≈577,000× amplification), a DoS vector.
 //
-// When a rule's selector list mixes a vendor-prefixed pseudo-class
-// (`:-webkit-autofill`) with an unprefixed one (`:placeholder-shown`),
-// `get_prefix` sets two prefix bits and `StyleRule::to_css` serializes the
-// whole rule once per bit. Each pass re-serializes the rule's nested rules, so
-// nesting such rules repeats the inner subtree once per prefix at every level
-// — (prefix count)^depth. The earlier fix (PR #31270) deduplicated this only
-// when nesting was compiled away for browser targets; with no targets (or
-// nesting-capable targets) nesting is preserved, `&` is printed literally, and
-// every ancestor prefix pass genuinely needs its own copy of the body, so the
-// output cannot be collapsed. The minifier now bounds the total bytes emitted
-// by those duplicate prefix passes and errors out instead of allocating
-// gigabytes.
+// `StyleRule::to_css` serializes a rule once per vendor prefix that the targets
+// need. Where nesting is preserved, each pass repeats the nested rules, so the
+// output grows by (prefix count)^depth. The minifier bounds the total bytes
+// emitted by those duplicate passes and errors out instead of allocating
+// gigabytes. Nesting is preserved in `@scope`, and Safari 14 needs
+// `:-webkit-full-screen`.
 
 const VENDOR_PREFIX_LIMIT_ERROR = "Maximum vendor-prefix expansion exceeded";
+const minifyInScope = (src: string) => minifyTest(`@scope{${src}`, "", { safari: 14 << 16 });
 
-// `depth` nested copies of a rule whose selector list mixes a prefixed pseudo
-// (`:-webkit-autofill`, prefix bit) with an unprefixed one
-// (`:placeholder-shown`, NONE bit), innermost holding `color: red`.
-function nestedMixedPrefix(depth: number): string {
-  return ".a:placeholder-shown .x, .b:-webkit-autofill .y {\n".repeat(depth) + "color: red;\n" + "}\n".repeat(depth);
-}
-
-test("deeply nested mixed vendor-prefix rules error instead of exploding with no targets", () => {
-  // Each level doubles the number of printed rule copies, so without a bound
-  // this is ~2^depth copies of the leaf — hundreds of MB by the mid-teens.
-  // The bound turns it into a thrown error.
-  expect(() => minifyTest(nestedMixedPrefix(20), "")).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
-});
-
-test("the fuzzer reproduction shape errors instead of amplifying", () => {
-  // The fuzzer's shape: unclosed nested rules (the CSS parser closes them at
-  // EOF). 884 MB of output on the original 1.5 KB input; now a thrown error.
+test.each([undefined, { chrome: 130 << 16 }])("a prefix that the author wrote adds no copy: %j", targets => {
+  // The fuzzer's shape: unclosed nested rules (the CSS parser closes them at EOF).
   const src = ".a:placeholder-shown .x, .b:-webkit-autofill .y {\n".repeat(20) + "color: red;";
-  expect(() => minifyTest(src, "")).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
-});
-
-test("nesting-capable targets also bound the mixed vendor-prefix expansion", () => {
-  // With browser targets the `:-webkit-autofill` selector moves to its own rule
-  // at every level, with a copy of the nested rules. The selector limit bounds that.
-  expect(() => minifyTest(nestedMixedPrefix(20), "", { chrome: 130 << 16 })).toThrow(
-    "Nested CSS rules expand to more than",
+  expect(minifyTest(src, "", targets)).toBe(
+    ".a:placeholder-shown .x,.b:-webkit-autofill .y{" +
+      "& .a:placeholder-shown .x,& .b:-webkit-autofill .y{".repeat(19) +
+      "color:red" +
+      "}".repeat(20),
   );
 });
 
-test("shallow mixed vendor-prefix nesting still minifies with both prefix variants", () => {
-  // Below the limit, the rule is still emitted once per prefix variant — the
-  // expansion is correct and necessary, just bounded.
-  const output = minifyTest(nestedMixedPrefix(2), "");
-  expect(output).toContain(":-webkit-autofill");
-  expect(output).toContain(":autofill");
-  expect(output).toContain("color:red");
-  expect(output.length).toBeLessThan(10_000);
+test("deeply nested rules that need a prefix error instead of exploding", () => {
+  expect(() => minifyInScope(nestedFullscreen(24, "color: red;"))).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
+});
+
+test("shallow nesting still minifies with both prefix variants", () => {
+  expect(minifyInScope(".a:fullscreen{.b{color:red}}")).toBe(
+    "@scope{.a:-webkit-full-screen{& .b{color:red}}.a:fullscreen{& .b{color:red}}}",
+  );
 });
 
 test("deeply nested single-prefix rules stay linear and do not trip the bound", () => {
@@ -212,19 +197,11 @@ test("leaf rules nested under a fanning-out ancestor are bounded", () => {
   // The amplification is driven by the whole nested body re-serialized once per
   // ancestor prefix, so it must be bounded by the *output* emitted under a
   // fan-out — not by whether each nested rule fans out on its own. Each nesting
-  // level is a two-prefix rule holding K plain leaf siblings plus one recursive
-  // child; the leaves never fan out themselves but are duplicated
-  // (prefix count)^depth times. A ~1.4 KB input expands past 9 MB here unless
-  // those duplicated leaves count against the bound; it becomes a thrown error.
-  const K = 1;
-  const depth = 17;
-  const leaves = Array.from(
-    { length: K },
-    (_, i) => `.x${i}:placeholder-shown,.y${i}:-webkit-autofill{--v${i}:1}`,
-  ).join("");
-  const level = ".a:placeholder-shown,.b:-webkit-autofill{";
-  const src = (level + leaves).repeat(depth) + "}".repeat(depth);
-  expect(() => minifyTest(src, "")).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
+  // level is a two-prefix rule holding a plain leaf plus one recursive child;
+  // the leaves never fan out themselves but are duplicated
+  // (prefix count)^depth times.
+  const src = `.a:fullscreen{.${Buffer.alloc(64, "x").toString()}{--v:1}`.repeat(20);
+  expect(() => minifyInScope(src)).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
 });
 
 test("a large declaration block under a fanning-out ancestor is bounded", () => {
@@ -235,9 +212,6 @@ test("a large declaration block under a fanning-out ancestor is bounded", () => 
   // times — ~1.8 KB of input emits tens of MB. Counting only nested rules would
   // miss this (the declaration is not a rule); bounding the emitted bytes of
   // each duplicate pass catches it.
-  const depth = 16;
-  const payload = `--p:${Buffer.alloc(64, "a").toString()};`;
-  const level = ".a:placeholder-shown,.b:-webkit-autofill{";
-  const src = (level + payload).repeat(depth) + "}".repeat(depth);
-  expect(() => minifyTest(src, "")).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
+  const src = `.a:fullscreen{--p:${Buffer.alloc(64, "a").toString()};`.repeat(20);
+  expect(() => minifyInScope(src)).toThrow(VENDOR_PREFIX_LIMIT_ERROR);
 });

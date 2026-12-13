@@ -559,7 +559,46 @@ test("exits with the build error when a build fails while the IO pool is still r
 });
 
 // https://github.com/oven-sh/bun/issues/9859
+test.concurrent.each(["dataurl", "base64"])("--loader .png:%s inlines a large file into CSS", async loader => {
+  using dir = tempDir("css-dataurl-loader", {
+    "in.css": `.a { background: url(./a.png) }`,
+    "a.png": Buffer.alloc(3 * 65536, "x"),
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "build", "--minify", "--loader", `.png:${loader}`, "in.css"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect(stderr).toBe("");
+  expect(stdout.replace(Buffer.alloc(4 * 65536, "eHh4").toString(), "...")).toBe(
+    ".a{background:url(data:image/png;base64,...)}\n",
+  );
+  expect(exitCode).toBe(0);
+});
+
 describe.concurrent("--no-bundle with --outdir", () => {
+  test("CSS keeps its URLs and is compiled for --css-target", async () => {
+    using dir = tempDir("no-bundle-css", {
+      "in.css": `@import "./missing.css"; .a { background: url(./missing.png); color: lab(50% 20 30); .b { top: 0 } }`,
+    });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--no-bundle", "--minify", "--css-target=chrome90", "--outdir=out", "in.css"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(await Bun.file(path.join(String(dir), "out", "in.css")).text()).toBe(
+      '@import "./missing.css";.a{color:#a16945;color:lab(50% 20 30);background:url(./missing.png)}.a .b{top:0}',
+    );
+    expect(exitCode).toBe(0);
+  });
+
   test("writes a single entry point", async () => {
     using dir = tempDir("no-bundle-outdir-single", {
       "src/app.tsx": `export const App = () => <div>app</div>;\n`,
@@ -1059,6 +1098,23 @@ describe("CLI argument error messages", () => {
       stderr: expect.stringContaining('--format: "commonjs"'),
     });
     expect(stderr).toContain("'esm', 'cjs', or 'iife'");
+    expect(exitCode).toBe(1);
+  });
+
+  test("--css-target with an unrecognized value echoes the value back", async () => {
+    using dir = tempDir("build-css-target-err", { "in.css": "a { top: 0 }" });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--css-target=chrome120", "--css-target=safari17,netscape4", "in.css"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({ stdout, stderr }).toEqual({
+      stdout: "",
+      stderr: expect.stringContaining('Invalid --css-target "netscape4". Expected a browser and version'),
+    });
     expect(exitCode).toBe(1);
   });
 

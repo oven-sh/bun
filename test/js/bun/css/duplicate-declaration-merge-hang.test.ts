@@ -164,14 +164,9 @@ test("stale duplicate-rule entries do not erase a rule that has nested rules", (
   ).toBe(".a,.q{color:#00f;font-style:italic}.q{color:red;& .n{color:green}}.q{color:#00f}");
 });
 
-// When target-incompatible selectors are partitioned out of a rule whose
-// remaining selectors then declaration-merge into the previous rule, the
-// rules built for the incompatible selectors must clone the declarations
-// from before the merge drains them. Chrome 60 supports neither :is() nor
-// :focus-visible, so the selector list splits; this used to emit only
-// ".a { color: #00f }" and silently drop the .b:focus-visible styling.
-test("declaration merges do not drop partitioned incompatible selectors", () => {
+// Chrome 60 has no :focus-visible, so it drops the second rule and needs the first.
+test("declaration merges leave a list with an incompatible selector alone", () => {
   expect(cssInternals._test(".a{color:red}.a,.b:focus-visible{color:blue}", "", { chrome: 60 << 16 })).toBe(
-    ".a {\n  color: #00f;\n}\n\n.b:focus-visible {\n  color: #00f;\n}\n",
+    ".a {\n  color: red;\n}\n\n.a, .b:focus-visible {\n  color: #00f;\n}\n",
   );
 });

@@ -16,24 +16,22 @@ pub struct TextShadow {
     pub(crate) y_offset: Length,
     /// The blur radius of the text shadow.
     pub(crate) blur: Length,
-    /// The spread distance of the text shadow.
-    pub(crate) spread: Length, // added in Level 4 spec
 }
 
 impl TextShadow {
     pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> css::Result<'bump, Self> {
         let mut color: Option<CssColor> = None;
-        type Lengths = (Length, Length, Length, Length);
+        type Lengths = (Length, Length, Length);
         let mut lengths: Option<Lengths> = None;
 
         loop {
             if lengths.is_none() {
+                // Browsers lack the spread distance of Level 4, so it stays unparsed.
                 let value = input.try_parse(|i: &mut css::Parser| -> css::Result<Lengths> {
-                    let horizontal = Length::parse(i)?;
-                    let vertical = Length::parse(i)?;
-                    let blur = i.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
-                    let spread = i.try_parse(Length::parse).ok().unwrap_or_else(Length::zero);
-                    Ok((horizontal, vertical, blur, spread))
+                    let x = Length::parse(i)?;
+                    let y = Length::parse(i)?;
+                    let blur = i.try_parse(|i| i.parse_non_negative(Length::parse));
+                    Ok((x, y, blur.unwrap_or_else(|_| Length::zero())))
                 });
 
                 if let Ok(v) = value {
@@ -52,15 +50,14 @@ impl TextShadow {
             break;
         }
 
-        let Some(l) = lengths else {
+        let Some((x_offset, y_offset, blur)) = lengths else {
             return Err(input.new_error(css::BasicParseErrorKind::qualified_rule_invalid));
         };
         Ok(Self {
             color: color.unwrap_or(CssColor::CurrentColor),
-            x_offset: l.0,
-            y_offset: l.1,
-            blur: l.2,
-            spread: l.3,
+            x_offset,
+            y_offset,
+            blur,
         })
     }
 
@@ -69,14 +66,9 @@ impl TextShadow {
         dest.write_char(b' ')?;
         self.y_offset.to_css(dest)?;
 
-        if self.blur != Length::zero() || self.spread != Length::zero() {
+        if self.blur != Length::zero() {
             dest.write_char(b' ')?;
             self.blur.to_css(dest)?;
-
-            if self.spread != Length::zero() {
-                dest.write_char(b' ')?;
-                self.spread.to_css(dest)?;
-            }
         }
 
         if self.color != CssColor::CurrentColor {
@@ -92,7 +84,6 @@ impl TextShadow {
             && self.x_offset.is_compatible(browsers)
             && self.y_offset.is_compatible(browsers)
             && self.blur.is_compatible(browsers)
-            && self.spread.is_compatible(browsers)
     }
 
     pub(crate) fn deep_clone(&self, alloc: &bun_alloc::Arena) -> Self {

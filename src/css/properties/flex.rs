@@ -539,7 +539,7 @@ impl FlexHandler {
                 // If two vendor prefixes for the same property have different
                 // values, we need to flush what we have immediately to preserve order.
                 if let Some(field) = &self.$prop {
-                    if !(field.0 == *$val) && !field.1.contains(*$vp) {
+                    if !(field.0 == *$val) && !context.overrides(*$vp, field.1) {
                         self.flush(dest, context);
                     }
                 }

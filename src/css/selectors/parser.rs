@@ -810,7 +810,7 @@ fn parse_relative_selector<'bump, Impl: BunSelectorImpl<'bump>>(
             }
         }
         input.reset(&s);
-        None
+        (nesting_requirement == NestingRequirement::Anchored).then_some(Combinator::Descendant)
     };
 
     let scope: GenericComponent<Impl> = if matches!(
@@ -1062,6 +1062,9 @@ impl<'bump> PseudoClass<'bump> {
             P::Autofill(p) => (p, F::PseudoClassAutofill),
             _ => return css::VendorPrefix::empty(),
         };
+        if !p.contains(css::VendorPrefix::NONE) {
+            return css::VendorPrefix::empty();
+        }
         *p = targets.prefixes(*p, feature);
         *p
     }
@@ -2671,6 +2674,8 @@ pub enum NestingRequirement {
     Implicit,
     /// Directly in `@scope`: a leading combinator follows `&`, and nothing else is added.
     Scoped,
+    /// In `:has()`. A `Scope` and a combinator always lead, for the element that has the match.
+    Anchored,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, strum::IntoStaticStr, CssHash)]
@@ -2939,6 +2944,9 @@ impl<'bump> PseudoElement<'bump> {
             PE::FileSelectorButton(p) => (p, F::PseudoElementFileSelectorButton),
             _ => return css::VendorPrefix::empty(),
         };
+        if !p.contains(css::VendorPrefix::NONE) {
+            return css::VendorPrefix::empty();
+        }
         *p = targets.prefixes(*p, feature);
         *p
     }
@@ -3783,7 +3791,7 @@ pub(crate) fn parse_has<'bump, Impl: BunSelectorImpl<'bump>>(
         input,
         &mut child_state,
         ParseErrorRecovery::DiscardList,
-        NestingRequirement::None,
+        NestingRequirement::Anchored,
     )?;
 
     if child_state.contains(SelectorParsingState::AFTER_NESTING) {

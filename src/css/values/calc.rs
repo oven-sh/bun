@@ -113,6 +113,59 @@ pub enum Calc<V> {
     Function(Box<MathFunction<V>>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CalcType {
+    Number,
+    Value,
+}
+
+impl<V> Calc<V> {
+    /// `None` if it mixes the two, as `max(0, 1em)` does.
+    fn calc_type(&self) -> Option<CalcType> {
+        fn common<'a, V: 'a>(args: impl IntoIterator<Item = &'a Calc<V>>) -> Option<CalcType> {
+            let mut types = args.into_iter().map(Calc::calc_type);
+            let first = types.next()??;
+            types.all(|other| other == Some(first)).then_some(first)
+        }
+        match self {
+            Calc::Value(_) => Some(CalcType::Value),
+            Calc::Number(_) => Some(CalcType::Number),
+            Calc::Sum { left, right } => common([&**left, &**right]),
+            Calc::Product { expression, .. } => expression.calc_type(),
+            Calc::Function(function) => match &**function {
+                MathFunction::Calc(arg) | MathFunction::Abs(arg) => arg.calc_type(),
+                MathFunction::Sign(arg) => arg.calc_type().and(Some(CalcType::Number)),
+                MathFunction::Min(args) | MathFunction::Max(args) | MathFunction::Hypot(args) => {
+                    common(args)
+                }
+                MathFunction::Clamp { min, center, max } => common([min, center, max]),
+                MathFunction::Round {
+                    value: a,
+                    interval: b,
+                    ..
+                }
+                | MathFunction::Rem {
+                    dividend: a,
+                    divisor: b,
+                }
+                | MathFunction::Mod {
+                    dividend: a,
+                    divisor: b,
+                } => common([a, b]),
+            },
+        }
+    }
+
+    /// `calc(0)` is a number, and unlike `0` not a length.
+    fn expect_value<'bump>(self, input: &css::Parser<'_, 'bump>) -> CssResult<'bump, Box<Self>> {
+        if self.calc_type() == Some(CalcType::Value) {
+            Ok(Box::new(self))
+        } else {
+            Err(input.new_custom_error(css::ParserError::invalid_value))
+        }
+    }
+}
+
 // ───────────────────────────── CalcValue trait ─────────────────────────────
 // Every type that can appear inside `Calc<V>` implements this.
 //
@@ -297,7 +350,9 @@ impl<V: CalcValue> Calc<V> {
     pub fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
         // The range of the property clamps the result, not the arguments.
         let non_negative = input.flags.non_negative();
-        let calc = input.parse_with_non_negative(false, |i| Self::parse_with(i, &|_| None))?;
+        let calc = input.parse_with_flags(input.flags - css::ParserOpts::NON_NEGATIVE, |i| {
+            Self::parse_with(i, &|_| None)
+        })?;
         Ok(match calc {
             Calc::Value(v) if non_negative && v.try_sign().is_some_and(|sign| sign < 0.0) => {
                 // `try_map` refuses a percentage, which is +0 when multiplied by -0.
@@ -306,6 +361,7 @@ impl<V: CalcValue> Calc<V> {
                     zero.unwrap_or_else(|| Self::mul_value_f32(*v, -0.0)),
                 ))
             }
+            Calc::Number(number) if non_negative && number < 0.0 => Calc::Number(0.0),
             calc => calc,
         })
     }
@@ -1704,9 +1760,9 @@ impl CalcValue for Length {
     }
     fn from_calc<'bump>(
         c: Calc<Self>,
-        _input: &mut css::Parser<'_, 'bump>,
+        input: &mut css::Parser<'_, 'bump>,
     ) -> CssResult<'bump, Self> {
-        Ok(Length::Calc(Box::new(c)))
+        c.expect_value(input).map(Length::Calc)
     }
 }
 
@@ -1755,9 +1811,9 @@ macro_rules! dim_pct_protocol {
             #[inline] fn into_calc(self) -> Calc<Self> { DimensionPercentage::into_calc(self) }
             fn from_calc<'bump>(
                 c: Calc<Self>,
-                _input: &mut css::Parser<'_, 'bump>,
+                input: &mut css::Parser<'_, 'bump>,
             ) -> CssResult<'bump, Self> {
-                Ok(DimensionPercentage::Calc(Box::new(c)))
+                c.expect_value(input).map(DimensionPercentage::Calc)
             }
         }
     };

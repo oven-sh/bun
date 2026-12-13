@@ -22,6 +22,7 @@ impl<'bump> UnknownAtRule<'bump> {
         dest.write_char(b'@')?;
         dest.serialize_identifier(self.name)?;
 
+        dest.in_unknown_rule = true;
         if !self.prelude.v.is_empty() {
             dest.write_char(b' ')?;
             self.prelude.to_css(dest)?;
@@ -31,10 +32,12 @@ impl<'bump> UnknownAtRule<'bump> {
             dest.block(|d| {
                 d.newline()?;
                 block.to_css(d)
-            })
+            })?;
         } else {
-            dest.write_char(b';')
+            dest.write_char(b';')?;
         }
+        dest.in_unknown_rule = false;
+        Ok(())
     }
 
     pub(crate) fn deep_clone(&self, bump: &'bump bun_alloc::Arena) -> Self {

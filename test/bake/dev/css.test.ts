@@ -1,7 +1,7 @@
 // CSS tests concern bundling bugs with CSS files
 import { expect } from "bun:test";
 import assert from "node:assert";
-import { devTest, emptyHtmlFile, imageFixtures } from "../bake-harness";
+import { devTest, emptyHtmlFile, imageFixtures, minimalFramework } from "../bake-harness";
 
 devTest("css file with syntax error does not kill old styles", {
   files: {
@@ -162,6 +162,30 @@ devTest("css import another css file", {
     await c.hardReload();
     await c.style("h1").color.expect.toBe("green");
     await c.style("body").color.expect.toBe("red");
+  },
+});
+devTest("css imported on the server is compiled for the browser", {
+  framework: minimalFramework,
+  files: {
+    "routes/index.ts": `
+      import "../styles.css";
+      export default (req, meta) => Response.json(meta.styles);
+    `,
+    "styles.css": `.a { width: stretch; .b { color: red } }`,
+  },
+  async test(dev) {
+    const served = async () => {
+      const styles = await (await dev.fetch("/")).json();
+      expect(styles).toHaveLength(1);
+      return (await (await dev.fetch(styles[0])).text()).replace(/\s+/g, " ");
+    };
+    const compiled = (color: string) =>
+      `/* styles.css */ .a { width: -webkit-fill-available; width: -moz-available; width: stretch; } .a .b { color: ${color}; } `;
+    expect(await served()).toBe(compiled("red"));
+    await dev.write("styles.css", `.a { width: stretch; .b { color: tan } }`);
+    expect(await served()).toBe(compiled("tan"));
+    await dev.patch("routes/index.ts", { find: "export default", replace: "/* edited */ export default" });
+    expect(await served()).toBe(compiled("tan"));
   },
 });
 devTest("asset referenced in css", {
@@ -770,44 +794,39 @@ devTest("css import before create project relative", {
   },
   async test(dev) {
     dev.mkdir("style"); // (See DevServer.zig "BUN-10968")
+    dev.mkdir("assets");
     await using c = await dev.client("/", {
       errors: ['html/index.html: error: Could not resolve: "/style/styles.css"'],
     });
     await dev.fetch("/").expect.not.toContain("HELLO");
-    await dev.write(
-      "style/styles.css",
-      `
-        body {
-          background-image: url(/assets/bun.png);
-        }
-      `,
-      {
-        errors: ['style/styles.css:2:21: error: Could not resolve: "/assets/bun.png"'],
-      },
-    );
-    await c.expectNoWebSocketActivity(async () => {
-      await dev.write("assets/bun.png", imageFixtures.bun, { errors: null });
-      await dev.delete("assets/bun.png", { errors: null });
-    });
-    await dev.fetch("/").expect.not.toContain("HELLO");
-    await dev.write(
-      "style/styles.css",
-      `
-        body {
-          background-image: url(../assets/bun.png);
-        }
-      `,
-      {
-        errors: ['style/styles.css:2:21: error: Could not resolve: "../assets/bun.png"'],
-      },
-    );
     await c.expectReload(async () => {
-      await dev.write("assets/bun.png", imageFixtures.bun);
+      await dev.write(
+        "style/styles.css",
+        `
+          body {
+            background-image: url(/assets/bun.png);
+          }
+        `,
+      );
     });
-    const backgroundImage = await c.style("body").backgroundImage;
-    assert(backgroundImage);
-    await dev.fetch(extractCssUrl(backgroundImage)).expectFile(imageFixtures.bun);
     await dev.fetch("/").expect.toContain("HELLO");
+    expect(extractCssUrl(await c.style("body").backgroundImage)).toBe("/assets/bun.png");
+    await dev.write("assets/bun.png", imageFixtures.bun);
+    await dev.fetch(extractCssUrl(await c.style("body").backgroundImage)).expectFile(imageFixtures.bun);
+
+    await dev.write(
+      "style/styles.css",
+      `
+        body {
+          background-image: url(../assets/other.png);
+        }
+      `,
+      {
+        errors: ['style/styles.css:2:21: error: Could not resolve: "../assets/other.png"'],
+      },
+    );
+    await dev.write("assets/other.png", imageFixtures.bun2);
+    await dev.fetch(extractCssUrl(await c.style("body").backgroundImage)).expectFile(imageFixtures.bun2);
   },
 });
 

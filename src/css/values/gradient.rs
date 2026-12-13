@@ -107,7 +107,8 @@ impl Gradient {
     pub(crate) fn parse<'bump>(input: &mut css::Parser<'_, 'bump>) -> Result<'bump, Gradient> {
         let location = input.current_source_location();
         let func = input.expect_function()?;
-        input.parse_nested_block(|input_: &mut css::Parser| -> Result<Gradient> {
+        let flags = input.flags | css::css_parser::ParserOpts::IN_GRADIENT;
+        input.parse_nested_block(|i| i.parse_with_flags(flags, |input_| -> Result<Gradient> {
             crate::match_ignore_ascii_case! { func, {
                 b"linear-gradient" => Ok(Gradient::Linear(LinearGradient::parse(input_, VendorPrefix::NONE)?)),
                 b"repeating-linear-gradient" => Ok(Gradient::RepeatingLinear(LinearGradient::parse(input_, VendorPrefix::NONE)?)),
@@ -130,7 +131,7 @@ impl Gradient {
                 b"-webkit-gradient" => Ok(Gradient::WebkitGradient(WebKitGradient::parse(input_)?)),
                 _ => Err(location.new_unexpected_token_error(Token::Ident(func))),
             }}
-        })
+        }))
     }
 
     pub(crate) fn to_css(&self, dest: &mut Printer) -> core::result::Result<(), PrintErr> {
@@ -391,7 +392,9 @@ impl RadialGradient {
         vendor_prefix: VendorPrefix,
     ) -> Result<'bump, RadialGradient> {
         // todo_stuff.depth
-        let shape = input.try_parse(EndingShape::parse).ok();
+        let shape = input
+            .try_parse(|i| i.parse_non_negative(EndingShape::parse))
+            .ok();
         let position = input
             .try_parse(|input_: &mut css::Parser| -> Result<Position> {
                 input_.expect_ident_matching(b"at")?;

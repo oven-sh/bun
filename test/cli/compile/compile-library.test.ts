@@ -984,6 +984,23 @@ export = twice;
       },
       { "index.d.ts": `import "external";\nexport declare const one = 1;\n` },
     ],
+    ...[`.a { composes: k from "kit" }`, `@import "kit";`].map<Case>(css => [
+      `a package of which only a style sheet is bundled keeps its types: ${css}`,
+      ["src/index.ts"],
+      {
+        "src/index.ts": `import "./a.module.css";\nexport type { K } from "kit";\n`,
+        "src/a.module.css": css,
+        "src/css.d.ts": `declare module "*.css";\n`,
+        "node_modules/kit/package.json": JSON.stringify({
+          name: "kit",
+          exports: { types: "./index.d.ts", style: "./k.module.css", default: "./index.js" },
+        }),
+        "node_modules/kit/index.d.ts": `export declare class K {\n  private a;\n}\n`,
+        "node_modules/kit/index.js": `export class K {}\n`,
+        "node_modules/kit/k.module.css": `.k { top: 0 }`,
+      },
+      { "index.d.ts": `export type { K } from "kit";\n` },
+    ]),
     [
       "patterns that get the same name, or the name of a source, are written to a file each",
       ["src/index.ts"],

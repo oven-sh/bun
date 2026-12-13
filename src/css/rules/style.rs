@@ -44,20 +44,8 @@ impl<'bump, R> StyleRule<'bump, R> {
         hasher.final_()
     }
 
-    /// Not with nested rules: the `:is(list)` that their `&` compiles to forgives the unknown prefix.
-    fn prints_selectors_as_written(&self) -> bool {
-        self.rules.v.is_empty() && selector::is_list_with_vendor_prefix(self.selectors.v.slice())
-    }
-
     pub(crate) fn update_prefix(&mut self, context: &mut MinifyContext<'_, '_>) {
-        if self.prints_selectors_as_written() {
-            self.vendor_prefix = VendorPrefix::empty();
-            return;
-        }
-        self.vendor_prefix = selector::get_prefix(&self.selectors);
-        if self.vendor_prefix.contains(VendorPrefix::NONE)
-            && context.targets.should_compile_selectors()
-        {
+        if context.targets.should_compile_selectors() {
             self.vendor_prefix =
                 selector::downlevel_selectors(self.selectors.v.slice_mut(), context.targets);
         }
@@ -67,20 +55,44 @@ impl<'bump, R> StyleRule<'bump, R> {
         selector::is_compatible(self.selectors.v.slice(), targets)
     }
 
-    /// How many rules this rule prints as: a selector that a target cannot parse gets its own copy.
-    pub(crate) fn split_rule_count(&self, targets: &css::targets::Targets) -> u32 {
+    /// The `&` of a nested rule compiles to `:is(list)`, which cannot hold a pseudo-element. This
+    /// moves the nested rules to one rule per selector that has one, and one rule for the others.
+    pub(crate) fn split_nested_rules_by_selector(
+        &mut self,
+        context: &mut MinifyContext<'_, 'bump>,
+    ) -> Vec<Self>
+    where
+        R: css::generics::DeepClone<'bump>,
+    {
         let selectors = self.selectors.v.slice();
-        if selectors.len() <= 1
-            || !targets.should_compile_selectors()
-            || self.prints_selectors_as_written()
+        if selectors.len() < 2
+            || !context.targets.should_compile_same(css::Feature::Nesting)
+            || !selectors.iter().any(|one| one.has_pseudo_element())
+            || !self.rules.has_style_rule()
         {
-            return 1;
+            return Vec::new();
         }
-        let moved = selectors
-            .iter()
-            .filter(|one| !selector::is_compatible(core::slice::from_ref(*one), targets))
-            .count();
-        (moved + usize::from(moved < selectors.len())) as u32
+
+        let (alone, together): (Vec<_>, Vec<_>) =
+            selectors.iter().partition(|one| one.has_pseudo_element());
+        let rules = core::mem::take(&mut self.rules);
+        together
+            .chunks(usize::MAX)
+            .chain(alone.chunks(1))
+            .map(|group| {
+                let mut rule = Self {
+                    selectors: selector::parser::SelectorList {
+                        v: group.iter().map(|one| one.deep_clone()).collect(),
+                    },
+                    vendor_prefix: VendorPrefix::empty(),
+                    declarations: DeclarationBlock::new_in(context.arena),
+                    rules: rules.deep_clone(context.arena),
+                    loc: self.loc,
+                };
+                rule.update_prefix(context);
+                rule
+            })
+            .collect()
     }
 }
 
@@ -89,9 +101,7 @@ impl<'bump, R> StyleRule<'bump, R> {
 /// Maximum number of bytes the per-vendor-prefix serialization may emit from
 /// duplicate passes across a whole stylesheet.
 ///
-/// When a style rule's selector list carries more than one vendor prefix (e.g.
-/// a list mixing `:-webkit-autofill` with an unprefixed pseudo-class, or a
-/// single pseudo downleveled to several prefixes), `StyleRule::to_css`
+/// When the targets need a vendor prefix for a selector, `StyleRule::to_css`
 /// serializes the rule once per prefix, and every pass after the first
 /// re-serializes the rule's whole body — declarations, nested rules, and
 /// everything under them. Nesting such rules repeats that body once per prefix
@@ -183,7 +193,9 @@ impl<'bump, R> StyleRule<'bump, R> {
         use css::properties::Property;
 
         // If supported, or there are no targets, preserve nesting. Otherwise, write nested rules after parent.
+        // A browser with `@scope` has nesting, and there `&` also stands for the implied `:scope`.
         let supports_nesting = self.rules.v.len() == 0
+            || dest.in_scope_rule
             || !css::targets::Targets::should_compile_same(&dest.targets, css::Feature::Nesting);
 
         let len =
@@ -260,7 +272,12 @@ impl<'bump, R> StyleRule<'bump, R> {
         // Write nested rules after the parent.
         if supports_nesting {
             helpers_newline(self, dest, supports_nesting, len)?;
-            self.rules.to_css(dest, ctx)?;
+            let features = (dest.targets.include, dest.targets.exclude);
+            dest.targets.include.remove(css::Features::NESTING);
+            dest.targets.exclude.insert(css::Features::NESTING);
+            let result = self.rules.to_css(dest, ctx);
+            (dest.targets.include, dest.targets.exclude) = features;
+            result?;
             dest.pending_semicolon = false;
             helpers_end(dest, has_declarations)?;
         } else {
@@ -304,7 +321,6 @@ impl<'bump, R> StyleRule<'bump, R> {
         &mut self,
         context: &mut MinifyContext<'_, 'bump>,
         parent_is_unused: bool,
-        split_rule_count: u32,
     ) -> Result<bool, MinifyErr>
     where
         R: css::generics::DeepClone<'bump>,
@@ -354,7 +370,7 @@ impl<'bump, R> StyleRule<'bump, R> {
         context.handler_context.context = DeclarationContext::None;
 
         if self.rules.v.len() > 0 {
-            self.minify_nested_rules(context, unused, split_rule_count)?;
+            self.minify_nested_rules(context, unused)?;
             if unused && self.rules.v.len() == 0 {
                 return Ok(true);
             }
@@ -385,22 +401,18 @@ impl<'bump, R> StyleRule<'bump, R> {
         &mut self,
         context: &mut MinifyContext<'_, 'bump>,
         parent_is_unused: bool,
-        split_rule_count: u32,
     ) -> Result<(), MinifyErr>
     where
         R: css::generics::DeepClone<'bump>,
     {
         use css::context::{DeclarationContext, PropertyHandlerContext};
 
-        // Native nesting repeats the nested rules only once per rule this list is split into.
         let saved_expansion_multiplier = context.selector_expansion_multiplier;
-        let copies = if context.targets.should_compile_same(css::Feature::Nesting) {
-            self.selectors.v.len().max(1)
-        } else {
-            split_rule_count
-        };
-        context.selector_expansion_multiplier =
-            context.selector_expansion_multiplier.saturating_mul(copies);
+        if context.targets.should_compile_same(css::Feature::Nesting) {
+            context.selector_expansion_multiplier = context
+                .selector_expansion_multiplier
+                .saturating_mul(self.selectors.v.len().max(1));
+        }
 
         let mut handler_context = context.handler_context.child(DeclarationContext::StyleRule);
         core::mem::swap::<PropertyHandlerContext>(

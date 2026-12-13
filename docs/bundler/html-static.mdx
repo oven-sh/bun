@@ -192,7 +192,7 @@ body {
 }
 ```
 
-Bun copies `./logo.png` to the output directory and rewrites the path in the CSS file to include a content hash.
+Bun copies `./logo.png` to the output directory and rewrites the path in the CSS file to include a content hash. Bun [inlines](/bundler/css#assets) a file smaller than 128 KB instead.
 
 ```css styles.css icon="file-code"
 body {

@@ -85,6 +85,10 @@ pub fn is_script<'a>(file: &'a File<'a>) -> bool {
 
 /// `ModuleRecord::has_module_syntax`
 pub fn has_module_syntax<'a>(file: &'a File<'a>) -> bool {
+    *(file.lazy.has_module_syntax).get_or_init(|| find_module_syntax(file))
+}
+
+fn find_module_syntax<'a>(file: &'a File<'a>) -> bool {
     let is_module_declaration = |stmt: Stmt| {
         matches!(
             stmt.tag(),

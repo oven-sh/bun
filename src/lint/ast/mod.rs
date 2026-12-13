@@ -222,6 +222,8 @@ pub(crate) struct Lazy {
     has_error_types: OnceCell<bool>,
     /// [`crate::utils::oxlint::source_type`]
     pub(crate) oxc_source_type: OnceCell<crate::language::SourceType>,
+    /// [`crate::utils::oxlint::has_module_syntax`]
+    pub(crate) has_module_syntax: OnceCell<bool>,
     /// [`File::backslashes`]
     backslashes: OnceCell<Box<[u32]>>,
     /// The offset of every `\u` in the text, in order.

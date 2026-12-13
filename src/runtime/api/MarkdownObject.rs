@@ -892,11 +892,9 @@ impl<'a> ParseRenderer<'a> {
         // Track plain text for slug generation when inside a heading
         self.heading_tracker.track_text(text_type, content);
 
-        if self.stack.is_empty() {
+        let Some(parent_children) = self.stack.last().map(|parent| parent.children) else {
             return Ok(());
-        }
-        // Note: reshaped for borrowck — capture parent.children (Copy JSValue) instead of holding &mut into self.stack.
-        let parent_children = self.stack.last().unwrap().children;
+        };
 
         match text_type {
             md::TextType::Br => {
@@ -1198,8 +1196,9 @@ impl<'a> JsCallbackRenderer<'a> {
         // For li: record its 0-based index within the parent list, then
         // increment the parent's counter so the next sibling gets index+1.
         let mut child_index: u32 = 0;
-        if block_type == md::BlockType::Li && !self.stack.is_empty() {
-            let parent = self.stack.last_mut().unwrap();
+        if block_type == md::BlockType::Li
+            && let Some(parent) = self.stack.last_mut()
+        {
             child_index = parent.child_index;
             parent.child_index += 1;
         }
@@ -1468,16 +1467,17 @@ impl<'a> JsCallbackRenderer<'a> {
                 } else {
                     0
                 };
-                let parent = self.parent_list();
-                let is_ordered =
-                    parent.is_some() && parent.unwrap().block_type == md::BlockType::Ol;
+                let ordered_parent = self
+                    .parent_list()
+                    .filter(|parent| parent.block_type == md::BlockType::Ol);
+                let is_ordered = ordered_parent.is_some();
                 // `list_depth` includes the immediate parent list; subtract it
                 // so that items in a top-level list report depth 0.
                 let depth = self.list_depth.saturating_sub(1);
                 let task_mark = md::types::task_mark_from_data(data);
 
-                let start_js = if is_ordered {
-                    JSValue::js_number(parent.unwrap().data as f64)
+                let start_js = if let Some(parent) = ordered_parent {
+                    JSValue::js_number(parent.data as f64)
                 } else {
                     JSValue::UNDEFINED
                 };

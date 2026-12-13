@@ -13,6 +13,9 @@
  * including one. Every other command is skipped, and so are the bodies of
  * `foreach`/`while`/`function`/`macro`. A condition it cannot decide is an
  * error, never a guess.
+ *
+ * `evaluateGeneratorExpressions()` is what cmake does to a list item later, when
+ * it generates: `$<...>`, by the language of the compile.
  */
 
 import { existsSync, readFileSync } from "node:fs";
@@ -414,4 +417,48 @@ export function evaluateCMake(file: string, options: CMakeEvaluateOptions): CMak
 
 function render(args: Arg[]): string {
   return args.map(a => (a.kind === "quoted" ? JSON.stringify(a.text) : a.text)).join(" ");
+}
+
+/**
+ * A list item as the compiles of `languages` get it. cmake leaves `$<...>` (cmake-generator-expressions(7)) in a
+ * variable as text, and evaluates it for each target and language when it generates the build. An item whose value
+ * is empty is no item: drop it.
+ *
+ * Implemented: `$<COMPILE_LANGUAGE:a,b>`, `$<NOT:0|1>` and the conditional `$<0|1:text>`. An expression whose
+ * value is not the same for every one of `languages`, and any other expression, is an error.
+ */
+export function evaluateGeneratorExpressions(item: string, languages: readonly string[]): string {
+  const fail = (why: string): never => {
+    throw new BuildError(`cannot evaluate the generator expression in '${item}': ${why}`, {
+      hint: "scripts/build/cmake.ts only implements the generator expressions that WebKit's file lists use. Add this one to it",
+    });
+  };
+  const evaluate = (expression: string): string => {
+    const colon = expression.indexOf(":");
+    const name = colon < 0 ? expression : expression.slice(0, colon);
+    const argument = colon < 0 ? "" : expression.slice(colon + 1);
+    if (colon < 0) return fail(`$<${expression}>`);
+    if (name === "0") return "";
+    if (name === "1") return argument;
+    if (name === "NOT") {
+      if (argument !== "0" && argument !== "1") fail(`$<NOT:${argument}>`);
+      return argument === "0" ? "1" : "0";
+    }
+    if (name === "COMPILE_LANGUAGE") {
+      const named = argument.split(",");
+      const matching = languages.filter(language => named.includes(language));
+      if (matching.length !== 0 && matching.length !== languages.length)
+        fail(`$<COMPILE_LANGUAGE:${argument}> is not the same for ${languages.join(" and ")}`);
+      return matching.length === 0 ? "0" : "1";
+    }
+    return fail(`$<${name}:...>`);
+  };
+  let text = item;
+  // Innermost first: the last `$<` has no other expression behind it before its `>`.
+  for (let open = text.lastIndexOf("$<"); open >= 0; open = text.lastIndexOf("$<")) {
+    const close = text.indexOf(">", open);
+    if (close < 0) fail("no closing '>'");
+    text = text.slice(0, open) + evaluate(text.slice(open + 2, close)) + text.slice(close + 1);
+  }
+  return text;
 }

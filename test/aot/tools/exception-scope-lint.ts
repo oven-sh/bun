@@ -182,13 +182,14 @@ export async function findPlacesThatOweCheck(buildFolder: string, llvm: string) 
       .some(
         ([kind, why]) =>
           (kind === "maythrow" && why.startsWith("declares a ThrowScope")) ||
-          // The scope is behind a lambda, and a lambda has no summary.
-          (kind !== "nothrow" && why.startsWith("calls JSC::callWithCopyForThreads")) ||
           (kind !== "nothrow" && reachesScope(/^calls (.+?) at /.exec(why)?.[1], depth + 1)),
       );
     answers.set(name, answer);
     return answer;
   }
+  // One is defined in a header, and the other has a copy for threads.
+  for (const name of ["JSC::JSObject::get", "JSC::constructArrayPair"])
+    if (!reachesScope(name)) throw new Error(`${name} reaches no scope: this run says nothing`);
   const isOurs = (finding: Finding, earlier: string) =>
     /\/aot\//.test(finding.file) ||
     /AOT::/.test(earlier + finding.callee) ||

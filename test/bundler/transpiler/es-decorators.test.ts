@@ -1397,6 +1397,30 @@ describe("ES Decorators", () => {
       expect(stdout).toBe("1 2 3\n");
       expect(exitCode).toBe(0);
     });
+
+    // The temporaries are declared beside the loop. `continue label` is valid only while the
+    // label is on the loop itself, not on a block that holds the loop and the declarations.
+    test.concurrent.each([
+      ["for", `l: for (let C = class { @dec m() {} }; n < 2; n++) { out.push("m" + n); continue l; }`],
+      ["while", `l: while (n < 2 && class { @dec m() {} }) { out.push("m" + n++); continue l; }`],
+      ["do-while", `l: do { out.push("m" + n++); continue l; } while (n < 2 && class { @dec m() {} });`],
+      ["for-in", `l: for (const key in { m0: class { @dec m() {} }, m1: 1 }) { out.push(key); continue l; }`],
+      [
+        "for-of",
+        `l: for (const C of [class { @dec m() { return "m0"; } }, class { @dec m() { return "m1"; } }]) { out.push(new C().m()); continue l; }`,
+      ],
+    ])("a decorated class in the head of a labelled %s loop leaves the label on the loop", async (_, loop) => {
+      const { stdout, stderr, exitCode } = await runDecorator(`
+        function dec(_, _c) {}
+        const out = [];
+        let n = 0;
+        ${loop}
+        console.log(out.join());
+      `);
+      expect(stderr).toBe("");
+      expect(stdout).toBe("m0,m1\n");
+      expect(exitCode).toBe(0);
+    });
   });
 
   // A lowered class keeps its members where they are written. Decorator lists

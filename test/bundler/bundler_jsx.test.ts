@@ -1577,5 +1577,26 @@ describe("bundler", () => {
       },
       run: { stdout: "1" },
     });
+
+    // The signature of a function in the head of a loop is declared beside the loop. `continue label` is valid
+    // only while the label is on the loop itself, not on a block that holds the loop and the declaration.
+    itBundled("jsx/FastRefreshSignatureInTheHeadOfALabelledLoop", {
+      files: {
+        "/index.tsx": /* js */ `
+          ${prelude}
+          const seen = [];
+          let n = 0;
+          arrow: for (const useArrow = () => useThing(); n < 2; n++) { seen.push(useArrow() + n); continue arrow; }
+          fn: while (n < 4 && function useFunction() { return useThing(); }) { seen.push(n++); continue fn; }
+          console.log(seen.join());
+        `,
+      },
+      backend: "cli",
+      reactFastRefresh: true,
+      onAfterBundle(api) {
+        expect(signatures(api.readFile("out.js"))).toBe(2);
+      },
+      run: { stdout: "1,2,2,3" },
+    });
   });
 });

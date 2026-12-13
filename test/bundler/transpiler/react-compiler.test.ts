@@ -859,11 +859,15 @@ describe("bundler", () => {
   }
 
   // A function that is outlined from an expression goes into the statement list around that expression, not into the
-  // body of another function of the same expression, and not into a directive prologue.
+  // body of another function of the same expression, and not into a directive prologue. Beside a labelled loop it
+  // goes after the label and the loop, not into a block under the label, where `continue label` is a SyntaxError.
   for (const [name, host, args] of [
     ["ADirective", `function host(x) { return [COMPILED, function plain() { "use strict"; }][0]; }`, ""],
     ["AStatement", `function host(x) { return [COMPILED, function plain() { return x; }][0]; }`, ""],
     ["ADefault", `function host(render = COMPILED) { "first"; "second"; return render; }`, ""],
+    ["ALabelledFor", `function host(x) { l: for (var render = COMPILED; !x; x = 1) continue l; return render; }`, ""],
+    ["ALabelledWhile", `function host(x, f) { l: while (!(f = COMPILED) || (x = !x)) continue l; return f; }`, ""],
+    ["ALabelledDoWhile", `function host(x, f) { l: do continue l; while (!(f = COMPILED)); return f; }`, ""],
   ]) {
     itBundled(`react-compiler/OutlinedFunctionBeside${name}`, {
       files: {

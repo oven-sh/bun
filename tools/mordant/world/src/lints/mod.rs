@@ -8,6 +8,7 @@ mod enum_collapsed_to_bool;
 mod impossible_state;
 mod option_bool_as_enum;
 
+use crate::bools::names::Pair;
 use crate::{Lint, Pass, Patterns};
 
 macro_rules! config {
@@ -37,7 +38,7 @@ config! {
     column_types: Patterns,
     /// Pairs of words, as `a/b`, of which whatever is not the one is the other. A word in
     /// parentheses is too common to say so on its own.
-    opposite_names: Vec<String>,
+    opposite_names: Vec<Pair>,
 }
 
 pub const LINTS: &[Lint] = &[
@@ -72,6 +73,9 @@ pub(crate) fn passes<'a>(
         &[impossible_state::DERIVED_FIELD],
         Box::<derived_constant::DerivedConstant>::default(),
     );
-    add(&bools::LINTS, Box::new(bools::BoolLints::new(config)));
+    add(
+        &bools::LINTS,
+        Box::new(bools::BoolLints::new(config, is_on)),
+    );
     passes
 }

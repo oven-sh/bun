@@ -1242,6 +1242,8 @@ impl SendQueue {
                     // Like node, a message held back until an earlier handle is acked gets no answer.
                     answer &= !has_handle;
                 }
+                // These root the cluster worker, which holds the owner.
+                self.internal_msg_queue.set(InternalMsgHolder::default());
                 if let Some(owner) = self.owner.get() {
                     owner.handle_ipc_close();
                 }

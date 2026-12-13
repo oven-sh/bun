@@ -149,8 +149,7 @@ fn group_names(ast: &Ast<'_>) -> Vec<(Box<[u8]>, Vec<u32>)> {
     names
 }
 
-/// `pattern` must be valid.
-fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
+fn yarr_flags(flags: Flags) -> u16 {
     use bun_yarr::flags as bit;
     let bits = [
         (flags.has_indices, bit::HAS_INDICES),
@@ -162,11 +161,17 @@ fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
         (flags.unicode_sets, bit::UNICODE_SETS),
         (flags.sticky, bit::STICKY),
     ];
-    let bits = bits
-        .iter()
-        .filter(|it| it.0)
-        .fold(0u16, |all, it| all | it.1);
-    Compiled::new(Subject::new(pattern, false).text(), bits).map_err(|error| {
+    bits.iter().filter(|it| it.0).fold(0, |all, it| all | it.1)
+}
+
+/// What `[..]` or `\p{..}` matches with these flags. `None` for any other pattern, and for a class that has strings.
+pub fn characters_of_class(class: &[u8], flags: Flags) -> Option<bun_yarr::CharacterClass> {
+    bun_yarr::CharacterClass::new(Subject::new(class, false).text(), yarr_flags(flags))
+}
+
+/// `pattern` must be valid.
+fn compile(pattern: &[u8], flags: Flags) -> Result<Compiled, SyntaxError> {
+    Compiled::new(Subject::new(pattern, false).text(), yarr_flags(flags)).map_err(|error| {
         SyntaxError::unsupported(match error {
             bun_yarr::Error::TooLarge => "Regular expression too large",
             bun_yarr::Error::UnknownProperty => "Invalid property name",

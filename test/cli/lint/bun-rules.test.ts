@@ -323,6 +323,38 @@ const rules: Record<string, Case[]> = {
     `const Math = { max: () => 1 };\na.repeat(Math.max(b - c));`,
   ],
 
+  "no-redos": [
+    { code: `«/^(a+)+$/».test(text);`, ids: ["exponential"] },
+    { code: `«/a+$/».test(text);`, ids: ["polynomial"] },
+    `«new RegExp("a+$")»;`,
+    `«RegExp("a+$", undefined)»;`,
+    `«new globalThis.RegExp("^(a|A)*$", "i")»;`,
+    'const word = "a+";\n«new RegExp(`^(${word})*$`)»;',
+    "«new RegExp(String.raw`\\s+$`)»;",
+    `«new RegExp(/a+/.source + "$")»;`,
+    `«new RegExp(/^(a|A)*$/, "i")»;`,
+    `new RegExp(«/a+$/»);`,
+    `new RegExp(«/a+$/», "g");`,
+    `new RegExp("a+$").source;`,
+    `new Pattern("a+$", RegExp);`,
+    `new RegExp("^" + /a+$/.source);`,
+    `new RegExp("^(a|A)*$");`,
+    `new RegExp("a+$", "y");`,
+    `new RegExp("a+$", flags);`,
+    `new RegExp("a+$", ...rest);`,
+    `new RegExp(pattern);`,
+    `new RegExp();`,
+    `function f(RegExp) {\n  new RegExp("a+$");\n}`,
+    { code: `[«/a+$/», «/a+a+$/», «/(a+)+$/»];`, options: [{ maxComplexity: "linear" }] },
+    { code: `[/a+$/, «/a+a+$/», «/(a+)+$/»];`, options: [{ maxComplexity: "quadratic" }] },
+    { code: `[/a+$/, /a+a+$/, «/(a+)+$/»];`, options: [{ maxComplexity: "polynomial" }] },
+    `/^\\p{RGI_Emoji}+$/v;`,
+    { code: `«/^\\p{RGI_Emoji}+$/v»;`, options: [{ reportUnknown: true }], ids: ["unknown"] },
+    {
+      code: `new RegExp("(a+$");\nnew RegExp("a+$", "x");\nnew RegExp("a+$", "uv");`,
+      options: [{ reportUnknown: true }],
+    },
+  ],
   "no-redundant-catch-type": [
     { code: `try {} catch (error: «unknown») {}`, output: `try {} catch (error) {}` },
     { code: `try {} catch (error : «unknown» ) {}`, output: `try {} catch (error ) {}` },
@@ -2361,6 +2393,139 @@ const reported = (stdout: string, file = "a.js") =>
   (JSON.parse(stdout) as { filePath: string; messages: (Message & { message: string })[] }[])
     .filter(it => basename(it.filePath) === file)
     .flatMap(it => it.messages.map(it => `${it.line} ${it.ruleId}`));
+
+describe.concurrent("bun/no-redos", () => {
+  /** The message for each pattern. */
+  async function analyze(patterns: RegExp[]) {
+    const files = {
+      "bunfig.toml": `[lint.rules]\n"bun/no-redos" = ["error", { reportUnknown = true }]\n`,
+      "a.js": patterns.map(it => `use(${it});\n`).join(""),
+    };
+    const { stdout, exitCode } = await lint(files, ["-f", "json", "a.js"]);
+    const messages: { ruleId: string | null; line: number; message: string }[] = JSON.parse(stdout)[0].messages;
+    expect(messages.filter(it => it.ruleId === null)).toEqual([]);
+    expect(exitCode).toBe(1);
+    return patterns.map((_, i) => messages.find(it => it.ruleId === "bun/no-redos" && it.line === i + 1)?.message);
+  }
+
+  const complexities: Record<string, Record<string, RegExp[]>> = {
+    "ambiguity": {
+      "linear": [/^foo$/, /^((fi|bu)z{2}){1,2}$/, /^(a+b)*$/, /^a*b*$/, /^(aa)*b(aa)*$/, /^(a()*a)*$/, /^(a?)*$/],
+      "O(n^2)": [/^a*a*$/, /^a*aa*$/, /^.*a.*a$/s, /^(.a)*a(.a)*a$/s, /^(aa)*(aaa)*$/, /^a*?a*?$/],
+      "O(n^3)": [/^.*a.*a.*a$/s, /^a*a*b*b*$/],
+      "O(n^6)": [/^a*a*a*a*a*a*$/],
+      "exponential": [/^(a|a)*$/, /^((a)*)*$/, /^(a|b|ab)*$/, /^(aa|b|aab)*$/, /^(a(|))*$/, /^(a?a?)*$/],
+    },
+    "the matcher stops at the first success": {
+      "linear": [/(a*)*/, /(a|a)*/, /^(?:.|.)*$/s, /|(a|a)*c/, /^(?:.*|(a|a)*c)$/s, /(?:(a|a)*c)??/],
+      "exponential": [/^(?:.|.)*$/, /(a|a)*c|/, /^(?:(a|a)*c|.*)$/s, /(?:(a|a)*c)?/],
+    },
+    "the search for the start": {
+      "linear": [/\s+/, /^\s+$/, /\s+$/y, /^a+$/m, /"[^"]*"/, /\b\w+@/, /(?<!\s)\s+$/],
+      "O(n^2)": [/\s+$/, /^\s+|\s+$/g, /^\s+a/m, /<[^>]*>/, /\w+@/, /foo.+bar/],
+    },
+    "assertions": {
+      "linear": [
+        /^([a:]|\b)*$/,
+        /^(?:(?!ab).)*$/,
+        /^(?=.*a)(?=.*b).*$/,
+        /^(?=(?:a|a)*)c/,
+        /^(?:(?!ab)a|ab|b)*$/,
+        /^(?:(?<=a)b|a)*$/,
+        /^(?:(?<=^|\s)\w+\s*)*$/,
+        /^a*$(?<=a)/,
+        /^(\w+\b\s?)*$/,
+      ],
+      "O(n^2)": [
+        /^a+(?!a*b)/,
+        /^a*(?<=a)a*$/,
+        /^a*(?=a*$)/,
+        /^(.+?)aa\b[^@]*@/s,
+        /^(?:a(?<=^a*))*$/,
+        /^.*$(?<=^a*a*bc)/,
+        /(?<=\s+)\W\W!/,
+      ],
+      "O(n^3)": [/c?a+(?<=ba*)$/],
+      "exponential": [/^(?=(?:a|a)*$)/, /^(?!(?:a|a)*b)/, /^(?:a|(?<=a)a)*$/, /^.*(?<=^(?:a|a)*bc)d/, /^(\w+\B)*$/],
+    },
+    "backreferences": {
+      "linear": [/^([a-z]+)=\1$/, /(['"]).*?\1/, /^(a|aa)\1*$/, /^(?:(a)\1|aA)*$/, /^(?:([aA])\1)*$/i],
+      "O(n^2)": [/^((?:a|b)*)\1$/, /(\*|_)(?=\S)([^\r]*?\S)\1/, /<(\w+)>.*?<\/\1>/, /^(\w)\1=.+\s*$/],
+      "exponential": [
+        /^(?:-(\ba)\1|-aa)*$/,
+        /^(?:(a)\1|aA)*$/i,
+        /^(?:\1a|a)*(b)$/,
+        /(?<q>["'])(?:\\.|(?!\k<q>).)*\k<q>/,
+        /^(\w)(?:\1+)+$/,
+      ],
+      // Both are linear. The second looks quadratic for 800 characters.
+      "unknown": [/^(?=(a*))\1a*b/, /(\w{20})\1{40}!|(?=\w|\w*@)!/],
+    },
+    "counts": {
+      "linear": [/^(?:a|a){3}$/, /^[a-z]{1,64}@[a-z]{1,255}$/, /[a-z0-9]{30,}/, /\d{1,50}x/, /\s{0,4999}$/],
+      "O(n^2)": [/\s{0,5000}$/, /^(?:a{300}a*a*)?$/],
+      "O(n^8)": [/^(\w{1,100}){1,8}$/],
+      "exponential": [/^(?:a|a){1,40}$/, /^(a?){30}a{30}$/, /^(a?){50}a{50}$/, /^(\w+\s?){1,50}$/],
+      // Exponential, but only with more than 5,000 characters after the run.
+      "unknown": [/^(a+)+.{0,5000}$/s],
+    },
+    "characters": {
+      "linear": [
+        /^(\w|\W)*$/iu,
+        /^(é|É)*$/,
+        /^(k|\x4B)*$/,
+        /^(s|ſ)*$/i,
+        /^(\p{Lu}|\p{Ll})*$/u,
+        /^(\P{L}|あ)*$/u,
+        /\p{RGI_Emoji}/v,
+        /^([\w--\d]|1)*$/v,
+        /^((?-i:a)|(?-i:A))*$/i,
+        /^([😀]|[😁])*$/u,
+        /^(.|\n)*a/,
+      ],
+      "exponential": [
+        /^(a|B|Ab)*$/i,
+        /^(é|É)*$/i,
+        /^(s|ſ)*$/iu,
+        /^(\p{Lu}|\p{Ll})*$/iu,
+        /^(\p{L}|あ)*$/u,
+        /^([\w&&\d]|1)*$/v,
+        /^((?i:a)|A)*$/,
+        /^([😀]|[😁])*$/,
+        /^((?s:.)|\n)*a/,
+        /^(\s|\xA0)*$/,
+        /^(𐐀|𐐨)*$/iu,
+      ],
+      // No string has the two halves as two characters in a row.
+      "unknown": [/^(?:[\uD800-\uDBFF][\uDC00-\uDFFF]|[\uD800-\uDBFF]|[\uDC00-\uDFFF])*$/u],
+    },
+    "too much work": {
+      unknown: [
+        /(?:(?:a{1000}){1000}b*)+$/,
+        /(a\2)(b\1)*$/,
+        new RegExp(Array.from({ length: 200 }).reduce<string>(it => `(?:${it})*`, "a") + "$"),
+      ],
+    },
+  };
+
+  test.each(Object.entries(complexities))("%s", async (_, table) => {
+    const patterns = Object.values(table).flat();
+    const found = (await analyze(patterns)).map(it => (it ? (/take (\S+) time/.exec(it)?.[1] ?? "unknown") : "linear"));
+    expect(patterns.map((it, i) => `${it} ${found[i]}`)).toEqual(
+      Object.entries(table).flatMap(([complexity, all]) => all.map(it => `${it} ${complexity}`)),
+    );
+  });
+
+  test("the message has an input that is slow", async () => {
+    expect(await analyze([/^(\w+\s?)*$/, /\s+$/, /^x=a*a*;b*b*$/, /^("\\\n\xA0|"\\\n\xA0)*$/, /[\q{ab}]+$/v])).toEqual([
+      'This regular expression can take exponential time on input like `"a".repeat(n) + "!"`.',
+      'This regular expression can take O(n^2) time on input like `" ".repeat(n) + "a"`.',
+      'This regular expression can take O(n^3) time on input like `"x=" + "a".repeat(n) + ";" + "b".repeat(n) + "a"`.',
+      'This regular expression can take exponential time on input like `"\\"\\\\\\n\\u{a0}".repeat(n) + "a"`.',
+      "Could not determine how long this regular expression can take.",
+    ]);
+  });
+});
 
 describe.concurrent("the bun plugin", () => {
   const name = "bun/no-eager-dynamic-import";

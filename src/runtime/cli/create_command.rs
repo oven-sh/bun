@@ -765,11 +765,11 @@ impl CreateCommand {
                     }
                 };
                 let indentation = parsed.indentation;
-                let mut package_json_expr = parsed.root;
+                let package_json_expr = parsed.root;
 
-                if package_json_expr.data.e_object().is_none() {
+                let Some(mut root_object) = package_json_expr.data.e_object() else {
                     break 'process_package_json;
-                }
+                };
 
                 if log.has_errors() {
                     let _ = log.print(Output::error_writer());
@@ -793,21 +793,13 @@ impl CreateCommand {
                     }
                 }
 
-                package_json_expr
-                    .data
-                    .e_object_mut()
-                    .expect("infallible: variant checked")
-                    .is_single_line = false;
+                root_object.is_single_line = false;
 
                 {
                     use bun_ast::ExprData as LExprData;
                     let mut i: usize = 0;
                     let mut property_i: usize = 0;
-                    let props = &mut package_json_expr
-                        .data
-                        .e_object_mut()
-                        .expect("infallible: variant checked")
-                        .properties;
+                    let props = &mut root_object.properties;
                     while i < props.len_u32() as usize {
                         let key_expr = props.slice()[i].key.unwrap();
                         let key = key_expr

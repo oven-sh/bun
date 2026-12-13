@@ -11,6 +11,7 @@
 )]
 
 mod body;
+mod bools;
 pub mod calls;
 mod codec;
 pub mod flow;

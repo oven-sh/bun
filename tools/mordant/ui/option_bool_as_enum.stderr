@@ -1,0 +1,57 @@
+warning: the `Option<bool>` of `connection` is three cases to the code that reads it, and none has a name
+  --> $DIR/option_bool_as_enum.rs:6:4
+   |
+LL | fn connection(header: &str) -> Option<bool> {
+   |    ^^^^^^^^^^
+   |
+note: tested for `Some(true)` here
+  --> $DIR/option_bool_as_enum.rs:52:5
+   |
+LL |     match connection("close") {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested for `None` here
+  --> $DIR/option_bool_as_enum.rs:52:5
+   |
+LL |     match connection("close") {
+   |     ^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: give it an enum with three variants
+   = note: `#[warn(option_bool_as_enum)]` on by default
+
+warning: the `Option<bool>` of `saved` is three cases to the code that reads it, and none has a name
+  --> $DIR/option_bool_as_enum.rs:16:5
+   |
+LL |     saved: Option<bool>,
+   |     ^^^^^
+   |
+note: tested for `Some(true)` here
+  --> $DIR/option_bool_as_enum.rs:65:14
+   |
+LL |     let _ = (run.saved == Some(true), run.saved != Some(false));
+   |              ^^^^^^^^^^^^^^^^^^^^^^^
+note: tested for `Some(false)` here
+  --> $DIR/option_bool_as_enum.rs:65:39
+   |
+LL |     let _ = (run.saved == Some(true), run.saved != Some(false));
+   |                                       ^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: give it an enum with three variants
+
+warning: the `Option<bool>` of `is_directory` is three cases to the code that reads it, and none has a name
+  --> $DIR/option_bool_as_enum.rs:46:4
+   |
+LL | fn is_directory(path: &str) -> Option<bool> {
+   |    ^^^^^^^^^^^^
+   |
+note: tested for `Some(true)` here
+  --> $DIR/option_bool_as_enum.rs:70:43
+   |
+LL |     let _ = (is_directory("a").is_some(), is_directory("b") == Some(true));
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: tested for `None` here
+  --> $DIR/option_bool_as_enum.rs:70:14
+   |
+LL |     let _ = (is_directory("a").is_some(), is_directory("b") == Some(true));
+   |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: give it an enum with three variants
+
+warning: 3 warnings emitted
+

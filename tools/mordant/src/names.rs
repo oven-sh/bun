@@ -60,7 +60,6 @@ const GROUPS: &[(&str, &[&str])] = &[
     (
         "naming",
         &[
-            "bare_bool_args",
             "arg_named_like_other_param",
             "interchangeable_aliases",
             "index_of_other_kind",

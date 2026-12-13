@@ -29,9 +29,6 @@
 /* Staggered dial: stop opening new addresses on the timer while this many are still pending. */
 #define MAX_PENDING_CONNECTIONS 6
 
-/* Defined in Rust (src/uws_sys/SocketKind.rs) so the ordinal tracks the enum. */
-extern "C" const unsigned char BUN_SOCKET_KIND_BUN_SOCKET_TCP;
-
 #if defined(BUN_DEBUG) || (defined(__has_feature) && __has_feature(address_sanitizer)) || defined(__SANITIZE_ADDRESS__)
 #include <assert.h>
 #define US_ASSERT(x) assert(x)

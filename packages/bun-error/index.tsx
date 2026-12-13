@@ -78,10 +78,6 @@ const errorTags = [
   <ErrorTag type={ErrorTagType.hmr}></ErrorTag>,
 ];
 
-function getAssetPrefixPath() {
-  return globalThis["__BUN_HMR"]?.assetPrefixPath || "";
-}
-
 export const normalizedFilename = (filename: string, cwd?: string): string => {
   if (filename.startsWith("http://") || filename.startsWith("https://")) {
     const url = new URL(filename, globalThis.location.href);
@@ -95,18 +91,8 @@ export const normalizedFilename = (filename: string, cwd?: string): string => {
     filename = filename.substring(blobI + "/blob:".length);
   }
 
-  const assetPrefixPath = getAssetPrefixPath();
-
   if (cwd && filename.startsWith(cwd)) {
     filename = filename.substring(cwd.length);
-
-    if (assetPrefixPath.length > 0 && filename.startsWith(assetPrefixPath)) {
-      return filename.substring(assetPrefixPath.length);
-    }
-  }
-
-  if (assetPrefixPath.length > 0 && filename.startsWith(assetPrefixPath)) {
-    return filename.substring(assetPrefixPath.length);
   }
 
   return filename;

@@ -11,6 +11,7 @@ import {
   isDebug,
   isMacOS,
   isWindows,
+  libcPathForDlopen,
   tempDir,
   tls,
   withoutAsanQuarantine,
@@ -2560,7 +2561,7 @@ describe.concurrent("fetch() receive backpressure — streaming consumer shapes"
   async function untilAcknowledged(socket: import("bun").Socket, written: () => number) {
     if (!isMacOS) return;
     const [IPPROTO_TCP, TCP_CONNECTION_INFO] = [6, 0x106];
-    const libc = dlopen("/usr/lib/libSystem.B.dylib", {
+    const libc = dlopen(libcPathForDlopen(), {
       getsockopt: { args: ["i32", "i32", "i32", "ptr", "ptr"], returns: "i32" },
     });
     const info = Buffer.alloc(112);

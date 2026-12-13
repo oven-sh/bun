@@ -2699,7 +2699,7 @@ test.skipIf(isWindows).concurrent.each([
 });
 
 // Not concurrent: the server of another test can have the same port on IPv4.
-test.skipIf(!isIPv6()).each([
+test.skipIf(!isIPv6()).serial.each([
   ["the primary binds for it", {}],
   ["it binds for itself", { exclusive: true }],
 ])("an http worker's listen({ ipv6Only: true }) takes no IPv4 connection when %s", async (_, extra) => {
@@ -2907,7 +2907,7 @@ test.concurrent("a worker that is gone can be collected", async () => {
           }),
         );
         const alive = () => (Bun.gc(true), heapStats().objectTypeCounts.Subprocess ?? 0);
-        // The prototype has the same name.
+        // The last one can still be in its 'exit' event.
         for (let i = 0; i < 20 && alive() > 1; i++) await new Promise(resolve => setImmediate(resolve));
         console.log(alive());
       } else {
@@ -2923,5 +2923,5 @@ test.concurrent("a worker that is gone can be collected", async () => {
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "1\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^[01]\n$/), stderr: "", exitCode: 0 });
 });

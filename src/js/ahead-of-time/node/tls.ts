@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 09259fd5c8a3f6c96f52f7c47fa8898f5cf28fdb21180644b243e719328e0e0e.
+// Written against that file with the SHA-256 f0577272e05d5c91e5eb37c2fff75060835a7120509c4b2b80d717d127c44a1e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1547,6 +1547,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }

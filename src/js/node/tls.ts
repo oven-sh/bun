@@ -1389,6 +1389,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }

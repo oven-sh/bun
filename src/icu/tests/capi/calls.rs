@@ -28,6 +28,8 @@ thread_local! {
     /// How many allocations are granted, and how many are refused after them.
     static GRANTS: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
     static IS_IN_CALL: Cell<bool> = const { Cell::new(false) };
+    /// The address and the layout of what a call has allocated last.
+    pub(crate) static LAST_BLOCK: Cell<(usize, Layout)> = const { Cell::new((0, Layout::new::<()>())) };
 }
 
 struct Refusing;
@@ -44,7 +46,11 @@ unsafe impl GlobalAlloc for Refusing {
             None => {}
         }
         // SAFETY: the caller's promises are passed on.
-        unsafe { System.alloc(layout) }
+        let block = unsafe { System.alloc(layout) };
+        if IS_IN_CALL.get() {
+            LAST_BLOCK.set((block.addr(), layout));
+        }
+        block
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {

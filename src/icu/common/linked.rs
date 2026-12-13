@@ -11,7 +11,7 @@ use crate::common::umutex::{Mutex, OnceBox, OnceUnits};
 use crate::common::uresdata::Form;
 use crate::common::utypes::{U_INVALID_FORMAT_ERROR, UErrorCode};
 use crate::sys::package::{abort_for_removed_language, linked};
-use bun_core::{MutexGuard, slice_as_bytes, slice_as_bytes_mut};
+use bun_core::{MutexGuard, cast_slice_mut, slice_as_bytes, slice_as_bytes_mut};
 use bun_icu_format::bundles::Bundles;
 use bun_icu_format::locales::{FileKind, Files, Link};
 use bun_icu_format::model::Model;
@@ -95,7 +95,10 @@ fn lock_spare(count: usize) -> Result<MutexGuard<'static, &'static mut [u16]>, U
     check_oom()?;
     let mut spare = SPARE.lock();
     if spare.len() < count {
-        *spare = try_zeroed(count.max(BLOCK))?.leak();
+        // `OnceUnits` asks for this alignment.
+        let count = count.max(BLOCK);
+        let block = try_zeroed::<u32>(count.div_ceil(2))?;
+        *spare = cast_slice_mut(block.leak()).slice_mut(count % 2..);
     }
     Ok(spare)
 }

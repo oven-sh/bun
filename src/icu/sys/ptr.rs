@@ -82,7 +82,8 @@ impl<T> AtomicRef<T> {
     }
 }
 
-/// 16-bit units that are set once. The first one is their number.
+/// 16-bit units that are set once. The first one is their number, so their block needs an alignment of 4:
+/// `--hardened-malloc` puts the others among strings and buffers (src/global_allocator/sorted.rs).
 #[derive(Default)]
 pub(crate) struct OnceUnits(AtomicPtr<u16>);
 

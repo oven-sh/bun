@@ -209,6 +209,25 @@ fn the_first_name_of_an_open_list_allocates_only_its_chunk() {
     ));
 }
 
+/// In a release build chunks share a block.
+#[test]
+#[cfg(debug_assertions)]
+fn hardened_malloc_would_keep_a_chunk_apart_from_strings() {
+    const LONG_NAME: i32 = 1;
+    set_up();
+    let [_, name] = ["USD\0", "PEN\0"].map(|currency| {
+        let currency = utf16(currency).0;
+        // SAFETY: as above.
+        call(|status| unsafe {
+            let (currency, locale) = (currency.as_ptr(), c"sl".as_ptr());
+            ucurr_getName(currency, locale, LONG_NAME, &mut 0, &mut 0, status).addr()
+        })
+    });
+    let (start, layout) = LAST_BLOCK.get();
+    assert!((start..start + layout.size()).contains(&name.unwrap()));
+    assert!(layout.align() >= 4);
+}
+
 fn bundle(locale: &CStr) -> Result<Open> {
     // SAFETY: as above.
     open(ures_close, |status| unsafe {

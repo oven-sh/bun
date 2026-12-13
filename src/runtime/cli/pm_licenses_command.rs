@@ -9,7 +9,7 @@ use bun_core::{FileKind, Global, Output, strings};
 use bun_install::isolated_install::store::entry::fmt_store_key;
 use bun_install::lockfile::{Lockfile, package::PackageColumns as _, reachable, tree};
 use bun_install::package_manager::{LogLevel, workspace_selection};
-use bun_install::{PackageID, PackageManager, Resolution, ResolutionTag};
+use bun_install::{DependencyID, PackageID, PackageManager, Resolution, ResolutionTag};
 use bun_install_types::NodeLinker::NodeLinker;
 use bun_parsers::json as JSON;
 use bun_paths::Path;
@@ -50,6 +50,14 @@ pub(crate) struct BunStore {
 
 struct DiskIndex {
     entries: Option<StringHashMap<PackageInfo>>,
+}
+
+/// Where the hoisted layout has a package.
+struct TreeLocation {
+    tree_id: tree::Id,
+    dep_id: DependencyID,
+    /// Relative to the project.
+    path: Box<[u8]>,
 }
 
 #[derive(Clone, Copy)]
@@ -222,31 +230,50 @@ impl PmLicensesCommand {
             let _ = write!(&mut version, "{}", resolution.fmt(buf, PathSep::Posix));
             let is_npm = resolution.tag == ResolutionTag::Npm;
 
-            let mut info = if isolated {
+            let location = locations[pkg_id].as_ref();
+            let in_own_entry = |store: &mut BunStore| {
                 store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log)
+            };
+            let is_other_version = |info: &mut PackageInfo| {
+                is_npm
+                    && (info.version.as_deref())
+                        .is_some_and(|installed| installed[..] != version[..])
+            };
+
+            let mut info = if isolated {
+                in_own_entry(&mut store)
             } else {
                 None
             };
 
             let mut other_version: Option<PackageInfo> = None;
             if info.is_none() {
-                if let Some(location) = &locations[pkg_id] {
-                    info = read_package_info(&Path::from_parts(&[top_level_dir, location]), &log);
+                if let Some(location) = location {
+                    if isolated {
+                        let alias = lockfile.buffers.dependencies[location.dep_id as usize].name;
+                        info = store.find_nested(
+                            top_level_dir,
+                            lockfile,
+                            location.tree_id,
+                            alias.slice(buf),
+                            |dir| read_package_info(dir, &log),
+                        );
+                    }
+                    if info.is_none() {
+                        let path = Path::from_parts(&[top_level_dir, &location.path]);
+                        info = read_package_info(&path, &log);
+                    }
                 }
-                if is_npm {
-                    other_version = info.take_if(|info| match &info.version {
-                        Some(installed) => installed[..] != version[..],
-                        None => false,
-                    });
-                }
+                other_version = info.take_if(is_other_version);
             }
 
             if info.is_none() && !isolated {
-                info = store.read_info(top_level_dir, pkg_names[pkg_id], resolution, buf, &log);
+                info = in_own_entry(&mut store);
             }
 
             if info.is_none() && is_npm {
-                info = disk.take(top_level_dir, &log, pkg_names[pkg_id].slice(buf), &version);
+                let name = pkg_names[pkg_id].slice(buf);
+                info = disk.take(top_level_dir, lockfile, &mut store, &log, name, &version);
             }
 
             let (info, list) = match (info, other_version) {
@@ -279,7 +306,15 @@ impl PmLicensesCommand {
         // A copy on disk that is already listed, for the bun.lock package it matches, is not listed
         // twice. The package it was found for counts as missing.
         for entry in other_versions {
-            if entries.iter().any(|listed| listed.path == entry.path) {
+            // The isolated linker gives a directory two paths: in the store, and through a link
+            // to the store.
+            let is_listed = |listed: &Entry| {
+                listed.path == entry.path
+                    || (listed.name == entry.name
+                        && listed.version == entry.version
+                        && is_same_directory(&listed.path, &entry.path))
+            };
+            if entries.iter().any(is_listed) {
                 missing += 1;
             } else {
                 entries.push(entry);
@@ -341,9 +376,10 @@ fn license_order(a: &[u8], b: &[u8]) -> Ordering {
         .then_with(|| a.cmp(b))
 }
 
-fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
+fn tree_locations(lockfile: &Lockfile) -> Vec<Option<TreeLocation>> {
     let len = lockfile.packages.len();
-    let mut out: Vec<Option<Box<[u8]>>> = vec![None; len];
+    let mut out: Vec<Option<TreeLocation>> = Vec::new();
+    out.resize_with(len, || None);
     let dependencies = lockfile.buffers.dependencies.as_slice();
     let resolutions = lockfile.buffers.resolutions.as_slice();
     let buf = lockfile.buffers.string_bytes.as_slice();
@@ -358,11 +394,24 @@ fn tree_locations(lockfile: &Lockfile) -> Vec<Option<Box<[u8]>>> {
             let relative_path = folder.relative_path.as_bytes();
             let alias = dependencies[dep_id as usize].name.slice(buf);
             let location = Path::from_parts(&[relative_path, alias]);
-            out[pkg_id as usize] = Some(location.as_bytes().into());
+            out[pkg_id as usize] = Some(TreeLocation {
+                tree_id: folder.tree_id,
+                dep_id,
+                path: location.as_bytes().into(),
+            });
         }
     }
 
     out
+}
+
+fn is_same_directory(a: &[u8], b: &[u8]) -> bool {
+    let stat = |path: &[u8]| bun_sys::stat(&Path::from(path)).ok();
+    let (Some(a), Some(b)) = (stat(a), stat(b)) else {
+        return false;
+    };
+    // A filesystem without file ids reports 0, or all ones on Windows.
+    a.st_ino != 0 && a.st_ino != !0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
 }
 
 fn read_package_info(dir: &[u8], log: &Log) -> Option<PackageInfo> {
@@ -504,6 +553,13 @@ impl BunStore {
         read_package_info(&dir, log)
     }
 
+    fn entries(&mut self, top_level_dir: &[u8]) -> &[Box<[u8]>] {
+        self.entries.get_or_insert_with(|| {
+            let listing = list_dir(&Path::from_parts(&[top_level_dir, b"node_modules/.bun"]));
+            listing.into_iter().map(|(name, _)| name).collect()
+        })
+    }
+
     pub(crate) fn lookup(
         &mut self,
         top_level_dir: &[u8],
@@ -511,10 +567,7 @@ impl BunStore {
         resolution: &Resolution,
         buf: &[u8],
     ) -> Option<&[u8]> {
-        let entries = self.entries.get_or_insert_with(|| {
-            let listing = list_dir(&Path::from_parts(&[top_level_dir, b"node_modules/.bun"]));
-            listing.into_iter().map(|(name, _)| name).collect()
-        });
+        let entries = self.entries(top_level_dir);
         if entries.is_empty() {
             return None;
         }
@@ -529,6 +582,104 @@ impl BunStore {
             entry.len() > key.len() && entry.starts_with(&key) && entry[key.len()] == b'+';
         (exact || peer_suffixed).then_some(&entry[..])
     }
+
+    /// Calls `each` with the `node_modules` that a package with `bundleDependencies` has in its
+    /// tarball, for each such package that has an entry. The copy of a `file:` folder has none.
+    fn for_each_shipped_node_modules(
+        &mut self,
+        top_level_dir: &[u8],
+        lockfile: &Lockfile,
+        mut each: impl FnMut(&mut Path),
+    ) {
+        if self.entries(top_level_dir).is_empty() {
+            return;
+        }
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let names = lockfile.packages.items_name();
+        let resolutions = lockfile.packages.items_resolution();
+        for pkg_id in 0..lockfile.packages.len() {
+            let resolution = &resolutions[pkg_id];
+            if resolution.tag == ResolutionTag::Folder
+                || !has_bundled_dependencies(lockfile, pkg_id)
+            {
+                continue;
+            }
+            let name = names[pkg_id];
+            let Some(entry) = self.lookup(top_level_dir, name, resolution, buf) else {
+                continue;
+            };
+            each(&mut Path::from_parts(&[
+                top_level_dir,
+                b"node_modules/.bun",
+                entry,
+                b"node_modules",
+                name.slice(buf),
+                b"node_modules",
+            ]));
+        }
+    }
+
+    /// A package that another package ships (`bundleDependencies`) has no entry of its own. It is
+    /// inside the entry of that other package, where the hoisted layout has it: `alias` in tree
+    /// `tree_id`. `probe` gets each directory that can be it, nearest owner first. Only a package
+    /// with `bundleDependencies` has a `node_modules` in its entry.
+    pub(crate) fn find_nested<T>(
+        &mut self,
+        top_level_dir: &[u8],
+        lockfile: &Lockfile,
+        tree_id: tree::Id,
+        alias: &[u8],
+        mut probe: impl FnMut(&Path) -> Option<T>,
+    ) -> Option<T> {
+        let buf = lockfile.buffers.string_bytes.as_slice();
+        let mut owner = lockfile.tree_owner(tree_id)?;
+        if self.entries(top_level_dir).is_empty() {
+            return None;
+        }
+        // From the `node_modules` of `owner`.
+        let mut below: Vec<u8> = alias.to_vec();
+        let mut top_name = alias;
+        loop {
+            let name = lockfile.packages.items_name()[owner.package_id as usize];
+            let resolution = &lockfile.packages.items_resolution()[owner.package_id as usize];
+            if matches!(
+                resolution.tag,
+                ResolutionTag::Root | ResolutionTag::Workspace | ResolutionTag::Symlink
+            ) {
+                return None;
+            }
+            if has_bundled_dependencies(lockfile, owner.package_id as usize)
+                && let Some(entry) = self.lookup(top_level_dir, name, resolution, buf)
+            {
+                let mut dir = Path::from_parts(&[
+                    top_level_dir,
+                    b"node_modules/.bun",
+                    entry,
+                    b"node_modules",
+                ]);
+                // The `node_modules` of a `file:` folder is not copied. What the folder ships is
+                // linked beside the copy of the folder, unless it has the name of that copy.
+                if resolution.tag != ResolutionTag::Folder || top_name == name.slice(buf) {
+                    dir.push(name.slice(buf));
+                    dir.push(b"node_modules");
+                }
+                dir.push(&below);
+                if let Some(found) = probe(&dir) {
+                    return Some(found);
+                }
+            }
+            top_name = lockfile.buffers.dependencies[owner.dependency_id as usize]
+                .name
+                .slice(buf);
+            below = Path::from_parts(&[top_name, b"node_modules", &below]).to_vec();
+            owner = lockfile.tree_owner(owner.parent)?;
+        }
+    }
+}
+
+fn has_bundled_dependencies(lockfile: &Lockfile, pkg_id: usize) -> bool {
+    let rows = lockfile.packages.items_dependencies()[pkg_id];
+    (rows.get(lockfile.buffers.dependencies.as_slice()).iter()).any(|row| row.behavior.is_bundled())
 }
 
 /// Sorted by name: readdir order differs per filesystem and `DiskIndex` keeps the first copy it sees.
@@ -553,6 +704,8 @@ impl DiskIndex {
     fn take(
         &mut self,
         top_level_dir: &[u8],
+        lockfile: &Lockfile,
+        store: &mut BunStore,
         log: &Log,
         name: &[u8],
         version: &[u8],
@@ -561,6 +714,10 @@ impl DiskIndex {
             let mut entries = StringHashMap::default();
             let mut node_modules = Path::from_parts(&[top_level_dir, b"node_modules"]);
             Self::scan_node_modules(&mut node_modules, 0, log, &mut entries);
+            // A tarball can have a package at another depth than bun.lock has it.
+            store.for_each_shipped_node_modules(top_level_dir, lockfile, |node_modules| {
+                Self::scan_node_modules(node_modules, 1, log, &mut entries);
+            });
             entries
         });
         entries.remove(&disk_key(name, version)[..])

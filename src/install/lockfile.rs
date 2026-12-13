@@ -198,6 +198,15 @@ pub struct Lockfile {
 
 pub(crate) type PackageList = self::package::List<u64>;
 
+/// The package that a tree of the hoisted layout is the `node_modules` of.
+pub struct TreeOwner {
+    pub package_id: PackageID,
+    /// The row that has the package in `parent`. Only its name is sure to be the owner's: see
+    /// `Tree::dependency_id`.
+    pub dependency_id: DependencyID,
+    pub parent: tree::Id,
+}
+
 /// A workspace whose path from the project root goes through a symlink.
 #[derive(Clone)]
 pub(crate) struct LinkedMember {
@@ -1192,13 +1201,22 @@ impl Lockfile {
     }
 
     fn tree_owner_tag(&self, id: tree::Id) -> Option<ResolutionTag> {
+        let owner = self.tree_owner(id)?;
+        Some(self.packages.items_resolution()[owner.package_id as usize].tag)
+    }
+
+    /// `None` for the root tree, and for a tree of a package that did not resolve.
+    pub fn tree_owner(&self, id: tree::Id) -> Option<TreeOwner> {
         if id == 0 {
             return None;
         }
-        let dependency_id = self.buffers.trees[id as usize].dependency_id;
-        let package_id = self.buffers.resolutions[dependency_id as usize];
-        (package_id != invalid_package_id)
-            .then(|| self.packages.items_resolution()[package_id as usize].tag)
+        let tree = self.buffers.trees.get(id as usize)?;
+        let package_id = *self.buffers.resolutions.get(tree.dependency_id as usize)?;
+        ((package_id as usize) < self.packages.len()).then_some(TreeOwner {
+            package_id,
+            dependency_id: tree.dependency_id,
+            parent: tree.parent,
+        })
     }
 
     /// A folder's `node_modules` isn't copied, so the linkers link these to

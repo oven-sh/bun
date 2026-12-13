@@ -1763,9 +1763,9 @@ describe("bun pm licenses", () => {
         expect(pathsOf(parsed, "no-deps")).toStrictEqual([nm(dir, "bundled-1", "node_modules", "no-deps")]);
       } else {
         expect(pathsOf(parsed, "bundled-1")).toStrictEqual([store(dir, "bundled-1@1.0.0", "bundled-1")]);
-        const noDepsPaths = pathsOf(parsed, "no-deps")!;
-        expect(noDepsPaths).toBeArrayOfSize(1);
-        expect(noDepsPaths[0]).toEndWith(join("bundled-1", "node_modules", "no-deps"));
+        expect(pathsOf(parsed, "no-deps")).toStrictEqual([
+          store(dir, "bundled-1@1.0.0", "bundled-1", "node_modules", "no-deps"),
+        ]);
       }
       expect(stripPaths(parsed)).toStrictEqual({ Unknown: [u("bundled-1", "1.0.0"), u("no-deps", "1.0.0")] });
     },
@@ -1786,6 +1786,208 @@ describe("bun pm licenses", () => {
       expect(normalizeBunSnapshot(await licensesText(dir, "--no-summary"))).toBe(
         "MIT (1)\n└── no-deps@0.9.0\n\nUnknown (1)\n└── bundled-1@1.0.0",
       );
+    },
+  );
+
+  // The isolated linker links a package only into the `node_modules` of what depends on it. So the root has no path to
+  // what a dependency of a workspace bundles: it is only in the store entry of that dependency.
+  const memberFiles = (dependencies: Record<string, string>): Files => ({
+    "package.json": JSON.stringify({ name: "mono", private: true, workspaces: ["packages/*"] }),
+    "packages/member/package.json": JSON.stringify({ name: "member", version: "1.0.0", dependencies }),
+  });
+
+  // Every version in the registry that has `bundleDependencies`.
+  const bundlingPackages = readdirSync(registry.packagesPath, { recursive: true, encoding: "utf8" })
+    .filter(path => path.split(sep).length <= 3 && path.endsWith("package.json"))
+    .flatMap(path => {
+      const { name, versions } = JSON.parse(readFileSync(join(registry.packagesPath, path), "utf8"));
+      return Object.entries<Record<string, unknown>>(versions ?? {})
+        .filter(([, manifest]) => manifest.bundleDependencies ?? manifest.bundledDependencies)
+        .map(([version]) => [name as string, version] as const);
+    });
+
+  test("the registry has packages with bundleDependencies", () => {
+    expect(bundlingPackages.map(([name]) => name)).toContain("bundled-1");
+  });
+
+  // The two linkers unpack the same tarballs, so they list the same packages.
+  test.concurrent.each(bundlingPackages)(
+    "the linkers agree on what a dependency of a workspace bundles: %s@%s",
+    async (name, version) => {
+      const files = memberFiles({ [name]: version });
+      const [hoisted, isolated] = await Promise.all(
+        (["hoisted", "isolated"] as Linker[]).map(async linker => {
+          const dir = await setup(linker, files);
+          const [stdout, stderr, exitCode] = await licenses(dir, "--json");
+          const listing = stripPaths(JSON.parse(stdout));
+          for (const entry of entriesOf(listing)) entry.versions.sort();
+          const [ls] = await pm(dir, "ls", "--all");
+          return { listing, stderr, exitCode, ls: ls.replaceAll(dir, "<dir>") };
+        }),
+      );
+      expect(entriesOf(hoisted.listing).map(entry => entry.name)).toContain(name);
+      expect({ stderr: hoisted.stderr, exitCode: hoisted.exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      // bun.lock has no-deps@1.0.0 in the `node_modules` of bundled-nested-host, and the tarball has it one package
+      // deeper. `bun pm ls` lists it there for the isolated linker, which has a store entry for another no-deps@1.0.0.
+      if (name === "bundled-nested-host") {
+        expect(isolated.ls.split("\n").filter(line => !hoisted.ls.includes(line))).toEqual([
+          "│   ├── bundled-shipped-inner@1.0.0",
+          "│   └── no-deps@1.0.0",
+        ]);
+        isolated.ls = hoisted.ls;
+      }
+      expect(isolated).toEqual(hoisted);
+    },
+  );
+
+  test.concurrent("isolated linker: bundled dependencies are listed from the store entry of their parent", async () => {
+    const host = (entry: string, ...rest: string[]) => store(dir, entry, entry.slice(0, entry.indexOf("@")), ...rest);
+    // The second has the parent under another name than the one of its directory in the store.
+    const dir = await setup(
+      "isolated",
+      memberFiles({ "bundled-1": "1.0.0", "shadow": "npm:bundled-shadow-host@1.0.0" }),
+    );
+    expect(existsSync(nm(dir, "bundled-1"))).toBeFalse();
+
+    const parsed = await licensesJsonRaw(dir);
+    const inner = ["node_modules", "bundled-shadow-inner"];
+    expect(Object.fromEntries(entriesOf(parsed).map(entry => [entry.name, entry.paths]))).toStrictEqual({
+      "bundled-1": [host("bundled-1@1.0.0")],
+      "bundled-shadow-host": [host("bundled-shadow-host@1.0.0")],
+      "bundled-shadow-inner": [host("bundled-shadow-host@1.0.0", ...inner)],
+      "bundled-shadow-shared": [
+        store(dir, "bundled-shadow-shared@1.0.0", "bundled-shadow-shared"),
+        host("bundled-shadow-host@1.0.0", ...inner, "node_modules", "bundled-shadow-shared"),
+      ],
+      "no-deps": [host("bundled-1@1.0.0", "node_modules", "no-deps")],
+    });
+    expect(normalizeBunSnapshot(await licensesText(dir, "--no-summary"))).toBe(
+      [
+        "Unknown (6)",
+        "├── bundled-1@1.0.0",
+        "├── bundled-shadow-host@1.0.0",
+        "├── bundled-shadow-inner@1.0.0",
+        "├── bundled-shadow-shared@1.0.0",
+        "├── bundled-shadow-shared@2.0.0",
+        "└── no-deps@1.0.0",
+      ].join("\n"),
+    );
+  });
+
+  // bundled-range-host ships a-dep@1.0.1 and no-deps@1.0.0. bun.lock has a-dep@1.0.10 and no-deps@1.1.0 for them.
+  test.concurrent(
+    "isolated linker: bundled copies with another version than bun.lock, in the store entry of their parent",
+    async () => {
+      const dir = await setup("isolated", memberFiles({ "bundled-range-host": "1.0.0" }));
+      expect(await Bun.file(join(dir, "bun.lock")).text()).toContain('"bundled-range-host/a-dep": ["a-dep@1.0.10"');
+
+      const parsed = await licensesJsonRaw(dir);
+      expect(pathsOf(parsed, "a-dep")).toStrictEqual([
+        store(dir, "bundled-range-host@1.0.0", "bundled-range-host", "node_modules", "a-dep"),
+      ]);
+      expect(entriesOf(stripPaths(parsed)).find(entry => entry.name === "a-dep")).toEqual(u("a-dep", "1.0.1"));
+    },
+  );
+
+  // bun.lock has bundled-shadow-inner in the `node_modules` of bundled-shadow-deep-host. The tarball has it inside
+  // bundled-shadow-wrapper, one package deeper.
+  test.concurrent("isolated linker: a package that a tarball has at another depth than bun.lock", async () => {
+    const dir = await setup("isolated", memberFiles({ "bundled-shadow-deep-host": "1.0.0" }));
+
+    const parsed = await licensesJsonRaw(dir);
+    expect(pathsOf(parsed, "bundled-shadow-inner")).toStrictEqual([
+      store(
+        dir,
+        "bundled-shadow-deep-host@1.0.0",
+        "bundled-shadow-deep-host",
+        "node_modules",
+        "bundled-shadow-wrapper",
+        "node_modules",
+        "bundled-shadow-inner",
+      ),
+    ]);
+  });
+
+  // The `node_modules` of a `file:` folder stays in the folder. The linkers link what the folder bundles to it.
+  test.concurrent.each(["hoisted", "isolated"] as Linker[])(
+    "bundled dependencies of a file: folder are listed (%s)",
+    async linker => {
+      const shipped = (name: string, license: string) => JSON.stringify({ name, version: "1.0.0", license });
+      // The folder also bundles a package that has its own name.
+      const dir = await setup(linker, {
+        "package.json": pkg({ dependencies: { "no-deps": "file:./vendor/no-deps" } }),
+        "vendor/no-deps/package.json": JSON.stringify({
+          name: "no-deps",
+          version: "3.0.0",
+          license: "ISC",
+          dependencies: { "no-deps": "1.0.0", "@types/no-deps": "1.0.0" },
+          bundleDependencies: ["no-deps", "@types/no-deps"],
+        }),
+        "vendor/no-deps/node_modules/no-deps/package.json": shipped("no-deps", "MIT"),
+        "vendor/no-deps/node_modules/@types/no-deps/package.json": shipped("@types/no-deps", "0BSD"),
+      });
+
+      expect(await licensesJson(dir)).toStrictEqual({
+        "0BSD": [{ name: "@types/no-deps", versions: ["1.0.0"], license: "0BSD" }],
+        ISC: [{ name: "no-deps", versions: ["vendor/no-deps"], license: "ISC" }],
+        MIT: [{ name: "no-deps", versions: ["1.0.0"], license: "MIT" }],
+      });
+    },
+  );
+
+  // bun.lock has no-deps@1.0.0 two times: in the `node_modules` of the root, which `--production` leaves out, and
+  // inside bundled-1.
+  test.concurrent("isolated linker: a bundled copy of a package that is not installed at its first place", async () => {
+    const files = memberFiles({ "bundled-1": "1.0.0" });
+    const root = { ...JSON.parse(files["package.json"]), devDependencies: { "no-deps": "1.0.0" } };
+    files["package.json"] = JSON.stringify(root);
+    const { packageDir: dir } = await registry.createTestDir({ bunfigOpts: { linker: "isolated" }, files });
+    await install(dir, "isolated", "--lockfile-only");
+    await install(dir, "isolated", "--production");
+    expect(existsSync(join(dir, "node_modules", ".bun", "no-deps@1.0.0"))).toBeFalse();
+
+    const parsed = await licensesJsonRaw(dir);
+    expect(pathsOf(parsed, "no-deps")).toStrictEqual([
+      store(dir, "bundled-1@1.0.0", "bundled-1", "node_modules", "no-deps"),
+    ]);
+    expect(stripPaths(parsed)).toStrictEqual({ Unknown: [u("bundled-1", "1.0.0"), u("no-deps", "1.0.0")] });
+  });
+
+  test.concurrent("isolated linker: a bundled dependency that is not on disk is reported", async () => {
+    const dir = await setup("isolated", memberFiles({ "bundled-1": "1.0.0" }));
+    rmSync(store(dir, "bundled-1@1.0.0", "bundled-1", "node_modules", "no-deps"), { recursive: true });
+
+    const [stdout, stderr, exitCode] = await licenses(dir, "--json");
+    expect(stderr).toBe(`warn: 1 package in bun.lock is not installed and was skipped\n${MISSING_NOTE}\n`);
+    expect(stripPaths(JSON.parse(stdout))).toStrictEqual({ Unknown: [u("bundled-1", "1.0.0")] });
+    expect(exitCode).toBe(0);
+  });
+
+  // The root links bundled-1, so its bundled copy has two paths: through that link and through the store.
+  test.concurrent(
+    "isolated linker: a bundled copy that another bun.lock package is listed at is listed once",
+    async () => {
+      const dir = await setup("isolated", {
+        "package.json": pkg({ dependencies: { "bundled-1": "1.0.0", "no-deps": "1.0.1" } }),
+      });
+      const bundled = store(dir, "bundled-1@1.0.0", "bundled-1", "node_modules", "no-deps");
+      rmSync(join(bundled, "package.json"));
+      writeFileSync(
+        join(bundled, "package.json"),
+        JSON.stringify({ name: "no-deps", version: "1.0.1", license: "MIT" }),
+      );
+      rmSync(nm(dir, "no-deps"), { recursive: true });
+      rmSync(join(dir, "node_modules", ".bun", "no-deps@1.0.1"), { recursive: true });
+
+      const [stdout, stderr, exitCode] = await licenses(dir, "--json");
+      expect(stderr).toBe(`warn: 1 package in bun.lock is not installed and was skipped\n${MISSING_NOTE}\n`);
+      const parsed = JSON.parse(stdout);
+      expect(pathsOf(parsed, "no-deps")).toStrictEqual([nm(dir, "bundled-1", "node_modules", "no-deps")]);
+      expect(stripPaths(parsed)).toStrictEqual({
+        MIT: [{ name: "no-deps", versions: ["1.0.1"], license: "MIT" }],
+        Unknown: [u("bundled-1", "1.0.0")],
+      });
+      expect(exitCode).toBe(0);
     },
   );
 
@@ -2038,6 +2240,18 @@ describe("bun pm licenses", () => {
     `);
     expect(stripPaths(JSON.parse(stdout))).toStrictEqual(prodJson);
     expect(exitCode).toBe(0);
+  });
+
+  test.concurrent("hoisted linker falls back to what a node_modules/.bun store entry bundles", async () => {
+    const dir = await setup("isolated", memberFiles({ "bundled-1": "1.0.0" }));
+    const bunfig = join(dir, "bunfig.toml");
+    writeFileSync(bunfig, readFileSync(bunfig, "utf8").replace('linker = "isolated"', 'linker = "hoisted"'));
+
+    const parsed = await licensesJsonRaw(dir);
+    expect(pathsOf(parsed, "no-deps")).toStrictEqual([
+      store(dir, "bundled-1@1.0.0", "bundled-1", "node_modules", "no-deps"),
+    ]);
+    expect(stripPaths(parsed)).toStrictEqual({ Unknown: [u("bundled-1", "1.0.0"), u("no-deps", "1.0.0")] });
   });
 
   test.concurrent("hoisted linker falls back to a node_modules/.bun store entry", async () => {

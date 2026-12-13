@@ -56,15 +56,16 @@ impl InstalledFilter {
         })
     }
 
-    /// `or_in_store`: an isolated install only links direct dependencies into a `node_modules`, so
-    /// an entry of the (hoisted) tree may only be in `node_modules/.bun`. A dependency of the root
-    /// has to be linked, because the root has to be able to load it.
+    /// `in_store_tree`: an isolated install only links direct dependencies into a `node_modules`,
+    /// so an entry of the (hoisted) tree may only be in `node_modules/.bun`. It is the tree that
+    /// has the entry. A dependency of the root has to be linked, because the root has to be able
+    /// to load it.
     fn is_installed(
         &mut self,
         lockfile: &Lockfile,
         dir: &[u8],
         dep_id: DependencyID,
-        or_in_store: bool,
+        in_store_tree: Option<tree::Id>,
     ) -> bool {
         let package_id = lockfile.buffers.resolutions.as_slice()[dep_id as usize] as usize;
         if package_id >= lockfile.packages.len() {
@@ -89,12 +90,19 @@ impl InstalledFilter {
         let alias = lockfile.buffers.dependencies.as_slice()[dep_id as usize]
             .name
             .slice(buf);
-        bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias]))
-            || (or_in_store
-                && self
-                    .store
-                    .lookup(self.top_level_dir, name, resolution, buf)
-                    .is_some())
+        if bun_sys::exists_z(&Path::from_parts(&[self.top_level_dir, dir, alias])) {
+            return true;
+        }
+        let Some(tree_id) = in_store_tree else {
+            return false;
+        };
+        let top_level_dir = self.top_level_dir;
+        (self.store.lookup(top_level_dir, name, resolution, buf)).is_some()
+            || (self.store)
+                .find_nested(top_level_dir, lockfile, tree_id, alias, |dir| {
+                    bun_sys::exists_z(dir).then_some(())
+                })
+                .is_some()
     }
 }
 
@@ -654,8 +662,10 @@ impl PackageManagerCommand {
             // If there's no `node_modules`, list every dependency that the lockfile resolved.
             let mut on_disk = InstalledFilter::init();
             let mut is_installed =
-                |dir: &[u8], dep_id: DependencyID, or_in_store: bool| match on_disk.as_mut() {
-                    Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, or_in_store),
+                |dir: &[u8], dep_id: DependencyID, in_store_tree: Option<tree::Id>| match on_disk
+                    .as_mut()
+                {
+                    Some(on_disk) => on_disk.is_installed(lockfile, dir, dep_id, in_store_tree),
                     None => {
                         (lockfile.buffers.resolutions[dep_id as usize] as usize)
                             < lockfile.packages.len()
@@ -696,7 +706,7 @@ impl PackageManagerCommand {
                 let mut dependencies = node_modules.dependencies.to_vec();
                 dependencies.retain(|&dep_id| {
                     wanted.is_set_allow_out_of_bound(resolutions[dep_id as usize] as usize, false)
-                        && is_installed(dir, dep_id, true)
+                        && is_installed(dir, dep_id, Some(node_modules.tree_id))
                 });
                 installed_count += dependencies.len();
                 max_depth = max_depth.max(node_modules.depth + 1);
@@ -773,7 +783,7 @@ impl PackageManagerCommand {
                 });
 
                 sorted_dependencies.retain(|&dep_id| {
-                    is_installed(b"node_modules", dep_id, false) && selected(dep_id)
+                    is_installed(b"node_modules", dep_id, None) && selected(dep_id)
                 });
                 print_flat_list(lockfile, &sorted_dependencies);
                 !sorted_dependencies.is_empty()

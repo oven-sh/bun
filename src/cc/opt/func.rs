@@ -1,8 +1,9 @@
 //! A function in SSA form. What has an effect or may trap stands in a block. All else floats, exists once, and gets its place when code is selected.
+use super::Answers;
 use super::proofs::needed_for_type;
 use crate::features::Features;
 use crate::ir::*;
-use crate::target::Target;
+use crate::target::{Arch, Target};
 use crate::util::UVec;
 
 /// A value, or the instruction that computes it. Zero stands for none.
@@ -348,6 +349,9 @@ pub(super) struct Func {
     /// For what is read without having been set.
     pub(super) has_made_up_values: bool,
     pub(super) has_proofs: bool,
+    /// That something is constant, which the baseline cannot tell.
+    pub(super) has_learned: bool,
+    pub(super) learns_nothing: bool,
     pub(super) proven_on_entry: u64,
     /// Since the last epoch.
     pub(super) has_had_news: bool,
@@ -373,7 +377,6 @@ pub(super) struct Func {
     /// Of those whose address is taken. The same for neighbours.
     pub(super) places_of_labels: Vec<u32>,
     pub(super) target: Target,
-    pub(super) is_arm64: bool,
     /// The flags are looked at, and some of the code has no reason to raise them.
     pub(super) keeps_off_floats: bool,
     /// The slot by way of which values get to the x87 and back.
@@ -466,7 +469,7 @@ impl Func {
     }
     /// How many are read or written.
     pub(super) fn bytes_of(&self, mt: u8) -> u32 {
-        if mt == F80 && !self.is_arm64 {
+        if mt == F80 && !self.is_arm64() {
             10
         } else {
             MT_SIZE[mt as usize] as u32
@@ -746,6 +749,16 @@ impl Func {
         self.operands(v).fold(0, |all, it| all.max(self.rank[it]))
     }
 
+    #[inline(always)]
+    pub(super) fn is_arm64(&self) -> bool {
+        self.target.arch == Arch::Arm64
+    }
+    pub(super) fn answers(&self) -> Answers {
+        match self.has_learned {
+            true => Answers::Better(None),
+            false => Answers::OfBaseline,
+        }
+    }
     pub(super) fn new_block(&mut self) -> B {
         self.blocks.push(Block::default());
         self.blocks.len() as B - 1

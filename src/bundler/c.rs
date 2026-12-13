@@ -460,7 +460,6 @@ pub mod compiler {
         (options.system_library_dirs).extend(listed(env_var::LIB::platform_get()));
         options.system_framework_dirs = target.directories_of_frameworks(sdk, bun_sys::exists);
         options.optimizes_after = env_var::BUN_DEBUG_C_OPTIMIZE_AFTER::get().map(|it| it as u32);
-        options.waits_for_optimizer = options.optimizes_after.is_some();
         #[cfg(debug_assertions)]
         if let Some(words) = env_var::BUN_DEBUG_C_OPTIMIZER::get() {
             bun_cc::debug_optimizer(words, |text| {

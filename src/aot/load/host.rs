@@ -1817,7 +1817,7 @@ impl CodeHost for LoadHost<'_> {
                     plugin_module,
                     file_with_query: self.file_with_query(path),
                     web_assembly: parsed.web_assembly,
-                    is_c_that_may_reach_engine: parsed.is_c_that_may_reach_engine,
+                    may_reach_engine_from_c: parsed.may_reach_engine_from_c,
                     said_where_type_is_written: (is_refused_under_type && !is_named_as_code)
                         .then_some(said_of_text),
                     parse_failure: parsed.failure,

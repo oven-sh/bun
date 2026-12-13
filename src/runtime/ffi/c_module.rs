@@ -25,7 +25,7 @@ pub(crate) fn load(
     global: &JSGlobalObject,
     path: &[u8],
     contents: Option<&[u8]>,
-    is_static: bool,
+    is_static_code: bool,
     watch: &mut dyn FnMut(&[u8]),
     log: &bun_ast::Log,
 ) -> crate::Result<JSValue> {
@@ -37,7 +37,7 @@ pub(crate) fn load(
         global,
         path,
         contents,
-        is_static,
+        is_static_code,
         watch,
         log
     )
@@ -603,7 +603,7 @@ mod platform {
         global: &JSGlobalObject,
         path: &[u8],
         contents: Option<&[u8]>,
-        is_static: bool,
+        is_static_code: bool,
         watch: &mut dyn FnMut(&[u8]),
         log: &bun_ast::Log,
     ) -> crate::Result<&'static Loaded> {
@@ -611,7 +611,7 @@ mod platform {
         if !contents.is_some_and(comes_with_program) {
             throw_if_compiler_is_disabled(global)?;
             throw_if_code_cannot_be_written(global)?;
-            if !is_static {
+            if !is_static_code {
                 bun_jsc::call_check_slow(global, || Bun__FFI__throwIfOnlyStaticCodeRuns(global))?;
             }
         }
@@ -627,11 +627,12 @@ mod platform {
         global: &JSGlobalObject,
         path: &[u8],
         contents: Option<&[u8]>,
-        is_static: bool,
+        is_static_code: bool,
         watch: &mut dyn FnMut(&[u8]),
         log: &bun_ast::Log,
     ) -> crate::Result<JSValue> {
-        let loaded = find_or_compile_if_allowed(global, path, contents, is_static, watch, log)?;
+        let loaded =
+            find_or_compile_if_allowed(global, path, contents, is_static_code, watch, log)?;
         Ok(host_fn::new_function_with_data(
             global,
             None,

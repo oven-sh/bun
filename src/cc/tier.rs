@@ -2,7 +2,7 @@ use crate::inline::{B_COLD, B_INLINE, each_child};
 use crate::ir::*;
 use crate::link::*;
 use crate::object::Kind;
-use crate::opt::{self, Input, Outcome, Output, Prologue, Wish};
+use crate::opt::{self, Answers, Input, Outcome, Output, Prologue, Wish};
 use crate::program::Tuning;
 use crate::tail_calls::Callee;
 use crate::util::UVec;
@@ -57,12 +57,16 @@ pub struct Work {
     kept: opt::Kept,
     library: opt::Library,
     outcomes: Vec<Outcome>,
+    spares_what_is_unused: bool,
 }
 
 impl Work {
     pub fn run(&mut self) {
         let inputs: Vec<&Input> = self.jobs.iter().map(|it| &it.input).collect();
-        self.outcomes = opt::compile_all(&inputs, &self.link, &mut self.kept, &self.library, false);
+        let (link, library) = (&self.link, &self.library);
+        self.outcomes = opt::compile_all(&inputs, link, &mut self.kept, library, false);
+        let (all, spares) = (&mut self.outcomes, self.spares_what_is_unused);
+        opt::provide_for_refusal(&inputs, link, &self.kept, library, all, spares);
     }
 }
 
@@ -893,6 +897,7 @@ impl Tu {
             kept: self.g.tier.lend_what_is_kept(),
             library,
             outcomes: Vec::new(),
+            spares_what_is_unused: self.g.options.spares_what_is_unused,
         }))
     }
     pub(crate) fn hand_in(&mut self, work: Work) -> Res {
@@ -902,18 +907,24 @@ impl Tu {
         tier.handed_in = tier.taken;
         let tolerates_missing = l.rules.tolerates_missing;
         for (job, outcome) in work.jobs.into_iter().zip(work.outcomes) {
-            let Outcome::Code(code) = outcome else {
+            let Outcome::Code(mut code) = outcome else {
                 continue;
             };
             // A question about what is constant has had another answer, and the baseline gets by.
-            let all = code.references.iter().filter(|it| it.target != T_LITERAL);
-            if l.may_lead_to_what_is_missing(all.map(|it| it.symbol))
-                || (code.references.iter())
-                    .filter(|it| it.target == T_WORD_WITH_ADDRESS && !tolerates_missing)
-                    .any(|it| l.is_missing(it.symbol) && !l.may_be_null(l.aliased(it.symbol)))
-            {
+            let mut links = |code: &Output| {
+                let all = code.references.iter().filter(|it| it.target != T_LITERAL);
+                !l.may_lead_to_what_is_missing(all.map(|it| it.symbol))
+                    && !(code.references.iter())
+                        .filter(|it| it.target == T_WORD_WITH_ADDRESS && !tolerates_missing)
+                        .any(|it| l.is_missing(it.symbol) && !l.may_be_null(l.aliased(it.symbol)))
+            };
+            let otherwise = match &mut code.answers {
+                Answers::OfBaseline => None,
+                Answers::Better(otherwise) => otherwise.take(),
+            };
+            let Some(code) = [code].into_iter().chain(otherwise).find(|it| links(it)) else {
                 continue;
-            }
+            };
             let (g, place, labels) = (job.g, job.input.place, tier.labels.len() as u32);
             let patience = self.g.tuning.start_of_counter(&job.input.header) / 32 * 16;
             let start = l.base + l.place_code(job, &code) as u64;

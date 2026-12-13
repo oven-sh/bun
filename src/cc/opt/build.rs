@@ -6,7 +6,7 @@ use crate::abi::parts_of_result;
 use crate::asm::{MEANING, MEANS_FUNCTION, SHIFT_OF_SIZE, widest_of};
 use crate::inline::each_child;
 use crate::ir::*;
-use crate::target::{Arch, Convention};
+use crate::target::Convention;
 use bun_sort::SortByNumber;
 
 const MOST_NODES_OF_TEST_AHEAD_OF_LOOP: u32 = 48;
@@ -165,7 +165,7 @@ impl Builder<'_> {
     }
     /// As with `/volatile:ms`.
     fn is_barrier(&self, volatile: u8) -> bool {
-        volatile != 0 && self.f.target.follows_microsoft() && !self.f.is_arm64
+        volatile != 0 && self.f.target.follows_microsoft() && !self.f.is_arm64()
     }
     fn order_of(&self, access: Node, volatile: u8) -> u8 {
         (access.c == ORDERED || self.is_barrier(volatile)) as u8 * IN_ORDER
@@ -709,6 +709,7 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     let (variables, labels) = (header.var1 as usize + 1, header.label1 as usize);
     let mut f = Func::new(header.node1 as usize + 64);
     (f.flags, f.features, f.symbol) = (header.flags, input.features, header.func);
+    f.learns_nothing = world.learns_nothing;
     let may_float = |d: &Node| (F32..=V512).contains(&d.ty) || matches!(d.op, INSN | ASM);
     match ir.nodes.all().iter().any(may_float) {
         true => f.flags |= FN_FLOATS,
@@ -721,7 +722,7 @@ pub(super) fn build(input: &Input, world: &World<'_>) -> Option<Func> {
     let of_512_bits = (f.flags & FN_512 != 0) as u64 * needed_for_type(V512);
     f.has_proofs = (of_256_bits | of_512_bits) & !(f.features as u64) != 0;
     f.flags |= ir.symbols_named().any(|g| world.traits.makes_strict(g)) as u32 * FN_STRICT;
-    (f.target, f.is_arm64) = (world.link.target, world.link.target.arch == Arch::Arm64);
+    f.target = world.link.target;
     (f.places_of_labels, f.incoming) = (places_of_labels(input), header.incoming);
     f.vars = ir
         .vars

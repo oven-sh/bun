@@ -113,25 +113,25 @@ impl Facts {
             self.narrow_below(f, d.a, known, 0, 0, depth - 1);
         }
     }
-    pub(super) fn learn(&mut self, f: &Func, condition: V, holds: bool) {
-        self.learn_below(f, condition, holds, DEPTH_OF_LESSONS);
+    pub(super) fn learn(&mut self, f: &Func, condition: V, value: bool) {
+        self.learn_below(f, condition, value, DEPTH_OF_LESSONS);
     }
-    fn learn_below(&mut self, f: &Func, condition: V, holds: bool, depth: u32) {
+    fn learn_below(&mut self, f: &Func, condition: V, value: bool, depth: u32) {
         let d = *f.at(condition);
         if d.op == CMP && f.ty(d.a) <= I64 {
-            let (cc, ty) = (d.x ^ !holds as u8, f.ty(d.a));
+            let (cc, ty) = (d.x ^ !value as u8, f.ty(d.a));
             let (x, y) = (self.known(f, d.a), self.known(f, d.b));
             self.narrow(f, d.a, x.given(cc, y, ty), cc, d.b);
             self.narrow(f, d.b, y.given(swapped(cc), x, ty), swapped(cc), d.a);
-        } else if d.op == if holds { AND } else { OR }
+        } else if d.op == if value { AND } else { OR }
             && depth != 0
             && f.known[d.a].is_truth()
             && f.known[d.b].is_truth()
         {
-            self.learn_below(f, d.a, holds, depth - 1);
-            self.learn_below(f, d.b, holds, depth - 1);
+            self.learn_below(f, d.a, value, depth - 1);
+            self.learn_below(f, d.b, value, depth - 1);
         }
-        self.narrow(f, condition, Known::exactly(holds as i64), 0, 0);
+        self.narrow(f, condition, Known::exactly(value as i64), 0, 0);
     }
     /// From the edge to the block, which has no other predecessor.
     pub(super) fn learn_from_edge(&mut self, f: &Func, from: B, to: B) {

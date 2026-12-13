@@ -7595,3 +7595,473 @@ static int is_on(void) { return 0; }
 static __attribute__((noinline)) void fast(void) { if (is_on()) is_missing(); n++; }
 static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else n++; }
 int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }
+//// all: optimized code calls what has the address of a missing symbol in dead code
+//// 300000
+int printf(const char *, ...);
+void is_missing(void);
+volatile int n;
+void (*volatile seen)(void);
+static int is_on(void) { return 0; }
+static inline void fast(void) { if (is_on()) seen = is_missing; n++; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else n++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }
+//// all: a barrier beside a dead call of what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+int main(void) { __asm__ volatile("" : : : "memory"); if (is_on()) is_missing(); puts("ok"); }
+//// all: an instruction beside the dead address of what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+extern int absent;
+int *volatile seen;
+static void f(void) { __asm__ volatile("nop"); if (is_on()) seen = &absent; }
+int main(void) { f(); puts("ok"); }
+//// all: only dead code calls a function with assembly that calls what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+static void f(void) { __asm__ volatile("nop"); is_missing(); }
+int main(void) { if (is_on()) f(); puts("ok"); }
+//// x64: `cpuid` beside a dead call of what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+int main(void) { unsigned a = 0, b, c, d; if (is_on()) is_missing(); __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d)); puts("ok"); }
+//// all small: an instruction from a macro beside the dead address of what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+extern int absent;
+int *volatile seen;
+#define PAUSE __asm__ volatile("nop")
+static void f(void) { PAUSE; if (is_on()) seen = &absent; }
+int main(void) { f(); puts("ok"); }
+//// all small: nothing calls a function with assembly from a macro that names what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+extern int absent;
+int *volatile seen;
+#define PAUSE __asm__ volatile("nop")
+static void f(void) { PAUSE; seen = &absent; }
+int main(void) { if (is_on()) is_missing(); puts("ok"); }
+//// x64: assembly from a macro waits for a constant while what is missing is looked for
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+#define ADD(x, c) __asm__ volatile("addl %1, %0" : "+r"(x) : "i"(c))
+static int three(void) { int s = 0; for (int i = 0; i < 3; i++) s++; return s; }
+static int f(int x) { ADD(x, three()); return x; }
+int main(void) { if (is_on()) is_missing(); if (f(1) == 4) puts("ok"); }
+//// linux: a macro defines a label in a function that is `used`
+//// ok
+int puts(const char *);
+#ifdef __x86_64__
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+#else
+#define DEFINE(name) __asm__ volatile("b 1f; .globl " #name "; " #name ": mov w0, #3; ret; 1:")
+#endif
+int made(void);
+__attribute__((used)) static void f(void) { DEFINE(made); }
+int main(void) { if (made() == 3) puts("ok"); }
+//// linux: a macro defines a label in an inline function with an external definition
+//// ok
+int puts(const char *);
+#ifdef __x86_64__
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+#else
+#define DEFINE(name) __asm__ volatile("b 1f; .globl " #name "; " #name ": mov w0, #3; ret; 1:")
+#endif
+int made(void);
+extern void f(void);
+inline void f(void) { DEFINE(made); }
+int main(void) { if (made() == 3) puts("ok"); }
+//// linux: a variable holds the address of a label from a macro
+//// ok
+int puts(const char *);
+#ifdef __x86_64__
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+#else
+#define DEFINE(name) __asm__ volatile("b 1f; .globl " #name "; " #name ": mov w0, #3; ret; 1:")
+#endif
+int made(void);
+void f(void) { DEFINE(made); }
+int (*volatile it)(void) = made;
+int main(void) { if (it() == 3) puts("ok"); }
+//// linux: the same beside a dead call of what is missing
+//// ok
+int puts(const char *);
+void is_missing(void);
+static int is_on(void) { return 0; }
+#ifdef __x86_64__
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+#else
+#define DEFINE(name) __asm__ volatile("b 1f; .globl " #name "; " #name ": mov w0, #3; ret; 1:")
+#endif
+int made(void);
+void f(void) { DEFINE(made); }
+int (*volatile it)(void) = made;
+int main(void) { if (is_on()) is_missing(); if (it() == 3) puts("ok"); }
+//// linux x64: assembly calls a label from a macro
+//// ok
+int puts(const char *);
+#ifdef __x86_64__
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+#else
+#define DEFINE(name) __asm__ volatile("b 1f; .globl " #name "; " #name ": mov w0, #3; ret; 1:")
+#endif
+void f(void) { DEFINE(made); }
+static int g(void) { int r; __asm__ volatile("call made" : "=a"(r)); return r; }
+int main(void) { if (g() == 3) puts("ok"); }
+//// linux: a macro stands for the word `asm`
+//// ok
+int puts(const char *);
+#define ASM __asm__
+extern int datum;
+void f(void) { ASM(".pushsection .data; datum: .long 3; .popsection"); }
+int *volatile it = &datum;
+int main(void) { if (*it == 3) puts("ok"); }
+//// linux: a macro of C uses one of the assembler that defines a label
+//// ok
+int puts(const char *);
+__asm__(".macro define name; .pushsection .data; made_\\name: .long 3; .popsection; .endm");
+#define DEFINE __asm__("define here")
+extern int made_here;
+void f(void) { DEFINE; }
+int *volatile it = &made_here;
+int main(void) { if (*it == 3) puts("ok"); }
+//// linux x64: `.set` counts in the order of the text beside a dead call of what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+void f(void) { __asm__(".set count, 1"); }
+__attribute__((noinline)) int g(void) { int x; __asm__ volatile("movl $count, %0" : "=r"(x)); return x; }
+void h(void) { __asm__(".set count, 2"); }
+int main(void) { if (is_on()) is_missing(); printf("%d\n", g()); }
+//// all: a constructor with assembly and a dead call of what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+static int n;
+__attribute__((constructor)) static void f(void) { __asm__("nop"); if (is_on()) is_missing(); n = 1; }
+int main(void) { printf("%d\n", n); }
+//// linux: nothing uses a function with a label from a macro that names what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+#define HERE __asm__ volatile("here: nop")
+static void f(void) { HERE; is_missing(); }
+int main(void) { printf("1\n"); }
+//// linux: optimized code leads to a dead call of what is missing through a `gnu_inline` function
+//// 300000
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+volatile int n;
+static void (*unused)(void) = is_missing;
+extern inline __attribute__((gnu_inline)) void deeper(void) { if (is_on()) is_missing(); n++; }
+static inline __attribute__((noinline)) void fast(void) { deeper(); }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else n++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", n); }
+//// x64: `asm goto` above a dead call of what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+static int f(void) { if (is_on()) is_missing(); return 1; }
+int main(void) { __asm__ goto("jmp %l0" : : : : there); there: printf("%d\n", f()); }
+//// linux: a label above a dead call of what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+static int f(void) { if (is_on()) is_missing(); return 1; }
+int main(void) { __asm__ volatile("here: nop"); printf("%d\n", f()); }
+//// all: assembly beside a dead call of what calls what is missing
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+static void f(void) { is_missing(); }
+static int g(void) { __asm__ volatile("nop"); if (is_on()) f(); return 1; }
+int main(void) { printf("%d\n", g()); }
+//// linux small: `.weak` for a name of a block when assembly is read first
+//// 1
+int printf(const char *, ...);
+void is_missing(void);
+static int is_on(void) { return 0; }
+void e(void) { __asm__ volatile("nop"); if (is_on()) is_missing(); }
+void f(void) { __asm__(".weak later"); }
+int main(void) { extern void later(void) __attribute__((unused)); printf("1\n"); }
+//// all: an argument that optimized code reads goes on being passed
+//// 2850014
+int printf(const char *, ...);
+volatile int n;
+struct S { int pad, v; } s = { 1, 2 };
+__attribute__((noinline)) static int trace(int unused) { return n++; }
+static inline void fast(int k) { n += k; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else n += k; }
+static int step(struct S *p, int k, int rare) {
+  pick(k);
+  n++; n++; n++; n++; n++; n++; n++; n++; n++; n++; n++; n++;
+  if (rare) return trace(p->v);
+  return 0;
+}
+static int three(struct S *p) { return step(p, 3, 0); }
+static int later(int a, int rare, struct S *p) {
+  if (__builtin_expect(rare, 0)) return step(p, a, 1);
+  return a;
+}
+int (*volatile p_step)(struct S *, int, int) = step;
+int (*volatile p_trace)(int) = trace;
+int (*volatile p_three)(struct S *) = three;
+int (*volatile p_later)(int, int, struct S *) = later;
+int main(void) {
+  volatile int N = 100000;
+  for (int i = 0; i < N; i++) p_step(&s, i & 1, 0);
+  for (int i = 0; i < N; i++) p_trace(i);
+  for (int i = 0; i < N; i++) p_three(&s);
+  for (int i = 0; i < N; i++) p_later(i & 1, 0, &s);
+  p_later(1, 1, &s);
+  printf("%d\n", n);
+}
+//// x64: what has never had baseline code keeps its answers
+//// 1200000 100000
+int printf(const char *, ...);
+void not_constant(void);
+volatile int n;
+static int three(void) { return 3; }
+static int shift(int x) {
+  int k = three();
+  if (!__builtin_constant_p(k)) not_constant();
+  __asm__("shll %1, %0" : "+r"(x) : "i"(k));
+  return x;
+}
+static inline void fast(int k) { n += k; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else n += k; }
+static int hot(int x) { pick(1); return shift(x); }
+int (*volatile p)(int) = hot;
+int main(void) {
+  long s = 0;
+  for (int i = 0; i < 100000; i++) s += p(i & 3);
+  printf("%ld %d\n", s, n);
+}
+//// x64: what is kept for inlining keeps its questions
+//// 1 8
+int printf(const char *, ...);
+volatile int n;
+static inline void fast(int k) { n += k; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(k); else n += k; }
+__attribute__((noinline)) static int slow(unsigned x) { int r = 0; while (x >>= 1) r++; return r; }
+static inline int ilog2(unsigned x) { return __builtin_constant_p(x) ? 31 - __builtin_clz(x) : slow(x); }
+static int r(int turns, int rare) {
+  for (int i = 0; i < turns; i++) pick(1);
+  return rare ? ilog2(rare) : 0;
+}
+static int by8(int x) { __asm__("shll %1, %0" : "+r"(x) : "i"(ilog2(8))); return x; }
+int (*volatile pr)(int, int) = r;
+int main(void) {
+  int s = pr(300000, 0);
+  s += pr(1, 2);
+  for (int i = 0; i < 20; i++) s += pr(30000, 0);
+  printf("%d %d\n", s, by8(1));
+}
+//// linux x64: an alias of a register is a part of another word
+//// 4
+int printf(const char *, ...);
+__asm__(".text\n a = %eax\n .globl twice\n twice: lea (%rdi,%rdi), a\n ret");
+int twice(int);
+void missing(void);
+static int off(void) { return 0; }
+static inline void relax(void) { __asm__ volatile("pause"); if (off()) missing(); }
+int main(void) { relax(); printf("%d\n", twice(2)); }
+//// linux x64: `.ifdef` counts in the order of the text when assembly is read first
+//// 2
+int printf(const char *, ...); void missing(void); static int off(void) { return 0; }
+void last(void) { __asm__("nop"); if (off()) missing(); }
+__attribute__((noinline)) int g(void) { int x; __asm__ volatile(".ifdef here; movl $1, %0; .else; movl $2, %0; .endif" : "=r"(x)); return x; }
+void h(void) { __asm__ volatile("here: nop"); }
+int main(void) { printf("%d\n", g()); }
+//// linux x64: `.ifdef` from a macro counts in the order of the text
+//// 3 2
+int printf(const char *, ...);
+#define HAS(x) __asm__ volatile(".ifdef made; movl $1, %0; .else; movl $2, %0; .endif" : "=r"(x))
+#define DEFINE(name) __asm__ volatile("jmp 1f; .globl " #name "; " #name ": movl $3, %eax; ret; 1:")
+int made(void);
+__attribute__((noinline)) int g(void) { int x; HAS(x); return x; }
+void h(void) { DEFINE(made); }
+int main(void) { int a = made(); printf("%d %d\n", a, g()); }
+//// linux x64: a function that is `used` waits for a constant beside `.set` from a macro
+//// 4
+int printf(const char *, ...); void missing(void); static int off(void) { return 0; } volatile int v; extern int absent; int *volatile p;
+#define SET __asm__ volatile(".set count, 1")
+#define ADD(x, c) __asm__("addl %1, %0" : "+r"(x) : "i"(c))
+static int three(void) { return 3; }
+__attribute__((used)) static int f(int x) { ADD(x, three()); return x; } void g(void) { SET; } int main(void) { if (off()) p = &absent; printf("%d\n", f(1)); }
+//// all: an address that is dropped is no reason to read what never runs
+//// 3
+int printf(const char *, ...); extern int absent; int *volatile p; static int off(void) { return 0; }
+#define PAUSE __asm__ volatile("nop")
+#define HAVE 0
+static void never(void) { static int *q = &absent; p = q; }
+int f(void) { PAUSE; if (HAVE) p = &absent; if (off()) never(); return 3; }
+int main(void) { printf("%d\n", f()); }
+//// linux: several functions add to a table between two labels
+//// 2 3 .
+int printf(const char *, ...);
+#define PUT(text) __asm__ volatile(".pushsection .rodata.tab,\"a\"; " text "; .popsection")
+extern const int first[], last[];
+void a(void) { PUT("first:"); }
+void b(void) { PUT(".long 2"); }
+void c(void) { PUT(".long 3"); }
+void d(void) { PUT("last:"); }
+int main(void) { for (const int *q = first; q < last; q++) printf("%d ", *q); printf(".\n"); }
+//// linux: data without a name follows its label when assembly is read first
+//// 1 2
+int printf(const char *, ...); static int off(void) { return 0; } void missing(void);
+void last_(void) { __asm__("nop"); if (off()) missing(); }
+void a(void) { __asm__(".data; .globl pair; pair: .long 1; .text"); }
+void b(void) { __asm__(".data; .long 2; .text"); }
+void c(void) { __asm__(".data; other: .long 9; .text"); }
+extern int pair[];
+int main(void) { printf("%d %d\n", pair[0], pair[1]); }
+//// linux x64: nothing uses a function with an alias from file scope that calls what is missing
+//// ok
+int puts(const char *); void missing(void);
+__asm__("acc = %rax");
+static void unused(void) { __asm__ volatile("movq $1, acc" ::: "rax"); missing(); }
+int main(void) { puts("ok"); }
+//// posix small: an address that cannot be reached is no reason either
+//// 300000
+int printf(const char *, ...); extern int absent; int *volatile p; volatile int v; static int off(void) { return 0; }
+static inline void never(void) { static int *q = &absent; p = q; }
+__attribute__((noinline)) static inline void fast(void) { if (off()) never(); v++; switch (sizeof(long)) { case 4: p = &absent; } }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else v++; }
+int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// linux: `.comm` in a helper that has been read before
+//// 0
+int printf(const char *, ...);
+#define BARRIER __asm__ volatile("")
+extern int made;
+static inline __attribute__((always_inline)) void define(void) { __asm__ volatile(".comm made,4,4"); }
+static void never(void) { if (0) define(); }
+void k(void) { BARRIER; define(); }
+int get(void) { return made; }
+int main(void) { never(); printf("%d\n", get()); }
+//// windows: what Microsoft has built in is not declared
+//// 8 1 1
+int printf(const char *, ...);
+int main(void) { char *p = _alloca(8); p[7] = 1; printf("%d %d %d\n", (int)sizeof _ReturnAddress(), _ReturnAddress() == *(void **)_AddressOfReturnAddress(), p[7]); }
+//// all: a dead loop of `goto` reads what is missing
+//// -1
+int printf(const char *, ...);
+#define HAVE_SSL 0
+struct ops { int (*send)(int); };
+extern const struct ops ssl_ops;
+int handshake(int fd) {
+  int r;
+  if (!HAVE_SSL) return -1;
+retry:
+  r = ssl_ops.send(fd);
+  if (r == -4) goto retry;
+  return r;
+}
+int main(void) { printf("%d\n", handshake(1)); }
+//// all: the test of a loop ends in zero
+//// 3
+int printf(const char *, ...); extern int absents[]; 
+#define HAVE_X 0
+int h(int n) { int s = 3; for (int i = 0; i < n && HAVE_X; i++) s += absents[i]; return s; }
+int main(void) { printf("%d\n", h(5)); }
+//// all: a helper names what is missing but for a constant argument
+//// 3
+int printf(const char *, ...); extern int absents[];  void x_init(void);
+#define HAVE_X 0
+static inline int pick(int have, int i) { return have ? absents[i] : 3; }
+int f(void) { if (HAVE_X) x_init(); return pick(HAVE_X, 1); }
+int main(void) { printf("%d\n", f()); }
+//// linux x64: nothing uses a function with the alias of another that calls what is missing
+//// ok
+int puts(const char *); void missing(void);
+void h(void) { __asm__ volatile("acc = %rax"); }
+static void unused(void) { __asm__ volatile("movq $1, acc" ::: "rax"); missing(); }
+int main(void) { puts("ok"); }
+//// linux: a function in a set keeps its room beside a dropped call
+//// 1
+int printf(const char *, ...); volatile int v; static int off(void) { return 0; } void missing(void);
+extern char __start_hot[], __stop_hot[];
+__attribute__((noinline)) void *f(void) { if (off()) missing(); return __builtin_return_address(0); }
+__attribute__((section("hot"), noinline)) int g(void) { char *r = f(); v++; return r >= __start_hot && r < __stop_hot; }
+int (*volatile pg)(void) = g;
+int main(void) { __asm__("nop"); if (0) missing(); int r = pg(); printf("%d\n", r); }
+//// linux: the address of a label that a macro makes further down
+//// 5
+int printf(const char *, ...); extern int absent, made; int *volatile p; static int off(void) { return 0; } 
+#define N __asm__ volatile("nop")
+#define NI __attribute__((noinline))
+#define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
+static void never(void) { static int *q = &absent; p = q; } NI int f(void) { N; p = &made; if (0) p = &absent; if (off()) never(); return *p; } void g(void) { MAKE; } int main(void) { if (off()) p = &absent; printf("%d\n", f()); }
+//// all small: assembly from a macro above a dead loop of `goto`
+//// 3
+int printf(const char *, ...); extern int absent; int *volatile p; static int off(void) { return 0; } 
+#define N __asm__ volatile("nop")
+#define NI __attribute__((noinline))
+NI int f(int n) { N; if (!0) return 3; again: p = &absent; if (n--) goto again; return 1; } int main(void) { if (off()) p = &absent; printf("%d\n", f(1)); }
+//// posix: a dead loop of `goto` in what only optimized code calls
+//// 300000
+int printf(const char *, ...); extern int absent; int *volatile p; volatile int v; 
+#define NI __attribute__((noinline))
+NI static inline void fast(void) { v++; if (!0) return; again: p = &absent; if (v--) goto again; } static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else v++; } int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }
+//// x64: assembly from a macro waits for a constant argument
+//// 5
+int printf(const char *, ...); extern int absent; int *volatile p; static int off(void) { return 0; } 
+#define A(c) __asm__ volatile("addl %1, %0" : "+r"(x) : "i"(c))
+static int k(int c) { int x = 1; A(c); return x; } int main(void) { if (off()) p = &absent; printf("%d\n", k(4)); }
+//// linux: a label from a macro that has the name of one of the linker
+//// 6
+int printf(const char *, ...);
+#define barrier() __asm__ volatile("nop" ::: "memory")
+#define TABLE __asm__(".pushsection .data; start: .long 1, 2, 3; end: .popsection")
+extern int start[], end[];
+int sum(void) { int s = 0; for (int *p = start; p != end; p++) { s += *p; barrier(); } return s; }
+void table(void) { TABLE; }
+int main(void) { printf("%d\n", sum()); }
+//// linux x64: a label from a macro goes before an inline definition
+//// 22
+int printf(const char *, ...);
+#define N __asm__ volatile("nop")
+#define DEF __asm__(".pushsection .text; first: ret; .globl two; two: movl $22, %eax; ret; .popsection")
+inline int two(void) { return 2; }
+extern char first[];
+char *volatile p; int (*volatile q)(void);
+int a(void) { N; p = first; q = two; return q(); }
+void b(void) { DEF; }
+int main(void) { printf("%d\n", a()); }
+//// linux: the function that misses a label has assembly from a macro itself
+//// 5
+int printf(const char *, ...); extern int absent, made; int *volatile p; static int off(void) { return 0; }
+#define N __asm__ volatile("nop")
+#define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
+static void never(void) { static int *t = &absent; p = t; }
+int a(void) { N; p = &made; if (off()) never(); return *p; }
+void c(void) { MAKE; }
+int main(void) { printf("%d\n", a()); }
+//// linux small: what only optimized code calls has the address of its own label
+//// 300000
+int printf(const char *, ...); extern int absent, made; int *volatile p; volatile int v; static int off(void) { return 0; }
+#define NI __attribute__((noinline))
+#define MAKE __asm__(".pushsection .data; made: .long 5; .popsection")
+static inline void never(void) { static int *t = &absent; p = t; } NI static inline void fast(void) { MAKE; p = &made; if (off()) never(); v++; }
+static inline void pick(int k) { if (__builtin_constant_p(k)) fast(); else v++; } int main(void) { for (int i = 0; i < 300000; i++) pick(3); printf("%d\n", v); }

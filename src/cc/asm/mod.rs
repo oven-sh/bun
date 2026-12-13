@@ -152,10 +152,12 @@ struct Blank {
     origin: u32,
 }
 
-struct Condition {
-    is_on: bool,
-    /// Or nothing of it is to be.
-    has_been_on: bool,
+#[derive(PartialEq)]
+enum Condition {
+    NotYetOn,
+    On,
+    /// For the rest of it.
+    Off,
 }
 
 #[derive(Clone, PartialEq)]
@@ -290,6 +292,8 @@ struct Assembler {
     texts_in_use: u32,
     /// By symbol, as in `Known::Alias`.
     assignments: BTreeMap<u32, u32>,
+    #[cfg_attr(mordant, allow(field_valid_only_when))]
+    // `Within` is also told without an assembler.
     remembered: BTreeSet<(u8, Vec<u8>)>,
     end_of_data: Option<Place>,
     /// By name and group.
@@ -770,7 +774,7 @@ impl Assembler {
     }
 
     fn is_on(&self) -> bool {
-        self.conditions.last().is_none_or(|it| it.is_on)
+        self.conditions.last().is_none_or(|it| *it == Condition::On)
     }
 
     fn statement(&mut self, statement: &[u8], reader: Reader<'_>) -> Res {

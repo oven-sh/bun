@@ -46,7 +46,7 @@ mod platform {
     use bstr::BStr;
     use bun_bundler::c::compiler::{self, Process};
     use bun_cc::relocatable::Role;
-    use bun_cc::{Diagnostic, Library, Options, Sink, Source, Target};
+    use bun_cc::{Diagnostic, Options, Sink, Source, Target};
     use bun_cc_runtime::{Bound, Program, Purpose, System};
     use bun_jsc::{JSGlobalObject, JSType, JsError, JsResult};
     use bun_removable_features::Feature;
@@ -224,10 +224,7 @@ mod platform {
         for [name, value] in &request.defines {
             options.define(name, value);
         }
-        for name in request.libraries {
-            let is_required = true;
-            options.libraries.push(Library { name, is_required });
-        }
+        options.libraries = request.libraries;
         let names = functions.iter().map(|it| it.base_name.as_bytes().to_vec());
         options.asked_for = names.collect();
         if options.names_libraries() {

@@ -29,6 +29,7 @@ struct Field {
     asked: u64,
     is_packed: bool,
     is_bits: bool,
+    is_in_union: bool,
     counts_for_alignment: bool,
 }
 /// All numbers are bits.
@@ -38,7 +39,6 @@ struct Cursor {
     align: u64,
     pack: u64,
     pack_of_flags: u64,
-    is_union: bool,
     /// GCC counts such steps, and the bits behind the last one.
     stride: u64,
     /// Of the bit-field that has begun a unit: the size of its type and its width.
@@ -114,7 +114,7 @@ impl Cursor {
             };
             self.align = self.align.max(at_most(of_type, self.pack));
         }
-        if self.is_union {
+        if f.is_in_union {
             return self.take(f.width);
         }
         let mut has_to_be_aligned = !self.is_aligned_to(wanted);
@@ -184,7 +184,7 @@ impl Cursor {
         let former = self.first_of_unit.take();
         if !f.is_bits {
             return self.place_as_clang(f);
-        } else if self.is_union {
+        } else if f.is_in_union {
             return self.take(if f.width == 0 { 8 } else { f.size_of_type });
         }
         let mut align = f.size_of_type;
@@ -253,7 +253,6 @@ impl Tu {
             align: 8,
             pack: record.pack * 8,
             pack_of_flags: self.g.options.pack as u64 * 8,
-            is_union: record.is_union,
             stride: (at.align.max(self.biggest_alignment()) * 8) as u64,
             ..Cursor::default()
         };
@@ -271,6 +270,7 @@ impl Tu {
                 asked: (m.off >> 1) as u64 * 8,
                 is_packed: (m.off | at.fl) & A_PACKED != 0,
                 is_bits: m.is_bf,
+                is_in_union: record.is_union,
                 counts_for_alignment: !m.is_bf
                     || m.name != 0
                     || self.convention == Convention::Aapcs,

@@ -176,10 +176,17 @@ struct Object<'a> {
     known_as: &'a [(usize, u32)],
     /// Of what is common.
     alignments: Vec<(&'a [u8], u32)>,
+    import: Import<'a>,
+}
+
+#[derive(Copy, Clone, Default)]
+enum Import<'a> {
+    #[default]
+    Plain,
     /// The name by which its archive has a member that goes with it.
-    leads_to: Option<&'a [u8]>,
+    LeadsTo(&'a [u8]),
     /// A name that the library may only know as this number.
-    number_in_library: Option<(&'a [u8], u16)>,
+    Numbered(&'a [u8], u16),
 }
 
 impl Object<'_> {
@@ -353,7 +360,10 @@ impl Link {
         self.objects.has_any = true;
         let result = read(bytes, self.target).and_then(|object| {
             self.place_object(&object, None)?;
-            let next = object.leads_to.map(<[u8]>::to_vec);
+            let next = match object.import {
+                Import::LeadsTo(name) => Some(name.to_vec()),
+                Import::Plain | Import::Numbered(..) => None,
+            };
             self.note_libraries_of(object, path);
             Ok(next)
         });
@@ -373,7 +383,7 @@ impl Link {
             let pair = [name, to].map(|it| self.global(it, false));
             self.objects.alternates.push(pair);
         }
-        if let (Some((name, number)), [library]) = (object.number_in_library, &object.libraries[..])
+        if let (Import::Numbered(name, number), [library]) = (object.import, &object.libraries[..])
         {
             let with_number = [name, format!("#{number}#").as_bytes(), library].concat();
             let pair = [name, &with_number].map(|it| self.global(it, false));

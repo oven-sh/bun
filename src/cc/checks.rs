@@ -146,7 +146,7 @@ impl Tu {
         self.err(&format!("redefinition of {}", lossy(self.name(name))))
     }
     #[cold]
-    fn conflicting_types<T>(&mut self, name: u32, former: Ty, ty: Ty) -> Res<T> {
+    pub(crate) fn conflicting_types<T>(&mut self, name: u32, former: Ty, ty: Ty) -> Res<T> {
         let (name, former, ty) = (
             lossy(self.name(name)),
             self.spell_type(former),

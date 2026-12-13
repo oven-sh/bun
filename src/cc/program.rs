@@ -3,7 +3,7 @@ use crate::decl::{Direction, Late, When};
 use crate::entries::Engine;
 use crate::features::{self, Features};
 use crate::ir::{AGG, F64, FN_ADDS_TO_SET, FN_ASM, FN_NO_TIER, FnIr, I8, I32, Ir, labels_of_asm};
-use crate::lex::{KindOfText, Text, tidy};
+use crate::lex::{KindOfText, Text, Word, tidy};
 use crate::link::{Call, G_FUNC, G_OF_OBJECT, G_POINTED_TO, Link, Rules, hash};
 use crate::object::{Place, Surroundings};
 use crate::pp::{File, OWN_HEADERS};
@@ -144,8 +144,20 @@ pub(crate) enum Remedy {
     LeaveSkippedBodiesAlone,
     OptimizeToLink,
     SpareWhatIsUnused,
+    ReadAssemblyFirst,
     ExpandWhatIsSkipped,
     KeepVariablesFromLibrary,
+}
+
+#[derive(Copy, Clone, Default, PartialEq)]
+pub(crate) enum Standard {
+    /// C17, and what of C23 does not get in its way.
+    #[default]
+    NotNamed,
+    C90,
+    C99,
+    C11,
+    C23,
 }
 
 #[derive(Copy, Clone, Default)]
@@ -208,7 +220,7 @@ pub struct Options {
     pub system_framework_dirs: Vec<Vec<u8>>,
     pub library_dirs: Vec<Vec<u8>>,
     pub system_library_dirs: Vec<Vec<u8>>,
-    pub libraries: Vec<Library>,
+    pub libraries: Vec<Vec<u8>>,
     pub(crate) libraries_of_flags: Vec<LibraryOfFlags>,
     /// The paths of archives of which all members count.
     pub(crate) whole_archives: Vec<Vec<u8>>,
@@ -233,11 +245,7 @@ pub struct Options {
     pub(crate) features: Features,
     pub(crate) common: bool,
     pub(crate) gnu89_inline: bool,
-    pub(crate) is_c23: bool,
-    /// A flag says so.
-    pub(crate) is_older_than_c23: bool,
-    pub(crate) is_c90: bool,
-    pub(crate) is_older_than_c11: bool,
+    pub(crate) standard: Standard,
     pub(crate) finite_loops: Option<bool>,
     pub(crate) clears_variables: bool,
     pub(crate) places_shared_by: Variables,
@@ -262,12 +270,13 @@ pub struct Options {
     pub asked_for: Vec<Vec<u8>>,
     /// So `main` may be in a library.
     pub is_program: bool,
-    /// Where the counter of every function starts, whatever its size.
+    /// Where the counter of every function starts, whatever its size. The program waits for the optimizer.
     pub optimizes_after: Option<u32>,
-    pub waits_for_optimizer: bool,
     /// Only code that is never run names what is missing.
     pub(crate) needs_optimizer_to_link: bool,
     pub(crate) spares_what_is_unused: bool,
+    /// To see which functions can be left to the optimizer.
+    pub(crate) reads_assembly_first: bool,
     /// The braces in the text of a function need not pair up.
     pub(crate) expands_what_is_skipped: bool,
     pub(crate) former_error: Option<Diagnostic>,
@@ -325,6 +334,10 @@ impl Options {
             Some(Remedy::LeaveSkippedBodiesAlone) => self.leaves_skipped_bodies_alone = true,
             Some(Remedy::OptimizeToLink) => self.needs_optimizer_to_link = true,
             Some(Remedy::SpareWhatIsUnused) => self.spares_what_is_unused = true,
+            Some(Remedy::ReadAssemblyFirst) => {
+                self.reads_assembly_first = true;
+                self.keeps_variables_from_library = false;
+            }
             Some(Remedy::ExpandWhatIsSkipped) => {
                 self.expands_what_is_skipped = true;
                 let is_due_to_skipping = error.message.starts_with("unsupported: ")
@@ -339,12 +352,6 @@ impl Options {
         }
         error.remedy.is_some()
     }
-}
-
-#[derive(Clone)]
-pub struct Library {
-    pub name: Vec<u8>,
-    pub is_required: bool,
 }
 
 /// It may be missing.
@@ -446,6 +453,8 @@ pub(crate) struct Global {
     pub(crate) resources: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
     /// Bodies that have been skipped.
     pub(crate) to_check: Vec<u32>,
+    /// The other bodies that are part of the program.
+    pub(crate) stay_uncalled: Vec<u32>,
     pub(crate) stack_limit: usize,
     pub(crate) text: Text,
     pub(crate) known_names: u32,
@@ -497,6 +506,8 @@ pub(crate) struct Global {
     pub(crate) bytes_searched: usize,
     pub(crate) files_searched: usize,
     pub(crate) may_define_labels: Vec<u32>,
+    /// It is too late for another attempt.
+    pub(crate) is_linked: bool,
     pub(crate) statements_read: u32,
     pub(crate) spare: Vec<Ir>,
     pub(crate) statics: UVec<crate::decl::Static>,
@@ -543,6 +554,10 @@ impl Global {
         let is_in = |dirs: &[Vec<u8>]| dirs.iter().any(|it| path.starts_with(it));
         (is_in(&self.options.include_dirs) || !is_in(&self.options.system_include_dirs))
             && !path.starts_with(crate::pp::OWN_HEADERS)
+    }
+    fn mentions_asm(&self) -> bool {
+        let mut own = self.files.iter().filter(|it| self.is_of_program(&it.path));
+        own.any(|it| self.text.may_have(Word::Asm, it.start as usize, it.len))
     }
     pub(crate) fn optimizes_ahead(&self) -> bool {
         !self.link.runs_here()
@@ -777,8 +792,8 @@ impl Compiler {
             files.push((file, (g.bytes_read - before) as u32, g.link.next_position()));
         }
         g.link_with_libraries_ahead_of(None);
-        for Library { name, is_required } in &g.options.libraries {
-            if !g.link.link_with(name, None) && *is_required {
+        for name in &g.options.libraries {
+            if !g.link.link_with(name, None) {
                 return Err(format!("could not load the library \"{}\"", lossy(name)).into());
             }
         }
@@ -1017,6 +1032,13 @@ impl Tu {
                 {
                     Some(Remedy::SpareWhatIsUnused)
                 }
+                true if !g.options.reads_assembly_first
+                    && !g.optimizes_ahead()
+                    && !shares
+                    && g.mentions_asm() =>
+                {
+                    Some(Remedy::ReadAssemblyFirst)
+                }
                 false if !g.options.expands_what_is_skipped && !error.path.is_empty() => {
                     Some(Remedy::ExpandWhatIsSkipped)
                 }
@@ -1105,6 +1127,7 @@ impl Tu {
             let kept = all.all().iter().filter(is_kept);
             kept.for_each(|&it| self.g.exported.push(it));
             self.g.to_check.clear();
+            self.g.stay_uncalled.clear();
         }
     }
     fn export_main_of_object(&mut self) {
@@ -1131,6 +1154,9 @@ impl Tu {
             .map(|name| self.g.link.global(name, false))
             .collect();
         self.drop_exports_but(&asked_for);
+        if self.g.options.reads_assembly_first {
+            self.look_for_asm_from_macros()?;
+        }
         let (mut roots, mut is_read) = (self.called_from_outside(), BTreeSet::new());
         let to_find = self.g.options.names_to_find.iter();
         roots.extend(to_find.map(|it| self.g.link.global(it, false)));
@@ -1181,6 +1207,12 @@ impl Tu {
             entries = self.define_entries(engine)?;
             self.g.link.add_given_objects();
         }
+        let mut named_early = Vec::new();
+        if self.g.options.reads_assembly_first {
+            let all = core::mem::take(&mut self.g.may_define_labels).into_iter();
+            let all = Vec::from_iter(all.map(|g| [self.g.link.syms[g].body, g]));
+            named_early = self.compile_what_others_count_on(all, false)?;
+        }
         for f in core::mem::take(&mut self.g.may_define_labels) {
             let s = self.g.link.syms[f];
             let flags = match (self.g.optimizes_ahead(), s.body) {
@@ -1210,7 +1242,8 @@ impl Tu {
             roots.extend(entries.iter().filter(|&&it| it != 0));
             roots.retain(|&f| self.g.link.defines(f));
             if self.g.options.needs_optimizer_to_link {
-                self.leave_to_optimizer_what_names_missing_symbols(&roots)?;
+                named_early.extend(&roots);
+                self.leave_to_optimizer_what_names_missing_symbols(&named_early)?;
             }
             let l = &mut self.g.link;
             l.follow_uses_from(&roots);
@@ -1286,6 +1319,7 @@ impl Tu {
         self.g.link.refuse_addresses_in_code();
         self.g.link.make_unused_imports_optional();
         self.require_to_have_known()?;
+        self.g.is_linked = true;
         Ok(interface)
     }
 }

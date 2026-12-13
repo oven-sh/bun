@@ -415,7 +415,7 @@ impl Program {
     ) -> Result<Program, Diagnostic> {
         let host = Box::new(HostOf(Arc::clone(&system)));
         let has_spare_core = std::thread::available_parallelism().is_ok_and(|it| it.get() > 1);
-        let optimizes_meanwhile = has_spare_core && !options.waits_for_optimizer;
+        let optimizes_meanwhile = has_spare_core && options.optimizes_after.is_none();
         let context = Arc::new_cyclic(|itself| Context {
             compile_for_first_call,
             compile_what_is_hot,

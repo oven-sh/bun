@@ -59,6 +59,15 @@ impl Assembled {
         self.symbols.iter().any(is_meant) || self.has_other_names()
     }
 
+    pub(crate) fn has_to_do_with_others(&self) -> bool {
+        let is_open =
+            |it: &OwnSymbol| it.binding == Binding::Weak || matches!(it.place, Place::Undefined);
+        let adds_to = |it: &OwnSection| it.size != 0 && it.contents != Contents::Ignored;
+        self.defines_for_others()
+            || self.symbols.iter().any(is_open)
+            || self.sections.iter().skip(1).any(adds_to)
+    }
+
     fn has_other_names(&self) -> bool {
         !(self.alternates.is_empty() && self.versions.is_empty())
     }

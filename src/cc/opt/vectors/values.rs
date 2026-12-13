@@ -527,7 +527,7 @@ impl Stage<'_, '_> {
         if matches!(d.op, MOD | UMOD) {
             let product = f.bin(MUL, I32, v, b);
             v = f.bin(SUB, I32, a, product);
-        } else if f.is_arm64 && !f.known[b].excludes(0) {
+        } else if f.is_arm64() && !f.known[b].excludes(0) {
             let zero = f.int(I32, 0);
             let is_allowed = f.cmp(C_NE, b, zero);
             v = f.select(is_allowed, v, zero);
@@ -702,18 +702,16 @@ impl Stage<'_, '_> {
         }
         no()
     }
-    pub(super) fn extremes(
-        &mut self,
-        takes_lesser: bool,
-        e: Element,
-        a: &[V],
-        b: &[V],
-    ) -> Option<Parts> {
-        let (sign, name) = (e.sign(), if takes_lesser { "min" } else { "max" });
-        let letter = letter_for(e.size);
+    /// `order` is `LESS` or `GREATER`.
+    pub(super) fn extremes(&mut self, order: u8, e: Element, a: &[V], b: &[V]) -> Option<Parts> {
+        let (name, test) = match order {
+            LESS => ("min", LT),
+            _ => ("max", GT),
+        };
+        let (sign, letter) = (e.sign(), letter_for(e.size));
         self.both(a, b, |r, x, y| match r.arch() {
             _ if e.size == 8 => {
-                let mask = r.compute(if takes_lesser { LT } else { GT }, e, x, y)?;
+                let mask = r.compute(test, e, x, y)?;
                 Some(r.blend(mask, x, y))
             }
             Arch::X64 => Some(r.sse(&format!("p{name}{sign}{letter}"), true, x, y)),
@@ -739,7 +737,7 @@ impl Stage<'_, '_> {
         if let Some((cc, x, y)) = self.m.f.as_extreme(v) {
             let e = whole(size, is_unsigned(cc) || self.common_size(x, y).1);
             let (a, b) = (self.lanes_of(x, size)?, self.lanes_of(y, size)?);
-            return self.extremes(orders_of(cc) == LESS, e, &a, &b);
+            return self.extremes(orders_of(cc), e, &a, &b);
         }
         if let Some(x) = self.as_magnitude(&d) {
             let from = [1, 2, 4, 8]

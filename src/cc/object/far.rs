@@ -4,11 +4,17 @@ use crate::link::*;
 
 const LONGEST: usize = 15;
 
+/// Of the number of the base register.
+#[derive(Copy, Clone)]
+struct Extension {
+    byte: usize,
+    bit: u8,
+    is_inverted: bool,
+}
+
 struct Instruction {
     len: usize,
-    /// Of the byte that has the extension of the base register, and the bit.
-    extension: Option<(usize, u8)>,
-    is_inverted: bool,
+    extension: Option<Extension>,
     /// One byte long.
     plain_opcode: Option<u8>,
     operands_at: usize,
@@ -45,11 +51,16 @@ fn decode(code: &[u8; 2 * LONGEST]) -> Option<Instruction> {
     }
     let (mut extension, mut is_wide) = (None, false);
     if code[at] & 0xf0 == 0x40 {
-        (extension, is_wide) = (Some((at, 1)), code[at] & 8 != 0);
+        extension = Some(Extension {
+            byte: at,
+            bit: 1,
+            is_inverted: false,
+        });
+        is_wide = code[at] & 8 != 0;
         word = if is_wide { 4 } else { word };
         at += 1;
     }
-    let (mut is_inverted, mut third_register) = (false, u8::MAX);
+    let mut third_register = u8::MAX;
     let (map, skipped) = match code[at..at + 2] {
         [0x0f, 0x38] => (2, 2),
         [0x0f, 0x3a] => (3, 2),
@@ -59,7 +70,11 @@ fn decode(code: &[u8; 2 * LONGEST]) -> Option<Instruction> {
             (1, 2)
         }
         [first @ (0xc4 | 0x62 | 0x8f), rest] if first != 0x8f || rest & 8 != 0 => {
-            (extension, is_inverted) = (Some((at + 1, 0x20)), true);
+            extension = Some(Extension {
+                byte: at + 1,
+                bit: 0x20,
+                is_inverted: true,
+            });
             third_register = !code[at + 2] >> 3 & 7;
             if first == 0x62 {
                 (rest & 7, 4)
@@ -109,7 +124,6 @@ fn decode(code: &[u8; 2 * LONGEST]) -> Option<Instruction> {
     (len <= LONGEST).then_some(Instruction {
         len,
         extension,
-        is_inverted,
         plain_opcode: (map == 0).then_some(opcode),
         operands_at,
         third_register,
@@ -175,7 +189,7 @@ impl Link {
             }
             (Some(0x8f), _) | (Some(0xff), 3 | 5) => return false,
             (Some(..=0x3f | 0x84..=0x8b), RSP)
-                if (it.extension).is_some_and(|it| code[it.0] & 0xfc == 0x48) =>
+                if (it.extension).is_some_and(|it| code[it.byte] & 0xfc == 0x48) =>
             {
                 return false;
             }
@@ -183,8 +197,8 @@ impl Link {
                 let mut free = [RSI, RDI, RBX].into_iter();
                 let free = free.find(|&r| r != register && r != it.third_register);
                 let free = free.unwrap_or(RBX);
-                if let Some((byte, bit)) = it.extension {
-                    code[byte] = code[byte] & !bit | if it.is_inverted { bit } else { 0 };
+                if let Some(it) = it.extension {
+                    code[it.byte] = code[it.byte] & !it.bit | (it.is_inverted as u8 * it.bit);
                 }
                 // lea rsp, [rsp-128]; push free; mov free, word; ...; pop free; lea rsp, [rsp+128]
                 first.extend([0x48, 0x8d, 0x64, 0x24, 0x80, 0x50 | free]);

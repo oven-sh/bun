@@ -1882,7 +1882,7 @@ impl Tu {
                     }
                     depth -= 1;
                 }
-                D_ELIFDEF | D_ELIFNDEF if o.is_strict && o.is_older_than_c23 => {}
+                D_ELIFDEF | D_ELIFNDEF if o.is_strict && o.is_older_than_c23() => {}
                 d @ (D_ELIF | D_ELSE | D_ELIFDEF | D_ELIFNDEF) if depth == 0 => {
                     self.note_alternative(d)?;
                     if *self.conds.last() & 1 != 0 {
@@ -2298,7 +2298,7 @@ impl Tu {
                 Ok(PpVal { v, u })
             }
             IDENT => Ok(PpVal {
-                v: (!self.g.options.is_older_than_c23 && self.name(t.v()) == b"true") as i64,
+                v: (!self.g.options.is_older_than_c23() && self.name(t.v()) == b"true") as i64,
                 u: false,
             }),
             LP => {

@@ -267,7 +267,7 @@ impl Unroller<'_> {
         cost
     }
     /// Of one turn. Those of inner loops are known.
-    fn cost_of_turn(&mut self, l: u32, frees_slots: bool) -> u32 {
+    fn cost_of_turn(&mut self, l: u32, aim: Aim) -> u32 {
         let (c, mut cost, mut roots) = (self.c, 0, Vec::new());
         (self.stamp, self.shifts_bytes) = (self.stamp + 1, false);
         self.seen.resize(self.f.insts.len(), 0);
@@ -294,7 +294,8 @@ impl Unroller<'_> {
                 cost += match d.op {
                     PART | PROOF | ASSUME | JMP | STOP | ASM => 0,
                     LOAD | STORE
-                        if frees_slots && self.becomes(d.a, MOST_LEVELS) != Becomes::Other =>
+                        if aim == Aim::FreeSlots
+                            && self.becomes(d.a, MOST_LEVELS) != Becomes::Other =>
                     {
                         0
                     }
@@ -552,7 +553,7 @@ pub(super) fn unroll_loops(f: &mut Func, c: &Cfg, world: &World<'_>, aim: Aim) -
     for l in 0..c.loops.len() {
         if let Some(short) = it.shorts[l] {
             let cost = it
-                .cost_of_turn(l as u32, frees_slots)
+                .cost_of_turn(l as u32, aim)
                 .saturating_mul(short.turns)
                 .min(TOO_MUCH);
             let mut insts = c.loops[l].blocks.iter().flat_map(|&b| &it.f.block(b).insts);

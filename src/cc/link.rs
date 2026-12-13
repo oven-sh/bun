@@ -1287,7 +1287,7 @@ impl Link {
     /// The function to which a word in a list of constructors or destructors leads.
     pub(crate) fn function_listed_at(&mut self, at: u32) -> Option<u64> {
         let listed = u64::from_le_bytes(self.read_array(at));
-        if listed.wrapping_sub(self.base) < BYTES_OF_PROGRAM as u64 {
+        if area_near(listed.wrapping_sub(self.base) as i64).is_some() {
             return Some(listed);
         } else if self.runs_here() {
             return Some(listed).filter(|it| ![0, u64::MAX].contains(it));
@@ -1716,7 +1716,7 @@ impl Tu {
         if *state & B_WAITS != 0 {
             *state &= !B_WAITS;
             if self.g.lazy && self.has_address_of_what_is_missing() {
-                self.compile_what_has_asm_from_macros()?;
+                self.compile_what_has_asm_from_macros(|it| &mut it.to_check)?;
             }
             self.optimize_ahead_of_first_call(g)?;
             self.compile_if_skipped(g)?;
@@ -1728,7 +1728,10 @@ impl Tu {
         let to = self.g.link.aliased(g);
         self.compile_for_call(to)?;
         if self.g.lazy && self.g.link.is_missing(to) {
-            self.compile_what_has_asm_from_macros()?;
+            self.compile_what_has_asm_from_macros(|it| &mut it.to_check)?;
+            if self.g.link.is_missing(to) {
+                self.compile_what_has_asm_from_macros(|it| &mut it.stay_uncalled)?;
+            }
         }
         let l = &mut self.g.link;
         if l.syms[to].addr == 0 {

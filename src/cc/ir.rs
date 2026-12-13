@@ -478,8 +478,15 @@ impl Ir {
         }
         None
     }
-    /// The nodes, and whether the baseline comes by them.
     pub(crate) fn assembly_in_order(&self) -> Vec<(u32, bool)> {
+        self.nodes_in_order(&|d| (d.op, d.x) == (ASM, HAS_CODE))
+    }
+    pub(crate) fn addresses_in_baseline(&self) -> impl Iterator<Item = u32> {
+        let all = self.nodes_in_order(&|d| d.op == GADDR).into_iter();
+        all.filter(|it| it.1).map(|it| self.nodes[it.0].a)
+    }
+    /// And whether the baseline comes by them.
+    fn nodes_in_order(&self, is_wanted: &dyn Fn(&Node) -> bool) -> Vec<(u32, bool)> {
         let (mut all, mut left, mut is_live) = (Vec::new(), Vec::new(), true);
         let mut is_meant = vec![false; self.alias.n() as usize];
         let place = |l: u32| resolve(&self.alias, l) as usize;
@@ -507,8 +514,8 @@ impl Ir {
             while let Some(n) = left.pop() {
                 let (d, first) = (self.nodes[n], left.len());
                 goes_on &= d.op != TRAP && (d.op != CALL || d.x & CALL_NORETURN == 0);
+                all.extend(is_wanted(&d).then_some((n, is_live)));
                 if (d.op, d.x) == (ASM, HAS_CODE) {
-                    all.push((n, is_live));
                     let labels = labels_of_asm(&self.extra, &d).iter();
                     labels.for_each(|&l| is_meant[place(l)] |= is_live);
                 }

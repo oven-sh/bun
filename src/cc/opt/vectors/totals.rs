@@ -29,7 +29,7 @@ impl<'a, 'b> Stage<'a, 'b> {
     fn combined(&mut self, it: &Total, a: &[V], b: &[V]) -> Option<Parts> {
         match it.how {
             Combine::By(op) => self.computed_by(op, it.element, a, b),
-            Combine::Extreme(cc) => self.extremes(orders_of(cc) == LESS, it.element, a, b),
+            Combine::Extreme(cc) => self.extremes(orders_of(cc), it.element, a, b),
         }
     }
     /// In a lane.

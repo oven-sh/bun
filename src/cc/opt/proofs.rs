@@ -148,7 +148,7 @@ impl Func {
     pub(super) fn take_over_what_is_proven_on_entry(&mut self, c: &Cfg) {
         self.move_proofs(c);
         self.forget_what_is_proven();
-        if !self.is_arm64 {
+        if !self.is_arm64() {
             self.features |= self.proven_on_entry as Features & (AVX | AVX2 | BMI | BMI2 | FMA);
         }
     }
@@ -170,10 +170,10 @@ impl Func {
         }
         c = c.renewed(self);
         self.move_proofs(&c);
-        let insts = &self.insts;
+        let (insts, is_arm64) = (&self.insts, self.is_arm64());
         for it in &mut self.blocks {
             it.insts.retain(|&v| insts[v].op != PROOF);
-            it.has_avx2 |= !self.is_arm64 && it.proven & AVX2 as u64 != 0;
+            it.has_avx2 |= !is_arm64 && it.proven & AVX2 as u64 != 0;
         }
         c
     }

@@ -4,7 +4,7 @@ use crate::features::{
 };
 use crate::float::Format;
 use crate::library::is_part_of_c_library;
-use crate::program::{Diagnostic, Language, LibraryOfFlags, Options, Variables};
+use crate::program::{Diagnostic, Language, LibraryOfFlags, Options, Standard, Variables};
 use crate::target::{Convention, Target};
 use crate::util::lossy;
 
@@ -597,9 +597,22 @@ impl Options {
         self.char_is_unsigned.unwrap_or(as_usual)
     }
 
+    pub(crate) fn is_c90(&self) -> bool {
+        self.standard == Standard::C90
+    }
+
+    pub(crate) fn is_c23(&self) -> bool {
+        self.standard == Standard::C23
+    }
+
+    pub(crate) fn is_older_than_c23(&self) -> bool {
+        !matches!(self.standard, Standard::NotNamed | Standard::C23)
+    }
+
     /// Even if the condition is no constant.
     pub(crate) fn loops_may_not_end(&self) -> bool {
-        !self.finite_loops.unwrap_or(!self.is_older_than_c11)
+        let is_old = matches!(self.standard, Standard::C90 | Standard::C99);
+        !self.finite_loops.unwrap_or(!is_old)
     }
 
     pub(crate) fn trusts_name(&self, name: &[u8]) -> bool {
@@ -615,22 +628,22 @@ impl Options {
         };
         let is_among = |names| is_listed(names, name) || is_listed(names, twin);
         is_among(NOT_IN_ANY_STANDARD)
-            || (self.is_c90 && is_among(SINCE_C99))
-            || (!self.is_c23 && is_among(SINCE_C23))
+            || (self.is_c90() && is_among(SINCE_C99))
+            || (!self.is_c23() && is_among(SINCE_C23))
     }
 
     pub(crate) fn has_inline_of_gnu89(&self) -> bool {
-        self.gnu89_inline || (self.is_c90 && !self.target.follows_microsoft())
+        self.gnu89_inline || (self.is_c90() && !self.target.follows_microsoft())
     }
 
     /// And whether each is left to the program.
     pub(crate) fn words_that_may_be_names(&self) -> [(&'static [u8], bool); 4] {
-        let lacks_inline = self.is_c90 && !self.target.follows_microsoft();
+        let lacks_inline = self.is_c90() && !self.target.follows_microsoft();
         [
             (b"asm", self.lacks_asm),
-            (b"typeof", self.lacks_asm && !self.is_c23),
+            (b"typeof", self.lacks_asm && !self.is_c23()),
             (b"inline", self.lacks_asm && lacks_inline),
-            (b"restrict", self.is_c90),
+            (b"restrict", self.is_c90()),
         ]
     }
 
@@ -642,19 +655,16 @@ impl Options {
     fn take_standard(&mut self, name: &[u8]) {
         let prefixes: [&[u8]; 3] = [b"gnu", b"c", b"iso9899:"];
         let year = prefixes.iter().find_map(|it| name.strip_prefix(*it));
-        let version: &'static [u8] = match year.unwrap_or_default() {
-            b"89" | b"90" | b"1990" => b"",
-            b"199409" => b"199409L",
-            b"99" | b"9x" | b"1999" | b"199x" => b"199901L",
-            b"11" | b"1x" | b"2011" => b"201112L",
-            b"17" | b"18" | b"2017" | b"2018" => b"201710L",
-            b"23" | b"2x" | b"2024" => b"202311L",
+        let version: &'static [u8];
+        (self.standard, version) = match year.unwrap_or_default() {
+            b"89" | b"90" | b"1990" => (Standard::C90, &b""[..]),
+            b"199409" => (Standard::C90, &b"199409L"[..]),
+            b"99" | b"9x" | b"1999" | b"199x" => (Standard::C99, &b"199901L"[..]),
+            b"11" | b"1x" | b"2011" => (Standard::C11, &b"201112L"[..]),
+            b"17" | b"18" | b"2017" | b"2018" => (Standard::C11, &b"201710L"[..]),
+            b"23" | b"2x" | b"2024" => (Standard::C23, &b"202311L"[..]),
             _ => return,
         };
-        self.is_c23 = version == b"202311L";
-        self.is_older_than_c23 = !self.is_c23;
-        self.is_c90 = matches!(version, b"" | b"199409L");
-        self.is_older_than_c11 = self.is_c90 || version == b"199901L";
         self.is_strict = !name.starts_with(b"gnu");
         self.lacks_asm = self.is_strict;
         self.predefine(

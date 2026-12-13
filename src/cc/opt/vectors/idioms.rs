@@ -364,8 +364,8 @@ impl Stage<'_, '_> {
                     ));
                 }
                 let (greater, lesser) = (
-                    self.extremes(false, e, &a, &b)?,
-                    self.extremes(true, e, &a, &b)?,
+                    self.extremes(GREATER, e, &a, &b)?,
+                    self.extremes(LESS, e, &a, &b)?,
                 );
                 (self.computed_by(SUB, e, &greater, &lesser)?, range)
             }
@@ -517,11 +517,11 @@ impl Stage<'_, '_> {
         let all = range_of_element(e);
         if it.lo > range.lo.max(all.lo) {
             let limit = self.filled_with(it.lo, e.size);
-            parts = self.extremes(false, e, &parts, &limit)?;
+            parts = self.extremes(GREATER, e, &parts, &limit)?;
         }
         if it.hi < range.hi.min(all.hi) {
             let limit = self.filled_with(it.hi, e.size);
-            parts = self.extremes(true, e, &parts, &limit)?;
+            parts = self.extremes(LESS, e, &parts, &limit)?;
         }
         Some(parts)
     }

@@ -37,7 +37,7 @@ fn read_import(file: Bytes<'_>) -> Option<Object<'_>> {
     };
     let exported = match file.u16(18)? >> 2 & 7 {
         ORDINAL => {
-            object.number_in_library = Some((name, file.u16(16)?));
+            object.import = Import::Numbered(name, file.u16(16)?);
             name
         }
         NO_PREFIX => bare,
@@ -59,7 +59,7 @@ fn as_import<'a>(object: &Object<'a>) -> Object<'a> {
     let is_global = |it: &&Symbol<'_>| it.binding != Binding::Local;
     for &Symbol { name, place, .. } in object.symbols.iter().filter(is_global) {
         if let Place::Undefined = place {
-            import.leads_to = Some(name);
+            import.import = Import::LeadsTo(name);
         } else if let Some(name) = name.strip_prefix(b"__imp_") {
             let exported = bytes_of(b".idata$6").get(2..).map_or(name, up_to_zero);
             (import.alternates).extend((exported != name).then_some([name, exported]));

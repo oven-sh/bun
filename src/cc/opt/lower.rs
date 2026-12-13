@@ -133,7 +133,7 @@ impl Func {
             DIV..=UMOD if d.ty <= I64 => {
                 let is_odd = |c: i64| c == 0 || c == -1 || (d.op == MOD && c == least(d.ty));
                 let Some(c) = self.constant(d.b).filter(|&c| !is_odd(c)) else {
-                    return (self.is_arm64 && d.op > UDIV).then(|| {
+                    return (self.is_arm64() && d.op > UDIV).then(|| {
                         let quotient = self.intern(Inst::new(d.op - 2, d.ty, 0, d.a, d.b, 0));
                         let whole = self.bin(MUL, d.ty, quotient, d.b);
                         self.intern(Inst::new(SUB, d.ty, 0, d.a, whole, 0).with(FINAL))
@@ -151,15 +151,15 @@ impl Func {
                 let whole = self.with_constant(MUL, quotient, by);
                 self.bin(SUB, d.ty, d.a, whole)
             }
-            ROL if self.is_arm64 => {
+            ROL if self.is_arm64() => {
                 let count = self.un(NEG, I32, 0, d.b);
                 self.bin(ROR, d.ty, d.a, count)
             }
-            CMP if self.is_arm64 && self.ty(d.a) == F80 => {
+            CMP if self.is_arm64() && self.ty(d.a) == F80 => {
                 let order = self.intern(self.order_for(&d));
                 self.comparison_by(order, d.x)
             }
-            AND if self.is_arm64 => {
+            AND if self.is_arm64() => {
                 let count = |f: &Func, v: V| {
                     let one_shifted =
                         f.at(f.as_op(v, ADD).filter(|it| it.1 == -1 && f.uses[v] == 1)?.0);
@@ -174,7 +174,7 @@ impl Func {
                 let low = self.intern(Inst::new(NOT, d.ty, 0, high, 0, 0).with(FINAL));
                 self.intern(Inst::new(AND, d.ty, 0, rest, low, 0).with(FINAL))
             }
-            _ if self.is_arm64 => return None,
+            _ if self.is_arm64() => return None,
             CLZ if self.features & LZCNT == 0 => {
                 let highest = self.un(HIGHEST_BIT, I32, 0, d.a);
                 self.with_constant(XOR, highest, bits_of(self.ty(d.a)) as i64 - 1)
@@ -305,7 +305,7 @@ impl Func {
             };
             let to = self.plus(d.a, offset as i64);
             waiting.push(Inst::new(STORE, VOID, mt, to, value, 0));
-            if waiting.len() > self.is_arm64 as usize || offset + self.bytes_of(mt) == d.c {
+            if waiting.len() > self.is_arm64() as usize || offset + self.bytes_of(mt) == d.c {
                 waiting.drain(..).for_each(|it| _ = self.append(b, it));
             }
         }
@@ -712,7 +712,7 @@ pub(super) fn lower(f: &mut Func, c: &Cfg, world: &World<'_>) {
             f.replace(v, lowered);
         }
     }
-    if !f.is_arm64 && (1..f.insts.n()).any(|v| f.ty(v) == F80) {
+    if !f.is_arm64() && (1..f.insts.n()).any(|v| f.ty(v) == F80) {
         f.go_between = f.new_slot(16, 16, 0);
     }
     for &b in &c.order {
@@ -738,16 +738,16 @@ pub(super) fn lower(f: &mut Func, c: &Cfg, world: &World<'_>) {
                 CALL if f.arguments(v).iter().any(|it| it[1] >= A_STACK) => {
                     f.pass_on_stack(world, b, v);
                 }
-                LOAD | STORE if f.is_arm64 => {
+                LOAD | STORE if f.is_arm64() => {
                     f.insts[v].a = f.with_offset_in_base(&d, c, b).unwrap_or(d.a);
                 }
-                CMP if f.is_arm64 && f.ty(d.a) == F80 => {
+                CMP if f.is_arm64() && f.ty(d.a) == F80 => {
                     let order = f.append(b, f.order_for(&d));
                     let holds = f.comparison_by(order, d.x);
                     f.replace(v, holds);
                     continue;
                 }
-                U2F | F2U if !f.is_arm64 => {
+                U2F | F2U if !f.is_arm64() => {
                     let stay =
                         |f: &mut Func, v: V| f.append(b, Inst::new(ASM, f.ty(v), 0, v, 0, 0));
                     let a = stay(f, d.a);

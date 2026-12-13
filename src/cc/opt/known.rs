@@ -308,7 +308,7 @@ impl Func {
                 } else {
                     both.or(y)
                 };
-                Some(if self.number_in(d.b).is_some() || !self.is_arm64 {
+                Some(if self.number_in(d.b).is_some() || !self.is_arm64() {
                     both
                 } else {
                     both.or(x)

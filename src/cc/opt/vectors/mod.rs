@@ -488,7 +488,7 @@ impl<'a> Plan<'a> {
         let built = built.filter(|it| {
             it.cost * 5 <= self.cost_of_turn * size.lanes * 4
                 && !(it.has_singles && is_short)
-                && (it.kept < 8 || it.registers <= if f.is_arm64 { 32 } else { 18 })
+                && (it.kept < 8 || it.registers <= if f.is_arm64() { 32 } else { 18 })
         });
         if built.is_none() {
             f.blocks.truncate(count);
@@ -546,7 +546,7 @@ impl<'a> Plan<'a> {
             Stage::beginning(self, f, patterns),
         );
         let symbol = self.world.library[IF_AVX2 as usize];
-        let may_be_wide = !f.is_arm64
+        let may_be_wide = !f.is_arm64()
             && (f.features & AVX2 != 0
                 || (f.flags & (FN_256 | FN_512) == 0 && !self.world.link.runs_here()));
         let mut probe = |bytes: u32| {
@@ -574,7 +574,7 @@ impl<'a> Plan<'a> {
             && f.known[self.turns].hi <= (64 / widest) as i64;
         let bytes = if may_be_wide && !is_short { 32 } else { 16 };
         let (mut steps, mut progress, mut range) = (Vec::new(), start, [MOST_LANES, 0]);
-        let registers = if f.is_arm64 { 24 } else { 12 };
+        let registers = if f.is_arm64() { 24 } else { 12 };
         // A few of them take as long as they take, however fast the rest is.
         let in_order = (self.carried.iter()).filter(|it| it.kind == Kind::InOrder);
         let in_order = in_order.count() as u32;
@@ -582,7 +582,7 @@ impl<'a> Plan<'a> {
             if lanes > most
                 || lanes < least
                 || (lanes <= few && narrow.is_some())
-                || (in_order != 0 && lanes > in_order * (4 << f.is_arm64 as u32))
+                || (in_order != 0 && lanes > in_order * (4 << f.is_arm64() as u32))
             {
                 continue;
             }

@@ -8,7 +8,7 @@ use crate::lex::*;
 use crate::link::*;
 use crate::pack::Pack;
 use crate::pp::{At, S_EXCEPT, S_FINALLY, S_LEAVE, S_TRY};
-use crate::program::Variables;
+use crate::program::{Global, Variables};
 use crate::target::Arch;
 use crate::types::*;
 use crate::util::*;
@@ -894,7 +894,7 @@ impl Tu {
     }
     #[inline(always)]
     fn in_scope(&mut self, read: fn(&mut Self) -> Res) -> Res {
-        if self.g.options.is_c90 && self.tok.k() != K_FOR {
+        if self.g.options.is_c90() && self.tok.k() != K_FOR {
             return read(self);
         }
         let syms = self.syms.n();
@@ -2222,8 +2222,11 @@ impl Tu {
             if at.fl & A_USED != 0 && is_external {
                 let g = self.gsym_of(sym);
                 self.g.link.want(g);
+                self.g.stay_uncalled.push(b);
             } else if !inline && !may_pack {
                 self.g.to_check.push(b);
+            } else if self.syms[sym].fl & (SF_STATIC | SF_INLINE_ONLY) == 0 && !may_pack {
+                self.g.stay_uncalled.push(b);
             }
             self.read_additions_to_declarations(b)?;
         } else if (o.inline_always != 0 || o.counts)
@@ -2344,8 +2347,11 @@ impl Tu {
     }
     fn compile(&mut self, g: u32, sym: u32, ty: Ty, body: u32) -> Res {
         let (file, changes) = (self.file, self.asm.changes());
-        let mut fir = self.function_body(sym, ty, body)?;
+        let fir = self.function_body(sym, ty, body)?;
         self.asm.keep_changes(changes);
+        self.compile_what_is_read(fir, [g, sym, body, file])
+    }
+    fn compile_what_is_read(&mut self, mut fir: FnIr, [g, sym, body, file]: [u32; 4]) -> Res {
         if fir.flags & FN_TOO_DEEP != 0 {
             return self.err("an expression in this function is nested too deeply");
         }
@@ -2354,7 +2360,14 @@ impl Tu {
         if self.g.tuning.counts && fir.flags & (FN_FRAME | FN_COMPARES_WORDS) != 0 {
             self.look_for_comparison_of_depths(&mut fir);
         }
-        if self.g.tuning.counts && self.g.lazy && self.g.link.sealed {
+        let has_to_look = match self.g.lazy {
+            true => self.g.link.sealed,
+            // Its assembly may define it.
+            false => {
+                self.g.is_linked && fir.flags & FN_ASM == 0 && !self.g.link.rules.tolerates_missing
+            }
+        };
+        if self.g.tuning.counts && has_to_look {
             fir.flags |= self.has_address_of_what_is_missing() as u32 * FN_ONE_CODE;
         }
         fir.flags |= self.lacks_constants(fir.flags) as u32 * FN_ONE_CODE;
@@ -2406,9 +2419,10 @@ impl Tu {
         let (l, mut nodes) = (&mut self.g.link, self.ir.nodes.all().iter());
         let looks_it_up = l.objects.has_members_to_take();
         let mut is_missing = |g| g != 0 && l.is_missing(g) && !l.may_be_null(g);
-        match looks_it_up {
-            true => self.ir.symbols_used().into_iter().any(is_missing),
-            false => nodes.any(|d| d.op == GADDR && is_missing(d.a)),
+        match (self.g.lazy, looks_it_up) {
+            (false, _) => self.ir.addresses_in_baseline().any(is_missing),
+            (true, true) => self.ir.symbols_used().into_iter().any(is_missing),
+            (true, false) => nodes.any(|d| d.op == GADDR && is_missing(d.a)),
         }
     }
     /// Remembers where a body starts and moves on to its `}`.
@@ -2621,17 +2635,97 @@ impl Tu {
     }
     /// The labels that it defines may be what is missing.
     #[cold]
-    pub(crate) fn compile_what_has_asm_from_macros(&mut self) -> Res {
-        for body in core::mem::take(&mut self.g.to_check) {
+    pub(crate) fn compile_what_has_asm_from_macros(
+        &mut self,
+        among: fn(&mut Global) -> &mut Vec<u32>,
+    ) -> Res {
+        let bodies = core::mem::take(among(&mut self.g));
+        let all = self.those_with_asm(&bodies, &|_| true)?;
+        self.compile_what_others_count_on(all, true)?;
+        self.finish_linking()
+    }
+    /// With their bodies.
+    #[cold]
+    fn those_with_asm(
+        &mut self,
+        bodies: &[u32],
+        is_meant: &dyn Fn(u16) -> bool,
+    ) -> Res<BTreeSet<[u32; 2]>> {
+        let mut all = BTreeSet::new();
+        for &body in bodies {
             let b = self.g.bodies[body];
             self.turn_into(b.tu);
-            if self.body_has(&b, &mut |it| it.tok.k() == K_ASM)? {
+            if is_meant(self.g.link.syms[self.syms[b.sym].v].fl)
+                && self.body_has(&b, &mut |it| it.tok.k() == K_ASM)?
+            {
                 let g = self.gsym_of(b.sym);
-                self.g.bodies[body].state |= B_HAS_WAITED;
-                self.compile_if_skipped(g)?;
+                all.insert([self.g.link.syms[g].body, g]);
             }
         }
-        self.finish_linking()
+        Ok(all)
+    }
+    /// In what is compiled whether or not it is called.
+    #[cold]
+    pub(crate) fn look_for_asm_from_macros(&mut self) -> Res {
+        let stays = |fl| fl & G_FUNC != 0 && fl & (G_LOCAL | G_WANTED) != G_LOCAL;
+        let bodies = [&self.g.to_check[..], &self.g.stay_uncalled].concat();
+        let mut all = self.those_with_asm(&bodies, &stays)?;
+        let known = self.g.may_define_labels.iter();
+        all.extend(known.map(|&g| [self.g.link.syms[g].body, g]));
+        self.g.may_define_labels = all.into_iter().map(|it| it[1]).collect();
+        Ok(())
+    }
+    /// Among functions with assembly, in the order of the text. Returns what those name.
+    #[cold]
+    pub(crate) fn compile_what_others_count_on(
+        &mut self,
+        all: impl IntoIterator<Item = [u32; 2]>,
+        and_what_baseline_can: bool,
+    ) -> Res<Vec<u32>> {
+        let (mut named, mut left) = (Vec::new(), Vec::new());
+        for [body, g] in all {
+            let state = self.g.bodies[body].state;
+            if body == 0 || self.g.link.syms[g].fl & G_DEFINED != 0 || state & B_WAITS != 0 {
+                continue;
+            }
+            let b = self.g.bodies[body];
+            self.turn_into(b.tu);
+            let outer = self.begin_late(&b)?;
+            self.begin_body(&b);
+            let (file, dealings) = (self.file, self.asm.dealings());
+            let fir = self.function_body(b.sym, b.ty, body)?;
+            let has_dealt = self.asm.has_dealt_since(dealings);
+            let nodes = self.ir.nodes.all().iter();
+            let made = nodes.filter(|d| (d.op, d.x) == (ASM, HAS_CODE));
+            let mut made = made.flat_map(|d| &self.g.link.statements[d.a as usize].code);
+            let concerns_those_ahead = self.asm.has_changed_much();
+            let lacks_constant = |(n, is_live)| is_live && self.has_holes(self.nd(n).a);
+            let can_be_assembled = fir.flags & FN_NEEDS_CONSTANTS == 0
+                || !self.ir.assembly_in_order().into_iter().any(lacks_constant);
+            let is_due = has_dealt
+                || made.any(|it| it.has_to_do_with_others())
+                || (can_be_assembled && (and_what_baseline_can || fir.flags & FN_NO_TIER != 0));
+            if is_due && (left.is_empty() || !concerns_those_ahead) {
+                self.asm.keep_changes(0);
+                self.g.bodies[body].state |= B_HAS_WAITED;
+                self.compile_what_is_read(fir, [g, b.sym, body, file])?;
+                self.end_late(outer);
+                if !and_what_baseline_can {
+                    named.extend(self.ir.symbols_used());
+                }
+                continue;
+            }
+            self.asm.take_back(0);
+            self.g.link.labels.clear();
+            self.end_late(outer);
+            left.push([body, g]);
+            for [body, g] in left.drain(..concerns_those_ahead as usize * left.len()) {
+                self.g.bodies[body].state |= B_HAS_WAITED;
+                self.compile_if_skipped(g)?;
+                named.extend(self.ir.symbols_used());
+            }
+        }
+        Ok(named)
     }
     pub(crate) fn body_has(&mut self, b: &Body, is_it: &mut dyn FnMut(&Tu) -> bool) -> Res<bool> {
         let (outer, mut depth, mut is_found) = (self.begin_late(b)?, 1, false);

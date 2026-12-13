@@ -1149,7 +1149,7 @@ impl Tu {
             } else if has(K_INT128) {
                 T_I128 + u
             } else {
-                let infers = is_auto && !self.g.options.is_older_than_c23;
+                let infers = is_auto && !self.g.options.is_older_than_c23();
                 s.at.fl |= (seen == 0) as u32 * (A_NO_TYPE | (infers as u32 * A_AUTOTYPE));
                 T_INT + u
             };
@@ -1903,7 +1903,7 @@ impl Tu {
             }
         }
         if self.tok.k() == RP {
-            fl = if self.g.options.is_c23 { 0 } else { TF_OLD };
+            fl = if self.g.options.is_c23() { 0 } else { TF_OLD };
         } else if self.tok.k() == IDENT && !self.starts_type(self.tok) {
             fl = TF_OLD;
             loop {
@@ -1950,6 +1950,9 @@ impl Tu {
                 }
                 let ty = self.adjust_parameter(ty)?;
                 let known = announced.iter().find(|it: &&Param| it.name == name);
+                if let Some(it) = known.filter(|it| !self.compatible(it.ty, ty)) {
+                    return self.conflicting_types(name, it.ty, ty);
+                }
                 let var = known.map_or(0, |it| it.var);
                 self.param_stack.push(Param { ty, name, var });
                 if self.eat(SEMI)? {
@@ -2416,7 +2419,12 @@ impl Tu {
     }
     /// The value from which a declaration takes its type.
     #[cold]
-    fn value_with_type(&mut self, ty: &mut Ty, at: &Attr, is_static: bool) -> Res<Option<Ex>> {
+    fn value_with_type(
+        &mut self,
+        ty: &mut Ty,
+        at: &Attr,
+        has_static_storage: bool,
+    ) -> Res<Option<Ex>> {
         if self.tok.k() != ASSIGN || matches!(self.kind(*ty), KARRAY | KVLA | KFUNC) {
             return match at.fl & A_AUTO {
                 0 => self.err("__auto_type needs a value"),
@@ -2424,7 +2432,7 @@ impl Tu {
             };
         }
         self.next()?;
-        self.in_static += is_static as u32;
+        self.in_static += has_static_storage as u32;
         let has_braces = self.eat(LC)?;
         let e = match self.assignment()? {
             e if e.k == E_MEM && e.fl & X_BITFIELD != 0 => self.cast(e, e.ty)?,
@@ -2435,7 +2443,7 @@ impl Tu {
             self.eat(lex::COMMA)?;
             self.expect(RC)?;
         }
-        self.in_static -= is_static as u32;
+        self.in_static -= has_static_storage as u32;
         *ty = *ty & 3
             | match self.t(*ty).fl & TF_ATOMIC {
                 0 => e.ty & !3,

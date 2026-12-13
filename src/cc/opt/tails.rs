@@ -103,7 +103,7 @@ impl Func {
         let d = self.at(call);
         let (it, first) = (world.traits_of(d), self.general_arguments(call).next());
         let returns_first = matches!(it.is, MEMCPY | MEMMOVE | MEMSET | STRCPY)
-            || (self.extra[d.b + 3] == ABI_MEM as u32 && !self.is_arm64);
+            || (self.extra[d.b + 3] == ABI_MEM as u32 && !self.is_arm64());
         let is_known = |v: V, known: Known| {
             known.lo == known.hi && self.constant(v) == Some(known.lo) && self.ty(v) == d.ty
         };
@@ -136,7 +136,7 @@ impl Func {
             world.traits_of(d).keeps,
             self.extra[d.b + 3] == ABI_MEM as u32,
         );
-        let of_result = if self.is_arm64 { 8 } else { 0 };
+        let of_result = if self.is_arm64() { 8 } else { 0 };
         let is_kept = move |&&[_, place, _]: &&[u32; 3]| {
             place < A_COPY
                 && keeps & bit_of_argument(place) != 0

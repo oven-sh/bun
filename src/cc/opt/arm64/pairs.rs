@@ -52,15 +52,21 @@ impl Joined {
     }
 }
 
+#[derive(Copy, Clone)]
+enum Memory {
+    Untouched,
+    At(Access),
+    // In a way that is not known any better.
+    Loaded,
+    Stored,
+}
+
 /// What an instruction touches.
 #[derive(Copy, Clone)]
 struct Touch {
     reads: u64,
     writes: u64,
-    access: Option<Access>,
-    /// In a way that is not known any better.
-    loads: bool,
-    stores: bool,
+    memory: Memory,
     is_barrier: bool,
 }
 
@@ -89,12 +95,22 @@ impl Touch {
         Touch {
             reads,
             writes,
-            access,
-            loads: access.is_none() && (d.op == READ || (d.op == MOVE && all[1].r >= REMADE)),
-            stores: access.is_none() && d.op == WRITE,
+            memory: match (access, d.op) {
+                (Some(it), _) => Memory::At(it),
+                (_, READ) => Memory::Loaded,
+                (_, MOVE) if all[1].r >= REMADE => Memory::Loaded,
+                (_, WRITE) => Memory::Stored,
+                _ => Memory::Untouched,
+            },
             is_barrier: !is_plain
                 || is_between_places
                 || (matches!(d.op, WORD | READ | WRITE) && d.form & IS_VOLATILE != 0),
+        }
+    }
+    fn access(&self) -> Option<Access> {
+        match self.memory {
+            Memory::At(it) => Some(it),
+            Memory::Untouched | Memory::Loaded | Memory::Stored => None,
         }
     }
     /// The base of the access has not changed.
@@ -106,13 +122,15 @@ impl Touch {
             self.writes
         };
         registers & one(it.register) == 0
-            && match self.access {
-                Some(other) if other.is_load && it.is_load => true,
-                Some(other) if other.base == it.base => {
+            && match self.memory {
+                Memory::At(other) if other.is_load && it.is_load => true,
+                Memory::At(other) if other.base == it.base => {
                     other.offset + size(&other) <= it.offset || it.offset + size(it) <= other.offset
                 }
-                Some(other) => other.is_of_slot || it.is_of_slot,
-                None => it.is_of_slot || !(self.stores || (self.loads && !it.is_load)),
+                Memory::At(other) => other.is_of_slot || it.is_of_slot,
+                Memory::Untouched => true,
+                Memory::Loaded => it.is_of_slot || it.is_load,
+                Memory::Stored => it.is_of_slot,
             }
     }
 }
@@ -130,7 +148,7 @@ fn step_of(e: &Emitter<'_>, d: &MInst, base: u8) -> Option<i32> {
 fn joined_at(all: &[Result<Joined, bool>], touches: &[Touch], i: usize) -> Option<Joined> {
     match all[i] {
         Ok(it) => Some(it),
-        Err(stays) => touches[i].access.filter(|_| stays).map(|first| Joined {
+        Err(stays) => touches[i].access().filter(|_| stays).map(|first| Joined {
             first,
             second: None,
             step: None,
@@ -146,7 +164,7 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
     }
     let mut touches: Vec<Touch> = insts.iter().map(|d| Touch::of(e, d)).collect();
     for i in 0..insts.len() {
-        let (Some(a), Err(true)) = (touches[i].access.filter(|it| it.log >= 2), all[i]) else {
+        let (Some(a), Err(true)) = (touches[i].access().filter(|it| it.log >= 2), all[i]) else {
             continue;
         };
         if touches[i].writes & one(a.base) != 0 {
@@ -154,7 +172,7 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
         }
         for j in i + 1..insts.len().min(i + WINDOW) {
             let it = touches[j];
-            if let (Some(b), Err(true)) = (it.access, all[j])
+            if let (Some(b), Err(true)) = (it.access(), all[j])
                 && (a.ins, a.base) == (b.ins, b.base)
                 && (a.offset - b.offset).abs() == 1 << a.log
                 && !(a.is_load && a.register == b.register)
@@ -176,19 +194,19 @@ pub(super) fn join(e: &Emitter<'_>, insts: &[MInst]) -> Vec<Result<Joined, bool>
                     let (at, gone) = if goes_down { (j, i) } else { (i, j) };
                     (all[at], all[gone]) = (Ok(both), Err(false));
                     let [x, y] = [touches[i], touches[j]];
-                    let (loads, stores) = (a.is_load, !a.is_load);
                     touches[at] = Touch {
                         reads: x.reads | y.reads,
                         writes: x.writes | y.writes,
-                        access: None,
-                        loads,
-                        stores,
+                        memory: match a.is_load {
+                            true => Memory::Loaded,
+                            false => Memory::Stored,
+                        },
                         ..x
                     };
                     touches[gone] = Touch {
                         reads: 0,
                         writes: 0,
-                        access: None,
+                        memory: Memory::Untouched,
                         ..x
                     };
                     if a.is_of_slot || b.is_of_slot {

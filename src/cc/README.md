@@ -95,10 +95,10 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - Of GCC: the narrow types of values of bit-fields, the smaller alignment of arrays of atomic structures, and `-fplan9-extensions`. Of Microsoft: `__unaligned`, and `__ptr32` but for its size.
 - More than 718 MB of variables that are zero at first.
 - `-mstackrealign` and `-fstack-clash-protection`, which are ignored. `-ffast-math` does nothing but define its macros.
-- In a file that is compiled function by function: `__COUNTER__` that is made with `##`, constructors whose section has a name that a macro makes, and what a declaration in the body of a function says about a name for other functions if a macro makes all of it.
+- In a file that is compiled function by function: `__COUNTER__` that is made with `##`, constructors whose section has a name that a macro makes, labels from the assembly of a macro in a function that stand for a weak symbol or one of a library, the address of a missing symbol in dead code of such a function, and what a declaration in the body of a function says about a name for other functions if a macro makes all of it.
 - FreeBSD and Android.
 - More than one file and flags (`flags.rs`) but for `cc()`.
-- In assembly: APX, SVE and SME, `__asm { }`, addresses in 32 bits, `.insn`, `.tfloat`, `@SIZE`, numbered labels and `.pushsection` that reach from one statement with operands to another, and `.cfi_*`, which is ignored.
+- In assembly: APX, SVE and SME, `__asm { }`, addresses in 32 bits, `.insn`, `.tfloat`, `@SIZE`, numbered labels and `.pushsection` that reach from one statement with operands to another, aliases of registers that mean something else from one function to the next, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
 - Of a linker: scripts but for lists of files, `--wrap`, `-rpath`, code on the stack, thread-local variables of shared libraries, and sets with code of both the program and object files.
 - In the optimizer: `restrict`, unrolling of loops with many turns, and `asm` that jumps to labels, aligns, or names a symbol in its text.
@@ -116,7 +116,9 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`. They stay read-only until the program asks `mprotect` for something else about any of its constants.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
+- Code that has become hot calls a function to which only a better answer of `__builtin_constant_p` leads. That fails if it takes the arguments of the caller to get rid of the address of a missing symbol there.
 - Static variables and functions that nothing uses may name missing symbols, unless they are thread-local, have a label or a section, or do so in assembly. They are part of the program all the same, and so is what they take from archives. A table of which one member is read counts as used.
+- What stays in the baseline cannot name a missing symbol in code that takes inlining to be found dead, if the program is compiled while it runs. Nor can a function that only such code calls, once all that is left of a large file has to be compiled for a handler of a signal or ahead of confinement.
 - Where functions are compiled at the first call, one that only works with constants for arguments (for an operand of assembly or of an intrinsic) has to be `always_inline`, or `inline` with a constraint such as `"i"` in its own text.
 - `dl_iterate_phdr` tells of the code and the variables of a program, but not of its constants.
 - Frames change their size when a function is optimized, which a program can tell in other ways than the one that is looked for.

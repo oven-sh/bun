@@ -123,7 +123,7 @@ impl Loads<'_> {
             };
             match d.op {
                 LOAD | STORE if d.fl & (VOLATILE | IN_ORDER) == 0 => {
-                    let is_far = self.f.is_arm64 && (d.ty > I64) != (load.ty > I64);
+                    let is_far = self.f.is_arm64() && (d.ty > I64) != (load.ty > I64);
                     if d.op == LOAD && (is_far || self.f.parts_of_address(d.a).0 != place.base) {
                         continue;
                     }

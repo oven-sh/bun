@@ -62,8 +62,8 @@ pub use object::{name_and_number_and_library, name_and_version};
 pub use opt::debug::debug_optimizer;
 pub use opt::{Name, function_being_optimized};
 pub use program::{
-    Compiler, Diagnostic, Export, Host, Interface, Library, Machine, Memory, Options, Signature,
-    Sink, Source, ValueType,
+    Compiler, Diagnostic, Export, Host, Interface, Machine, Memory, Options, Signature, Sink,
+    Source, ValueType,
 };
 pub use target::{Arch, Installed, System, Target};
 pub use tier::{Interrupted, NEVER, Work};

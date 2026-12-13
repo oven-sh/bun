@@ -399,7 +399,7 @@ impl Calls<'_> {
             {
                 return None;
             }
-            _ if !matches!(d.ty, F32..=F80) || (d.ty == F80 && self.f.is_arm64) => return None,
+            _ if !matches!(d.ty, F32..=F80) || (d.ty == F80 && self.f.is_arm64()) => return None,
             (SQUARE_ROOT, &[x], ..) => {
                 let root = self.f.un(SQRT, d.ty, 0, x);
                 let zero = self.f.zero(d.ty);
@@ -425,7 +425,7 @@ impl Calls<'_> {
             },
             (MAXIMUM | MINIMUM, &[x, y], ..) if d.ty != F80 => {
                 let op = if is == MAXIMUM { FMAX } else { FMIN };
-                if self.f.is_arm64 {
+                if self.f.is_arm64() {
                     return Some(self.f.intern(Inst::new(op, d.ty, 0, x, y, 0)));
                 }
                 let (x, y) = if self.f.number_in(y).is_some() {

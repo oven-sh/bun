@@ -504,7 +504,7 @@ impl Tu {
         }
         for a in SOFT_KEYWORDS {
             let id = next(&mut tu);
-            if !tu.g.options.is_older_than_c23 {
+            if !tu.g.options.is_older_than_c23() {
                 tu.idents[id].special = SOFT;
                 tu.declare(id, SY_TYPEDEF, T_VOID, a.1 as u32);
             }

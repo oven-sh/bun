@@ -48,7 +48,7 @@ impl Maker<'_> {
     }
     /// In the first lane.
     pub(super) fn sum_of_lanes(&mut self, of: V, size: u32) -> V {
-        let text = match (self.f.is_arm64, size) {
+        let text = match (self.f.is_arm64(), size) {
             (true, 4) => "=rhd addv %s0,%1.4s",
             (true, _) => "=rhq addp %d0,%1.2d",
             (_, 4) => {

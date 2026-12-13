@@ -35,7 +35,7 @@ struct Rules {
     /// What a call takes on the stack at the least.
     bytes_of_home: u32,
     /// The stack only grows by a page at a time, frames are described, and 16 bytes come back in a vector.
-    is_windows: bool,
+    follows_microsoft: bool,
 }
 static SYSTEM_V: Rules = Rules {
     arguments: &[RDI, RSI, RDX, RCX, 8, 9],
@@ -52,7 +52,7 @@ static SYSTEM_V: Rules = Rules {
     },
     bytes_below_stack_pointer: 128,
     bytes_of_home: 0,
-    is_windows: false,
+    follows_microsoft: false,
 };
 static WITHOUT_RED_ZONE: Rules = Rules {
     bytes_below_stack_pointer: 0,
@@ -73,7 +73,7 @@ static WINDOWS: Rules = Rules {
     },
     bytes_below_stack_pointer: 0,
     bytes_of_home: BYTES_OF_HOME_ON_WINDOWS,
-    is_windows: true,
+    follows_microsoft: true,
 };
 impl Rules {
     #[inline(always)]
@@ -2331,7 +2331,7 @@ impl<'a> Gen<'a> {
                 let r = self.own(d.a, NONE);
                 self.alu(0, I64, reg(r), imm(15));
                 self.alu(4, I64, reg(r), imm(-16));
-                if self.rules.is_windows {
+                if self.rules.follows_microsoft {
                     self.mov(I64, R11, RSP);
                     self.alu(5, I64, reg(R11), reg(r));
                     self.lower_stack_pointer_to_r11();
@@ -2955,7 +2955,7 @@ impl<'a> Gen<'a> {
         if d.x & CALL_NORETURN != 0 {
             self.live = false;
         }
-        if self.rules.is_windows && d.x & CALL_MULTI != 0 && self.x(d.b + 3) & 15 == 5 {
+        if self.rules.follows_microsoft && d.x & CALL_MULTI != 0 && self.x(d.b + 3) & 15 == 5 {
             // movq rax, xmm0; pextrq rdx, xmm0, 1
             self.bytes(0xc0_7e0f_4866, 5);
             self.bytes(0x01_c216_3a0f_4866, 7);
@@ -3306,7 +3306,7 @@ impl<'a> Gen<'a> {
                 .store(self.counter, self.tuning.start_of_counter(f));
         }
         let mut framed = self.scopes[f.scope0].calls != 0
-            || (self.rules.is_windows && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
+            || (self.rules.follows_microsoft && (self.saved != 0 || f.flags & FN_ENTRY_POINT != 0))
             || self.saved_fprs != 0
             || f.flags & (FN_VARARG | FN_ALLOCA | FN_FRAME | FN_ASM) != 0
             || (self.counter != 0 && f.flags & (FN_LOOPS | FN_LABELADDR) != 0);
@@ -3407,7 +3407,7 @@ impl<'a> Gen<'a> {
         if self.counter != 0 {
             self.count(Tuning::COST_OF_CALL, 0);
         }
-        self.has_handler = self.rules.is_windows && f.flags & (FN_ENTRY_POINT | FN_TRY) != 0;
+        self.has_handler = self.rules.follows_microsoft && f.flags & (FN_ENTRY_POINT | FN_TRY) != 0;
         let begin_of_prologue = self.here();
         if self.fp == RBP {
             self.bytes(0xe589_4855, 4);
@@ -3419,7 +3419,7 @@ impl<'a> Gen<'a> {
             self.bytes(0xec8148, 7);
             frame = self.here() - 4;
         }
-        if f.flags & FN_VARARG != 0 && (f.save_area != 0 || self.rules.is_windows) {
+        if f.flags & FN_VARARG != 0 && (f.save_area != 0 || self.rules.follows_microsoft) {
             let area = match f.save_area {
                 0 => mem(RBP, incoming),
                 v => mem(RBP, self.vars[v].off),
@@ -3537,7 +3537,7 @@ impl<'a> Gen<'a> {
                             ty => self.into(self.low(s.a), if ty <= I64 { RAX } else { XMM0 }),
                         }
                     }
-                    if s.op == S_RET2 && self.rules.is_windows {
+                    if s.op == S_RET2 && self.rules.follows_microsoft {
                         // movq xmm0, rax; pinsrq xmm0, rdx, 1
                         self.bytes(0xc0_6e0f_4866, 5);
                         self.bytes(0x01_c222_3a0f_4866, 7);
@@ -3604,7 +3604,7 @@ impl<'a> Gen<'a> {
             self.place(self.exit);
             self.epilogue();
         }
-        let is_described = self.rules.is_windows && self.fp == RBP;
+        let is_described = self.rules.follows_microsoft && self.fp == RBP;
         if is_described {
             // Where a call that does not return would return to.
             self.b(0xcc);
@@ -3612,7 +3612,7 @@ impl<'a> Gen<'a> {
         if frame != 0 {
             let size = ((self.spill_max + self.out + 15) & !15) - taken;
             self.set_word(frame, size as u32);
-            if self.rules.is_windows && size >= PAGE {
+            if self.rules.follows_microsoft && size >= PAGE {
                 // `nop; nop; jmp` takes the place of the subtraction.
                 self.set_word(frame - 3, 0xe9_9090);
                 self.set_word(frame, self.here() - (frame + 4));

@@ -983,6 +983,7 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       ["typedef int a; typedef double a;", 'a has been declared as "int", not "double"'],
       ["int a; double a;", 'a has been declared as "int", not "double"'],
       ["int a[2]; int a[3];", 'a has been declared as "int[2]", not "int[3]"'],
+      ["void f(char *a; int a) {}", 'a has been declared as "char *", not "int"'],
       ["int a[2]; int *a;", 'a has been declared as "int[2]", not "int *"'],
       ["int a(void); int a;", 'a has been declared as "int (void)", not "int"'],
       ["int f(void); void *f(void);", 'f has been declared as "int (void)", not "void *(void)"'],
@@ -1718,6 +1719,13 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     },
   );
 
+  test.skipIf(!isLinux)("a number in .init_array is no address", async () => {
+    const source = `__asm__(".section .init_array,\\"aw\\"\\n.double 2\\n.text"); int main(void) { return 9; }`;
+    using dir = tempDir("c-init-array", { "main.c": source });
+    await spawn([bunExe(), "build", "--target=bun", "--outdir=out", "main.c"], String(dir));
+    expect(await spawn([bunExe(), "out/main.js"], String(dir))).toMatchObject({ stderr: "", exitCode: 9 });
+  });
+
   // It ends the process if the code that calls it is not replaced.
   const caller = `
     #include <stdlib.h>
@@ -1755,6 +1763,20 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         #define caller() (now = caller(), first = first ? first : now, now)
         void *now;
         ${loop}
+        return 5;
+      }`;
+    expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
+  });
+
+  test("what is hot is compiled again beside a table that names a missing symbol", async () => {
+    const source = `${caller}
+      void nowhere(void); static void (*const unused[])(void) = { nowhere };
+      __attribute__((noinline)) static inline int known(int n) { return n; }
+      static inline int pick(int n) { return __builtin_constant_p(n) ? known(n) : n; }
+      __attribute__((noinline)) static long long hot(void) { return (long long)caller() + pick(1); }
+      int main(void) {
+        long long first = hot();
+        while (hot() == first);
         return 5;
       }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 5 });
@@ -2406,6 +2428,12 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
         #pragma weak five
         int main(void) { parse(); printf("%d %d", copy, optind); }`,
         "5 3",
+      ],
+      [
+        "beside assembly and a dead call of what is missing",
+        `int optind = 1; void nowhere(void); static int is_on(void) { return 0; }
+        int main(void) { __asm__ volatile("nop"); if (is_on()) nowhere(); parse(); printf("%d", optind); }`,
+        "3",
       ],
       [
         "which turn out to be needed here",

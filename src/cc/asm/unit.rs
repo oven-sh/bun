@@ -44,6 +44,25 @@ impl State {
             && !(it.macros.keys()).any(|it| has(&it.to_ascii_lowercase()))
     }
 
+    pub(crate) fn dealings(&self) -> u32 {
+        self.shared.dealings
+    }
+
+    /// Or has set a number, or used a macro, or may have used an alias.
+    pub(crate) fn has_dealt_since(&self, dealings: u32) -> bool {
+        let it = &self.shared;
+        it.dealings != dealings
+            || !it.has_usual_syntax()
+            || it.formers.iter().any(|former| match former {
+                Former::Name(name, _) => matches!(it.names.get(name), Some(Known::Number(_))),
+                former => matches!(former, Former::Manners(_)),
+            })
+    }
+
+    pub(crate) fn has_changed_much(&self) -> bool {
+        self.shared.has_changed_much(0) || self.shared.x64.syntax != Default::default()
+    }
+
     /// For the two below.
     #[inline(always)]
     pub(crate) fn changes(&self) -> u32 {

@@ -1899,7 +1899,7 @@ impl Tu {
                 if !has_void && !are_functions && !self.compatible(p | 3, q | 3) {
                     return Ok(self.t_voidp);
                 }
-                let qualifiers = match has_void && !self.g.options.is_c23 {
+                let qualifiers = match has_void && !self.g.options.is_c23() {
                     true => (p | q) & 3,
                     false => self.qualifiers_of_elements(p) | self.qualifiers_of_elements(q),
                 };
@@ -2868,7 +2868,7 @@ impl Tu {
         let ty = (first..=T_ULLONG)
             .step_by(4)
             .find(|&ty| stays_signed || (may_be(ty) && self.holds(ty, v as i128)));
-        if ty.is_none() && self.g.options.target.is_linux() && !self.g.options.is_c90 {
+        if ty.is_none() && self.g.options.target.is_linux() && !self.g.options.is_c90() {
             let e = rvx(self.iconst(I64, v as i64), T_ULLONG);
             return self.cast(e, T_I128);
         }
@@ -2984,7 +2984,7 @@ impl Tu {
                 [b'L', _] => ty = self.t_wchar,
                 [b'U', _] => ty = T_UINT,
                 [b'u', b'"'] => ty = T_USHORT,
-                [b'u', b'8'] if self.g.options.is_c23 => narrow = T_UCHAR,
+                [b'u', b'8'] if self.g.options.is_c23() => narrow = T_UCHAR,
                 _ => {}
             }
             if start[0] != b'"' && *prefix.get_or_insert(start) != start {
@@ -3605,7 +3605,12 @@ impl Tu {
             if let Some(e) = self.libc_call(callee, base, rmt, is_unused)? {
                 self.args.truncate(base);
                 self.note_value_of_call(e, begins);
-                return Ok(if e.ty == T_VOID { e } else { rvx(e.n, ret) });
+                return Ok(match rmt == VOID || self.nd(e.n).ty == vt_of(rmt) {
+                    _ if e.ty == T_VOID => e,
+                    true => rvx(e.n, ret),
+                    false if ft.fl & TF_OLD != 0 => e,
+                    false => rvx(self.conv(e, ret)?, ret),
+                });
             }
         }
         let mut x = if ft.fl & (TF_VARIADIC | TF_OLD) != 0 {

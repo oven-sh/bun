@@ -121,10 +121,19 @@ struct Local {
     block: B,
 }
 
+#[derive(Copy, Clone, Default, PartialEq)]
+enum Relation {
+    #[default]
+    None,
+    /// It is one of the values, or made of them.
+    Depends,
+    /// By way of a variable of its own.
+    IsHandedOver,
+}
+
 #[derive(Copy, Clone, Default)]
 struct Origin {
-    /// It is one of the values, or made of them.
-    depends: bool,
+    relation: Relation,
     /// The first block that has all that it is made of.
     home: B,
     /// How many others have to hand over their values.
@@ -132,7 +141,19 @@ struct Origin {
     /// The index of the last block that sets one of the values.
     last_change: u32,
     may_need_avx2: bool,
-    is_handed_over: bool,
+}
+
+impl Origin {
+    fn new(depends: bool) -> Origin {
+        let relation = [Relation::None, Relation::Depends][depends as usize];
+        Origin {
+            relation,
+            ..Origin::default()
+        }
+    }
+    fn depends(&self) -> bool {
+        self.relation != Relation::None
+    }
 }
 
 struct Localizer<'a> {
@@ -158,10 +179,7 @@ impl Localizer<'_> {
     fn origin_of_floating(&mut self, f: &mut Func, v: V) -> Origin {
         const MOST_LEVELS: u8 = 2;
         let operands = || (f.operands(v)).filter_map(|it| self.origins[f.find(it) as usize]);
-        let mut it = Origin {
-            depends: operands().any(|it| it.depends),
-            ..Origin::default()
-        };
+        let mut it = Origin::new(operands().any(|it| it.depends()));
         let Some(former) = self.former else {
             return it;
         };
@@ -169,12 +187,12 @@ impl Localizer<'_> {
         it.home = homes.max_by_key(|&b| former.height(b)).unwrap_or(0);
         it.may_need_avx2 = (self.has_avx2_in_places && (f.ty(v) >= V128 || f.at(v).op == INSN))
             || operands().any(|it| it.may_need_avx2);
-        if !it.depends {
+        if !it.depends() {
             return it;
         }
         let places = self.places.at(it.home).iter().copied();
         let above = places.reduce(|a, b| self.c.common_dominator(a, b));
-        for from in operands().filter(|it| it.depends) {
+        for from in operands().filter(|it| it.depends()) {
             let is_open = above.is_some_and(|it| from.last_change >= self.c.index[it as usize]);
             let levels = from.levels.saturating_add((from.home != it.home) as u8);
             it.levels = it.levels.max(is_open as u8 * levels);
@@ -191,7 +209,7 @@ impl Localizer<'_> {
             self.var_of[v as usize] = var;
             self.handed_over.push([it.home, v]);
             (it.levels, it.last_change) = (0, self.last_index(it.home));
-            it.is_handed_over = true;
+            it.relation = Relation::IsHandedOver;
         }
         it
     }
@@ -224,10 +242,9 @@ impl Localizer<'_> {
             } else if !f.at(top).floats() {
                 let home = if top == 0 { 0 } else { f.block_of[top] };
                 self.origins[top as usize] = Some(Origin {
-                    depends: self.var_of[top as usize] != NONE,
                     home,
                     last_change: self.last_index(home),
-                    ..Origin::default()
+                    ..Origin::new(self.var_of[top as usize] != NONE)
                 });
             } else {
                 let count = self.stack.len();
@@ -247,12 +264,12 @@ impl Localizer<'_> {
     /// `b` has all that `home` has.
     fn local_as_in(&mut self, f: &mut Func, b: B, home: B, v: V) -> V {
         let v = f.find(v);
-        if !self.origin(f, v).depends {
+        if !self.origin(f, v).depends() {
             return v;
         }
         let is_done = |it: &Self, v: V| {
             let local = it.local[v as usize];
-            it.origins[v as usize].is_some_and(|it| !it.depends)
+            it.origins[v as usize].is_some_and(|it| !it.depends())
                 || local.stamp == it.stamp
                 || (local.stamp == LASTS && it.c.dominates(local.block, b))
         };
@@ -264,7 +281,7 @@ impl Localizer<'_> {
             }
             let origin = self.origins[top as usize].unwrap_or_default();
             let is_made_here = match f.at(top).floats() {
-                true => !origin.is_handed_over || origin.home == home,
+                true => origin.relation != Relation::IsHandedOver || origin.home == home,
                 false => origin.home == b,
             };
             self.local[top as usize] = if !is_made_here {
@@ -282,7 +299,7 @@ impl Localizer<'_> {
                 let (mut stamp, mut block) = (LASTS, 0);
                 let d = f.with_operands(top, |f, it| {
                     let it = f.find(it);
-                    if self.origins[it as usize].is_some_and(|it| !it.depends) {
+                    if self.origins[it as usize].is_some_and(|it| !it.depends()) {
                         return it;
                     }
                     let local = self.local[it as usize];

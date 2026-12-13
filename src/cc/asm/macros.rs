@@ -6,11 +6,17 @@ use crate::util::lossy;
 use std::borrow::Cow;
 use std::sync::Arc;
 
+#[derive(PartialEq)]
+enum Qualifier {
+    None,
+    Required,
+    TakesRest,
+}
+
 struct Parameter {
     name: Vec<u8>,
     default: Vec<u8>,
-    is_required: bool,
-    takes_rest: bool,
+    qualifier: Qualifier,
 }
 
 struct Definition {
@@ -326,8 +332,11 @@ impl Assembler {
                 } else {
                     Vec::new()
                 },
-                is_required: kind == b"req",
-                takes_rest: kind == b"vararg",
+                qualifier: match kind {
+                    b"req" => Qualifier::Required,
+                    b"vararg" => Qualifier::TakesRest,
+                    _ => Qualifier::None,
+                },
             });
             if !has_default {
                 t.eat(b',');
@@ -450,7 +459,9 @@ impl Assembler {
                 }
             };
             match it.parameters.get(at) {
-                Some(it) if it.takes_rest => values[at] = t.take(usize::MAX).trim_ascii().to_vec(),
+                Some(it) if it.qualifier == Qualifier::TakesRest => {
+                    values[at] = t.take(usize::MAX).trim_ascii().to_vec()
+                }
                 Some(_) => {
                     is_quoted[at] = t.peek() == b'"' && !self.target.is_linux();
                     values[at] = self.argument(&mut t, false)?;
@@ -462,7 +473,7 @@ impl Assembler {
         let mut pairs = Vec::with_capacity(values.len());
         for ((it, value), is_quoted) in it.parameters.iter().zip(&values).zip(is_quoted) {
             let is_missing = value.is_empty() && !is_quoted;
-            if is_missing && it.is_required {
+            if is_missing && it.qualifier == Qualifier::Required {
                 return Err(format!("no value for \"{}\"", lossy(&it.name)));
             }
             pairs.push((
@@ -500,10 +511,12 @@ impl Assembler {
     /// False if the directive has nothing to do with conditions.
     pub(super) fn conditional(&mut self, name: &[u8], t: &mut Text<'_>) -> Res<bool> {
         if let Some(kind) = name.strip_prefix(b".if") {
-            let is_outer_on = self.is_on();
-            let is_on = is_outer_on && self.holds(kind, t)?;
-            let has_been_on = is_on || !is_outer_on;
-            self.conditions.push(Condition { is_on, has_been_on });
+            let it = match self.is_on() {
+                false => Condition::Off,
+                true if self.holds(kind, t)? => Condition::On,
+                true => Condition::NotYetOn,
+            };
+            self.conditions.push(it);
             return Ok(true);
         }
         if !matches!(name, b".else" | b".elseif" | b".endif") {
@@ -513,9 +526,12 @@ impl Assembler {
             return Err("there is no .if".into());
         };
         if name != b".endif" {
-            let is_on = !it.has_been_on && (name == b".else" || self.holds(b"", t)?);
-            let has_been_on = is_on || it.has_been_on;
-            self.conditions.push(Condition { is_on, has_been_on });
+            let it = match it {
+                Condition::On | Condition::Off => Condition::Off,
+                Condition::NotYetOn if name == b".else" || self.holds(b"", t)? => Condition::On,
+                Condition::NotYetOn => Condition::NotYetOn,
+            };
+            self.conditions.push(it);
         }
         t.take(usize::MAX);
         Ok(true)

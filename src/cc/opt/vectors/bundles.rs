@@ -494,7 +494,7 @@ impl<'a, 'b> Graph<'a, 'b> {
             return known as u32;
         }
         let (f, is_same) = (&*self.f, lanes.iter().all(|&it| it == lanes[0]));
-        let has_load_that_spreads = f.is_arm64 || f.features & AVX2 != 0 || f.ty(lanes[0]) == F64;
+        let has_load_that_spreads = f.is_arm64() || f.features & AVX2 != 0 || f.ty(lanes[0]) == F64;
         let made = if is_same
             && (has_load_that_spreads || !f.is_plain_access(lanes[0], LOAD))
             && f.as_element(lanes[0]).is_none()
@@ -813,7 +813,7 @@ impl<'a, 'b> Graph<'a, 'b> {
         Made::Alike(like(ADD, 0), vec![a, self.multiples(&b)])
     }
     fn can_shift_each_lane(&self) -> bool {
-        self.f.is_arm64 || self.f.features & AVX2 != 0
+        self.f.is_arm64() || self.f.features & AVX2 != 0
     }
     fn as_alike(&mut self, lanes: &[V]) -> Option<Made> {
         let (f, d) = (&*self.f, *self.f.at(lanes[0]));

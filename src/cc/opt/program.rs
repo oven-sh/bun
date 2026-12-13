@@ -3,10 +3,12 @@ use super::cfg::Cfg;
 use super::func::*;
 use super::inline::*;
 use super::traits::*;
-use super::{AtWork, Input, Library, Name, Output, Tools, Wish, World, finish, improve, prepare};
+use super::{
+    Answers, AtWork, Input, Library, Name, Output, Tools, Wish, World, finish, improve, prepare,
+};
 use crate::features::OPAQUE;
 use crate::ir::*;
-use crate::link::{G_FUNC, G_LOCAL, G_POINTED_TO, Link};
+use crate::link::{G_DEFINED, G_FUNC, G_LOCAL, G_POINTED_TO, Link};
 use bun_sort::SortByNumber;
 use bun_threading::Guarded;
 use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -190,6 +192,7 @@ pub(crate) fn compile_all(
         library,
         own_patterns: &link.patterns,
         trusts_callees: false,
+        learns_nothing: false,
     };
     let mut prepared = in_parallel(inputs, &largest_first, link, &|i, _| {
         if kept.left_to_baseline.contains(&inputs[i].header.func) {
@@ -354,6 +357,7 @@ pub(crate) fn compile_all(
         library,
         own_patterns: &link.patterns,
         trusts_callees: false,
+        learns_nothing: false,
     };
     in_parallel(inputs, &order, link, &|i, _| {
         let result = prepared[i].as_ref().map(|it| {
@@ -449,6 +453,41 @@ pub(crate) fn compile_all(
         kept.note(it.as_ref().map_or_else(|&g| g, |it| it.f.symbol), it.ok());
     }
     outcomes
+}
+
+/// Another answer to `__builtin_constant_p` than the baseline has had may lead to what is missing.
+pub(crate) fn provide_for_refusal(
+    inputs: &[&Input],
+    link: &Link,
+    kept: &Kept,
+    library: &Library,
+    outcomes: &mut [Outcome],
+    spares_what_is_unused: bool,
+) {
+    let world = World {
+        link,
+        traits: &kept.traits,
+        library,
+        own_patterns: &link.patterns,
+        trusts_callees: false,
+        learns_nothing: true,
+    };
+    let lacks_code = |g: u32| link.syms[g].body != 0 && link.syms[g].fl & G_DEFINED == 0;
+    let leads_on = |it: &&Callee| it.f.has_learned && it.f.symbols_named().any(lacks_code);
+    let callee_named = |g: u32| kept.callee(g).filter(|it| !leads_on(it));
+    let mut tools = Tools::default();
+    for (input, outcome) in inputs.iter().zip(outcomes) {
+        if let Outcome::Code(code) = outcome
+            && let Answers::Better(otherwise) = &mut code.answers
+            && (spares_what_is_unused
+                || (code.references.iter()).any(|it| it.target == T_WORD_WITH_ADDRESS))
+            && let _at_work = AtWork::on(input.name)
+            && let Some((f, ..)) = prepare(input, &world)
+        {
+            let (f, _) = improve(f, &world, &callee_named);
+            *otherwise = finish(f, &world, &mut tools).map(Box::new);
+        }
+    }
 }
 
 impl Func {

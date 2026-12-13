@@ -65,7 +65,7 @@ use cfg::Cfg;
 use core::cell::Cell;
 use func::*;
 pub(crate) use library::{IS_THERE_WITH_AVX2, Library, library};
-pub(crate) use program::{Kept, Outcome, compile_all};
+pub(crate) use program::{Kept, Outcome, compile_all, provide_for_refusal};
 use sweep::Search;
 use traits::{AsWritten, Summary, Traits};
 use unroll::Aim;
@@ -143,6 +143,14 @@ pub(crate) struct Output {
     pub(crate) offsets_of_labels: Vec<u32>,
     pub(crate) literals: Vec<Vec<u8>>,
     pub(crate) prologue: Prologue,
+    pub(crate) answers: Answers,
+}
+
+/// To `__builtin_constant_p`.
+pub(crate) enum Answers {
+    OfBaseline,
+    /// And the code without them, if it may be needed.
+    Better(Option<Box<Output>>),
 }
 
 /// What Windows is to be told of it.
@@ -166,6 +174,7 @@ struct World<'a> {
     own_patterns: &'a Patterns,
     /// Not to keep what is passed to them, which is yet to be found out.
     trusts_callees: bool,
+    learns_nothing: bool,
 }
 
 impl<'a> World<'a> {
@@ -672,10 +681,10 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     if pass!(f, world, "parts", vectors::take_out_lanes(f, patterns)) {
         c = settle(f, c, world, false);
     }
-    if !f.is_arm64 && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
+    if !f.is_arm64() && optional!(f, world, "masks", vectors::choose_by_masks(f, patterns)) {
         c = settle(f, c, world, false);
     }
-    for _ in 0..f.is_arm64 as u32 * 4 {
+    for _ in 0..f.is_arm64() as u32 * 4 {
         if !optional!(
             f,
             world,
@@ -692,7 +701,7 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     if optional!(f, world, "cases", cases::fold_by_cases(f, &c)) {
         c = settle(f, c, world, false);
     }
-    if f.is_arm64 && optional!(f, world, "chain", choices::chain_tests(f, &c)) {
+    if f.is_arm64() && optional!(f, world, "chain", choices::chain_tests(f, &c)) {
         c = settle(f, c, world, false);
     }
     let world = &World {
@@ -707,8 +716,8 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     entries::find_ways_past_heads(f, &c);
     let c = c.renewed(f);
     f.find_blocks_with_avx2(&c, world.library[library::IF_AVX2 as usize]);
-    _ = f.is_arm64 && optional!(f, world, "pairs", neighbours::find_partners(f, &c, world));
-    let (select, emit) = match f.is_arm64 {
+    _ = f.is_arm64() && optional!(f, world, "pairs", neighbours::find_partners(f, &c, world));
+    let (select, emit) = match f.is_arm64() {
         true => (
             arm64::select as fn(_, _, _) -> _,
             arm64::emit as fn(_, _, _, _, _) -> _,
@@ -717,7 +726,7 @@ fn finish(mut f: Func, world: &World<'_>, tools: &mut Tools) -> Option<Output> {
     };
     let f = &*f;
     let mut code = select(f, &c, world)?;
-    let machine = if f.is_arm64 {
+    let machine = if f.is_arm64() {
         arm64::machine(f, &code)
     } else {
         x86_64::machine(f)

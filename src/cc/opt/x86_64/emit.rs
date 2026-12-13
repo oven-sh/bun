@@ -1085,13 +1085,13 @@ impl Emitter<'_> {
         }
         (pushed.into_iter().rev()).for_each(|r| self.push_or_pop(0x58, r));
     }
-    fn go_to_function(&mut self, d: &MInst, is_call: bool) {
+    fn go_to_function(&mut self, d: &MInst, [directly, through_word]: [u8; 2]) {
         if d.form & THROUGH_WORD_WITH_CODE != 0 {
-            self.bytes(&[0xff, if is_call { 0x15 } else { 0x25 }]);
+            self.bytes(&[0xff, through_word]);
             self.calls
                 .push((self.here(), d.imm as u32, T_WORD_WITH_CODE));
         } else {
-            self.out.push(if is_call { 0xe8 } else { 0xe9 });
+            self.out.push(directly);
             self.calls.push((self.here(), d.imm as u32, T_CODE));
         }
         self.number(0, 4);
@@ -1390,7 +1390,7 @@ impl Emitter<'_> {
                 }
                 let start = self.here();
                 match self.last(d, d.x as usize) {
-                    Err(_) => self.go_to_function(d, true),
+                    Err(_) => self.go_to_function(d, [0xe8, 0x15]),
                     Ok(callee) => self.rm(0xff, 2, callee),
                 }
                 self.transfers.push([start, self.here()]);
@@ -1410,7 +1410,7 @@ impl Emitter<'_> {
                 match d.form & IS_NUMBER {
                     // The unwinder of Windows takes REX.W for the mark of a jump that leaves the function.
                     0 => self.rm(WIDE | 0xff, 4, Rm::Register(R11)),
-                    _ => self.go_to_function(d, false),
+                    _ => self.go_to_function(d, [0xe9, 0x25]),
                 }
                 self.note_way_out(start);
             }
@@ -2132,6 +2132,7 @@ pub(in crate::opt) fn emit(
         references,
         offsets_of_labels: (1..layout.block_of_label.len() as u32).map(label).collect(),
         literals: code.literals(),
+        answers: f.answers(),
         prologue: match is_windows && (description.len() > 4 || f.flags & FN_ENTRY_POINT != 0) {
             true => Prologue::X64(description),
             false => Prologue::None,

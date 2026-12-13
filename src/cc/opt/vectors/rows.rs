@@ -92,7 +92,7 @@ impl Func {
         match d.op {
             ZEXT | TRUNC => 0,
             BITCAST if (d.ty > I64) == (self.ty(d.a) > I64) => 0,
-            BITCAST | LANE if self.is_arm64 && (d.ty <= I64 || d.op == BITCAST) => 5,
+            BITCAST | LANE if self.is_arm64() && (d.ty <= I64 || d.op == BITCAST) => 5,
             DIV..=UMOD | SQRT => 14,
             ADD..=MUL | INSN | FMIN | FMAX if d.ty > I64 => 4,
             MUL | BITCAST => 3,
@@ -641,7 +641,7 @@ impl Finder<'_> {
                 } => {
                     stores.iter().for_each(|&it| ledger.remove(f, survey, it));
                     let weight = ledger.weight_at(survey.depth_of(stores[0]));
-                    let go_in_pairs = f.is_arm64 && matches!(f.at(stores[0]).x, I32 | I64);
+                    let go_in_pairs = f.is_arm64() && matches!(f.at(stores[0]).x, I32 | I64);
                     ledger.saved += *are_read_at_once as u32 * STEPS_LOST_BY_WAITING * weight;
                     ledger.saved -= go_in_pairs as u32 * (stores.len() as u32 / 2) * weight;
                 }

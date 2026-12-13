@@ -276,7 +276,7 @@ impl Selector<'_> {
     }
     pub(super) fn has_plenty_of_registers_for(&self, v: V) -> bool {
         let taken = self.lives.registers_taken[(self.f.ty(v) > I64) as usize];
-        taken <= if self.f.is_arm64 { 22 } else { 9 }
+        taken <= if self.f.is_arm64() { 22 } else { 9 }
     }
     fn longest_wait(&self, v: V) -> u32 {
         LONGEST_WAIT[(self.f.ty(v) > I64 || !self.has_plenty_of_registers_for(v)) as usize]

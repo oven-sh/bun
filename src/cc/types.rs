@@ -469,7 +469,7 @@ impl Tu {
     }
     /// Where a program asks. Ahead of C23 a tag in another scope is another type.
     pub(crate) fn compatible_to_the_letter(&self, a: Ty, b: Ty) -> bool {
-        let tags_count = self.g.options.is_c23;
+        let tags_count = self.g.options.is_c23();
         let steps = Steps::new();
         self.alike(
             a,

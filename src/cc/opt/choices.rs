@@ -178,7 +178,7 @@ impl Func {
             let [p, q] = [p, q].map(|it| if it == 0 { self.zero(self.ty(phi)) } else { it });
             let are_compared =
                 test.op == CMP && [(p, q), (q, p)].contains(&(test.a, test.b)) && self.ty(p) != F80;
-            let is_cheap = (self.is_arm64 && self.ty(phi) <= F64)
+            let is_cheap = (self.is_arm64() && self.ty(phi) <= F64)
                 || self.yields_mask_for(condition, self.ty(phi));
             if self.ty(phi) > I64 && !(are_compared || is_cheap) {
                 return false;

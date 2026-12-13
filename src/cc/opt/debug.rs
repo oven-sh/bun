@@ -273,7 +273,7 @@ pub(super) fn show_code(f: &Func, code: &Code, world: &World<'_>, pass: &str) {
     let Some(print) = printer_for(f, world, pass) else {
         return;
     };
-    let own = if f.is_arm64 {
+    let own = if f.is_arm64() {
         super::arm64::NAMES
     } else {
         super::x86_64::NAMES

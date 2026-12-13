@@ -67,6 +67,7 @@ pub(super) struct Register {
 struct Memory {
     /// The prefix, or zero.
     segment: u8,
+    #[cfg_attr(mordant, allow(field_valid_only_when))] // What is bare is an address too.
     base: Option<Register>,
     index: Option<Register>,
     log_of_scale: u8,

@@ -34,7 +34,7 @@ impl Known {
 
 impl Stage<'_, '_> {
     pub(super) fn is_arm64(&self) -> bool {
-        self.m.f.is_arm64
+        self.m.f.is_arm64()
     }
     pub(super) fn r(&mut self) -> &mut dyn Registers {
         &mut self.m

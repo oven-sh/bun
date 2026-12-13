@@ -367,9 +367,9 @@ impl<'a> Joiner<'a> {
                     numbers[3] >> 7 == sign & 1 && numbers[4..].iter().all(|&it| it == sign)
                 });
                 match size {
-                    16 if f.is_arm64 => !are_zeros && count > 3,
+                    16 if f.is_arm64() => !are_zeros && count > 3,
                     16 => are_zeros || count > 2,
-                    8 => are_zeros || count > 2 || (!f.is_arm64 && (fits(0) || fits(255))),
+                    8 => are_zeros || count > 2 || (!f.is_arm64() && (fits(0) || fits(255))),
                     _ => true,
                 }
             };

@@ -1094,6 +1094,7 @@ pub(in crate::opt) fn emit(
         references,
         offsets_of_labels: (1..layout.block_of_label.len() as u32).map(label).collect(),
         literals: code.literals(),
+        answers: f.answers(),
         prologue: match end_of_prologue {
             0 => Prologue::None,
             end => Prologue::Arm64 {

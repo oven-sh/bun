@@ -347,9 +347,10 @@ impl Func {
         let mut to = Func::new(used * 2 + 64);
         (to.flags, to.features, to.symbol) = (self.flags, self.features, self.symbol);
         to.keeps_off_floats = self.keeps_off_floats;
+        (to.has_learned, to.learns_nothing) = (self.has_learned, self.learns_nothing);
         (to.has_proofs, to.proven_on_entry) = (self.has_proofs, self.proven_on_entry);
         to.places_of_labels.clone_from(&self.places_of_labels);
-        (to.target, to.is_arm64, to.incoming) = (self.target, self.is_arm64, self.incoming);
+        (to.target, to.incoming) = (self.target, self.incoming);
         let mut it = Splice::new(&mut to, self, None, self.scopes[0], false);
         for &b in &c.order {
             it.block(b);

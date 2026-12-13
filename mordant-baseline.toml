@@ -261,7 +261,6 @@
 "discarded_error:src/runtime/ffi/mod.rs" = 1
 "enum_collapsed_to_bool:src/runtime/bake/dev_server/incremental_graph.rs" = 1
 "error_collapsed_to_bool:src/runtime/api/bun/Terminal.rs" = 1
-"error_collapsed_to_bool:src/runtime/ffi/ffi_body.rs" = 1
 "field_valid_only_when:src/runtime/node/zlib/NativeBrotli.rs" = 1
 "field_valid_only_when:src/runtime/node/zlib/NativeZlib.rs" = 1
 "generic_body_not_generic:src/runtime/api/bun/h2_frame_parser.rs" = 1

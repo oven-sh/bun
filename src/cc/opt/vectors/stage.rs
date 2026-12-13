@@ -113,7 +113,7 @@ impl<'a, 'b> Stage<'a, 'b> {
         } else {
             at.step
         };
-        if !f.is_arm64 && matches!(scale, 1 | 2 | 4 | 8) {
+        if !f.is_arm64() && matches!(scale, 1 | 2 | 4 | 8) {
             let distance = f.with_constant(MUL, self.index, scale);
             return f.bin_with(ADD, I64, POINTS, at.start, distance);
         }
@@ -121,7 +121,7 @@ impl<'a, 'b> Stage<'a, 'b> {
             Some(_) => f.parts_of_address(at.start),
             None => (at.start, 0),
         };
-        let (at, is_arm64) = (Affine { start, ..at }, f.is_arm64);
+        let (at, is_arm64) = (Affine { start, ..at }, f.is_arm64());
         let is_near = |it: &&Pointer| match offset.wrapping_sub(it.offset) {
             _ if it.at != at => false,
             distance @ -960..960 => !is_arm64 || distance % 16 == 0 || distance.abs() < 192,
@@ -625,7 +625,7 @@ impl<'a, 'b> Stage<'a, 'b> {
         let mut s = Stage::new(plan, f, patterns, size);
         (s.body, s.first_turn, s.firsts) = (body, progress.turns, progress.values.clone());
         let (f, lanes) = (&mut *s.m.f, size.lanes as i64);
-        let (first, by, last) = match (f.is_arm64, s.plan.goes_down) {
+        let (first, by, last) = match (f.is_arm64(), s.plan.goes_down) {
             (true, _) => (f.bin(SUB, I64, end, progress.turns), -lanes, f.int(I64, 0)),
             (_, true) => (
                 f.un(NEG, I64, 0, progress.turns),

@@ -155,7 +155,7 @@ impl Func {
         let is_harmless = |c: i64| c != 0 && (c != -1 || matches!(op, UDIV | UMOD));
         (DIV..=UMOD).contains(&op)
             && ty <= I64
-            && !self.is_arm64
+            && !self.is_arm64()
             && !self.constant(b).is_some_and(is_harmless)
     }
     /// With these very operands.
@@ -559,7 +559,7 @@ impl Func {
             }
             (SHR | SAR, Some(k)) if k as u32 == s => self.with_constant(AND, d.a, -1 << s),
             (SHR | AND, Some(k))
-                if !self.is_arm64 && self.is_only_use(a) && takes_bits_apart(self, a) =>
+                if !self.is_arm64() && self.is_only_use(a) && takes_bits_apart(self, a) =>
             {
                 let (shifted, kept) = if d.op == AND { (d.a, k) } else { (a, -1) };
                 let (v, right) = self.as_op(shifted, SHR)?;
@@ -571,7 +571,7 @@ impl Func {
                 self.with_constant(AND, moved, kept)
             }
             (ZEXT, _)
-                if !self.is_arm64
+                if !self.is_arm64()
                     && (4..32).contains(&s)
                     && self.known[a].hi < 1 << (32 - s)
                     && self.is_only_use(a)
@@ -633,7 +633,7 @@ impl Func {
             && (number, back.op, back.a) == (d.a, I2F, cut)
             && back.ty <= F64
             && (fl & EXACT != 0 || (self.ty(number), d.ty) != (F64, I32))
-            && (self.is_arm64 || self.features & SSE4_1 != 0);
+            && (self.is_arm64() || self.features & SSE4_1 != 0);
         is_it.then(|| {
             let how = if op == SUB { DOWN } else { UP };
             let rounded = self.intern(Inst::new(ROUND, self.ty(number), how, number, 0, 0));
@@ -901,7 +901,7 @@ impl Func {
         } else if m.op == NEG && m.a == right.b {
             Some(self.bin(ROR, ty, left.a, right.b))
         } else if n.op == NEG && n.a == left.b {
-            Some(match self.is_arm64 {
+            Some(match self.is_arm64() {
                 true => self.bin(ROR, ty, left.a, right.b),
                 false => self.bin(ROL, ty, left.a, left.b),
             })
@@ -1101,8 +1101,10 @@ impl Func {
                 && self.find(v) == v
                 && !(may_be_inlined && self.follows_from_parameters(self.find(d.a), 8))
             {
-                let is_known = matches!(self.at(self.find(d.a)).op, CONST | FCONST);
+                let is_known =
+                    matches!(self.at(self.find(d.a)).op, CONST | FCONST) && !self.learns_nothing;
                 let answer = self.int(I32, is_known as i64);
+                self.has_learned |= is_known;
                 self.replace(v, answer);
                 has_changed = true;
             }
@@ -1112,6 +1114,7 @@ impl Func {
     pub(super) fn un(&mut self, op: u8, ty: u8, x: u8, a: V) -> V {
         let simpler = match self.constant(a) {
             _ if op == BITCAST && ty == self.ty(a) => return a,
+            _ if op == IS_KNOWN && self.learns_nothing => return self.int(I32, 0),
             Some(c) => self.un_of_constant(op, ty, x, self.ty(a), c),
             None => self.unless_too_deep(|f| f.un_of_value(op, ty, x, a)),
         };
@@ -1132,7 +1135,10 @@ impl Func {
                 c as i16 as i64,
                 c as u16 as i64,
             ][x as usize],
-            IS_KNOWN => 1,
+            IS_KNOWN => {
+                self.has_learned = true;
+                1
+            }
             SEXT | TRUNC => c,
             ZEXT => u as i64,
             I2F if ty == F32 => return Some(self.number(ty, c as f32 as f64)),
@@ -1150,7 +1156,10 @@ impl Func {
         let (d, k) = (*self.at(a), self.known[a]);
         let floats = d.floats();
         Some(match op {
-            IS_KNOWN if d.op == FCONST || (d.op, d.a) == (GADDR, 0) => self.int(I32, 1),
+            IS_KNOWN if d.op == FCONST || (d.op, d.a) == (GADDR, 0) => {
+                self.has_learned = true;
+                self.int(I32, 1)
+            }
             NEG | NOT if d.op == op && floats => d.a,
             NEG | FABS if d.op == FCONST && ty <= F80 => {
                 let sign = 1u64 << if ty == F32 { 31 } else { 63 };
@@ -1276,7 +1285,7 @@ impl Func {
                 self.un(SEXT, I64, 0, low)
             }
             F2I if d.op == ROUND && d.x == TO_ZERO => self.un(F2I, ty, x & !ROUNDING, d.a),
-            F2I if d.op == ROUND && self.is_arm64 != matches!(d.x, AS_SET | AS_SET_QUIETLY) => {
+            F2I if d.op == ROUND && self.is_arm64() != matches!(d.x, AS_SET | AS_SET_QUIETLY) => {
                 self.un(F2I, ty, x & !ROUNDING | d.x, d.a)
             }
             F2I | F2U if d.op == F2F && floats && self.ty(d.a) < d.ty => self.un(op, ty, x, d.a),
@@ -1477,7 +1486,7 @@ impl Func {
                     && self.is_only_use(a)
                     && let Some((v, s)) = self.as_op(d.a, SHR)
                     && self.is_only_use(d.a)
-                    && (ty == I32 || self.is_arm64 || m << s >> 31 == 0) =>
+                    && (ty == I32 || self.is_arm64() || m << s >> 31 == 0) =>
             {
                 let tested = self.with_constant(AND, v, m << s);
                 self.cmp_to(cc, tested, 0)
@@ -1647,7 +1656,7 @@ impl Func {
         }
         if ty > I64 {
             let are_compared =
-                compares && matches!(d.x, C_LT | C_GT) && !self.is_arm64 && ty != F80;
+                compares && matches!(d.x, C_LT | C_GT) && !self.is_arm64() && ty != F80;
             if are_compared && (d.a, d.b) == (yes, no) {
                 let op = if d.x == C_LT { FMIN } else { FMAX };
                 return self.intern(Inst::new(op, ty, 0, yes, no, 0));

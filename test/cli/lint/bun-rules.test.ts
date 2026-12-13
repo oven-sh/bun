@@ -417,6 +417,42 @@ const rules: Record<string, Case[]> = {
     { code: `const a = «b.split(",").length»;`, options: countFunction },
     { code: `${count}const a = «b?.split(",").length»;`, options: countFunction },
     { code: `${count}const a = «(b, c).split(",").length»;`, options: countFunction },
+    // No fix, because a call of `count` written there wouldn't call a count function.
+    ...[
+      `${count}function f(count) {\n  return «b.split(",").length»;\n}`,
+      `${count}function f({ count }) {\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  const count = 0;\n  return «b.split(",").length» + count;\n}`,
+      `${count}try {\n  f();\n} catch (count) {\n  g(«b.split(",").length»);\n}`,
+      `${count}function f() {\n  class count {}\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  enum count {}\n  return «b.split(",").length»;\n}`,
+      `${count}function f() {\n  namespace count {}\n  return «b.split(",").length»;\n}`,
+      `const count = «b.split("\\n").length»;`,
+      `let count = 0;\ncount += «b.split(",").length»;`,
+      `const count = (s, c) => 0;\nconst a = «b.split(",").length»;`,
+      `const { count } = require("./count");\nconst a = «b.split(",").length»;`,
+      `type count = number;\nconst a = «b.split(",").length»;`,
+      `interface count {}\nconst a = «b.split(",").length»;`,
+      `import type { count } from "./count";\nconst a = «b.split(",").length»;`,
+      `import { type count } from "./count";\nconst a = «b.split(",").length»;`,
+      `import type count from "./count";\nconst a = «b.split(",").length»;`,
+      `import * as count from "./count";\nconst a = «b.split(",").length»;`,
+      `import count = require("./count");\nconst a = «b.split(",").length»;`,
+      `async function count(s, c) {}\nconst a = «b.split(",").length»;`,
+      `function* count(s, c) {}\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\nvar count;\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\ncount = 0;\nconst a = «b.split(",").length»;`,
+      // It would call itself.
+      `function count(s) {\n  return «s.split(",").length - 1»;\n}`,
+      `function count(s, c, a = «s.split(",").length») {}`,
+      `const f = function count(s) {\n  return «s.split(",").length»;\n};`,
+      `const a = «function count() {\n  return "a,b";\n}().split(",").length»;`,
+      `${count}function f(count) {\n  return «function count() {}.name.split(",").length»;\n}`,
+      `const a = «class count {}.name.split(",").length»;`,
+      // The function isn't visible from where the call would be.
+      `function f(a = «b.split(",").length») {\n  function count(s, c) {}\n}`,
+      `switch («b.split(",").length») {\n  case 1:\n    function count(s, c) {}\n}`,
+      `{\n  function count(s, c) {}\n}\nconst a = «b.split(",").length»;`,
+    ].map(code => ({ code, options: countFunction })),
     ...[
       [`const a = «b.split(",").length»;`, `const a = count(b, ",") + 1;`],
       [`const a = «b.split(",").length - 1»;`, `const a = count(b, ",");`],
@@ -439,6 +475,56 @@ const rules: Record<string, Case[]> = {
       [`const a = «(b + c).split(",").length»;`, `const a = count(b + c, ",") + 1;`],
       [`const a = «b.c().split('\\n').length»;`, `const a = count(b.c(), '\\n') + 1;`],
     ].map(([code, output]) => ({ code: count + code, options: countFunction, output: count + output })),
+    // Other bindings that are a count function where the call is written.
+    ...[
+      `import count from "./count";\nconst a = «b.split(",").length»;`,
+      `import { tally as count } from "./count";\nconst a = «b.split(",").length»;`,
+      `const a = «b.split(",").length»;\nfunction count(s, c) {}`,
+      `function count(s, c) {}\nfunction f() {\n  return «b.split(",").length»;\n}`,
+      `declare function count(s: string, c: string): number;\nconst a = «b.split(",").length»;`,
+      `{\n  function count(s, c) {}\n  a = «b.split(",").length»;\n}`,
+      `function count(s, c) {}\nnamespace count {\n  export const separator = ",";\n}\nconst a = «b.split(",").length»;`,
+      `function count(s, c) {}\ninterface count {}\nconst a = «b.split(",").length»;`,
+      `${count}interface count {}\nconst a = «b.split(",").length»;`,
+      // A type with the same name doesn't hide the function.
+      `${count}function f() {\n  type count = number;\n  return «b.split(",").length»;\n}`,
+      `${count}function f<count>() {\n  return «b.split(",").length»;\n}`,
+      // A variable of another scope doesn't either.
+      `${count}function f(count) {}\nconst a = «b.split(",").length»;`,
+      `${count}function f(a = «b.split(",").length») {\n  const count = 0;\n}`,
+      // A parameter isn't visible from the decorator of a parameter.
+      `${count}class A {\n  m(count: number, @d(«b.split(",").length») p: number) {}\n}`,
+      `${count}class A {\n  m(count: number, @d(() => «b.split(",").length») p: number) {}\n}`,
+    ].map(code => ({ code, options: countFunction, output: code.replace(/«.*»/, `count(b, ",") + 1`) })),
+    // No fix that drops a comment.
+    { code: `${count}const a = «b.split("," /* c */).length»;`, options: countFunction },
+    { code: `${count}const a = «b /* c */.split(",").length»;`, options: countFunction },
+    { code: `${count}const a = «b.split(",").length /* c */ - 1»;`, options: countFunction },
+    {
+      code: `${count}const a = «(b /* c */ + d).split(",").length»;`,
+      options: countFunction,
+      output: `${count}const a = count(b /* c */ + d, ",") + 1;`,
+    },
+    // The `(` of the fix would continue a line that has no semicolon.
+    {
+      code: `${count}const c = d\n«b.split(",").length».toFixed();`,
+      options: countFunction,
+      output: `${count}const c = d\n;(count(b, ",") + 1).toFixed();`,
+    },
+    {
+      code: `${count}const c = d;\n«b.split(",").length».toFixed();`,
+      options: countFunction,
+      output: `${count}const c = d;\n(count(b, ",") + 1).toFixed();`,
+    },
+    // The name of a function or class expression that the code starts with isn't visible in front of it.
+    ...[
+      [`«function count() {}.name.split(",").length»`, `count(function count() {}.name, ",") + 1`],
+      [`«class count {}.name.split(",").length»`, `count(class count {}.name, ",") + 1`],
+    ].map(([code, output]) => ({
+      code: `${count}const a = ${code};`,
+      options: countFunction,
+      output: `${count}const a = ${output};`,
+    })),
 
     `const a = b.split(",");`,
     `const a = b.split(", ").length;`,
@@ -2366,6 +2452,35 @@ describe.concurrent("the bun plugin", () => {
   const name = "bun/no-eager-dynamic-import";
   const flat = (rules: unknown) => `export default [{ rules: ${JSON.stringify(rules)} }];\n`;
   const eager = `import("a");\n`;
+
+  // Only with an oxlint config does `import source` parse.
+  test("no-array-just-to-count doesn't call a source phase import", async () => {
+    const split = `export const a = b.split(",").length;\n`;
+    const files = {
+      ".oxlintrc.json": JSON.stringify({ rules: { "bun/no-array-just-to-count": ["error", ...countFunction] } }),
+      "source.js": `import source count from "./count.wasm";\n${split}`,
+      "default.js": `import count from "./count";\n${split}`,
+    };
+    using dir = tempDir("bun-rules", files);
+    await using proc = spawn({
+      cmd: [bunExe(), "lint", "--fix", "-f", "unix", "."],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [stdout, , exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+    expect({
+      source: await Bun.file(`${dir}/source.js`).text(),
+      default: await Bun.file(`${dir}/default.js`).text(),
+      reported: stdout.split("\n").filter(it => it.includes("no-array-just-to-count")),
+    }).toEqual({
+      source: files["source.js"],
+      default: `import count from "./count";\nexport const a = count(b, ",") + 1;\n`,
+      reported: [expect.stringContaining("source.js:2:18")],
+    });
+    expect(exitCode).toBe(1);
+  });
 
   test("works without being listed in a config file's plugins", async () => {
     const legacy = {

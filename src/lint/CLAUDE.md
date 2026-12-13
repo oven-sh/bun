@@ -182,7 +182,7 @@ Only one throw per file counts, so calling it from a listener that runs for ever
 ### Performance rules
 
 - Decide from the syntax first. Touch tokens, comments, line/column, references, scopes and types only when the cheap checks have passed: each of these is computed lazily for the whole file on first use.
-- Nothing is declared or resolved before a rule asks. `pat.symbol()`, `symbol.declarations()`, `node.scope()`, `scope.symbols()/get/resolve` compute the scopes and variables of the file on first use; `expr.symbol()`, `symbol.references()`, `expr.reference()`, `file.unresolved_references()` also the references. Together that costs a third of what parsing the file costs. After that each is a load or two.
+- Nothing is declared or resolved before a rule asks. `pat.symbol()`, `symbol.declarations()`, `node.scope()`, `scope.symbols()/get/resolve`, `expr.resolve_value(name)` compute the scopes and variables of the file on first use; `expr.symbol()`, `symbol.references()`, `expr.reference()`, `file.unresolved_references()` also the references. Together that costs a third of what parsing the file costs. After that each is a load or two.
 - `skip_trivia_back` takes a token that ends in `*/`, like the regex `/a*/`, for a comment. Where that can be, use `file.token_before(..)`.
 - `skip_trivia(text, end_of_node)` finds the next token after a node without scanning the file. `expr.operator_span()`, `func.open_paren()`, `func.arrow_span()`, `func.body_span()`, `class.body_span()`, `call.close_paren()` are positions the HIR already has or finds locally.
 - No allocation on the path that reports nothing. No `format!`, `to_vec`, `collect` before you know there is a report.

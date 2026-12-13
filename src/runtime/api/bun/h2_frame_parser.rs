@@ -10,8 +10,9 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use crate::api::h2::connection::{Connection, FeedEnd, Role, Sink, lib_error};
+use crate::api::h2::field_checks::Section;
 use crate::api::h2::inbound_fields::InboundFields;
-use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
+use crate::api::h2::outbound_fields::{BlockRole, Staging, collect_fields, header_value_bytes};
 use crate::api::h2::stream::{
     OpenedBy, PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
 };
@@ -2574,9 +2575,9 @@ impl Sink for H2FrameParser {
         (self.inbound_fields).with_mut(|it| it.push(name, value, never_index));
     }
 
-    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, section: Section) {
         // Like node, maxSessionRejectedStreams counts rejections in a row.
-        if is_request || self.engine.role.get() == Role::Client {
+        if section.opens_stream() || self.engine.role.get() == Role::Client {
             self.rejected_streams.set(0);
         }
         let g = self.global();
@@ -3455,7 +3456,6 @@ impl H2FrameParser {
         collect_fields(
             cx.global(),
             headers.to_js(),
-            JSValue::UNDEFINED,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
             None,
@@ -3480,10 +3480,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Trailers,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         // node submits an empty END_STREAM DATA frame when the trailers have no fields.
@@ -3672,10 +3674,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         self.cork();
@@ -3826,14 +3830,16 @@ impl H2FrameParser {
             collect_fields(
                 global_object,
                 headers,
-                sensitive_headers,
                 if self.engine.role.get() == Role::Server {
                     BlockRole::Response
                 } else {
                     BlockRole::Request
                 },
                 self.strict_single_value_fields.get(),
-                Some(&mut scratch.block),
+                Some(Staging {
+                    block: &mut scratch.block,
+                    sensitive: sensitive_headers,
+                }),
             )?;
             if !options.is_object() {
                 return Ok(());

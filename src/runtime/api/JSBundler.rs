@@ -25,7 +25,7 @@ use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
 use crate::cli::compile_command::RequestOrigin;
-use crate::cli::compile_options::{self, CompileFlags, OptionError, TrimFlags};
+use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
 // `CompileTarget.fromJS` / `.fromSlice` are JSC-aware option parsers shared
 // with the CLI build path; live in `bun_bundler_jsc::options_jsc`.
@@ -624,8 +624,11 @@ pub(crate) mod js_bundler {
         ) -> CompileFlags<'a> {
             CompileFlags {
                 is_executable: true,
-                aot: self.aot,
-                no_aot: false,
+                aot: if self.aot {
+                    AotRequest::On
+                } else {
+                    AotRequest::Off
+                },
                 explain: self.explain.iter().map(Vec::as_slice).collect(),
                 has_huge_heap: false,
                 is_in_place: false,
@@ -990,8 +993,9 @@ pub(crate) mod js_bundler {
                     function,
                     config,
                     onstart_promise_array,
-                    iter.i == iter.len,
-                    false,
+                    PluginHost::Build {
+                        is_last_plugin: iter.i == iter.len,
+                    },
                 )?;
                 if plugin_result.as_promise().is_some() {
                     return Ok(Some(plugin_result));
@@ -1947,7 +1951,7 @@ pub(crate) mod js_bundler {
         match config.get_array(global_this, "plugins")? {
             Some(array) => {
                 let iter = array.array_iterator(global_this)?;
-                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None)
             }
             None => start_build(global_this, config, target, None, None),
         }
@@ -1998,9 +2002,9 @@ pub(crate) mod js_bundler {
         array: JSValue,
         mut iter: jsc::JSArrayIterator<'_>,
         onstart_promise_array: JSValue,
-        mut plugins: Option<OwnedPlugin>,
-        returned: Option<Returned>,
+        resumed: Option<(OwnedPlugin, Returned)>,
     ) -> JsResult<JSValue> {
+        let (mut plugins, returned) = resumed.unzip();
         let global = iter.global;
         let context = global.bun_vm().context_of_caller();
         let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
@@ -2050,7 +2054,7 @@ pub(crate) mod js_bundler {
         let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
         let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
         // SAFETY: `continue_build` put it there.
-        let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let plugins = unsafe { OwnedPlugin::from_js(get(6)?) };
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
         let err = match continue_build(
@@ -2059,8 +2063,7 @@ pub(crate) mod js_bundler {
             array,
             iter,
             onstart_promise_array,
-            plugins,
-            Some((parked, promise)),
+            Some((plugins, (parked, promise))),
         ) {
             Ok(_) => return Ok(()),
             Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
@@ -2417,6 +2420,12 @@ pub(crate) mod js_bundler {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum PluginHost {
+        Build { is_last_plugin: bool },
+        Bake,
+    }
+
     /// JSC-aware methods on the C++ `JSBundlerPlugin` opaque. The opaque type
     /// itself is owned by `bun_bundler` (lower tier, no JSC dep), so these are
     /// added as an extension trait rather than an inherent `impl`.
@@ -2439,8 +2448,7 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue>;
         /// Thin FFI forward; the host-call wrapper / exception check is the
         /// caller's responsibility (`jsc::host_fn::from_js_host_call`).
@@ -2507,11 +2515,14 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue> {
             jsc::mark_binding();
             let _tracer = bun_core::perf::trace("JSBundler.addPlugin");
+            let (is_last, is_bake) = match host {
+                PluginHost::Build { is_last_plugin } => (is_last_plugin, false),
+                PluginHost::Bake => (false, true),
+            };
             jsc::from_js_host_call(self.global_object(), || {
                 JSBundlerPlugin__runSetupFunction(
                     self,

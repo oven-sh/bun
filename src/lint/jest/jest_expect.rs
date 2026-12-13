@@ -113,7 +113,7 @@ pub(crate) mod valid_expect {
             let Some(jest_fn_call) = parse_expect_jest_fn_call(ctx.file, possible_jest_node) else {
                 return;
             };
-            if let Some(expect_error) = jest_fn_call.expect_error {
+            if let Some(expect_error) = jest_fn_call.expect_error() {
                 let whole = find_top_most_member_expression(node).unwrap_or(node);
                 // `(expect(1) as any).toBeOne()`, `const one = expect(1)`: the matcher can be called elsewhere.
                 if ctx.runner == Runner::Bun
@@ -1154,8 +1154,7 @@ pub(crate) mod no_standalone_expect {
                 if let [member] = jest_fn_call.members.as_slice()
                     && member.is_name_unequal("assertions")
                     && member.is_name_unequal("hasAssertions")
-                    && jest_fn_call.head.parent_kind
-                        == Some(KnownMemberExpressionParentKind::Member)
+                    && jest_fn_call.head.followed_by == KnownMemberExpressionParentKind::Member
                 {
                     continue;
                 }

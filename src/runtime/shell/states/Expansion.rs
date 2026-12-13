@@ -404,7 +404,10 @@ impl<'a> Expansion<'a> {
             cwd = interp.envs[me.base.shell].cwd().to_vec();
         }
         let walker = match bun_glob::BunGlobWalkerZ::init_with_cwd(
-            &pattern, &cwd, false, false, false, false, false, None,
+            &pattern,
+            &cwd,
+            bun_glob::walk::Options::default(),
+            None,
         ) {
             Ok(Ok(w)) => w,
             Ok(Err(e)) => {

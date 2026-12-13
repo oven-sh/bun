@@ -484,7 +484,6 @@ pub(crate) struct BorderImageHandler<'bump> {
     pub repeat: Option<BorderImageRepeat>,
     pub vendor_prefix: VendorPrefix,
     pub flushed_properties: BorderImageProperty,
-    pub has_any: bool,
 }
 
 impl<'bump> BorderImageHandler<'bump> {
@@ -506,7 +505,6 @@ impl<'bump> BorderImageHandler<'bump> {
             ($field:ident, $val:expr) => {{
                 self.vendor_prefix = VendorPrefix::NONE;
                 self.$field = Some($val.deep_clone(arena));
-                self.has_any = true;
             }};
         }
 
@@ -526,7 +524,6 @@ impl<'bump> BorderImageHandler<'bump> {
                 self.outset = Some(val.outset.deep_clone(arena));
                 self.repeat = Some(val.repeat.deep_clone(arena));
                 self.vendor_prefix |= vp;
-                self.has_any = true;
             }
             Property::Unparsed(unparsed) => {
                 if is_border_image_property(unparsed.property_id.tag()) {
@@ -629,12 +626,7 @@ impl<'bump> BorderImageHandler<'bump> {
         dest: &mut css::DeclarationList<'bump>,
         context: &mut css::PropertyHandlerContext<'_, 'bump>,
     ) {
-        if !self.has_any {
-            return;
-        }
         let arena = dest.bump();
-
-        self.has_any = false;
 
         match (
             self.source.take(),

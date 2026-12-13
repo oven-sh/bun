@@ -10,7 +10,7 @@ use bun_sema::fold::{FoldInputs, FoldOptions};
 use bun_sema::import_sites::JsxMode;
 use bun_sema::module_format::{DeclaredModuleType, ModuleFormat};
 use bun_sema::session::{Arena, Session};
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::fold_inputs::create_application_fold_inputs;
 use crate::builtins::Platforms;
@@ -54,7 +54,7 @@ fn is_commonjs_to_build<'s>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };

@@ -709,27 +709,28 @@ fn class_of_the_language_that_is_only_made_leads_to_no_code_of_the_host() {
 
 #[test]
 fn program_that_lets_in_what_nobody_names_says_so() {
-    let holds_all = |mentioned: &[BuiltinId], called: &[BuiltinId], is_of_program: bool| {
+    use SourceDialect::{Program, Runtime};
+    let holds_all = |mentioned: &[BuiltinId], called: &[BuiltinId], dialect: SourceDialect| {
         let mentions = Mentions {
             mentioned,
             called,
-            is_of_program,
+            dialect,
             ..Mentions::default()
         };
         RuntimeUses::of_mentions(&mentions, LINUX).lets_in_what_nobody_names
     };
     for id in [BuiltinId::Eval, BuiltinId::SymbolFor] {
-        assert!(holds_all(&[id], &[id], true), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[id], false), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[], true), "{}", table::text_of(id));
+        assert!(holds_all(&[id], &[id], Program), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[id], Runtime), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[], Program), "{}", table::text_of(id));
     }
     for id in [BuiltinId::BunInspectCustom, BuiltinId::Buffer] {
-        assert!(holds_all(&[id], &[], true), "{}", table::text_of(id));
-        assert!(!holds_all(&[id], &[], false), "{}", table::text_of(id));
+        assert!(holds_all(&[id], &[], Program), "{}", table::text_of(id));
+        assert!(!holds_all(&[id], &[], Runtime), "{}", table::text_of(id));
     }
     assert!(!holds_all(
         &[BuiltinId::ConsoleLog],
         &[BuiltinId::ConsoleLog],
-        true
+        Program
     ));
 }

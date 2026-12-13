@@ -22,6 +22,7 @@ use super::js_my_sql_connection::JSMySQLConnection as MySQLConnection;
 use super::my_sql_statement::{MySQLStatement, describe};
 use super::my_sql_value::Value;
 use crate::mysql::protocol::any_mysql_error_jsc::mysql_error_to_js;
+use crate::mysql::protocol::result_set::Protocol;
 
 bun_core::define_scoped_log!(debug, MySQLQuery, visible);
 
@@ -34,7 +35,7 @@ pub struct JSMySQLQuery {
     query: bun_core::String,
     state: JsCell<State>,
     pub(crate) bigint: bool,
-    pub(crate) simple: bool,
+    pub(crate) protocol: Protocol,
     pub(crate) result_mode: Cell<SQLQueryResultMode>,
     undescribed: JsCell<Undescribed<Vec<ColumnDefinition41>>>,
 }
@@ -124,7 +125,10 @@ impl JSMySQLQuery {
             query,
             state: JsCell::new(State::New),
             bigint,
-            simple,
+            protocol: match simple {
+                true => Protocol::Text,
+                false => Protocol::Binary,
+            },
             result_mode: Cell::new(SQLQueryResultMode::Objects),
             undescribed: JsCell::new(Undescribed::default()),
         });
@@ -231,7 +235,7 @@ impl JSMySQLQuery {
         else {
             return Ok(JSValue::NULL);
         };
-        if !self.simple {
+        if self.protocol == Protocol::Binary {
             return statement.description(self.global_object(), &self.query, has_columns);
         }
         Ok(self
@@ -390,7 +394,7 @@ impl JSMySQLQuery {
             self.set_running(statement, false);
             return Ok(());
         }
-        if self.simple {
+        if self.protocol == Protocol::Text {
             let query = self.query.to_utf8();
             connection.write(|out| mysql_request::execute_query(query.slice(), out));
             self.set_running(

@@ -3,9 +3,15 @@ use bun_core::strings;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Enforce consistent relative URL style.
 pub struct RelativeUrlStyle {
-    always: bool,
+    mode: Mode,
 }
 
 const NEVER: &Message = &Message::new("", "Remove the `./` prefix from the relative URL.");
@@ -19,7 +25,7 @@ impl Rule for RelativeUrlStyle {
     type State<'a> = ();
 
     fn new(options: &Options) -> Self {
-        RelativeUrlStyle { always: options.str(0) == Some("always") }
+        RelativeUrlStyle { mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never } }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
@@ -43,7 +49,7 @@ impl Rule for RelativeUrlStyle {
         let after_quote = first_arg.span().start + 1;
         let dot_slash_span = Span::new(after_quote, after_quote + 2);
         match first_arg.kind() {
-            ExprKind::String(url) if self.always => {
+            ExprKind::String(url) if self.mode == Mode::Always => {
                 if !matches!(url.bytes().first(), Some(b'.' | b'/')) && is_safe_to_add_dot_slash(url.bytes(), base) {
                     cx.report(first_arg, ALWAYS).fix(|fixer| fixer.insert_before(Span::empty(after_quote), "./"));
                 }
@@ -54,7 +60,7 @@ impl Rule for RelativeUrlStyle {
                     cx.report(first_arg, NEVER).fix(|fixer| fixer.remove(dot_slash_span));
                 }
             }
-            ExprKind::Template(template) if !self.always && template.raw(0).starts_with(b"./") => {
+            ExprKind::Template(template) if self.mode == Mode::Never && template.raw(0).starts_with(b"./") => {
                 cx.report(first_arg, NEVER).suggest(REMOVE, |fixer| fixer.remove(dot_slash_span));
             }
             _ => {}
@@ -91,8 +97,8 @@ fn is_safe_to_add_dot_slash(url: &[u8], base: Option<&[u8]>) -> bool {
     let mut rest = url.iter().copied().filter(|it| !is_tab_or_newline(*it));
     match rest.next() {
         // The URL keeps the last segment of the base's path, and before `#` also its query.
-        None | Some(b'#') => base.and_then(parse_base).is_some_and(|it| it.is_directory && !it.has_query),
-        Some(b'?') => base.and_then(parse_base).is_some_and(|it| it.is_directory),
+        None | Some(b'#') => base.and_then(parse_base).is_some_and(|it| it.path_ends_with_slash && !it.has_query),
+        Some(b'?') => base.and_then(parse_base).is_some_and(|it| it.path_ends_with_slash),
         Some(b'/' | b'\\') => false,
         // `a:b` has a scheme.
         Some(first) if first.is_ascii_alphabetic() => rest.find(|it| !is_scheme_byte(*it)) != Some(b':'),
@@ -101,8 +107,7 @@ fn is_safe_to_add_dot_slash(url: &[u8], base: Option<&[u8]>) -> bool {
 }
 
 struct Base {
-    /// The path ends with a `/`.
-    is_directory: bool,
+    path_ends_with_slash: bool,
     has_query: bool,
 }
 
@@ -156,7 +161,7 @@ fn parse_base(base: &[u8]) -> Option<Base> {
     let last_segment = path.get(path.len() - path.iter().rev().take_while(|it| !is_slash(**it)).count()..)?;
     let is_dots = matches!(&last_segment.to_ascii_lowercase()[..], b"." | b".." | b"%2e" | b".%2e" | b"%2e." | b"%2e%2e");
     Some(Base {
-        is_directory: if path.is_empty() { scheme_type.is_special() } else { last_segment.is_empty() || is_dots },
+        path_ends_with_slash: if path.is_empty() { scheme_type.is_special() } else { last_segment.is_empty() || is_dots },
         has_query: path_and_more.get(path.len()) == Some(&b'?'),
     })
 }

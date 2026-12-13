@@ -102,7 +102,7 @@ impl Parser<'_> {
     }
 
     fn tell_source(&mut self, beg: types::OFF, end: types::OFF) {
-        if self.track {
+        if self.track.is_some() {
             self.renderer.ptr.inline_source(beg, end);
         }
     }
@@ -121,7 +121,11 @@ impl Parser<'_> {
             .count();
         let row_text = &row_text[..row_text.len() - blanks];
         // Who wants to know what is written gets the cells that are written.
-        let col_count = if self.track { u32::MAX } else { col_count };
+        let col_count = if self.track.is_some() {
+            u32::MAX
+        } else {
+            col_count
+        };
         let mut start: usize = 0;
         let mut cell_index: u32 = 0;
 
@@ -165,7 +169,7 @@ impl Parser<'_> {
             self.enter_block(cell_type, align_data, 0)?;
             if cell_beg < cell_end {
                 let cell_content = &row_text[cell_beg..cell_end];
-                if self.track {
+                if self.track.is_some() {
                     self.inline_lines.clear();
                     self.inline_line = 0;
                     self.inline_lines.push((0, vline.beg + cell_beg as u32));
@@ -173,7 +177,9 @@ impl Parser<'_> {
                 // GFM: \| in table cells should be consumed at the table level,
                 // replacing \| with | before inline processing. This matters for
                 // code spans where backslash escapes don't apply.
-                if !self.track && bun_core::strings::index_of(cell_content, b"\\|").is_some() {
+                if self.track.is_none()
+                    && bun_core::strings::index_of(cell_content, b"\\|").is_some()
+                {
                     let mut buf: Vec<u8> = Vec::new();
                     let unescaped: &[u8] = if buf.try_reserve(cell_content.len()).is_ok() {
                         let mut ci: usize = 0;
@@ -209,7 +215,7 @@ impl Parser<'_> {
         }
 
         // Pad short rows with empty cells
-        while !self.track && cell_index < col_count {
+        while self.track.is_none() && cell_index < col_count {
             let align_data: u32 = if cell_index < types::TABLE_MAXCOLCOUNT {
                 self.table_alignments[cell_index as usize] as u32
             } else {

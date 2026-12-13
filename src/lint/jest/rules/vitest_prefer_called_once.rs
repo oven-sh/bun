@@ -35,7 +35,7 @@ fn run<'a>(possible_jest_node: PossibleJestNode<'a>, ctx: &Ctx<'a, '_>) {
     let Some(parsed_expect) = jest::parse_expect_jest_fn_call(ctx.file, possible_jest_node) else {
         return;
     };
-    if let Some(arguments) = parsed_expect.matcher_arguments
+    if let Some(arguments) = parsed_expect.matcher_arguments()
         && arguments.len() == 1
         && let Some(called_times_value) = arguments.first()
         && called_times_value.tag() == ExprTag::Number

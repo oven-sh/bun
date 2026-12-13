@@ -75,7 +75,7 @@ fn file_without_module_syntax_is_module_by_decree() {
 #[test]
 fn declaration_tree_is_not_marked_as_module() {
     let session = Session::new();
-    let mut hir = hir::File::empty_in(session.arena(), &session);
+    let mut hir = hir::File::empty_in(session.arena());
     hir.kind = FileKind::Declaration;
     mark_as_module(&mut hir);
     assert!(!hir.has_module_syntax);

@@ -23,7 +23,7 @@ use crate::content_mapper::{
 };
 use crate::program::{TypeOnlyDeclaration, TypeOnlyKind, source_file_may_be_emitted};
 use crate::resolve::{
-    JsxEmit, ModuleKind, Options, ScriptTarget, file_extension_is,
+    JsxEmit, ModuleKind, Options, ScriptKind, ScriptTarget, file_extension_is,
     get_relative_path_from_directory, is_declaration_file_name, parent_directory, path_is_relative,
     to_path, try_extract_ts_extension,
 };
@@ -248,7 +248,7 @@ impl Checker<'_, '_> {
         let (files, hir) = (self.files(), self.hir(file));
         let (options, module) = (self.module_options(file), files.module(file));
         !options.no_emit
-            && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
+            && matches!(hir.kind, FileKind::Code(_))
             && source_file_may_be_emitted(files.options, module, files.case_sensitivity)
             && (files.js_file_path(file)).is_some_and(|output| !files.is_emit_blocked(&output))
     }
@@ -257,7 +257,7 @@ impl Checker<'_, '_> {
     fn elides_imports(&self, file: FileId) -> bool {
         self.is_javascript_emitted(file)
             && !self.module_options(file).verbatim_module_syntax
-            && !self.hir(file).is_js
+            && !self.hir(file).is_js()
     }
 
     /// True if `CommonJSModuleTransformer` transforms `file` and asks the checker about its identifiers, where
@@ -272,7 +272,7 @@ impl Checker<'_, '_> {
         };
         // `getScriptTransformers`: under `isolatedModules` the reference resolver is the binder's, unless the JSX
         // transformer or the one of decorator metadata runs. A JavaScript file has the JSX language variant.
-        let transforms_jsx = (hir.kind == FileKind::Tsx || hir.is_js)
+        let transforms_jsx = (hir.kind == FileKind::Code(ScriptKind::Tsx) || hir.is_js())
             && matches!(
                 options.jsx,
                 JsxEmit::React | JsxEmit::ReactJsx | JsxEmit::ReactJsxDev
@@ -739,7 +739,7 @@ impl Checker<'_, '_> {
         // only apply to JavaScript and `isolatedModules`.
         let meanings =
             SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
-        if !hir.is_js && !options.isolated_modules && !files.flags(symbol).intersects(meanings) {
+        if !hir.is_js() && !options.isolated_modules && !files.flags(symbol).intersects(meanings) {
             return;
         }
         let target = self.resolve_alias(sym);
@@ -764,7 +764,7 @@ impl Checker<'_, '_> {
             _ => None,
         };
         // A type-only import or export already has a grammar error in a JavaScript file.
-        if hir.is_js && is_type && !is_type_only {
+        if hir.is_js() && is_type && !is_type_only {
             // `node.PropertyNameOrName()`
             let name_start = match decl {
                 Decl::ImportDefault(x) => hir[x].default_pos,
@@ -919,7 +919,7 @@ impl Checker<'_, '_> {
         // `IsVariableDeclaration(node) || IsBindingElement(node)`
         let is_require = matches!(decl, Decl::Require(_));
         if !is_import_equals && self.modules_emits_commonjs(file) {
-            if is_verbatim && !hir.is_js {
+            if is_verbatim && !hir.is_js() {
                 let code = self.verbatim_module_syntax_error_message(file);
                 self.error_at(at, code, &[]);
             } else if options.module == ModuleKind::Preserve && !is_require {
@@ -1618,7 +1618,7 @@ impl Checker<'_, '_> {
             let code = if uses_wildcard_types { 2580 } else { 2591 };
             self.error_at(at, code, &[Arg::Atom(spec)]);
         } else {
-            let is_js = self.hir(file).is_js;
+            let is_js = self.hir(file).is_js();
             let reported = self.error_at(at, 2307, &[Arg::Atom(spec)]);
             reported.subject = DiagnosticSubject::ModuleSpecifier(spec);
             reported.is_dropped_by_first = is_js;

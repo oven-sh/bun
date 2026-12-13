@@ -7,7 +7,7 @@ use super::imports::{
 };
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
-use super::plan::{Member, ModuleRef, View};
+use super::plan::{KnownMarker, Member, ModuleRef, View};
 use super::wrapped::InnerModuleKind;
 use crate::builtins::table;
 use crate::ir::generated::ModuleRequestKind;
@@ -38,6 +38,20 @@ pub(super) enum CopyKind {
     Unmarked,
     Star,
     DefaultAlone,
+}
+
+impl CopyKind {
+    fn of(copy: &CopiedExports) -> CopyKind {
+        if copy.has_marker {
+            CopyKind::Marked
+        } else if copy.passes_marked_answer_on {
+            CopyKind::Star
+        } else if copy.wraps_unmarked_answer {
+            CopyKind::DefaultAlone
+        } else {
+            CopyKind::Unmarked
+        }
+    }
 }
 
 #[derive(Copy, Clone)]
@@ -479,7 +493,7 @@ impl FileBinder<'_, '_> {
                     && !self.is_exported(symbol)
                     && !self.bound.is_visible_to_eval(symbol);
                 return match is_holder {
-                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, answer, None),
+                    true => add_holder(roots, holders, symbol, ExprId::NONE, view, None),
                     false => self.look_at(answer),
                 };
             }
@@ -490,14 +504,14 @@ impl FileBinder<'_, '_> {
         if let Some((symbol, library)) = self.find_holder_of_marked_module(call, answer) {
             self.imports.libraries_relied_on.extend(library);
             self.imports.unread_sites.push((call, false));
-            return add_holder(roots, holders, symbol, call, view, answer, None);
+            return add_holder(roots, holders, symbol, call, view, None);
         }
         let (hir, bound) = (self.hir, self.bound);
         if let (_, Parent::VarInit(declaration)) = self.find_use_behind_known_conditions(call)
             && let Some(symbol) = self.find_holder_declared_by(declaration)
         {
             self.imports.unread_sites.push((call, false));
-            return add_holder(roots, holders, symbol, call, view, answer, None);
+            return add_holder(roots, holders, symbol, call, view, None);
         }
         match bound.parent_of_expr(find_outermost_type_assertion(hir, bound, call)) {
             Parent::VarInit(declaration) => {
@@ -533,7 +547,7 @@ impl FileBinder<'_, '_> {
             };
             let Branches { yes, no } = hir.branches(branches);
             let other = if yes == value { no } else { yes };
-            let is_chosen = !self.context.runs_tests
+            let is_chosen = !self.context.runs_tests()
                 && value != test
                 && decisions.is_dead_expr(other)
                 && matches!(
@@ -549,7 +563,7 @@ impl FileBinder<'_, '_> {
 
     fn is_marked(&self, answer: StandsFor) -> bool {
         let module = answer.module();
-        (self.context.marker)(module) == Some(true)
+        (self.context.marker)(module) == Some(KnownMarker::Present)
             && match answer {
                 StandsFor::RequiredNamespace(_) => {
                     self.resolve_name(module, known::__esModule).is_err()
@@ -654,7 +668,6 @@ impl FileBinder<'_, '_> {
             site.evaluates && site.is_proven && site.position == SitePosition::InOrder;
         if !is_loaded_first
             || may_answer_another_object
-            || context.runs_tests
             || context.libraries_used_whole.contains(&target)
             || may_be_stored_on_object(context, name)
         {
@@ -696,20 +709,7 @@ impl FileBinder<'_, '_> {
         if site.evaluates {
             self.imports.unread_sites.push((call, false));
         }
-        let kind = if copy.has_marker {
-            CopyKind::Marked
-        } else if copy.passes_marked_answer_on {
-            CopyKind::Star
-        } else if copy.wraps_unmarked_answer {
-            CopyKind::DefaultAlone
-        } else {
-            CopyKind::Unmarked
-        };
-        let stands_for = StandsFor::Copy {
-            module: site.target,
-            kind,
-        };
-        add_holder(roots, holders, symbol, call, view, stands_for, Some(copy));
+        add_holder(roots, holders, symbol, call, view, Some(copy));
         true
     }
 
@@ -732,7 +732,7 @@ impl FileBinder<'_, '_> {
             is_called_through: false,
         };
         let wrapping = |written: ExprId| {
-            let is_marked = (context.marker)(target) == Some(true);
+            let is_marked = (context.marker)(target) == Some(KnownMarker::Present);
             let exports_function = context.tables.commonjs.exports_function(target);
             (exports_function && !is_marked).then_some(CopiedExports {
                 written,
@@ -770,7 +770,8 @@ impl FileBinder<'_, '_> {
             }
             _ => self.exports_ordinary_object(target),
         };
-        let is_marked = self.is_commonjs(target) && (context.marker)(target) == Some(true);
+        let is_marked =
+            self.is_commonjs(target) && (context.marker)(target) == Some(KnownMarker::Present);
         let copy = CopiedExports {
             written,
             is_of_ordinary_object: is_ordinary_object,
@@ -829,7 +830,7 @@ impl FileBinder<'_, '_> {
             may_hold_answer: is_ordinary_object
                 && (asks_for_marker_alone
                     || passes_over_marker
-                    || (context.marker)(target) == Some(false)),
+                    || (context.marker)(target) == Some(KnownMarker::Absent)),
             ..copy
         })
     }
@@ -1232,9 +1233,16 @@ fn add_holder(
     symbol: SymbolId,
     call: ExprId,
     view: View,
-    stands_for: StandsFor,
     copy: Option<CopiedExports>,
 ) {
+    let stands_for = match (view, &copy) {
+        (View::Namespace(module) | View::Exports(module), Some(copy)) => StandsFor::Copy {
+            module,
+            kind: CopyKind::of(copy),
+        },
+        (View::Namespace(module), None) => StandsFor::RequiredNamespace(module),
+        (View::Exports(module), None) => StandsFor::Exports(module),
+    };
     roots.push(Root {
         symbol,
         stands_for,

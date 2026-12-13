@@ -475,7 +475,7 @@ impl Token {
     pub(crate) fn to_range(self, parsed: &version::ParseResult<u64>, floor: Tag) -> Range {
         let version = &parsed.version;
         // Only read for `Wildcard::Major`, which is valid only when it is a written `x`, `X` or `*`.
-        let wildcard_is_written = parsed.valid;
+        let wildcard_is_written = parsed.is_valid();
         match self.tag {
             // Allows changes that do not modify the left-most non-zero element in the [major, minor, patch] tuple
             TokenTag::Caret => {
@@ -765,10 +765,10 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
         if !skip_round {
             let parse_result = Version::parse(sliced.sub(&input[i..]));
             // node-semver rejects the whole range for a number it cannot hold.
-            if parse_result.overflow {
+            if parse_result.validity == version::Validity::Overflow {
                 return Ok(Group::null_set());
             }
-            if !parse_result.valid {
+            if !parse_result.is_valid() {
                 list.flags.set(Flags::SKIPPED);
             }
             let version = parse_result.version.min();
@@ -821,7 +821,7 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
             }
             i += (!hyphenate) as usize;
 
-            let valid = parse_result.valid && !hyphenate;
+            let valid = parse_result.is_valid() && !hyphenate;
             // Malformed text ("=>16.0.0", "1.2.3.4") starts an alternative so that it cannot narrow the range.
             if no_operator && !(after_comparator && valid) {
                 connective = Connective::Or;
@@ -829,10 +829,10 @@ fn parse_with(input: &[u8], sliced: SlicedString, floor: Tag) -> Result<Group, A
 
             let range: Range = if hyphenate {
                 let second_parsed = Version::parse(sliced.sub(&input[i..]));
-                if second_parsed.overflow {
+                if second_parsed.validity == version::Validity::Overflow {
                     return Ok(Group::null_set());
                 }
-                if !second_parsed.valid {
+                if !second_parsed.is_valid() {
                     list.flags.set(Flags::SKIPPED);
                 }
                 let second_version = second_parsed.version.min();

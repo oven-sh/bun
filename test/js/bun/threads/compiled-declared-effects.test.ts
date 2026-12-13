@@ -4,8 +4,12 @@ import { join } from "node:path";
 import { run } from "./schedules";
 
 // Nothing here races. What an operation does only in a program with threads has to stay within the effects that it declares.
-async function compileAndRun(text: string, ...flags: string[]) {
-  using dir = tempDir("threads-compiled-declared-effects", { "main.mjs": "new Thread(() => {}).join();" + text });
+function compileAndRun(text: string, ...flags: string[]) {
+  return compileAndRunFiles({ "main.mjs": "new Thread(() => {}).join();" + text }, ...flags);
+}
+
+async function compileAndRunFiles(files: Record<string, string>, ...flags: string[]) {
+  using dir = tempDir("threads-compiled-declared-effects", files);
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), ...flags, "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
@@ -46,6 +50,28 @@ test.concurrent(
       stderr: "",
       exitCode: 0,
     });
+  },
+  120_000,
+);
+
+// It takes a build with assertions to notice the loader's allocations.
+test.concurrent(
+  "a store to the lastIndex of a shared RegExp does not go on with the load of a module",
+  async () => {
+    const files = {
+      // The first AsyncLocalStorage has the host watch the microtasks that the ticks drain, and the load is one of those.
+      "main.mjs": `
+        import { AsyncLocalStorage } from "node:async_hooks";
+        setTimeout(() => process.nextTick(() => { new AsyncLocalStorage().run(1, () => import("./graph.mjs")); }));`,
+      "graph.mjs": `import { name } from "./first.mjs"; import { sum } from "./eager.cjs"; console.log(name, sum);`,
+      "first.mjs": `export const name = "first" + process.argv.length;`,
+      "eager.cjs": `
+        const shared = /a/g;
+        new Thread(() => { shared.lastIndex = 0; }).join();
+        function step(count) { let sum = 0; for (let i = 0; i < count; i++) { shared.lastIndex = i & 3; sum += shared.test("aaaa") + shared.lastIndex; } return sum; }
+        exports.sum = step(process.argv.length + 2) + step(40);`,
+    };
+    expect(await compileAndRunFiles(files)).toEqual({ stdout: "first2 154\n", stderr: "", exitCode: 0 });
   },
   120_000,
 );

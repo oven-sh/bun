@@ -397,6 +397,30 @@ const cases = {
     });
   },
 
+  async "finished() calls back once when threads emit an error of the standard output together"() {
+    const { finished } = require("node:stream");
+    const error = new Error("of stdout");
+    process.stdout.setMaxListeners(0);
+    for (let round = 0; round < 20; round++) {
+      const arrived = new Int32Array(new SharedArrayBuffer(4));
+      const counts = { calls: 0 };
+      const cleanups = [];
+      for (let i = 1; i <= 50; i++) {
+        // Lines the threads up before each listener.
+        process.stdout.on("error", () => {
+          Atomics.add(arrived, 0, 1);
+          for (let spins = 0; spins < 500 && Atomics.load(arrived, 0) < i * 4; spins++);
+        });
+        const options = i % 2 ? {} : { signal: new AbortController().signal };
+        cleanups.push(finished(process.stdout, options, () => Atomics.add(counts, "calls", 1)));
+      }
+      await race(() => process.stdout.emit("error", error));
+      assert.strictEqual(counts.calls, 50);
+      for (const cleanup of cleanups) cleanup();
+      process.stdout.removeAllListeners("error");
+    }
+  },
+
   async "a thread that only looks at stdin does not take it"() {
     new Thread(() => process.stdin.isTTY).join();
     assert.strictEqual(await text(process.stdin), "input");

@@ -25,12 +25,14 @@
  * that failed; exit 1 if any did.
  */
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { closeSync, fstatSync, openSync, readFileSync, readSync, statSync, writeFileSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./binary-expectations.ts";
 import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
 import { readArchive } from "./trim/archive.ts";
+import { readAt as readFrom, stringAt } from "./trim/binary-reader.ts";
 import { CoffObject, IMAGE_COMDAT_SELECT_NODUPLICATES, IMAGE_SYM_CLASS_EXTERNAL } from "./trim/coff-objects.ts";
 
 export interface VerifySpec {
@@ -735,23 +737,45 @@ export function arm64PointerLoads(image: Buffer): { pointerLoads: number; fromCo
 /** Windows' command line tops out at 32K characters; keep each nm invocation well inside it. */
 const NM_ARGV_BUDGET = 16_000;
 
-/** Run `tool args... <inputs>` over all inputs, chunked to stay under the argv limit. */
-function* chunkedRun(tool: string, args: string[], inputs: string[]): Generator<{ stdout: string; stderr: string }> {
+/** A chunk also ends at this many bytes of inputs, so that the large archives do not all go to one process. */
+const NM_BYTES_BUDGET = 64 << 20;
+
+/** Run `tool args... <inputs>` over all inputs, in chunks that stay under the argv limit, several at a time. */
+async function* chunkedRun(
+  tool: string,
+  args: string[],
+  inputs: string[],
+): AsyncGenerator<{ stdout: string; stderr: string }> {
+  const running: Promise<{ stdout: string; stderr: string }>[] = [];
   for (let start = 0; start < inputs.length;) {
     let end = start;
     let length = 0;
+    let bytes = 0;
     do {
       length += inputs[end]!.length + 1;
+      bytes += statSync(inputs[end]!, { throwIfNoEntry: false })?.size ?? 0;
       end++;
-    } while (end < inputs.length && length + inputs[end]!.length < NM_ARGV_BUDGET);
-    const r = spawnSync(tool, [...args, ...inputs.slice(start, end)], { encoding: "utf8", maxBuffer: 1 << 30 });
-    if (r.error) throw new BuildError(`duplicates: failed to run ${tool}`, { cause: r.error });
-    if (r.signal) throw new BuildError(`duplicates: ${tool} died with ${r.signal}\n${r.stderr}`);
-    // A non-zero exit means some input could not be read; the caller turns
-    // the stderr lines into per-file diagnostics rather than dropping them.
-    yield { stdout: r.stdout, stderr: r.status === 0 ? "" : r.stderr || `${tool} exited ${r.status}` };
+    } while (end < inputs.length && length + inputs[end]!.length < NM_ARGV_BUDGET && bytes < NM_BYTES_BUDGET);
+    const chunk = runChunk(tool, [...args, ...inputs.slice(start, end)]);
+    chunk.catch(() => {}); // reported when its turn comes
+    running.push(chunk);
+    if (running.length >= Math.min(availableParallelism(), 8)) yield await running.shift()!;
     start = end;
   }
+  for (const chunk of running) yield await chunk;
+}
+
+function runChunk(tool: string, args: string[]): Promise<{ stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    execFile(tool, args, { encoding: "utf8", maxBuffer: 1 << 30 }, (error, stdout, stderr) => {
+      if (error?.signal) return reject(new BuildError(`duplicates: ${tool} died with ${error.signal}\n${stderr}`));
+      if (typeof error?.code === "string")
+        return reject(new BuildError(`duplicates: failed to run ${tool}`, { cause: error }));
+      // A non-zero exit means some input could not be read; the caller turns
+      // the stderr lines into per-file diagnostics rather than dropping them.
+      resolve({ stdout, stderr: error === null ? "" : stderr || `${tool} exited ${error.code}` });
+    });
+  });
 }
 
 /** `llvm-nm: error: <file>: <why>` lines → readable one-liners. */
@@ -823,6 +847,83 @@ export function coffDefinitions(
   return { defs, objects, others };
 }
 
+/**
+ * ELF objects: what `llvm-nm --extern-only --defined-only` types T, D, B, R, W, V or C. A debug build has three
+ * million, which nm takes longer to print than the linker takes to link. Returns what `coffDefinitions` does.
+ */
+export function elfDefinitions(inputs: string[], errors: string[]): ReturnType<typeof coffDefinitions> {
+  const defs: Definition[] = [];
+  const objects = new Set<string>();
+  const others: string[] = [];
+  for (const input of inputs) {
+    let fd: number | undefined;
+    try {
+      const members = [...readArchive(input)].flatMap(([name, list]) => list.map(member => ({ name, ...member })));
+      fd = openSync(input, "r");
+      let allRead = true;
+      for (const { name, offset, size } of members.length > 0
+        ? members
+        : [{ name: undefined, offset: 0, size: fstatSync(fd).size }]) {
+        const header = size >= 64 ? readFrom(fd, offset, 64) : undefined;
+        if (header?.toString("latin1", 0, 6) !== "\x7fELF\x02\x01") {
+          allRead = false;
+          continue;
+        }
+        const obj = name === undefined ? input : `${input}:${name}`; // nm -A's spelling
+        objects.add(obj);
+        readElfDefinitions(fd, offset, header, obj, defs);
+      }
+      if (!allRead) others.push(input);
+    } catch (error) {
+      errors.push(`${input}: ${(error as Error).message}`);
+    } finally {
+      if (fd !== undefined) closeSync(fd);
+    }
+  }
+  return { defs, objects, others };
+}
+
+function readElfDefinitions(fd: number, base: number, header: Buffer, obj: string, defs: Definition[]): void {
+  const [SHT_SYMTAB, SHT_NOBITS, SHT_SYMTAB_SHNDX, SHF_ALLOC, SHF_EXECINSTR] = [2, 8, 18, 2, 4];
+  const [STB_GLOBAL, STB_WEAK, STT_GNU_IFUNC, SHN_COMMON, SHN_LORESERVE, SHN_XINDEX] = [
+    1, 2, 10, 0xfff2, 0xff00, 0xffff,
+  ];
+  const u64 = (data: Buffer, at: number) => data.readUInt32LE(at) + data.readUInt32LE(at + 4) * 2 ** 32;
+  const tableAt = base + u64(header, 0x28);
+  const sections = readFrom(fd, tableAt, 64 * (header.readUInt16LE(0x3c) || u64(readFrom(fd, tableAt, 64), 0x20)));
+  const contents = (at: number) => readFrom(fd, base + u64(sections, at + 24), u64(sections, at + 32));
+  let symbolsAt: number | undefined;
+  let extended: Buffer | undefined;
+  for (let at = 0; at < sections.length; at += 64) {
+    const type = sections.readUInt32LE(at + 4);
+    if (type === SHT_SYMTAB) symbolsAt = at;
+    if (type === SHT_SYMTAB_SHNDX) extended = contents(at);
+  }
+  if (symbolsAt === undefined) return;
+  const symbols = contents(symbolsAt);
+  const strings = contents(sections.readUInt32LE(symbolsAt + 40) * 64);
+  // sh_info: the local symbols come first.
+  for (let index = sections.readUInt32LE(symbolsAt + 44); index < symbols.length / 24; index++) {
+    const info = symbols[index * 24 + 4]!;
+    const raw = symbols.readUInt16LE(index * 24 + 6);
+    if (raw === 0 || (info & 15) === STT_GNU_IFUNC) continue;
+    const foldable = info >> 4 === STB_WEAK || raw === SHN_COMMON;
+    if (!foldable) {
+      if (info >> 4 !== STB_GLOBAL || (raw >= SHN_LORESERVE && raw !== SHN_XINDEX)) continue;
+      const section = 64 * (raw === SHN_XINDEX ? extended!.readUInt32LE(index * 4) : raw);
+      const isLoaded = (sections.readUInt32LE(section + 8) & (SHF_ALLOC | SHF_EXECINSTR)) !== 0;
+      if (!isLoaded && sections.readUInt32LE(section + 4) !== SHT_NOBITS) continue;
+    }
+    const size = foldable ? u64(symbols, index * 24 + 16).toString(16) : "";
+    defs.push({
+      obj,
+      name: stringAt(strings, symbols.readUInt32LE(index * 24)),
+      size: size.padStart(16, "0"),
+      foldable,
+    });
+  }
+}
+
 /** IMPORT_OBJECT_HEADER: the two signatures that /bigobj objects start with too, and version 0. */
 function isImportStub(fd: number, offset: number): boolean {
   const header = Buffer.alloc(6);
@@ -839,7 +940,12 @@ export function weakReferencesToVariables(outputs: string[]): string[] {
     .map(([, obj, name]) => `${name} in ${obj}`);
 }
 
-function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windowsArch: string | undefined): number {
+async function verifyDuplicates(
+  nm: string,
+  rspfile: string,
+  reportPath: string,
+  windowsArch: string | undefined,
+): Promise<number> {
   const windowsArm64 = windowsArch === "aarch64";
   // .res (compiled Windows resources) is a link input with no symbols and
   // no object format nm reads; everything else on the line must scan.
@@ -848,16 +954,14 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
     .map(l => unquote(l.trim()))
     .filter(l => l.length > 0 && !l.endsWith(".res"));
   assert(inputs.length > 0, `duplicates: ${rspfile} lists no inputs`);
-  const defs: Definition[] = [];
   // A Windows target: COFF members are read above;
   // for the LTO bitcode members nm's Darwin form is right except for MS-ABI
   // vftables/vbtables/RTTI descriptors (??_7 ??_8 ??_R): COMDAT by ABI, but
   // with RTTI on clang models the vftable as an external *alias* into that
   // COMDAT, which nm reports as a plain external definition.
   const errors: string[] = []; // inputs a tool could not read — reported, never skipped silently
-  const coff = windowsArch !== undefined ? coffDefinitions(inputs, errors) : undefined;
-  for (const d of coff?.defs ?? []) defs.push(d); // not push(...): more entries than an argument list holds
-  const msAbiComdat = (name: string): boolean => coff !== undefined && /^\?\?_[78R]/.test(name);
+  const { defs, objects, others } = (windowsArch !== undefined ? coffDefinitions : elfDefinitions)(inputs, errors);
+  const msAbiComdat = (name: string): boolean => windowsArch !== undefined && /^\?\?_[78R]/.test(name);
   // -A: prefix each line with the object (archive:member for archives).
   // -S: print size. --extern-only --defined-only: what can collide.
   // -m: Mach-O and LTO bitcode objects print the Darwin form, which is the
@@ -865,10 +969,10 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
   // objects ignore it and print the BSD form, whose type letter (W/V/C)
   // carries the same bit.
   const outputs: string[] = [];
-  for (const { stdout: out, stderr } of chunkedRun(
+  for await (const { stdout: out, stderr } of chunkedRun(
     nm,
-    ["-A", "-S", "-m", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
-    coff?.others ?? inputs,
+    ["-A", "-S", "-m", "--no-sort", "--extern-only", ...(windowsArm64 ? [] : ["--defined-only"]), "--no-demangle"],
+    others,
   )) {
     if (windowsArm64) outputs.push(out);
     errors.push(...toolErrors(stderr).filter(e => !/no symbols$/.test(e)));
@@ -891,7 +995,7 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
       const b = line.match(/^(.*): +[-0-9a-fA-F]* *([-0-9a-fA-F]*) +([A-Za-z]) (\S+)\s*$/);
       if (!b) continue;
       const [obj, type] = [b[1]!, b[3]!];
-      if (coff?.objects.has(obj) || !/[TDBRSGWVC]/.test(type)) continue;
+      if (objects.has(obj) || !/[TDBRSGWVC]/.test(type)) continue;
       defs.push({ obj, name: b[4]!, size: b[2]!.replace(/^-+$/, ""), foldable: "WVC".includes(type) });
     }
   }
@@ -944,15 +1048,15 @@ function verifyDuplicates(nm: string, rspfile: string, reportPath: string, windo
  * build and for ASan and debug builds in CI (see binaryChecksWarnOnly there);
  * release builds in CI fail on a finding.
  */
-function main(argv: string[]): number {
+async function main(argv: string[]): Promise<number> {
   if (argv[0] !== "--warn-only") return scan(argv);
-  const status = scan(argv.slice(1));
+  const status = await scan(argv.slice(1));
   if (status !== 1) return status;
   console.log("warning: findings above do not fail this build (local, ASan or debug); they fail release builds in CI.");
   return 0;
 }
 
-function scan(argv: string[]): number {
+function scan(argv: string[]): number | Promise<number> {
   const [mode, ...args] = argv;
   if (mode === "binary") {
     const [specPath] = args;
@@ -1010,7 +1114,7 @@ function scan(argv: string[]): number {
 
 if (import.meta.main ?? process.argv[1] === import.meta.filename) {
   try {
-    process.exit(main(process.argv.slice(2)));
+    process.exit(await main(process.argv.slice(2)));
   } catch (err) {
     console.error(err instanceof BuildError ? err.format() : err);
     // A scan that could not run is a finding like any other.

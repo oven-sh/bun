@@ -288,6 +288,15 @@ An `import()` settles on the thread that called it, so it can't settle while tha
 
 In a compiled program, two things about `import()` change on every thread once the first `Thread` has started. The modules of imports that are pending at the same time can run in a different order, though each still runs after its own dependencies. And an import of a CommonJS file that threw can reject with the same error instead of running the file again.
 
+### Cycles of ES modules and CommonJS
+
+In a compiled program and under `bun test --aot`, threads share the loading of cycles that mix ES modules and CommonJS. A CommonJS file with a `require()` of an ES module that imports it is such a cycle, even if that call never runs. When several threads import modules that depend on such cycles at the same time:
+
+- The code after `await import()` can continue on another importer's thread, and the imported modules can run there. That includes the main thread's code.
+- If one importer calls `join()` on another before its own import has settled, the other's import can get stuck. It rejects with the `Deadlock` error once every thread is blocked. While any other thread is running or has a timer, it hangs without an error. `asyncJoin()` avoids this.
+
+To avoid both, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough.
+
 ### Async module mocks
 
 Await an `import()` of a module that has an async `mock.module()` factory before other threads load it.

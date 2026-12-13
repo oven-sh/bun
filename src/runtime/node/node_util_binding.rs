@@ -117,7 +117,7 @@ pub(crate) fn module_to_fork_in_executable(path: &[u8], cwd: Option<&[u8]>) -> O
                 return bun_jsc::web_worker::find_module_in_executable(vm, absolute);
             }
             let absolute = bun_paths::to_portable(absolute);
-            let end = absolute.iter().rposition(|&byte| byte == b'/')?;
+            let end = strings::last_index_of_char(&absolute, b'/')?;
             let public_root = graph.base_public_path_with_default_suffix();
             let start = (0..end)
                 .filter(|&at| absolute[at] == b'/')

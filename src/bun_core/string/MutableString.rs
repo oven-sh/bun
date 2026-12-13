@@ -93,7 +93,6 @@ impl MutableString {
         let mut iterator = strings::CodepointIterator::init(str);
         let mut cursor = strings::Cursor::default();
 
-        let mut has_needed_gap = false;
         let mut needs_gap;
         let mut start_i: usize = 0;
 
@@ -141,7 +140,6 @@ impl MutableString {
                     if needs_gap {
                         mutable.append_char(b'_')?;
                         needs_gap = false;
-                        has_needed_gap = true;
                     }
                     let i = cursor.i as usize;
                     let w = cursor.width as usize;
@@ -155,10 +153,7 @@ impl MutableString {
             // If it ends with an emoji
             if needs_gap {
                 mutable.append_char(b'_')?;
-                has_needed_gap = true;
             }
-
-            let _ = has_needed_gap;
 
             debug_assert!(js_lexer::is_identifier(&mutable.list));
 

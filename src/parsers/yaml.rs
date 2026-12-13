@@ -1129,7 +1129,6 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
         let mut x = false;
         let mut o = false;
         let mut e = false;
-        let mut plus = false;
         let mut minus = false;
         let mut hex = false;
 
@@ -1264,7 +1263,6 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                     if x {
                         break 'end (parser.pos, false);
                     }
-                    plus = true;
                     parser.inc(1);
                     __c = Enc::wide(parser.next());
                     continue;
@@ -1284,7 +1282,6 @@ impl<'i, Enc: Encoding> ScalarResolverCtx<'i, Enc> {
                 }
             }
         };
-        let _ = plus;
 
         self.append_unknown_source_slice(parser, start, end)?;
 

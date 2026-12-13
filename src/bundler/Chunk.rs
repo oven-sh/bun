@@ -532,7 +532,7 @@ impl IntermediateOutput {
                 };
 
                 let urls_for_css: &[&[u8]] = if standalone_chunk_contents.is_some() {
-                    graph.ast.items_url_for_css()
+                    linker_graph.ast.items_url_for_css()
                 } else {
                     &[]
                 };

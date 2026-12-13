@@ -412,13 +412,17 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         debug_assert!(self.options.source_maps != SourceMapOption::None);
         let reachable: &[Index] = &self.graph.reachable_files;
         // line offsets block sooner and are faster to compute, so we should schedule those first
-        let mut batch = self
-            .source_maps
-            .line_offsets
-            .create_batch(self.bundle, reachable);
+        let mut batch =
+            self.source_maps
+                .line_offsets
+                .create_batch(self.bundle, &self.graph, reachable);
         let mut files = reachable.to_vec();
         files.retain(|index| !self.expects_contents_from_map(index.get()));
-        batch.push((self.source_maps.quoted_contents).create_batch(self.bundle, &files));
+        batch.push((self.source_maps.quoted_contents).create_batch(
+            self.bundle,
+            &self.graph,
+            &files,
+        ));
         self.worker_pool().schedule(batch);
     }
 
@@ -437,7 +441,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             self.graph.files_live.is_set(index.get() as usize)
                 && source_map_comment(self.parse_graph(), index.get()).is_some()
         });
-        let batch = (self.source_maps.loaded_maps).create_batch(self.bundle, &files);
+        let batch = (self.source_maps.loaded_maps).create_batch(self.bundle, &self.graph, &files);
         self.worker_pool().schedule(batch);
     }
 
@@ -461,7 +465,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 without_map.push(Index::init(index));
             }
         }
-        let batch = (self.source_maps.late_quoted_contents).create_batch(self.bundle, &without_map);
+        let batch = (self.source_maps.late_quoted_contents).create_batch(
+            self.bundle,
+            &self.graph,
+            &without_map,
+        );
         self.worker_pool().schedule(batch);
     }
 
@@ -1146,6 +1154,7 @@ struct SourceMapTask<'l, 'a, T> {
     task: ThreadPoolLib::CountedTask,
     bundle: &'l BundleV2<'a>,
     source_index: crate::IndexInt,
+    approximate_line_count: u32,
     result: T,
 }
 
@@ -1167,8 +1176,10 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
     fn create_batch(
         &mut self,
         bundle: &'l BundleV2<'a>,
+        graph: &LinkerGraph<'a>,
         reachable: &[Index],
     ) -> ThreadPoolLib::Batch {
+        let line_counts = graph.ast.items_approximate_newline_count();
         assert!(self.tasks.is_empty());
         self.wait_group.add(reachable.len());
         self.tasks = reachable
@@ -1177,6 +1188,7 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
                 task: ThreadPoolLib::CountedTask::new(Self::run, self.wait_group),
                 bundle,
                 source_index: source_index.get(),
+                approximate_line_count: line_counts[source_index.get() as usize],
                 result: T::default(),
             })
             .collect();
@@ -1194,7 +1206,11 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
         let task = unsafe { &mut *bun_core::from_field_ptr!(SourceMapTask<'l, 'a, T>, task, task) };
         // What `compute` allocates with `AstAlloc` lands in this worker's heap, which dropping the pool frees.
         let _worker = crate::thread_pool::Worker::get(task.bundle);
-        task.result = T::compute(&task.bundle.graph, task.source_index);
+        task.result = T::compute(
+            &task.bundle.graph,
+            task.source_index,
+            task.approximate_line_count,
+        );
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -1215,11 +1231,19 @@ impl<'l, 'a, T: SourceMapColumn> SourceMapTasks<'l, 'a, T> {
 }
 
 pub(crate) trait SourceMapColumn: Default {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self;
+    fn compute(
+        parse_graph: &Graph<'_>,
+        source_index: crate::IndexInt,
+        approximate_line_count: u32,
+    ) -> Self;
 }
 
 impl SourceMapColumn for LineOffsets {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+    fn compute(
+        parse_graph: &Graph<'_>,
+        source_index: crate::IndexInt,
+        approximate_line_count: u32,
+    ) -> Self {
         debug!("Computing LineOffsetTable: {}", source_index);
         let source: &Source = &parse_graph.input_files.items_source()[source_index as usize];
         let loader: Loader = parse_graph.input_files.items_loader()[source_index as usize];
@@ -1229,13 +1253,10 @@ impl SourceMapColumn for LineOffsets {
             return Self::default();
         }
 
-        let approximate_line_count =
-            parse_graph.ast.items_approximate_newline_count()[source_index as usize];
-
         LineOffsetTable::generate_in::<bun_alloc::AstAlloc>(
             &source.contents,
             // We don't support sourcemaps for source files with more than 2^31 lines
-            (approximate_line_count as u32 & 0x7FFF_FFFF) as i32,
+            (approximate_line_count & 0x7FFF_FFFF) as i32,
         )
         .expect("OOM")
     }
@@ -1255,7 +1276,7 @@ fn source_map_comment(parse_graph: &Graph<'_>, source_index: crate::IndexInt) ->
 }
 
 impl SourceMapColumn for LoadedMap {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt, _: u32) -> Self {
         let source = &parse_graph.input_files.items_source()[source_index as usize];
         let comment = source_map_comment(parse_graph, source_index)?;
         let loaded = crate::input_source_map::load(source, comment);
@@ -1264,7 +1285,7 @@ impl SourceMapColumn for LoadedMap {
 }
 
 impl SourceMapColumn for QuotedContents {
-    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt) -> Self {
+    fn compute(parse_graph: &Graph<'_>, source_index: crate::IndexInt, _: u32) -> Self {
         debug!("Computing Quoted Source Contents: {}", source_index);
         let loader: Loader = parse_graph.input_files.items_loader()[source_index as usize];
         if !loader.can_have_source_map() && !loader.is_css() {
@@ -2430,7 +2451,7 @@ impl LinkerContext<'_, '_> {
                 // Note: `bake_graph()` lives in `bun_bake` (tier-6 — would back-edge).
                 // The debug log only needs a stable label, so print the `Target`
                 // tag directly via its `IntoStaticStr` derive.
-                <&'static str>::from(parse_graph.ast.items_target()[source_index as usize]),
+                <&'static str>::from(self.graph.ast.items_target()[source_index as usize]),
                 if self.graph.files_live.is_set(source_index as usize) {
                     "already seen"
                 } else {

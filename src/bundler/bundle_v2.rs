@@ -3411,8 +3411,26 @@ pub mod bv2_impl {
 
         pub(crate) fn create_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
             let _trace = crate::perf::trace("Bundler.cloneAST");
+            Ok(self.linker_graph_of(self.graph.ast.clone()?))
+        }
+
+        /// Saves the copy of `create_linker_graph`, and can leave `graph.ast` empty.
+        fn take_linker_graph(&mut self) -> Result<LinkerGraph<'a>, Error> {
+            // `source_map_comment` and `StaticRouteVisitor` read `graph.ast` during the link.
+            if self.transpiler.options.output.input_sourcemaps || self.framework.is_some() {
+                return self.create_linker_graph();
+            }
+            let ast = core::mem::take(&mut self.graph.ast);
+            Ok(self.linker_graph_of(ast))
+        }
+
+        #[inline(never)]
+        fn linker_graph_of(
+            &self,
+            ast: bun_collections::MultiArrayList<JSAst<'a>>,
+        ) -> LinkerGraph<'a> {
             let mut linker_graph = LinkerGraph::new(self.graph.heap);
-            linker_graph.ast = self.graph.ast.clone()?;
+            linker_graph.ast = ast;
 
             for module_scope in linker_graph.ast.items_module_scope_mut() {
                 if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
@@ -3425,7 +3443,7 @@ pub mod bv2_impl {
             // Some parts of the AST are owned by worker allocators at this point.
             // Transfer ownership to the graph heap.
             linker_graph.take_ast_ownership();
-            Ok(linker_graph)
+            linker_graph
         }
 
         /// This generates the two asts for 'bun:bake/client' and 'bun:bake/server'. Both are generated
@@ -3927,7 +3945,10 @@ pub mod bv2_impl {
 
             this.add_server_component_boundaries_as_extra_entry_points()?;
 
-            let mut linker_graph = this.create_linker_graph()?;
+            let mut linker_graph = match fetcher {
+                Some(_) => this.create_linker_graph()?,
+                None => this.take_linker_graph()?,
+            };
             linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(&this, linker_graph, &reachable_files)?;
@@ -4982,15 +5003,14 @@ pub mod bv2_impl {
 
             /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
 
-            let mut linker_graph = self.create_linker_graph()?;
-
-            /* arena: help_catch_memory_issues — no-op (mimalloc TLH check) */
-
             let reachable_files = self.find_reachable_files()?;
 
-            linker_graph.additional_output_files = self.process_files_to_copy(&reachable_files)?;
+            let additional_output_files = self.process_files_to_copy(&reachable_files)?;
 
             self.add_server_component_boundaries_as_extra_entry_points()?;
+
+            let mut linker_graph = self.take_linker_graph()?;
+            linker_graph.additional_output_files = additional_output_files;
 
             let mut linker = LinkerContext::load(self, linker_graph, &reachable_files)?;
             let mut chunks = linker.link(self.transpiler.log())?;
@@ -6672,7 +6692,11 @@ pub mod bv2_impl {
             let count = tasks.size_hint().0;
             self.graph.build_graphs[target].reserve(count);
             bun_core::handle_oom(self.graph.input_files.ensure_unused_capacity(count));
-            bun_core::handle_oom(self.graph.ast.ensure_unused_capacity(count));
+            // A row is a kilobyte to copy, and costs nothing until it is written.
+            let rows = self.graph.ast.len() + count;
+            if rows > self.graph.ast.capacity() {
+                bun_core::handle_oom(self.graph.ast.set_capacity(3 * rows));
+            }
             for (key_namespace, key_text, key_loader, mut new_task) in tasks {
                 let loader = new_task.loader.unwrap_or_else(|| {
                     new_task

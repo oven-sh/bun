@@ -462,7 +462,7 @@ pub(crate) fn post_process_js_chunk(
     // and the suspended generator is dropped — the entry promise resolves
     // immediately and the process exits before the awaited value lands.
     if let Some(mi) = module_info.as_deref_mut() {
-        let tla_keywords = c.parse_graph().ast.items_top_level_await_keyword();
+        let tla_keywords = c.graph.ast.items_top_level_await_keyword();
         let wraps = c.graph.meta.items_flags();
         for part_range in chunk.content.javascript().parts_in_chunk_in_order.iter() {
             let idx = part_range.source_index.get() as usize;
@@ -721,7 +721,7 @@ pub(crate) fn post_process_js_chunk(
         show_comments && c.framework.is_some_and(|fw| fw.server_components.is_some());
 
     let sources: &[bun_ast::Source] = c.parse_graph().input_files.items_source();
-    let targets: &[options::Target] = c.parse_graph().ast.items_target();
+    let targets: &[options::Target] = c.graph.ast.items_target();
     for (compile_result_index, compile_result) in compile_results.iter().enumerate() {
         let source_index = compile_result.source_index();
         let is_runtime = source_index == Index::RUNTIME.value();

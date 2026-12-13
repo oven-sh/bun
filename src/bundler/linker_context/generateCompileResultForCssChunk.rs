@@ -181,7 +181,7 @@ fn import_info<'p>(c: &'p LinkerContext, source_index: Index) -> ImportInfo<'p> 
     let parse_graph = c.parse_graph();
     ImportInfo {
         import_records: &c.graph.ast.items_import_records()[source_index.get() as usize],
-        ast_urls_for_css: parse_graph.ast.items_url_for_css(),
+        ast_urls_for_css: c.graph.ast.items_url_for_css(),
         ast_unique_key_for_additional_file: parse_graph
             .input_files
             .items_unique_key_for_additional_file(),

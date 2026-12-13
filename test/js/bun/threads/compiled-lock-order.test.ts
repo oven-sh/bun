@@ -41,6 +41,12 @@ const lazyClasses = /* js */ `
   console.log(...new Set([1, 2, 3, 4].map(() => new Thread(use)).map(thread => thread.join())));
 `;
 
+const lazyExports = /* js */ `
+  import * as namespace from "node:process";
+  console.log(new Thread(() => ["versions", "release", "config"].map(name => typeof namespace[name]).join()).join());
+  new Thread(() => Object.keys(namespace)).join();
+`;
+
 async function run(cmd: string[], cwd: string, env = bunEnv) {
   await using proc = Bun.spawn({ cmd, cwd, env, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -51,6 +57,7 @@ async function run(cmd: string[], cwd: string, env = bunEnv) {
 test.concurrent.each([
   ["classes are defined and instances get prototypes", classes, "111111\n223333\n"],
   ["lazy classes are initialized", lazyClasses, "true,true,true,object,true\n"],
+  ["lazy exports are made", lazyExports, "object,object,object\n"],
 ])(
   "%s in the order of the locks",
   async (_, program, stdout) => {

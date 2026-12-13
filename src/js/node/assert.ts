@@ -947,7 +947,9 @@ Object.defineProperty(assert, "CallTracker", {
   get() {
     if (CallTracker === undefined) {
       const { deprecate } = require("internal/util/deprecate");
-      CallTracker = deprecate(require("internal/assert/calltracker"), "assert.CallTracker is deprecated.", "DEP0173");
+      const made = deprecate(require("internal/assert/calltracker"), "assert.CallTracker is deprecated.", "DEP0173");
+      if (USES_THREADS) require("internal/threads").exclusively(() => (CallTracker ??= made));
+      else CallTracker = made;
     }
     return CallTracker;
   },

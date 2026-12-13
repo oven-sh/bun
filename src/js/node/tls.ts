@@ -1389,6 +1389,10 @@ function convertALPNProtocols(protocols, out) {
 
 let bundledRootCertificates: string[] | undefined;
 function cacheBundledRootCertificates(): string[] {
+  if (USES_THREADS && !bundledRootCertificates) {
+    const made = getBundledRootCertificates() as string[];
+    require("internal/threads").exclusively(() => (bundledRootCertificates ??= made));
+  }
   bundledRootCertificates ||= getBundledRootCertificates() as string[];
   return bundledRootCertificates;
 }
@@ -1416,18 +1420,27 @@ function cacheDefaultCACertificates() {
   }
 
   ObjectFreeze(certificates);
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (defaultCACertificates ??= certificates));
   defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 
 let systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
+  if (USES_THREADS && !systemCACertificates) {
+    const made = getSystemCACertificates() as string[];
+    require("internal/threads").exclusively(() => (systemCACertificates ??= made));
+  }
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
 let extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
+  if (USES_THREADS && !extraCACertificates) {
+    const made = getExtraCACertificates() as string[];
+    require("internal/threads").exclusively(() => (extraCACertificates ??= made));
+  }
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
 }

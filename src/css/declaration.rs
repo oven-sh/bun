@@ -343,7 +343,6 @@ where
             return Ok(());
         }
     }
-    let location = input.current_source_location();
     let property = input.parse_until_before(delimiters, |input2: &mut css::Parser| {
         css::Property::parse(property_id, input2, options)
     })?;
@@ -356,19 +355,6 @@ where
             .is_ok();
     input.expect_exhausted()?;
 
-    if let css::PropertyId::Custom(CustomPropertyName::Unknown(_)) = property_id
-        && options.looks_for_typos()
-        && let Some(corrected) = crate::properties::typos::maybe_correct_declaration_typo(name)
-    {
-        options.warn_fmt(
-            format_args!(
-                "{} is not a known CSS property. Did you mean \"{corrected}\"?",
-                bun_core::fmt::quote(name),
-            ),
-            location.line,
-            location.column,
-        );
-    }
     if let css::Property::Composes(composes) = &property {
         for &class in composing_classes {
             composes_ctx.record_composes(class, composes);

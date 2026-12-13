@@ -896,18 +896,6 @@ describe("css parser", () => {
     [":is() { :not(&) { top: 0 } }", ":not(:is()){top:0}"],
   ]);
 
-  expectMinified("property typos", [
-    ["a{marign-left:0}", "a{marign-left:0}", '"marign-left" is not a known CSS property. Did you mean "margin-left"?'],
-    ["a{Z-IDEX:0}", "a{Z-IDEX:0}", '"Z-IDEX" is not a known CSS property. Did you mean "z-index"?'],
-    ["a{x-index:0}", "a{x-index:0}", '"x-index" is not a known CSS property. Did you mean "z-index"?'],
-    ["a{z-index:0;--index:0;_width:0;alt:0;overflow-x:a}", "a{z-index:0;--index:0;_width:0;alt:0;overflow-x:a}"],
-    ["a{colr:hover{top:0}}", "a colr:hover{top:0}"],
-  ]);
-
-  test.concurrent("a file has at most 20 typo warnings", async () => {
-    expect((await minify(Array(21).fill("a{z-idex:0}").join(""))).logs).toHaveLength(20);
-  });
-
   expectMinified("all but the last copy of a rule are removed", [
     ["@media print{a{top:0}} b{top:0} @media print{a{top:0}}", "b{top:0}@media print{a{top:0}}"],
     ["@keyframes a{to{top:0}} @keyframes b{} @keyframes a{to{top:0}}", "@keyframes b{}@keyframes a{to{top:0}}"],

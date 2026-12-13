@@ -1,5 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows } from "harness";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { mkfifo } from "mkfifo";
+import fs from "node:fs";
+import { join } from "node:path";
 
 // https://bugs.webkit.org/show_bug.cgi?id=293319
 // AbortController.signal.reason is lost after garbage collection
@@ -289,6 +292,33 @@ describe("AbortController GC", () => {
     expect({ stdout: stdout.trim(), exitCode, stderr }).toEqual({ stdout: "PASS", exitCode: 0, stderr });
   });
 
+  // The dependent signal has no JS object to keep the reason when the read ends and asks for it.
+  // Windows has no mkfifo.
+  test.skipIf(isWindows)("a dependent signal keeps the reason of the timeout that aborted it", async () => {
+    using dir = tempDir("abort-any-timeout", {});
+    const causes: unknown[] = [];
+    for (let i = 0; i < 5; i++) {
+      const fifo = join(String(dir), "fifo" + i);
+      mkfifo(fifo);
+      // The read waits for a writer.
+      const read = (() => fs.promises.readFile(fifo, { signal: AbortSignal.any([AbortSignal.timeout(1)]) }))();
+      const failed = read.then(
+        () => "resolved",
+        error => error.cause?.name,
+      );
+      await new Promise(resolve => AbortSignal.timeout(20).addEventListener("abort", resolve));
+      Bun.gc(true);
+      await new Promise(resolve => setImmediate(resolve));
+      Bun.gc(true);
+      // A writer that is a reader too: its open does not wait, and its write does not fail if the read has ended.
+      const writer = fs.openSync(fifo, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+      fs.writeSync(writer, "x");
+      fs.closeSync(writer);
+      causes.push(await failed);
+    }
+    expect(causes).toEqual(Array(5).fill("TimeoutError"));
+  });
+
   // https://dom.spec.whatwg.org/#abort-signal-garbage-collection
   describe("a dependent signal that script cannot reach", () => {
     async function run(script: string) {
@@ -315,6 +345,25 @@ describe("AbortController GC", () => {
       expect({ stdout: stdout.trim(), stderr }).toEqual({ stdout: "PASS", stderr: "" });
       expect(exitCode).toBe(0);
     }
+
+    // It has an abort listener and a source, so it is not collected. Neither is what its listener reaches.
+    test.concurrent("stays while it has an abort listener and a source", () =>
+      run(`
+        import { heapStats } from "bun:jsc";
+        const count = () => heapStats().objectTypeCounts.AbortController ?? 0;
+        await collect();
+        const before = count();
+        (() => {
+          for (let i = 0; i < 50; i++) {
+            const controller = new AbortController();
+            AbortSignal.any([controller.signal]).addEventListener("abort", () => controller);
+          }
+        })();
+        await collect();
+        const left = count() - before;
+        console.log(left >= 50 ? "PASS" : "left: " + left);
+      `),
+    );
 
     test.concurrent("removes the listeners that were added with it", () =>
       run(`

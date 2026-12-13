@@ -7,6 +7,7 @@
 //           unreached,throws_js,throws_exactly,throws_dom,greater_than}
 //   promise_rejects_{js,exactly,dom}
 //   t.step / t.step_func / t.step_func_done / t.unreached_func / t.add_cleanup
+//   t.step_wait
 //   step_timeout
 //
 // The vendored files are byte-identical to upstream; every adaptation lives
@@ -361,6 +362,14 @@ class WPTTest {
       this.step_func(() => fn(...args)),
       timeout,
     );
+  }
+
+  // Polls `cond`, which can be async, until it is truthy or `timeout` ms have passed.
+  async step_wait(cond: () => unknown, description?: string, timeout = 3000, interval = 100) {
+    for (let remaining = Math.ceil(timeout / interval); !(await cond()); remaining--) {
+      if (remaining <= 0) fail(`step_wait: ${description ?? ""} Timed out waiting on condition`);
+      await new Promise(resolve => setTimeout(resolve, interval));
+    }
   }
 
   add_cleanup(fn: () => unknown) {

@@ -299,10 +299,11 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
     expect(summarize(signal)).toEqual({ aborted: true, reason: "TimeoutError" });
   });
 
-  // A Request keeps its signal as a native ref and wraps it again on demand, so
-  // the signal's JS wrapper can be collected while the timeout is still
-  // observable through request.signal. The timer has to survive the wrapper as
-  // well; only the signal itself going away (or aborting) may stop it.
+  // A Request has a signal of its own, which holds the signal it was made with
+  // as a native ref. So that signal's JS wrapper can be collected while the
+  // timeout is still observable through request.signal. The timer has to
+  // survive the wrapper as well; only the signal itself going away (or
+  // aborting) may stop it.
   // Subprocess so heapStats() only sees this scenario's signals.
   test("after its wrapper was collected while a Request still held the signal", async () => {
     const src = `
@@ -329,7 +330,7 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
       const collected = withWrappers - wrappers();
       const collectedBeforeDeadline = performance.now() - started < deadline;
       await new Promise(resolve => fence.addEventListener("abort", resolve, { once: true }));
-      // request.signal wraps the native signal again.
+      // request.signal is the Request's own signal, which the timeout aborts.
       const timedOut = requests.filter(r => r.signal.aborted && r.signal.reason.name === "TimeoutError").length;
       console.log(JSON.stringify({ N, collected, collectedBeforeDeadline, timedOut }));
     `;
@@ -345,20 +346,45 @@ describe.concurrent("AbortSignal.timeout() still fires after its observers go aw
   });
 });
 
-test("a listener that is added to a dependent signal while its source is aborted is called", async () => {
+test("a listener that is added to the signal of a Request while its source is aborted is called", async () => {
   const controller = new AbortController();
   const requests = Array.from(
     { length: 50 },
     () => new Request("http://localhost/", { signal: AbortSignal.any([controller.signal]) }),
   );
-  // Their objects are made again in the listener, and nothing there holds them.
+  // Only the controller's signal holds the signals of these Requests, and lets go of them when it aborts.
+  let calledDropped = 0;
+  for (let i = 0; i < 50; i++) {
+    const request = new Request("http://localhost/", { signal: controller.signal });
+    request.signal.addEventListener("abort", () => calledDropped++);
+  }
+  // The objects of the signals that the Requests were made with are gone.
   await new Promise(resolve => setImmediate(resolve));
   Bun.gc(true);
   let called = 0;
-  const listen = () => requests.forEach(it => it.clone().signal.addEventListener("abort", () => called++));
+  // The signal of the Request is aborted, and its event is still to come.
+  const listen = () => requests.forEach(it => it.signal.addEventListener("abort", () => called++));
   controller.signal.onabort = () => (listen(), Bun.gc(true));
   controller.abort();
-  expect(called).toBe(50);
+  expect({ called, calledDropped }).toEqual({ called: 50, calledDropped: 50 });
+});
+
+// https://dom.spec.whatwg.org/#create-a-dependent-abort-signal: a signal that is made from an aborted one is
+// aborted from the start, and has no event.
+test("a copy of a Request that is made while its source is aborted has no abort event", () => {
+  const controller = new AbortController();
+  const request = new Request("http://localhost/", { signal: controller.signal });
+  const reason = new Error("stop");
+  let called = 0;
+  let copy: Request | undefined;
+  controller.signal.onabort = () => {
+    copy = request.clone();
+    copy.signal.addEventListener("abort", () => called++);
+  };
+  controller.abort(reason);
+  expect(copy!.signal).not.toBe(request.signal);
+  expect({ aborted: copy!.signal.aborted, called }).toEqual({ aborted: true, called: 0 });
+  expect(copy!.signal.reason).toBe(reason);
 });
 
 describe.concurrent("after a timeout of node:vm in an abort listener", () => {

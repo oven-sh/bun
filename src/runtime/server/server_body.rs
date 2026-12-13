@@ -1608,7 +1608,7 @@ impl<const SSL: bool> NewServer<SSL> {
         } else {
             None
         };
-        let request = RefPtr::new(if let Some(url_utf8) = url_arg {
+        let request = if let Some(url_utf8) = url_arg {
             let temp_url_str = url_utf8.slice();
 
             if temp_url_str.is_empty() {
@@ -1667,13 +1667,16 @@ impl<const SSL: bool> NewServer<SSL> {
                 crate::webcore::body::hive_alloc(body),
                 method,
             )
+            .into()
         } else if let Some(request_) = request_arg {
+            // The signal of the copy is the handler's, as that of a request that the server receives.
+            let _context = self.vm().enter_context(self.context.get());
             request_.clone(&global.js_thread_of_caller())?
         } else {
             let fetch_error = Fetch::fetch_type_error_string(input);
             let err = jsc::ErrorCode::INVALID_ARG_TYPE.fmt(global, format_args!("{}", fetch_error));
             return Ok(JSPromise::rejected_promise(global, err).to_js());
-        });
+        };
 
         debug_assert!(!self.config.get().on_request.is_empty()); // confirmed above
         let global_this = self.global();

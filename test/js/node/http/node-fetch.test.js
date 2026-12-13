@@ -32,6 +32,26 @@ test("node-fetch", () => {
   expect(fetch2.Response).toBe(Response);
 });
 
+// The package keeps the signal itself. A web Request has another signal, which the given one aborts.
+test("node-fetch Request.signal is the signal it was given", async () => {
+  const { signal } = new AbortController();
+  const request = new Request("http://localhost/", { signal });
+  expect(request.signal).toBe(signal);
+  expect(new Request(request).signal).toBe(signal);
+  expect(new Request(request, { signal: null }).signal).not.toBe(signal);
+  const clone = request.clone();
+  expect(clone).toBeInstanceOf(Request);
+  expect(clone.signal).toBe(signal);
+
+  const requests = Array.from({ length: 20 }, (_, tag) => {
+    const { signal } = new AbortController();
+    return new Request("http://localhost/", { signal: Object.assign(signal, { tag }) });
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  Bun.gc(true);
+  expect(requests.map(it => it.signal.tag)).toEqual(requests.map((_, tag) => tag));
+});
+
 test("node-fetch Headers.raw()", () => {
   const headers = new Headers({ "a": "1" });
   headers.append("Set-Cookie", "b=1");

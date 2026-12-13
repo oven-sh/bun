@@ -1014,10 +1014,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }

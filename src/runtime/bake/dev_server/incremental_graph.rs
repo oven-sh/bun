@@ -249,31 +249,25 @@ pub(crate) enum ReceiveChunkContent {
 }
 
 pub(crate) struct TakeJSBundleOptionsClient<'a> {
-    pub(crate) kind: ChunkKind,
+    pub(crate) chunk: ClientChunk<'a>,
     pub(crate) script_id: source_map_store::Key,
-    /// `Graphs::root`. Only read for `ChunkKind::InitialResponse`.
+}
+
+pub(crate) enum ClientChunk<'a> {
+    InitialResponse(InitialResponse<'a>),
+    HmrChunk,
+}
+
+pub(crate) struct InitialResponse<'a> {
+    /// `Graphs::root`
     pub(crate) root: &'a [u8],
-    /// `DevServer::configuration_hash_key`. Only read for `ChunkKind::InitialResponse`.
+    /// `DevServer::configuration_hash_key`
     pub(crate) configuration_hash_key: &'a [u8; 16],
-    pub(crate) initial_response_entry_point: &'a [u8],
+    pub(crate) entry_point: &'a [u8],
     pub(crate) react_refresh_entry_point: &'a [u8],
     pub(crate) console_log: bool,
     /// The page and layouts of a route whose pages also run in the browser: `config.route`.
     pub(crate) route_page_files: Option<&'a super::router_glue::ClientPageFiles>,
-}
-impl Default for TakeJSBundleOptionsClient<'_> {
-    fn default() -> Self {
-        Self {
-            kind: ChunkKind::InitialResponse,
-            script_id: source_map_store::Key::init(0),
-            root: b"",
-            configuration_hash_key: &[0; 16],
-            initial_response_entry_point: b"",
-            react_refresh_entry_point: b"",
-            route_page_files: None,
-            console_log: false,
-        }
-    }
 }
 
 pub(crate) struct TakeJSBundleOptionsServer {
@@ -1779,24 +1773,22 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
     ) -> Result<(), crate::Error> {
         debug_assert!(matches!(SIDE, Side::Client));
         debug_assert!(self.current_chunk_len > 0);
-        let kind = options.kind;
 
-        let runtime: bake::HmrRuntime = match kind {
-            ChunkKind::InitialResponse => bake::get_hmr_runtime(Side::Client),
-            ChunkKind::HmrChunk => bake::HmrRuntime {
+        let runtime: bake::HmrRuntime = match options.chunk {
+            ClientChunk::InitialResponse(_) => bake::get_hmr_runtime(Side::Client),
+            ClientChunk::HmrChunk => bake::HmrRuntime {
                 code: bun_core::zstr!("self[Symbol.for(\"bun:hmr\")]({\n"),
                 line_count: 1,
             },
         };
 
         let mut end_list: Vec<u8> = Vec::with_capacity(256);
-        match kind {
-            ChunkKind::InitialResponse => {
+        match &options.chunk {
+            ClientChunk::InitialResponse(initial) => {
                 end_list.extend_from_slice(b"}, {\n  main: ");
-                if !options.initial_response_entry_point.is_empty() {
+                if !initial.entry_point.is_empty() {
                     let mut buf = bun_paths::Path::new();
-                    let rel =
-                        relative_path(options.root, &mut buf, options.initial_response_entry_point);
+                    let rel = relative_path(initial.root, &mut buf, initial.entry_point);
                     bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                         rel,
                         &mut end_list,
@@ -1817,26 +1809,26 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                     bun_core::fmt::hex_lower(&generation.to_ne_bytes())
                 );
                 end_list.extend_from_slice(b"\",\n  version: \"");
-                end_list.extend_from_slice(options.configuration_hash_key);
-                if options.console_log {
+                end_list.extend_from_slice(initial.configuration_hash_key);
+                if initial.console_log {
                     end_list.extend_from_slice(b"\",\n  console: true");
                 } else {
                     end_list.extend_from_slice(b"\",\n  console: false");
                 }
-                if !options.react_refresh_entry_point.is_empty() {
+                if !initial.react_refresh_entry_point.is_empty() {
                     end_list.extend_from_slice(b",\n  refresh: ");
                     let mut buf = bun_paths::Path::new();
                     let rel =
-                        relative_path(options.root, &mut buf, options.react_refresh_entry_point);
+                        relative_path(initial.root, &mut buf, initial.react_refresh_entry_point);
                     bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                         rel,
                         &mut end_list,
                     )?;
                 }
-                if let Some(files) = options.route_page_files {
+                if let Some(files) = initial.route_page_files {
                     let write_id = |end_list: &mut Vec<u8>, abs: &[u8]| -> crate::Result<()> {
                         let mut buf = bun_paths::Path::new();
-                        let rel = relative_path(options.root, &mut buf, abs);
+                        let rel = relative_path(initial.root, &mut buf, abs);
                         bun_js_printer::write_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
                             rel, end_list,
                         )?;
@@ -1858,7 +1850,7 @@ impl<const SIDE: bake::Side> IncrementalGraph<SIDE> {
                 }
                 end_list.extend_from_slice(b"\n})");
             }
-            ChunkKind::HmrChunk => {
+            ClientChunk::HmrChunk => {
                 end_list.extend_from_slice(b"}, \"");
                 let _ = write!(
                     end_list,

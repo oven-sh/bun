@@ -12,7 +12,7 @@ use serde_json::{Value as Json, json};
 
 use crate::Output;
 use crate::records::Note;
-use crate::unused_pub::RunUnit;
+use crate::report::RunUnit;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Severity {
@@ -136,12 +136,14 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn source(&mut self, file: &str) -> Option<String> {
+    /// The text of `file`, if it has the bytes from `lo` to `hi`.
+    fn source(&mut self, file: &str, lo: u32, hi: u32) -> Option<String> {
         let path = self.root.join(file);
         self.sources
             .entry(path.clone())
             .or_insert_with(|| std::fs::read_to_string(&path).ok())
             .clone()
+            .filter(|text| text.get(lo as usize..hi as usize).is_some())
     }
 
     pub(crate) fn finding(&mut self, finding: Located<'_>, severity: Severity) {
@@ -155,16 +157,20 @@ impl<'a> Printer<'a> {
             notes,
             unit,
         } = finding;
-        let Some(source) = self.source(file) else {
+        match severity {
+            Severity::Warning => self.warnings += 1,
+            Severity::Error => self.errors += 1,
+        }
+        let Some(source) = self.source(file, lo, hi) else {
             self.plain(
-                Severity::Warning,
+                severity,
                 format!("mordant: {message} ({file} could not be read)"),
             );
             return;
         };
         let sources: Vec<Option<String>> = notes
             .iter()
-            .map(|n| n.at.as_ref().and_then(|(file, ..)| self.source(file)))
+            .map(|n| (n.at.as_ref()).and_then(|(file, lo, hi)| self.source(file, *lo, *hi)))
             .collect();
         let report = |renderer: &Renderer| {
             let span = lo as usize..hi as usize;
@@ -197,10 +203,6 @@ impl<'a> Printer<'a> {
             report.extend(groups);
             renderer.render(&report)
         };
-        match severity {
-            Severity::Warning => self.warnings += 1,
-            Severity::Error => self.errors += 1,
-        }
         if !matches!(self.output, Output::Json(_)) {
             eprintln!("{}\n", report(&self.renderer));
             return;
@@ -267,13 +269,13 @@ impl<'a> Printer<'a> {
         };
         let summary = match (self.errors, self.warnings) {
             (0, w) => {
-                Level::WARNING.primary_title(format!("`{lint}` generated {}", plural(w, "warning")))
+                Level::WARNING.primary_title(format!("{lint} generated {}", plural(w, "warning")))
             }
             (e, 0) => {
-                Level::ERROR.primary_title(format!("`{lint}` generated {}", plural(e, "error")))
+                Level::ERROR.primary_title(format!("{lint} generated {}", plural(e, "error")))
             }
             (e, w) => Level::ERROR.primary_title(format!(
-                "`{lint}` generated {} and {}",
+                "{lint} generated {} and {}",
                 plural(e, "error"),
                 plural(w, "warning")
             )),

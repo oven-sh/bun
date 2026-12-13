@@ -82,6 +82,9 @@ public:
     // have preceded. The provider that is cached for the key stays.
     static void insertIfAbsent(JSC::VM&, const WTF::String& key, Zig::SourceProvider&, const CodeString* pluginContents = nullptr, BunLoaderType chosen = BunLoaderTypeNone);
 
+    // A path has one source map, that of its last transpile. A provider with another text is no hit after this.
+    static void didTranspileForRequire(Zig::GlobalObject*, const WTF::String& key, BunLoaderType called, ResolvedSource&);
+
     static void evict(JSC::VM&, const WTF::String& key);
     static void clear(JSC::VM&);
 };

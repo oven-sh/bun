@@ -1026,8 +1026,10 @@ JSValue fetchCommonJSModuleNonBuiltin(
                 return cached;
         }
         Bun__transpileFile(bunVM, globalObject, specifier, referrer, typeAttribute, res, false, !isExtension, forceLoaderType);
-        if (!isForRequire && res->success)
-            res->result.value.depends_on_more_than_source = true;
+        if (res->success) {
+            res->result.value.depends_on_more_than_source |= !isForRequire;
+            Bun::IsolatedModuleCache::didTranspileForRequire(globalObject, specifierWtfString, forceLoaderType, res->result.value);
+        }
     }
     if (res->success && res->result.value.isCommonJSModule) {
         if constexpr (isExtension) {

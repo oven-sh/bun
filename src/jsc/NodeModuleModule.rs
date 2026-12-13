@@ -216,14 +216,19 @@ pub fn find_longest_registered_extension<'a>(
 }
 
 /// `NONE` for the default loader, `FILE` if an entry may hand the file to a function of the program.
+/// `--isolate=modules` keeps the entries of finished files, so they decide nothing there.
 #[unsafe(no_mangle)]
 extern "C" fn NodeModuleModule__loaderForRequire(
     global: &JSGlobalObject,
     filename: &BunString,
+    called: ApiLoader,
 ) -> ApiLoader {
     let vm = global.bun_vm();
-    if vm.commonjs_custom_extensions.get().len() == 0 {
+    if vm.test_isolation_state.shares_global.get() {
         return ApiLoader::NONE;
+    }
+    if called != ApiLoader::NONE || vm.commonjs_custom_extensions.get().len() == 0 {
+        return called;
     }
     let filename = filename.to_utf8();
     let filename = filename.slice();

@@ -25,14 +25,14 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
     return true;
 }
 
-extern "C" BunLoaderType NodeModuleModule__loaderForRequire(JSC::JSGlobalObject*, const BunString* filename);
+extern "C" BunLoaderType NodeModuleModule__loaderForRequire(JSC::JSGlobalObject*, const BunString* filename, BunLoaderType called);
 
 std::optional<BunLoaderType> IsolatedModuleCache::loaderForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called)
 {
     if (!canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
         return std::nullopt;
     BunString borrowedKey = Bun::toString(key);
-    BunLoaderType loader = called != BunLoaderTypeNone ? called : NodeModuleModule__loaderForRequire(globalObject, &borrowedKey);
+    BunLoaderType loader = NodeModuleModule__loaderForRequire(globalObject, &borrowedKey, called);
     if (loader != BunLoaderTypeNone && loader != BunLoaderTypeJS && loader != BunLoaderTypeTS)
         return std::nullopt;
     return loader;
@@ -41,6 +41,24 @@ std::optional<BunLoaderType> IsolatedModuleCache::loaderForRequire(Zig::GlobalOb
 static WTF::String keyWithLoader(const WTF::String& key, BunLoaderType chosen)
 {
     return chosen == BunLoaderTypeNone ? key : makeString(key, '\0', static_cast<char>(chosen));
+}
+
+static unsigned* hashOfMappedSource(JSC::VM& vm, const WTF::String& key)
+{
+    auto& hashes = WebCore::clientData(vm)->isolationHashOfMappedSource;
+    if (hashes.isEmpty())
+        return nullptr;
+    auto it = hashes.find(key.left(key.find('?')));
+    return it == hashes.end() ? nullptr : &it->value;
+}
+
+void IsolatedModuleCache::didTranspileForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, BunLoaderType called, ResolvedSource& source)
+{
+    auto& vm = globalObject->vm();
+    if (!canUse(vm, globalObject->bunVM()) || !isTagCacheable(static_cast<SyntheticModuleType>(source.tag)) || source.source_code.isEmpty())
+        return;
+    if (loaderForRequire(globalObject, key, nullptr, called) != BunLoaderTypeNone)
+        WebCore::clientData(vm)->isolationHashOfMappedSource.set(key.left(key.find('?')), source.source_code.toWTFString(BunString::ZeroCopy).hash());
 }
 
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
@@ -65,6 +83,8 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
         return nullptr;
     ASSERT(it->value);
     auto* provider = static_cast<Zig::SourceProvider*>(it->value.get());
+    if (auto* mapped = hashOfMappedSource(vm, key); mapped && *mapped != provider->hash())
+        return nullptr;
     return provider->m_madeFromHash == madeFromHash(vm, key, pluginContents) ? provider : nullptr;
 }
 
@@ -73,6 +93,8 @@ void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::Sourc
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
     provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
+    if (auto* mapped = hashOfMappedSource(vm, key))
+        *mapped = provider.hash();
     WebCore::clientData(vm)->isolationSourceProviderCache.set(keyWithLoader(key, chosen), &provider);
 #if ENABLE(AOT)
     if (chosen == BunLoaderTypeNone)
@@ -109,6 +131,7 @@ void IsolatedModuleCache::evict(JSC::VM& vm, const WTF::String& key)
 void IsolatedModuleCache::clear(JSC::VM& vm)
 {
     WebCore::clientData(vm)->isolationSourceProviderCache.clear();
+    WebCore::clientData(vm)->isolationHashOfMappedSource.clear();
 }
 
 // Test-only (bun:internal-for-testing). Returns the cached provider's

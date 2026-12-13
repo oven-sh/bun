@@ -328,10 +328,11 @@ BUN_1.2 {
   uv_wtf8_to_utf16;
 	
 
-	extern "C++" {
-		v8::*;
-		node::*;
-	};
+	/* v8::* and node::*, as mangled: an extern "C++" block makes lld demangle every symbol of the link, on one thread. */
+	_ZN2v8*;
+	_ZNK2v8*;
+	_ZN4node*;
+	_ZNK4node*;
     local:
 	*;
 };

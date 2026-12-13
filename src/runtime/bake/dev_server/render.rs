@@ -586,14 +586,17 @@ impl DevServer {
             this.graphs
                 .client
                 .take_js_bundle(&incremental_graph::TakeJSBundleOptionsClient {
-                    kind: crate::bake::dev_server::ChunkKind::InitialResponse,
-                    root: &this.graphs.root,
-                    configuration_hash_key: &this.configuration_hash_key,
-                    initial_response_entry_point: initial_entry,
-                    react_refresh_entry_point: react_fast_refresh_id,
+                    chunk: incremental_graph::ClientChunk::InitialResponse(
+                        incremental_graph::InitialResponse {
+                            root: &this.graphs.root,
+                            configuration_hash_key: &this.configuration_hash_key,
+                            entry_point: initial_entry,
+                            react_refresh_entry_point: react_fast_refresh_id,
+                            console_log: this.should_receive_console_log_from_browser(),
+                            route_page_files: route_page_files.as_ref(),
+                        },
+                    ),
                     script_id,
-                    console_log: this.should_receive_console_log_from_browser(),
-                    route_page_files: route_page_files.as_ref(),
                 })?;
         Ok(client_bundle)
     }

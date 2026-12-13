@@ -1,0 +1,98 @@
+mod bare_bool_args;
+mod bool_named_like_variant;
+mod bool_picks_one_of_two;
+mod bool_tags_result;
+mod bools;
+mod derived_constant;
+mod enum_collapsed_to_bool;
+mod impossible_state;
+mod option_bool_as_enum;
+
+use crate::bools::names::Pair;
+use crate::calls::{Foreign, ForeignCall};
+use crate::{Lint, Pass, Patterns};
+
+macro_rules! config {
+    ($($(#[$doc:meta])* $key:ident: $ty:ty,)*) => {
+        /// The keys of the `[mordant]` table that tell these lints about the workspace.
+        #[derive(Default, Debug, PartialEq, serde::Deserialize)]
+        #[serde(rename_all = "kebab-case", default, deny_unknown_fields)]
+        pub struct Config {
+            $($(#[$doc])* pub $key: $ty,)*
+        }
+
+        impl Config {
+            pub fn has_key(key: &str) -> bool {
+                [$(stringify!($key)),*].contains(&key.replace('-', "_").as_str())
+            }
+        }
+    };
+}
+
+config! {
+    /// No code outside the workspace uses its libraries, so `pub` items are judged too. A package
+    /// with `publish = false` counts as closed without it.
+    closed_workspace: bool,
+    /// Types that hold their first type argument the way `Cell` does.
+    cell_types: Patterns,
+    /// Containers that store each field of their first type argument in a column of its own.
+    column_types: Patterns,
+    /// Pairs of words, as `a/b`, of which whatever is not the one is the other. A word in
+    /// parentheses is too common to say so on its own.
+    opposite_names: Vec<Pair>,
+    /// Functions that run code the workspace does not control, which can call back into it.
+    /// After a `!`, a function that never does, whatever it calls.
+    reentry_points: Patterns,
+    /// Foreign functions that call the function pointers they are given before they return.
+    foreign_callback_runners: Patterns,
+    /// The functions of the workspace that a foreign function calls before it returns.
+    foreign_calls: Vec<ForeignCall>,
+}
+
+impl Config {
+    pub fn foreign(&self) -> Foreign {
+        Foreign {
+            runners: self.foreign_callback_runners.clone(),
+            calls: self.foreign_calls.clone(),
+        }
+    }
+}
+
+pub const LINTS: &[Lint] = &[
+    bare_bool_args::LINT,
+    impossible_state::BOOL_BESIDE_OPTION,
+    impossible_state::BOOL_CLUSTER,
+    bool_named_like_variant::LINT,
+    bool_picks_one_of_two::LINT,
+    bool_tags_result::LINT,
+    impossible_state::DERIVED_FIELD,
+    enum_collapsed_to_bool::LINT,
+    impossible_state::FIELD_VALID_ONLY_WHEN,
+    option_bool_as_enum::LINT,
+    impossible_state::OPTIONS_AS_ENUM,
+];
+
+/// The analyses that report for a lint that is on.
+pub(crate) fn passes<'a>(
+    config: &'a Config,
+    is_on: &dyn Fn(&Lint) -> bool,
+) -> Vec<Box<dyn Pass + 'a>> {
+    let mut passes: Vec<Box<dyn Pass + 'a>> = Vec::new();
+    let mut add = |lints: &[Lint], pass| passes.extend(lints.iter().any(is_on).then_some(pass));
+    add(
+        impossible_state::LINTS,
+        Box::new(impossible_state::ImpossibleState {
+            config,
+            groups: Default::default(),
+        }),
+    );
+    add(
+        &[impossible_state::DERIVED_FIELD],
+        Box::<derived_constant::DerivedConstant>::default(),
+    );
+    add(
+        &bools::LINTS,
+        Box::new(bools::BoolLints::new(config, is_on)),
+    );
+    passes
+}

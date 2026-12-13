@@ -75,8 +75,6 @@ pub mod api {
         pub preserve_symlinks: Option<bool>,
         /// entry_points
         pub entry_points: Vec<Box<[u8]>>,
-        /// inject
-        pub inject: Vec<Box<[u8]>>,
         /// output_dir
         pub output_dir: Option<Box<[u8]>>,
         /// external
@@ -87,18 +85,12 @@ pub mod api {
         pub main_fields: Vec<Box<[u8]>>,
         /// target
         pub target: Option<Target>,
-        /// serve
-        pub serve: Option<bool>,
         /// env_files
         pub env_files: Vec<Box<[u8]>>,
         /// disable_default_env_files
         pub disable_default_env_files: bool,
         /// extension_order
         pub extension_order: Vec<Box<[u8]>>,
-        /// no_summary
-        pub no_summary: Option<bool>,
-        /// disable_hmr
-        pub disable_hmr: bool,
         /// port
         pub port: Option<u16>,
         /// logLevel

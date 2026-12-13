@@ -231,8 +231,6 @@ impl UpgradeCommand {
             }
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
-
         let metadata_body: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::init(2048)?);
         let headers_buf: &'static [u8] = crate::cli::cli_dupe(&headers_buf);
@@ -243,7 +241,6 @@ impl UpgradeCommand {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -603,8 +600,6 @@ impl UpgradeCommand {
 
         let zip_url_bytes = core::mem::take(&mut version.zip_url);
         let zip_url = URL::parse(&zip_url_bytes);
-        let http_proxy = env_loader.get_http_proxy_for(&zip_url);
-
         {
             let refresher = &mut Progress::Progress::default();
             refresher.start(b"Downloading", version.size as usize);
@@ -620,7 +615,6 @@ impl UpgradeCommand {
                 headers::EntryList::default(),
                 b"",
                 b"",
-                http_proxy,
                 HTTP::ProxySettings::from_env(&env_loader),
                 HTTP::FetchRedirect::Follow,
             );

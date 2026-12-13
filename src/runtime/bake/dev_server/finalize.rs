@@ -1,5 +1,6 @@
 //! Finishing a bundle: applying results to the graphs and sending hot updates.
 
+use super::incremental_graph::ServerGraph;
 use super::*;
 
 pub(crate) struct HotUpdateContext<'a> {
@@ -375,8 +376,11 @@ fn finalize_bundle_inner(
         };
         match targets[part_range.source_index.get() as usize].bake_graph() {
             bake::Graph::Client => dev.receive_client_chunk(&mut ctx, index, content)?,
-            graph @ (bake::Graph::Server | bake::Graph::Ssr) => {
-                dev.receive_server_chunk(&mut ctx, index, content, graph == bake::Graph::Ssr)?
+            bake::Graph::Server => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Rsc)?
+            }
+            bake::Graph::Ssr => {
+                dev.receive_server_chunk(&mut ctx, index, content, ServerGraph::Ssr)?
             }
         }
     }
@@ -1010,10 +1014,8 @@ fn finalize_bundle_inner(
                 dev.graphs.client.take_js_bundle_to_list(
                     &mut hot_update_payload,
                     &incremental_graph::TakeJSBundleOptionsClient {
-                        kind: crate::bake::dev_server::ChunkKind::HmrChunk,
+                        chunk: incremental_graph::ClientChunk::HmrChunk,
                         script_id,
-                        console_log: dev.should_receive_console_log_from_browser(),
-                        ..Default::default()
                     },
                 )?;
             }

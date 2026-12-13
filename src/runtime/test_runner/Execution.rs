@@ -713,7 +713,7 @@ impl Execution {
                 // `BStr`'s `Debug` impl quotes and escapes for display.
                 bstr::BStr::new(entry.base.name.as_deref().unwrap_or(b"(unnamed)"))
             );
-            super::vi_utils::before_each_attempt(global_this, entry.calling.is_vitest());
+            super::vi_utils::before_each_attempt(global_this, entry.calling);
 
             if entry.base.test_id_for_debugger.get() != 0 {
                 if let Some(debugger) = VirtualMachine::get().debugger.get() {

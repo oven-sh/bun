@@ -28,6 +28,15 @@ use crate::{
     VersionSlice, initialize_mini_store as initialize_store,
 };
 
+/// Which of the registry's two documents about a package.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ManifestFormat {
+    /// `application/vnd.npm.install-v1+json`
+    Abbreviated,
+    /// The full document, which has `time` and `libc`.
+    Extended,
+}
+
 // ──────────────────────────────────────────────────────────────────────────
 
 #[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
@@ -770,7 +779,7 @@ pub mod registry {
         package_name: &[u8],
         loaded_manifest: Option<PackageManifest>,
         temp_dir: Option<&'static TemporaryDirectory>,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<PackageVersionResponse, Error> {
         match response.status_code() {
             400 => return Err(crate::Error::BadRequest),
@@ -802,7 +811,7 @@ pub mod registry {
             newly_last_modified,
             new_etag,
             manifest_expiry(response),
-            is_extended_manifest,
+            format,
         )? {
             if let Some(temp_dir) = temp_dir {
                 package_manifest::Serializer::save_async(&package, registry, temp_dir);
@@ -2304,7 +2313,7 @@ impl PackageManifest {
         last_modified: &[u8],
         etag: &[u8],
         public_max_age: u32,
-        is_extended_manifest: bool,
+        format: ManifestFormat,
     ) -> Result<Option<PackageManifest>, Error> {
         let source = bun_ast::Source::init_path_string(expected_name, json_buffer);
         initialize_store();
@@ -2401,7 +2410,7 @@ impl PackageManifest {
                 let sliced_version = SlicedString::init(version_name, version_name);
                 let parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     // Not an error: an error fails the install. npm skips such a key in silence.
                     if PackageManager::verbose_install() {
                         log.add_warning_fmt(
@@ -2678,7 +2687,7 @@ impl PackageManifest {
                 let mut sliced_version = SlicedString::init(version_name, version_name);
                 let mut parsed_version = Semver::Version::parse(sliced_version);
 
-                if !parsed_version.valid {
+                if !parsed_version.is_valid() {
                     continue;
                 }
                 // We only need to copy the version tags if it contains pre and/or build
@@ -2686,7 +2695,7 @@ impl PackageManifest {
                     let version_string = string_builder.append::<SemverString>(version_name);
                     sliced_version = version_string.sliced(string_builder.allocated_slice());
                     parsed_version = Semver::Version::parse(sliced_version);
-                    debug_assert!(parsed_version.valid);
+                    debug_assert!(parsed_version.is_valid());
                     debug_assert!(
                         parsed_version.version.tag.has_build()
                             || parsed_version.version.tag.has_pre()
@@ -3380,7 +3389,7 @@ impl PackageManifest {
         };
         result.bundled_deps_buf = bundled_deps_buf;
         result.pkg.public_max_age = public_max_age;
-        result.pkg.has_extended_manifest = u8::from(is_extended_manifest);
+        result.pkg.has_extended_manifest = u8::from(format == ManifestFormat::Extended);
 
         if let Some(buf) = string_builder.ptr.take() {
             let mut v = buf.into_vec();

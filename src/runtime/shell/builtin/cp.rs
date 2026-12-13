@@ -220,7 +220,7 @@ impl ShellCpTask {
         #[cfg(windows)]
         {
             match bun_sys::get_file_attributes(path) {
-                Some(attrs) => Ok(attrs.is_directory),
+                Some(attrs) => Ok(attrs.kind == bun_sys::ExistsAtType::Directory),
                 None => Err(
                     bun_sys::Error::from_code(bun_sys::E::ENOENT, bun_sys::Tag::copyfile)
                         .with_path(path.as_bytes()),

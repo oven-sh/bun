@@ -243,17 +243,25 @@ fn is_first_in_case(name: &[u8], is_in_case: fn(&[u8]) -> bool) -> bool {
     }
 }
 
-fn has_strict_camel_humps(name: &[u8], mut is_upper: bool) -> bool {
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CharCase {
+    Upper,
+    LowerOrNone,
+}
+
+/// `first` is what the first character counts as.
+fn has_strict_camel_humps(name: &[u8], first: CharCase) -> bool {
     if name.starts_with(b"_") {
         return false;
     }
+    let mut previous = first;
     let mut points = strings::wtf8_codepoints(name).peekable();
     let mut is_first = true;
     while let Some((at, c)) = points.next() {
         let end = points.peek().map_or(name.len(), |next| next.0);
-        let is_uppercase_char = match c > 0xFFFF {
+        let case = match c > 0xFFFF {
             // From the second character on, upstream works on UTF-16 code units.
-            true => false,
+            true => CharCase::LowerOrNone,
             false if is_first => {
                 is_first = false;
                 continue;
@@ -263,15 +271,17 @@ fn has_strict_camel_humps(name: &[u8], mut is_upper: bool) -> bool {
                 if unit == b"_" {
                     return false;
                 }
-                text::is_upper_case(unit) && !text::is_lower_case(unit)
+                match text::is_upper_case(unit) && !text::is_lower_case(unit) {
+                    true => CharCase::Upper,
+                    false => CharCase::LowerOrNone,
+                }
             }
         };
         is_first = false;
-        if is_upper != is_uppercase_char {
-            is_upper = !is_upper;
-        } else if is_upper {
+        if (previous, case) == (CharCase::Upper, CharCase::Upper) {
             return false;
         }
+        previous = case;
     }
     true
 }
@@ -313,13 +323,13 @@ impl PredefinedFormat {
                     is_first_in_case(name, text::is_lower_case) && !strings::contains_char(name, b'_')
                 }
                 PredefinedFormat::StrictCamelCase => {
-                    is_first_in_case(name, text::is_lower_case) && has_strict_camel_humps(name, false)
+                    is_first_in_case(name, text::is_lower_case) && has_strict_camel_humps(name, CharCase::LowerOrNone)
                 }
                 PredefinedFormat::PascalCase => {
                     is_first_in_case(name, text::is_upper_case) && !strings::contains_char(name, b'_')
                 }
                 PredefinedFormat::StrictPascalCase => {
-                    is_first_in_case(name, text::is_upper_case) && has_strict_camel_humps(name, true)
+                    is_first_in_case(name, text::is_upper_case) && has_strict_camel_humps(name, CharCase::Upper)
                 }
                 PredefinedFormat::SnakeCase => text::is_lower_case(name) && validate_underscores(name),
                 PredefinedFormat::UpperCase => text::is_upper_case(name) && validate_underscores(name),
@@ -523,19 +533,32 @@ fn is_correct_type(types: Option<u32>, selector: Selector, node: TypedNode) -> b
     types & allowed != 0
 }
 
+/// An end of a name.
+#[derive(Copy, Clone)]
+enum Edge {
+    Start,
+    End,
+}
+
+impl Edge {
+    fn strip<'n>(self, name: &'n [u8], affix: &[u8]) -> Option<&'n [u8]> {
+        match self {
+            Edge::Start => name.strip_prefix(affix),
+            Edge::End => name.strip_suffix(affix),
+        }
+    }
+}
+
 /// Upstream's `validateUnderscore`: returns the name without the underscore, or the message and its `count`.
 fn validate_underscore(
     option: Option<UnderscoreOption>,
-    is_leading: bool,
+    edge: Edge,
     name: &[u8],
 ) -> Result<&[u8], (&'static Message, &'static str)> {
     let Some(option) = option else {
         return Ok(name);
     };
-    let trim = |underscores: &[u8]| match is_leading {
-        true => name.strip_prefix(underscores),
-        false => name.strip_suffix(underscores),
-    };
+    let trim = |underscores: &[u8]| edge.strip(name, underscores);
     match option {
         UnderscoreOption::Allow => Ok(trim(b"_").unwrap_or(name)),
         UnderscoreOption::AllowDouble => Ok(trim(b"__").unwrap_or(name)),
@@ -550,14 +573,11 @@ fn validate_underscore(
 }
 
 /// Upstream's `validateAffix`: returns the name without the affix, or `None` if it has none of them.
-fn validate_affix<'n>(affixes: &[Vec<u8>], is_prefix: bool, name: &'n [u8]) -> Option<&'n [u8]> {
+fn validate_affix<'n>(affixes: &[Vec<u8>], edge: Edge, name: &'n [u8]) -> Option<&'n [u8]> {
     if affixes.is_empty() {
         return Some(name);
     }
-    affixes.iter().find_map(|affix| match is_prefix {
-        true => name.strip_prefix(&affix[..]),
-        false => name.strip_suffix(&affix[..]),
-    })
+    affixes.iter().find_map(|affix| edge.strip(name, affix))
 }
 
 // ───────────────────────────── modifiers ─────────────────────────────
@@ -681,10 +701,11 @@ impl NamingConvention {
             }
 
             let mut name = id.name;
-            for (option, position) in
-                [(config.leading_underscore, "leading"), (config.trailing_underscore, "trailing")]
-            {
-                name = match validate_underscore(option, position == "leading", name) {
+            for (option, edge, position) in [
+                (config.leading_underscore, Edge::Start, "leading"),
+                (config.trailing_underscore, Edge::End, "trailing"),
+            ] {
+                name = match validate_underscore(option, edge, name) {
                     Ok(name) => name,
                     Err((message, count)) => {
                         report(message).data("count", count).data("position", position);
@@ -692,8 +713,10 @@ impl NamingConvention {
                     }
                 };
             }
-            for (affixes, position) in [(&config.prefix, "prefix"), (&config.suffix, "suffix")] {
-                name = match validate_affix(affixes, position == "prefix", name) {
+            for (affixes, edge, position) in
+                [(&config.prefix, Edge::Start, "prefix"), (&config.suffix, Edge::End, "suffix")]
+            {
+                name = match validate_affix(affixes, edge, name) {
                     Some(name) => name,
                     None => {
                         report(MISSING_AFFIX).data("position", position).data("affixes", affixes.join(&b", "[..]));

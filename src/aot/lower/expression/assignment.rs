@@ -5,8 +5,8 @@ use bun_sema::hir::{
     BinOp, ExprFlags, ExprId, ExprKind, IdList, PropId, Span, UnOp, find_transpiled_mark,
 };
 
-use super::ResultUsage;
 use super::logical::LogicalOperator;
+use super::{ResultUsage, Stepped, UpdateStep, UpdateValue};
 use crate::ir::ValueId;
 use crate::lower::member::{KeyConversion, Reference};
 use crate::lower::scope::{BindingForm, IdentifierTarget};
@@ -267,36 +267,39 @@ pub(super) fn lower_update(
     let ExprKind::Unary { op, operand } = hir[expression].kind else {
         unreachable!("lower_update takes a Unary expression");
     };
-    let is_increment = matches!(op, UnOp::PreInc | UnOp::PostInc);
+    let step = if matches!(op, UnOp::PreInc | UnOp::PostInc) {
+        UpdateStep::Increment
+    } else {
+        UpdateStep::Decrement
+    };
     let is_postfix = matches!(op, UnOp::PostInc | UnOp::PostDec);
-    let is_old_kept = is_postfix && usage == ResultUsage::Value;
-    if let Some(value) =
-        lowering.try_lower_update_of_private_state(operand, is_increment, is_old_kept)
-    {
+    let yielded = if is_postfix && usage == ResultUsage::Value {
+        UpdateValue::Old
+    } else {
+        UpdateValue::New
+    };
+    if let Some(value) = lowering.try_lower_update_of_private_state(operand, step, yielded) {
         return value;
     }
     let reference = lowering.lower_reference(operand, KeyConversion::Once);
     let old = lowering.get_reference(&reference);
     let old = lowering.convert_through_assertions(operand, old);
-    let (is_increment, is_postfix) = match op {
-        UnOp::PreInc => (true, false),
-        UnOp::PreDec => (false, false),
-        UnOp::PostInc => (true, true),
-        UnOp::PostDec => (false, true),
+    let (step, is_postfix) = match op {
+        UnOp::PreInc => (UpdateStep::Increment, false),
+        UnOp::PreDec => (UpdateStep::Decrement, false),
+        UnOp::PostInc => (UpdateStep::Increment, true),
+        UnOp::PostDec => (UpdateStep::Decrement, true),
         _ => {
             debug_assert!(false, "not an update operator");
             return old;
         }
     };
-    let is_old_kept = is_postfix && usage == ResultUsage::Value;
-    let old = match is_old_kept {
-        true => lowering.builder.to_numeric(old),
-        false => old,
+    let yielded = if is_postfix && usage == ResultUsage::Value {
+        UpdateValue::Old
+    } else {
+        UpdateValue::New
     };
-    let updated = match is_increment {
-        true => lowering.builder.increment(old),
-        false => lowering.builder.decrement(old),
-    };
+    let Stepped { old, updated } = lowering.emit_step(old, step, yielded);
     let stored = lowering.put_reference(&reference, updated, Some(expression));
-    if is_old_kept { old } else { stored }
+    yielded.pick(old, stored)
 }

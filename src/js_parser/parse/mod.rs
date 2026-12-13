@@ -21,10 +21,10 @@ use bun_ast::LexerLog as _;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
-    AwaitOrYield, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
+    AwaitOrYield, ClassSide, DeferredArrowArgErrors, DeferredErrors, ExprListLoc, ExprOrLetStmt,
     FnOrArrowDataParse, LexicalDecl, LocList, ParenExprOpts, ParseBindingOptions,
-    ParseClassOptions, ParseStatementOptions, ParsedPath, PropertyOpts, SkipTypeParameterResult,
-    StmtList, TypeParameterFlag,
+    ParseClassOptions, ParseStatementOptions, ParsedPath, Placement, PropertyOpts,
+    SkipTypeParameterResult, StmtList, TypeArgumentsIn, TypeParameterFlag,
 };
 use bun_ast as js_ast;
 use bun_ast::expr::EFlags;
@@ -158,7 +158,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // does and it probably doesn't have that high of a performance overhead
             // because "extends" clauses aren't that frequent, so it should be ok.
             if Self::IS_TYPESCRIPT_ENABLED {
-                let _ = p.skip_type_script_type_arguments::<false, false>()?; // isInsideJSXElement
+                let _ = p.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
             }
         }
 
@@ -200,7 +200,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             // reinitialized here every iteration before any read, so declare
             // per-iteration.
             let mut opts = PropertyOpts {
-                is_class: true,
+                placement: Placement::Class {
+                    side: ClassSide::Instance,
+                    is_ts_abstract: false,
+                },
                 allow_ts_decorators: class_opts.allow_ts_decorators,
                 class_has_extends: extends.is_some(),
                 has_argument_decorators: false,
@@ -690,7 +693,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         let is_identifier = p.lexer.token == T::TIdentifier;
 
-        if !opts.is_name_optional
+        if !opts.is_name_optional()
             || (is_identifier
                 && (!Self::IS_TYPESCRIPT_ENABLED || p.lexer.identifier != b"implements"))
         {
@@ -750,7 +753,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         if Self::IS_TYPESCRIPT_ENABLED {
             if opts.is_typescript_declare {
                 p.pop_and_discard_scope();
-                if opts.scope.is_namespace() && opts.is_export {
+                if opts.scope.is_namespace() && opts.is_export() {
                     p.has_non_local_export_declare_inside_namespace = true;
                 }
 
@@ -762,7 +765,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(p.s(
             S::Class {
                 class,
-                is_export: opts.is_export,
+                is_export: opts.is_export(),
             },
             loc,
         ))
@@ -823,7 +826,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 S::Local {
                                     kind: js_ast::LocalKind::KLet,
                                     decls,
-                                    is_export: opts.is_export,
+                                    is_export: opts.is_export(),
                                     ..Default::default()
                                 },
                                 token_range.loc,
@@ -836,7 +839,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             }
         } else if raw == b"using" {
             // Handle an "using" declaration
-            if opts.is_export {
+            if opts.is_export() {
                 p.log().add_error(
                     Some(p.source),
                     token_range.loc,
@@ -884,7 +887,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         } else if p.fn_or_arrow_data_parse.allow_await == AwaitOrYield::AllowExpr && raw == b"await"
         {
             // Handle an "await using" declaration
-            if opts.is_export {
+            if opts.is_export() {
                 p.log().add_error(
                     Some(p.source),
                     token_range.loc,

@@ -14,24 +14,31 @@ pub struct MemberEntry<'a> {
     pub member: Member,
 }
 
-/// Up to `N` bindings, hashes first so that a lookup that misses (the common
-/// case while resolving an identifier up the scope chain) reads one cache
-/// line. Scopes start with `N = 4` (most have no more) and move to `N = 8`
-/// before becoming a table.
+/// Up to `N` bindings. Scopes start with `N = 4` (most have no more) and move to `N = 8` before becoming a table.
 pub struct InlineMembers<'a, const N: usize> {
-    hashes: [u32; N],
     len: u32,
+    slots: bun_alloc::AstBox<Slots<'a, N>>,
+}
+
+struct Slots<'a, const N: usize> {
+    /// Contiguous, so a lookup that misses (the common case up the scope chain) reads nothing else.
+    hashes: [u32; N],
     members: [Member; N],
     names: [&'a [u8]; N],
 }
 
+// Both are size classes of the allocator.
+const _: () = assert!(size_of::<Slots<'_, 4>>() == 128 && size_of::<Slots<'_, 8>>() == 256);
+
 impl<'a, const N: usize> InlineMembers<'a, N> {
     fn new() -> Self {
         InlineMembers {
-            hashes: [0; N],
             len: 0,
-            members: [Member::EMPTY; N],
-            names: [&[]; N],
+            slots: bun_alloc::ast_box(Slots {
+                hashes: [0; N],
+                members: [Member::EMPTY; N],
+                names: [&[]; N],
+            }),
         }
     }
 
@@ -39,7 +46,7 @@ impl<'a, const N: usize> InlineMembers<'a, N> {
     #[inline]
     fn matches(&self, hash: u32) -> u32 {
         let mut mask = 0u32;
-        for (i, h) in self.hashes.iter().enumerate() {
+        for (i, h) in self.slots.hashes.iter().enumerate() {
             mask |= u32::from(*h == hash) << i;
         }
         mask & ((1u32 << self.len) - 1)
@@ -50,7 +57,7 @@ impl<'a, const N: usize> InlineMembers<'a, N> {
         let mut mask = self.matches(hash);
         while mask != 0 {
             let i = mask.trailing_zeros() as usize;
-            if self.names[i] == name {
+            if self.slots.names[i] == name {
                 return Some(i);
             }
             mask &= mask - 1;
@@ -62,9 +69,9 @@ impl<'a, const N: usize> InlineMembers<'a, N> {
     #[inline]
     fn push(&mut self, hash: u32, name: &'a [u8]) -> usize {
         let i = self.len as usize;
-        self.hashes[i] = hash;
-        self.names[i] = name;
-        self.members[i] = Member::default();
+        self.slots.hashes[i] = hash;
+        self.slots.names[i] = name;
+        self.slots.members[i] = Member::default();
         self.len += 1;
         i
     }
@@ -72,11 +79,16 @@ impl<'a, const N: usize> InlineMembers<'a, N> {
     fn grow<const M: usize>(&self) -> InlineMembers<'a, M> {
         let mut out = InlineMembers::<M>::new();
         let n = self.len as usize;
-        out.hashes[..n].copy_from_slice(&self.hashes[..n]);
-        out.members[..n].copy_from_slice(&self.members[..n]);
-        out.names[..n].copy_from_slice(&self.names[..n]);
+        out.slots.hashes[..n].copy_from_slice(&self.slots.hashes[..n]);
+        out.slots.members[..n].copy_from_slice(&self.slots.members[..n]);
+        out.slots.names[..n].copy_from_slice(&self.slots.names[..n]);
         out.len = self.len;
         out
+    }
+
+    fn iter(&self) -> MembersIter<'_, 'a> {
+        let n = self.len as usize;
+        MembersIter::Inline(&self.slots.names[..n], &self.slots.members[..n], 0)
     }
 }
 
@@ -89,8 +101,8 @@ pub enum Members<'a> {
     #[default]
     Empty,
     /// In declaration order.
-    Small(bun_alloc::AstBox<InlineMembers<'a, 4>>),
-    Inline(bun_alloc::AstBox<InlineMembers<'a, 8>>),
+    Small(InlineMembers<'a, 4>),
+    Inline(InlineMembers<'a, 8>),
     Table(bun_collections::hashbrown::HashTable<MemberEntry<'a>, AstAlloc>),
 }
 
@@ -154,12 +166,8 @@ impl<'a> Members<'a> {
     pub fn iter(&self) -> MembersIter<'_, 'a> {
         match self {
             Members::Empty => MembersIter::Inline(&[], &[], 0),
-            Members::Small(m) => {
-                MembersIter::Inline(&m.names[..m.len as usize], &m.members[..m.len as usize], 0)
-            }
-            Members::Inline(m) => {
-                MembersIter::Inline(&m.names[..m.len as usize], &m.members[..m.len as usize], 0)
-            }
+            Members::Small(inline) => inline.iter(),
+            Members::Inline(inline) => inline.iter(),
             Members::Table(table) => MembersIter::Table(table.iter()),
         }
     }
@@ -182,8 +190,8 @@ impl<'a> Members<'a> {
     pub fn get_hashed(&self, hash: u32, name: &[u8]) -> Option<&Member> {
         match self {
             Members::Empty => None,
-            Members::Small(inline) => inline.find(hash, name).map(|i| &inline.members[i]),
-            Members::Inline(inline) => inline.find(hash, name).map(|i| &inline.members[i]),
+            Members::Small(inline) => inline.find(hash, name).map(|i| &inline.slots.members[i]),
+            Members::Inline(inline) => inline.find(hash, name).map(|i| &inline.slots.members[i]),
             Members::Table(table) => table
                 .find(Self::table_hash(hash), |e| e.hash == hash && e.name == name)
                 .map(|e| &e.member),
@@ -208,9 +216,9 @@ impl<'a> Members<'a> {
             );
             for i in 0..inline.len as usize {
                 let entry = MemberEntry {
-                    name: inline.names[i],
-                    hash: inline.hashes[i],
-                    member: inline.members[i],
+                    name: inline.slots.names[i],
+                    hash: inline.slots.hashes[i],
+                    member: inline.slots.members[i],
                 };
                 table.insert_unique(Members::table_hash(entry.hash), entry, |e| {
                     Members::table_hash(e.hash)
@@ -237,7 +245,7 @@ impl<'a> Members<'a> {
         loop {
             match self {
                 Members::Empty => {
-                    *self = Members::Small(bun_alloc::ast_box(InlineMembers::new()));
+                    *self = Members::Small(InlineMembers::new());
                 }
                 Members::Small(inline) => {
                     let found = inline.find(hash, name);
@@ -251,11 +259,10 @@ impl<'a> Members<'a> {
                         };
                         return MembersGetOrPut {
                             found_existing: found.is_some(),
-                            value_ptr: &mut inline.members[i],
+                            value_ptr: &mut inline.slots.members[i],
                         };
                     }
-                    let grown = inline.grow::<8>();
-                    *self = Members::Inline(bun_alloc::ast_box(grown));
+                    *self = Members::Inline(inline.grow());
                 }
                 Members::Inline(inline) => {
                     let found = inline.find(hash, name);
@@ -269,7 +276,7 @@ impl<'a> Members<'a> {
                         };
                         return MembersGetOrPut {
                             found_existing: found.is_some(),
-                            value_ptr: &mut inline.members[i],
+                            value_ptr: &mut inline.slots.members[i],
                         };
                     }
                     self.to_table(Self::INLINE_MAX * 2);

@@ -83,7 +83,7 @@ fn can_become_variable_declaration<'a>(identifier: Node<'a>, patterns: &mut Patt
                     // For oxlint a namespace's body is such a statement list too.
                     Node::Stmt(host) => {
                         matches!(host.kind(), StmtKind::Block(_))
-                            || host.tag() == StmtTag::Module && host.file().language().is_oxlint
+                            || host.tag() == StmtTag::Module && host.file().language().is_oxlint()
                     }
                     _ => false,
                 }
@@ -327,7 +327,7 @@ impl PreferConst {
         }
         let writer = writer?;
         // For oxlint, `a ??= 1` and `a += 1` don't count as a first assignment.
-        if writer.is_read() && variable.file().language().is_oxlint {
+        if writer.is_read() && variable.file().language().is_oxlint() {
             return None;
         }
         if writer.scope() != scope || !can_become_variable_declaration(writer.node(), &mut caches.patterns) {
@@ -433,8 +433,8 @@ impl PreferConst {
             };
             // oxlint points at the declared name without its type annotation, even if the variable is assigned later.
             let declared = match node {
-                Node::Pat(pat) if cx.language().is_oxlint => Some(pat.span()),
-                Node::Expr(e) if cx.language().is_oxlint => {
+                Node::Pat(pat) if cx.language().is_oxlint() => Some(pat.span()),
+                Node::Expr(e) if cx.language().is_oxlint() => {
                     e.symbol().and_then(|it| it.declarations().next()?.name_span())
                 }
                 _ => None,
@@ -478,7 +478,7 @@ impl Rule for PreferConst {
         }
         if let Some(declarations) = stmt.as_var()
             && declarations.first().is_some_and(|it| it.var_kind() == VarKind::Let)
-            && (!is_init_of_for_statement(stmt) || cx.language().is_oxlint)
+            && (!is_init_of_for_statement(stmt) || cx.language().is_oxlint())
         {
             cx.state.push(stmt);
         }

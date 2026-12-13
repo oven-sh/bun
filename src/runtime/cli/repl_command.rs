@@ -78,7 +78,7 @@ impl ReplCommand {
             global_cache: ctx.debug.global_cache,
             smol: ctx.runtime_options.smol,
             eval_mode: true,
-            is_main_thread: true,
+            thread: jsc::virtual_machine::VmThread::Main,
             ..Default::default()
         };
         let vm = VirtualMachine::init(ctx.log, options)?;

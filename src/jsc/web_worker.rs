@@ -55,7 +55,7 @@ use bun_threading::Guarded;
 use crate::bindgen::{JsLocal, JsScope};
 use crate::compiled_program::ReservedPages;
 use crate::process_env::SharedEnvStore;
-use crate::virtual_machine::{self, VirtualMachine, runtime_hooks};
+use crate::virtual_machine::{self, ErrorOrigin, VirtualMachine, runtime_hooks};
 use crate::webcore::{ErrorReport, GlobalScope, Mailbox, Worker};
 use crate::worker_room_timer::ArmedRoomTimer;
 use crate::{self as jsc, EncodedSliceJsc as _, JSGlobalObject, JSValue, JsError, LogJsc};
@@ -848,7 +848,7 @@ impl WebWorker {
             let global = vm.global();
             if let Err(err) = JsScope::of(global, |cx| cx.load_node_worker_threads()) {
                 let exception = global.take_exception(err);
-                let _ = vm.uncaught_exception(global, exception, false);
+                let _ = vm.uncaught_exception(global, exception, ErrorOrigin::UncaughtException);
                 if !self.exit_called.load(Ordering::Relaxed) {
                     vm.exit_handler.exit_code.set(1);
                 }
@@ -898,9 +898,12 @@ impl WebWorker {
             }
             entry_rejection_seen = true;
             // As in run_command: only an ESM entry reports the origin "unhandledRejection".
-            let is_rejection = !vm.entry_point_is_commonjs();
-            let handled =
-                vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), is_rejection);
+            let origin = if vm.entry_point_is_commonjs() {
+                ErrorOrigin::UncaughtException
+            } else {
+                ErrorOrigin::UnhandledRejection
+            };
+            let handled = vm.uncaught_exception(vm.global(), promise.result(vm.jsc_vm()), origin);
             if handled && !self.has_requested_terminate() {
                 EntryOutcome::Continue
             } else {

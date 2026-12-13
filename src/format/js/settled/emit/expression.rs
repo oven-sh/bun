@@ -113,7 +113,7 @@ impl Emitter<'_, '_> {
                 self.token_if(node.has(flag::STAR), "*");
                 if node.a != NONE {
                     self.space();
-                    match self.is_binaryish(node.a) && self.is_oxfmt {
+                    match self.is_binaryish(node.a) && self.flavor == Flavor::Oxfmt {
                         true => self.in_parentheses_if_breaks(node.a),
                         false => self.expr(node.a),
                     }
@@ -153,7 +153,7 @@ impl Emitter<'_, '_> {
         let is_callee_or_object = parent.a == id
             && match parent.kind {
                 K::Dot | K::Index | K::Call => true,
-                K::New => self.is_oxfmt,
+                K::New => self.flavor == Flavor::Oxfmt,
                 _ => false,
             };
         if !is_callee_or_object {
@@ -179,7 +179,7 @@ impl Emitter<'_, '_> {
         let is_callee_or_object = parent.a == id
             && match parent.kind {
                 K::Dot | K::Index | K::Call => true,
-                K::New => !self.is_oxfmt,
+                K::New => self.flavor == Flavor::Prettier,
                 _ => false,
             };
         match is_callee_or_object {
@@ -213,7 +213,7 @@ impl Emitter<'_, '_> {
                 break;
             };
             self.quasi(quasi.start + 1, end);
-            if self.flat.is_on {
+            if self.flat.is_on() {
                 self.flat_substitution(e);
                 continue;
             }
@@ -236,7 +236,7 @@ impl Emitter<'_, '_> {
 
     fn quasi(&mut self, start: u32, end: u32) {
         match self.is_flat() {
-            true if self.flat.is_following => self.text(self.slice(start, end)),
+            true if self.flat.is_following() => self.text(self.slice(start, end)),
             true => self.source(start, end),
             false => self.text(self.slice(start, end)),
         }

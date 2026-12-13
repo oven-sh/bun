@@ -154,6 +154,14 @@ unsafe extern "C" {
 
     fn highway_copy_ascii_prefix(src: *const u8, len: usize, dst: *mut u8) -> usize;
 
+    fn highway_index_of_first_ascii_upper(input: *const u8, len: usize) -> usize;
+
+    fn highway_index_of_first_ascii_upper16(input: *const u16, len: usize) -> usize;
+
+    fn highway_lower_ascii(src: *const u8, len: usize, dst: *mut u8);
+
+    fn highway_lower_ascii16(src: *const u16, len: usize, dst: *mut u16);
+
     fn highway_encode_hex_lower(input: *const u8, len: usize, output: *mut u8);
 
     fn highway_decode_hex8(input: *const u8, output: *mut u8, out_len: usize) -> usize;
@@ -704,8 +712,8 @@ impl ByteSet {
     }
 
     #[inline(always)]
-    pub fn contains(&self, byte: u8) -> bool {
-        self.is_member[usize::from(byte)]
+    pub const fn contains(&self, byte: u8) -> bool {
+        self.is_member[byte as usize]
     }
 
     /// How many members `text` starts with.
@@ -720,6 +728,14 @@ impl ByteSet {
         let len = unsafe { highway_byte_set_prefix_length(text.as_ptr(), text.len(), self) };
         debug_assert_eq!(len, scalar());
         len
+    }
+
+    #[inline]
+    pub fn contains_all(&self, text: &[u8]) -> bool {
+        if scalar_only(text.len()) {
+            return (text.iter()).fold(true, |all, &byte| all & self.contains(byte));
+        }
+        self.prefix_len(text) == text.len()
     }
 
     /// [`Self::prefix_len`] for a loop over many short runs, each of which would pay for a call.
@@ -1144,16 +1160,60 @@ pub fn copy_u16_to_u8(input: &[u16], mut output: BorrowedCursor<'_, u8>) {
     }
 }
 
+#[inline]
+pub fn has_ascii_uppercase(input: &[u8]) -> bool {
+    if scalar_only(input.len()) {
+        return input.iter().any(u8::is_ascii_uppercase);
+    }
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn has_ascii_uppercase16(input: &[u16]) -> bool {
+    // SAFETY: input.ptr/len are a valid readable range.
+    unsafe { highway_index_of_first_ascii_upper16(input.as_ptr(), input.len()) != input.len() }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase(input: &[u8], mut output: BorrowedCursor<'_, u8>) {
+    if scalar_only(input.len()) {
+        return (input.iter()).for_each(|it| output.append(&[it.to_ascii_lowercase()]));
+    }
+    assert!(input.len() <= output.capacity());
+    // SAFETY: input.ptr/len readable; the kernel writes all of input.len() bytes, which have room.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
+#[inline]
+pub fn copy_ascii_lowercase16(input: &[u16], mut output: BorrowedCursor<'_, u16>) {
+    assert!(input.len() <= output.capacity());
+    // SAFETY: as in `copy_ascii_lowercase`.
+    unsafe {
+        let to = output.as_mut().as_mut_ptr().cast();
+        highway_lower_ascii16(input.as_ptr(), input.len(), to);
+        output.advance(input.len());
+    }
+}
+
 #[inline(always)]
-pub fn copy_ascii_prefix(src: &[u8], dst: &mut [u8]) -> usize {
-    let len = src.len().min(dst.len());
+pub fn copy_ascii_prefix(src: &[u8], mut dst: BorrowedCursor<'_, u8>) -> usize {
+    let len = src.len().min(dst.capacity());
     if len == 0 {
         return 0;
     }
 
     // SAFETY: `src` is readable and `dst` writable for at least `len` bytes;
-    // the kernel reads and writes at most `len` bytes of each.
-    let copied = unsafe { highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut_ptr()) };
+    // the kernel reads and writes at most `len` bytes of each, and has written `copied`.
+    let copied = unsafe {
+        let copied = highway_copy_ascii_prefix(src.as_ptr(), len, dst.as_mut().as_mut_ptr().cast());
+        dst.advance(copied);
+        copied
+    };
 
     debug_assert!(copied <= len);
     debug_assert!(copied == len || src[copied] >= 0x80);

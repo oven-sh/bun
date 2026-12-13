@@ -1,3 +1,4 @@
+use bun_lint::linter::globals::Meaning;
 use bun_lint::prelude::*;
 use bun_lint::utils::ast_utils::get_static_property_name;
 use bun_lint::utils::estree_type_name;
@@ -19,9 +20,9 @@ const CUSTOM_MESSAGE: &Message = &Message::new(
 
 /// True if the identifier's parent is a `TSTypeReference`, a `TSInterfaceHeritage`, a `TSClassImplements`, a
 /// `TSTypeQuery` or a `TSQualifiedName`.
-fn is_in_type_context(reference: Reference<'_>, is_oxlint: bool) -> bool {
+fn is_in_type_context(reference: Reference<'_>, tool: Tool) -> bool {
     // In oxc, a `typeof` type's operand is a value, and the operand of `export default` can be a type.
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         let is_exported = |it: &Expr| matches!(it.parent(), Node::Stmt(it) if it.tag() == StmtTag::ExportDefault);
         return match reference.expr().filter(is_exported) {
             Some(exported) => !exported.is_parenthesized(),
@@ -78,7 +79,7 @@ impl NoRestrictedGlobals {
                 return;
             };
             // oxlint stops at the first property.
-            if *name != *reference.name().bytes() || cx.language().is_oxlint {
+            if *name != *reference.name().bytes() || cx.language().is_oxlint() {
                 break (access, name);
             }
             parent = access.parent();
@@ -99,14 +100,15 @@ impl NoRestrictedGlobals {
         for reference in file.unresolved_references() {
             let name = reference.name();
             if let Some(custom_message) = self.restricted.get(name.bytes())
-                && !is_in_type_context(reference, file.language().is_oxlint)
+                && !is_in_type_context(reference, file.language().tool())
             {
                 Self::report(cx, reference.span(), name, custom_message.as_deref());
             }
             if self.checks_global_object
                 && self.global_objects.iter().any(|it| **it == *name.bytes())
                 // oxlint doesn't require the global object to be defined.
-                && (file.language().is_oxlint || file.global(name.bytes()).is_some_and(|it| it.accepts(false)))
+                && (file.language().is_oxlint()
+                    || file.global(name.bytes()).is_some_and(|it| it.accepts(Meaning::Value)))
             {
                 self.check_property_of_global_object(reference, cx);
             }

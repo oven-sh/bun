@@ -71,6 +71,16 @@ extern "C" EncodedJSValue JSC__JSMap__entries(JSMap* map, JSGlobalObject* global
     return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Entries));
 }
 
+extern "C" EncodedJSValue JSC__JSMap__keys(JSMap* map, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Keys));
+}
+
+extern "C" EncodedJSValue JSC__JSMap__values(JSMap* map, JSGlobalObject* globalObject)
+{
+    return JSValue::encode(JSMapIterator::create(globalObject->vm(), globalObject->mapIteratorStructure(), map, IterationKind::Values));
+}
+
 extern "C" EncodedJSValue JSC__JSSet__keys(JSSet* set, JSGlobalObject* globalObject)
 {
     return JSValue::encode(JSSetIterator::create(globalObject->vm(), globalObject->setIteratorStructure(), set, IterationKind::Keys));

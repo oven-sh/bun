@@ -1,5 +1,6 @@
 use super::namespace_members::find_outermost_type_assertion;
 use crate::builtins::{Platforms, ResolvedBuiltins};
+use crate::ir::generated::ECMAMode;
 use crate::ir::{InParallel, for_each_mut};
 use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Quiet, Shape};
 use crate::load::sources::parsed_source;
@@ -58,9 +59,8 @@ pub struct ModuleObject {
     pub literal: ExprId,
     /// The variable in the literal that holds the module's name.
     pub id: SymbolId,
-    /// The name that is set to true behind the body.
-    pub mark: Option<Atom>,
-    pub is_mark_strict: bool,
+    /// The name that is set to true behind the body, and the mode of that store.
+    pub mark: Option<(Atom, ECMAMode)>,
 }
 
 impl InnerModule {
@@ -377,7 +377,8 @@ impl Finder<'_, '_> {
         {
             return false;
         }
-        if record.kind == FnKind::Arrow && bound.file_uses_arguments() {
+        // In a sloppy file `require` then lives in the arguments object, and a direct eval, which counts as a use, may declare any name. A body reaches neither.
+        if (record.kind == FnKind::Arrow || !hir.is_strict()) && bound.file_uses_arguments() {
             return false;
         }
         match kind {

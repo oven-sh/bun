@@ -4,7 +4,7 @@ import { describe as describeAlways, expect, it as itAlways } from "bun:test";
 import { bunEnv, bunExe, runWithError, tempDir } from "harness";
 import { BlockList, SocketAddress } from "node:net";
 import { join } from "node:path";
-import { inspect } from "node:util";
+import { inspect, MIMEParams, MIMEType } from "node:util";
 import vm from "node:vm";
 import { rustIdent } from "../../src/codegen/bindgen-lib-internal.ts";
 import * as b from "../../src/codegen/bindgen-lib.ts";
@@ -338,8 +338,21 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({})).toThrow("a class has a rustPath");
   const base = b.class({ rustPath: "T", final: false });
   expect(() => b.class({ extends: b.class({ rustPath: "T" }) })).toThrow("extends: the base has final: false");
-  expect(() => b.class({ extends: b.class({ rustPath: "T", final: false, refCounted: true }) })).toThrow(
-    "extends: the base is not refCounted or forBind",
+  expect(() => b.class({ extends: b.class({ rustPath: "T", final: false, forBind: true }) })).toThrow(
+    "extends: the base is not forBind",
+  );
+  const shared = b.class({ rustPath: "T", final: false, refCounted: true });
+  const withField = b.class({ extends: shared, internalFields: ["x"] });
+  expect(() => b.instance(() => withField).rustType({} as any)).toThrow(
+    "b.instance: not yet of a class that adds fields to a refCounted base",
+  );
+  const sharedWithField = b.class({ rustPath: "T", final: false, refCounted: true, internalFields: ["x"] });
+  expect(() => b.class({ extends: sharedWithField, internalFields: ["x"] })).toThrow("internal fields");
+  expect(() => b.class({ extends: b.class({ extends: shared, final: false }) })).toThrow(
+    "extends: a refCounted base extends nothing",
+  );
+  expect(() => b.class({ extends: shared, internalFields: ["x"], final: false })).toThrow(
+    "final: a class that adds fields to a refCounted base has no subclass",
   );
   expect(() => b.class({ extends: base, rustPath: "T" })).toThrow("extends with a rustPath: the base has a structSize");
   const sized = { rustPath: "T", final: false, structSize: 8 } as const;
@@ -371,8 +384,82 @@ itAlways("mistakes in a schema are errors when it loads", () => {
   expect(() => b.class({ rustPath: "T", ownClocks: ["now"] })).toThrow(
     'ownClocks: with extends, a rustPath and construct: "illegal"',
   );
-  for (const options of [{ jsType: "X" }, { errorCodeIfCalled: "ERR_X" }, { immutablePrototype: true }])
+  for (const options of [{ errorCodeIfCalled: "ERR_X" }, { immutablePrototype: true }])
     expect(() => b.class({ rustPath: "T", ...options })).toThrow(`${Object.keys(options)}: for webIDL`);
+  expect(() => b.class({ rustPath: "T", jsType: "X" as any })).toThrow("jsType: one of JSC::ObjectType, ");
+  expect(() => b.class({ rustPath: "T", jsType: "WebCore::JSEventType" })).toThrow("JSEventType is that of Event");
+  for (const [options, message] of [
+    [{ proto: { y: {}, x: { sameAs: "y", enumerable: false } } }, "x: unknown option enumerable"],
+    [{ static: { x: { function: b.fn({}), enumerable: false } } }, "x: unknown option enumerable"],
+    [{ static: { "@@hasInstance": { function: b.fn({}) } } }, "an @@ key is a property of the prototype"],
+    [{ proto: { "@@dispose": { writable: false } } }, "writable is for a function whose only key is a string"],
+    [{ proto: { x: { privateSymbol: "x", configurable: true } } }, "x: configurable is for a function whose only key"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "accept" } } }, "x: the invalidThis of an accessor is"],
+    [{ proto: { x: { getter: b.u32, invalidThis: "undefined", pure: true } } }, "x: invalidThis is not with pure"],
+    [{ forBind: true, proto: { x: { getter: b.u32, invalidThis: "undefined" } } }, "x: a getter of a forBind class"],
+    [
+      { static: { x: { getter: b.u32, looksLikeData: true, ignoresAssignment: true } } },
+      "x: ignoresAssignment is not with looksLikeData",
+    ],
+    [
+      { webIDL: true, static: { x: [{ rustName: "y" }, { rustName: "z", args: { z: b.string } }] } },
+      "x: a method of a webIDL class has no overloads yet",
+    ],
+  ] as const)
+    expect(() => b.class({ rustPath: "T", construct: {}, ...(options as any) })).toThrow(message);
+  for (const options of [
+    { webIDL: true },
+    { prototypeBase: "Iterator" },
+    { prototypeBase: "Iterator", webIDL: true, construct: "illegal" },
+  ] as const)
+    expect(() => b.class({ rustPath: "T", ...options })).toThrow(
+      "construct: a webIDL class has a constructor object, but for an iterator",
+    );
+  for (const proto of [
+    { x: { sameAs: "y" } },
+    { y: { getter: b.u32 }, x: { sameAs: "y" } },
+    { y: { privateSymbol: "y" }, x: { sameAs: "y" } },
+    { "@@dispose": {}, x: { sameAs: "@@dispose" } },
+  ])
+    expect(() => b.class({ rustPath: "T", proto })).toThrow(
+      "x: sameAs names a native function of proto whose key is a string",
+    );
+  expect(() => b.class({ rustPath: "T", proto: { y: {}, x: { sameAs: "y" }, z: {} } })).toThrow(
+    "sameAs: it comes after the other properties",
+  );
+  expect(() => b.class({ rustPath: "T", construct: {}, static: { y: {}, x: { sameAs: "y" } as any } })).toThrow(
+    "x: sameAs is for a property of the prototype",
+  );
+  expect(() => b.class({ rustPath: "T", proto: { x: { function: b.fn({}) } as any } })).toThrow(
+    "x: function is for a property of the constructor",
+  );
+  expect(() => b.class({ rustPath: "T", construct: {}, static: { x: { function: {} as any } } })).toThrow(
+    "x: function is a b.fn or b.overloads",
+  );
+  expect(() =>
+    b.class({ rustPath: "T", construct: {}, static: { x: { getter: b.u32, invalidThis: "undefined" } as any } }),
+  ).toThrow("x: a static getter ignores its receiver");
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { getter: b.u32, setter: true, invalidThis: "undefined" } } }),
+  ).toThrow('x: invalidThis: "undefined" is for a getter without a setter');
+  expect(() =>
+    b.class({ rustPath: "T", proto: { x: { getter: b.u32, setter: true, ignoresAssignment: true } } }),
+  ).toThrow("x: ignoresAssignment is for a getter without a setter");
+  expect(() =>
+    b.class({
+      rustPath: "T",
+      proto: {
+        x: [
+          { rustName: "y", args: { y: b.bool }, writable: false },
+          { rustName: "z", args: { z: b.string } },
+        ],
+      },
+    }),
+  ).toThrow("x: every overload gives writable the same value");
+  expect(() => b.string.owned.wtf).toThrow(".wtf stands in the place of .owned");
+  expect(() => b.string.utf8.owned.wtf).toThrow(".wtf follows b.string");
+  expect(() => b.fn({ returns: b.string.wtf })).toThrow(".wtf is only for an argument");
+  expect(() => b.enumeration(["a", ["b", "B"]], { spellings: true })).toThrow("spellings: all values have as many");
   const onDemand = { passStructure: "onDemand", capability: "js", throws: true } as const;
   expect(() => b.class({ rustPath: "T", construct: onDemand })).toThrow(
     'passStructure: "onDemand" is for a webIDL class',
@@ -1808,8 +1895,9 @@ describe("unions", () => {
       "reference is never chosen",
     );
     expect(() => b.union({ one: b.blob, other: b.blob })).toThrow("other is never chosen");
-    expect(() => b.union({ one: b.url, other: b.url })).toThrow("other is never chosen");
-    b.union({ text: b.string, url: b.url, file: b.blob });
+    const made = b.class({ rustPath: "T" });
+    expect(() => b.union({ one: made, other: made })).toThrow("other is never chosen");
+    b.union({ text: b.string, made, file: b.blob });
     expect(() => b.union({ none: b.null, flag: b.bool }).nullable).toThrow("already takes undefined");
     b.union({ text: b.string, boxed: b.string.utf8 });
   });
@@ -3329,6 +3417,94 @@ describe("classes", () => {
       expect(flags).toEqual({ writable: true, enumerable: false, configurable: true });
       expect(value.name).toBe("[nodejs.util.inspect.custom]");
       expect(inspect(makeSquare(2))).toBe("a square of 2");
+    });
+  });
+
+  describe("what the classes of the Web APIs use", () => {
+    const descriptor = (object: object, key: PropertyKey) => Object.getOwnPropertyDescriptor(object, key)!;
+
+    it("sameAs", () => {
+      for (const { prototype } of [Headers, URLSearchParams, FormData, Bun.CookieMap, MIMEParams] as any[])
+        expect(descriptor(prototype, Symbol.iterator)).toEqual({
+          value: prototype.entries,
+          writable: true,
+          enumerable: false,
+          configurable: true,
+        });
+      expect(descriptor(MIMEType.prototype, "toJSON")).toEqual(descriptor(MIMEType.prototype, "toString"));
+    });
+
+    it('prototypeBase: "Iterator" and className', () => {
+      const iterator = new Headers().keys();
+      const prototype = Object.getPrototypeOf(iterator);
+      expect(Object.getPrototypeOf(prototype)).toBe(Iterator.prototype);
+      expect(Reflect.ownKeys(prototype)).toEqual(["next", Symbol.toStringTag]);
+      expect(Object.prototype.toString.call(iterator)).toBe("[object Headers Iterator]");
+      expect(() => prototype.next.call(new URLSearchParams().keys())).toThrow(
+        expect.objectContaining({ code: "ERR_INVALID_THIS", message: "Cannot call next() on a non-Iterator object" }),
+      );
+    });
+
+    it("has_original_iterator", () => {
+      const headers = new Headers({ a: "1" });
+      expect([...new Headers(headers)]).toEqual([["a", "1"]]);
+      headers[Symbol.iterator] = function* () {
+        yield ["b", "2"];
+      } as any;
+      expect([...new Headers(headers)]).toEqual([["b", "2"]]);
+    });
+
+    it("the invalidThis of an accessor", () => {
+      expect(descriptor(Headers.prototype, "count").get!.call({})).toBeUndefined();
+      const { get, set } = descriptor(MIMEType.prototype, "type");
+      const invalidThis = expect.objectContaining({ code: "ERR_INVALID_THIS" });
+      expect(() => get!.call({})).toThrow(invalidThis);
+      expect(() => set!.call({}, "text")).toThrow(invalidThis);
+    });
+
+    it("ignoresAssignment", () => {
+      "use strict";
+      const type = new MIMEType("text/plain");
+      (type as any).essence = "a/b";
+      expect(type.essence).toBe("text/plain");
+      expect(() => ((new URL("http://a") as any).origin = "b")).toThrow(TypeError);
+    });
+
+    it("a static function that b.fn declares", () => {
+      expect(descriptor(URL, "createObjectURL")).toEqual({
+        value: expect.any(Function),
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+      expect([URL.createObjectURL.name, URL.createObjectURL.length]).toEqual(["createObjectURL", 1]);
+    });
+
+    it(".wtf converts as .owned does", () => {
+      const params = new URLSearchParams();
+      params.append("\ud800" as any, { toString: () => "\u00e9" } as any);
+      expect([...params]).toEqual([["\ufffd", "\u00e9"]]);
+      expect(() => params.append(Symbol() as any, "")).toThrow(TypeError);
+    });
+
+    it("the fields that a class adds to a refCounted base are visited", async () => {
+      await using server = Bun.serve({
+        port: 0,
+        routes: {
+          "/:id": async request => {
+            (request.params as any).kept = { value: 1 };
+            request.cookies.set("a", "b");
+            await new Promise(resolve => setImmediate(resolve));
+            Bun.gc(true);
+            return Response.json([request instanceof Request, request.params, request.cookies.get("a")]);
+          },
+        },
+      });
+      expect(await (await fetch(new URL("/x", server.url))).json()).toEqual([
+        true,
+        { id: "x", kept: { value: 1 } },
+        "b",
+      ]);
     });
   });
 

@@ -527,7 +527,7 @@ impl InitCommand {
                 };
                 let mut it = bun_sys::iterate_dir(dir.fd());
                 while let Some(file) = it.next().map_err(crate::Error::from)? {
-                    if file.kind != bun_sys::FileKind::File {
+                    if file.kind() != bun_sys::FileKind::File {
                         continue;
                     }
                     let ext = bun_paths::extension(file.name.slice_u8());
@@ -966,8 +966,7 @@ impl Assets {
         asset: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, asset_name, "", is_template, args)
+        Self::create_full(asset, asset_name, "", args)
     }
 
     pub(crate) fn create_with_contents(
@@ -975,8 +974,7 @@ impl Assets {
         contents: &'static [u8],
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_with_contents(asset_name, contents, "", is_template, args)
+        Self::create_full_with_contents(asset_name, contents, "", args)
     }
 
     fn create_new(filename: &ZStr, contents: &[u8]) -> Result<(), Error> {
@@ -1009,17 +1007,6 @@ impl Assets {
         message_suffix: &'static str,
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
-        let is_template = !args.is_empty();
-        Self::create_full_inner(asset, filename, message_suffix, is_template, args)
-    }
-
-    fn create_full_inner(
-        asset: &'static [u8],
-        filename: &[u8],
-        message_suffix: &'static str,
-        is_template: bool,
-        args: &[(&[u8], &[u8])],
-    ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
             Fd::cwd(),
             filename,
@@ -1028,7 +1015,7 @@ impl Assets {
         )?;
 
         // Write contents of known assets to the new file. Template assets get formatted.
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(asset, args);
             file.write_all(&buf)?;
         } else {
@@ -1049,9 +1036,7 @@ impl Assets {
         contents: &'static [u8],
         // optionally add a suffix to the end of the `+ filename` message. Must have a leading space.
         message_suffix: &'static str,
-        // Treat the asset as a format string, using `args` to populate it. Only applies to known assets.
-        is_template: bool,
-        // Format arguments
+        // Unless empty, `contents` is a format string that they populate.
         args: &[(&[u8], &[u8])],
     ) -> Result<(), Error> {
         let file = bun_sys::File::openat(
@@ -1061,7 +1046,7 @@ impl Assets {
             0o666,
         )?;
 
-        if is_template {
+        if !args.is_empty() {
             let buf = bun_fmt::substitute_named(contents, args);
             file.write_all(&buf)?;
         } else {

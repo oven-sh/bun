@@ -104,7 +104,7 @@ impl Rule for NoDuplicateEnumValues {
         let StmtKind::Enum(declaration) = stmt.kind() else {
             return;
         };
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             return check_as_oxlint(declaration, cx);
         }
         let mut seen: SmallVec<[(bool, u64); 8]> = SmallVec::new();

@@ -32,7 +32,7 @@ use crate::load::project::PerProject;
 use crate::load::runtime_modules::RuntimeModules;
 use crate::load::source_provider::{
     DataFailure, DeferredLoad, Failed, LoadRequest, Loaded, Resolution, ResolveRequest, SourceFile,
-    SourceProvider, WithoutServices,
+    SourceOrigin, SourceProvider, WithoutServices,
 };
 use crate::options::{LoadOptions, Options, PathOptions};
 use crate::statistics::Stage;
@@ -68,7 +68,7 @@ impl SourceProvider for TestPlugins {
         Ok(Loaded::Source {
             contents: Cow::Borrowed(TEXT_OF_PLUGIN_MODULE),
             loader: Loader::Js,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })
     }
 

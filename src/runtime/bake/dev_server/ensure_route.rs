@@ -70,6 +70,7 @@ pub(super) fn ensure_route_is_bundled(
     debug_assert!(dev.magic == Magic::Valid);
     debug_assert!(dev.server.is_some());
     let mut state = dev.route_bundle_ptr(route_bundle_index).server_state;
+    let mut _pending = None;
     'sw: loop {
         match state {
             route_bundle::State::Unqueued => {
@@ -111,6 +112,8 @@ pub(super) fn ensure_route_is_bundled(
                                     .map(|_| Default::default());
                                 dev.has_tailwind_plugin_hack = has_tailwind;
 
+                                // A plugin can stop the server, which frees `dev` with its last request.
+                                _pending = dev.server.map(PendingRequest::new);
                                 let load_result: crate::server::GetOrStartLoadResult = dev
                                     .server
                                     .as_ref()

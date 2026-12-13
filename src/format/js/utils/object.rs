@@ -127,14 +127,20 @@ fn printed_key<'a>(
 ) -> Cow<'a, [u8]> {
     let source = f.source_text().text_for(&span);
     let string_literal = || {
-        FormatLiteralStringToken::new(source, false, StringLiteralParentKind::Expression)
+        FormatLiteralStringToken::new(source, StringLiteralParentKind::Expression)
             .clean_text(f)
             .into_text()
     };
     if matches!(key.kind(), KeyKind::String(_) | KeyKind::ComputedString(_))
         && !source.starts_with(b"`")
         && let Some(context) = context_of_string(source, f)
-        && let Some(sorted) = sorted_string_literal(source, false, (span, parent), context, f)
+        && let Some(sorted) = sorted_string_literal(
+            source,
+            StringLiteralParentKind::Expression,
+            (span, parent),
+            context,
+            f,
+        )
     {
         return Cow::Owned(sorted);
     }
@@ -144,7 +150,7 @@ fn printed_key<'a>(
             f.context().tailwind_context(),
             f.options().tailwind.as_deref(),
         )
-        && let context = match context.follows_plugin {
+        && let context = match context.follows_plugin() {
             true => context.in_template_at(span, parent, f),
             false => context,
         }
@@ -189,7 +195,7 @@ fn printed_key<'a>(
 /// MDX. Prettier doesn't list those where it unquotes a number.
 fn is_parser_for_programs(f: &Formatter<'_>) -> bool {
     matches!(f.options().in_html.root, HtmlRoot::None | HtmlRoot::Program)
-        && !f.options().is_mdx_jsx
+        && f.options().mdx != Some(MdxBlock::Jsx)
 }
 
 /// Prettier's `isKeySafeToUnquote`. `string` is a string literal that names `parent`. Returns it without its quotes.

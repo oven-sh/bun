@@ -50,6 +50,19 @@ pub struct PendingLifecycleScript {
     pub(crate) optional: bool,
 }
 
+/// What can be in the project's `node_modules`.
+pub(crate) enum RootContents {
+    /// Packages that are replaced unless they have the right version.
+    Verify,
+    /// Packages that are all replaced.
+    Replace,
+    /// Nothing, as this install created it.
+    Empty {
+        /// For `set_outlived_root`: the workspaces whose first tree the install has reached.
+        workspaces_seen: Vec<PackageID>,
+    },
+}
+
 pub struct PackageInstaller<'a> {
     /// BACKREF, never null; not `&'a mut`: `run_tasks(this, &mut installer)` borrows it as well.
     pub(crate) manager: *mut PackageManager,
@@ -59,10 +72,7 @@ pub struct PackageInstaller<'a> {
     /// relative paths from `next` will be copied into this list.
     pub(crate) node_modules: NodeModulesFolder,
 
-    pub(crate) skip_verify_installed_version_number: bool,
-    pub(crate) skip_delete: bool,
-    /// For `set_outlived_root`: the workspaces whose first tree the install has reached.
-    pub(crate) workspaces_seen: Vec<PackageID>,
+    pub(crate) root_contents: RootContents,
     pub(crate) root_node_modules_folder: Dir,
     /// Acquired when the first package is linked, so an install with nothing to link never takes
     /// the lock.
@@ -1160,7 +1170,7 @@ impl<'a> PackageInstaller<'a> {
             && !may_fold(alias)
             // Another install is running in this project. Two installs that both link in batches
             // would keep replacing each other's packages.
-            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy)
+            && !(self.staging_lock.as_ref()).is_some_and(|lock| lock.is_busy())
             // Placing a trusted package and listing its scripts is one step, because a failed
             // install removes the listed packages.
             && !(self.trusted_dependencies_from_update_requests).contains(&package_id)
@@ -1241,7 +1251,7 @@ impl<'a> PackageInstaller<'a> {
             .staging_lock
             .as_ref()
             .expect("taken for the first job")
-            .mode;
+            .mode();
         let batch = package_install::LinkBatch {
             jobs: core::mem::take(&mut deferred.jobs),
             staging,
@@ -1325,9 +1335,9 @@ impl<'a> PackageInstaller<'a> {
         }
     }
 
-    /// When this install creates the project's `node_modules`, `skip_delete` is on, because there's
-    /// nothing to delete before linking a package. A workspace's `node_modules` can still exist
-    /// from an earlier install and contain older packages, so the delete isn't skipped there.
+    /// When this install creates the project's `node_modules`, there's nothing to delete before
+    /// linking a package. A workspace's `node_modules` can still exist from an earlier install and
+    /// contain older packages, so the delete isn't skipped there.
     ///
     /// This has to be decided before any of the workspace's packages are linked, because afterwards
     /// the folder always exists. `path` is the tree's `node_modules`, relative to the working
@@ -1335,16 +1345,19 @@ impl<'a> PackageInstaller<'a> {
     pub(crate) fn set_outlived_root(&mut self, tree_id: lockfile::tree::Id, path: &ZStr) {
         let lockfile = self.lockfile();
         let tree = lockfile.buffers.trees.as_slice()[tree_id as usize];
-        if !self.skip_delete || tree.parent == lockfile::tree::INVALID_ID {
+        let RootContents::Empty { workspaces_seen } = &mut self.root_contents else {
+            return;
+        };
+        if tree.parent == lockfile::tree::INVALID_ID {
             return;
         }
         let outlived = if lockfile.is_importer_tree_id(tree_id) {
             // A workspace that's depended on under two names has two trees for one folder. Whatever
             // the second tree finds there was linked by this install for the first tree.
             let workspace = lockfile.buffers.resolutions[tree.dependency_id as usize];
-            let is_first_tree = !self.workspaces_seen.contains(&workspace);
+            let is_first_tree = !workspaces_seen.contains(&workspace);
             if is_first_tree {
-                self.workspaces_seen.push(workspace);
+                workspaces_seen.push(workspace);
             }
             is_first_tree && bun_sys::directory_exists_at(Fd::cwd(), path).unwrap_or(true)
         } else {
@@ -1881,7 +1894,7 @@ impl<'a> PackageInstaller<'a> {
         let tree = &self.trees[self.node_modules.tree_id as usize];
         let (inside_replaced_folder, outlived_root) =
             (tree.inside_replaced_folder, tree.outlived_root);
-        let verifying = needs_verify && !self.skip_verify_installed_version_number;
+        let verifying = needs_verify && matches!(self.root_contents, RootContents::Verify);
         let needs_install = !verifying
             || remove_patch
             || inside_replaced_folder
@@ -2037,7 +2050,8 @@ impl<'a> PackageInstaller<'a> {
                 }
             };
             let destination_dir = Dir::borrow(&destination_fd);
-            let skip_delete = self.skip_delete && !outlived_root;
+            let skip_delete =
+                matches!(self.root_contents, RootContents::Empty { .. }) && !outlived_root;
 
             let install_result: package_install::InstallResult = match resolution.tag {
                 resolution::Tag::Symlink | resolution::Tag::Workspace => installer
@@ -2046,7 +2060,7 @@ impl<'a> PackageInstaller<'a> {
                     let staging = self
                         .staging_lock
                         .get_or_insert_with(package_install::StagingLock::acquire)
-                        .mode;
+                        .mode();
 
                     if resolution.tag == resolution::Tag::Root
                         || (resolution.tag == resolution::Tag::Folder

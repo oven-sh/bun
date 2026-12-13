@@ -1,5 +1,6 @@
 //! The checks nghttp2 makes on the fields of one inbound header block (RFC 9113 §8.2 and §8.3).
 
+use super::connection::Role;
 use super::stream::RequestMethod;
 use bun_http_types::h2::fields::{self, has_control_byte, has_edge_whitespace};
 use bun_http_types::{is_token_char, parse_content_length_strict, parse_status_pseudo_header};
@@ -29,15 +30,28 @@ fn is_valid_pseudo_value(bit: u8, value: &[u8]) -> bool {
     }
 }
 
+/// The part of a message that a block holds (§8.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Section {
+    Request,
+    /// The block arrived in a PUSH_PROMISE, so it's a request although a client receives it.
+    PromisedRequest,
+    /// Also a block that arrives on a closed stream.
+    Response,
+    Trailers,
+}
+
+impl Section {
+    pub(crate) fn opens_stream(self) -> bool {
+        matches!(self, Section::Request | Section::PromisedRequest)
+    }
+}
+
 /// What the frame and the session say about a block before its first field.
 #[derive(Clone, Copy)]
 pub(crate) struct BlockKind {
-    pub is_server: bool,
-    /// The block arrived in a PUSH_PROMISE, so it's a request although a client receives it.
-    pub is_push: bool,
-    /// The block opens a stream: a request on a server, or a PUSH_PROMISE.
-    pub is_request: bool,
-    pub is_trailer: bool,
+    pub role: Role,
+    pub section: Section,
     /// Our SETTINGS_ENABLE_CONNECT_PROTOCOL. Like nghttp2, the submitted value counts, not the ACKed one.
     pub connect_protocol_enabled: bool,
     pub strict_whitespace: bool,
@@ -93,7 +107,7 @@ impl FieldChecks {
     }
 
     fn is_request_like(&self) -> bool {
-        self.kind.is_server || self.kind.is_push
+        self.kind.role == Role::Server || self.kind.section == Section::PromisedRequest
     }
 
     /// Returns true if the field is to be delivered.
@@ -138,8 +152,9 @@ impl FieldChecks {
         // §8.3: `:status` is the only pseudo-header of a response, and a request doesn't have it.
         let wrong_direction = (bit == STATUS) == self.is_request_like();
         // RFC 8441 §4
-        let protocol_disabled =
-            self.kind.is_server && bit == PROTOCOL && !self.kind.connect_protocol_enabled;
+        let protocol_disabled = self.kind.role == Role::Server
+            && bit == PROTOCOL
+            && !self.kind.connect_protocol_enabled;
         // JS drops such a field, so it doesn't count as present. Without strict validation nghttp2 takes a `:protocol` that isn't all whitespace.
         let edge_whitespace = has_edge_whitespace(value)
             && (self.kind.strict_whitespace
@@ -150,7 +165,7 @@ impl FieldChecks {
             || (self.seen_pseudo & bit) != 0
             || wrong_direction
             || protocol_disabled
-            || self.kind.is_trailer
+            || self.kind.section == Section::Trailers
             || value.is_empty()
             || edge_whitespace
             || has_control_byte(value)
@@ -166,7 +181,7 @@ impl FieldChecks {
                 if self.method == RequestMethod::Connect {
                     self.saw_connect = true;
                     // nghttp2's http_request_on_header refuses CONNECT in a PUSH_PROMISE.
-                    self.malformed |= self.kind.is_push;
+                    self.malformed |= self.kind.section == Section::PromisedRequest;
                 }
             }
             STATUS => {
@@ -221,7 +236,7 @@ impl FieldChecks {
         }
         let seen = self.seen_pseudo;
         let has = |bits: u8| (seen & bits) == bits;
-        if self.kind.is_request && !self.malformed {
+        if self.kind.section.opens_stream() && !self.malformed {
             let extended_connect = has(PROTOCOL);
             // Plain CONNECT has `:authority` and neither `:scheme` nor `:path` (§8.5).
             self.malformed = if self.saw_connect && !extended_connect {
@@ -235,7 +250,7 @@ impl FieldChecks {
                         && !(self.asterisk_form && self.saw_options))
             };
         }
-        if !self.kind.is_server && !self.kind.is_request && !self.kind.is_trailer {
+        if self.kind.role == Role::Client && self.kind.section == Section::Response {
             self.malformed |= !has(STATUS);
         }
     }

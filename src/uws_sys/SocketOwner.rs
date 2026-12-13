@@ -13,7 +13,7 @@ use crate::us_socket::c;
 use crate::vtable::{self, Handler, SocketWithExt};
 use crate::{
     AnySocket, CloseCode, ConnectTarget, ConnectingSocket, InitializedGroup, SocketHandler,
-    SocketKind, SslCtx, us_bun_verify_error_t, us_socket_t,
+    SocketKind, SslCtx, TlsRole, us_bun_verify_error_t, us_socket_t,
 };
 
 /// Lends the socket that it stores for no longer than it is borrowed.
@@ -338,7 +338,7 @@ impl InitializedGroup<'_> {
         new_owner: RefPtr<T>,
         ssl_ctx: &SslCtx,
         sni: Option<&CStr>,
-        is_client: bool,
+        role: TlsRole,
         request_cert: bool,
         reject_unauthorized: bool,
     ) -> Option<RefPtr<O>> {
@@ -353,7 +353,7 @@ impl InitializedGroup<'_> {
                 T::KIND as u8,
                 ssl_ctx,
                 sni.map_or(ptr::null(), CStr::as_ptr),
-                is_client as i32,
+                (role == TlsRole::Client) as i32,
                 request_cert as i32,
                 reject_unauthorized as i32,
                 EXT_SIZE,

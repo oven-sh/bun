@@ -2,8 +2,8 @@ use bun_sema::atom::{Interner, known};
 use bun_sema::bind::{Binding, Bound, Decl, Parent, SymbolId};
 use bun_sema::hir::{
     BinOp, Call, CallId, Chain, ExportSpecId, ExprId, ExprKind, File, FileBuilder, Flags, FnBody,
-    FnKind, Func, ListAt, ParamId, PatKind, PropKey, PropKind, Span, StmtId, StmtKind, TypeNodeId,
-    VarDecl, VarDeclId, VarKind,
+    FnKind, Func, ListAt, ParamId, PatKind, PropKey, PropKind, Span, StmtId, StmtKind, Strictness,
+    TypeNodeId, VarDecl, VarDeclId, VarKind,
 };
 use bun_sema::resolve::TreeChange;
 use bun_sema::session::Arena;
@@ -275,7 +275,7 @@ pub(crate) fn construct_objects_created_below<'s>(
     hir: &mut File<'s>,
     bound: &Bound<'s>,
 ) -> TreeChange {
-    if !hir.is_js
+    if !hir.is_js()
         || hir.has_errors
         || hir.ran_out_of_stack
         || !hir.with_bodies.is_empty()
@@ -328,8 +328,7 @@ pub(crate) fn construct_objects_created_below<'s>(
                 anchor: at,
                 start: at,
                 text_start: at,
-                is_strict: true,
-                is_strict_by_syntax: false,
+                strictness: Strictness::ByModuleFormat,
             });
             let function = file.expr(ExprKind::Fn(function), at, at);
             if let Some(declared) = written.last_mut() {

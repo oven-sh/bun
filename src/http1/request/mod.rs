@@ -16,6 +16,8 @@ use head::{MAX_FIELDS, MAX_TRAILER_FIELDS, Stop, for_each_trailer};
 
 /// Room for what `max_header_size` does not count: the method, the version, colons and line ends.
 const MAX_FRAMING_LEN: u64 = (MAX_FIELDS as u64 + 2) * 4 + 64;
+/// Whatever the options say, so that JavaScript has a string for each part.
+const MAX_HEAD_LEN: usize = i32::MAX as usize;
 /// Of one chunk.
 const MAX_EXTENSION_LEN: usize = 16 * 1024;
 
@@ -175,7 +177,7 @@ pub fn read<const IS_NODE: bool>(
     let read = Read::<IS_NODE> {
         bytes,
         options,
-        max_head_len,
+        max_head_len: max_head_len.min(MAX_HEAD_LEN),
     };
     read.run(connection).err().unwrap_or(Outcome::Consumed)
 }

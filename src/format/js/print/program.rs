@@ -136,7 +136,9 @@ impl<'a> Format<'a> for FormatStatements<'a> {
         let mut imports = ImportRun::new(f);
         for statement in self.0.iter().filter(|it| it.tag() != StmtTag::Empty) {
             if let Some(previous_statement) = previous.replace(statement) {
-                imports.before_separator(statement, true, f);
+                if let Some(imports) = &mut imports {
+                    imports.before_separator(statement, true, f);
+                }
                 let is_next_line_empty =
                     match own_line_comment_before_semicolon(previous_statement, f) {
                         Some(comment) => f.lines_before(comment.span()) > 1,
@@ -150,11 +152,15 @@ impl<'a> Format<'a> for FormatStatements<'a> {
                     false => write!(f, hard_line_break()),
                 }
             }
-            imports.before_statement(statement, f);
+            if let Some(imports) = &mut imports {
+                imports.before_statement(statement, f);
+            }
             write_semicolon_before_type_cast_comment(statement, f);
             write!(f, statement);
         }
-        imports.finish(f);
+        if let Some(imports) = &mut imports {
+            imports.finish(f);
+        }
         if let Some(last) = previous
             && is_directive_before_empty_line(last, f)
             && matches!(last.parent(), Node::Func(_))
@@ -241,11 +247,7 @@ pub(crate) fn write_directive<'a>(statement: Stmt<'a>, f: &mut Formatter<'a>) {
     write!(
         f,
         [
-            FormatLiteralStringToken::new(
-                expression.text(),
-                false,
-                StringLiteralParentKind::Directive
-            ),
+            FormatLiteralStringToken::new(expression.text(), StringLiteralParentKind::Directive),
             OptionalSemicolon
         ]
     );

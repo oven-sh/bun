@@ -205,18 +205,18 @@ impl Rule for NoMixedEnums {
         let Some(first) = node.members().first() else {
             return;
         };
-        let is_oxlint = cx.language().is_oxlint;
-        let desired_type = match is_oxlint {
-            true => tsgolint_get_desired_type_for_definition(node),
-            false => get_desired_type_for_definition(cx.file(), node, first, &mut cx.state),
+        let tool = cx.language().tool();
+        let desired_type = match tool {
+            Tool::Oxlint => tsgolint_get_desired_type_for_definition(node),
+            Tool::Eslint => get_desired_type_for_definition(cx.file(), node, first, &mut cx.state),
         };
         if desired_type == AllowedType::Unknown {
             return;
         }
         for member in node.members() {
-            let current_type = match is_oxlint {
-                true => tsgolint_get_member_type(member.ts_node()),
-                false => get_member_type(member),
+            let current_type = match tool {
+                Tool::Oxlint => tsgolint_get_member_type(member.ts_node()),
+                Tool::Eslint => get_member_type(member),
             };
             if current_type == AllowedType::Unknown {
                 return;

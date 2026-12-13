@@ -135,7 +135,7 @@ fn free_elsewhere(address: usize, page: &'static Page, index: u16) {
     if !page.has_remote.load(SeqCst) {
         page.has_remote.swap(true, SeqCst);
     }
-    // In this order: a sweep lists the page with a plain store before it sets the flag.
+    // In this order: a sweep lists the page before it sets the flag.
     let (is_swept, list) = (page.is_swept.load(SeqCst), page.published_list());
     let may_move = match kind {
         _ if matches!(list, List::NONE | List::HELD | List::CURRENT) => false,
@@ -198,6 +198,16 @@ enum Interest {
 #[inline]
 fn is_adopted_for_one_block(slab: Slab) -> bool {
     orphans::blocks_worth_adopting(slab) == 1
+}
+
+/// For a shard of a thread that ends, and so never moves on.
+pub(crate) fn list_put_off(shard: &Shard) {
+    for page in shard.last_foreign.iter().filter_map(|it| it.take()) {
+        let list = page.published_list();
+        if list.is_of_orphans() {
+            did_free_remotely(page, shard.heap(), list);
+        }
+    }
 }
 
 /// Makes an orphan this thread's, so that the rest of its blocks are freed without atomic operations.

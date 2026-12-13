@@ -130,7 +130,7 @@ impl ZBox {
         ZBox(v.into_boxed_slice())
     }
     /// Copy `bytes` into a new NUL-terminated allocation.
-    #[inline]
+    #[inline(never)]
     pub fn from_bytes(bytes: impl AsRef<[u8]>) -> ZBox {
         let bytes = bytes.as_ref();
         let mut v = Vec::with_capacity(bytes.len() + 1);

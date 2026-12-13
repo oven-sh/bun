@@ -1,5 +1,7 @@
 //! The value of a constant, as far as it is small and has no parameters.
 
+use std::hash::{DefaultHasher, Hasher};
+
 use mordant_world::ir::{self, Value};
 use rustc_abi::Size;
 use rustc_data_structures::fx::FxHashMap;
@@ -298,12 +300,17 @@ impl<'tcx> Recorder<'tcx> {
     }
 
     fn text(&self, alloc_id: AllocId, offset: Size, len: u64) -> Value {
-        let (start, shown) = (offset.bytes_usize(), MAX_BYTES.min(len as usize));
+        let range = offset.bytes_usize()..offset.bytes_usize().saturating_add(len as usize);
         match self.memory(alloc_id) {
-            Some(memory) if start + shown <= memory.len() => {
-                let range = start..start + shown;
+            Some(memory) if range.end <= memory.len() => {
                 let bytes = memory.inspect_with_uninit_and_ptr_outside_interpreter(range);
-                Value::Bytes(bytes.into(), len)
+                let mut hasher = DefaultHasher::new();
+                hasher.write(bytes);
+                Value::Bytes(
+                    bytes[..MAX_BYTES.min(bytes.len())].into(),
+                    len,
+                    hasher.finish(),
+                )
             }
             _ => Value::Unknown,
         }
@@ -379,7 +386,7 @@ impl<'tcx> Recorder<'tcx> {
         let constant = self.constant(c, &[]);
         let mut is_whole = match &self.unit.tys[constant.ty.0 as usize].kind {
             ir::TyKind::FnDef(_, args) => args.is_empty(),
-            _ => true,
+            _ => !c.const_.has_non_region_param(),
         };
         if constant.item.is_some() && self.can_hold_function(c.const_.ty(), 0) {
             (constant.value)
@@ -416,7 +423,6 @@ impl<'tcx> Recorder<'tcx> {
                     | mir::Rvalue::Cast(mir::CastKind::PointerCoercion(..), it, _) => {
                         operand(self, it)?
                     }
-                    mir::Rvalue::Repeat(it, _) => Value::List(Box::new([operand(self, it)?])),
                     mir::Rvalue::Ref(_, _, place) => match place.as_local() {
                         Some(local) => Value::Ref(Box::new(values.get(&local)?.clone())),
                         None => values.get(&place.local_or_deref_local()?)?.clone(),

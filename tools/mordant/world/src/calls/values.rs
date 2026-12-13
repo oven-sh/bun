@@ -51,6 +51,8 @@ struct CellData {
     uses: Vec<Use>,
     /// Whether it gets more than what the callers' arguments and the body's own cells hold.
     is_source: bool,
+    /// Whether it gets what a call further up passes to generic code.
+    is_lent: bool,
 }
 
 #[derive(Default)]
@@ -95,6 +97,7 @@ impl Values {
                 from: Vec::new(),
                 uses: Vec::new(),
                 is_source: false,
+                is_lent: false,
             });
             self.cells.len() as u32 - 1
         })
@@ -110,6 +113,15 @@ impl Values {
     pub fn fill_unseen(&mut self, name: Cell) {
         let cell = self.cell(name);
         self.cells[cell as usize].is_source = true;
+    }
+
+    pub fn fill_lent(&mut self, name: Cell) {
+        let cell = self.cell(name);
+        self.cells[cell as usize].is_lent = true;
+    }
+
+    pub fn leading(&self) -> Option<Cell> {
+        Some(self.cells[self.leader?.0 as usize].name)
     }
 
     pub fn size(&self) -> [usize; 3] {
@@ -614,15 +626,25 @@ impl Builder<'_> {
         let skipped = Local::from(self.world.def(func).kind == DefKind::Closure);
         let (mut found, mut between) = (Vec::new(), Vec::new());
         for source in self.passed_in(func, cell)? {
-            let Cell::Local(_, param) = self.flow.cells[source as usize].name else {
-                let from = &self.flow.cells[source as usize].from;
-                let lenders;
-                (lenders, between) = self.lenders(callers, node, depth)?;
-                found.extend(
-                    lenders
-                        .iter()
-                        .flat_map(|&at| from.iter().map(move |&it| (at, it))),
-                );
+            let data = &self.flow.cells[source as usize];
+            let (Cell::Local(_, param), false) = (data.name, data.is_lent) else {
+                let (lenders, way) = self.lenders(callers, node, depth)?;
+                for &from in &data.from {
+                    let owns = |it: &&At| match self.flow.cells[from as usize].name {
+                        Cell::Local(def, _) | Cell::Capture(def, _) => {
+                            self.def_of(it.node) == Some(def)
+                        }
+                        Cell::Site(node, _) => it.node == node,
+                        Cell::Field(_) => false,
+                    };
+                    let mut givers = Vec::from_iter(way.iter().chain(&lenders).filter(owns));
+                    if givers.is_empty() || !data.is_lent {
+                        givers = Vec::from_iter(&lenders);
+                    }
+                    found.extend(givers.into_iter().map(|&it| (it, from)));
+                }
+                between.extend(way);
+                between.extend(lenders.into_iter().filter(|_| data.is_lent));
                 continue;
             };
             for &(caller, edge, _) in &callers[node as usize] {
@@ -637,7 +659,7 @@ impl Builder<'_> {
                         found.extend(cells.next().flatten().map(|it| (caller, it)));
                     }
                     _ => {
-                        let between = Cell::Site(self.def_of(caller.node)?, caller.site);
+                        let between = Cell::Site(caller.node, caller.site);
                         let cells = cells.chain([self.flow.numbers.get(&between).copied()]);
                         found.extend(cells.flatten().map(|it| (caller, it)));
                     }
@@ -659,27 +681,53 @@ impl Builder<'_> {
                 .filter(|it| it.1 != Edge::Value);
             calls.map(move |&(at, _, by)| (at, by, node))
         };
-        let (mut found, mut between) = (Vec::new(), Vec::new());
+        let (mut found, mut between, mut seen) = (Vec::new(), Vec::new(), FastSet::default());
         let mut queue: Vec<_> = calls_of(closure).collect();
         while let Some((at, by, to)) = queue.pop() {
             let (def, args) = self.instance(at.node)?;
-            if at.node == maker {
-                found.push(at);
-            } else if between.len() > 64 {
+            let given = by.filter(|&it| !self.is_made_in(def, it));
+            if between.len() > 64 || at.node == maker && given.is_some() {
                 return None;
-            } else if !between.contains(&at) {
-                between.push(at);
-                if args != Args::default() || self.world.root(def) == root {
-                    queue.extend(calls_of(at.node));
-                } else {
-                    let (givers, more) = self.givers(callers, at.node, by?, depth + 1)?;
-                    let givers = givers.into_iter().filter(|it| self.gives(it.0, it.1, to));
-                    queue.extend(givers.map(|it| (it.0, Some(it.1), to)));
-                    between.extend(more);
+            } else if at.node == maker {
+                found.push(at);
+            } else if !seen.insert((at, by, to)) {
+                continue;
+            } else if let Some(given) = given {
+                let (mut givers, more) = self.givers(callers, at.node, given, depth + 1)?;
+                givers.retain(|it| self.gives(it.0, it.1, to));
+                if !givers.is_empty() {
+                    between.extend(more.into_iter().chain([at]));
                 }
+                queue.extend(givers.into_iter().map(|it| (it.0, Some(it.1), to)));
+            } else if args != Args::default() || self.world.root(def) == root {
+                between.push(at);
+                queue.extend(calls_of(at.node));
+            } else {
+                return None;
             }
         }
         Some((found, between))
+    }
+
+    /// Whether all that the cell holds is what this run of the body has made.
+    fn is_made_in(&self, func: Def, cell: u32) -> bool {
+        let params = 1..=self.world.func(func).map_or(0, |it| it.inputs.len()) as Local;
+        let (mut seen, mut queue) = (vec![cell], vec![cell]);
+        while let Some(cell) = queue.pop() {
+            let data = &self.flow.cells[cell as usize];
+            match data.name {
+                _ if data.values.is_empty() => continue,
+                Cell::Local(def, local) if def == func && !params.contains(&local) => {}
+                _ => return false,
+            }
+            for &from in &data.from {
+                if !seen.contains(&from) {
+                    seen.push(from);
+                    queue.push(from);
+                }
+            }
+        }
+        true
     }
 
     /// Whether a use of what the cell holds can lead to the node.

@@ -16,7 +16,9 @@ use crate::ir::*;
 use crate::{FastMap, FastSet, FieldId, Patterns, World};
 use build::Builder;
 pub use reach::Reach;
+pub(crate) use sites::is_fn_trait;
 use sites::{Action, Carriers, Cell, Site, Sites};
+pub(crate) use types::{parts, tys_in};
 use values::Value;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -114,6 +116,10 @@ pub struct Calls {
     by_callee: FastMap<u64, Vec<(Def, Block)>>,
     in_fields: FastMap<FieldId, Vec<Instance>>,
     given_to: FastMap<Def, Vec<Instance>>,
+    /// Of each node.
+    args: Vec<Box<[Arg]>>,
+    filled_tys: Vec<TyKind>,
+    live: FastMap<u32, Vec<bool>>,
 }
 
 fn hash_of(def: Def, args: &[Arg]) -> u64 {
@@ -172,6 +178,11 @@ impl Calls {
         calls.link(world, &built);
         calls.flatten_glue();
         calls.project(world, &sites);
+        calls.live = std::mem::take(&mut built.live);
+        calls.filled_tys = built.types.own().cloned().collect();
+        let args = |node| Some(built.types.args(built.instance(node)?.1).into());
+        let nodes = 0..built.nodes.len() as u32;
+        calls.args = nodes.map(|it| args(it).unwrap_or_default()).collect();
         calls
     }
 
@@ -389,6 +400,24 @@ impl Calls {
 
     pub fn def_of(&self, instance: Instance) -> Def {
         self.item(instance.0).unwrap_or_default()
+    }
+
+    /// In the order of [`Generics::params`]. Look their types up with [`Calls::ty`].
+    pub fn args(&self, instance: Instance) -> &[Arg] {
+        &self.args[instance.0 as usize]
+    }
+
+    /// [`World::ty`], for the types in [`Calls::args`] too.
+    pub fn ty<'a>(&'a self, world: &'a World, ty: Ty) -> &'a TyKind {
+        match (ty.0 as usize).checked_sub(self.glue_of_ty.len()) {
+            Some(n) => &self.filled_tys[n],
+            None => world.ty(ty),
+        }
+    }
+
+    /// Whether the arguments of the instance leave a way to the block.
+    pub fn is_live(&self, instance: Instance, block: Block) -> bool {
+        (self.live.get(&instance.0)).is_none_or(|it| it.get(block as usize) != Some(&false))
     }
 
     pub fn steps(&self, from: Instance) -> impl Iterator<Item = (Step, Instance)> {

@@ -1391,6 +1391,7 @@ describe.skipIf(!isLinux || !cc)("socket calls of a kept connection", () => {
   beforeAll(async () => {
     dir = tempDir("keepalive-socket-calls", {
       "upload.bin": Buffer.alloc(1024 * 1024, "x"),
+      "ca.pem": tls.cert,
       "shim.c": /* c */ `
         #define _GNU_SOURCE
         #include <dlfcn.h>
@@ -1481,7 +1482,7 @@ describe.skipIf(!isLinux || !cc)("socket calls of a kept connection", () => {
           ...bunEnv,
           LD_PRELOAD: bunEnv.LD_PRELOAD ? `${shim}:${bunEnv.LD_PRELOAD}` : shim,
           FAILING_READ: String(failingRead),
-          NODE_TLS_REJECT_UNAUTHORIZED: "0",
+          NODE_EXTRA_CA_CERTS: join(String(dir), "ca.pem"),
         },
         stdin: "pipe",
         stdout: "pipe",

@@ -4265,8 +4265,7 @@ impl<'a> HTTPClient<'a> {
         self.report_progress(total_received);
 
         // done or streaming
-        let is_done =
-            content_length.is_some() && self.state.total_body_received >= content_length.unwrap();
+        let is_done = content_length.is_some_and(|len| self.state.total_body_received >= len);
         let is_streaming = self.streams_response_body();
         if is_done || is_streaming || content_length.is_none() {
             let processed = self.process_received_body(is_done)?;
@@ -4683,9 +4682,7 @@ impl<'a> HTTPClient<'a> {
         // alone. `Connection: close` only means the socket won't be reused, so a
         // `Content-Length: 0` response is still complete.
         if self.method.has_body()
-            && (content_length.is_none()
-                || content_length.unwrap() > 0
-                || self.state.transfer_encoding == Encoding::Chunked)
+            && (content_length != Some(0) || self.state.transfer_encoding == Encoding::Chunked)
         {
             if follows_redirect {
                 // WHATWG HTTP-redirect fetch runs on the response head; the 3xx

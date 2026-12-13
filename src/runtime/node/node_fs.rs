@@ -5591,7 +5591,7 @@ impl NodeFS {
         }
     }
 
-    fn pread_inner(&mut self, args: &args::Read) -> Maybe<ret::Read> {
+    fn pread_inner(&mut self, args: &args::Read, position: i64) -> Maybe<ret::Read> {
         // See `read_inner` — copy the `ArrayBuffer` descriptor and use its safe accessor.
         let mut view = *args.buffer;
         let mut buf = view.byte_slice_mut();
@@ -5599,7 +5599,7 @@ impl NodeFS {
         buf = &mut buf[off..];
         let l = (args.length as usize).min(buf.len());
         buf = &mut buf[..l];
-        match sys::pread(args.fd, buf, args.position.unwrap()) {
+        match sys::pread(args.fd, buf, position) {
             Err(err) => Err(sys::Error {
                 errno: err.errno,
                 fd: args.fd,
@@ -5618,8 +5618,8 @@ impl NodeFS {
         if len1 == 0 || len2 == 0 {
             return Ok(ret::Read { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.pread_inner(args)
+        if let Some(position) = args.position {
+            self.pread_inner(args, position)
         } else {
             self.read_inner(args)
         }
@@ -5629,8 +5629,8 @@ impl NodeFS {
         if args.buffers.writable().is_empty() {
             return Ok(ret::Readv { bytes_read: 0 });
         }
-        if args.position.is_some() {
-            self.preadv_inner(args)
+        if let Some(position) = args.position {
+            self.preadv_inner(args, position)
         } else {
             self.readv_inner(args)
         }
@@ -5640,16 +5640,16 @@ impl NodeFS {
         if args.buffers.readable().is_empty() {
             return Ok(ret::Writev { bytes_written: 0 });
         }
-        if args.position.is_some() {
-            self.pwritev_inner(args)
+        if let Some(position) = args.position {
+            self.pwritev_inner(args, position)
         } else {
             self.writev_inner(args)
         }
     }
 
     pub(crate) fn write(&mut self, args: &args::Write, _: Flavor) -> Maybe<ret::Write> {
-        if args.position.is_some() {
-            self.pwrite_inner(args)
+        if let Some(position) = args.position {
+            self.pwrite_inner(args, position)
         } else {
             self.write_inner(args)
         }
@@ -5669,8 +5669,7 @@ impl NodeFS {
         }
     }
 
-    fn pwrite_inner(&mut self, args: &args::Write) -> Maybe<ret::Write> {
-        let position = args.position.unwrap();
+    fn pwrite_inner(&mut self, args: &args::Write, position: i64) -> Maybe<ret::Write> {
         let mut buf = args.buffer.slice();
         let off = (args.offset as usize).min(buf.len());
         buf = &buf[off..];
@@ -5689,8 +5688,7 @@ impl NodeFS {
         }
     }
 
-    fn preadv_inner(&mut self, args: &args::Readv) -> Maybe<ret::Readv> {
-        let position = args.position.unwrap();
+    fn preadv_inner(&mut self, args: &args::Readv, position: u64) -> Maybe<ret::Readv> {
         let bufs = args.buffers.writable();
         // libuv `uv__fs_read`: cap `nbufs` at IOV_MAX and issue one syscall.
         let bufs = &bufs[..bufs.len().min(IOV_MAX)];
@@ -5718,8 +5716,8 @@ impl NodeFS {
         }
     }
 
-    fn pwritev_inner(&mut self, args: &args::Writev) -> Maybe<ret::Write> {
-        let mut position = args.position.unwrap() as i64;
+    fn pwritev_inner(&mut self, args: &args::Writev, position: u64) -> Maybe<ret::Write> {
+        let mut position = position as i64;
         // libuv `uv__fs_write_all`: loop IOV_MAX-sized batches until every
         // buffer is written; an error after the first batch returns the
         // accumulated total instead of the error.

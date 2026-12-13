@@ -660,7 +660,7 @@ pub fn extname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
             // If this is our first dot, mark it as the start of our extension
             if start_dot.is_none() {
                 start_dot = Some(i);
-            } else if pre_dot_state.is_some() && pre_dot_state.unwrap() != 1 {
+            } else if pre_dot_state.is_some_and(|state| state != 1) {
                 pre_dot_state = Some(1);
             }
         } else if start_dot.is_some() {

@@ -749,6 +749,19 @@ describe("bundler", () => {
     minifyIdentifiers: true,
     run: { stdout: "function" },
   });
+  itBundled("minify/KeepNamesWithGlobalsPinnedByARemovedFile", {
+    files: {
+      "/entry.js": `import { used } from "pkg"; function declared() {} console.log(declared.name, used);`,
+      "/node_modules/pkg/package.json": `{ "sideEffects": false }`,
+      "/node_modules/pkg/index.js": `import "./with.js"; export let used = 1;`,
+      "/node_modules/pkg/with.js": `var Reflect = 1; with ({}) console.log(Reflect);`,
+    },
+    outfile: "/out.cjs",
+    format: "cjs",
+    keepNames: true,
+    minifyIdentifiers: true,
+    run: { stdout: "declared 1" },
+  });
   itBundled("minify/KeepNamesWithGlobalsPinnedByAnotherFile", {
     files: {
       "/entry.js": `import "./with.js"; function declared() {} console.log(typeof declared);`,

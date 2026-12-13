@@ -691,8 +691,11 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         // Files without a CommonJS wrapper share their top-level scope.
         self.options.keep_names = !(graph.ast.items_module_scope().iter())
             .zip(graph.meta.items_flags())
-            .any(|(scope, flags)| {
-                flags.wrap != WrapKind::Cjs && keep_names::pins_naming_global(scope, &graph.symbols)
+            .enumerate()
+            .any(|(index, (scope, flags))| {
+                flags.wrap != WrapKind::Cjs
+                    && keep_names::pins_naming_global(scope, &graph.symbols)
+                    && graph.files_live.is_set(index)
             });
     }
 

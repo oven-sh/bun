@@ -39,7 +39,7 @@ export interface VerifySpec {
   /** Display name (`bun-profile`). */
   name: string;
   exe: string;
-  tools: { nm: string; readobj: string; objdump: string; cxxfilt: string };
+  tools: { nm: string; readobj: string; objdump: string };
   expect: BinaryExpectations;
 }
 
@@ -52,15 +52,6 @@ function run(tool: string, args: string[]): string {
   if (r.error) throw new BuildError(`failed to run ${tool}`, { cause: r.error });
   if (r.status !== 0) throw new BuildError(`${tool} ${args.join(" ")} exited ${r.status}:\n${r.stderr}`);
   return r.stdout;
-}
-
-/** Demangle Itanium names (index-aligned with the input; non-mangled names pass through). */
-function demangle(cxxfilt: string, names: string[]): string[] {
-  if (names.length === 0) return [];
-  const r = spawnSync(cxxfilt, [], { input: names.join("\n") + "\n", encoding: "utf8", maxBuffer: 1 << 30 });
-  if (r.error || r.status !== 0) throw new BuildError(`failed to run ${cxxfilt}`, { cause: r.error });
-  const out = r.stdout.split("\n");
-  return names.map((n, i) => out[i] ?? n);
 }
 
 /** `*`-wildcard match (whole string). */
@@ -196,14 +187,13 @@ function setDifference(
 }
 
 /** The export allowlist: the spec's literals plus whatever the referenced files in src/ list right now. */
-function expectedExports(expect: BinaryExpectations): { exact: Set<string>; pat: RegExp; dpat: RegExp } {
+function expectedExports(expect: BinaryExpectations): { exact: Set<string>; pat: RegExp } {
   const fromScript =
-    expect.exports.versionScript !== undefined ? versionScriptGlobals(expect.exports.versionScript) : undefined;
+    expect.exports.versionScript !== undefined ? versionScriptGlobals(expect.exports.versionScript) : [];
   const fromList = expect.exports.symbolList !== undefined ? symbolList(expect.exports.symbolList) : [];
   return {
     exact: new Set([...expect.exports.exact, ...fromList]),
-    pat: globToRegExp([...expect.exports.patterns, ...(fromScript?.patterns ?? [])]),
-    dpat: globToRegExp(fromScript?.demangledPatterns ?? []),
+    pat: globToRegExp([...expect.exports.patterns, ...fromScript]),
   };
 }
 
@@ -309,8 +299,7 @@ function verifyElf(spec: VerifySpec): void {
     exe,
   ]);
 
-  // 1. exports (`name@@VERSION` → name; demangled separately, index-aligned,
-  // for a version script's `extern "C++"` patterns)
+  // 1. exports (`name@@VERSION` → name)
   const dynsyms = run(nm, ["--dynamic", "--defined-only", "--extern-only", "--no-demangle", exe])
     .split("\n")
     .map(l => l.match(/^([0-9a-fA-F]+) \S (.+?)(?:@@?[A-Za-z0-9_.]+)?$/))
@@ -318,8 +307,7 @@ function verifyElf(spec: VerifySpec): void {
     .map(m => ({ addr: BigInt("0x" + m[1]!), name: m[2]! }));
   const exported = dynsyms.map(d => d.name);
   {
-    const demangled = demangle(spec.tools.cxxfilt, exported);
-    const { exact, pat, dpat } = expectedExports(expect);
+    const { exact, pat } = expectedExports(expect);
     // A non-PIE executable "defines" the libc data it touches (environ,
     // stdout, tzname …) through copy relocations; those are libc's exports,
     // not ours.
@@ -328,9 +316,7 @@ function verifyElf(spec: VerifySpec): void {
         .filter(b => /_COPY\b/.test(field(b, "Type") ?? ""))
         .map(b => BigInt(field(b, "Offset")!)),
     );
-    const bad = exported.filter(
-      (s, i) => !exact.has(s) && !pat.test(s) && !dpat.test(demangled[i] ?? "") && !copyRelocated.has(dynsyms[i]!.addr),
-    );
+    const bad = exported.filter((s, i) => !exact.has(s) && !pat.test(s) && !copyRelocated.has(dynsyms[i]!.addr));
     report(
       "exports",
       `${exported.length - copyRelocated.size} exported symbols`,

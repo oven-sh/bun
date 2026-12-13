@@ -119,14 +119,13 @@ fn resolve_script(global: &JSGlobalObject, path: &[u8]) -> Option<Vec<u8>> {
 
 struct Command {
     argv: CStringList,
-    stdout: Stdio,
     step: Step,
 }
 
 impl Command {
-    fn new(argv: &[&[u8]], stdout: Stdio, step: Step) -> Command {
+    fn new(argv: &[&[u8]], step: Step) -> Command {
         let argv = CStringList::from_parts(argv.iter().map(|&arg| [arg]));
-        Command { argv, stdout, step }
+        Command { argv, step }
     }
 }
 
@@ -245,7 +244,7 @@ impl OsJob {
         }
     }
 
-    fn spawn(&self, Command { argv, stdout, step }: Command) -> Result<ProcessHandle, Failure> {
+    fn spawn(&self, Command { argv, step }: Command) -> Result<ProcessHandle, Failure> {
         let vm = VirtualMachine::get();
         let event_loop = EventLoopHandle::init(vm.event_loop_ptr());
         #[cfg(windows)]
@@ -259,7 +258,7 @@ impl OsJob {
         };
         let options = SpawnOptions {
             stdin: Stdio::Ignore,
-            stdout,
+            stdout: step.stdout(),
             cwd: FileSystem::get().top_level_dir().into(),
             #[cfg(unix)]
             stderr: Stdio::Ignore,
@@ -437,7 +436,7 @@ mod backend {
     fn list(title: &Title, entry: Option<String>) -> Result<Command, Failure> {
         let title = title.clone();
         let step = Step::List { title, entry };
-        Ok(Command::new(&[&find()?, b"-l"], Stdio::Buffer, step))
+        Ok(Command::new(&[&find()?, b"-l"], step))
     }
 
     fn find() -> Result<Vec<u8>, Failure> {
@@ -447,6 +446,13 @@ mod backend {
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            match self {
+                Step::List { .. } => Stdio::Buffer,
+                Step::Install(_) => Stdio::Ignore,
+            }
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // How `crontab -l` says that there is no table.
             matches!((self, failure), (Step::List { .. }, Failure::Exited(1)))
@@ -468,7 +474,7 @@ mod backend {
             let file = write_temp_file(suffix, &table, errors)?;
             let path = file.to_vec();
             let step = Step::Install(file);
-            Ok(Some(Command::new(&[&find()?, &path], Stdio::Ignore, step)))
+            Ok(Some(Command::new(&[&find()?, &path], step)))
         }
 
         pub(super) fn into_file(self) -> Option<OwnedFile> {
@@ -524,10 +530,14 @@ mod backend {
     fn bootout(title: &Title, step: Step) -> Command {
         let service = format!("gui/{}/bun.cron.{title}", sys::c::getuid());
         let argv = [b"/bin/launchctl", &b"bootout"[..], service.as_bytes()];
-        Command::new(&argv, Stdio::Ignore, step)
+        Command::new(&argv, step)
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            Stdio::Ignore
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // There may be nothing to boot out.
             !matches!(self, Step::Bootstrap)
@@ -545,7 +555,7 @@ mod backend {
                         domain.as_bytes(),
                         &plist,
                     ];
-                    Ok(Some(Command::new(&argv, Stdio::Ignore, Step::Bootstrap)))
+                    Ok(Some(Command::new(&argv, Step::Bootstrap)))
                 }
                 Step::Bootstrap => Ok(None),
                 Step::Bootout(title) => {
@@ -594,16 +604,20 @@ mod backend {
             b"/np",
             b"/f",
         ];
-        Ok(Command::new(&argv, Stdio::Ignore, Step::Create(file)))
+        Ok(Command::new(&argv, Step::Create(file)))
     }
 
     pub(super) fn remove(title: &Title) -> Result<Command, Failure> {
         let name = format!("bun-cron-{title}");
         let argv = [&b"schtasks"[..], b"/delete", b"/tn", name.as_bytes(), b"/f"];
-        Ok(Command::new(&argv, Stdio::Ignore, Step::Delete))
+        Ok(Command::new(&argv, Step::Delete))
     }
 
     impl Step {
+        pub(super) fn stdout(&self) -> Stdio {
+            Stdio::Ignore
+        }
+
         pub(super) fn tolerates(&self, failure: &Failure) -> bool {
             // There may be no such task.
             matches!((self, failure), (Step::Delete, Failure::Exited(_)))

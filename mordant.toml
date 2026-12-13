@@ -17,6 +17,14 @@ lock-guard-types = ["GuardedLock", "threading::MutexGuard", "RwLockReadGuard", "
 # The raw mutex locks and unlocks by hand, with no guard.
 lock-methods = ["threading::Mutex::lock"]
 unlock-methods = ["threading::Mutex::unlock"]
+# Nothing outside this repo links these crates.
+closed-workspace = true
+# Hold a value the way `Cell` does.
+cell-types = ["JsCell", "RacyCell"]
+# Stores each field in an array of its own.
+column-types = ["MultiArrayList"]
+# Words of this code base that come in twos: a bool named after one hides the other.
+opposite-names = ["(import)/require", "(esm)/cjs", "(esm)/(commonjs)", "(javascript)/typescript", "(js)/(ts)", "latin1/utf16", "prettier/oxfmt", "eslint/oxlint", "jest/vitest", "(module)/(script)", "(call)/(construct)", "(call)/(new)", "(truthy)/(falsy)", "(fulfilled)/(rejected)", "(extends)/(implements)"]
 # Lints this repo has decided not to act on. Everything else in the pack is
 # on; add a lint here only with a reason.
 disabled = [

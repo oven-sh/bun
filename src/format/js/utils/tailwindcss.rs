@@ -18,20 +18,24 @@ use std::borrow::Cow;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TailwindContext {
     pub(crate) preserves_whitespace: bool,
-    /// It's between a template's `${` and `}`.
-    is_in_template_expression: bool,
-    /// The text before that `${` ends with whitespace.
-    has_whitespace_before: bool,
-    /// The text after that `}` starts with whitespace.
-    has_whitespace_after: bool,
+    /// Which ends of the code being printed can lose their whitespace, given the template around it.
+    inner_collapse: Collapse,
     /// Which ends of the current template can lose their whitespace, given the `+`s around it.
     outer_collapse: Collapse,
     /// It's in a call of another function. Strings there aren't sorted.
     pub(crate) is_disabled: bool,
+    rules: Rules,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Rules {
+    /// Every template that's in a context is sorted.
+    Oxfmt,
     /// See [`Tailwind::follows_plugin`].
-    pub(crate) follows_plugin: bool,
-    /// The current template's texts are sorted. oxfmt sorts every template that's in a context.
-    sorts_template: bool,
+    Plugin {
+        /// The current template's texts are sorted.
+        sorts_template: bool,
+    },
 }
 
 /// For the start and the end of a text, true if the whitespace there can be removed. Otherwise one space is kept.
@@ -74,21 +78,19 @@ impl TailwindContext {
     fn new(tailwind: &Tailwind) -> Self {
         TailwindContext {
             preserves_whitespace: tailwind.preserves_whitespace,
-            is_in_template_expression: false,
-            has_whitespace_before: true,
-            has_whitespace_after: true,
+            inner_collapse: Collapse::ALL,
             outer_collapse: Collapse::ALL,
             is_disabled: false,
-            follows_plugin: false,
-            sorts_template: true,
+            rules: Rules::Oxfmt,
         }
     }
 
     /// For a whole file where the plugin's rules apply.
     pub(crate) fn for_plugin(tailwind: &Tailwind) -> Self {
         TailwindContext {
-            follows_plugin: true,
-            sorts_template: false,
+            rules: Rules::Plugin {
+                sorts_template: false,
+            },
             ..TailwindContext::new(tailwind)
         }
     }
@@ -96,14 +98,24 @@ impl TailwindContext {
     /// For a template with classes that isn't in a template or a concatenation.
     pub(crate) fn for_lone_template(tailwind: &Tailwind) -> Self {
         TailwindContext {
-            follows_plugin: tailwind.follows_plugin,
+            rules: match tailwind.follows_plugin {
+                true => Rules::Plugin {
+                    sorts_template: true,
+                },
+                false => Rules::Oxfmt,
+            },
             ..TailwindContext::new(tailwind)
         }
     }
 
+    /// See [`Tailwind::follows_plugin`].
+    pub(crate) fn follows_plugin(self) -> bool {
+        matches!(self.rules, Rules::Plugin { .. })
+    }
+
     /// For the template `e`.
     pub(crate) fn in_template<'a>(self, e: Expr<'a>, f: &Formatter<'a>) -> Self {
-        if self.follows_plugin {
+        if self.follows_plugin() {
             return self.in_template_at(e.span(), e.ast_parent(), f);
         }
         TailwindContext {
@@ -121,7 +133,9 @@ impl TailwindContext {
     ) -> Self {
         let plugin_collapse = collapse_by_plugin(span, parent, f);
         TailwindContext {
-            sorts_template: plugin_collapse.is_some(),
+            rules: Rules::Plugin {
+                sorts_template: plugin_collapse.is_some(),
+            },
             outer_collapse: plugin_collapse.unwrap_or(Collapse::ALL),
             ..self
         }
@@ -130,27 +144,29 @@ impl TailwindContext {
     /// For the content of a `${}` that has the text `before` in front of it and the text `following` after it.
     pub(crate) fn in_template_expression(self, before: &[u8], following: &[u8]) -> Self {
         TailwindContext {
-            is_in_template_expression: true,
-            has_whitespace_before: ends_with_white_space(before),
-            has_whitespace_after: starts_with_white_space(following),
+            inner_collapse: Collapse {
+                start: ends_with_white_space(before),
+                end: starts_with_white_space(following),
+            },
             outer_collapse: Collapse::ALL,
             is_disabled: false,
-            sorts_template: !self.follows_plugin,
+            rules: match self.rules {
+                Rules::Oxfmt => Rules::Oxfmt,
+                Rules::Plugin { .. } => Rules::Plugin {
+                    sorts_template: false,
+                },
+            },
             ..self
         }
     }
 
     /// True if the line breaks in the current template are removed.
     pub(crate) fn collapses_line_breaks(self) -> bool {
-        self.sorts_template && !self.preserves_whitespace
-    }
-
-    /// Which ends of the code being printed can lose their whitespace, given the template around it.
-    fn collapse(self) -> Collapse {
-        Collapse {
-            start: !self.is_in_template_expression || self.has_whitespace_before,
-            end: !self.is_in_template_expression || self.has_whitespace_after,
-        }
+        let sorts_template = match self.rules {
+            Rules::Oxfmt => true,
+            Rules::Plugin { sorts_template } => sorts_template,
+        };
+        sorts_template && !self.preserves_whitespace
     }
 }
 
@@ -192,7 +208,8 @@ pub(crate) fn context_of_string(source: &[u8], f: &Formatter<'_>) -> Option<Tail
 
 /// True if the plugin has already joined the string `e` onto one line by the time Prettier sees it.
 pub(crate) fn loses_line_breaks<'a>(e: Expr<'a>, f: &Formatter<'a>) -> bool {
-    (f.context().tailwind_context()).is_some_and(|it| it.follows_plugin && !it.preserves_whitespace)
+    (f.context().tailwind_context())
+        .is_some_and(|it| it.follows_plugin() && !it.preserves_whitespace)
         && !bun_core::strings::contains(e.text(), b"{{")
         && collapse_by_plugin(e.span(), e.ast_parent(), f).is_some()
 }
@@ -433,23 +450,21 @@ fn collapse_in_concatenation(span: Span, parent: AstNodes<'_>) -> Collapse {
     collapse
 }
 
-/// The output for the string literal `source`, which is at `span` in `parent`. `is_jsx` means it's an attribute's
-/// value. Returns `None` if it isn't sorted.
+/// The output for the string literal `source`, which is at `span` in `parent`. Returns `None` if it isn't sorted.
 pub(crate) fn sorted_string_literal<'a>(
     source: &'a [u8],
-    is_jsx: bool,
+    parent_kind: StringLiteralParentKind,
     (span, parent): (Span, AstNodes<'a>),
     context: TailwindContext,
     f: &Formatter<'a>,
 ) -> Option<Vec<u8>> {
-    let by_plugin = match context.follows_plugin {
+    let by_plugin = match context.follows_plugin() {
         true => Some(collapse_by_plugin(span, parent, f)?),
         false => None,
     };
-    let normalized =
-        FormatLiteralStringToken::new(source, is_jsx, StringLiteralParentKind::Expression)
-            .clean_text(f)
-            .into_text();
+    let normalized = FormatLiteralStringToken::new(source, parent_kind)
+        .clean_text(f)
+        .into_text();
     let (tailwind, [quote, content @ .., _]) = (f.options().tailwind.as_deref()?, &*normalized)
     else {
         return None;
@@ -469,7 +484,10 @@ pub(crate) fn sorted_string_literal<'a>(
     } else if trimmed.is_empty() {
         printed.extend(content.first().map(|_| b' '));
     } else {
-        let (inner, outer) = (context.collapse(), collapse_in_concatenation(span, parent));
+        let (inner, outer) = (
+            context.inner_collapse,
+            collapse_in_concatenation(span, parent),
+        );
         if starts_with_white_space(content) && !(inner.start && outer.start) {
             printed.push(b' ');
         }
@@ -515,9 +533,9 @@ pub(crate) fn sorted_template_text(
     context: TailwindContext,
     tailwind: &Tailwind,
 ) -> Option<Vec<u8>> {
-    if context.follows_plugin {
+    if let Rules::Plugin { sorts_template } = context.rules {
         let ends = ends_in_template(text, (is_first, is_last), context.outer_collapse);
-        return (context.sorts_template).then(|| tailwind.sorted_between(text, ends).into_owned());
+        return sorts_template.then(|| tailwind.sorted_between(text, ends).into_owned());
     }
     let (prefix, sortable, suffix) = split_template_text(text, is_first, is_last);
     let mut printed = Vec::with_capacity(text.len());
@@ -529,7 +547,7 @@ pub(crate) fn sorted_template_text(
         printed.extend(sortable.first().map(|_| b' '));
     } else {
         // Only the template's ends have something other than its own `${}` next to them.
-        let (inner, outer) = (context.collapse(), context.outer_collapse);
+        let (inner, outer) = (context.inner_collapse, context.outer_collapse);
         let is_at_an_end = is_first || is_last;
         let keeps_start = is_at_an_end && !(inner.start && outer.start);
         let keeps_end = is_at_an_end && !(inner.end && outer.end);

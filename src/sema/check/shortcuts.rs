@@ -178,6 +178,15 @@ impl<'p, 's> Checker<'p, 's> {
         self.types().is_mapped_type(ty)
     }
 
+    /// `ObjectFlagsMapped|ObjectFlagsReverseMapped`. Such a type has no signatures, and `getSignaturesOfStructuredType`
+    /// says so without resolving its members. Only a type with `HAS_REVERSE_MAPPED` has its record read.
+    #[inline]
+    pub(super) fn is_mapped_or_reverse_mapped_type(&self, ty: TypeId) -> bool {
+        self.is_mapped_type(ty)
+            || (self.types().object_flags(ty)).contains(ObjectFlags::HAS_REVERSE_MAPPED)
+                && matches!(self.data(ty), TypeData::ReverseMapped { .. })
+    }
+
     /// Equivalent to `every_type(ty, |c, member| c.flags(member) & kind != 0)`.
     #[inline]
     pub(super) fn is_every_type_of_kind(&self, ty: TypeId, kind: u32) -> bool {

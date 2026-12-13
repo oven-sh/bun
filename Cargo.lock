@@ -1310,6 +1310,7 @@ dependencies = [
  "bun_semver",
  "bun_sort",
  "bun_text_diff",
+ "bun_zstd",
  "smallvec",
 ]
 
@@ -1372,6 +1373,7 @@ dependencies = [
 name = "bun_lsquic_sys"
 version = "0.0.0"
 dependencies = [
+ "bun_boringssl_sys",
  "bun_core",
  "bun_opaque",
  "bun_sys",

@@ -125,7 +125,7 @@ impl Rule for PreferLiteralEnumMember {
         };
         cx.report(
             // oxlint reports the whole member.
-            if cx.language().is_oxlint { member.span() } else { key.inner_span(cx.file()) },
+            if cx.language().is_oxlint() { member.span() } else { key.inner_span(cx.file()) },
             match self.allow_bitwise_expressions {
                 true => NOT_LITERAL_OR_BITWISE_EXPRESSION,
                 false => NOT_LITERAL,

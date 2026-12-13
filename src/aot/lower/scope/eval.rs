@@ -35,8 +35,8 @@ struct JoinedText {
 #[derive(Copy, Clone)]
 pub(super) struct EvalContext {
     pub(super) flags: EvalScopeFlags,
+    /// None where the file owns `this`.
     pub(super) this_scope: Option<ScopeId>,
-    pub(super) owner: CodeUnit,
     pub(super) class: Option<ClassId>,
 }
 
@@ -188,7 +188,7 @@ impl FileLowering<'_, '_, '_, '_> {
 
     fn find_name_of_file(&self, eval_scope: &bind::EvalScope, name: Atom) -> Option<SymbolId> {
         let by_text = self.modules.names_of_file_by_text.get_or_init(|| {
-            let names = self.bound.ids(eval_scope.file_symbols);
+            let names = self.bound.ids(eval_scope.names_of_file());
             names
                 .map(|symbol| (self.find_spelled_name(symbol), symbol))
                 .collect()
@@ -215,8 +215,7 @@ impl FileLowering<'_, '_, '_, '_> {
             }
         };
         let this_scope = self.scopes.lexical_owner(scope);
-        let owner = bound.code_unit(this_scope);
-        let (flags, this_scope, class) = match owner {
+        let (flags, this_scope, class) = match bound.code_unit(this_scope) {
             CodeUnit::File => match self.inputs.modules.kind(self.file) {
                 ModuleKind::CommonJs => (compute_function_flags(FnKind::Expr, false), None, None),
                 _ => (EvalScopeFlags::default(), None, None),
@@ -243,7 +242,6 @@ impl FileLowering<'_, '_, '_, '_> {
         EvalContext {
             flags: arrow_flags | flags,
             this_scope,
-            owner,
             class,
         }
     }
@@ -423,12 +421,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .this_scope
                 .is_some_and(|scope| self.file.is_code_of_constructor(scope));
         let new_target = has_new_target.then(|| self.get_new_target());
-        let names_of_file = match eval_scope.is_in_global_code {
-            true => NamesOfFileForEvals {
+        let names_of_file = match eval_scope.file_symbols {
+            None => NamesOfFileForEvals {
                 listed_once: None,
                 handed_over: Rc::default(),
             },
-            false => self.list_names_of_file(eval_scope),
+            Some(_) => self.list_names_of_file(eval_scope),
         };
         let handed_over = &names_of_file.handed_over;
         let (bindings, operands) =

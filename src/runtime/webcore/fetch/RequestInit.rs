@@ -7,15 +7,21 @@ use bun_jsc::{
 use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, FetchHeaders, Request};
 
-/// `init` wins over `input`, which is at most one of `request` and `object`. A URL is neither.
+#[derive(Clone, Copy)]
+pub(crate) enum Input<'a> {
+    /// A Request that nothing has tampered with. Its fields are read, not its getters.
+    Request(&'a Request),
+    /// Any other object. It's read like `init`.
+    Object(JSValue),
+}
+
+/// `init` wins over `input`.
 #[derive(Clone, Copy)]
 pub(crate) struct InitSources<'a> {
     /// `init`, if it's an object.
     pub(crate) init: Option<JSValue>,
-    /// `input`, if it's a Request that nothing has tampered with. Its fields are read, not its getters.
-    pub(crate) request: Option<&'a Request>,
-    /// `input`, if it's any other object. It's read like `init`.
-    pub(crate) object: Option<JSValue>,
+    /// `input`, unless it's a URL.
+    pub(crate) input: Option<Input<'a>>,
 }
 
 impl<'a> InitSources<'a> {
@@ -31,13 +37,14 @@ impl<'a> InitSources<'a> {
         {
             return Ok(Some(value));
         }
-        if let Some(request) = self.request {
-            return from_request(request);
+        match self.input {
+            Some(Input::Request(request)) => from_request(request),
+            Some(Input::Object(object)) => from_js(object),
+            None => Ok(None),
         }
-        self.object.map_or(Ok(None), from_js)
     }
 
-    /// [`Self::member`] for one that `request` doesn't decide.
+    /// [`Self::member`] for one that [`Input::Request`] doesn't decide.
     #[inline]
     pub(crate) fn object_member<T>(
         &self,

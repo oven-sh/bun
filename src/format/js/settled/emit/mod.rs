@@ -20,6 +20,7 @@ mod statement;
 mod types;
 
 use super::lexer::{Comment, T};
+use super::parser::Language;
 use super::tree::{Id, K, NONE, Node, Tree, flag};
 use crate::ir::element::{Align, Condition, DedentMode, Group, GroupMode, Interned};
 use crate::ir::element::{LineMode, PrintMode, TextWidth};
@@ -57,12 +58,10 @@ pub(super) struct Emitter<'a, 't> {
     flat: sink::Flat,
     follow: &'t mut Follow,
     is_ascii: bool,
-    is_oxfmt: bool,
-    is_javascript: bool,
+    flavor: Flavor,
+    language: Language,
     quote: u8,
-    has_semicolons: bool,
-    /// `<T,>() => {}`
-    needs_comma_after_type_parameter: bool,
+    semicolons: Semicolons,
     cache: &'t mut Cache,
     stack: bun_core::StackCheck,
 }
@@ -76,13 +75,13 @@ impl<'a, 't> Emitter<'a, 't> {
         tree: &'t Tree,
         comments: &'t [Comment],
         (holes, cache, follow): (&'t mut Vec<Hole>, &'t mut Cache, &'t mut Follow),
-        (is_javascript, needs_comma_after_type_parameter, is_ascii): (bool, bool, bool),
+        (language, is_ascii): (Language, bool),
     ) -> Self {
         Emitter {
             src: f.source_text().as_bytes(),
-            is_oxfmt: f.options().flavor.is_oxfmt(),
+            flavor: f.options().flavor,
             quote: f.options().quote_style.as_byte(),
-            has_semicolons: f.options().semicolons.is_always(),
+            semicolons: f.options().semicolons,
             f,
             tree,
             comments,
@@ -95,8 +94,7 @@ impl<'a, 't> Emitter<'a, 't> {
             flat: sink::Flat::OFF,
             follow,
             is_ascii,
-            is_javascript,
-            needs_comma_after_type_parameter,
+            language,
             cache,
             stack: bun_core::StackCheck::init(),
         }
@@ -306,7 +304,7 @@ impl<'a, 't> Emitter<'a, 't> {
         {
             return write(self);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             let inside = self.flat.depth + 1;
             self.flat.flat_from = inside;
             write(self);
@@ -335,7 +333,7 @@ impl<'a, 't> Emitter<'a, 't> {
         {
             return write(self);
         }
-        if self.flat.is_on {
+        if self.flat.is_on() {
             self.make_group_flat();
             return write(self);
         }
@@ -358,7 +356,7 @@ impl<'a, 't> Emitter<'a, 't> {
     }
 
     fn semicolon(&mut self) {
-        self.token_if(self.has_semicolons, ";");
+        self.token_if(self.semicolons.is_always(), ";");
     }
 
     #[inline]

@@ -1,6 +1,7 @@
 //! A port of `yaml-unist-parser` 3.2. Builds the tree that Prettier prints from the output of Bun's parser: the
 //! documents give the nesting, and the tokens give the source positions.
 
+use crate::range::Edge;
 use crate::stack::Stack;
 use crate::syntax_error::{Message, SyntaxError};
 use bun_ast::expr::Data;
@@ -226,6 +227,12 @@ impl<'a> std::ops::Index<Id> for Tree<'a> {
 
 /// The properties of a node: tokens that are a comment, a tag or an anchor.
 type Props = smallvec::SmallVec<[SourceToken; 4]>;
+
+#[derive(Copy, Clone)]
+enum FlowCollection {
+    Mapping,
+    Sequence,
+}
 
 struct Context<'c, 'a> {
     text: &'a [u8],
@@ -691,12 +698,15 @@ impl<'a> Context<'_, 'a> {
     /// the index in `self.pending` where its items start.
     fn finish_flow_collection(
         &mut self,
-        kind: Kind,
-        end_kind: TokenKind,
+        collection: FlowCollection,
         start: SourceToken,
         children: usize,
         props: &[SourceToken],
     ) -> Result<Id> {
+        let (kind, end_kind) = match collection {
+            FlowCollection::Mapping => (Kind::FlowMapping, TokenKind::MappingEnd),
+            FlowCollection::Sequence => (Kind::FlowSequence, TokenKind::SequenceEnd),
+        };
         self.take_comments();
         while self.take(TokenKind::CollectEntry).is_some() {
             self.take_comments();
@@ -715,13 +725,7 @@ impl<'a> Context<'_, 'a> {
             let child = self.transform_pair(property, Kind::FlowMappingItem, Props::new())?;
             self.pending.push(child);
         }
-        self.finish_flow_collection(
-            Kind::FlowMapping,
-            TokenKind::MappingEnd,
-            start,
-            children,
-            props,
-        )
+        self.finish_flow_collection(FlowCollection::Mapping, start, children, props)
     }
 
     fn transform_flow_seq(&mut self, sequence: &E::Array, props: &[SourceToken]) -> Result<Id> {
@@ -749,13 +753,7 @@ impl<'a> Context<'_, 'a> {
             };
             self.pending.push(child);
         }
-        self.finish_flow_collection(
-            Kind::FlowSequence,
-            TokenKind::SequenceEnd,
-            start,
-            children,
-            props,
-        )
+        self.finish_flow_collection(FlowCollection::Sequence, start, children, props)
     }
 
     /// Creates a node of `kind` that spans `self.pending[children..]` and takes them as its children.
@@ -1237,12 +1235,11 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
     if start.offset == end.offset {
         return;
     }
-    let column_of = |id: Id, is_start: bool| {
+    let column_of = |id: Id, edge: Edge| {
         let position = nodes[id.index()].position;
-        if is_start {
-            position.start.column
-        } else {
-            position.end.column
+        match edge {
+            Edge::Start => position.start.column,
+            Edge::End => position.end.column,
         }
     };
     let (start_line, end_line) = (start.line as usize - 1, end.line as usize - 1);
@@ -1250,7 +1247,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
         && let Some(line) = table.get_mut(start_line)
         && line
             .leading_attachable_node
-            .is_none_or(|it| start.column < column_of(it, true))
+            .is_none_or(|it| start.column < column_of(it, Edge::Start))
     {
         line.leading_attachable_node = Some(id);
     }
@@ -1260,7 +1257,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
         && let Some(line) = table.get_mut(end_line)
         && line
             .trailing_attachable_node
-            .is_none_or(|it| end.column >= column_of(it, false))
+            .is_none_or(|it| end.column >= column_of(it, Edge::End))
     {
         line.trailing_attachable_node = Some(id);
     }
@@ -1278,7 +1275,7 @@ fn init_node_table(nodes: &[Node<'_>], table: &mut [Line], id: Id, stack: &Stack
             if let Some(line) = table.get_mut(index)
                 && line
                     .trailing_node
-                    .is_none_or(|it| end.column >= column_of(it, false))
+                    .is_none_or(|it| end.column >= column_of(it, Edge::End))
             {
                 line.trailing_node = Some(id);
             }

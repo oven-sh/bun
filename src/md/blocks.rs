@@ -28,8 +28,8 @@ impl Parser<'_> {
         }
 
         self.end_current_block()?;
-        if self.track {
-            self.renderer.ptr.line_starts(&self.line_starts);
+        if let Some(track) = &self.track {
+            self.renderer.ptr.line_starts(&track.line_starts);
         }
 
         // Build ref def hashtable
@@ -53,8 +53,8 @@ impl Parser<'_> {
     ) -> Result<(), parser::Error> {
         let mut off = off_start;
         self.line_beg = off_start;
-        if self.track {
-            self.line_starts.push(off_start);
+        if let Some(track) = &mut self.track {
+            track.line_starts.push(off_start);
         }
         let mut total_indent: u32 = 0;
         let mut n_parents: u32 = 0;
@@ -259,7 +259,9 @@ impl Parser<'_> {
                     // A list item can begin with at most one blank line.
                     if n_parents > 0
                         && self.containers[(n_parents - 1) as usize].ch != b'>'
-                        && !self.containers[(n_parents - 1) as usize].is_task
+                        && self.containers[(n_parents - 1) as usize]
+                            .task_mark
+                            .is_none()
                         && n_brothers + n_children == 0
                         && self.current_block.is_none()
                         && self.last_header_opens_list_item
@@ -306,10 +308,11 @@ impl Parser<'_> {
                 && (self.text[off as usize] == b'=' || self.text[off as usize] == b'-')
                 && n_parents == self.n_containers
             {
-                let setext_result = self.is_setext_underline(off);
-                if setext_result.is_setext && !self.current_block_is_only_ref_defs() {
+                if let Some(level) = self.match_setext_underline(off)
+                    && !self.current_block_is_only_ref_defs()
+                {
                     line.r#type = LineType::Setextunderline;
-                    line.data = setext_result.level;
+                    line.data = level;
                     break;
                 }
             }
@@ -329,8 +332,7 @@ impl Parser<'_> {
 
             // Check for brother container (another list item in same list)
             if n_parents < self.n_containers && n_brothers + n_children == 0 {
-                let cont_result = self.is_container_mark(line.indent, off);
-                if cont_result.is_container {
+                if let Some(cont_result) = self.match_container_mark(line.indent, off) {
                     if self.is_container_compatible(
                         &self.containers[n_parents as usize],
                         &cont_result.container,
@@ -385,8 +387,7 @@ impl Parser<'_> {
 
             // Check for new container block
             if line.indent < self.code_indent_offset {
-                let cont_result = self.is_container_mark(line.indent, off);
-                if cont_result.is_container {
+                if let Some(cont_result) = self.match_container_mark(line.indent, off) {
                     container = cont_result.container;
                     container.mark_beg = off;
                     container.mark_end = cont_result.off;
@@ -501,8 +502,7 @@ impl Parser<'_> {
                 && off < self.size
                 && self.text[off as usize] == b'#'
             {
-                let atx_result = self.is_atx_header_line(off);
-                if atx_result.is_atx {
+                if let Some(atx_result) = self.match_atx_header_line(off) {
                     line.r#type = LineType::Atxheader;
                     line.data = atx_result.level;
                     line.beg = atx_result.content_beg;
@@ -543,10 +543,9 @@ impl Parser<'_> {
                     || self.text[off as usize] == b'~'
                     || (self.text[off as usize] == b'$' && self.flags.math_blocks))
             {
-                let fence_result = self.is_opening_code_fence(off);
-                if fence_result.is_fence {
+                if let Some(fence_data) = self.match_opening_code_fence(off) {
                     line.r#type = LineType::Fencedcode;
-                    line.data = fence_result.fence_data;
+                    line.data = fence_data;
                     line.enforce_new_block = true;
                     break;
                 }
@@ -621,14 +620,14 @@ impl Parser<'_> {
                     line.enforce_new_block = true;
                     line.r#type = LineType::Html;
                     let end = end.clamp(off, self.size);
-                    while self.track
+                    while let Some(track) = &mut self.track
                         && let Some(len) = bun_core::strings::index_of_char_usize(
                             &self.text[off as usize..end as usize],
                             b'\n',
                         )
                     {
                         off += len as OFF + 1;
-                        self.line_starts.push(off);
+                        track.line_starts.push(off);
                     }
                     off = end;
                     break;
@@ -651,8 +650,7 @@ impl Parser<'_> {
                     || self.text[off as usize] == b':')
                 && n_parents == self.n_containers
             {
-                let tbl_result = self.is_table_underline(off);
-                if tbl_result.is_underline
+                if let Some(col_count) = self.match_table_underline(off)
                     && self.current_block.is_some()
                     && let [lines_before @ .., header_line] = self.current_block_lines()
                 {
@@ -663,12 +661,12 @@ impl Parser<'_> {
                         && compat::indented_line_is_no_table_header(&self.flags);
                     let interrupts_paragraph = !lines_before.is_empty()
                         && compat::table_does_not_interrupt_a_paragraph(&self.flags);
-                    if (header_cols == tbl_result.col_count
+                    if (header_cols == col_count
                         || compat::table_header_has_any_number_of_cells(&self.flags))
                         && !is_header_too_far_in
                         && !interrupts_paragraph
                     {
-                        line.data = tbl_result.col_count;
+                        line.data = col_count;
                         line.r#type = LineType::Tableunderline;
                         break;
                     }
@@ -713,8 +711,7 @@ impl Parser<'_> {
                     } else {
                         &mut container
                     };
-                    task_container.is_task = true;
-                    task_container.task_mark_off = OFF::try_from(tmp + 1).expect("int cast");
+                    task_container.task_mark = Some(self.text[(tmp + 1) as usize]);
                     off = OFF::try_from(tmp + 3).expect("int cast");
                     while off < self.size && helpers::is_blank(self.text[off as usize]) {
                         off += 1;
@@ -814,21 +811,15 @@ impl Parser<'_> {
             // Close old LI, open new LI
             self.push_container_block(
                 BlockType::Li,
-                if self.containers[n_parents as usize].is_task {
-                    self.text[self.containers[n_parents as usize].task_mark_off as usize] as u32
-                } else {
-                    0
-                },
+                self.containers[n_parents as usize]
+                    .task_mark
+                    .map_or(0, u32::from),
                 types::BLOCK_CONTAINER_CLOSER,
                 (self.line_beg, self.container_end(n_parents), 0),
             )?;
             self.push_container_block(
                 BlockType::Li,
-                if container.is_task {
-                    self.text[container.task_mark_off as usize] as u32
-                } else {
-                    0
-                },
+                container.task_mark.map_or(0, u32::from),
                 types::BLOCK_CONTAINER_OPENER,
                 (
                     self.containers[n_parents as usize].mark_beg,
@@ -836,15 +827,14 @@ impl Parser<'_> {
                     self.containers[n_parents as usize].mark_indent,
                 ),
             )?;
-            self.containers[n_parents as usize].is_task = container.is_task;
-            self.containers[n_parents as usize].task_mark_off = container.task_mark_off;
+            self.containers[n_parents as usize].task_mark = container.task_mark;
         }
 
         if n_children > 0 {
             self.enter_child_containers(n_children)?;
         }
 
-        if self.track {
+        if self.track.is_some() {
             let count = match is_empty {
                 true => self.containers_up_to_quote(),
                 false => self.n_containers,
@@ -1131,7 +1121,7 @@ impl Parser<'_> {
             if end_pos >= merged.len() && (end_pos == pos || merged[end_pos - 1] != b'\n') {
                 newlines += 1;
             }
-            if self.track {
+            if self.track.is_some() {
                 let lines = &self.block_lines[self.current_block_first_line..];
                 let first = lines.get(lines_consumed as usize);
                 let last = lines.get((lines_consumed + newlines).saturating_sub(1) as usize);

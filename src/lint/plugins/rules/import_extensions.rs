@@ -107,14 +107,14 @@ impl Rule for Extensions {
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
         let mut on = On::new().finish();
-        if file.language().is_oxlint && file.mentions("require") {
+        if file.language().is_oxlint() && file.mentions("require") {
             on = on.exprs(&[ExprTag::Call]);
         }
         on
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<State<'a>> {
-        if !file.language().is_oxlint {
+        if !file.language().is_oxlint() {
             return Visitor::of(SYSTEMS)
                 .may_visit(file)
                 .then(|| State(FxHashMap::default()));
@@ -143,7 +143,7 @@ impl Rule for Extensions {
 
     fn finish(&self, cx: &mut Cx<'_, Self>) {
         // oxlint uses its module records, which only cover the linted files. The plugin uses the resolver.
-        if cx.language().is_oxlint {
+        if cx.language().is_oxlint() {
             if !cx.state.0.is_empty() {
                 self.check_module_record(cx);
             }
@@ -272,7 +272,7 @@ impl Props {
         let resolve = |name: &[u8]| {
             types
                 .resolvers()
-                .resolve(cx.file(), name, visited.is_require)
+                .resolve(cx.file(), name, visited.module_system)
         };
         let resolved_path = resolve(import_path);
         let extension = paths::extname(resolved_path.file().unwrap_or(import_path))

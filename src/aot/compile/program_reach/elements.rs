@@ -130,7 +130,9 @@ impl FileScan<'_, '_> {
                 && match unit.part {
                     Part::Declarator(_) | Part::Class(_) => true,
                     Part::Statement(statement) => matches!(hir[statement].kind, StmtKind::Expr(_)),
-                    Part::Bodies => matches!(unit.functions[..], [it] if declared.contains(&it)),
+                    Part::Bodies | Part::ClassBodies { .. } => {
+                        matches!(unit.functions[..], [it] if declared.contains(&it))
+                    }
                     Part::InnerModule(_) => false,
                 };
             if statement_of[region] == region as u32

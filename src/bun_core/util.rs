@@ -3066,6 +3066,7 @@ pub mod hash {
 pub mod base64 {
     use crate::vec::BorrowedBuf;
     use bun_simdutf_sys::simdutf;
+    use bun_simdutf_sys::simdutf::base64::Alphabet;
 
     /// Max encoded length for `source.len()` input bytes (standard alphabet,
     /// padded). Port of `bun.base64.encodeLen`.
@@ -3078,7 +3079,7 @@ pub mod base64 {
     /// `bun.base64.encode` — standard alphabet, padded. Returns bytes written.
     pub fn encode(dest: &mut [u8], source: &[u8]) -> usize {
         let mut dest = BorrowedBuf::from(dest);
-        simdutf::base64::encode(source, dest.unfilled(), false);
+        simdutf::base64::encode(source, dest.unfilled(), Alphabet::Standard);
         dest.len()
     }
 
@@ -3794,16 +3795,24 @@ pub fn replace_restart_arguments(replace: impl Fn(&[u8]) -> Option<&'static [u8]
     });
 }
 
-/// Port of `bun.reloadProcess`. `may_return == true` → returns on failure; `false` → exits with 1.
+/// What `reload_process` does when its call does not replace the process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OnReloadFailure {
+    Return,
+    /// Exits with 1, panics on Windows, and parks when another thread is reloading.
+    Exit,
+}
+
+/// Port of `bun.reloadProcess`.
 /// `on_before_reload_process_posix` clears CLOEXEC on stdio/IPC and resets caught signal
 /// dispositions on all POSIX; the close_range sweep is Linux/BSD only.
-pub fn reload_process(clear_terminal: bool, may_return: bool) {
+pub fn reload_process(clear_terminal: bool, on_failure: OnReloadFailure) {
     // Exactly one thread may perform the reload: the JS thread and the watcher's grace-window
     // fallback can both reach here, and concurrent execve prep crashes on musl. The swap elects a
     // winner; a loser parks or returns. A thread that already owns the reload may re-enter.
     let owns_reload = RELOAD_IN_PROGRESS_ON_CURRENT_THREAD.with(|c| c.get());
     if !owns_reload && RELOAD_IN_PROGRESS.swap(true, AOrdering::SeqCst) {
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         park_until_reloaded();
@@ -3827,13 +3836,13 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
         let rc = TerminateProcess(GetCurrentProcess(), WATCHER_RELOAD_EXIT);
         if rc == 0 {
             let err = GetLastError();
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process: {}", (err,));
                 return;
             }
             panic!("Error while reloading process: {}", err);
         } else {
-            if may_return {
+            if on_failure == OnReloadFailure::Return {
                 crate::output::err_generic("Failed to reload process", ());
                 return;
             }
@@ -3891,7 +3900,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
             bstr::BStr::new(exec_path.as_bytes()),
             crate::system_errno_name(errno).unwrap_or("unknown error"),
         );
-        if may_return {
+        if on_failure == OnReloadFailure::Return {
             return;
         }
         crate::Global::exit(1);
@@ -3901,7 +3910,7 @@ pub fn reload_process(clear_terminal: bool, may_return: bool) {
     {
         // Bun only targets POSIX + Windows; any other target
         // is a build-time error, not a runtime panic.
-        let _ = (clear_terminal, may_return);
+        let _ = (clear_terminal, on_failure);
         compile_error!("unsupported platform for reload_process");
     }
 }

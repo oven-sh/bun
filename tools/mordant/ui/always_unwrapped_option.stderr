@@ -1,0 +1,67 @@
+warning: `Conn.sock` is unwrapped at all 2 of its reads and `None` is never handled, so `None` can only crash
+  --> $DIR/always_unwrapped_option.rs:5:5
+   |
+LL |     sock: Option<u32>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: one of the reads
+  --> $DIR/always_unwrapped_option.rs:20:9
+   |
+LL |         self.sock.unwrap()
+   |         ^^^^^^^^^
+   = help: store the `sock` value itself and b$DIRld `Conn` once you have it. Or split `Conn` into a type without `sock` and one with it
+   = note: `#[warn(always_unwrapped_option)]` on by default
+
+warning: `Derived.sock` is unwrapped at all 2 of its reads and `None` is never handled, so `None` can only crash
+  --> $DIR/always_unwrapped_option.rs:53:5
+   |
+LL |     sock: Option<u32>,
+   |     ^^^^^^^^^^^^^^^^^
+   |
+note: one of the reads
+  --> $DIR/always_unwrapped_option.rs:58:9
+   |
+LL |         self.sock.unwrap()
+   |         ^^^^^^^^^
+   = help: store the `sock` value itself and b$DIRld `Derived` once you have it. Or split `Derived` into a type without `sock` and one with it
+
+warning: `tag` and `alt` of `Conn` are placeholders unless `sock` is `Some`, and only read then
+  --> $DIR/always_unwrapped_option.rs:6:5
+   |
+LL |     tag: Option<u32>,
+   |     ^^^
+   |
+note: one of the reads of `tag`
+  --> $DIR/always_unwrapped_option.rs:29:9
+   |
+LL |         self.tag.unwrap_or(0)
+   |         ^^^^^^^^
+note: one of the reads of `alt`
+  --> $DIR/always_unwrapped_option.rs:38:9
+   |
+LL |         self.alt.expect("set at startup")
+   |         ^^^^^^^^
+   = help: make `sock` an enum that carries `tag` and `alt` in that case
+   = note: `#[warn(field_valid_only_when)]` on by default
+
+warning: `tag` and `alt` of `Conn` hold one state: `tag` and `alt` are always `Some` together
+  --> $DIR/always_unwrapped_option.rs:6:5
+   |
+LL |     tag: Option<u32>,
+   |     ^^^
+   |
+note: `tag` can be `Some` from here
+  --> $DIR/always_unwrapped_option.rs:45:5
+   |
+LL |     c.tag = Some(2);
+   |     ^^^^^^^^^^^^^^^
+note: `alt` can be `Some` from here
+  --> $DIR/always_unwrapped_option.rs:46:5
+   |
+LL |     c.alt = Some(3);
+   |     ^^^^^^^^^^^^^^^
+   = help: replace them with an enum of the 2 of 4 combinations that occur: none, `tag` + `alt`
+   = note: `#[warn(options_as_enum)]` on by default
+
+warning: 4 warnings emitted
+

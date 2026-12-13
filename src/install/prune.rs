@@ -17,6 +17,7 @@ use bun_threading::{WaitGroup, WorkPool};
 
 use crate::isolated_install::installer::Installer;
 use crate::isolated_install::store::{EntryColumns as _, NodeColumns as _, entry as store_entry};
+use crate::isolated_install::symlinker::Strategy;
 use crate::isolated_install::{Store, build_whole_store};
 use crate::lockfile::package::PackageColumns as _;
 use crate::lockfile::tree::is_filtered_dependency_or_workspace;
@@ -312,7 +313,7 @@ pub fn prune(manager: &mut PackageManager, original_cwd: &[u8]) -> crate::Result
 
     let staging_lock = StagingLock::acquire();
     let mut plan = Plan {
-        leftovers: !staging_lock.is_busy,
+        leftovers: !staging_lock.is_busy(),
         ..Default::default()
     };
     // The root `node_modules` is checked even if `--filter` excludes the root package, because the
@@ -828,15 +829,13 @@ fn hoist_tree(
     let result = unsafe {
         let lf: *mut Lockfile = &raw mut *(*pm).lockfile;
         let log = (*pm).log;
-        let options = (!all_rows).then_some(&*pm);
-        (*lf).hoist::<{ tree::BuilderMethod::Filter }>(
-            log,
-            options,
-            install_root_dependencies,
+        let filter = (!all_rows).then_some(tree::InstallFilter {
+            manager: &*pm,
             workspace_filters,
-            None,
-            layout,
-        )
+            install_root_dependencies,
+            packages_to_install: None,
+        });
+        (*lf).hoist::<{ tree::BuilderMethod::Filter }>(log, filter, layout)
     };
     match result {
         Ok(_) => Ok(saved),
@@ -1153,13 +1152,11 @@ fn installed_package_json(package: &Dir) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
     let source = bun_ast::Source::init_path_string_owned(b"package.json", bytes);
     let log = bun_ast::Log::init();
     let mut checker = crate::bun_json::PackageJSONVersionChecker::init(&source, &log);
-    if checker.parse().is_err() || checker.has_errors() || !checker.has_found_name {
+    if checker.parse().is_err() || checker.has_errors() {
         return None;
     }
-    let version = checker
-        .has_found_version
-        .then(|| checker.found_version().to_vec());
-    Some((checker.found_name().to_vec(), version))
+    let name = checker.found_name()?.to_vec();
+    Some((name, checker.found_version().map(<[u8]>::to_vec)))
 }
 
 // https://github.com/oven-sh/bun/issues/13563
@@ -3099,7 +3096,13 @@ fn hand_over_names(plan: &Plan, lost_bins: &[usize], layout: Layout, manager: &P
         // An entry's folder name depends on its peers, which depend on the options of the install
         // that created it, so this run's name for the entry may not exist on disk.
         if !is_dangling(&store_dir, &package) {
-            let _ = Installer::link_hidden_name(store, lockfile, entry_id, name, false);
+            let _ = Installer::link_hidden_name(
+                store,
+                lockfile,
+                entry_id,
+                name,
+                Strategy::ExpectExisting,
+            );
         }
     }
 }

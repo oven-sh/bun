@@ -3,7 +3,7 @@
 //! The code is parsed separately, and the JavaScript formatter writes it into the same document as the HTML, so its
 //! line breaks depend on where it is.
 
-use super::map_strings::{MapString, write_mapped};
+use super::map_strings::{LineBreaks, MapString, write_mapped};
 use crate::ir::element::{Interned, TextWidth};
 use crate::js::ast_nodes::node_as_ast_nodes;
 use crate::js::comments::{self, NO_COMMENTS};
@@ -32,6 +32,15 @@ pub(crate) enum Syntax {
     Ts,
     /// Only TypeScript with JSX, which is how oxfmt parses them if one has `lang="tsx"`.
     Tsx,
+}
+
+impl Syntax {
+    pub(crate) fn babel_for(language: ScriptLanguage) -> Syntax {
+        match language {
+            ScriptLanguage::TypeScript => Syntax::BabelTs,
+            ScriptLanguage::JavaScript => Syntax::Babel,
+        }
+    }
 }
 
 /// `sourceType`
@@ -78,7 +87,7 @@ pub fn is_probably_jsx(text: &[u8]) -> bool {
 pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> FormatOptions {
     FormatOptions {
         // In an attribute, double quotes would have to be written as entities.
-        quote_style: if in_html.is_in_attribute || in_html.has_single_quotes {
+        quote_style: if in_html.place.is_in_attribute() || in_html.has_single_quotes {
             QuoteStyle::Single
         } else {
             options.quote_style
@@ -96,8 +105,7 @@ pub(crate) fn options_in_html(options: &FormatOptions, in_html: InHtml) -> Forma
         require_pragma: false,
         check_ignore_pragma: false,
         is_in_markdown: false,
-        is_mdx_jsx: false,
-        is_mdx_es_syntax: false,
+        mdx: None,
         sort_imports: None,
         jsdoc: None,
         ..options.clone()
@@ -128,12 +136,12 @@ impl<'p> Parse<'p> {
         Parse::new(f.context().parse_javascript, f.options())
     }
 
-    pub(crate) fn call(self, path: &[u8], text: &[u8], is_script: bool, then: Then<'_>) {
-        let code = Code {
-            path,
-            text,
-            is_script,
-        };
+    pub(crate) fn module(self, path: &[u8], text: &[u8], then: Then<'_>) {
+        self.call(path, text, ProgramKind::Module, then);
+    }
+
+    fn call(self, path: &[u8], text: &[u8], kind: ProgramKind, then: Then<'_>) {
+        let code = Code { path, text, kind };
         match self {
             Parse::Function(parse) => parse(code, then),
             Parse::Closure(parse) => parse(code, then),
@@ -211,16 +219,16 @@ pub(crate) fn with_file(
             how => sorts_text = how,
         }
     }
-    let kinds: &[bool] = match source_type {
-        SourceType::Script => &[true],
-        SourceType::Module => &[false],
-        SourceType::Unknown => &[false, true],
+    let kinds: &[ProgramKind] = match source_type {
+        SourceType::Script => &[ProgramKind::Script],
+        SourceType::Module => &[ProgramKind::Module],
+        SourceType::Unknown => &[ProgramKind::Module, ProgramKind::Script],
     };
     for path in paths {
-        for &is_script in kinds {
+        for &kind in kinds {
             let mut attempt = |code: &[u8], sorts_text: Option<&SortImports>| {
                 let mut result = Attempt::ParseFailed;
-                parse.call(path, code, is_script, &mut |file| {
+                parse.call(path, code, kind, &mut |file| {
                     if file.has_parse_errors()
                         || rejected_by_prettier_with(file, TypesInJavaScript::Rejected)
                     {
@@ -272,7 +280,7 @@ pub(crate) fn with_file(
 pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) -> Option<Vec<u8>> {
     for path in [&b"dummy.tsx"[..], b"dummy.ts", b"dummy.jsx"] {
         let mut sorted = None;
-        parse.call(path, code, false, &mut |file| {
+        parse.module(path, code, &mut |file| {
             if !file.has_parse_errors() {
                 sorted = Some(sorted_text(file, how));
             }
@@ -286,7 +294,7 @@ pub(crate) fn sorted_script(parse: Parse<'_>, code: &[u8], how: &SortImports) ->
 
 /// The language around an expression with classes.
 #[derive(Copy, Clone, PartialEq, Eq)]
-enum Host {
+pub(crate) enum Host {
     Vue,
     Angular,
     Svelte,
@@ -398,20 +406,17 @@ pub(crate) fn with_sorted_classes(
     parse: Parse<'_>,
     code: &[u8],
     tailwind: &Tailwind,
-    is_angular: bool,
+    host: Host,
 ) -> Option<Vec<u8>> {
     const BEFORE: &[u8] = b"let __prettier_temp__ = ";
     let source = [BEFORE, code].concat();
     let mut changes = None;
     for path in paths_of(Syntax::BabelTs, code) {
-        parse.call(path, &source, false, &mut |file| {
+        parse.module(path, &source, &mut |file| {
             if !file.has_parse_errors() {
                 let mut sorter = ClassSorter {
                     tailwind,
-                    host: match is_angular {
-                        true => Host::Angular,
-                        false => Host::Vue,
-                    },
+                    host,
                     enclosing: Vec::new(),
                     changes: Vec::new(),
                 };
@@ -536,35 +541,41 @@ fn should_hug_js_expression(e: Expr<'_>, root: HtmlRoot) -> bool {
     }
 }
 
+/// What a [`Hug`] comes to for a given root.
+#[derive(Copy, Clone)]
+pub(crate) enum Wrapper {
+    /// `group(doc)`
+    Group,
+    /// `printExpand(doc)`
+    Expand,
+    Nothing,
+}
+
 impl Hug {
-    /// Returns whether `formatAttributeValue` hugs a root that contains `e`, or `None` if it isn't called.
-    fn should_hug_expression(self, e: Expr<'_>, root: HtmlRoot) -> Option<bool> {
-        match self {
-            Hug::Expression => Some(should_hug_js_expression(e, root)),
-            _ => self.should_hug_non_expression(),
+    /// For a root that contains `e`.
+    fn around_expression(self, e: Expr<'_>, root: HtmlRoot) -> Wrapper {
+        match self == Hug::Expression && should_hug_js_expression(e, root) {
+            true => Wrapper::Group,
+            false => self.around_non_expression(),
         }
     }
 
-    /// The same, for a root that `shouldHugJsExpression` rejects.
-    pub(crate) fn should_hug_non_expression(self) -> Option<bool> {
+    /// For a root that `shouldHugJsExpression` rejects.
+    pub(crate) fn around_non_expression(self) -> Wrapper {
         match self {
-            Hug::Always => Some(true),
-            Hug::Never | Hug::Expression => Some(false),
-            Hug::Bare => None,
+            Hug::Always => Wrapper::Group,
+            Hug::Never | Hug::Expression => Wrapper::Expand,
+            Hug::Bare => Wrapper::Nothing,
         }
     }
 }
 
 /// Writes `content` wrapped the way `formatAttributeValue` does.
-pub(crate) fn write_hugged<'b>(
-    should_hug: Option<bool>,
-    content: &impl Format<'b>,
-    f: &mut Formatter<'b>,
-) {
-    match should_hug {
-        None => write!(f, content),
-        Some(true) => write!(f, group(content)),
-        Some(false) => write!(
+pub(crate) fn write_hugged<'b>(wrapper: Wrapper, content: &impl Format<'b>, f: &mut Formatter<'b>) {
+    match wrapper {
+        Wrapper::Nothing => write!(f, content),
+        Wrapper::Group => write!(f, group(content)),
+        Wrapper::Expand => write!(
             f,
             [
                 indent(&format_args!(soft_line_break(), content)),
@@ -679,7 +690,7 @@ pub(crate) fn write_path(f: &mut Formatter<'_>, code: &[u8], hug: Hug) -> bool {
             }
         }
     });
-    write_hugged(hug.should_hug_non_expression(), &content, f);
+    write_hugged(hug.around_non_expression(), &content, f);
     true
 }
 
@@ -688,7 +699,7 @@ pub(crate) fn write_path(f: &mut Formatter<'_>, code: &[u8], hug: Hug) -> bool {
 pub(crate) fn write_expression(
     f: &mut Formatter<'_>,
     code: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     in_html: InHtml,
     hug: Hug,
 ) -> bool {
@@ -696,10 +707,9 @@ pub(crate) fn write_expression(
         return true;
     }
     let wrapped = [b"(", code, b"\n)"].concat();
-    let path = if is_typescript {
-        EXPRESSION_TS
-    } else {
-        EXPRESSION_JSX
+    let path = match language {
+        ScriptLanguage::TypeScript => EXPRESSION_TS,
+        ScriptLanguage::JavaScript => EXPRESSION_JSX,
     };
     with_file(
         f,
@@ -712,11 +722,11 @@ pub(crate) fn write_expression(
             let Some(e) = expression_of(file) else {
                 return false;
             };
-            let should_hug = hug.should_hug_expression(e, in_html.root);
+            let wrapper = hug.around_expression(e, in_html.root);
             let content = format_with(|f| {
                 write!(f, e);
             });
-            write_hugged(should_hug, &content, f);
+            write_hugged(wrapper, &content, f);
             true
         },
     )
@@ -762,7 +772,7 @@ pub(crate) fn write_angular_expression(
         ..options_in_html(f.options(), in_html)
     };
     let mut is_written = false;
-    parse.call(EXPRESSION_TS, expression.code, false, &mut |file| {
+    parse.module(EXPRESSION_TS, expression.code, &mut |file| {
         let Some(e) = expression_of(file).filter(|_| !file.has_parse_errors()) else {
             return;
         };
@@ -773,7 +783,7 @@ pub(crate) fn write_angular_expression(
                 None => return,
             },
         };
-        let should_hug = hug.should_hug_expression(e, in_html.root);
+        let wrapper = hug.around_expression(e, in_html.root);
         // An assignment only goes without parentheses in an `NGChainedExpression`.
         let needs_parentheses = e.tag() == ExprTag::Assign && in_html.root != HtmlRoot::NgAction;
         let content = format_with(|f| {
@@ -791,7 +801,7 @@ pub(crate) fn write_angular_expression(
             write_rest(f);
         });
         let context = JsFormatContext::new(file, options.clone(), &NO_COMMENTS);
-        f.write_embedded(context, source, |f| write_hugged(should_hug, &content, f));
+        f.write_embedded(context, source, |f| write_hugged(wrapper, &content, f));
         is_written = true;
     });
     is_written
@@ -814,7 +824,7 @@ pub(crate) fn write_program_in_attribute(
         Piece::Other,
         &mut |file, f| {
             let content = format_with(|f| write_statements(file, f));
-            write_hugged(hug.should_hug_non_expression(), &content, f);
+            write_hugged(hug.around_non_expression(), &content, f);
             true
         },
     )
@@ -836,7 +846,7 @@ pub(crate) enum Binding {
 pub(crate) fn write_binding(
     f: &mut Formatter<'_>,
     code: &[u8],
-    is_typescript: bool,
+    language: ScriptLanguage,
     in_html: InHtml,
     (binding, flavor): (Binding, Flavor),
 ) -> bool {
@@ -845,11 +855,7 @@ pub(crate) fn write_binding(
         Binding::TypeParameters => (b"type T<", b"> = any"),
     };
     let program = [before, code, after].concat();
-    let syntax = if is_typescript {
-        Syntax::BabelTs
-    } else {
-        Syntax::Babel
-    };
+    let syntax = Syntax::babel_for(language);
     with_file(
         f,
         &program,
@@ -868,11 +874,11 @@ pub(crate) fn write_binding(
                         f.join_with(&separator).entries(alias.type_params().iter());
                     });
                     // The root is a `File`, which `shouldHugJsExpression` doesn't hug.
-                    write_hugged(Some(false), &content, f);
+                    write_hugged(Wrapper::Expand, &content, f);
                 }
                 (Binding::Parameters | Binding::ForLeft, StmtKind::Fn(func)) => {
                     // Only TypeScript has a `this` parameter.
-                    if func.this_param().is_some() && !is_typescript {
+                    if func.this_param().is_some() && language == ScriptLanguage::JavaScript {
                         return false;
                     }
                     let list = format_with(|f| {
@@ -908,7 +914,7 @@ impl MapString for QuoteEntities {
         strings::contains_char(text, b'"')
     }
 
-    fn write(&mut self, text: &[u8], is_one_string: bool, f: &mut Formatter<'_>) {
+    fn write(&mut self, text: &[u8], line_breaks: LineBreaks, f: &mut Formatter<'_>) {
         let mut replaced = Vec::with_capacity(text.len() + 16);
         for (index, part) in strings::split(text, b"\"").enumerate() {
             if index > 0 {
@@ -916,9 +922,9 @@ impl MapString for QuoteEntities {
             }
             replaced.extend_from_slice(part);
         }
-        match is_one_string {
-            true => write_string(&replaced, f),
-            false => f.write_text(&replaced, None),
+        match line_breaks {
+            LineBreaks::Characters => write_string(&replaced, f),
+            LineBreaks::None | LineBreaks::LiteralLines => f.write_text(&replaced, None),
         }
     }
 }

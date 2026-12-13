@@ -109,7 +109,7 @@ fn nested_defines_have_separate_values() {
     assert_eq!(follow(&[("b", PLAIN), ("c", PLAIN), ("d", PLAIN)]), None);
     assert_eq!(follow(&[("b", PLAIN), ("d", PLAIN)]), None);
     assert_eq!(follow(&[("c", PLAIN)]), None);
-    assert!(!follow(&[("b", PLAIN)]).unwrap().is_dropped);
+    assert!(!follow(&[("b", PLAIN)]).unwrap().is_dropped());
 }
 
 #[test]
@@ -140,7 +140,7 @@ fn index_link_hides_value_where_path_ends_with_it() {
     assert_eq!(value_at(&[("b", INDEX), ("c", PLAIN)]), Some(number(2.0)));
 
     let minifying = FoldInputs {
-        has_names_for_brackets: true,
+        minifies_syntax: true,
         ..inputs
     };
     let b = workspace.follow(&minifying, a, &[("b", INDEX)]).unwrap();
@@ -157,7 +157,7 @@ fn index_link_ends_dropped_path() {
     let follow = |links: &[(&str, LinkForm)]| workspace.follow(&inputs, console, links);
     assert_eq!(follow(&[("log", INDEX)]), None);
     assert_eq!(follow(&[("log", PLAIN), ("call", INDEX)]), None);
-    assert!(follow(&[("log", PLAIN)]).unwrap().is_dropped);
+    assert!(follow(&[("log", PLAIN)]).unwrap().is_dropped());
 }
 
 #[test]
@@ -196,7 +196,7 @@ fn dropped_path_covers_members() {
                 .map(|&member| (member, is_in_optional_chain))
                 .collect();
             let state = workspace.follow(&inputs, console, &links).unwrap();
-            assert!(state.is_dropped, "{links:?}");
+            assert!(state.is_dropped(), "{links:?}");
             assert_eq!(inputs.value_of(state), None, "{links:?}");
         }
     }
@@ -210,13 +210,13 @@ fn dropped_member_path_excludes_siblings() {
     let console = workspace.global("console");
     let inputs = workspace.inputs(&[], &[workspace.path(console, &["debug"])]);
     let follow = |links: &[(&str, LinkForm)]| workspace.follow(&inputs, console, links);
-    assert!(!follow(&[]).unwrap().is_dropped);
+    assert!(!follow(&[]).unwrap().is_dropped());
     assert_eq!(follow(&[("log", PLAIN)]), None);
-    assert!(follow(&[("debug", PLAIN)]).unwrap().is_dropped);
+    assert!(follow(&[("debug", PLAIN)]).unwrap().is_dropped());
     assert!(
         follow(&[("debug", PLAIN), ("bind", PLAIN)])
             .unwrap()
-            .is_dropped
+            .is_dropped()
     );
 }
 
@@ -227,8 +227,12 @@ fn optional_link_breaks_dropped_path() {
     let workspace = Workspace::new(&session);
     let tools = workspace.global("tools");
     let inputs = workspace.inputs(&[], &[workspace.path(tools, &["log", "trace"])]);
-    let is_dropped =
-        |links: &[(&str, LinkForm)]| workspace.follow(&inputs, tools, links).unwrap().is_dropped;
+    let is_dropped = |links: &[(&str, LinkForm)]| {
+        workspace
+            .follow(&inputs, tools, links)
+            .unwrap()
+            .is_dropped()
+    };
     assert!(is_dropped(&[("log", PLAIN), ("trace", PLAIN)]));
     assert!(!is_dropped(&[("log", OPTIONAL), ("trace", PLAIN)]));
     assert!(!is_dropped(&[("log", PLAIN), ("trace", OPTIONAL)]));
@@ -252,7 +256,7 @@ fn define_below_dropped_path_has_value() {
     );
     let level = workspace.follow(&inputs, console, &[("level", PLAIN)]);
     assert_eq!(inputs.value_of(level.unwrap()), Some(number(1.0)));
-    assert!(level.unwrap().is_dropped);
+    assert!(level.unwrap().is_dropped());
 }
 
 #[test]
@@ -358,7 +362,7 @@ fn define_values_keep_their_kind() {
     for (name, value) in values {
         let root = inputs.root(workspace.global(name)).unwrap();
         assert_eq!(inputs.value_of(root), Some(value), "{name}");
-        assert!(!root.is_dropped, "{name}");
+        assert!(!root.is_dropped(), "{name}");
     }
 }
 
@@ -377,8 +381,7 @@ fn state_below_dropped_path_has_no_node() {
     let expected = PathState {
         node: None,
         has_optional_link: false,
-        ends_with_index: false,
-        is_dropped: true,
+        last_link: LastLink::DroppedName,
         has_dynamic_root: false,
     };
     assert_eq!(log, expected);

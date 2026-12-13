@@ -17,9 +17,9 @@ use bun_sema::file_analysis::FileAnalysis;
 use bun_sema::fold::{Constant, Decision, FoldedValue, TreeNode, push_children};
 use bun_sema::hir::{
     self, BinOp, Chain, ClassId, EnumId, EnumMemberId, ExprId, ExprKind, Flags, FnBody,
-    ImportEqualsId, ImportEqualsTarget, JsxId, MemberId, MemberKey, MemberKind, ModifierId,
-    ModifierKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, Span, StmtId,
-    StmtKind, UnOp, VarDeclId, VarKind,
+    ImportEqualsId, ImportEqualsTarget, ImportPhase, JsxId, MemberId, MemberKey, MemberKind,
+    ModifierId, ModifierKind, NameKind, NodeData, PatId, PatKind, PropId, PropKey, PropKind, Span,
+    StmtId, StmtKind, UnOp, VarDeclId, VarKind,
 };
 use bun_sema::module_format::ModuleFormat;
 use bun_sema::program::{FileId, Files, Sym};
@@ -88,14 +88,21 @@ fn primitive_of_operator(op: BinOp, left: Primitive, right: Primitive) -> Primit
     }
 }
 
-fn is_read_without_code(builtin: BuiltinId, is_global: bool) -> bool {
+/// The place of a builtin in the path that names it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaceInPath {
+    Member,
+    Global,
+}
+
+fn is_read_without_code(builtin: BuiltinId, place: PlaceInPath) -> bool {
     let entry = table::entry(builtin);
     match entry.kind {
         BuiltinKind::DataProperty => {
-            is_global && entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED)
+            place == PlaceInPath::Global && entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED)
         }
         BuiltinKind::Accessor | BuiltinKind::NativeBinding => false,
-        _ => is_global || !entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED),
+        _ => place == PlaceInPath::Global || !entry.flags.contains(BuiltinFlags::IS_LAZILY_CREATED),
     }
 }
 
@@ -861,7 +868,7 @@ impl<'a, 's> Removable<'a, 's> {
                     let is_global = object.is_some_and(|object| {
                         table::entry(object.id).holder == Some(BuiltinId::GlobalThis)
                     });
-                    !self.hir[import].is_deferred && !is_global
+                    self.hir[import].phase == ImportPhase::Evaluation && !is_global
                 }
                 _ => false,
             },
@@ -904,10 +911,10 @@ impl<'a, 's> Removable<'a, 's> {
         (is_locked || (members.is_empty() && is_name_left_out()))
             && members.iter().all(|member| {
                 is_left_out |= is_unused && is_read_left_out_by_bun_run(member.id);
-                is_read_without_code(member.id, false)
+                is_read_without_code(member.id, PlaceInPath::Member)
                     && (is_left_out || !table::entry(member.id).is_added_at_first_read)
             })
-            && is_read_without_code(global.id, true)
+            && is_read_without_code(global.id, PlaceInPath::Global)
     }
 
     fn is_guarded_free_name(&self, value: ExprId, guard: ExprId, is_yes_branch: bool) -> bool {

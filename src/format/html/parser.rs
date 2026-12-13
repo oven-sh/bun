@@ -1,5 +1,6 @@
 //! `angular-html-parser` 10.12: `ml_parser/parser.ts`.
 
+use super::Parser;
 use super::ast::{Attribute, Id, Kind, Node, Span, StartTagComment, Tree};
 use super::data::{self, TagDefinition};
 use super::error::{ErrorKind, SyntaxError};
@@ -9,8 +10,7 @@ use std::borrow::Cow;
 
 #[derive(Copy, Clone)]
 pub(crate) struct Options<'f> {
-    pub(crate) lexer: lexer::Options,
-    pub(crate) is_tag_name_case_sensitive: bool,
+    pub(crate) parser: Parser,
     /// Prettier's `shouldParseAsRawText(tagName, prefix, hasParent, attrs)`
     pub(crate) should_parse_as_raw_text:
         Option<&'f dyn Fn(&[u8], bool, &[LexedAttribute<'_>]) -> bool>,
@@ -20,7 +20,6 @@ pub(crate) struct ParseResult<'a> {
     /// Its children are the `rootNodes`.
     pub(crate) root: Id,
     pub(crate) errors: Vec<SyntaxError<'a>>,
-    pub(crate) is_nested_too_deeply: bool,
 }
 
 struct TreeBuilder<'a, 't, 'k> {
@@ -35,9 +34,7 @@ struct TreeBuilder<'a, 't, 'k> {
     /// The parent of nodes that aren't in any container.
     root: Id,
     errors: Vec<SyntaxError<'a>>,
-    can_self_close: bool,
-    allow_htm_component_closing_tags: bool,
-    is_tag_name_case_sensitive: bool,
+    parser: Parser,
     is_nested_too_deeply: bool,
     stack_check: bun_core::StackCheck,
     /// Ends of the nested ICU cases that were passed while scanning for the end of an outer one: maps the index of a
@@ -307,9 +304,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
             container_stack: Vec::new(),
             root: case,
             errors: Vec::new(),
-            can_self_close: self.can_self_close,
-            allow_htm_component_closing_tags: self.allow_htm_component_closing_tags,
-            is_tag_name_case_sensitive: self.is_tag_name_case_sensitive,
+            parser: self.parser,
             is_nested_too_deeply: false,
             stack_check: self.stack_check,
             case_ends: std::mem::take(&mut self.case_ends),
@@ -415,12 +410,12 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         if !prefix.is_empty() {
             return (FullName { prefix, name }, &data::DEFAULT_TAG_DEFINITION);
         }
-        let definition = definition_of(name, self.is_tag_name_case_sensitive);
+        let definition = definition_of(name, self.parser.is_tag_name_case_sensitive());
         let mut prefix = definition.implicit_namespace_prefix.unwrap_or_default();
         if prefix.is_empty()
             && let Some(parent) = parent.map(|parent| self.full_name_of(parent))
             && !parent.prefix.is_empty()
-            && !definition_of(parent.name, self.is_tag_name_case_sensitive)
+            && !definition_of(parent.name, self.parser.is_tag_name_case_sensitive())
                 .prevent_namespace_inheritance
         {
             prefix = parent.prefix;
@@ -443,11 +438,11 @@ impl<'a> TreeBuilder<'a, '_, '_> {
                 }
                 TokenType::InElementComment => {
                     let token = self.advance();
-                    if let Parts::Comment(content, is_single_line) = token.parts {
+                    if let Parts::Comment(content, kind) = token.parts {
                         self.tree.start_tag_comments.push(StartTagComment {
                             span: token.span,
                             value: content.of(self.text),
-                            is_single_line,
+                            kind,
                         });
                     }
                 }
@@ -460,7 +455,7 @@ impl<'a> TreeBuilder<'a, '_, '_> {
         if self.peek().kind == TokenType::TagOpenEndVoid {
             self.advance();
             is_self_closing = true;
-            if !(self.can_self_close
+            if !(self.parser.can_self_close()
                 || definition.can_self_close
                 || !full_name.prefix.is_empty()
                 || definition.is_void)
@@ -508,11 +503,12 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 
     fn consume_element_end_tag(&mut self, end_tag_token: Token) {
-        let full_name =
-            match self.allow_htm_component_closing_tags && end_tag_token.parts == Parts::None {
-                true => None,
-                false => Some(self.full_name(end_tag_token, self.closest_element_like_parent())),
-            };
+        let full_name = match self.parser.allows_htm_component_closing_tags()
+            && end_tag_token.parts == Parts::None
+        {
+            true => None,
+            false => Some(self.full_name(end_tag_token, self.closest_element_like_parent())),
+        };
         let at = end_tag_token.span.start;
         let name = full_name.map(|(name, _)| name);
         if let Some((name, _)) = full_name.filter(|(_, definition)| definition.is_void) {
@@ -684,14 +680,14 @@ impl<'a> TreeBuilder<'a, '_, '_> {
     }
 }
 
-/// `new HtmlParser().parse(..)`, for the part of `text` from `start` on.
+/// `new HtmlParser().parse(..)`, for the part of `text` from `start` on. Returns `None` if it's nested too deeply.
 pub(crate) fn parse<'a>(
     tree: &mut Tree<'a>,
     text: &'a [u8],
     start: usize,
     options: Options<'_>,
-) -> ParseResult<'a> {
-    let is_case_sensitive = options.is_tag_name_case_sensitive;
+) -> Option<ParseResult<'a>> {
+    let is_case_sensitive = options.parser.is_tag_name_case_sensitive();
     let get_tag_content_type = |name: &[u8], has_parent: bool, attrs: &[LexedAttribute<'_>]| {
         let is_raw =
             options
@@ -707,7 +703,7 @@ pub(crate) fn parse<'a>(
         }
     };
     let get_tag_content_type: GetTagContentType<'_> = &get_tag_content_type;
-    let (tokens, mut errors) = lexer::tokenize(text, start, get_tag_content_type, options.lexer);
+    let (tokens, mut errors) = lexer::tokenize(text, start, get_tag_content_type, options.parser);
     // A node is typically three or four tokens.
     tree.nodes.reserve(tokens.len() / 3);
     let root = tree.add(Node::new(Kind::Root, Span::new(0, text.len() as u32)));
@@ -726,9 +722,7 @@ pub(crate) fn parse<'a>(
         container_stack: Vec::new(),
         root,
         errors: Vec::new(),
-        can_self_close: options.lexer.can_self_close,
-        allow_htm_component_closing_tags: options.lexer.allow_htm_component_closing_tags,
-        is_tag_name_case_sensitive: is_case_sensitive,
+        parser: options.parser,
         is_nested_too_deeply: false,
         stack_check: crate::stack::check_for_tree(),
         case_ends: FxHashMap::default(),
@@ -739,9 +733,5 @@ pub(crate) fn parse<'a>(
     if (ended as usize) < text.len() {
         errors.push(SyntaxError::new(ended, ErrorKind::TextAfterNul, b""));
     }
-    ParseResult {
-        root,
-        errors,
-        is_nested_too_deeply: builder.is_nested_too_deeply,
-    }
+    (!builder.is_nested_too_deeply).then_some(ParseResult { root, errors })
 }

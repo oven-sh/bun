@@ -29,6 +29,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_ptr::RefPtr;
 use bun_ptr::weak_ptr::WeakPtrData;
 
@@ -453,7 +454,7 @@ impl Request {
                         empty.write_format::<F, W, ENABLE_ANSI_COLORS>(&mut formatter, writer)?;
                     } else {
                         crate::webcore::blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
-                            false,
+                            BlobInterface::Blob,
                             size as usize,
                             writer,
                         )?;
@@ -834,8 +835,7 @@ impl Request {
         // `new Request()` also copies a Request that is `init`, so the readers below tell the kinds of object apart.
         let sources = InitSources {
             init,
-            request: None,
-            object: input,
+            input: input.map(request_init::Input::Object),
         };
 
         let body = sources.object_member(|object| {

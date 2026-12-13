@@ -26,6 +26,7 @@ struct Http3Response {
         Http3ResponseData *d = getHttpResponseData();
         if (d->state & Http3ResponseData::HTTP_STATUS_CALLED) return this;
         d->state |= Http3ResponseData::HTTP_STATUS_CALLED;
+        d->statusWithoutBody = isStatusWithoutBody(status);
         /* Zig hands us "200 OK"; HTTP/3 wants only the 3-digit code. */
         std::string_view code = status.size() >= 3 ? status.substr(0, 3) : std::string_view{"200"};
         appendHeader(d, ":status", code);
@@ -48,10 +49,13 @@ struct Http3Response {
     /* As content-length it declares the length of the body. */
     Http3Response *writeHeader(std::string_view key, uint64_t value) {
         Http3ResponseData *d = getHttpResponseData();
-        if (key.size() == 14 && asciiIEquals(key, "content-length")) d->state |= Http3ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+        writeStatus("200 OK");
+        if (key.size() == 14 && asciiIEquals(key, "content-length")) {
+            d->state |= Http3ResponseData::HTTP_WROTE_CONTENT_LENGTH_HEADER;
+            if (d->statusWithoutBody) return this;
+        }
         char buf[utils::U64_MAX_DIGITS];
         auto r = std::to_chars(buf, buf + sizeof(buf), value);
-        writeStatus("200 OK");
         appendHeader(d, key, std::string_view{buf, (size_t)(r.ptr - buf)});
         return this;
     }

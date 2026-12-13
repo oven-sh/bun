@@ -122,7 +122,7 @@ pub(crate) use bun_jsc::webcore_types::{
 /// 1: Initial
 /// 2: Added byte for whether it's a dom file, length and bytes for `stored_name`,
 ///    and f64 for `last_modified`.
-/// 3: Added File name serialization for File objects (when is_jsdom_file is true)
+/// 3: Added File name serialization for File objects
 /// 4: Added the blob's `size` to file-backed stores so a sliced Bun.file()
 ///    keeps its window's end across structuredClone/postMessage
 const SERIALIZATION_VERSION: u8 = 4;
@@ -549,11 +549,11 @@ impl BlobExt for Blob {
             }
         }
 
-        writer.write_int_le::<u8>(self.is_jsdom_file.get() as u8)?;
+        writer.write_int_le::<u8>((self.interface.get() == BlobInterface::File) as u8)?;
         write_float::<W>(self.last_modified.get(), writer)?;
 
         // Serialize File name if this is a File object
-        if self.is_jsdom_file.get() {
+        if self.interface.get() == BlobInterface::File {
             if let Some(name_string) = self.get_name_string() {
                 let name_slice = name_string.to_utf8();
                 writer.write_int_le::<u32>(name_slice.slice().len() as u32)?;
@@ -661,7 +661,7 @@ impl BlobExt for Blob {
             // also has no store but is a valid zero-byte blob — render it like a
             // normal zero-sized blob instead of calling it "detached".
             if self.size.get() > 0 {
-                if self.is_jsdom_file.get() {
+                if self.interface.get() == BlobInterface::File {
                     bun_core::write_pretty!(
                         writer,
                         ENABLE_ANSI_COLORS,
@@ -676,7 +676,7 @@ impl BlobExt for Blob {
                 }
                 return Ok(());
             }
-            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.is_jsdom_file.get(), 0, writer)?;
+            write_format_for_size::<W, ENABLE_ANSI_COLORS>(self.interface.get(), 0, writer)?;
         } else {
             let content_type = self.content_type_slice();
             let offset = self.offset.get();
@@ -740,7 +740,7 @@ impl BlobExt for Blob {
                 }
                 store::Data::Bytes(_) => {
                     write_format_for_size::<W, ENABLE_ANSI_COLORS>(
-                        self.is_jsdom_file.get(),
+                        self.interface.get(),
                         self.size.get() as usize,
                         writer,
                     )?;
@@ -748,7 +748,8 @@ impl BlobExt for Blob {
             }
         }
 
-        let show_name = (self.is_jsdom_file.get() && self.get_name_string().is_some())
+        let show_name = (self.interface.get() == BlobInterface::File
+            && self.get_name_string().is_some())
             || (!self.name.get().is_empty()
                 && self.store.get().is_some()
                 && matches!(
@@ -1395,7 +1396,7 @@ impl BlobExt for Blob {
             }
         }
 
-        if self.is_jsdom_file.get() {
+        if self.interface.get() == BlobInterface::File {
             return self.last_modified.get();
         }
 
@@ -2052,7 +2053,7 @@ impl BlobExt for Blob {
                                         blob.content_type_was_set.get(),
                                     ),
                                     charset: Cell::new(blob.charset.get()),
-                                    is_jsdom_file: Cell::new(blob.is_jsdom_file.get()),
+                                    interface: Cell::new(blob.interface.get()),
                                     body_facts: Cell::new(blob.body_facts.get()),
                                     global_this: Cell::new(blob.global_this.get()),
                                     last_modified: Cell::new(blob.last_modified.get()),
@@ -2434,6 +2435,7 @@ use bun_bundler::options_impl::LoaderExt as _;
 use bun_core::string_joiner::StringJoiner;
 use bun_jsc::JsClass as _;
 use bun_jsc::SysErrorJsc as _;
+use bun_jsc::webcore_types::BlobInterface;
 
 // ──────────────────────────────────────────────────────────────────────────
 // FormDataContext
@@ -2746,7 +2748,11 @@ pub(crate) fn on_structured_clone_deserialize(
             break 'versions;
         }
 
-        blob.is_jsdom_file.set(read_number::<u8>(reader)? != 0);
+        blob.interface.set(if read_number::<u8>(reader)? != 0 {
+            BlobInterface::File
+        } else {
+            BlobInterface::Blob
+        });
         blob.last_modified.set(read_number::<f64>(reader)?);
 
         if version == 2 {
@@ -2754,7 +2760,7 @@ pub(crate) fn on_structured_clone_deserialize(
         }
 
         // Version 3: Read File name if this is a File object
-        if blob.is_jsdom_file.get() {
+        if blob.interface.get() == BlobInterface::File {
             let name_len = read_number::<u32>(reader)?;
             let name_bytes = read_slice(reader, name_len as usize)?;
             blob.name.set(BunString::clone_utf8(&name_bytes));
@@ -2800,14 +2806,17 @@ pub(crate) fn on_structured_clone_deserialize(
 // ──────────────────────────────────────────────────────────────────────────
 
 pub(crate) fn write_format_for_size<W: core::fmt::Write, const ENABLE_ANSI_COLORS: bool>(
-    is_jdom_file: bool,
+    interface: BlobInterface,
     size: usize,
     writer: &mut W,
 ) -> core::fmt::Result {
-    if is_jdom_file {
-        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>File<r>")?;
-    } else {
-        bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>Blob<r>")?;
+    match interface {
+        BlobInterface::File => {
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>File<r>")?;
+        }
+        BlobInterface::Blob => {
+            bun_core::write_pretty!(writer, ENABLE_ANSI_COLORS, "<r>Blob<r>")?;
+        }
     }
     bun_core::write_pretty!(
         writer,
@@ -3388,7 +3397,6 @@ pub(crate) fn write_file_internal(
     // If you're doing Bun.write(), try to go fast by writing short input on the main thread.
     // This is a heuristic, but it's a good one.
     {
-        let mut needs_async = false;
         let fast_path_ok = matches!(*path_or_blob, PathOrBlob::Path(ref p) if !is_s3_path(p))
             || (matches!(*path_or_blob, PathOrBlob::Blob(ref b)
                 if b.offset.get() == 0 && !b.is_s3()
@@ -3411,21 +3419,11 @@ pub(crate) fn write_file_internal(
                         }
                     };
                     let result = if matches!(pathlike, PathOrFileDescriptor::Path(_)) {
-                        write_string_to_file_fast::<true>(
-                            cx.global(),
-                            pathlike,
-                            &str,
-                            &mut needs_async,
-                        )
+                        write_string_to_file_fast::<true>(cx.global(), pathlike, &str)
                     } else {
-                        write_string_to_file_fast::<false>(
-                            cx.global(),
-                            pathlike,
-                            &str,
-                            &mut needs_async,
-                        )
+                        write_string_to_file_fast::<false>(cx.global(), pathlike, &str)
                     };
-                    if !needs_async {
+                    if let Some(result) = result {
                         return Ok(result);
                     }
                 }
@@ -3446,17 +3444,15 @@ pub(crate) fn write_file_internal(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
-                            &mut needs_async,
                         )
                     } else {
                         write_bytes_to_file_fast::<false>(
                             cx.global(),
                             pathlike,
                             buffer_view.byte_slice(),
-                            &mut needs_async,
                         )
                     };
-                    if !needs_async {
+                    if let Some(result) = result {
                         return Ok(result);
                     }
                 }
@@ -3831,14 +3827,15 @@ pub(crate) fn write(
 
 const WRITE_PERMISSIONS: bun_sys::Mode = 0o664;
 
+// The `*_to_file_fast` functions return the promise, or `None` for a write that has to be asynchronous.
+
 #[cfg(windows)]
 fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
-    needs_async: &mut bool,
-) -> JSValue {
-    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8(), needs_async)
+) -> Option<JSValue> {
+    write_bytes_to_file_fast::<NEEDS_OPEN>(global_this, pathlike, &str.to_utf8())
 }
 
 #[cfg(windows)]
@@ -3846,14 +3843,11 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     // `write_file_with_empty_source_to_destination` is synchronous too.
-    let promise = (!bytes.is_empty())
+    (!bytes.is_empty())
         .then(|| write_file::WriteFile::start_small(pathlike, bytes, global_this))
-        .flatten();
-    *needs_async = promise.is_none();
-    promise.unwrap_or_default()
+        .flatten()
 }
 
 #[cfg(not(windows))]
@@ -3861,8 +3855,7 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     str: &BunString,
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     let (lent, opened);
     let file: &bun_sys::File = if !NEEDS_OPEN {
         lent = pathlike.fd();
@@ -3883,14 +3876,15 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::ENOENT {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
-                return JSPromise::rejected_promise(
-                    global_this,
-                    err.with_path(pathlike.path().slice()).to_js(global_this),
-                )
-                .to_js();
+                return Some(
+                    JSPromise::rejected_promise(
+                        global_this,
+                        err.with_path(pathlike.path().slice()).to_js(global_this),
+                    )
+                    .to_js(),
+                );
             }
         }
     };
@@ -3924,21 +3918,23 @@ fn write_string_to_file_fast<const NEEDS_OPEN: bool>(
                 bun_sys::Result::Err(err) => {
                     truncate.set(false);
                     if err.get_errno() == bun_sys::E::EAGAIN {
-                        *needs_async = true;
-                        return JSValue::ZERO;
+                        return None;
                     }
                     let err_js = if !NEEDS_OPEN {
                         err.to_js(global_this)
                     } else {
                         err.with_path(pathlike.path().slice()).to_js(global_this)
                     };
-                    return JSPromise::rejected_promise(global_this, err_js).to_js();
+                    return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
                 }
             }
         }
     }
 
-    JSPromise::resolved_promise_value(global_this, JSValue::js_number(written.get() as f64))
+    Some(JSPromise::resolved_promise_value(
+        global_this,
+        JSValue::js_number(written.get() as f64),
+    ))
 }
 
 #[cfg(not(windows))]
@@ -3946,8 +3942,7 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
     global_this: &JSGlobalObject,
     pathlike: &PathOrFileDescriptor,
     bytes: &[u8],
-    needs_async: &mut bool,
-) -> JSValue {
+) -> Option<JSValue> {
     let (lent, opened);
     let file: &bun_sys::File = if !NEEDS_OPEN {
         lent = pathlike.fd();
@@ -3966,14 +3961,15 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::ENOENT {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
-                return JSPromise::rejected_promise(
-                    global_this,
-                    err.with_path(pathlike.path().slice()).to_js(global_this),
-                )
-                .to_js();
+                return Some(
+                    JSPromise::rejected_promise(
+                        global_this,
+                        err.with_path(pathlike.path().slice()).to_js(global_this),
+                    )
+                    .to_js(),
+                );
             }
         }
     };
@@ -3993,15 +3989,14 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
             }
             bun_sys::Result::Err(err) => {
                 if err.get_errno() == bun_sys::E::EAGAIN {
-                    *needs_async = true;
-                    return JSValue::ZERO;
+                    return None;
                 }
                 let err_js = if !NEEDS_OPEN {
                     err.to_js(global_this)
                 } else {
                     err.with_path(pathlike.path().slice()).to_js(global_this)
                 };
-                return JSPromise::rejected_promise(global_this, err_js).to_js();
+                return Some(JSPromise::rejected_promise(global_this, err_js).to_js());
             }
         }
     }
@@ -4010,7 +4005,10 @@ fn write_bytes_to_file_fast<const NEEDS_OPEN: bool>(
         let _ = bun_sys::ftruncate(file.fd(), i64::try_from(written).expect("int cast"));
     }
 
-    JSPromise::resolved_promise_value(global_this, JSValue::js_number(written as f64))
+    Some(JSPromise::resolved_promise_value(
+        global_this,
+        JSValue::js_number(written as f64),
+    ))
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -4096,7 +4094,7 @@ pub(crate) fn jsdom_file_construct(
     }
 
     blob.calculate_estimated_byte_size();
-    blob.is_jsdom_file.set(true);
+    blob.interface.set(BlobInterface::File);
     Ok(Blob::new(blob))
 }
 
@@ -5172,6 +5170,6 @@ bun_jsc::jsc_host_abi! {
     ) -> bool {
         jsc::mark_binding();
         let Some(blob) = value.as_class_ref::<Blob>() else { return false };
-        blob.is_jsdom_file.get()
+        blob.interface.get() == BlobInterface::File
     }
 }

@@ -717,7 +717,7 @@ impl S3Credentials {
             } else {
                 let canonical = CanonicalRequest::format(
                     &mut tmp_buffer,
-                    header_key,
+                    request_payer,
                     method_name.as_bytes(),
                     normalized_path,
                     search_params.map(|p| &p[1..]).unwrap_or(b""),
@@ -1187,7 +1187,7 @@ impl CanonicalRequest {
     // Builds the canonical request at runtime with conditional writes; profile if hot.
     fn format<'b>(
         buf: &'b mut [u8],
-        key: SignedHeadersKey,
+        request_payer: bool,
         method: &[u8],
         path: &[u8],
         query: &[u8],
@@ -1213,44 +1213,32 @@ impl CanonicalRequest {
             BStr::new(path),
             BStr::new(query)
         );
-        if key.content_disposition {
-            w!(
-                "content-disposition:{}\n",
-                BStr::new(content_disposition.unwrap())
-            );
+        if let Some(value) = content_disposition {
+            w!("content-disposition:{}\n", BStr::new(value));
         }
-        if key.content_encoding {
-            w!(
-                "content-encoding:{}\n",
-                BStr::new(content_encoding.unwrap())
-            );
+        if let Some(value) = content_encoding {
+            w!("content-encoding:{}\n", BStr::new(value));
         }
-        if key.content_md5 {
-            w!("content-md5:{}\n", BStr::new(content_md5.unwrap()));
+        if let Some(value) = content_md5 {
+            w!("content-md5:{}\n", BStr::new(value));
         }
         w!("host:{}\n", BStr::new(host));
-        if key.acl {
-            w!("x-amz-acl:{}\n", BStr::new(acl.unwrap()));
+        if let Some(value) = acl {
+            w!("x-amz-acl:{}\n", BStr::new(value));
         }
         w!(
             "x-amz-content-sha256:{}\nx-amz-date:{}\n",
             BStr::new(hash),
             BStr::new(date)
         );
-        if key.request_payer {
+        if request_payer {
             w!("x-amz-request-payer:requester\n");
         }
-        if key.session_token {
-            w!(
-                "x-amz-security-token:{}\n",
-                BStr::new(session_token.unwrap())
-            );
+        if let Some(value) = session_token {
+            w!("x-amz-security-token:{}\n", BStr::new(value));
         }
-        if key.storage_class {
-            w!(
-                "x-amz-storage-class:{}\n",
-                BStr::new(storage_class.unwrap())
-            );
+        if let Some(value) = storage_class {
+            w!("x-amz-storage-class:{}\n", BStr::new(value));
         }
         // signed_headers, hash
         w!("\n{}\n{}", BStr::new(signed_headers), BStr::new(hash));

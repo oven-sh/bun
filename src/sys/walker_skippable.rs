@@ -90,7 +90,7 @@ impl Walker {
                         #[cfg(not(windows))]
                         let kind: sys::EntryKind = if self.resolve_unknown_entry_types
                             && matches!(
-                                base.kind,
+                                base.kind(),
                                 sys::EntryKind::Unknown | sys::EntryKind::SymLink
                             ) {
                             match sys::lstatat(dir_fd, base.name.as_zstr()) {
@@ -98,10 +98,10 @@ impl Walker {
                                 Err(_) => continue, // skip entries we can't stat
                             }
                         } else {
-                            base.kind
+                            base.kind()
                         };
                         #[cfg(windows)]
-                        let kind: sys::EntryKind = base.kind;
+                        let kind: sys::EntryKind = base.kind();
 
                         match kind {
                             sys::EntryKind::Directory => {

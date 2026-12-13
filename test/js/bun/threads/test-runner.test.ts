@@ -15,6 +15,42 @@ test.concurrent("the test runner waits for promises that other threads settle", 
   expect(exitCode).toBe(0);
 });
 
+// Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
+test("the coverage report is made while threads call functions for the first time", async () => {
+  const branches = Array.from(
+    { length: 12 },
+    (_, i) => `if (a === ${i}) { r += () => ${i}; } else { r ||= b => b ? a : r; }`,
+  ).join(" ");
+  const functions = Array.from({ length: 3000 }, () => `a => { let r = 0; ${branches} return a ? r : 0; }`);
+  using dir = tempDir("threads-coverage", {
+    "many.js": `export const all = [${functions.join(",\n")}];`,
+    "one.test.js": `
+      import { test } from "bun:test";
+      import { all } from "./many.js";
+      const started = new Int32Array(new SharedArrayBuffer(4));
+      test("threads outlast the test", () => {
+        for (let t = 0; t < 8; t++) new Thread(() => {
+          Atomics.add(started, 0, 1);
+          for (let i = t; ; i += 8) {
+            all[i % all.length](i & 1);
+            (0, eval)("a => a ? " + i + " : () => a")(i & 1);
+          }
+        });
+        while (Atomics.load(started, 0) < 8);
+      });`,
+  });
+  await using proc = Bun.spawn({
+    cmd: [bunExe(), "test", "--useJSThreads", "--coverage", "./one.test.js"],
+    env: bunEnv,
+    cwd: String(dir),
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+  expect(stderr).toMatch(/\| *\d+\.\d+ \|.*\n[^]* 1 pass\n 0 fail\n/);
+  expect(exitCode).toBe(0);
+});
+
 const compiledRuns: Record<string, Record<string, string>> = {
   "import() waits for the factory of a mock that takes the original": {
     "value.js": `export const value = 1;`,

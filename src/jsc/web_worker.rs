@@ -1004,13 +1004,15 @@ impl WebWorker {
             && !self.exit_called.load(Ordering::Relaxed)
     }
 
-    /// process.exit() inside the worker. Worker-thread only.
+    /// process.exit() inside the worker. On its thread or one of its Threads.
     pub fn exit(&self) {
+        // If a Thread calls this, the worker must not see the request and shut down unstopped.
+        let handle = self.vm_handle.lock();
         self.exit_called.store(true, Ordering::Relaxed);
         let _ = self.set_requested_terminate();
         // Stop subsequent JS at the next safepoint. `shutdown()` has taken the handle before
         // `vm.on_exit()`, so process.exit() from an exit handler does not re-arm the trap.
-        if let Some(handle) = &*self.vm_handle.lock() {
+        if let Some(handle) = &*handle {
             // From an immediate this runs before the turn's poll; the wake is what ends it.
             handle.request_termination();
         }
@@ -1128,7 +1130,10 @@ pub(crate) fn on_unhandled_rejection(
     // termination exception makes dispatchExitInternal skip 'exit' (as terminate() should),
     // and its processIsExiting guard stops shutdown() from running them twice.
     virtual_machine::ExitHandler::dispatch_on_exit(vm);
-    let _ = worker.set_requested_terminate();
+    // A Thread calls `exit()` next.
+    if !vm.is_js_thread() {
+        let _ = worker.set_requested_terminate();
+    }
     // Request the stop as `exit()` does, and unwind to `run()`.
     vm.handle_ref().request_termination();
 }

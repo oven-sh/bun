@@ -49,7 +49,7 @@ pub struct MessagePort {
     context: OwnerContext,
     /// Strong while [`must_keep_object`](Self::must_keep_object).
     pub(crate) this_value: JsCell<JsRef>,
-    end: End,
+    pub(super) end: End,
     /// What has left the pipe and has not been dispatched.
     taken: RefCell<Queue>,
     flags: Cell<Flags>,

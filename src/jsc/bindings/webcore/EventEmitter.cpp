@@ -11,6 +11,8 @@
 #include <wtf/Vector.h>
 #include <wtf/TZoneMallocInlines.h>
 
+extern "C" bool Bun__isMainThreadVM();
+
 namespace WebCore {
 
 WTF_MAKE_TZONE_ALLOCATED_IMPL(EventEmitter);
@@ -224,6 +226,12 @@ bool EventEmitter::fireEventListeners(const Identifier& eventType, const MarkedA
     return innerInvokeEventListeners(eventType, *listenersVector, arguments);
 }
 
+// The main thread may have a fatal error left to report, and a Thread's exit does not wait for it for long.
+bool EventEmitter::passesTerminationOn(VM& vm)
+{
+    return vm.isThreadVM() || !Bun__isMainThreadVM();
+}
+
 // Intentionally creates a copy of the listeners vector to avoid event listeners added after this point from being run.
 // Note that removal still has an effect due to the removed field in SimpleRegisteredEventListener.
 // https://dom.spec.whatwg.org/#concept-event-listener-inner-invoke
@@ -277,6 +285,11 @@ bool EventEmitter::innerInvokeEventListeners(const Identifier& eventType, Simple
         auto* exception = exceptionPtr.get();
 
         if (exception) [[unlikely]] {
+            // call() has cleared the termination, which the script that emits has yet to unwind with.
+            if (JSC::threadsEnabled() && passesTerminationOn(vm) && vm.entryScope && vm.isTerminationException(exception) && WebCore::clientData(vm)->isStoppingOrStopped(vm)) {
+                vm.notifyNeedTermination();
+                break;
+            }
             auto errorIdentifier = vm.propertyNames->error;
             auto hasErrorListener = this->hasActiveEventListeners(errorIdentifier);
             if (!hasErrorListener || eventType == errorIdentifier) {

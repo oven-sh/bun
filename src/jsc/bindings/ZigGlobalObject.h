@@ -156,6 +156,9 @@ public:
     }
     JSC::Structure* setDOMStructure(WebCore::DOMStructureSlot slot, JSC::Structure* structure)
     {
+        // The prototype is immutable before another thread finds it. The second call does what needs the slot.
+        if (JSC::threadsEnabled()) [[unlikely]]
+            didCreateDOMStructure(structure);
         ASSERT(!m_domStructures[static_cast<size_t>(slot)]);
         JSC::publicationFence();
         m_domStructures[static_cast<size_t>(slot)].set(vm(), this, structure);

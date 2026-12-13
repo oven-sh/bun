@@ -177,16 +177,11 @@ fn load_server_chunk(dev: &mut DevServer) -> crate::Result<jsc::JsResult<JSValue
             kind: ChunkKind::HmrChunk,
         })?;
     Ok(match source_map_json {
-        Some(json) => {
-            // This memory will be owned by the `DevServerSourceProvider` in C++
-            let json: ::core::mem::ManuallyDrop<Vec<u8>> = ::core::mem::ManuallyDrop::new(json);
-            server_hmr_ffi::bake_load_server_hmr_patch_with_source_map(
-                dev.global(),
-                BunString::clone_utf8(&server_bundle),
-                json.as_ptr(),
-                json.len(),
-            )
-        }
+        Some(json) => server_hmr_ffi::bake_load_server_hmr_patch_with_source_map(
+            dev.global(),
+            BunString::clone_utf8(&server_bundle),
+            json.into_boxed_slice(),
+        ),
         None => server_hmr_ffi::bake_load_server_hmr_patch(
             dev.global(),
             BunString::clone_latin1(&server_bundle),
@@ -556,8 +551,10 @@ fn finalize_bundle_inner(
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
         // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point

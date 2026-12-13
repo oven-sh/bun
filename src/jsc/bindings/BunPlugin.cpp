@@ -5633,6 +5633,13 @@ static HashSet<JSObject*> collectWaitingFactories(Zig::GlobalObject*, const Vect
 static HashSet<JSObject*> collectFactoriesThatMayWait(Zig::GlobalObject*, const Vector<JSObject*, 2>& callers);
 static Vector<unsigned> collectPendingRoots(Zig::GlobalObject*);
 
+// A thread that the factory did not start can be anywhere in the factory's file, so that file says nothing about its import().
+static bool isImportOfOtherThread(Zig::GlobalObject* globalObject, JSModuleMock* mock, uint32_t callSequenceNumber)
+{
+    auto* running = JSC::threadsEnabled() ? findRunningModuleMock(globalObject, mock) : nullptr;
+    return running && std::ranges::binary_search(running->compiledImportsOfOtherThreads, callSequenceNumber);
+}
+
 static bool isWrittenIn(JSModuleMock* mock, JSC::AOT::ModuleID file)
 {
     JSObject* factory = mock->factory ? mock->factory.get().getObject() : nullptr;
@@ -5666,7 +5673,7 @@ static bool isRequestedByFactoryModule(Zig::GlobalObject* globalObject, JSModule
     // Compiled code calls such a factory inside import(), so the sequence numbers do not apply.
     if (mock->importsOriginal && import.importTarget && JSC::AOT::hasIntactOriginal(globalObject, import.importTarget))
         return false;
-    return mock->state == JSModuleMock::State::Running && !mock->isDetached && registeredModuleMock(globalObject, mock->specifier->tryGetValue().data) == mock && mock->calledAt <= import.callSequenceNumber && isWrittenIn(mock, import.callerModule);
+    return mock->state == JSModuleMock::State::Running && !mock->isDetached && registeredModuleMock(globalObject, mock->specifier->tryGetValue().data) == mock && mock->calledAt <= import.callSequenceNumber && isWrittenIn(mock, import.callerModule) && !isImportOfOtherThread(globalObject, mock, import.callSequenceNumber);
 }
 
 // As in isWaitingForModule(): a new load waits for the mock only through a module that a load which waits for it has requested.
@@ -6263,6 +6270,13 @@ static void runMocksOverPatches(Zig::GlobalObject* globalObject, JSC::AOT::Modul
 uint32_t addToFactoryImportChains(Zig::GlobalObject* globalObject, JSC::AOT::ModuleID importer, JSC::AOT::ModuleID requested, JSC::AOT::LoadKind loadedBy)
 {
     uint32_t moment = loadedBy == JSC::AOT::LoadKind::Import ? ++globalObject->onLoadPlugins.moduleMockSequenceNumber : globalObject->onLoadPlugins.moduleMockSequenceNumber;
+    if (JSC::threadsEnabled() && loadedBy == JSC::AOT::LoadKind::Import) [[unlikely]] {
+        for (auto& running : globalObject->onLoadPlugins.runningModuleMocks) {
+            auto* mock = uncheckedDowncast<JSModuleMock>(running.mock.get());
+            if (mock->unevaluatedCompiledModule == requested.index() && mock->factoryThread != currentThreadID(JSC::getVM(globalObject)) && factoriesInAsyncContext(globalObject).isEmpty())
+                running.compiledImportsOfOtherThreads.append(moment);
+        }
+    }
     if (!globalObject->onLoadPlugins.compiledMocksOverPatches.isEmpty()) [[unlikely]]
         runMocksOverPatches(globalObject, requested);
     if (globalObject->onLoadPlugins.runningModuleMocks.isEmpty()) [[likely]]
@@ -6305,7 +6319,8 @@ uint32_t addToFactoryImportChains(Zig::GlobalObject* globalObject, JSC::AOT::Mod
         auto* mock = uncheckedDowncast<JSModuleMock>(running.mock.get());
         // The caller of a createRequire() function is unknown.
         bool isOwnFactoryCall = callers.contains(mock);
-        if (isOwnFactoryCall || (importer && (callers.isEmpty() ? running.compiledImportChain.get(importer.index()) || isWrittenIn(mock, importer) : !waitsForMockOf(globalObject, mock, callers, JSC::AOT::CurrentImportCall { importer, requested, moment }, waits))))
+        bool isOfOtherThread = loadedBy == JSC::AOT::LoadKind::Import && isImportOfOtherThread(globalObject, mock, moment);
+        if (isOwnFactoryCall || (importer && (callers.isEmpty() ? running.compiledImportChain.get(importer.index()) || (isWrittenIn(mock, importer) && !isOfOtherThread) : !waitsForMockOf(globalObject, mock, callers, JSC::AOT::CurrentImportCall { importer, requested, moment }, waits))))
             recordingFactories.append(&running);
     }
     // A requester that does not wait for the module's mock gets its original, and every factory that it counts as records that.

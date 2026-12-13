@@ -28,6 +28,8 @@ const helpers = /* js */ `
 
 const four = <T>(value: T) => [value, value, value, value];
 const cycle = isDebug || isASAN ? 200 : 3000;
+// The time to compile it grows faster than its square.
+const commonJSCycle = Math.min(cycle, 1000);
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
@@ -261,13 +263,13 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
         const { times } = require("./index.cjs");
         export default Math.min(...times.slice(-80)) < 4 * Math.min(...times.slice(20, 100));`,
       "index.cjs": `
-        exports.times = [${Array.from({ length: cycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
+        exports.times = [${Array.from({ length: commonJSCycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
           const start = performance.now();
           load();
           return performance.now() - start;
         });`,
       ...Object.fromEntries(
-        Array.from({ length: cycle }, (_, index) => [
+        Array.from({ length: commonJSCycle }, (_, index) => [
           `lib${index}.cjs`,
           `exports.all = [${[1, 2, 3].map(back => `require("./${index < back ? "index" : `lib${index - back}`}.cjs")`)}];`,
         ]),
@@ -386,6 +388,94 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "dep.mjs": `ran("dep"); until("all", 4); export const one = Object.keys(runs).length;`,
     },
     [four(2), { dep: 1, lib: 1 }],
+  ],
+  [
+    "an older thread waits for a cycle that has started a thread",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        new Thread(() => (require("./b.cjs"), signal("b")));
+        until("asks");
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
+  ],
+  [
+    "an older thread waits for a cycle that a started thread has added to",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("q"), signal("asks"), require("./q.cjs").p.a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `new Thread(() => (require("./p.cjs"), signal("q"))); until("asks"); exports.isDone = true;`,
+      "p.cjs": `require("./q.cjs"); exports.a = require("./a.cjs");`,
+      "q.cjs": `exports.p = require("./p.cjs");`,
+    },
+    true,
+  ],
+  [
+    "a module joins a cycle whose member a sibling thread has required meanwhile",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("p ends"), signal("asks"), require("./p.cjs").b.a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        new Thread(() => (require("./p.cjs"), signal("p ends")));
+        new Thread(() => (until("p runs"), require("./b.cjs"), signal("b")));
+        until("asks");
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+      "p.cjs": `signal("p runs"); until("b"); exports.b = require("./b.cjs");`,
+    },
+    true,
+  ],
+  [
+    "a thread that has given up on a cycle waits once that has grown",
+    {
+      "main.mjs": `
+        const older = new Thread(() => {
+          until("b runs");
+          require("./c.cjs");
+          signal("gave up");
+          until("b ends");
+          signal("asks");
+          return require("./c.cjs").b.a.isDone;
+        });
+        require("./a.cjs");
+        export default older.join() ?? null;`,
+      "a.cjs": `require("./b.cjs"); signal("b ends"); until("asks"); letOthersBlock(); exports.isDone = true;`,
+      "b.cjs": `require("./c.cjs"); signal("b runs"); until("gave up"); exports.a = require("./a.cjs");`,
+      "c.cjs": `exports.b = require("./b.cjs");`,
+    },
+    true,
+  ],
+  [
+    "an older thread waits for a cycle of the main thread that has joined another",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone));
+        globalThis.joined = new Thread(() => (until("a runs"), require("./b.cjs")));
+        require("./a.cjs");
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        signal("a runs");
+        joined.join();
+        new Thread(() => require("./b.cjs")).join();
+        signal("b");
+        until("asks");
+        letOthersBlock();
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
   ],
   [
     "threads get a large cycle of modules when all of it has run",
@@ -616,14 +706,54 @@ test.concurrent.each(cases)("%s", async (name, _, expected) => {
   expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
 });
 
-test.concurrent("a thread waits for the rest of a cycle that is running on its own carrier", async () => {
+test.concurrent.each([
+  "a thread waits for the rest of a cycle",
+  "an older thread waits for a cycle that has started a thread",
+  "an older thread waits for a cycle that a started thread has added to",
+  "a module joins a cycle whose member a sibling thread has required meanwhile",
+  "an older thread waits for a cycle of the main thread that has joined another",
+])("on one carrier, %s", async name => {
   await using proc = Bun.spawn({
-    cmd: [executable, "a thread waits for the rest of a cycle"],
+    cmd: [executable, name],
     env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
     stderr: "pipe",
   });
   expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
 });
+
+test.concurrent(
+  "threads import through the loader at once in a test run",
+  async () => {
+    const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
+    using tests = tempDir("threads-compiled-loader", {
+      // With a require() of its importer, even one that never runs, a graph goes through the loader that all threads share.
+      ...Object.fromEntries(
+        names.flatMap(name => [
+          [`${name}.mjs`, `import "./${name}.cjs"; export const name = "${name}";`],
+          [`${name}.cjs`, `exports.ran = true; if (process.env.NEVER) require("./${name}.mjs");`],
+        ]),
+      ),
+      "helpers.cjs": helpers,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        const loads = [${names.map(name => `() => import("./${name}.mjs")`)}];
+        const arrived = new Int32Array(1);
+        function work(part) {
+          const pending = loads.filter((_, i) => i % 4 === part).map(load => load());
+          signal("all"), until("all", 4), Atomics.add(arrived, 0, 1);
+          for (const end = performance.now() + 20; Atomics.load(arrived, 0) < 4 && performance.now() < end; );
+          return Promise.all(pending);
+        }
+        test("imports", async () => {
+          const loaded = await Promise.all([...[1, 2, 3].map(part => new Thread(work, part).asyncJoin()), work(0)]);
+          expect(new Set(loaded.flat()).size).toBe(loads.length);
+        });`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
 
 test.concurrent(
   "threads wait for the factory of a mock, in each realm of a test run",
@@ -867,6 +997,41 @@ test.concurrent(
     expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n1\n", "", 0]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "another thread in the file of a pending factory is not taken for the factory",
+  async () => {
+    const testFile = (starts: string, asks: string) => `
+      import { expect, mock, test } from "bun:test";
+      const here = fn => fn(), thread = fn => new Thread(fn).asyncJoin();
+      const state = { started: false, asked: false };
+      const until = async name => { while (!Atomics.load(state, name)) await new Promise(setImmediate); };
+      mock.module("./mocked.mjs", async () => {
+        await new Promise(setImmediate);
+        Atomics.store(state, "started", true);
+        await until("asked");
+        return { value: "mock of " + (await thread(() => import("./mocked.mjs"))).value };
+      });
+      test("mock", async () => {
+        const first = ${starts}(() => import("./mocked.mjs"));
+        const second = ${asks}(async () => {
+          await until("started");
+          const loading = import("./mocked.mjs");
+          Atomics.store(state, "asked", true);
+          return loading;
+        });
+        expect([(await first).value, (await second).value]).toEqual(["mock of real", "mock of real"]);
+      });`;
+    using tests = tempDir("threads-compiled-mocks", {
+      "mocked.mjs": `export const value = "real";`,
+      "main-starts.test.js": testFile("here", "thread"),
+      "main-asks.test.js": testFile("thread", "here"),
+      "threads.test.js": testFile("thread", "thread"),
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(3));
   },
   120_000,
 );

@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isDebug, isWindows } from "harness";
+import { bunEnv, bunExe, compileFixture, isASAN, isDebug, isLinux, isMusl, isWindows, tempDir } from "harness";
+import { join } from "node:path";
 
-async function spawn(...cmd: string[]) {
-  await using proc = Bun.spawn({ cmd, env: bunEnv, stderr: "pipe" });
+const cc = Bun.which("cc") || Bun.which("gcc") || Bun.which("clang");
+
+const spawn = (...cmd: string[]) => spawnWith({}, ...cmd);
+
+async function spawnWith(env: Record<string, string>, ...cmd: string[]) {
+  await using proc = Bun.spawn({ cmd, env: { ...bunEnv, ...env }, stderr: "pipe" });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
   return { stdout: stdout.trim(), stderr, exitCode };
 }
@@ -129,6 +134,58 @@ describe.concurrent("Thread", () => {
       await spawn("sh", "-c", 'ulimit -n 256 && exec "$@"', "sh", bunExe(), "--useJSThreads", "-e", source),
     ).toEqual(prints("RangeError: Thread could not be started / started"));
   });
+
+  // LD_PRELOAD cannot intercept the calls in a static executable, nor in one that has ASAN's interceptors.
+  test.skipIf(!isLinux || isMusl || isASAN || !cc)(
+    "starts when there is no memory for the attributes of its native thread",
+    async () => {
+      using dir = tempDir("thread-attributes", {
+        "shim.c": /* c */ `
+        #define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <errno.h>
+        #include <pthread.h>
+        #include <stdlib.h>
+        #include <unistd.h>
+
+        static pthread_t mainThread;
+        static __thread pthread_attr_t* destroyed;
+
+        __attribute__((constructor)) static void start(void) { mainThread = pthread_self(); }
+
+        // As glibc does it: the bounds are there, but the attributes have been destroyed.
+        int pthread_getattr_np(pthread_t thread, pthread_attr_t* attributes) {
+          int result = ((int (*)(pthread_t, pthread_attr_t*))dlsym(RTLD_NEXT, "pthread_getattr_np"))(thread, attributes);
+          if (pthread_equal(thread, mainThread)) return result;
+          destroyed = attributes;
+          return ENOMEM;
+        }
+
+        int pthread_attr_destroy(pthread_attr_t* attributes) {
+          if (attributes == destroyed) {
+            (void)!write(2, "destroyed twice\\n", 16);
+            _exit(1);
+          }
+          return ((int (*)(pthread_attr_t*))dlsym(RTLD_NEXT, "pthread_attr_destroy"))(attributes);
+        }
+
+        int pthread_attr_init(pthread_attr_t* attributes) {
+          if (attributes == destroyed) destroyed = NULL;
+          return ((int (*)(pthread_attr_t*))dlsym(RTLD_NEXT, "pthread_attr_init"))(attributes);
+        }
+      `,
+      });
+      const shim = compileFixture(join(String(dir), "shim.c"), { flags: ["-ldl"] });
+      const source = `
+        const threads = Array.from({ length: 8 }, (_, id) => new Thread(() => id));
+        console.log(threads.map(thread => thread.join()).join());
+      `;
+      const LD_PRELOAD = [shim, bunEnv.LD_PRELOAD].filter(Boolean).join(":");
+      expect(await spawnWith({ LD_PRELOAD }, bunExe(), "--useJSThreads", "-e", source)).toEqual(
+        prints("0,1,2,3,4,5,6,7"),
+      );
+    },
+  );
 });
 
 describe.concurrent("Thread.restrict", () => {

@@ -1,8 +1,12 @@
 #include "root.h"
 #include "InternalThreads.h"
 
+#include "BunClientData.h"
+#include "GeneratedBlob.h"
 #include "JSNextTickQueue.h"
+#include "RemovableFeatures.h"
 #include "SharedNative.h"
+#include "streams/JSReadableStream.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/JSPromise.h>
 #include <JavaScriptCore/JSThread.h>
@@ -14,12 +18,12 @@ namespace Bun {
 
 using namespace JSC;
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOnSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsIsOnSpawnedThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(jsBoolean(globalObject->vm().isThreadVM()));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsIsOfAnotherThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     JSValue value = callFrame->argument(0);
     if (!threadsEnabled() || !value.isObject())
@@ -33,27 +37,27 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsOfAnotherThread, (JSGlobalObject * globalOb
     return JSValue::encode(jsBoolean(!!id != vm.isThreadVM() || !Bindgen::isCurrentThread(vm, { vm, id })));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsBecomeOwner, (JSGlobalObject * globalObject, CallFrame*))
 {
     VM& vm = globalObject->vm();
     return JSValue::encode(jsNumber(vm.isThreadVM() ? Bindgen::becomeOwner(vm) : 0));
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsTakeOwnership, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (JSObject* object = callFrame->argument(0).getObject())
         Bindgen::takeOwnership(globalObject, object);
     return encodedJSUndefined();
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionMarkAsOfThisThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsMarkAsOfThisThread, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (JSObject* object = callFrame->argument(0).getObject())
         markAsOfThisThread(globalObject, object);
     return encodedJSUndefined();
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsCallOnThreadOf, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     VM& vm = globalObject->vm();
     auto* arrival = JSPromise::create(vm, globalObject->promiseStructure());
@@ -65,7 +69,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionCallOnThreadOf, (JSGlobalObject * globalObjec
     return encodedJSUndefined();
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsThrowConcurrentAccessError, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String message = callFrame->argument(0).toWTFString(globalObject);
@@ -76,35 +80,84 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionThrowConcurrentAccessError, (JSGlobalObject *
     return {};
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionCreateTickQueue, (JSGlobalObject * globalObject, CallFrame*))
+// Undefined for a Blob that keeps no stream yet. Null if it cannot tell.
+JSC_DEFINE_HOST_FUNCTION(jsSourceOfOpenedStream, (JSGlobalObject*, CallFrame* callFrame))
+{
+    auto* blob = dynamicDowncast<Bindgen::Generated::JSBlob>(callFrame->argument(0));
+    if (!blob)
+        return JSValue::encode(jsNull());
+    CellLocker locker { blob };
+    if (!blob->m_stream)
+        return encodedJSUndefined();
+    auto* stream = dynamicDowncast<WebCore::JSReadableStream>(blob->m_stream.get());
+    return JSValue::encode(stream && stream->m_nativePtr ? stream->m_nativePtr.get() : jsNull());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsUnrefStreamWhenOpened, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    VM& vm = globalObject->vm();
+    if (auto* blob = dynamicDowncast<Bindgen::Generated::JSBlob>(callFrame->argument(0)))
+        blob->putDirect(vm, WebCore::builtinNames(vm).opensUnrefedPrivateName(), jsBoolean(true));
+    return encodedJSUndefined();
+}
+
+extern "C" bool Bun__opensStreamUnrefed(JSGlobalObject* globalObject, EncodedJSValue blob)
+{
+    VM& vm = globalObject->vm();
+    return !!asObject(JSValue::decode(blob))->getDirect(vm, WebCore::builtinNames(vm).opensUnrefedPrivateName());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsCreateTickQueue, (JSGlobalObject * globalObject, CallFrame*))
 {
     auto* queue = JSNextTickQueue::create(globalObject);
     queue->discard(globalObject->vm());
     return JSValue::encode(queue);
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsAsyncContextOfMainThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(globalObject->m_asyncContextData.get());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionAsyncContextOfThisThread, (JSGlobalObject * globalObject, CallFrame*))
+JSC_DEFINE_HOST_FUNCTION(jsAsyncContextOfThisThread, (JSGlobalObject * globalObject, CallFrame*))
 {
     return JSValue::encode(globalObject->asyncContextData());
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionLockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsLockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (threadsEnabled())
         LibraryLock::lock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
 }
 
-JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
+JSC_DEFINE_HOST_FUNCTION(jsUnlockForBuiltinModule, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     if (threadsEnabled())
         LibraryLock::unlock(globalObject->vm(), callFrame->argument(0));
     return encodedJSUndefined();
+}
+
+extern "C" bool Bun__JSThreads__isAnyExiting(void* bunVM);
+
+JSC_DEFINE_HOST_FUNCTION(jsIsAnyThreadExiting, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsBoolean(Bun__JSThreads__isAnyExiting(WebCore::clientData(globalObject->vm())->bunVM)));
+}
+
+// Only a Worker gets here, and an executable that can start one keeps MessageChannel.
+extern "C" void Bun__WorkerThreads__shareOutput(JSGlobalObject*, bool isStderr, EncodedJSValue port);
+extern "C" EncodedJSValue Bun__WorkerThreads__sendOutput(JSGlobalObject*, bool isStderr, EncodedJSValue chunks);
+
+JSC_DEFINE_HOST_FUNCTION(jsShareOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__shareOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
+    return JSValue::encode(jsUndefined());
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsSendOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
+{
+    return callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__sendOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
 }
 
 }

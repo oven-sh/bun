@@ -111,8 +111,6 @@ pub struct InitOptions {
     /// Forwarded as `mini_mode` to `Zig__GlobalObject__create`. For the
     /// main-thread path this is `smol`; for workers it is an option of the constructor.
     pub mini_mode: bool,
-    /// The VM is for a thread of this group, and gets its global object later.
-    pub js_thread_of: Option<std::sync::Arc<crate::js_threads::Group>>,
 }
 
 /// It only moves forward.
@@ -127,7 +125,6 @@ enum Lifecycle {
 }
 
 /// The thread that a VM is made for.
-#[derive(Clone, Copy)]
 pub enum VmThread {
     Main,
     Worker {
@@ -135,8 +132,9 @@ pub enum VmThread {
         /// `WebWorker::execution_context_id`
         context_id: i32,
     },
-    /// One that runs `Thread`s. See `InitOptions::js_thread_of`.
+    /// One that runs the `Thread`s of `group`. The VM gets its global object later.
     JsThreads {
+        group: std::sync::Arc<crate::js_threads::Group>,
         context_id: i32,
     },
     /// The debugger's, a macro's, a linter's, or the one of `bun build --app`.
@@ -157,7 +155,6 @@ impl Default for InitOptions {
             thread: VmThread::Auxiliary,
             argv: &[],
             mini_mode: false,
-            js_thread_of: None,
         }
     }
 }
@@ -2957,7 +2954,10 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
-        let group = opts.js_thread_of.clone();
+        let group = match &opts.thread {
+            VmThread::JsThreads { group, .. } => Some(std::sync::Arc::clone(group)),
+            VmThread::Main | VmThread::Worker { .. } | VmThread::Auxiliary => None,
+        };
         // SAFETY: only fields that never change are read.
         let root = group.as_deref().map(|group| unsafe { group.root() });
         let origin_timer = root.map_or_else(std::time::Instant::now, |root| root.origin_timer);
@@ -2973,7 +2973,7 @@ impl VirtualMachine {
         let (context_id, worker_kind) = match opts.thread {
             VmThread::Main => (1, 0),
             VmThread::Worker { kind, context_id } => (context_id, kind as u8),
-            VmThread::JsThreads { context_id } => (context_id, 0),
+            VmThread::JsThreads { context_id, .. } => (context_id, 0),
             VmThread::Auxiliary => (i32::MAX, 0),
         };
         if let Some(graph) = opts.graph {

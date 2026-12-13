@@ -410,6 +410,13 @@ pub(crate) fn sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count:
     unsafe { libc::syscall(SYS_SENDFILE, out_fd, in_fd, offset, count) as isize }
 }
 
+/// Where `copy_file_range` reads and writes, in place of the file positions. It advances both.
+#[derive(Default)]
+pub struct CopyOffsets {
+    input: i64,
+    output: i64,
+}
+
 /// Raw `copy_file_range(2)` — libc-convention return.
 ///
 /// Routed via `libc::syscall(SYS_copy_file_range, ..)` rather than rustix's
@@ -420,14 +427,15 @@ pub(crate) fn sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count:
 #[inline]
 pub(crate) fn copy_file_range(
     in_: i32,
-    off_in: Option<&mut i64>,
     out: i32,
-    off_out: Option<&mut i64>,
+    offsets: Option<&mut CopyOffsets>,
     len: usize,
     flags: u32,
 ) -> isize {
-    let off_in = off_in.map_or(core::ptr::null_mut(), core::ptr::from_mut);
-    let off_out = off_out.map_or(core::ptr::null_mut(), core::ptr::from_mut);
+    let (off_in, off_out) = match offsets {
+        Some(offsets) => (&raw mut offsets.input, &raw mut offsets.output),
+        None => (core::ptr::null_mut(), core::ptr::null_mut()),
+    };
     // SAFETY: the kernel validates the fds; each offset is null or live.
     unsafe {
         libc::syscall(

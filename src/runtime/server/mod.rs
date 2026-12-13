@@ -498,23 +498,15 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Build the server's base URL string (`http(s)://host:port/`, or a
     /// `unix://`/abstract-socket URL) from the configured listen address.
     pub(crate) fn get_url_as_string(&self) -> bun_core::String {
-        use bun_core::fmt::{URLFormatter, URLProto};
+        use bun_core::fmt::URLFormatter;
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
                 if unix.len() > 1 && unix[0] == 0 {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter {
-                        proto: URLProto::Abstract,
-                        hostname: Some(&unix[1..]),
-                        port: None,
-                    }
+                    URLFormatter::Abstract(&unix[1..])
                 } else {
-                    URLFormatter {
-                        proto: URLProto::Unix,
-                        hostname: Some(unix),
-                        port: None,
-                    }
+                    URLFormatter::Unix(unix)
                 }
             }
             server_config::Address::Tcp { port, hostname } => {
@@ -526,10 +518,11 @@ impl<const SSL: bool> NewServer<SSL> {
                         port = h3l.get_local_port().unwrap_or(port);
                     }
                 }
-                URLFormatter {
-                    proto: if SSL { URLProto::Https } else { URLProto::Http },
-                    hostname: hostname.as_ref().map(|h| h.as_bytes()),
-                    port: Some(port),
+                let hostname = hostname.as_ref().map(|h| h.as_bytes());
+                if SSL {
+                    URLFormatter::Https { hostname, port }
+                } else {
+                    URLFormatter::Http { hostname, port }
                 }
             }
         };

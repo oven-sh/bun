@@ -1,5 +1,5 @@
 use super::alternatives::{
-    AskedOfDataFiles, FindingsOfFile, Folder, Found, OpenParameter, WrittenNames,
+    AskedOfDataFiles, FindingsOfFile, Folder, Found, FoundForm, OpenParameter, WrittenNames,
     find_alternatives, find_caller_relative_alternatives, find_known_alternatives,
     find_known_elements, find_known_load_names, is_fully_known, is_list_walk,
 };
@@ -612,6 +612,11 @@ pub(super) struct ModuleRelativeReads {
     pub(super) open_parameters: Vec<OpenParameter>,
 }
 
+pub enum FoundPath {
+    Written(Atom),
+    FromOwnDirectory(Atom),
+}
+
 pub struct TextsOfFile<'a, 's> {
     inputs: ScanInputs<'a, 's>,
     written_names: WrittenNames,
@@ -658,7 +663,7 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         self
     }
 
-    fn find_one(&self, value: ExprId) -> Option<(Atom, bool, Option<ResolvedForm>)> {
+    fn find_one(&self, value: ExprId) -> Option<(Atom, FoundForm)> {
         let (names, asked) = (&self.written_names, &self.asked);
         let found = find_alternatives(
             &self.inputs,
@@ -672,15 +677,8 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         )?;
         match found.alternatives[..] {
             [ImportSpecifier::Constant(text)] if !found.is_from_data_file => {
-                Some((text, found.start_at_own_directory, found.resolved_form))
+                Some((text, found.form))
             }
-            _ => None,
-        }
-    }
-
-    pub fn find(&self, value: ExprId) -> Option<(Atom, bool)> {
-        match self.find_one(value)? {
-            (text, starts_at_own_directory, None) => Some((text, starts_at_own_directory)),
             _ => None,
         }
     }
@@ -690,25 +688,26 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         text.starts_with(b"./") || text.starts_with(b"../")
     }
 
-    pub fn find_path(&self, value: ExprId) -> Option<(Atom, bool)> {
+    pub fn find_path(&self, value: ExprId) -> Option<FoundPath> {
         match self.find_one(value)? {
-            (text, starts_at_own_directory, None) => Some((text, starts_at_own_directory)),
-            (text, _, Some(ResolvedForm::Path)) if self.is_written_from_folder(text) => {
-                Some((text, true))
-            }
-            _ => None,
+            (text, FoundForm::Written) => Some(FoundPath::Written(text)),
+            (text, FoundForm::FromOwnDirectory) => Some(FoundPath::FromOwnDirectory(text)),
+            (text, FoundForm::Resolved(ResolvedForm::Path)) => self
+                .is_written_from_folder(text)
+                .then_some(FoundPath::FromOwnDirectory(text)),
+            (_, FoundForm::Resolved(ResolvedForm::Url | ResolvedForm::UrlObject)) => None,
         }
     }
 
     /// `text` is one of `found`, or the start of one.
     fn starts_at_own_folder(&self, found: &Found, text: Atom) -> bool {
         !found.is_from_data_file
-            && match found.resolved_form {
-                None => found.start_at_own_directory,
-                Some(ResolvedForm::Path | ResolvedForm::UrlObject) => {
+            && match found.form {
+                FoundForm::FromOwnDirectory => true,
+                FoundForm::Resolved(ResolvedForm::Path | ResolvedForm::UrlObject) => {
                     self.is_written_from_folder(text)
                 }
-                Some(ResolvedForm::Url) => false,
+                FoundForm::Written | FoundForm::Resolved(ResolvedForm::Url) => false,
             }
     }
 
@@ -734,7 +733,7 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         };
         for found in &found {
             reads.paths.extend(self.to_module_relative_paths(found));
-            if found.resolved_form.is_none() && !found.start_at_own_directory {
+            if found.form == FoundForm::Written {
                 let texts = found.alternatives.iter().filter_map(|it| match *it {
                     ImportSpecifier::Constant(text) => Some(text),
                     _ => None,
@@ -1020,7 +1019,7 @@ impl<'a, 's> TextsOfFile<'a, 's> {
         let (names, asked) = (&self.written_names, &self.asked);
         let mut load_names: SmallVec<[Atom; 2]> = SmallVec::new();
         for found in find_known_load_names(&self.inputs, names, asked, value, &self.findings) {
-            if found.resolved_form.is_some() || found.start_at_own_directory {
+            if found.form != FoundForm::Written {
                 load_names.extend(self.to_module_relative_paths(&found));
             } else if !found.is_from_data_file {
                 load_names.extend(found.alternatives.iter().filter_map(|it| match *it {
@@ -1148,11 +1147,15 @@ pub fn find_texts_of_exports<'s>(
         if !may_be_text {
             return None;
         }
-        let (text, starts_at_own_directory) = texts_of_file.find(value)?;
+        let (text, form @ (FoundForm::Written | FoundForm::FromOwnDirectory)) =
+            texts_of_file.find_one(value)?
+        else {
+            return None;
+        };
         Some(ExportedText {
             export,
             text,
-            starts_at_own_directory,
+            starts_at_own_directory: form == FoundForm::FromOwnDirectory,
         })
     });
     texts.collect()
@@ -1222,27 +1225,27 @@ pub(super) fn find_list_iterated_by_read(
     is_fs_read_function(function).then(|| (list, access_of_fs_function(function)))
 }
 
+#[derive(Copy, Clone)]
+pub(super) enum PathUse {
+    Read(ExprId, PathAccess),
+    Listed(ExprId),
+    Created(ExprId),
+    /// The path of the file object that the call makes.
+    Made(ExprId),
+    /// It becomes the working directory, and counts as listed.
+    Entered(ExprId),
+}
+
 #[derive(Default)]
 pub(super) struct FilePathOperands<'a> {
     pub(super) changed: SmallVec<[(ChangedPath, Option<&'a ImportedFileChanger>); 2]>,
     pub(super) may_call_another_function: bool,
-    pub(super) read: Option<(ExprId, PathAccess)>,
-    pub(super) listed: Option<ExprId>,
-    pub(super) created: Option<ExprId>,
-    /// The path of the file object that the call makes.
-    pub(super) made: Option<ExprId>,
-    /// It becomes the working directory.
-    pub(super) entered: Option<ExprId>,
+    pub(super) used: Option<PathUse>,
 }
 
 impl FilePathOperands<'_> {
     fn is_empty(&self) -> bool {
-        self.changed.is_empty()
-            && self.read.is_none()
-            && self.listed.is_none()
-            && self.created.is_none()
-            && self.made.is_none()
-            && self.entered.is_none()
+        self.changed.is_empty() && self.used.is_none()
     }
 }
 
@@ -1375,19 +1378,20 @@ pub(super) fn find_file_path_operands<'a>(
                 _ => is_fs_read_function(name),
             };
             if is_fs_folder_creator(name) {
-                found.created = operand(0);
-            }
-            if opens && opens_for_writing(inputs, operand(1)) {
+                found.used = operand(0).map(PathUse::Created);
+            } else if opens && opens_for_writing(inputs, operand(1)) {
                 found.changed.extend(operand(0).map(file));
             } else if reads {
-                found.read = operand(0).map(|path| (path, access_of_fs_function(name)));
+                found.used =
+                    operand(0).map(|path| PathUse::Read(path, access_of_fs_function(name)));
             } else if is_fs_listing_function(name) || matches!(name, b"cp" | b"cpSync") {
-                found.listed = operand(0);
+                found.used = operand(0).map(PathUse::Listed);
             } else if is_fs_glob_function(name) {
                 let options = operand(1).filter(|&it| {
                     matches!(hir[hir.skip_type_assertions(it)].kind, ExprKind::Object(_))
                 });
-                found.listed = options.and_then(|it| find_scanned_folder(inputs, it));
+                let folder = options.and_then(|it| find_scanned_folder(inputs, it));
+                found.used = folder.map(PathUse::Listed);
             }
         }
         Some((Holder::Bun, name)) if atoms.bytes(name) == b"write" => {
@@ -1395,14 +1399,15 @@ pub(super) fn find_file_path_operands<'a>(
             let path = target.and_then(|target| find_path_of_file_object(inputs, target));
             found.changed.extend(path.or(target).map(file));
         }
-        Some((Holder::Bun, name)) if atoms.bytes(name) == b"file" => found.made = operand(0),
+        Some((Holder::Bun, name)) if atoms.bytes(name) == b"file" => {
+            found.used = operand(0).map(PathUse::Made);
+        }
         Some((Holder::Bun, _)) | None if reads_own_file(inputs, callee, operand(0)) => {
-            found.read = operand(0).map(|path| (path, PathAccess::Contents));
+            found.used = operand(0).map(|path| PathUse::Read(path, PathAccess::Contents));
         }
         Some((Holder::Bun, _)) => {}
         None if may_be_chdir && is_process_function(inputs, callee, b"chdir") => {
-            found.listed = operand(0);
-            found.entered = found.listed;
+            found.used = operand(0).map(PathUse::Entered);
         }
         None => {
             match find_writing_default(inputs, callee) {
@@ -1427,9 +1432,10 @@ pub(super) fn find_file_path_operands<'a>(
                     found.changed.extend(path.map(file));
                 } else if is_file_read_method(name) {
                     let path = find_path_of_file_object(inputs, object);
-                    found.read = path.map(|path| (path, PathAccess::Contents));
+                    found.used = path.map(|path| PathUse::Read(path, PathAccess::Contents));
                 } else if is_glob_method(name) && is_glob(inputs, object) {
-                    found.listed = operand(0).and_then(|it| find_scanned_folder(inputs, it));
+                    let folder = operand(0).and_then(|it| find_scanned_folder(inputs, it));
+                    found.used = folder.map(PathUse::Listed);
                 }
             }
         }

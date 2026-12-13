@@ -53,19 +53,16 @@ pub(crate) struct Stats {
 impl<'a> Context<'a> {
     pub(crate) fn print_summary(
         stats: Stats,
-        maybe_shasum: Option<&[u8; sha::SHA1::DIGEST]>,
-        maybe_integrity: Option<&[u8; sha::SHA512::DIGEST]>,
+        digests: Option<(&[u8; sha::SHA1::DIGEST], &[u8; sha::SHA512::DIGEST])>,
         log_level: LogLevel,
     ) {
         if log_level != LogLevel::Silent && log_level != LogLevel::Quiet {
             bun_core::prettyln!("\n<r><b><blue>Total files<r>: {}", stats.total_files);
-            if let Some(shasum) = maybe_shasum {
+            if let Some((shasum, integrity)) = digests {
                 bun_core::prettyln!(
                     "<b><blue>Shasum<r>: {}",
                     bun_fmt::bytes_to_hex_lower_string(shasum),
                 );
-            }
-            if let Some(integrity) = maybe_integrity {
                 bun_core::prettyln!(
                     "<b><blue>Integrity<r>: {}",
                     bun_fmt::integrity::<true>(*integrity),
@@ -1816,7 +1813,7 @@ pub(crate) fn pack(
             }
         }
 
-        Context::print_summary(ctx.stats, None, None, log_level);
+        Context::print_summary(ctx.stats, None, log_level);
 
         if let Some(postpack_script_str) = &postpack_script {
             run_lifecycle_script(
@@ -2028,7 +2025,7 @@ pub(crate) fn pack(
         }
     }
 
-    Context::print_summary(ctx.stats, Some(&shasum), Some(&integrity), log_level);
+    Context::print_summary(ctx.stats, Some((&shasum, &integrity)), log_level);
 
     if for_publish {
         Output::flush();

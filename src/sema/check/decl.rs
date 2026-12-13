@@ -856,14 +856,14 @@ fn enum_value_key(value: EnumValue) -> EnumValue {
 
 /// `isVariadicTupleElement`: `...T` where `T` isn't an array type node.
 pub(super) fn is_variadic_tuple_element(hir: &hir::File, elem: &TupleElem) -> bool {
-    elem.rest && elem.ty.is_some() && array_element_type_node(hir, elem.ty).is_none()
+    elem.is_rest() && elem.ty.is_some() && array_element_type_node(hir, elem.ty).is_none()
 }
 
 /// `getTupleElementInfo`
 fn tuple_element_info(file: FileId, hir: &hir::File, elem: &TupleElem) -> ElemFlags {
-    let flags = if elem.rest && array_element_type_node(hir, elem.ty).is_none() {
+    let flags = if elem.is_rest() && array_element_type_node(hir, elem.ty).is_none() {
         ElemFlags::VARIADIC
-    } else if elem.rest {
+    } else if elem.is_rest() {
         ElemFlags::REST
     } else if elem.optional {
         ElemFlags::OPTIONAL
@@ -4550,7 +4550,7 @@ impl<'p, 's> Checker<'p, 's> {
             scope = s.parent;
         }
         let this = hir.node(node);
-        let container = hir.get_this_container(this, false, false);
+        let container = hir.get_this_container(this);
         if container.is_none() {
             return None;
         }
@@ -4693,7 +4693,7 @@ impl<'p, 's> Checker<'p, 's> {
             TypeNodeKind::Tuple(elems) => elems.iter().any(|e| {
                 let elem = &hir[e];
                 // A rest element without a name is a `RestType` node.
-                if elem.rest && elem.name.is_none() && elem.ty.is_some() {
+                if elem.is_rest() && elem.name.is_none() && elem.ty.is_some() {
                     return match hir[elem.ty].kind {
                         TypeNodeKind::Array(element) => self.may_resolve_type_alias(file, element),
                         _ => true,

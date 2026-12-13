@@ -65,14 +65,21 @@ impl Mdast {
     }
 }
 
+enum Charset {
+    /// An index is the byte offset.
+    Ascii,
+    NonAscii {
+        /// The last byte offset that was converted, and its index. Most lookups come in source order, and the whole
+        /// file can be a single line, so the next lookup counts from here instead of from the start of the line.
+        last_lookup: Cell<(u32, u32)>,
+    },
+}
+
 /// A tree and its source text.
 pub struct Document<'t> {
     text: &'t [u8],
     mdast: &'t Mdast,
-    is_ascii: bool,
-    /// The last byte offset that was converted, and its index. Most lookups come in source order, and the whole file
-    /// can be a single line, so the next lookup counts from here instead of from the start of the line.
-    last_lookup: Cell<(u32, u32)>,
+    charset: Charset,
     length: OnceCell<Index>,
 }
 
@@ -86,8 +93,12 @@ impl<'t> Document<'t> {
         Document {
             text,
             mdast,
-            is_ascii: strings::first_non_ascii(text).is_none(),
-            last_lookup: Cell::new((0, 0)),
+            charset: match strings::first_non_ascii(text) {
+                None => Charset::Ascii,
+                Some(_) => Charset::NonAscii {
+                    last_lookup: Cell::new((0, 0)),
+                },
+            },
             length: OnceCell::new(),
         }
     }
@@ -115,9 +126,9 @@ impl<'t> Document<'t> {
 
     /// `text.length`
     pub(crate) fn length(&self) -> Index {
-        *self.length.get_or_init(|| match self.is_ascii {
-            true => self.text.len() as Index,
-            false => {
+        *self.length.get_or_init(|| match self.charset {
+            Charset::Ascii => self.text.len() as Index,
+            Charset::NonAscii { .. } => {
                 let start = self.line_starts().last().copied().unwrap_or(0);
                 let before = self.line_indices().last().copied().unwrap_or(0);
                 Index::from(before) + length(self.text.get(start as usize..).unwrap_or_default())
@@ -130,7 +141,7 @@ impl<'t> Document<'t> {
     }
 
     fn line_indices(&self) -> &[u32] {
-        if self.is_ascii {
+        if matches!(self.charset, Charset::Ascii) {
             return self.line_starts();
         }
         self.mdast.line_indices.get_or_init(|| {
@@ -152,20 +163,20 @@ impl<'t> Document<'t> {
 
     /// Converts a byte offset to an index.
     pub(crate) fn index_of(&self, offset: u32) -> Index {
-        if self.is_ascii {
+        let Charset::NonAscii { last_lookup } = &self.charset else {
             return Index::from(offset);
-        }
+        };
         let line = Self::line_at(self.line_starts(), offset);
         let mut from = (
             self.line_starts().get(line).copied().unwrap_or(0),
             self.line_indices().get(line).copied().unwrap_or(0),
         );
-        let last = self.last_lookup.get();
+        let last = last_lookup.get();
         if (from.0..=offset).contains(&last.0) {
             from = last;
         }
         let index = from.1 + strings::wtf8_len_utf16(self.slice(Span::new(from.0, offset)));
-        self.last_lookup.set((offset, index));
+        last_lookup.set((offset, index));
         Index::from(index)
     }
 
@@ -173,15 +184,15 @@ impl<'t> Document<'t> {
     /// middle of a surrogate pair maps to the start of the character.
     pub(crate) fn offset_of(&self, index: Index) -> u32 {
         let index = index.clamp(0, Index::from(u32::MAX)) as u32;
-        if self.is_ascii {
+        let Charset::NonAscii { last_lookup } = &self.charset else {
             return index.min(self.text.len() as u32);
-        }
+        };
         let line = Self::line_at(self.line_indices(), index);
         let mut from = (
             self.line_starts().get(line).copied().unwrap_or(0),
             self.line_indices().get(line).copied().unwrap_or(0),
         );
-        let last = self.last_lookup.get();
+        let last = last_lookup.get();
         if (from.1..=index).contains(&last.1) {
             from = last;
         }

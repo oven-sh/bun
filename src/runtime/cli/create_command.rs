@@ -1556,7 +1556,6 @@ impl Example {
             })?;
         }
 
-        let http_proxy = env_loader.get_http_proxy_for(&api_url);
         let mut mutable = MutableString::default();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1565,7 +1564,6 @@ impl Example {
             header_entries,
             headers_buf,
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1638,17 +1636,12 @@ impl Example {
             &url_buf[..written]
         });
 
-        let mut http_proxy: Option<URL<'static>> = env_loader
-            .get_http_proxy_for(&api_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         let mut async_http = HTTP::AsyncHTTP::init_sync(
             HTTP::Method::GET,
             api_url,
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1721,10 +1714,6 @@ impl Example {
 
         let parsed_tarball_url = URL::parse(tarball_url);
 
-        http_proxy = env_loader
-            .get_http_proxy_for(&parsed_tarball_url)
-            .map(|u| URL::parse_single_reader(crate::cli::cli_dupe(u.href)));
-
         refresher.maybe_refresh();
 
         let mut async_http = HTTP::AsyncHTTP::init_sync(
@@ -1733,7 +1722,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );
@@ -1765,8 +1753,6 @@ impl Example {
         progress: Option<&mut Progress>,
     ) -> crate::Result<Vec<Example>> {
         let url = URL::parse(Self::EXAMPLES_URL);
-        let http_proxy = env_loader.get_http_proxy_for(&url);
-
         // Never freed because the returned `Example` names borrow from the body.
         let mutable: &'static mut MutableString =
             crate::cli::cli_arena().alloc(MutableString::default());
@@ -1781,7 +1767,6 @@ impl Example {
             Default::default(),
             b"",
             b"",
-            http_proxy,
             HTTP::ProxySettings::from_env(env_loader),
             HTTP::FetchRedirect::Follow,
         );

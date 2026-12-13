@@ -184,7 +184,7 @@ impl<'a> JsFormatContext<'a> {
     /// previous value, if there is a context.
     #[inline]
     pub(crate) fn disable_tailwind_context(&mut self, is_disabled: bool) -> Option<bool> {
-        let context = (self.tailwind_contexts.last_mut()).filter(|it| !it.follows_plugin)?;
+        let context = (self.tailwind_contexts.last_mut()).filter(|it| !it.follows_plugin())?;
         Some(std::mem::replace(&mut context.is_disabled, is_disabled))
     }
 }

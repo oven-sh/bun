@@ -6,9 +6,15 @@ use bun_lint::utils::ast_utils::{
 use bun_lint::utils::estree_compat::is_assignment_target;
 use bun_lint_oxlint::same_expression::is_same_member_expression;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Require or disallow assignment operator shorthand where possible.
 pub struct OperatorAssignment {
-    never: bool,
+    mode: Mode,
 }
 
 const REPLACED: &Message = &Message::new(
@@ -163,12 +169,12 @@ impl Rule for OperatorAssignment {
 
     fn new(options: &Options) -> Self {
         OperatorAssignment {
-            never: options.str(0) == Some("never"),
+            mode: if options.str(0) == Some("never") { Mode::Never } else { Mode::Always },
         }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        if self.never {
+        if self.mode == Mode::Never {
             self.prohibit(e, cx);
         } else if e.right().is_some_and(|value| value.tag() == ExprTag::Binary) {
             self.verify(e, cx);

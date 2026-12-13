@@ -602,6 +602,24 @@ impl ScriptKind {
     }
 }
 
+/// The per-file parser settings of `bun_sema_parser::summarize_as`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct SummaryOptions {
+    pub dialect: Dialect,
+    /// The language, if it differs from what the file name implies.
+    pub script_kind: Option<ScriptKind>,
+    pub experimental_decorators: bool,
+    pub every_file_is_a_module: bool,
+}
+
+/// What the parser does with JSDoc comments.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum JsDocComments {
+    Read,
+    #[default]
+    Ignored,
+}
+
 /// The parser that a [`Dialect`] follows in JavaScript and in TypeScript.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub enum ParserFamily {
@@ -1622,16 +1640,25 @@ pub struct AsRequire<'a> {
     pub module_directories: &'a [&'a [u8]],
     /// Absolute directories to search for a package after those.
     pub paths: &'a [&'a [u8]],
-    /// Like eslint-import-resolver-typescript: `compilerOptions.paths` are tried before any of
-    /// these, and a package's `exports` are honored.
-    pub through_paths: bool,
-    /// Like oxc-resolver under oxlint: the condition `import` matches and `types` doesn't, `a.js` also finds `a.ts`,
-    /// `a/` is a directory, and a package's entry is its `module` or its `main`, or its `index` if those resolve to
-    /// nothing. If a package has `exports`, nothing else is tried, in that package or in one further up. `imports` and
-    /// the name of the file's own package are honored.
-    pub as_import: bool,
-    /// `baseUrl`, absolute: where oxc-resolver looks after `paths`, before any package.
-    pub base_url: Option<&'a [u8]>,
+    pub like: LinterResolver<'a>,
+}
+
+/// The resolver that [`Resolver::resolve_as_require`] follows.
+#[derive(Copy, Clone)]
+pub enum LinterResolver<'a> {
+    /// eslint-import-resolver-node
+    EslintNode,
+    /// eslint-import-resolver-typescript: `compilerOptions.paths` are tried before any directory, and a package's
+    /// `exports` are honored.
+    EslintTypeScript,
+    /// oxc-resolver under oxlint: as `EslintTypeScript`, but the condition `import` matches and `types` doesn't, `a.js`
+    /// also finds `a.ts`, `a/` is a directory, and a package's entry is its `module` or its `main`, or its `index` if
+    /// those resolve to nothing. If a package has `exports`, nothing else is tried, in that package or in one further
+    /// up. `imports` and the name of the file's own package are honored.
+    Oxc {
+        /// `baseUrl`, absolute: where it looks after `paths`, before any package.
+        base_url: Option<&'a [u8]>,
+    },
 }
 
 /// `ForEachAncestorDirectory`: `dir`, then each of its ancestor directories up to the root.
@@ -2127,10 +2154,10 @@ struct Outcome<'a> {
     found_package: Cell<bool>,
     /// `IsExternalLibraryImport`
     is_external: Cell<bool>,
-    /// With [`Look::as_require`]: a package's `main` resolves to nothing. `resolve` throws in that
+    /// For [`Resolver::resolve_as_require`]: a package's `main` resolves to nothing. `resolve` throws in that
     /// case, so the search ends.
     is_blocked: Cell<bool>,
-    /// With [`Look::as_require`]: the extensions to try appending to a name.
+    /// For [`Resolver::resolve_as_require`]: the extensions to try appending to a name.
     require_extensions: &'a [&'a [u8]],
     /// `resolved.packageId`, stored as `getPackageId`'s inputs: the `packageInfo`'s
     /// `PackageDirectory` and `resolved.path`, both before symlinks are resolved. `None`: it's
@@ -2146,6 +2173,32 @@ struct Outcome<'a> {
     unclaimed_candidate: RefCell<Option<Vec<u8>>>,
 }
 
+/// The first of the conditions that `GetConditions` returns.
+#[derive(Copy, Clone)]
+enum ModeCondition {
+    Import,
+    Require,
+}
+
+impl ModeCondition {
+    fn name(self) -> &'static [u8] {
+        match self {
+            ModeCondition::Import => b"import",
+            ModeCondition::Require => b"require",
+        }
+    }
+}
+
+/// Whose rules a lookup follows.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Rules {
+    TypeScript,
+    /// The `resolve` 2.0 package under eslint-import-resolver-node: see [`Resolver::resolve_as_require`].
+    Resolve,
+    /// [`LinterResolver::Oxc`]
+    Oxc,
+}
+
 /// `resolutionState`: the parameters of a lookup.
 #[derive(Copy, Clone)]
 struct Look<'a> {
@@ -2153,8 +2206,7 @@ struct Look<'a> {
     /// `esmMode`: Node's rules for `import`. No extension is added, and a directory doesn't
     /// resolve.
     esm: bool,
-    /// The condition `import` matches. Otherwise `require` matches.
-    import: bool,
+    condition: ModeCondition,
     /// `extensionsTypeScript`: `.ts`, `.tsx`, `.mts` and `.cts` files that aren't declaration files.
     typescript: bool,
     /// `extensionsDeclaration`: `.d.ts`, `.d.mts`, `.d.cts` and `.d.*.ts` files.
@@ -2183,11 +2235,7 @@ struct Look<'a> {
     /// `shouldResolveSymlink`, as far as the name that's being resolved decides it: symlinks are followed, and the name
     /// isn't a path. A file that such a name resolves to in a `node_modules` is loaded under its real path.
     resolves_symlinks: bool,
-    /// Follows the rules of the `resolve` 2.0 package under eslint-import-resolver-node instead of
-    /// TypeScript's: see [`Resolver::resolve_as_require`].
-    as_require: bool,
-    /// [`AsRequire::as_import`]
-    as_import: bool,
+    rules: Rules,
 }
 
 impl Look<'_> {
@@ -3327,8 +3375,7 @@ impl<'h> Resolver<'h> {
     ) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         if look.tracer.is_some() {
             // `GetConditions`
-            let by_mode: &[u8] = if look.import { b"import" } else { b"require" };
-            let mut conditions: Vec<&[u8]> = vec![by_mode, b"types"];
+            let mut conditions: Vec<&[u8]> = vec![look.condition.name(), b"types"];
             if self.options.resolves_like_node() || look.all_features {
                 conditions.push(b"node");
             }
@@ -3389,7 +3436,11 @@ impl<'h> Resolver<'h> {
                 && !self.options.imports_need_no_extension,
             // `GetConditions`: under bundler resolution, a mode that isn't explicitly `require` is
             // `import`.
-            import: mode == ResolutionMode::Import || mode == ResolutionMode::None && !like_node,
+            condition: match mode {
+                ResolutionMode::None if !like_node => ModeCondition::Import,
+                ResolutionMode::Import => ModeCondition::Import,
+                ResolutionMode::None | ResolutionMode::Require => ModeCondition::Require,
+            },
             typescript: requested == RequestedName::ModuleSpecifier,
             declarations: true,
             js: requested == RequestedName::ModuleSpecifier,
@@ -3404,8 +3455,7 @@ impl<'h> Resolver<'h> {
                 && mode != ResolutionMode::None,
             resolve_package_directory_only: false,
             resolves_symlinks: false,
-            as_require: false,
-            as_import: false,
+            rules: Rules::TypeScript,
         }
     }
 
@@ -3428,16 +3478,22 @@ impl<'h> Resolver<'h> {
             require_extensions: how.extensions,
             ..Outcome::default()
         };
+        let (rules, condition) = match how.like {
+            LinterResolver::EslintNode | LinterResolver::EslintTypeScript => {
+                (Rules::Resolve, ModeCondition::Require)
+            }
+            LinterResolver::Oxc { .. } => (Rules::Oxc, ModeCondition::Import),
+        };
+        let through_paths = !matches!(how.like, LinterResolver::EslintNode);
         let look = Look {
             esm: false,
-            import: how.as_import,
+            condition,
             // This also skips the lookup in `@types`.
             typescript: false,
             declarations: false,
-            ignores_exports: !how.through_paths,
+            ignores_exports: !through_paths,
             all_features: false,
-            as_require: true,
-            as_import: how.as_import,
+            rules,
             ..self.look(
                 ResolutionMode::Require,
                 RequestedName::ModuleSpecifier,
@@ -3458,17 +3514,15 @@ impl<'h> Resolver<'h> {
             // `node:fs`
             false if strings::contains_char(spec, b':') => None,
             false => {
-                if how.through_paths
-                    && let Some(found) = self.through_paths(spec, look)
-                {
+                if through_paths && let Some(found) = self.through_paths(spec, look) {
                     return Some((found, None));
                 }
-                if let Some(base_url) = how.base_url
-                    && let Some(found) = self.file_or_directory(&join(base_url, spec), look)
-                {
-                    return Some((found, None));
-                }
-                if how.as_import {
+                if let LinterResolver::Oxc { base_url } = how.like {
+                    if let Some(base_url) = base_url
+                        && let Some(found) = self.file_or_directory(&join(base_url, spec), look)
+                    {
+                        return Some((found, None));
+                    }
                     let own = match spec.starts_with(b"#") {
                         true => self.package_imports(spec, from_dir, look),
                         false => Found::No,
@@ -4223,13 +4277,13 @@ impl<'h> Resolver<'h> {
     /// with an extension added. A separator at its end only shows in the log.
     fn file(&self, candidate: &[u8], look: Look) -> Option<Vec<u8>> {
         let path = strings::without_trailing_slash(candidate);
-        if look.as_require {
+        if look.rules != Rules::TypeScript {
             let named = |path: Vec<u8>| self.is_file(&path).then_some(path);
             let extensions = look.outcome.require_extensions.iter();
             let mut extended = extensions.map(|it| [path, *it].concat());
             let aliases: [(&[u8], &[u8]); 3] =
                 [(b".js", b".ts"), (b".mjs", b".mts"), (b".cjs", b".cts")];
-            let mut aliased = (aliases.iter().filter(|_| look.as_import))
+            let mut aliased = (aliases.iter().filter(|_| look.rules == Rules::Oxc))
                 .filter_map(|it| Some([path.strip_suffix(it.0)?, it.1].concat()));
             return named(path.to_vec())
                 .or_else(|| aliased.find_map(named))
@@ -4382,7 +4436,7 @@ impl<'h> Resolver<'h> {
     /// none is added. `package_json_value` is the raw value in the `package.json`, before a `*` in
     /// it is substituted.
     fn named_file(&self, path: &[u8], package_json_value: &[u8], look: Look) -> Option<Vec<u8>> {
-        if look.as_require {
+        if look.rules != Rules::TypeScript {
             return self.file_or_directory(path, look);
         }
         if path.ends_with(b"/") {
@@ -4425,7 +4479,7 @@ impl<'h> Resolver<'h> {
         package: Option<PackageOf>,
         look: Look,
     ) -> Option<Vec<u8>> {
-        if look.as_require {
+        if look.rules != Rules::TypeScript {
             let json = match package {
                 Some(PackageOf::Directory(package)) => Some(&*package.json),
                 Some(PackageOf::Enclosing(_)) | None => None,
@@ -4436,7 +4490,7 @@ impl<'h> Resolver<'h> {
                 self.node_load_module_by_relative_name(entry, ConsiderPackageJson::No, look)
             };
             let index = || self.file(&inside(candidate, b"index"), look);
-            if look.as_import {
+            if look.rules == Rules::Oxc {
                 // A `package.json` that can't be parsed ends the search.
                 look.outcome.is_blocked.set(json == Some(&Json::Null));
                 return match look.outcome.is_blocked.get() {
@@ -4604,7 +4658,7 @@ impl<'h> Resolver<'h> {
             };
         }
         let package = self.package(&package_dir);
-        let is_directory = look.as_import && spec.ends_with(b"/");
+        let is_directory = look.rules == Rules::Oxc && spec.ends_with(b"/");
         let has_exports_feature = look.all_features || self.options.has_exports_feature();
         let respects_exports = has_exports_feature && !look.ignores_exports;
         let exports = package
@@ -4643,10 +4697,10 @@ impl<'h> Resolver<'h> {
         // The `exports` of a package are exhaustive: no file lookup, no directory lookup, no
         // `typesVersions`. `"exports": null` counts as absent.
         if let Some(exports) = exports
-            && (look.as_import || !is_falsy(exports))
+            && (look.rules == Rules::Oxc || !is_falsy(exports))
         {
             return match self.exports(&package_dir, exports, &combine_paths(b".", rest), look) {
-                Found::No if look.as_import => Found::Blocked,
+                Found::No if look.rules == Rules::Oxc => Found::Blocked,
                 found => found,
             };
         }
@@ -4685,7 +4739,7 @@ impl<'h> Resolver<'h> {
             Some(found)
         };
         if !rest.is_empty()
-            && !look.as_require
+            && look.rules == Rules::TypeScript
             && let Some(package) = package
             && let Some(paths) = get_version_paths(&package.json, look.tracer)
             && let Some(found) = self.through_types_versions(paths, &package_dir, rest, &load, look)
@@ -5057,7 +5111,7 @@ impl<'h> Resolver<'h> {
     ) -> Found {
         let options = self.options;
         let case_sensitivity = self.host.case_sensitivity();
-        if look.as_import
+        if look.rules == Rules::Oxc
             || options.out_dir.is_empty() && options.declaration_dir.is_empty()
             || strings::contains(path, b"/node_modules/")
             || options.has_config_file
@@ -5140,16 +5194,15 @@ impl<'h> Resolver<'h> {
 
     /// `conditionMatches` against the conditions `GetConditions` returns, which include `types`.
     fn condition_matches(&self, condition: &[u8], look: Look) -> bool {
-        let by_mode: &[u8] = if look.import { b"import" } else { b"require" };
         condition == b"default"
-            || condition == by_mode
+            || condition == look.condition.name()
             || condition == b"node" && (self.options.resolves_like_node() || look.all_features)
             || self
                 .options
                 .custom_conditions
                 .iter()
                 .any(|c| c == condition)
-            || !look.as_import
+            || look.rules != Rules::Oxc
                 && (condition == b"types" || is_applicable_versioned_types_key(condition))
     }
 

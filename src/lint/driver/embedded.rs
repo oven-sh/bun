@@ -8,7 +8,7 @@ use bun_core::strings;
 use bun_lint::context::Severity;
 use bun_lint::fix::Fix;
 use bun_lint::linter::config::oxlint_runs_on;
-use bun_lint::linter::{LintMessage, LintResult, ResolvedConfig, RuleId};
+use bun_lint::linter::{LintMessage, LintResult, LintStatus, ResolvedConfig, RuleId};
 use bun_lint::rule::Plugin;
 use bun_sema::resolve::ScriptKind;
 
@@ -411,7 +411,7 @@ impl Context<'_, '_> {
                 is_later: index > 0,
             };
             let mut result = self.verify_script(path, code, config, embedded);
-            if result.thrown.is_some() {
+            if matches!(result.status, LintStatus::Thrown(_)) {
                 return result;
             }
             let origin = Origin::of(text, script.start);
@@ -421,7 +421,11 @@ impl Context<'_, '_> {
             all.messages.append(&mut result.messages);
             all.suppressed.append(&mut result.suppressed);
             all.skipped_rules.append(&mut result.skipped_rules);
-            all.handed_back = all.handed_back.or(result.handed_back);
+            if all.status == LintStatus::Linted
+                && matches!(result.status, LintStatus::HandedBack(_))
+            {
+                all.status = result.status;
+            }
         }
         all
     }

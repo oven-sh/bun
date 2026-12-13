@@ -835,8 +835,7 @@ impl Request {
         // `new Request()` also copies a Request that is `init`, so the readers below tell the kinds of object apart.
         let sources = InitSources {
             init,
-            request: None,
-            object: input,
+            input: input.map(request_init::Input::Object),
         };
 
         let body = sources.object_member(|object| {

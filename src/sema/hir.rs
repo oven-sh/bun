@@ -6,7 +6,10 @@
 
 use crate::atom::Atom;
 use crate::check::services::SignatureKind;
-pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
+pub use crate::node::{
+    IncludeArrowFunctions, IncludeClassComputedPropertyName, Kind, Node, NodeBases, NodeData, Part,
+    RangeSet, ToNode,
+};
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
@@ -894,7 +897,6 @@ impl<'s, T: Id> Narrow<'s, T> {
 
 /// `FileIn::lazy` of a loaded file.
 pub struct Lazy<'s> {
-    pub(crate) session: &'s Session,
     /// `File::arena`
     pub(crate) arena: &'s Arena,
     pub(crate) cells: LazyCellsRef<'s>,
@@ -2641,6 +2643,15 @@ pub enum TupleMemberType {
     Optional,
 }
 
+/// The `...` that a tuple element starts with.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TupleDots {
+    None,
+    Rest,
+    /// `...name?: T`, which isn't a rest element (`getTupleElementFlags`).
+    BeforeOptional,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct TupleElem {
     pub ty: TypeNodeId,
@@ -2651,13 +2662,23 @@ pub struct TupleElem {
     pub member_type: TupleMemberType,
     pub name: Atom,
     pub optional: bool,
-    pub rest: bool,
-    /// It starts with `...`. `...name?: T` does but isn't `rest` (`getTupleElementFlags`).
-    pub has_dots: bool,
+    pub dots: TupleDots,
     /// Position of its first token: the `...`, the name, or the type.
     pub start: u32,
     /// `node.End()`
     pub end: u32,
+}
+
+impl TupleElem {
+    #[inline]
+    pub fn is_rest(&self) -> bool {
+        self.dots == TupleDots::Rest
+    }
+
+    #[inline]
+    pub fn has_dots(&self) -> bool {
+        self.dots != TupleDots::None
+    }
 }
 
 /// `Attributes` of an `ImportTypeNode`, by their `Token`.
@@ -4052,12 +4073,11 @@ macro_rules! long_lists {
 /// list that's empty in most files (`$few`), a list whose elements own memory (`$owning`), and the text
 /// (`$source_text`).
 macro_rules! file_in_arena {
-    ($this:ident, $arena:ident, $session:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
+    ($this:ident, $arena:ident, $cells:expr, $long:ident, $few:ident, $owning:ident, $source_text:ident) => {
         file_in_storage!(
             File,
             $this,
             Lazy {
-                session: $session,
                 arena: $arena,
                 cells: $cells,
                 block: ListBlock::default(),
@@ -4464,15 +4484,10 @@ impl FileBuilder {
 
     pub fn move_to_arena<'s>(&mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
         let cells = LazyCellsRef::Unique(session.keep(LazyCells::default()));
-        self.move_to_arena_with(arena, session, cells)
+        self.move_to_arena_with(arena, cells)
     }
 
-    fn move_to_arena_with<'s>(
-        &mut self,
-        arena: &'s Arena,
-        session: &'s Session,
-        cells: LazyCellsRef<'s>,
-    ) -> File<'s> {
+    fn move_to_arena_with<'s>(&mut self, arena: &'s Arena, cells: LazyCellsRef<'s>) -> File<'s> {
         // Most callers drop the comments at once, so they get a block of their own.
         let mut comments = std::mem::take(&mut self.comments);
         let mut room = 0;
@@ -4488,16 +4503,7 @@ impl FileBuilder {
             };
         }
         moved_lists!(arena);
-        let mut file = file_in_arena!(
-            self,
-            arena,
-            session,
-            cells,
-            copied,
-            few,
-            owning,
-            source_text
-        );
+        let mut file = file_in_arena!(self, arena, cells, copied, few, owning, source_text);
         file.lazy.block = block;
         file.comments = Fixed::copied_in(arena, &comments);
         comments.clear();
@@ -4506,8 +4512,8 @@ impl FileBuilder {
     }
 
     /// Returns a file that's valid as long as `self` isn't touched. The long lists stay where they are. Everything else
-    /// in the `File` is in `arena`, which belongs to `session`.
-    pub fn lend<'s>(&'s mut self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// in the `File` is in `arena`.
+    pub fn lend<'s>(&'s mut self, arena: &'s Arena) -> File<'s> {
         self.lazy = LazyCells::default();
         macro_rules! lent {
             ($list:expr) => {
@@ -4518,7 +4524,6 @@ impl FileBuilder {
         file_in_arena!(
             self,
             arena,
-            session,
             LazyCellsRef::Shared(&self.lazy),
             lent,
             few,
@@ -4569,9 +4574,8 @@ impl File<'_> {
     }
 
     /// Returns the same file for a program that shares it with others. The lists of nodes stay where they are, and
-    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`, which belongs to
-    /// `session`.
-    pub fn share<'s>(&'s self, arena: &'s Arena, session: &'s Session) -> File<'s> {
+    /// on-demand data is computed once for all programs. Everything else in the `File` is in `arena`.
+    pub fn share<'s>(&'s self, arena: &'s Arena) -> File<'s> {
         macro_rules! shared {
             ($list:expr) => {
                 Fixed::shared(&$list[..])
@@ -4595,7 +4599,6 @@ impl File<'_> {
         file_in_arena!(
             self,
             arena,
-            session,
             LazyCellsRef::Shared(&self.lazy.cells),
             shared,
             few,
@@ -4608,9 +4611,9 @@ impl File<'_> {
 impl<'s> File<'s> {
     /// Returns a file without nodes. It allocates nothing, so any thread can create one for another thread's arena
     /// (`Files::free_tree`). Only the thread that owns an arena can allocate in it.
-    pub fn empty_in(arena: &'s Arena, session: &'s Session) -> File<'s> {
+    pub fn empty_in(arena: &'s Arena) -> File<'s> {
         let mut no_nodes = FileBuilder::default();
-        no_nodes.move_to_arena_with(arena, session, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
+        no_nodes.move_to_arena_with(arena, LazyCellsRef::Shared(&EMPTY_FILE_CELLS))
     }
 
     /// The arena that holds the lists.

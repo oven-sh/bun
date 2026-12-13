@@ -20,6 +20,7 @@
 
 use crate::cli::{Options, Override, Wildcard, merge};
 use crate::embedded::Framework;
+use crate::eslintrc::ConfigFiles;
 use crate::gitignore::{self, Files, GitIgnores, IgnoreSyntax, Like};
 use crate::print_config::object;
 use crate::run::{Environment, Fatal};
@@ -458,8 +459,7 @@ pub(crate) struct Loader<'l> {
     pub(crate) unsupported: Guarded<Vec<Vec<u8>>>,
     /// Suggestions for the user, one line each. They aren't problems.
     pub(crate) advice: Guarded<Vec<Vec<u8>>>,
-    /// [`eslintrc::uses_flat_config`]
-    flat_config: Option<bool>,
+    eslint_files: ConfigFiles,
     /// [`Loader::is_eslint_8_command_line`]
     is_legacy: OnceLock<bool>,
     /// [`rulesdir::load`], run once for all directories.
@@ -821,7 +821,7 @@ impl<'l> Loader<'l> {
             warnings: Guarded::new(Vec::new()),
             unsupported: Guarded::new(Vec::new()),
             advice: Guarded::new(Vec::new()),
-            flat_config: eslintrc::uses_flat_config(),
+            eslint_files: ConfigFiles::from_env(),
             is_legacy: OnceLock::new(),
             rulesdir: OnceLock::new(),
             tool: OnceLock::new(),
@@ -1511,8 +1511,7 @@ impl<'l> Loader<'l> {
             // the others: it accepts any options for a rule without a schema, and it reports a rule that doesn't exist
             // as a lint message.
             if matches!(flavor, Flavor::Eslint | Flavor::Oxlint) {
-                let is_eslint = flavor == Flavor::Eslint;
-                native::check_rules(self.linter, self.options, &plugins, Some(is_eslint))?;
+                native::check_rules(self.linter, self.options, &plugins, Some(flavor.tool()))?;
             }
             Ok(plugins)
         });
@@ -2115,7 +2114,7 @@ impl<'l> Loader<'l> {
                 Tool::Eslint => Flavor::Eslint,
                 Tool::Oxlint => Flavor::Oxlint,
             });
-            let reads_flat = self.flat_config != Some(false);
+            let reads_flat = self.eslint_files != ConfigFiles::Eslintrc;
             let file_exists =
                 |directory: &[u8], name: &[u8]| fs::is_file(&paths::join(directory, name));
             let names = || {
@@ -2321,7 +2320,13 @@ impl<'l> Loader<'l> {
     /// tool depends on oxlint. ESLint doesn't run without a configuration file. `is_decided` means the command line
     /// already picked the tool.
     fn tool_from_package_json(&self, is_decided: bool) -> Option<Flavor> {
-        let (path, has_oxlint, has_eslint) = self.tools_in_package_json()?;
+        let (path, [has_oxlint, has_vite_plus, has_eslint]) =
+            package_that_depends_on(self.cwd(), [b"oxlint", b"vite-plus", b"eslint"])?;
+        if has_vite_plus {
+            let _ = self.is_vite_plus.set(true);
+        }
+        // oxlint also comes with Vite+.
+        let has_oxlint = has_oxlint || has_vite_plus;
         if has_oxlint && has_eslint && !is_decided {
             self.warn(&[
                 b"No config file found, and ",
@@ -2330,17 +2335,6 @@ impl<'l> Loader<'l> {
             ]);
         }
         has_oxlint.then_some(Flavor::Oxlint)
-    }
-
-    /// The nearest `package.json` that depends on either tool, whether it depends on oxlint (which also comes with
-    /// Vite+), and whether it depends on ESLint.
-    fn tools_in_package_json(&self) -> Option<(Vec<u8>, bool, bool)> {
-        let (path, [has_oxlint, has_vite_plus, has_eslint]) =
-            package_that_depends_on(self.cwd(), [b"oxlint", b"vite-plus", b"eslint"])?;
-        if has_vite_plus {
-            let _ = self.is_vite_plus.set(true);
-        }
-        Some((path, has_oxlint || has_vite_plus, has_eslint))
     }
 
     /// The ESLint config that is ignored and the oxlint config that is used, relative to the working directory. Set
@@ -2365,7 +2359,7 @@ impl<'l> Loader<'l> {
 
     /// Returns the [`NAMES`] that `tool` reads. With `None` that's all of them, oxlint's first.
     fn config_names_for(&self, tool: Option<Flavor>) -> impl Iterator<Item = &'static [u8]> {
-        let reads_flat = self.flat_config != Some(false);
+        let reads_flat = self.eslint_files != ConfigFiles::Eslintrc;
         let is_vite_plus = tool == Some(Flavor::Oxlint) && self.is_vite_plus.get() == Some(&true);
         let names_for = move |flavor: Flavor| {
             let is_selected = tool.is_none_or(|tool| tool == flavor);
@@ -2751,8 +2745,8 @@ impl<'l> Loader<'l> {
         if let Some(count) = legacy.filter(|_| !found.as_ref().is_some_and(is_other)) {
             uncached.truncate(count);
             let last = uncached.last().copied();
-            found = Some(match self.flat_config {
-                Some(true) => Err(Fatal(
+            found = Some(match self.eslint_files {
+                ConfigFiles::Flat => Err(Fatal(
                     [
                         b"ESLINT_USE_FLAT_CONFIG is true, but ",
                         last.unwrap_or_default(),
@@ -2760,7 +2754,7 @@ impl<'l> Loader<'l> {
                     ]
                     .concat(),
                 )),
-                _ => self.legacy(last),
+                ConfigFiles::Eslintrc | ConfigFiles::Both => self.legacy(last),
             });
         }
         let found = found.unwrap_or_else(|| self.load(b"", self.cwd()));
@@ -2830,7 +2824,7 @@ impl<'l> Loader<'l> {
             }
             (_, true)
                 if is_legacy()
-                    && self.flat_config != Some(true)
+                    && self.eslint_files != ConfigFiles::Flat
                     && eslintrc::has_eslintrc_file(directory)
                     && await_turn() =>
             {

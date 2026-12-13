@@ -211,7 +211,7 @@ pub(crate) fn collect_runtime_roots(
     let is_held_whatever_texts_ask = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path
         || lets_in_what_nobody_names;
@@ -225,7 +225,7 @@ pub(crate) fn collect_runtime_roots(
     let keeps_code_without_names = further.serves_unseen_code
         || imports_uncompiled_code
         || asks_module_of_host
-        || contents.names_worker_constructor
+        || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path;
     if further.may_interpret_files && (further.leaves_compiled_files || imports_uncompiled_code) {

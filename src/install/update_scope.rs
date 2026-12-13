@@ -204,9 +204,13 @@ fn is_pattern(arg: &[u8]) -> bool {
 
 struct Pattern {
     raw: &'static [u8],
-    negated: bool,
     glob: bun_glob::Prepared<&'static [u8]>,
-    hit: bool,
+    kind: PatternKind,
+}
+
+enum PatternKind {
+    Negated,
+    Positive { hit: bool },
 }
 
 impl Pattern {
@@ -219,9 +223,12 @@ impl Pattern {
         }
         Pattern {
             raw,
-            negated,
             glob: bun_glob::Prepared::new(glob),
-            hit: false,
+            kind: if negated {
+                PatternKind::Negated
+            } else {
+                PatternKind::Positive { hit: false }
+            },
         }
     }
 }
@@ -450,7 +457,9 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                 }
                 let real = pkg_names[target as usize].slice(buf);
                 let alias = dep.name.slice(buf);
-                let mut positive_hit = patterns.iter().all(|p| p.negated);
+                let mut positive_hit = patterns
+                    .iter()
+                    .all(|p| matches!(p.kind, PatternKind::Negated));
                 let mut excluded = false;
                 for pattern in patterns.iter_mut() {
                     if !matches(&pattern.glob, real)
@@ -458,11 +467,12 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
                     {
                         continue;
                     }
-                    if pattern.negated {
-                        excluded = true;
-                    } else {
-                        pattern.hit = true;
-                        positive_hit = true;
+                    match &mut pattern.kind {
+                        PatternKind::Negated => excluded = true,
+                        PatternKind::Positive { hit } => {
+                            *hit = true;
+                            positive_hit = true;
+                        }
                     }
                 }
                 if positive_hit
@@ -479,7 +489,10 @@ pub fn expand_positionals(manager: &mut PackageManager, original_cwd: &[u8], gro
     }
 
     let mut failed = false;
-    for pattern in patterns.iter().filter(|p| !p.negated && !p.hit) {
+    for pattern in patterns
+        .iter()
+        .filter(|p| matches!(p.kind, PatternKind::Positive { hit: false }))
+    {
         failed = true;
         if !groups.is_default() {
             Output::err_generic(

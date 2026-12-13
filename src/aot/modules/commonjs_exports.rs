@@ -267,14 +267,23 @@ struct DefinedGetter {
     is_fixed: bool,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(in crate::modules) enum FixedTarget {
+    Member {
+        module: ModuleRef,
+        name: Atom,
+        /// The variable that holds the exports the getter reads, until then undefined or uninitialized.
+        holder: SymbolId,
+    },
+    Binding(Sym),
+}
+
 /// A getter that the exports have for good before their module runs anything that others may see.
 #[derive(Copy, Clone, Debug)]
 pub(in crate::modules) struct FixedGetter {
     name: Atom,
-    pub target: AliasTarget,
+    pub target: FixedTarget,
     pub returned: ExprId,
-    /// The variable that holds the exports the getter reads, until then undefined or uninitialized.
-    pub holder: Option<SymbolId>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -1397,11 +1406,17 @@ enum NewValue {
 }
 
 #[derive(Copy, Clone)]
+struct StoredLiteral {
+    node: ExprId,
+    /// Of the name under which it is stored.
+    declared_at: Option<StmtId>,
+}
+
+#[derive(Copy, Clone)]
 struct Replacement {
     node: ExprId,
     position: SitePosition,
-    literal: Option<ExprId>,
-    declared_at: Option<StmtId>,
+    literal: Option<StoredLiteral>,
     value: Option<ExprId>,
     stores_ordinary_object: bool,
 }
@@ -1907,15 +1922,18 @@ impl Scan<'_, '_, '_> {
                 && self.runs_nothing_else_in_front_of(alias.start)
         });
         let getters = fixed.filter_map(|alias| {
-            let holder = match alias.target {
-                AliasTarget::Binding { .. } => None,
-                AliasTarget::Member { .. } => Some(self.find_holder_of_returned(alias.returned)?),
+            let target = match alias.target {
+                AliasTarget::Binding { symbol, .. } => FixedTarget::Binding(symbol),
+                AliasTarget::Member { module, name, .. } => FixedTarget::Member {
+                    module,
+                    name,
+                    holder: self.find_holder_of_returned(alias.returned)?,
+                },
             };
             Some(FixedGetter {
                 name: alias.name,
-                target: alias.target,
+                target,
                 returned: alias.returned,
-                holder,
             })
         });
         getters.collect()
@@ -2166,12 +2184,17 @@ impl Scan<'_, '_, '_> {
             node,
             position: self.position_of(node),
             literal: match named {
-                Some((literal, _)) => Some(literal),
-                None => of_statement.filter(|&value| {
-                    !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                Some((node, declared_at)) => Some(StoredLiteral {
+                    node,
+                    declared_at: Some(declared_at),
                 }),
+                None => of_statement
+                    .filter(|&it| !find_parts_of_object(hir, self.text.builtins, it).is_empty())
+                    .map(|node| StoredLiteral {
+                        node,
+                        declared_at: None,
+                    }),
             },
-            declared_at: named.map(|(_, declared_at)| declared_at),
             value,
             stores_ordinary_object: value.is_some_and(|it| self.makes_ordinary_object(it, 0)),
         });
@@ -2485,9 +2508,9 @@ impl Scan<'_, '_, '_> {
         is_seen_alone
             && match replacement.literal {
                 Some(literal) => {
-                    let is_added = self.add_literal(literal, replacement.node);
+                    let is_added = self.add_literal(literal.node, replacement.node);
                     if is_added {
-                        self.found.evaluated_at_store = replacement.declared_at;
+                        self.found.evaluated_at_store = literal.declared_at;
                     }
                     is_added
                 }
@@ -3880,15 +3903,20 @@ impl CommonJsExports {
             }
             let text = &self.modules[number];
             match getter.target {
-                AliasTarget::Binding { symbol, .. } if !text.has_names => {
+                FixedTarget::Binding(symbol) if !text.has_names => {
                     self.exported_bindings.push(symbol);
                 }
-                AliasTarget::Binding { .. } => {}
-                AliasTarget::Member { module, name, .. } => pending.push((module, name)),
+                FixedTarget::Binding(_) => {}
+                FixedTarget::Member {
+                    module,
+                    name,
+                    holder: id,
+                } => {
+                    pending.push((module, name));
+                    let file = text.file;
+                    (self.holders_in_getters).push((Sym { file, id }, number as u32));
+                }
             }
-            let file = text.file;
-            let holder = getter.holder.map(|id| (Sym { file, id }, number as u32));
-            self.holders_in_getters.extend(holder);
         }
         self.exported_bindings.sort_numbers();
         self.exported_bindings.dedup();

@@ -2673,6 +2673,10 @@ describe.concurrent("--fix preserves behavior and comments", () => {
       "hashbang.ts": ["#!/usr/bin/env bun\n", "// starts at one\nconst count = 1;\n"],
       "license.ts": [`${license}\n`, "// starts at one\nconst count = 1;\n"],
       "license-without-an-empty-line.ts": [license, "const count = 1;\n"],
+      "apache-license.ts": [
+        "/*\n * Licensed to the Apache Software Foundation (ASF) under one or more\n */\n",
+        "// starts at one\nconst count = 1;\n",
+      ],
       "license-in-two-paragraphs.ts": [
         `${license}\n// IT IS PROVIDED "AS IS".\n\n`,
         "// starts at one\nconst count = 1;\n",

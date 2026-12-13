@@ -219,7 +219,7 @@ impl<'s> Fixture<'_, 's> {
             path,
             loader,
             options: ParseOptions::default(),
-            reads_jsdoc: true,
+            jsdoc: JsDocComments::Read,
             settings: &settings,
             declared_module_type: DeclaredModuleType::Unknown,
         };

@@ -389,7 +389,7 @@ pub mod vlq {
         let (mut vlq, mut shift) = (0u32, 0);
         loop {
             let digit = *BASE64_LUT.get(usize::from(*encoded.split_off_first()?))?;
-            vlq |= u32::from(digit & 31).wrapping_shl(shift);
+            vlq |= u32::try_from(u64::from(digit & 31) << shift).ok()?;
             if digit < 32 {
                 let value = (vlq >> 1) as i32;
                 return Some((if vlq & 1 == 0 { value } else { -value }, encoded));

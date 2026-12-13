@@ -453,6 +453,8 @@ describe.concurrent("input source maps", () => {
     ["InvalidGeneratedColumnValue", json({ mappings: "DAAA" })],
     ["InvalidGeneratedColumnValue", json({ mappings: "8/////D,8/////D" })],
     ["InvalidGeneratedColumnValue", json({ mappings: "éAAA" })],
+    ["InvalidGeneratedColumnValue", json({ mappings: "ggggggEAAA" })],
+    ["InvalidGeneratedColumnValue", json({ mappings: "gggggggBAAA" })],
     ["InvalidSourceIndexValue", json({ mappings: "ACAA" })],
     ["InvalidOriginalLineValue", json({ mappings: "AA+/////DA" })],
     ["InvalidOriginalColumnValue", json({ mappings: "AAAg" })],

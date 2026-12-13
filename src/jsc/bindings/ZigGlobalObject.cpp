@@ -1247,6 +1247,16 @@ JSC_DEFINE_HOST_FUNCTION(functionEsmLoadSync, (JSC::JSGlobalObject * globalObjec
     return Bun::loadESModuleSync(uncheckedDowncast<Zig::GlobalObject>(globalObject), callFrame->argument(0), callFrame->argument(1));
 }
 
+static EncodedJSValue loadESModuleDirectly(Zig::GlobalObject* globalObject, JSC::JSModuleLoader* loader, const JSC::Identifier& key)
+{
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto* record = JSC::requireModuleDirectly(globalObject, loader, key);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (!record)
+        return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, key.string())));
+    RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
+}
+
 JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSValue keyValue, JSValue requirerValue)
 {
     JSC::ModuleLocker moduleLocker;
@@ -1267,32 +1277,27 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
             return JSValue::encode(compiled);
     }
     auto* entryBefore = loader->registryEntry(key);
-    if (auto* entry = entryBefore) {
-        if (JSC::threadsEnabled() && entry->record()) [[unlikely]] {
-            JSC::waitForEvaluationByOtherThreads(globalObject, entry->record());
+    if (auto* record = entryBefore ? entryBefore->recordOfAnyThread() : nullptr) {
+        if (JSC::threadsEnabled()) [[unlikely]] {
+            JSC::waitForEvaluationByOtherThreads(globalObject, record);
             RETURN_IF_EXCEPTION(scope, {});
         }
-        if (isModuleEvaluated(entry->record()) || isModuleEvaluatingSync(entry->record())) {
+        if (isModuleEvaluated(record) || isModuleEvaluatingSync(record)) {
             // A mock answers for a module of native code that compiled code has imported: the entry is the image's, and so is its namespace object.
-            if (Bun::isRecordOfCompiledModule(entry->record())) [[unlikely]]
-                RELEASE_AND_RETURN(scope, JSValue::encode(entry->record()->moduleNamespaceObject(globalObject)));
-            auto* ns = entry->record()->getModuleNamespace(globalObject, false);
+            if (Bun::isRecordOfCompiledModule(record)) [[unlikely]]
+                RELEASE_AND_RETURN(scope, JSValue::encode(record->moduleNamespaceObject(globalObject)));
+            auto* ns = record->getModuleNamespace(globalObject, false);
             RETURN_IF_EXCEPTION(scope, {});
             return JSValue::encode(ns);
         }
         // Any other Evaluating record (one with top-level await) must not
         // reach loadModuleSync: Link() and Evaluate() reject that status.
-        if (isModuleEvaluating(entry->record()))
+        if (isModuleEvaluating(record))
             return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }
 
-    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm)) [[unlikely]] {
-        auto* record = JSC::requireModuleDirectly(globalObject, loader, key);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (!record)
-            return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
-        RELEASE_AND_RETURN(scope, JSValue::encode(record->getModuleNamespace(globalObject, false)));
-    }
+    if (JSC::threadsEnabled() && JSC::loadsModulesDirectly(vm)) [[unlikely]]
+        RELEASE_AND_RETURN(scope, loadESModuleDirectly(globalObject, loader, key));
 
     JSPromise* promise = loader->loadModuleSync(globalObject, key, nullptr, nullptr);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1310,6 +1315,11 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
     }
     case JSPromise::Status::Pending: {
         promise->markAsHandled();
+        bool hasThreads = JSC::threadsEnabled() && vm.group()->hasThreads();
+        if (auto* entry = hasThreads ? loader->registryEntry(key) : nullptr; entry && entry->record()) [[unlikely]] {
+            JSC::waitForEvaluationByOtherThreads(globalObject, entry->record());
+            RETURN_IF_EXCEPTION(scope, {});
+        }
         // The load promise stays Pending when this module shares an SCC with an
         // outer module that is still Evaluating (e.g. ESM entry → CJS shim →
         // require(esm) → imports something the entry already loaded). For a
@@ -1329,12 +1339,16 @@ JSC::EncodedJSValue Bun::loadESModuleSync(Zig::GlobalObject* globalObject, JSVal
                 if (cyclic->status() == JSC::CyclicModuleRecord::Status::Evaluated && !cyclic->hasTLA() && !cyclic->evaluationError())
                     break;
             }
+            // The load may only be waiting for a step of an outer one. A plugin would be asked for the text a second time.
+            auto& plugins = globalObject->onLoadPlugins;
+            if (hasThreads && !vm.hasCompiledCode() && plugins.isEmpty() && !plugins.hasVirtualModules()) [[unlikely]]
+                RELEASE_AND_RETURN(scope, loadESModuleDirectly(globalObject, loader, key));
         }
         // Only drop the entry we created. If the entry already existed (an
         // outer import() is mid-load, or the module is EvaluatingAsync from a
         // prior import), removing it would force a second evaluation and a
-        // second namespace object once that outer load completes.
-        if (!entryBefore)
+        // second namespace object once that outer load completes. So it would for another thread's.
+        if (!entryBefore && !hasThreads)
             loader->removeEntry(key); // takes the loader's cellLock itself
         return JSValue::encode(throwException(globalObject, scope, Bun::createAsyncModuleRequiredError(globalObject, keyString)));
     }

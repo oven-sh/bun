@@ -3225,14 +3225,6 @@ JSC_DEFINE_CUSTOM_GETTER(getConsoleConstructor, (JSGlobalObject * globalObject, 
 {
     auto& vm = JSC::getVM(globalObject);
     auto console = JSValue::decode(thisValue).getObject();
-    JSC::ModuleClaim claim { vm, console };
-    if (JSC::threadsEnabled()) [[unlikely]] {
-        auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
-        RETURN_IF_EXCEPTION(scope, {});
-        SharedCellLocker threadLocker { console };
-        if (JSValue madeMeanwhile = console->getDirect(vm, property); madeMeanwhile && madeMeanwhile.isObject())
-            return JSValue::encode(madeMeanwhile);
-    }
     JSC::JSFunction* createConsoleConstructor = JSC::JSFunction::create(vm, globalObject, consoleObjectCreateConsoleConstructorCodeGenerator(vm), globalObject);
     JSC::MarkedArgumentBuffer args;
     args.append(console);

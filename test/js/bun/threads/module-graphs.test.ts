@@ -5,10 +5,13 @@ import { generate } from "./module-graphs-generator.mjs";
 
 const isSlow = isDebug || isASAN;
 const graphs = Object.entries({
-  "commonjs require": [12, 13, 24],
-  "commonjs require throws": [28, 29, 3452],
+  "commonjs require": [13, 24],
+  "commonjs require late": [12],
+  "commonjs require throws": [29],
+  "commonjs require throws late": [28, 3452],
   "commonjs require awaits cycles": [8, 14, 22],
-  "commonjs require awaits cycles throws": [18, 45, 3421],
+  "commonjs require awaits cycles throws": [39, 45],
+  "commonjs require awaits cycles throws late": [18, 3421],
   "require awaits cycles throws dynamic": [4, 37, 43],
   "awaits": [1, 2, 3],
 }).flatMap(([features, seeds]) => seeds.slice(isSlow ? -1 : 0).map(seed => ({ seed, features: features.split(" ") })));
@@ -39,3 +42,6 @@ test.each(seedsOfRequests)("threads load random graphs at once, from source: %s"
 test.each(seedsOfRequests)("threads load random graphs at once, compiled: %s", async seed => {
   expect(await run(executable, seed)).toEqual({ stdout: "end", stderr: "", exitCode: 0 });
 });
+
+// All threads share the loader for these, so an import() can go on on another thread, or be a deadlock under join().
+test.todo('threads load graphs with the feature "untaken" at once, compiled');

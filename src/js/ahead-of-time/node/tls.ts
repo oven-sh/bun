@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/tls.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 f0577272e05d5c91e5eb37c2fff75060835a7120509c4b2b80d717d127c44a1e.
+// Written against that file with the SHA-256 9e089a3de7e4913e685358ef8771de0b43cc18f82a03f726fc460268259be795.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:tls"
@@ -1578,18 +1578,27 @@ function cacheDefaultCACertificates() {
   }
 
   ObjectFreeze(certificates);
+  if (USES_THREADS) return require("internal/threads").exclusively(() => (defaultCACertificates ??= certificates));
   defaultCACertificates = certificates;
   return defaultCACertificates;
 }
 
 let systemCACertificates: string[] | undefined;
 function cacheSystemCACertificates(): string[] {
+  if (USES_THREADS && !systemCACertificates) {
+    const made = getSystemCACertificates() as string[];
+    require("internal/threads").exclusively(() => (systemCACertificates ??= made));
+  }
   systemCACertificates ||= getSystemCACertificates() as string[];
   return systemCACertificates;
 }
 
 let extraCACertificates: string[] | undefined;
 function cacheExtraCACertificates(): string[] {
+  if (USES_THREADS && !extraCACertificates) {
+    const made = getExtraCACertificates() as string[];
+    require("internal/threads").exclusively(() => (extraCACertificates ??= made));
+  }
   extraCACertificates ||= getExtraCACertificates() as string[];
   return extraCACertificates;
 }

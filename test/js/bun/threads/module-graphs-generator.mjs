@@ -13,7 +13,9 @@ export const features = [
   "awaits", // Top-level await.
   "cycles", // Cycles of ES modules, and cycles of CommonJS files.
   "throws", // Bodies that throw.
+  "untaken", // CommonJS files with a require(), of any module, that never runs. The compiler takes it for a cycle.
   "dynamic", // Bodies that call import(), for any module, and do not await it. With "commonjs", this has faults without threads too.
+  "late", // Nothing is loaded before the Threads start. For a graph that has faults with `solo`.
 ];
 
 const size = 24;
@@ -110,6 +112,7 @@ function makeGraph(seed, has) {
     // What a module with a top-level await imports this way does not wait for it, and so can miss its error.
     if (has("dynamic") && !random(6) && !(module.awaits && module.throws))
       lines.push(`import("./${pick(modules).name}").catch(run.caught);`);
+    if (has("untaken") && kind === "cjs" && !random(3)) lines.push(`if (!run.key) require("./${pick(modules).name}");`);
     if (module.throws) lines.push(`run.fail(${id});`);
     const exports =
       kind === "cjs"
@@ -125,7 +128,7 @@ function makeGraph(seed, has) {
     return `{ name: "${module.name}", below: [${below}], fails: ${fails(module)}, import: () => import("./${module.name}"), require: ${required} },`;
   });
   files["index.mjs"] =
-    `export default { seed: ${seed}, mayJoin: ${!has("awaits")}, mayStartEarly: ${!has("commonjs")}, modules: [\n${rows.join("\n")}\n] };`;
+    `export default { seed: ${seed}, mayJoin: ${!has("awaits")}, mayStartEarly: ${!has("late")}, modules: [\n${rows.join("\n")}\n] };`;
   return files;
 }
 
@@ -203,10 +206,9 @@ async function load({ seed, mayJoin, mayStartEarly, modules }, random) {
   }
 
   const fork = () => randomFrom(random(2 ** 30));
-  // Before the first Thread, loads that overlap can lose the error of a CommonJS file or take its require() for an asynchronous one.
   const startedEarly = mayStartEarly && !random(3) ? work(fork()) : null;
   for (let turns = startedEarly ? random(4) : 0; turns--; ) await new Promise(setImmediate);
-  const forks = isSolo ? [] : [fork(), fork(), fork()];
+  const forks = [fork(), fork(), fork()].filter(() => !isSolo);
   const meet = () => {
     Atomics.add(counts, 1, 1);
     for (const end = performance.now() + 20; Atomics.load(counts, 1) <= forks.length && performance.now() < end; );

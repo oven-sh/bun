@@ -2021,7 +2021,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
     }
     return JSC::SourceCode(
         JSC::SyntheticSourceProvider::createWithLazyExports(
-            [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text), thrown = JSC::Weak<JSObject>(), ignoreESModuleAnnotation = fetched->ignoreESModuleAnnotation](JSC::JSGlobalObject* lexicalGlobalObject,
+            [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text), thrown = JSValue(), thrownCell = JSC::Weak<JSCell>(), ignoreESModuleAnnotation = fetched->ignoreESModuleAnnotation](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
                 Vector<JSC::Identifier, 4>& exportNames,
                 JSC::MarkedArgumentBuffer& exportValues) mutable -> JSObject* {
@@ -2044,8 +2044,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 RETURN_IF_EXCEPTION(scope, nullptr);
                 // Since the fetch another thread may have run the module, which leaves the require map if it throws or deletes itself.
                 if (text && entry.isUndefined() && !claim.isCyclic() && vm.group()->hasThreads()) [[unlikely]] {
-                    if (JSObject* error = thrown.get()) {
-                        scope.throwException(globalObject, error);
+                    if (thrown && (!thrown.isCell() || thrownCell)) {
+                        scope.throwException(globalObject, thrown);
                         return nullptr;
                     }
                     createCommonJSModule(globalObject, graph.get(), asString(keyValue), *text, ignoreESModuleAnnotation);
@@ -2074,8 +2074,10 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                 if (vm.hasPendingTerminationException()) [[unlikely]]
                                     return nullptr;
                                 (void)scope.tryClearException();
-                                if (text)
-                                    thrown = JSC::Weak<JSObject>(exception->value().getObject());
+                                if (text) {
+                                    thrown = exception->value();
+                                    thrownCell = JSC::Weak<JSCell>(thrown.isCell() ? thrown.asCell() : nullptr);
+                                }
 
                                 // On error, remove the module from the require map
                                 // so that it can be re-evaluated on the next require.

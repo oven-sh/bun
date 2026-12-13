@@ -250,7 +250,8 @@ feature Threads "Thread, Lock, Condition and ThreadLocal"
   cxx-function Thread (^|\s)JSC::(waitForEvaluationByOtherThreads|settleOnCurrentThread|isCyclicAcrossThreads|tryMoveImportJobToMainThread)\(
   cxx-function resumePostponedEndsOfAsyncEvaluation (^|\s)JSC::resumePostponedEndsOfAsyncEvaluation\(
   cxx-function ModuleDirectly (^|\s)JSC::(import|require)ModuleDirectly\(
-  cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow)\(
+  cxx-function ModuleClaim (^|\s)JSC::ModuleClaim::(acquire|takeSlow|releaseSlow|waitFor|wouldWaitFor|isUnfinished)\(
+  cxx-function Modules (^|\s)JSC::AOT::Modules::(claimEvaluation|keyOfCycle|(wait|wouldWait)ForOtherThreads|didRequireOnThisThread|evaluateFilesInPlaceOfLoader)\(
   cxx-function VMGroup (^|\s)JSC::VMGroup::((acquire|release)Access|(pace|report)Allocation|(stop|resume|waitFor)\w*|actAsEachVM|requestCollection|runWithOtherThreadsStopped|sweepWhileIdle|willDestroyAllVMs|~VMGroup)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::((destroy|shutDown|terminate)Threads|checkFailedThread|visitAggregate)\(
   cxx-function ThreadScheduler (^|\s)JSC::ThreadScheduler::ThreadScheduler\(

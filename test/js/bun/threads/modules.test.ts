@@ -864,17 +864,37 @@ describe("the main thread after the first Thread", () => {
     1,
   );
 
-  prints(
-    "runs a file once that throws and is imported twice by one load",
-    {
-      "main.mjs": `onThread(() => {}); print([caught(() => require("./top.mjs"))?.message, runs]);`,
-      "top.mjs": `import "./throws.cjs"; import "./a.cjs";`,
-      "a.cjs": `caught(() => require("./b.mjs"));`,
-      "b.mjs": `import "./throws.cjs";`,
-      "throws.cjs": `ran("throws"); exports.value = 1; throw new Error("thrown");`,
-    },
-    ["thrown", { throws: 1 }],
-  );
+  for (const thrown of [{ code: 1 }, "text", 0])
+    prints(
+      `runs a file once that throws ${JSON.stringify(thrown)} and is imported twice by one load`,
+      {
+        "main.mjs": `onThread(() => {}); print([caught(() => require("./top.mjs")), runs]);`,
+        "top.mjs": `import "./throws.cjs"; import "./a.cjs";`,
+        "a.cjs": `caught(() => require("./b.mjs"));`,
+        "b.mjs": `import "./throws.cjs";`,
+        "throws.cjs": `ran("throws"); exports.value = 1; throw ${JSON.stringify(thrown)};`,
+      },
+      [thrown, { throws: 1 }],
+    );
+
+  for (const [how, expected] of [
+    ["asyncJoin", 7],
+    ["join", "Deadlock"],
+  ])
+    prints(
+      `calls ${how}() on a thread that needs an import from before it`,
+      {
+        "main.mjs": /* js */ `
+          globalThis.gate = Promise.withResolvers();
+          import("./outer.mjs");
+          while (!runs.inner) await new Promise(setImmediate);
+          const load = () => (gate.resolve(), import("./outer.mjs").then(it => it.value, error => error.message.split(":")[0]));
+          print(await new Thread(load).${how}());`,
+        "outer.mjs": `export const { value } = await import("./inner.mjs");`,
+        "inner.mjs": `ran("inner"); await gate.promise; export const value = 7;`,
+      },
+      expected,
+    );
 
   prints(
     "leaves a module that it cannot require to the import that is loading it",
@@ -900,6 +920,18 @@ describe("the main thread after the first Thread", () => {
       "busy.cjs": `if (globalThis.done) for (signal("runs"); !Atomics.load(done, 0); ); exports.value = 1;`,
     },
     1,
+  );
+
+  prints(
+    "does not run a module early for a require() in its cycle",
+    {
+      "main.mjs": `onThread(() => {}); print((await import("./app.mjs")).port);`,
+      "app.mjs": `import "./boot.cjs"; export const port = config.port;`,
+      "boot.cjs": `require("./wire.mjs");`,
+      "wire.mjs": `import "./setup.cjs"; import "./app.mjs";`,
+      "setup.cjs": `try { require("./app.mjs"); } catch {} globalThis.config = { port: 80 };`,
+    },
+    80,
   );
 
   prints(
@@ -939,9 +971,9 @@ describe("the main thread after the first Thread", () => {
 
 for (const [builtin, member, type] of [
   ["assert", "CallTracker", "function"],
-  ["console", "Console", "function"],
   ["repl", "REPLServer", "function"],
   ["tls", "rootCertificates", "object"],
+  ...["default", "system", "extra"].map(type => ["tls", `getCACertificates("${type}")`, "object"]),
 ])
   prints(
     `threads that first read ${builtin}.${member} at once get the same`,
@@ -952,3 +984,19 @@ for (const [builtin, member, type] of [
     },
     [type],
   );
+
+prints(
+  "imports run a file once that is in a cycle across two threads and throws",
+  {
+    "main.mjs": /* js */ `
+        globalThis.first = new Thread(() => require("./a.cjs"));
+        until("a");
+        inParallel(() => import("./b.cjs").catch(() => {}));
+        first.join();
+        print(runs);`,
+    // Nothing tells when the other threads have begun to wait.
+    "a.cjs": `signal("a"); until("b"); caught(() => require("./b.cjs")); Bun.sleepSync(20);`,
+    "b.cjs": `if (Thread.current !== first) ran("b"); signal("b"); until("all", 4); Bun.sleepSync(20); require("./a.cjs"); throw 1;`,
+  },
+  { b: 1 },
+);

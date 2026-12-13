@@ -116,6 +116,62 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     2,
   ],
   [
+    "a thread requires another importer of a running file that requires its own importer",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => (until("runs"), signal("requires"), outcome(() => require("./a.mjs").value)));
+        export default [outcome(() => require("./b.mjs").value), thread.join()];`,
+      "a.mjs": `import "./c.cjs"; export const value = Date.now() && 1;`,
+      "b.mjs": `import "./c.cjs"; export const value = Date.now() && 1;`,
+      // Nothing tells when the thread has begun to wait.
+      "c.cjs": `signal("runs"); until("requires"); Bun.sleepSync(20); require("./b.mjs");`,
+    },
+    [1, 1],
+  ],
+  [
+    "a thread runs the files of a graph with a possible cycle as the main thread does",
+    {
+      "main.mjs": `export default (await new Thread(() => import("./root.mjs")).asyncJoin()).default;`,
+      "root.mjs": `import deep from "./middle.mjs"; import setup from "./setup.cjs"; export default [deep.seen, setup.isReady];`,
+      "middle.mjs": `export { default } from "./deep.cjs";`,
+      "deep.cjs": `exports.seen = runs.setup; if (runs.never) require("./root.mjs");`,
+      "setup.cjs": `ran("setup"); Promise.resolve().then(() => (exports.isReady = true));`,
+    },
+    [1, true],
+  ],
+  [
+    "the last files of a large CommonJS cycle load as fast as the first",
+    {
+      "main.mjs": `
+        new Thread(() => {}).join();
+        const { times } = require("./index.cjs");
+        export default Math.min(...times.slice(-80)) < 4 * Math.min(...times.slice(20, 100));`,
+      "index.cjs": `
+        exports.times = [${Array.from({ length: cycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
+          const start = performance.now();
+          load();
+          return performance.now() - start;
+        });`,
+      ...Object.fromEntries(
+        Array.from({ length: cycle }, (_, index) => [
+          `lib${index}.cjs`,
+          `exports.all = [${[1, 2, 3].map(back => `require("./${index < back ? "index" : `lib${index - back}`}.cjs")`)}];`,
+        ]),
+      ),
+    },
+    true,
+  ],
+  [
+    "after the first Thread, a module awaits a helper that imports its importer",
+    {
+      "main.mjs": `new Thread(() => {}).join(); await import("./a.mjs"); export default runs;`,
+      "a.mjs": `import { load } from "./load.mjs"; await 0; await load();`,
+      "load.mjs": `export const load = () => import("./b.mjs");`,
+      "b.mjs": `import "./a.mjs"; ran("b");`,
+    },
+    { b: 1 },
+  ],
+  [
     "a member of a cycle starts a thread that imports a later member",
     {
       "main.mjs": `import "./a.mjs"; export default runs;`,

@@ -182,7 +182,7 @@ pub(crate) fn feed<'a>(
     view.buffer(cx)?;
     let global = cx.global();
     let pinned = PinnedArrayBuffer::pin(global, view.to_js())
-        .and_then(|mut it| it.copy_if_freeable_while_pinned(global).then_some(it));
+        .and_then(|mut it| it.copy_for_call_if_freeable_while_pinned().then_some(it));
     let pinned = pinned.ok_or(bun_alloc::AllocError)?;
     if let Some(client) = stream_client(socket) {
         client.feed(pinned.slice());

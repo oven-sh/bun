@@ -893,7 +893,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         // "move jsdoc diagnostics to jsdocDiagnostics -- for JS files only". Done once, no matter how many nodes the
         // comment is attached to.
         if self.f.diagnostics.len() > outer.diagnostics {
-            if self.f.is_js && !self.jsdoc.attached.contains(&start) {
+            if self.f.is_js() && !self.jsdoc.attached.contains(&start) {
                 self.jsdoc.attached.push(start);
                 for error in self.f.diagnostics.iter_mut().skip(outer.diagnostics) {
                     error.kind = DiagnosticKind::JsDoc;
@@ -1053,7 +1053,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             return;
         }
         let attached = self.jsdoc_before(token, full_start, with_trailing);
-        if self.f.is_js
+        if self.f.is_js()
             && let Some(comments) = attached.range
         {
             let mut tags = attached.docs.iter().flat_map(|doc| &doc.tags);
@@ -1138,7 +1138,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn parameters_jsdoc(&mut self, params: Span<ParamId>) {
-        if !self.f.is_js || self.jsdoc.is_in_comment {
+        if !self.f.is_js() || self.jsdoc.is_in_comment {
             return;
         }
         for id in params.iter() {
@@ -1223,7 +1223,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn parenthesized_jsdoc(&mut self, open: u32, expression: ExprId) -> ExprId {
-        if !self.f.is_js {
+        if !self.f.is_js() {
             return expression;
         }
         let full_start = full_start_before(&self.lx.comments, open);
@@ -1343,7 +1343,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn finish_jsdoc(&mut self) {
-        if self.f.is_js {
+        if self.f.is_js() {
             self.f.jsdoc_asterisks = std::mem::take(&mut self.lx.jsdoc_asterisks);
             finish_jsdoc_lists(&mut self.f, self.lx.src, &self.lx.comments);
         }

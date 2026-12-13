@@ -183,10 +183,36 @@ pub(super) struct ScopeWalk {
     pub(super) is_repeated_scope: Vec<bool>,
     pub(super) eval_variable_scopes: Vec<ScopeId>,
     pub(super) parameter_eval_variable_scopes: Vec<ScopeId>,
-    pub(super) has_wrapper_parameters: bool,
-    pub(super) wrapper_slots: WrapperSlots,
+    pub(super) wrapper: Wrapper,
     pub(super) has_values_of_each_run: bool,
-    pub(super) keeps_first_exports: bool,
+}
+
+/// What is left of the function that CommonJS wraps a file in.
+#[derive(Copy, Clone, Default, Debug)]
+pub(super) enum Wrapper {
+    #[default]
+    Gone,
+    GoneButForFirstExports,
+    Kept(WrapperSlots),
+}
+
+impl Wrapper {
+    #[inline]
+    pub(super) fn has_parameters(self) -> bool {
+        matches!(self, Wrapper::Kept(_))
+    }
+
+    #[inline]
+    pub(super) fn slots(self) -> WrapperSlots {
+        match self {
+            Wrapper::Gone | Wrapper::GoneButForFirstExports => WrapperSlots::default(),
+            Wrapper::Kept(slots) => slots,
+        }
+    }
+
+    fn keeps_first_exports(self) -> bool {
+        matches!(self, Wrapper::GoneButForFirstExports)
+    }
 }
 
 #[derive(Copy, Clone)]

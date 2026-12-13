@@ -2889,20 +2889,27 @@ test.concurrent.skipIf(isWindows).each(
 test.concurrent("a worker that is gone can be collected", async () => {
   using dir = tempDir("cluster-worker-collected", {
     "index.mjs": `
-      import { heapStats } from "bun:jsc";
+      import { ChildProcess } from "node:child_process";
       import cluster from "node:cluster";
       import { once } from "node:events";
 
       if (cluster.isPrimary) {
+        const kHandle = Object.getOwnPropertySymbols(ChildProcess.prototype).find(it => it.description === "kHandle");
+        const refs = [];
         await Promise.all(
           Array.from({ length: 6 }, () => {
             const worker = cluster.fork();
+            refs.push(new WeakRef(worker), new WeakRef(worker.process), new WeakRef(worker.process[kHandle]));
             return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
           }),
         );
-        const alive = () => (Bun.gc(true), heapStats().objectTypeCounts.Subprocess ?? 0);
-        for (let i = 0; i < 20 && alive() > 0; i++) await new Promise(resolve => setImmediate(resolve));
-        console.log(alive());
+        let alive = refs.length;
+        for (let i = 0; i < 20 && alive > 0; i++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          alive = refs.filter(ref => ref.deref()).length;
+        }
+        console.log(alive);
       } else {
         process.exit(0);
       }

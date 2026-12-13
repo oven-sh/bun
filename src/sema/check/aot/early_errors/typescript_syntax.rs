@@ -15,7 +15,7 @@ enum SignatureOwner {
 
 impl Checker<'_, '_> {
     pub(super) fn check_typescript_syntax_early_errors(&mut self, file: FileId) {
-        if self.hir(file).is_js {
+        if self.hir(file).is_js() {
             return;
         }
         self.check_parameter_early_errors(file);

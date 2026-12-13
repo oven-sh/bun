@@ -6,7 +6,7 @@ use crate::n::table::Roots;
 use crate::n::{DEFAULT_NODE_VERSION, configured_node_version_as, version_range};
 use bun_core::strings;
 use bun_lint::prelude::*;
-use bun_lint::regex::ast::LookaroundKind;
+use bun_lint::regex::ast::{LookaroundKind, UnicodeProperty};
 use bun_lint::regex::{self, Handler, Mode as RegexMode};
 use bun_lint::rule::Plugin;
 use bun_lint::types::IdMap;
@@ -705,8 +705,12 @@ impl Handler for Pattern {
     fn on_backreference(&mut self, _: u32, _: u32, reference: regex::ast::Reference<'_>) {
         self.has_named_group |= matches!(reference, regex::ast::Reference::Name(_));
     }
-    fn on_unicode_property_character_set(&mut self, _: u32, _: u32, key: &[u8], value: Option<&[u8]>, _: bool, _: bool) {
+    fn on_unicode_property_character_set(&mut self, _: u32, _: u32, property: UnicodeProperty<'_>) {
         self.has_property_escape = true;
+        let (key, value) = match property {
+            UnicodeProperty::OfCharacters { key, value, .. } => (key, value),
+            UnicodeProperty::OfStrings { key } => (key, None),
+        };
         let has = |set: &[&str], name: &[u8]| set.binary_search_by(|it| it.as_bytes().cmp(name)).is_ok();
         for (found, (scripts, binary)) in self.has_property_of_year.iter_mut().zip(&UNICODE_PROPERTIES) {
             *found |= match value.filter(|it| !it.is_empty()) {

@@ -13,7 +13,7 @@ use bun_jsc::{
     ArrayBuffer, JSGlobalObject, JSValue, JsCell, JsClass as _, JsRef, JsResult, StringJsc, Strong,
 };
 
-use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr};
+use bun_lsquic_sys::{self as lsquic, ErrorKind, PathAddr, StreamKind};
 use bun_uws::TlsRole;
 
 use super::callbacks;
@@ -199,8 +199,7 @@ pub(super) struct HskSnapshot {
     peer_cert_der: Option<Vec<u8>>,
     local_cert_der: Option<Vec<u8>>,
     ephemeral: Option<(&'static str, Option<&'static str>, u32)>,
-    /// `(early_data_attempted, early_data_accepted)` (RFC 8446 §2.3).
-    early_data: (bool, bool),
+    early_data: tls::EarlyData,
     /// Backs `session.remoteTransportParams` and `state.max_datagram_size`.
     peer_transport_params: Option<lsquic::NqTransportParams>,
 }
@@ -221,6 +220,13 @@ pub(super) enum DatagramStatus {
     Abandoned,
 }
 
+/// Which side opened a stream.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Initiator {
+    Local,
+    Remote,
+}
+
 pub(super) enum SessionEvent {
     HandshakeDone {
         ok: bool,
@@ -233,7 +239,7 @@ pub(super) enum SessionEvent {
     Closed,
     StreamReady {
         stream: super::stream::Key,
-        remote: bool,
+        initiator: Initiator,
     },
     StreamWake {
         stream: super::stream::Key,
@@ -683,17 +689,16 @@ impl QuicSession {
     }
     pub(super) fn take_pending_local_stream(
         &self,
-        uni: bool,
+        kind: StreamKind,
     ) -> Option<*mut super::stream::QuicStream> {
-        let key = self.pending_local(uni).with_mut(VecDeque::pop_front)?;
+        let key = self.pending_local(kind).with_mut(VecDeque::pop_front)?;
         self.stream_ptr(key)
     }
     /// One key per stream request that lsquic still counts as delayed, oldest first.
-    fn pending_local(&self, uni: bool) -> &JsCell<VecDeque<super::stream::Key>> {
-        if uni {
-            &self.pending_local_uni
-        } else {
-            &self.pending_local_bidi
+    fn pending_local(&self, kind: StreamKind) -> &JsCell<VecDeque<super::stream::Key>> {
+        match kind {
+            StreamKind::Bidirectional => &self.pending_local_bidi,
+            StreamKind::Unidirectional => &self.pending_local_uni,
         }
     }
     /// Creates a stream for this session and registers it.
@@ -711,24 +716,24 @@ impl QuicSession {
     }
     pub(super) fn remove_stream(&self, key: super::stream::Key) {
         self.streams.with_mut(|v| v.retain(|&(k, _)| k != key));
-        for uni in [false, true] {
-            let queue = self.pending_local(uni);
+        for kind in [StreamKind::Bidirectional, StreamKind::Unidirectional] {
+            let queue = self.pending_local(kind);
             let Some(at) = queue.get().iter().position(|&k| k == key) else {
                 continue;
             };
             queue.with_mut(|q| q.remove(at));
             // Otherwise lsquic later opens a stream that nothing waits for, and it uses up the peer's stream credit.
             if let Some(c) = self.conn() {
-                c.cancel_pending_stream(uni);
+                c.cancel_pending_stream(kind);
             }
         }
     }
-    fn bump_stream_stat(&self, id: u64, local: bool) {
-        let idx = match (id & STREAM_ID_UNI_BIT != 0, local) {
-            (false, false) => IDX_STATS_SESSION_BIDI_IN_STREAM_COUNT,
-            (false, true) => IDX_STATS_SESSION_BIDI_OUT_STREAM_COUNT,
-            (true, false) => IDX_STATS_SESSION_UNI_IN_STREAM_COUNT,
-            (true, true) => IDX_STATS_SESSION_UNI_OUT_STREAM_COUNT,
+    fn bump_stream_stat(&self, id: u64, initiator: Initiator) {
+        let idx = match (id & STREAM_ID_UNI_BIT != 0, initiator) {
+            (false, Initiator::Remote) => IDX_STATS_SESSION_BIDI_IN_STREAM_COUNT,
+            (false, Initiator::Local) => IDX_STATS_SESSION_BIDI_OUT_STREAM_COUNT,
+            (true, Initiator::Remote) => IDX_STATS_SESSION_UNI_IN_STREAM_COUNT,
+            (true, Initiator::Local) => IDX_STATS_SESSION_UNI_OUT_STREAM_COUNT,
         };
         self.add_stat(idx, 1);
     }
@@ -748,10 +753,10 @@ impl QuicSession {
     pub(super) fn on_remote_stream(&self, qs: &super::stream::QuicStream, id: u64) {
         let key = qs.key;
         qs.mark_wrote_to_lsquic();
-        self.bump_stream_stat(id, false);
+        self.bump_stream_stat(id, Initiator::Remote);
         self.push_event(SessionEvent::StreamReady {
             stream: key,
-            remote: true,
+            initiator: Initiator::Remote,
         });
         if let Some(code) = qs.pre_reset_code() {
             self.push_event(SessionEvent::StreamReset { stream: key, code });
@@ -938,52 +943,61 @@ impl QuicSession {
             SessionEvent::Closed => {
                 self.report_close(global);
             }
-            SessionEvent::StreamReady { stream, remote } => {
+            SessionEvent::StreamReady {
+                stream,
+                initiator: Initiator::Local,
+            } => {
+                if let Some(stream) = self.live_stream(stream)
+                    && stream.was_pending()
+                {
+                    let handle = stream.handle();
+                    callbacks::call(global, "onStreamAvailable", handle, &[]);
+                }
+            }
+            SessionEvent::StreamReady {
+                stream,
+                initiator: Initiator::Remote,
+            } => {
                 let Some(stream) = self.live_stream(stream) else {
                     return Ok(());
                 };
                 // A remote stream that arrives already-reset while this
                 // session's close is in the same batch must never be
                 // surfaced (Node's onstream count excludes it).
-                if remote && self.conn.get().is_none() && stream.pre_reset_code().is_some() {
+                if self.conn.get().is_none() && stream.pre_reset_code().is_some() {
                     stream.suppress_announce();
                     return Ok(());
                 }
-                if remote && self.peer_cert_rejected.get() {
+                if self.peer_cert_rejected.get() {
                     stream.suppress_announce();
                     return Ok(());
                 }
                 // Already closing: the CONNECTION_CLOSE precedes this
                 // stream's packet and a closing endpoint discards new
                 // streams (RFC 9000 s10.2.1). Raw QUIC only.
-                if remote && self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
+                if self.with_state(|st| st.graceful_close == 1) && !self.is_http() {
                     stream.suppress_announce();
                     stream.close_raw_silently();
                     return Ok(());
                 }
-                if remote && stream.is_announce_suppressed() {
+                if stream.is_announce_suppressed() {
                     return Ok(());
                 }
-                if remote {
-                    let handle = stream.handle();
-                    // Direction (0=bidi, 1=uni) is bit 1 of the stream id
-                    // (RFC 9000 §2.1).
-                    let id = stream.stream_id();
-                    let direction = JSValue::js_number(if id as u64 & STREAM_ID_UNI_BIT != 0 {
-                        1.0
-                    } else {
-                        0.0
-                    });
-                    callbacks::call(
-                        global,
-                        "onStreamCreated",
-                        self.handle(),
-                        &[handle, direction],
-                    );
-                } else if stream.was_pending() {
-                    let handle = stream.handle();
-                    callbacks::call(global, "onStreamAvailable", handle, &[]);
-                }
+                let handle = stream.handle();
+                // Direction (0=bidi, 1=uni) is bit 1 of the stream id
+                // (RFC 9000 §2.1).
+                let id = stream.stream_id();
+                let direction = JSValue::js_number(if id as u64 & STREAM_ID_UNI_BIT != 0 {
+                    1.0
+                } else {
+                    0.0
+                });
+                callbacks::call(
+                    global,
+                    "onStreamCreated",
+                    self.handle(),
+                    &[handle, direction],
+                );
             }
             SessionEvent::NewToken(token) => {
                 // lsquic emits NEW_TOKEN several times per connection
@@ -1366,7 +1380,7 @@ impl QuicSession {
                     s.early_data,
                     s.peer_cert_der.is_some(),
                 ),
-                None => (None, None, None, None, (false, false), false),
+                None => (None, None, None, None, tls::EarlyData::NotAttempted, false),
             }
         };
         let sni = opt_bytes_to_js(global, snap_sni.as_deref());
@@ -1409,8 +1423,8 @@ impl QuicSession {
                 cipher_version,
                 verify_reason,
                 verify_code,
-                JSValue::js_boolean(early_data.0),
-                JSValue::js_boolean(early_data.1),
+                JSValue::js_boolean(early_data != tls::EarlyData::NotAttempted),
+                JSValue::js_boolean(early_data == tls::EarlyData::Accepted),
             ],
         );
 
@@ -1424,7 +1438,7 @@ impl QuicSession {
 
         // Node destroys the early streams and fires `onearlyrejected` — on
         // the CLIENT only.
-        if early_data.0 && !early_data.1 && !self.is_server() {
+        if early_data == tls::EarlyData::Rejected && !self.is_server() {
             callbacks::call(global, "onSessionEarlyDataRejected", self.handle(), &[]);
         }
 
@@ -1468,7 +1482,7 @@ impl QuicSession {
         let validation = ssl.and_then(tls::validation_error);
         let peer_cert_der = ssl.and_then(tls::peer_certificate_der);
         let ephemeral = ssl.and_then(tls::ephemeral_key_info);
-        let early_data = ssl.map_or((false, false), tls::early_data_info);
+        let early_data = ssl.map_or(tls::EarlyData::NotAttempted, tls::early_data_info);
         let peer_transport_params = conn.peer_transport_params();
         self.hsk_snapshot.with_mut(|s| {
             *s = Some(HskSnapshot {
@@ -1819,7 +1833,10 @@ impl QuicSession {
         } else {
             self.pending_local_bidi.with_mut(|q| q.push_back(key));
         }
-        self.bump_stream_stat(if unidirectional { STREAM_ID_UNI_BIT } else { 0 }, true);
+        self.bump_stream_stat(
+            if unidirectional { STREAM_ID_UNI_BIT } else { 0 },
+            Initiator::Local,
+        );
         if let Some(buf) = body.as_array_buffer(global) {
             qs.outbound.with_mut(|o| {
                 o.started = true;

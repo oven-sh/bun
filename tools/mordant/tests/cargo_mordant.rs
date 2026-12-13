@@ -1072,6 +1072,26 @@ fn unused_pub_judges_a_member_only_with_its_dependents_in_the_run() {
     assert!(!whole.contains("`a::by_b` is public"), "{whole}");
 }
 
+#[test]
+fn a_silenced_bool_lint_leaves_the_declaration_to_the_next() {
+    let main = |attribute| {
+        format!(
+            "#[derive(PartialEq)]\nenum Side {{\n    Left,\n    Right,\n}}\n{attribute}\n\
+             fn pad(is_left: bool) -> bool {{\n    is_left\n}}\n\
+             fn main() {{\n    let sides = [Side::Left, Side::Right];\n    \
+             let _ = pad(sides[0] == Side::Left);\n}}\n"
+        )
+    };
+    let off = "[mordant]\ndisabled = [\"enum_collapsed_to_bool\"]\n";
+    let allow = "#[allow(enum_collapsed_to_bool)]";
+    for (attribute, config, is_first) in [("", "", true), ("", off, false), (allow, "", false)] {
+        let files = [("src/main.rs", &*main(attribute)), ("mordant.toml", config)];
+        let out = stderr(&cargo_mordant(&workspace("silenced_bool_lint", &files)));
+        assert_eq!(out.contains("only ever set by telling"), is_first, "{out}");
+        assert_eq!(out.contains("for what `Side` calls"), !is_first, "{out}");
+    }
+}
+
 /// The calls are in another member, and the run starts in a directory below
 /// the root that the names of files start from.
 #[test]
@@ -1984,11 +2004,17 @@ fn workspace_lints_leave_what_unseen_code_can_build() {
         ("EITHER", false),
         ("WINDOWS", true),
         ("<u8 as Never>::EVER", true),
+        ("<u8 as Never>::EITHER", true),
+        ("<u16 as Never>::EVER", false),
+        ("<u16 as Never>::EITHER", false),
+        ("ever::<u8>()", false),
     ] {
         let main = format!(
             "{EITHER}const HARDENED: bool = cfg!(hardened);\nconst WINDOWS: bool = cfg!(windows);\n\
              const EITHER: bool = HARDENED || WINDOWS;\n\
-             trait Never {{\n    const EVER: bool;\n}}\n\
+             trait Never {{\n    const EVER: bool;\n    const EITHER: bool = Self::EVER;\n}}\n\
+             impl Never for u16 {{\n    const EVER: bool = cfg!(hardened);\n}}\n\
+             fn ever<T: Never>() -> bool {{\n    T::EVER || T::EITHER\n}}\n\
              impl Never for u8 {{\n    const EVER: bool = false;\n}}\n\
              fn main() {{\n    each();\n    if {predicate} {{\n        {}\n    }}\n}}\n",
             both("crate")
@@ -2212,4 +2238,16 @@ fn the_entries_of_a_workspace_lint_that_is_off_are_not_stale() {
     stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
     let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
     assert_eq!(kept, baseline);
+}
+
+#[test]
+fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
+    let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
+                fn side(is_server: bool) -> &'static str {\n    \
+                if is_server { \"server\" } else { \"client\" }\n}\n\
+                fn main() {\n    side(std::env::args().count() > 1);\n}\n";
+    let root = workspace("world_allow_one_target", &[("src/main.rs", main)]);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert!(out.contains("stands for one of two things"), "{out}");
 }

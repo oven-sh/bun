@@ -9,7 +9,7 @@ use super::tokenizer::is_void_tag;
 use crate::FormatOptions;
 use crate::css::doc::{self, Doc, Elements, IndentCommand, Line};
 use crate::front_matter::Language;
-use crate::options::EmbeddedLanguageFormatting;
+use crate::options::{EmbeddedLanguageFormatting, QuoteStyle};
 use crate::stack::Stack;
 use crate::text;
 use bun_core::strings;
@@ -63,7 +63,6 @@ pub(crate) struct Printer<'a> {
     pub(crate) options: &'a FormatOptions,
     /// `options.htmlWhitespaceSensitivity !== "ignore"`
     pub(crate) is_white_space_sensitive: bool,
-    pub(crate) single_quote: bool,
     pub(crate) out: &'a mut Elements,
     /// The number of enclosing elements in which all whitespace is significant.
     pub(crate) pre_depth: usize,
@@ -545,7 +544,7 @@ impl<'a> Printer<'a> {
                 single += strings::count_char(self.text(chars), b'\'');
             }
         }
-        preferred_quote(double, single, self.single_quote)
+        preferred_quote(double, single, self.options.quote_style)
     }
 
     fn attr_node(&mut self, name: &[u8], value: NodeId) {
@@ -1088,8 +1087,11 @@ impl<'a> Printer<'a> {
                     strings::count_char(value, b'"'),
                     strings::count_char(value, b'\''),
                 );
-                let quote =
-                    preferred_quote(double, single, self.single_quote != needs_opposite_quote);
+                let preferred = match needs_opposite_quote {
+                    true => self.options.quote_style.other(),
+                    false => self.options.quote_style,
+                };
+                let quote = preferred_quote(double, single, preferred);
                 self.token(quote);
                 while let Some(at) = strings::index_of_char_usize(value, quote.as_bytes()[0]) {
                     self.verbatim(&value[..at]);
@@ -1201,11 +1203,10 @@ fn is_negative_number(name: &[u8]) -> bool {
 }
 
 /// `getPreferredQuote`, for a text with that many quotes of each kind.
-fn preferred_quote(double: usize, single: usize, prefers_single: bool) -> &'static str {
-    let is_single = if prefers_single {
-        single <= double
-    } else {
-        double > single
+fn preferred_quote(double: usize, single: usize, preferred: QuoteStyle) -> &'static str {
+    let is_single = match preferred {
+        QuoteStyle::Single => single <= double,
+        QuoteStyle::Double => double > single,
     };
     if is_single { "'" } else { "\"" }
 }

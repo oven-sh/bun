@@ -299,8 +299,7 @@ impl ShellSubprocess {
         shellio: &ShellIO,
         mut spawn_args: SpawnArgs<'_>,
         cmd: NodeId,
-        notify_caller_process_already_exited: &mut bool,
-    ) -> sh::Result<AliasableBox<Self>> {
+    ) -> sh::Result<(AliasableBox<Self>, Spawned)> {
         let event_loop = interp.event_loop;
         let cmd_parent = CmdHandle {
             interp: ShellInterpreterPtr::new(interp),
@@ -403,9 +402,10 @@ impl ShellSubprocess {
             }
         }
 
-        if this.process.watch().is_err() {
-            *notify_caller_process_already_exited = true;
-        }
+        let spawned = match this.process.watch() {
+            Ok(()) => Spawned::Watched,
+            Err(_) => Spawned::Unwatched,
+        };
 
         match this.stdin.as_ref().map(|stdin| stdin.start(event_loop)) {
             None | Some(Ok(PipeState::Open)) => {}
@@ -418,8 +418,15 @@ impl ShellSubprocess {
 
         log!("returning");
 
-        Ok(this)
+        Ok((this, spawned))
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Spawned {
+    Watched,
+    /// No exit event will come, so the caller has to [reap](ShellSubprocess::reap) it.
+    Unwatched,
 }
 
 // ───────────────────────────────────────────────────────────────────────────

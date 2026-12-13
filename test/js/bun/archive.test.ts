@@ -3366,11 +3366,15 @@ test.skipIf(isASAN || !isLinux)("files(): a sparse array with a huge length thro
       `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
       bunExe(),
       "-e",
-      `try { await new Bun.Archive({}).files(new Array(2 ** 32 - 1)); } catch { console.log("threw"); }`,
+      `try { await new Bun.Archive({}).files(new Array(2 ** 32 - 1)); } catch (e) { console.log(e.name + ": " + e.message); }`,
     ],
     env: bunEnv,
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "threw\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "TypeError: Archive.files: glob array must contain only strings\n",
+    stderr: "",
+    exitCode: 0,
+  });
 });

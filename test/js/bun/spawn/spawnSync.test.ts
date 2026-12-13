@@ -346,11 +346,11 @@ it.skipIf(isASAN || !isLinux)("a sparse array with a huge length throws", async 
       `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
       bunExe(),
       "-e",
-      `try { Bun.spawnSync(new Array(2 ** 32 - 4)); } catch { console.log("threw"); }`,
+      `try { Bun.spawnSync(new Array(2 ** 32 - 4)); } catch (e) { console.log(e.name + ": " + e.message); }`,
     ],
     env: bunEnv,
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "threw\n", stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError: Out of memory\n", stderr: "", exitCode: 0 });
 });

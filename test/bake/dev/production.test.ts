@@ -478,9 +478,10 @@ export default function () {
       env: bunEnv,
       cwd: String(dir),
       stdout: "ignore",
-      stderr: "inherit",
+      stderr: "pipe",
     });
-    const exitCode = await proc.exited;
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toEndWith("Rendering routes\n");
     expect({
       top: await Bun.file(path.join(String(dir), "dist", "index.html")).text(),
       bottom: await Bun.file(path.join(String(dir), "dist", ...deep, "index.html")).text(),

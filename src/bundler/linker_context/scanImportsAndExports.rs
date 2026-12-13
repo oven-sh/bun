@@ -644,6 +644,8 @@ pub(crate) fn scan_imports_and_exports(
         // for reads and writes per-row cells via raw `split_raw()` pointers.
         {
             let ctx: &LinkerContext<'_, '_> = this;
+            let mut files = reachable.clone();
+            files.retain(|file| !ctx.is_css_without_exports(file.get()));
             let worker_pool = this.worker_pool();
             worker_pool.each(
                 ctx,
@@ -651,7 +653,7 @@ pub(crate) fn scan_imports_and_exports(
                     // SAFETY: `reachable` names each file once, so each call has its own rows.
                     unsafe { ctx.do_step5(source_index, i) };
                 },
-                &reachable,
+                &files,
             );
         }
 

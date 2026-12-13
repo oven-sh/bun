@@ -42,6 +42,9 @@ pub(crate) fn generate_code_for_lazy_export(
         part.stmts = bun_ast::StoreSlice::EMPTY;
         // A live part, even an empty one, gives `import "./a.css"` in two chunks a third chunk.
         part.can_be_removed_if_unused = is_css_stub;
+        if this.is_css_without_exports(source_index) {
+            return Ok(());
+        }
     }
 
     let all_sources = this.parse_graph().input_files.items_source();

@@ -472,6 +472,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         self.source_maps.input_source_maps.get(&source_index)
     }
 
+    /// JavaScript imports the stub of a stylesheet instead. Making the exports also checks `composes`.
+    pub(crate) fn is_css_without_exports(&self, source_index: crate::IndexInt) -> bool {
+        let sheet = self.parse_graph().css_asts[source_index as usize].as_deref();
+        sheet.is_some_and(|sheet| sheet.composes.count() == 0)
+            && self.options.output_format != Format::InternalBakeDev
+            && !self.graph.files.items_entry_point_kind()[source_index as usize].is_entry_point()
+    }
+
     /// Ends the borrow of the bundle.
     pub(crate) fn into_graph(self) -> LinkerGraph<'a> {
         self.graph

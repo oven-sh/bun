@@ -331,6 +331,8 @@ pub struct VirtualMachine {
     >,
 
     pub(crate) active_tasks: Cell<usize>,
+    /// The bundles of dev servers that other threads are working on. They don't keep the process alive.
+    pub dev_server_bundles: Cell<u32>,
 
     pub rare_data: OnceCell<Box<RareData>>,
     pub proxy_env_storage: crate::rare_data::ProxyEnvStorage,
@@ -1566,9 +1568,11 @@ impl VirtualMachine {
             || crate::cpp::Bun__hasDeferredWorkNotKeepingEventLoopAlive(self.global())
     }
 
-    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function.
+    /// Handles that wake the loop from their own thread: a `Worker`, `fs.watch()`, a napi threadsafe function, the bundle of
+    /// a dev server.
     fn has_handles_off_the_loop(&self) -> bool {
         !self.child_workers.get().is_empty()
+            || self.dev_server_bundles.get() > 0
             || !self.root_context.owns_nothing_that_runs_script()
             || (self.graph_contexts.get().values().iter())
                 .any(|context| !context.owns_nothing_that_runs_script())
@@ -2931,6 +2935,7 @@ impl VirtualMachine {
             event_loop,
             ref_strings: JsCell::default(),
             active_tasks: Cell::new(0),
+            dev_server_bundles: Cell::new(0),
             rare_data: OnceCell::new(),
             proxy_env_storage: Default::default(),
             pending_internal_promise: JsCell::default(),

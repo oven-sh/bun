@@ -656,6 +656,24 @@ describe.concurrent("a top-level await waits for unref'd work that is sure to se
   });
 });
 
+test.concurrent("a top-level await waits for a stopped dev server to finish its bundle", async () => {
+  const files = {
+    "index.html": `<!DOCTYPE html><script type="module" src="./index.ts"></script>`,
+    "index.ts": Array.from({ length: 5000 }, (_, i) => `export const f${i} = (a: number) => a + ${i};`).join("\n"),
+    "a.mjs": `
+      import html from "./index.html";
+      const server = Bun.serve({ port: 0, development: true, routes: { "/": html } });
+      const request = fetch(server.url).catch(() => {});
+      while (server.pendingRequests === 0) await new Promise(setImmediate);
+      await server.stop(true);
+      await request;
+      console.log("stopped");
+    `,
+  };
+  const { stdout, exitCode } = await run(files, ["a.mjs"]);
+  expect({ stdout, exitCode }).toEqual({ stdout: expect.stringMatching(/(^|\n)stopped\n$/), exitCode: 0 });
+});
+
 // The fixtures and the expectations of Node's test/es-module/test-esm-tla-unfinished.mjs. That file itself needs
 // node:test outside of a test runner, and it expects Node's name for --eval input and Node's text for an error.
 describe.concurrent("the fixtures of Node's test-esm-tla-unfinished", () => {

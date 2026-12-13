@@ -1370,6 +1370,7 @@ describe("Bun.sliceAnsi", () => {
       const wide7 = ["\u0915", "\u0937", "\u092E", "\u092F", "\u0930", "\u0932", "\u0935"].join("\u094D");
       expect(Bun.stringWidth(wide7)).toBe(7);
       expect(Bun.sliceAnsi(wide7 + "abcdefgh", 1, 9, { ellipsis: "..." })).toBe("......");
+      expect(Bun.sliceAnsi(wide7 + "\x1b[0mabcdefgh", 1, 9, { ellipsis: "..." })).toBe("......");
       // Only a cluster that starts before the content end counts. One that
       // starts AT that column with a zero-width Prepend (U+0600) and turns
       // wide when 漢 joins it is a plain cut, as before.
@@ -1408,6 +1409,21 @@ describe("Bun.sliceAnsi", () => {
       );
       expect(Bun.sliceAnsi(linkOpen + "ab\u{1F469}" + linkClose + "\u200D\u{1F4BB}xyz", 0, 4, { ellipsis: E })).toBe(
         linkOpen + "ab" + linkClose + E,
+      );
+      // ANSI right after the dropped cluster: 8-bit input, a surrogate pair, a conjunct with ANSI inside it.
+      expect(
+        Bun.sliceAnsi("a\u00A7" + red + "\u00A7\u00A7" + reset, 0, 3, { ellipsis: ".", ambiguousIsNarrow: false }),
+      ).toBe("a.");
+      expect(Bun.sliceAnsi("ab🙂" + red + "xy" + reset, 0, 4, { ellipsis: E })).toBe("ab" + E);
+      expect(Bun.sliceAnsi("a\u0915" + red + "\u094D\u0937" + reset + "xyz", 0, 3, { ellipsis: E })).toBe("a" + E);
+      // The dropped cluster ends inside the columns of a 2-column ellipsis.
+      expect(Bun.sliceAnsi("abc漢" + red + "xy" + reset, 0, 6, { ellipsis: ">>" })).toBe("abc>>");
+      expect(Bun.sliceAnsi("abc漢" + red + "世界" + reset, 0, 6, { ellipsis: ">>" })).toBe("abc>>");
+      expect(Bun.sliceAnsi("abc漢xyzw", 0, 6, { ellipsis: ">>" })).toBe("abc>>");
+      expect(Bun.sliceAnsi("abc漢" + red + "x" + reset, 0, 6, { ellipsis: ">>" })).toBe("abc漢" + red + "x" + reset);
+      // A cluster with ANSI inside it that starts in those columns: the styles from where they start still apply.
+      expect(Bun.sliceAnsi("abcde\x1b[32m\u{1F469}" + red + "\u200D\u{1F4BB}xyz", 0, 6, { ellipsis: ">>" })).toBe(
+        "abcd>>",
       );
 
       // The law: when the ellipsis fits the range, the result fits the range.

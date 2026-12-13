@@ -83,6 +83,11 @@ flags!(DefFlags {
     COLD = 8,
     /// Another crate can call the function, or build the type or change a field of it.
     PUBLIC = 9,
+    INLINE_ALWAYS = 10,
+    TRACK_CALLER = 11,
+    TARGET_FEATURE = 12,
+    /// A trait without `dyn` values, or a method that they lack.
+    NO_DYN = 13,
 });
 
 flags!(TyFlags {
@@ -386,8 +391,8 @@ facts! {
         Unknown,
         /// The bits of an integer, `bool`, `char`, float or address.
         Int(bits: u128),
-        /// The first bytes of a string or a byte string, and its length.
-        Bytes(start: Box<[u8]>, len: u64),
+        /// The first bytes of a string or a byte string, its length and a hash of all of it.
+        Bytes(start: Box<[u8]>, len: u64, hash: u64),
         Adt(def: Def, variant: u32, fields: Box<[Value]>),
         /// A tuple or an array.
         List(items: Box<[Value]>),

@@ -234,7 +234,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| reads[index].1)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn decision(&self, expr: ExprId) -> Decision<'s> {
         if !self.is_decided.has(expr.idx()) {
             return Decision::Unknown;
@@ -260,7 +260,7 @@ impl<'s> Decisions<'s> {
         found.ok().map(|index| &constants[index])
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn constant(&self, hir: &File<'_>, expr: ExprId) -> FoldedValue {
         let Some(node) = hir.exprs.get(expr.idx()) else {
             return FoldedValue::Unknown;

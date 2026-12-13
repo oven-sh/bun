@@ -15,7 +15,7 @@ use crate::bind::{
 use crate::hir::*;
 use crate::module_format::ModuleFormat;
 
-#[inline]
+#[inline(never)]
 pub(super) fn find_entry<K: Ord + Copy, V>(list: &[(K, V)], key: K) -> Option<&V> {
     let index = list.binary_search_by_key(&key, |entry| entry.0).ok()?;
     Some(&list[index].1)
@@ -292,7 +292,7 @@ impl<S: Storage> BoundIn<S> {
     }
 
     /// The symbol under which the value of a local is exported. A type of the same name that conflicts with the value may have replaced the local's `export_symbol`.
-    #[inline]
+    #[inline(never)]
     pub fn exported_value(&self, local: SymbolId) -> SymbolId {
         let replaced = match self.runtime.is_computed() {
             true => find_symbol(&self.runtime.declarations.exported_values, local),

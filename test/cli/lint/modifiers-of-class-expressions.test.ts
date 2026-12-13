@@ -46,18 +46,21 @@ test.concurrent("with --type-check, a modifier behind the decorator of a class e
 });
 
 // The parse that is linted is held back, the checker is not. So the TS1262 and the TS2311 of `bun check` are missing.
-test.concurrent("with --type-check, the errors beside a declare modifier are those of the tree that is linted", async () => {
-  const files = {
-    "tsconfig.json": tsconfig({ module: "commonjs" }),
-    "bunfig.toml": `[lint.rules]\n"typescript/no-floating-promises" = "error"\n`,
-    "a.ts": `declare const f: any;\nconst d = [@f declare class extends (await (f)) {}, await f];\nexport const used = d;\n`,
-  };
-  const { lines, exitCode } = await lint(files, "--type-aware", "--type-check", "a.ts");
-  expect({ codes: lines.flatMap(line => line.match(/TS\d+/) ?? []), exitCode }).toEqual({
-    codes: ["TS1184", "TS1378"],
-    exitCode: 1,
-  });
-});
+test.concurrent(
+  "with --type-check, the errors beside a declare modifier are those of the tree that is linted",
+  async () => {
+    const files = {
+      "tsconfig.json": tsconfig({ module: "commonjs" }),
+      "bunfig.toml": `[lint.rules]\n"typescript/no-floating-promises" = "error"\n`,
+      "a.ts": `declare const f: any;\nconst d = [@f declare class extends (await (f)) {}, await f];\nexport const used = d;\n`,
+    };
+    const { lines, exitCode } = await lint(files, "--type-aware", "--type-check", "a.ts");
+    expect({ codes: lines.flatMap(line => line.match(/TS\d+/) ?? []), exitCode }).toEqual({
+      codes: ["TS1184", "TS1378"],
+      exitCode: 1,
+    });
+  },
+);
 
 // TypeScript 7 reads this `await` as the operator, without an operand. The tree that is linted with types has a name.
 test.concurrent("with types, a file with such a class is linted as before", async () => {

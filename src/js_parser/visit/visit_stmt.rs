@@ -997,13 +997,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // Handle exporting this function from a namespace
         if data.func.flags.contains(flags::Function::IsExport)
-            && p.enclosing_namespace_arg_ref.is_some()
+            && let Some(enclosing_namespace_arg_ref) = p.enclosing_namespace_arg_ref
         {
             data.func.flags.remove(flags::Function::IsExport);
 
-            let enclosing_namespace_arg_ref = p
-                .enclosing_namespace_arg_ref
-                .expect("infallible: in namespace");
             stmts.reserve(3);
             stmts.push(*stmt);
             let func_name = data.func.name.expect("infallible: name checked");
@@ -1243,13 +1240,12 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         data.decls.truncate(new_len);
 
         // Handle being exported inside a namespace
-        if data.is_export && p.enclosing_namespace_arg_ref.is_some() {
+        if data.is_export
+            && let Some(enclosing_namespace_arg_ref) = p.enclosing_namespace_arg_ref
+        {
             for d in data.decls.slice() {
                 if let Some(val) = d.value {
-                    p.record_usage(
-                        p.enclosing_namespace_arg_ref
-                            .expect("infallible: in namespace"),
-                    );
+                    p.record_usage(enclosing_namespace_arg_ref);
                     // TODO: is it necessary to lowerAssign? why does esbuild do it _most_ of the time?
                     let lhs =
                         Binding::to_expr(&d.binding, p.arena, p, Self::wrap_identifier_namespace);
@@ -1526,10 +1522,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                             };
                             let bin: &mut E::Binary = &mut *bin_ref;
                             if bin.op == js_ast::OpCode::BinAssign
-                                && matches!(
-                                    bin.left.data,
-                                    js_ast::ExprData::ECommonjsExportIdentifier(_)
-                                )
+                                && let js_ast::ExprData::ECommonjsExportIdentifier(left) =
+                                    bin.left.data
                             {
                                 // last entry's value — `keys()` borrows the map; wrap as
                                 // `StoreStr` so the borrow is detached before re-borrowing
@@ -1560,10 +1554,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                                 let last_loc = last.loc_ref.loc;
 
                                 let mut decls = G::DeclList::init_capacity(1);
-                                let ref_ = match bin.left.data {
-                                    js_ast::ExprData::ECommonjsExportIdentifier(id) => id.ref_,
-                                    _ => unreachable!(),
-                                };
+                                let ref_ = left.ref_;
                                 VecExt::append(
                                     &mut decls,
                                     G::Decl {

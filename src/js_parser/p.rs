@@ -3731,13 +3731,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 let mut is_spread = false;
                 for i in 0..ex.items.len_u32() as usize {
                     let mut item = ex.items.slice()[i];
-                    if matches!(item.data, js_ast::ExprData::ESpread(_)) {
+                    if let Some(spread) = item.data.e_spread() {
                         is_spread = true;
-                        item = item
-                            .data
-                            .e_spread()
-                            .expect("infallible: variant checked")
-                            .value;
+                        item = spread.value;
                     }
                     let res = self.convert_expr_to_binding_and_initializer(
                         &mut item,
@@ -5542,10 +5538,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 js_ast::StmtData::STry(try_) => {
                     // arena-owned `StoreSlice<Stmt>` valid for parser 'a; no aliasing &mut outstanding
                     if !self.stmts_can_be_removed_if_unused_without_dce_check(try_.body.slice())
-                        || (try_.finally.is_some()
-                            && !self.stmts_can_be_removed_if_unused_without_dce_check(
-                                try_.finally.as_ref().unwrap().stmts.slice(),
-                            ))
+                        || try_.finally.as_ref().is_some_and(|finally| {
+                            !self.stmts_can_be_removed_if_unused_without_dce_check(
+                                finally.stmts.slice(),
+                            )
+                        })
                     {
                         return false;
                     }
@@ -8312,7 +8309,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         // if this function has no hooks recorded, initialize a hook context
         // every function visit provides stack storage, which it will inspect at visit finish.
-        if ctx_storage.is_none() {
+        let ctx: &mut crate::HookContext = ctx_storage.get_or_insert_with(|| {
             self.react_refresh.signature_used = true;
 
             // `var _s = $RefreshSig$()` goes in the statement list around this
@@ -8329,11 +8326,6 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 None => self.module_scope_mut(),
             };
             VecExt::append(&mut scope.generated, signature_cb);
-            *ctx_storage = Some(crate::HookContext {
-                hasher: Wyhash::init(0),
-                signature_cb,
-                user_hooks: Default::default(),
-            });
 
             // The file's top level is renamed from `Part::declared_symbols`.
             self.declared_symbols
@@ -8342,8 +8334,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                     ref_: signature_cb,
                 })
                 .expect("oom");
-        }
-        let ctx: &mut crate::HookContext = ctx_storage.as_mut().unwrap();
+
+            crate::HookContext {
+                hasher: Wyhash::init(0),
+                signature_cb,
+                user_hooks: Default::default(),
+            }
+        });
 
         ctx.hasher.update(original_name);
 

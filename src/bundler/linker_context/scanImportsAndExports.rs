@@ -467,18 +467,16 @@ pub(crate) fn scan_imports_and_exports(
 
                 // Propagate exports for export star statements
                 if has_export_stars {
-                    if export_star_ctx.is_none() {
-                        export_star_ctx = Some(ExportStarContext {
+                    let ctx = match &mut export_star_ctx {
+                        Some(ctx) => ctx,
+                        None => export_star_ctx.insert(ExportStarContext {
                             stack: Vec::with_capacity(32),
                             on_stack: bun_collections::AutoBitSet::init_empty(
                                 this.graph.ast.items_named_exports().len(),
                             )?,
-                        });
-                    }
-                    export_star_ctx
-                        .as_mut()
-                        .unwrap()
-                        .add_exports(&mut this.graph, source_index);
+                        }),
+                    };
+                    ctx.add_exports(&mut this.graph, source_index);
                 }
 
                 // Also add a special export so import stars can bind to it. This must be

@@ -32,8 +32,8 @@ import { type BinaryExpectations, symbolList, versionScriptGlobals } from "./bin
 import { BuildError, assert } from "./error.ts";
 import { unquote } from "./shell.ts";
 import { readArchive } from "./trim/archive.ts";
-import { readAt as readFrom, stringAt } from "./trim/binary-reader.ts";
 import { CoffObject, IMAGE_COMDAT_SELECT_NODUPLICATES, IMAGE_SYM_CLASS_EXTERNAL } from "./trim/coff-objects.ts";
+import { readGlobalDefinitions } from "./trim/elf-file.ts";
 
 export interface VerifySpec {
   /** Display name (`bun-profile`). */
@@ -847,17 +847,16 @@ export function elfDefinitions(inputs: string[], errors: string[]): ReturnType<t
       const members = [...readArchive(input)].flatMap(([name, list]) => list.map(member => ({ name, ...member })));
       fd = openSync(input, "r");
       let allRead = true;
-      for (const { name, offset, size } of members.length > 0
-        ? members
-        : [{ name: undefined, offset: 0, size: fstatSync(fd).size }]) {
-        const header = size >= 64 ? readFrom(fd, offset, 64) : undefined;
-        if (header?.toString("latin1", 0, 6) !== "\x7fELF\x02\x01") {
+      for (const { name, offset } of members.length > 0 ? members : [{ name: undefined, offset: 0 }]) {
+        const definitions = readGlobalDefinitions(fd, offset);
+        if (definitions === undefined) {
           allRead = false;
           continue;
         }
         const obj = name === undefined ? input : `${input}:${name}`; // nm -A's spelling
         objects.add(obj);
-        readElfDefinitions(fd, offset, header, obj, defs);
+        for (const { name, size, foldable } of definitions)
+          defs.push({ obj, name, size: size.toString(16).padStart(16, "0"), foldable });
       }
       if (!allRead) others.push(input);
     } catch (error) {
@@ -867,47 +866,6 @@ export function elfDefinitions(inputs: string[], errors: string[]): ReturnType<t
     }
   }
   return { defs, objects, others };
-}
-
-function readElfDefinitions(fd: number, base: number, header: Buffer, obj: string, defs: Definition[]): void {
-  const [SHT_SYMTAB, SHT_NOBITS, SHT_SYMTAB_SHNDX, SHF_ALLOC, SHF_EXECINSTR] = [2, 8, 18, 2, 4];
-  const [STB_GLOBAL, STB_WEAK, STT_GNU_IFUNC, SHN_COMMON, SHN_LORESERVE, SHN_XINDEX] = [
-    1, 2, 10, 0xfff2, 0xff00, 0xffff,
-  ];
-  const u64 = (data: Buffer, at: number) => data.readUInt32LE(at) + data.readUInt32LE(at + 4) * 2 ** 32;
-  const tableAt = base + u64(header, 0x28);
-  const sections = readFrom(fd, tableAt, 64 * (header.readUInt16LE(0x3c) || u64(readFrom(fd, tableAt, 64), 0x20)));
-  const contents = (at: number) => readFrom(fd, base + u64(sections, at + 24), u64(sections, at + 32));
-  let symbolsAt: number | undefined;
-  let extended: Buffer | undefined;
-  for (let at = 0; at < sections.length; at += 64) {
-    const type = sections.readUInt32LE(at + 4);
-    if (type === SHT_SYMTAB) symbolsAt = at;
-    if (type === SHT_SYMTAB_SHNDX) extended = contents(at);
-  }
-  if (symbolsAt === undefined) return;
-  const symbols = contents(symbolsAt);
-  const strings = contents(sections.readUInt32LE(symbolsAt + 40) * 64);
-  // sh_info: the local symbols come first.
-  for (let index = sections.readUInt32LE(symbolsAt + 44); index < symbols.length / 24; index++) {
-    const info = symbols[index * 24 + 4]!;
-    const raw = symbols.readUInt16LE(index * 24 + 6);
-    if (raw === 0 || (info & 15) === STT_GNU_IFUNC) continue;
-    const foldable = info >> 4 === STB_WEAK || raw === SHN_COMMON;
-    if (!foldable) {
-      if (info >> 4 !== STB_GLOBAL || (raw >= SHN_LORESERVE && raw !== SHN_XINDEX)) continue;
-      const section = 64 * (raw === SHN_XINDEX ? extended!.readUInt32LE(index * 4) : raw);
-      const isLoaded = (sections.readUInt32LE(section + 8) & (SHF_ALLOC | SHF_EXECINSTR)) !== 0;
-      if (!isLoaded && sections.readUInt32LE(section + 4) !== SHT_NOBITS) continue;
-    }
-    const size = foldable ? u64(symbols, index * 24 + 16).toString(16) : "";
-    defs.push({
-      obj,
-      name: stringAt(strings, symbols.readUInt32LE(index * 24)),
-      size: size.padStart(16, "0"),
-      foldable,
-    });
-  }
 }
 
 /** IMPORT_OBJECT_HEADER: the two signatures that /bigobj objects start with too, and version 0. */

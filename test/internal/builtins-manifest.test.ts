@@ -14,6 +14,7 @@ import {
   sourceFiles,
   specifierOf,
 } from "../../src/codegen/builtins-manifest-model";
+import { withoutCommentText } from "../../src/codegen/without-comment-text";
 import { run } from "../aot/harness/run";
 
 const root = join(import.meta.dir, "..", "..");
@@ -26,6 +27,7 @@ const textsForTheCompiler = readdirSync(join(root, "src", "js", "ahead-of-time")
     relative(join(root, "src", "js", "ahead-of-time"), join(entry.parentPath, entry.name)).replaceAll("\\", "/"),
   );
 const script = join(root, "src", "codegen", "builtins-manifest.ts");
+const readCode = (file: string) => withoutCommentText(file, readFileSync(file, "utf8"));
 // A debug build takes seconds to load the script and to compress the archive.
 const generatorTimeout = 120_000;
 
@@ -133,7 +135,7 @@ describe("builtins-manifest.ts", () => {
     const { read, frames } = readArchive(fixture.archive);
     for (const [id, file] of sourceFiles.entries()) expect([file, frames.get(file)!.module]).toEqual([file, id]);
     expect(frames.get("manifest")!.module).toBe(-1);
-    const text = readFileSync(join(root, "src", "js", "node", "os.ts"), "utf8");
+    const text = readCode(join(root, "src", "js", "node", "os.ts"));
     expect(read("node/os.ts")).toBe(text);
     expect(frames.get("node/os.ts")!.frame.length).toBeLessThan(text.length / 20);
     expect(() => zstdDecompressSync(frames.get("node/os.ts")!.frame)).toThrow();
@@ -189,7 +191,7 @@ describe("builtins-manifest.ts", () => {
     expect(read("manifest")).toBe(readFileSync(fixture.manifest, "utf8"));
     expect(read("engine/A.js")).toBe("function first() {}\n");
     for (const name of ["node/fs.ts", "builtins/Fifo.ts"]) {
-      expect(read(name)).toBe(readFileSync(locate(name), "utf8"));
+      expect(read(name)).toBe(readCode(locate(name)));
     }
     // The helpers of the bundler are compiled from the text that `bun run` evaluates.
     expect(read("runtime.out.js")).toBe(readFileSync(fixture.file("runtime.out.js"), "utf8"));
@@ -211,12 +213,14 @@ describe("builtins-manifest.ts", () => {
     // A module's second text, for the compiler alone, goes under the module's own name.
     expect(names.filter(name => name.startsWith("ahead-of-time/"))).toEqual([]);
     for (const name of textsForTheCompiler) {
-      expect(read(name)).toBe(readFileSync(join(root, "src", "js", "ahead-of-time", name), "utf8"));
+      expect(read(name)).toBe(readCode(join(root, "src", "js", "ahead-of-time", name)));
       // A module of compiled programs alone has no first text.
       const first = join(root, "src", "js", name);
-      if (existsSync(first)) expect(read(name)).not.toBe(readFileSync(first, "utf8"));
+      if (!existsSync(first)) continue;
+      expect(read(name)).not.toBe(readCode(first));
+      expect(read(`first-texts/${name}`)).toBe(readCode(first));
     }
-    expect(read("node/os.ts")).toBe(readFileSync(join(root, "src", "js", "node", "os.ts"), "utf8"));
+    expect(read("node/os.ts")).toBe(readCode(join(root, "src", "js", "node", "os.ts")));
     const tsconfig = JSON.parse(read("tsconfig.json"));
     expect(Object.keys(tsconfig)).toEqual(["compilerOptions"]);
     expect(tsconfig.compilerOptions).toMatchObject({ experimentalDecorators: true, baseUrl: ".", composite: false });
@@ -265,6 +269,22 @@ describe("builtins-manifest.ts", () => {
       generatorTimeout,
     );
   }
+});
+
+test.each([
+  ["a line comment", "// About it.\na(); // And that.\nb();\n", "\na();\nb();\n"],
+  ["a block comment", "/*\n * About it.\n */\na(/* x */ 1);\n", "\n\n\na(        1);\n"],
+  ["the end of the file", "a();\n// The end.", "a();\n           "],
+  ["a string", `a("// x", '/* x */');\n`],
+  ["a template", "a(`// x\n${/[/*]/} /* x */  \n`);\n"],
+  ["a regular expression", "a(/\\/\\//, /[/*]x[*/]/);\n"],
+  ["directives", "/// <reference path='a' />\n// @ts-ignore\na(/* @__PURE__ */ b(), /* #__PURE__ */ c());\n"],
+  ["an ignore comment", "// bun-ignore TS100064\na();\n"],
+  ["marked comments", "//! x\n/*! x */\na();\n//# sourceURL=a\n"],
+  ["a copyright notice", "// Copyright A.\n//\n// Permission.\na();\n"],
+  ["a licence notice", "// Derived from A,\n// ISC license.\na();\n// Ported from B (MIT).\nb();\n"],
+])("withoutCommentText() on %s", (_, text, expected = text) => {
+  expect(withoutCommentText("a.ts", text)).toBe(expected);
 });
 
 describe("builtins-manifest-model.ts", () => {

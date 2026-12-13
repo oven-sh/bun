@@ -20,6 +20,7 @@ import {
 import { readOptions, writeOutputs } from "./generator.ts";
 import { rangesSeenByEveryFile } from "./part-seen-by-every-file.ts";
 import { definesFor, globalsToPrefix, nativeFunctions, nativeGlobals } from "./replacements.ts";
+import { withoutCommentText } from "./without-comment-text.ts";
 
 const options = readOptions({
   manifest: "path",
@@ -70,7 +71,11 @@ const engineTexts = new Map(
   engine.files
     .filter(file => file.name.endsWith(".js") || file.name.endsWith(".ts"))
     .sort((a, b) => (a.name < b.name ? -1 : 1))
-    .map((file): [string, string] => ["engine/" + file.name, file.text]),
+    .map((file): [string, string] => ["engine/" + file.name, withoutCommentText(file.name, file.text)]),
+);
+const readCode = (file: string) => withoutCommentText(file, fs.readFileSync(file, "utf8"));
+const ownTexts = new Map(
+  [...sourceFiles, ...functionFiles].map((file): [string, string] => [file, readCode(locate(file))]),
 );
 
 for (const file of [...functionFiles, ...engineTexts.keys()]) {
@@ -140,17 +145,14 @@ function splitListOfModules(text: string): { rest: string; listings: Map<string,
   return { rest: rest.join("\n"), listings };
 }
 
-const listOfModules = splitListOfModules(fs.readFileSync(locate("private.d.ts"), "utf8"));
+const listOfModules = splitListOfModules(readCode(locate("private.d.ts")));
 for (const listing of listOfModules.listings.keys()) {
   lines.push(`declarations\t${listing}`);
 }
 
 // What `declare global` and `declare module "name"` add is seen by files that do not name the file, so every build reads it:
 // the part of the file that these declarations lead to, and the rest once a file that is read names the file.
-for (const [file, text] of [
-  ...[...sourceFiles, ...functionFiles].map((file): [string, string] => [file, fs.readFileSync(locate(file), "utf8")]),
-  ...engineTexts,
-]) {
+for (const [file, text] of [...ownTexts, ...engineTexts]) {
   if (!/^\s*declare\s+(global\b|module\s*["'])/m.test(text)) continue;
   const { seen, asked } = rangesSeenByEveryFile(file, text);
   lines.push(`declares-for-every-file\t${file}\t${seen.join(" ")}\t${asked.join(" ") || "-"}`);
@@ -254,15 +256,13 @@ async function makeArchive(): Promise<Buffer> {
   const recordLength = 1 + nameLength + 4 + 4 + 4;
   // Every Bun holds the text of a module that `bun run` evaluates, and most of the module is found in it.
   const evaluated = readEvaluatedModules(options.evaluatedModules);
-  const files = [...sourceFiles, ...functionFiles, "builtins.d.ts"].map((file): [string, Buffer] => [
-    file,
-    fs.readFileSync(locate(file)),
-  ]);
+  const files = [...ownTexts].map(([file, text]): [string, Buffer] => [file, Buffer.from(text)]);
+  files.push(["builtins.d.ts", Buffer.from(readCode(locate("builtins.d.ts")))]);
   // For a testing word: what `bun run` evaluates, of each module that has a second text for the compiler.
   const firstTexts = "first-texts/";
   for (const file of [...sourceFiles, ...functionFiles]) {
     const first = locateFirstText(file);
-    if (first !== undefined) files.push([firstTexts + file, fs.readFileSync(first)]);
+    if (first !== undefined) files.push([firstTexts + file, Buffer.from(readCode(first))]);
   }
   const moduleOf = (name: string) =>
     sourceFiles.indexOf(name.startsWith(firstTexts) ? name.slice(firstTexts.length) : name);

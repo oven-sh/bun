@@ -92,15 +92,15 @@ impl ContextParameter {
     #[cold]
     pub(crate) fn of_to_string(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
         let shown = Self::of_shown_text(global, function, index)?;
-        if !matches!(shown, ContextParameter::Other(_)) {
+        if !matches!(shown, ContextParameter::Other(_) | ContextParameter::Absent) {
             return Ok(shown);
         }
-        // lodash's `partial` and `bind` show the text of a function whose parameters they fill in themselves.
+        // The text can be a label. lodash's `partial` shows a function whose parameters it fills in itself.
         let own = Self::of_source(function, index, CustomToString::Ignored);
         if global.has_exception() {
             return Err(JsError::Thrown);
         }
-        Ok(own.filter(|own| !matches!(own, ContextParameter::Other(_))).unwrap_or(shown))
+        Ok(own.filter(|own| !matches!(own, ContextParameter::Other(_) | ContextParameter::TextLeftOut)).unwrap_or(shown))
     }
 
     fn of_shown_text(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {

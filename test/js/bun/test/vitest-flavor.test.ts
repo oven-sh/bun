@@ -6336,7 +6336,7 @@ describe.concurrent("a callback with its own toString()", () => {
     });
   });
 
-  test("the text decides, whatever the parameters of the function are", async () => {
+  test("the text decides if it destructures, whatever the parameters of the function are", async () => {
     // What Vitest 5.1.0 logs for a callback `(...args) => console.log(args[0].a)` with this text, where `a` is the fixture "A".
     const texts: [text: string, logged: string][] = [
       ["method({ a }) {}", "A"],
@@ -6395,7 +6395,7 @@ describe.concurrent("a callback with its own toString()", () => {
       log: [
         "beforeAll",
         "beforeAll 2",
-        ...["A", "undefined", "A", "A", "A", "A", "A", "undefined", "undefined", "A", "A"],
+        ...["A", "A", "A", "A", "A", "A", "A", "A", "A", "A", "A"],
         ...texts.map(([, logged]) => logged),
         "A",
         "A",

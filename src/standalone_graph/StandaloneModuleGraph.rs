@@ -1111,10 +1111,10 @@ impl File {
                 let mut stored =
                     SourceMap::ParsedSourceMap::from_internal(parts.mapping_blob.into());
 
-                // PERF: `external_source_names` is `Vec<Box<[u8]>>` so we
+                // PERF: `external_source_names` owns its names so we
                 // copy the section bytes. Could switch
                 // the field to `Vec<&'static [u8]>` for the standalone path.
-                let file_names: Vec<Box<[u8]>> = (parts.file_names.iter())
+                let file_names: Box<[Box<[u8]>]> = (parts.file_names.iter())
                     .map(|name| Box::from(serialized.get(name.get()).unwrap_or_default()))
                     .collect();
                 let decompressed_contents_slice: Vec<std::sync::OnceLock<Vec<u8>>> =
@@ -2828,10 +2828,7 @@ pub(crate) fn download_to_path(
             // `refresher.end()` below is sufficient: no fallible call sits between
             // `refresher.start` and it, so every exit path (including the
             // error returns after it) ends the node exactly once.
-            // Note: reshaped for borrowck — `get_http_proxy_for` borrows
-            // `env` for the proxy URL lifetime; read the bool first.
             let reject_unauthorized = env.get_tls_reject_unauthorized();
-            let http_proxy: Option<bun_url::URL<'_>> = env.get_http_proxy_for(&url);
             refresher.start(b"Downloading", 0);
 
             let mut async_http = bun_http::AsyncHTTP::init_sync(
@@ -2840,7 +2837,6 @@ pub(crate) fn download_to_path(
                 Default::default(),
                 b"",
                 b"",
-                http_proxy,
                 bun_http::ProxySettings::from_env(env),
                 bun_http::FetchRedirect::Follow,
             );

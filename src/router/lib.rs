@@ -13,6 +13,7 @@ use core::cmp::Ordering;
 use std::borrow::Cow;
 
 use bun_collections::{ArrayHashMap, StringHashMap};
+use bun_core::UnwrapOrOom as _;
 use bun_core::{StringPointer, strings};
 use bun_paths::{self, MAX_PATH_BYTES, Path, SEP, SEP_STR};
 
@@ -680,13 +681,10 @@ impl Route {
             let name_len = name.len();
 
             let dirname_store = FileSystem::get().dirname_store();
-            let public_path: &'static [u8] =
-                dirname_store.append(public_path).expect("unreachable");
+            let public_path: &'static [u8] = dirname_store.append(public_path).unwrap_or_oom();
             let name: &'static [u8] = &public_path[name_offset..][0..name_len];
             let match_name: &'static [u8] = if has_uppercase {
-                dirname_store
-                    .append_lower_case(&name[1..])
-                    .expect("unreachable")
+                dirname_store.append_lower_case(&name[1..]).unwrap_or_oom()
             } else {
                 &name[1..]
             };
@@ -745,7 +743,7 @@ impl Route {
                 FileSystem::get()
                     .dirname_store()
                     .append(_abs)
-                    .expect("unreachable"),
+                    .unwrap_or_oom(),
             ))
         }) else {
             return None;
@@ -754,7 +752,7 @@ impl Route {
             Cow::Borrowed(path) => path,
             Cow::Owned(path) => (FileSystem::get().dirname_store())
                 .append(&path)
-                .expect("unreachable"),
+                .unwrap_or_oom(),
         };
         let abs_path: AbsPath = Interned::from_static(abs_path);
 

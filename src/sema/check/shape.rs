@@ -3926,7 +3926,8 @@ impl<'p, 's> Checker<'p, 's> {
         self.has_base_type_where(sym, &is_among, &mut Default::default())
     }
 
-    /// True if `is_found` holds for a base type of the class or interface `sym`, or of one of those.
+    /// True if `is_found` holds for a base type of the class or interface `sym`, or of one of those. A base type that is
+    /// an intersection stands for each of its constituents.
     fn has_base_type_where(
         &mut self,
         sym: Sym,
@@ -3934,13 +3935,19 @@ impl<'p, 's> Checker<'p, 's> {
         asked: &mut crate::util::FxHashSet<Sym>,
     ) -> bool {
         for &base in self.base_types(sym).iter() {
-            let is_among = is_found(self, base)
-                || matches!(*self.data(base), TypeData::Ref { target, .. }
-                    if target != sym
-                        && asked.insert(target)
-                        && self.has_base_type_where(target, is_found, asked));
-            if is_among {
-                return true;
+            let parts = match self.data(base) {
+                TypeData::Intersection(parts) => &parts[..],
+                _ => std::slice::from_ref(&base),
+            };
+            for &part in parts {
+                let is_among = is_found(self, part)
+                    || matches!(*self.data(part), TypeData::Ref { target, .. }
+                        if target != sym
+                            && asked.insert(target)
+                            && self.has_base_type_where(target, is_found, asked));
+                if is_among {
+                    return true;
+                }
             }
         }
         false

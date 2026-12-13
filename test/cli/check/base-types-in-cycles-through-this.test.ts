@@ -939,6 +939,43 @@ export const q = [d.b, d.z()];
     },
     ["a.ts(7,26): error TS2339: Property 'z' does not exist on type 'D'."],
   ],
+  [
+    "an interface that reaches such a base class through an intersection",
+    {
+      "a.ts": `interface Other { o: 1 }
+class Base { [x: string]: D["key"] }
+type BO = Base & Other;
+interface Mid extends BO {}
+interface D extends Mid { key: number }
+export function f<T extends D>(t: T): never { return t.anything }
+`,
+    },
+    ["a.ts(6,47): error TS2322: Type 'number' is not assignable to type 'never'."],
+  ],
+  [
+    "a property whose initializer tests `this & string`",
+    {
+      "a.ts": `class G<P> { }
+export class F8 extends G<[F8["a"], F8["b"]]> { q = 1; a = this.q; b = (this as this & string) ? 1 : 2 }
+`,
+    },
+    [
+      "a.ts(2,14): error TS2310: Type 'F8' recursively references itself as a base type.",
+      "a.ts(2,56): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  ],
+  [
+    "an async method that returns `this & string`",
+    {
+      "a.ts": `class G<P> { }
+export class F8 extends G<[F8["a"], F8["b"]]> { q = 1; a = this.q; b = this.load(); async load() { return this as this & string } }
+`,
+    },
+    [
+      "a.ts(2,14): error TS2310: Type 'F8' recursively references itself as a base type.",
+      "a.ts(2,56): error TS7022: 'a' implicitly has type 'any' because it does not have a type annotation and is referenced directly or indirectly in its own initializer.",
+    ],
+  ],
 ])("%s", async (_, files, errors, options = {}) => {
   using dir = tempDir("check-base-types-in-cycles-through-this", {
     ...files,

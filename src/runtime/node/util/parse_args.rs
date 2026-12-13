@@ -4,7 +4,7 @@
 use core::ops::Range;
 use std::borrow::Cow;
 
-use bun_core::{String, StringView};
+use bun_core::{EncodedSlice, String, StringView};
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::{
     ErrorCode, JSGlobalObject, JSPropertyIterator, JSPropertyIteratorOptions, JSValue, JsError,
@@ -22,7 +22,7 @@ enum OptionType {
 
 struct OptionDefinition<'a> {
     long: StringView<'a>,
-    short: Option<String>,
+    short: Option<u16>,
     r#type: OptionType,
     multiple: bool,
     default: Option<JSValue>,
@@ -41,14 +41,11 @@ impl<'a> Options<'a> {
     }
 
     /// An unknown short option is its own long name.
-    fn by_short(&self, short: Slice) -> Name<'_> {
-        let is_it = |option: &&OptionDefinition| {
-            (option.short.as_ref()).is_some_and(|it| it.eql(&short.view()))
-        };
-        match self.0.iter().find(is_it) {
-            Some(option) => Name::Defined(option),
-            None => self.by_long(short),
-        }
+    fn by_short(&self, short: Short) -> Name<'_> {
+        let is_it = |option: &&OptionDefinition| option.short.is_some() && option.short == short.0;
+        let option = self.0.iter().find(is_it);
+        let option = option.or_else(|| self.get(&short.view()));
+        option.map_or(Name::UnknownShort(short), Name::Defined)
     }
 }
 
@@ -59,7 +56,16 @@ struct Config<'a> {
     allow_negative: bool,
 }
 
-#[derive(Clone)]
+/// What `charAt()` gives: a code unit, or nothing past the end.
+#[derive(Copy, Clone)]
+struct Short(Option<u16>);
+
+impl Short {
+    fn view(&self) -> StringView<'_> {
+        StringView::from_encoded(EncodedSlice::utf16(self.0.as_slice()))
+    }
+}
+
 struct Slice {
     of: String,
     range: Range<usize>,
@@ -74,6 +80,7 @@ impl Slice {
 enum Name<'a> {
     Defined(&'a OptionDefinition<'a>),
     Unknown(Slice),
+    UnknownShort(Short),
 }
 
 impl<'a> Name<'a> {
@@ -81,13 +88,14 @@ impl<'a> Name<'a> {
         match self {
             Self::Defined(option) => StringView::new(&option.long),
             Self::Unknown(name) => name.view(),
+            Self::UnknownShort(name) => name.view(),
         }
     }
 
     fn definition(&self) -> Option<&'a OptionDefinition<'a>> {
         match *self {
             Self::Defined(option) => Some(option),
-            Self::Unknown(_) => None,
+            Self::Unknown(_) | Self::UnknownShort(_) => None,
         }
     }
 
@@ -97,7 +105,9 @@ impl<'a> Name<'a> {
 }
 
 enum Arg {
-    String(JSValue, String),
+    /// A string that does not start with a dash.
+    Plain(JSValue),
+    Dashed(JSValue, String),
     /// `-b` of `-abc`
     OfGroup(String),
     /// Node does not validate the elements. It reads `length` and hands them to the methods of
@@ -105,13 +115,33 @@ enum Arg {
     Other(JSValue),
 }
 
+/// `-a` for each ASCII character, so that a group is expanded without allocating.
+static DASH_AND: [[u8; 2]; 128] = {
+    let mut all = [[b'-', 0]; 128];
+    let mut ascii = 0;
+    while ascii < 128 {
+        all[ascii as usize][1] = ascii;
+        ascii += 1;
+    }
+    all
+};
+
 impl Arg {
     fn new(global: &JSGlobalObject, value: JSValue) -> JsResult<Self> {
-        Ok(if value.is_string_literal() {
-            Self::String(value, value.to_bun_string(global)?)
-        } else {
+        Ok(if !value.is_string_literal() {
             Self::Other(value)
+        } else if value.to_js_string_view(global)?.starts_with_ascii(b"-") {
+            Self::Dashed(value, value.to_bun_string(global)?)
+        } else {
+            Self::Plain(value)
         })
+    }
+
+    fn lone(short: Short) -> Self {
+        match short.0.and_then(|unit| DASH_AND.get(usize::from(unit))) {
+            Some(text) => Self::OfGroup(String::static_(text)),
+            None => Self::of_group(&short.view()),
+        }
     }
 
     fn of_group(after_dash: &String) -> Self {
@@ -138,7 +168,7 @@ impl Arg {
 
     fn to_js(&self, global: &JSGlobalObject) -> JsResult<JSValue> {
         match self {
-            Self::String(value, _) | Self::Other(value) => Ok(*value),
+            Self::Plain(value) | Self::Dashed(value, _) | Self::Other(value) => Ok(*value),
             Self::OfGroup(text) => text.to_js(global),
         }
     }
@@ -146,8 +176,8 @@ impl Arg {
     #[inline]
     fn text(&self, global: &JSGlobalObject) -> JsResult<Cow<'_, String>> {
         Ok(match self {
-            Self::String(_, text) | Self::OfGroup(text) => Cow::Borrowed(text),
-            Self::Other(value) => Cow::Owned(value.to_bun_string(global)?),
+            Self::Dashed(_, text) | Self::OfGroup(text) => Cow::Borrowed(text),
+            Self::Plain(value) | Self::Other(value) => Cow::Owned(value.to_bun_string(global)?),
         })
     }
 
@@ -155,8 +185,10 @@ impl Arg {
     #[inline]
     fn length_is(&self, global: &JSGlobalObject, expected: usize) -> JsResult<bool> {
         Ok(match self {
-            Self::String(_, text) | Self::OfGroup(text) => text.length() == expected,
-            Self::Other(value) => get_length(global, *value)?.get_number() == Some(expected as f64),
+            Self::Dashed(_, text) | Self::OfGroup(text) => text.length() == expected,
+            Self::Plain(value) | Self::Other(value) => {
+                get_length(global, *value)?.get_number() == Some(expected as f64)
+            }
         })
     }
 
@@ -164,18 +196,24 @@ impl Arg {
     #[inline]
     fn length(&self, global: &JSGlobalObject) -> JsResult<f64> {
         match self {
-            Self::String(_, text) | Self::OfGroup(text) => Ok(text.length() as f64),
-            Self::Other(value) => get_length(global, *value)?.to_number(global),
+            Self::Dashed(_, text) | Self::OfGroup(text) => Ok(text.length() as f64),
+            Self::Plain(value) | Self::Other(value) => {
+                get_length(global, *value)?.to_number(global)
+            }
         }
     }
 
     #[inline]
-    fn has_dash_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<bool> {
+    fn char_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<Short> {
         let text = self.text(global)?;
-        Ok(index < text.length() && text.char_at(index) == DASH)
+        Ok(Short((index < text.length()).then(|| text.char_at(index))))
     }
 
     #[inline]
+    fn has_dash_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<bool> {
+        Ok(self.char_at(global, index)?.0 == Some(DASH))
+    }
+
     fn slice(&self, global: &JSGlobalObject, start: usize, end: End) -> JsResult<Slice> {
         let of = self.text(global)?.into_owned();
         let length = of.length();
@@ -189,11 +227,6 @@ impl Arg {
         Ok(Slice { of, range })
     }
 
-    #[inline]
-    fn char_at(&self, global: &JSGlobalObject, index: usize) -> JsResult<Slice> {
-        self.slice(global, index, End::At(index + 1))
-    }
-
     fn is_lone_short_option(&self, global: &JSGlobalObject) -> JsResult<bool> {
         Ok(self.length_is(global, 2)?
             && self.has_dash_at(global, 0)?
@@ -201,7 +234,7 @@ impl Arg {
     }
 
     /// `-abc`, which is a group or an option and its value. Gives the `a`.
-    fn first_short_option(&self, global: &JSGlobalObject) -> JsResult<Option<Slice>> {
+    fn first_short_option(&self, global: &JSGlobalObject) -> JsResult<Option<Short>> {
         if self.length(global)? <= 2.0
             || !self.has_dash_at(global, 0)?
             || self.has_dash_at(global, 1)?
@@ -248,7 +281,7 @@ enum End {
 
 enum RawName {
     Arg(Arg),
-    Short(Slice),
+    Short(Short),
     Long,
 }
 
@@ -274,8 +307,8 @@ impl OptionToken<'_> {
 }
 
 enum Token<'a> {
-    Option(OptionToken<'a>),
-    Positional(Arg),
+    Option(Box<OptionToken<'a>>),
+    Positional(JSValue),
     OptionTerminator,
 }
 
@@ -438,9 +471,12 @@ impl<'a> OptionDefinition<'a> {
         let value = config
             .get_own(global, &names.r#type)?
             .unwrap_or(JSValue::UNDEFINED);
-        let r#type = match Arg::new(global, value)? {
-            Arg::String(_, name) if name.eq_ascii(b"string") => OptionType::String,
-            Arg::String(_, name) if name.eq_ascii(b"boolean") => OptionType::Boolean,
+        let name = value
+            .is_string_literal()
+            .then(|| value.to_js_string_view(global));
+        let r#type = match name.transpose()? {
+            Some(name) if name.eq_ascii(b"string") => OptionType::String,
+            Some(name) if name.eq_ascii(b"boolean") => OptionType::Boolean,
             _ => {
                 let subject = Subject::Property(&long, "type");
                 return invalid_type(global, subject, "('string|boolean')", value);
@@ -451,14 +487,14 @@ impl<'a> OptionDefinition<'a> {
             Some(value) => {
                 let subject = Subject::Property(&long, "short");
                 OptionType::String.validate(global, value, subject)?;
-                let short = value.to_bun_string(global)?;
+                let short = value.to_js_string_view(global)?;
                 if short.length() != 1 {
                     let received = JSGlobalObject::inspect_for_error_message(global, value)?;
                     let reason = "' must be a single character. Received ";
                     let message: [&dyn Part; _] = [&"The property '", &subject, &reason, &received];
                     return throw(global, ErrorCode::INVALID_ARG_VALUE, &message);
                 }
-                Some(short)
+                Some(short.char_at(0))
             }
             None => None,
         };
@@ -506,7 +542,7 @@ fn has_eval_option(global: &JSGlobalObject) -> JsResult<bool> {
     }
     let mut options = exec_argv.array_iterator(global)?;
     while let Some(option) = options.next()? {
-        if let Arg::String(_, option) = Arg::new(global, option)?
+        if let Arg::Dashed(_, option) = Arg::new(global, option)?
             && (["-e", "--eval", "-p", "--print"].iter()).any(|it| option.eq_ascii(it.as_bytes()))
         {
             return Ok(true);
@@ -547,10 +583,10 @@ fn copy_args(
 }
 
 fn check_option_like_value(global: &JSGlobalObject, token: &OptionToken) -> JsResult<()> {
-    let Some(Value::NextArg(Arg::String(_, value) | Arg::OfGroup(value))) = &token.value else {
+    let Some(Value::NextArg(Arg::Dashed(_, value) | Arg::OfGroup(value))) = &token.value else {
         return Ok(());
     };
-    if value.length() <= 1 || value.char_at(0) != DASH {
+    if value.length() == 1 {
         return Ok(());
     }
     let raw_name = token.raw_name(global)?;
@@ -604,17 +640,18 @@ fn unknown_option(global: &JSGlobalObject, config: &Config, token: &OptionToken)
 }
 
 #[cold]
-fn unexpected_positional<T>(global: &JSGlobalObject, arg: &Arg) -> JsResult<T> {
-    let text = match arg {
-        Arg::String(_, text) | Arg::OfGroup(text) => text,
-        Arg::Other(value) => &global.format_as_string(*value)?,
+fn unexpected_positional<T>(global: &JSGlobalObject, value: JSValue) -> JsResult<T> {
+    let text = if value.is_string_literal() {
+        value.to_bun_string(global)?
+    } else {
+        global.format_as_string(value)?
     };
     throw(
         global,
         ErrorCode::PARSE_ARGS_UNEXPECTED_POSITIONAL,
         &[
             &"Unexpected argument '",
-            text,
+            &text,
             &"'. This command does not take positional arguments",
         ],
     )
@@ -633,12 +670,11 @@ fn check_option_usage(
     config: &Config,
     token: &OptionToken,
 ) -> JsResult<()> {
-    let option = match &token.name {
-        Name::Defined(option) => Some(*option),
-        Name::Unknown(name) => (config.negated(&name.view()))
+    let option = token.name.definition().or_else(|| {
+        (config.negated(&token.name.view()))
             .and_then(|name| config.options.get(&name))
-            .filter(|option| option.r#type == OptionType::Boolean),
-    };
+            .filter(|option| option.r#type == OptionType::Boolean)
+    });
     let Some(option) = option else {
         return unknown_option(global, config, token);
     };
@@ -651,13 +687,13 @@ fn check_option_usage(
         (OptionType::String, Some(_)) | (OptionType::Boolean, None) => return Ok(()),
     };
     let (code, long) = (ErrorCode::PARSE_ARGS_INVALID_OPTION_VALUE, &*option.long);
-    match &option.short {
-        Some(short) => throw(
+    match option.short {
+        None => throw(global, code, &[&"Option '--", long, &problem]),
+        short => throw(
             global,
             code,
-            &[&"Option '-", short, &", --", long, &problem],
+            &[&"Option '-", &*Short(short).view(), &", --", long, &problem],
         ),
-        None => throw(global, code, &[&"Option '--", long, &problem]),
     }
 }
 
@@ -699,10 +735,18 @@ fn args_to_tokens<'a>(
     global: &JSGlobalObject,
     mut remaining: Vec<Arg>,
     options: &'a Options,
+    roots: &mut MarkedArgumentBuffer,
 ) -> JsResult<Vec<(u32, Token<'a>)>> {
     let mut tokens = Vec::with_capacity(remaining.len());
     let mut seen = 0;
     let mut group_count = 0;
+    let mut positional = |arg: Arg| -> JsResult<Token> {
+        let value = arg.to_js(global)?;
+        if let Arg::OfGroup(_) = arg {
+            roots.append(value);
+        }
+        Ok(Token::Positional(value))
+    };
 
     remaining.reverse();
     while let Some(arg) = remaining.pop() {
@@ -713,20 +757,19 @@ fn args_to_tokens<'a>(
         }
         let index = seen - 1;
 
-        if let Arg::String(_, text) | Arg::OfGroup(text) = &arg
-            && text.eq_ascii(b"--")
-        {
-            tokens.push((index, Token::OptionTerminator));
-            tokens.extend((seen..).zip(remaining.into_iter().rev().map(Token::Positional)));
-            break;
-        }
-
-        // What the tests below come to for the most frequent argument.
-        if let Arg::String(_, text) = &arg
-            && !text.starts_with_ascii(b"-")
-        {
-            tokens.push((index, Token::Positional(arg)));
-            continue;
+        match &arg {
+            Arg::Plain(value) => {
+                tokens.push((index, Token::Positional(*value)));
+                continue;
+            }
+            Arg::Dashed(_, text) | Arg::OfGroup(text) if text.eq_ascii(b"--") => {
+                tokens.push((index, Token::OptionTerminator));
+                for (index, arg) in (seen..).zip(remaining.into_iter().rev()) {
+                    tokens.push((index, positional(arg)?));
+                }
+                break;
+            }
+            _ => {}
         }
 
         let mut take_value = |name: &Name| {
@@ -743,16 +786,17 @@ fn args_to_tokens<'a>(
         } else if let Some(first) = arg.first_short_option(global)?
             && !options.by_short(first).takes_string()
         {
-            let expanded = expand_group(global, &arg, options)?;
-            group_count = expanded.len();
-            remaining.extend(expanded.into_iter().rev());
+            let start = remaining.len();
+            expand_group(global, &arg, options, &mut remaining)?;
+            remaining[start..].reverse();
+            group_count = remaining.len() - start;
             continue;
         } else if let Some(first) = arg.first_short_option(global)?
             && options.by_short(first).takes_string()
         {
             let short = arg.char_at(global, 1)?;
             let value = Value::Inline(arg.slice(global, 2, End::OfText)?);
-            let name = options.by_short(short.clone());
+            let name = options.by_short(short);
             (name, RawName::Short(short), Some(value))
         } else if arg.is_long_option(global)? && !arg.has_inline_value(global)? {
             let name = options.by_long(arg.slice(global, 2, End::OfText)?);
@@ -768,7 +812,7 @@ fn args_to_tokens<'a>(
                 Some(Value::Inline(value)),
             )
         } else {
-            tokens.push((index, Token::Positional(arg)));
+            tokens.push((index, positional(arg)?));
             continue;
         };
 
@@ -780,29 +824,31 @@ fn args_to_tokens<'a>(
             raw_name,
             value,
         };
-        tokens.push((index, Token::Option(option)));
+        tokens.push((index, Token::Option(Box::new(option))));
     }
     Ok(tokens)
 }
 
 /// `-abfFILE` is `-a -b -fFILE`
-fn expand_group(global: &JSGlobalObject, group: &Arg, options: &Options) -> JsResult<Vec<Arg>> {
-    let mut expanded = Vec::new();
+fn expand_group(
+    global: &JSGlobalObject,
+    group: &Arg,
+    options: &Options,
+    expanded: &mut Vec<Arg>,
+) -> JsResult<()> {
     let mut index = 1;
     while (index as f64) < group.length(global)? {
         let short = group.char_at(global, index)?;
-        if options.by_short(short.clone()).takes_string()
-            && index as f64 != group.length(global)? - 1.0
-        {
+        if options.by_short(short).takes_string() && index as f64 != group.length(global)? - 1.0 {
             expanded.push(Arg::of_group(
                 &group.slice(global, index, End::OfText)?.view(),
             ));
             break;
         }
-        expanded.push(Arg::of_group(&short.view()));
+        expanded.push(Arg::lone(short));
         index += 1;
     }
-    Ok(expanded)
+    Ok(())
 }
 
 struct TokenList {
@@ -909,13 +955,13 @@ fn parse_args_impl(
         None
     };
 
-    for (index, token) in &args_to_tokens(global, remaining, &config.options)? {
-        let index = ("index", JSValue::js_number_from_uint64((*index).into()));
+    for (index, token) in args_to_tokens(global, remaining, &config.options, roots)? {
+        let index = ("index", JSValue::js_number_from_uint64(index.into()));
         match token {
             Token::Option(token) => {
                 if config.strict {
-                    check_option_usage(global, &config, token)?;
-                    check_option_like_value(global, token)?;
+                    check_option_usage(global, &config, &token)?;
+                    check_option_like_value(global, &token)?;
                 }
                 let value = match &token.value {
                     Some(Value::Inline(value)) => Some(value.view().to_js(global)?),
@@ -940,11 +986,10 @@ fn parse_args_impl(
                     list.push(global, list.option, &properties)?;
                 }
             }
-            Token::Positional(arg) => {
+            Token::Positional(value) => {
                 if !config.allow_positionals {
-                    return unexpected_positional(global, arg);
+                    return unexpected_positional(global, value);
                 }
-                let value = arg.to_js(global)?;
                 positionals.push(global, value)?;
                 if let Some(list) = &token_list {
                     list.push(global, list.positional, &[index, ("value", value)])?;

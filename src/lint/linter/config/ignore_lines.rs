@@ -2,7 +2,7 @@
 //! are lists of `.gitignore`-style lines.
 //! [`crate::ignore`] does the matching. This module calls it the way each tool does.
 
-use crate::ignore::{IgnoreOptions, IgnoreRules, Verdict};
+use crate::ignore::{IgnoreFlavor, IgnoreRules, Verdict};
 use crate::language::Tool;
 use crate::paths::PathKind;
 
@@ -15,12 +15,8 @@ pub(super) struct IgnoreLines {
 impl IgnoreLines {
     /// `GitignoreBuilder::add_line` for each line. oxlint silently skips a line that's rejected.
     pub(super) fn of_oxlint(lines: &[&[u8]]) -> IgnoreLines {
-        let options = IgnoreOptions {
-            has_braces: true,
-            ignores_case: false,
-        };
         IgnoreLines {
-            rules: IgnoreRules::from_lines(lines.iter().copied(), options),
+            rules: IgnoreRules::from_lines(lines.iter().copied(), IgnoreFlavor::Crate),
             tool: Tool::Oxlint,
         }
     }
@@ -36,12 +32,9 @@ impl IgnoreLines {
 
     /// `ignore({ allowRelativePaths: true }).add(lines)`: `IgnorePattern.createIgnore` in `@eslint/eslintrc`.
     pub(super) fn of_eslint_8(lines: &[&[u8]]) -> IgnoreLines {
-        let options = IgnoreOptions {
-            has_braces: false,
-            ignores_case: true,
-        };
+        let flavor = IgnoreFlavor::Package { ignores_case: true };
         IgnoreLines {
-            rules: IgnoreRules::from_lines(lines.iter().copied(), options),
+            rules: IgnoreRules::from_lines(lines.iter().copied(), flavor),
             tool: Tool::Eslint,
         }
     }

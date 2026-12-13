@@ -86,14 +86,46 @@ pub trait AccessorDirIter {
 
 pub struct AccessorDirEntry<'a> {
     pub name: &'a [u8],
-    pub kind: bun_sys::FileKind,
-    /// For accessors with [`Accessor::ENTRY_KIND_FOLLOWS_SYMLINKS`]: the
-    /// already-resolved real path of the entry's target when the entry itself
-    /// is a symlink (its `kind` is the target's kind). `None` for
-    /// non-symlinks and for accessors that never resolve targets. Must come
-    /// from data the accessor already holds — the walker uses it for the
-    /// followed-link ancestor check without issuing any extra syscall.
-    pub symlink_target: Option<&'a [u8]>,
+    pub kind: AccessorEntryKind<'a>,
+}
+
+pub enum AccessorEntryKind<'a> {
+    File,
+    Directory {
+        /// For accessors with [`Accessor::ENTRY_KIND_FOLLOWS_SYMLINKS`]: the
+        /// already-resolved real path of the entry's target when the entry itself
+        /// is a symlink to this directory. `None` for
+        /// non-symlinks and for accessors that never resolve targets. Must come
+        /// from data the accessor already holds — the walker uses it for the
+        /// followed-link ancestor check without issuing any extra syscall.
+        symlink_target: Option<&'a [u8]>,
+    },
+    SymLink,
+    Unknown,
+    /// A device, a pipe, a socket: never matched.
+    Special,
+}
+
+impl From<bun_sys::FileKind> for AccessorEntryKind<'_> {
+    #[inline]
+    fn from(kind: bun_sys::FileKind) -> Self {
+        use bun_sys::FileKind as K;
+        match kind {
+            K::File => Self::File,
+            K::Directory => Self::Directory {
+                symlink_target: None,
+            },
+            K::SymLink => Self::SymLink,
+            K::Unknown => Self::Unknown,
+            K::BlockDevice
+            | K::CharacterDevice
+            | K::NamedPipe
+            | K::UnixDomainSocket
+            | K::Whiteout
+            | K::Door
+            | K::EventPort => Self::Special,
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -113,8 +145,7 @@ impl AccessorDirIter for SyscallDirIter {
     fn next(&mut self) -> Maybe<Option<AccessorDirEntry<'_>>> {
         Ok(self.value.next()?.map(|entry| AccessorDirEntry {
             name: entry.name.slice_u8(),
-            kind: entry.kind,
-            symlink_target: None,
+            kind: entry.kind().into(),
         }))
     }
 
@@ -799,7 +830,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
 
                     let active = dir.active.clone().expect("OOM: ComponentSet::clone");
                     match entry.kind {
-                        bun_sys::FileKind::File => {
+                        AccessorEntryKind::File => {
                             if self.walker.eval_file(&active, entry_name) {
                                 match self.walker.prepare_matched_path(entry_name, dir_path())? {
                                     Some(prepared) => return Ok(Ok(Some(prepared))),
@@ -808,15 +839,15 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        bun_sys::FileKind::Directory => {
+                        AccessorEntryKind::Directory { symlink_target } => {
                             let DirMatch { child, add_dir } =
                                 self.walker.eval_dir(&active, entry_name);
                             if child.count() != 0 {
                                 let mut followed_link: Option<FollowedLink> = None;
-                                if self.walker.should_descend_resolved_dir(
-                                    entry.symlink_target,
-                                    &mut followed_link,
-                                ) {
+                                if self
+                                    .walker
+                                    .should_descend_resolved_dir(symlink_target, &mut followed_link)
+                                {
                                     let subdir_entry_name =
                                         self.walker.join(dir_path(), entry_name);
                                     self.walker.push_work_item(
@@ -839,7 +870,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        bun_sys::FileKind::SymLink => {
+                        AccessorEntryKind::SymLink => {
                             // Follow the link when follow_symlinks is enabled, or
                             // when the pattern names this segment literally. The
                             // followSymlinks option governs wildcard traversal,
@@ -877,7 +908,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        bun_sys::FileKind::Unknown => {
+                        AccessorEntryKind::Unknown => {
                             if !self.walker.eval_impl(&active, entry_name) {
                                 continue;
                             }
@@ -967,7 +998,7 @@ impl<'a, A: Accessor, const SENTINEL: bool> Iterator<'a, A, SENTINEL> {
                             }
                             continue;
                         }
-                        _ => continue,
+                        AccessorEntryKind::Special => continue,
                     }
                 }
             }
@@ -998,7 +1029,7 @@ enum FollowedLink {
     /// `(st_dev, st_ino)` of the followed target (Symlink work-item arm).
     Target(Stat),
     /// Accessor-cached real path of the followed target
-    /// ([`AccessorDirEntry::symlink_target`]).
+    /// ([`AccessorEntryKind::Directory`]).
     RealPath(Box<[u8]>),
 }
 

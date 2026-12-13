@@ -599,7 +599,7 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
             }
             // `getSymbolOfDeclaration(parent)`: the key of `Object.defineProperty(object, "name", descriptor)`, which declares
             // the property in JavaScript.
-            ExprKind::Call(_) if hir.is_js && !matches!(hir[e].kind, ExprKind::Number(_)) => {
+            ExprKind::Call(_) if hir.is_js() && !matches!(hir[e].kind, ExprKind::Number(_)) => {
                 let (object, key) = crate::bind::define_property_call(hir, parent)?;
                 // Nil if the binder didn't treat the call as a declaration, as for
                 // `Object.defineProperty(module, "exports", ..)`.
@@ -739,7 +739,7 @@ impl<'p> SymbolFinder<'_, 'p, '_> {
                 }
                 // `RequireSymbol`
                 known::require
-                    if hir.is_js
+                    if hir.is_js()
                         && matches!(bound.parent_of_expr(e), Parent::Expr(call) if call.is_some() && crate::bind::require_argument(hir, call).is_some()) =>
                 {
                     Some(Found::Undeclared(Undeclared::Name(name)))

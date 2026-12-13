@@ -908,7 +908,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 named_by: None,
             }));
         }
-        if !self.input.options.load.runs_tests {
+        if !self.input.options.load.runs_tests() {
             let followed = find_files_followed_further_than_bundler(code).into_iter();
             mentions.extend(followed.map(|path| Mention {
                 named: Named::File {
@@ -929,7 +929,7 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
 
     /// What `bun test` forks is Bun, which reads the file from the disk.
     fn forks_run_program(&self) -> bool {
-        !self.input.options.load.runs_tests
+        !self.input.options.load.runs_tests()
     }
 
     fn is_strict(&self) -> bool {

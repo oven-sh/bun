@@ -232,7 +232,7 @@ impl PathWatcher {
         let h = hash(rel_path);
         for (&ctx, ev) in self.handlers.iter() {
             if ev.should_emit(h, timestamp, event_type) {
-                FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), kind);
+                FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
             }
         }
     }
@@ -244,7 +244,7 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_unsuppressed(&self, event_type: WatchEventKind, rel_path: &[u8], kind: WatchItemKind) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_path_update(Some(ctx), event_type.to_event(rel_path.into()), kind);
+            FSWatcher::on_path_update(ctx, event_type.to_event(rel_path.into()), kind);
         }
     }
 
@@ -254,7 +254,7 @@ impl PathWatcher {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     fn emit_overflow(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_pathless_event(Some(ctx), Event::NoFilename(WatchEventKind::Change));
+            FSWatcher::on_pathless_event(ctx, Event::NoFilename(WatchEventKind::Change));
         }
     }
 
@@ -262,7 +262,7 @@ impl PathWatcher {
     fn emit_error(&self, err: &sys::Error, close: bool) {
         for &ctx in self.handlers.keys() {
             FSWatcher::on_pathless_event(
-                Some(ctx),
+                ctx,
                 Event::Error {
                     err: err.clone(),
                     close,
@@ -274,7 +274,7 @@ impl PathWatcher {
     /// Signals end-of-batch so `FSWatcher` can flush its queued events to the JS thread.
     pub(super) fn flush(&self) {
         for &ctx in self.handlers.keys() {
-            FSWatcher::on_update_end(Some(ctx));
+            FSWatcher::on_update_end(ctx);
         }
     }
 
@@ -489,7 +489,7 @@ impl WalkScratch {
         let mut it = sys::dir_iterator::iterate(dir.fd());
         let mut found_dir = false;
         while let Ok(Some(entry)) = it.next() {
-            let kind = match entry.kind {
+            let kind = match entry.kind() {
                 sys::EntryKind::Directory => WatchItemKind::Directory,
                 _ => WatchItemKind::File,
             };
@@ -1125,13 +1125,8 @@ impl Kqueue {
         kind: WatchItemKind,
     ) -> sys::Result<()> {
         use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE};
-        // O_EVTONLY: we only need the fd for kevent registration, never for I/O.
-        // (No-op on FreeBSD where EVTONLY is 0; semantic here for kqueue-on-macOS.)
-        let file = match sys::File::open(
-            abs_path,
-            sys::O::EVTONLY | sys::O::RDONLY | sys::O::CLOEXEC,
-            0,
-        ) {
+        // Only for kevent registration, never for I/O.
+        let file = match sys::File::open(abs_path, sys::O::RDONLY | sys::O::CLOEXEC, 0) {
             Err(e) => {
                 if !subpath.is_empty() && matches!(e.get_errno(), E::ENOENT | E::ENOTDIR) {
                     return Ok(());

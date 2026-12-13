@@ -210,7 +210,7 @@ fn find_position(hir: &hir::File<'_>, source: ClassMemberSource) -> u32 {
     match source {
         ClassMemberSource::Member(member) => hir[member].name_pos,
         ClassMemberSource::ParameterProperty(parameter) => hir[parameter].pos,
-        ClassMemberSource::ThisStore(store)
+        ClassMemberSource::ThisStore { store, .. }
         | ClassMemberSource::PrototypeStore(store)
         | ClassMemberSource::StaticStore(store) => hir[store].pos,
     }
@@ -218,7 +218,9 @@ fn find_position(hir: &hir::File<'_>, source: ClassMemberSource) -> u32 {
 
 fn find_store_into_this(member: &ClassMember) -> Option<ExprId> {
     match member.source {
-        ClassMemberSource::ThisStore(store) if member.side == ClassSide::Instance => Some(store),
+        ClassMemberSource::ThisStore { store, .. } if member.side == ClassSide::Instance => {
+            Some(store)
+        }
         _ => None,
     }
 }
@@ -665,7 +667,10 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
             self.add_fields_stored_by(call.callee, is_unconditional, &mut given_this, &mut fields);
             for field in fields {
                 let field = ClassMember {
-                    source: ClassMemberSource::ThisStore(call.call),
+                    source: ClassMemberSource::ThisStore {
+                        store: call.call,
+                        may_be_defined_above: field.source.may_be_defined_above(),
+                    },
                     ..field
                 };
                 members.add(hir[call.call].pos, field);
@@ -798,7 +803,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
                 types: PositionTypes::unwritten(checked),
                 side: ClassSide::Instance,
                 is_optional: true,
-                may_be_defined_above: false,
                 form: MemberForm::default(),
             };
             members.add(hir[property.value].pos, member);

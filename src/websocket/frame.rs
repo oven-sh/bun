@@ -30,15 +30,18 @@ impl Opcode {
         (self as u8) & 0x8 != 0
     }
 
-    /// `n <= 0xF`, which is debug-asserted.
     #[inline]
-    pub const fn from_raw(n: u8) -> Opcode {
-        debug_assert!(n <= 0xF);
-        // Opcode exhaustively covers 0x0..=0xF; mask the low nibble (the
-        // header packs `opcode: u4`, so callers always pass a 4-bit value —
-        // the `& 0xF` is a no-op there but keeps the match total without an
-        // unreachable arm).
-        match n & 0xF {
+    pub const fn from_raw(n: u8) -> Option<Opcode> {
+        match n {
+            0..=0xF => Some(Self::of_first_byte(n)),
+            _ => None,
+        }
+    }
+
+    /// The opcode in the first byte of a frame.
+    #[inline]
+    const fn of_first_byte(byte: u8) -> Opcode {
+        match byte & 0xF {
             0x0 => Opcode::Continue,
             0x1 => Opcode::Text,
             0x2 => Opcode::Binary,
@@ -117,7 +120,7 @@ impl WebsocketHeader {
 
     #[inline]
     pub fn opcode(self) -> Opcode {
-        Opcode::from_raw(((self.0 >> Self::OPCODE_SHIFT) & Self::OPCODE_MASK) as u8)
+        Opcode::of_first_byte((self.0 >> Self::OPCODE_SHIFT) as u8)
     }
 
     #[inline]

@@ -211,7 +211,7 @@ impl<'a> Shapes<'a> {
                         .iter()
                         .any(|arg| matches!(arg, Arg::Ty(it) if self.carries(*it)))
             }
-            TyKind::Tuple(items) | TyKind::Closure(_, items) => {
+            TyKind::Tuple(items) | TyKind::Closure(_, items, _) => {
                 items.iter().any(|&it| self.carries(it))
             }
             TyKind::Array(item, _) | TyKind::Slice(item) => self.carries(*item),

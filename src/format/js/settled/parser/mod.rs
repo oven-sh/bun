@@ -158,13 +158,19 @@ pub(super) struct Parser<'a> {
     stack: bun_core::StackCheck,
     tailwind: Option<&'a Tailwind>,
     has_default_export: bool,
-    /// A statement was skipped. See [`Parser::skip_statement`].
-    pub(super) has_skipped: bool,
-    is_after_skipped: bool,
+    skipped: Skipped,
     has_module_syntax: bool,
     has_skipped_export: bool,
     /// An `await` or `import.meta` is the first sign that the file is a module.
     is_module_without_module_syntax: bool,
+}
+
+/// Where the last skipped statement is. See [`Parser::skip_statement`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Skipped {
+    Nothing,
+    JustBefore,
+    FurtherBack,
 }
 
 struct Snapshot {
@@ -212,8 +218,7 @@ impl<'a> Parser<'a> {
             stack: bun_core::StackCheck::init(),
             tailwind,
             has_default_export: false,
-            has_skipped: false,
-            is_after_skipped: false,
+            skipped: Skipped::Nothing,
             has_module_syntax: false,
             has_skipped_export: false,
             is_module_without_module_syntax: false,
@@ -643,6 +648,10 @@ impl<'a> Parser<'a> {
             self.odd_if(!has_preferred_quotes(self.text(id), self.style.quote));
         }
         Some(id)
+    }
+
+    pub(super) fn has_skipped(&self) -> bool {
+        self.skipped != Skipped::Nothing
     }
 
     /// True if leaving out a statement may change how another one is parsed, or hide an error.

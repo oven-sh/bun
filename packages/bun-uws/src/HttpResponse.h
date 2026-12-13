@@ -640,12 +640,6 @@ public:
         return this;
     }
 
-    /* RFC 9110 8.6: a 1xx or 204 has no body and MUST NOT carry Content-Length. A 304 MAY carry one, so its caller decides. */
-    static bool isStatusWithoutBody(std::string_view status) {
-        return status.length() >= 3 && (status.length() == 3 || status[3] == ' ')
-            && (status[0] == '1' || (status[0] == '2' && status[1] == '0' && status[2] == '4'));
-    }
-
     /* Write the HTTP status */
     HttpResponse *writeStatus(std::string_view status) {
         HttpResponseData<SSL> *httpResponseData = getHttpResponseData();

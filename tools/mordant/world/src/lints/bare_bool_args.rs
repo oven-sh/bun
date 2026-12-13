@@ -92,7 +92,7 @@ fn arguments(call: &str) -> Vec<&'static str> {
                 .map_or(rest.len(), |it| it + 1 + end.len())
         };
         let is_comment = rest.starts_with("//") || rest.starts_with("/*");
-        let so_far = (args.last()).map(|it| it.trim_start_matches(['(', ',', '&']));
+        let so_far = (args.last()).map(|it| it.trim_start_matches(['(', ',', '&', '#']));
         let starts = depth == 1 && matches!(so_far, Some("" | "mut" | "move" | "mutmove"));
         let len = match rest.as_bytes() {
             [b'|', ..] if starts => through("|"),

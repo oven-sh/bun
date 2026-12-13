@@ -343,6 +343,8 @@ In such a run, a `require()` that never runs is enough to make a cycle. When sev
 
 To avoid these faults of `bun test --aot`, import those modules before you start the threads, with an `import` statement or `await import()`. Import each module that the threads will ask for: loading only the cycle isn't enough. If the `require()` does run, remove the cycle instead, since loading it on the main thread can lose exports or an error.
 
+You can also run those tests with `bun test --useJSThreads` in place of `--aot`. If the mocks are only in other test files, a separate `bun test --aot` command without those files works too.
+
 ### `require()` in a cycle that is still loading
 
 In a compiled program, a thread's `require()` of a file whose cycle is still loading on another thread can take a lock on every call, and be up to 100 times slower. Keep the result in a variable instead of calling `require()` in a loop or in each short thread.

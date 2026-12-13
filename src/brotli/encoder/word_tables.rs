@@ -146,47 +146,31 @@ struct All {
 
 const WORD_COUNT: usize = 13504;
 
-/// The bytes of each word, from the shortest to the longest.
-const BYTES: [[u64; 3]; WORD_COUNT] = {
-    let mut all = [[0; _]; _];
-    let (mut count, mut length) = (0, MIN_WORD_LENGTH);
+/// Of each word, from the shortest to the longest: the key and the bytes.
+const fn spell(case: Case) -> [(u32, [u64; 3]); WORD_COUNT] {
+    let mut spelled = [(0, [0; 3]); WORD_COUNT];
+    let mut count = 0;
+    let mut length = MIN_WORD_LENGTH;
     while length <= MAX_WORD_LENGTH {
         let (words, mut index) = (1 << size_bits(length), 0);
         while index < words {
-            let (word, mut i) = (word(length, index), 0);
+            let word = word(length, index);
+            let (key, bytes) = &mut spelled[count];
+            let mut i = 0;
             while i < length {
-                all[count][i / 8] |= (word[i] as u64) << (i % 8 * 8);
+                let byte = match (case, word[i]) {
+                    (Case::UppercaseFirst, lower @ b'a'..=b'z') if i == 0 => lower ^ 32,
+                    (Case::UppercaseAll, lower @ b'a'..=b'z') => lower ^ 32,
+                    (_, byte) => byte,
+                };
+                bytes[i / 8] |= (byte as u64) << (i % 8 * 8);
                 i += 1;
             }
+            *key = hash_of_four(bytes[0] as u32, START_BITS) as u32;
             count += 1;
             index += 1;
         }
         length += 1;
-    }
-    all
-};
-
-/// 32 for each byte from `a` to `z`.
-const fn case_bits(eight: u64) -> u64 {
-    const EACH: u64 = u64::MAX / 255;
-    let low = eight & (0x7F * EACH);
-    let from_a = low + (0x80 - b'a' as u64) * EACH;
-    let past_z = low + (0x7F - b'z' as u64) * EACH;
-    (from_a & !past_z & !eight & (0x80 * EACH)) >> 2
-}
-
-/// Of each word, from the shortest to the longest: the key and the bytes.
-const fn spell(case: Case) -> [(u32, [u64; 3]); WORD_COUNT] {
-    let (bytes, mut spelled, mut i) = (&BYTES, [(0, [0; 3]); WORD_COUNT], 0);
-    while i < WORD_COUNT {
-        let [a, b, c] = bytes[i];
-        let [a, b, c] = match case {
-            Case::Unchanged => [a, b, c],
-            Case::UppercaseFirst => [a ^ (case_bits(a) & 32), b, c],
-            Case::UppercaseAll => [a ^ case_bits(a), b ^ case_bits(b), c ^ case_bits(c)],
-        };
-        spelled[i] = (hash_of_four(a as u32, START_BITS) as u32, [a, b, c]);
-        i += 1;
     }
     spelled
 }

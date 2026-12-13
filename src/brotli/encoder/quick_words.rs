@@ -10,7 +10,6 @@ use crate::transform::Kind::{Identity, UppercaseFirst};
 use crate::transform::Transform;
 
 const BUCKET_SIZE: u8 = 8;
-const WORDS_IN_DICTIONARY: usize = 13504;
 
 static TRANSFORMS: [[[u8; 4]; 256]; 2] = {
     let (mut transforms, mut i) = ([[[0; _]; _]; _], 0);
@@ -57,19 +56,13 @@ static BUCKETS: Buckets = {
     let mut first_four = [0; 8 << WORD_ROW_BITS];
     let (mut room, mut starts) = ([0; 8 << WORD_ROW_BITS], [0; 8 << WORD_ROW_BITS]);
     let (mut sizes, mut packed) = (room, [0; _]);
-    let mut starts_of_words = [(0, 0); WORDS_IN_DICTIONARY];
     let mut pass = 0;
     while pass < 3 {
-        let (mut length, mut index, mut count) = (MIN_WORD_LENGTH, 0, 0);
+        let (mut length, mut index) = (MIN_WORD_LENGTH, 0);
         while length <= MAX_WORD_LENGTH {
-            if pass == 0 {
-                let eight = first_eight(length, index);
-                let slot = 8 * hash_of_four(eight as u32 | 32, WORD_ROW_BITS);
-                starts_of_words[count] = (eight, slot);
-            }
-            let (eight, mut slot) = starts_of_words[count];
-            count += 1;
+            let eight = first_eight(length, index);
             let four = eight as u32 | 32;
+            let mut slot = 8 * hash_of_four(four, WORD_ROW_BITS);
             let end = slot + 8;
             while slot < end && first_four[slot] != four && first_four[slot] != 0 {
                 slot += 1;

@@ -40,7 +40,7 @@
     "src/jsc/bindings/highway_deflate.cpp": "55b1ff3f66cf38eb"
   },
   "inflate\\w*": {
-    "src/highway/inflate.rs": "a32a1ba01de6526c",
+    "src/highway/inflate.rs": "08006b59bfa09825",
     "src/jsc/bindings/highway_inflate.cpp": "7807191ec244ad42"
   },
   "inflate|zlib": {

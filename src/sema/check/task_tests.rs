@@ -15,8 +15,8 @@ use crate::table::{
     Handle, Id as _, OfExpressions,
 };
 use crate::types::{
-    ElemFlags, List, MapperId, OriginKey, Provenance, ProvenanceKey, Sharing, ShortList,
-    TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types, UnionOrigin,
+    ArrayClone, ElemFlags, List, MapperId, OriginKey, Provenance, ProvenanceKey, Sharing,
+    ShortList, TypeArguments, TypeData, TypeId, TypeKey, TypeStore, Types, UnionOrigin,
 };
 use crate::util::{ShardedMap, WindowedMap, shard_among, spread_in_window};
 use bun_sema_standalone as _;
@@ -421,8 +421,7 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
         origin: OriginKey::Union(&members),
         is_enum: true,
         stored_under: None,
-        is_array_literal: false,
-        is_array_pattern: false,
+        array_clone: ArrayClone::No,
         has_other_instantiation: false,
     };
     let id = types.intern_key_with(TypeKey::Union(&members), &borrowed);
@@ -431,8 +430,7 @@ fn borrowed_key_finds_type_interned_with_owned_lists() {
         origin: UnionOrigin::Union(list()),
         is_enum: true,
         stored_under: None,
-        is_array_literal: false,
-        is_array_pattern: false,
+        array_clone: ArrayClone::No,
         has_other_instantiation: false,
     };
     let union = TypeData::Union(ShortList::copy_from_slice_in(&members, arena));
@@ -775,9 +773,9 @@ fn is_like_new(task: &mut Task) -> bool {
         work_trap,
         is_trusted,
         can_recheck_early,
+        commits_after_file_only,
         waits_for_imports,
-        is_first_in_order,
-        is_first_in_component,
+        precedence,
         is_first_in_round,
         has_unshared_variances,
         cycle_members,
@@ -809,9 +807,9 @@ fn is_like_new(task: &mut Task) -> bool {
         && work_trap.get() == WORK_TRAP_DISARMED
         && !*is_trusted
         && !can_recheck_early.get()
+        && !commits_after_file_only.get()
         && !waits_for_imports.get()
-        && !is_first_in_order.get()
-        && !is_first_in_component.get()
+        && precedence.get() == Precedence::Behind
         && !is_first_in_round.get()
         && !has_unshared_variances.get()
         && cycle_members.get_mut().is_empty()
@@ -886,8 +884,8 @@ fn ended_task_is_like_new() {
     check(&|task| task.is_trusted = true);
     check(&|task| task.can_recheck_early.set(true));
     check(&|task| task.waits_for_imports.set(true));
-    check(&|task| task.set_first_in_order(true, false));
-    check(&|task| task.set_first_in_order(false, true));
+    check(&|task| task.set_precedence(Precedence::FirstInOrder));
+    check(&|task| task.set_precedence(Precedence::FirstInComponent));
     check(&|task| task.set_first_in_round(true));
     check(&|task| task.note_unshared_variances());
     check(&|task| task.cycle_members.get_mut().push(1));
@@ -1392,7 +1390,7 @@ fn commit_lists_log_ranges_from_each_cycle_to_next_idle_moment() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let mut task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let resolve_a_cycle = |task: &Task| task.close_cycle(|| false, std::iter::once(1));
     // Before the first cycle.
     tables.by_id.insert(&task, STRING, NUMBER, stored());
@@ -1430,7 +1428,7 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
     let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
     let close_cycle =
@@ -1462,6 +1460,28 @@ fn log_range_of_a_cycle_ends_when_the_query_below_its_lowest_member_has_left() {
         task.take_logged_at_cycles(),
         [[[0, 0], [2, 0]], [[2, 1], [2, 3]], [[2, 4], [2, 6]]]
     );
+}
+
+#[test]
+fn log_range_of_a_cycle_can_be_kept_open_until_the_task_is_idle() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_committing(&session, &tables, &commits, 0);
+    task.set_precedence(Precedence::FirstInOrder);
+    let stack: Vec<Query> = (0..5).map(|_| Query::Shape(NUMBER)).collect();
+    let frames: Vec<QueryFrame> = (1..=5).map(QueryFrame::for_test).collect();
+    task.close_cycle_in_progress(|_| false, &stack, &frames, 4);
+    task.log_at_cycles_until_idle();
+    tables.by_node.insert(&task, (A, 1), STRING, stored());
+    task.leaves_the_cycles_below(3);
+    tables.by_node.insert(&task, (A, 2), STRING, stored());
+    // A cycle that closes in the meantime doesn't shorten the range.
+    task.close_cycle_in_progress(|_| false, &stack[..3], &frames[..3], 2);
+    task.leaves_the_cycles_below(0);
+    tables.by_node.insert(&task, (A, 3), STRING, stored());
+    task.note_idle();
+    tables.by_node.insert(&task, (A, 4), STRING, stored());
+    assert_eq!(task.take_logged_at_cycles(), [[[0, 0], [0, 3]]]);
 }
 
 #[test]
@@ -1691,7 +1711,7 @@ fn cycle_members_taken_are_added_again_by_the_next_cycle() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(true, true);
+    task.set_precedence(Precedence::FirstInOrder);
     let stack = [STRING, NUMBER, TypeId::ANY].map(Query::Shape);
     let frames = [1, 2, 3].map(QueryFrame::for_test);
     let mut hashes = stack.map(|q| crate::util::fx_hash(&q));
@@ -1713,7 +1733,7 @@ fn each_member_of_the_cycles_in_progress_is_looked_at_once() {
     let session = Session::new();
     let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
     let task = begin_committing(&session, &tables, &commits, 0);
-    task.set_first_in_order(false, true);
+    task.set_precedence(Precedence::FirstInComponent);
     let stack = [Query::Shape(NUMBER); 5];
     let looked_at = std::cell::RefCell::new(Vec::new());
     let close_cycle = |serials: [u64; 5], from, is_reachable_only_by_importers| {
@@ -1750,6 +1770,38 @@ fn held_back_entry_wins_over_later_immediate_write() {
     assert_eq!(in_table, NUMBER);
     assert_eq!(tables.by_id.get(&other, &STRING), None);
     assert_eq!(tables.by_key.get(&other, &(STRING, STRING)), None);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn reading_an_unpublished_entry_holds_back_what_follows_from_it() {
+    let session = Session::new();
+    let (tables, commits) = (Tables::new(&session), Commits::new_in(session.arena()));
+    let task = begin_writing_immediately(&session, &tables, &commits, 0);
+    let other = begin_writing_immediately(&session, &tables, &commits, 1);
+    let (waiting, following, published) = ((STRING, STRING), (STRING, NUMBER), (NUMBER, NUMBER));
+    let read = |task: &Task<'_>, key, is_missed: bool| {
+        let since = from_now(task);
+        let found = (tables.by_key).get_and_hold_back_if(task, &key, |_| is_missed);
+        (found, task.has_held_back_since(since))
+    };
+    (tables.by_key).insert(&task, waiting, NUMBER, stored());
+    (tables.by_key).insert(&task, published, NUMBER, from_now(&task));
+    assert_eq!(tables.by_key.get(&other, &waiting), None);
+    assert_eq!(tables.by_key.get(&other, &published), Some(NUMBER));
+    // Nothing waits because of an entry that every task finds, one that no task misses, or no entry.
+    assert_eq!(read(&task, published, true), (Some(NUMBER), false));
+    assert_eq!(read(&other, published, true), (Some(NUMBER), false));
+    assert_eq!(read(&task, waiting, false), (Some(NUMBER), false));
+    assert_eq!(read(&other, waiting, true), (None, false));
+    let since = from_now(&task);
+    assert_eq!(read(&task, waiting, true), (Some(NUMBER), true));
+    (tables.by_key).insert(&task, following, STRING, since);
+    assert_eq!(tables.by_key.get(&other, &following), None);
+    assert_eq!(commit(&tables, &commits, &task, 1), 2);
+    assert_eq!(tables.by_key.get(&other, &waiting), Some(NUMBER));
+    assert_eq!(tables.by_key.get(&other, &following), Some(STRING));
+    assert_eq!(read(&task, waiting, true), (Some(NUMBER), false));
 }
 
 #[test]

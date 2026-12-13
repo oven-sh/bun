@@ -2,8 +2,17 @@
 
 use super::comment::{Space, parse_directive};
 use crate::ast::File;
+use crate::language::Tool;
 use crate::span::Span;
 use crate::tokens::TokenKind;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CommentKind {
+    /// `// ..`
+    Line,
+    /// `/* .. */`
+    Block,
+}
 
 /// The label at the start of a comment that configures the linter.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -125,9 +134,9 @@ pub(crate) fn config_comments<'a>(file: &'a File<'a>) -> Vec<ConfigComment> {
     if let Some(parsed) = file.parsed() {
         return config_comments_of_language(text, parsed);
     }
-    let space = match file.language().is_oxlint {
-        true => Space::Unicode,
-        false => Space::Js,
+    let space = match file.language().tool() {
+        Tool::Oxlint => Space::Unicode,
+        Tool::Eslint => Space::Js,
     };
     let mut comments = Vec::new();
     for comment in file.comments() {

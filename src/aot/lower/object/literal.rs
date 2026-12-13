@@ -540,6 +540,12 @@ fn get_method_function(hir: &File<'_>, prop: &Prop) -> FnId {
     function
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Enter,
+    Leave,
+}
+
 pub(in crate::lower) fn is_born_level_by_level(
     lowering: &FunctionLowering<'_, '_, '_, '_, '_>,
     literal: ExprId,
@@ -556,15 +562,15 @@ pub(in crate::lower) fn is_born_level_by_level(
     if !known.contains_key(&literal) && is_laid_out_in_line_by_the_walk(hir, literal) {
         known.insert(literal, ListsInside::None);
     }
-    let mut pending: SmallVec<[(ExprId, bool); 8]> = smallvec![(literal, false)];
-    while let Some((expression, is_left)) = pending.pop() {
+    let mut pending: SmallVec<[(ExprId, Step); 8]> = smallvec![(literal, Step::Enter)];
+    while let Some((expression, step)) = pending.pop() {
         if known.contains_key(&expression) {
             continue;
         }
         let inside = find_literals_inside(hir, expression);
-        if !is_left && !inside.is_empty() {
-            pending.push((expression, true));
-            pending.extend(inside.iter().map(|&inner| (inner, false)));
+        if step == Step::Enter && !inside.is_empty() {
+            pending.push((expression, Step::Leave));
+            pending.extend(inside.iter().map(|&inner| (inner, Step::Enter)));
             continue;
         }
         let is_filled_list =

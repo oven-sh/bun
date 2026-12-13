@@ -11,11 +11,14 @@ use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
 use bun_http_types::Method::Method;
 use bun_io::KeepAlive;
 use bun_removable_features::{Feature, is_removed};
+use bun_url::HttpScheme;
 use bun_uws as uws;
 use bun_uws_sys as uws_sys;
 use bun_uws_sys::app::{Address, AppBuilder};
 use bun_uws_sys::router::{Router, Routes, clear_routes, with_router};
 
+use bun_jsc::bindgen::{JsHeap, JsLocal};
+use bun_jsc::virtual_machine::ErrorOrigin;
 use bun_jsc::{JSGlobalObject, JSValue, JsCell, JsCellRefExt as _, JsResult};
 use bun_ptr::AsCtxPtr;
 
@@ -36,6 +39,15 @@ pub(crate) mod jsc {
 #[path = "HTTPStatusText.rs"]
 pub(crate) mod http_status_text;
 pub(crate) use http_status_text as HTTPStatusText;
+
+#[path = "BunRequest.rs"]
+pub(crate) mod bun_request;
+
+#[path = "ServerRouteList.rs"]
+pub(crate) mod route_list;
+use route_list::ServerRouteList;
+
+mod node_http_headers;
 
 #[path = "RangeRequest.rs"]
 pub(crate) mod range_request;
@@ -225,7 +237,7 @@ pub(crate) struct NewServer<const SSL: bool> {
     /// Held from `listen()` until the server is drained: uWS and in-flight requests hold raw pointers to it.
     open_ref: Cell<Option<bun_ptr::RefPtr<Self>>>,
     /// `config.development` when the server was made: `reload()` doesn't change it.
-    pub(crate) is_development: bool,
+    pub(crate) development: server_config::DevelopmentOption,
     app: OnceCell<uws_sys::NewApp<SSL>>,
     listener: JsCell<Option<uws_sys::OwnedListenSocket>>,
     /// Only dropped if `HAS_H3`, so that a server without TLS does not link the code of the HTTP/3 app.
@@ -299,7 +311,7 @@ pub(crate) struct NewServer<const SSL: bool> {
 
     dev_server: JsCell<Option<Box<crate::bake::DevServer::DevServer>>>,
 
-    /// Route → index in RouteList.cpp. uWS route handlers keep pointers into this Vec.
+    /// Route → index in `ServerRouteList`. uWS route handlers keep pointers into this Vec.
     user_routes: JsCell<Vec<UserRoute<SSL>>>,
 
     /// Raw shadow of the wrapper's `m_onClientError` WriteBarrier slot.
@@ -395,37 +407,29 @@ impl<'a> core::ops::Deref for DispatchedRequest<'a> {
     }
 }
 
-/// The value stored in the `routeList` slot of the server's JS wrapper.
-struct RouteList(JSValue);
-
 impl<'a> DispatchedRequest<'a> {
     /// Creates the JS wrapper of `request`, and returns it with the result of the route handler.
     fn call_route(
         request: bun_ptr::RefPtr<Request>,
-        global: &jsc::JSGlobalObject,
+        global: &'a jsc::JSGlobalObject,
         server_js: JSValue,
-        RouteList(list): RouteList,
+        list: JSValue,
         index: u32,
-        req: uws::AnyRequest<'a>,
+        req: uws::AnyRequest<'_>,
     ) -> (Self, JSValue) {
-        let (native, mut js) = (request.as_non_null(), JSValue::ZERO);
-        let response_value = jsc::from_js_host_call(global, || match req {
-            // SAFETY: `list` is the `ServerRouteList` that `set_routes` created for `user_routes`.
-            uws::AnyRequest::H1(req) => unsafe {
-                Bun__ServerRouteList__callRoute(
-                    global, index, request, server_js, list, &mut js, req,
-                )
-            },
-            // SAFETY: as above.
-            uws::AnyRequest::H3(req) => unsafe {
-                Bun__ServerRouteList__callRouteH3(
-                    global, index, request, server_js, list, &mut js, req,
-                )
-            },
-        })
-        .unwrap_or_else(|err| global.take_exception(err));
-        // SAFETY: the wrapper `js` owns the ref on `native`.
-        let this = Self(unsafe { jsc::WrapperGuard::from_parts(js, native) });
+        let heap = JsHeap::from_global(global);
+        let list = (JsLocal::new(heap, list).as_wrapper()).expect("made by `add_routes`");
+        let params = match ServerRouteList::create_params(list, heap, index, req) {
+            Ok(params) => params,
+            Err(err) => {
+                let exception = global.take_exception(err.into_js_error(global));
+                return (Self(request.wrap(global)), exception);
+            }
+        };
+        let this = Self(request.wrap_for_route(heap, params));
+        let response_value = (ServerRouteList::handler(list, heap, index).to_js())
+            .call(global, server_js, &[this.to_js(), server_js])
+            .unwrap_or_else(|err| global.take_exception(err));
         (this, response_value)
     }
 }
@@ -468,6 +472,11 @@ impl DispatchedRequest<'_> {
 
 impl<const SSL: bool> NewServer<SSL> {
     pub(crate) const HAS_H3: bool = SSL;
+    pub(crate) const SCHEME: HttpScheme = if SSL {
+        HttpScheme::Https
+    } else {
+        HttpScheme::Http
+    };
 
     // ── raw-field accessors ──────────────────────────────────────────────────
 
@@ -505,23 +514,15 @@ impl<const SSL: bool> NewServer<SSL> {
     /// Build the server's base URL string (`http(s)://host:port/`, or a
     /// `unix://`/abstract-socket URL) from the configured listen address.
     pub(crate) fn get_url_as_string(&self) -> bun_core::String {
-        use bun_core::fmt::{URLFormatter, URLProto};
+        use bun_core::fmt::URLFormatter;
         let fmt = match &self.config.get().address {
             server_config::Address::Unix(unix) => {
                 let unix = unix.as_bytes();
                 if unix.len() > 1 && unix[0] == 0 {
                     // abstract domain socket, let's give it an "abstract" URL
-                    URLFormatter {
-                        proto: URLProto::Abstract,
-                        hostname: Some(&unix[1..]),
-                        port: None,
-                    }
+                    URLFormatter::Abstract(&unix[1..])
                 } else {
-                    URLFormatter {
-                        proto: URLProto::Unix,
-                        hostname: Some(unix),
-                        port: None,
-                    }
+                    URLFormatter::Unix(unix)
                 }
             }
             server_config::Address::Tcp { port, hostname } => {
@@ -533,10 +534,11 @@ impl<const SSL: bool> NewServer<SSL> {
                         port = h3l.get_local_port().unwrap_or(port);
                     }
                 }
-                URLFormatter {
-                    proto: if SSL { URLProto::Https } else { URLProto::Http },
-                    hostname: hostname.as_ref().map(|h| h.as_bytes()),
-                    port: Some(port),
+                let hostname = hostname.as_ref().map(|h| h.as_bytes());
+                if SSL {
+                    URLFormatter::Https { hostname, port }
+                } else {
+                    URLFormatter::Http { hostname, port }
                 }
             }
         };
@@ -789,7 +791,9 @@ impl<const SSL: bool> NewServer<SSL> {
             // before the response object existed. Nothing adopted the response;
             // answer it natively as above.
             if !result.is_empty() && !result.is_termination_exception() {
-                let _ = self.vm().uncaught_exception(global, result, false);
+                let _ =
+                    self.vm()
+                        .uncaught_exception(global, result, ErrorOrigin::UncaughtException);
             }
             server_body::respond_stopped_503(resp.into());
             return;
@@ -873,7 +877,11 @@ impl<const SSL: bool> NewServer<SSL> {
                 let _ = self.vm().uncaught_exception(
                     global,
                     *err,
-                    matches!(http_result, HttpResult::Rejection(_)),
+                    if matches!(http_result, HttpResult::Rejection(_)) {
+                        ErrorOrigin::UnhandledRejection
+                    } else {
+                        ErrorOrigin::UncaughtException
+                    },
                 );
 
                 nhr.on_dispatch_threw();
@@ -901,8 +909,8 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 
-    fn js_route_list_get_cached(server_js: JSValue) -> Option<RouteList> {
-        server_js_cached!(SSL, route_list_get_cached(server_js)).map(RouteList)
+    fn js_route_list_get_cached(server_js: JSValue) -> Option<JSValue> {
+        server_js_cached!(SSL, route_list_get_cached(server_js))
     }
 
     // `js_gc_route_list_set` and the per-callback slot setters live with the
@@ -1277,7 +1285,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let mut owner = bun_ptr::AliasableBox::new(Self {
             ref_count: bun_ptr::RefCount::init(),
             open_ref: Cell::new(None),
-            is_development: config.is_development(),
+            development: config.development,
             global_this: global.into(),
             // Set below, once the server has its final (stable) heap address.
             any_server_packed: 0,
@@ -1436,7 +1444,7 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // https://chromium.googlesource.com/devtools/devtools-frontend/+/main/docs/ecosystem/automatic_workspace_folders.md
         // Only enable this when we're using the dev server.
-        let mut should_add_chrome_devtools_json_route = self.is_development
+        let mut should_add_chrome_devtools_json_route = self.development.is_development()
             && self.config.get().allow_hot
             && dev_server.is_some()
             && self
@@ -1462,25 +1470,11 @@ impl<const SSL: bool> NewServer<SSL> {
                 });
             }
             self.user_routes.set(user_routes);
-            // Scratch array for the C++ factory; borrows the route paths now
-            // owned by `self.user_routes` (validated ASCII by ServerConfig).
-            let mut paths: Vec<bun_core::EncodedSlice<'_>> = self
-                .user_routes
-                .get()
-                .iter()
-                .map(|r| bun_core::EncodedSlice::latin1(r.route.path.as_bytes()))
-                .collect();
-            // `global_this` is the live VM global; scratch slices are valid for
-            // `len` elements; C++ copies paths/callbacks into the returned JS
-            // object so the borrows end at return.
-            route_list_value = Bun__ServerRouteList__create(
-                self.global_this(),
-                callbacks.as_mut_ptr(),
-                paths.as_mut_ptr(),
-                len,
-            );
-            // `to_build` (and its `Strong` callbacks) drops here — AFTER the
-            // C++ factory has re-rooted them inside the RouteList object.
+            // The paths are ASCII: `ServerConfig` has validated them.
+            let paths = (self.user_routes.get().iter()).map(|r| r.route.path.as_bytes());
+            route_list_value =
+                ServerRouteList::create(self.global_this(), &mut paths.zip(callbacks));
+            // The list holds the callbacks now.
             drop(to_build);
         }
 
@@ -1693,7 +1687,7 @@ impl<const SSL: bool> NewServer<SSL> {
         }
 
         // --- 7. Development-only routes ---
-        if self.is_development {
+        if self.development.is_development() {
             app.route(Some(Method::GET), b"/bun:info", self, |this, req, resp| {
                 if is_removed(Feature::BunInfo) {
                     return req.set_yield(true);
@@ -2214,12 +2208,6 @@ impl<const SSL: bool> NewServer<SSL> {
         }
     }
 }
-
-// ─── route-list codegen externs ──────────────────────────────────────────────
-use server_body::{
-    Bun__ServerRouteList__callRoute, Bun__ServerRouteList__callRouteH3,
-    Bun__ServerRouteList__create,
-};
 
 #[inline(never)]
 fn create_http2_app<const SSL: bool>(

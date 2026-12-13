@@ -434,7 +434,7 @@ fn is_dist_tag_with_leading_digit(dependency: &[u8]) -> bool {
         return false;
     }
     let parsed = Semver::Version::parse_utf8(dependency);
-    !parsed.valid && parsed.wildcard != Semver::query::Wildcard::None
+    !parsed.is_valid() && parsed.wildcard != Semver::query::Wildcard::None
 }
 
 // ──────────────────────────────────────────────────────────────────────────

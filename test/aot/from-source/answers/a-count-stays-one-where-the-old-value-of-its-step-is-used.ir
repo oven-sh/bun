@@ -1,0 +1,19 @@
+# -- source: main.mjs
+# const bytes = new Uint8Array(100);
+# class Writer {
+#   constructor() { this.pos = 0; }
+#   write(digits) { this.pos = writeDigits(this.pos, digits); }
+#   flush() { let sum = 0; for (let i = 0; i < this.pos; i++) sum += bytes[i]; this.pos = 0; return sum; }
+# }
+# function writeDigits(pos, digits) { do { bytes[pos++] = digits % 10; digits = Math.floor(digits / 10); } while (digits > 0); return pos; }
+# const writer = new Writer();
+# let sum = 0;
+# for (let i = 0; i < 1000; i++) { if (writer.pos > 90) sum += writer.flush(); writer.write(i); }
+# print(sum, writer.pos);
+# -- end of source
+# A variable that a body steps by one stays a count where the step's old value is used, as an index here: so the field that holds it does.
+# RUN(FIELD): link fields mechanisms=all
+# FIELD: field L0.0 "pos" proven=int[0, 9007199254740992]
+# RUN(ANSWER): run-in-shell
+# ANSWER: 13422 9
+# ANSWER-NEXT: exited with 0

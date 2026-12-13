@@ -672,7 +672,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
                             )?;
                         }
-                        OutputKind::Asset => {}
+                        OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
                         OutputKind::Sourcemap => {}
                         OutputKind::ModuleInfo

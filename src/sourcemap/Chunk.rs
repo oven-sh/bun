@@ -108,9 +108,18 @@ fn print_source_map_contents_json<const ASCII_ONLY: bool>(
 // `NewBuilder`'s hot methods are concretized on it
 // (see the `impl NewBuilder<VLQSourceMap>` block below).
 
+/// What a chunk's buffer holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MappingsFormat {
+    /// The standard `mappings` text.
+    Vlq,
+    /// An `InternalSourceMap` blob.
+    Internal,
+}
+
 /// Trait capturing the methods `SourceMapFormat<T>` forwards to its `ctx`.
 pub trait SourceMapFormatCtx: Sized {
-    fn init(is_internal: bool) -> Self;
+    fn init(format: MappingsFormat) -> Self;
     fn append_line_separator(&mut self) -> Result<(), crate::Error>;
     fn append(
         &mut self,
@@ -126,9 +135,9 @@ pub struct SourceMapFormat<T: SourceMapFormatCtx> {
 }
 
 impl<T: SourceMapFormatCtx> SourceMapFormat<T> {
-    pub fn init(is_internal: bool) -> Self {
+    pub fn init(format: MappingsFormat) -> Self {
         Self {
-            ctx: T::init(is_internal),
+            ctx: T::init(format),
         }
     }
 
@@ -176,8 +185,8 @@ impl Default for VLQSourceMap {
 }
 
 impl SourceMapFormatCtx for VLQSourceMap {
-    fn init(is_internal: bool) -> VLQSourceMap {
-        if is_internal {
+    fn init(format: MappingsFormat) -> VLQSourceMap {
+        if format == MappingsFormat::Internal {
             return VLQSourceMap {
                 data: MutableString::init_empty(),
                 internal: Some(internal_source_map::Builder::init()),

@@ -79,7 +79,7 @@ fn check(literal: Span, cx: &Cx<'_, NoNonoctalDecimalEscape>) {
                 follows_null_escape = false;
             }
             // oxlint stops at a line continuation.
-            Some(b'\n') if cx.language().is_oxlint => return,
+            Some(b'\n') if cx.language().is_oxlint() => return,
             escaped => follows_null_escape = escaped == Some(&b'0'),
         }
         at += 2;

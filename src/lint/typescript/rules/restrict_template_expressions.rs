@@ -50,7 +50,7 @@ impl RestrictTemplateExpressions {
             || !self.allow.is_empty()
                 && matches_type_or_base_type(|it| type_matches_some_specifier(it, &self.allow), inner_type)
             || self.uses_default_allow
-                && inner_type.file().language().has_no_foreign_config
+                && inner_type.file().language().has_no_foreign_config()
                 && matches_type_or_base_type(is_allowed_global, inner_type)
             || self.allow_array
                 && inner_type.is_array_or_tuple_type()
@@ -63,9 +63,9 @@ impl RestrictTemplateExpressions {
                     is_allowed
                 })
             || self.allow_reg_exp
-                && match inner_type.file().language().is_oxlint {
-                    true => is_global_reg_exp_type(inner_type),
-                    false => get_type_name(inner_type) == b"RegExp",
+                && match inner_type.file().language().tool() {
+                    Tool::Oxlint => is_global_reg_exp_type(inner_type),
+                    Tool::Eslint => get_type_name(inner_type) == b"RegExp",
                 }
     }
 }
@@ -127,9 +127,9 @@ impl Rule for RestrictTemplateExpressions {
             });
             if !is_allowed {
                 // tsgolint reports the ParenthesizedExpression.
-                let report = match cx.language().is_oxlint {
-                    true => cx.report(expression.outer_span(), INVALID_TYPE),
-                    false => cx.report(expression, INVALID_TYPE),
+                let report = match cx.language().tool() {
+                    Tool::Oxlint => cx.report(expression.outer_span(), INVALID_TYPE),
+                    Tool::Eslint => cx.report(expression, INVALID_TYPE),
                 };
                 report.data("type", expression_type.to_text()).labels_with(|labels| {
                     labels.first(format!("Type: {}", bstr::BStr::new(&expression_type.to_text())));

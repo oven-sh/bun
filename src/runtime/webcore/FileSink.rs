@@ -46,11 +46,7 @@ pub(crate) struct FileSink {
 
     // TODO: these fields are duplicated on writer()
     // we should not duplicate these fields...
-    pub(crate) pollable: Cell<bool>,
-    pub(crate) nonblocking: Cell<bool>,
     pub(crate) force_sync: Cell<bool>,
-
-    pub(crate) is_socket: Cell<bool>,
     pub(crate) fd: Cell<Fd>,
 
     pub(crate) auto_flusher: AutoFlusher,
@@ -535,12 +531,6 @@ impl FileSink {
             return sys::Result::Ok(());
         }
 
-        // reshaped for borrowck — split into a local capture and apply after.
-        // R-2: out-params for `bun_io::open_for_writing` are local then `Cell::set`.
-        let mut is_tty_out = false;
-        let mut pollable_out = self.pollable.get();
-        let mut is_socket_out = self.is_socket.get();
-        let mut nonblocking_out = self.nonblocking.get();
         // `OpenForWritingInput` is impl'd for
         // `bun_io::PathOrFileDescriptor`, not `webcore::PathOrFileDescriptor`;
         // bridge by-value here. The borrowed slice is valid for the duration of
@@ -549,26 +539,13 @@ impl FileSink {
             PathOrFileDescriptor::Fd(fd) => bun_io::PathOrFileDescriptor::Fd(*fd),
             PathOrFileDescriptor::Path(slice) => bun_io::PathOrFileDescriptor::Path(slice.slice()),
         };
-        let open = |pollable_out: &mut bool,
-                    is_socket_out: &mut bool,
-                    nonblocking_out: &mut bool,
-                    is_tty_out: &mut bool| {
+        let open = || {
             bun_io::open_for_writing(
                 Fd::cwd(),
                 &io_path,
                 options.flags(),
                 options.mode,
-                pollable_out,
-                is_socket_out,
                 self.force_sync.get(),
-                nonblocking_out,
-                is_tty_out,
-                |_tty: &mut bool| {
-                    #[cfg(unix)]
-                    {
-                        *_tty = true;
-                    }
-                },
                 is_pollable,
             )
         };
@@ -578,34 +555,21 @@ impl FileSink {
         {
             return sys::Result::Err(error);
         }
-        let mut result = open(
-            &mut pollable_out,
-            &mut is_socket_out,
-            &mut nonblocking_out,
-            &mut is_tty_out,
-        );
+        let mut result = open();
         if options.mkdirp {
             if let (sys::Result::Err(err), bun_io::PathOrFileDescriptor::Path(path)) =
                 (&result, &io_path)
             {
                 if err.get_errno() == sys::E::ENOENT {
                     result = match webcore::blob::mkdirp_parent(path) {
-                        Ok(()) => open(
-                            &mut pollable_out,
-                            &mut is_socket_out,
-                            &mut nonblocking_out,
-                            &mut is_tty_out,
-                        ),
+                        Ok(()) => open(),
                         Err(err) => Err(err),
                     };
                 }
             }
         }
-        self.pollable.set(pollable_out);
-        self.is_socket.set(is_socket_out);
-        self.nonblocking.set(nonblocking_out);
 
-        let file = result?;
+        let opened = result?;
 
         if let PathOrFileDescriptor::Path(path) = &options.input_path {
             let is_whole = options.flags() & sys::O::TRUNC != 0;
@@ -624,7 +588,7 @@ impl FileSink {
         {
             self.settle_inflight_file_write();
             if self.force_sync.get() {
-                self.writer.start_sync(self, file.into())?;
+                self.writer.start_sync(self, opened.file.into())?;
                 self.writer.update_ref(false);
                 return sys::Result::Ok(());
             }
@@ -632,7 +596,7 @@ impl FileSink {
 
         match self
             .writer
-            .start(self, event_loop, file, self.pollable.get())
+            .start(self, event_loop, opened.file, opened.target.is_pollable())
         {
             sys::Result::Err(err) => return sys::Result::Err(err),
             sys::Result::Ok(()) => {
@@ -641,20 +605,22 @@ impl FileSink {
                 self.writer.update_ref(false);
                 #[cfg(unix)]
                 {
+                    use bun_io::WriteTarget;
                     // TTY writes are synchronous, as in Node.
-                    let force_sync = self.force_sync.get() || is_tty_out;
+                    let force_sync = self.force_sync.get() || opened.target == WriteTarget::Tty;
                     self.writer.set_force_sync(force_sync);
 
-                    if self.nonblocking.get() {
+                    if opened.nonblocking {
                         self.writer.set_poll_flag(bun_io::FilePollFlag::Nonblocking);
                     }
 
-                    if self.is_socket.get() {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Socket);
-                    } else if is_tty_out {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Tty);
-                    } else if self.pollable.get() {
-                        self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo);
+                    match opened.target {
+                        WriteTarget::Socket => {
+                            self.writer.set_poll_flag(bun_io::FilePollFlag::Socket)
+                        }
+                        WriteTarget::Tty => self.writer.set_poll_flag(bun_io::FilePollFlag::Tty),
+                        WriteTarget::Pipe => self.writer.set_poll_flag(bun_io::FilePollFlag::Fifo),
+                        WriteTarget::File => {}
                     }
                 }
             }
@@ -1315,10 +1281,7 @@ impl FileSink {
             done: Cell::new(false),
             keep_alive_ref: Cell::new(None),
             source_pending_pull: Cell::new(false),
-            pollable: Cell::new(false),
-            nonblocking: Cell::new(false),
             force_sync: Cell::new(false),
-            is_socket: Cell::new(false),
             fd: Cell::new(fd),
             auto_flusher: AutoFlusher::default(),
             run_pending_armed: Cell::new(false),

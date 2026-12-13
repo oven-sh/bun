@@ -5,6 +5,7 @@ use bstr::BStr;
 
 use bun_core::strings;
 use bun_http_types::ETag::{Header, Headers};
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::Method;
 use bun_ptr::{RefCount, RefPtr};
 
@@ -155,7 +156,7 @@ pub struct S3Credentials {
     pub session_token: Box<[u8]>,
     pub(crate) storage_class: Option<StorageClass>,
     /// Important for MinIO support.
-    pub insecure_http: bool,
+    pub scheme: HttpScheme,
     /// indicates if the endpoint is a virtual hosted style bucket
     pub virtual_hosted_style: bool,
 }
@@ -175,7 +176,7 @@ impl Clone for S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: self.storage_class,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
         }
     }
@@ -192,7 +193,7 @@ impl Default for S3Credentials {
             bucket: Box::default(),
             session_token: Box::default(),
             storage_class: None,
-            insecure_http: false,
+            scheme: HttpScheme::Https,
             virtual_hosted_style: false,
         }
     }
@@ -210,7 +211,7 @@ impl S3Credentials {
         endpoint: Box<[u8]>,
         bucket: Box<[u8]>,
         session_token: Box<[u8]>,
-        insecure_http: bool,
+        scheme: HttpScheme,
     ) -> Self {
         Self {
             ref_count: RefCount::init(),
@@ -221,7 +222,7 @@ impl S3Credentials {
             bucket,
             session_token,
             storage_class: None,
-            insecure_http,
+            scheme,
             virtual_hosted_style: false,
         }
     }
@@ -245,7 +246,7 @@ impl S3Credentials {
             bucket: self.bucket.clone(),
             session_token: self.session_token.clone(),
             storage_class: None,
-            insecure_http: self.insecure_http,
+            scheme: self.scheme,
             virtual_hosted_style: self.virtual_hosted_style,
         })
     }
@@ -352,7 +353,7 @@ impl S3Credentials {
         let path = encode_uri_component::<false>(path, &mut path_buffer)
             .map_err(|_| SignError::InvalidPath)?;
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
-        let protocol: &str = if self.insecure_http { "http" } else { "https" };
+        let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
         let mut endpoint_owned: Option<Vec<u8>> = None;

@@ -25,9 +25,10 @@ impl ReferencePass<'_, '_> {
         let (hir, bound) = (self.lookup.hir, self.lookup.bound);
         let pragmas = hir.jsx_pragmas;
         let options = self.options;
-        let is_classic = pragmas
-            .classic
-            .unwrap_or_else(|| options.jsx_factory_root.is_some());
+        let is_classic = match pragmas.runtime {
+            Some(runtime) => runtime == JsxRuntimePragma::Classic,
+            None => options.jsx_factory_root.is_some(),
+        };
         if !is_classic || hir.jsx.is_empty() {
             return;
         }

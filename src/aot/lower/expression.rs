@@ -27,6 +27,34 @@ use crate::ir::{BlockId, DeclaredType, ValueId};
 pub(in crate::lower) use self::assignment::AssignmentTarget;
 pub(in crate::lower) use self::chain::{ShortCircuit, is_link_in_brackets};
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateStep {
+    Decrement,
+    Increment,
+}
+
+/// The value that `++` or `--` yields.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(in crate::lower) enum UpdateValue {
+    New,
+    Old,
+}
+
+/// The operand of `++` or `--`, and the value one step from it.
+pub(in crate::lower) struct Stepped {
+    pub(in crate::lower) old: ValueId,
+    pub(in crate::lower) updated: ValueId,
+}
+
+impl UpdateValue {
+    pub(in crate::lower) fn pick(self, old: ValueId, new: ValueId) -> ValueId {
+        match self {
+            UpdateValue::Old => old,
+            UpdateValue::New => new,
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 pub(in crate::lower) struct TailCast<'t> {
     pub(in crate::lower) position: DeclaredType,

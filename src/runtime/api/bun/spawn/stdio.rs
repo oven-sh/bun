@@ -1,6 +1,8 @@
 use bun_jsc::{self as jsc, JSGlobalObject, JSValue, JsResult};
 use bun_sys::{self as sys, Fd};
 
+use crate::node::types::Flavor;
+
 // `bun.jsc.WebCore` lives in this crate (not `bun_jsc`); alias so the body can
 // say `webcore::ReadableStream` / `webcore::body::Value`.
 use crate::webcore;
@@ -244,7 +246,7 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         body: &mut webcore::body::Value,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         body.to_blob_if_possible();
 
@@ -275,7 +277,7 @@ impl Stdio {
             | webcore::body::Value::WTFStringImpl(_)
             | webcore::body::Value::InternalBlob(_) => unreachable!(),
             webcore::body::Value::Locked(_) => {
-                if is_sync {
+                if flavor == Flavor::Sync {
                     return Err(cx.global().throw_invalid_arguments(format_args!(
                         "ReadableStream cannot be used in sync mode"
                     )));
@@ -331,7 +333,7 @@ impl Stdio {
         cx: &bun_jsc::JsThread<'_>,
         i: i32,
         value: JSValue,
-        is_sync: bool,
+        flavor: Flavor,
     ) -> JsResult<()> {
         if value.is_empty() {
             return Ok(());
@@ -358,7 +360,7 @@ impl Stdio {
                         "stdio: 'socket-fd' is only supported at indices >= 3"
                     )));
                 }
-                if is_sync {
+                if flavor == Flavor::Sync {
                     // Bun.spawnSync's result has no .stdio, so the caller
                     // could never receive the fd it's supposed to own.
                     return Err(cx.global().throw_invalid_arguments(format_args!(
@@ -424,9 +426,9 @@ impl Stdio {
         } else if let Some(blob) = value.as_class_ref::<webcore::Blob>() {
             return out_stdio.extract_blob(cx.global(), webcore::blob::Any::Blob(blob.dupe()), i);
         } else if let Some(req) = value.as_class_ref::<webcore::Request>() {
-            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, req.get_body_value(), flavor);
         } else if let Some(res) = value.as_class_ref::<webcore::Response>() {
-            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), is_sync);
+            return Self::extract_body_value(out_stdio, cx, i, res.get_body_value(), flavor);
         }
 
         if let Some(stream_) = webcore::ReadableStream::from_js(value, cx.global())? {
@@ -446,7 +448,7 @@ impl Stdio {
                 }
             };
 
-            if is_sync {
+            if flavor == Flavor::Sync {
                 return Err(cx.global().throw_invalid_arguments(format_args!(
                     "'{}' ReadableStream cannot be used in sync mode",
                     bstr::BStr::new(name),

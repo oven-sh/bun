@@ -63,7 +63,7 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn find_factory_name(&mut self, factory: FnId) -> Option<StringId> {
-        match self.hir[factory].name.is_some() {
+        match self.shows_own_name(factory) {
             true => Some(self.intern_own_name(factory)),
             false => {
                 let name = self.find_given_name(factory)?;

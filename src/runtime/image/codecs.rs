@@ -445,6 +445,12 @@ impl Default for EncodeOptions {
     }
 }
 
+/// Whether an ICC profile has a header, and that is of gray, CMYK or anything else that is not RGB (ICC.1:2022, 7.2).
+fn is_for_other_than_rgb(icc_profile: &[u8]) -> bool {
+    let (color_space, signature) = (icc_profile.get(16..20), icc_profile.get(36..40));
+    signature == Some(b"acsp") && color_space != Some(b"RGB ")
+}
+
 /// `icc` is the ICC profile to embed in the output container (JPEG APP2, PNG
 /// iCCP, WebP ICCP). `None` ⇒ no profile chunk/marker is written. The
 /// pipeline forwards this from the decode step so a non-sRGB source
@@ -457,6 +463,8 @@ pub(crate) fn encode(
     opts: EncodeOptions,
     icc: Option<&[u8]>,
 ) -> Result<Vec<u8>, Error> {
+    // Every encoder writes RGB.
+    let icc = icc.filter(|profile| !is_for_other_than_rgb(profile));
     match opts.format {
         Format::Jpeg => {
             let at = |quality| jpeg::encode(rgba, width, height, quality, opts.progressive, icc);
@@ -682,10 +690,18 @@ pub(crate) fn rotate(src: &[u8], w: u32, h: u32, degrees: u32) -> Result<Decoded
     })
 }
 
-pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u8>, Error> {
+/// The values are the `horizontal` argument of the kernels.
+#[repr(i32)]
+#[derive(Copy, Clone)]
+pub(crate) enum Mirror {
+    Vertical = 0,
+    Horizontal = 1,
+}
+
+pub(crate) fn flip(src: &[u8], w: u32, h: u32, mirror: Mirror) -> Result<Vec<u8>, Error> {
     #[cfg(target_os = "macos")]
     if use_system() {
-        match system_backend::BackendError::split(system_backend::flip(src, w, h, horizontal)) {
+        match system_backend::BackendError::split(system_backend::flip(src, w, h, mirror)) {
             Ok(Some(out)) => return Ok(out),
             Ok(None) => {} // BackendUnavailable → fall through
             Err(e) => return Err(e),
@@ -700,7 +716,7 @@ pub(crate) fn flip(src: &[u8], w: u32, h: u32, horizontal: bool) -> Result<Vec<u
             i32::try_from(w).expect("int cast"),
             i32::try_from(h).expect("int cast"),
             out.as_mut_ptr(),
-            horizontal as i32,
+            mirror as i32,
         )
     };
     // SAFETY: the flip kernel is a permutation that stores every one of the w*h dst pixels.

@@ -48,11 +48,11 @@ type Context<'a> = Cx<'a, NoUnsafeAssignment>;
 fn describe_sender(sender_type: Type, cx: &Context) -> &'static str {
     match (
         is_intrinsic_error_type(sender_type),
-        cx.language().is_oxlint,
+        cx.language().tool(),
     ) {
         (true, _) => "error typed",
-        (false, false) => "`any`",
-        (false, true) => "any",
+        (false, Tool::Eslint) => "`any`",
+        (false, Tool::Oxlint) => "any",
     }
 }
 
@@ -88,7 +88,7 @@ fn type_of_key<'a>(
 ) -> Type<'a> {
     match key.map(Key::kind) {
         // For tsgolint the type at a bracketed name is the property's type too.
-        _ if file.language().is_oxlint => name(),
+        _ if file.language().is_oxlint() => name(),
         Some(KeyKind::Computed(expression)) => expression.ty(),
         // The literal's type. All that matters is that it's a primitive.
         Some(KeyKind::ComputedString(_)) => file.type_checker().get_string_type(),
@@ -121,7 +121,7 @@ impl<'a> Destructured<'a> {
         message: &'static Message,
     ) -> Self {
         // tsgolint looks at a binding element's name, whatever its default is.
-        let uses_name_only = matches!(target, Target::Pat(pat) if pat.file().language().is_oxlint);
+        let uses_name_only = matches!(target, Target::Pat(pat) if pat.file().language().is_oxlint());
         Destructured {
             span: if uses_name_only { target.span() } else { span_of_value(element) },
             has_default: element.default.is_some() && !uses_name_only,
@@ -161,7 +161,7 @@ fn check_destructure<'a>(
 ) {
     // oxlint points at the assigned value.
     let report_spans = |span: Span| ReportSpans {
-        primary: if cx.language().is_oxlint {
+        primary: if cx.language().is_oxlint() {
             sender_node.outer_span()
         } else {
             span
@@ -263,7 +263,7 @@ fn check_array_destructure<'a>(
                     parts.push(Destructured::new(receiver_element, target, sender, message));
                 }
                 // tsgolint checks the `OmittedExpression` that represents a hole in an array literal.
-                (None, Node::Expr(hole)) if cx.language().is_oxlint => parts.push(Destructured {
+                (None, Node::Expr(hole)) if cx.language().is_oxlint() => parts.push(Destructured {
                     // tsgolint's range for it starts at the `,` after it and ends before the whitespace in front of
                     // that `,`.
                     span: Span::empty(hole.span().start),
@@ -299,7 +299,7 @@ fn check_object_destructure<'a>(
         };
         let key = match key.kind() {
             // For tsgolint a bracketed key has a name if it's a literal. A regular expression is one, a keyword isn't.
-            KeyKind::Computed(expression) if cx.language().is_oxlint => {
+            KeyKind::Computed(expression) if cx.language().is_oxlint() => {
                 (expression.tag() == ExprTag::Regex && !expression.is_parenthesized())
                     .then(|| expression.text())
             }
@@ -359,9 +359,9 @@ fn report_any_assignment<'a>(
         ANY_ASSIGNMENT
     };
     // oxlint points at the assigned value, or at the `this`.
-    let report_span = match cx.language().is_oxlint {
-        true => any_this.map_or_else(|| sender_span(sender_node), |this| this.span()),
-        false => reporting_node,
+    let report_span = match cx.language().tool() {
+        Tool::Oxlint => any_this.map_or_else(|| sender_span(sender_node), |this| this.span()),
+        Tool::Eslint => reporting_node,
     };
     cx.report(report_span, message)
         .comments_apply_at(relation_span(sender_node, reporting_node))
@@ -421,7 +421,7 @@ fn report_unsafe_assignment<'a>(
     let Some(result) = is_unsafe_assignment(sender_type, receiver_type, sender_node) else {
         return false;
     };
-    let report_span = if cx.language().is_oxlint {
+    let report_span = if cx.language().is_oxlint() {
         sender_span(sender_node)
     } else {
         reporting_node
@@ -496,7 +496,7 @@ fn check_assignment_to_target<'a>(
 fn check_property<'a>(cx: &Context<'a>, node: Prop<'a>, value: Expr<'a>) {
     // An object pattern's properties are checked via assignments.
     if node.is_import_attribute()
-        || matches!(node.parent(), Node::Expr(object) if !cx.language().is_oxlint && object.is_assignment_target())
+        || matches!(node.parent(), Node::Expr(object) if !cx.language().is_oxlint() && object.is_assignment_target())
     {
         return;
     }
@@ -515,7 +515,7 @@ fn check_property<'a>(cx: &Context<'a>, node: Prop<'a>, value: Expr<'a>) {
                 let is_bare_name = value.tag() == ExprTag::Ident && !value.is_parenthesized();
                 let contextual_type = match key.map(Key::kind) {
                     Some(KeyKind::Ident(_)) => value.contextual_type(),
-                    _ if file.language().is_oxlint && is_bare_name => value.contextual_type(),
+                    _ if file.language().is_oxlint() && is_bare_name => value.contextual_type(),
                     _ => None,
                 };
                 contextual_type.unwrap_or_else(type_of_name)
@@ -524,7 +524,7 @@ fn check_property<'a>(cx: &Context<'a>, node: Prop<'a>, value: Expr<'a>) {
             check_assignment(cx, &receiver_type, value, node.span(), target, true);
         }
         // tsgolint only listens for a `PropertyAssignment` and a `ShorthandPropertyAssignment`.
-        PropKind::Method | PropKind::Getter | PropKind::Setter if file.language().is_oxlint => {}
+        PropKind::Method | PropKind::Getter | PropKind::Setter if file.language().is_oxlint() => {}
         PropKind::Method | PropKind::Getter | PropKind::Setter => {
             if node.func().is_some_and(Func::has_body) {
                 // TypeScript's node for the function is the method or the accessor.
@@ -574,16 +574,16 @@ impl NoUnsafeAssignment {
         if parent.tag() != ExprTag::Array {
             return;
         }
-        let is_rest = match cx.language().is_oxlint {
-            true => is_visited_as_pattern(parent),
-            false => parent.is_assignment_target(),
+        let is_rest = match cx.language().tool() {
+            Tool::Oxlint => is_visited_as_pattern(parent),
+            Tool::Eslint => parent.is_assignment_target(),
         };
         if is_rest {
             return;
         }
         let rest_type = argument.ty();
         if is_type_any_type(rest_type) || is_type_any_array_type(rest_type) {
-            let report_span = if cx.language().is_oxlint {
+            let report_span = if cx.language().is_oxlint() {
                 argument.outer_span()
             } else {
                 node.span()
@@ -726,9 +726,9 @@ impl Rule for NoUnsafeAssignment {
 
     // Only tsgolint walks an object literal's properties in order.
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        match file.language().is_oxlint {
-            true => Self::ON,
-            false => On::new()
+        match file.language().tool() {
+            Tool::Oxlint => Self::ON,
+            Tool::Eslint => On::new()
                 .members()
                 .exprs(&[ExprTag::Assign, ExprTag::Spread])
                 .params()
@@ -751,7 +751,7 @@ impl Rule for NoUnsafeAssignment {
         if node.kind() != MemberKind::Property
             || node.is_signature()
             // tsgolint checks every `PropertyDeclaration` that has an initializer.
-            || (node.flags().contains(Flags::ABSTRACT) && !cx.language().is_oxlint)
+            || (node.flags().contains(Flags::ABSTRACT) && !cx.language().is_oxlint())
         {
             return;
         }
@@ -807,7 +807,7 @@ impl Rule for NoUnsafeAssignment {
         };
         if !node.is_jsx_attribute() {
             // For tsgolint the properties are checked from their object, in `Self::object`.
-            if !cx.language().is_oxlint {
+            if !cx.language().is_oxlint() {
                 check_property(cx, node, value);
             }
         } else if node.kind() != PropKind::Spread
@@ -816,7 +816,7 @@ impl Rule for NoUnsafeAssignment {
         {
             let target = node.key().map_or_else(|| node.span(), |it| it.span(cx.file()));
             // tsgolint uses the value's contextual type, and puts its diagnostic at the `=`.
-            let is_oxlint = cx.language().is_oxlint;
+            let is_oxlint = cx.language().is_oxlint();
             let receiver_type = || {
                 let contextual_type = if is_oxlint { value.contextual_type() } else { None };
                 contextual_type.unwrap_or_else(|| NameOf(node).ty())

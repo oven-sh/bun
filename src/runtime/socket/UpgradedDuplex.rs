@@ -17,12 +17,12 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use bun_jsc::bindgen::{JsLocal, JsScope};
-use bun_jsc::virtual_machine::VirtualMachine;
+use bun_jsc::virtual_machine::{ErrorOrigin, VirtualMachine};
 use bun_jsc::{GlobalRef, JSGlobalObject, JSValue, JsCell, JsResult, host_fn};
 use bun_ptr::{AliasableBox, RefPtr};
 use bun_uws::ssl_wrapper::{self, SSLWrapper};
 use bun_uws::{
-    SocketOwner as _, SocketOwnerRef, SocketWithOwner, Transport, us_bun_verify_error_t,
+    SocketOwner as _, SocketOwnerRef, SocketWithOwner, TlsRole, Transport, us_bun_verify_error_t,
 };
 
 use super::TLSSocket;
@@ -47,7 +47,7 @@ pub(crate) struct UpgradedDuplex {
     /// Taken by `start_tls`.
     ctx: JsCell<Option<bun_boringssl_sys::OwnedSslCtx>>,
     is_open: Cell<bool>,
-    is_client: bool,
+    role: TlsRole,
     server_verify: ServerVerify,
     /// The peer's close_notify ends the read side only.
     half_open: bool,
@@ -233,7 +233,7 @@ impl UpgradedDuplex {
         }
         self.release_connection();
         // closes the underlying duplex
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
         // Left paused, a net.Socket transport never reads its peer's FIN and stays open.
         if self.paused_origin.get() {
             self.resume_stream();
@@ -266,7 +266,8 @@ impl UpgradedDuplex {
         }
     }
 
-    fn call_write_or_end(&self, data: Option<&[u8]>, msg_more: bool) {
+    /// `duplex.write(data)`, or `duplex.end()` without data.
+    fn call_write_or_end(&self, data: Option<&[u8]>) {
         self.debug_assert_kept_alive();
         // No JS duplex to talk to: `teardown` ran, or the owning socket's finalizer abandoned it (`abandon_js_side`).
         let duplex = self.origin.get();
@@ -308,7 +309,7 @@ impl UpgradedDuplex {
             }
         }
 
-        let name = if msg_more { "write" } else { "end" };
+        let name = if data.is_some() { "write" } else { "end" };
         let write_or_end = match duplex.get(&global, name) {
             Ok(Some(f)) if f.is_callable() => f,
             Ok(_) => return,
@@ -353,7 +354,7 @@ impl UpgradedDuplex {
         // Scenario 2: will not write if a exception is thrown (will be handled by onError)
         // Scenario 3: will be queued in memory and will be flushed later
         // Scenario 4: no write/end function exists (will be handled by onError)
-        self.call_write_or_end(Some(encoded_data), true);
+        self.call_write_or_end(Some(encoded_data));
     }
 
     fn on_internal_receive_data(&self, data: &[u8]) {
@@ -406,7 +407,7 @@ impl UpgradedDuplex {
         }
         // The socket has closed: uncaught, like what a transport method throws in node.
         let vm = self.vm;
-        let _ = vm.uncaught_exception(vm.global(), err_value, false);
+        let _ = vm.uncaught_exception(vm.global(), err_value, ErrorOrigin::UncaughtException);
     }
 
     /// Reports ECONNREFUSED to a socket that never opened. The still-queued `start_tls` then finds no socket to open.
@@ -444,7 +445,7 @@ impl UpgradedDuplex {
         let ctx = self.ctx.take().expect("start_tls ran twice");
         let w = self
             .wrapper
-            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.is_client));
+            .get_or_init(|| SSLWrapper::init_with_ctx(ctx, self.role));
         w.set_server_verify(
             self.server_verify.request_cert,
             self.server_verify.reject_unauthorized,
@@ -461,7 +462,7 @@ impl UpgradedDuplex {
         tls: RefPtr<TLSSocket>,
         js_wrapper: JSValue,
         ctx: bun_boringssl_sys::OwnedSslCtx,
-        is_client: bool,
+        role: TlsRole,
         server_verify: ServerVerify,
         half_open: bool,
     ) -> RefPtr<Self> {
@@ -475,7 +476,7 @@ impl UpgradedDuplex {
             tls: SocketOwnerRef::new(Some(tls)),
             ctx: JsCell::new(Some(ctx)),
             is_open: Cell::new(false),
-            is_client,
+            role,
             server_verify,
             half_open,
             abort_handle: bun_jsc::AbortHandle::for_owner::<Self>(),
@@ -618,7 +619,7 @@ impl Transport for UpgradedDuplex {
             return;
         };
         let _ = w.shutdown(&mut &*self, false);
-        self.call_write_or_end(None, false);
+        self.call_write_or_end(None);
     }
 
     fn close(&self) {

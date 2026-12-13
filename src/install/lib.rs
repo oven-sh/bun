@@ -240,7 +240,9 @@ pub mod windows_shim {
     #[cfg(windows)]
     pub use crate::_bun_shim_impl as bun_shim_impl;
     #[cfg(windows)]
-    pub(crate) use bin_linking_shim::{BinLinkingShim, Shebang, embedded_executable_data};
+    pub(crate) use bin_linking_shim::{
+        BinLinkingShim, BinPathKind, Shebang, embedded_executable_data,
+    };
 }
 
 #[path = "resolvers/folder_resolver.rs"]
@@ -889,7 +891,7 @@ pub enum Origin {
 // `bun_install_types::resolver_hooks` so `Behavior::is_enabled` (also moved
 // down) can name a single shared `Features` without a `bun_install` upward
 // edge. Re-exported here for existing `crate::Features` callers.
-pub use bun_install_types::resolver_hooks::{Features, PreinstallState};
+pub use bun_install_types::resolver_hooks::{Features, PackageKind, PreinstallState};
 
 #[derive(Default)]
 pub struct ExtractDataJson {

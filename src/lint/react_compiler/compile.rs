@@ -1,7 +1,7 @@
 //! Runs one function through the compiler.
 
-use crate::convert::{ConvertError, Converted, Recorded, Root, WrappedDefault, convert};
-use crate::finding::{Detail, Finding, Suggestion};
+use crate::convert::{ConvertError, Converted, JsxKind, Recorded, Root, WrappedDefault, convert};
+use crate::finding::{Detail, Edit, Finding, FindingKind, Suggestion};
 use crate::host::LintHost;
 use bun_ast::ASTMemoryAllocator;
 use bun_core::strings;
@@ -9,7 +9,7 @@ use bun_lint::ast::{BinOp, File, Func};
 use bun_lint::span::Span;
 use bun_react_compiler::diagnostics::{
     CompilerDiagnostic, CompilerDiagnosticDetail, CompilerError, CompilerErrorOrDiagnostic,
-    CompilerSuggestion, ErrorCategory, SourceLocation,
+    CompilerSuggestion, CompilerSuggestionOperation, ErrorCategory, SourceLocation,
 };
 use bun_react_compiler::hir::ReactFunctionType;
 use bun_react_compiler::hir::environment_config::ExhaustiveEffectDepsMode;
@@ -81,7 +81,7 @@ impl<'a> Compiler<'a> {
             file,
             flavor,
             wanted,
-            config: config_of(flavor, file.language().has_no_foreign_config),
+            config: config_of(flavor, file.language().has_no_foreign_config()),
             arena: bun_alloc::Arena::new(),
         }
     }
@@ -142,11 +142,10 @@ impl<'a> Compiler<'a> {
                 "(BuildHIR::lowerExpression) Handle Import expressions".to_owned(),
                 span,
             ),
-            Recorded::DefaultIsJsx { span, is_fragment } => {
-                let kind = if is_fragment {
-                    "JSXFragment"
-                } else {
-                    "JSXElement"
+            Recorded::DefaultIsJsx { span, jsx_kind } => {
+                let kind = match jsx_kind {
+                    JsxKind::Fragment => "JSXFragment",
+                    JsxKind::Element => "JSXElement",
                 };
                 todo(
                     format!("{CANNOT_BE_REORDERED}{kind}` cannot be safely reordered"),
@@ -196,7 +195,7 @@ fn implicit_arguments(span: Span) -> Finding {
             message: Some("Implicit 'arguments' is not supported".to_owned()),
         }],
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -241,7 +240,7 @@ fn todo(reason: String, span: Span) -> Finding {
             message: None,
         }],
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -259,7 +258,7 @@ fn duplicate_fbt_tags(tag: &str, name: &str, tag_spans: &[Span]) -> Finding {
         )),
         details: tag_spans.iter().map(detail).collect(),
         suggestions: Vec::new(),
-        is_error_detail: false,
+        kind: FindingKind::Diagnostic,
         function_span: None,
     }
 }
@@ -273,7 +272,7 @@ fn too_deep() -> Finding {
         description: Some("The function body is nested too deeply".to_owned()),
         details: Vec::new(),
         suggestions: Vec::new(),
-        is_error_detail: true,
+        kind: FindingKind::ErrorDetail,
         function_span: None,
     }
 }
@@ -289,11 +288,16 @@ fn suggestions(converted: &Converted, all: Option<Vec<CompilerSuggestion>>) -> V
     let converted = |it: CompilerSuggestion| {
         let start = converted.span_of(u32::try_from(it.range.0).ok()?)?;
         let end = converted.span_of(u32::try_from(it.range.1).ok()?)?;
+        let text = it.text.unwrap_or_default();
         Some(Suggestion {
-            op: it.op,
+            edit: match it.op {
+                CompilerSuggestionOperation::InsertBefore => Edit::InsertBefore(text),
+                CompilerSuggestionOperation::InsertAfter => Edit::InsertAfter(text),
+                CompilerSuggestionOperation::Remove => Edit::Remove,
+                CompilerSuggestionOperation::Replace => Edit::Replace(text),
+            },
             range: Span::new(start.start, end.end.max(start.start)),
             description: it.description,
-            text: it.text,
         })
     };
     all.into_iter().flatten().filter_map(converted).collect()
@@ -329,7 +333,7 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
                 })
                 .collect(),
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: false,
+            kind: FindingKind::Diagnostic,
             function_span: None,
         },
         CompilerErrorOrDiagnostic::ErrorDetail(it) => Finding {
@@ -341,7 +345,7 @@ fn findings(converted: &Converted<'_>, error: CompilerError) -> impl Iterator<It
                 message: None,
             }],
             suggestions: suggestions(converted, it.suggestions),
-            is_error_detail: true,
+            kind: FindingKind::ErrorDetail,
             function_span: None,
         },
     })

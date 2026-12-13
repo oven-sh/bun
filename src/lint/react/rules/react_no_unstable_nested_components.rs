@@ -89,12 +89,12 @@ impl Rule for NoUnstableNestedComponents {
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        let is_oxlint = file.language().is_oxlint;
-        let has_related = !is_oxlint && file.mentions_any(&RELATED);
+        let tool = file.language().tool();
+        let has_related = tool == Tool::Eslint && file.mentions_any(&RELATED);
         let has_jsx = file.has_exprs([ExprTag::Jsx]) || file.mentions("createElement");
-        let has_wrapper_functions = match is_oxlint {
-            true => !component_wrapper_functions(file).is_empty(),
-            false => has_wrapper_functions(file),
+        let has_wrapper_functions = match tool {
+            Tool::Oxlint => !component_wrapper_functions(file).is_empty(),
+            Tool::Eslint => has_wrapper_functions(file),
         };
         let mut on = On::new().classes();
         if has_jsx || has_related {
@@ -102,16 +102,17 @@ impl Rule for NoUnstableNestedComponents {
         }
         // For oxlint, a wrapper only makes a component out of a function that contains JSX.
         if has_related
-            || (has_jsx || !is_oxlint) && (has_wrapper_functions || file.mentions_any(&["memo", "forwardRef"]))
+            || (has_jsx || tool == Tool::Eslint)
+                && (has_wrapper_functions || file.mentions_any(&["memo", "forwardRef"]))
         {
             on = on.exprs(&[ExprTag::Call]);
         }
         // For upstream, whether a node is a component depends on the code before it, so the checks run in `finish`.
-        if is_oxlint { on } else { on.finish() }
+        if tool == Tool::Oxlint { on } else { on.finish() }
     }
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
-        let is_oxlint = file.language().is_oxlint;
+        let is_oxlint = file.language().is_oxlint();
         let can_have_components = if is_oxlint { is_jsx(file) } else { Detected::may_have_any(file) };
         if !can_have_components {
             return None;
@@ -222,7 +223,7 @@ fn check<'a>(
     cx: &mut Cx<'a, NoUnstableNestedComponents>,
 ) {
     let (file, state) = (cx.file(), &mut cx.state);
-    let is_oxlint = detected.is_none();
+    let tool = if detected.is_none() { Tool::Oxlint } else { Tool::Eslint };
     // Checks that don't walk the tree come first. oxlint detects components by the JSX in a function and by name.
     let (is_component, is_returning_jsx) = match (detected.as_deref(), &state.components) {
         (Some(detected), _) => {
@@ -242,13 +243,13 @@ fn check<'a>(
     if !is_component && !is_returning_jsx {
         return;
     }
-    let (parent, outer) = (parent_node(node, is_oxlint), node.owner_or_self());
-    let property = parent.filter(|&it| is_property(it, outer, is_oxlint));
+    let (parent, outer) = (parent_node(node, tool), node.owner_or_self());
+    let property = parent.filter(|&it| is_property(it, outer, tool));
     let pragma = detected.as_deref().map(|it| it.pragmas().pragma);
     // Upstream's `isComponentInProp`
     let is_component_in_prop = if property.is_some()
         || (state.in_jsx_attribute_expression)
-            .find(outer, |child, parent| is_in_jsx_attribute_expression(child, parent, is_oxlint))
+            .find(outer, |child, parent| is_in_jsx_attribute_expression(child, parent, tool))
             == Some(true)
     {
         is_returning_jsx
@@ -262,34 +263,35 @@ fn check<'a>(
     let is_candidate = is_component_in_prop
         || is_component
         || detected.as_deref_mut().is_some_and(|it| is_function_component_inside_class_component(node, it));
-    if !is_candidate || is_component_in_prop && rule.allow_as_props || is_map_callback(node, is_oxlint) {
+    if !is_candidate || is_component_in_prop && rule.allow_as_props || is_map_callback(node, tool) {
         return;
     }
     // `is_return_statement_of_hook`
     let as_call = |node: Node<'a>| node.as_expr().filter(|it| it.tag() == ExprTag::Call);
     if matches!(parent, Some(Node::Stmt(statement)) if statement.tag() == StmtTag::Return)
-        && (state.nearest_call.find(outer, |_, ancestor| as_call(ancestor)).and_then(Expr::callee))
-            .is_some_and(|callee| if is_oxlint { is_react_hook(callee) } else { is_called_as_a_hook(callee) })
+        && (state.nearest_call.find(outer, |_, ancestor| as_call(ancestor)).and_then(Expr::callee)).is_some_and(
+            |callee| if tool == Tool::Oxlint { is_react_hook(callee) } else { is_called_as_a_hook(callee) },
+        )
     {
         return;
     }
     // `is_allowed_render_prop`. Upstream only allows `children` as an attribute name, not as a property key.
-    let matches_pattern = |it: &[u8]| match is_oxlint {
-        true => glob_match(&rule.prop_name_pattern, it),
-        false => rule.minimatch.matches(it),
+    let matches_pattern = |it: &[u8]| match tool {
+        Tool::Oxlint => glob_match(&rule.prop_name_pattern, it),
+        Tool::Eslint => rule.minimatch.matches(it),
     };
-    let key = property.and_then(|it| match is_oxlint {
-        true => as_object_property(it)?.key().and_then(static_name).map(Name::bytes),
-        false => get_property_name(it),
+    let key = property.and_then(|it| match tool {
+        Tool::Oxlint => as_object_property(it)?.key().and_then(static_name).map(Name::bytes),
+        Tool::Eslint => get_property_name(it),
     });
-    if key.is_some_and(|it| matches_pattern(it) || (is_oxlint && it == b"children")) {
+    if key.is_some_and(|it| matches_pattern(it) || (tool == Tool::Oxlint && it == b"children")) {
         return;
     }
     // Upstream only checks this for components declared in props.
-    if (is_oxlint || is_component_in_prop)
-        && (is_direct_jsx_child_render_prop(node, is_oxlint)
+    if (tool == Tool::Oxlint || is_component_in_prop)
+        && (is_direct_jsx_child_render_prop(node, tool)
             || (state.nearest_jsx_attribute_name)
-                .find(outer, |child, parent| nearest_jsx_attribute_name(child, parent, is_oxlint))
+                .find(outer, |child, parent| nearest_jsx_attribute_name(child, parent, tool))
                 .flatten()
                 .is_some_and(|it| it.is("children") || matches_pattern(it.bytes())))
     {
@@ -318,7 +320,7 @@ fn check<'a>(
         return;
     };
     let span = estree_span(node);
-    if is_oxlint {
+    if tool == Tool::Oxlint {
         cx.report(span, NO_UNSTABLE_NESTED_COMPONENTS).help_with(|| {
             let parent = parent_name.map(|it| format!(" `{}`", bstr::BStr::new(it))).unwrap_or_default();
             let info = match is_component_in_prop {
@@ -400,18 +402,18 @@ fn is_called_as_a_hook(callee: Expr) -> bool {
 }
 
 /// True if `child`'s `parent` is a `Property`. Upstream also counts a property of an object pattern.
-fn is_property<'a>(parent: Node<'a>, child: Node<'a>, is_oxlint: bool) -> bool {
+fn is_property<'a>(parent: Node<'a>, child: Node<'a>, tool: Tool) -> bool {
     match parent {
-        Node::PatProp(property) => !is_oxlint && property.default().map(Node::Expr) != Some(child),
+        Node::PatProp(property) => tool == Tool::Eslint && property.default().map(Node::Expr) != Some(child),
         _ => as_object_property(parent).is_some(),
     }
 }
 
 /// Parent of a function, class or call. `None` if the node is a whole optional chain or, for oxlint (which has nodes
 /// for parentheses), is parenthesized.
-fn parent_node(node: Node<'_>, is_oxlint: bool) -> Option<Node<'_>> {
+fn parent_node(node: Node<'_>, tool: Tool) -> Option<Node<'_>> {
     match node.owner_or_self() {
-        Node::Expr(e) => (!(is_oxlint && e.is_parenthesized()) && !e.is_chain_root()).then(|| e.parent()),
+        Node::Expr(e) => (!(tool == Tool::Oxlint && e.is_parenthesized()) && !e.is_chain_root()).then(|| e.parent()),
         // A method's function has the method as its parent.
         outer @ Node::Member(_) => Some(outer),
         outer => Some(outer.parent()),
@@ -420,7 +422,7 @@ fn parent_node(node: Node<'_>, is_oxlint: bool) -> Option<Node<'_>> {
 
 /// Returns the enclosing call if `argument` is its first argument.
 fn as_first_argument(argument: Node<'_>) -> Option<Call<'_>> {
-    let call = parent_node(argument, true)?.as_expr()?.as_call()?;
+    let call = parent_node(argument, Tool::Oxlint)?.as_expr()?.as_call()?;
     (call.args().first().map(Node::Expr) == Some(argument.owner_or_self())).then_some(call)
 }
 
@@ -509,7 +511,7 @@ fn hoc_first_argument_name(mut call: Call<'_>) -> Option<Name<'_>> {
 
 /// Name of the variable, property or assignment target that `node` is assigned to.
 fn function_like_name(node: Node<'_>) -> Option<Name<'_>> {
-    match parent_node(node, true)? {
+    match parent_node(node, Tool::Oxlint)? {
         Node::VarDecl(declarator) => declarator.pat().as_ident(),
         parent @ Node::Prop(_) => as_object_property(parent)?.key().and_then(static_name),
         Node::Expr(assign) if assign.tag() == ExprTag::Assign => {
@@ -523,7 +525,7 @@ fn function_like_name(node: Node<'_>) -> Option<Name<'_>> {
 fn is_anonymous_default_export(node: Node) -> bool {
     match node.owner_or_self() {
         Node::Stmt(statement) => statement.is_default_export(),
-        _ => matches!(parent_node(node, true), Some(Node::Stmt(it)) if it.tag() == StmtTag::ExportDefault),
+        _ => matches!(parent_node(node, Tool::Oxlint), Some(Node::Stmt(it)) if it.tag() == StmtTag::ExportDefault),
     }
 }
 
@@ -534,12 +536,12 @@ fn is_in_jsx_expression_container(child: Node) -> bool {
 
 /// One step of the ancestor walk. For oxlint, true if the nearest enclosing `{}` belongs to an attribute, with no
 /// element, function or class in between. For upstream, true if any enclosing `{}` belongs to an attribute.
-fn is_in_jsx_attribute_expression<'a>(child: Node<'a>, parent: Node<'a>, is_oxlint: bool) -> Option<bool> {
-    if is_in_jsx_expression_container(child) && (is_oxlint || matches!(parent, Node::Prop(_))) {
+fn is_in_jsx_attribute_expression<'a>(child: Node<'a>, parent: Node<'a>, tool: Tool) -> Option<bool> {
+    if is_in_jsx_expression_container(child) && (tool == Tool::Oxlint || matches!(parent, Node::Prop(_))) {
         return Some(matches!(parent, Node::Prop(_)));
     }
     match parent {
-        _ if !is_oxlint => None,
+        _ if tool == Tool::Eslint => None,
         Node::Expr(e) if e.tag() == ExprTag::Jsx => Some(false),
         Node::Func(_) if as_function(parent).is_some() => Some(false),
         Node::Class(_) => Some(false),
@@ -555,7 +557,7 @@ fn is_inside_create_element_props_object<'a>(child: Node<'a>, parent: Node<'a>) 
 }
 
 /// One step of the ancestor walk. Returns the name of the attribute whose `{}` encloses the node.
-fn nearest_jsx_attribute_name<'a>(child: Node<'a>, parent: Node<'a>, is_oxlint: bool) -> Option<Option<Name<'a>>> {
+fn nearest_jsx_attribute_name<'a>(child: Node<'a>, parent: Node<'a>, tool: Tool) -> Option<Option<Name<'a>>> {
     if is_in_jsx_expression_container(child) {
         let Node::Prop(attribute) = parent else {
             return Some(None);
@@ -563,22 +565,22 @@ fn nearest_jsx_attribute_name<'a>(child: Node<'a>, parent: Node<'a>, is_oxlint: 
         return Some(attribute.key().and_then(Key::name).filter(|name| !strings::contains_char(name.bytes(), b':')));
     }
     // oxlint stops at the nearest element.
-    (is_oxlint && matches!(parent, Node::Expr(e) if e.tag() == ExprTag::Jsx)).then_some(None)
+    (tool == Tool::Oxlint && matches!(parent, Node::Expr(e) if e.tag() == ExprTag::Jsx)).then_some(None)
 }
 
 /// `<a>{() => <b />}</a>`. Upstream accepts anything in the braces, not only a function.
-fn is_direct_jsx_child_render_prop(node: Node, is_oxlint: bool) -> bool {
-    (!is_oxlint || matches!(node, Node::Func(_)))
+fn is_direct_jsx_child_render_prop(node: Node, tool: Tool) -> bool {
+    (tool == Tool::Eslint || matches!(node, Node::Func(_)))
         && is_in_jsx_expression_container(node.owner_or_self())
-        && matches!(parent_node(node, is_oxlint), Some(Node::Expr(e))
+        && matches!(parent_node(node, tool), Some(Node::Expr(e))
             if matches!(e.kind(), ExprKind::Jsx(jsx) if !jsx.is_fragment()))
 }
 
 /// `a.map(node)`. Upstream also accepts `a.map(b, node)`, `new a.map(node)`, and a `node` that is itself `a.map()`.
-fn is_map_callback(node: Node, is_oxlint: bool) -> bool {
-    if !is_oxlint {
+fn is_map_callback(node: Node, tool: Tool) -> bool {
+    if tool == Tool::Eslint {
         let is_map_call = |it: Node| it.as_expr().and_then(Expr::callee).is_some_and(|it| is_member_called(it, "map"));
-        return is_map_call(node) || parent_node(node, is_oxlint).is_some_and(is_map_call);
+        return is_map_call(node) || parent_node(node, tool).is_some_and(is_map_call);
     }
     as_first_argument(node).is_some_and(|call| {
         as_member_expression(call.callee()).and_then(static_property_name).is_some_and(|name| name.is("map"))

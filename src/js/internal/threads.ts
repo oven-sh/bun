@@ -1,45 +1,41 @@
 // Every thread of `new Thread()` runs the same instance of a built-in module. Use this module only behind USES_THREADS.
 
 /** False on the thread that made the realm, which may be a Worker's. */
-const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsFunctionIsOnSpawnedThread", 0);
-const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsFunctionBecomeOwner", 0);
+const onSpawnedThread: () => boolean = $newCppFunction("InternalThreads.cpp", "jsIsOnSpawnedThread", 0);
+const ownerOfNewObjects: () => number = $newCppFunction("InternalThreads.cpp", "jsBecomeOwner", 0);
 /** Without this or `$owningThread`, an object that is not native is of all Threads that share the VM that allocated it. */
-const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionTakeOwnership", 1);
+const takeOwnership: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsTakeOwnership", 1);
 /** `takeOwnership` of an object that `callOnThreadOf` may be given. */
-const markAsOfThisThread: (object: object) => void = $newCppFunction(
-  "InternalThreads.cpp",
-  "jsFunctionMarkAsOfThisThread",
-  1,
-);
+const markAsOfThisThread: (object: object) => void = $newCppFunction("InternalThreads.cpp", "jsMarkAsOfThisThread", 1);
 const isOfAnotherThread: (value: unknown, owningThread?: number) => boolean = $newCppFunction(
   "InternalThreads.cpp",
-  "jsFunctionIsOfAnotherThread",
+  "jsIsOfAnotherThread",
   1,
 );
 /** In a task of its event loop. */
 const callOnThreadOf: (object: object, callback: () => void) => void = $newCppFunction(
   "InternalThreads.cpp",
-  "jsFunctionCallOnThreadOf",
+  "jsCallOnThreadOf",
   2,
 );
 const throwConcurrentAccessError: (message: string) => never = $newCppFunction(
   "InternalThreads.cpp",
-  "jsFunctionThrowConcurrentAccessError",
+  "jsThrowConcurrentAccessError",
   1,
 );
 /** A JSNextTickQueue, whose field 1 is for this module. */
-const createTickQueue: () => any = $newCppFunction("InternalThreads.cpp", "jsFunctionCreateTickQueue", 0);
+const createTickQueue: () => any = $newCppFunction("InternalThreads.cpp", "jsCreateTickQueue", 0);
 /** In place of a change to Error.prepareStackTrace and Error.stackTraceLimit, which all threads share once they are redefined. */
 const captureCallSites: (limit: number, below: Function) => any[] = $newCppFunction(
   "FormatStackTraceForJS.cpp",
   "jsFunctionCaptureCallSites",
   2,
 );
-const callLock: (object: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsFunctionLockForBuiltinModule", 1);
-const callUnlock: typeof callLock = $newCppFunction("InternalThreads.cpp", "jsFunctionUnlockForBuiltinModule", 1);
+const callLock: (object: unknown) => void = $newCppFunction("InternalThreads.cpp", "jsLockForBuiltinModule", 1);
+const callUnlock: typeof callLock = $newCppFunction("InternalThreads.cpp", "jsUnlockForBuiltinModule", 1);
 const asyncContextOfMainThread: typeof $asyncContext = $newCppFunction(
   "InternalThreads.cpp",
-  "jsFunctionAsyncContextOfMainThread",
+  "jsAsyncContextOfMainThread",
   0,
 )();
 

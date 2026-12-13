@@ -39,8 +39,8 @@ function createStreamOfWorker(
   kFlushSync: symbol,
 ): $Node.Writable {
   const { takeOwnership, isOfAnotherThread, callOnThreadOf, lock, unlock } = require("internal/threads");
-  const send = $newCppFunction("InternalThreads.cpp", "jsFunctionSendOutputOfWorker", 2);
-  $newCppFunction("InternalThreads.cpp", "jsFunctionShareOutputOfWorker", 2)(isStderr, port);
+  const send = $newCppFunction("InternalThreads.cpp", "jsSendOutputOfWorker", 2);
+  $newCppFunction("InternalThreads.cpp", "jsShareOutputOfWorker", 2)(isStderr, port);
   const BufferFrom: Function = Buffer.from;
   const getLength = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Uint8Array.prototype), "length")!.get!;
   const lengthOf = (chunk: any): number => ($isTypedArrayView(chunk) ? getLength.$call(chunk) : chunk.length);

@@ -24,6 +24,12 @@ pub(crate) enum ContextParameter {
     TextLeftOut,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CustomToString {
+    ComesFirst,
+    Ignored,
+}
+
 pub(crate) const TEXT_LEFT_OUT: &str = "fixtures are chosen by the properties that a callback destructures, and this build has no function source to read them from (--no-compile-function-source)";
 
 unsafe extern "C" {
@@ -47,12 +53,16 @@ impl ContextParameter {
     }
 
     /// Runs no JavaScript. `None` for a function whose `toString` is not the built-in, or whose lookup threw: `of_to_string` is next.
-    #[optimize(size)]
     pub(crate) fn of_engine_text(function: JSValue, index: usize) -> Option<ContextParameter> {
+        Self::of_source(function, index, CustomToString::ComesFirst)
+    }
+
+    #[optimize(size)]
+    fn of_source(function: JSValue, index: usize, custom: CustomToString) -> Option<ContextParameter> {
         let mut is_arrow_function = false;
         let mut has_custom_to_string = false;
         let from_parameters = Bun__JSFunction__sourceFromParameters(function, &mut is_arrow_function, &mut has_custom_to_string);
-        if has_custom_to_string {
+        if has_custom_to_string && custom == CustomToString::ComesFirst {
             return None;
         }
         if from_parameters.is_dead() {
@@ -81,6 +91,19 @@ impl ContextParameter {
     /// Vitest reads the parameters from what `toString()` returns, which a wrapper sets to the text of the function it wraps.
     #[cold]
     pub(crate) fn of_to_string(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
+        let shown = Self::of_shown_text(global, function, index)?;
+        if !matches!(shown, ContextParameter::Other(_)) {
+            return Ok(shown);
+        }
+        // lodash's `partial` and `bind` show the text of a function whose parameters they fill in themselves.
+        let own = Self::of_source(function, index, CustomToString::Ignored);
+        if global.has_exception() {
+            return Err(JsError::Thrown);
+        }
+        Ok(own.filter(|own| !matches!(own, ContextParameter::Other(_))).unwrap_or(shown))
+    }
+
+    fn of_shown_text(global: &JSGlobalObject, function: JSValue, index: usize) -> JsResult<ContextParameter> {
         // Thrown by the lookup in `of_engine_text`.
         if global.has_exception() {
             return Err(JsError::Thrown);

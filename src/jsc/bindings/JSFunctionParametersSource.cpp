@@ -31,10 +31,7 @@ extern "C" BunString Bun__JSFunction__sourceFromParameters(JSC::EncodedJSValue e
     JSC::JSObject* callee = value.getObject();
     if (!callee)
         return { BunStringTag::Dead };
-    if (!hasBuiltinToString(callee->vm(), callee)) {
-        *hasCustomToString = true;
-        return { BunStringTag::Dead };
-    }
+    *hasCustomToString = !hasBuiltinToString(callee->vm(), callee);
     auto* function = dynamicDowncast<JSC::JSFunction>(callee);
     if (!function)
         return { BunStringTag::Dead };

@@ -80,7 +80,7 @@ use bun_jsc::PendingAbortSignal;
 
 // Wired to the real sibling modules under `super::` (rather than a
 // `bun_jsc::node` re-export shim) so this file compiles standalone.
-use super::stat::Stats;
+use super::stat::{Stats, StatsKind};
 use super::time_like::TimeLike;
 use super::types::{
     ArgumentsSlice, Dirent, Encoding, FdArgExt as _, FileSystemFlags, FileSystemFlagsKind,
@@ -595,7 +595,7 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
     if bun_standalone_graph::has_descriptors() {
         return fstat_with_descriptors(args);
     }
-    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
+    sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind))
 }
 
 #[cfg(not(windows))]
@@ -603,15 +603,14 @@ fn fstat_without_statx(args: &args::Fstat) -> Maybe<ret::Fstat> {
 #[inline(never)]
 fn fstat_with_descriptors(args: &args::Fstat) -> Maybe<ret::Fstat> {
     match compiled_program_graph() {
-        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.big_int)),
-        None => {
-            sys::fstat(args.fd).map(|result| Stats::init(&PosixStat::init(&result), args.big_int))
-        }
+        Some(graph) => (graph.fstat(args.fd)).map(|stat| Stats::init(&stat, args.stats_kind)),
+        None => sys::fstat(args.fd)
+            .map(|result| Stats::init(&PosixStat::init(&result), args.stats_kind)),
     }
 }
 
-fn stats_of(result: &sys::Stat, big_int: bool) -> StatOrNotFound {
-    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), big_int)))
+fn stats_of(result: &sys::Stat, kind: StatsKind) -> StatOrNotFound {
+    StatOrNotFound::Stats(Box::new(Stats::init(&PosixStat::init(result), kind)))
 }
 
 /// `Graph::may_answer_for`: asked once in front of the lookups behind the disk, each of which normalizes the path again.
@@ -625,10 +624,10 @@ fn stat_failure(err: sys::Error, path: &[u8], args: &args::Stat) -> Maybe<StatOr
     let written = args.path.slice();
     if graph_may_answer_for(path) || (written != path && graph_may_answer_for(written)) {
         if let Some(result) = graph_after_disk(path).and_then(|graph| graph.stat(path)) {
-            return Ok(stats_of(&result, args.big_int));
+            return Ok(stats_of(&result, args.stats_kind));
         }
         if err.get_errno() == E::ENOENT
-            && let Some(stats) = source_path_stats(written, args.big_int)
+            && let Some(stats) = source_path_stats(written, args.stats_kind)
         {
             return Ok(stats);
         }
@@ -713,9 +712,9 @@ fn is_source_path(path: &[u8]) -> bool {
     standalone_module_graph().is_some_and(|graph| graph.source_path_kind(path).is_some())
 }
 
-fn source_path_stats(path: &[u8], big_int: bool) -> Option<StatOrNotFound> {
+fn source_path_stats(path: &[u8], kind: StatsKind) -> Option<StatOrNotFound> {
     let result = standalone_module_graph()?.source_path_stat(path)?;
-    Some(stats_of(&result, big_int))
+    Some(stats_of(&result, kind))
 }
 
 /// A read-only descriptor of an unnamed file that holds `contents`.
@@ -2879,7 +2878,7 @@ pub(crate) mod args {
     pub(crate) struct StatFS<'a> {
         pub path: PathLike<'a>,
         pub(crate) path_with_drive: Option<Path>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl StatFS<'static> {
         pub(crate) fn from_js(
@@ -2889,31 +2888,29 @@ pub(crate) mod args {
             // `Drop for PathLike` covers the
             // `get_boolean_strict` throw below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(StatFS {
                 path_with_drive: add_current_drive(&path, arguments),
                 path,
-                big_int,
+                stats_kind,
             })
         }
     }
 
     pub(crate) struct Stat<'a> {
         pub path: PathLike<'a>,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
         pub(crate) throw_if_no_entry: bool,
     }
     impl Stat<'static> {
@@ -2924,26 +2921,24 @@ pub(crate) mod args {
             // `Drop for PathLike` covers the error returns below.
             let path = PathLike::from_js_required(ctx, arguments, "path")?;
             let mut throw_if_no_entry = true;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
                         if let Some(v) = next_val.get_boolean_strict(ctx, "throwIfNoEntry")? {
                             throw_if_no_entry = v;
                         }
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
             Ok(Stat {
                 path,
-                big_int,
+                stats_kind,
                 throw_if_no_entry,
             })
         }
@@ -2958,7 +2953,7 @@ pub(crate) mod args {
             unsafe {
                 ThreadIsolated::new(Stat {
                     path: path.owned_copy(),
-                    big_int: false,
+                    stats_kind: StatsKind::Small,
                     throw_if_no_entry: true,
                 })
             }
@@ -2967,7 +2962,7 @@ pub(crate) mod args {
 
     pub(crate) struct Fstat {
         pub(crate) fd: FD,
-        pub(crate) big_int: bool,
+        pub(crate) stats_kind: StatsKind,
     }
     impl Fstat {
         pub(crate) fn from_js(
@@ -2975,27 +2970,26 @@ pub(crate) mod args {
             arguments: &mut ArgumentsSlice,
         ) -> JsResult<Fstat> {
             let fd = FD::from_js_required(ctx, arguments)?;
-            let big_int = 'brk: {
+            let stats_kind = 'brk: {
                 if let Some(next_val) = arguments.next() {
                     if next_val.is_object() {
                         if next_val.is_callable() {
-                            break 'brk false;
+                            break 'brk StatsKind::Small;
                         }
                         arguments.eat();
-                        if let Some(b) = next_val.get_boolean_strict(ctx, "bigint")? {
-                            break 'brk b;
-                        }
+                        break 'brk StatsKind::from_options(ctx, next_val)?;
                     }
                 }
-                false
+                StatsKind::Small
             };
-            Ok(Fstat { fd, big_int })
+            Ok(Fstat { fd, stats_kind })
         }
 
         /// `fs.fstat(fd)`, for a work-pool job.
         pub(crate) fn for_fd(fd: FD) -> ThreadIsolated<Self> {
+            let stats_kind = StatsKind::Small;
             // SAFETY: no JS-backed fields.
-            unsafe { ThreadIsolated::new(Fstat { fd, big_int: false }) }
+            unsafe { ThreadIsolated::new(Fstat { fd, stats_kind }) }
         }
     }
 
@@ -5217,7 +5211,7 @@ impl NodeFS {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         if sys::IS_FSTATX_DIRECT.load(Ordering::Relaxed) {
             return match sys::fstatx(args.fd, sys::STATX_MASK_FOR_STATS) {
-                Ok(result) => Ok(Stats::init(&result, args.big_int)),
+                Ok(result) => Ok(Stats::init(&result, args.stats_kind)),
                 Err(err) => Err(err),
             };
         }
@@ -5307,7 +5301,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -5316,7 +5310,7 @@ impl NodeFS {
             return match sys::lstatx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -5324,7 +5318,7 @@ impl NodeFS {
         match sys::lstat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }
@@ -7038,7 +7032,7 @@ impl NodeFS {
 
     pub(crate) fn statfs(&mut self, args: &args::StatFS, _: Flavor) -> Maybe<ret::StatFS> {
         match sys::statfs(path_for_statfs(args, &mut self.sync_error_buf)) {
-            Ok(result) => Ok(ret::StatFS::init(&result, args.big_int)),
+            Ok(result) => Ok(ret::StatFS::init(&result, args.stats_kind)),
             Err(err) => Err(err.with_path(args.path.slice())),
         }
     }
@@ -7049,7 +7043,7 @@ impl NodeFS {
             if let Some(result) = graph.stat(path.as_bytes()) {
                 return Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &PosixStat::init(&result),
-                    args.big_int,
+                    args.stats_kind,
                 ))));
             }
         }
@@ -7058,7 +7052,7 @@ impl NodeFS {
             return match sys::statx(path, sys::STATX_MASK_FOR_STATS) {
                 Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                     &result,
-                    args.big_int,
+                    args.stats_kind,
                 )))),
                 Err(err) => stat_failure(err, path.as_bytes(), args),
             };
@@ -7066,7 +7060,7 @@ impl NodeFS {
         match sys::stat(path) {
             Ok(result) => Ok(StatOrNotFound::Stats(Box::new(Stats::init(
                 &PosixStat::init(&result),
-                args.big_int,
+                args.stats_kind,
             )))),
             Err(err) => stat_failure(err, path.as_bytes(), args),
         }

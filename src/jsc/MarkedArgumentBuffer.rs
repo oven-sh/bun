@@ -30,24 +30,16 @@ impl MarkedArgumentBuffer {
     /// heap-allocated owning form (the C++ type is non-movable); `new` is a
     /// scoped-borrow constructor.
     pub fn new<R>(f: impl FnOnce(&mut MarkedArgumentBuffer) -> R) -> R {
-        struct Ctx<F, R> {
-            f: Option<F>,
-            r: Option<R>,
-        }
-        extern "C" fn run<F, R>(ctx: &mut Ctx<F, R>, args: &mut MarkedArgumentBuffer)
+        extern "C" fn run<F>(f: &mut Option<F>, args: &mut MarkedArgumentBuffer)
         where
-            F: FnOnce(&mut MarkedArgumentBuffer) -> R,
+            F: FnOnce(&mut MarkedArgumentBuffer),
         {
-            // `ctx` is the local below; nothing `f` runs can reach it.
-            let f = ctx.f.take().unwrap();
-            ctx.r = Some(f(args));
+            f.take().unwrap()(args);
         }
-        let mut ctx = Ctx {
-            f: Some(f),
-            r: None,
-        };
-        Self::run(&mut ctx, run::<_, R>);
-        ctx.r.unwrap()
+        let mut result = None;
+        let call = |args: &mut MarkedArgumentBuffer| result = Some(f(args));
+        Self::run(&mut Some(call), run);
+        result.unwrap()
     }
 
     pub fn append(&mut self, value: JSValue) {

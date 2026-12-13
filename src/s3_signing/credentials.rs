@@ -353,10 +353,7 @@ impl S3Credentials {
         let path = encode_uri_component::<false>(path, &mut path_buffer)
             .map_err(|_| SignError::InvalidPath)?;
         // Default to https. Only use http if they explicit pass "http://" as the endpoint.
-        let protocol: &str = match self.scheme {
-            HttpScheme::Http => "http",
-            HttpScheme::Https => "https",
-        };
+        let protocol = self.scheme.as_str();
 
         // detect service name and host from region or endpoint
         let mut endpoint_owned: Option<Vec<u8>> = None;

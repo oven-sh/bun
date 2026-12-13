@@ -70,6 +70,13 @@ enum Step {
     Select(Box<RESPValue>),
 }
 
+/// What a reply makes of the handshake.
+enum Handshake<P> {
+    Select(Box<RESPValue>),
+    Complete(RESPValue),
+    Refused(Step, Event<P>),
+}
+
 /// Since the server last took a connection.
 type Retries = u32;
 
@@ -745,10 +752,9 @@ impl<P> Client<P> {
         if let Ready = self.state {
             return self.on_reply(value);
         }
-        let event;
-        (self.state, event) = match core::mem::replace(&mut self.state, Closed) {
-            Opening(Step::Hello, by) => self.on_hello(value, by),
-            Opening(Step::Select(hello), by) => self.on_select(value, hello, by),
+        let (handshake, by) = match core::mem::replace(&mut self.state, Closed) {
+            Opening(Step::Hello, by) => (self.on_hello(value), by),
+            Opening(Step::Select(hello), by) => (self.on_select(value, hello), by),
             Queuing(queued) => {
                 self.state = self.ahead_of_reply_in_multi(&value, queued);
                 return self.on_reply(value);
@@ -758,13 +764,20 @@ impl<P> Client<P> {
                 return self.on_reply(value);
             }
             state @ (Idle | Opening(Step::Dial, _) | Ending(_) | Backoff(_) | Closed) => {
-                (state, Event::Ignored)
+                self.state = state;
+                return Event::Ignored;
             }
+        };
+        let event;
+        (self.state, event) = match handshake {
+            Handshake::Select(hello) => (Opening(Step::Select(hello), by), Event::Ignored),
+            Handshake::Complete(hello) => (Self::connected(by), Event::Connected(hello)),
+            Handshake::Refused(step, refusal) => (Opening(step, by), refusal),
         };
         event
     }
 
-    fn on_hello(&self, value: RESPValue, by: By) -> (State, Event<P>) {
+    fn on_hello(&self, value: RESPValue) -> Handshake<P> {
         use RedisError::{AuthenticationFailed, UnsupportedProtocol};
         let refusal = match value {
             RESPValue::Error(message) => {
@@ -788,27 +801,27 @@ impl<P> Client<P> {
             {
                 broken(b"Server does not support RESP3", UnsupportedProtocol)
             }
-            RESPValue::SimpleString(_) | RESPValue::Map(_) => return self.greeted(value, by),
+            RESPValue::SimpleString(_) | RESPValue::Map(_) => return self.greeted(value),
             _ => broken(
                 b"Authentication failed with unexpected response",
                 AuthenticationFailed,
             ),
         };
-        (Opening(Step::Hello, by), refusal)
+        Handshake::Refused(Step::Hello, refusal)
     }
 
-    fn greeted(&self, hello: RESPValue, by: By) -> (State, Event<P>) {
+    fn greeted(&self, hello: RESPValue) -> Handshake<P> {
         if self.database > 0 {
-            (Opening(Step::Select(Box::new(hello)), by), Event::Ignored)
+            Handshake::Select(Box::new(hello))
         } else {
-            (Self::connected(by), Event::Connected(hello))
+            Handshake::Complete(hello)
         }
     }
 
-    fn on_select(&mut self, value: RESPValue, hello: Box<RESPValue>, by: By) -> (State, Event<P>) {
+    fn on_select(&mut self, value: RESPValue, hello: Box<RESPValue>) -> Handshake<P> {
         let refusal = match value {
             RESPValue::SimpleString(text) if *text == *b"OK" => {
-                return (Self::connected(by), Event::Connected(*hello));
+                return Handshake::Complete(*hello);
             }
             // Script selected after an AUTH of its own, and needs `onconnect` to send it again.
             RESPValue::Error(message)
@@ -817,7 +830,7 @@ impl<P> Client<P> {
             {
                 self.database = self.config.database;
                 self.write_select();
-                return self.greeted(*hello, by);
+                return self.greeted(*hello);
             }
             RESPValue::Error(message) => refused(&message, RedisError::InvalidCommand),
             RESPValue::SimpleString(_) => broken(
@@ -833,7 +846,7 @@ impl<P> Client<P> {
         if let Event::Broken { .. } = refusal {
             self.database = self.config.database;
         }
-        (Opening(Step::Select(hello), by), refusal)
+        Handshake::Refused(Step::Select(hello), refusal)
     }
 
     fn connected(by: By) -> State {

@@ -15,6 +15,7 @@ use bun_jsc::webcore::event_target::Overrides;
 use bun_jsc::webcore::{ActiveObject, EventName, EventTarget, OwnerContext};
 use bun_jsc::{DOMExceptionCode, JSObject, JSString, JsCell, JsRef, JsResult, WeakDomContext};
 use bun_ptr::{CellExt as _, RefPtr};
+use bun_url::HttpScheme;
 use bun_websocket::frame::{MAX_CONTROL_PAYLOAD, Opcode, is_valid_close_code};
 
 use crate::generated_bindgen::web_socket::{WebSocketBinaryType as BinaryType, js_WebSocket as js};
@@ -241,11 +242,11 @@ impl WebSocket {
     }
 
     fn new_for(context: &WeakDomContext, request: &Request, options: ConnectedOptions) -> Rc<Self> {
-        let route = match &request.proxy {
-            Some(proxy) if proxy.is_secure => Route::ProxyTls,
-            Some(_) => Route::ProxyPlain,
-            None if request.is_secure => Route::Tls,
-            None => Route::Plain,
+        let route = match (request.proxy.as_ref().map(|it| it.scheme), request.scheme) {
+            (Some(HttpScheme::Https), _) => Route::ProxyTls,
+            (Some(HttpScheme::Http), _) => Route::ProxyPlain,
+            (None, HttpScheme::Https) => Route::Tls,
+            (None, HttpScheme::Http) => Route::Plain,
         };
         let mut flags = Flags::empty();
         flags.set(Flags::REJECTS_UNAUTHORIZED, request.rejects_unauthorized);

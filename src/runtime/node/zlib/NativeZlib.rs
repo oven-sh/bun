@@ -218,7 +218,6 @@ pub(crate) struct Context {
     dictionary: Vec<u8>,
     put_aside: PutAside,
     max_put_aside: usize,
-    gzip_id_bytes_read: u8,
     write_result: Result<[usize; 2], Error>,
 }
 
@@ -257,7 +256,6 @@ impl Context {
             dictionary: Vec::new(),
             put_aside: PutAside::default(),
             max_put_aside: 0,
-            gzip_id_bytes_read: 0,
             write_result: Ok([0, 0]),
         }
     }
@@ -279,7 +277,7 @@ impl Context {
 
         let window_bits = match self.mode {
             GZIP | GUNZIP => window_bits.saturating_add(16),
-            UNZIP => window_bits.saturating_add(32),
+            UNZIP { .. } => window_bits.saturating_add(32),
             DEFLATERAW | INFLATERAW => window_bits.saturating_neg(),
             _ => window_bits,
         };
@@ -314,7 +312,8 @@ impl Context {
     }
 
     fn is_gzip(&self, input: &[u8]) -> bool {
-        matches!(self.mode, NodeMode::GUNZIP | NodeMode::UNZIP) && input.starts_with(&GZIP_ID)
+        matches!(self.mode, NodeMode::GUNZIP | NodeMode::UNZIP { .. })
+            && input.starts_with(&GZIP_ID)
     }
 
     fn set_dictionary(&mut self) -> Result<(), Error> {
@@ -360,10 +359,13 @@ impl Context {
 
     /// Resolves `UNZIP` to `GUNZIP` or `INFLATE` once the first bytes tell which it is.
     fn detect_gzip_header(&mut self, input: &[u8]) {
+        let NodeMode::UNZIP { gzip_id_bytes_read } = &mut self.mode else {
+            return;
+        };
         let mut header = input.iter().copied();
-        if self.gzip_id_bytes_read == 0 {
+        if *gzip_id_bytes_read == 0 {
             match header.next() {
-                Some(byte) if byte == GZIP_ID[0] => self.gzip_id_bytes_read = 1,
+                Some(byte) if byte == GZIP_ID[0] => *gzip_id_bytes_read = 1,
                 Some(_) => {
                     self.mode = NodeMode::INFLATE;
                     return;
@@ -534,7 +536,7 @@ impl CompressionContext for Context {
     fn reset(&mut self, _: Unseen) -> Result<(), Error> {
         self.put_aside = PutAside::default();
         match (self.mode, &mut self.state) {
-            (NodeMode::UNZIP, _) => {}
+            (NodeMode::UNZIP { .. }, _) => {}
             (_, Some(State::Deflate(deflater))) => deflater.reset(),
             (_, Some(State::Inflate(inflater))) => inflater.reset(),
             (_, None) => {
@@ -565,9 +567,7 @@ impl CompressionContext for Context {
     }
 
     fn do_work(&mut self, mut input: &[u8], mut out: BorrowedCursor<'_, u8>) {
-        if self.mode == NodeMode::UNZIP {
-            self.detect_gzip_header(input);
-        }
+        self.detect_gzip_header(input);
         self.write_result = self
             .step(&mut input, out.reborrow())
             .map(|()| [out.capacity(), input.len()]);

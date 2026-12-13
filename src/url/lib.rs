@@ -480,11 +480,36 @@ impl ParsedURL<'_> {
     }
 }
 
+#[repr(u8)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum HttpScheme {
     #[default]
     Https,
     Http,
+}
+
+impl HttpScheme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Https => "https",
+            Self::Http => "http",
+        }
+    }
+
+    /// `https://` or `http://`.
+    pub fn url_prefix(self) -> &'static [u8] {
+        match self {
+            Self::Https => b"https://",
+            Self::Http => b"http://",
+        }
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Self::Https => 443,
+            Self::Http => 80,
+        }
+    }
 }
 
 /// What `S3Credentials` keeps of an endpoint. See `URL::parse_s3_endpoint`.
@@ -670,7 +695,7 @@ impl<'a> URL<'a> {
             } else {
                 None
             },
-            is_https: self.is_https(),
+            default_port: self.get_default_port(),
         }
     }
 

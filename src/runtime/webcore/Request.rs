@@ -23,6 +23,7 @@ use bun_http_jsc::method_jsc::{self, MethodJsc as _};
 use bun_http_types::FetchCacheMode::FetchCacheMode;
 use bun_http_types::FetchRedirect::FetchRedirect;
 use bun_http_types::FetchRequestMode::FetchRequestMode;
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::AbortSignalRef;
 use bun_jsc::EncodedSliceJsc as _;
@@ -94,10 +95,10 @@ pub(crate) struct Flags {
     pub(crate) redirect: FetchRedirect,
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
-    pub(crate) https: bool,
+    pub(crate) scheme: HttpScheme,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, scheme @ 3);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -105,7 +106,7 @@ impl Default for Flags {
             redirect: FetchRedirect::Follow,
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
-            https: false,
+            scheme: HttpScheme::Http,
         }
     }
 }
@@ -579,11 +580,7 @@ impl Request {
     }
 
     pub(crate) fn get_protocol(&self) -> &'static [u8] {
-        if self.flags.https {
-            return b"https://";
-        }
-
-        b"http://"
+        self.flags.scheme.url_prefix()
     }
 
     fn request_target_path(target: &[u8]) -> Cow<'_, [u8]> {
@@ -1014,7 +1011,7 @@ impl Request {
     pub(crate) fn init(
         method: Method,
         request_context: AnyRequestContext,
-        https: bool,
+        scheme: HttpScheme,
         signal: Option<AbortSignalRef>,
         body: BodyHiveHandle,
     ) -> Request {
@@ -1026,7 +1023,7 @@ impl Request {
             js_ref: JsCell::new(JsRef::empty()),
             method: method.into(),
             flags: Flags {
-                https,
+                scheme,
                 ..Flags::default()
             },
             request_context: Cell::new(request_context),

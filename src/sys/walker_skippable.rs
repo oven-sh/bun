@@ -205,7 +205,8 @@ fn walk_root(
 ) -> Result<Walker, AllocError> {
     let name_buffer = OSPath::new();
 
-    let mut stack: Vec<StackItem> = Vec::new();
+    // An item holds the buffer of its iterator, so moving one is slow.
+    let mut stack: Vec<StackItem> = Vec::with_capacity(4);
 
     let mut skip_names = vec![0u64; skip_filenames.len() + skip_dirnames.len()].into_boxed_slice();
     let seed = (skip_filenames.len() + skip_dirnames.len()) as u64;

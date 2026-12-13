@@ -1058,11 +1058,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {

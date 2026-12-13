@@ -1156,7 +1156,7 @@ impl<'a> QueryStringMap<'a> {
             name.length = u32::try_from(name_slice.len()).unwrap();
             name.offset = buf_writer_pos;
             buf.extend_from_slice(name_slice);
-            buf_writer_pos += u32::try_from(name_slice.len()).unwrap();
+            buf_writer_pos += name.length;
 
             let name_hash: u64 = wyhash(name_slice);
 

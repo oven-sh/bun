@@ -2,11 +2,11 @@
 
 //! Implements building a Bake application to production
 
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_paths::Path;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
-use std::io::Write as _;
 use std::sync::OnceLock;
 
 use bstr::BStr;
@@ -224,7 +224,7 @@ fn write_sourcemap_to_disk(
     let without_prefix = bun_paths::without_leading_dot_slash(&file.dest_path);
 
     let mut key = Vec::with_capacity(6 + without_prefix.len());
-    write!(&mut key, "bake:/{}", BStr::new(without_prefix)).expect("infallible: in-memory write");
+    key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
     source_maps.put(&key, OutputFileIndex::init(source_map_index))?;
     Ok(())
 }
@@ -667,8 +667,7 @@ fn build_with_vm(
                             );
 
                             let mut key = Vec::with_capacity(6 + without_prefix.len());
-                            write!(&mut key, "bake:/{}", BStr::new(without_prefix))
-                                .expect("infallible: in-memory write");
+                            key.push_fmt(format_args!("bake:/{}", BStr::new(without_prefix)));
                             output_module_map.put(
                                 &key,
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
@@ -733,6 +732,7 @@ fn build_with_vm(
         JSValue::create_empty_array(global, router.types.len()).map_err(js_err)?;
 
     for (i, router_type) in router.types.iter().enumerate() {
+        let i = u32::try_from(i).expect("int cast");
         if let Some(client_file) = router_type.client_file {
             let str = BunString::create_format(format_args!(
                 "{}{}",
@@ -742,11 +742,11 @@ fn build_with_vm(
             .into_js(global)
             .map_err(js_err)?;
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), str)
+                .put_index(global, i, str)
                 .map_err(js_err)?;
         } else {
             client_entry_urls
-                .put_index(global, u32::try_from(i).expect("int cast"), JSValue::NULL)
+                .put_index(global, i, JSValue::NULL)
                 .map_err(js_err)?;
         }
 
@@ -783,18 +783,10 @@ fn build_with_vm(
             JSValue::NULL
         };
         server_render_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_render_func,
-            )
+            .put_index(global, i, server_render_func)
             .map_err(js_err)?;
         server_param_funcs
-            .put_index(
-                global,
-                u32::try_from(i).expect("int cast"),
-                server_param_func,
-            )
+            .put_index(global, i, server_param_func)
             .map_err(js_err)?;
     }
 
@@ -860,6 +852,7 @@ fn build_with_vm(
 
     let mut params_buf: Vec<&[u8]> = Vec::new();
     for (nav_index, &route_index) in navigatable_routes.iter().enumerate() {
+        let nav_index = u32::try_from(nav_index).expect("int cast");
         let mut params_guard = scopeguard::guard(&mut params_buf, |b| b.clear());
         let params_buf = &mut **params_guard;
 
@@ -975,7 +968,7 @@ fn build_with_vm(
         route_patterns
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 pattern_string.into_js(global).map_err(js_err)?,
             )
             .map_err(js_err)?;
@@ -985,24 +978,16 @@ fn build_with_vm(
             pt.input_file(main_file_route_index).abs_path(),
         ));
         route_source_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                src_path.into_js(global).map_err(js_err)?,
-            )
+            .put_index(global, nav_index, src_path.into_js(global).map_err(js_err)?)
             .map_err(js_err)?;
 
         route_nested_files
-            .put_index(
-                global,
-                u32::try_from(nav_index).expect("int cast"),
-                file_list,
-            )
+            .put_index(global, nav_index, file_list)
             .map_err(js_err)?;
         route_type_and_flags
             .put_index(
                 global,
-                u32::try_from(nav_index).expect("int cast"),
+                nav_index,
                 JSValue::js_number_from_int32(
                     TypeAndFlags::new(
                         route.r#type.get(),
@@ -1025,23 +1010,15 @@ fn build_with_vm(
                 })
                 .map_err(js_err)?;
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    param_info_array,
-                )
+                .put_index(global, nav_index, param_info_array)
                 .map_err(js_err)?;
         } else {
             route_param_info
-                .put_index(
-                    global,
-                    u32::try_from(nav_index).expect("int cast"),
-                    JSValue::NULL,
-                )
+                .put_index(global, nav_index, JSValue::NULL)
                 .map_err(js_err)?;
         }
         route_style_references
-            .put_index(global, u32::try_from(nav_index).expect("int cast"), styles)
+            .put_index(global, nav_index, styles)
             .map_err(js_err)?;
     }
 

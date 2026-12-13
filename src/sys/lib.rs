@@ -632,9 +632,7 @@ pub mod dir_iterator {
                 let buf = unsafe { self.buf.filled(BUF_SIZE) };
                 // Faulty VM and sandboxing tools misalign records, so the fields are read as bytes.
                 let (header, name) = buf[entry_offset..].split_at(offset_of!(Record, FileName));
-                let field = |offset: usize| {
-                    u32::from_ne_bytes(*header[offset..].first_chunk().expect("in the header"))
-                };
+                let field = |offset| u32::from_ne_bytes(bun_core::bytes_at(header, offset));
                 let next_off = field(offset_of!(Record, NextEntryOffset)) as usize;
                 let file_attrs = field(offset_of!(Record, FileAttributes));
                 let name_len_bytes = field(offset_of!(Record, FileNameLength)) as usize;
@@ -7694,7 +7692,7 @@ impl core::ops::Deref for CloseOnDrop {
     }
 }
 impl Drop for CloseOnDrop {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         let _ = close(self.0);
     }

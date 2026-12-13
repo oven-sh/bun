@@ -254,8 +254,6 @@ pub mod api {
         pub cache_directory: Option<Box<[u8]>>,
         /// dry_run
         pub dry_run: Option<bool>,
-        /// force
-        pub force: Option<bool>,
         /// save_dev
         pub save_dev: Option<bool>,
         /// save_optional

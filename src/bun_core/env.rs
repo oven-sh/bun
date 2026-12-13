@@ -76,13 +76,6 @@ pub const VERSION_STRING: &str =
 #[allow(non_upper_case_globals)]
 pub(crate) const version_string: &str = VERSION_STRING;
 
-#[inline(always)]
-pub fn only_mac() {
-    if !IS_MAC {
-        unreachable!();
-    }
-}
-
 #[repr(u8)]
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum OperatingSystem {

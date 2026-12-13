@@ -20,9 +20,11 @@ struct Context<'a, 'bump> {
 
 impl<'bump> Context<'_, 'bump> {
     fn is_in_at_media(&self, query: &MediaList<'bump>) -> bool {
+        const MAX_LEVELS: usize = 4;
         core::iter::successors(self.enclosing_at_media, |(_, outer)| {
             outer.enclosing_at_media
         })
+        .take(MAX_LEVELS)
         .any(|(enclosing, _)| enclosing.eql(query))
     }
 }
@@ -72,7 +74,10 @@ fn unwrap_repeated_at_media<'bump, R>(
     rules: &mut Vec<CssRule<'bump, R>>,
     context: &Context<'_, 'bump>,
 ) {
-    if !rules.iter().any(|rule| matches!(rule, CssRule::Media(_))) {
+    if !rules
+        .iter()
+        .any(|rule| matches!(rule, CssRule::Media(it) if context.is_in_at_media(&it.query)))
+    {
         return;
     }
     let mut pending = vec![core::mem::take(rules).into_iter()];

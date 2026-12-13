@@ -357,6 +357,7 @@ where
     input.expect_exhausted()?;
 
     if let css::PropertyId::Custom(CustomPropertyName::Unknown(_)) = property_id
+        && options.looks_for_typos()
         && let Some(corrected) = crate::properties::typos::maybe_correct_declaration_typo(name)
     {
         options.warn_fmt(

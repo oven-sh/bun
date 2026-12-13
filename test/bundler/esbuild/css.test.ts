@@ -904,6 +904,10 @@ describe("css parser", () => {
     ["a{colr:hover{top:0}}", "a colr:hover{top:0}"],
   ]);
 
+  test.concurrent("a file has at most 20 typo warnings", async () => {
+    expect((await minify(Array(21).fill("a{z-idex:0}").join(""))).logs).toHaveLength(20);
+  });
+
   expectMinified("all but the last copy of a rule are removed", [
     ["@media print{a{top:0}} b{top:0} @media print{a{top:0}}", "b{top:0}@media print{a{top:0}}"],
     ["@keyframes a{to{top:0}} @keyframes b{} @keyframes a{to{top:0}}", "@keyframes b{}@keyframes a{to{top:0}}"],

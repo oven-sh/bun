@@ -237,6 +237,9 @@ describe("css tests", () => {
       ["90% / 3", "30%"],
       ["100% / 8", "12.5%"],
       ["0.3em / 3", ".1em"],
+      [Array(8).fill("1px/3").join(" + "), `calc(${Array(8).fill("1px/3").join(" + ")})`],
+      [Array(12).fill("1px/3").join(" + "), "4px"],
+      [Array(12).fill("(1px/3)").join(" + "), "4px"],
     ]) {
       minify_test(`a{left:calc(${source})}`, `a{left:${expected}}`);
     }
@@ -244,7 +247,13 @@ describe("css tests", () => {
   });
 
   describe("calc stack overflow", () => {
-    test.each(["1px/3 + ", "min(1px,1em) + "])("a long sum of %j", term => {
+    test("a long sum of divisions", () => {
+      const css = `a{width:calc(${Buffer.alloc(16 * 15_000, "1px/3 - 1px/3 + ")}1px)}`;
+      expect(minify_test_with_options(css, "a{width:1px}")).toBe("a{width:1px}");
+    });
+
+    test("a long sum of functions", () => {
+      const term = "min(1px,1em) + ";
       const css = `a{width:calc(${Buffer.alloc(term.length * 30_000, term)}1px)}`;
       expect(minify_test_with_options(css, css)).toBe(css);
     });

@@ -151,6 +151,9 @@ pub trait CalcValue:
 /// A longer sum stays unparsed: each term is a level of recursion, and `add` is quadratic in them.
 const MAX_TERMS: usize = 32;
 
+/// A longer sum rounds its divisions, so that its terms combine.
+const MAX_EXACT_OPERANDS: usize = 8;
+
 /// Whether the six significant digits that a number is printed with lose more than an `f32` does.
 fn prints_rounded(value: f64) -> bool {
     let digits = value.abs() * 10f64.powf(5.0 - value.abs().log10().floor());
@@ -556,8 +559,9 @@ impl<V: CalcValue> Calc<V> {
         input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
     ) -> CssResult<'bump, Self> {
-        let mut cur = Self::parse_product(input, parse_ident)?;
-        loop {
+        let mut cur = Self::parse_product(input, parse_ident, true)?;
+        for operands in 2.. {
+            let is_exact = operands <= MAX_EXACT_OPERANDS;
             let start = input.state();
             let tok = match input.next_including_whitespace() {
                 Ok(vv) => vv,
@@ -573,17 +577,21 @@ impl<V: CalcValue> Calc<V> {
                 }
                 let next_tok = *input.next()?;
                 if matches!(next_tok, css::Token::Delim(c) if c == b'+' as u32) {
-                    let next = Self::parse_product(input, parse_ident)?;
+                    let next = Self::parse_product(input, parse_ident, is_exact)?;
                     cur = cur.add(next, input)?;
                 } else if matches!(next_tok, css::Token::Delim(c) if c == b'-' as u32) {
-                    let mut rhs = Self::parse_product(input, parse_ident)?;
+                    let mut rhs = Self::parse_product(input, parse_ident, is_exact)?;
                     rhs = rhs.mul_f32(-1.0);
                     cur = cur.add(rhs, input)?;
                 } else {
                     return Err(input.new_unexpected_token_error(next_tok));
                 }
-                if cur.terms().count() > MAX_TERMS {
+                let (terms, has_division) = cur.count_terms();
+                if terms > MAX_TERMS {
                     return Err(input.new_custom_error(css::ParserError::invalid_value));
+                }
+                if V::CAN_HOLD_CALC && has_division && !is_exact {
+                    cur = cur.round_divisions(input)?;
                 }
                 continue;
             }
@@ -598,6 +606,7 @@ impl<V: CalcValue> Calc<V> {
     pub(crate) fn parse_product<'bump>(
         input: &mut css::Parser<'_, 'bump>,
         parse_ident: ParseIdent<'_, V>,
+        is_exact: bool,
     ) -> CssResult<'bump, Self> {
         let mut node = Self::parse_value(input, parse_ident)?;
         loop {
@@ -625,7 +634,11 @@ impl<V: CalcValue> Calc<V> {
                 let rhs = Self::parse_value(input, parse_ident)?;
                 if let Calc::Number(val) = rhs {
                     if val != 0.0 {
-                        node = node.div_f32(val);
+                        node = if is_exact {
+                            node.div_f32(val)
+                        } else {
+                            node.mul_f32(1.0 / val)
+                        };
                         continue;
                     }
                 }
@@ -1018,6 +1031,32 @@ impl<V: CalcValue> Calc<V> {
             };
         }
         dividend.mul_f32(1.0 / divisor)
+    }
+
+    /// Also whether one of them is a division that `div_f32` kept. `MAX_TERMS` limits the recursion.
+    fn count_terms(&self) -> (usize, bool) {
+        match self {
+            Calc::Sum { left, right } => {
+                let (left, right) = (left.count_terms(), right.count_terms());
+                (left.0 + right.0, left.1 || right.1)
+            }
+            Calc::Product { expression, .. } => (1, !matches!(**expression, Calc::Function(_))),
+            _ => (1, false),
+        }
+    }
+
+    #[optimize(size)]
+    fn round_divisions<'bump>(self, input: &mut css::Parser<'_, 'bump>) -> CssResult<'bump, Self> {
+        match self {
+            Calc::Sum { left, right } => {
+                let left = left.round_divisions(input)?;
+                left.add(right.round_divisions(input)?, input)
+            }
+            Calc::Product { number, expression } if !matches!(*expression, Calc::Function(_)) => {
+                Ok(expression.mul_f32(number))
+            }
+            other => Ok(other),
+        }
     }
 
     /// This sum, with the first term that `try_add` takes replaced by what it returns.

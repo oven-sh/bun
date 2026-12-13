@@ -2935,6 +2935,12 @@ impl<'a> ParserOptions<'a> {
         self.warn_fmt(format_args!("{}", warning.kind), line, column);
     }
 
+    pub(crate) fn looks_for_typos(&self) -> bool {
+        const MAX_WARNINGS: u32 = 20;
+        self.logger
+            .is_some_and(|log| log.warnings.get() < MAX_WARNINGS)
+    }
+
     pub(crate) fn warn_fmt(&self, args: fmt::Arguments<'_>, line: u32, column: u32) {
         if let Some(log) = self.logger {
             let location = self.source.locate(SourceLocation { line, column });

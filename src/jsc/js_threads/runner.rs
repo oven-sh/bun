@@ -7,7 +7,7 @@
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering, fence};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -39,6 +39,7 @@ unsafe extern "C" {
     safe fn Bun__JSThreads__hasRejectedPromises() -> bool;
     safe fn Bun__JSThreads__currentID(vm: &VM) -> u64;
     safe fn Bun__JSThreads__sleep(vm: &VM, milliseconds: f64);
+    safe fn Bun__JSThreads__waitWithLocksSetAside(vm: &VM, wait: extern "C" fn());
     safe fn Bun__JSThreads__countAwaitedImports(vm: &VM) -> u32;
     safe fn Bun__JSThreads__findDeadlockOfImports(vm: &VM, count: u32) -> bool;
     safe fn Bun__JSThreads__giveUpLatestImport(vm: &VM);
@@ -65,6 +66,8 @@ pub struct Group {
     pub(super) loader: SharedLoaderSettings,
     /// The thread whose turn it is to run the `exit` listeners and to choose the exit code.
     exiting: AtomicU64,
+    /// The exit code for the main thread's fatal error, or zero.
+    failure_of_root: AtomicU8,
     is_exit_requested: AtomicBool,
     is_root_exiting: AtomicBool,
 }
@@ -110,6 +113,7 @@ impl Group {
             settings: SharedSettings::of(root),
             loader: SharedLoaderSettings::of(root),
             exiting: AtomicU64::new(NO_THREAD),
+            failure_of_root: AtomicU8::new(root.code_of_fatal_error.get()),
             is_exit_requested: AtomicBool::new(false),
             is_root_exiting: AtomicBool::new(false),
         }
@@ -176,7 +180,65 @@ impl VirtualMachine {
                 return;
             }
         }
-        self.exit_handler.exit_code.set(code);
+        self.store_exit_code(code);
+    }
+
+    /// Around a handler that may swallow the error. If the main thread prints it, it is fatal.
+    pub(crate) fn report_unhandled_error(&self, global: &JSGlobalObject, error: JSValue) {
+        let is_fatal = !self.is_js_thread() && !self.is_watcher_enabled();
+        let _fatal = is_fatal.then(|| self.is_printing_fatal_error.raise_for_scope());
+        (self.on_unhandled_rejection.get())(self, global, error);
+    }
+
+    /// If it is the main thread's fatal error, a Thread's exit no longer ends with 0.
+    pub fn will_format_error(&self, exit_code: u8) {
+        if !self.is_printing_fatal_error.get() || !self.is_main_thread.get() {
+            return;
+        }
+        let exit_code = exit_code.max(self.code_of_fatal_error.get());
+        self.code_of_fatal_error.set(exit_code);
+        if let Some(group) = self.js_thread_group() {
+            group.failure_of_root.store(exit_code, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            let exiting = group.exiting.load(Ordering::SeqCst);
+            if exiting != NO_THREAD && exiting != Bun__JSThreads__currentID(self.jsc_vm()) {
+                self.keep_failure_of_root();
+            }
+        }
+    }
+
+    /// Only the main thread can turn its fatal error into success.
+    pub(crate) fn store_exit_code(&self, code: u8) {
+        match self.js_thread_group() {
+            Some(group) if code == 0 && self.is_js_thread() => {
+                (self.exit_handler.exit_code).set(group.failure_of_root.load(Ordering::SeqCst));
+                fence(Ordering::SeqCst);
+                self.keep_failure_of_root();
+            }
+            group => {
+                if code == 0
+                    && self.code_of_fatal_error.replace(0) != 0
+                    && let Some(group) = group
+                {
+                    group.failure_of_root.store(0, Ordering::SeqCst);
+                }
+                self.exit_handler.exit_code.set(code);
+            }
+        }
+    }
+
+    fn keep_failure_of_root(&self) {
+        if let Some(group) = self.js_thread_group() {
+            let code = group.failure_of_root.load(Ordering::SeqCst);
+            self.exit_handler.exit_code.set_if_zero(code);
+        }
+    }
+
+    /// The caller exits next.
+    pub fn print_fatal_error(&self, error: JSValue, exit_code: u8) {
+        let _fatal = (!self.is_js_thread()).then(|| self.is_printing_fatal_error.raise_for_scope());
+        self.will_format_error(exit_code);
+        self.run_error_handler(error, None);
     }
 
     /// The root is exiting and its `exit` listeners have run.
@@ -251,6 +313,10 @@ impl VirtualMachine {
 const NO_THREAD: u64 = u64::MAX;
 
 fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
+    extern "C" fn let_others_run() {
+        seats::let_others_run(VirtualMachine::get());
+    }
+
     let vm = VirtualMachine::get();
     let blocking = (!super::shares_vm() || !vm.script_allowed()).then(Blocking::enter);
     let start = Instant::now();
@@ -260,7 +326,7 @@ fn wait_until(patience: Duration, is_done: &dyn Fn() -> bool) -> bool {
         }
         match blocking {
             Some(_) => std::thread::sleep(Duration::from_millis(1)),
-            None => seats::let_others_run(vm),
+            None => Bun__JSThreads__waitWithLocksSetAside(vm.jsc_vm(), let_others_run),
         }
     }
     true
@@ -286,6 +352,10 @@ pub fn take_turn_to_exit(vm: &VirtualMachine) -> bool {
     };
     if !may_go_on() && !wait_until(PATIENCE, &may_go_on) {
         exiting.store(this, Ordering::Relaxed);
+    }
+    if vm.is_js_thread() && vm.script_allowed() {
+        fence(Ordering::SeqCst);
+        vm.keep_failure_of_root();
     }
     true
 }

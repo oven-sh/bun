@@ -42,10 +42,9 @@ pub(crate) fn drain_microtasks(cx: &mut JsScope<'_>) {
     let _ = vm.event_loop().drain_microtasks_with_global(global, jsc_vm);
 }
 
-/// `export fn Bun__logUnhandledException(exception: JSValue) void { get().runErrorHandler(exception, null); }`
 // HOST_EXPORT(Bun__logUnhandledException, c)
 pub(crate) fn log_unhandled_exception(exception: JSValue) {
-    VirtualMachine::get().run_error_handler(exception, None);
+    VirtualMachine::get().print_fatal_error(exception, 1);
 }
 
 /// `export fn Bun__remapStackFramePositions(vm, frames, frames_count)` —

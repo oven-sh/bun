@@ -380,6 +380,9 @@ pub struct VirtualMachine {
     pub(crate) is_js_thread: bool,
     /// Nothing kept the `Thread` alive, and what it left open is being closed.
     pub is_ending_js_thread: Cell<bool>,
+    pub(crate) is_printing_fatal_error: Cell<bool>,
+    /// For `Group::failure_of_root`, since the first Thread can start later.
+    pub(crate) code_of_fatal_error: Cell<u8>,
     /// Between two `Thread`s. Whoever posts a task clears it and has the event loop run.
     pub(crate) is_idle_js_thread: core::sync::atomic::AtomicBool,
     pub(crate) inbox: Cell<Option<&'static crate::js_threads::seats::Inbox>>,
@@ -790,6 +793,11 @@ impl ExitCode {
     pub fn set(&self, code: u8) {
         self.0.store(code, core::sync::atomic::Ordering::Relaxed);
     }
+
+    pub(crate) fn set_if_zero(&self, code: u8) {
+        use core::sync::atomic::Ordering::SeqCst;
+        let _ = self.0.compare_exchange(0, code, SeqCst, SeqCst);
+    }
 }
 
 #[derive(Default)]
@@ -861,7 +869,7 @@ impl ExitHandler {
 
     #[unsafe(no_mangle)]
     pub(crate) extern "C" fn Bun__setExitCode(vm: &VirtualMachine, code: u8) {
-        vm.exit_handler.exit_code.set(code);
+        vm.store_exit_code(code);
     }
 
     pub(crate) fn dispatch_on_exit(vm: &VirtualMachine) {
@@ -1920,7 +1928,7 @@ impl VirtualMachine {
                 (self.on_unhandled_rejection.get())(self, global_object, err);
                 return false;
             }
-            self.run_error_handler(err, None);
+            self.print_fatal_error(err, 7);
             (hooks.process_exit)(global_object, 7);
             assert!(
                 self.is_js_thread,
@@ -1946,7 +1954,7 @@ impl VirtualMachine {
                 && self.is_main_thread()
                 && !self.is_watcher_enabled()
             {
-                self.run_error_handler(err, None);
+                self.print_fatal_error(err, 1);
                 // `process_exit` emits `exit`, re-entering here if a listener
                 // throws. No handler is running, so drop the recursion guard or
                 // that re-entry exits 7 ("handler threw") instead of 1.
@@ -1957,7 +1965,7 @@ impl VirtualMachine {
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter.update(|n| n + 1);
             self.set_exit_code_unless_another_thread_exits(1);
-            (self.on_unhandled_rejection.get())(self, global_object, err);
+            self.report_unhandled_error(global_object, err);
         }
         handled
     }
@@ -3087,6 +3095,8 @@ impl VirtualMachine {
             worker: OnceCell::new(),
             is_js_thread: root.is_some(),
             is_ending_js_thread: Cell::new(false),
+            is_printing_fatal_error: Cell::new(false),
+            code_of_fatal_error: Cell::new(0),
             is_idle_js_thread: Default::default(),
             inbox: Cell::new(None),
             owners: Default::default(),
@@ -4245,7 +4255,7 @@ impl VirtualMachine {
             }
         }
         self.unhandled_error_counter.update(|n| n + 1);
-        (self.on_unhandled_rejection.get())(self, global_object, reason);
+        self.report_unhandled_error(global_object, reason);
     }
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,

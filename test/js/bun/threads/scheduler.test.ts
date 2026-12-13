@@ -658,6 +658,29 @@ describe.concurrent("what the host keeps for a Thread stays its own on a shared 
       expect(result).toEqual(prints(`true ${takesHelper}\n`));
     });
 
+    test.each([
+      ["the entry point", "fail()", 1],
+      ["a timer", "setTimeout(fail)", 1],
+      ["a promise", "Promise.resolve().then(fail)", 1],
+      ["a listener", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
+      ["a capture callback", "process.setUncaughtExceptionCaptureCallback(fail), setTimeout(fail)", 1],
+      ["a Thread that nobody joins", "new Thread(fail)", 1],
+    ])("a Thread calls process.exit(0) while the main thread writes the error of %s", async (name, start, exitCode) => {
+      // The error of a listener is written under the lock of the emitter, which the exit waits for.
+      const beforeExit = name === "a listener" ? "startReader()" : "0";
+      const script = `${setup()}
+        const message = String(line(400_000)), fail = () => { throw new Error(message); };
+        Bun.spawn(["sh", "-c", "read start; exec cat <&3"], { stdio: [sockets[1], "ignore", "ignore", pipe[0]] });
+        const startReader = () => writeSync(sockets[0], "\\n");
+        process.on("exit", code => (console.log(code), startReader()));
+        all(() => (read(pipe[0], 1), ${beforeExit}, process.exit(CODE)));
+        ${start};`;
+      for (const code of ["0", ""]) {
+        const result = await runScript(script.replace("CODE", code), { env: { BUN_JSC_jsThreadCarriers: "2" } });
+        expect(result).toEqual({ stdout: `${exitCode}\n`, stderr: "", exitCode });
+      }
+    });
+
     test("a FileSink of a terminal", async () => {
       const result = await runScript(`${setup()}
         const master = openSync("/dev/ptmx", "r+"), text = String(Buffer.alloc(200_000, "x"));

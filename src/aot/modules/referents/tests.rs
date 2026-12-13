@@ -182,6 +182,41 @@ fn commonjs_import_names_what_the_file_stores_in_its_exports() {
 }
 
 #[test]
+fn a_value_unless_the_exports_have_one_is_followed_in_the_body_of_a_wrapped_module() {
+    let find = |object: &str, parameters: &str| {
+        let main = format!(
+            "var __commonJS = (cb, mod) => () => (mod || cb((mod = {{ exports: {{}} }}).exports, mod), mod.exports);
+            var other = globalThis.other;
+            var require_a = __commonJS(({parameters}) => {{
+                var helper = {object} && {object}.helper || function (value) {{ return 1; }};
+                module.exports = helper;
+            }});
+            var found = require_a();
+            export {{}};"
+        );
+        let mut found = None;
+        with_program(&[("main.mjs", main.as_str())], |program| {
+            found = Some(program.referent("main.mjs", "found"));
+        });
+        found.unwrap()
+    };
+    for (object, parameters) in [("exports", "exports, module"), ("first", "first, module")] {
+        let found = find(object, parameters);
+        assert!(
+            matches!(found, StaticReferent::Function(_)),
+            "{object}: {found:?}"
+        );
+    }
+    for object in ["module", "other", "somewhere"] {
+        let found = find(object, "exports, module");
+        assert!(
+            matches!(found, StaticReferent::Unknown(_)),
+            "{object}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn uncompiled_code_import_is_unknown() {
     let main = "
         import { A } from 'https://example.com/a.js';

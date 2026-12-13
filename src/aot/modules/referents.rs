@@ -20,9 +20,9 @@ use crate::load::Sources;
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
-    Binding, BindingInitializer, Bound, CommonJsVariable, LinkedBinding, LoadedValue, MemberStores,
-    NamespaceReferent, ReferentContext, StaticReferent, SymbolId, export_referent,
-    index_member_stores, static_referent,
+    Binding, BindingInitializer, Bound, CommonJsVariable, Decl, LinkedBinding, LoadedValue,
+    MemberStores, NamespaceReferent, PatParent, ReferentContext, StaticReferent, SymbolId,
+    export_referent, index_member_stores, static_referent,
 };
 use bun_sema::check::aot::{
     ClassDeclaration, FunctionRef, NamedValue, NamedValues, PrototypeOperation,
@@ -351,6 +351,24 @@ impl<'s> ReferentContext<'s> for LinkedProject<'_, 's> {
 
     fn inner_export(&self, file: FileId, body: FnId, name: Option<Atom>) -> Option<ExprId> {
         self.graph.wrapped().exported_value(file, body, name)
+    }
+
+    fn begins_with_inner_exports(&self, file: FileId, variable: SymbolId) -> bool {
+        let bound = self.files.bound(file);
+        let wrapped = self.graph.wrapped();
+        if wrapped.of_file(file).is_empty() {
+            return false;
+        }
+        let &[Decl::Param(pattern)] = bound.symbol(variable).decls else {
+            return false;
+        };
+        let PatParent::Param(parameter) = bound.pat_parent[pattern.idx()] else {
+            return false;
+        };
+        let body = bound.param_fn[parameter.idx()];
+        wrapped.of_callback(file, body).is_some_and(|inner| {
+            [inner.exports_parameter, inner.exports_variable].contains(&Some(variable))
+        })
     }
 
     fn loaded_value(&self, file: FileId, call: ExprId) -> Option<LoadedValue<ModuleRef>> {

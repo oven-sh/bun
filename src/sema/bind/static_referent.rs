@@ -121,6 +121,11 @@ pub trait ReferentContext<'s> {
         None
     }
 
+    /// The variable begins with the exports of a module whose body is a function of the file: that module's `this`.
+    fn begins_with_inner_exports(&self, _file: FileId, _variable: SymbolId) -> bool {
+        false
+    }
+
     /// What a helper of module interop takes: `interopRequireDefault(require("./x"))`.
     fn interop_argument(&self, _file: FileId, _call: ExprId) -> Option<ExprId> {
         None

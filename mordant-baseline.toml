@@ -5,7 +5,6 @@
 "bool_cluster:src/aot/load/test_runner_names.rs" = 1
 "bool_cluster:src/aot/lower/commonjs/variables.rs" = 1
 "bool_cluster:src/aot/lower/scope/walk.rs" = 1
-"bool_picks_one_of_two:src/aot/lower/module/library.rs" = 1
 "bool_picks_one_of_two:src/aot/report/outline/tree.rs" = 1
 "bool_tags_result:src/aot/lower/quoted_source.rs" = 1
 "derived_field:src/aot/load/contents/worker_entries.rs" = 1
@@ -124,7 +123,6 @@
 "bool_cluster:src/format/js/utils/tailwindcss.rs" = 1
 "bool_cluster:src/format/svelte/ast.rs" = 1
 "bool_cluster:src/format/svelte/doc.rs" = 1
-"bool_picks_one_of_two:src/format/js/settled/parser/jsx.rs" = 2
 "bool_picks_one_of_two:src/format/svelte/parser.rs" = 1
 "derived_field:src/format/css/value_parser.rs" = 1
 "derived_field:src/format/handlebars/parser.rs" = 2
@@ -135,7 +133,6 @@
 "enum_collapsed_to_bool:src/format/css/misc.rs" = 3
 "enum_collapsed_to_bool:src/format/css/printer.rs" = 1
 "enum_collapsed_to_bool:src/format/handlebars/printer.rs" = 1
-"enum_collapsed_to_bool:src/format/ir/builders.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/emit/follow.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/emit/mod.rs" = 1
 "enum_collapsed_to_bool:src/format/js/settled/parser/mod.rs" = 3
@@ -188,7 +185,6 @@
 "bool_picks_one_of_two:src/icu/i18n/number_compact.rs" = 2
 "bool_picks_one_of_two:src/icu/i18n/number_fluent.rs" = 1
 "bool_picks_one_of_two:src/icu/i18n/number_patternstring.rs" = 1
-"bool_picks_one_of_two:src/icu/i18n/number_rounding.rs" = 1
 "bool_picks_one_of_two:src/icu/i18n/smpdtfmt.rs" = 1
 "bool_picks_one_of_two:src/icu/i18n/timezone.rs" = 2
 "bool_picks_one_of_two:src/icu/i18n/tzfmt.rs" = 6
@@ -314,10 +310,11 @@
 "field_valid_only_when:src/lint/markdown/document.rs" = 1
 
 [bun_lint_oxlint]
-"bool_named_like_variant:src/lint/oxlint/module_record.rs" = 1
+"bool_picks_one_of_two:src/lint/oxlint/module_record.rs" = 1
 
 [bun_lint_plugins]
 "bool_named_like_variant:src/lint/plugins/rules/import_extensions.rs" = 2
+"bool_picks_one_of_two:src/lint/plugins/rules/import_extensions.rs" = 2
 "bool_picks_one_of_two:src/lint/plugins/rules/import_order.rs" = 1
 "bool_tags_result:src/lint/plugins/import_export_map.rs" = 1
 
@@ -336,7 +333,6 @@
 
 [bun_lint_typescript]
 "bool_picks_one_of_two:src/lint/typescript/rules/naming_convention.rs" = 1
-"bool_picks_one_of_two:src/lint/typescript/rules/prefer_optional_chain.rs" = 2
 "bool_picks_one_of_two:src/lint/typescript/rules/unified_signatures.rs" = 1
 "option_bool_as_enum:src/lint/typescript/rules/no_unnecessary_type_assertion.rs" = 1
 
@@ -634,9 +630,6 @@
 [bun_text_diff]
 "bool_tags_result:src/text_diff/lib.rs" = 1
 "generic_body_not_generic:src/text_diff/lib.rs" = 3
-
-[bun_uws]
-"bool_picks_one_of_two:src/uws/lib.rs" = 1
 
 [bun_uws_sys]
 "bare_bool_args:src/uws_sys/WebSocket.rs" = 1

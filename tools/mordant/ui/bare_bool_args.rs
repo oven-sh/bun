@@ -92,4 +92,10 @@ fn main() {
     let keepalive = true;
     let _ = connect("h", true, keepalive);
     let _ = connect("h", cfg!(unix), cfg!(windows));
+    let _ = tagged(true, /* loud */ true, false);
+}
+
+// Fine: of the two bare literals, one is not for a `bool` parameter.
+fn tagged<T>(_tag: T, loud: bool, slow: bool) -> bool {
+    loud && slow
 }

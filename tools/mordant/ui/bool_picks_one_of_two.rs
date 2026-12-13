@@ -17,8 +17,8 @@ enum Shape {
 
 impl Counts {
     // Flagged: it picks between two fields that are opposites.
-    fn note(&mut self, is_store: bool) {
-        if is_store {
+    fn note(&mut self, is_write: bool) {
+        if is_write {
             self.write_count += 1;
         } else {
             self.read_count += 1;
@@ -44,25 +44,61 @@ fn pad_right(text: &str) -> usize {
     pad(text, false)
 }
 
-// Flagged: what is not a server is a client.
+// Flagged for its name, and the message says so.
 fn greet(is_server: bool) {
-    if is_server {
-        println!("hello");
-    }
+    if is_server { println!("hello") } else { eprintln!("hi") }
 }
 
 // Flagged: a pair from `opposite-names`.
-fn steer(is_port: bool) {
-    if is_port {
-        println!("turning");
-    }
+fn steer(is_port: bool) -> &'static str {
+    if is_port { "port" } else { "starboard" }
 }
 
 // Fine: the configuration has this word in parentheses.
-fn moor(is_starboard: bool) {
-    if is_starboard {
-        println!("mooring");
-    }
+fn dock(is_starboard: bool) {
+    if is_starboard { println!("a") }
+}
+
+// Fine: only a part of a condition.
+fn gate(is_request: bool, n: usize) -> bool {
+    is_request && n > 1
+}
+
+// Fine: a const parameter cannot be an enum.
+fn dial(is_client: bool) {
+    if is_client { println!("a") }
+}
+
+fn wire<const CLIENT: bool>() {
+    dial(CLIENT)
+}
+
+fn is_upper(n: usize) -> bool {
+    n > 2
+}
+
+// Fine: the code that picks shares nothing with it but the function.
+fn moor(is_upper: bool) -> bool {
+    is_upper
+}
+
+fn deck(n: usize) -> &'static str {
+    if is_upper(n) { "upper" } else { "lower" }
+}
+
+// Fine: the name is neither of the two.
+fn scheme(is_safe: bool) -> &'static str {
+    if is_safe { "high" } else { "low" }
+}
+
+// Fine: any word turns up in a sentence.
+fn advice(is_start: bool) -> &'static str {
+    if is_start { "never start what nobody else would ever finish" } else { "no good story comes near its end so soon" }
+}
+
+// Fine: this is where the `bool` becomes an enum.
+fn outline(_size: u8, is_circle: bool) -> Shape {
+    if is_circle { Shape::Circle } else { Shape::Square }
 }
 
 // Flagged: callers give the item of the tuple its name.
@@ -71,7 +107,7 @@ fn accessor(name: &str) -> (usize, bool) {
 }
 
 // Flagged: two of three variants.
-fn shape(is_circle: bool) -> Shape {
+fn shape(_size: u8, is_circle: bool) -> Shape {
     if is_circle { Shape::Circle } else { Shape::Square }
 }
 
@@ -88,6 +124,19 @@ fn make_tea() -> Brew {
 
 fn make_coffee() -> Brew {
     Brew { is_tea: false, is_hot: true }
+}
+
+// Fine: the callers differ in one word, but it is only a part of a condition.
+fn pour(is_milk: bool, is_full: bool) -> bool {
+    is_milk || is_full
+}
+
+fn pour_milk(full: bool) -> bool {
+    pour(true, full)
+}
+
+fn pour_cream(full: bool) -> bool {
+    pour(false, full)
 }
 
 // Fine: one text is the other with something added.
@@ -138,14 +187,17 @@ fn main() {
     let _ = counts.stock(many) + counts.read_count + counts.write_count;
     let _ = pad_left("a") + pad_right("b");
     greet(many);
-    steer(many);
-    moor(many);
+    let _ = (steer(many), moor(is_upper(1)), deck(1), scheme(many), advice(many));
+    let _ = (outline(1, many), dock(many), gate(many, 1), wire::<true>());
     let (len, is_getter) = accessor("get");
-    println!("{len} {}", u8::from(is_getter));
-    let _ = [shape(many), Shape::Line];
+    println!("{len} {}", if is_getter { "getter" } else { "setter" });
+    let _ = [shape(1, true), shape(1, false), Shape::Line];
     let mut brew = if many { make_tea() } else { make_coffee() };
     brew.is_hot = false;
-    let _ = brew.is_tea && brew.is_hot;
+    if brew.is_tea {
+        println!("{}", brew.is_hot);
+    }
+    let _ = pour_milk(many) && pour_cream(many);
     let _ = (keyword(many), bound(1, 2, many));
     finish(many);
     let _ = store(many);

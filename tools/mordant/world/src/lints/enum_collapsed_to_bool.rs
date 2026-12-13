@@ -9,8 +9,9 @@ use crate::{FastMap, Lint};
 /// the second variant, and goes on compiling when a third is added.
 ///
 /// Stays quiet when the name has nothing of the enum's in it (`keeps_comments` is a decision
-/// that follows from a `Dialect`, not a copy of it), when the crate does not know the enum, and
-/// on signatures and layouts that the workspace does not choose.
+/// that follows from a `Dialect`, not a copy of it), when it also gets `true` and `false` as
+/// literals, when the crate does not know the enum, and on signatures and layouts that the
+/// workspace does not choose.
 pub const LINT: Lint = Lint {
     name: "enum_collapsed_to_bool",
     group: "enums",
@@ -28,6 +29,7 @@ pub(super) fn check(cx: &mut Cx<'_>, origins: &FastMap<Slot, Ends>) {
             // A literal can mean that the question does not arise.
             let named = match ends?.literals {
                 [false, false] => format!("{} {yes} {no}", world.name(test.adt)),
+                [true, true] => return None,
                 _ => yes.to_string(),
             };
             (bools.knows(world, slot.owner(), test.adt)

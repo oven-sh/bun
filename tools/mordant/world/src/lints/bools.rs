@@ -1,5 +1,5 @@
 //! Runs the lints about `bool`s on one analysis. A declaration gets the finding of the first
-//! lint that has one, if it has one on every target that compiles the declaration.
+//! lint that has one and is not silenced there, if it has one on every target that compiles it.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +8,7 @@ use super::{
     enum_collapsed_to_bool, option_bool_as_enum,
 };
 use crate::bools::names::Opposites;
-use crate::bools::{Bools, Facts, Slot};
+use crate::bools::{Atom, Bools, Facts, Slot, Source, Use};
 use crate::ir::*;
 use crate::{Config, Finding, Lint, Location, Pass, World};
 
@@ -23,6 +23,7 @@ pub const LINTS: [Lint; 6] = [
 
 pub struct BoolLints<'a> {
     config: &'a Config,
+    on: Vec<&'static str>,
     /// Nothing for a declaration that a target has no finding for.
     verdicts: BTreeMap<Location, Option<Finding>>,
     /// Each target counts other calls.
@@ -32,6 +33,7 @@ pub struct BoolLints<'a> {
 pub(super) struct Cx<'a> {
     pub(super) world: &'a World,
     pub(super) bools: &'a Bools,
+    on: &'a [&'static str],
     found: BTreeMap<Location, Finding>,
 }
 
@@ -45,6 +47,11 @@ impl Cx<'_> {
         help: String,
     ) {
         let at = self.world.location(facts.span);
+        let is_allowed =
+            || (self.world.levels(lint.name, &at).iter()).all(|it| it.2 == Level::Allow);
+        if !self.on.contains(&lint.name) || is_allowed() {
+            return;
+        }
         let note = |(span, text): &(Span, String)| (self.world.location(*span), text.clone());
         self.found.entry(at.clone()).or_insert(Finding {
             lint: lint.name,
@@ -65,7 +72,7 @@ impl Cx<'_> {
     }
 
     /// Whether it is a `bool` in a type or a signature that the workspace can change, and not
-    /// what a function converts to an enum.
+    /// what a function converts to an enum or is named after.
     pub(super) fn is_flag(&self, slot: Slot, facts: &Facts) -> bool {
         if let Slot::ReturnItem(def, _) = slot {
             return !facts.is_dictated && self.world.def(def).kind != DefKind::Closure;
@@ -74,24 +81,34 @@ impl Cx<'_> {
         let is_cell = |ty| !self.world.adt_path(ty).ends_with("::Option");
         let held = self.world.first_arg(facts.ty).filter(|_| is_cell(facts.ty));
         let converts = |func: &Func| {
-            let made = self.world.as_adt(func.output);
-            let given = (func.inputs.len()).saturating_sub(usize::from(func.parent.is_some()));
-            given == 1 && made.and_then(|it| self.world.two_variants(it.0)).is_some()
+            let made = self.world.as_adt(func.output).map(|it| it.0);
+            let made = made.filter(|&it| self.world.def(it).kind == DefKind::Enum);
+            let is_made = |it: &Atom| matches!(it, Atom::Variant(of, _) if Some(*of) == made);
+            let picks_it = |it: &(Use, Span)| match &it.0 {
+                Use::Picks(all) => all.iter().any(|it| it.iter().all(is_made)),
+                _ => false,
+            };
+            let is_literal = |it: &(Source, Span)| matches!(it.0, Source::Literal(_));
+            made.is_some() && func.inputs.iter().all(|&it| is_bool(it))
+                || facts.uses.iter().any(picks_it) && !facts.sources.iter().any(is_literal)
         };
-        if self.world.func(slot.owner()).is_some_and(converts) {
+        let is_setter = self.world.name(slot.owner()) == self.world.str(facts.name);
+        if is_setter || self.world.func(slot.owner()).is_some_and(converts) {
             return false;
         }
         matches!(slot, Slot::Field(_) | Slot::Param(..))
             && !facts.is_dictated
             && !facts.sources.is_empty()
+            && !(facts.sources.iter()).any(|it| matches!(it.0, Source::Generic))
             && is_bool(held.unwrap_or(facts.ty))
     }
 }
 
 impl<'a> BoolLints<'a> {
-    pub fn new(config: &'a Config) -> Self {
+    pub fn new(config: &'a Config, is_on: &dyn Fn(&Lint) -> bool) -> Self {
         BoolLints {
             config,
+            on: Vec::from_iter(LINTS.iter().filter(|it| is_on(it)).map(|it| it.name)),
             verdicts: BTreeMap::new(),
             about_calls: BTreeMap::new(),
         }
@@ -106,13 +123,14 @@ impl Pass for BoolLints<'_> {
         let mut cx = Cx {
             world,
             bools,
+            on: &self.on,
             found,
         };
         bare_bool_args::check(&cx, &mut self.about_calls);
         let origins = bools.origins();
         enum_collapsed_to_bool::check(&mut cx, &origins);
-        bool_named_like_variant::check(&mut cx, &clusters);
         let opposites = Opposites::new(&self.config.opposite_names);
+        bool_named_like_variant::check(&mut cx, &clusters, &opposites);
         bool_picks_one_of_two::check(&mut cx, &clusters, &opposites, &origins);
         option_bool_as_enum::check(&mut cx, &opposites);
         bool_tags_result::check(&mut cx, &origins);

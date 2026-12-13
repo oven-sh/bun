@@ -1,13 +1,13 @@
-warning: `is_store` stands for one of two things, `write_count` and `read_count`, and a `bool` names neither
+warning: `is_write` stands for one of two things, `write_count` and `read_count`, and a `bool` names neither
   --> $DIR/bool_picks_one_of_two.rs:20:24
    |
-LL |     fn note(&mut self, is_store: bool) {
+LL |     fn note(&mut self, is_write: bool) {
    |                        ^^^^^^^^
    |
 note: it picks between the two here
   --> $DIR/bool_picks_one_of_two.rs:21:12
    |
-LL |         if is_store {
+LL |         if is_write {
    |            ^^^^^^^^
    = help: give it an enum with a variant for each
    = note: `#[warn(bool_picks_one_of_two)]` on by default
@@ -38,51 +38,61 @@ LL |     pad(text, false)
    |     ^^^^^^^^^^^^^^^^
    = help: give it an enum with a variant for each
 
-warning: `is_server` stands for one of two things, `server` and `client`, and a `bool` names neither
+warning: `is_server` is named after one of a pair of words, `server` and `client`
   --> $DIR/bool_picks_one_of_two.rs:48:10
    |
 LL | fn greet(is_server: bool) {
    |          ^^^^^^^^^
    |
-   = help: give it an enum with a variant for each
+   = help: if `false` means `client`, give it an enum with a variant for each
 
 warning: `is_port` stands for one of two things, `port` and `starboard`, and a `bool` names neither
-  --> $DIR/bool_picks_one_of_two.rs:55:10
+  --> $DIR/bool_picks_one_of_two.rs:53:10
    |
-LL | fn steer(is_port: bool) {
+LL | fn steer(is_port: bool) -> &'static str {
    |          ^^^^^^^
    |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:54:8
+   |
+LL |     if is_port { "port" } else { "starboard" }
+   |        ^^^^^^^
    = help: give it an enum with a variant for each
 
 warning: the `is_getter` in the tuple that `accessor` returns stands for one of two things, `getter` and `setter`, and a `bool` names neither
-  --> $DIR/bool_picks_one_of_two.rs:69:4
+  --> $DIR/bool_picks_one_of_two.rs:105:4
    |
 LL | fn accessor(name: &str) -> (usize, bool) {
    |    ^^^^^^^^
    |
+note: it picks between the two here
+  --> $DIR/bool_picks_one_of_two.rs:193:29
+   |
+LL |     println!("{len} {}", if is_getter { "getter" } else { "setter" });
+   |                             ^^^^^^^^^
    = help: give it an enum with a variant for each
 
 warning: `is_circle` stands for one of two things, `Circle` and `Square`, and a `bool` names neither
-  --> $DIR/bool_picks_one_of_two.rs:74:10
+  --> $DIR/bool_picks_one_of_two.rs:110:21
    |
-LL | fn shape(is_circle: bool) -> Shape {
-   |          ^^^^^^^^^
+LL | fn shape(_size: u8, is_circle: bool) -> Shape {
+   |                     ^^^^^^^^^
    |
 note: it picks between the two here
-  --> $DIR/bool_picks_one_of_two.rs:75:8
+  --> $DIR/bool_picks_one_of_two.rs:111:8
    |
 LL |     if is_circle { Shape::Circle } else { Shape::Square }
    |        ^^^^^^^^^
    = help: give it an enum with a variant for each
 
 warning: `is_tea` stands for one of two things, `tea` and `coffee`, and a `bool` names neither
-  --> $DIR/bool_picks_one_of_two.rs:80:5
+  --> $DIR/bool_picks_one_of_two.rs:116:5
    |
 LL |     is_tea: bool,
    |     ^^^^^^
    |
 note: the code says `coffee` where it is false
-  --> $DIR/bool_picks_one_of_two.rs:90:5
+  --> $DIR/bool_picks_one_of_two.rs:126:5
    |
 LL |     Brew { is_tea: false, is_hot: true }
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

@@ -1730,7 +1730,7 @@ impl<A: Accessor, const SENTINEL: bool> GlobWalker<A, SENTINEL> {
 
     #[inline]
     fn starts_with_dot(filepath: &[u8]) -> bool {
-        !filepath.is_empty() && filepath[0] == b'.'
+        filepath.first() == Some(&b'.')
     }
 
     const SYNTAX_TOKENS: &'static [u8] = b"*[{?!";

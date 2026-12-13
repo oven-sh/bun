@@ -339,8 +339,8 @@ pub(crate) fn for_each_multipart_entry<C>(
                 while let Some(eql_start) = strings::index_of(value, b"=") {
                     let eql_key = strings::trim(&value[..eql_start], b" \t;");
                     value = &value[eql_start + 1..];
-                    if value.starts_with(b"\"") {
-                        value = &value[1..];
+                    if let Some(rest) = value.strip_prefix(b"\"") {
+                        value = rest;
                     }
 
                     let mut field_value = value;
@@ -405,8 +405,8 @@ pub(crate) fn for_each_multipart_entry<C>(
         }
 
         let mut body = remain;
-        if body.ends_with(b"\r\n") {
-            body = &body[..body.len() - 2];
+        if let Some(rest) = body.strip_suffix(b"\r\n") {
+            body = rest;
         }
         field.value = body;
         field.filename = filename;

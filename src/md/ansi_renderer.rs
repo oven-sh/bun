@@ -1327,7 +1327,7 @@ impl<'a> AnsiRenderer<'a> {
                 self.blank_emitted = true;
             } else if items.len() == 1 && items[0] == b'\n' {
                 // single newline — don't add another
-            } else if items.len() >= 1 && items[items.len() - 1] != b'\n' {
+            } else if items.last().is_some_and(|&it| it != b'\n') {
                 self.write_quote_bars();
                 self.out.write_byte(b'\n');
                 self.col = 0;
@@ -1434,11 +1434,7 @@ impl<'a> AnsiRenderer<'a> {
         // don't alias it.
         let src = core::mem::take(&mut self.code_buf);
         // Strip exactly one trailing newline (parser adds one).
-        let body: &[u8] = if !src.is_empty() && src[src.len() - 1] == b'\n' {
-            &src[0..src.len() - 1]
-        } else {
-            &src
-        };
+        let body: &[u8] = src.strip_suffix(b"\n").unwrap_or(&src);
 
         let top_border: &[u8] = if self.theme.colors {
             "┌─ ".as_bytes()
@@ -2172,13 +2168,10 @@ impl<'s> CellAnsiState<'s> {
                     let body = &seq[4..]; // after "\x1b]8;"
                     // Strip terminator off the end for URL extraction.
                     let body_end: usize = 'blk: {
-                        if body.len() >= 2
-                            && body[body.len() - 2] == 0x1b
-                            && body[body.len() - 1] == b'\\'
-                        {
+                        if matches!(body, [.., 0x1b, b'\\']) {
                             break 'blk body.len() - 2;
                         }
-                        if body.len() >= 1 && body[body.len() - 1] == 0x07 {
+                        if body.last() == Some(&0x07) {
                             break 'blk body.len() - 1;
                         }
                         break 'blk body.len();
@@ -2735,8 +2728,8 @@ fn resolve_local_image_path(src: &[u8], base_dir: Option<&[u8]>) -> Option<Box<[
     // (equivalent to `file:///path`) and real-world file URLs
     // contain %XX escapes for spaces and other reserved chars.
     let mut path: &[u8] = src;
-    if src.starts_with(b"file://") {
-        path = &src[b"file://".len()..];
+    if let Some(rest) = src.strip_prefix(b"file://") {
+        path = rest;
         // Drop `localhost` authority — RFC 8089 treats it as identity.
         if path.starts_with(b"localhost/") {
             path = &path[b"localhost".len()..];

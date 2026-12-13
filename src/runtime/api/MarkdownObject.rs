@@ -569,10 +569,7 @@ impl<'a> ParseRenderer<'a> {
     }
 
     fn get_result(&self) -> JSValue {
-        if self.stack.is_empty() {
-            return JSValue::UNDEFINED;
-        }
-        self.stack[0].children
+        (self.stack.first()).map_or(JSValue::UNDEFINED, |first| first.children)
     }
 
     /// Creates an element node. In React mode, uses the C++ fast path with

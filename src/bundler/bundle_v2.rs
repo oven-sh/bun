@@ -4023,8 +4023,8 @@ pub mod bv2_impl {
                                 template.resolve_dir(&self.transpiler.options.root_dir);
                             }
                             let mut ext: &[u8] = pathname.ext;
-                            if !ext.is_empty() && ext[0] == b'.' {
-                                ext = &ext[1..];
+                            if let Some(rest) = ext.strip_prefix(b".") {
+                                ext = rest;
                             }
                             template.placeholder.ext = ext.to_vec().into_boxed_slice();
                             template.placeholder.replace_backslashes();

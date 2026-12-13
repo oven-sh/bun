@@ -382,9 +382,9 @@ where
                 kind: ArgKind::Long,
             }));
         }
-        if full_arg.starts_with(b"-") {
+        if let Some(rest) = full_arg.strip_prefix(b"-") {
             return Ok(Some(ArgInfo {
-                arg: &full_arg[1..],
+                arg: rest,
                 kind: ArgKind::Short,
             }));
         }

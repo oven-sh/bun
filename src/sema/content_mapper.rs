@@ -69,7 +69,7 @@ const SUPPORTED_VIRTUAL_EXTENSIONS: [&[u8]; 9] = [
 
 /// `IsValidExtension`
 pub(crate) fn is_valid_extension(extension: &[u8]) -> bool {
-    extension.len() > 1 && extension[0] == b'.' && !contains_path_separator(extension)
+    matches!(extension, [b'.', _, ..]) && !contains_path_separator(extension)
 }
 
 pub(crate) fn contains_path_separator(extension: &[u8]) -> bool {

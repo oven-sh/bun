@@ -490,11 +490,7 @@ pub mod fs {
 
         #[inline]
         pub fn ext_without_leading_dot(&self) -> &'a [u8] {
-            if !self.ext.is_empty() && self.ext[0] == b'.' {
-                &self.ext[1..]
-            } else {
-                self.ext
-            }
+            self.ext.strip_prefix(b".").unwrap_or(self.ext)
         }
 
         /// `/bar/foo/index.js` → `foo`; `/bar/foo.js` → `foo`.

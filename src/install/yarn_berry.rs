@@ -1049,15 +1049,15 @@ pub(crate) fn migrate_yarn_berry_lockfile(
                 );
             }
             let mut paths = paths.unwrap_or_default();
-            if paths.is_empty() {
+            let Some(first) = paths.first() else {
                 continue;
-            }
+            };
             let Some(key) = patched_dependency_key(this, entries[inner_idx].name, pid) else {
                 bail!(
                     log,
                     "yarn.lock patches \"{}\" with \"{}\"; bun does not patch packages installed from a project folder",
                     shown(entries[inner_idx].name),
-                    shown(&paths[0]),
+                    shown(first),
                 );
             };
             if paths.len() > 1 {

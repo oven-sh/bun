@@ -111,16 +111,16 @@ pub(crate) enum Format {
 
 impl Format {
     pub(crate) fn sniff(bytes: &[u8]) -> Option<Format> {
-        if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        if matches!(bytes, [0xFF, 0xD8, 0xFF, ..]) {
             return Some(Format::Jpeg);
         }
-        if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Some(Format::Png);
         }
         if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
             return Some(Format::Webp);
         }
-        if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
+        if matches!(bytes, [b'B', b'M', ..]) {
             return Some(Format::Bmp);
         }
         if bytes.len() >= 4 && (&bytes[0..4] == b"II*\x00" || &bytes[0..4] == b"MM\x00*") {

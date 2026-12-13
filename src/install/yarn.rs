@@ -263,7 +263,7 @@ impl<'a> YarnLock<'a> {
 
         while let Some(line_) = lines.next() {
             let line = bun_core::trim_right(line_, b" \r\t");
-            if line.is_empty() || line[0] == b'#' {
+            if matches!(line.first(), None | Some(b'#')) {
                 continue;
             }
 

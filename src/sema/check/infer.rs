@@ -2883,8 +2883,8 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getCommonSupertype`
     fn common_supertype(&mut self, types: &[TypeId]) -> TypeId {
-        if types.len() == 1 {
-            return types[0];
+        if let &[only] = types {
+            return only;
         }
         // Nullable members are set aside and added back at the end.
         let is_nullable = |m: TypeId| m.is_undefined() || m.is_null();

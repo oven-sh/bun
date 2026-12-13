@@ -563,8 +563,8 @@ impl<Id> ComptimeClap<Id> {
                 pos.push(arg.value.unwrap());
                 if opt.stop_after_positional_at > 0 && pos.len() >= opt.stop_after_positional_at {
                     let mut remaining_ = stream.iter.remain();
-                    let first: &[u8] = if !remaining_.is_empty() {
-                        remaining_[0]
+                    let first: &[u8] = if let Some(&first) = remaining_.first() {
+                        first
                     } else {
                         b""
                     };

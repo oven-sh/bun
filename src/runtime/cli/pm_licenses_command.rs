@@ -70,8 +70,7 @@ impl PmLicensesCommand {
         let log_level = pm.options.log_level;
         let not_silent = log_level != LogLevel::Silent;
 
-        if positionals.len() > 1 {
-            let subcommand = positionals[1];
+        if let Some(&subcommand) = positionals.get(1) {
             if !strings::eql_comptime(subcommand, b"list")
                 && !strings::eql_comptime(subcommand, b"ls")
             {

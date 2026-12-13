@@ -4,11 +4,11 @@ use crate::DELIMITER;
 
 fn trim_path_delimiters(input: &[u8]) -> &[u8] {
     let mut trimmed = input;
-    while !trimmed.is_empty() && trimmed[0] == DELIMITER {
-        trimmed = &trimmed[1..];
+    while let Some(rest) = trimmed.strip_prefix(&[DELIMITER]) {
+        trimmed = rest;
     }
-    while !trimmed.is_empty() && trimmed[trimmed.len() - 1] == DELIMITER {
-        trimmed = &trimmed[0..trimmed.len() - 1];
+    while let Some(rest) = trimmed.strip_suffix(&[DELIMITER]) {
+        trimmed = rest;
     }
     trimmed
 }

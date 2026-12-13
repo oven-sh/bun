@@ -265,8 +265,7 @@ fn stays_in_checkout(path: &[u8]) -> bool {
     if cfg!(windows) {
         return bun_patch::is_safe_patch_path(path);
     }
-    !path.is_empty()
-        && path[0] != b'/'
+    path.first().is_some_and(|&it| it != b'/')
         && !strings::contains_char(path, 0)
         && !strings::split(path, b"/").any(|part| part == b"..")
 }

@@ -1273,10 +1273,10 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 self.saw_utf8_bom = true;
             } else if matches!(self.encoding, InputEncoding::Text | InputEncoding::Latin1) {
                 // A JS string is characters, not bytes: nothing to detect.
-            } else if bytes.starts_with(b"\xFE\xFF") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::BigEndian)?;
-            } else if bytes.starts_with(b"\xFF\xFE") {
-                self.transcode_utf16(&bytes[2..], ByteOrder::LittleEndian)?;
+            } else if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
+                self.transcode_utf16(rest, ByteOrder::BigEndian)?;
+            } else if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
+                self.transcode_utf16(rest, ByteOrder::LittleEndian)?;
             } else if bytes.starts_with(b"\x00<") {
                 self.transcode_utf16(bytes, ByteOrder::BigEndian)?;
                 self.needs_utf16_declaration = true;

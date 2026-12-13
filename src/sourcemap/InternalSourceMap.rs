@@ -873,8 +873,8 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
         remain = &remain[gc.start as usize..];
 
         if remain.is_empty() || remain[0] == b',' || remain[0] == b';' {
-            if !remain.is_empty() && remain[0] == b',' {
-                remain = &remain[1..];
+            if let Some(rest) = remain.strip_prefix(b",") {
+                remain = rest;
             }
             continue;
         }
@@ -907,8 +907,8 @@ pub fn from_vlq(vlq: &[u8]) -> Result<Box<[u8]>, FromVlqError> {
             }
             remain = &remain[ni.start as usize..];
         }
-        if !remain.is_empty() && remain[0] == b',' {
-            remain = &remain[1..];
+        if let Some(rest) = remain.strip_prefix(b",") {
+            remain = rest;
         }
 
         builder.append_mapping(&SourceMapState {

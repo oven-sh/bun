@@ -173,11 +173,7 @@ impl Loader {
     pub(crate) const NAMES: &'static __ComptimeStringMap_LOADER_NAMES = &LOADER_NAMES;
 
     pub fn from_string(slice_: &[u8]) -> Option<Loader> {
-        let slice = if !slice_.is_empty() && slice_[0] == b'.' {
-            &slice_[1..]
-        } else {
-            slice_
-        };
+        let slice = slice_.strip_prefix(b".").unwrap_or(slice_);
         Self::NAMES.get(slice).copied().or_else(|| {
             // Exact match missed; retry case-insensitively (keys are lowercase).
             Self::NAMES.get_ascii_case_insensitive(slice).copied()

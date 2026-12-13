@@ -962,9 +962,7 @@ impl<'a> Linker<'a> {
         };
         let newline = newline as usize;
         let chunk_without_newline = &chunk[0..newline];
-        if !(!chunk_without_newline.is_empty()
-            && chunk_without_newline[chunk_without_newline.len() - 1] == b'\r')
-        {
+        if chunk_without_newline.last() != Some(&b'\r') {
             // Nothing to do!
             return;
         }

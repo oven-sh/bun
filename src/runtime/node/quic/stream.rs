@@ -1287,7 +1287,7 @@ pub(super) extern "C" fn on_stream_read(qs: &QuicStream, stream: &lsquic::Stream
                 let mut fields = pairs.as_chunks::<2>().0.iter();
                 fields.find(|kv| kv[0] == name).map(|kv| kv[1].as_slice())
             };
-            let has_status = field(b":status").map(|status| status.len() == 3 && status[0] == b'1');
+            let has_status = field(b":status").map(|status| matches!(status, [b'1', _, _]));
             // A :status in a request is malformed: node's nghttp3 resets the
             // stream (RFC 9114 §4.1.2), and routing it to `oninfo` would leave
             // the request unanswered until the idle timeout.

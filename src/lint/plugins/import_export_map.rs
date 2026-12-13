@@ -483,9 +483,13 @@ impl<'a> ExportMaps<'a> {
         map.entry(interop, Some(name)).is_some()
     }
 
-    /// `hasDeep`. Returns `found` and `path`. A query that recurs while it's still running counts as not found, where
-    /// upstream overflows the stack.
-    pub(crate) fn has_deep(&self, map: ExportMap<'a>, name: &[u8]) -> (bool, Vec<ExportMap<'a>>) {
+    /// `hasDeep`. `Err` holds the `path` if `name` isn't found. A query that recurs while it's still running counts as
+    /// not found, where upstream overflows the stack.
+    pub(crate) fn has_deep(
+        &self,
+        map: ExportMap<'a>,
+        name: &[u8],
+    ) -> Result<(), Vec<ExportMap<'a>>> {
         let interop = self.is_es_module_interop();
         let mut running: Vec<HasDeep<'a, '_>> = Vec::new();
         let mut visited = FxHashSet::default();
@@ -495,13 +499,13 @@ impl<'a> ExportMaps<'a> {
                 let rest = None;
                 running.push(HasDeep { this, name, rest });
                 if this.entry(interop, name).is_some() {
-                    return (true, HasDeep::path_of(&running));
+                    return Ok(());
                 }
                 let is_new = visited.insert((this.id(), name));
                 if let Some(reexports) = this.reexport(name) {
                     // "if import is ignored, return explicit 'null'"
                     let Some(imported) = self.resolve_import(this, &reexports.source) else {
-                        return (true, HasDeep::path_of(&running));
+                        return Ok(());
                     };
                     let local = reexports.local.as_deref();
                     // "safeguard against cycles, only if name matches"
@@ -520,17 +524,17 @@ impl<'a> ExportMaps<'a> {
                 }
             }
             let Some((top, callers)) = running.split_last_mut() else {
-                return (false, Vec::new());
+                return Err(Vec::new());
             };
             match top.rest.as_mut().and_then(Rest::next) {
-                Some(None) => return (true, HasDeep::path_of(&running)),
+                Some(None) => return Ok(()),
                 // "safeguard against cycles"
                 Some(Some(inner_map)) if inner_map.is(top.this) => {}
                 Some(Some(inner_map)) => call = Some((inner_map, top.name)),
                 // This call didn't find it, and neither did the callers that just return its result.
                 None => match callers.iter().rposition(|it| it.rest.is_some()) {
                     Some(caller) => running.truncate(caller + 1),
-                    None => return (false, HasDeep::path_of(&running)),
+                    None => return Err(HasDeep::path_of(&running)),
                 },
             }
         }

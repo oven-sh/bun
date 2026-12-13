@@ -799,15 +799,9 @@ impl<'bump> Parser<'bump> {
             });
         }
 
-        while if self.inside_subshell.is_none() {
-            !self.r#match(TokenTag::Eof)
-        } else {
-            !self.match_any(&[
-                TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+        while match self.inside_subshell {
+            None => !self.r#match(TokenTag::Eof),
+            Some(kind) => !self.match_any(&[TokenTag::Eof, kind.closing_tok()]),
         } {
             self.skip_newlines();
             stmts.push(self.parse_stmt()?);
@@ -831,17 +825,14 @@ impl<'bump> Parser<'bump> {
 
         let mut exprs = bun_alloc::ArenaVec::new_in(self.alloc);
 
-        while if self.inside_subshell.is_none() {
-            !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.match_any(&[
+        while match self.inside_subshell {
+            None => !self.match_any(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof]),
+            Some(kind) => !self.match_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
             let expr = self.parse_expr()?;
             if self.r#match(TokenTag::Ampersand) {
@@ -1160,16 +1151,15 @@ impl<'bump> Parser<'bump> {
         until: &[IfClauseTok],
     ) -> ParseResult<SmolList<'bump, ast::Stmt<'bump>>> {
         let mut ret: SmolList<'bump, ast::Stmt<'bump>> = SmolList::EMPTY;
-        while if self.inside_subshell.is_none() {
-            !self.peek_any_comptime_ifclausetok(until) && !self.peek_any_comptime(&[TokenTag::Eof])
-        } else {
-            !self.peek_any_ifclausetok(until)
-                && !self.peek_any(&[
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                    TokenTag::Eof,
-                ])
+        while match self.inside_subshell {
+            None => {
+                !self.peek_any_comptime_ifclausetok(until)
+                    && !self.peek_any_comptime(&[TokenTag::Eof])
+            }
+            Some(kind) => {
+                !self.peek_any_ifclausetok(until)
+                    && !self.peek_any(&[kind.closing_tok(), TokenTag::Eof])
+            }
         } {
             self.skip_newlines();
             let stmt = self.parse_stmt()?;
@@ -1290,17 +1280,16 @@ impl<'bump> Parser<'bump> {
 
     fn parse_simple_cmd(&mut self) -> ParseResult<ast::CmdOrAssigns<'bump>> {
         let mut assigns = bun_alloc::ArenaVec::new_in(self.alloc);
-        while if self.inside_subshell.is_none() {
-            !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
-        } else {
-            !self.check_any(&[
+        while match self.inside_subshell {
+            None => {
+                !self.check_any_comptime(&[TokenTag::Semicolon, TokenTag::Newline, TokenTag::Eof])
+            }
+            Some(kind) => !self.check_any(&[
                 TokenTag::Semicolon,
                 TokenTag::Newline,
                 TokenTag::Eof,
-                self.inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok(),
-            ])
+                kind.closing_tok(),
+            ]),
         } {
             if let Some(assign) = self.parse_assign()? {
                 assigns.push(assign);
@@ -1490,14 +1479,7 @@ impl<'bump> Parser<'bump> {
                     false
                 }
                 Token::Eof | Token::Semicolon | Token::Newline => false,
-                t => {
-                    !(self.inside_subshell.is_some()
-                        && self
-                            .inside_subshell
-                            .expect("infallible: checked is_some")
-                            .closing_tok()
-                            == t.tag())
-                }
+                t => !self.closes_subshell(t.tag()),
             } {
                 let next = self.peek_n(1);
                 let next_delimits = self.delimits(next);
@@ -1654,8 +1636,7 @@ impl<'bump> Parser<'bump> {
         }
 
         Ok(match atoms.len() {
-            0 => None,
-            1 => Some(ast::Atom::new_simple(atoms.into_iter().next().unwrap())),
+            0 | 1 => atoms.pop().map(ast::Atom::new_simple),
             _ => Some(ast::Atom::Compound(ast::CompoundAtom {
                 atoms: atoms.into_bump_slice(),
                 brace_expansion_hint: has_brace_open && has_brace_close && has_comma,
@@ -1695,13 +1676,12 @@ impl<'bump> Parser<'bump> {
     }
 
     fn is_at_end(&self) -> bool {
-        self.peek().tag() == TokenTag::Eof
-            || (self.inside_subshell.is_some()
-                && self
-                    .inside_subshell
-                    .expect("infallible: checked is_some")
-                    .closing_tok()
-                    == self.peek().tag())
+        self.peek().tag() == TokenTag::Eof || self.closes_subshell(self.peek().tag())
+    }
+
+    fn closes_subshell(&self, tag: TokenTag) -> bool {
+        self.inside_subshell
+            .is_some_and(|kind| kind.closing_tok() == tag)
     }
 
     fn expect(&mut self, toktag: TokenTag) -> Token {
@@ -1728,12 +1708,7 @@ impl<'bump> Parser<'bump> {
             || tag == TokenTag::Semicolon
             || tag == TokenTag::Eof
             || tag == TokenTag::Newline
-            || (self.inside_subshell.is_some()
-                && tag
-                    == self
-                        .inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok())
+            || self.closes_subshell(tag)
     }
 
     fn expect_delimit(&mut self) -> Token {
@@ -1742,12 +1717,9 @@ impl<'bump> Parser<'bump> {
             || self.check(TokenTag::Semicolon)
             || self.check(TokenTag::Newline)
             || self.check(TokenTag::Eof)
-            || (self.inside_subshell.is_some()
-                && self.check(
-                    self.inside_subshell
-                        .expect("infallible: checked is_some")
-                        .closing_tok(),
-                ))
+            || self
+                .inside_subshell
+                .is_some_and(|kind| self.check(kind.closing_tok()))
         {
             return self.advance();
         }
@@ -2754,7 +2726,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             if next.escaped || next.char != u32::from(b'|') {
                                 self.tokens.push(Token::Pipe);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoublePipe);
                             }
                             fell_through = true;
@@ -2813,7 +2785,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             } else if next.escaped || next.char != u32::from(b'&') {
                                 self.tokens.push(Token::Ampersand);
                             } else {
-                                self.eat().expect("unreachable");
+                                let _ = self.eat();
                                 self.tokens.push(Token::DoubleAmpersand);
                             }
                             fell_through = true;
@@ -3401,7 +3373,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                     }
                     c if (u32::from(b'0')..=u32::from(b'9')).contains(&c) => {
                         is_int = true;
-                        self.eat().unwrap();
+                        let _ = self.eat();
                         self.append_char_to_str_pool(char)?;
                         i += 1;
                         continue;
@@ -3442,7 +3414,7 @@ impl<'bump, 'src, const ENCODING: StringEncoding> Lexer<'bump, 'src, ENCODING> {
                             || (u32::from(b'A')..=u32::from(b'Z')).contains(&c)
                             || c == u32::from(b'_') =>
                         {
-                            self.eat().expect("unreachable");
+                            let _ = self.eat();
                             self.append_char_to_str_pool(char)?;
                         }
                         _ => return Ok(TextRange { start, end: self.j }),
@@ -4009,7 +3981,7 @@ pub(crate) fn escape_utf16<const ADD_QUOTES: bool>(
                 i += 1;
                 break 'brk c as u32;
             }
-            // `utf16_codepoint` never sets `.fail`,
+            // `utf16_codepoint` never reports `failed()`,
             // so an `is_invalid` early-return would be dead; use the non-FFFD variant.
             let ret = strings::utf16_codepoint(&str[i..]);
             i += ret.len as usize;

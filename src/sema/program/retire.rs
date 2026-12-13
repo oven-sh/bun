@@ -287,7 +287,7 @@ impl<'s> ModuleCell<'s> {
 
     fn is_read_without_reference(&self) -> bool {
         self.tree_readers == TreeReaders::EveryTask
-            || !self.is_closed
+            || !self.is_closed()
             || self.imports_from_unresolved_reexports
             // Not `facts.has_export_stars`, which stays set after `free_tree`.
             || !self.trees().bound.export_stars.is_empty()

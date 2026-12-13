@@ -190,7 +190,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             context: EvalContext {
                 flags: EvalScopeFlags::default(),
                 this_scope: None,
-                owner: CodeUnit::File,
                 class: None,
             },
             entered_from_parameters: FunctionScopes::new(),
@@ -390,7 +389,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
 
     fn add_owner_bindings(&mut self, scope: ScopeId, depth: u32) {
         let flags = self.context.flags;
-        let owner = self.context.owner;
+        let owner = self.lowering.file.bound.code_unit(scope);
         let arguments_depth = self.compute_parameter_depth(Binding::Arguments(owner), scope, depth);
         self.add_arguments_binding(owner, arguments_depth);
         let new_target = BindingRef::Slot(scope, ScopeSlot::NewTarget);
@@ -550,7 +549,7 @@ impl EvalRecord<'_, '_, '_, '_, '_, '_> {
             }
             return;
         }
-        if self.context.owner == CodeUnit::File {
+        if self.context.this_scope.is_none() {
             self.add_arguments_binding(CodeUnit::File, depth);
         }
         let scope = module::file_scope(self.lowering.file);

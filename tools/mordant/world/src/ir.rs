@@ -168,7 +168,8 @@ facts! {
         Slice(item: Ty),
         FnDef(def: Def, args: Box<[Arg]>),
         FnPtr(inputs: Box<[Ty]>, output: Ty),
-        Closure(def: Def, captures: Box<[Ty]>),
+        /// With the arguments of the function that it is written in.
+        Closure(def: Def, captures: Box<[Ty]>, args: Box<[Arg]>),
         Dyn(principal: Option<Def>),
         Param(name: Sym),
         /// An associated type that depends on a parameter.
@@ -225,6 +226,29 @@ facts! {
         pub trait_args: Box<[Arg]>,
         pub self_ty: Ty,
         pub is_negative: bool,
+        pub assoc_tys: Box<[AssocTy]>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct AssocTy {
+        /// The trait's item.
+        pub item: Def,
+        /// The item of the impl, or of the trait for a default, whose parameters `ty` names.
+        pub owner: Def,
+        pub ty: Ty,
+    }
+
+    /// The parameters of an item of any crate that has some, or that is in an impl or a trait.
+    #[derive(Clone, Debug)]
+    pub struct Generics {
+        pub def: Def,
+        /// The impl or the trait that the item is in.
+        pub parent: Option<Def>,
+        /// In the order of the arguments, so those of what is around the item come first.
+        pub params: Box<[Sym]>,
+        /// A trait and its arguments, of which the first is the type that implements it.
+        /// Supertraits are listed too, `Sized` is not. A trait lists those of its associated types.
+        pub bounds: Box<[(Def, Box<[Arg]>)]>,
     }
 
     /// A function, closure, constant or static of the workspace.
@@ -352,6 +376,8 @@ facts! {
         pub ty: Ty,
         /// The `const` item that the code names.
         pub item: Option<Def>,
+        /// The arguments of `item`.
+        pub args: Box<[Arg]>,
         pub value: Value,
     }
 

@@ -1,5 +1,5 @@
 use super::module_cache::name_of_module_cache;
-use super::resolver::{AliasSource, ExprState, HolderKind, ResolvedValue, Resolver};
+use super::resolver::{AliasSource, ExprState, HolderKind, PartOfFile, ResolvedValue, Resolver};
 use super::{BuiltinPath, ResolveInput};
 use crate::builtins::table::{self, BuiltinFlags, BuiltinId, BuiltinKind, Scope};
 use bun_sema::atom::Atom;
@@ -131,8 +131,13 @@ impl Resolver<'_, '_> {
 
     pub(super) fn collect_declared_aliases(&mut self) {
         let input = self.input;
-        if let Some(facts) = self.facts {
-            self.add_declared_aliases_of_part(facts);
+        if let Some(PartOfFile {
+            ranges,
+            facts: Some(facts),
+            ..
+        }) = self.part
+        {
+            self.add_declared_aliases_of_part(ranges, facts);
             self.collect_entity_aliases();
             return;
         }

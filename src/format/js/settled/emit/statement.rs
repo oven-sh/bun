@@ -106,7 +106,7 @@ impl Emitter<'_, '_> {
 
     fn expression_statement(&mut self, id: Id) {
         let node = self.node(id);
-        if !self.has_semicolons {
+        if self.semicolons.is_as_needed() {
             let first = self.src.get(node.start as usize);
             let needs_semicolon = self.kind(node.a) == K::Arrow
                 || matches!(first, Some(b'(' | b'[' | b'`' | b'+' | b'-' | b'/' | b'<'));

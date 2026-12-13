@@ -1956,11 +1956,9 @@ mod stdio_stores {
         feature.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let store = slot.with(|cell| {
             let mut s = cell.borrow_mut();
-            if s.is_none() {
-                *s = Some(build_store(fd_number, is_atty));
-            }
             // store.ref() — extra +1 for the new Blob.
-            s.as_ref().unwrap().clone()
+            s.get_or_insert_with(|| build_store(fd_number, is_atty))
+                .clone()
         });
         Blob::init_with_store(store, global_this).into_js(global_this)
     }

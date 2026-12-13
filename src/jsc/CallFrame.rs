@@ -46,7 +46,7 @@ impl JSGlobalObject {
 }
 
 /// This is an advanced iterator struct which is used by various APIs. In
-/// Node.fs, `will_be_async` is set to true which allows string/path APIs to
+/// Node.fs, `call` is set to `Async` which allows string/path APIs to
 /// know if they have to do threadsafe clones.
 pub struct ArgumentsSlice<'a> {
     /// Backing storage for `remaining()`; `Cow` so an owning caller can pass `Owned`.
@@ -54,9 +54,15 @@ pub struct ArgumentsSlice<'a> {
     /// Cursor into `remaining_buf`; advances on `eat()`.
     remaining_start: usize,
     pub vm: &'a VirtualMachine,
-    pub will_be_async: bool,
-    /// An errno a converter met under `will_be_async`; the binding rejects its promise with it.
-    pub deferred_error: Option<Box<bun_sys::SystemError>>,
+    pub call: CallKind,
+}
+
+pub enum CallKind {
+    Sync,
+    Async {
+        /// An errno a converter met; the binding rejects its promise with it.
+        deferred_error: Option<Box<bun_sys::SystemError>>,
+    },
 }
 
 impl<'a> ArgumentsSlice<'a> {
@@ -71,9 +77,13 @@ impl<'a> ArgumentsSlice<'a> {
             remaining_buf: Cow::Borrowed(slice),
             remaining_start: 0,
             vm,
-            will_be_async: false,
-            deferred_error: None,
+            call: CallKind::Sync,
         }
+    }
+
+    #[inline]
+    pub fn will_be_async(&self) -> bool {
+        matches!(self.call, CallKind::Async { .. })
     }
 
     pub fn eat(&mut self) {

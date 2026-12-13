@@ -41,7 +41,6 @@ impl PackageManager {
     pub fn manifest_disk_cache_ctx(&mut self) -> crate::package_manifest_map::DiskCacheCtx {
         let enable_manifest_cache = self.options.enable.manifest_cache();
         crate::package_manifest_map::DiskCacheCtx {
-            enable_manifest_cache,
             enable_manifest_cache_control: self.options.enable.manifest_cache_control(),
             cache_directory: enable_manifest_cache.then(|| get_cache_directory(self).handle.fd()),
             timestamp_for_manifest_cache_control: self.timestamp_for_manifest_cache_control,
@@ -155,13 +154,11 @@ pub fn get_temporary_directory(this: &mut PackageManager) -> &'static TemporaryD
 pub fn try_get_temporary_directory(
     this: &mut PackageManager,
 ) -> Result<&'static TemporaryDirectory, DirectoryError> {
-    // Split get/set so the closure doesn't need to capture `this`.
     if let Some(td) = GET_TEMPORARY_DIRECTORY_ONCE.get() {
         return Ok(td);
     }
     let td = get_temporary_directory_run(this)?;
-    let _ = GET_TEMPORARY_DIRECTORY_ONCE.set(td);
-    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get().expect("just set"))
+    Ok(GET_TEMPORARY_DIRECTORY_ONCE.get_or_init(|| td))
 }
 
 pub struct TemporaryDirectory {

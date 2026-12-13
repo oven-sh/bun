@@ -116,7 +116,7 @@ impl World {
     pub fn built_out_of_sight(&self) -> FastSet<Def> {
         let handed_on: FastSet<&str> = (self.defs())
             .filter(|&it| self.def(it).kind == DefKind::Ctor)
-            .filter(|&it| !self.calls().callers(it).is_empty())
+            .filter(|&it| !self.may_call().callers(it).is_empty())
             .map(|it| self.path(it))
             .flat_map(|path| [path, path.rsplit_once("::").map_or(path, |it| it.0)])
             .collect();
@@ -138,6 +138,12 @@ impl World {
         open.chain(punned).collect()
     }
 
+    /// `krate::Type::field`, the way [`Patterns`](crate::Patterns) name a field.
+    pub fn field_path(&self, id: FieldId) -> String {
+        let name = self.field(id).map_or("", |it| self.str(it.name));
+        format!("{}::{name}", self.path(id.adt))
+    }
+
     /// Whether the type, or a type that it names, passes the test.
     pub fn mentions(&self, ty: Ty, test: &impl Fn(Ty) -> bool) -> bool {
         let any = |tys: &[Ty]| tys.iter().any(|&it| self.mentions(it, test));
@@ -147,7 +153,7 @@ impl World {
                 | TyKind::Ptr(_, it)
                 | TyKind::Array(it, _)
                 | TyKind::Slice(it) => self.mentions(*it, test),
-                TyKind::Tuple(items) | TyKind::Closure(_, items) => any(items),
+                TyKind::Tuple(items) | TyKind::Closure(_, items, _) => any(items),
                 TyKind::Adt(_, args) | TyKind::Alias(_, args) => args.iter().any(|arg| match arg {
                     Arg::Ty(it) => self.mentions(*it, test),
                     _ => false,

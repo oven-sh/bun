@@ -1839,7 +1839,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         self.leave_list(lists);
         self.expect(T::CloseBracket);
-        if self.reports_like_oxc() && self.s.tuple_elems[base..].iter().any(|it| it.optional) {
+        if self.reports_like_oxc()
+            && self.s.tuple_elems[base..]
+                .iter()
+                .any(TupleElem::is_optional)
+        {
             oxc::tuple_elements(&mut self.f.diagnostics, &self.s.tuple_elems[base..]);
         }
         let elements = take_span!(self, tuple_elems, base);
@@ -1868,9 +1872,10 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             written: TypeNodeId::NONE,
             member_type: TupleMemberType::Plain,
             name: Atom::NONE,
-            optional: false,
-            rest: has_dots,
-            has_dots,
+            form: match has_dots {
+                true => TupleElemForm::Rest,
+                false => TupleElemForm::Required,
+            },
             start,
             end: 0,
         };
@@ -1878,7 +1883,12 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             element.name = self.lx.atom;
             self.note_name_in_type(element.name, start);
             self.next_after_name();
-            element.optional = self.eat(T::Question);
+            if self.eat(T::Question) {
+                element.form = match has_dots {
+                    true => TupleElemForm::OptionalAfterDots,
+                    false => TupleElemForm::Optional,
+                };
+            }
             self.expect(T::Colon);
             // `parseTupleElementType`
             let type_start = self.pos();
@@ -1887,7 +1897,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             element.written = element.ty;
             element.end = self.prev_end();
             if has_dots_before_type
-                || has_dots && element.optional
+                || element.form == TupleElemForm::OptionalAfterDots
                 || self.last_nullable_type == (element.ty, element.end)
             {
                 self.check_named_tuple_member(&mut element, type_start, has_dots_before_type);
@@ -1898,7 +1908,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             element.ty = self.type_in_list();
             if !has_dots && let Some(ty) = self.unwrap_nullable_type(element.ty) {
                 element.ty = ty;
-                element.optional = true;
+                element.form = TupleElemForm::Optional;
             }
             element.written = element.ty;
             element.end = self.prev_end();
@@ -1964,11 +1974,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             let members = self.f.list(&[operand, undefined]);
             element.ty = self.add_type(TypeNodeKind::Union(members), type_start, element.end);
         }
-        if element.has_dots && element.optional {
+        if element.form == TupleElemForm::OptionalAfterDots {
             let at = (element.start, element.end);
             self.flag(DiagnosticKind::Grammar, 5085, at, &[]);
-            // `getTupleElementFlags`: it counts as optional, not as rest.
-            element.rest = false;
             element.ty = self.rest_element_type(element.ty);
         }
     }

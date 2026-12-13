@@ -17,7 +17,7 @@ use super::interop::{ModuleKind, SyntheticExportRule};
 use super::module_set::ModuleSet;
 use super::namespace_members::find_outermost_type_assertion;
 use super::order::{FileText, SitePosition};
-use super::plan::{Member, Shape};
+use super::plan::{KnownMarker, Member, Shape};
 use super::requests::{FileScan, ScannedSite, Scans};
 use super::synthetic_exports::SyntheticExports;
 use super::wrapped::{InnerModule, InnerModuleKind, WrappedModules, parent_of_pattern};
@@ -115,7 +115,7 @@ pub(in crate::modules) struct ModuleEntries {
     pub is_replaced_late: bool,
     pub exports_ordinary_object: bool,
     pub exports_function: bool,
-    pub marker: Option<bool>,
+    pub marker: Option<KnownMarker>,
     pub names: Vec<NameEntry>,
 }
 
@@ -267,14 +267,23 @@ struct DefinedGetter {
     is_fixed: bool,
 }
 
+#[derive(Copy, Clone, Debug)]
+pub(in crate::modules) enum FixedTarget {
+    Member {
+        module: ModuleRef,
+        name: Atom,
+        /// The variable that holds the exports the getter reads, until then undefined or uninitialized.
+        holder: SymbolId,
+    },
+    Binding(Sym),
+}
+
 /// A getter that the exports have for good before their module runs anything that others may see.
 #[derive(Copy, Clone, Debug)]
 pub(in crate::modules) struct FixedGetter {
     name: Atom,
-    pub target: AliasTarget,
+    pub target: FixedTarget,
     pub returned: ExprId,
-    /// The variable that holds the exports the getter reads, until then undefined or uninitialized.
-    pub holder: Option<SymbolId>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -311,11 +320,11 @@ enum Marker {
 }
 
 impl Marker {
-    fn known(self) -> Option<bool> {
+    fn known(self) -> Option<KnownMarker> {
         match self {
             Marker::Unknown | Marker::LeftToStars => None,
-            Marker::Absent => Some(false),
-            Marker::Present { .. } => Some(true),
+            Marker::Absent => Some(KnownMarker::Absent),
+            Marker::Present { .. } => Some(KnownMarker::Present),
         }
     }
 
@@ -1397,11 +1406,17 @@ enum NewValue {
 }
 
 #[derive(Copy, Clone)]
+struct StoredLiteral {
+    node: ExprId,
+    /// Of the name under which it is stored.
+    declared_at: Option<StmtId>,
+}
+
+#[derive(Copy, Clone)]
 struct Replacement {
     node: ExprId,
     position: SitePosition,
-    literal: Option<ExprId>,
-    declared_at: Option<StmtId>,
+    literal: Option<StoredLiteral>,
     value: Option<ExprId>,
     stores_ordinary_object: bool,
 }
@@ -1907,15 +1922,18 @@ impl Scan<'_, '_, '_> {
                 && self.runs_nothing_else_in_front_of(alias.start)
         });
         let getters = fixed.filter_map(|alias| {
-            let holder = match alias.target {
-                AliasTarget::Binding { .. } => None,
-                AliasTarget::Member { .. } => Some(self.find_holder_of_returned(alias.returned)?),
+            let target = match alias.target {
+                AliasTarget::Binding { symbol, .. } => FixedTarget::Binding(symbol),
+                AliasTarget::Member { module, name, .. } => FixedTarget::Member {
+                    module,
+                    name,
+                    holder: self.find_holder_of_returned(alias.returned)?,
+                },
             };
             Some(FixedGetter {
                 name: alias.name,
-                target: alias.target,
+                target,
                 returned: alias.returned,
-                holder,
             })
         });
         getters.collect()
@@ -2166,12 +2184,17 @@ impl Scan<'_, '_, '_> {
             node,
             position: self.position_of(node),
             literal: match named {
-                Some((literal, _)) => Some(literal),
-                None => of_statement.filter(|&value| {
-                    !find_parts_of_object(hir, self.text.builtins, value).is_empty()
+                Some((node, declared_at)) => Some(StoredLiteral {
+                    node,
+                    declared_at: Some(declared_at),
                 }),
+                None => of_statement
+                    .filter(|&it| !find_parts_of_object(hir, self.text.builtins, it).is_empty())
+                    .map(|node| StoredLiteral {
+                        node,
+                        declared_at: None,
+                    }),
             },
-            declared_at: named.map(|(_, declared_at)| declared_at),
             value,
             stores_ordinary_object: value.is_some_and(|it| self.makes_ordinary_object(it, 0)),
         });
@@ -2485,9 +2508,9 @@ impl Scan<'_, '_, '_> {
         is_seen_alone
             && match replacement.literal {
                 Some(literal) => {
-                    let is_added = self.add_literal(literal, replacement.node);
+                    let is_added = self.add_literal(literal.node, replacement.node);
                     if is_added {
-                        self.found.evaluated_at_store = replacement.declared_at;
+                        self.found.evaluated_at_store = literal.declared_at;
                     }
                     is_added
                 }
@@ -2694,27 +2717,29 @@ impl Scan<'_, '_, '_> {
         };
         let written = match &creations[..] {
             _ if found.alias_of(known::__esModule).is_some() => None,
-            [] => Some(false),
+            [] => Some(KnownMarker::Absent),
             [creation] => (creation.is_in_order()
                 && (is_true(creation.value_node) || is_marked_by_call(creation))
                 && text.statement_of(creation.node).is_some()
                 && !is_read_before(creation)
                 && (!found.is_half || self.runs_nothing_else_in_front_of(creation.start)))
-            .then_some(true),
+            .then_some(KnownMarker::Present),
             _ => None,
         };
         let marker = written.filter(|_| written == self.summary.marker);
-        let is_left_to_stars = written == Some(false)
+        let is_left_to_stars = written == Some(KnownMarker::Absent)
             && self.summary.marker.is_none()
             && !(found.stars.is_empty() && found.spreads.is_empty());
         let is_defined_without_store = creations.iter().any(is_marked_by_call)
-            || (written == Some(false) && self.summary.marker != Some(false) && !is_left_to_stars);
-        if is_defined_without_store && marker != Some(true) {
+            || (written == Some(KnownMarker::Absent)
+                && self.summary.marker != Some(KnownMarker::Absent)
+                && !is_left_to_stars);
+        if is_defined_without_store && marker != Some(KnownMarker::Present) {
             self.found.has_names = false;
             return;
         }
         let found = &mut self.found;
-        if let (Some(true), [creation]) = (marker, &creations[..]) {
+        if let (Some(KnownMarker::Present), [creation]) = (marker, &creations[..]) {
             found.marker = Marker::Present {
                 is_fixed: creation.writability == Writability::Fixed,
                 is_hidden_from_loops: !creation.is_enumerable,
@@ -2723,7 +2748,7 @@ impl Scan<'_, '_, '_> {
             found.erased.extend(text.statement_of(creation.node));
             found.creations.retain(|it| it.name != known::__esModule);
             found.defined_values.retain(|it| it.1 != known::__esModule);
-        } else if marker == Some(false) {
+        } else if marker == Some(KnownMarker::Absent) {
             found.marker = Marker::Absent;
         } else if is_left_to_stars {
             found.marker = Marker::LeftToStars;
@@ -3037,7 +3062,7 @@ fn scan_own_text(
             _ => {}
         }
     }
-    if !hir.is_js {
+    if !hir.is_js() {
         for statement in (hir.ids(hir.body)).chain(bound.export_assignments_in_namespaces(hir)) {
             let statement: StmtId = statement;
             if let StmtKind::ExportAssign(value) = hir[statement].kind {
@@ -3453,7 +3478,7 @@ impl CommonJsTexts {
             let copies_hidden_names = matches!(star.form, StarForm::CopiesHiddenNames { .. });
             let is_followed_unmarked =
                 brings_no_marker && !copies_hidden_names && !star.redefines_names();
-            if text.marker.known() != Some(true) && !is_followed_unmarked {
+            if text.marker.known() != Some(KnownMarker::Present) && !is_followed_unmarked {
                 return None;
             }
             let names = create_entries(source).names;
@@ -3616,7 +3641,7 @@ impl CommonJsTexts {
     fn forget_markers_that_may_change(&mut self, modules: &ModuleSet, taken: &TakenObjects) {
         let text_of = |module: ModuleRef| Some(&self.modules[self.index.find(module)?]);
         let lacks_marker = |module: &ModuleRef| {
-            text_of(*module).is_some_and(|text| text.marker.known() != Some(true))
+            text_of(*module).is_some_and(|text| text.marker.known() != Some(KnownMarker::Present))
         };
         let own_calls = self.modules.iter().flat_map(|text| {
             let calls = text.names_called.iter();
@@ -3675,7 +3700,7 @@ impl CommonJsTexts {
         }
     }
 
-    pub(super) fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub(super) fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         self.modules[self.index.find(module)?].marker.known()
     }
 
@@ -3741,7 +3766,7 @@ fn create_entries(text: &ModuleText) -> ModuleEntries {
         exports_ordinary_object: text.exports_ordinary_object,
         exports_function: text.exports_function,
         marker: match text.is_marker_ignored_by_imports {
-            true => Some(false),
+            true => Some(KnownMarker::Absent),
             false => text.marker.known(),
         },
         names: names.into_iter().map(|it| it.1).collect(),
@@ -3880,15 +3905,20 @@ impl CommonJsExports {
             }
             let text = &self.modules[number];
             match getter.target {
-                AliasTarget::Binding { symbol, .. } if !text.has_names => {
+                FixedTarget::Binding(symbol) if !text.has_names => {
                     self.exported_bindings.push(symbol);
                 }
-                AliasTarget::Binding { .. } => {}
-                AliasTarget::Member { module, name, .. } => pending.push((module, name)),
+                FixedTarget::Binding(_) => {}
+                FixedTarget::Member {
+                    module,
+                    name,
+                    holder: id,
+                } => {
+                    pending.push((module, name));
+                    let file = text.file;
+                    (self.holders_in_getters).push((Sym { file, id }, number as u32));
+                }
             }
-            let file = text.file;
-            let holder = getter.holder.map(|id| (Sym { file, id }, number as u32));
-            self.holders_in_getters.extend(holder);
         }
         self.exported_bindings.sort_numbers();
         self.exported_bindings.dedup();
@@ -4112,7 +4142,7 @@ impl CommonJsExports {
 
     pub(super) fn has_default_of_its_own(&self, module: ModuleRef) -> bool {
         let text = self.text_of(module);
-        self.marker_for_imports(module) == Some(true)
+        self.marker_for_imports(module) == Some(KnownMarker::Present)
             && text.is_some_and(|text| text.always_lists(known::default))
     }
 
@@ -4335,11 +4365,13 @@ impl CommonJsExports {
         }
         if name == known::__esModule {
             match self.modules[number].marker.known() {
-                Some(false) if !self.stored_by_other_files.contains_key(&(module, name)) => {
-                    return Some(Member::Marker(false));
+                Some(KnownMarker::Absent)
+                    if !self.stored_by_other_files.contains_key(&(module, name)) =>
+                {
+                    return Some(Member::Marker(KnownMarker::Absent));
                 }
-                Some(true) => return Some(Member::Marker(true)),
-                Some(false) | None => {}
+                Some(KnownMarker::Present) => return Some(Member::Marker(KnownMarker::Present)),
+                Some(KnownMarker::Absent) | None => {}
             }
         }
         let target = self.targets.get(&(module, name)).copied();
@@ -4365,7 +4397,7 @@ impl CommonJsExports {
             return Some(Member::OnObject);
         }
         if entry.kind == OwnAccessKind::StoreOfMarker {
-            return Some(Member::Marker(true));
+            return Some(Member::Marker(KnownMarker::Present));
         }
         if entry.kind != OwnAccessKind::Read && text.alias_of(entry.name).is_some() {
             return Some(Member::Undefined);
@@ -4511,7 +4543,7 @@ impl CommonJsExports {
     }
 
     fn is_import_bound_to_variable(&self, owner: ModuleRef, name: Atom) -> bool {
-        (name != known::default || self.marker_for_imports(owner) == Some(true))
+        (name != known::default || self.marker_for_imports(owner) == Some(KnownMarker::Present))
             && self.settled(owner, name)
     }
 
@@ -4597,15 +4629,15 @@ impl CommonJsExports {
         false
     }
 
-    pub fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         let key = (module, known::__esModule);
         let marker = self.text_of(module)?.marker.known();
         marker.filter(|_| !self.stored_by_other_files.contains_key(&key))
     }
 
-    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.text_of(module)?.is_marker_ignored_by_imports {
-            true => Some(false),
+            true => Some(KnownMarker::Absent),
             false => self.marker(module),
         }
     }

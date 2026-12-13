@@ -31,7 +31,7 @@ impl Checker<'_, '_> {
     #[inline]
     pub(super) fn is_asked_before_check(&self) -> bool {
         #[cfg(feature = "baselines")]
-        return self.questions.are_in_progress;
+        return self.questions.are_in_progress();
         #[cfg(not(feature = "baselines"))]
         false
     }

@@ -14,6 +14,10 @@ struct Lowering<'a, 'tcx> {
     env: TypingEnv<'tcx>,
     promoted: Vec<Value>,
     borrowed: DenseBitSet<Local>,
+    /// Whether another build can give other arguments for `const` parameters.
+    varies: bool,
+    /// A block after those of the body, which returns.
+    after_tail_call: ir::Block,
 }
 
 impl<'tcx> Recorder<'tcx> {
@@ -29,9 +33,11 @@ impl<'tcx> Recorder<'tcx> {
             IndexVec::from_elem(None, &body.local_decls);
         let mut lowering = Lowering {
             env: body.typing_env(self.tcx),
+            varies: self.vary_arguments.contains(&body.source.def_id()),
             to: self,
             promoted: values,
             borrowed: rustc_mir_dataflow::impls::borrowed_locals(body),
+            after_tail_call: body.basic_blocks.len() as ir::Block,
         };
         let mut captures = Vec::new();
         for var in &body.var_debug_info {
@@ -65,11 +71,18 @@ impl<'tcx> Recorder<'tcx> {
 impl<'tcx> Lowering<'_, 'tcx> {
     /// The blocks that can run without a panic, in their order.
     fn blocks(&mut self, body: &Body<'tcx>) -> Box<[ir::BlockData]> {
-        let mut lowered: Vec<Option<ir::BlockData>> = vec![None; body.basic_blocks.len()];
+        let mut lowered: Vec<Option<ir::BlockData>> = vec![None; body.basic_blocks.len() + 1];
         let mut queue = vec![0];
         while let Some(block) = queue.pop() {
             if lowered[block as usize].is_none() {
-                let data = self.block(&body.basic_blocks[BasicBlock::from_u32(block)]);
+                let data = match body.basic_blocks.get(BasicBlock::from_u32(block)) {
+                    Some(data) => self.block(data),
+                    None => ir::BlockData {
+                        stmts: Box::default(),
+                        term: ir::Term::Return,
+                        span: ir::Span::default(),
+                    },
+                };
                 queue.extend(data.term.successors());
                 lowered[block as usize] = Some(data);
             }
@@ -173,7 +186,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
                 callee: self.callee(func),
                 args: args.iter().map(|it| self.operand(&it.node)).collect(),
                 dest: self.place(Place::return_place()),
-                to: None,
+                to: Some(self.after_tail_call),
             },
             T::Assert {
                 cond,
@@ -228,9 +241,13 @@ impl<'tcx> Lowering<'_, 'tcx> {
                     },
                 ),
             };
+        let mut args = self.to.args(args);
+        for arg in args.iter_mut().filter(|it| matches!(it, ir::Arg::Const(_))) {
+            *arg = if self.varies { ir::Arg::Unknown } else { *arg };
+        }
         ir::Callee::Fn {
             def: self.to.def(id),
-            args: self.to.args(args),
+            args,
             resolved: resolved.map(|item| self.to.def(item)),
         }
     }
@@ -267,6 +284,7 @@ impl<'tcx> Lowering<'_, 'tcx> {
             Operand::RuntimeChecks(_) => ir::Operand::Const(Box::new(ir::Const {
                 ty: self.to.ty(self.to.tcx.types.bool),
                 item: None,
+                args: Box::default(),
                 value: Value::Int(0),
             })),
         }

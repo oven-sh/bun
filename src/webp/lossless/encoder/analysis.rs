@@ -13,8 +13,15 @@ use crate::vec;
 #[derive(Clone, Copy)]
 pub(super) struct Transforms {
     pub(super) subtract_green: bool,
-    pub(super) predictor: bool,
-    pub(super) cross_color: bool,
+    pub(super) tiled: Tiled,
+}
+
+/// Those that go by tiles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tiled {
+    None,
+    Predictor,
+    PredictorAndCrossColor,
 }
 
 type Counts = [u32; 256];
@@ -169,8 +176,13 @@ fn choose(plain: &Channels, predicted: &mut Channels, tiles: usize) -> (Transfor
     };
     let transforms = Transforms {
         subtract_green,
-        predictor,
-        cross_color: predictor && red.iter().chain(blue).any(|&count| count != 0),
+        tiled: if !predictor {
+            Tiled::None
+        } else if red.iter().chain(blue).any(|&count| count != 0) {
+            Tiled::PredictorAndCrossColor
+        } else {
+            Tiled::Predictor
+        },
     };
     (transforms, cost)
 }

@@ -86,6 +86,13 @@ enum ClassAtom {
     Text,
 }
 
+/// Where an escape is. `Atom` is tsgo's `atomEscape`.
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum EscapePlace {
+    Atom,
+    Class,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ClassSetExpressionType {
     ClassIntersection,
@@ -595,7 +602,7 @@ impl<'a> RegExpParser<'a> {
             }
             _ => {
                 if !self.scan_character_class_escape() && !self.scan_decimal_escape() {
-                    self.scan_character_escape(true);
+                    self.scan_character_escape(EscapePlace::Atom);
                 }
             }
         }
@@ -619,7 +626,7 @@ impl<'a> RegExpParser<'a> {
 
     /// `scanCharacterEscape`: after the backslash, `c` and a letter, a syntax character, or an
     /// escape that `scan_escape_sequence` handles.
-    fn scan_character_escape(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_character_escape(&mut self, place: EscapePlace) -> ClassAtom {
         let Some(ch) = self.peek() else {
             self.error(1513, self.pos - 1, 1);
             return ClassAtom::Char(BACKSLASH);
@@ -636,7 +643,7 @@ impl<'a> RegExpParser<'a> {
                 }
                 if self.any_unicode_mode {
                     self.error(1512, self.pos - 2, 2);
-                } else if atom_escape {
+                } else if place == EscapePlace::Atom {
                     self.pos -= 1;
                     return ClassAtom::Char(BACKSLASH);
                 }
@@ -650,14 +657,14 @@ impl<'a> RegExpParser<'a> {
             _ => {
                 // Back up to the backslash.
                 self.pos -= 1;
-                self.scan_escape_sequence(atom_escape)
+                self.scan_escape_sequence(place)
             }
         }
     }
 
     /// `scanEscapeSequence`, at the backslash, with the flags that `scanCharacterEscape` passes it:
     /// `RegularExpression`, `AnnexB`, `AnyUnicodeMode` in that mode, and `AtomEscape` outside a class.
-    fn scan_escape_sequence(&mut self, atom_escape: bool) -> ClassAtom {
+    fn scan_escape_sequence(&mut self, place: EscapePlace) -> ClassAtom {
         let start = self.pos;
         self.pos += 1;
         let Some(ch) = self.peek() else {
@@ -683,7 +690,7 @@ impl<'a> RegExpParser<'a> {
                     .iter()
                     .fold(0u32, |code, &digit| code * 8 + u32::from(digit - b'0'));
                 self.error_with(
-                    if !atom_escape && ch != b'0' {
+                    if place == EscapePlace::Class && ch != b'0' {
                         1536
                     } else {
                         1487
@@ -701,7 +708,10 @@ impl<'a> RegExpParser<'a> {
                 let text = self.text;
                 let end = self.pos;
                 self.error_with(
-                    if atom_escape { 1488 } else { 1537 },
+                    match place {
+                        EscapePlace::Atom => 1488,
+                        EscapePlace::Class => 1537,
+                    },
                     start,
                     end - start,
                     || vec![text[start..end].to_vec()],
@@ -1336,7 +1346,7 @@ impl<'a> RegExpParser<'a> {
                     self.pos += 1;
                     ClassAtom::Char(u32::from(inner))
                 }
-                _ => self.scan_character_escape(false),
+                _ => self.scan_character_escape(EscapePlace::Class),
             };
         }
         if self.peek_at(1) == Some(ch)
@@ -1391,7 +1401,7 @@ impl<'a> RegExpParser<'a> {
                 ClassAtom::Char(u32::from(b'-'))
             }
             _ if self.scan_character_class_escape() => ClassAtom::None,
-            _ => self.scan_character_escape(false),
+            _ => self.scan_character_escape(EscapePlace::Class),
         }
     }
 

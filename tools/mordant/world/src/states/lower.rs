@@ -774,7 +774,7 @@ impl Lowering<'_, '_> {
     }
 
     fn dropped(&mut self, ty: Ty) {
-        let drops = self.world().calls().drops(ty);
+        let drops = self.world().may_call().drops(ty);
         if self.world().hides_code(ty) || drops.iter().any(|&it| (self.reentrant)(it)) {
             self.push(Op::Reenter);
         }
@@ -787,7 +787,7 @@ impl Lowering<'_, '_> {
             let runs = |ty| matches!(world.ty(ty), TyKind::Closure(..) | TyKind::FnDef(..));
             world.hides_code(ty)
                 || world.mentions(ty, &runs)
-                || (world.calls().hooks(ty).iter()).any(|&it| (self.reentrant)(it))
+                || (world.may_call().hooks(ty).iter()).any(|&it| (self.reentrant)(it))
         };
         match callee.resolved() {
             Some(func) if world.is_member(func) => (self.reentrant)(func),

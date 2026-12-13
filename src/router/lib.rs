@@ -1179,7 +1179,12 @@ pub mod pattern {
                             });
                         }
 
-                        let mut tag = Tag::Dynamic;
+                        enum Kind {
+                            Dynamic,
+                            CatchAll,
+                            OptionalCatchAll,
+                        }
+                        let mut kind = Kind::Dynamic;
 
                         let mut param = TinyPtr::default();
 
@@ -1194,7 +1199,7 @@ pub mod pattern {
                         match input[i as usize] {
                             b'/' | b']' => return Err(PatternParseError::MissingParamName),
                             b'[' => {
-                                tag = Tag::OptionalCatchAll;
+                                kind = Kind::OptionalCatchAll;
 
                                 if end < i + 4 {
                                     return Err(PatternParseError::InvalidOptionalCatchAllRoute);
@@ -1209,7 +1214,7 @@ pub mod pattern {
                                 param.set_offset(i);
                             }
                             b'.' => {
-                                tag = Tag::CatchAll;
+                                kind = Kind::CatchAll;
                                 i += 1;
 
                                 if end < i + 2 {
@@ -1242,24 +1247,23 @@ pub mod pattern {
 
                         i += 1;
 
-                        if matches!(tag, Tag::OptionalCatchAll) {
+                        if matches!(kind, Kind::OptionalCatchAll) {
                             if i > end || input[i as usize] != b']' {
                                 return Err(PatternParseError::PatternMissingClosingBracket);
                             }
                             i += 1;
                         }
 
-                        if (tag as u8) > (Tag::Dynamic as u8) && i <= end {
+                        if !matches!(kind, Kind::Dynamic) && i <= end {
                             return Err(PatternParseError::CatchAllMustBeAtTheEnd);
                         }
 
                         return Ok(Pattern {
                             len: (i + 1).min(end),
-                            value: match tag {
-                                Tag::Dynamic => Value::Dynamic(param),
-                                Tag::CatchAll => Value::CatchAll(param),
-                                Tag::OptionalCatchAll => Value::OptionalCatchAll(param),
-                                _ => unreachable!(),
+                            value: match kind {
+                                Kind::Dynamic => Value::Dynamic(param),
+                                Kind::CatchAll => Value::CatchAll(param),
+                                Kind::OptionalCatchAll => Value::OptionalCatchAll(param),
                             },
                         });
                     }

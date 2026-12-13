@@ -44,10 +44,6 @@ pub(crate) trait OutputFileJsc {
 
 impl OutputFileJsc for OutputFile {
     fn to_js(&mut self, owned_pathname: Option<&[u8]>, global_object: &JSGlobalObject) -> JSValue {
-        if let OutputFileValue::Noop = &self.value {
-            return JSValue::UNDEFINED;
-        }
-
         // Taking the value out up-front avoids the borrowck conflict between
         // `&mut self.value` (match scrutinee) and `self.{hash,loader,...}`
         // reads inside the arms.
@@ -103,17 +99,13 @@ impl OutputFileJsc for OutputFile {
                 .to_js(global_object)
             }
             OutputFileValue::Noop => {
-                // SAFETY: filtered out by the early-out match above.
-                unreachable!()
+                self.value = OutputFileValue::Noop;
+                JSValue::UNDEFINED
             }
         }
     }
 
     fn to_blob(&mut self, global_this: &JSGlobalObject) -> Result<Blob, crate::Error> {
-        if let OutputFileValue::Noop = &self.value {
-            panic!("Cannot convert noop output file to blob");
-        }
-
         let value = core::mem::replace(
             &mut self.value,
             OutputFileValue::Buffer {
@@ -134,10 +126,7 @@ impl OutputFileJsc for OutputFile {
                 Ok(Blob::init_with_store(file_blob, global_this))
             }
             OutputFileValue::Buffer { bytes } => Ok(init_blob_with_mime(bytes, &mime, global_this)),
-            OutputFileValue::Noop => {
-                // SAFETY: filtered out by the early-out match above.
-                unreachable!()
-            }
+            OutputFileValue::Noop => panic!("Cannot convert noop output file to blob"),
         }
     }
 }

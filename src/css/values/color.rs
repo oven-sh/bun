@@ -670,13 +670,10 @@ impl CssColor {
         self.clone()
     }
 
-    pub(crate) fn to_light_dark(&self) -> CssColor {
+    fn light_and_dark(&self) -> (&CssColor, &CssColor) {
         match self {
-            CssColor::LightDark { .. } => self.clone(),
-            _ => CssColor::LightDark {
-                light: Box::new(self.clone()),
-                dark: Box::new(self.clone()),
-            },
+            CssColor::LightDark { light, dark } => (light, dark),
+            _ => (self, self),
         }
     }
 
@@ -795,27 +792,12 @@ impl CssColor {
 
         if matches!(self, CssColor::LightDark { .. }) || matches!(other, CssColor::LightDark { .. })
         {
-            let this_light_dark = self.to_light_dark();
-            let other_light_dark = other.to_light_dark();
-
-            let CssColor::LightDark {
-                light: al,
-                dark: ad,
-            } = this_light_dark
-            else {
-                unreachable!()
-            };
-            let CssColor::LightDark {
-                light: bl,
-                dark: bd,
-            } = other_light_dark
-            else {
-                unreachable!()
-            };
+            let (al, ad) = self.light_and_dark();
+            let (bl, bd) = other.light_and_dark();
 
             return Some(CssColor::LightDark {
-                light: Box::new(al.interpolate::<T>(p1, &bl, p2, method, clip)?),
-                dark: Box::new(ad.interpolate::<T>(p1, &bd, p2, method, clip)?),
+                light: Box::new(al.interpolate::<T>(p1, bl, p2, method, clip)?),
+                dark: Box::new(ad.interpolate::<T>(p1, bd, p2, method, clip)?),
             });
         }
 

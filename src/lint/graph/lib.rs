@@ -157,6 +157,8 @@ struct Caches<'h> {
     /// The resolution of a non-relative specifier, keyed by the `tsconfig.json`, the directory, the kind of import and
     /// the specifier.
     non_relative: ShardedMap<Vec<u8>, Option<(Vec<u8>, bool)>>,
+    /// Caches [`Graph::resolve_relative_as_node`], keyed by the directory and the specifier.
+    relative: ShardedMap<Vec<u8>, Option<Option<Vec<u8>>>>,
     /// Maps a path to its real path, with symbolic links followed.
     real_paths: ShardedMap<Vec<u8>, Vec<u8>>,
     /// The closest `package.json`, by directory.
@@ -742,13 +744,13 @@ impl<'h> Graph<'h> {
             let found = (by.resolve)(self, typescript_path(from), specifier, module_system)?;
             return Some((Cow::Owned(join(&self.store.cwd, &found)), false));
         }
-        self.resolve_any_path(self.config_of(from), from, specifier, module_system)
+        self.resolve_any_path(&|| self.config_of(from), from, specifier, module_system)
             .filter(|it| !self.flavor().resolves_as_node() || is_read_by_oxlint(&it.0))
     }
 
-    fn resolve_any_path(
+    fn resolve_any_path<'c>(
         &self,
-        config: &[u8],
+        config: &dyn Fn() -> &'c [u8],
         from: &[u8],
         specifier: &[u8],
         module_system: ModuleSystem,
@@ -757,15 +759,27 @@ impl<'h> Graph<'h> {
             || specifier.starts_with(b"../")
             || matches!(specifier, b"." | b"..");
         if is_relative {
-            if self.flavor().resolves_as_node()
-                && let Some(found) = self.resolve_relative_as_node(from, specifier)
-            {
-                return found.map(|it| (Cow::Owned(it), false));
+            if self.flavor().resolves_as_node() {
+                let key = [directory_of(from), b"\0", specifier].concat();
+                let found = match self.caches().relative.get_ref(&key[..]) {
+                    Some(found) => found,
+                    None => {
+                        // Lists the directories above, from which `realpath` takes the case of a name.
+                        config();
+                        let found = self.resolve_relative_as_node(from, specifier);
+                        self.caches().relative.insert_ref(key, found)
+                    }
+                };
+                if let Some(found) = found {
+                    return found.clone().map(|it| (Cow::Owned(it), false));
+                }
             }
+            let config = config();
             return self.resolve_with_project(config, from, specifier, module_system);
         }
         // A non-relative specifier resolves the same way in every file of a directory with the same `tsconfig.json`,
         // and it's slow to resolve.
+        let config = config();
         let key = [
             config,
             b"\0",
@@ -1408,7 +1422,7 @@ impl Modules for Graph<'_> {
                     if let Some(exact_file) = exact_file.filter(is_exact_name) {
                         return Some((Cow::Owned(exact_file), false));
                     }
-                    let found = self.resolve_any_path(config, &real, specifier, module_system);
+                    let found = self.resolve_any_path(&|| config, &real, specifier, module_system);
                     let added: &[&[u8]] = match is_script {
                         true => &[b".json", b".node"],
                         false => &[

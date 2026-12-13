@@ -583,58 +583,48 @@ pub mod ast {
                         || matches!(r, SA::BraceBegin | SA::BraceEnd);
                     let glob = matches!(l, SA::Asterisk | SA::DoubleAsterisk)
                         || matches!(r, SA::Asterisk | SA::DoubleAsterisk);
-                    return Ok(Atom::Compound(CompoundAtom {
+                    Ok(Atom::Compound(CompoundAtom {
                         atoms,
                         brace_expansion_hint: brace,
                         glob_hint: glob,
-                    }));
+                    }))
                 }
-                _ => {}
+                (Atom::Compound(l), Atom::Compound(r)) => {
+                    let total = l.atoms.len() + r.atoms.len();
+                    let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()..].clone_from_slice(r.atoms);
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
+                        glob_hint: l.glob_hint || r.glob_hint,
+                    }))
+                }
+                (Atom::Simple(l), Atom::Compound(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[0] = l.clone();
+                    atoms[1..].clone_from_slice(r.atoms);
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
+                            || r.brace_expansion_hint,
+                        glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
+                    }))
+                }
+                (Atom::Compound(l), Atom::Simple(r)) => {
+                    let atoms =
+                        bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
+                    atoms[..l.atoms.len()].clone_from_slice(l.atoms);
+                    atoms[l.atoms.len()] = r.clone();
+                    Ok(Atom::Compound(CompoundAtom {
+                        atoms,
+                        brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
+                            || l.brace_expansion_hint,
+                        glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
+                    }))
+                }
             }
-
-            if let (Atom::Compound(l), Atom::Compound(r)) = (&self, right) {
-                let total = l.atoms.len() + r.atoms.len();
-                let atoms = bump.alloc_slice_fill_with(total, |_| SimpleAtom::QuotedEmpty);
-                atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-                atoms[l.atoms.len()..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: l.brace_expansion_hint || r.brace_expansion_hint,
-                    glob_hint: l.glob_hint || r.glob_hint,
-                }));
-            }
-
-            if let Atom::Simple(l) = &self {
-                let Atom::Compound(r) = right else {
-                    unreachable!()
-                };
-                let atoms =
-                    bump.alloc_slice_fill_with(1 + r.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-                atoms[0] = l.clone();
-                atoms[1..].clone_from_slice(r.atoms);
-                return Ok(Atom::Compound(CompoundAtom {
-                    atoms,
-                    brace_expansion_hint: matches!(l, SA::BraceBegin | SA::BraceEnd)
-                        || r.brace_expansion_hint,
-                    glob_hint: matches!(l, SA::Asterisk | SA::DoubleAsterisk) || r.glob_hint,
-                }));
-            }
-
-            let Atom::Compound(l) = &self else {
-                unreachable!()
-            };
-            let Atom::Simple(r) = right else {
-                unreachable!()
-            };
-            let atoms = bump.alloc_slice_fill_with(1 + l.atoms.len(), |_| SimpleAtom::QuotedEmpty);
-            atoms[..l.atoms.len()].clone_from_slice(l.atoms);
-            atoms[l.atoms.len()] = r.clone();
-            Ok(Atom::Compound(CompoundAtom {
-                atoms,
-                brace_expansion_hint: matches!(r, SA::BraceBegin | SA::BraceEnd)
-                    || l.brace_expansion_hint,
-                glob_hint: matches!(r, SA::Asterisk | SA::DoubleAsterisk) || l.glob_hint,
-            }))
         }
 
         pub fn atoms_len(&self) -> u32 {
@@ -855,23 +845,19 @@ impl<'bump> Parser<'bump> {
 
     fn parse_binary(&mut self) -> ParseResult<ast::Expr<'bump>> {
         let mut left = self.parse_pipeline()?;
-        while self.match_any(&[TokenTag::DoubleAmpersand, TokenTag::DoublePipe]) {
-            let op: ast::BinaryOp = {
-                let previous = self.prev().tag();
-                match previous {
-                    TokenTag::DoubleAmpersand => ast::BinaryOp::And,
-                    TokenTag::DoublePipe => ast::BinaryOp::Or,
-                    _ => unreachable!(),
-                }
+        loop {
+            let op = match self.peek().tag() {
+                TokenTag::DoubleAmpersand => ast::BinaryOp::And,
+                TokenTag::DoublePipe => ast::BinaryOp::Or,
+                _ => return Ok(left),
             };
+            let _ = self.advance();
 
             let right = self.parse_pipeline()?;
 
             let binary = self.allocate(ast::Binary { op, left, right });
             left = ast::Expr::Binary(binary);
         }
-
-        Ok(left)
     }
 
     fn parse_pipeline(&mut self) -> ParseResult<ast::Expr<'bump>> {
@@ -1084,22 +1070,19 @@ impl<'bump> Parser<'bump> {
         };
 
         // Operator must be a regular text token
-        if self.peek().tag() != TokenTag::Text {
+        let Token::Text(range) = self.peek() else {
             self.add_error(format_args!(
                 "Expected a conditional expression operator, but got: {}",
                 bstr::BStr::new(self.peek().as_human_readable(self.strpool))
             ))?;
             return Err(ParseError::Expected.into());
-        }
+        };
 
-        let op_tok = self.expect(TokenTag::Text);
+        let _ = self.advance();
         if !self.r#match(TokenTag::Delimit) {
             self.add_error(format_args!("Expected a single, simple word"))?;
             return Err(ParseError::Expected.into());
         }
-        let Token::Text(range) = op_tok else {
-            unreachable!()
-        };
         let txt = self.text(range);
 
         for &(name, op) in ast::CondExprOp::BINARY_OPS {
@@ -1346,37 +1329,25 @@ impl<'bump> Parser<'bump> {
     }
 
     fn parse_redirect(&mut self) -> ParseResult<ParsedRedirect<'bump>> {
-        let has_redirect = self.r#match(TokenTag::Redirect);
-        let redirect = if has_redirect {
-            let Token::Redirect(r) = self.prev() else {
-                unreachable!()
-            };
-            r
-        } else {
-            ast::RedirectFlags::default()
+        let Token::Redirect(redirect) = self.peek() else {
+            return Ok(ParsedRedirect {
+                flags: ast::RedirectFlags::default(),
+                redirect: None,
+            });
         };
-        let redirect_file: Option<ast::Redirect<'bump>> = 'redirect_file: {
-            if has_redirect {
-                if self.r#match(TokenTag::JSObjRef) {
-                    let Token::JSObjRef(obj_ref) = self.prev() else {
-                        unreachable!()
-                    };
-                    break 'redirect_file Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)));
+        let _ = self.advance();
+        let redirect_file = if let Token::JSObjRef(obj_ref) = self.peek() {
+            let _ = self.advance();
+            Some(ast::Redirect::JsBuf(ast::JSBuf::new(obj_ref)))
+        } else {
+            match self.parse_atom()? {
+                Some(file) => Some(ast::Redirect::Atom(file)),
+                None if redirect.duplicate_out() => None,
+                None => {
+                    self.add_error(format_args!("Redirection with no file"))?;
+                    return Err(ParseError::Expected.into());
                 }
-
-                let file = match self.parse_atom()? {
-                    Some(f) => f,
-                    None => {
-                        if redirect.duplicate_out() {
-                            break 'redirect_file None;
-                        }
-                        self.add_error(format_args!("Redirection with no file"))?;
-                        return Err(ParseError::Expected.into());
-                    }
-                };
-                break 'redirect_file Some(ast::Redirect::Atom(file));
             }
-            None
         };
         // TODO check for multiple redirects and error
         Ok(ParsedRedirect {
@@ -3710,7 +3681,7 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
             Src::Ascii(a) => a.index()?.char() as u32,
             Src::Unicode(u) => u.index()?.char,
         };
-        if char != u32::from(b'\\') || self.state == CharState::Single {
+        if char != u32::from(b'\\') {
             return Some(InputChar {
                 char,
                 escaped: false,
@@ -3750,8 +3721,12 @@ impl<'a, const ENCODING: StringEncoding> ShellCharIter<'a, ENCODING> {
                     }
                 }
             }
-            // We checked `self.state == .Single` above so this is impossible
-            CharState::Single => unreachable!(),
+            CharState::Single => {
+                return Some(InputChar {
+                    char,
+                    escaped: false,
+                });
+            }
         }
 
         Some(InputChar {

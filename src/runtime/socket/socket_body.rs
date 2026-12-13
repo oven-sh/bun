@@ -1515,7 +1515,7 @@ impl<const SSL: bool> NewSocket<SSL> {
     #[must_use]
     pub(crate) fn detach_for_reconnect(&self) -> bool {
         debug_assert!(!self.flags.get().contains(Flags::BYPASS_TLS));
-        if self.flags.get().contains(Flags::HELD_BY_SERVER) {
+        if (self.flags.get()).intersects(Flags::HELD_BY_SERVER | Flags::OVER_STREAM) {
             return false;
         }
         let old = self.socket.get();
@@ -3549,6 +3549,8 @@ bitflags::bitflags! {
         const WRITE_ONLY_FD        = 1 << 18;
         /// C++ points at this socket for a node:http connection, or for the `ws` WebSocket made of it, until `Bun__NodeHTTPSocket__onClose`. The ext of the `us_socket_t` is uWS's.
         const HELD_BY_SERVER       = 1 << 19;
+        /// TLS over a JS stream. Its engine can still point at this socket after `close()` detached it.
+        const OVER_STREAM          = 1 << 20;
         /// TCP_NODELAY is known to be on, so asking for it again costs no syscall. node:net asks for each connection of an http.Server, and the accept has set it.
         const NO_DELAY = 1 << 30;
         /// The `ws` package's WebSocket on this connection has closed, and the kernel had taken everything it queued.
@@ -3834,6 +3836,7 @@ pub(crate) fn upgrade_duplex_to_tls<'a>(
     let options = UpgradeOptions::from_js(global, options.to_js(), TlsRole::Client)?;
     // node:tls owns server-identity policy in its JS layer.
     let tls = options.new_socket(true);
+    tls.update_flags(|f| f.insert(Flags::OVER_STREAM));
     let tls_js_value = tls.get_this_value(global);
     TLSSocket::data_set_cached(tls_js_value, global, options.data);
     let server_verify = options.server_verify();

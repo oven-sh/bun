@@ -436,9 +436,8 @@ impl DevServer {
                     break 'brk route_bundle::Data::Html(route_bundle::Html {
                         html_bundle: html.clone(),
                         bundled_file: incremental_graph_index,
-                        script_injection_offset: None,
+                        bundled_html: None,
                         cached_response: None,
-                        bundled_html_text: None,
                     });
                 }
             },

@@ -1221,21 +1221,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 if self.lexer.is_contextual_keyword(b"out") {
                     let r = self.lexer.range();
-                    if invalid_modifier_range.len == 0
-                        && !flags.contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS)
-                    {
-                        // Valid:
-                        //   "type Foo<out T> = T"
-                        // Invalid:
-                        //   "type Foo<out out T> = T"
-                        //   "type Foo<in out T> = T"
-                        invalid_modifier_range = r;
-                    }
-
                     self.lexer.next()?;
+                    // Otherwise "out" is the name of the type parameter.
+                    let is_modifier =
+                        matches!(self.lexer.token, T::TIn | T::TConst | T::TIdentifier);
                     if invalid_modifier_range.len == 0
-                        && has_out
-                        && (self.lexer.token == T::TIn || self.lexer.token == T::TIdentifier)
+                        && is_modifier
+                        && (has_out
+                            || !flags
+                                .contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS))
                     {
                         // Valid:
                         //   "type Foo<out T> = T"
@@ -1243,9 +1237,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         //   "type Foo<out out, T> = T"
                         //   "type Foo<out out = T> = T"
                         //   "type Foo<out out extends T> = T"
+                        //   "function foo<out>() {}"
                         // Invalid:
                         //   "type Foo<out out in T> = T"
                         //   "type Foo<out out T> = T"
+                        //   "function foo<out T>() {}"
                         invalid_modifier_range = r;
                     }
                     has_out = true;
@@ -1461,6 +1457,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Backtracking goes through a POD `LexerSnapshot` + `restore()`.
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1476,6 +1473,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1493,6 +1494,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.mark_type_script_only();
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1509,6 +1511,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1605,8 +1611,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arrow_data: &FnOrArrowDataParse,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = self.lexer.start as u32;
+        let memo_key = self.lexer.start;
         if let Ok(i) = self
             .ts_conditional_arrow_attempts
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
@@ -1646,7 +1651,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
         {
             self.ts_conditional_arrow_attempts
-                .insert(insert_at, (memo_key << 1) | is_arrow_fn as u32);
+                .insert(insert_at, (memo_key << 1) | is_arrow_fn as usize);
         }
         Ok(is_arrow_fn)
     }
@@ -1690,12 +1695,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // which repeats the attempts nested inside it; without the memo that's
         // exponential for deeply nested `infer X extends` constraints inside
         // template literal types (found by fuzzing).
-        //
-        // Token offsets fit in 31 bits (`Loc` is an `i32`), so the offset and the
-        // flag bit pack into a `u32`.
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = ((self.lexer.start as u32) << 1)
-            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as u32;
+        let memo_key = (self.lexer.start << 1)
+            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as usize;
         if self
             .ts_infer_constraint_backtracks
             .binary_search(&memo_key)

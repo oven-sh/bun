@@ -966,7 +966,7 @@ pub(crate) fn parse_arguments<'a>(
                 }
             };
             if let Some(repeats) = options.repeats {
-                if !is_vitest && result.options.retry.is_some() && result.options.retry.unwrap() != 0 {
+                if !is_vitest && result.options.retry.is_some_and(|retry| retry != 0) {
                     return Err(global.throw(format_args!("{}(): Cannot set both retry and repeats", signature)));
                 }
                 repeats_option = Some(repeats as u32);

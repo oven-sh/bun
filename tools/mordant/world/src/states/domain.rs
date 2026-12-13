@@ -211,7 +211,7 @@ impl<'a> Shapes<'a> {
                         .iter()
                         .any(|arg| matches!(arg, Arg::Ty(it) if self.carries(*it)))
             }
-            TyKind::Tuple(items) | TyKind::Closure(_, items) => {
+            TyKind::Tuple(items) | TyKind::Closure(_, items, _) => {
                 items.iter().any(|&it| self.carries(it))
             }
             TyKind::Array(item, _) | TyKind::Slice(item) => self.carries(*item),
@@ -270,7 +270,7 @@ impl<'a> Shapes<'a> {
 /// Whether the calls in the workspace say all there is about the arguments.
 pub fn is_only_called(world: &World, func: Def) -> bool {
     let is_declared = world.func(func).is_some_and(|it| it.declared_by.is_some());
-    world.callers_are_known(func) && (is_declared || !world.calls().callers(func).is_empty())
+    world.callers_are_known(func) && (is_declared || !world.may_call().callers(func).is_empty())
 }
 
 /// What is in a cell.
@@ -293,7 +293,7 @@ fn blank_or_filled(value: &Value) -> Set {
     ];
     match value {
         Value::Int(bits) if *bits == 0 || MAX.contains(bits) => BLANK,
-        Value::Bytes(_, 0) => BLANK,
+        Value::Bytes(_, 0, _) => BLANK,
         Value::Int(_) | Value::Bytes(..) | Value::Fn(_) | Value::Static(_) => FILLED,
         Value::Ref(to) => blank_or_filled(to),
         Value::Adt(_, 0, items) | Value::List(items)

@@ -3,7 +3,7 @@
 //! The declarations come straight from the HIR's lists. This module works out which [`ScopeTree`] scope each one
 //! belongs to, and which declarations share one variable.
 
-use super::scopes::{self, Block, NONE, ScopeManager, ScopeTree};
+use super::scopes::{self, NONE, Origin, ScopeManager, ScopeTree};
 use super::{DeclarationKind, ScopeKind};
 use crate::ast::File;
 use crate::tokens::skip_trivia;
@@ -659,9 +659,9 @@ impl Variables {
         for (scope, data) in tree.scopes.iter().enumerate() {
             starts.push(builder.list.len() as u32);
             // "NOTE Arrow functions never have an arguments objects."
-            let has_arguments = match (data.kind, data.block) {
-                (ScopeKind::Function, Block::File) => true,
-                (ScopeKind::Function, Block::Fn(f)) => hir
+            let has_arguments = match data.origin {
+                Origin::TopLevelFunction => true,
+                Origin::Function(f) => hir
                     .fns
                     .get(f.idx())
                     .is_some_and(|it| it.kind != FnKind::Arrow),
@@ -723,7 +723,7 @@ impl Variables {
             declarations.push(variable.first);
             declarations.extend(group.iter().map(|it| it.1));
             // `Referencer.visitFunction` defines the parameters before the type parameters.
-            if tree.scopes[variable.scope as usize].kind == ScopeKind::Function
+            if tree.scopes[variable.scope as usize].origin.kind() == ScopeKind::Function
                 && variable.flags == VALUE | TYPE
             {
                 crate::utils::sort::sort_by_key(
@@ -853,7 +853,7 @@ impl Variables {
             let body_start = scope.body_start;
             (it.flags & wanted_flags != 0)
                 && !(pos < body_start && (it.first_pos >= body_start || Self::is_implicit(it)))
-                && scope.kind != ScopeKind::With
+                && scope.origin.kind() != ScopeKind::With
         };
         // The innermost scope has the highest number.
         let end = self.range_of_scope(from).end;
@@ -884,7 +884,7 @@ impl Variables {
 fn scope_of_type_parameter(file: &File, tree: &ScopeTree, here: u32, pos: u32) -> u32 {
     let is_nested = |scope: u32| {
         matches!(
-            tree.scopes.get(scope as usize).map(|it| it.kind),
+            tree.scopes.get(scope as usize).map(|it| it.origin.kind()),
             Some(ScopeKind::FunctionType | ScopeKind::MappedType)
         )
     };
@@ -905,7 +905,7 @@ fn scope_of_type_parameter(file: &File, tree: &ScopeTree, here: u32, pos: u32) -
     while is_nested(scope) {
         scope = tree.scopes[scope as usize].parent;
     }
-    match tree.scopes.get(scope as usize).map(|it| it.kind) {
+    match tree.scopes.get(scope as usize).map(|it| it.origin.kind()) {
         Some(ScopeKind::ConditionalType) => scope,
         _ => here,
     }

@@ -10,7 +10,7 @@ use crate::modules::graph::{FindExportUse, retain_used_exports};
 use crate::modules::imports::{FileImports, PendingBinding};
 use crate::modules::interop::{ImportPhase, ModuleKind};
 use crate::modules::module_set::ModuleSet;
-use crate::modules::plan::Shape;
+use crate::modules::plan::{KnownMarker, Shape};
 use crate::modules::requests::{FileScan, Scans};
 use crate::modules::{ModuleRef, compare_code_units};
 use bun_sema::atom::{Atom, known};
@@ -311,7 +311,7 @@ fn is_known_only_at_run_time(exports: &CommonJsExports, owner: ModuleRef, name: 
             || text.is_half
             || match name == known::default {
                 true => {
-                    exports.marker_for_imports(owner) != Some(false)
+                    exports.marker_for_imports(owner) != Some(KnownMarker::Absent)
                         && !exports.has_default_of_its_own(owner)
                 }
                 false => !text.is_always_found_by_statements(name),

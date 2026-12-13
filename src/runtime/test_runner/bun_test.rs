@@ -233,18 +233,18 @@ pub(crate) mod js_fns {
             };
 
             let Some(bun_test) = &bun_test_root.clone_active_file_unless_in_preload(global_this.bun_vm()) else {
-                if tag.deferred().is_some() {
+                let Some(hook_tag) = tag.as_hook_tag() else {
                     return Err(global_this.throw(format_args!(
                         "Cannot call {}() in preload. It can only be called inside a test.",
                         tag_name
                     )));
-                }
+                };
                 bun_core::scoped_log!(bun_test_group, "genericHook in preload");
 
                 let preload = bun_test_root.preload();
                 preload.scope.append_hook(
                     &preload.entries,
-                    tag.as_hook_tag().unwrap(),
+                    hook_tag,
                     args.callback,
                     cfg,
                     parameter,
@@ -256,18 +256,18 @@ pub(crate) mod js_fns {
 
             match bun_test.phase.get() {
                 Phase::Collection => {
-                    if tag.deferred().is_some() {
+                    let Some(hook_tag) = tag.as_hook_tag() else {
                         return Err(global_this.throw(format_args!(
                             "Cannot call {}() outside of a test. It can only be called inside a test.",
                             tag_name
                         )));
-                    }
+                    };
                     if fixtures.is_some() {
                         bun_test.expect_file_scoped_fixtures();
                     }
                     bun_test.active_scope().append_hook(
                         &bun_test.entries,
-                        tag.as_hook_tag().unwrap(),
+                        hook_tag,
                         args.callback,
                         cfg,
                         parameter,

@@ -263,7 +263,7 @@ fn write_declaration(file: &mut FileBuilder, pat: PatId, init: ExprId) -> StmtId
 fn declare_sentinel(file: &mut FileBuilder, atoms: &Interner<'_>, sentinel: &[u8]) -> StmtId {
     let name = intern_item_name(atoms, sentinel, b"");
     let pat = file.pat(PatKind::Ident(name), POSITION, POSITION);
-    let ty = match file.is_js {
+    let ty = match file.is_js() {
         true => TypeNodeId::NONE,
         false => file.ty(TypeNodeKind::Keyword(Keyword::Any), POSITION, POSITION),
     };

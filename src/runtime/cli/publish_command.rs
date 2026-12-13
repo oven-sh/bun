@@ -119,10 +119,42 @@ enum WebLogin {
 
 static WEB_LOGIN: bun_core::Mutex<WebLogin> = bun_core::Mutex::new(WebLogin::Idle);
 
+/// A name that the options allow to publish under.
+pub(crate) struct PackageName(Box<[u8]>);
+
+impl PackageName {
+    /// Applies the `publishConfig` of `package_json`, then rejects a provenance request and a
+    /// restricted package without a scope.
+    pub(crate) fn with_publish_config(
+        manager: &mut PackageManager,
+        package_json: &Expr,
+        arena: &bun_alloc::Arena,
+        name: &[u8],
+    ) -> Result<Self, PackError> {
+        let is_scoped =
+            dependency::is_scoped_package_name(name).map_err(|_| PackError::InvalidPackageName)?;
+        manager
+            .options
+            .apply_publish_config(package_json, arena, name)?;
+        PublishCommand::refuse_provenance(manager, package_json);
+        if manager.options.publish_config.access == Some(Access::Restricted) && !is_scoped {
+            return Err(PackError::RestrictedUnscopedPackage);
+        }
+        Ok(Self(name.into()))
+    }
+}
+
+impl core::ops::Deref for PackageName {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// What `bun publish` sends. The scripts are `None` when publishing a tarball, which doesn't run
 /// any.
 pub(crate) struct Context {
-    pub(crate) package_name: Box<[u8]>,
+    pub(crate) package_name: PackageName,
     pub(crate) package_version: Box<[u8]>,
     pub(crate) tarball_bytes: Box<[u8]>,
 
@@ -264,21 +296,10 @@ impl Context {
             return Err(PackError::PrivatePackage);
         }
 
-        let package_name: Box<[u8]> = json
+        let package_name = json
             .get_string_cloned(&bump, b"name")?
-            .ok_or(PackError::MissingPackageName)?
-            .into();
-        let is_scoped = dependency::is_scoped_package_name(&package_name)
-            .map_err(|_| PackError::InvalidPackageName)?;
-
-        manager
-            .options
-            .apply_publish_config(&json, &bump, &package_name)?;
-        PublishCommand::refuse_provenance(manager, &json);
-
-        if manager.options.publish_config.access == Some(Access::Restricted) && !is_scoped {
-            return Err(PackError::RestrictedUnscopedPackage);
-        }
+            .ok_or(PackError::MissingPackageName)?;
+        let package_name = PackageName::with_publish_config(manager, &json, &bump, package_name)?;
 
         let package_version = json
             .get_string_cloned(&bump, b"version")?
@@ -1184,7 +1205,7 @@ impl PublishCommand {
         while let Some(entry) = pack::next_dir_entry(&mut iter, b"") {
             let name = entry.name.slice_u8();
             // Symlinks are not packed, so a symlinked README is not the readme either.
-            if entry.kind == bun_sys::EntryKind::File && is_readme_filename(name) {
+            if entry.kind() == bun_sys::EntryKind::File && is_readme_filename(name) {
                 return Some(ReadmeInfo {
                     filename: name.to_vec(),
                     contents: bun_sys::File::read_from(&workspace_dir, name).ok()?,
@@ -1221,7 +1242,9 @@ impl PublishCommand {
         files: &PackageFiles<'_>,
     ) -> Result<(), AllocError> {
         let use_directories_bin = pack::non_empty_bin(json).is_none();
-        if let Some(bin_query) = json.as_property(b"bin") {
+        if let Some(root) = json.data.e_object_mut()
+            && let Some(bin_query) = root.as_property(b"bin")
+        {
             let mut bin_props: Vec<G::Property> = Vec::new();
             match &bin_query.expr.data {
                 ExprData::EString(bin_str) => {
@@ -1252,12 +1275,7 @@ impl PublishCommand {
                 _ => return Ok(()),
             }
 
-            json.data
-                .e_object_mut()
-                .expect("infallible: variant checked")
-                .properties
-                .slice_mut()[bin_query.i as usize]
-                .value = Some(object_expr(bin_props));
+            root.properties.slice_mut()[bin_query.i as usize].value = Some(object_expr(bin_props));
         }
 
         // An empty "bin" is `{}` by now. The listing replaces it.
@@ -1358,7 +1376,7 @@ impl PublishCommand {
 
                 bin_props.push(string_property(cli_dupe(name.as_bytes()), subpath));
 
-                if entry.kind == bun_sys::EntryKind::Directory {
+                if entry.kind() == bun_sys::EntryKind::Directory {
                     let Ok(subdir) = bun_sys::openat(&dir, name, bun_sys::O::DIRECTORY, 0) else {
                         continue;
                     };
@@ -1441,8 +1459,8 @@ impl PublishCommand {
         let _ = write!(
             &mut buf,
             "{{\"_id\":\"{}\",\"name\":\"{}\"",
-            bstr::BStr::new(&ctx.package_name),
-            bstr::BStr::new(&ctx.package_name),
+            bstr::BStr::new(&*ctx.package_name),
+            bstr::BStr::new(&*ctx.package_name),
         );
 
         let _ = write!(

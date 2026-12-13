@@ -513,7 +513,6 @@ impl FrameworkRouter {
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
         let abs_root: Box<[u8]> = self.types[ty.get() as usize].abs_root.clone();
-        debug_assert!(!abs_root.ends_with(b"/"));
         debug_assert!(paths::is_absolute(&abs_root));
         let Some(root_info) = r.read_dir_info_ignore_error(&abs_root) else {
             return Ok(());
@@ -530,6 +529,10 @@ impl FrameworkRouter {
         arena_state: &mut Arena,
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
+        // Skipped like a directory whose path is too long.
+        if !bun_core::StackCheck::init().is_safe_to_recurse() {
+            return Ok(());
+        }
         let fs_ref = bun_resolver::fs::FileSystem::get();
 
         {

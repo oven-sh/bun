@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync } from "fs";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { existsSync, mkdirSync } from "fs";
+import { bunEnv, bunExe, isLinux, isWindows, tempDir } from "harness";
 import path from "path";
 import { minimalFramework, tempDirWithBakeDeps } from "../bake-harness";
 
@@ -458,6 +458,28 @@ export default function () {
     expect(normalizePath(stderr)).toContain("/components/Button.ts:1:1");
     expect(existsSync(path.join(String(dir), "dist"))).toBe(false);
     expect(exitCode).toBe(1);
+  });
+
+  test.skipIf(!isLinux)("a route directory that is nested 1500 levels deep does not overflow the stack", async () => {
+    using dir = tempDir("bake-production-deep-routes", {
+      "server.ts": `export function render() { return new Response("ok"); }
+        export function prerender() { return { files: { "/index.html": "ok" } }; }`,
+      "routes/index.ts": `export default () => new Response("ok");`,
+      "app.ts": `export default { app: { framework: { fileSystemRouterTypes: [
+        { root: "routes", style: "nextjs-pages", serverEntryPoint: "./server.ts" },
+      ] } } };`,
+    });
+    mkdirSync(path.join(String(dir), "routes", ...Array(1500).fill("a")), { recursive: true });
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "build", "--app", "./app.ts"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "ignore",
+    });
+    const exitCode = await proc.exited;
+    expect(existsSync(path.join(String(dir), "dist", "index.html"))).toBe(true);
+    expect(exitCode).toBe(0);
   });
 
   test('a framework entry point that a "browser" map disables is reported', async () => {

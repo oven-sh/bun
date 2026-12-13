@@ -50,7 +50,8 @@ describe.concurrent("a pipeline stage whose reader exits without reading", () =>
          try {
            writeSync(1, "still has a reader\\n");
          } catch (e) {
-           if (e.code === "EPIPE") break;
+           // ECONNRESET: it was closed during this write, with an earlier one unread.
+           if (e.code === "EPIPE" || e.code === "ECONNRESET") break;
            if (e.code !== "EAGAIN") throw e;
          }
          await Bun.sleep(1);

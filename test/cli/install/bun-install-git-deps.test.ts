@@ -21,15 +21,31 @@ import {
   writeFileSync,
 } from "fs";
 import { lstat, readdir, readlink } from "fs/promises";
-import { bunEnv, bunExe, hostedGitRepository, isCI, isLinux, isWindows, normalizeBunSnapshot, tempDir } from "harness";
+import {
+  bunEnv,
+  bunExe,
+  hostedGitRepository,
+  isCI,
+  isLinux,
+  isWindows,
+  normalizeBunSnapshot,
+  pathWithGit,
+  tempDir,
+  testsAtOnce,
+} from "harness";
+import { availableParallelism } from "os";
 import { dirname, join, resolve } from "path";
 import { pathToFileURL } from "url";
 
 // CI has a limit of its own.
 const timeout = isCI ? undefined : 30_000;
 
+// On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+if (isWindows) testsAtOnce(2 * availableParallelism());
+
 const gitEnv: NodeJS.Dict<string> = {
   ...bunEnv,
+  PATH: pathWithGit(),
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "Test",
   GIT_AUTHOR_EMAIL: "test@example.com",

@@ -1,3 +1,4 @@
+// compile-flags: --crate-type=lib
 // A bool field written only beside an Option field, `true` with `Some`, is that Option's `is_some()`.
 
 // Flagged: `connected` is `peer.is_some()`: false/None at construction,
@@ -210,8 +211,7 @@ impl Drain {
     }
 }
 
-// Fine: positional fields are built through the constructor fn, whose calls
-// are not followed.
+// Fine: `new` puts `false` beside `Some`.
 struct Pair(Option<u32>, bool);
 
 impl Pair {
@@ -418,88 +418,6 @@ impl Public {
         self.handle = Some(h);
         self.attached = true;
     }
-}
-
-fn main() {
-    let mut c = Conn::new();
-    c.open("p".to_owned());
-    let _ = (c.peer(), c.is_up());
-    c.close();
-    c.bytes += 1;
-
-    let mut k = Cache::filled(1);
-    k.bump();
-    k.invalidate();
-    let _ = k.stale;
-
-    let mut n = Link::default().clone();
-    n.connect(1);
-    n.drop_link();
-    let _ = (n.linked, n.up);
-
-    let mut m = Memo::default();
-    let _ = Memo::filled(1);
-    m.invalidate();
-    let _ = (m.stale, m.fresh);
-
-    let mut s = Scan::new();
-    s.fail("e".to_owned());
-    s.finish();
-    let _ = (s.done, s.error.is_some());
-
-    let mut e = Exit::new();
-    e.on_exit(0);
-    let _ = (e.exited, e.reap());
-
-    let mut t = Split::new();
-    t.hold(1);
-    let _ = (t.held, t.drain());
-
-    let mut d = Drain::new();
-    d.fill(1);
-    d.empty();
-    let _ = (d.full, d.item);
-
-    let mut two = Pair::new();
-    two.set(2);
-    two.clear();
-    let _ = (two.1, two.0);
-
-    let mut r = Peer::new();
-    r.on(Ev::Up(1));
-    r.on(Ev::Flag);
-    r.on(Ev::Down);
-    let _ = (r.known, r.addr);
-
-    let mut w = Swap::new(1);
-    w.cycle(2);
-    let _ = (w.empty, w.cur);
-
-    let (mut a, mut b) = (Slot::new(), Slot::new());
-    hand_off(&mut a, &mut b, 1);
-    a.park();
-    let _ = (a.taken, b.task);
-
-    let mut f = Fetch::new();
-    let _ = f.run(1);
-    f.reset();
-    let _ = (f.started, f.body);
-
-    let mut p = Probe::new();
-    p.resolve(1, true);
-    let _ = (p.reachable, p.addr);
-
-    let mut i = Idle::new();
-    i.park();
-    let _ = (i.busy, i.job);
-
-    let mut l = Lazy::new();
-    l.load(Some(1));
-    let _ = (l.loaded, l.value);
-
-    let mut u = Public::new();
-    u.attach(1);
-    let _ = (u.attached, u.handle);
 }
 
 // Flagged: `Conn` again with the common derives. The derived `Default`

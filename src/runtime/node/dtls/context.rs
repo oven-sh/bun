@@ -11,6 +11,7 @@ use bun_jsc::bindgen::{self, Callable, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::{ErrorCode, JSArray, JSGlobalObject, JSValue, JsCell, JsError, JsResult, StringJsc};
 use bun_ptr::RefPtr;
 use bun_sha_hmac::sha::hashers::SHA256;
+use bun_uws::TlsRole;
 
 use super::ffi;
 use super::session::Session;
@@ -55,7 +56,7 @@ impl Drop for TicketKeys {
 #[derive(bun_ptr::CellRefCounted)]
 pub(crate) struct Context {
     ref_count: Cell<u32>,
-    is_server: bool,
+    role: TlsRole,
     identity: Rc<Identity>,
     verify: Cell<DTLSVerify>,
     /// The store is the one of the process, which nothing is added to.
@@ -138,7 +139,11 @@ impl Context {
         ffi::SSL_CTX_set_cert_verify_callback(&ssl_ctx, on_verify, ptr::null_mut());
         let this = RefPtr::new(Self {
             ref_count: Cell::new(1),
-            is_server,
+            role: if is_server {
+                TlsRole::Server
+            } else {
+                TlsRole::Client
+            },
             identity: Rc::new(Identity {
                 ssl_ctx,
                 alpn: JsCell::new(Box::default()),
@@ -162,7 +167,7 @@ impl Context {
     }
 
     pub(crate) fn get_is_server(&self) -> bool {
-        self.is_server
+        self.role == TlsRole::Server
     }
 
     pub(super) fn requires_verified_peer(&self) -> bool {
@@ -172,7 +177,7 @@ impl Context {
     /// A client keeps the verdict with the session and judges it again, so `verify` is not a part of its id.
     pub(super) fn id(&self) -> Id {
         let id = self.identity.id.get();
-        if self.is_server {
+        if self.role == TlsRole::Server {
             return chain_id(&id, b'v', &[self.verify.get() as u8]);
         }
         id
@@ -276,12 +281,7 @@ impl Context {
 
     #[optimize(size)]
     pub(crate) fn load_default_cas(&self, cx: &mut JsScope<'_>) -> JsResult<()> {
-        let role = if self.is_server {
-            bun_uws::TlsRole::Server
-        } else {
-            bun_uws::TlsRole::Client
-        };
-        let defaults = cx.global().bun_vm().tls_config(Default::default(), role);
+        let defaults = (cx.global().bun_vm()).tls_config(Default::default(), self.role);
         if let Some(certificates) = defaults.ca_bytes() {
             for pem in certificates {
                 self.trust(pem, false);
@@ -351,7 +351,7 @@ impl Context {
         heap: &JsHeap<'a>,
         protocols: &[u8],
     ) -> bindgen::Result<'a, ()> {
-        if self.is_server {
+        if self.role == TlsRole::Server {
             self.identity.alpn.set(protocols.into());
             return Ok(());
         }
@@ -426,7 +426,7 @@ impl Context {
         let lookup = lookup.to_js().with_graph_context_if_needed(global);
         js::psk_set_cached(this_value.to_js(), global, lookup);
         self.add_to_id(b'p', identities);
-        if !self.is_server {
+        if self.role == TlsRole::Client {
             ffi::SSL_CTX_set_psk_client_callback(self.ssl_ctx(), on_client_psk);
             return Ok(());
         }
@@ -455,7 +455,9 @@ impl Context {
         let mut entries = entries.to_js().array_iterator(global)?;
         while let (Some(name), Some(context)) = (entries.next()?, entries.next()?) {
             let name: Box<[u8]> = name.to_utf8(global)?.slice().into();
-            let Some(context) = js::from_js(&context).filter(|context| context.is_server) else {
+            let Some(context) =
+                js::from_js(&context).filter(|context| context.role == TlsRole::Server)
+            else {
                 return Err(wrong_role(global));
             };
             sni.push((name, Rc::clone(&context.identity)));
@@ -494,7 +496,7 @@ extern "C" fn on_servername(ssl: &mut SSL, _alert: &mut c_int, _: *mut c_void) -
                 return None;
             }
             let answer = session.ask(js::sni_get_cached, servername.as_deref())?;
-            let context = js::from_js(&answer).filter(|context| context.is_server)?;
+            let context = js::from_js(&answer).filter(|context| context.role == TlsRole::Server)?;
             Some(Rc::clone(&context.identity))
         })
     else {
@@ -557,7 +559,7 @@ extern "C" fn on_verify(store: &X509_STORE_CTX, _: *mut c_void) -> c_int {
         return 0;
     };
     let session = Session::from_ssl(ssl);
-    let purpose = if session.context().is_server {
+    let purpose = if session.context().role == TlsRole::Server {
         ffi::X509_PURPOSE_SSL_CLIENT
     } else {
         ffi::X509_PURPOSE_SSL_SERVER

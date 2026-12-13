@@ -4,7 +4,7 @@ use std::io::Write as _;
 
 use bun_ast::ImportKind;
 use bun_core::strings;
-use bun_resolver::node_error::NodeError;
+use bun_resolver::node_error::{Location, NodeError};
 
 use crate::bindgen::{JsLocal, JsScope};
 use crate::build_message::LogKindJsc as _;
@@ -83,13 +83,16 @@ pub(crate) fn put_details_of_node_error(
     error: &NodeError,
     specifier: &bun_core::String,
 ) -> JsResult<()> {
-    if let Some(file) = &error.file {
-        let url = bun_url::file_url_from_string(&bun_core::StringView::borrow_utf8(file));
-        object.put(global, b"url", url.into_js(global)?);
-    }
-    if let Some(path) = &error.path {
-        let path = bun_string_jsc::create_utf8_for_js(global, path)?;
-        object.put(global, b"path", path);
+    match &error.location {
+        Some(Location::Url(file)) => {
+            let url = bun_url::file_url_from_string(&bun_core::StringView::borrow_utf8(file));
+            object.put(global, b"url", url.into_js(global)?);
+        }
+        Some(Location::Path(path)) => {
+            let path = bun_string_jsc::create_utf8_for_js(global, path)?;
+            object.put(global, b"path", path);
+        }
+        None => {}
     }
     if error.has_request_path {
         object.put(global, b"requestPath", specifier.to_js(global)?);

@@ -381,8 +381,10 @@ fn push_file_part(
     let args = node::fs::args::ReadFile {
         encoding: node::types::Encoding::Buffer,
         path: file.pathlike.clone(),
-        offset: blob.offset.get(),
-        max_size: Some(blob.size.get()),
+        extent: node::fs::args::ReadFileExtent::Part {
+            offset: blob.offset.get(),
+            max_size: blob.size.get(),
+        },
         ..Default::default()
     };
     match node::fs::NodeFS::default().read_file(&args, node::fs::Flavor::Sync) {
@@ -2772,8 +2774,10 @@ impl<'a> FormDataContext<'a> {
                             let rf_args = crate::node::fs::args::ReadFile {
                                 encoding: crate::node::types::Encoding::Buffer,
                                 path: file.pathlike.clone(),
-                                offset: blob.offset.get(),
-                                max_size: Some(blob.size.get()),
+                                extent: crate::node::fs::args::ReadFileExtent::Part {
+                                    offset: blob.offset.get(),
+                                    max_size: blob.size.get(),
+                                },
                                 ..Default::default()
                             };
                             let res = node_fs.read_file(&rf_args, crate::node::fs::Flavor::Sync);

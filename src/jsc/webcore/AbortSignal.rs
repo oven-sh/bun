@@ -10,7 +10,8 @@ use bun_event_loop::{BoxedTask, ContextId, Task, TaskTag, task_tag};
 use super::dom_exception::DOMException;
 use super::event::Event;
 use super::event_target::{
-    Change, EventTarget, Overrides, Progress, Slot, Target, call_abort_listener,
+    Change, DefaultMaxListeners, EventTarget, Overrides, Progress, Slot, Target,
+    call_abort_listener,
 };
 use super::ordered::Ordered;
 use crate::abort_signal_timeout::ArmedTimeout;
@@ -193,7 +194,7 @@ type Object<'a> = JsWrapper<'a, AbortSignalRef>;
 
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
-    has_default_max_listeners: false,
+    default_max_listeners: DefaultMaxListeners::Unlimited,
     has_name_in_brackets: true,
     ..Overrides::NONE
 };

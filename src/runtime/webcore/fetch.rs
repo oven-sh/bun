@@ -1304,8 +1304,10 @@ fn fetch_impl(
             let rf_args = node::fs::args::ReadFile {
                 encoding: Encoding::Buffer,
                 path: PathOrFileDescriptor::Fd(opened_file.fd()),
-                offset: blob_offset,
-                max_size: Some(blob_size),
+                extent: node::fs::args::ReadFileExtent::Part {
+                    offset: blob_offset,
+                    max_size: blob_size,
+                },
                 ..Default::default()
             };
             let res = node_fs.read_file(&rf_args, node::fs::Flavor::Sync);
@@ -1539,7 +1541,7 @@ fn fetch_impl(
     if node_mode::is_on() {
         node_mode::add_default_headers(
             &mut request_headers,
-            ZigURL::parse(&url_proxy_buffer[..url_len]).is_https(),
+            &ZigURL::parse(&url_proxy_buffer[..url_len]),
             body_is_string,
             disable_decompression,
         );

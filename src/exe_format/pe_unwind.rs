@@ -191,7 +191,15 @@ pub(crate) fn remove_row(image: &mut [u8], bun_address: u32) -> Result<(), Error
     let section = find_section_that_ends_with(&headers, directory).ok_or(Error::SectionExists)?;
     image[row..table.end].fill(0);
     let size = directory.size - AMD64_FUNCTION_ENTRY_SIZE as u32;
-    resize_table(image, &mut headers, section, size);
+    let used = effective_virtual_size(&headers.sections[section]);
+    let pages = |size| align_up_u32(size, headers.optional.section_alignment);
+    let hole_follows = headers.sections.get(section + 1).is_some_and(is_hole);
+    if hole_follows || pages(used - AMD64_FUNCTION_ENTRY_SIZE as u32)? == pages(used)? {
+        resize_table(image, &mut headers, section, size);
+    } else {
+        // A cut has left only the row in the last page, and Windows loads no image with a gap between two sections.
+        set_directory(image, &mut headers, DataDirectory { size, ..directory });
+    }
     Ok(())
 }
 

@@ -3355,16 +3355,23 @@ impl<const SSL: bool> NewSocket<SSL> {
     }
 
     pub(crate) fn get_write_queue_size(&self, cx: &mut JsScope<'_>) -> JsResult<f64> {
-        let mut size = self.write_queue_size() as f64;
+        let size = self.write_queue_size() as f64;
         let wrapper = self.this_value.get().try_get().filter(|_| SSL);
-        if let Some(stream) = wrapper.and_then(js_TLSSocket::duplex_origin_get_cached) {
-            let held = stream.get(cx.global(), "writableLength")?;
-            size += held
-                .filter(|it| it.is_number())
-                .map_or(0.0, |it| it.as_number());
-        }
-        Ok(size)
+        add_queue_of_duplex(cx, wrapper, size)
     }
+}
+
+/// `size` and what the stream under `tls_socket` holds, if it was made over one.
+fn add_queue_of_duplex(
+    cx: &mut JsScope<'_>,
+    tls_socket: Option<JSValue>,
+    size: f64,
+) -> JsResult<f64> {
+    let Some(stream) = tls_socket.and_then(js_TLSSocket::duplex_origin_get_cached) else {
+        return Ok(size);
+    };
+    let held = (stream.get(cx.global(), "writableLength")?).filter(|it| it.is_number());
+    Ok(size + held.map_or(0.0, |it| it.as_number()))
 }
 
 impl TLSSocket {

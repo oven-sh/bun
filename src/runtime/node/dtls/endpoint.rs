@@ -24,6 +24,7 @@ use super::{Event, add, now_ns, uv_message};
 use crate::api::SocketAddress;
 use crate::generated_bindgen::dtls::{DTLSEndpointOptions, js_DTLSEndpointHandle as js};
 use crate::permission::{self, Scope};
+use crate::socket::socket_address::AF;
 use crate::socket::udp_socket::get_us_error;
 
 /// In the order of `endpointStats` in src/js/internal/dtls/stats.ts.
@@ -62,7 +63,7 @@ pub(crate) struct Endpoint {
     sessions: JsCell<BTreeMap<PeerKey, RefPtr<Session>>>,
     /// What the socket had no room for.
     unsent: JsCell<VecDeque<(SocketAddr, Box<[u8]>)>>,
-    is_ipv6: Cell<bool>,
+    family: Cell<AF>,
     busy: Cell<bool>,
     destroyed: Cell<bool>,
     stats: [Cell<u64>; 11],
@@ -214,7 +215,7 @@ impl Endpoint {
             cookie_secret: CookieSecret::random(),
             sessions: JsCell::new(BTreeMap::new()),
             unsent: JsCell::new(VecDeque::new()),
-            is_ipv6: Cell::new(false),
+            family: Cell::new(AF::INET),
             busy: Cell::new(false),
             destroyed: Cell::new(false),
             stats: Default::default(),
@@ -287,7 +288,7 @@ impl Endpoint {
             ));
         };
         let ip = match peer.ip() {
-            IpAddr::V4(ip) if self.is_ipv6.get() => ip.to_ipv6_mapped().into(),
+            IpAddr::V4(ip) if self.family.get() == AF::INET6 => ip.to_ipv6_mapped().into(),
             ip => ip,
         };
         let mut address = Address::from_ip(ip, peer.port());
@@ -497,7 +498,10 @@ impl Endpoint {
         if let Some(ttl) = options.udp_ttl {
             check(socket.set_unicast_ttl(ttl as i32))?;
         }
-        self.is_ipv6.set(address.is_ipv6());
+        self.family.set(match address {
+            SocketAddr::V4(_) => AF::INET,
+            SocketAddr::V6(_) => AF::INET6,
+        });
         self.socket.set(Some(socket));
         Ok(())
     }

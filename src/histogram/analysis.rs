@@ -332,17 +332,21 @@ fn beta_continued_fraction(a: f64, b: f64, x: f64) -> f64 {
 }
 
 #[derive(Clone, Copy)]
+enum Front {
+    Asymptotic { log_scale: f64 },
+    Exact { log_normalization: f64 },
+}
+
+#[derive(Clone, Copy)]
 struct Beta {
     a: f64,
     b: f64,
-    log_normalization: f64,
+    front: Front,
     mean: f64,
     standard_deviation: f64,
     skewness: f64,
     excess_kurtosis: f64,
-    log_scale: f64,
     symmetry_point: f64,
-    asymptotic_front: bool,
     asymptotic_cdf: bool,
 }
 
@@ -360,28 +364,27 @@ impl Beta {
     fn new(a: f64, b: f64, approximate_large_shapes: bool) -> Self {
         let sum = a + b;
         let mean = a / sum;
-        let asymptotic_front = approximate_large_shapes && a >= 8.0 && b >= 8.0;
-        let (log_normalization, log_scale) = if asymptotic_front {
+        let front = if approximate_large_shapes && a >= 8.0 && b >= 8.0 {
             let log_scale = 0.5 * (sum * mean * (1.0 - mean) / (2.0 * PI)).ln()
                 + stirling_correction(sum)
                 - stirling_correction(a)
                 - stirling_correction(b);
-            (0.0, log_scale)
+            Front::Asymptotic { log_scale }
         } else {
-            (sum.ln_gamma().0 - a.ln_gamma().0 - b.ln_gamma().0, 0.0)
+            Front::Exact {
+                log_normalization: sum.ln_gamma().0 - a.ln_gamma().0 - b.ln_gamma().0,
+            }
         };
         Self {
             a,
             b,
-            log_normalization,
+            front,
             mean,
             standard_deviation: (mean * (1.0 - mean) / (sum + 1.0)).sqrt(),
             skewness: 2.0 * (b - a) * (sum + 1.0).sqrt() / ((sum + 2.0) * (a * b).sqrt()),
             excess_kurtosis: 6.0 * ((a - b) * (a - b) * (sum + 1.0) - a * b * (sum + 2.0))
                 / (a * b * (sum + 2.0) * (sum + 3.0)),
-            log_scale,
             symmetry_point: (a + 1.0) / (sum + 2.0),
-            asymptotic_front,
             asymptotic_cdf: approximate_large_shapes && a * b / sum >= 25_000.0,
         }
     }
@@ -398,12 +401,15 @@ impl Beta {
     }
 
     fn front(&self, x: f64) -> f64 {
-        let log_front = if self.asymptotic_front {
-            self.a * ((x - self.mean) / self.mean).ln_1p()
-                + self.b * ((self.mean - x) / (1.0 - self.mean)).ln_1p()
-                + self.log_scale
-        } else {
-            self.log_normalization + self.a * x.ln() + self.b * (1.0 - x).ln()
+        let log_front = match self.front {
+            Front::Asymptotic { log_scale } => {
+                self.a * ((x - self.mean) / self.mean).ln_1p()
+                    + self.b * ((self.mean - x) / (1.0 - self.mean)).ln_1p()
+                    + log_scale
+            }
+            Front::Exact { log_normalization } => {
+                log_normalization + self.a * x.ln() + self.b * (1.0 - x).ln()
+            }
         };
         log_front.exp()
     }

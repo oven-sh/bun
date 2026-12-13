@@ -12,12 +12,16 @@ use crate::package_json::{ExportsMap, PackageJSON, Resolution, Status};
 pub struct NodeError {
     pub code: &'static str,
     pub message: String,
-    /// `error.url`, as a path.
-    pub file: Option<Box<[u8]>>,
-    /// `error.path`
-    pub path: Option<Box<[u8]>>,
+    pub location: Option<Location>,
     /// `error.requestPath` is the specifier.
     pub has_request_path: bool,
+}
+
+pub enum Location {
+    /// `error.url`, as a path.
+    Url(Box<[u8]>),
+    /// `error.path`
+    Path(Box<[u8]>),
 }
 
 #[derive(Clone, Copy)]
@@ -53,8 +57,7 @@ impl NodeError {
         NodeError {
             code,
             message,
-            file: None,
-            path: None,
+            location: None,
             has_request_path: false,
         }
     }
@@ -75,7 +78,7 @@ impl NodeError {
     pub fn missing_file(file: &[u8], importer: &[u8]) -> NodeError {
         let (path, importer) = (BStr::new(file), BStr::new(importer));
         NodeError {
-            file: Some(file.into()),
+            location: Some(Location::Url(file.into())),
             ..NodeError::new(
                 "ERR_MODULE_NOT_FOUND",
                 format!("Cannot find module '{path}' imported from {importer}"),
@@ -86,7 +89,7 @@ impl NodeError {
     pub fn directory_import(directory: &[u8], importer: &[u8]) -> NodeError {
         let (path, importer) = (BStr::new(directory), BStr::new(importer));
         NodeError {
-            file: Some(directory.into()),
+            location: Some(Location::Url(directory.into())),
             ..NodeError::new(
                 "ERR_UNSUPPORTED_DIR_IMPORT",
                 format!(
@@ -231,7 +234,7 @@ impl Refusal {
                 NodeError::missing_file(&file(), importer.path)
             }
             Status::ModuleNotFound | Status::UnsupportedDirectoryImport => NodeError {
-                path: Some(folder.into()),
+                location: Some(Location::Path(folder.into())),
                 ..NodeError::new(
                     "MODULE_NOT_FOUND",
                     format!("Cannot find module '{}'", BStr::new(file().as_bytes())),
@@ -285,7 +288,7 @@ impl crate::Resolver<'_> {
             let entry_point = BStr::new(entry_point.as_bytes());
             if !importer.is_esm {
                 return (!main.is_empty()).then(|| NodeError {
-                    path: Some(package_json.as_bytes().into()),
+                    location: Some(Location::Path(package_json.as_bytes().into())),
                     has_request_path: true,
                     ..NodeError::new(
                         "MODULE_NOT_FOUND",

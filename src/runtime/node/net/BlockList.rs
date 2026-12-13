@@ -9,6 +9,7 @@ use bun_ptr::RefPtr;
 use bun_threading::Guarded;
 
 use crate::node::util::validators;
+use crate::socket::socket_address::AF;
 use crate::socket::socket_address::{SocketAddress, inet, sockaddr};
 
 fn validate_string(global: &JSGlobalObject, value: JSValue, name: &str) -> JsResult<()> {
@@ -60,18 +61,17 @@ fn validate_primitive_string(global: &JSGlobalObject, value: JSValue, name: &str
     Err(validators::invalid_arg_type(global, name, expected, value))
 }
 
-fn family_to_js(global: &JSGlobalObject, is_ipv6: bool) -> JSValue {
-    if is_ipv6 {
-        global.common_strings().ipv6_lower()
-    } else {
-        global.common_strings().ipv4_lower()
+fn family_to_js(global: &JSGlobalObject, family: AF) -> JSValue {
+    match family {
+        AF::INET6 => global.common_strings().ipv6_lower(),
+        AF::INET => global.common_strings().ipv4_lower(),
     }
 }
 
 struct Cidr {
     address: BunString,
     prefix: i64,
-    is_ipv6: bool,
+    family: AF,
 }
 
 impl Cidr {
@@ -93,13 +93,17 @@ impl Cidr {
         Ok(Self {
             address: BunString::clone_utf8(address),
             prefix,
-            is_ipv6: strings::contains_char(address, b':'),
+            family: if strings::contains_char(address, b':') {
+                AF::INET6
+            } else {
+                AF::INET
+            },
         })
     }
 
     fn into_subnet(self, global: &JSGlobalObject) -> JsResult<Rule> {
         let prefix = JSValue::js_number(self.prefix as f64);
-        let family = family_to_js(global, self.is_ipv6);
+        let family = family_to_js(global, self.family);
         subnet_from_js(global, self.address.into_js(global)?, prefix, family)
     }
 }
@@ -111,8 +115,8 @@ fn length_of_run(text: &[u8], most: usize, allowed: fn(&u8) -> bool) -> Option<u
 }
 
 /// `\d{1,3}(?:\.\d{1,3}){3}` or `[0-9a-f:.]{1,45}`, and what follows.
-fn split_address(text: &[u8], is_ipv6: bool) -> Option<(&[u8], &[u8])> {
-    if is_ipv6 {
+fn split_address(text: &[u8], family: AF) -> Option<(&[u8], &[u8])> {
+    if family == AF::INET6 {
         let allowed = |byte: &u8| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.');
         return Some(text.split_at(length_of_run(text, 45, allowed)?));
     }
@@ -132,29 +136,32 @@ enum WrittenRule<'a> {
 
 impl<'a> WrittenRule<'a> {
     /// The regular expressions of `fromJSON()` in lib/internal/blocklist.js, which match anywhere in the text.
-    fn find(text: &'a [u8], is_ipv6: bool) -> Option<Self> {
+    fn find(text: &'a [u8], family: AF) -> Option<Self> {
+        let (name, prefix_digits): (&[u8], usize) = match family {
+            AF::INET6 => (b": IPv6 ", 3),
+            AF::INET => (b": IPv4 ", 2),
+        };
         let behind = |label: &'static [u8]| {
-            let family: &[u8] = if is_ipv6 { b": IPv6 " } else { b": IPv4 " };
             (0..text.len()).filter_map(move |start| {
-                let (head, rest) = text[start..].split_at_checked(label.len() + family.len())?;
+                let (head, rest) = text[start..].split_at_checked(label.len() + name.len())?;
                 let (first, second) = head.split_at(label.len());
-                let matches = if is_ipv6 {
-                    first.eq_ignore_ascii_case(label) && second.eq_ignore_ascii_case(family)
+                let matches = if family == AF::INET6 {
+                    first.eq_ignore_ascii_case(label) && second.eq_ignore_ascii_case(name)
                 } else {
-                    first == label && second == family
+                    first == label && second == name
                 };
-                split_address(matches.then_some(rest)?, is_ipv6)
+                split_address(matches.then_some(rest)?, family)
             })
         };
         let subnet = behind(b"Subnet").find_map(|(network, rest)| {
             let prefix = rest.strip_prefix(b"/")?;
-            let digits = length_of_run(prefix, if is_ipv6 { 3 } else { 2 }, u8::is_ascii_digit)?;
+            let digits = length_of_run(prefix, prefix_digits, u8::is_ascii_digit)?;
             Some(Self::Subnet(network, &prefix[..digits]))
         });
         let address = || Some(Self::Address(behind(b"Address").next()?.0));
         let range = || {
             behind(b"Range").find_map(|(start, rest)| {
-                let (end, _) = split_address(rest.strip_prefix(b"-")?, is_ipv6)?;
+                let (end, _) = split_address(rest.strip_prefix(b"-")?, family)?;
                 Some(Self::Range(start, end))
             })
         };
@@ -315,13 +322,14 @@ impl BlockList {
         }
         let to_js = |text: &[u8]| BunString::clone_utf8(text).into_js(global);
         for text in &texts {
-            let find = |is_ipv6| Some((WrittenRule::find(text, is_ipv6)?, is_ipv6));
+            let find = |family| Some((WrittenRule::find(text, family)?, family));
             let names_ipv6 = || strings::contains(text, b"IPv6");
-            let Some((rule, is_ipv6)) = find(false).or_else(|| find(names_ipv6().then_some(true)?))
+            let Some((rule, family)) =
+                find(AF::INET).or_else(|| find(names_ipv6().then_some(AF::INET6)?))
             else {
                 continue;
             };
-            let family = family_to_js(global, is_ipv6);
+            let family = family_to_js(global, family);
             match rule {
                 WrittenRule::Subnet(network, prefix) => {
                     let digits = prefix.iter().map(|digit| i32::from(digit - b'0'));

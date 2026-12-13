@@ -263,15 +263,10 @@ impl DevServer {
         debug_assert!(route_bundle.server_state == route_bundle::State::Loaded);
         debug_assert!(html.html_bundle.dev_server_id.get() == Some(route_bundle_index));
         debug_assert!(html.cached_response.is_none());
-        // `report_html_routes_without_html` keeps a route without these out of the loaded state.
-        let script_injection_offset = html
-            .script_injection_offset
-            .expect("loaded html route has no script injection offset")
-            .get_usize();
-        let bundled_html = html
-            .bundled_html_text
-            .as_ref()
-            .expect("loaded html route has no bundled html");
+        // `report_html_routes_without_html` keeps a route without it out of the loaded state.
+        let bundled = (html.bundled.as_ref()).expect("loaded html route has no bundled html");
+        let script_injection_offset = bundled.script_injection_offset.get_usize();
+        let bundled_html = &bundled.text;
 
         // The bundler records an offsets in development mode, splitting the HTML
         // file into two chunks. DevServer is able to insert style/script tags

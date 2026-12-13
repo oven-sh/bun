@@ -1267,7 +1267,7 @@ mod _async_tasks {
         }
         #[inline]
         fn write_back(&mut self, _bytes_read: u64) {
-            if let Some(destination) = &mut self.destination {
+            if let args::ReadFileExtent::WholeInto(destination) = &mut self.extent {
                 destination.write_back();
             }
         }
@@ -1278,10 +1278,10 @@ mod _async_tasks {
             flavor: Flavor,
         ) -> JsResult<()> {
             let signal = self.signal.as_deref();
-            match &mut self.destination {
-                Some(destination) => destination.continue_on_js_thread(global, signal, flavor),
-                None => Ok(()),
-            }
+            let args::ReadFileExtent::WholeInto(destination) = &mut self.extent else {
+                return Ok(());
+            };
+            destination.continue_on_js_thread(global, signal, flavor)
         }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.path), None]
@@ -2335,7 +2335,7 @@ mod _async_tasks {
         pub(crate) tag: ret::ReaddirTag,
         pub(crate) encoding: Encoding,
         dirent_buffers: Option<ret::DirentBuffers>,
-        follows_links: bool,
+        links: args::ReaddirLinks,
         pub(crate) subtask_count: AtomicUsize,
 
         /// Set once `pending_err` is. From then on `enqueue` schedules nothing
@@ -2490,7 +2490,7 @@ mod _async_tasks {
             kind: sys::FileKind,
         ) {
             if self.has_error.load(Ordering::Relaxed)
-                || (kind == sys::FileKind::SymLink && !self.follows_links)
+                || (kind == sys::FileKind::SymLink && self.links == args::ReaddirLinks::ListOnly)
             {
                 return;
             }
@@ -2536,7 +2536,7 @@ mod _async_tasks {
                     tag,
                     encoding,
                     dirent_buffers: args.dirent_buffers(),
-                    follows_links: args.follows_links,
+                    links: args.links,
                     subtask_count: AtomicUsize::new(1),
                     has_error: AtomicBool::new(false),
                     shown_root: super::root_to_show(&args.path, root_path.as_bytes()).into(),
@@ -3538,13 +3538,20 @@ pub(crate) mod args {
         }
     }
 
+    /// What a recursive `readdir` does with a link to a directory.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum ReaddirLinks {
+        Follow,
+        /// For `fs.Dir`, which sets the private `$internal`.
+        ListOnly,
+    }
+
     pub(crate) struct Readdir<'a> {
         pub path: PathLike<'a>,
         pub(crate) encoding: Encoding,
         pub(crate) with_file_types: bool,
         pub(crate) recursive: bool,
-        /// False for `fs.Dir`, which sets the private `$internal`.
-        pub(crate) follows_links: bool,
+        pub(crate) links: ReaddirLinks,
     }
     impl Readdir<'_> {
         pub(crate) fn tag(&self) -> ret::ReaddirTag {
@@ -3579,7 +3586,7 @@ pub(crate) mod args {
             let mut encoding = Encoding::Utf8;
             let mut with_file_types = false;
             let mut recursive = false;
-            let mut follows_links = true;
+            let mut links = ReaddirLinks::Follow;
             if let Some(val) = arguments.next() {
                 arguments.eat();
                 match val.js_type() {
@@ -3599,9 +3606,11 @@ pub(crate) mod args {
                             if let Some(w) = val.get_boolean_strict(ctx, "withFileTypes")? {
                                 with_file_types = w;
                             }
-                            if recursive && with_file_types {
-                                follows_links =
-                                    (val.fast_get(ctx, bun_jsc::BuiltinName::internal)?).is_none();
+                            if recursive
+                                && with_file_types
+                                && (val.fast_get(ctx, bun_jsc::BuiltinName::internal)?).is_some()
+                            {
+                                links = ReaddirLinks::ListOnly;
                             }
                         }
                     }
@@ -3612,7 +3621,7 @@ pub(crate) mod args {
                 encoding,
                 with_file_types,
                 recursive,
-                follows_links,
+                links,
             })
         }
     }
@@ -4166,25 +4175,38 @@ pub(crate) mod args {
     pub(crate) struct ReadFile<'a> {
         pub path: PathOrFileDescriptor<'a>,
         pub(crate) encoding: Encoding,
-        pub offset: BlobSizeType,
-        pub(crate) max_size: Option<BlobSizeType>,
         pub(crate) limit_size_for_javascript: bool,
         pub(crate) flag: FileSystemFlags,
         pub(crate) signal: Option<PendingAbortSignal>,
-        /// The `buffer` option. Boxed: few calls pass it.
-        pub(crate) destination: Option<Box<ReadFileDestination>>,
+        pub(crate) extent: ReadFileExtent,
+    }
+    pub(crate) enum ReadFileExtent {
+        Whole,
+        Part {
+            offset: BlobSizeType,
+            max_size: BlobSizeType,
+        },
+        /// All of it, into the `buffer` option. Boxed: few calls pass it.
+        WholeInto(Box<ReadFileDestination>),
+    }
+    impl ReadFile<'_> {
+        /// The offset, and the most that is read.
+        pub(crate) fn part(&self) -> (BlobSizeType, Option<BlobSizeType>) {
+            match self.extent {
+                ReadFileExtent::Part { offset, max_size } => (offset, Some(max_size)),
+                ReadFileExtent::Whole | ReadFileExtent::WholeInto(_) => (0, None),
+            }
+        }
     }
     impl Default for ReadFile<'_> {
         fn default() -> Self {
             Self {
                 path: PathOrFileDescriptor::default(),
                 encoding: Encoding::Utf8,
-                offset: 0,
-                max_size: None,
                 limit_size_for_javascript: false,
                 flag: FileSystemFlags::R,
                 signal: None,
-                destination: None,
+                extent: ReadFileExtent::Whole,
             }
         }
     }
@@ -4262,15 +4284,16 @@ pub(crate) mod args {
             &mut self,
             ctx: &JSGlobalObject,
             view: JSValue,
-            will_be_async: bool,
+            flavor: Flavor,
         ) -> JsResult<()> {
             // A pin holds against a `transfer()` while a job reads only for a view that has its ArrayBuffer (`pinStorage` in bindings.cpp).
-            if will_be_async && !view.materialize_array_buffer_view_buffer() {
+            if flavor == Flavor::Async && !view.materialize_array_buffer_view_buffer() {
                 return Err(ctx.throw_out_of_memory());
             }
             let pinned =
                 PinnedArrayBuffer::root(ctx, view).ok_or_else(|| ctx.throw_out_of_memory())?;
-            if will_be_async && pinned.byte_len != 0 && pinned.can_be_freed_while_pinned() {
+            if flavor == Flavor::Async && pinned.byte_len != 0 && pinned.can_be_freed_while_pinned()
+            {
                 let (target, offset) = pinned.find_wasm_memory().unwrap_or((view, 0));
                 self.aside = Some(ReadFileAside {
                     target: target.protected(),
@@ -4330,7 +4353,7 @@ pub(crate) mod args {
                 // The old pin keeps the view until the new one has it.
                 (None, _, Some(pinned)) => {
                     self.aside = None;
-                    self.keep_view(global, pinned.value, flavor == Flavor::Async)
+                    self.keep_view(global, pinned.value, flavor)
                 }
                 (None, Some((options, function)), None) => function
                     .value()
@@ -4344,7 +4367,7 @@ pub(crate) mod args {
                                 view,
                             ));
                         }
-                        self.keep_view(global, view, flavor == Flavor::Async)
+                        self.keep_view(global, view, flavor)
                     }),
                 (None, None, None) => Ok(()),
             };
@@ -4416,7 +4439,12 @@ pub(crate) mod args {
                     if let (Some(destination), Some(view)) = (&mut destination, buffer)
                         && !destination.is_from_function()
                     {
-                        destination.keep_view(ctx, view, arguments.will_be_async)?;
+                        let flavor = if arguments.will_be_async {
+                            Flavor::Async
+                        } else {
+                            Flavor::Sync
+                        };
+                        destination.keep_view(ctx, view, flavor)?;
                     }
                 }
             }
@@ -4426,8 +4454,7 @@ pub(crate) mod args {
                 flag,
                 limit_size_for_javascript: true,
                 signal: abort_signal,
-                destination,
-                ..Default::default()
+                extent: destination.map_or(ReadFileExtent::Whole, ReadFileExtent::WholeInto),
             })
         }
     }
@@ -6708,7 +6735,7 @@ impl NodeFS {
             let is_root = first_is_root && item.is_empty();
             first_is_root = false;
             let is_link = kind == sys::FileKind::SymLink;
-            if is_link && !args.follows_links {
+            if is_link && args.links == args::ReaddirLinks::ListOnly {
                 continue;
             }
             // Without the NUL appended at the push site.
@@ -6723,7 +6750,7 @@ impl NodeFS {
                     Ok(None) => continue,
                     Ok(opened) => opened,
                     Err(err) => {
-                        return Err(err.with_path(&Path::join(&[args.path.slice(), &entry_path])));
+                        return Err(Self::readdir_error(args.path.slice(), Some(path), &err));
                     }
                 }
             };
@@ -6944,10 +6971,10 @@ impl NodeFS {
         args: &args::ReadFile,
         flavor: Flavor,
     ) -> Maybe<ret::ReadFile> {
-        match &args.destination {
-            None => self.read_file_as(args, flavor, ret::ReadFile::TooLarge),
-            Some(destination) => self.read_file_into(args, destination, flavor),
+        if let args::ReadFileExtent::WholeInto(destination) = &args.extent {
+            return self.read_file_into(args, destination, flavor);
         }
+        self.read_file_as(args, flavor, ret::ReadFile::TooLarge)
     }
 
     /// `fstat` first, and no byte past the size it reports: https://github.com/nodejs/node/blob/v26.4.0/lib/fs.js#L485-L602
@@ -7229,8 +7256,9 @@ impl NodeFS {
         }
 
         // Only used in DOMFormData
-        if args.offset > 0 {
-            let _ = file.seek_to(args.offset as u64);
+        let (offset, requested_size) = args.part();
+        if offset > 0 {
+            let _ = file.seek_to(offset as u64);
         }
 
         let mut did_succeed = false;
@@ -7249,7 +7277,7 @@ impl NodeFS {
         let mut scratch = shared_scratch.and_then(|shared| shared.claim());
         let shared_scratch = shared_scratch.filter(|_| scratch.is_some());
         let mut heap_buffer: Vec<u8> = Vec::new();
-        let pre_stat_max = args.max_size.map_or(usize::MAX, |v| v as usize);
+        let pre_stat_max = requested_size.map_or(usize::MAX, |v| v as usize);
         let pre_stat_buf = match &mut scratch {
             Some(scratch) => scratch.empty_buffer(),
             None => {
@@ -7343,12 +7371,12 @@ impl NodeFS {
 
         // For certain files, the size might be 0 but the file might still have contents.
         // https://github.com/oven-sh/bun/issues/1220
-        let max_size: u64 = args.max_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
+        let max_size: u64 = requested_size.map(|v| v as u64).unwrap_or(BLOB_SIZE_MAX);
         // `st_size` says nothing about a pipe, a device or a procfs file. Read those to EOF or to the end of the caller's slice.
         let size_unknown = !sys::S::ISREG(stat_.st_mode as u32) || stat_.st_size == 0;
         let has_max_size = max_size != BLOB_SIZE_MAX && !size_unknown;
         let limit_size_for_javascript =
-            args.limit_size_for_javascript || (args.max_size.is_some() && size_unknown);
+            args.limit_size_for_javascript || (requested_size.is_some() && size_unknown);
 
         let size: u64 = (stat_.st_size as i64)
             .min(max_size as i64) // Only used in DOMFormData
@@ -7394,7 +7422,7 @@ impl NodeFS {
             let end = (stat_.st_size as u64).min(max_size) as usize;
             let len = end.min(buf.capacity()).saturating_sub(buf.len());
             if len >= LARGE_FILE_BYTES {
-                let position = args.offset as u64 + buf.len() as u64;
+                let position = offset as u64 + buf.len() as u64;
                 let count = read_large_file(file.fd(), &mut buf, len, position)?;
                 file.seek_to(position + count as u64)?;
             }

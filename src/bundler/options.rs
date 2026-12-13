@@ -666,11 +666,18 @@ pub struct ESMConditions {
     pub(crate) style: ConditionsMap,
 }
 
+/// Whether the `module-sync` condition goes with `node`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ModuleSync {
+    WithNode,
+    Never,
+}
+
 impl ESMConditions {
     pub fn init(
         defaults: &[&[u8]],
         allow_addons: bool,
-        allow_module_sync: bool,
+        module_sync: ModuleSync,
         conditions: &[&[u8]],
     ) -> Result<ESMConditions, bun_alloc::AllocError> {
         let mut default_condition_amp = ConditionsMap::default();
@@ -680,7 +687,8 @@ impl ESMConditions {
         let mut style_condition_map = ConditionsMap::default();
 
         // "module-sync" goes with "node": the file is an ES module that `require()` can load.
-        let module_sync = allow_module_sync && defaults.contains(&b"node".as_slice());
+        let module_sync =
+            module_sync == ModuleSync::WithNode && defaults.contains(&b"node".as_slice());
         let extra = usize::from(allow_addons) + usize::from(module_sync);
         default_condition_amp.reserve(defaults.len() + 2 + extra + conditions.len());
         import_condition_map.reserve(defaults.len() + 2 + extra + conditions.len());
@@ -1846,7 +1854,11 @@ impl<'a> BundleOptions<'a> {
             opts.conditions = ESMConditions::init(
                 Target::default_conditions_map()[opts.target],
                 transform.allow_addons.unwrap_or(true),
-                !transform.no_module_sync,
+                if transform.no_module_sync {
+                    ModuleSync::Never
+                } else {
+                    ModuleSync::WithNode
+                },
                 &transform
                     .conditions
                     .iter()

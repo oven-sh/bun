@@ -8,6 +8,7 @@ mod resolve;
 mod table;
 #[cfg(test)]
 mod tests;
+mod wrappers;
 
 pub use self::find::{
     BindingValues, Certainty, FileHelpers, HeldFunction, KnownFunction, KnownReference,
@@ -24,6 +25,7 @@ pub use self::resolve::{
     resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use self::table::{Signature, Signatures, Table};
+pub use self::wrappers::{AfterThrow, Wrapper, WrapperArgument, WrapperKind};
 
 use crate::builtins::id::BuiltinId;
 use crate::ir::{InParallel, for_each_mut};

@@ -2,7 +2,9 @@ use super::namespace_members::find_outermost_type_assertion;
 use crate::builtins::{Platforms, ResolvedBuiltins};
 use crate::ir::generated::ECMAMode;
 use crate::ir::{InParallel, for_each_mut};
-use crate::known_helpers::{Helper, KnownFunction, KnownHelpers, Quiet, Shape};
+use crate::known_helpers::{
+    AfterThrow, Helper, KnownFunction, KnownHelpers, Quiet, Shape, WrapperArgument, WrapperKind,
+};
 use crate::load::sources::parsed_source;
 use bun_sema::atom::{Atom, known};
 use bun_sema::bind::{
@@ -81,6 +83,7 @@ enum ThisOfBody {
 enum Role {
     Holder,
     ExportsParameter,
+    OtherExports,
     ModuleParameter,
     Require,
     BootstrapState,
@@ -141,33 +144,22 @@ struct WrapperShape {
     caches_evaluation_error: bool,
     takes_literal: bool,
     runs_again_after_throw: bool,
+    arguments: [WrapperArgument; 3],
 }
 
 fn classify(shape: Shape) -> Option<WrapperShape> {
-    let runs_again_after_throw = matches!(shape, Shape::CommonJsRunsFirstOwnNameAgainAfterThrow);
-    let (kind, caches_evaluation_error, takes_literal) = match shape {
-        Shape::CommonJsRunsCallbackOnce | Shape::CommonJsRunsCallbackOnceThenDropsIt => {
-            (InnerModuleKind::CommonJs, false, false)
-        }
-        Shape::CommonJsRunsFirstKeyOnce
-        | Shape::CommonJsRunsFirstOwnNameOnce
-        | Shape::CommonJsRunsFirstOwnNameOnceThenDropsIt
-        | Shape::CommonJsRunsFirstOwnNameAgainAfterThrow => {
-            (InnerModuleKind::CommonJs, false, true)
-        }
-        Shape::EsmRunsFunctionOnce => (InnerModuleKind::Esm, false, false),
-        Shape::EsmRunsFunctionOnceRethrows => (InnerModuleKind::Esm, true, false),
-        Shape::EsmRunsFirstKeyOnce | Shape::EsmRunsFirstOwnNameOnce => {
-            (InnerModuleKind::Esm, false, true)
-        }
-        Shape::EsmRunsFirstOwnNameOnceRethrows => (InnerModuleKind::Esm, true, true),
-        _ => return None,
+    let Shape::Wrapper(wrapper) = shape else {
+        return None;
     };
     Some(WrapperShape {
-        kind,
-        caches_evaluation_error,
-        takes_literal,
-        runs_again_after_throw,
+        kind: match wrapper.kind {
+            WrapperKind::CommonJs => InnerModuleKind::CommonJs,
+            WrapperKind::Esm => InnerModuleKind::Esm,
+        },
+        caches_evaluation_error: wrapper.after_throw == AfterThrow::ThrowsAgain,
+        takes_literal: wrapper.takes_literal,
+        runs_again_after_throw: wrapper.after_throw == AfterThrow::RunsBodyAgain,
+        arguments: wrapper.arguments,
     })
 }
 
@@ -186,6 +178,8 @@ struct Candidate {
     is_refused: bool,
     exposes_module_object: bool,
     runs_again_after_throw: bool,
+    /// Another parameter for the exports.
+    other_exports: Option<SymbolId>,
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -488,16 +482,17 @@ impl Finder<'_, '_> {
         if !self.can_be_body(callback, shape.kind, ThisOfBody::Unknown) {
             return None;
         }
-        let parameter_count = hir[callback].params.len();
-        let (exports_parameter, module_parameter) = match (shape.kind, parameter_count) {
-            (_, 0) => (None, None),
-            (InnerModuleKind::CommonJs, 1) => (Some(self.find_plain_parameter(callback, 0)?), None),
-            (InnerModuleKind::CommonJs, 2) => (
-                Some(self.find_plain_parameter(callback, 0)?),
-                Some(self.find_plain_parameter(callback, 1)?),
-            ),
-            (InnerModuleKind::CommonJs | InnerModuleKind::Esm, _) => return None,
-        };
+        let (mut exports_parameter, mut module_parameter, mut other_exports) = (None, None, None);
+        for (index, _) in hir[callback].params.iter().enumerate() {
+            let parameter = Some(self.find_plain_parameter(callback, index)?);
+            let taken = match shape.arguments.get(index)? {
+                WrapperArgument::Exports if exports_parameter.is_none() => &mut exports_parameter,
+                WrapperArgument::Exports if other_exports.is_none() => &mut other_exports,
+                WrapperArgument::Module if module_parameter.is_none() => &mut module_parameter,
+                _ => return None,
+            };
+            *taken = parameter;
+        }
         let holder = bound.declared_symbol(Decl::Var(record.pat)).some()?;
         let is_only_seen_here = bound.is_stable_binding(holder)
             && !bound.is_visible_to_eval(holder)
@@ -527,6 +522,7 @@ impl Finder<'_, '_> {
             is_refused: false,
             exposes_module_object: false,
             runs_again_after_throw: shape.runs_again_after_throw,
+            other_exports,
         })
     }
 
@@ -571,6 +567,9 @@ impl Finder<'_, '_> {
                 self.by_symbol
                     .push((parameter, Role::ExportsParameter, index));
             }
+            if let Some(parameter) = candidate.other_exports {
+                self.by_symbol.push((parameter, Role::OtherExports, index));
+            }
             if let Some(parameter) = module.module_parameter {
                 self.by_symbol
                     .push((parameter, Role::ModuleParameter, index));
@@ -604,7 +603,12 @@ impl Finder<'_, '_> {
                 .helpers
                 .only_callee(self.files, self.file, site.callee)
                 .and_then(|known| classify(known.shape))
-                .filter(|shape| !shape.runs_again_after_throw);
+                .filter(|shape| {
+                    let [first, second, _] = shape.arguments;
+                    !shape.runs_again_after_throw
+                        && first != WrapperArgument::Module
+                        && second != WrapperArgument::Exports
+                });
             let callback = shape
                 .and_then(|shape| self.find_callback(hir.id_at(site.args, 0), shape.takes_literal));
             if let Some(callback) = callback
@@ -845,6 +849,10 @@ impl Finder<'_, '_> {
                     }
                 }
                 Role::ExportsParameter => {}
+                Role::OtherExports => {
+                    let candidate = &mut self.candidates[index];
+                    candidate.module.exports_variable = candidate.other_exports;
+                }
                 Role::ModuleParameter => {
                     if !self.is_exports_of(expression) {
                         let can_escape = self.can_expose_module_object(index);
@@ -1226,6 +1234,9 @@ impl Finder<'_, '_> {
     fn refuse_misfits(&mut self) {
         let first_calls = self.find_first_calls();
         for (candidate, first_call) in self.candidates.iter_mut().zip(first_calls) {
+            let names_exports_twice = candidate.other_exports.is_some()
+                && candidate.module.exports_variable == candidate.other_exports;
+            candidate.is_refused |= names_exports_twice && candidate.exposes_module_object;
             candidate.is_refused |= first_call < candidate.defined_at;
         }
         self.refuse_bodies_naming_outer_scope();

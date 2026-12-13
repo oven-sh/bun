@@ -4,6 +4,7 @@ use super::quiet::{
     Quiet, is_absent_from_object_prototype, is_global_name, is_in_statement_of_file, plain_member,
 };
 use super::table::{Signatures, Table, TableEntry, signature_of};
+use super::wrappers::{find_wrapper, may_wrap_modules};
 use super::{Helper, Reference, Shape, find_by_key};
 use crate::builtins::ResolvedBuiltins;
 use crate::builtins::id::BuiltinId;
@@ -26,6 +27,7 @@ use bun_sema::util::FxHashMap;
 use bun_sema::util::SharedSort;
 use bun_sort::SortByNumber;
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
@@ -197,7 +199,7 @@ enum Verdict {
 }
 
 struct Matched<'a> {
-    entry: &'a TableEntry,
+    entry: Cow<'a, TableEntry>,
     canonical: CanonicalFunction,
     references: Vec<KnownReference>,
     verdict: Verdict,
@@ -254,7 +256,7 @@ pub(super) fn find_candidates(hir: &hir::File<'_>, signatures: &Signatures) -> V
     let mut candidates = Vec::new();
     for function in (0..hir.fns.len() as u32).map(FnId) {
         if !matches!(hir[function].body, FnBody::None)
-            && signatures.note(signature_of(hir, function))
+            && (signatures.note(signature_of(hir, function)) || may_wrap_modules(hir, function))
         {
             candidates.push(function);
         }
@@ -437,10 +439,14 @@ impl<'a, 's> Finder<'a, 's> {
             if self.file.decisions.is_dead_function(function) {
                 continue;
             }
-            let Some(canonical) = canonical_function(&input, function) else {
-                continue;
-            };
-            let Some(entry) = table.entries.get(canonical.bytes.as_slice()) else {
+            let published = canonical_function(&input, function).and_then(|canonical| {
+                let entry = table.entries.get(canonical.bytes.as_slice())?;
+                Some((Cow::Borrowed(entry), canonical))
+            });
+            let Some((entry, canonical)) = published.or_else(|| {
+                let (entry, canonical) = find_wrapper(self.file, function)?;
+                Some((Cow::Owned(entry), canonical))
+            }) else {
                 continue;
             };
             if entry.references.len() != canonical.outer_names.len()
@@ -479,10 +485,9 @@ impl<'a, 's> Finder<'a, 's> {
             Verdict::Rejected | Verdict::InProgress => return false,
             Verdict::Unknown => matched.verdict = Verdict::InProgress,
         }
-        let entry = matched.entry;
+        let entry_references = matched.entry.references.clone();
         let outer_names = matched.canonical.outer_names.clone();
-        let references: Option<Vec<KnownReference>> = entry
-            .references
+        let references: Option<Vec<KnownReference>> = entry_references
             .iter()
             .zip(&outer_names)
             .map(|(&reference, &outer)| self.verify_reference(function, reference, outer))

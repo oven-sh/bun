@@ -6,6 +6,7 @@ use super::find::{
 use super::published::{Helper, PUBLISHED_FUNCTIONS, Shape};
 use super::resolve::{KnownCallee, ResolveInput, resolve_callee, resolve_reference};
 use super::table::{Signatures, Table, analyze, find_published_function};
+use super::wrappers::{AfterThrow, Wrapper, WrapperArgument, WrapperKind};
 use super::{KnownHelpers, Reference, is_made_behind};
 use crate::ir::run_serially;
 use crate::modules::testing::{file_named, with_graph};
@@ -1044,6 +1045,113 @@ var __export = (target, all) => {
             Shape::ExportDefinesGettersAndBoundSetters,
         ]
     );
+}
+
+fn wrapper_in(wrapper: &str) -> Option<Wrapper> {
+    let source = format!("var names = Object.getOwnPropertyNames;\nvar wrap = {wrapper};\n");
+    match shapes_in("/a.mjs", &source)[..] {
+        [Shape::Wrapper(wrapper)] => Some(wrapper),
+        [] => None,
+        ref shapes => panic!("{wrapper} has the shapes {shapes:?}"),
+    }
+}
+
+#[test]
+fn functions_that_wrap_modules_are_known_by_what_they_do() {
+    use WrapperArgument::{Exports, Module, Undefined};
+    let plain = Wrapper {
+        kind: WrapperKind::CommonJs,
+        takes_literal: false,
+        after_throw: AfterThrow::AnswersWhatIsThere,
+        arguments: [Exports, Module, Undefined],
+    };
+    for wrapper in [
+        "(cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), cb = null), mod.exports)",
+        "(cb, mod) => () => { if (mod === undefined) { mod = { exports: {} }; cb(mod.exports, mod); } return mod.exports; }",
+        "function (cb) { let mod = null; return function () { if (cb) { const run = cb; cb = 0; mod = { exports: {} }; run(mod.exports, mod); } return mod.exports; }; }",
+    ] {
+        assert_eq!(wrapper_in(wrapper), Some(plain), "{wrapper}");
+    }
+    assert_eq!(
+        wrapper_in(
+            "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod, mod.exports), cb = null), mod.exports)"
+        ),
+        Some(Wrapper {
+            arguments: [Exports, Module, Exports],
+            ..plain
+        })
+    );
+    assert_eq!(
+        wrapper_in(
+            "body => { var mod; return () => { if (body) { var fn = body; body = 0; mod = { exports: {} }; fn.call(mod.exports, mod, mod.exports); } return mod.exports; }; }"
+        ),
+        Some(Wrapper {
+            arguments: [Module, Exports, Undefined],
+            ..plain
+        })
+    );
+    for (callee, takes_literal) in [
+        ("cb", false),
+        ("(0, cb[names(cb)[0]])", true),
+        ("cb[Object.keys(cb)[0]]", true),
+    ] {
+        let wrapper = format!(
+            "(cb, mod) => function __require() {{ try {{ return mod || {callee}((mod = {{ exports: {{}} }}).exports, mod), mod.exports; }} catch (e) {{ throw mod = 0, e; }} }}"
+        );
+        let expected = Wrapper {
+            takes_literal,
+            after_throw: AfterThrow::RunsBodyAgain,
+            ..plain
+        };
+        assert_eq!(wrapper_in(&wrapper), Some(expected), "{wrapper}");
+    }
+    let esm = Wrapper {
+        kind: WrapperKind::Esm,
+        arguments: [Undefined; 3],
+        ..plain
+    };
+    let rethrows = Wrapper {
+        after_throw: AfterThrow::ThrowsAgain,
+        ..esm
+    };
+    for (wrapper, expected) in [
+        ("(fn, res) => () => (fn && (res = fn((fn = 0))), res)", esm),
+        (
+            "(fn, res, err) => () => { if (fn) try { res = fn((fn = 0)); } catch (e) { err = [e]; } if (err) throw err[0]; return res; }",
+            rethrows,
+        ),
+        (
+            "(fn, res, err) => () => { if (err) throw err[0]; try { return fn && (res = fn(fn = 0)), res; } catch (e) { throw err = [e], e; } }",
+            rethrows,
+        ),
+    ] {
+        assert_eq!(wrapper_in(wrapper), Some(expected), "{wrapper}");
+    }
+}
+
+#[test]
+fn functions_that_may_run_a_body_twice_wrap_no_modules() {
+    for wrapper in [
+        "(cb, mod) => () => (cb((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(cb, mod) => () => { if (!mod) { const made = { exports: {} }; cb(made.exports, made); mod = made; } return mod.exports; }",
+        "(cb, mod, first) => () => (mod || (first = (mod = { exports: {} }).exports, cb(first, mod)), first)",
+        "(cb, mod) => () => (mod || cb({ exports: {} }.exports, (mod = { exports: {} })), mod.exports)",
+        "(cb, mod) => () => { try { mod || cb((mod = { exports: {} }).exports, mod); } catch {} return mod.exports; }",
+        "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), mod = 0), mod.exports)",
+        "(cb, mod) => () => (mod || (cb((mod = { exports: {} }).exports, mod), cb(mod.exports, mod)), mod.exports)",
+        "(cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), started(), mod.exports)",
+        "(cb, mod) => () => (mod || cb((mod = { exports: {}, id: 1 }).exports, mod), mod.exports)",
+        "(cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod)",
+        "(cb, mod) => async () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(cb, mod) => (again) => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(cb, mod = globalThis.mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(cb, mod) => () => (mod || cb[other(cb)[0]]((mod = { exports: {} }).exports, mod), mod.exports)",
+        "(fn, res) => () => (fn && (res = fn()), res)",
+        "(fn, res) => () => (fn && (res = fn((fn = 0))), fn)",
+    ] {
+        assert_eq!(wrapper_in(wrapper), None, "{wrapper}");
+    }
 }
 
 #[test]

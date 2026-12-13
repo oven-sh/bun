@@ -8,7 +8,7 @@ use crate::check::shared_indexes::SharedIndexes;
 use crate::check::{Checker, Program};
 use crate::hir::{
     self, BinOp, CallId, ClassId, ClassSide, ExprId, ExprKind, ExprTag, Flags, FnId, FnKind,
-    MemberKey, PatKind, PropKey, PropKind, StmtId, StmtKind,
+    MemberKey, PatKind, PropKey, PropKind, StmtId, StmtKind, UnOp,
 };
 use crate::program::FileId;
 use crate::util::{FxHashMap, FxHashSet, SharedSort};
@@ -1454,6 +1454,21 @@ fn find_written_definitions(
     }
 }
 
+fn find_written_boolean(hir: &hir::File<'_>, value: ExprId) -> Option<bool> {
+    match hir[hir.skip_type_assertions(value)].kind {
+        ExprKind::True => Some(true),
+        ExprKind::False => Some(false),
+        ExprKind::Unary {
+            op: UnOp::Not,
+            operand,
+        } => match hir[operand].kind {
+            ExprKind::Number(number) => Some(hir.numbers[number as usize] == 0.0),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// `{ get() { .. }, set(v) { .. } }`
 fn is_written_accessor_descriptor(hir: &hir::File<'_>, descriptor: ExprId) -> bool {
     let ExprKind::Object(properties) = hir[descriptor].kind else {
@@ -1477,7 +1492,7 @@ fn is_written_accessor_descriptor(hir: &hir::File<'_>, descriptor: ExprId) -> bo
             }
             known::enumerable | known::configurable => {
                 if property.kind != PropKind::Init
-                    || !matches!(value, ExprKind::True | ExprKind::False)
+                    || find_written_boolean(hir, property.value).is_none()
                 {
                     return false;
                 }
@@ -1526,11 +1541,7 @@ fn find_written_data_descriptor(
             value = property.value;
             continue;
         }
-        let is_set = match hir[hir.skip_type_assertions(property.value)].kind {
-            ExprKind::True => true,
-            ExprKind::False => false,
-            _ => return None,
-        };
+        let is_set = find_written_boolean(hir, property.value)?;
         if name == known::writable {
             form.is_read_only = !is_set;
         } else if name == known::enumerable {

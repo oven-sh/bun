@@ -2942,6 +2942,19 @@ impl<const SSL: bool> NewSocket<SSL> {
                 Err(errno) => WriteResult::SendFailed(errno),
             };
         }
+        // The unsent tail is read after the send, where script can `transfer()` or `resize()` its buffer.
+        let mut copy = Vec::new();
+        if matches!(
+            &buffer,
+            BlobOrStringOrBuffer::StringOrBuffer(StringOrBuffer::Buffer(_))
+        ) && self.socket.get().write_runs_js()
+        {
+            if copy.try_reserve_exact(bytes.len()).is_err() {
+                return WriteResult::OutOfMemory;
+            }
+            copy.extend_from_slice(bytes);
+            bytes = &copy;
+        }
         // Ahead of the send: a Duplex transport's `write()` can destroy the socket, and node:net reads the count there.
         self.count_written(bytes.len());
         let (sent, fatal_errno) = self.send(bytes);

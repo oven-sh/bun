@@ -361,7 +361,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     }
 
     fn lower_leaf_test(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {
-        match self.classify_test(expression) {
+        match self.classify_test_here(expression) {
             LeafTest::Truthiness => self.lower_truthiness(expression, if_true, if_false),
             LeafTest::Type {
                 operand,

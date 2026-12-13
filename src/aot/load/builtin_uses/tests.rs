@@ -14,7 +14,7 @@ use bun_sema::resolve::{
     CodeFailure, CodeFile, ComputedCandidate, ComputedResolution, ComputedUnknown, ExternalKind,
 };
 use bun_sema::session::Session;
-use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
 
 use super::*;
 use crate::builtins::BuiltinId;
@@ -70,7 +70,7 @@ fn with_finished_file<R>(
         script_kind: None,
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };

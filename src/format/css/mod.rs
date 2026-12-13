@@ -21,7 +21,7 @@ use self::doc::Doc;
 use self::memo::Memo;
 use self::sink::Sink;
 use crate::front_matter::Language;
-use crate::options::{EmbeddedLanguageFormatting, HtmlPlace, QuoteStyle, TrailingCommas};
+use crate::options::{EmbeddedLanguageFormatting, HtmlPlace, TrailingCommas};
 use crate::pragma::BeforeParsing;
 use crate::range::Offsets;
 use crate::stack::Stack;
@@ -342,7 +342,7 @@ fn parse_and_print<'o>(
             stack: Stack::for_tree(),
             convertible_sets: Default::default(),
         },
-        single_quote: matches!(options.quote_style, QuoteStyle::Single),
+        quote_style: options.quote_style,
         trailing_comma: !matches!(options.trailing_commas, TrailingCommas::None),
         flavor: options.flavor,
         is_html_style_attribute: options.in_html.place == HtmlPlace::StyleAttribute,

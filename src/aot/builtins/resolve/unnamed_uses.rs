@@ -732,7 +732,7 @@ impl Resolver<'_, '_> {
 
     fn collect_syntax_outside_expressions(&mut self) {
         let of_file;
-        let syntax = match self.facts {
+        let syntax = match self.facts() {
             Some(facts) => facts.syntax_outside_expressions(self.input.hir),
             None => {
                 of_file = SyntaxOutsideExpressions::of(self.input.hir);

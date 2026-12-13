@@ -35,9 +35,7 @@ pub(crate) fn load_npmrc<'a>(
         let object_iter = bun_jsc::JSPropertyIterator::init(
             global,
             envobj,
-            bun_jsc::JSPropertyIteratorOptions::new(
-                /* skip_empty_name */ false, /* include_value   */ true,
-            ),
+            bun_jsc::JSPropertyIteratorOptions::with_values(),
         )?;
 
         envmap.ensure_total_capacity(object_iter.len)?;

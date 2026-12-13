@@ -28,7 +28,7 @@ impl File {
     }
 }
 
-// Fine: exported, so its signature is not the crate's alone to change.
+// Flagged: a binary exports nothing.
 pub fn spawn(cmd: &str, inherit_stdout: bool, inherit_stderr: bool) -> usize {
     cmd.len() + usize::from(inherit_stdout) + usize::from(inherit_stderr)
 }
@@ -92,4 +92,10 @@ fn main() {
     let keepalive = true;
     let _ = connect("h", true, keepalive);
     let _ = connect("h", cfg!(unix), cfg!(windows));
+    let _ = tagged(true, /* loud */ true, false);
+}
+
+// Fine: of the two bare literals, one is not for a `bool` parameter.
+fn tagged<T>(_tag: T, loud: bool, slow: bool) -> bool {
+    loud && slow
 }

@@ -1,0 +1,68 @@
+warning: `uses_tabs` is only ever set by telling `Indent::Tabs` from `Indent::Spaces`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:19:5
+   |
+LL |     uses_tabs: bool,
+   |     ^^^^^^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+   = note: `#[warn(enum_collapsed_to_bool)]` on by default
+
+warning: `with_spaces` is only ever set by telling `Indent::Spaces` from `Indent::Tabs`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:27:10
+   |
+LL | fn width(with_spaces: bool) -> usize {
+   |          ^^^^^^^^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+
+warning: `odd_parity` is only ever used to tell `Parity::Odd` from `Parity::Even`, the two variants of `Parity`
+  --> $DIR/enum_collapsed_to_bool.rs:48:5
+   |
+LL |     odd_parity: bool,
+   |     ^^^^^^^^^^
+   |
+note: the enum is made here
+  --> $DIR/enum_collapsed_to_bool.rs:54:20
+   |
+LL |     let first = if frame.odd_parity { Parity::Odd } else { Parity::Even };
+   |                    ^^^^^^^^^^^^^^^^
+   = help: carry the `Parity` itself
+
+warning: `with_tabs` is only ever set to a literal or by telling `Indent::Tabs` from `Indent::Spaces`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:93:9
+   |
+LL | fn fill(with_tabs: bool) -> bool {
+   |         ^^^^^^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+
+warning: `tabs` is only ever set by telling `Indent::Tabs` from `Indent::Spaces`, the two variants of `Indent`
+  --> $DIR/enum_collapsed_to_bool.rs:98:9
+   |
+LL | fn tabs(tabs: bool) -> bool {
+   |         ^^^^
+   |
+note: the enum is tested here
+  --> $DIR/enum_collapsed_to_bool.rs:13:9
+   |
+LL |         matches!(self, Indent::Tabs)
+   |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = help: carry the `Indent` itself
+
+warning: 5 warnings emitted
+

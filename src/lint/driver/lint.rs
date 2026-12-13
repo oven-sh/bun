@@ -25,7 +25,7 @@ use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
 use bun_sema::atom::Intern;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
-use bun_sema::resolve::ScriptKind;
+use bun_sema::resolve::{ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_threading::Guarded;
 use std::sync::Arc;
@@ -569,14 +569,11 @@ impl Context<'_, '_> {
             None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
         };
         bun_sema_parser::with_summary(
-            how.dialect,
+            SummaryOptions { script_kind, ..how },
             (arena, session),
             path,
-            script_kind,
             text,
             self.atoms.for_current_thread(),
-            how.experimental_decorators,
-            how.every_file_is_a_module,
             |hir, atoms| {
                 let bind_options = BindOptions {
                     emit_standard_class_fields: true,

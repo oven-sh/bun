@@ -71,8 +71,7 @@ pub struct Queries<'c, 'p, 's> {
     has_met_inferred_member: bool,
     flow_analysis_was_disabled: Vec<FileId>,
     had_run_out_of_stack: bool,
-    pub(super) infers_nothing_from_use: bool,
-    answers_nothing: bool,
+    pub(super) answers_nothing: bool,
     pub(super) lacks_stack: bool,
 }
 
@@ -216,7 +215,6 @@ impl<'p, 's> Checker<'p, 's> {
             has_met_inferred_member: false,
             flow_analysis_was_disabled,
             had_run_out_of_stack,
-            infers_nothing_from_use: false,
             answers_nothing: false,
             lacks_stack: false,
         };
@@ -277,7 +275,6 @@ impl<'c, 'p, 's> Queries<'c, 'p, 's> {
 
     pub fn answer_nothing_from_now_on(&mut self) {
         self.answers_nothing = true;
-        self.infers_nothing_from_use = true;
     }
 
     pub fn answers_only_what_is_known(&self) -> bool {

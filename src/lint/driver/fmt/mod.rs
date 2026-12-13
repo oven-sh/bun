@@ -32,13 +32,13 @@ use bun_format::{FormatError, FormatOptions, Scratch};
 use bun_lint::ast::File;
 use bun_lint::js_plugin::{HEAVY, Unformatted};
 use bun_lint::json::{Notation, parse_as};
-use bun_lint::language::{LanguageOptions, ParseOptions, Parser, SourceType};
+use bun_lint::language::{LanguageOptions, Parser, SourceType};
 use bun_lint::linter::TypesInJavaScript;
 use bun_lint::utils::text::ends_with_ignore_ascii_case as ends_in;
 use bun_sema::atom::{Intern, Interner, InternerPerThread};
 use bun_sema::bind::{BindOptions, Recycled, bind, bind_for_format_in, try_bind_for_format_in};
 use bun_sema::hir::Diagnostic;
-use bun_sema::resolve::Dialect;
+use bun_sema::resolve::{Dialect, SummaryOptions};
 use bun_sema::session::Session;
 use bun_sema::util::FxHashMap;
 use bun_sema_parser::Summary;
@@ -308,7 +308,7 @@ struct How<'h> {
 
 impl How<'_> {
     /// Returns the language, dialect and parse options for the file.
-    fn language_and_dialect(&self) -> (LanguageOptions, Dialect, ParseOptions) {
+    fn language_and_dialect(&self) -> (LanguageOptions, Dialect, SummaryOptions) {
         let path = self.path;
         let is_typescript = [&b".ts"[..], b".tsx", b".mts", b".cts"]
             .iter()
@@ -350,14 +350,11 @@ fn with_tree<'h, R>(
 ) -> R {
     let (language, dialect, options) = how.language_and_dialect();
     bun_sema_parser::with_summary_in_place(
-        dialect,
+        SummaryOptions { dialect, ..options },
         (how.memory.arena(), how.memory),
         how.path,
-        options.script_kind,
         text,
         how.atoms.for_current_thread(),
-        options.experimental_decorators,
-        options.every_file_is_a_module,
         true,
         // These atoms are local to the file and mean nothing in another file.
         |summary, atoms| then(summary, atoms, &language),
@@ -567,9 +564,9 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
         [&b"dummy.js"[..], b"dummy.ts"].map(|path| (path, how(path).language_and_dialect()));
     let mut parts = bun_sema_parser::Parts::of(text);
     then(&mut |part, then| {
-        let (path, (language, dialect, _)) = match part.language {
-            ScriptLanguage::TypeScript => &typescript,
-            ScriptLanguage::JavaScript => &javascript,
+        let (part_language, (path, (language, dialect, _))) = match part.language {
+            ScriptLanguage::TypeScript => (bun_sema_parser::Language::Ts, &typescript),
+            ScriptLanguage::JavaScript => (bun_sema_parser::Language::Js, &javascript),
         };
         let part = bun_sema_parser::Part {
             goal: match part.goal {
@@ -580,10 +577,9 @@ fn parse_parts(text: &[u8], then: &mut dyn FnMut(ParsePart<'_>)) {
             from: part.from,
             until: part.until,
         };
-        let is_javascript = language.parser != Parser::TypeScript;
         let is_bound = parts.parse(
             *dialect,
-            is_javascript,
+            part_language,
             part,
             |summary, atoms, code, end| {
                 let mut recycled = Recycled::for_current_thread();

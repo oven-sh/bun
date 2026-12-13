@@ -229,11 +229,11 @@ impl<'s> Folder<'_, 's> {
             }
             BinOp::EqEq | BinOp::EqEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, is_equal),
-                None => self.fold_equality(op, left, right, true),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::NotEq | BinOp::NotEqEq => match self.find_main_module_equality(e) {
                 Some(is_equal) => self.decide_main_module_equality(e, !is_equal),
-                None => self.fold_equality(op, left, right, false),
+                None => self.fold_equality(op, left, right),
             },
             BinOp::In => self.fold_membership(left, right),
             BinOp::Pow => {
@@ -280,13 +280,7 @@ impl<'s> Folder<'_, 's> {
         Folded::new(value, left.effects.min(right.effects))
     }
 
-    fn fold_equality(
-        &self,
-        op: BinOp,
-        left: ExprId,
-        right: ExprId,
-        answer_when_equal: bool,
-    ) -> Folded {
+    fn fold_equality(&self, op: BinOp, left: ExprId, right: ExprId) -> Folded {
         let is_only_one_nullish = matches!(
             (self.is_nullish(left), self.is_nullish(right)),
             (Some(true), Some(false)) | (Some(false), Some(true))
@@ -295,7 +289,8 @@ impl<'s> Folder<'_, 's> {
             return self.fold_operands(op, left, right);
         }
         let effects = self.folded(left).effects.min(self.folded(right).effects);
-        Folded::new(Value::from(Constant::Boolean(!answer_when_equal)), effects)
+        let answer = matches!(op, BinOp::NotEq | BinOp::NotEqEq);
+        Folded::new(Value::from(Constant::Boolean(answer)), effects)
     }
 
     pub(super) fn is_nullish(&self, e: ExprId) -> Option<bool> {

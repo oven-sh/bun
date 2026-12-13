@@ -139,13 +139,15 @@ impl AnySourceProvider {
             AnySourceProvider::Bundled(source) => {
                 crate::get_source_map_impl(source, source_filename, load_hint, result)
             }
-            // SAFETY: `ptr` and `get_source_map` were packed together by
-            // `AnySourceProvider::new`, whose caller keeps the provider
-            // alive. See the FIXME above.
             AnySourceProvider::Erased {
                 ptr,
                 get_source_map,
-            } => unsafe { get_source_map(*ptr, source_filename, load_hint, result) },
+            } => {
+                // SAFETY: `ptr` and `get_source_map` were packed together by
+                // `AnySourceProvider::new`, whose caller keeps the provider
+                // alive. See the FIXME above.
+                unsafe { get_source_map(*ptr, source_filename, load_hint, result) }
+            }
         }
     }
 }

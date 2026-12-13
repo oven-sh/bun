@@ -398,7 +398,11 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
         // In-memory blob: dupe its bytes (the store may be sliced/replaced
         // independently).
         let view = blob.shared_view();
-        if !view.is_empty() {
+        let store = blob.store.get();
+        let in_memory = store
+            .as_ref()
+            .is_some_and(|store| matches!(store.data, blob_store::Data::Bytes(_)));
+        if in_memory || !view.is_empty() {
             return Ok(Source::Owned(view.to_vec()));
         }
         // Anything with a backing store but no in-memory view yet
@@ -406,7 +410,7 @@ fn source_from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Source> {
         // through ITS OWN `.bytes()` at terminal time, so we inherit whatever
         // that store type does (file → ReadFile, S3 → fetch, etc.) without
         // knowing about it here.
-        if blob.store.get().is_some() {
+        if store.is_some() {
             return Ok(Source::Blob(Strong::create(value, global)));
         }
     }

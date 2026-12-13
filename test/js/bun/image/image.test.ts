@@ -358,12 +358,11 @@ describe("Bun.Image", () => {
       for (const k of proxyKeys) process.env[k] = savedProxyEnv[k] ?? "";
     }
 
-    // A zero-length slice of an in-memory Blob still has a store but nothing
-    // to copy at construction, so it is delivered synchronously at terminal
-    // time; the empty buffer then fails to decode.
+    // A zero-length slice of an in-memory Blob still has a store but no bytes.
     const empty = new Blob([cornersPng]).slice(0, 0);
     await expect(new Bun.Image(empty).metadata()).rejects.toThrow(/unrecognised format/);
     await expect(empty.image().png().bytes()).rejects.toThrow(/unrecognised format/);
+    expect(() => new Response(empty.image())).toThrow(/unrecognised format/);
   });
 
   test("metadata() reads PNG dimensions", async () => {

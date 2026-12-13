@@ -430,22 +430,18 @@ impl Config {
                     )));
                 }
 
-                let mut total_name_buf_len: u32 = 0;
                 let mut string_count: u32 = 0;
                 {
                     let mut length_iter = JSArrayIterator::init(eliminate, global)?;
                     while let Some(value) = length_iter.next()? {
                         if value.is_string() {
-                            let length: u32 = value.get_length(global)? as u32; // @truncate
-                            string_count += (length > 0) as u32;
-                            total_name_buf_len += length;
+                            string_count += (value.get_length(global)? > 0) as u32;
                         }
                     }
                 }
 
-                if total_name_buf_len > 0 {
-                    let mut buf: Vec<u8> = Vec::with_capacity(total_name_buf_len as usize);
-                    // errdefer buf.deinit(allocator) → Drop
+                if string_count > 0 {
+                    let mut buf: Vec<u8> = Vec::new();
                     bun_core::handle_oom(
                         replacements.ensure_unused_capacity(string_count as usize),
                     );
@@ -459,6 +455,7 @@ impl Config {
                             if str.is_empty() {
                                 continue;
                             }
+                            buf.clear();
                             let start = buf.len();
                             let _ = write!(&mut buf, "{}", str);
                             let name_len = buf.len() - start;

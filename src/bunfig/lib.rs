@@ -13,3 +13,5 @@ pub use arguments::{
     load_config_path, load_config_with_cmd_args,
 };
 pub use error::{Error, Result};
+
+pub enum LinkedSignatures {}

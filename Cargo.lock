@@ -396,7 +396,6 @@ dependencies = [
  "bun_alloc",
  "bun_analytics",
  "bun_ast",
- "bun_bundler",
  "bun_clap",
  "bun_collections",
  "bun_core",
@@ -406,9 +405,7 @@ dependencies = [
  "bun_parsers",
  "bun_paths",
  "bun_resolver",
- "bun_standalone_graph",
  "bun_sys",
- "enum-map",
  "thiserror",
 ]
 

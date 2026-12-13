@@ -41,6 +41,10 @@ unsafe extern "C" {
         function: *mut c_void,
         call: unsafe extern "C" fn(*mut c_void),
     );
+    fn Bun__SharedStandardOutput__runSpawn(
+        function: *mut c_void,
+        call: unsafe extern "C" fn(*mut c_void) -> i32,
+    );
     safe fn Bun__JSThreads__keepCurrentThreadOnVM();
     fn Bun__JSThreads__runElsewhere(
         function: *mut c_void,
@@ -66,6 +70,12 @@ pub(crate) fn did_initialize_engine() {
             enter: || Bun__JSThreads__enterBlocking(),
             leave: |token| Bun__JSThreads__leaveBlocking(token),
             visit_seat: seats::visit,
+            run_spawn: |f| {
+                let mut f: &mut dyn FnMut() -> i32 = f;
+                let f = (&raw mut f).cast();
+                // SAFETY: it is `Send`, and is not called after this returns.
+                unsafe { Bun__SharedStandardOutput__runSpawn(f, call_on_any_thread) };
+            },
             run_write: |f| {
                 let mut f: &mut dyn FnMut() = f;
                 let f = (&raw mut f).cast();
@@ -137,10 +147,10 @@ pub unsafe fn blocking_elsewhere_with_hint<R>(is_likely_brief: bool, f: impl FnO
     result.expect("it is called once")
 }
 
-unsafe extern "C" fn call_on_any_thread(function: *mut c_void) {
+unsafe extern "C" fn call_on_any_thread<R>(function: *mut c_void) -> R {
     bun_core::output::Source::configure_thread();
-    // SAFETY: it is passed along with this function.
-    unsafe { (*function.cast::<&mut dyn FnMut()>())() };
+    // SAFETY: it is passed along with this function, and returns `R`.
+    unsafe { (*function.cast::<&mut dyn FnMut() -> R>())() }
 }
 
 /// Calls `f` under the console's lock of that stream, and behind what `process.stdout` or

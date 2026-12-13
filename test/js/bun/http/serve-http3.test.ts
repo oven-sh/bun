@@ -3078,7 +3078,8 @@ describe("Bun.serve HTTP/3 stop()", () => {
 
   // Nothing is awaited at the top level, so only the server keeps the process
   // alive. stop() in the microtask runs inside lsquic's process_conns.
-  test.concurrent.each([
+  // Not concurrent: the system can give the free UDP port to a socket of another test.
+  test.serial.each([
     ["in a microtask of the handler", ""],
     ["in a later task", "await new Promise(resolve => setImmediate(resolve));"],
   ])("frees the port for a Bun.serve() after the await, called %s", async (_where, beforeStop) => {

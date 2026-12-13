@@ -33,6 +33,7 @@ pub(crate) struct RuntimeRoots {
     pub holds_it_for_uses_of_files_alone: bool,
     pub holds_it_for_loads_by_unknown_names_alone: bool,
     pub keeps_code_without_names: bool,
+    pub may_ask_module_loader: bool,
 }
 
 fn exists_on(function: RuntimeFunction, platform: Platforms) -> bool {
@@ -52,6 +53,7 @@ pub(crate) fn may_interpret_files(options: &AotOptions) -> bool {
 pub(crate) struct StartOfRun {
     pub keeps_code_without_names: bool,
     pub stays_in_compiled_files: bool,
+    pub may_ask_module_loader: bool,
 }
 
 pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) -> Vec<BuiltinId> {
@@ -65,8 +67,10 @@ pub(crate) fn builtins_used_at_start(options: &AotOptions, start: StartOfRun) ->
     let interpreted = interprets_files.then_some(BuiltinId::InterpretedFiles);
     let interpreted_async = (interprets_files && start.keeps_code_without_names)
         .then_some(BuiltinId::InterpretedAsyncFiles);
+    let module_loader = (may_interpret_files(options) && start.may_ask_module_loader)
+        .then_some(BuiltinId::ModuleLoaderOfTestRuns);
     let further = warnings.into_iter().chain(interpreted);
-    let further = further.chain(interpreted_async);
+    let further = further.chain(interpreted_async).chain(module_loader);
     features.filter_map(read_for).chain(further).collect()
 }
 
@@ -240,12 +244,17 @@ pub(crate) fn collect_runtime_roots(
     let holds_it_for_loads_by_unknown_names_alone = !is_held_otherwise
         && (contents.loads_by_unknown_name || contents.loads_by_unknown_path)
         && !RuntimeUses::of_asks(&asks_of_texts, platform).has_module_of_host();
-    let keeps_code_without_names = further.serves_unseen_code
+    let loads_more_code = further.serves_unseen_code
         || imports_uncompiled_code
-        || asks_module_of_host
         || contents.worker_constructor.is_named()
         || contents.loads_by_unknown_name
         || contents.loads_by_unknown_path;
+    let keeps_code_without_names = loads_more_code || asks_module_of_host;
+    let may_ask_module_loader = loads_more_code
+        || lets_it_in_beside_uses_of_files
+        || contents.mocks_any_module
+        || contents.stores_loader_functions
+        || contents.any_module_loads_again;
     if further.may_interpret_files && (further.leaves_compiled_files || imports_uncompiled_code) {
         let interpreter = uses_of_what_start_reads(&[BuiltinId::InterpretedFiles], platform);
         functions.extend(&interpreter.functions);
@@ -306,6 +315,7 @@ pub(crate) fn collect_runtime_roots(
         holds_it_for_loads_by_unknown_names_alone,
         asks,
         keeps_code_without_names,
+        may_ask_module_loader,
     }
 }
 

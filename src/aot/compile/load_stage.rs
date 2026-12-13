@@ -960,6 +960,7 @@ impl<'a> Build<'a> {
         let start = StartOfRun {
             keeps_code_without_names: false,
             stays_in_compiled_files: true,
+            may_ask_module_loader: false,
         };
         let used_at_start = builtins_used_at_start(options.aot, start);
         let further = FurtherLibraryCode {
@@ -1106,6 +1107,7 @@ impl<'a> Build<'a> {
             code_loaded_at_run_time,
             keeps_library_code_without_names: roots.keeps_code_without_names,
             holds_what_unseen_code_finds: roots.holds_what_unseen_code_finds,
+            may_ask_module_loader: roots.may_ask_module_loader,
             holds_it_for_uses_of_files_alone: roots.holds_it_for_uses_of_files_alone,
             holds_it_for_loads_by_unknown_names_alone: roots
                 .holds_it_for_loads_by_unknown_names_alone,

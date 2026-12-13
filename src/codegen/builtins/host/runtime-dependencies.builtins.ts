@@ -469,6 +469,7 @@ const promises = [warningsOfRejections];
 // A test run may run a file from source. Compiled code never calls these functions: the interpreter does. No text can name these entries: the build names them for test runs.
 // The second function calls functions of others, which only code that the build did not see keeps.
 const interpretedFiles = "%InterpretedFiles%";
+const moduleLoaderOfTestRuns = "%ModuleLoaderOfTestRuns%";
 const functionsOfInterpreter = [
   b.functionIn("IteratorHelpers", "performIteration"),
   b.functionIn("DisposableStackPrototype", "getDisposeMethod"),
@@ -849,6 +850,9 @@ export default b.declarations(
   b.namespace(warningsOfRejections, {}, { listsAllMembers: true }),
   b.namespace(interpretedFiles, {}, { callsFunctions: functionsOfInterpreter }),
   b.namespace(interpretedAsyncFiles, {}, { callsFunctions: asyncFunctionsOfInterpreter }),
+  b.namespace(moduleLoaderOfTestRuns, {}, {
+    callsFunctions: [...moduleLoaderFunctions, ...functionsIn("builtins/CommonJS", "requireResolve")],
+  }),
   ...nativeCalls,
   callsOfInspect,
   Object.entries(loadedModulesByPath).flatMap(([path, loads]) => b.extend(path, { loads })),

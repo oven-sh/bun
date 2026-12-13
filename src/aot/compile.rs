@@ -209,6 +209,7 @@ pub(crate) struct LoadedBuild<'b, 's> {
     pub code_loaded_at_run_time: CodeLoadedAtRunTime,
     pub keeps_library_code_without_names: bool,
     pub holds_what_unseen_code_finds: bool,
+    pub may_ask_module_loader: bool,
     pub holds_it_for_uses_of_files_alone: bool,
     pub holds_it_for_loads_by_unknown_names_alone: bool,
     pub finish_asset_reads: &'b dyn Fn(),

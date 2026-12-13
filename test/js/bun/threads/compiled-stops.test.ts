@@ -500,3 +500,54 @@ test.concurrent(
       console.log(during === "function" && use() === "function");`),
   120_000,
 );
+
+test.concurrent.each(["throw error", "return Promise.reject(error)"])(
+  "an async function that another thread ends with `%s` before its caller waits is not an unhandled rejection",
+  ending =>
+    expectTrue(`
+      const unhandled = [];
+      process.on("unhandledRejection", error => unhandled.push(error));
+      async function fail(gate, error) { await gate.promise; ${ending}; }
+      async function open(gate) { new Thread(gate.resolve).join(); await 0; }
+      async function attempt(gate) {
+        fail(gate, "dropped");
+        try { await Promise.all([fail(gate, "caught"), open(gate)]); } catch (error) { return error; }
+      }
+      const caught = await attempt(Promise.withResolvers());
+      process.on("exit", () => console.log(caught === "caught" && unhandled.join() === "dropped"));`),
+  120_000,
+);
+
+test.concurrent(
+  "an awaited call that another thread rejects at once is not an unhandled rejection",
+  () =>
+    expectTrue(`
+      let unhandled = 0, next = null, isOver = false;
+      process.on("unhandledRejection", () => unhandled++);
+      async function inner(promise) { const list = [await promise]; list.push(await promise); return list[0]; }
+      async function outer(promise) { return 1 + await inner(promise); }
+      new Thread(async () => { while (!isOver) { next?.reject(1); await new Promise(setImmediate); } });
+      await new Thread(async () => {
+        for (let round = 0, end = Date.now() + 500; Date.now() < end; round++) {
+          const gate = Promise.withResolvers();
+          gate.promise.catch(() => {});
+          next = gate;
+          for (let i = 0; i < 20; i++) outer(gate.promise).catch(() => {});
+          if (!(round & 15)) await new Promise(setImmediate);
+        }
+      }).asyncJoin();
+      isOver = true;
+      process.on("exit", () => console.log(unhandled === 0));`),
+  120_000,
+);
+
+test.concurrent(
+  "a call that Promise.all() does not come to is an unhandled rejection",
+  () =>
+    expectTrue(`
+      process.on("unhandledRejection", error => console.log(error === "left"));
+      async function fail(gate) { await gate.promise; throw "left"; }
+      function attempt(first, gate) { Promise.all([first, fail(gate)]).catch(() => {}); new Thread(gate.resolve).join(); }
+      attempt(Object.assign(Promise.resolve(), { then() { throw 1; } }), Promise.withResolvers());`),
+  120_000,
+);

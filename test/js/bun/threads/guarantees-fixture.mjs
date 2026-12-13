@@ -609,7 +609,8 @@ const cases = {
             n = { s, runs: 0 },
             gone = () => fail("removed listener");
           s.addEventListener("abort", () => {
-            same(me(), id, "listener thread");
+            // One that its thread has not waited for runs on a new thread once that has ended.
+            if (!n.isLeft || me() <= threads) same(me(), id, "listener thread");
             same(s.aborted, true, "aborted in listener");
             same(n.runs++, 0, "ran twice");
           });
@@ -625,6 +626,7 @@ const cases = {
         });
       await until(() => notes.every(n => !n.due || n.runs), "abort listener");
       notes.forEach((n, i) => {
+        n.isLeft = true;
         same(n.s.reason, cs[i].signal.reason, "reason");
         if ("reason" in n) same(n.reason, cs[i].signal.reason, "first reason");
       });

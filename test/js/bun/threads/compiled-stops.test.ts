@@ -103,9 +103,9 @@ test.concurrent.each([
   120_000,
 );
 
-test.concurrent(
-  "an heir finds a new setter at once although its prototype gets an accessor at that moment",
-  () =>
+test.concurrent.each(["Object.setPrototypeOf(middle, withSetter)", "Object.defineProperty(middle, 3, accessor)"])(
+  "an heir finds the setter of %s at once although its prototype gets an accessor at that moment",
+  change =>
     expectTrue(`
       const step = new Int32Array(new SharedArrayBuffer(512)), withSetter = { set 3(value) {} }, accessor = { set(value) {} }, chains = [];
       new Thread(() => {}).join();
@@ -123,7 +123,7 @@ test.concurrent(
         Atomics.store(step, 0, i + 1);
         while (Atomics.load(step, 96) <= i);
         for (let k = i % 30; k--; ) Atomics.load(step, 64);
-        Object.setPrototypeOf(middle, withSetter);
+        ${change};
         heir[3] = 1;
       });
       thread.join();
@@ -168,12 +168,12 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent(
-  "the heap is not walked again when a Map that intercepts indexes itself gets another prototype",
-  () =>
+test.concurrent.each(["new Map()", "{ tag: 1 }"])(
+  "the heap is not walked again when %s intercepts indexes itself and gets another prototype",
+  made =>
     expectTrue(`
       new Thread(() => {}).join();
-      const ballast = Array.from({ length: 2e5 }, (_, i) => [i]), tops = [{}, {}], middle = new Map(), heir = Object.setPrototypeOf([1, 2], middle);
+      const ballast = Array.from({ length: 2e5 }, (_, i) => [i]), tops = [{}, {}], middle = ${made}, heir = Object.setPrototypeOf([1, 2], middle);
       function time(change) { const start = performance.now(); change(); return performance.now() - start; }
       const withWalk = time(() => Object.defineProperty(middle, 3, { set(value) {} }));
       let least = Infinity;
@@ -415,5 +415,25 @@ test.concurrent(
       console.log(thread.join());`;
     expect(await compileAndRunEach(text, ["sum"])).toEqual([{ stdout: "6144\n", stderr: "", exitCode: 0 }]);
   },
+  120_000,
+);
+
+// The thread that lists Crypto.prototype holds the maker up in the initializer of `crypto`.
+test.concurrent(
+  "a module is found while the thread that has made it initializes something else",
+  () =>
+    expectTrue(`
+      for (let i = 0; i < 100000; i++) Crypto.prototype["p" + i] = i;
+      const step = new Int32Array(new SharedArrayBuffer(8));
+      const after = (n, ms) => { while (Atomics.load(step, 0) < n); for (const end = Date.now() + ms; Date.now() < end; ); };
+      let made;
+      function use() { try { return typeof require("node:module").createRequire(process.execPath); } catch (error) { return error.message; } }
+      const maker = new Thread(() => { try { made = require("node:module"); } finally { Atomics.store(step, 0, 1); } after(2, 3); Atomics.store(step, 0, 3); return crypto; });
+      const lister = new Thread(() => { after(1, 0); Atomics.store(step, 0, 2); Object.getOwnPropertyDescriptors(Crypto.prototype); });
+      after(3, 2);
+      const during = use();
+      maker.join();
+      lister.join();
+      console.log(during === "function" && use() === "function");`),
   120_000,
 );

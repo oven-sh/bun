@@ -630,13 +630,19 @@ impl PosixBufferedReader {
         self.lets_other_threads_run.set(is_linux);
     }
 
+    #[inline]
     fn reads_aside(&self, file_type: FileType, fd: Fd) -> bool {
-        self.lets_other_threads_run.get()
-            && matches!(file_type, FileType::NonblockingPipe | FileType::Pipe)
-            && sys::fstat(fd).is_ok_and(|it| sys::S::ISFIFO(it.st_mode as _))
+        #[cold]
+        #[inline(never)]
+        fn is_fifo(file_type: FileType, fd: Fd) -> bool {
+            matches!(file_type, FileType::NonblockingPipe | FileType::Pipe)
+                && sys::fstat(fd).is_ok_and(|it| sys::S::ISFIFO(it.st_mode as _))
+        }
+        self.lets_other_threads_run.get() && is_fifo(file_type, fd)
     }
 
     #[cold]
+    #[inline(never)]
     fn read_aside(fd: Fd, buf: &mut BorrowedCursor<'_, u8>) -> sys::Result<usize> {
         let len = buf.capacity().min(PIPE_READ_BUFFER_SIZE);
         let bytes = bun_core::js_threads::run_write(|| {
@@ -651,6 +657,7 @@ impl PosixBufferedReader {
     }
 
     /// Every kind uses its non-blocking primitive: `RWF_NOWAIT`/poll-guarded reads for pipes, `MSG_DONTWAIT` for sockets; regular files cannot block.
+    #[inline(always)]
     fn sys_read(
         &self,
         file_type: FileType,

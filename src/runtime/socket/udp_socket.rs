@@ -1050,8 +1050,10 @@ impl UDPSocket {
                 .throw_invalid_arguments(format_args!("Expected 3 arguments for each packet")));
         }
 
-        let mut payload_vals: Vec<JSValue> = Vec::new();
-        let mut addrs: Vec<sockaddr_storage> = Vec::new();
+        // The length of a sparse array costs the script nothing.
+        let expected = if connected { array_len } else { array_len / 3 }.min(64);
+        let mut payload_vals: Vec<JSValue> = Vec::with_capacity(expected);
+        let mut addrs: Vec<sockaddr_storage> = Vec::with_capacity(expected);
 
         let mut iter = packets.array_iterator(global_this)?;
 

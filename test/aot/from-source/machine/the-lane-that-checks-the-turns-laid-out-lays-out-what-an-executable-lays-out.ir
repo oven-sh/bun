@@ -20,7 +20,7 @@
 # LANE: statistic UnrolledLoopsForMaskedIndexes 11
 # LANE: statistic UnrolledLoopsForTypedArrays 6
 # LANE: statistic UnrolledLoopStorageChecksHoisted 8
-# LANE: statistic UnrolledLoopTypeProofsChecked 462
+# LANE: statistic UnrolledLoopTypeProofsChecked 570
 # RUN(PROOFS): compile UnrolledLoopsEmitted mechanisms=all testing=CheckProofsAtRunTime
 # PROOFS: statistic UnrolledLoopsEmitted 0
 # RUN(ANSWERS): run-in-shell mechanisms=all testing=CheckBoundsInEmittersOnly

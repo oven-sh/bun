@@ -117,28 +117,36 @@ fn hash(e: Expr<'_>) -> u64 {
 #[derive(Default)]
 struct Earlier<'a> {
     /// The operands of each test's `||`, in order.
-    operands: Vec<(Expr<'a>, Operands<'a>)>,
-    /// Each of `operands` by one of the operands of its `&&`: what it is a subset of has that one too.
+    operands: SmallVec<[(Expr<'a>, Operands<'a>); 2]>,
+    /// Each of `operands` by one of the operands of its `&&`: what it is a subset of has that one too. Empty while they are few.
     by_hash: FxHashMap<u64, SmallVec<[u32; 1]>>,
 }
 
 impl<'a> Earlier<'a> {
     fn add(&mut self, test: Expr<'a>) {
-        for operand in split_by_or_and(test) {
+        const SHORT_CHAIN: usize = 6;
+        let indexed = if self.by_hash.is_empty() { 0 } else { self.operands.len() };
+        self.operands.extend(split_by_or_and(test).into_iter().map(|it| (test, it)));
+        if self.operands.len() <= SHORT_CHAIN {
+            return;
+        }
+        for (index, (_, operand)) in self.operands.iter().enumerate().skip(indexed) {
             let hashes = operand.iter().map(|&it| hash(it));
             if let Some(rarest) = hashes.min_by_key(|it| self.by_hash.get(it).map_or(0, SmallVec::len)) {
-                self.by_hash.entry(rarest).or_default().push(self.operands.len() as u32);
+                self.by_hash.entry(rarest).or_default().push(index as u32);
             }
-            self.operands.push((test, operand));
         }
     }
 
     /// The nearest test from which on the tests cover all of `operands`.
     fn covering(&self, operands: &OrOperands<'a>) -> Option<Expr<'a>> {
         let nearest = |operand: &Operands<'a>| {
+            let covers = |index: &u32| is_subset(&self.operands[*index as usize].1, operand);
+            if self.by_hash.is_empty() {
+                return (0..self.operands.len() as u32).rfind(covers);
+            }
             let lists = operand.iter().filter_map(|&it| self.by_hash.get(&hash(it)));
-            let covers = |index: &&u32| is_subset(&self.operands[**index as usize].1, operand);
-            lists.filter_map(|it| it.iter().rfind(covers)).max().copied()
+            lists.filter_map(|it| it.iter().copied().rfind(covers)).max()
         };
         let farthest = operands.iter().map(nearest).min()??;
         Some(self.operands[farthest as usize].0)
@@ -151,8 +159,12 @@ impl NoDupeElseIf {
     fn check_chain<'a>(&self, first: Stmt<'a>, cx: &mut Cx<'a, Self>) {
         let mut earlier = Earlier::default();
         let mut found: SmallVec<[(Expr<'a>, Expr<'a>); 1]> = SmallVec::new();
-        let mut next = first.as_if();
-        while let Some((test, _, no)) = next {
+        let mut current = first.as_if();
+        while let Some((previous_test, _, Some(no))) = current
+            && let next @ Some((test, ..)) = no.as_if()
+        {
+            earlier.add(previous_test);
+            current = next;
             let mut list_to_check: SmallVec<[OrOperands<'a>; 4]> = SmallVec::new();
             list_to_check.push(split_by_or_and(test));
             if test.binary_op() == Some(BinOp::And) {
@@ -160,10 +172,6 @@ impl NoDupeElseIf {
             }
             let covering = list_to_check.iter().filter_map(|it| earlier.covering(it));
             found.extend(covering.max_by_key(|it| it.span().start).map(|it| (it, test)));
-            next = no.and_then(Stmt::as_if);
-            if next.is_some() {
-                earlier.add(test);
-            }
         }
         // Of the reports at one position, the last branch comes first.
         for (earlier_test, test) in found.into_iter().rev() {

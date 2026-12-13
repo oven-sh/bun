@@ -17,14 +17,18 @@ const NOT_LITERAL_OR_BITWISE_EXPRESSION: &Message = &Message::new(
     "Explicit enum value must only be a literal value (string or number) or a bitwise expression.",
 );
 
-/// The names of the members of each enum that has been asked about, by the span of its name.
+/// The names of the members of each long enum that has been asked about, by the span of its name.
 type MemberNames<'a> = FxHashMap<Span, FxHashSet<&'a [u8]>>;
 
 fn is_self_enum_member<'a>(declaration: Enum<'a>, e: Expr<'a>, names: &mut MemberNames<'a>) -> bool {
     let is_the_enum = |obj: Expr<'a>| obj.as_ident() == Some(declaration.name().name());
     let mut has_enum_member = |name: &[u8]| {
-        let all = || declaration.members().iter().filter_map(|member| Some(member.key()?.name()?.bytes())).collect();
-        names.entry(declaration.name().span()).or_insert_with(all).contains(name)
+        const SHORT_ENUM: usize = 16;
+        let mut all = declaration.members().iter().filter_map(|member| Some(member.key()?.name()?.bytes()));
+        if declaration.members().len() <= SHORT_ENUM {
+            return all.any(|it| it == name);
+        }
+        names.entry(declaration.name().span()).or_insert_with(|| all.collect()).contains(name)
     };
     match e.kind() {
         ExprKind::Ident(name) => has_enum_member(name.bytes()),

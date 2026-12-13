@@ -104,6 +104,7 @@ impl<T: Copy> ByName<T> {
         }
         let hash = |key: Key<'a>| match key.kind() {
             KeyKind::Private(name) => FxBuildHasher.hash_one(name),
+            KeyKind::Computed(e) if let Some(name) = e.as_private_identifier() => FxBuildHasher.hash_one(name),
             _ => FxBuildHasher.hash_one(name(key)),
         };
         let by_name = self.0.entry((start, is_static)).or_insert_with(|| {

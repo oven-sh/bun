@@ -270,9 +270,14 @@ fn number_in_quotes_requires_them(f: &Formatter<'_>) -> bool {
 
 /// Prettier's `hasSiblingsRequireQuoted`. `parent` is the node with the name.
 ///
-/// Objects, classes, interfaces and enums, which can be large, have already cached the answer in the context. For
-/// patterns, this looks at all the names.
+/// Objects, classes, interfaces and enums have already cached the answer in the context.
 fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool {
+    let cached = |pattern: Span, len: usize, answer: &dyn Fn() -> bool| match len > 16 {
+        true => *(f.context().quote_needed_in_patterns.borrow_mut())
+            .entry(pattern)
+            .or_insert_with(answer),
+        false => answer(),
+    };
     match parent {
         AstNodes::ObjectProperty(_)
         | AstNodes::TSPropertySignature(_)
@@ -283,16 +288,16 @@ fn siblings_require_quotes<'a>(parent: AstNodes<'a>, f: &Formatter<'a>) -> bool 
         | AstNodes::TSEnumMember(_) => f.context().is_quote_needed(),
         AstNodes::BindingProperty(property) => match property.parent() {
             Node::Pat(pattern) => {
-                matches!(pattern.kind(), PatKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, AstNodes::BindingProperty(it), f))
+                matches!(pattern.kind(), PatKind::Object(properties) if cached(pattern.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,
         },
         AstNodes::AssignmentTargetPropertyProperty(property) => match property.parent() {
             Node::Expr(object) => {
-                matches!(object.kind(), ExprKind::Object(properties) if properties.iter().any(|it| {
-                    it.key().is_some_and(|key| key_requires_quotes(key, parent, f))
+                matches!(object.kind(), ExprKind::Object(properties) if cached(object.span(), properties.len(), &|| {
+                    properties.iter().any(|it| it.key().is_some_and(|key| key_requires_quotes(key, parent, f)))
                 }))
             }
             _ => false,

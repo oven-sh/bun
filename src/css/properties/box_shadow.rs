@@ -195,8 +195,8 @@ impl BoxShadowHandler {
                 let box_shadows: &SmallList<BoxShadow, 1> = &b.0;
                 let prefix: VendorPrefix = b.1;
                 if self.box_shadows.is_some()
-                    && context.targets.browsers.is_some()
-                    && !box_shadows.is_compatible(&context.targets.browsers.unwrap())
+                    && let Some(browsers) = &context.targets.browsers
+                    && !box_shadows.is_compatible(browsers)
                 {
                     self.flush(dest, context);
                 }

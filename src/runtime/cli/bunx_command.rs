@@ -363,6 +363,7 @@ impl BunxCommand {
             && name != b".."
             && strings::index_of_char(name, b'/').is_none()
             && strings::index_of_char(name, b'\\').is_none()
+            && !strings::contains_char(name, 0)
     }
 
     /// Returns the package's bin named `preferred` if it has one, and otherwise its first bin.
@@ -416,6 +417,7 @@ impl BunxCommand {
                         && let Some(name) = name_expr.as_utf8_string_literal()
                         && !name.is_empty()
                         && let Some(target) = bin_expr.as_utf8_string_literal()
+                        && !strings::contains_char(target, 0)
                     {
                         let bin_name = bun_install::dependency::unscoped_package_name(name);
                         if Self::is_safe_bin_name(bin_name) {

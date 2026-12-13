@@ -327,14 +327,6 @@ impl Blob {
         self.store.replace(None)
     }
 
-    /// Safe accessor for `global_this`. `None` only for default-constructed
-    /// blobs (e.g. structured-clone payloads before the receiving thread
-    /// patches it in); every JS-reachable `Blob` has it set at construction.
-    #[inline]
-    pub fn global_this(&self) -> Option<GlobalRef> {
-        self.global_this.get()
-    }
-
     pub fn set_global_this(&self, global_this: &JSGlobalObject) {
         self.global_this.set(Some(global_this.into()));
     }
@@ -618,7 +610,6 @@ pub mod store {
     impl Data {
         bun_core::enum_unwrap!(pub Data, File  => fn as_file  / as_file_mut  -> File);
         bun_core::enum_unwrap!(pub Data, S3    => fn as_s3    / as_s3_mut    -> S3);
-        bun_core::enum_unwrap!(pub Data, Bytes => fn as_bytes / as_bytes_mut -> Bytes);
     }
 
     #[repr(u8)]

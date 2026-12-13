@@ -200,12 +200,14 @@ fn system_type_error(err: &bun_sys::Error, global_this: &JSGlobalObject) -> JSVa
 
 /// A pipe or a socket that no `slice()` bounds. It can be slow to end, or never end.
 fn is_unbounded_pipe(body: &HTTPRequestBody) -> bool {
-    if cfg!(windows) || !body.needs_to_read_file() || body.blob().size.get() != blob::MAX_SIZE {
+    let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) else {
+        return false;
+    };
+    if cfg!(windows) || body.blob().size.get() != blob::MAX_SIZE {
         return false;
     }
-    let store = body.store().expect("needs_to_read_file implies store");
     // `stat`, not `open`: opening a FIFO blocks until it has a writer.
-    let stat = match &store.data.as_file().pathlike {
+    let stat = match &file.pathlike {
         PathOrFileDescriptor::Fd(fd) => bun_sys::fstat(*fd),
         PathOrFileDescriptor::Path(path) => {
             bun_sys::stat(path.slice_z(&mut bun_paths::Path::new()))
@@ -836,15 +838,12 @@ fn fetch_impl(
                     let readable =
                         body_value.to_readable_stream(&global_this.js_thread(context))?;
                     if !readable.is_empty_or_undefined_or_null() {
-                        if let BodyValue::Locked(locked) = body_value {
-                            if locked.readable.has() {
-                                return Ok(Some(HTTPRequestBody::ReadableStream(
-                                    readable_stream::Strong::init(
-                                        locked.readable.get().unwrap(),
-                                        global_this,
-                                    ),
-                                )));
-                            }
+                        if let BodyValue::Locked(locked) = body_value
+                            && let Some(readable) = locked.readable.get()
+                        {
+                            return Ok(Some(HTTPRequestBody::ReadableStream(
+                                readable_stream::Strong::init(readable, global_this),
+                            )));
                         }
                     }
                 }
@@ -1138,19 +1137,16 @@ fn fetch_impl(
             return Ok(rejected_value);
         }
     }
-    if body.needs_to_read_file() {
+    if let Some(blob::store::Data::File(file)) = body.store().map(|store| &store.data) {
         'prepare_body: {
             let mut open_path_buf = bun_paths::Path::new();
-            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = {
-                let store = body.store().expect("needs_to_read_file implies store");
-                match &store.data.as_file().pathlike {
-                    PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
-                    PathOrFileDescriptor::Path(path) => {
-                        let zpath = path.slice_z(&mut open_path_buf);
-                        let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
-                        // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
-                        bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
-                    }
+            let opened_fd_res: bun_sys::Result<bun_sys::Fd> = match &file.pathlike {
+                PathOrFileDescriptor::Fd(fd) => bun_sys::dup(*fd),
+                PathOrFileDescriptor::Path(path) => {
+                    let zpath = path.slice_z(&mut open_path_buf);
+                    let flags = bun_sys::O::RDONLY | bun_sys::O::NOCTTY;
+                    // On Windows `zpath` starts with `\\?\`. Report the caller's path, like `.text()` does.
+                    bun_sys::open(zpath, flags, 0).map_err(|err| err.with_path(path.slice()))
                 }
             };
 

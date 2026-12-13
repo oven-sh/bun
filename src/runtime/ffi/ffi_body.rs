@@ -1019,19 +1019,15 @@ impl FFI {
         let symbols_object: JSValue = object
             .get_own(global_this, &bun_core::StringView::borrow_utf8(b"symbols"))?
             .unwrap_or(JSValue::UNDEFINED);
-        if symbols_object.is_empty() || !symbols_object.is_object() {
+        let Some(symbols) = symbols_object.get_object() else {
             return Err(global_this.throw_invalid_argument_type_value(
                 b"symbols",
                 b"object",
                 symbols_object,
             ));
-        }
+        };
 
-        if let Some(val) = generate_symbols(
-            global_this,
-            &mut compile_c.symbols.map,
-            symbols_object.get_object().unwrap(),
-        )? {
+        if let Some(val) = generate_symbols(global_this, &mut compile_c.symbols.map, symbols)? {
             return Err(global_this.throw_value(val));
         }
 
@@ -1589,7 +1585,9 @@ impl FFI {
             // Reshaped for borrowck — clone base_name to drop &function borrow
 
             // optional if the user passed "ptr"
-            if function.symbol_from_dynamic_library.is_none() {
+            let target = if let Some(target) = function.symbol_from_dynamic_library {
+                target
+            } else {
                 let Some(resolved_symbol) = dylib.lookup(&function_name) else {
                     let ret = global.to_invalid_arguments(format_args!(
                         "Symbol \"{}\" not found in \"{}\"",
@@ -1599,16 +1597,14 @@ impl FFI {
                     return Ok(ret);
                 };
 
-                function.symbol_from_dynamic_library =
-                    Some(Bun__FFI__replaceSignalFunction(resolved_symbol));
-            }
+                *function
+                    .symbol_from_dynamic_library
+                    .insert(Bun__FFI__replaceSignalFunction(resolved_symbol))
+            };
 
             if let Some(err) = function.reject_napi_types_error(global) {
                 return Ok(err);
             }
-            let target = function
-                .symbol_from_dynamic_library
-                .expect("symbol was resolved above");
             let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
             let cb =
                 match create_jsc_ffi_function(global, &symbol_name, function, target, js_object) {
@@ -1672,18 +1668,17 @@ impl FFI {
         for function in symbols.values_mut() {
             let function_name = ZBox::from_bytes(function.base_name.as_bytes());
 
-            if function.symbol_from_dynamic_library.is_none() {
+            let Some(target) = function.symbol_from_dynamic_library else {
                 let ret = global.to_invalid_arguments(format_args!(
                     "Symbol \"{}\" is missing a \"ptr\" field. When using linkSymbols() or CFunction(), you must provide a \"ptr\" field with the memory address of the native function.",
                     BStr::new(function_name.as_bytes())
                 ));
                 return Ok(ret);
-            }
+            };
 
             if let Some(err) = function.reject_napi_types_error(global) {
                 return Ok(err);
             }
-            let target = function.symbol_from_dynamic_library.expect("checked above");
             let symbol_name = EncodedSlice::utf8(function_name.as_bytes());
             let cb =
                 match create_jsc_ffi_function(global, &symbol_name, function, target, js_object) {
@@ -2563,12 +2558,6 @@ impl CompilerRT {
     }
 
     pub(crate) fn inject(state: &TCC::State) {
-        state
-            .add_symbol(zstr!("memset"), Self::memset as *const c_void)
-            .expect("unreachable");
-        state
-            .add_symbol(zstr!("memcpy"), Self::memcpy as *const c_void)
-            .expect("unreachable");
         // Re-declare the C++ NapiHandleScope hooks locally — the canonical
         // declarations live in `crate::napi::napi_body` which is private, and
         // we only need the symbol addresses to hand to TCC. The canonical
@@ -2579,43 +2568,36 @@ impl CompilerRT {
             fn NapiHandleScope__close(env: *mut napi::NapiEnv, current: *mut c_void);
             fn NapiEnv__throwPendingException(env: *mut napi::NapiEnv) -> bool;
         }
-        state
-            .add_symbol(
+        for (name, address) in [
+            (zstr!("memset"), Self::memset as *const c_void),
+            (zstr!("memcpy"), Self::memcpy as *const c_void),
+            (
                 zstr!("NapiHandleScope__open"),
                 NapiHandleScope__open as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("NapiHandleScope__close"),
                 NapiHandleScope__close as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("NapiEnv__throwPendingException"),
                 NapiEnv__throwPendingException as *const c_void,
-            )
-            .expect("unreachable");
-
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("JSVALUE_TO_SLOT_SLOW"),
                 exposed_to_ffi::JSVALUE_TO_SLOT_SLOW as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("INT64_TO_JSVALUE_SLOW"),
                 WORKAROUND.int64_to_jsvalue as *const c_void,
-            )
-            .expect("unreachable");
-        state
-            .add_symbol(
+            ),
+            (
                 zstr!("UINT64_TO_JSVALUE_SLOW"),
                 WORKAROUND.uint64_to_jsvalue as *const c_void,
-            )
-            .expect("unreachable");
+            ),
+        ] {
+            state.add_symbol(name, address).expect("unreachable");
+        }
     }
 }
 

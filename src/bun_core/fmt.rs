@@ -812,7 +812,7 @@ impl ParseIntError {
 #[inline]
 fn parse_with_sign(digits: &[u8], radix: u8) -> Result<u128, ParseIntError> {
     debug_assert!((2..=36).contains(&radix));
-    if digits.is_empty() || digits[0] == b'_' || *digits.last().unwrap() == b'_' {
+    if matches!(digits, [] | [b'_', ..] | [.., b'_']) {
         return Err(ParseIntError::InvalidCharacter);
     }
     let radix_u = radix as u128;

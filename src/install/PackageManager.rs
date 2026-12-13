@@ -514,7 +514,7 @@ pub struct PackageManager {
     // Set once in `init()`/`init_with_runtime()` to the process-singleton
     // `DotEnv.Loader` (leaked allocation; outlives the manager). `BackRef`
     // encapsulates the liveness invariant so `env()` is a safe accessor.
-    pub env: Option<bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>>,
+    pub env: bun_ptr::BackRef<dot_env::Loader, bun_ptr::Mut>,
     /// Install thread only.
     pub progress: Progress,
     pub(crate) downloads_node: Option<ProgressNodeId>,
@@ -1140,9 +1140,7 @@ impl PackageManager {
     // Helper: deref env (set-once BackRef to process-singleton loader)
     #[inline]
     pub(crate) fn env(&self) -> &dot_env::Loader {
-        // `env` is set during init() and never None afterward; `BackRef::get`
-        // encapsulates the deref under the back-reference invariant.
-        self.env.as_ref().expect("env initialised").get()
+        self.env.get()
     }
     #[cfg(bun_asan)]
     pub fn deinit_caches(&mut self) {
@@ -1157,11 +1155,10 @@ impl PackageManager {
     /// mutation with disjoint `&mut self.X` field writes.
     #[inline]
     pub fn env_mut<'a>(&self) -> &'a mut dot_env::Loader {
-        // SAFETY: `env` is set during `init()` and never None afterward; the
-        // pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
+        // SAFETY: the pointee is a process-lifetime singleton (leaked `DotEnv.Loader`)
         // that lives outside `self`, so the unbounded `'a` is sound on one thread.
         // `BackRef` guarantees liveness; exclusivity is the caller's contract.
-        unsafe { &mut *self.env.expect("env initialised").as_ptr() }
+        unsafe { &mut *self.env.as_ptr() }
     }
 }
 
@@ -1463,7 +1460,7 @@ fn allocate_package_manager(
         wr!(log, log);
         wr!(root_dir, root_dir);
         wr!(ast_arena, bun_alloc::Arena::new());
-        wr!(env, Some(bun_ptr::BackRef::new_mut(env)));
+        wr!(env, bun_ptr::BackRef::new_mut(env));
         wr!(lockfile, Box::new(Lockfile::default()));
         wr!(
             event_loop,

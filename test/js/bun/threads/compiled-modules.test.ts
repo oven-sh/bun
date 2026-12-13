@@ -206,6 +206,17 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     [four(2), { dep: 1, lib: 1 }],
   ],
   [
+    "a thread waits for the rest of a cycle",
+    {
+      "main.mjs": `
+        new Thread(() => require("./a.cjs"));
+        export default new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone)).join() ?? null;`,
+      "a.cjs": `require("./b.cjs"); signal("b"); until("asks"); exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
+  ],
+  [
     "threads get a large cycle of modules when all of it has run",
     {
       "main.mjs": `
@@ -471,6 +482,15 @@ test.concurrent(
   },
   120_000,
 );
+
+test.concurrent("a thread waits for the rest of a cycle that is running on its own carrier", async () => {
+  await using proc = Bun.spawn({
+    cmd: [executable, "a thread waits for the rest of a cycle"],
+    env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    stderr: "pipe",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
+});
 
 test.concurrent(
   "the first read of an exported function does not undo another thread's assignment",

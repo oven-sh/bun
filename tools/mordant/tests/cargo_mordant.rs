@@ -2299,7 +2299,7 @@ const CALLS: &str = include_str!("fixtures/calls.rs");
 
 const CALLS_CONFIG: &str = r#"
 reentry-points = ["run_script", "!barrier"]
-foreign-callback-runners = ["each_now", "each_in"]
+foreign-callback-runners = ["each_now", "each_in", "each_with", "each_corked"]
 
 [[foreign-calls]]
 from = "close_socket"
@@ -2366,6 +2366,9 @@ fn the_call_graph_knows_what_is_handed_over_and_what_fields_hold() {
     assert!(held.contains(&("demo::QuietHook::run".into(), vec!["quiet"])));
     let cycles = calls.cycles(|_| true);
     assert!(cycles.iter().any(|it| names(it) == ["even", "odd"]));
+    let cycles = calls.cycles(|it| it.edge != Edge::Value && !it.is_passed_in);
+    let is_nested = |it: &&str| ["next", "run", "beside"].contains(it);
+    assert!(!cycles.iter().any(|it| names(it).iter().any(is_nested)));
 }
 
 #[test]

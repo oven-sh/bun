@@ -12,8 +12,8 @@ pub(super) enum Cell {
     Local(Def, Local),
     Field(FieldId),
     Capture(Def, u32),
-    /// What the callbacks of a call pass to each other.
-    Site(Def, u32),
+    /// What the callbacks of a call pass to each other, by node and site.
+    Site(u32, u32),
 }
 
 pub(super) type Held = (Ty, Option<Cell>);
@@ -65,6 +65,8 @@ pub(super) struct Sites {
     pub flows: Vec<(Cell, Cell)>,
     /// Functions in the values of constants.
     pub stored: Vec<(Def, Cell)>,
+    /// The temporaries that only a function pointer is cast to.
+    pub addresses: Vec<Cell>,
     /// The blocks that branch on a constant which depends on a parameter.
     pub decided: Vec<(Block, BlockData)>,
     /// Of each block, if `decided` has any.
@@ -100,6 +102,15 @@ pub(super) fn is_void(world: &World, kind: &TyKind) -> bool {
     match kind {
         TyKind::Adt(def, _) => world.path(*def) == "core::ffi::c_void",
         kind => matches!(kind, TyKind::Tuple(items) if items.is_empty()),
+    }
+}
+
+pub(super) fn is_address(world: &World, ty: Ty) -> bool {
+    match world.ty(ty) {
+        TyKind::Adt(def, args) if world.name(*def) == "Option" => {
+            crate::first_ty(args).is_some_and(|it| is_address(world, it))
+        }
+        kind => matches!(kind, TyKind::FnPtr(..)),
     }
 }
 
@@ -330,6 +341,7 @@ impl Scan<'_> {
     fn run(&mut self) {
         let (world, body) = (self.world, self.body);
         while self.find_erased() {}
+        self.find_addresses();
         let (returns, doomed) = (can_return(body, |_| true), doomed(body));
         let succeeds = match world.adt_path(body.locals[0].ty) {
             "core::result::Result" => self.can_succeed(),
@@ -411,6 +423,28 @@ impl Scan<'_> {
             }
         }
         found
+    }
+
+    fn find_addresses(&mut self) {
+        let (world, body) = (self.world, self.body);
+        let mut is_address = vec![None; body.locals.len()];
+        for data in &body.blocks {
+            for stmt in &data.stmts {
+                if let StmtKind::Assign(to, value) = &stmt.kind {
+                    let is_cast = matches!(value, Rvalue::Cast(_, from, _)
+                        if self::is_address(world, world.operand_ty(body, from)));
+                    *is_address[to.local as usize].get_or_insert(true) &= is_cast;
+                }
+            }
+            if let Term::Call { dest, .. } = &data.term {
+                is_address[dest.local as usize] = Some(false);
+            }
+        }
+        for (local, (decl, is_address)) in (0..).zip(body.locals.iter().zip(is_address)) {
+            if is_address == Some(true) && decl.name.is_none() && !body.is_arg(local) {
+                self.out.addresses.push(self.local(local));
+            }
+        }
     }
 
     /// For each block, whether it is on a way to a `return` that makes no `Err`.

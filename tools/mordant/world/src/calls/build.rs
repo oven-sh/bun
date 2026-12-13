@@ -2,7 +2,9 @@
 //! the way the compiler does.
 
 use super::Edge;
-use super::sites::{Action, Carriers, Cell, Site, Sites, is_fn_trait, is_pointer, is_void};
+use super::sites::{
+    Action, Carriers, Cell, Site, Sites, is_address, is_fn_trait, is_pointer, is_void,
+};
 use super::types::{Args, Instance, Types, parts, tys_in};
 use super::unseen::counts_references;
 use super::values::{Op, Use, Value, Values};
@@ -496,7 +498,12 @@ impl<'a> Builder<'a> {
     /// The arguments of the site get to the parameters of `to`, which something else calls.
     pub fn lend(&mut self, at: At, to: Def) {
         let params = self.world.func(to).map_or(0, |it| it.inputs.len());
-        (1..=params as Local).for_each(|it| self.flow.fill_unseen(Cell::Local(to, it)));
+        for param in (1..=params as Local).map(|it| Cell::Local(to, it)) {
+            match self.world.def(to).kind {
+                DefKind::Closure => self.flow.fill_lent(param),
+                _ => self.flow.fill_unseen(param),
+            }
+        }
         self.hand(at, to);
     }
 
@@ -514,12 +521,20 @@ impl<'a> Builder<'a> {
         let (Some(func), Some(caller)) = (self.world.func(to), self.def_of(at.node)) else {
             return self.construct(at, to);
         };
-        let (world, between) = (self.world, Cell::Site(caller, at.site));
+        let (world, between) = (self.world, Cell::Site(at.node, at.site));
         let mut inputs = self.moved(at).0;
         if self.arity(at).is_some() {
             inputs.retain(|it| it.0 != 0);
         }
-        for (param, &declared) in (1..).zip(&func.inputs) {
+        // The address that is called is no argument of the call.
+        let is_called = |it: &(usize, Ty, Cell)| Some(it.2) == self.flow.leading();
+        if inputs.iter().filter(|it| is_called(it)).count() == 1 {
+            let sites = self.sites[caller.0 as usize].as_ref();
+            let is_cast = |cell| sites.is_some_and(|it| it.addresses.contains(&cell));
+            inputs.retain(|it| !(is_called(it) && (is_address(world, it.1) || is_cast(it.2))));
+        }
+        let skipped = usize::from(world.def(to).kind == DefKind::Closure);
+        for (param, &declared) in (1..).zip(&func.inputs).skip(skipped) {
             if self.carriers.has_in(world, to, declared) {
                 let is_self = param == 1 && func.self_ty.is_some();
                 self.connect(between, Cell::Local(to, param));

@@ -786,9 +786,40 @@ declare module "vitest" {
   /** Like `onTestFinished()`, but only runs if the test failed. */
   export function onTestFailed(fn: OnTestFailedHandler, timeout?: number): void;
 
+  /**
+   * What a `describe()` block, or the file, has registered. Vitest's collector has more members, which `bun test`
+   * doesn't have.
+   */
+  export interface SuiteCollector {
+    type: "collector";
+    /** The block's name. Empty for the file. */
+    readonly name: string;
+    /** The mode the block was declared with. It doesn't change when the file's `.only` tests are known. */
+    readonly mode: RunMode;
+    /** The block. Not set on the collector of the file. */
+    suite?: RunnerTestSuite;
+    file: RunnerTestFile;
+    /**
+     * The block's tests and the collectors of its `describe()` blocks, in the order they were registered. It is a view:
+     * a change to the array doesn't change which tests run, or their order.
+     *
+     * As in Vitest, a test has an empty `id` and no `result` while its file registers its tests. `bun test` sets both
+     * when the test starts, so don't use `id` to tell whether a test has started. A test that `-t` filters out has the
+     * mode `"skip"` as soon as it is registered.
+     */
+    readonly tasks: readonly (
+      (Omit<RunnerTestCase, "result"> & { result?: RunnerTestCase["result"] }) | SuiteCollector
+    )[];
+  }
+
   export const TestRunner: {
     /** Returns the current test's `task`, or `undefined` outside a test. */
     getCurrentTest(): RunnerTestCase | undefined;
+    /**
+     * Returns the collector of the `describe()` block whose callback is running. Outside of one, and in a test or a
+     * hook, returns the collector of the file.
+     */
+    getCurrentSuite(): SuiteCollector;
   };
 
   /** The values that {@link inject} can return. */

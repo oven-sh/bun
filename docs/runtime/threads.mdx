@@ -45,13 +45,38 @@ An executable has threads only if code that's compiled into it uses `Thread`, `L
 
 In such an executable, storing an object, a string or a symbol in a typed array under the key `undefined`, `null`, `true` or `false` throws a `TypeError`. So does adding one of those keys to a built-in prototype. The same goes for an integer key that only a `BigInt` can spell, such as `9007199254740993n` or `"9007199254740993"`. Plain objects, arrays and maps accept all of these keys.
 
-The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
+The compiler works out which objects threads share. Data that stays on one thread, or that nothing writes once it's shared, usually compiles to the same code as without threads. To list the reads and writes that can race, which are slower, run `bun compile --explain=sharing ./app.ts`.
 
-The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Other data keeps its speed.
+The compiler doesn't track values through `node:` modules, `globalThis`, `eval` and some Bun APIs. It tracks them through timers, `process.nextTick()` and a `fetch()` with plain options, unless the program listens on `process` or imports a module such as `node:http`, `node:stream`, `node:async_hooks` or `node:diagnostics_channel`. Once a thread other than the main one uses one of those, everything that any thread passes to them counts as shared, on the main thread too. That can include what their callbacks capture, and what an async function holds while it awaits them. Most other data keeps its speed.
 
 In small benchmarks, most loops took the same time and some took up to 1.7 times as long. The worst took 16 times as long: it called `push()` and `pop()` on arrays that the main thread had passed to an `EventEmitter`. To avoid the cost, keep the data of hot loops away from those APIs, or use them only on the main thread.
 
-Once a thread uses those APIs or loads a module, what a module's top-level code changes counts as shared too, unless the compiler can prove that no thread starts before that module does. It often can't: an imported module or a listener may start one, or the program has a `Worker` or loads code from disk. To avoid the cost, keep the data of hot loops in local variables.
+Top-level data can count as shared even if only one thread uses it. That applies to what a module changes while it loads, if a function names the variable, in two kinds of program with threads:
+
+- The program loads code from disk, such as an external package.
+- A thread uses those APIs or loads a module, and the compiler can't prove that the module starts before every thread. The proof often fails when an imported module or a listener starts a thread, or when the program has a `Worker`.
+
+In small benchmarks, loops over such a `Map` or array took 1.4 to 1.5 times as long. Loops over a number, a typed array or an object's fields took the same time.
+
+Moving only the loop into a function doesn't avoid the cost, and can cause it. Create the data in the function, or pass it as an argument, and keep it out of other shared objects:
+
+```ts
+// Slower: the function names a top-level variable.
+const named = new Map<number, number>();
+function fillNamed() {
+  for (let i = 0; i < 1e7; i++) named.set(i & 1023, i);
+}
+fillNamed();
+
+// Faster: no function names this one.
+const passed = new Map<number, number>();
+function fill(map: Map<number, number>) {
+  for (let i = 0; i < 1e7; i++) map.set(i & 1023, i);
+}
+fill(passed);
+```
+
+Local arrays can still be slower. `push()` and `pop()` on one took 1.4 to 1.5 times as long in a program with an external package, and in a program that imported a CommonJS package and started its thread from a listener.
 
 For types, add this line to one file of your project:
 

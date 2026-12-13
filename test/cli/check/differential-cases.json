@@ -18961,5 +18961,23 @@
       "c.ts": "import c = a.I;\nnamespace a { export interface I { x: number } }\nimport a = bbbbbbbbbbbb.I;\nlet v: c = { x: \"\" };\nenum E { A = a as any }\nexport {};\n",
       "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[]}}\n"
     }
+  },
+  "member-of-a-jsx-tag-name-with-a-dash": {
+    "files": {
+      "a.tsx": "declare namespace JSX { interface IntrinsicElements { [k: string]: any } }\nexport const x = <a-b.c />;\n",
+      "b.tsx": "declare const h: { c: (props: { d?: unknown; children?: unknown }) => JSX.Element };\nexport const closed = <a-b.c></a-b.c>;\nexport const deep = <a-b.c.d e-f=\"1\" />;\nexport const nested = <h.c d={<A-b.c />}><this-x.y /></h.c>;\nexport const spaced = <a-b\n  . c />;\nexport const onNextLine = <a-b.\n  c />;\nexport const intrinsic = [<a-b />, <a-b></a-b>, <a-b:c />];\nexport enum E { \"a-b\" = 1, member = (<a-b.d /> as any) }\n",
+      "c.jsx": "export const x = <a-b.c />;\n",
+      "globals.d.ts": "declare namespace JSX { interface Element {} interface IntrinsicElements { [k: string]: any } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"jsx\":\"preserve\",\"allowJs\":true,\"checkJs\":true}}\n"
+    }
+  },
+  "syntax-errors-in-a-member-of-a-jsx-tag-name-with-a-dash": {
+    "files": {
+      "closing.tsx": "export const x = <a-b.c></a-b>;\n",
+      "namespaced.tsx": "export const x = <a:b.c />;\n",
+      "member.tsx": "export const x = <a-b.c-d />;\n",
+      "globals.d.ts": "declare namespace JSX { interface Element {} interface IntrinsicElements { [k: string]: any } }\n",
+      "tsconfig.json": "{\"compilerOptions\":{\"strict\":true,\"noEmit\":true,\"target\":\"esnext\",\"module\":\"esnext\",\"moduleResolution\":\"bundler\",\"lib\":[\"esnext\"],\"types\":[],\"jsx\":\"preserve\"}}\n"
+    }
   }
 }

@@ -684,9 +684,9 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             true if name == known::empty => {
                 self.add_expr(ExprKind::Missing, self.pos(), self.full_start())
             }
-            // oxc accepts `a-b.c`.
+            // `bun run` is the only parser that ends a tag name at a `-`.
             true if self.token() == T::Dot
-                && self.options.dialect.is_oxc()
+                && !self.options.compiles
                 && !bun_core::strings::contains_char(self.lx.text_of(name), b':') =>
             {
                 self.finish_expr(ExprKind::Ident(name), start)

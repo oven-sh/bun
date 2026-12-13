@@ -9,6 +9,7 @@ use crate::macho_types::{BlobIndex, CodeDirectory, CommandKind, SuperBlob, comma
 use crate::mapped_file::{Blocks, FileBytes, ReadOnce};
 use crate::{read_struct, write_struct};
 
+use bun_core::LosslessFrom;
 use bun_core::env_var::feature_flag;
 
 const SEGNAME_BUN: [u8; 16] = *b"__BUN\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
@@ -241,7 +242,7 @@ impl MachoFile {
                                         segname: SEGNAME_BUN,
                                         addr: original_vmaddr,
                                         size: total_size,
-                                        offset: u32::try_from(original_fileoff).expect("int cast"),
+                                        offset: sect.offset,
                                         align: (blob_alignment as f64).log2() as u32,
                                         reloff: 0,
                                         nreloc: 0,
@@ -311,9 +312,9 @@ impl MachoFile {
         // to write the complete signature, but reserving this up front avoids the
         // common reallocation.
         if let FileBytes::Vector(vector) = &mut self.data {
-            vector.reserve(
-                usize::try_from(size_diff + num_of_new_pages * HASH_SIZE as u64).expect("int cast"),
-            );
+            vector.reserve(usize::lossless_from(
+                size_diff + num_of_new_pages * HASH_SIZE as u64,
+            ));
         }
 
         let linkedit_seg_idx = match linkedit_seg_idx {
@@ -323,7 +324,7 @@ impl MachoFile {
 
         let mut sig_size: usize = 0;
 
-        let new_len = prev_len + usize::try_from(size_diff).expect("int cast");
+        let new_len = prev_len + usize::lossless_from(size_diff);
         match &mut self.data {
             // SAFETY: we just reserved `size_diff` bytes; new_len <= capacity. The newly-exposed bytes
             // are written below before being read (memmove + memset cover the whole range).
@@ -342,7 +343,7 @@ impl MachoFile {
             let after_bun_dst = self
                 .data
                 .as_mut_ptr()
-                .add(original_data_end + usize::try_from(size_diff).expect("int cast"));
+                .add(original_data_end + usize::lossless_from(size_diff));
             let prev_after_bun_src = self.data.as_ptr().add(original_bun_end);
             let prev_after_bun_len = prev_len - original_bun_end;
             core::ptr::copy(prev_after_bun_src, after_bun_dst, prev_after_bun_len);
@@ -452,7 +453,7 @@ impl MachoFile {
         // Until the file is signed it can have more or fewer bytes of a signature than `__LINKEDIT`. One that is not
         // signed can have more bytes, which no segment holds.
         if let Some(end) = linkedit_end {
-            let end = usize::try_from(end).expect("int cast");
+            let end = usize::lossless_from(end);
             if self.should_sign() || end < self.data.len() {
                 self.data.resize(end);
             }
@@ -851,7 +852,7 @@ impl MachoSigner {
     /// inside __LINKEDIT.
     pub(crate) fn compute_signature_size(sig_off: u64) -> usize {
         let total_pages: usize =
-            usize::try_from(sig_off.div_ceil(Self::SIGNATURE_PAGE_SIZE as u64)).unwrap();
+            usize::lossless_from(sig_off.div_ceil(Self::SIGNATURE_PAGE_SIZE as u64));
         let super_blob_header_size = size_of::<SuperBlob>();
         let blob_index_size = size_of::<BlobIndex>();
         let code_dir_header_size = size_of::<CodeDirectory>();

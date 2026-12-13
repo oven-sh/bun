@@ -4,7 +4,7 @@ use crate::generated_bindgen::virtual_machine_exports::RustDomains;
 use crate::virtual_machine::ErrorOrigin;
 use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
-use bun_core::String as BunString;
+use bun_core::{LosslessFrom, String as BunString};
 use bun_sourcemap::{ExternalMap, RegisteredSource};
 
 // `#[unsafe(no_mangle)] extern "C"` thunks for everything below are emitted by
@@ -201,7 +201,7 @@ pub fn remove_source_provider_source_map(
 }
 
 pub(crate) fn set_synthetic_allocation_limit_for_testing(limit: f64) -> usize {
-    let limit: usize = usize::try_from((limit as i64).max(1024 * 1024)).expect("int cast");
+    let limit = usize::lossless_from((limit as i64).max(1024 * 1024).unsigned_abs());
     let prev = crate::virtual_machine::SYNTHETIC_ALLOCATION_LIMIT
         .swap(limit, core::sync::atomic::Ordering::Relaxed);
     crate::virtual_machine::STRING_ALLOCATION_LIMIT

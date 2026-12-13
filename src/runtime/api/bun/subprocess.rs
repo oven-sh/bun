@@ -662,14 +662,10 @@ impl Subprocess<'_> {
             }
         }
 
-        let mut stdin: Option<NonNull<FileSink>> = if matches!(self.stdin.get(), Writable::Pipe(_))
+        let mut stdin: Option<NonNull<FileSink>> = if let Writable::Pipe(pipe) = self.stdin.get()
             && self.flags.get().contains(Flags::IS_STDIN_A_READABLE_STREAM)
         {
-            if let Writable::Pipe(pipe) = self.stdin.get() {
-                Some(pipe.as_non_null())
-            } else {
-                unreachable!()
-            }
+            Some(pipe.as_non_null())
         } else {
             self.weak_file_sink_stdin_ptr.get()
         };
@@ -873,13 +869,8 @@ impl Subprocess<'_> {
         let called = self.has_called_getter(getter);
 
         match io {
-            StdioKind::Stdin => {
-                if !called {
-                    Writable::finalize(self);
-                } else {
-                    Writable::close(&self.stdin);
-                }
-            }
+            // The getter has taken the pipe out, if it ran.
+            StdioKind::Stdin => Writable::finalize(self),
             StdioKind::Stdout => {
                 if !called {
                     self.stdout.with_mut(|s| s.finalize());

@@ -1,7 +1,7 @@
 use crate::lockfile::package::PackageColumns as _;
-use std::io::Write as _;
 
 use bun_ast::{Loc, Log};
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{Global, Output};
 use bun_js_parser as js_ast;
@@ -180,8 +180,7 @@ impl UpdateRequest {
                 Subcommand::Link | Subcommand::Unlink => {
                     if !input.starts_with(b"link:") {
                         let mut buf = Vec::with_capacity(input.len() * 2 + 6);
-                        write!(&mut buf, "{0}@link:{0}", bstr::BStr::new(&input))
-                            .expect("unreachable");
+                        buf.push_fmt(format_args!("{0}@link:{0}", bstr::BStr::new(&input)));
                         input = buf;
                     }
                 }

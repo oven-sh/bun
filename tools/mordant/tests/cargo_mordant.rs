@@ -1983,10 +1983,13 @@ fn workspace_lints_leave_what_unseen_code_can_build() {
         ("HARDENED || WINDOWS", false),
         ("EITHER", false),
         ("WINDOWS", true),
+        ("<u8 as Never>::EVER", true),
     ] {
         let main = format!(
             "{EITHER}const HARDENED: bool = cfg!(hardened);\nconst WINDOWS: bool = cfg!(windows);\n\
              const EITHER: bool = HARDENED || WINDOWS;\n\
+             trait Never {{\n    const EVER: bool;\n}}\n\
+             impl Never for u8 {{\n    const EVER: bool = false;\n}}\n\
              fn main() {{\n    each();\n    if {predicate} {{\n        {}\n    }}\n}}\n",
             both("crate")
         );

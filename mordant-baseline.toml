@@ -440,7 +440,6 @@
 "bool_cluster:src/runtime/node/quic/tls.rs" = 1
 "bool_cluster:src/runtime/node/util/parse_args.rs" = 1
 "bool_cluster:src/runtime/node/zlib/NativeZstd.rs" = 1
-"bool_cluster:src/runtime/server/ServerConfig.rs" = 1
 "bool_cluster:src/runtime/test_runner/dom_format.rs" = 1
 "bool_cluster:src/runtime/webcore/FileReader.rs" = 1
 "bool_cluster:src/runtime/webcore/fetch/FetchRequestBodySink.rs" = 1

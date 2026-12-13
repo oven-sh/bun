@@ -97,7 +97,9 @@ impl<'tcx> Recorder<'tcx> {
         }
         self.build_options.insert(id, false);
         let tcx = self.tcx;
-        let follows = if tcx.is_trivial_const(id) {
+        let follows = if tcx.trait_of_assoc(id).is_some() {
+            false
+        } else if tcx.is_trivial_const(id) {
             // It has no MIR.
             let text = tcx.sess.source_map().span_to_next_source(tcx.def_span(id));
             let text = text.unwrap_or_default();
@@ -106,15 +108,13 @@ impl<'tcx> Recorder<'tcx> {
                 .next()
                 .and_then(|it| it.trim().strip_prefix('='));
             !value.is_some_and(|it| is_about_target(it.trim().trim_start_matches("cfg!")))
-        } else if tcx.trait_of_assoc(id).is_none() {
+        } else {
             let mut constants = Constants(Vec::new());
             constants.visit_body(tcx.mir_for_ctfe(id));
             constants.0.iter().any(|it| match it.const_ {
                 mir::Const::Unevaluated(named, _) => self.follows_build_option(named.def),
                 _ => self.is_build_option(it.span),
             })
-        } else {
-            false
         };
         self.build_options.insert(id, follows);
         follows

@@ -1297,8 +1297,7 @@ impl CodeHost for LoadHost<'_> {
         if !is_import && let Some(text) = entry_texts.find(|it| it.name == request.specifier) {
             return HostResolution::Path(self.plugins.add_entry_text(text, None));
         }
-        if is_import && self.input.options.load.runs_tests && request.specifier == VITEST_WITH_CHAI
-        {
+        if is_import && self.input.options.aot.runs_tests && request.specifier == VITEST_WITH_CHAI {
             return self.resolve_vitest_with_chai(request);
         }
         if is_import && let Some(resolution) = self.runtime_resolution(request.specifier) {

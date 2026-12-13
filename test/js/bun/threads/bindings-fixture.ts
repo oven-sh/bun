@@ -37,6 +37,21 @@ function repeat(fn: (thread: number, step: number) => unknown) {
   });
 }
 
+/** All threads make the first `read` of each object at the same moment, and have to get what a later one does. */
+function agreeOnFirstReads<T>(objects: T[], read: (object: T) => unknown) {
+  const gate = { arrived: 0 };
+  const lists = race(() =>
+    objects.map((object, round) => {
+      Atomics.add(gate, "arrived", 1);
+      for (let spins = 0, seen; (seen = Atomics.load(gate, "arrived")) < THREADS * (round + 1); spins++) {
+        if (spins > 20_000) Atomics.wait(gate, "arrived", seen, 0.1);
+      }
+      return read(object);
+    }),
+  );
+  assert.equal(objects.filter((object, i) => lists.some(list => list[i] !== read(object))).length, 0);
+}
+
 /** One thread calls `change` for as long as the others call `read`. */
 function whileChanging(change: (step: number) => unknown, read: () => unknown) {
   const readers = { left: THREADS - 1 };
@@ -307,6 +322,11 @@ const cases: Record<string, () => unknown> = {
     );
   },
 
+  "the prototype of a mock is made once"() {
+    const mocks = Array.from({ length: 3 * STEPS }, () => mock(function () {}));
+    agreeOnFirstReads(mocks, it => Object.getOwnPropertyDescriptors(it).prototype.value);
+  },
+
   "SQLite connections belong to their thread"() {
     for (const Connection of [Database, DatabaseSync]) {
       const db = new Connection(":memory:");
@@ -383,6 +403,12 @@ const cases: Record<string, () => unknown> = {
     new Thread(() => externals.forEach(it => it.transfer(0))).join();
     externals.length = 0;
     await collectUntil(() => counter() >= 4 * objects.length);
+  },
+
+  async "the metafile of a build is parsed once"() {
+    writeFileSync("exports.js", Array.from({ length: 300 }, (_, i) => `export const name${i} = ${i};`).join(""));
+    const builds = Array.from({ length: 10 }, () => Bun.build({ entrypoints: ["./exports.js"], metafile: true }));
+    agreeOnFirstReads(await Promise.all(builds), it => it.metafile);
   },
 
   async "a bundler plugin's promise is settled by another thread"() {

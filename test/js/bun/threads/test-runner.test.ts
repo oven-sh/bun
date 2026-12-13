@@ -15,7 +15,8 @@ test.concurrent("the test runner waits for promises that other threads settle", 
   expect(exitCode).toBe(0);
 });
 
-test.concurrent("the coverage report is made while threads call functions for the first time", async () => {
+// Not concurrent: beside the compilations below, its eight busy threads take seconds to start.
+test("the coverage report is made while threads call functions for the first time", async () => {
   const branches = Array.from(
     { length: 12 },
     (_, i) => `if (a === ${i}) { r += () => ${i}; } else { r ||= b => b ? a : r; }`,

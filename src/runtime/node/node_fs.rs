@@ -2264,11 +2264,6 @@ mod _async_tasks {
         result_list: ResultListEntryValue,
     }
 
-    // SAFETY: shared by the pool subtasks through atomics / the lock-free
-    // queue / the mutex; results are owned buffers and WTF strings built
-    // off-thread for hand-off.
-    unsafe impl Send for AsyncReaddirRecursiveTask {}
-
     impl bun_jsc::JobContext for AsyncReaddirRecursiveTask {
         type OffThread = Self;
         type Js = AsyncFSJs;
@@ -2325,7 +2320,7 @@ mod _async_tasks {
 
     pub(crate) enum ResultListEntryValue {
         WithFileTypes(Vec<Dirent>),
-        Buffers(Vec<Buffer>),
+        Buffers(Vec<Box<[u8]>>),
         Files(Vec<BunString>),
     }
 
@@ -2464,7 +2459,7 @@ mod _async_tasks {
             match self.tag {
                 ret::ReaddirTag::Files => impl_tag!(BunString, Files),
                 ret::ReaddirTag::WithFileTypes => impl_tag!(Dirent, WithFileTypes),
-                ret::ReaddirTag::Buffers => impl_tag!(Buffer, Buffers),
+                ret::ReaddirTag::Buffers => impl_tag!(Box<[u8]>, Buffers),
             }
         }
 
@@ -2515,7 +2510,7 @@ mod _async_tasks {
             ResultListEntryValue::WithFileTypes(v)
         }
     }
-    impl IntoResultListEntry for Buffer {
+    impl IntoResultListEntry for Box<[u8]> {
         fn into_variant(v: Vec<Self>) -> ResultListEntryValue {
             ResultListEntryValue::Buffers(v)
         }
@@ -4385,7 +4380,7 @@ pub(crate) mod ret {
 
     pub(crate) enum Readdir {
         WithFileTypes(Box<[Dirent]>),
-        Buffers(Box<[Buffer]>),
+        Buffers(Box<[Box<[u8]>]>),
         Files(Box<[BunString]>),
     }
     impl Readdir {
@@ -4400,14 +4395,12 @@ pub(crate) mod ret {
                     }
                     Ok(array)
                 }
-                Readdir::Buffers(mut items) => {
-                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not
-                    // `Uint8Array[]`. Ownership of every `Buffer`'s bytes
-                    // transfers to JSC via `to_node_buffer`; the boxed slice
-                    // itself is freed when `items` drops.
+                Readdir::Buffers(items) => {
+                    // Node returns `Buffer[]` for `{ encoding: "buffer" }`, not `Uint8Array[]`.
                     let array = JSValue::create_empty_array(global_object, items.len())?;
-                    for (i, item) in items.iter_mut().enumerate() {
-                        let res = item.to_node_buffer(global_object)?;
+                    for (i, item) in items.into_iter().enumerate() {
+                        let res = Buffer::from_bytes(item, bun_jsc::JSType::Uint8Array)
+                            .to_node_buffer(global_object)?;
                         array.put_index(global_object, i as u32, res)?;
                     }
                     Ok(array)
@@ -5785,7 +5778,7 @@ impl NodeFS {
             );
         }
         let maybe = match args.tag() {
-            ret::ReaddirTag::Buffers => Self::readdir_inner::<Buffer>(
+            ret::ReaddirTag::Buffers => Self::readdir_inner::<Box<[u8]>>(
                 &mut self.sync_error_buf,
                 args,
                 args.recursive,
@@ -8308,7 +8301,7 @@ impl ReaddirEntry for Dirent {
         });
     }
 }
-impl ReaddirEntry for Buffer {
+impl ReaddirEntry for Box<[u8]> {
     const IS_DIRENT: bool = false;
     #[cfg(windows)]
     const IS_U16: bool = false;
@@ -8322,7 +8315,7 @@ impl ReaddirEntry for Buffer {
         _kind: sys::FileKind,
         _encoding: Encoding,
     ) {
-        entries.push(Buffer::from_string(utf8_name).expect("oom"));
+        entries.push(utf8_name.into());
     }
     #[cfg(windows)]
     fn append_entry_w(_: &mut Vec<Self>, _: &[u16], _: &BunString, _: sys::FileKind, _: Encoding) {
@@ -8338,7 +8331,7 @@ impl ReaddirEntry for Buffer {
         _encoding: Encoding,
         _apply_encoding: bool,
     ) {
-        entries.push(Buffer::from_string(name_to_copy).expect("oom"));
+        entries.push(name_to_copy.into());
     }
 }
 

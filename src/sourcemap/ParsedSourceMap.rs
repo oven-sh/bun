@@ -2,6 +2,8 @@ use core::ffi::c_void;
 use core::fmt;
 use std::borrow::Cow;
 
+use bun_core::LosslessFrom;
+
 use crate::Ordinal;
 use crate::internal_source_map::ObjectBrace;
 
@@ -153,7 +155,7 @@ impl SourceContentPtr {
     /// the `get_source_map` dispatch for `P`.
     pub fn from_source_provider<P: SourceProvider>(p: *const P) -> SourceContentPtr {
         SourceContentPtr {
-            data: u64::try_from(p as usize).expect("int cast"),
+            data: u64::lossless_from(p as usize),
             load_hint: SourceMapLoadHint::None,
             get_source_map: Some(erased_get_source_map::<P>),
         }

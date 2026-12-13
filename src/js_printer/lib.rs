@@ -6098,16 +6098,6 @@ pub(crate) mod __gated_printer {
                         return Ok(());
                     }
 
-                    if record
-                        .flags
-                        .contains(ImportRecordFlags::HANDLES_IMPORT_ERRORS)
-                        && record.path.is_disabled
-                        && record.kind.is_common_js()
-                    {
-                        self.prev_stmt_tag = new_tag;
-                        return Ok(());
-                    }
-
                     self.print(b"import");
 
                     // `import defer` grammatically requires `* as ns`; if a

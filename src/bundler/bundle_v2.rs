@@ -28,9 +28,7 @@ pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, Impor
 // (`bun_runtime::cli::*`, `linker_context::*`) reference items as
 // `bundle_v2::Foo` rather than naming the implementation submodule.
 use self::bake_types as bake;
-pub use bv2_impl::{
-    BuildResult, DependenciesScanner, DependenciesScannerResult, OnDependenciesAnalyze,
-};
+pub use bv2_impl::{BuildResult, DependenciesScannerResult};
 
 use crate::DeferredBatchTask::DeferredBatchTask;
 use crate::Graph::Graph;
@@ -158,10 +156,7 @@ impl<'a> TargetTranspilers<'a> {
         arena: &'a bun_alloc::Arena,
     ) -> &mut Transpiler<'a> {
         let client = self.client.get_or_insert_with(|| {
-            match BundleV2::create_client_transpiler(main, arena) {
-                Ok(client) => ClientTranspiler::Owned(client),
-                Err(e) => panic!("Failed to initialize client transpiler: {}", e.name()),
-            }
+            ClientTranspiler::Owned(BundleV2::create_client_transpiler(main, arena))
         });
         match client {
             ClientTranspiler::Borrowed(client) => client,
@@ -1758,7 +1753,7 @@ pub mod bv2_impl {
         pub(super) fn create_client_transpiler(
             this_transpiler: &Transpiler<'a>,
             arena: &'a bun_alloc::Arena,
-        ) -> Result<Box<Transpiler<'a>>, Error> {
+        ) -> Box<Transpiler<'a>> {
             // Builds a fresh owned `Transpiler` via `Transpiler::for_worker`
             // (per-field deep clone), mutates the browser-specific options with
             // ordinary assignment (every field is owned by the clone, so `Drop` on
@@ -1784,12 +1779,12 @@ pub mod bv2_impl {
                 .iter()
                 .map(|s| s.as_bytes().to_vec().into_boxed_slice())
                 .collect();
-            ct.options.conditions = options::ESMConditions::init(
+            ct.options.conditions = bun_core::handle_oom(options::ESMConditions::init(
                 Target::Browser.default_conditions(),
                 false,
                 options::ModuleSync::WithNode,
                 &[],
-            )?;
+            ));
 
             // We need to make sure it has [hash] in the names so we don't get conflicts.
             if this_compile {
@@ -1813,16 +1808,12 @@ pub mod bv2_impl {
             // leak them (bumpalo never drops).
             let mut boxed: Box<Transpiler<'a>> = Box::new(ct);
 
-            // `configure_defines` early-returns on `options.defines_loaded` (cloned
-            // as `true`); kept for spec parity.
-            boxed.configure_defines()?;
-
             // Re-project the resolver subset now that `target`/`conditions` etc.
             // have been overwritten for the browser.
             boxed.sync_resolver_opts();
             boxed.resolver.env_loader = NonNull::new(this_env.cast());
 
-            Ok(boxed)
+            boxed
         }
 
         /// By calling this function, it implies that the returned log *will* be
@@ -3664,11 +3655,6 @@ pub mod bv2_impl {
         }
     }
 
-    pub struct DependenciesScanner<'s> {
-        pub analyzer: &'s mut dyn OnDependenciesAnalyze,
-        pub entry_points: Box<[Box<[u8]>]>,
-    }
-
     pub struct DependenciesScannerResult<'r, 'a> {
         pub dependencies: bun_collections::StringSet,
         pub reachable_files: &'r [Index],
@@ -3676,21 +3662,12 @@ pub mod bv2_impl {
         pub linker_graph: &'r LinkerGraph<'a>,
     }
 
-    /// Callback contract for [`DependenciesScanner`].
-    pub trait OnDependenciesAnalyze {
-        fn on_analyze(
-            &mut self,
-            result: &mut DependenciesScannerResult<'_, '_>,
-        ) -> Result<(), Error>;
-    }
-
     impl<'a> BundleV2<'a> {
-        pub(crate) fn get_all_dependencies(
-            &mut self,
-            linker_graph: &LinkerGraph<'a>,
-            reachable_files: &[Index],
-            fetcher: &mut DependenciesScanner<'_>,
-        ) -> Result<(), Error> {
+        pub(crate) fn get_all_dependencies<'r>(
+            &'r mut self,
+            linker_graph: &'r LinkerGraph<'a>,
+            reachable_files: &'r [Index],
+        ) -> Result<DependenciesScannerResult<'r, 'a>, Error> {
             // Find all external dependencies from reachable files
             let mut external_deps = bun_collections::StringSet::new();
 
@@ -3742,13 +3719,12 @@ pub mod bv2_impl {
                     }
                 }
             }
-            let mut result = DependenciesScannerResult {
+            Ok(DependenciesScannerResult {
                 dependencies: external_deps,
                 bundle_v2: self,
                 linker_graph,
                 reachable_files,
-            };
-            fetcher.analyzer.on_analyze(&mut result)
+            })
         }
 
         pub fn generate_from_cli(
@@ -3758,7 +3734,9 @@ pub mod bv2_impl {
             reachable_files_count: &mut usize,
             minify_duration: &mut u64,
             source_code_size: &mut u64,
-            fetcher: Option<&mut DependenciesScanner<'_>>,
+            analyze: Option<
+                impl FnOnce(&mut DependenciesScannerResult<'_, '_>) -> Result<(), Error>,
+            >,
         ) -> Result<BuildResult, Error> {
             let mut this = BundleV2::init(transpiler, None, alloc, event_loop, None, alloc);
             this.unique_key = generate_unique_key();
@@ -3810,10 +3788,10 @@ pub mod bv2_impl {
             this.dump_pool_stats("link");
 
             // Do this at the very end, after processing all the imports/exports so that we can follow exports as needed.
-            if let Some(fetch) = fetcher {
+            if let Some(analyze) = analyze {
                 drop(chunks);
                 let linker_graph = linker.into_graph();
-                this.get_all_dependencies(&linker_graph, &reachable_files, fetch)?;
+                analyze(&mut this.get_all_dependencies(&linker_graph, &reachable_files)?)?;
                 return Ok(BuildResult {
                     output_files: Vec::new(),
                     metafile: None,

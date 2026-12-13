@@ -1,6 +1,6 @@
 // compile-flags: --crate-type=lib
 // States that only show when values are followed through calls, cells and tuples.
-#![allow(bool_picks_one_of_two)]
+#![allow(bool_picks_one_of_two, reimplemented_helper)]
 
 use std::cell::Cell;
 

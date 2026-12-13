@@ -1,5 +1,5 @@
 use core::cell::{Cell, RefCell};
-use std::io::Write as _;
+use bun_core::fmt::PushFmt as _;
 
 use crate::cli::test_command::ReportersConfig;
 use bun_collections::ArrayHashMap;
@@ -553,7 +553,7 @@ pub(crate) fn asked_by_compiled_test_file(own_globals: bool) -> u32 {
 
 /// `setDefaultTimeout(milliseconds)` and `jest.setTimeout(milliseconds)`
 pub(crate) fn set_default_timeout(milliseconds: f64) {
-    let timeout_ms: u32 = u32::try_from((milliseconds as i32).max(0)).unwrap();
+    let timeout_ms: u32 = (milliseconds as i32).max(0).unsigned_abs();
 
     if let Some(test_runner) = Jest::runner() {
         test_runner.default_timeout_override.set(timeout_ms);
@@ -828,8 +828,8 @@ pub(crate) fn format_label(
         rest = after;
         match (char, after.first().copied(), object_row) {
             (b'%', Some(b'%'), _) => title.push(b'%'),
-            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => write!(&mut title, "{}", test_idx).unwrap(),
-            (b'%', Some(b'$'), _) => write!(&mut title, "{}", test_idx + 1).unwrap(),
+            (b'%', Some(b'#'), _) | (b'$', Some(b'#'), Some(_)) => title.push_fmt(format_args!("{}", test_idx)),
+            (b'%', Some(b'$'), _) => title.push_fmt(format_args!("{}", test_idx + 1)),
             (b'%', Some(specifier @ (b's' | b'd' | b'i' | b'f' | b'j' | b'o' | b'O' | b'p' | b'c')), _) => {
                 let Some(&arg) = args.next() else {
                     title.push(b'%');

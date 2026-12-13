@@ -21,10 +21,10 @@ pub struct Chaining<'a> {
     pub(crate) index: usize,
 }
 
-pub enum State<'a> {
+pub enum State<'p, 'a, Id> {
     Normal,
     Chaining(Chaining<'a>),
-    RestArePositional,
+    RestArePositional(&'p clap::Param<Id>),
 }
 
 #[derive(thiserror::Error, strum::IntoStaticStr, Debug, Copy, Clone, PartialEq, Eq)]
@@ -59,7 +59,7 @@ struct ArgInfo<'a> {
 pub struct StreamingClap<'p, 'a, Id, ArgIterator> {
     pub params: &'p [clap::Param<Id>],
     pub(crate) iter: &'p mut ArgIterator,
-    pub(crate) state: State<'a>,
+    pub(crate) state: State<'p, 'a, Id>,
     pub(crate) positional: Option<&'p clap::Param<Id>>,
     pub(crate) diagnostic: Option<&'p mut clap::Diagnostic>,
     pub(crate) short_aliases: &'static [(&'static [u8], &'static [u8])],
@@ -81,8 +81,7 @@ where
         match self.state {
             State::Normal => self.normal(),
             State::Chaining(state) => self.chainging(state),
-            State::RestArePositional => {
-                let param = self.positional_param().unwrap_or_else(|| unreachable!());
+            State::RestArePositional(param) => {
                 let Some(value) = self.iter.next() else {
                     return Ok(None);
                 };
@@ -240,7 +239,7 @@ where
                     // interpret the rest of the arguments as positional
                     // arguments.
                     if arg == b"--" {
-                        self.state = State::RestArePositional;
+                        self.state = State::RestArePositional(param);
                         // return null to terminate arg parsing
                         let Some(value) = self.iter.next() else {
                             return Ok(None);

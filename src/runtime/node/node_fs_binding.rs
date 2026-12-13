@@ -27,7 +27,7 @@ fn run_sync_with<R: FsReturn, A: FsArgument + 'static>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     function: NodeFSFunctionEnum,
-    dispatch: impl Fn(&A) -> Maybe<R>,
+    dispatch: &dyn Fn(&A) -> Maybe<R>,
 ) -> JsResult<JSValue> {
     let global = cx.global();
     let vm: &VirtualMachine = global.bun_vm();
@@ -76,7 +76,7 @@ where
     // R-2: `JsCell::with_mut` scopes the `&mut NodeFS` to the blocking
     // syscall; `dispatch` never re-enters JS, and `Maybe<R>` is fully owned
     // (`sys::Error.path` is `Box<[u8]>`, not a borrow into `sync_error_buf`).
-    run_sync_with::<R, A>(cx, args, F, |args| {
+    run_sync_with::<R, A>(cx, args, F, &|args| {
         this.node_fs
             .with_mut(|nfs| NodeFS::dispatch::<R, A, F>(nfs, args, Flavor::Sync))
     })
@@ -91,7 +91,7 @@ where
     Op<{ F }>: NodeFSDispatch<R, A>,
 {
     let vm = cx.global().bun_vm();
-    run_sync_with::<R, A>(cx, args, F, |args| {
+    run_sync_with::<R, A>(cx, args, F, &|args| {
         crate::jsc_hooks::with_node_fs(vm, |node_fs| {
             node_fs.vm = Some(vm);
             NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)
@@ -372,19 +372,12 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
         let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-        Denials::to_read(&wf_args.path).throw(global)?;
+        Denials::to_read(&wf_args.path).throw(cx.global())?;
 
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(wf_args.create_stat_watcher())
     }
 }
 

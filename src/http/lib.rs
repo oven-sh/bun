@@ -1376,10 +1376,9 @@ fn write_to_socket<const IS_SSL: bool>(
         if send_error != 0 && !IS_SSL {
             stop_sending(socket, send_error);
         }
-        if amount < 0 {
+        let Ok(wrote) = usize::try_from(amount) else {
             return Err(crate::Error::WriteFailed);
-        }
-        let wrote = usize::try_from(amount).expect("int cast");
+        };
         total_written += wrote;
         remaining = &remaining[wrote..];
         if wrote == 0 {
@@ -4064,6 +4063,10 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.get().href));
+        if socket.is_closed_or_has_error() {
+            GenHttpContext::<IS_SSL>::close_socket(socket);
+            return Break(NextStep::Finish);
+        }
         let ctx = self.get_ssl_ctx::<IS_SSL>();
         Self::ssl_ctx_mut(ctx).release_socket(
             socket,

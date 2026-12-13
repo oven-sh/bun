@@ -321,7 +321,12 @@ impl<'a> Reader<'a> {
         Ok(head)
     }
     fn u32(&mut self) -> Result<u32, ModuleInfoError> {
-        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+        let (head, rest) = self
+            .rem
+            .split_first_chunk()
+            .ok_or(ModuleInfoError::BadModuleInfo)?;
+        self.rem = rest;
+        Ok(u32::from_le_bytes(*head))
     }
 }
 #[inline]
@@ -445,9 +450,8 @@ impl<'a> ModuleInfoSlotTable<'a> {
     }
     #[inline]
     pub fn get(&self, id: u32) -> Option<u32> {
-        let at = (id as usize).checked_mul(4)?;
-        let bytes = self.slots.get(at..at + 4)?;
-        Some(u32::from_le_bytes(bytes.try_into().unwrap()))
+        let slot = self.slots.as_chunks().0.get(id as usize)?;
+        Some(u32::from_le_bytes(*slot))
     }
 }
 

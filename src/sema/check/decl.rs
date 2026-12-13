@@ -1277,7 +1277,7 @@ impl<'p, 's> Checker<'p, 's> {
             return;
         };
         if self.is_type_checked {
-            if visited != file {
+            if visited != file && self.are_type_errors_read() {
                 self.mark_tainted_from(0);
             }
         } else if self.is_checked_no_later_than(visited, file) {

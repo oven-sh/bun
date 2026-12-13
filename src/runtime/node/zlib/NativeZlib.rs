@@ -69,7 +69,7 @@ mod _impl {
                      above.{EOL}"
                 ));
                 bun_core::Output::flush();
-                return Err(global.throw_missing_arguments_value(&["writeCallback"]));
+                return Err(global.throw_missing_argument("writeCallback"));
             };
 
             // `flush_write_result` writes two u32s into this array, so the

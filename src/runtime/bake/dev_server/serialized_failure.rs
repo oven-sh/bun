@@ -4,6 +4,7 @@
 //! on the file or route it came from so the bundler can dismiss/update stale
 //! failures by index instead of resending the whole payload.
 
+use bun_core::bytes_at;
 use bun_io::Write as _;
 
 use super::incremental_graph::{ClientFileIndex, ServerFileIndex};
@@ -128,11 +129,7 @@ pub(crate) struct SerializedFailure {
 impl SerializedFailure {
     /// Decodes the leading 4-byte packed owner from `data`.
     pub(crate) fn get_owner(&self) -> Owner {
-        let raw = u32::from_ne_bytes(
-            self.data[0..4]
-                .try_into()
-                .expect("infallible: size matches"),
-        );
+        let raw = u32::from_ne_bytes(bytes_at(&self.data, 0));
         Packed::from_bits(raw).decode()
     }
 

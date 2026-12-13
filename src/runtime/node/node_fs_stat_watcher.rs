@@ -246,7 +246,7 @@ impl StatWatcherScheduler {
         let now = Instant::now();
 
         let mut min_interval: i32 = i32::MAX;
-        let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
+        let mut closest_next_check = i32::MAX as u64;
         // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
         let any_closed = this.any_closed.swap(false, Ordering::Acquire);
         let mut scheduled = this.scheduled.lock();
@@ -634,7 +634,7 @@ impl StatWatcher {
             .map(drop)
     }
 
-    fn init(args: &Arguments) -> Result<JSValue, crate::Error> {
+    fn init(args: &Arguments) -> JSValue {
         log!("init");
 
         let mut slice = args.path.slice();
@@ -688,7 +688,7 @@ impl StatWatcher {
             task: WorkPoolTask::default(),
         });
 
-        Ok(js_this)
+        js_this
     }
 }
 
@@ -778,7 +778,7 @@ impl Arguments {
         })
     }
 
-    pub(crate) fn create_stat_watcher(self) -> Result<JSValue, crate::Error> {
+    pub(crate) fn create_stat_watcher(self) -> JSValue {
         StatWatcher::init(&self)
     }
 }

@@ -333,7 +333,7 @@ impl Expr {
         None
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn as_string<'b>(&self, bump: &'b Bump) -> Option<&'b [u8]> {
         match &self.data {
             Data::EString(str) => Some(str.string(bump).expect("OOM")),

@@ -4,6 +4,7 @@ use core::sync::atomic::Ordering;
 use crate::resolvers::folder_resolver::is_whole_file_system;
 use bun_collections::{ArrayHashMap, DynamicBitSet, StringHashMap};
 use bun_core::fmt::PathSep;
+use bun_core::fmt::PushFmt as _;
 use bun_core::scoped::SetForScope;
 use bun_core::{Global, Output};
 use bun_core::{ZStr, strings};
@@ -549,7 +550,7 @@ fn print_package_version<'a>(
     if let Ok(label) = bun_core::fmt::buf_print(buf, args) {
         return label;
     }
-    std::io::Write::write_fmt(spill, args).expect("formatting into a Vec is infallible");
+    spill.push_fmt(args);
     spill
 }
 
@@ -1661,15 +1662,12 @@ impl<'a> PackageInstaller<'a> {
             {
                 break 'brk (None, false);
             }
-            let mut name_and_version: Vec<u8> = Vec::new();
-            use std::io::Write;
-            write!(
-                &mut name_and_version,
+            let name_and_version = format!(
                 "{}@{}",
                 bstr::BStr::new(pkg_name.slice(string_buf!())),
                 bstr::BStr::new(package_version),
             )
-            .expect("unreachable");
+            .into_bytes();
 
             let name_and_version_hash = bun_semver::string::Builder::string_hash(&name_and_version);
 

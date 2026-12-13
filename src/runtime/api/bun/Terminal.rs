@@ -184,16 +184,16 @@ impl Options {
     ) -> JsResult<Options> {
         let mut options = Options::default();
 
-        if let Some(n) = js_options.get_optional_i32(global_object, b"cols")? {
-            if n > 0 && n <= 65535 {
-                options.cols = u16::try_from(n).expect("int cast");
-            }
+        if let Some(n) = js_options.get_optional_i32(global_object, b"cols")?
+            && let Ok(cols @ 1..) = u16::try_from(n)
+        {
+            options.cols = cols;
         }
 
-        if let Some(n) = js_options.get_optional_i32(global_object, b"rows")? {
-            if n > 0 && n <= 65535 {
-                options.rows = u16::try_from(n).expect("int cast");
-            }
+        if let Some(n) = js_options.get_optional_i32(global_object, b"rows")?
+            && let Ok(rows @ 1..) = u16::try_from(n)
+        {
+            options.rows = rows;
         }
 
         // `name` is a documented option (bun.d.ts) that nothing consumes yet;
@@ -310,16 +310,8 @@ impl Terminal {
             slave: JsCell::new(Some(pty_result.slave)),
             #[cfg(windows)]
             hpcon: JsCell::new(Some(pty_result.hpcon)),
-            cols: Cell::new(if cfg!(windows) {
-                u16::try_from(clamp_to_coord(options.cols)).expect("int cast")
-            } else {
-                options.cols
-            }),
-            rows: Cell::new(if cfg!(windows) {
-                u16::try_from(clamp_to_coord(options.rows)).expect("int cast")
-            } else {
-                options.rows
-            }),
+            cols: Cell::new(granted_size(options.cols)),
+            rows: Cell::new(granted_size(options.rows)),
             vm: global_object.bun_vm(),
             global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
@@ -907,9 +899,18 @@ fn create_pty_windows(cols: u16, rows: u16) -> Result<PtyResult, CreatePtyError>
 }
 
 /// COORD.X/Y are i16; clamp the u16 cols/rows to its range.
-#[inline]
+#[cfg(windows)]
 fn clamp_to_coord(v: u16) -> i16 {
-    i16::try_from(v.min(u16::try_from(i16::MAX).expect("int cast"))).unwrap()
+    i16::try_from(v).unwrap_or(i16::MAX)
+}
+
+/// The cols or rows that a terminal has after `v` were asked for.
+fn granted_size(v: u16) -> u16 {
+    if cfg!(windows) {
+        v.min(i16::MAX as u16)
+    } else {
+        v
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, core::marker::ConstParamTy)]
@@ -1113,21 +1114,19 @@ impl Terminal {
         }
 
         let new_cols: u16 = 'blk: {
-            if cols.to_js().is_number() {
-                let n = cols.to_js().to_int32();
-                if n > 0 && n <= 65535 {
-                    break 'blk u16::try_from(n).expect("int cast");
-                }
+            if cols.to_js().is_number()
+                && let Ok(n @ 1..) = u16::try_from(cols.to_js().to_int32())
+            {
+                break 'blk n;
             }
             return Err(heap.error(format_args!("resize() requires valid cols argument")));
         };
 
         let new_rows: u16 = 'blk: {
-            if rows.to_js().is_number() {
-                let n = rows.to_js().to_int32();
-                if n > 0 && n <= 65535 {
-                    break 'blk u16::try_from(n).expect("int cast");
-                }
+            if rows.to_js().is_number()
+                && let Ok(n @ 1..) = u16::try_from(rows.to_js().to_int32())
+            {
+                break 'blk n;
             }
             return Err(heap.error(format_args!("resize() requires valid rows argument")));
         };
@@ -1168,16 +1167,8 @@ impl Terminal {
             }
         }
 
-        self.cols.set(if cfg!(windows) {
-            u16::try_from(clamp_to_coord(new_cols)).expect("int cast")
-        } else {
-            new_cols
-        });
-        self.rows.set(if cfg!(windows) {
-            u16::try_from(clamp_to_coord(new_rows)).expect("int cast")
-        } else {
-            new_rows
-        });
+        self.cols.set(granted_size(new_cols));
+        self.rows.set(granted_size(new_rows));
 
         Ok(())
     }

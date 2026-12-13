@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use super::event::{Event, EventType};
-use super::event_target::{Change, EventTarget, Overrides, Target};
+use super::event_target::{Change, DefaultMaxListeners, EventTarget, Overrides, Target};
 use super::message_port::MessagePortRef;
 use crate::bindgen::{Callable, JsHeap, JsLocal, JsPayload as _, JsScope, JsWrapper, Result};
 use crate::generated_bindgen::event::EventName;
@@ -25,7 +25,7 @@ type Object<'a> = JsWrapper<'a, GlobalScope>;
 static OVERRIDES: Overrides = Overrides {
     did_change_listeners: Some(did_change_listeners),
     is_global_scope: true,
-    has_default_max_listeners: false,
+    default_max_listeners: DefaultMaxListeners::Unlimited,
     ..Overrides::NONE
 };
 

@@ -393,7 +393,7 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.flag("--no-use-system-ca", bun_core::Global::refuses_system_ca());
     for name in node_options::TLS_VERSIONS {
         let word = match node_options::flag_of_process(name) {
-            Some(true) => name.to_owned(),
+            node_options::Flag::On => name.to_owned(),
             _ => format!("--no-{}", &name[2..]),
         };
         let is_it =

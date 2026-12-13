@@ -13,7 +13,7 @@
 
 use bun_core::WTFStringImplExt as _;
 use bun_options_types::LoaderExt as _;
-use bun_options_types::node_module_flags::INPUT_TYPE;
+use bun_options_types::node_module_flags::{INPUT_TYPE, InputLanguage, InputSystem};
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::ptr;
@@ -3559,10 +3559,10 @@ fn get_loader_and_virtual_source<'a>(
             && bun_paths::is_sep(specifier[specifier.len() - STDIN.len() - 1]);
         if is_eval || is_stdin {
             virtual_source = Some(eval_source);
-            loader = Some(match INPUT_TYPE.get() {
+            loader = Some(match INPUT_TYPE.get().map(|it| it.language) {
                 None => Loader::Tsx,
-                Some(input_type) if input_type.is_typescript => Loader::Ts,
-                Some(_) => Loader::Js,
+                Some(InputLanguage::TypeScript) => Loader::Ts,
+                Some(InputLanguage::JavaScript) => Loader::Js,
             });
         }
     }
@@ -4166,10 +4166,9 @@ fn transpile_file<const DATA_ONLY: bool>(
     }
 
     let module_type = match INPUT_TYPE.get() {
-        Some(input_type) if lr.is_main && lr.virtual_source.is_some() => match input_type.is_module
-        {
-            true => ModuleType::Esm,
-            false => ModuleType::Cjs,
+        Some(input_type) if lr.is_main && lr.virtual_source.is_some() => match input_type.system {
+            InputSystem::Esm => ModuleType::Esm,
+            InputSystem::CommonJs => ModuleType::Cjs,
         },
         _ => module_type_of(&lr.path, lr.package_json),
     };

@@ -1714,7 +1714,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     let refuses_system_ca = args.option(b"--no-use-system-ca").is_some()
         && !(takes_node_options
             && args.flag(b"--use-system-ca")
-            && node_options::flag_of_process("--use-system-ca") == Some(true));
+            && node_options::flag_of_process("--use-system-ca") == node_options::Flag::On);
     let has_flag = |flag| args.flag(flag) && !(refuses_system_ca && flag == b"--use-system-ca");
     if takes_node_options {
         node_options::set_ca_store_from_flags(has_flag);
@@ -1734,7 +1734,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             | CommandTag::RunAsNodeCommand
     ) {
         let has_node_flag = |name: &'static str| {
-            has_node_flags && node_options::flag_of_process(name) == Some(true)
+            has_node_flags && node_options::flag_of_process(name) == node_options::Flag::On
         };
         // `--watch-path` implies it.
         let is_watched = env_var::BUN_INTERNAL_WATCHER_PID
@@ -1764,19 +1764,19 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
             report_to_watcher();
         }
         if has_node_flag("--experimental-bench") {
-            bun_resolve_builtins::Gate::Bench.set_open(true);
+            bun_resolve_builtins::Gate::Bench.open();
         }
         if node_options::is_node() {
             bun_resolve_builtins::resolve_bare_ffi_as_package();
         }
         if node_options::is_node() && !has_node_flag("--experimental-quic") {
-            bun_resolve_builtins::Gate::Quic.set_open(false);
+            bun_resolve_builtins::Gate::Quic.close();
         }
         if has_node_flags {
             use bun_resolve_builtins::Gate;
             for gate in [Gate::Ffi, Gate::Sqlite] {
-                if node_options::flag_of_process(gate.option()) == Some(false) {
-                    gate.set_open(false);
+                if node_options::flag_of_process(gate.option()) == node_options::Flag::Off {
+                    gate.close();
                 }
             }
         }
@@ -1795,7 +1795,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                             || options.has("--experimental-storage-inspection")
                     }));
             let is_enabled = !has_node_flags
-                || node_options::flag_of_process("--experimental-webstorage") != Some(false);
+                || node_options::flag_of_process("--experimental-webstorage")
+                    != node_options::Flag::Off;
             WEB_STORAGE.store(is_wanted && is_enabled, Relaxed);
             HAS_LOCAL_STORAGE_FILE.store(has_file, Relaxed);
         }
@@ -2140,7 +2141,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
 
         // The processes that run the files are the ones to inspect.
         let isolates = |runner, isolation| {
-            node_options::flag_of_process(runner) == Some(true)
+            node_options::flag_of_process(runner) == node_options::Flag::On
                 && node_options::text_of_process(isolation) != Some(b"none")
         };
         let inspect_port_of_children = (isolates("--test", "--test-isolation")
@@ -2299,27 +2300,28 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
 
         if args.flag(b"--experimental-dtls")
-            && node_options::flag_of_process("--experimental-dtls") != Some(false)
+            && node_options::flag_of_process("--experimental-dtls") != node_options::Flag::Off
         {
-            bun_resolve_builtins::Gate::Dtls.set_open(true);
+            bun_resolve_builtins::Gate::Dtls.open();
         }
         if args.flag(b"--experimental-stream-iter")
-            && node_options::flag_of_process("--experimental-stream-iter") != Some(false)
+            && node_options::flag_of_process("--experimental-stream-iter")
+                != node_options::Flag::Off
         {
-            bun_resolve_builtins::Gate::StreamIter.set_open(true);
+            bun_resolve_builtins::Gate::StreamIter.open();
         }
         if args.flag(b"--experimental-vfs")
-            && node_options::flag_of_process("--experimental-vfs") == Some(true)
+            && node_options::flag_of_process("--experimental-vfs") == node_options::Flag::On
         {
-            bun_resolve_builtins::Gate::Vfs.set_open(true);
+            bun_resolve_builtins::Gate::Vfs.open();
             if matches!(cmd, CommandTag::AutoCommand | CommandTag::RunAsNodeCommand)
-                && node_options::flag_of_process("[has_eval_string]") == Some(false)
+                && node_options::flag_of_process("[has_eval_string]") == node_options::Flag::Off
             {
                 ctx.runtime_options.vfs_load = node_options::text_of_process("--vfs-load");
             }
         }
         if args.flag(b"--no-deprecation")
-            && node_options::flag_of_process("--deprecation") != Some(true)
+            && node_options::flag_of_process("--deprecation") != node_options::Flag::On
         {
             Bun__Node__ProcessNoDeprecation.store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -2329,7 +2331,8 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         if args.flag(b"--abort-on-uncaught-exception") {
             Bun__Node__AbortOnUncaughtException.store(true, core::sync::atomic::Ordering::Relaxed);
         }
-        if args.flag(b"--no-warnings") && node_options::flag_of_process("--warnings") != Some(true)
+        if args.flag(b"--no-warnings")
+            && node_options::flag_of_process("--warnings") != node_options::Flag::On
         {
             Bun__Node__ProcessNoWarnings.store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -3749,19 +3752,17 @@ fn parse_flags_for_uncompiled_code(args: &clap::Args<clap::Help>, cwd: &[u8]) {
     FROZEN_INTRINSICS.store(args.flag(b"--frozen-intrinsics"), Relaxed);
     ENTRY_URL.store(args.flag(b"--entry-url"), Relaxed);
     if let Some(input_type) = args.option(b"--input-type") {
-        let (is_module, is_typescript) = match input_type {
-            b"commonjs" => (false, false),
-            b"module" => (true, false),
-            b"commonjs-typescript" => (false, true),
-            b"module-typescript" => (true, true),
+        use bun_options_types::node_module_flags::{InputLanguage, InputSystem};
+        let (system, language) = match input_type {
+            b"commonjs" => (InputSystem::CommonJs, InputLanguage::JavaScript),
+            b"module" => (InputSystem::Esm, InputLanguage::JavaScript),
+            b"commonjs-typescript" => (InputSystem::CommonJs, InputLanguage::TypeScript),
+            b"module-typescript" => (InputSystem::Esm, InputLanguage::TypeScript),
             _ => refuse_value(
                 "--input-type must be \"module\",\"commonjs\", \"module-typescript\" or \"commonjs-typescript\"",
             ),
         };
-        let _ = INPUT_TYPE.set(InputType {
-            is_module,
-            is_typescript,
-        });
+        let _ = INPUT_TYPE.set(InputType { system, language });
     }
 }
 

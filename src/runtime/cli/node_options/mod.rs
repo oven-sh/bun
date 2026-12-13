@@ -1090,7 +1090,7 @@ fn words_without(settings: &[Setting], left_out: &[&[u8]]) -> Vec<Box<[u8]>> {
 
 /// [`as_words`] leaves the flag out.
 pub(crate) fn preset_asks_to_watch() -> bool {
-    !preset().is_empty() && flag_of_process("--watch") == Some(true)
+    !preset().is_empty() && flag_of_process("--watch") == Flag::On
 }
 
 #[cold]
@@ -1476,9 +1476,23 @@ pub(crate) const TLS_VERSIONS: [&str; 6] = [
     "--tls-max-v1.3",
 ];
 
-/// `None` where `--trim` removed Node's options: the executable reads Bun's own flags alone.
-pub(crate) fn flag_of_process(name: &'static str) -> Option<bool> {
-    removable_body!(NodeOptions, ReturnDefault, { Some(process().flag(name)) })
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Flag {
+    On,
+    Off,
+    /// `--trim` removed Node's options: the executable reads Bun's own flags alone.
+    #[default]
+    Removed,
+}
+
+pub(crate) fn flag_of_process(name: &'static str) -> Flag {
+    removable_body!(NodeOptions, ReturnDefault, {
+        if process().flag(name) {
+            Flag::On
+        } else {
+            Flag::Off
+        }
+    })
 }
 
 pub(crate) fn text_of_process(name: &'static str) -> Option<&'static [u8]> {

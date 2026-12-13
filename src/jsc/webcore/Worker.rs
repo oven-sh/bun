@@ -21,7 +21,7 @@ use super::worker_mailbox::{
     Answer, Budget, EMPTY_CPU_PROFILE, ErrorReport, Mailbox, Question, Request, ThrownValue,
     ToParent, ToParentTask, drain, string_or_empty,
 };
-use super::worker_options::Requested;
+use super::worker_options::{EnvSource, Requested};
 use crate::bindgen::{
     Error, IntoError as _, JsHeap, JsLocal, JsNewTarget, JsScope, JsWrapper, Result,
 };
@@ -689,7 +689,9 @@ impl Worker {
             // Nothing from here on can be taken back.
             let structure = new_target.structure(cx)?;
             let env = match requested.env.take() {
-                _ if requested.shares_env => ProcessEnv::Shared(SharedEnvStore::ensure(cx)?),
+                _ if requested.env_source == EnvSource::Shared => {
+                    ProcessEnv::Shared(SharedEnvStore::ensure(cx)?)
+                }
                 Some(variables) => ProcessEnv::Given(variables),
                 None => ProcessEnv::OfParent,
             };
@@ -731,7 +733,8 @@ impl Worker {
                 preloads,
                 options: requested.options,
                 env,
-                has_own_node_options: requested.is_env_given && kind == WorkerKind::Node,
+                has_own_node_options: requested.env_source == EnvSource::Given
+                    && kind == WorkerKind::Node,
                 mailbox: Mailbox::new(id, vm, data),
                 is_unrefed: requested.is_unrefed,
             };

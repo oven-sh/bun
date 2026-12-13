@@ -50,10 +50,16 @@ pub struct Overrides {
     pub dispatch: Option<Dispatch>,
     /// Script sees the global object in its place.
     pub is_global_scope: bool,
-    /// `events.defaultMaxListeners` applies to it.
-    pub has_default_max_listeners: bool,
+    pub default_max_listeners: DefaultMaxListeners,
     /// Node's `util.inspect(target, { depth: -1 })`, which a warning quotes, prints `[Name]`.
     pub has_name_in_brackets: bool,
+}
+
+#[derive(Clone, Copy)]
+pub enum DefaultMaxListeners {
+    /// `events.defaultMaxListeners`
+    OfEvents,
+    Unlimited,
 }
 
 pub type Dispatch = for<'a> fn(
@@ -67,7 +73,7 @@ impl Overrides {
         did_change_listeners: None,
         dispatch: None,
         is_global_scope: false,
-        has_default_max_listeners: true,
+        default_max_listeners: DefaultMaxListeners::OfEvents,
         has_name_in_brackets: false,
     };
 }
@@ -255,12 +261,9 @@ impl EventTarget {
     /// 0 is no limit.
     fn max_listeners(&self, heap: &JsHeap<'_>) -> f64 {
         let max = &self.listeners().max;
-        let value = max.get().unwrap_or_else(|| {
-            if self.overrides.has_default_max_listeners {
-                GlobalScope::default_max_listeners(heap)
-            } else {
-                0.0
-            }
+        let value = (max.get()).unwrap_or_else(|| match self.overrides.default_max_listeners {
+            DefaultMaxListeners::OfEvents => GlobalScope::default_max_listeners(heap),
+            DefaultMaxListeners::Unlimited => 0.0,
         });
         max.set(Some(value));
         value

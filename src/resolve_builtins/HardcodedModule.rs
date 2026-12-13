@@ -940,11 +940,13 @@ impl Gate {
     }
 
     /// While the command line is parsed.
-    pub fn set_open(self, is_open: bool) {
-        match is_open {
-            true => OPEN_GATES.fetch_or(self.bit(), Ordering::Relaxed),
-            false => OPEN_GATES.fetch_and(!self.bit(), Ordering::Relaxed),
-        };
+    pub fn open(self) {
+        OPEN_GATES.fetch_or(self.bit(), Ordering::Relaxed);
+    }
+
+    /// While the command line is parsed.
+    pub fn close(self) {
+        OPEN_GATES.fetch_and(!self.bit(), Ordering::Relaxed);
     }
 
     /// On the thread of a Worker that has options of its own.

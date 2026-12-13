@@ -1787,7 +1787,7 @@ pub mod bv2_impl {
             ct.options.conditions = options::ESMConditions::init(
                 Target::Browser.default_conditions(),
                 false,
-                true,
+                options::ModuleSync::WithNode,
                 &[],
             )?;
 

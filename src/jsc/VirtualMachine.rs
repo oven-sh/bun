@@ -3343,15 +3343,14 @@ impl VirtualMachine {
     ) -> crate::CrateResult<&'static VirtualMachine> {
         jsc::mark_binding();
 
-        let (origin_timer, origin_timestamp, loop_utilization) =
-            match opts.node_worker_timing.take() {
-                Some(timing) => (
-                    timing.origin_timer,
-                    timing.origin_timestamp,
-                    Some(timing.utilization),
-                ),
-                None => (std::time::Instant::now(), get_origin_timestamp(), None),
-            };
+        let (origin_timer, origin_timestamp, loop_utilization) = match &opts.node_worker_timing {
+            Some(timing) => (
+                timing.origin_timer,
+                timing.origin_timestamp,
+                Some(std::sync::Arc::clone(&timing.utilization)),
+            ),
+            None => (std::time::Instant::now(), get_origin_timestamp(), None),
+        };
 
         let console = crate::console_object::ConsoleObject::new(
             bun_core::Output::raw_error_writer(),

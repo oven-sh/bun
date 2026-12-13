@@ -92,7 +92,7 @@ pub(crate) fn spell_names_as_given(
 #[cold]
 pub(crate) fn add_default_headers(
     headers: &mut Headers,
-    is_https: bool,
+    url: &bun_url::URL<'_>,
     body_is_string: bool,
     disable_decompression: bool,
 ) {
@@ -113,7 +113,7 @@ pub(crate) fn add_default_headers(
     if !disable_decompression {
         add(
             b"accept-encoding",
-            if is_https {
+            if url.is_https() {
                 b"br, gzip, deflate, zstd"
             } else {
                 b"gzip, deflate"

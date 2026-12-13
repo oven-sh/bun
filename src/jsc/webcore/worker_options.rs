@@ -10,16 +10,25 @@ use crate::bindgen::{JsLocal, JsScope, Result};
 use crate::web_worker::{Options, ResourceLimits, WorkerKind};
 use crate::{JSArray, JSObject, JSString, JSValue, JsError, JsResult, MarkedList};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum EnvSource {
+    /// A copy of `process.env`.
+    #[default]
+    Parent,
+    /// The `env` option.
+    Given,
+    /// `SHARE_ENV`
+    Shared,
+}
+
 #[derive(Default)]
 pub(super) struct Requested<'a> {
     pub(super) options: Options,
     pub(super) is_unrefed: bool,
     pub(super) preloads: Vec<BunString>,
     pub(super) worker_data: Option<JsLocal<'a>>,
-    pub(super) shares_env: bool,
+    pub(super) env_source: EnvSource,
     pub(super) env: Option<Vec<[SharedString; 2]>>,
-    /// `env` is the option, and not a copy of `process.env`.
-    pub(super) is_env_given: bool,
 }
 
 fn try_push<T>(list: &mut Vec<T>, item: T) -> JsResult<()> {
@@ -138,14 +147,18 @@ impl<'a> Requested<'a> {
             transfer_list::read_sequence(cx, list, transfer_list)?;
         }
 
-        this.shares_env = get(cx, "shareEnv")?.is_some_and(JsLocal::to_boolean);
+        let mut shares_env = get(cx, "shareEnv")?.is_some_and(JsLocal::to_boolean);
         let env = get(cx, "env")?.filter(|it| !it.is_undefined_or_null());
         if let Some(symbol) = env.map(JsLocal::to_js).filter(|it| it.is_symbol()) {
             let key = b"nodejs.worker_threads.SHARE_ENV";
-            this.shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
+            shares_env |= symbol == JSValue::symbol_for(cx.global(), key);
         }
-        if !this.shares_env {
-            this.is_env_given = env.is_some();
+        if shares_env {
+            this.env_source = EnvSource::Shared;
+        } else {
+            if env.is_some() {
+                this.env_source = EnvSource::Given;
+            }
             let env = match env.map(|it| it.downcast().ok_or(it)) {
                 Some(Ok(env)) => Some(env),
                 Some(Err(other)) => {

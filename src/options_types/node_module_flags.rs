@@ -37,8 +37,20 @@ pub static Bun__Node__PrintRequiredTLA: AtomicBool = AtomicBool::new(false);
 /// `--input-type`
 #[derive(Clone, Copy)]
 pub struct InputType {
-    pub is_module: bool,
-    pub is_typescript: bool,
+    pub system: InputSystem,
+    pub language: InputLanguage,
+}
+
+#[derive(Clone, Copy)]
+pub enum InputSystem {
+    CommonJs,
+    Esm,
+}
+
+#[derive(Clone, Copy)]
+pub enum InputLanguage {
+    JavaScript,
+    TypeScript,
 }
 
 pub static INPUT_TYPE: OnceLock<InputType> = OnceLock::new();

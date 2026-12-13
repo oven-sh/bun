@@ -30,10 +30,10 @@ JSC_DEFINE_CUSTOM_GETTER(bundlerMetafileLazyGetter, (JSGlobalObject * globalObje
     }
 
     JSC::CellLocker threadLocker { thisObject };
-    // Another thread can have replaced this getter with its result, and taken the string.
+    // Another thread can have replaced or deleted this getter, and taken the string.
     if (JSC::threadsEnabled()) [[unlikely]] {
-        if (JSValue current = thisObject->getDirect(vm, property); current && !current.isCustomGetterSetter() && !current.isGetterSetter())
-            return JSValue::encode(current);
+        if (JSValue current = thisObject->getDirect(vm, property); !current || !current.isCustomGetterSetter())
+            RELEASE_AND_RETURN(scope, JSValue::encode(thisObject->get(globalObject, property)));
     }
 
     // Get the raw JSON string from private property

@@ -432,6 +432,19 @@ const cases: Record<string, () => unknown> = {
     agreeOnFirstReads(await Promise.all(builds), it => it.metafile);
   },
 
+  async "the metafile of a build stays deleted"() {
+    writeFileSync("empty.js", "");
+    const builds = Array.from({ length: 200 }, () => Bun.build({ entrypoints: ["./empty.js"], metafile: true }));
+    const results = await Promise.all(builds);
+    const calls = { count: 0 };
+    agreeOnFirstReads(results, it => {
+      const call = Atomics.add(calls, "count", 1);
+      if (call < THREADS * results.length && call % THREADS === 1) delete it.metafile;
+      else Reflect.get(it, "metafile");
+    });
+    assert.equal(results.filter(it => "metafile" in it).length, 0);
+  },
+
   async "a bundler plugin's promise is settled by another thread"() {
     const elsewhere = <T>(value: T) => new Promise<T>(resolve => setImmediate(() => new Thread(() => resolve(value))));
     const { outputs } = await Bun.build({

@@ -1,3 +1,4 @@
+use bun_core::decimal_options::DecimalOptions;
 use bun_lint::prelude::*;
 use bun_lint::utils::ast_utils::{
     Constants, is_constant, is_constant_in, is_ecmascript_global, is_global_reference, is_literal,
@@ -229,7 +230,7 @@ fn is_decimal_literal(mut e: Expr<'_>) -> bool {
 }
 
 /// ESLint's `isAlwaysNew`: `e` always results in a newly constructed object.
-fn is_always_new(e: Expr<'_>) -> bool {
+fn is_always_new(e: Expr<'_>, equality: Equality) -> bool {
     if matches!(
         e.tag(),
         ExprTag::Ident
@@ -250,7 +251,8 @@ fn is_always_new(e: Expr<'_>) -> bool {
     while let Some(e) = open.pop() {
         match e.kind() {
             ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Fn(_) | ExprKind::Class(_) | ExprKind::Regex(_) => {}
-            _ if is_decimal_literal(e) => {}
+            // With operators, `==` compares two Decimals by value.
+            _ if is_decimal_literal(e) && (equality == Equality::Strict || !DecimalOptions::of_process().has_operators()) => {}
             // A constructor that isn't built in could return a sentinel object.
             ExprKind::New(call) => {
                 let callee = call.callee();
@@ -471,12 +473,15 @@ impl NoConstantBinaryExpression {
                         .data("otherSide", "right")
                         .hint(SAME_RESULT);
                 } else if equality == Equality::Strict {
-                    if is_always_new(left) {
+                    if is_always_new(left, equality) {
                         cx.report(left_target, ALWAYS_NEW);
-                    } else if is_always_new(right) {
+                    } else if is_always_new(right, equality) {
                         cx.report(right_target, ALWAYS_NEW);
                     }
-                } else if is_always_new(left) && is_always_new(right) {
+                } else if is_always_new(left, Equality::Strict)
+                    && is_always_new(right, Equality::Strict)
+                    && (is_always_new(left, equality) || is_always_new(right, equality))
+                {
                     // Both are objects, which `==` compares by reference too.
                     cx.report(left_target, BOTH_ALWAYS_NEW);
                 }

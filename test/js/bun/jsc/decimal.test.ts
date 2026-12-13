@@ -1077,6 +1077,45 @@ describe.concurrent("literals", () => {
     expect(exitCode).toBe(1);
   });
 
+  test.each([
+    ["0", "===", "no-constant-binary-expression"],
+    ["1", "==", "eqeqeq"],
+  ])("bun lint --fix and == between two, BUN_JSC_useDecimalOperators=%s", async (operators, fixed, left) => {
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `export default [{ rules: { "eqeqeq": "error", "no-constant-binary-expression": "error" } }];`,
+      "a.js": "f(1m == 1.0m);\nf(1m == null);\nf(1m == {});\n",
+    });
+    const variables = { ...literals, BUN_JSC_useDecimalOperators: operators };
+    const { stdout } = await spawn([bunExe(), "lint", "--fix", "--format=json", "a.js"], String(dir), variables);
+    expect(await Bun.file(path.join(String(dir), "a.js")).text()).toBe(
+      `f(1m ${fixed} 1.0m);\nf(1m === null);\nf(1m == {});\n`,
+    );
+    expect(JSON.parse(stdout)[0].messages.map(({ line, ruleId }) => [line, ruleId])).toEqual([
+      [1, left],
+      [2, "no-constant-binary-expression"],
+      [3, "no-constant-binary-expression"],
+      [3, "eqeqeq"],
+    ]);
+  });
+
+  test("with operators, bun lint reports == where one side is never a Decimal", async () => {
+    const compared = ["-1m != 1m", "(a ? 1m : {}) == 1m", "(a, 1m) == (b = -1m)"];
+    const reported = ["1m == []", "[] == -1m", "(a ? 1m : {}) != []", "1m === -1m"];
+    using dir = tempDir("decimal-literal", {
+      "eslint.config.js": `export default [{ rules: { "no-constant-binary-expression": "error" } }];`,
+      "a.js": [...compared, ...reported].map(it => `f(${it});`).join("\n"),
+    });
+    const lines = async (operators: string) => {
+      const variables = { ...literals, BUN_JSC_useDecimalOperators: operators };
+      const { stdout } = await spawn([bunExe(), "lint", "--format=json", "a.js"], String(dir), variables);
+      return JSON.parse(stdout)[0].messages.map(it => it.line);
+    };
+    expect(await Promise.all([lines("0"), lines("1")])).toEqual([
+      [1, 2, 3, 4, 5, 6, 7],
+      [4, 5, 6, 7],
+    ]);
+  });
+
   test("with operators, a comparison that is not used still throws, whatever the transpiler cache holds", async () => {
     using dir = tempDir("decimal-literal", {
       "main.js": `

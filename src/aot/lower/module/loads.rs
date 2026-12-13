@@ -338,24 +338,23 @@ impl FileLowering<'_, '_, '_, '_> {
 pub(crate) fn lower_import_call(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
+    args: IdList<ExprId>,
 ) -> ValueId {
     let replaced = lowering.file.hir.replaced_evaluation(call);
     match replaced.filter(|_| lowering.file.inputs.may_replace_evaluators) {
         Some(replaced) => lowering.lower_in_place_of_evaluation(replaced, &mut |lowering| {
-            lower_written_import(lowering, call)
+            lower_written_import(lowering, call, args)
         }),
-        None => lower_written_import(lowering, call),
+        None => lower_written_import(lowering, call, args),
     }
 }
 
 fn lower_written_import(
     lowering: &mut FunctionLowering<'_, '_, '_, '_, '_>,
     call: ExprId,
+    args: IdList<ExprId>,
 ) -> ValueId {
     let hir = lowering.file.hir;
-    let ExprKind::ImportCall { args, .. } = hir[call].kind else {
-        unreachable!("lower_import_call takes an ImportCall");
-    };
     let position = hir[call].pos;
     if hir.replaces_evaluation(position) {
         let callee = hir.replaced_callee_position(position);

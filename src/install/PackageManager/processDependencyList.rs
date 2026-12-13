@@ -1,6 +1,7 @@
 use core::cmp::Ordering;
 
 use bun_collections::index_sort;
+use bun_core::UnwrapOrOom as _;
 use bun_core::{Output, strings};
 use bun_paths::Path;
 use bun_semver::{ExternalString, String as SemverString};
@@ -205,7 +206,7 @@ impl PackageManager {
             if data.integrity.tag.is_supported() {
                 package.meta.integrity = data.integrity;
             }
-            package = self.lockfile.append_package(&package).expect("unreachable");
+            package = self.lockfile.append_package(&package).unwrap_or_oom();
             *package_id = package.meta.id;
         }
 

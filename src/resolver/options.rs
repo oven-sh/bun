@@ -225,10 +225,6 @@ pub struct BundleOptions {
     pub extra_cjs_extensions: Box<[Box<[u8]>]>,
     pub framework: Option<Framework>,
     pub global_cache: bun_options_types::global_cache::GlobalCache,
-    // The bundler
-    // projects this from its own `Option<NonNull<api::BunInstall>>` field
-    // (CLI-owned `Box<BunInstall>`, process-lifetime).
-    pub install: Option<core::ptr::NonNull<bun_options_types::schema::api::BunInstall>>,
     pub load_package_json: bool,
     pub load_tsconfig_json: bool,
     pub main_field_extension_order: Box<[Box<[u8]>]>,
@@ -261,7 +257,6 @@ pub struct BundleOptions {
     pub compile: bool,
     pub supports_multiple_outputs: bool,
     pub tree_shaking: bool,
-    pub allow_runtime: bool,
 }
 
 impl BundleOptions {

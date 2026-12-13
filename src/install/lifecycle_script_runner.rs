@@ -361,7 +361,7 @@ pub struct LifecycleScriptSubprocess<'a> {
     pub(crate) package_name: Box<[u8]>,
 
     pub(crate) scripts: ScriptsList,
-    pub(crate) current_script_index: u8,
+    pub(crate) current_script_index: usize,
 
     pub(crate) remaining_fds: i8,
     /// `None` between scripts (`reset_polls`).
@@ -466,8 +466,8 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     pub(crate) fn script_name(&self) -> &'static [u8] {
-        debug_assert!((self.current_script_index as usize) < LockfileScripts::NAMES.len());
-        LockfileScripts::NAMES[self.current_script_index as usize].as_bytes()
+        debug_assert!(self.current_script_index < LockfileScripts::NAMES.len());
+        LockfileScripts::NAMES[self.current_script_index].as_bytes()
     }
 
     fn event_loop(&self) -> bun_event_loop::EventLoopHandle {
@@ -565,7 +565,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
 
     /// Used to be called from multiple threads during isolated installs; now single-threaded
     /// TODO: re-evaluate whether some variables still need to be atomic
-    fn spawn_next_script(mut self: Box<Self>, next_script_index: u8) {
+    fn spawn_next_script(mut self: Box<Self>, next_script_index: usize) {
         bun_core::analytics::Features::LIFECYCLE_SCRIPTS.fetch_add(1, Ordering::Relaxed);
         // Relaxed is enough, because it's only read and written on the main thread.
         let _ = ALIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -587,7 +587,7 @@ impl<'a> LifecycleScriptSubprocess<'a> {
     }
 
     fn spawn(&mut self) -> Result<SpawnResult, crate::Error> {
-        let original_script = self.scripts.items[self.current_script_index as usize]
+        let original_script = self.scripts.items[self.current_script_index]
             .as_ref()
             .expect("script present");
 
@@ -837,11 +837,11 @@ impl<'a> LifecycleScriptSubprocess<'a> {
                 }
 
                 for new_script_index in
-                    (self.current_script_index as usize + 1)..LockfileScripts::NAMES.len()
+                    (self.current_script_index + 1)..LockfileScripts::NAMES.len()
                 {
                     if self.scripts.items[new_script_index].is_some() {
                         self.reset_polls();
-                        self.spawn_next_script(u8::try_from(new_script_index).expect("int cast"));
+                        self.spawn_next_script(new_script_index);
                         return;
                     }
                 }

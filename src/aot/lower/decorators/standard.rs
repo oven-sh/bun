@@ -241,8 +241,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let name = self.file.bound.private_name_of_member(member);
                 let name = name.expect("the binder records the name of a private member");
                 let key = layouts::private_key(self.file, evaluation.layout, name);
-                let written = self.file.written_private_name(self.file.file, name);
-                let text = self.file.intern_bytes(written);
+                let text = self.file.intern_decorator_context_name(name);
                 return (self.builder.string(text), Some(key));
             }
             PropKey::Name(name) => PropertyName::Constant(self.file.name_key(name)),

@@ -700,7 +700,7 @@ keep(Declared, Implicit, Stored, Assigned, Defaulted, Asserted, Plain, Undecorat
 }
 
 #[test]
-fn decorator_is_told_the_written_private_name_where_names_are_shortened() {
+fn decorator_is_told_the_written_private_name_unless_the_build_is_obfuscated() {
     let source = "declare function keep(...values: unknown[]): void;
 function on(value: unknown, context: ClassMemberDecoratorContext): void {}
 class Shop {
@@ -711,19 +711,22 @@ class Shop {
 }
 keep(new Shop().total());
 ";
-    let options = LoweringOptions {
-        minifies_identifiers: true,
-        minifies_whitespace: false,
-        ..lowering_options(false)
-    };
-    let fragment = take_only_file(lower_program(&[("main.ts", source)], options)).fragment;
-    let is_told = |name: &str| {
-        let mut functions = fragment.functions.iter();
-        functions.any(|(_, function)| refers_to_string(&fragment, function, name))
-    };
-    assert!(is_told("#price"));
-    assert!(is_told("#sum"));
-    assert!(!is_told("#plain"));
+    for obfuscates in [false, true] {
+        let options = LoweringOptions {
+            minifies_identifiers: true,
+            minifies_whitespace: false,
+            obfuscates,
+            ..lowering_options(false)
+        };
+        let fragment = take_only_file(lower_program(&[("main.ts", source)], options)).fragment;
+        let is_told = |name: &str| {
+            let mut functions = fragment.functions.iter();
+            functions.any(|(_, function)| refers_to_string(&fragment, function, name))
+        };
+        assert_eq!(is_told("#price"), !obfuscates);
+        assert_eq!(is_told("#sum"), !obfuscates);
+        assert!(!is_told("#plain"));
+    }
 }
 
 #[test]

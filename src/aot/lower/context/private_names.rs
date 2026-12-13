@@ -66,11 +66,7 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
             }
     }
 
-    pub(in crate::lower) fn written_private_name(
-        &self,
-        home: FileId,
-        name: PrivateNameId,
-    ) -> &'p [u8] {
+    fn written_private_name(&self, home: FileId, name: PrivateNameId) -> &'p [u8] {
         let bound = self.queries.files().bound(home);
         written_name(self.queries.atom_bytes(bound.private_name(name).name))
     }
@@ -113,6 +109,17 @@ impl<'p> FileLowering<'_, '_, 'p, '_> {
         let text = self.intern_bytes(shown);
         self.shown_names.private_names.insert((home, name), text);
         text
+    }
+
+    pub(in crate::lower) fn intern_decorator_context_name(
+        &mut self,
+        name: PrivateNameId,
+    ) -> StringId {
+        if self.inputs.options.obfuscates {
+            return self.intern_private_name(self.file, name);
+        }
+        let written = self.written_private_name(self.file, name);
+        self.intern_bytes(written)
     }
 
     pub(in crate::lower) fn intern_private_name_of_member(

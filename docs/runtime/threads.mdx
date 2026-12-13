@@ -184,6 +184,20 @@ That lasts until the thread synchronizes: it awaits, returns to the event loop, 
 
 A `while (regex.exec(text))` loop that assumes `lastIndex` starts at 0 can start at another thread's position. Set `lastIndex = 0` before the loop.
 
+### Stack trace settings
+
+Many packages save `Error.stackTraceLimit` or `Error.prepareStackTrace`, replace it for one call and restore it. That is safe on any number of threads at once.
+
+Each thread, including the main thread, reads and writes its own copy of both until it returns to the event loop, ends or starts a thread. If it has left a different value by then, that value applies to every thread.
+
+A `Lock`, `Atomics` or `join()` doesn't pass a copy on or refresh it, and `Atomics` operations on these two properties throw. If two threads leave different values, the last to finish wins. So set them, or install `source-map-support`, before you start your threads.
+
+Other threads can still see a temporary value in these cases:
+
+- The code awaits, calls something that runs microtasks, or starts a thread before it restores the value.
+- The property has been deleted, spied on, or redefined with other attributes or as an accessor. Threads have no copies of it from then on.
+- The property is the `Error.prepareStackTrace` of a `node:vm` context, or the thread uses these properties in more than eight contexts at once.
+
 ### Loops over a shared array
 
 Give the array its final length first, and give each thread its own range of it. Pushing to an array while other threads loop over it can cancel the speedup. Loops that do little more than store new objects stop getting faster at about 8 threads.

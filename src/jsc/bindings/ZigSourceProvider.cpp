@@ -77,7 +77,7 @@ void addCodeCoverageSourceID(JSC::VM& vm, JSC::SourceProvider& provider)
 }
 
 extern "C" bool BunTest__shouldGenerateCodeCoverage(const BunString* sourceURL);
-extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
+extern "C" void Bun__addSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier, const BunString* text);
 extern "C" void Bun__removeSourceProviderSourceMap(void* bun_vm, SourceProvider* opaque_source_provider, const BunString* specifier);
 
 Ref<SourceProvider> SourceProvider::create(
@@ -151,7 +151,9 @@ Ref<SourceProvider> SourceProvider::create(
 
     if (provider->m_alreadyBundled) {
         BunString str = Bun::toString(provider->sourceURL());
-        Bun__addSourceProviderSourceMap(globalObject->bunVM(), provider.ptr(), &str);
+        WTF::String source { provider->m_source.copyRef() };
+        BunString text = Bun::toString(source);
+        Bun__addSourceProviderSourceMap(globalObject->bunVM(), provider.ptr(), &str, &text);
     }
 
     return provider;
@@ -412,11 +414,6 @@ unsigned SourceProvider::hash() const
     }
 
     return m_source->hash();
-}
-
-extern "C" BunString ZigSourceProvider__getSource(SourceProvider* provider)
-{
-    return Bun::toStringRef(provider->sourceString()).leak();
 }
 
 }; // namespace Zig

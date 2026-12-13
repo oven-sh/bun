@@ -2,6 +2,7 @@
 
 use super::*;
 use bun_bundler::output_file::Value as OutputFileValue;
+use std::sync::Arc;
 
 /// Data used on each rendering thread. Contains all information in the bundle needed to render.
 /// This is referred to as `pt` in variable/field naming, and Bake::ProductionPerThread in C++
@@ -18,7 +19,8 @@ pub(crate) struct PerThread {
     /// Unordered
     /// Each source owns its chunk's bytes, moved out of `bundled_outputs`: JavaScriptCore keeps it longer than `PerThread` lives.
     pub(crate) module_map: StringArrayHashMap<BunString>,
-    pub(crate) source_maps: StringArrayHashMap<OutputFileIndex>,
+    /// The JSON of each module of `module_map` that has a source map, moved out of `bundled_outputs` like the module.
+    pub(crate) source_maps: StringArrayHashMap<Arc<[u8]>>,
 
     // Thread-local
     pub(crate) vm: &'static VirtualMachine,
@@ -72,7 +74,7 @@ impl PerThread {
         mut bundled_outputs: Vec<OutputFile>,
         module_keys: Vec<BunString>,
         module_indexes: &StringArrayHashMap<OutputFileIndex>,
-        source_maps: StringArrayHashMap<OutputFileIndex>,
+        source_map_indexes: &StringArrayHashMap<OutputFileIndex>,
     ) -> crate::Result<PerThread> {
         let n = entry_points.files.count();
         let loaded_files = AutoBitSet::init_empty(n)?;
@@ -94,6 +96,16 @@ impl PerThread {
                 _ => BunString::EMPTY,
             };
             module_map.put_assume_capacity(key, source);
+        }
+
+        let mut source_maps = StringArrayHashMap::with_capacity(source_map_indexes.count());
+        for (key, index) in (source_map_indexes.keys().iter()).zip(source_map_indexes.values()) {
+            let value = &mut bundled_outputs[index.get() as usize].value;
+            let json = match core::mem::replace(value, OutputFileValue::Noop) {
+                OutputFileValue::Buffer { bytes } => Arc::from(bytes),
+                _ => Arc::default(),
+            };
+            source_maps.put_assume_capacity(key, json);
         }
 
         Ok(PerThread {

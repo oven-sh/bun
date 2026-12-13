@@ -770,8 +770,9 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
         .expect("run cargo-mordant --list-workspace-lints");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
-        "bool_beside_option\nbool_cluster\nderived_field\nfield_valid_only_when\n\
-         options_as_enum\nunused_pub\n"
+        "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
+         bool_picks_one_of_two\nbool_tags_result\nderived_field\nenum_collapsed_to_bool\n\
+         field_valid_only_when\noption_bool_as_enum\noptions_as_enum\nunused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -1069,6 +1070,22 @@ fn unused_pub_judges_a_member_only_with_its_dependents_in_the_run() {
     let whole = stderr(&cargo_mordant_with(&root, &["--workspace"], &[]));
     assert!(whole.contains("`a::by_nothing` is public"), "{whole}");
     assert!(!whole.contains("`a::by_b` is public"), "{whole}");
+}
+
+/// The calls are in another member, and the run starts in a directory below
+/// the root that the names of files start from.
+#[test]
+fn bare_bool_args_reads_calls_in_other_members() {
+    let root = members(
+        "bare_bools",
+        "pub fn bare(x: bool, y: bool) -> bool {\n    x && y\n}\n\n\
+         pub fn named(x: bool, y: bool) -> bool {\n    x || y\n}\n",
+        "fn main() {\n    let _ = a::bare(true, false) && a::named(/* x */ true, false);\n}\n",
+    );
+    fs::write(root.join("mordant.toml"), CLOSED).expect("write the config");
+    let out = stderr(&cargo_mordant_with(&root.join("b"), &["--workspace"], &[]));
+    assert!(out.contains("At `bare(true, false)` nothing says"), "{out}");
+    assert!(!out.contains("`named` takes bools"), "{out}");
 }
 
 /// Asked for JSON, cargo's messages come through and the findings arrive as

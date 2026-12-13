@@ -26,6 +26,8 @@ struct Loaded {
 #[derive(Default)]
 pub struct World {
     pub target: String,
+    /// The directory that the names of files start from, if it is not the current one.
+    pub root: std::path::PathBuf,
     syms: Interned<String>,
     expns: Interned<Box<[Sym]>>,
     tys: Interned<TyKind>,
@@ -293,6 +295,16 @@ impl World {
     pub fn macros(&self, span: Span) -> impl Iterator<Item = &str> {
         let names = &self.expns.items[span.expn.0 as usize];
         names.iter().map(|&it| self.str(it))
+    }
+
+    pub fn in_macro(&self, span: Span, names: &[&str]) -> bool {
+        self.macros(span).any(|it| names.contains(&it))
+    }
+
+    /// The text of the code, as it is on disk now.
+    pub fn source(&self, span: Span) -> Option<String> {
+        let file = std::fs::read_to_string(self.root.join(self.str(span.file))).ok()?;
+        Some(file.get(span.lo as usize..span.hi as usize)?.to_string())
     }
 
     pub fn location(&self, span: Span) -> Location {

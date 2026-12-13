@@ -1,5 +1,12 @@
+mod bare_bool_args;
+mod bool_named_like_variant;
+mod bool_picks_one_of_two;
+mod bool_tags_result;
+mod bools;
 mod derived_constant;
+mod enum_collapsed_to_bool;
 mod impossible_state;
+mod option_bool_as_enum;
 
 use crate::{Lint, Pass, Patterns};
 
@@ -28,13 +35,22 @@ config! {
     cell_types: Patterns,
     /// Containers that store each field of their first type argument in a column of its own.
     column_types: Patterns,
+    /// Pairs of words, as `a/b`, of which whatever is not the one is the other. A word in
+    /// parentheses is too common to say so on its own.
+    opposite_names: Vec<String>,
 }
 
 pub const LINTS: &[Lint] = &[
+    bare_bool_args::LINT,
     impossible_state::BOOL_BESIDE_OPTION,
     impossible_state::BOOL_CLUSTER,
+    bool_named_like_variant::LINT,
+    bool_picks_one_of_two::LINT,
+    bool_tags_result::LINT,
     impossible_state::DERIVED_FIELD,
+    enum_collapsed_to_bool::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
 ];
 
@@ -56,5 +72,6 @@ pub(crate) fn passes<'a>(
         &[impossible_state::DERIVED_FIELD],
         Box::<derived_constant::DerivedConstant>::default(),
     );
+    add(&bools::LINTS, Box::new(bools::BoolLints::new(config)));
     passes
 }

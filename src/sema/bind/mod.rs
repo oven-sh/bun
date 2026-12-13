@@ -261,7 +261,7 @@ pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
 
 /// `GetAssignmentDeclarationKind`, for the kinds that only JavaScript has.
 pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
-    if !hir.is_js {
+    if !hir.is_js() {
         return JsDeclarationKind::None;
     }
     let (target, value) = match hir[e].kind {
@@ -2397,7 +2397,7 @@ impl<S: Storage> BoundIn<S> {
     /// `getExternalModuleMember` looks up. That's the text of `PropertyNameOrName()`, or `NONE` if
     /// it's neither an identifier nor a string literal.
     pub fn required_by(&self, hir: &File, pat: PatId) -> Option<(Atom, Option<Atom>)> {
-        if !hir.is_js {
+        if !hir.is_js() {
             return None;
         }
         cold_path();

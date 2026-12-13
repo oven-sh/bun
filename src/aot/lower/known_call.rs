@@ -26,9 +26,9 @@ use crate::ir::{
 };
 use crate::known_helpers::{
     HeldFunction, Helper, KnownCallee, PrivateFieldAccess, PrivateMemberKind, PrivateStateKind,
-    PrivateStateRole, PrivateStateSite, PublicFieldAnswer, ResolveInput, ResolvedReference, Shape,
-    calls_only_published_helpers, resolve_callee, resolve_private_field_call, resolve_public_field,
-    resolve_reference,
+    PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,
+    ResolvedReference, Shape, calls_only_published_helpers, resolve_callee,
+    resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use crate::load::sources::parsed_source;
 use crate::modules::parent_of_pattern;
@@ -1396,10 +1396,15 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if !helper_call.compares_classes() {
             return None;
         }
-        let (helper, kind) = (helper_call.helper, helper_call.member_kind);
-        let member = match (helper, kind, helper_call.member) {
-            (Helper::ClassPrivateFieldGet, PrivateMemberKind::Method, Some(member)) => Some(member),
-            (Helper::ClassPrivateFieldIn, _, _) => None,
+        let member = match (helper_call.helper, helper_call.target) {
+            (
+                Helper::ClassPrivateFieldGet,
+                PrivateTarget::Member {
+                    kind: PrivateMemberKind::Method,
+                    argument: Some(member),
+                },
+            ) => Some(member),
+            (Helper::ClassPrivateFieldIn, _) => None,
             _ => return None,
         };
         let state = self.file.hir.id_at(site.args, helper_call.state);

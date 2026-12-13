@@ -13,7 +13,7 @@ use bun_sema::util::FxHashMap;
 use bun_sort::SortByNumber;
 
 use crate::builtins::{RuntimeModule, table};
-use crate::load::test_runner_names::Runner;
+use crate::load::test_runner_names::{FileOfTestRun, Runner};
 
 const NAMESPACE_PREFIX: &str = "%import:";
 
@@ -388,14 +388,14 @@ pub(crate) fn plan<'s>(
     request: &TransformRequest<'_, 's>,
     atoms: &Interner<'s>,
     runner: Runner,
-    is_entry_point: bool,
+    file_of_run: FileOfTestRun,
 ) -> Option<Plan> {
     let planner = Planner::new(request, atoms, runner);
     let hir = planner.hir;
     let paths_written_as_imports = planner.find_paths_written_as_imports();
     let body: Vec<StmtId> = hir.ids(hir.body).collect();
     let moves = body.iter().any(|&it| planner.is_hoisted(it))
-        || (is_entry_point && planner.runs_imports_in_turn(&body));
+        || (file_of_run.is_entry_point() && planner.runs_imports_in_turn(&body));
     if !moves {
         return (!paths_written_as_imports.is_empty()).then_some(Plan {
             places: Vec::new(),
@@ -441,7 +441,7 @@ pub(crate) fn plan<'s>(
         .filter(|&it| planner.is_named_implicitly(it))
         .collect();
     let exported_namespaces = planner.find_exported_namespaces(&body, &lowered);
-    if !hir.is_js {
+    if !hir.is_js() {
         let is_removed = |import: ImportId| {
             let node = hir[import];
             let has_names = node.default != Atom::NONE
@@ -569,7 +569,7 @@ fn keep_for_types_alone(
     file[import].type_only = true;
     let node = file[import];
     let stands_beside_others = node.has_named_imports || node.namespace != Atom::NONE;
-    if file.is_js || (node.default == Atom::NONE && !stands_beside_others) {
+    if file.is_js() || (node.default == Atom::NONE && !stands_beside_others) {
         return Vec::new();
     }
     for name in node.named.iter() {

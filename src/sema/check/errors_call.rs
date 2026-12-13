@@ -9,6 +9,7 @@
 //! nothing is reported.
 
 use super::call::{Arg, CallLike, CallState};
+use super::decl::MissingTypeArgument;
 use super::decorators::head_message_for_decorator_resolution;
 use super::explain::{Line, NOWHERE};
 use super::relate::Relation;
@@ -953,8 +954,11 @@ impl Checker<'_, '_> {
         type_args: &[TypeId],
         error_nodes: Option<(FileId, IdList<TypeNodeId>)>,
     ) -> Option<Vec<TypeId>> {
-        let is_js = (self.sig_decl(sig)).is_some_and(|(file, ..)| self.hir(file).is_js);
-        let filled = self.fill_sig_type_args_as(sig, type_params, type_args, is_js);
+        let missing = match self.sig_decl(sig) {
+            Some((file, ..)) => MissingTypeArgument::in_file(self.hir(file)),
+            None => MissingTypeArgument::Unknown,
+        };
+        let filled = self.fill_sig_type_args_as(sig, type_params, type_args, missing);
         let mapper = self.mapper_from(type_params, &filled);
         let outer = self.outer_mapper_of_sig(sig);
         for i in 0..type_args.len().min(type_params.len()) {
@@ -1342,7 +1346,7 @@ impl Checker<'_, '_> {
             && matches!(node, CallLike::Call(c) if self.is_promise_resolve_arity_error(file, e, c))
         {
             // In JavaScript there's no type argument to put `void` in.
-            if self.hir(file).is_js { 2810 } else { 2794 }
+            if self.hir(file).is_js() { 2810 } else { 2794 }
         } else {
             2554
         };

@@ -27,6 +27,7 @@ use crate::token::T;
 use crate::{Language, Options, Parsed, Rejected, Rejection, Scratch};
 use bun_sema::atom::{Atom, Intern, known};
 use bun_sema::hir::*;
+use bun_sema::resolve::ScriptKind;
 use bun_sema::util::SharedSort;
 pub(crate) use declared::Declared;
 pub(crate) use recover::ListKind;
@@ -942,10 +943,11 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         self.f.kind = match self.options.language {
             Language::Json => FileKind::Json,
             Language::Declaration => FileKind::Declaration,
-            Language::Jsx | Language::Tsx => FileKind::Tsx,
-            Language::Js | Language::Ts => FileKind::Ts,
+            Language::Js => FileKind::Code(ScriptKind::Js),
+            Language::Jsx => FileKind::Code(ScriptKind::Jsx),
+            Language::Ts => FileKind::Code(ScriptKind::Ts),
+            Language::Tsx => FileKind::Code(ScriptKind::Tsx),
         };
-        self.f.is_js = self.options.language.is_javascript_code();
         self.f.is_flow = self.is_flow();
         self.next();
         let base = self.s.ids.len();

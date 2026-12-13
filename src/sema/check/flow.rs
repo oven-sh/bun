@@ -112,9 +112,6 @@ pub(super) struct Reference {
     /// Without an expression: the pattern, function or name it is, or the parent of the node
     /// synthesized for it.
     node: Node,
-    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
-    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
-    has_key: bool,
     /// How many steps of `path` are inside the outermost comma, `satisfies` or assignment in the
     /// reference, which is where `writeFlowCacheKey` fails. `usize::MAX` if there's none.
     unkeyed: usize,
@@ -133,6 +130,16 @@ pub(super) struct Reference {
 }
 
 impl Reference {
+    /// True if `writeFlowCacheKey` reaches its root and has a key for it. It has none for `super`,
+    /// `import.meta` or `new.target`. See `has_flow_reference_key`.
+    fn has_key(&self) -> bool {
+        self.unkeyed == usize::MAX
+            && !matches!(
+                self.root,
+                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
+            )
+    }
+
     /// A hash of `path` that agrees with `==`.
     fn path_key(&self) -> u64 {
         self.path.iter().fold(0, |key: u64, step| {
@@ -148,7 +155,6 @@ impl Reference {
     /// `x`, `this`, `x.a.b`: two of them that are equal match the same expressions.
     fn is_plain_chain(&self) -> bool {
         matches!(self.root, Root::Symbol(_) | Root::This)
-            && self.has_key
             && self.unresolved.get() == 0
             && (self.unkeyed, self.satisfies, self.assigned) == (usize::MAX, usize::MAX, usize::MAX)
             && self.accesses == self.path.len()
@@ -174,7 +180,6 @@ impl Reference {
             unresolved: std::cell::Cell::new(0),
             at: ExprId::NONE,
             node,
-            has_key: true,
             unkeyed: usize::MAX,
             satisfies: usize::MAX,
             assigned: usize::MAX,
@@ -712,6 +717,24 @@ enum ExhaustiveState {
     Computing,
     False,
     True,
+}
+
+/// How much of the type of a `switch` expression the cases cover.
+#[derive(Copy, Clone)]
+enum SwitchCoverage {
+    Partial,
+    Exhaustive,
+    /// A query was rejected, which never happens in tsgo.
+    Unresolved,
+}
+
+impl SwitchCoverage {
+    fn exhaustive_if(is_exhaustive: bool) -> SwitchCoverage {
+        match is_exhaustive {
+            true => SwitchCoverage::Exhaustive,
+            false => SwitchCoverage::Partial,
+        }
+    }
 }
 
 impl FlowMemo {
@@ -1914,7 +1937,7 @@ fn declares_function_expression(hir: &File, target: FlowTarget) -> bool {
     };
     let (declaration, init) = (&hir[d], hir[d].init);
     init.is_some()
-        && (hir.is_js
+        && (hir.is_js()
             || matches!(
                 declaration.kind,
                 VarKind::Const | VarKind::Using | VarKind::AwaitUsing
@@ -2564,7 +2587,6 @@ impl<'p, 's> Checker<'p, 's> {
                 unresolved: std::cell::Cell::new(0),
                 at: e,
                 node: Node::NONE,
-                has_key: true,
                 unkeyed: usize::MAX,
                 satisfies: usize::MAX,
                 assigned: usize::MAX,
@@ -2631,11 +2653,6 @@ impl<'p, 's> Checker<'p, 's> {
         let inside = |outside: usize| path.len().checked_sub(outside).unwrap_or(usize::MAX);
         let (unkeyed, satisfies, assigned) =
             (inside(keyed), inside(unsatisfied), inside(unassigned));
-        let has_key = unkeyed == usize::MAX
-            && !matches!(
-                root,
-                Root::Super | Root::ImportMeta | Root::NewTarget(_) | Root::Other
-            );
         Reference {
             file,
             root,
@@ -2644,7 +2661,6 @@ impl<'p, 's> Checker<'p, 's> {
             unresolved: std::cell::Cell::new(unresolved),
             at: e,
             node: Node::NONE,
-            has_key,
             unkeyed,
             satisfies,
             assigned,
@@ -2918,7 +2934,7 @@ impl<'p, 's> Checker<'p, 's> {
                 return false;
             }
         }
-        reference.has_key
+        reference.has_key()
     }
 
     /// `isMatchingReference` of `e` and the first `len` steps of `reference`. `side` is that of `e`.
@@ -7703,7 +7719,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         self.flow_invocation_count += 1;
         let outer = std::mem::replace(&mut self.walk_declared, declared);
-        let is_name = walk.reference.path.is_empty() && walk.reference.has_key;
+        let is_name = walk.reference.path.is_empty() && walk.reference.has_key();
         let begun = (is_name && self.is_automatic_type(declared)).then(|| self.begin_memoizable());
         let is_kept = self.reads_types_alone
             && self.flow_memo.far_walk != Some(u32::MAX)
@@ -11850,26 +11866,29 @@ impl<'p, 's> Checker<'p, 's> {
         }
         let depth = self.stack.len();
         self.flow_memo.exhaustive_states_computing.push(depth);
-        let is_exhaustive = self.compute_exhaustive_switch_statement(file, stmt);
+        let coverage = self.compute_exhaustive_switch_statement(file, stmt);
         self.flow_memo.exhaustive_states_computing.pop();
         let links = self.flow_memo.switch_statement_links.entry((file, stmt));
         let links = links.or_default();
         if links.exhaustive_state == ExhaustiveState::Computing {
-            links.exhaustive_state = match is_exhaustive {
-                Some(true) => ExhaustiveState::True,
-                Some(false) => ExhaustiveState::False,
-                None => ExhaustiveState::Unknown,
+            links.exhaustive_state = match coverage {
+                SwitchCoverage::Exhaustive => ExhaustiveState::True,
+                SwitchCoverage::Partial => ExhaustiveState::False,
+                SwitchCoverage::Unresolved => ExhaustiveState::Unknown,
             };
         }
         links.exhaustive_state == ExhaustiveState::True
     }
 
-    /// `computeExhaustiveSwitchStatement`. True if the cases cover every possible value of the
-    /// `switch` expression. Returns `None` if a query was rejected, which never happens in tsgo.
-    fn compute_exhaustive_switch_statement(&mut self, file: FileId, stmt: StmtId) -> Option<bool> {
+    /// `computeExhaustiveSwitchStatement`
+    fn compute_exhaustive_switch_statement(
+        &mut self,
+        file: FileId,
+        stmt: StmtId,
+    ) -> SwitchCoverage {
         let hir = self.hir(file);
         let StmtKind::Switch { expr, cases } = hir[stmt].kind else {
-            return Some(false);
+            return SwitchCoverage::Partial;
         };
         if let ExprKind::Unary {
             op: UnOp::Typeof,
@@ -11878,50 +11897,54 @@ impl<'p, 's> Checker<'p, 's> {
             && !is_parenthesized(hir, expr)
         {
             let Some(witnesses) = self.switch_typeof_witnesses(file, cases) else {
-                return Some(false);
+                return SwitchCoverage::Partial;
             };
             let ty = self.type_of_expr_outside_loops(file, operand);
             let ty = self.base_constraint_of(ty).unwrap_or(ty);
             if ty == TypeId::UNRESOLVED {
-                return None;
+                return SwitchCoverage::Unresolved;
             }
             let not_equal = not_equal_facts_from_typeof_switch(&witnesses, 0, 0);
             // A type that can be anything is covered by all possible `typeof` results.
             if self.has_any_flag(ty) || ty == TypeId::UNKNOWN {
-                return Some(facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE);
+                return SwitchCoverage::exhaustive_if(
+                    facts::ALL_TYPEOF_NE & not_equal == facts::ALL_TYPEOF_NE,
+                );
             }
             // `someType` tests `never` itself, which has no facts: the condition holds vacuously.
             if ty.is_never() {
-                return Some(not_equal != 0);
+                return SwitchCoverage::exhaustive_if(not_equal != 0);
             }
             let parts = self.parts(ty);
-            return Some(!(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal));
+            return SwitchCoverage::exhaustive_if(
+                !(parts.iter()).any(|&m| self.type_facts(m, not_equal) == not_equal),
+            );
         }
         let ty = self.type_of_expr_outside_loops(file, expr);
         if ty == TypeId::UNRESOLVED {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let ty = self.base_constraint_of(ty).unwrap_or(ty);
         // `isLiteralType`
         if !self.is_every_type_unit(ty) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         let switch_types = self.get_switch_clause_types(file, stmt);
         if switch_types.contains(&TypeId::UNRESOLVED) {
-            return None;
+            return SwitchCoverage::Unresolved;
         }
         let is_neither_unit_type_nor_never = |&t: &TypeId| !self.is_unit(t) && !t.is_never();
         if switch_types.is_empty() || switch_types.iter().any(is_neither_unit_type_nor_never) {
-            return Some(false);
+            return SwitchCoverage::Partial;
         }
         // `eachTypeContainedIn`: by type identity, not by comparability.
         if switch_types.len() < 16 {
-            return Some(self.every_type(ty, |c, m| {
+            return SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
                 switch_types.contains(&c.with_freshness(m, false))
             }));
         }
         let switch_types: crate::util::FxHashSet<TypeId> = switch_types.iter().copied().collect();
-        Some(self.every_type(ty, |c, m| {
+        SwitchCoverage::exhaustive_if(self.every_type(ty, |c, m| {
             switch_types.contains(&c.with_freshness(m, false))
         }))
     }

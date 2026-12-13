@@ -2438,7 +2438,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None

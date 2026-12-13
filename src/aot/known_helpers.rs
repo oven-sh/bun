@@ -18,8 +18,8 @@ pub use self::published::{Helper, Shape};
 pub use self::quiet::Quiet;
 pub use self::resolve::{
     KnownCallee, PrivateFieldAccess, PrivateFieldCall, PrivateMemberKind, PrivateStateKind,
-    PrivateStateRole, PrivateStateSite, PublicFieldAnswer, ResolveInput, ResolvedReference,
-    calls_only_published_helpers, resolve_callee, resolve_loaded_reference,
+    PrivateStateRole, PrivateStateSite, PrivateTarget, PublicFieldAnswer, ResolveInput,
+    ResolvedReference, calls_only_published_helpers, resolve_callee, resolve_loaded_reference,
     resolve_private_field_call, resolve_public_field, resolve_reference,
 };
 use self::table::{Signature, Signatures, Table};

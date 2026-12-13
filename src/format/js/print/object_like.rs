@@ -128,11 +128,6 @@ impl<'a> Format<'a> for ObjectLike<'a> {
         } else if let Some(first_member_start) = self.first_member_start() {
             // An object with a line break after its `{` in the source stays broken.
             let before_first = Span::new(self.span().start, first_member_start);
-            let should_expand = f.options().expand == Expand::Auto
-                && match f.options().flavor.is_oxfmt() {
-                    true => f.source_text().contains_newline(before_first),
-                    false => f.source_text().has_newline_in_range(before_first),
-                };
             let members = format_with(|f| self.write_members(f));
             let inner =
                 soft_block_indent_with_maybe_space(&members, f.options().bracket_spacing.value());
@@ -140,9 +135,12 @@ impl<'a> Format<'a> for ObjectLike<'a> {
                 true => write!(f, inner),
                 false => write!(
                     f,
-                    group(&inner)
-                        .should_expand(should_expand)
-                        .stays_expanded(f.options().expand == Expand::Auto)
+                    group(&inner).expand_like_source(f.options().expand, || {
+                        match f.options().flavor.is_oxfmt() {
+                            true => f.source_text().contains_newline(before_first),
+                            false => f.source_text().has_newline_in_range(before_first),
+                        }
+                    })
                 ),
             }
         } else if self.breaks_with_pattern(f) {

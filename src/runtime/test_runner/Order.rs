@@ -226,8 +226,7 @@ impl<'a> Order<'a> {
         let prev_was_concurrent = self.previous_group_was_concurrent;
         self.previous_group_was_concurrent = concurrent;
 
-        if concurrent && !self.groups.is_empty() {
-            let previous_group = self.groups.last_mut().expect("non-empty");
+        if concurrent && let Some(previous_group) = self.groups.last_mut() {
             if prev_was_concurrent {
                 // extend the previous group to include this sequence
                 if previous_group.try_extend(sequences_start, sequences_end) {

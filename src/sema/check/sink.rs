@@ -743,8 +743,7 @@ impl Checker<'_, '_> {
             self.keep_errors_of_visit_for_own_message();
         }
         self.note_reported();
-        self.reported.push(diagnostic);
-        self.reported.last_mut().unwrap()
+        self.reported.push_mut(diagnostic)
     }
 
     /// Printing the message of an expression's error can check that expression again. tsc reports what both visits find,

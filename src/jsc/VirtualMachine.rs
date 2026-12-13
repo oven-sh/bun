@@ -296,7 +296,6 @@ pub struct VirtualMachine {
     pub auto_killer: ProcessAutoKiller::ProcessAutoKiller,
 
     pub has_any_macro_remappings: Cell<bool>,
-    pub(crate) is_from_devserver: bool,
 
     /// Used by bun:test to set global hooks for beforeAll, beforeEach, etc.
     pub is_in_preload: Cell<bool>,
@@ -1716,36 +1715,9 @@ impl VirtualMachine {
         // The actual print path needs `ConsoleObject::Formatter` +
         // `ZigException` (high tier). Dispatch through `RuntimeHooks` —
         // mirroring `auto_tick`/`ensure_debugger` — so the error is actually
-        // emitted to stderr before callers hard-exit. With no hook installed
-        // (low-tier unit tests), fail loudly: PORTING.md §Forbidden bans a
-        // silent no-op here since the real path has observable logic.
+        // emitted to stderr before callers hard-exit.
         if let Some(hooks) = runtime_hooks() {
             (hooks.print_exception)(self, result, exception_list);
-        } else {
-            // Low-tier fallback (no `bun_runtime` installed — unit tests):
-            // we cannot reach `ConsoleObject::Formatter`, so emit a degraded
-            // one-line render via the buffered error writer. The full path
-            // routes through `printErrorlikeObject`
-            // (which formats name/message/stack); the closest we can do here
-            // without the high tier is the value's own `toString`.
-            let writer = bun_core::Output::error_writer();
-            let global = self.global();
-            let display = result
-                .to_error()
-                .unwrap_or(result)
-                .to_js_string_view(global)
-                .ok();
-            match display {
-                Some(s) => {
-                    let utf8 = s.to_utf8();
-                    let _ = writer.write_all(utf8.slice());
-                    let _ = writer.write_all(b"\n");
-                }
-                None => {
-                    let _ = writer.write_all(b"[unhandled exception]\n");
-                }
-            }
-            let _ = writer.flush();
         }
     }
 
@@ -2875,7 +2847,6 @@ impl VirtualMachine {
             macro_entry_points: JsCell::default(),
             auto_killer: Default::default(),
             has_any_macro_remappings: Cell::new(false),
-            is_from_devserver: false,
             is_in_preload: Cell::new(false),
             preload_hash: Cell::new(0),
             preloads_kept_for_reload: Cell::new(false),
@@ -3507,12 +3478,41 @@ pub struct Options {
     pub argv: &'static [Box<[u8]>],
 }
 
+/// Mode of Inter-Process Communication.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
+pub enum IpcMode {
+    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
+    /// The first packet sent here is a version packet so that the version of the other end is known.
+    Advanced,
+    /// Uses JSON messages, one message per line.
+    /// This must match the behavior of node.js, and supports bun <--> node.js/etc communication.
+    Json,
+}
+
+bun_core::comptime_string_map! {
+    static IPC_MODE_MAP: IpcMode = {
+        b"advanced" => IpcMode::Advanced,
+        b"json" => IpcMode::Json,
+    };
+}
+
+impl IpcMode {
+    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<IpcMode>> {
+        use crate::ComptimeStringMapExt as _;
+        if !value.is_string() {
+            return Ok(None);
+        }
+        IPC_MODE_MAP.from_js(global, value)
+    }
+}
+
 /// Inherited IPC channel recorded at env load; consumed by `bun_runtime`'s
 /// `ipc_host::get_ipc_instance` when JS first attaches a listener.
 #[derive(Clone, Copy)]
 pub struct PendingIpc {
     pub fd: bun_sys::Fd,
-    pub advanced: bool,
+    pub mode: IpcMode,
     /// The primary waits for this side to close it, so it opens when the entry point starts to run.
     pub of_cluster_worker: bool,
 }
@@ -3848,16 +3848,17 @@ impl VirtualMachine {
         // Workers and macros have no process.send().
         if self.is_main_thread() && !self.runs_macros() {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
-                let advanced = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE
-                    .get()
-                    .is_some_and(|v| bun_core::strings::eql(v, b"advanced"));
+                let mode = match bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
+                    Some(b"advanced") => IpcMode::Advanced,
+                    _ => IpcMode::Json,
+                };
                 match bun_core::fmt::parse_int::<i32>(fd_s, 10)
                     .ok()
                     .filter(|&n| n >= 0)
                 {
                     Some(fd) => self.pending_ipc.set(Some(PendingIpc {
                         fd: bun_sys::Fd::from_crt(fd),
-                        advanced,
+                        mode,
                         of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
                     })),
                     None => bun_core::warn!(
@@ -4121,8 +4122,8 @@ impl VirtualMachine {
     /// Starts the process again with the same arguments, as `--watch` does on a change. Emits the
     /// `--watch-kill-signal` JS handlers first, like node. On Windows, this needs the watcher-manager
     /// parent (`bun_sys::windows::become_watcher_manager`). Returns only when the restart failed and
-    /// `may_return` is true; the error is printed.
-    pub fn restart_process(&self, may_return: bool) {
+    /// `on_failure` is `Return`; the error is printed.
+    pub fn restart_process(&self, on_failure: bun_core::OnReloadFailure) {
         crate::posix_signal_handle::emit_watch_kill_signal_before_reload(self.global());
         let should_clear_terminal = !self
             .env_loader()
@@ -4132,7 +4133,7 @@ impl VirtualMachine {
         crate::node_compile_cache::persist_now();
         bun_core::Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(should_clear_terminal, may_return);
+            bun_core::reload_process(should_clear_terminal, on_failure);
         });
         crate::posix_signal_handle::did_not_restart();
     }
@@ -4142,8 +4143,8 @@ impl VirtualMachine {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
             // entry promise (node restarts regardless of child state).
-            self.restart_process(false);
-            unreachable!("reload_process returns only when may_return is true");
+            self.restart_process(bun_core::OnReloadFailure::Exit);
+            unreachable!("reload_process returns only with OnReloadFailure::Return");
         }
 
         if let Some(p) = self.pending_internal_promise() {
@@ -5332,6 +5333,8 @@ impl VirtualMachine {
             return;
         }
 
+        crate::node_module_module::forget_require_extensions(self);
+
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);
@@ -5540,8 +5543,7 @@ impl VirtualMachine {
                     let _ = Self::print_stack_trace(writer, &zig_exception.stack, allow_ansi_color);
                 }
                 if let Some(list) = exception_list {
-                    let origin = self.is_from_devserver.then_some(&self.origin);
-                    zig_exception.add_to_error_list(list, self.top_level_dir(), origin);
+                    zig_exception.add_to_error_list(list, self.top_level_dir());
                 }
             }
         }
@@ -5636,13 +5638,7 @@ impl VirtualMachine {
         if stack.is_empty() {
             return Ok(());
         }
-        let vm = VirtualMachine::get();
-        let origin = if vm.is_from_devserver {
-            Some(&vm.origin)
-        } else {
-            None
-        };
-        let dir = vm.top_level_dir();
+        let dir = VirtualMachine::get().top_level_dir();
 
         for frame in stack {
             let file_slice = frame.source_url.to_utf8();
@@ -5676,12 +5672,12 @@ impl VirtualMachine {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d> (<r>{}<d>)<r>\n",
                     frame.name_formatter(allow_ansi_colors),
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if !frame.position.is_invalid() {
                 pretty_write!(
                     "<r>      <d>at <r>{}\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             } else if has_name {
                 pretty_write!(
@@ -5691,7 +5687,7 @@ impl VirtualMachine {
             } else {
                 pretty_write!(
                     "<r>      <d>at <r>{}<d>\n",
-                    frame.source_url_formatter(dir, origin, LineColumn::Include, allow_ansi_colors)
+                    frame.source_url_formatter(dir, LineColumn::Include, allow_ansi_colors)
                 )?;
             }
         }
@@ -5786,8 +5782,7 @@ impl VirtualMachine {
             }
         }
         if let Some(list) = exception_list {
-            let origin = self.is_from_devserver.then_some(&self.origin);
-            exception.add_to_error_list(list, self.top_level_dir(), origin);
+            exception.add_to_error_list(list, self.top_level_dir());
         }
         arena_reset
     }
@@ -6849,13 +6844,6 @@ impl VirtualMachine {
         }
 
         if top_frame.is_some() {
-            // SAFETY: per-thread VM.
-            let vm = VirtualMachine::get();
-            let origin = if vm.is_from_devserver {
-                Some(&vm.origin)
-            } else {
-                None
-            };
             for frame in frames {
                 let source_url = frame.source_url.to_utf8();
                 let file: &[u8] =
@@ -6872,7 +6860,7 @@ impl VirtualMachine {
                     let _ = write!(
                         loc_str,
                         "{}",
-                        frame.source_url_formatter(file, origin, LineColumn::Include, false)
+                        frame.source_url_formatter(file, LineColumn::Include, false)
                     );
                     (name_str, loc_str)
                 };

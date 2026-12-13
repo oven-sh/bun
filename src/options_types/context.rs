@@ -256,7 +256,6 @@ pub struct DebugOptions {
     pub package_bundle_map: ArrayHashMap<Box<[u8]>, bundle_enums::BundlePackage>,
 
     pub test_directory: Box<[u8]>,
-    pub output_file: Box<[u8]>,
 }
 
 impl Default for DebugOptions {
@@ -278,7 +277,6 @@ impl Default for DebugOptions {
             editor: Box::default(),
             package_bundle_map: ArrayHashMap::default(),
             test_directory: Box::default(),
-            output_file: Box::default(),
         }
     }
 }
@@ -355,6 +353,8 @@ pub struct TestOptions {
     /// Internal: this process is a `--parallel` worker. Files arrive over
     /// fd 3, results are written back over fd 3; no discovery, no header.
     pub test_worker: bool,
+    /// Flags of the command line that go into the argv of each `--parallel` worker as they are.
+    pub flags_for_workers: Vec<Box<[u8]>>,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -500,6 +500,7 @@ impl Default for TestOptions {
             parallel: 0,
             parallel_delay_ms: None,
             test_worker: false,
+            flags_for_workers: Vec::new(),
             changed: None,
             shard: None,
             timings_files: Vec::new(),

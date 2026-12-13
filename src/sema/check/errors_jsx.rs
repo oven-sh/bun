@@ -489,7 +489,6 @@ impl Checker<'_, '_> {
             &args,
             None,
             ExpectsReturn::Yes,
-            None,
         )
     }
 
@@ -920,7 +919,7 @@ impl Checker<'_, '_> {
                 let children = self.generate_jsx_children(file, j);
                 let elaborated = self.elaborate_iterable_or_array_like_target_elementwise(
                     file,
-                    e,
+                    j,
                     &children,
                     real_source,
                     array_like_target_parts,
@@ -941,7 +940,7 @@ impl Checker<'_, '_> {
                 // `diagnosticFactory`: the diagnostic about text replaces the one about the two types.
                 for replaced in diags {
                     let mut diagnostic =
-                        self.invalid_textual_child_diagnostic(file, e, at, expected);
+                        self.invalid_textual_child_diagnostic(file, j, at, expected);
                     diagnostic.related_information = replaced.related_information;
                     self.add_diagnostic(diagnostic);
                 }
@@ -965,19 +964,16 @@ impl Checker<'_, '_> {
         true
     }
 
-    /// `getInvalidTextualChildDiagnostic` for the text from `start` to `end` in the element `e`. `expected` is the name
+    /// `getInvalidTextualChildDiagnostic` for the text from `start` to `end` in the element `j`. `expected` is the name
     /// of the children attribute and the type the tag accepts for it.
     fn invalid_textual_child_diagnostic(
         &mut self,
         file: FileId,
-        e: ExprId,
+        j: JsxId,
         (start, end): (u32, u32),
         expected: (Atom, TypeId),
     ) -> Reported {
         let hir = self.hir(file);
-        let ExprKind::Jsx(j) = hir[e].kind else {
-            unreachable!()
-        };
         let tag = text_of(hir, hir[hir[j].tag].pos, hir[hir[j].tag].end);
         let args = [
             Arg::Bytes(tag),
@@ -999,12 +995,12 @@ impl Checker<'_, '_> {
             .collect()
     }
 
-    /// `elaborateIterableOrArrayLikeTargetElementwise` for the children of `e`. `expected` is the name of the children
+    /// `elaborateIterableOrArrayLikeTargetElementwise` for the children of `j`. `expected` is the name of the children
     /// attribute and the whole type the tag accepts for it.
     fn elaborate_iterable_or_array_like_target_elementwise(
         &mut self,
         file: FileId,
-        e: ExprId,
+        j: JsxId,
         iterator: &[JsxElaborationElement],
         source: TypeId,
         target: TypeId,
@@ -1066,7 +1062,7 @@ impl Checker<'_, '_> {
             };
             if element.is_text {
                 let diagnostic =
-                    self.invalid_textual_child_diagnostic(file, e, element.error_node, expected);
+                    self.invalid_textual_child_diagnostic(file, j, element.error_node, expected);
                 self.add_diagnostic(diagnostic);
             } else if self.is_exact_optional_property_mismatch(specific_source, target_prop_type) {
                 let args = [Arg::Type(specific_source), Arg::Type(target_prop_type)];

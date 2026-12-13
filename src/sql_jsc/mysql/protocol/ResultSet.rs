@@ -14,9 +14,17 @@ use super::decode_binary_value::{self, decode_binary_value};
 
 bun_core::declare_scope!(MySQLResultSet, visible);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Protocol {
+    /// COM_QUERY, for a simple query.
+    Text,
+    /// COM_STMT_EXECUTE
+    Binary,
+}
+
 pub(crate) struct Row<'a> {
     pub columns: &'a [ColumnDefinition41],
-    pub binary: bool,
+    pub protocol: Protocol,
     pub raw: bool,
     pub bigint: bool,
     pub global_object: &'a JSGlobalObject,
@@ -198,10 +206,9 @@ impl<'a> Row<'a> {
         &self,
         reader: PacketReader<'_>,
     ) -> Result<Vec<SQLDataCell>, AnyMySQLError> {
-        if self.binary {
-            self.decode_binary(reader)
-        } else {
-            self.decode_text(reader)
+        match self.protocol {
+            Protocol::Text => self.decode_text(reader),
+            Protocol::Binary => self.decode_binary(reader),
         }
     }
 }

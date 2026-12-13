@@ -57,8 +57,8 @@ pub use levn::parse_object as parse_levn_object;
 pub use levn::parse_rules as parse_levn_rules;
 pub(crate) use message::write_json_with;
 pub use message::{
-    Data, Details, LintMessage, NotNumbers, RuleId, Suggestion, Suppression, SuppressionKind,
-    Utf16Offsets, write_json, write_json_indented,
+    Data, Details, Extras, LintMessage, NotNumbers, RuleId, Suggestion, Suppression,
+    SuppressionKind, Utf16Offsets, write_json, write_json_indented,
 };
 pub(crate) use per_file::PerFile;
 pub use registry::{
@@ -133,7 +133,7 @@ pub struct LintOptions<'o> {
     /// The length of the prefix of the file's path that is ESLint's `physicalFilename`, if that isn't the whole path.
     /// In that case this is a block that a processor extracted from that file.
     pub physical_path_len: Option<usize>,
-    /// The caller lints the file again with types if the result [needs them](LintResult::needs_types).
+    /// The caller lints the file again with types if the result [needs them](LintStatus::NeedsTypes).
     pub can_lint_with_types: bool,
     /// `false` if `options.respectEslintDisableDirectives` in an `.oxlintrc.json` is `false`. Then only comments that
     /// start with `oxlint` count.
@@ -183,18 +183,7 @@ pub struct LintResult {
     /// Rules that the file's comments mention and that belong to a plugin that's configured but not built in. They're
     /// skipped.
     pub skipped_rules: Vec<Box<[u8]>>,
-    /// Why a rule [handed the file back](File::hand_back) to its package's rule, which ran in its place.
-    pub handed_back: Option<crate::formats::Reason>,
-    /// The file [may be misread](may_be_misread), or a comment in a non-JavaScript file turns on a rule that isn't for
-    /// its language, and the caller has another tool that can lint it. The rest of the result is empty.
-    pub needs_another_linter: bool,
-    /// A JavaScript rule asks for types, or a comment turns on a rule that needs them. The file has none, and
-    /// [`LintOptions::can_lint_with_types`] is set. The rest of the result is empty.
-    pub needs_types: bool,
-    /// ESLint throws this while linting the file, which ends the run with exit code 2. Either a rule rejects options
-    /// that its schema accepts ([`Rule::validate`](crate::rule::Rule::validate)), or a JavaScript plugin's rule throws.
-    /// The rest of the result is then empty.
-    pub thrown: Option<Vec<u8>>,
+    pub status: LintStatus,
     /// [`File::known_line_starts`], for the caller to keep.
     pub line_starts: Option<Vec<u32>>,
     /// With an oxlint config that has a rule for which the file may be linted again: each rule message's position in
@@ -203,6 +192,25 @@ pub struct LintResult {
     /// Number of syntax errors in the file that didn't prevent linting. [`verify_and_fix`] reverts fixes that add one.
     /// The code that applies fixes adds the [`redeclarations`] to it.
     pub tolerated_errors: usize,
+}
+
+/// How linting a file ended.
+#[derive(Default, PartialEq, Eq, Debug)]
+pub enum LintStatus {
+    #[default]
+    Linted,
+    /// Linted. A rule [handed the file back](File::hand_back) to its package's rule, which ran in its place.
+    HandedBack(crate::formats::Reason),
+    /// The file [may be misread](may_be_misread), or a comment in a non-JavaScript file turns on a rule that isn't for
+    /// its language, and the caller has another tool that can lint it. The rest of the result is empty.
+    NeedsAnotherLinter,
+    /// A JavaScript rule asks for types, or a comment turns on a rule that needs them. The file has none, and
+    /// [`LintOptions::can_lint_with_types`] is set. The rest of the result is empty.
+    NeedsTypes,
+    /// ESLint throws this while linting the file, which ends the run with exit code 2. Either a rule rejects options
+    /// that its schema accepts ([`Rule::validate`](crate::rule::Rule::validate)), or a JavaScript plugin's rule throws.
+    /// The rest of the result is then empty.
+    Thrown(Vec<u8>),
 }
 
 /// `S` is its set of rules.
@@ -427,7 +435,7 @@ impl<S: RuleSet> Linter<S> {
                 severity,
             };
             order.push((in_oxlint.number, slot, Arc::clone(instance)));
-            if rule.entry.meta.requires_types {
+            if rule.entry.meta.needs_types() {
                 typed.push(rule.entry.meta);
             }
             if options_error.is_none() {
@@ -437,8 +445,14 @@ impl<S: RuleSet> Linter<S> {
         order.sort_by_number(|it| it.0);
         let rules: Vec<Arc<S>> = order.iter().map(|it| Arc::clone(&it.2)).collect();
         let numbers: Vec<u16> = order.iter().map(|it| it.1.number).collect();
+        let mut missing_in_oxlint = RuleBits::EMPTY;
+        (config.language.rules_missing_in_oxlint.iter())
+            .filter_map(|it| self.numbers.get(self.registry.index_of_meta(it)?))
+            .filter(|&&number| number != u16::MAX)
+            .for_each(|&number| missing_in_oxlint.insert(number));
         Prepared {
             on,
+            missing_in_oxlint,
             listeners: Listeners::new::<S>(&numbers),
             order: order.into_iter().map(|it| it.1).collect(),
             rules: Arc::new(rules),
@@ -576,12 +590,12 @@ impl<S: RuleSet> Linter<S> {
             }
         }
         running.reserve(if is_plain { 0 } else { count });
-        let others = (prepared.order.iter().zip(made)).filter(|_| !is_plain);
-        for (slot, instance) in others {
+        let others = if is_plain { &[] } else { made };
+        for (slot, instance) in prepared.order.iter().zip(others) {
             let Some(rule) = config.rules.get(slot.at as usize) else {
                 continue;
             };
-            if !has_fatal_error || rule.entry.meta.requires_types {
+            if !has_fatal_error || rule.entry.meta.needs_types() {
                 running.push(Running {
                     entry: rule.entry,
                     configured: Some(rule),
@@ -638,7 +652,7 @@ impl<S: RuleSet> Linter<S> {
                 || !result.skipped_rules.is_empty())
         {
             return LintResult {
-                needs_another_linter: true,
+                status: LintStatus::NeedsAnotherLinter,
                 ..LintResult::default()
             };
         }
@@ -668,7 +682,7 @@ impl<S: RuleSet> Linter<S> {
         for id in &config.missing_rules {
             problems.push(LintMessage {
                 rule_id: Some(RuleId::Unknown(id.clone())),
-                message: registry::missing_rule_message(id),
+                message: registry::missing_rule_message(id).into(),
                 line: 1,
                 column: 1,
                 end: Some((1, 2)),
@@ -725,8 +739,9 @@ impl<S: RuleSet> Linter<S> {
             false => options_errors.next(),
         };
         if let Some(options_error) = options_error {
+            let thrown = [options_error, b"\nOccurred while linting ", file.path()].concat();
             return LintResult {
-                thrown: Some([options_error, b"\nOccurred while linting ", file.path()].concat()),
+                status: LintStatus::Thrown(thrown),
                 ..LintResult::default()
             };
         }
@@ -736,10 +751,10 @@ impl<S: RuleSet> Linter<S> {
             && options.can_lint_with_types
             && js_plugin::Host::hands_out_types(file)
             && (running.iter())
-                .any(|it| it.severity != Severity::Off && it.entry.meta.requires_types)
+                .any(|it| it.severity != Severity::Off && it.entry.meta.needs_types())
         {
             return LintResult {
-                needs_types: true,
+                status: LintStatus::NeedsTypes,
                 ..LintResult::default()
             };
         }
@@ -752,7 +767,7 @@ impl<S: RuleSet> Linter<S> {
         } else if skips_typed_rules && !options.again.is_some_and(|it| it.had_types) {
             let without_types = running
                 .iter()
-                .filter(|it| it.severity != Severity::Off && it.entry.meta.requires_types);
+                .filter(|it| it.severity != Severity::Off && it.entry.meta.needs_types());
             rules_to_ignore.extend(without_types.map(|it| RuleId::Known(it.entry.meta)));
         }
         if options.js_plugins.is_none() {
@@ -767,9 +782,12 @@ impl<S: RuleSet> Linter<S> {
                     && !matches!(&it.rule_id, Some(RuleId::Known(meta)) if meta.needs_modules)
             };
             let previous = (again.previous.messages.iter()).chain(&again.previous.suppressed);
-            problems.extend(previous.filter(is_of_another_rule).map(|it| LintMessage {
-                suppressions: Vec::new(),
-                ..it.clone()
+            problems.extend(previous.filter(is_of_another_rule).map(|it| {
+                let mut message = it.clone();
+                if let Some(extras) = &mut message.extras {
+                    extras.suppressions = Vec::new();
+                }
+                message
             }));
         }
         let before_js = problems.len();
@@ -785,7 +803,7 @@ impl<S: RuleSet> Linter<S> {
                 && (file.types.is_some() || options.can_lint_with_types);
             let waits_for_types = can_have_types && file.types.is_none();
             let needs_types = || LintResult {
-                needs_types: true,
+                status: LintStatus::NeedsTypes,
                 ..LintResult::default()
             };
             let path = file.path();
@@ -868,7 +886,7 @@ impl<S: RuleSet> Linter<S> {
                             Ok(problem) => problems.push(problem),
                             Err(thrown) => {
                                 return LintResult {
-                                    thrown: Some(thrown),
+                                    status: LintStatus::Thrown(thrown),
                                     ..LintResult::default()
                                 };
                             }
@@ -951,7 +969,8 @@ impl<S: RuleSet> Linter<S> {
                 severity: slot.severity,
             })
         };
-        let mut diagnostics = crate::runner::run(file, &enabled, wants_fixes);
+        let mut diagnostics =
+            crate::runner::run(file, &enabled, &prepared.missing_in_oxlint, wants_fixes);
         if let Some(thrown) = file.sink.thrown.take() {
             // Where the run ends, "error:" is printed in place of a plain `Error:`.
             let error_text = match (thrown.name, file.language().tool()) {
@@ -981,13 +1000,13 @@ impl<S: RuleSet> Linter<S> {
                 }
                 Err(thrown) => {
                     return LintResult {
-                        thrown: Some(thrown),
+                        status: LintStatus::Thrown(thrown),
                         ..LintResult::default()
                     };
                 }
             }
         }
-        problems.reserve(diagnostics.len());
+        problems.reserve_exact(diagnostics.len());
         if wants_positions {
             file.expect_positions(diagnostics.len());
         }
@@ -1062,7 +1081,6 @@ impl<S: RuleSet> Linter<S> {
             let Some(rule) = ran(diagnostic.rule as usize) else {
                 continue;
             };
-            let claim = diagnostic.details.as_deref().and_then(|it| it.claim);
             let changes_something = diagnostic.fix.is_some() || !diagnostic.suggestions.is_empty();
             let follows_oxlint = changes_something && file.language().is_oxlint();
             let key = Some((diagnostic.rule, diagnostic.message_id));
@@ -1077,7 +1095,6 @@ impl<S: RuleSet> Linter<S> {
                     true => step + before_in_run(step),
                     false => ranks.get(at as usize).copied().unwrap_or(0),
                 },
-                claim,
                 ..to_message(diagnostic, rule.reported_as(), optional_locator)
             });
             let Some(message) =
@@ -1097,13 +1114,15 @@ impl<S: RuleSet> Linter<S> {
                 message.fix = message.fix.take().filter(|_| fixes);
                 // A dangerous fix is one that ESLint 8 applies with `--fix`.
                 let is_fix = |it: &Suggestion| fixes && it.kind == SuggestionKind::DangerousFix;
-                message.suggestions.retain(|it| suggests || is_fix(it));
+                if let Some(extras) = &mut message.extras {
+                    extras.suggestions.retain(|it| suggests || is_fix(it));
+                }
             }
         }
         drop(diagnostics);
         // If the built-in rule can't handle a file the way the package's rule would, the package's rule runs on it.
         if let Some(reason) = file.handed_back() {
-            result.handed_back = Some(reason);
+            result.status = LintStatus::HandedBack(reason);
             // Each with the id of the built-in rule it replaces, which is the id that comments use.
             let back: Vec<(RunningJs, RuleId)> = (0..enabled.len())
                 .filter_map(ran)
@@ -1152,7 +1171,7 @@ impl<S: RuleSet> Linter<S> {
                         Ok(problem) => problems.push(problem),
                         Err(thrown) => {
                             return LintResult {
-                                thrown: Some(thrown),
+                                status: LintStatus::Thrown(thrown),
                                 ..LintResult::default()
                             };
                         }
@@ -1243,15 +1262,12 @@ impl<S: RuleSet> Linter<S> {
             crate::utils::sort::sort_by_key(&mut problems, |it| it.reported);
         }
         result.run_keys = run_keys;
-        if !has_directives {
-            result.messages = problems;
-        } else {
-            let (suppressed, messages) = problems
-                .into_iter()
-                .partition(|it| !it.suppressions.is_empty());
-            result.messages = messages;
-            result.suppressed = suppressed;
+        if has_directives {
+            let suppressed = problems.extract_if(.., |it| !it.suppressions().is_empty());
+            result.suppressed = suppressed.collect();
+            problems.shrink_to_fit();
         }
+        result.messages = problems;
         result
     }
 }
@@ -1260,11 +1276,11 @@ impl<S: RuleSet> Linter<S> {
 fn change_as_oxlint(message: &mut LintMessage, changes: config::OxlintChanges) {
     if changes.are_dropped {
         message.fix = None;
-        message.suggestions.clear();
+        message.take_suggestions();
         return;
     }
     if let Some(kind) = changes.suggestions {
-        for suggestion in &mut message.suggestions {
+        for suggestion in message.extras.iter_mut().flat_map(|it| &mut it.suggestions) {
             suggestion.kind = kind;
         }
     }
@@ -1273,12 +1289,12 @@ fn change_as_oxlint(message: &mut LintMessage, changes: config::OxlintChanges) {
     {
         let suggestion = Suggestion {
             message_id: Cow::Borrowed(""),
-            message: message.message.clone(),
+            message: message.message.to_vec(),
             data: Data::None,
             fix,
             kind,
         };
-        message.suggestions.insert(0, suggestion);
+        message.extras_mut().suggestions.insert(0, suggestion);
     }
 }
 
@@ -1310,15 +1326,17 @@ fn to_message(
             None => end,
         }),
         is_fatal: false,
-        claim: None,
         fix: diagnostic.fix.take(),
-        suggestions: match diagnostic.suggestions.is_empty() {
-            true => Vec::new(),
-            false => (diagnostic.suggestions.drain(..).map(Into::into)).collect(),
+        extras: match diagnostic.suggestions.is_empty() && details.is_none() {
+            true => None,
+            false => Extras::boxed(Extras {
+                claim: details.as_deref().and_then(|it| it.claim),
+                suggestions: (diagnostic.suggestions.drain(..).map(Into::into)).collect(),
+                suppressions: Vec::new(),
+                comments_apply_at: (details.as_deref().and_then(|it| it.comments_apply_at))
+                    .map(|it| (position(it.start), position(it.end))),
+            }),
         },
-        suppressions: Vec::new(),
-        comments_apply_at: (details.as_deref().and_then(|it| it.comments_apply_at))
-            .map(|it| (position(it.start), position(it.end))),
         not_numbers: NotNumbers::default(),
         details: details.map(|it| {
             let locate_label = |(span, text): (Span, Cow<'static, str>)| {
@@ -1343,19 +1361,19 @@ fn js_message(report: js_plugin::Report, rule: &RunningJs, wants_fixes: bool) ->
     LintMessage {
         rule_id: Some(RuleId::Js(Arc::clone(&rule.configured.rule))),
         severity: rule.severity,
-        message: report.message,
+        message: report.message.into(),
         message_id: Some(id.map_or(Cow::Borrowed(""), |id| Cow::Owned(id.into()))),
         line: report.line.unwrap_or(0),
         column: report.column.unwrap_or(0),
         end: report.end,
         is_fatal: false,
-        claim: None,
         fix: report.fix.filter(|_| wants_fixes),
-        suggestions: (report.suggestions.into_iter().filter(|_| wants_fixes))
-            .map(Into::into)
-            .collect(),
-        suppressions: Vec::new(),
-        comments_apply_at: None,
+        extras: Extras::boxed(Extras {
+            suggestions: (report.suggestions.into_iter().filter(|_| wants_fixes))
+                .map(Into::into)
+                .collect(),
+            ..Extras::default()
+        }),
         not_numbers: NotNumbers {
             line: report.line.is_none(),
             column: report.column.is_none(),
@@ -1436,17 +1454,15 @@ impl ThrownError<'_> {
                 b"\n",
                 self.error_text,
             ]
-            .concat(),
+            .concat()
+            .into(),
             message_id: None,
             line: 0,
             column: 0,
             end: None,
             is_fatal: true,
-            claim: None,
             fix: None,
-            suggestions: Vec::new(),
-            suppressions: Vec::new(),
-            comments_apply_at: None,
+            extras: None,
             not_numbers: NotNumbers::default(),
             details: None,
             constant_help: None,
@@ -1563,7 +1579,7 @@ impl<'c, 'a, S: RuleSet> Inline<'_, 'c, 'a, S> {
         let Some((base, extension)) = self.pair_of(rule) else {
             return rule;
         };
-        let can_run = !extension.meta.requires_types || self.file.types.is_some();
+        let can_run = !extension.meta.needs_types() || self.file.types.is_some();
         let flavor = self.file.language().flavor;
         let accepts_options = |it: &RuleEntry| schema::validate(it.meta, given, flavor).is_ok();
         let is_for_base = self.file.is_javascript()

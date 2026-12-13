@@ -501,6 +501,8 @@ impl Checker<'_, '_> {
                 let module = self.hir(of)[m];
                 if !is_own
                     || of != file
+                    // `checkGrammarModuleElementContext`
+                    || !self.is_module_element(of, m)
                     || is_ambient(self, of, module.flags)
                     || !self
                         .bound(of)
@@ -517,6 +519,15 @@ impl Checker<'_, '_> {
         }
     }
 
+    /// True if the module is declared in a file or in another module, not in a block.
+    fn is_module_element(&self, file: FileId, m: ModuleId) -> bool {
+        let hir = self.hir(file);
+        matches!(
+            hir.kind(hir.parent(hir.node(m))),
+            Kind::SourceFile | Kind::ModuleBlock | Kind::ModuleDeclaration
+        )
+    }
+
     /// `checkExternalModuleExports`: 2309, 2323. tsgo reports at every declaration, in any file. Here a file checks
     /// each module it has a declaration of, and keeps only the diagnostics located in itself. A file's diagnostics are
     /// collected right after its `checkSourceFile`, so it only gets those caused by itself or an earlier file.
@@ -531,8 +542,10 @@ impl Checker<'_, '_> {
         });
         let ambient = ambient.map(|(_, &symbol)| files.sym(file, symbol));
         let mut modules: SmallVec<[(Sym, bool); 4]> = SmallVec::new();
+        let (mut seen, mut listed) = (SmallVec::<[Sym; 4]>::new(), Default::default());
         for module in own.into_iter().chain(ambient) {
-            if !modules.iter().any(|it| it.0 == module) {
+            if !crate::util::is_listed(&seen, &mut listed, module) {
+                seen.push(module);
                 modules.push((module, self.are_module_exports_checked(module, file)));
             }
         }

@@ -54,12 +54,24 @@ impl Problem {
             _ => "",
         }
     }
+
+    fn stage(self) -> Stage {
+        match self {
+            Problem::CannotAssign
+            | Problem::Instantiation
+            | Problem::RestNotLast
+            | Problem::Unexpected => Stage::Fatal,
+            Problem::PatternWithOperator
+            | Problem::DefaultWithOperator
+            | Problem::BadRest
+            | Problem::CommaAfterRest => Stage::Parser,
+        }
+    }
 }
 
 struct Found {
     /// How far oxc has read when it reports the error.
     noticed: u32,
-    stage: Stage,
     label: Span,
     problem: Problem,
 }
@@ -104,7 +116,6 @@ impl<'a> Targets<'a> {
     fn report(&mut self, label: Span, problem: Problem) {
         self.found.push(Found {
             noticed: self.noticed,
-            stage: Stage::Parser,
             label,
             problem,
         });
@@ -112,12 +123,7 @@ impl<'a> Targets<'a> {
 
     /// Records a fatal error. Returns `false`, which every conversion propagates so that nothing more is converted.
     fn stop(&mut self, label: Span, problem: Problem) -> bool {
-        self.found.push(Found {
-            noticed: self.noticed,
-            stage: Stage::Fatal,
-            label,
-            problem,
-        });
+        self.report(label, problem);
         false
     }
 
@@ -318,7 +324,7 @@ pub(super) fn errors<'a>(file: &'a File<'a>) -> Vec<SyntaxError> {
         .map(|it| {
             SyntaxError::oxc_error(it.label, it.problem.message())
                 .help(Cow::Borrowed(it.problem.help()))
-                .stage(it.stage)
+                .stage(it.problem.stage())
                 .noticed_at(it.noticed)
         })
         .collect()

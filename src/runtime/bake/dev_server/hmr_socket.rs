@@ -36,7 +36,7 @@ impl HmrSocket {
         let mut header = [0u8; 1 + DevServer::CONFIGURATION_HASH_KEY_LEN];
         header[0] = MessageId::Version.char();
         header[1..].copy_from_slice(&dev.configuration_hash_key);
-        let send_status = ws.send(&header, Opcode::Binary, false, true);
+        let send_status = ws.send(&header, Opcode::Binary, false);
         self.underlying = Some(ws.us_socket());
 
         if send_status != SendStatus::Dropped {
@@ -166,10 +166,10 @@ impl HmrSocket {
                 response[0] = MessageId::SetUrlResponse.char();
                 response[1..].copy_from_slice(&rbi.get().to_ne_bytes());
 
-                let _ = ws.send(&response, Opcode::Binary, false, true);
+                let _ = ws.send(&response, Opcode::Binary, false);
             }
             x if x == IncomingMessageId::TestingBatchEvents as u8 => {
-                match &dev.testing_batch_events {
+                match &mut dev.testing_batch_events {
                     super::TestingBatchEvents::Disabled => {
                         if dev.current_bundle.is_some() {
                             dev.testing_batch_events = super::TestingBatchEvents::EnableAfterBundle;
@@ -188,14 +188,9 @@ impl HmrSocket {
                         // A duplicate `H` is a protocol violation, not an invariant.
                         return Err(InvalidMessage);
                     }
-                    super::TestingBatchEvents::Enabled(_event_const) => {
-                        // Replace-and-extract to satisfy borrowck.
-                        let super::TestingBatchEvents::Enabled(batch) = core::mem::replace(
-                            &mut dev.testing_batch_events,
-                            super::TestingBatchEvents::Disabled,
-                        ) else {
-                            unreachable!()
-                        };
+                    super::TestingBatchEvents::Enabled(batch) => {
+                        let batch = core::mem::take(batch);
+                        dev.testing_batch_events = super::TestingBatchEvents::Disabled;
 
                         // An unbundled route's request can start a bundle;
                         // `start_async_bundle` requires none in flight.

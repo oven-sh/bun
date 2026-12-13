@@ -120,34 +120,7 @@ pub(crate) enum SerializeAndSendResult {
     Backoff,
 }
 
-/// Mode of Inter-Process Communication.
-#[repr(u8)]
-#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
-pub enum Mode {
-    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
-    /// The first packet sent here is a version packet so that the version of the other end is known.
-    Advanced,
-    /// Uses JSON messages, one message per line.
-    /// This must match the behavior of node.js, and supports bun <--> node.js/etc communication.
-    Json,
-}
-
-bun_core::comptime_string_map! {
-    static MODE_MAP: Mode = {
-        b"advanced" => Mode::Advanced,
-        b"json" => Mode::Json,
-    };
-}
-
-impl Mode {
-    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Mode>> {
-        use bun_jsc::ComptimeStringMapExt as _;
-        if !value.is_string() {
-            return Ok(None);
-        }
-        MODE_MAP.from_js(global, value)
-    }
-}
+pub(crate) use bun_jsc::virtual_machine::IpcMode as Mode;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DecodedIPCMessage {
@@ -439,25 +412,10 @@ mod json {
     pub(super) fn decode_ipc_message(
         data: &[u8],
         global_this: &JSGlobalObject,
-        known_newline: Option<u32>,
+        newline_pos: u32,
     ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
         // <tag>{ "foo": "bar"} // tag is 1 or 2
-        let idx: u32 = match known_newline {
-            Some(i) => i,
-            None => {
-                // `strings::index_of_char` returns `Option<u32>`; the caller's
-                // 4-GB-message guard is implicit in that return type.
-                let found =
-                    strings::index_of_char(data, b'\n').ok_or(IPCDecodeError::NotEnoughBytes)?;
-                // Individual IPC messages should not exceed 4GB, and idx+1 must not overflow
-                if found == u32::MAX {
-                    return Err(IPCDecodeError::InvalidFormat);
-                }
-                found
-            }
-        };
-
-        let mut json_data = &data[0..idx as usize];
+        let mut json_data = &data[0..newline_pos as usize];
 
         #[derive(Copy, Clone, Eq, PartialEq)]
         enum Kind {
@@ -520,11 +478,11 @@ mod json {
 
         match kind {
             Kind::Regular => Ok(DecodeIPCMessageResult {
-                bytes_consumed: idx + 1,
+                bytes_consumed: newline_pos + 1,
                 message: Unrestored::Plain(DecodedIPCMessage::Data(deserialized)),
             }),
             Kind::Internal => Ok(DecodeIPCMessageResult {
-                bytes_consumed: idx + 1,
+                bytes_consumed: newline_pos + 1,
                 message: Unrestored::Plain(DecodedIPCMessage::Internal(deserialized)),
             }),
         }
@@ -569,22 +527,27 @@ mod json {
     }
 }
 
+/// How to tell where a message ends.
+#[derive(Clone, Copy)]
+enum Framing {
+    Advanced,
+    Json { newline_pos: u32 },
+}
+
 /// Given potentially unfinished buffer `data`, attempt to decode and process a message from it.
-/// For JSON mode, `known_newline` can be provided to avoid re-scanning for the newline delimiter.
-pub(crate) fn decode_ipc_message(
-    mode: Mode,
+fn decode_ipc_message(
+    framing: Framing,
     data: &[u8],
     global: &JSGlobalObject,
-    known_newline: Option<u32>,
 ) -> Result<DecodeIPCMessageResult, IPCDecodeError> {
     // The previous message's JS handler may have taken a worker's termination
     // trap; JSONParse with it pending trips LiteralParser's state assert.
     if global.bun_vm().script_execution_status() != bun_jsc::ScriptExecutionStatus::Running {
         return Err(IPCDecodeError::Stopped);
     }
-    match mode {
-        Mode::Advanced => advanced::decode_ipc_message(data, global),
-        Mode::Json => json::decode_ipc_message(data, global, known_newline),
+    match framing {
+        Framing::Advanced => advanced::decode_ipc_message(data, global),
+        Framing::Json { newline_pos } => json::decode_ipc_message(data, global, newline_pos),
     }
 }
 
@@ -1279,6 +1242,8 @@ impl SendQueue {
                     // Like node, a message held back until an earlier handle is acked gets no answer.
                     answer &= !has_handle;
                 }
+                // These root the cluster worker, which holds the owner.
+                self.internal_msg_queue.set(InternalMsgHolder::default());
                 if let Some(owner) = self.owner.get() {
                     owner.handle_ipc_close();
                 }
@@ -2224,18 +2189,12 @@ enum DecodeStep {
     Fail(IPCDecodeError),
 }
 
-fn finish_decode(send_queue: &SendQueue, step: &DecodeStep) {
-    if let DecodeStep::Fail(_) = step {
-        // The rest of the read is not reported.
-        (send_queue.incoming).set(IncomingBuffer::init(send_queue.mode));
-        send_queue.read_before_close.set(false);
-    }
-    match step {
-        DecodeStep::Message(_) => unreachable!("caller dispatches Message"),
-        DecodeStep::Wait => {
-            log!("hit NotEnoughBytes");
-        }
-        DecodeStep::Fail(IPCDecodeError::Js(JsError::OutOfMemory)) => {
+fn fail_decode(send_queue: &SendQueue, error: &IPCDecodeError) {
+    // The rest of the read is not reported.
+    (send_queue.incoming).set(IncomingBuffer::init(send_queue.mode));
+    send_queue.read_before_close.set(false);
+    match error {
+        IPCDecodeError::Js(JsError::OutOfMemory) => {
             Output::print_errorln("IPC message is too long.");
             send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
         }
@@ -2243,11 +2202,11 @@ fn finish_decode(send_queue: &SendQueue, step: &DecodeStep) {
         // restore) threw: that is this message's delivery failing, folded like
         // a throwing listener, and the channel is closed as for any undecodable
         // input.
-        DecodeStep::Fail(IPCDecodeError::Js(err)) => {
+        IPCDecodeError::Js(err) => {
             crate::dispatch::fold(Err(*err));
             send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
         }
-        DecodeStep::Fail(_) => {
+        _ => {
             send_queue.close_socket(CloseReason::Failure, CloseFrom::User);
         }
     }
@@ -2261,56 +2220,47 @@ fn deliver(send_queue: &SendQueue, message: Unrestored, global: &JSGlobalObject)
             true
         }
         Err(err) => {
-            finish_decode(send_queue, &DecodeStep::Fail(err.into()));
+            fail_decode(send_queue, &err.into());
             false
         }
     }
 }
 
-fn decode_next_json(incoming: &JsCell<IncomingBuffer>, global: &JSGlobalObject) -> DecodeStep {
-    incoming.with_mut(|inc| {
-        let IncomingBuffer::Json(json_buf) = inc else {
-            unreachable!()
-        };
-        let Some(msg) = json_buf.next() else {
-            if json_buf.is_too_long() {
-                // Fail the same way as a complete line that's too long to become a string.
-                return DecodeStep::Fail(IPCDecodeError::Js(JsError::OutOfMemory));
-            }
-            return DecodeStep::Wait;
-        };
-        match decode_ipc_message(Mode::Json, msg.data, global, Some(msg.newline_pos)) {
-            Ok(r) => {
-                let bytes_consumed = r.bytes_consumed;
-                json_buf.consume(bytes_consumed);
-                DecodeStep::Message(r)
-            }
-            Err(IPCDecodeError::NotEnoughBytes) => DecodeStep::Wait,
-            Err(e) => DecodeStep::Fail(e),
+fn decode_next_json(json_buf: &mut JSONLineBuffer, global: &JSGlobalObject) -> DecodeStep {
+    let Some(msg) = json_buf.next() else {
+        if json_buf.is_too_long() {
+            // Fail the same way as a complete line that's too long to become a string.
+            return DecodeStep::Fail(IPCDecodeError::Js(JsError::OutOfMemory));
         }
-    })
+        return DecodeStep::Wait;
+    };
+    let newline_pos = msg.newline_pos;
+    match decode_ipc_message(Framing::Json { newline_pos }, msg.data, global) {
+        Ok(r) => {
+            let bytes_consumed = r.bytes_consumed;
+            json_buf.consume(bytes_consumed);
+            DecodeStep::Message(r)
+        }
+        Err(IPCDecodeError::NotEnoughBytes) => DecodeStep::Wait,
+        Err(e) => DecodeStep::Fail(e),
+    }
 }
 
-fn decode_next_advanced(incoming: &JsCell<IncomingBuffer>, global: &JSGlobalObject) -> DecodeStep {
-    incoming.with_mut(|inc| {
-        let IncomingBuffer::Advanced(adv_buf) = inc else {
-            unreachable!()
-        };
-        match decode_ipc_message(Mode::Advanced, adv_buf.slice(), global, None) {
-            Ok(r) => {
-                adv_buf.cursor += r.bytes_consumed as usize;
-                DecodeStep::Message(r)
-            }
-            Err(IPCDecodeError::NotEnoughBytes) => {
-                // copy the remaining bytes to the start of the buffer
-                adv_buf
-                    .list
-                    .drain_front(core::mem::take(&mut adv_buf.cursor));
-                DecodeStep::Wait
-            }
-            Err(e) => DecodeStep::Fail(e),
+fn decode_next_advanced(adv_buf: &mut StreamBuffer, global: &JSGlobalObject) -> DecodeStep {
+    match decode_ipc_message(Framing::Advanced, adv_buf.slice(), global) {
+        Ok(r) => {
+            adv_buf.cursor += r.bytes_consumed as usize;
+            DecodeStep::Message(r)
         }
-    })
+        Err(IPCDecodeError::NotEnoughBytes) => {
+            // copy the remaining bytes to the start of the buffer
+            adv_buf
+                .list
+                .drain_front(core::mem::take(&mut adv_buf.cursor));
+            DecodeStep::Wait
+        }
+        Err(e) => DecodeStep::Fail(e),
+    }
 }
 
 fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
@@ -2320,65 +2270,43 @@ fn on_data2(send_queue: &SendQueue, all_data: &[u8]) {
     // the vm is freed before the socket closes.
     let global_this = send_queue.get_global_this();
 
-    match send_queue.mode {
-        Mode::Json => {
-            // JSON mode: append to buffer (scans only new data for newline),
-            // then process complete messages using next().
-            send_queue.incoming.with_mut(|inc| {
-                let IncomingBuffer::Json(json_buf) = inc else {
-                    unreachable!()
-                };
-                json_buf.append(data);
-            });
-
-            loop {
-                match decode_next_json(&send_queue.incoming, &global_this) {
-                    DecodeStep::Message(result) => {
-                        deliver(send_queue, result.message, &global_this);
+    // Advanced mode: uses length-prefix, no newline scanning needed.
+    // Decode directly from the incoming chunk. Only a message that is split over reads is buffered.
+    if matches!(send_queue.incoming.get(), IncomingBuffer::Advanced(adv_buf) if adv_buf.is_empty())
+    {
+        loop {
+            match decode_ipc_message(Framing::Advanced, data, &global_this) {
+                Ok(result) => {
+                    data = &data[result.bytes_consumed as usize..];
+                    if !deliver(send_queue, result.message, &global_this) || data.is_empty() {
+                        return;
                     }
-                    step => return finish_decode(send_queue, &step),
                 }
+                Err(IPCDecodeError::NotEnoughBytes) => break,
+                Err(e) => return fail_decode(send_queue, &e),
             }
         }
-        Mode::Advanced => {
-            // Advanced mode: uses length-prefix, no newline scanning needed.
-            // Decode directly from the incoming chunk. Only a message that is split over reads is buffered.
-            let buffered = send_queue.incoming.with_mut(|inc| {
-                let IncomingBuffer::Advanced(adv_buf) = inc else {
-                    unreachable!()
-                };
-                adv_buf.is_not_empty()
-            });
-            if !buffered {
-                loop {
-                    match decode_ipc_message(Mode::Advanced, data, &global_this, None) {
-                        Ok(result) => {
-                            data = &data[result.bytes_consumed as usize..];
-                            if !deliver(send_queue, result.message, &global_this) || data.is_empty()
-                            {
-                                return;
-                            }
-                        }
-                        Err(IPCDecodeError::NotEnoughBytes) => break,
-                        Err(e) => return finish_decode(send_queue, &DecodeStep::Fail(e)),
-                    }
-                }
-            }
+    }
 
-            send_queue.incoming.with_mut(|inc| {
-                let IncomingBuffer::Advanced(adv_buf) = inc else {
-                    unreachable!()
-                };
-                handle_oom(adv_buf.write(data));
-            });
-            loop {
-                match decode_next_advanced(&send_queue.incoming, &global_this) {
-                    DecodeStep::Message(result) => {
-                        deliver(send_queue, result.message, &global_this);
-                    }
-                    step => return finish_decode(send_queue, &step),
-                }
+    send_queue.incoming.with_mut(|inc| match inc {
+        // Scans only the new data for a newline.
+        IncomingBuffer::Json(json_buf) => json_buf.append(data),
+        IncomingBuffer::Advanced(adv_buf) => handle_oom(adv_buf.write(data)),
+    });
+    loop {
+        let step = send_queue.incoming.with_mut(|inc| match inc {
+            IncomingBuffer::Json(json_buf) => decode_next_json(json_buf, &global_this),
+            IncomingBuffer::Advanced(adv_buf) => decode_next_advanced(adv_buf, &global_this),
+        });
+        match step {
+            DecodeStep::Message(result) => {
+                deliver(send_queue, result.message, &global_this);
             }
+            DecodeStep::Wait => {
+                log!("hit NotEnoughBytes");
+                return;
+            }
+            DecodeStep::Fail(e) => return fail_decode(send_queue, &e),
         }
     }
 }

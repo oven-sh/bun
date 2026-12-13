@@ -121,7 +121,6 @@ pub(crate) struct StartOptions {
     pub resp: StoredResponse,
     pub vm: bun_ptr::BackRef<VirtualMachine>,
     pub file_type: FileType,
-    pub pollable: bool,
     /// Byte offset into the file to begin reading from.
     pub offset: u64,
     /// Maximum bytes to send; `None` reads to EOF. For regular files this
@@ -173,7 +172,9 @@ impl StreamOwner {
 
 impl FileResponseStream {
     pub(crate) fn start(opts: StartOptions) {
-        let use_sendfile = can_sendfile(opts.resp.get(), opts.file_type, opts.length);
+        let sendfile_length = opts
+            .length
+            .filter(|&length| can_sendfile(opts.resp.get(), opts.file_type, length));
 
         let owned = RefPtr::new(FileResponseStream {
             ref_count: Cell::new(1),
@@ -181,7 +182,7 @@ impl FileResponseStream {
             event_loop: opts.vm.loop_ctx(),
             fd: opts.fd,
             owner: Cell::new(Some(opts.owner)),
-            mode: Cell::new(if use_sendfile {
+            mode: Cell::new(if sendfile_length.is_some() {
                 Mode::Sendfile
             } else {
                 Mode::Reader
@@ -220,12 +221,12 @@ impl FileResponseStream {
             opts.length
         );
 
-        if use_sendfile {
+        if let Some(remain) = sendfile_length {
             this_ref.sendfile.set(Sendfile {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 socket_fd: resp.get_native_handle(),
                 offset: opts.offset,
-                remain: opts.length.expect("can_sendfile gates None"),
+                remain,
                 #[cfg(any(target_os = "linux", target_os = "android"))]
                 has_set_on_writable: false,
             });
@@ -239,27 +240,20 @@ impl FileResponseStream {
             opts.offset > 0 || (!this_ref.fd.0.is_owned() && opts.file_type == FileType::File);
         this_ref.start_reader(
             opts.file_type,
-            opts.pollable,
             positional.then_some(opts.offset),
             opts.length,
         );
     }
 
     /// Reads with `pread` from `offset`, or with `read` from the fd's position if `None`.
-    fn start_reader(
-        &self,
-        file_type: FileType,
-        pollable: bool,
-        offset: Option<u64>,
-        length: Option<u64>,
-    ) {
+    fn start_reader(&self, file_type: FileType, offset: Option<u64>, length: Option<u64>) {
         let Some(this) = self.self_ref.get().as_ref().map(RefPtr::as_ptr) else {
             return;
         };
         let reader = &self.reader;
+        let pollable = file_type != FileType::File;
         reader.update_flags(|f| {
-            f.set(ReaderFlags::POLLABLE, pollable);
-            f.set(ReaderFlags::NONBLOCKING, file_type != FileType::File);
+            f.set(ReaderFlags::POLLABLE | ReaderFlags::NONBLOCKING, pollable);
             f.set(ReaderFlags::SOCKET, file_type == FileType::Socket);
         });
         // The reader reports the end of the body as EOF, so `on_read_chunk` ends the response there like at a real EOF.
@@ -438,7 +432,7 @@ impl FileResponseStream {
                 sys::E::EINVAL | sys::E::ENOSYS | sys::E::ENOTSUP | sys::E::EPERM => {
                     self.mode.set(Mode::Reader);
                     let sf = self.sendfile.get();
-                    self.start_reader(FileType::File, false, Some(sf.offset), Some(sf.remain));
+                    self.start_reader(FileType::File, Some(sf.offset), Some(sf.remain));
                     return true;
                 }
                 _ => {
@@ -567,7 +561,7 @@ impl FileResponseStream {
     }
 }
 
-fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> bool {
+fn can_sendfile(resp: AnyResponse, file_type: FileType, length: u64) -> bool {
     // Matches the cfg on `on_sendfile`. macOS is excluded: XNU's sendfile can
     // sleep uninterruptibly under mbuf pressure, leaving the process unkillable;
     // the BufferedReader path stays non-blocking.
@@ -586,8 +580,7 @@ fn can_sendfile(resp: AnyResponse, file_type: FileType, length: Option<u64>) -> 
         if file_type != FileType::File {
             return false;
         }
-        let Some(len) = length else { return false };
         // Below ~1MB the syscall + dual-readiness overhead doesn't pay off.
-        len >= (1 << 20)
+        length >= (1 << 20)
     }
 }

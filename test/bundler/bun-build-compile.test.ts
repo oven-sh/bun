@@ -2281,6 +2281,7 @@ export function inOther() {
     // Test with default target (current platform)
     const result = await Bun.build({
       entrypoints: [join(dir + "", "app.js")],
+      outdir: String(dir),
       compile: {
         outfile: "app-with-resources",
       },
@@ -2288,7 +2289,7 @@ export function inOther() {
 
     expect(result.success).toBe(true);
     expect(result.outputs.length).toBe(1);
-    expect(result.outputs[0].path).toEndWith(isWindows ? "app-with-resources.exe" : "app-with-resources");
+    expect(result.outputs[0].path).toBe(join(String(dir), isWindows ? "app-with-resources.exe" : "app-with-resources"));
 
     // The test passes if compilation succeeds - the actual embedded resource
     // path handling is verified by the successful compilation

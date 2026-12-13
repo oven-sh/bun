@@ -12,7 +12,6 @@ use bun_semver::semver_string::{
 };
 use bun_semver::{self as Semver, ExternalString, String};
 
-use crate::bin_real::ToJsonStyle;
 use crate::config_version::ConfigVersion;
 use crate::extract_tarball as ExtractTarball;
 use crate::integrity::Integrity;
@@ -765,7 +764,7 @@ impl Stringifier {
                                 })?;
 
                                 // TODO(dylan-conway) move this to "workspaces" object
-                                pkg_bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+                                pkg_bin.to_json(
                                     None,
                                     buf,
                                     extern_strings,
@@ -1072,7 +1071,7 @@ impl Stringifier {
                     b" \"bin\": "
                 },
             )?;
-            bin.to_json::<_, { ToJsonStyle::SingleLine }>(
+            bin.to_json(
                 None,
                 buf,
                 extern_strings,
@@ -1163,7 +1162,7 @@ impl Stringifier {
                 } else {
                     writer.write_all(b"\"bin\": ")?;
                 }
-                bin.to_json::<_, { ToJsonStyle::MultiLine }>(
+                bin.to_json(
                     Some(indent),
                     buf,
                     extern_strings,
@@ -2160,24 +2159,20 @@ pub(crate) fn parse_into_binary_lockfile(
 
         // versions are optional
         if let Some(version_expr) = value.get(b"version") {
-            if !version_expr.is_string() {
+            let Some(version) = version_expr.as_utf8_string_literal() else {
                 fail!(
                     InvalidWorkspaceObject,
                     at_value(version_expr.loc),
                     b"Expected a string version property"
                 );
-            }
+            };
 
-            let version_str = sbuf!(lockfile).append(
-                version_expr
-                    .as_utf8_string_literal()
-                    .expect("infallible: is_string checked"),
-            )?;
+            let version_str = sbuf!(lockfile).append(version)?;
 
             let parsed = Semver::Version::parse(
                 version_str.sliced(lockfile.buffers.string_bytes.as_slice()),
             );
-            if !parsed.valid {
+            if !parsed.is_valid() {
                 fail!(
                     InvalidSemver,
                     at_value(version_expr.loc),

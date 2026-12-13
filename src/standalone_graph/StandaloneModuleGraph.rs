@@ -522,7 +522,7 @@ impl StandaloneModuleGraph {
             .filter(|f| f.loader.is_javascript_like() || !f.bytecode.is_empty())
             .map(|f| {
                 (if f.bytecode.is_empty() {
-                    f.contents.len()
+                    f.contents().len()
                 } else if self.linked_bytecode_payload.is_some() {
                     0 // every file has the same payload: counted once below
                 } else {
@@ -972,14 +972,12 @@ mod elf {
 pub struct File {
     pub name: &'static [u8],
     pub loader: Loader,
-    pub contents: &'static ZStr,
+    body: Body,
     sourcemap: bun_threading::Guarded<LazySourceMap>,
     /// VM-independent `webcore::Blob` template (store, content type, shared name); see
     /// `standalone_graph_jsc::file_blob`.
     pub cached_blob: std::sync::OnceLock<NonNull<Blob>>,
-    pub encoding: Encoding,
     wtf_string: std::sync::OnceLock<BunString>,
-    utf8: std::sync::OnceLock<Box<[u8]>>,
     // BACKREF into the embedded section; JSC mutates the bytecode buffer in place.
     // Built with a payload order file, this is the one payload all files share, and the file's own cache entry
     // starts `bytecode_entry_offset` into it.
@@ -997,7 +995,50 @@ pub struct File {
     pub prelinked_index: u32,
 }
 
+/// Two variants: the tag fits in the niche of the reference, a third would grow every `File`.
+enum Body {
+    Bytes {
+        contents: &'static ZStr,
+        encoding: ByteEncoding,
+    },
+    Utf16 {
+        contents: &'static ZStr,
+        utf8: std::sync::OnceLock<Box<[u8]>>,
+    },
+}
+
+enum ByteEncoding {
+    Binary,
+    Latin1,
+}
+
+impl Body {
+    fn new(contents: &'static ZStr, encoding: Encoding) -> Self {
+        let encoding = match encoding {
+            Encoding::Binary => ByteEncoding::Binary,
+            Encoding::Latin1 => ByteEncoding::Latin1,
+            Encoding::Utf16 => {
+                let utf8 = std::sync::OnceLock::new();
+                return Body::Utf16 { contents, utf8 };
+            }
+        };
+        Body::Bytes { contents, encoding }
+    }
+}
+
+/// `to_bytes` writes UTF-16 at an even offset of a page-aligned section.
+fn utf16_units(contents: &'static ZStr) -> &'static [u16] {
+    bun_core::cast_slice(contents.as_bytes())
+}
+
 impl File {
+    /// The bytes in the section.
+    pub fn contents(&self) -> &'static [u8] {
+        match self.body {
+            Body::Bytes { contents, .. } | Body::Utf16 { contents, .. } => contents.as_bytes(),
+        }
+    }
+
     /// A text import stored as a string body by `encode_text_module`.
     pub fn is_text_module(&self) -> bool {
         self.loader == Loader::Text
@@ -1009,21 +1050,14 @@ impl File {
             && (self.side == FileSide::Client || !self.loader.is_javascript_like())
     }
 
-    /// An `Encoding::Utf16` body as code units.
-    fn utf16_units(&self) -> &'static [u16] {
-        debug_assert!(self.encoding == Encoding::Utf16);
-        // `to_bytes` writes UTF-16 at an even offset of a page-aligned section.
-        bun_core::cast_slice(self.contents.as_bytes())
-    }
-
     /// `contents` as the file's bytes: the section itself, or a UTF-8 transcode of a UTF-16 body made once.
     pub fn utf8_contents(&self) -> &[u8] {
-        if self.encoding != Encoding::Utf16 {
-            return self.contents.as_bytes();
+        match &self.body {
+            Body::Bytes { contents, .. } => contents.as_bytes(),
+            Body::Utf16 { contents, utf8 } => utf8.get_or_init(|| {
+                bun_core::strings::to_utf8_alloc_with_type(utf16_units(contents)).into_boxed_slice()
+            }),
         }
-        self.utf8.get_or_init(|| {
-            bun_core::strings::to_utf8_alloc_with_type(self.utf16_units()).into_boxed_slice()
-        })
     }
 
     pub fn stat(&self) -> Stat {
@@ -1050,23 +1084,31 @@ impl File {
     /// One shared impl per process (see `BunString::make_thread_shareable`); Latin-1/UTF-16
     /// are zero-copy externals over the immortal section.
     pub fn to_wtf_string(&self) -> BunString {
-        if self.contents.is_empty() {
+        if self.contents().is_empty() {
             return BunString::EMPTY;
         }
         self.wtf_string
             .get_or_init(|| {
-                let mut s = match self.encoding {
-                    Encoding::Binary => BunString::clone_utf8(self.contents.as_bytes()),
-                    Encoding::Latin1 if self.source_hash != 0 => {
-                        // Already thread-shareable: hash known, never atomized.
-                        return BunString::create_static_external_latin1_with_hash(
-                            self.contents.as_bytes(),
-                            self.source_hash,
-                        );
+                let mut s = match self.body {
+                    Body::Bytes {
+                        contents,
+                        encoding: ByteEncoding::Binary,
+                    } => BunString::clone_utf8(contents.as_bytes()),
+                    Body::Bytes {
+                        contents,
+                        encoding: ByteEncoding::Latin1,
+                    } => {
+                        if self.source_hash != 0 {
+                            // Already thread-shareable: hash known, never atomized.
+                            return BunString::create_static_external_latin1_with_hash(
+                                contents.as_bytes(),
+                                self.source_hash,
+                            );
+                        }
+                        BunString::create_static_external(contents.as_bytes())
                     }
-                    Encoding::Latin1 => BunString::create_static_external(self.contents.as_bytes()),
-                    Encoding::Utf16 => {
-                        let units = self.utf16_units();
+                    Body::Utf16 { contents, .. } => {
+                        let units = utf16_units(contents);
                         if self.source_hash != 0 {
                             return BunString::create_static_external_utf16_with_hash(
                                 units,
@@ -1111,10 +1153,10 @@ impl File {
                 let mut stored =
                     SourceMap::ParsedSourceMap::from_internal(parts.mapping_blob.into());
 
-                // PERF: `external_source_names` is `Vec<Box<[u8]>>` so we
+                // PERF: `external_source_names` owns its names so we
                 // copy the section bytes. Could switch
                 // the field to `Vec<&'static [u8]>` for the standalone path.
-                let file_names: Vec<Box<[u8]>> = (parts.file_names.iter())
+                let file_names: Box<[Box<[u8]>]> = (parts.file_names.iter())
                     .map(|name| Box::from(serialized.get(name.get()).unwrap_or_default()))
                     .collect();
                 let decompressed_contents_slice: Vec<std::sync::OnceLock<Vec<u8>>> =
@@ -1497,7 +1539,7 @@ impl StandaloneModuleGraph {
                 File {
                     name: name.as_bytes(),
                     loader: module.loader,
-                    contents,
+                    body: Body::new(contents, module.encoding),
                     sourcemap: bun_threading::Guarded::new(if module.sourcemap.length > 0 {
                         LazySourceMap::Serialized(SerializedSourceMap {
                             bytes: sourcemap_bytes,
@@ -1539,9 +1581,7 @@ impl StandaloneModuleGraph {
                     module_format: module.module_format,
                     side: module.side,
                     cached_blob: std::sync::OnceLock::new(),
-                    encoding: module.encoding,
                     wtf_string: std::sync::OnceLock::new(),
-                    utf8: std::sync::OnceLock::new(),
                     prelinked_index: file_prelinked_index[i],
                 },
             );
@@ -2442,30 +2482,23 @@ pub(crate) fn inject(
 
     let cloned_executable_fd = temporary.file.fd();
     if !temporary.is_clone {
-        let template = 'brk2: {
-            for retry in 0..3 {
-                match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
-                    Ok(res) => break 'brk2 Syscall::CloseOnDrop::new(res),
-                    Err(err) => {
-                        if retry < 2 {
-                            match err.get_errno() {
-                                // try again
-                                bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY => {
-                                    continue;
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        bun_core::pretty_errorln!(
-                            "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
-                            err
-                        );
-                        return None;
-                    }
+        let mut retries = 0..2;
+        let template = loop {
+            match Syscall::open(self_exe, bun_sys::O::CLOEXEC | bun_sys::O::RDONLY, 0) {
+                Ok(res) => break Syscall::CloseOnDrop::new(res),
+                Err(err)
+                    if matches!(
+                        err.get_errno(),
+                        bun_sys::E::EPERM | bun_sys::E::EAGAIN | bun_sys::E::EBUSY
+                    ) && retries.next().is_some() => {}
+                Err(err) => {
+                    bun_core::pretty_errorln!(
+                        "<r><red>error<r><d>:<r> failed to open bun executable to copy from as read-only\n{}",
+                        err
+                    );
+                    return None;
                 }
             }
-            unreachable!()
         };
 
         // From the template's bytes: every executable for Windows, and a trimmed one, for ELF if it has compiled code.
@@ -2828,10 +2861,7 @@ pub(crate) fn download_to_path(
             // `refresher.end()` below is sufficient: no fallible call sits between
             // `refresher.start` and it, so every exit path (including the
             // error returns after it) ends the node exactly once.
-            // Note: reshaped for borrowck — `get_http_proxy_for` borrows
-            // `env` for the proxy URL lifetime; read the bool first.
             let reject_unauthorized = env.get_tls_reject_unauthorized();
-            let http_proxy: Option<bun_url::URL<'_>> = env.get_http_proxy_for(&url);
             refresher.start(b"Downloading", 0);
 
             let mut async_http = bun_http::AsyncHTTP::init_sync(
@@ -2840,7 +2870,6 @@ pub(crate) fn download_to_path(
                 Default::default(),
                 b"",
                 b"",
-                http_proxy,
                 bun_http::ProxySettings::from_env(env),
                 bun_http::FetchRedirect::Follow,
             );
@@ -3463,7 +3492,7 @@ impl StandaloneModuleGraph {
             address_span(
                 startup
                     .iter()
-                    .map(|f| (f.contents.as_bytes().as_ptr(), f.contents.len())),
+                    .map(|f| (f.contents().as_ptr(), f.contents().len())),
             )
         };
         let Some((lo, hi)) = span else {
@@ -3547,7 +3576,7 @@ impl StandaloneModuleGraph {
             self.files
                 .values()
                 .iter()
-                .map(|f| (f.contents.as_bytes().as_ptr(), f.contents.len())),
+                .map(|f| (f.contents().as_ptr(), f.contents().len())),
         )?;
         let page = bun_alloc::page_size();
         let start = (lo + page - 1) & !(page - 1);

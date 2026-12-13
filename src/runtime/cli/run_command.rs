@@ -51,9 +51,16 @@ impl NpmArgs {
 /// behavior.
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCfg {
-    pub(crate) bin_dirs_only: bool,
+    pub(crate) invocation: Invocation,
     pub(crate) log_errors: bool,
-    pub(crate) allow_fast_run_for_extensions: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// `bun <target>`: a file with a known extension comes before a script, and `$PATH` is not searched.
+    Bare,
+    /// `bun run <target>`
+    Run,
 }
 
 /// Per-caller knobs for [`RunCommand::configure_env_for_run`] and
@@ -1038,10 +1045,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let escaped_period = escape_for_js_string(&ctx.runtime_options.cron_period);
             let cron_script = format!(
                 "const mod = await import(\"{path}\");\n\
-                 const scheduled = (mod.default || mod).scheduled;\n\
-                 if (typeof scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
+                 const handler = mod.default || mod;\n\
+                 if (typeof handler.scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
                  const controller = {{ cron: \"{period}\", type: \"scheduled\", scheduledTime: Date.now() }};\n\
-                 await scheduled(controller);\n",
+                 await handler.scheduled(controller);\n",
                 path = bstr::BStr::new(&escaped_path),
                 period = bstr::BStr::new(&escaped_period),
             );
@@ -2169,18 +2176,18 @@ impl RunCommand {
                         let code = exit_code.code;
                         if code != 0 {
                             if !silent {
-                                let is_probably_trying_to_run_a_pkg_script =
-                                    original_script_for_bun_run.is_some()
-                                        && ((code == 1
-                                            && original_script_for_bun_run.unwrap() == b"test")
+                                let probably_a_pkg_script =
+                                    original_script_for_bun_run.filter(|&script| {
+                                        (code == 1 && script == b"test")
                                             || (code == 2
                                                 && strings::eql_any_comptime(
-                                                    original_script_for_bun_run.unwrap(),
+                                                    script,
                                                     &[b"install", b"kill", b"link"],
                                                 )
-                                                && ctx.positionals.len() == 1));
+                                                && ctx.positionals.len() == 1)
+                                    });
 
-                                if is_probably_trying_to_run_a_pkg_script {
+                                if let Some(script) = probably_a_pkg_script {
                                     // if you run something like `bun run test`,
                                     // you get a confusing message because you
                                     // don't usually think about your global
@@ -2200,7 +2207,7 @@ impl RunCommand {
                                     );
                                     bun_core::note!(
                                         "a package.json script \"{}\" was not found",
-                                        bstr::BStr::new(original_script_for_bun_run.unwrap()),
+                                        bstr::BStr::new(script),
                                     );
                                 }
                                 // 128 + 2 is the exit code of a process killed
@@ -2234,7 +2241,6 @@ impl RunCommand {
     /// Dispatch `bun run <target>`: classify as file path vs. package.json
     pub(crate) fn exec_with_cfg(ctx: &mut ContextData, cfg: ExecCfg) -> crate::Result<bool> {
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
-        let bin_dirs_only = cfg.bin_dirs_only;
         let log_errors = cfg.log_errors;
 
         // ── find what to run ────────────────────────────────────────────────
@@ -2260,7 +2266,7 @@ impl RunCommand {
         if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
-        } else if cfg.allow_fast_run_for_extensions {
+        } else if cfg.invocation == Invocation::Bare {
             if let Some(l) = Self::default_loader_for(target_name) {
                 if l.can_be_run_by_bun() || l == Loader::Md {
                     try_fast_run = true;
@@ -2561,7 +2567,7 @@ impl RunCommand {
             let top_level_dir = fs.top_level_dir();
             let path = env_loader.get(b"PATH").unwrap_or(b"");
             let mut path_for_which = path;
-            if bin_dirs_only {
+            if cfg.invocation == Invocation::Bare {
                 if original_path.len() < path.len() {
                     path_for_which = &path[..path.len() - (original_path.len() + 1)];
                 } else {
@@ -3036,7 +3042,6 @@ impl RunCommand {
                 b"",
                 b"",
                 None,
-                None,
                 bun_http::FetchRedirect::Follow,
             )
         }));
@@ -3362,11 +3367,8 @@ impl RunCommand {
                         }
                     }
 
-                    let keys = scripts.keys();
-                    let mut key_i: usize = 0;
-                    'loop_: while key_i < keys.len() {
-                        let key: &[u8] = &keys[key_i];
-                        key_i += 1;
+                    'loop_: for (key, &command) in scripts.keys().iter().zip(scripts.values()) {
+                        let key: &[u8] = key;
 
                         if FILTER == Filter::ScriptExclude {
                             for default in reject_list {
@@ -3396,7 +3398,7 @@ impl RunCommand {
                         let entry_item = results.get_or_put_assume_capacity(Box::from(key));
 
                         if FILTER == Filter::ScriptAndDescriptions && max_description_len > 0 {
-                            let mut description: &[u8] = *scripts.get(key).unwrap();
+                            let mut description: &[u8] = command;
 
                             // When the command starts with something like
                             // NODE_OPTIONS='--max-heap-size foo' bar

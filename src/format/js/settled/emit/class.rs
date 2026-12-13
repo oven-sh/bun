@@ -168,7 +168,7 @@ impl Emitter<'_, '_> {
         match node.kind {
             K::Field => {
                 self.assignment_like(id);
-                if !self.has_semicolons && self.field_may_need_semicolon(node) {
+                if self.semicolons.is_as_needed() && self.field_may_need_semicolon(node) {
                     self.give_up();
                 }
                 self.semicolon();

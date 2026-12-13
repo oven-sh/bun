@@ -150,11 +150,15 @@ pub(crate) struct InlineSnapshotToWrite {
     pub(crate) is_added: bool,
     /// static lifetime
     pub(crate) kind: &'static [u8],
-    /// owned (was: owned by Snapshots.allocator)
-    pub(crate) start_indent: Option<Box<[u8]>>,
-    /// owned (was: owned by Snapshots.allocator)
-    pub(crate) end_indent: Option<Box<[u8]>>,
+    pub(crate) indent: Option<InlineIndent<Box<[u8]>>>,
     pub(crate) flavor: Flavor,
+}
+
+/// How an inline snapshot is indented in the test file.
+pub(crate) struct InlineIndent<Bytes> {
+    pub(crate) start: Bytes,
+    /// In front of the closing backtick.
+    pub(crate) end: Bytes,
 }
 
 impl InlineSnapshotToWrite {
@@ -988,9 +992,9 @@ impl Snapshots {
 
                 // preserve existing indentation level, otherwise indent the same as the start position plus two spaces
                 let mut needs_more_spaces = false;
-                let start_indent: &[u8] = match &ils.start_indent {
-                    Some(s) => s,
-                    None => 'd: {
+                let (start_indent, end_indent): (&[u8], &[u8]) = match &ils.indent {
+                    Some(indent) => (&indent.start, &indent.end),
+                    None => {
                         let source_until_final_start = &source.contents[..final_start_usize];
                         let line_start =
                             match strings::last_index_of_char(source_until_final_start, b'\n') {
@@ -1003,7 +1007,7 @@ impl Snapshots {
                             .position(|&c| c != b' ' && c != b'\t')
                             .unwrap_or(tail.len());
                         needs_more_spaces = true;
-                        break 'd &tail[..indent_count];
+                        (&tail[..indent_count], &tail[..indent_count])
                     }
                 };
 
@@ -1012,20 +1016,15 @@ impl Snapshots {
                     // append starting newline
                     re_indented_string.extend_from_slice(b"\n");
                     let mut re_indented_source = &ils.value[1..];
-                    while !re_indented_source.is_empty() {
+                    while let Some(&first) = re_indented_source.first() {
                         let next_newline =
                             match strings::index_of_char_usize(re_indented_source, b'\n') {
                                 Some(a) => a + 1,
                                 None => re_indented_source.len(),
                             };
                         let segment = &re_indented_source[..next_newline];
-                        if segment.is_empty() {
-                            // last line; loop already exited
-                            unreachable!();
-                        } else if segment == b"\n" {
-                            // zero length line. no indent.
-                        } else {
-                            // regular line. indent.
+                        // A zero length line has no indent.
+                        if first != b'\n' {
                             re_indented_string.extend_from_slice(start_indent);
                             if needs_more_spaces {
                                 let by_tab =
@@ -1037,8 +1036,7 @@ impl Snapshots {
                         re_indented_source = &re_indented_source[next_newline..];
                     }
                     // indent before backtick
-                    re_indented_string
-                        .extend_from_slice(ils.end_indent.as_deref().unwrap_or(start_indent));
+                    re_indented_string.extend_from_slice(end_indent);
                     &re_indented_string
                 } else {
                     &ils.value
@@ -1051,8 +1049,7 @@ impl Snapshots {
                 js_printer::write_pre_quoted_string(
                     re_indented,
                     &mut result_text,
-                    b'`',
-                    false,
+                    js_printer::StringSyntax::Js { quote_char: b'`' },
                     false,
                     strings::Encoding::Utf8,
                 )?;

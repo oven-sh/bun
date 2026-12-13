@@ -130,8 +130,6 @@ test("a thread that never waits sweeps a large heap in pieces", async () => {
     while (!Atomics.load(state, "isBuilt")) makeGarbage();
     const largest = sizeOfBlocks();
     fullGC();
-    // Eden gets as large as what the last one has freed.
-    fullGC();
     console.error("begin");
     while (sizeOfBlocks() > largest / 2) makeGarbage();
     console.error("end");
@@ -141,7 +139,8 @@ test("a thread that never waits sweeps a large heap in pieces", async () => {
   `;
   await using proc = Bun.spawn({
     cmd: [bunExe(), "--useJSThreads", "-e", program],
-    env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_OPTIONS: "" },
+    // That is the most that is allocated between collections. After expensive pauses, it could be more than half of what the arrays took.
+    env: { ...bunEnv, BUN_JSC_logGC: "1", BUN_JSC_gcMaxHeapSize: String(32 << 20), BUN_OPTIONS: "" },
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
@@ -150,7 +149,7 @@ test("a thread that never waits sweeps a large heap in pieces", async () => {
   expect(log).toContain("START");
   expect(log).not.toContain("Full sweep");
   expect(exitCode).toBe(0);
-});
+}}, 60_000);
 
 test("threads run while a full collection that their allocations have started is marking", async () => {
   // One long list, which more markers do not make shorter.

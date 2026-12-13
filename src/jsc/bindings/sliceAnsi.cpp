@@ -921,7 +921,7 @@ static std::optional<WTF::String> emitSliceStreaming(
 
     // Pending ANSI: sequences seen since the last visible char. Flushed when
     // the NEXT visible char reveals whether they're inside a continuation
-    // (flush all) or past a break (filter close-only). Usually 0-1 spans, but the input decides how many.
+    // (flush all, or with an ellipsis append now and apply when the cluster ends) or past a break (filter close-only). Usually 0-1 spans, but the input decides how many.
     struct Pending {
         const Char* start;
         const Char* end;

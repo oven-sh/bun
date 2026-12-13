@@ -1473,6 +1473,7 @@ describe("Headers", () => {
         const wide = to16(s);
         // JSC stores the empty string and a string of one Latin-1 character as 8-bit.
         if (len >= 2) expect(wide).toBeUTF16String();
+        else expect(wide).toBeLatin1String();
         expect(lowercaseHeaderNameSIMD(wide)).toBe(scalarLower(s));
       }
     });

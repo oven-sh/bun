@@ -25,12 +25,12 @@ impl<S: Storage> FileIn<S> {
         }
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_property_key(&self, p: PropId) -> PropKey {
         self.runtime_key(self[p].key, self[p].pos)
     }
 
-    #[inline]
+    #[inline(never)]
     pub fn runtime_member_key(&self, m: MemberId) -> PropKey {
         self.runtime_key(self[m].key, self[m].name_pos)
     }

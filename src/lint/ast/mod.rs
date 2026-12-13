@@ -780,7 +780,7 @@ impl<'a> File<'a> {
 
     /// `flags` without the modifiers that come from JSDoc tags such as `@private`. Of those flags, it keeps only the
     /// ones in `source_modifiers`, the modifiers in the source.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn source_flags(
         &'a self,
         flags: Flags,

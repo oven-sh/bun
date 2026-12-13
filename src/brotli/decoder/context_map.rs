@@ -15,7 +15,9 @@ enum Phase {
     TreeCount,
     MaxRunLength,
     Code,
-    Values,
+    Values {
+        next: usize,
+    },
     Transform,
 }
 
@@ -26,7 +28,6 @@ pub(super) struct ContextMap {
     pub(super) tree_count: u32,
     phase: Phase,
     max_run_length_code: u32,
-    next: usize,
 }
 
 impl ContextMap {
@@ -56,7 +57,6 @@ impl ContextMap {
                         .try_reserve(size)
                         .map_err(|_| DecodeError::AllocContextMap)?;
                     memory::resize(&mut self.trees, size, 0);
-                    self.next = 0;
                     Phase::MaxRunLength
                 }
                 Phase::MaxRunLength => {
@@ -72,10 +72,10 @@ impl ContextMap {
                 Phase::Code => {
                     let alphabet = Alphabet::new(self.tree_count + self.max_run_length_code);
                     forest.push_symbols(codes.read(alphabet, reader)?)?;
-                    Phase::Values
+                    Phase::Values { next: 0 }
                 }
-                Phase::Values => {
-                    self.read_values(reader, forest)?;
+                Phase::Values { next } => {
+                    self.read_values(next, reader, forest)?;
                     forest.pop();
                     Phase::Transform
                 }
@@ -92,11 +92,12 @@ impl ContextMap {
 
     fn read_values(
         &mut self,
+        mut next: usize,
         reader: &mut BitReader<'_>,
         forest: &Forest<Symbol>,
     ) -> Result<(), Stop> {
         let tree = forest.tree(forest.len().wrapping_sub(1))?;
-        let (mut local, mut next, max_run) = (*reader, self.next, self.max_run_length_code);
+        let (mut local, max_run) = (*reader, self.max_run_length_code);
         let mut read = || -> Result<(), Stop> {
             while let Some(slot) = self.trees.get_mut(next) {
                 local.refill();
@@ -110,9 +111,9 @@ impl ContextMap {
             Ok(())
         };
         let result = read();
-        (*reader, self.next) = (local, next);
+        (*reader, self.phase) = (local, Phase::Values { next });
         result?;
-        if self.next > self.trees.len() {
+        if next > self.trees.len() {
             return Err(DecodeError::ContextMapRepeat.into());
         }
         Ok(())

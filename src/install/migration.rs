@@ -85,7 +85,7 @@ pub(crate) fn record_workspace(
     if let Some(version) = version {
         let version = sbuf!(this).append(version)?;
         let parsed = Semver::Version::parse(version.sliced(string_bytes!(this)));
-        if parsed.valid && parsed.wildcard == Wildcard::None {
+        if parsed.is_valid() && parsed.wildcard == Wildcard::None {
             this.workspace_versions
                 .put(name_hash, parsed.version.min())?;
         }

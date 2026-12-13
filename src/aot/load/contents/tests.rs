@@ -2634,6 +2634,32 @@ fn a_name_that_a_test_adds_to_a_builtin_counts_as_a_replacement_for_the_library(
 }
 
 #[test]
+fn prototype_functions_are_replaced_where_a_test_gets_at_them_or_at_process() {
+    let head = "import { test } from \"bun:test\";\ntest(\"t\", () => {});\n";
+    for (text, can_replace) in [
+        ("[1].map(String);\n", false),
+        ("[1].filter(Boolean);\n", false),
+        ("console.log(Math, JSON, Array.prototype);\n", false),
+        ("Array.from = () => [];\n", false),
+        ("[1].map(Object);\n", true),
+        ("Object.getPrototypeOf = () => null;\n", true),
+        ("Object.setPrototypeOf = () => null;\n", true),
+        ("globalThis.process = {};\n", true),
+        ("[1].map(it => it(globalThis));\n", true),
+        ("globalThis[Math.random()] = 1;\n", true),
+    ] {
+        let source = format!("{head}{text}");
+        load(&test_run(&[("a.test.ts", &source)]), |loaded| {
+            assert_eq!(
+                loaded.contents.can_replace_prototype_functions(),
+                can_replace,
+                "{text}"
+            );
+        });
+    }
+}
+
+#[test]
 fn object_that_may_be_written_is_not_an_object_that_is_replaced() {
     let writes: [(&str, &[BuiltinId], &[BuiltinId]); 3] = [
         (

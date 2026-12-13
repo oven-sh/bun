@@ -1161,6 +1161,7 @@ impl<'a> Build<'a> {
                     can_be_cluster_worker: roots.imports_cluster || can_load_code_at_run_time,
                     can_replace_builtins: contents.can_replace_builtins(),
                     can_replace_builtin_functions: contents.can_replace_builtin_functions(),
+                    can_replace_prototype_functions: contents.can_replace_prototype_functions(),
                     process_reaches_code_on_its_prototypes: can_load_code_at_run_time
                         || contents.process_reaches_code_on_its_prototypes,
                     warnings_load_events: can_load_code_at_run_time

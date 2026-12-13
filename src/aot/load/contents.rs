@@ -145,6 +145,22 @@ impl ProgramContents {
         !self.replaced_builtins.is_empty()
     }
 
+    pub(crate) fn can_replace_prototype_functions(&self) -> bool {
+        const LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED: BuiltinId = BuiltinId::Function;
+        [
+            BuiltinId::ObjectGetPrototypeOf,
+            BuiltinId::ObjectSetPrototypeOf,
+            BuiltinId::Process,
+            LISTED_WHERE_ANY_GLOBAL_MAY_BE_REPLACED,
+        ]
+        .iter()
+        .any(|place| {
+            self.replaced_builtins
+                .binary_search(&place.to_wire())
+                .is_ok()
+        })
+    }
+
     pub(crate) fn is_followed_worker(&self, file: FileId, at: ExprId) -> bool {
         self.followed_workers.contains(&(file, at))
     }

@@ -286,10 +286,12 @@ fn run_cipher_on_buffer<'a>(
 fn encrypt_or_decrypt<'a>(
     cx: &mut JsScope<'a>,
     args: Args<'a>,
-    method: &'static str,
     direction: CipherDirection,
-    usage: KeyUsage,
 ) -> Promise<'a> {
+    let (method, usage) = match direction {
+        CipherDirection::Encrypt => ("encrypt", KeyUsage::Encrypt),
+        CipherDirection::Decrypt => ("decrypt", KeyUsage::Decrypt),
+    };
     let mut args = Arguments::new(&cx.heap, method, args, 3)?;
     let algorithm = args.take().algorithm(cx)?;
     let key = args.take().key(&cx.heap)?;
@@ -302,23 +304,11 @@ fn encrypt_or_decrypt<'a>(
 
 impl SubtleCrypto {
     pub(crate) fn encrypt<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
-        encrypt_or_decrypt(
-            cx,
-            args,
-            "encrypt",
-            CipherDirection::Encrypt,
-            KeyUsage::Encrypt,
-        )
+        encrypt_or_decrypt(cx, args, CipherDirection::Encrypt)
     }
 
     pub(crate) fn decrypt<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {
-        encrypt_or_decrypt(
-            cx,
-            args,
-            "decrypt",
-            CipherDirection::Decrypt,
-            KeyUsage::Decrypt,
-        )
+        encrypt_or_decrypt(cx, args, CipherDirection::Decrypt)
     }
 
     pub(crate) fn sign<'a>(&self, cx: &mut JsScope<'a>, args: Args<'a>) -> Promise<'a> {

@@ -29,6 +29,20 @@ use std::cell::{Cell, RefCell};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicU16, Ordering};
 
+/// `includeArrowFunctions` of `GetThisContainer`
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IncludeArrowFunctions {
+    No,
+    Yes,
+}
+
+/// `includeClassComputedPropertyName` of `GetThisContainer`
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub enum IncludeClassComputedPropertyName {
+    No,
+    Yes,
+}
+
 macro_rules! kinds {
     ($($name:ident)*) => {
         /// `ast.Kind`
@@ -492,7 +506,7 @@ impl ToNode for TupleElemId {
     /// An element without a name, `?` or `...` is represented by its type.
     fn to_node(self, file: &File) -> Node {
         match file.tuple_elems.get(self.idx()) {
-            Some(element) if element.name.is_none() && !element.optional && !element.rest => {
+            Some(element) if element.name.is_none() && !element.optional && !element.is_rest() => {
                 element.ty.row(file)
             }
             Some(_) => self.row(file),
@@ -2189,7 +2203,7 @@ impl<'s> File<'s> {
             NodeData::ImportSpec(_) => Kind::ImportSpecifier,
             NodeData::ExportSpec(_) => Kind::ExportSpecifier,
             NodeData::TupleElem(e) if self[e].name.is_some() => Kind::NamedTupleMember,
-            NodeData::TupleElem(e) if self[e].rest => Kind::RestType,
+            NodeData::TupleElem(e) if self[e].is_rest() => Kind::RestType,
             NodeData::TupleElem(_) => Kind::OptionalType,
             NodeData::Modifier(m) => match self[m].kind {
                 ModifierKind::Decorator(_) => Kind::Decorator,
@@ -2786,7 +2800,7 @@ impl<'s> File<'s> {
             (Part::PropertyName, NodeData::PatProp(p)) => self[p].key_pos,
             (Part::Name, NodeData::EnumMember(m)) => self[m].pos,
             (Part::Name, NodeData::TypeParam(p)) => self[p].pos,
-            (Part::Name, NodeData::TupleElem(e)) if self[e].rest => {
+            (Part::Name, NodeData::TupleElem(e)) if self[e].is_rest() => {
                 self.token_after(self[e].start + b"...".len() as u32)
             }
             (Part::Name, NodeData::TupleElem(e)) => self[e].start,
@@ -3459,12 +3473,22 @@ impl File<'_> {
         }
     }
 
+    /// `GetThisContainer`, including neither arrow functions nor the computed property names of classes.
+    #[inline]
+    pub fn get_this_container(&self, node: Node) -> Node {
+        self.get_this_container_ex(
+            node,
+            IncludeArrowFunctions::No,
+            IncludeClassComputedPropertyName::No,
+        )
+    }
+
     /// `GetThisContainer`
-    pub fn get_this_container(
+    pub fn get_this_container_ex(
         &self,
         node: Node,
-        include_arrow_functions: bool,
-        include_class_computed_property_name: bool,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
     ) -> Node {
         self.this_container_from(
             self.parent(node),
@@ -3477,8 +3501,8 @@ impl File<'_> {
     pub fn this_container_from(
         &self,
         mut node: Node,
-        include_arrow_functions: bool,
-        include_class_computed_property_name: bool,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
     ) -> Node {
         loop {
             let step = self.this_container_or_node_around(
@@ -3499,8 +3523,8 @@ impl File<'_> {
     pub fn this_container_or_node_around(
         &self,
         mut node: Node,
-        include_arrow_functions: bool,
-        include_class_computed_property_name: bool,
+        include_arrow_functions: IncludeArrowFunctions,
+        include_class_computed_property_name: IncludeClassComputedPropertyName,
     ) -> ControlFlow<Node, Node> {
         use Kind::*;
         if self.is_plain_expression(node) {
@@ -3510,7 +3534,9 @@ impl File<'_> {
             Unknown => return ControlFlow::Break(Node::NONE),
             ComputedPropertyName => {
                 let class = self.parent(self.parent(node));
-                if include_class_computed_property_name && self.kind(class).is_class_like() {
+                if include_class_computed_property_name == IncludeClassComputedPropertyName::Yes
+                    && self.kind(class).is_class_like()
+                {
                     return ControlFlow::Break(node);
                 }
                 node = class;
@@ -3525,7 +3551,9 @@ impl File<'_> {
                     node = parent;
                 }
             }
-            ArrowFunction if include_arrow_functions => return ControlFlow::Break(node),
+            ArrowFunction if include_arrow_functions == IncludeArrowFunctions::Yes => {
+                return ControlFlow::Break(node);
+            }
             FunctionDeclaration
             | FunctionExpression
             | ModuleDeclaration
@@ -3549,7 +3577,7 @@ impl File<'_> {
 
     /// `GetNewTargetContainer`
     pub fn get_new_target_container(&self, node: Node) -> Node {
-        let container = self.get_this_container(node, false, false);
+        let container = self.get_this_container(node);
         match self.kind(container) {
             Kind::Constructor | Kind::FunctionDeclaration | Kind::FunctionExpression => container,
             _ => Node::NONE,
@@ -3566,7 +3594,12 @@ impl File<'_> {
         {
             node = parent;
         }
-        self.get_this_container(node, true, false) == Node::FILE
+        let container = self.get_this_container_ex(
+            node,
+            IncludeArrowFunctions::Yes,
+            IncludeClassComputedPropertyName::No,
+        );
+        container == Node::FILE
     }
 
     /// `isInParameterInitializerBeforeContainingFunction`

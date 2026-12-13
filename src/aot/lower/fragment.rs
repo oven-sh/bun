@@ -8,7 +8,7 @@ use core::mem::{replace, take};
 use std::sync::Arc;
 
 use bun_sema::atom::Atom;
-use bun_sema::check::aot::TypeIdentity;
+use bun_sema::check::aot::{TypeIdentity, UnknownParent};
 use bun_sema::erasure::PackedTypeRanges;
 use bun_sema::program::FileId;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -52,14 +52,15 @@ pub struct AppendedText {
 }
 
 /// A name that the code of a class uses off its instances, which the class it extends may have.
-#[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub struct NameOfHeir {
     pub heir: LayoutId,
-    pub parent_is_parameter: bool,
+    pub parent: UnknownParent,
     pub name: PropertyKeyId,
 }
 bun_sort::number_key! {
-    NameOfHeir: (LayoutId, bool, PropertyKeyId), |it| (it.heir, it.parent_is_parameter, it.name);
+    NameOfHeir: (LayoutId, bool, PropertyKeyId),
+        |it| (it.heir, it.parent == UnknownParent::Parameter, it.name);
 }
 
 pub struct Fragment {

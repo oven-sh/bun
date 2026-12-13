@@ -76,6 +76,57 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     four(0),
   ],
   [
+    "an import from before the first Thread settles on the main thread",
+    {
+      "main.mjs": `await import("./waits.mjs"); export default Thread.current.id;`,
+      "waits.mjs": `await new Promise(resolve => setImmediate(() => new Thread(resolve)));`,
+    },
+    0,
+  ],
+  [
+    "a thread requires the ES module whose CommonJS import started it",
+    {
+      "main.mjs": `export default require("./lib.mjs").value;`,
+      "lib.mjs": `import dep from "./dep.cjs"; export const value = dep.value;`,
+      "dep.cjs": `new Thread(() => require("./lib.mjs")).join(); module.exports = { value: 42 };`,
+    },
+    42,
+  ],
+  [
+    "a thread requires the ES module whose CommonJS import waits for it",
+    {
+      "main.mjs": `
+        new Thread(() => (until("runs"), require("./lib.mjs"), signal("required")));
+        export default require("./lib.mjs").value;`,
+      "lib.mjs": `import dep from "./dep.cjs"; export const value = dep.value;`,
+      "dep.cjs": `signal("runs"); until("required"); module.exports = { value: 42 };`,
+    },
+    42,
+  ],
+  [
+    "an export that is added during a load is found after a thread has loaded a module",
+    {
+      "main.mjs": `new Thread(() => require("./other.cjs")).join(); export default require("./top.mjs").seen;`,
+      "other.cjs": `exports.value = 1;`,
+      "top.mjs": `import "./config.cjs"; export { seen } from "./setup.cjs";`,
+      "config.cjs": `exports.value = 1;`,
+      "setup.cjs": `require("./config.cjs").added = 2; exports.seen = require("./user.mjs").added;`,
+      "user.mjs": `export { added } from "./config.cjs";`,
+    },
+    2,
+  ],
+  [
+    "a member of a cycle starts a thread that imports a later member",
+    {
+      "main.mjs": `import "./a.mjs"; export default runs;`,
+      "a.mjs": `import "./b.mjs"; import "./c.mjs"; import "./d.mjs";`,
+      "b.mjs": `import "./a.mjs"; globalThis.done = [0]; new Thread(() => import("./d.mjs")); until("d");`,
+      "c.mjs": `Atomics.store(done, 0, 1);`,
+      "d.mjs": `import "./a.mjs"; signal("d"); while (!Atomics.load(done, 0)); ran("d");`,
+    },
+    { d: 1 },
+  ],
+  [
     "threads require many CommonJS modules at once",
     {
       "main.mjs": `

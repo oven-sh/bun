@@ -28,6 +28,7 @@
 #include <JavaScriptCore/JSModuleRecord.h>
 #include <JavaScriptCore/ModuleProgramExecutable.h>
 #include <JavaScriptCore/ModuleRegistryEntry.h>
+#include <JavaScriptCore/ModuleThreads.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include <JavaScriptCore/PropertyNameArray.h>
 #include <JavaScriptCore/SymbolTable.h>
@@ -692,7 +693,7 @@ __attribute__((minsize)) JSPromise* JSModuleGraph::import(Zig::GlobalObject* glo
         return nullptr;
     }
     JSPromise* result = JSPromise::create(vm, globalObject->promiseStructure());
-    loaded->performPromiseThenWithInternalMicrotask(vm, InternalMicrotask::ImportModuleNamespace, result, jsUndefined());
+    loaded->performPromiseThenWithInternalMicrotask(vm, InternalMicrotask::ImportModuleNamespace, result, threadsEnabled() ? contextOfImportJob(vm, loaded, jsUndefined()) : jsUndefined());
     return result;
 }
 

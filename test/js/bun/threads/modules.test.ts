@@ -660,3 +660,201 @@ test.concurrent(
   },
   60_000,
 );
+
+describe("a top-level await after the first Thread", () => {
+  test.concurrent("bun test reports a file that never finishes loading", async () => {
+    using dir = tempDir("threads-modules", {
+      "a.test.js": `new Thread(() => {}).join(); await new Promise(() => {});`,
+    });
+    const { stderr, exitCode } = await spawn(String(dir), bunExe(), "test", "./a.test.js");
+    expect(stderr).toContain("never finished loading");
+    expect(exitCode).toBe(1);
+  });
+
+  prints(
+    "one that never ends does not keep its module graph",
+    {
+      "main.mjs": /* js */ `
+        onThread(() => {});
+        const graphs = Array.from({ length: 10 }, () => {
+          const graph = new Bun.ModuleGraph();
+          graph.import(import.meta.dir + "/stuck.mjs");
+          return new WeakRef(graph);
+        });
+        while (runs.stuck !== 10) await new Promise(setImmediate);
+        let alive = 10;
+        for (let i = 0; i < 10 && alive >= 5; i++) {
+          await new Promise(setImmediate);
+          Bun.gc(true);
+          alive = graphs.filter(graph => graph.deref()).length;
+        }
+        print(alive < 5);`,
+      "stuck.mjs": `ran("stuck"); await new Promise(() => {});`,
+    },
+    true,
+  );
+
+  for (const [importer, run] of [
+    ["the main thread", "load()"],
+    ["a Thread", "new Thread(load)"],
+  ])
+    for (const how of ["resolve", "reject"])
+      prints(
+        `${importer} stays alive for an import that another thread ${how}s as its last act`,
+        {
+          "main.mjs": /* js */ `
+            globalThis.gate = Promise.withResolvers();
+            new Thread(() => { until("waits"); Bun.gc(true); gate.${how}(1); });
+            function load() {
+              const { id } = Thread.current;
+              const report = how => () => print([how, Thread.current.id === id]);
+              import("./waits.mjs").then(report("resolve"), report("reject"));
+            }
+            ${run};`,
+          "waits.mjs": `setImmediate(signal, "waits"); await gate.promise;`,
+        },
+        [how, true],
+      );
+});
+
+describe("an import from before the first Thread settles on the main thread", () => {
+  for (const [load, file] of [
+    ["import", "waits.mjs"],
+    ["import", "waits.plugin"],
+    ["new Bun.ModuleGraph().import", "waits.mjs"],
+  ])
+    for (const how of ["resolve", "reject"])
+      prints(
+        `${load} of ${file}: ${how}`,
+        {
+          "main.mjs": /* js */ `
+            const gate = Promise.withResolvers();
+            globalThis.wait = () => (setImmediate(() => new Thread(() => gate.${how}({ contents: "", loader: "js" }))), gate.promise);
+            Bun.plugin({ setup: build => void build.onLoad({ filter: /\\.plugin$/ }, wait) });
+            const report = how => () => print([how, Thread.current.id]);
+            ${load}(import.meta.dir + "/${file}").then(report("resolve"), report("reject"));`,
+          [file]: `await wait();`,
+        },
+        [how, 0],
+      );
+});
+
+describe("the main thread after the first Thread", () => {
+  prints(
+    "imports a file as an asset while a thread runs it",
+    {
+      "main.mjs": /* js */ `
+        globalThis.done = [0];
+        new Thread(() => require("./busy.cjs"));
+        until("runs");
+        print(typeof (await import("./busy.cjs", { with: { type: "file" } })).default);
+        Atomics.store(done, 0, 1);`,
+      "busy.cjs": `signal("runs"); while (!Atomics.load(done, 0)); exports.value = 1;`,
+    },
+    "string",
+  );
+
+  prints(
+    "imports a file again while a thread runs it in another graph",
+    {
+      "main.mjs": /* js */ `
+        await import("./busy.cjs");
+        globalThis.done = [0];
+        const graph = new Bun.ModuleGraph();
+        new Thread(() => graph.import(import.meta.dir + "/busy.cjs"));
+        until("runs");
+        print((await import("./busy.cjs")).value);
+        Atomics.store(done, 0, 1);`,
+      "busy.cjs": `if (globalThis.done) for (signal("runs"); !Atomics.load(done, 0); ); exports.value = 1;`,
+    },
+    1,
+  );
+
+  prints(
+    "runs a file once that throws and is imported twice by one load",
+    {
+      "main.mjs": `onThread(() => {}); print([caught(() => require("./top.mjs"))?.message, runs]);`,
+      "top.mjs": `import "./throws.cjs"; import "./a.cjs";`,
+      "a.cjs": `caught(() => require("./b.mjs"));`,
+      "b.mjs": `import "./throws.cjs";`,
+      "throws.cjs": `ran("throws"); exports.value = 1; throw new Error("thrown");`,
+    },
+    ["thrown", { throws: 1 }],
+  );
+
+  prints(
+    "leaves a module that it cannot require to the import that is loading it",
+    {
+      "main.mjs": `onThread(() => {}); require("./top.mjs"); print((await import("./b.cjs")).late);`,
+      "top.mjs": `import("./x.mjs"); import("./b.cjs"); export {};`,
+      "x.mjs": `import "./top.mjs"; import("./b.cjs"); await 0;`,
+      "b.cjs": `caught(() => require("./x.mjs")); exports.late = 1;`,
+    },
+    1,
+  );
+
+  prints(
+    "imports a file that has run while a thread runs it in another graph",
+    {
+      "main.mjs": /* js */ `
+        const graph = new Bun.ModuleGraph();
+        new Thread(() => (until("first"), graph.import(import.meta.dir + "/busy.cjs")));
+        print((await import("./top.mjs")).value);
+        Atomics.store(done, 0, 1);`,
+      "top.mjs": `import "./first.mjs"; export { value } from "./busy.cjs";`,
+      "first.mjs": `globalThis.done = [0]; signal("first"); until("runs");`,
+      "busy.cjs": `if (globalThis.done) for (signal("runs"); !Atomics.load(done, 0); ); exports.value = 1;`,
+    },
+    1,
+  );
+
+  prints(
+    "runs a file once that deletes itself from the cache and is imported back",
+    {
+      "main.mjs": `onThread(() => {}); await import("./a.cjs"); print(runs);`,
+      "a.cjs": `ran("a"); delete require.cache[__filename]; require("./b.mjs");`,
+      "b.mjs": `import "./a.cjs";`,
+    },
+    { a: 1 },
+  );
+
+  prints(
+    "gets the error of a file that has thrown since it was fetched",
+    {
+      "main.mjs": `onThread(() => {}); print(caught(() => require("./both.mjs"))?.message);`,
+      "both.mjs": `import "./first.cjs"; import "./throws.cjs";`,
+      "first.cjs": `exports.error = onThread(() => caught(() => require("./throws.cjs")));`,
+      "throws.cjs": `exports.value = 1; throw new Error("thrown");`,
+    },
+    "thrown",
+  );
+
+  prints(
+    "asks an asynchronous plugin once for a module that it cannot require",
+    {
+      "main.mjs": /* js */ `
+        onThread(() => {});
+        Bun.plugin({ setup: build => void build.onLoad({ filter: /\\.plugin$/ }, () => (ran("plugin"), new Promise(() => {}))) });
+        print([caught(() => require("./lib.mjs")).name, runs]);`,
+      "lib.mjs": `import "./text.plugin";`,
+      "text.plugin": "",
+    },
+    ["TypeError", { plugin: 1 }],
+  );
+});
+
+for (const [builtin, member, type] of [
+  ["assert", "CallTracker", "function"],
+  ["console", "Console", "function"],
+  ["repl", "REPLServer", "function"],
+  ["tls", "rootCertificates", "object"],
+])
+  prints(
+    `threads that first read ${builtin}.${member} at once get the same`,
+    {
+      "main.mjs": /* js */ `
+        const builtin = require("node:${builtin}");
+        print(Array.from(new Set(inParallel(() => (until("all", 4), builtin.${member}))), value => typeof value));`,
+    },
+    [type],
+  );

@@ -87,6 +87,7 @@
 #include "wtf/text/StringImpl.h"
 #include "JSCommonJSExtensions.h"
 #include <JavaScriptCore/ModuleThreads.h>
+#include <JavaScriptCore/VMGroup.h>
 #include "BunCompiledModules.h"
 
 #include "ErrorCode.h"
@@ -1931,7 +1932,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     this->evaluate(globalObject, key, source, false);
 }
 
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*);
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*, JSCommonJSModule* fetched);
 
 std::optional<JSC::SourceCode> createCommonJSModule(
     Zig::GlobalObject* globalObject,
@@ -2006,19 +2007,24 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
-    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
+    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, moduleObject);
 }
 
 // The module is the entry for the record's key in the require cache of the loader that fetched
 // it: `graph`'s, or the global object's.
-static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph)
+static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph* graph, JSCommonJSModule* fetched)
 {
+    RefPtr<JSC::SourceProvider> text;
+    if (threadsEnabled()) [[unlikely]] {
+        SharedCellLocker threadLocker { fetched };
+        text = fetched->sourceCode.provider();
+    }
     return JSC::SourceCode(
         JSC::SyntheticSourceProvider::createWithLazyExports(
-            [graph = JSC::Weak<JSModuleGraph>(graph)](JSC::JSGlobalObject* lexicalGlobalObject,
+            [graph = JSC::Weak<JSModuleGraph>(graph), text = WTF::move(text), thrown = JSC::Weak<JSObject>(), ignoreESModuleAnnotation = fetched->ignoreESModuleAnnotation](JSC::JSGlobalObject* lexicalGlobalObject,
                 const JSC::Identifier& moduleKey,
                 Vector<JSC::Identifier, 4>& exportNames,
-                JSC::MarkedArgumentBuffer& exportValues) -> JSObject* {
+                JSC::MarkedArgumentBuffer& exportValues) mutable -> JSObject* {
                 auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
                 auto& vm = JSC::getVM(globalObject);
                 auto scope = DECLARE_THROW_SCOPE(vm);
@@ -2036,6 +2042,17 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 JSMap* requireMap = requireMapOf(globalObject, graph.get());
                 JSValue entry = requireMap->get(globalObject, keyValue);
                 RETURN_IF_EXCEPTION(scope, nullptr);
+                // Since the fetch another thread may have run the module, which leaves the require map if it throws or deletes itself.
+                if (text && entry.isUndefined() && !claim.isCyclic() && vm.group()->hasThreads()) [[unlikely]] {
+                    if (JSObject* error = thrown.get()) {
+                        scope.throwException(globalObject, error);
+                        return nullptr;
+                    }
+                    createCommonJSModule(globalObject, graph.get(), asString(keyValue), *text, ignoreESModuleAnnotation);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                    entry = requireMap->get(globalObject, keyValue);
+                    RETURN_IF_EXCEPTION(scope, nullptr);
+                }
 
                 if (entry) {
                     if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
@@ -2057,6 +2074,8 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                                 if (vm.hasPendingTerminationException()) [[unlikely]]
                                     return nullptr;
                                 (void)scope.tryClearException();
+                                if (text)
+                                    thrown = JSC::Weak<JSObject>(exception->value().getObject());
 
                                 // On error, remove the module from the require map
                                 // so that it can be re-evaluated on the next require.
@@ -2068,6 +2087,9 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                             }
                         }
 
+                        // The loader can ask for the record twice.
+                        if (!claim.isCyclic())
+                            text = nullptr;
                         claim.finish(vm);
                         RETURN_IF_EXCEPTION(scope, nullptr);
                         JSValue exports = moduleObject->exportsObject();
@@ -2143,7 +2165,7 @@ std::optional<JSC::SourceCode> createCommonJSModule(
 
     moduleObject->ignoreESModuleAnnotation = ignoreESModuleAnnotation;
 
-    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph);
+    return commonJSModuleSyntheticSourceCode(sourceOrigin, sourceURL, graph, moduleObject);
 }
 
 JSObject* JSCommonJSModule::createBoundRequireFunction(VM& vm, JSGlobalObject* lexicalGlobalObject, const WTF::String& pathString, JSModuleGraph* graph, JSCommonJSModule* requestingModule)

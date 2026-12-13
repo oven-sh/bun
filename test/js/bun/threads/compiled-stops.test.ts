@@ -1,18 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { bunExe, isWindows, tempDir } from "harness";
 import { join } from "node:path";
-import { run } from "./schedules";
+import { badSchedules, run, type Schedule } from "./schedules";
 
-async function runCompiled(text: string, env = {}) {
+async function runCompiled(text: string, schedule?: Schedule) {
   using dir = tempDir("threads-compiled-stops", { "main.mjs": text });
   const executable = join(String(dir), isWindows ? "main.exe" : "main");
   const compiled = await run([bunExe(), "compile", join(String(dir), "main.mjs"), "--outfile", executable]);
   expect(compiled).toMatchObject({ exitCode: 0 });
-  return await run([executable], { env });
+  return await run([executable], schedule);
 }
 
-async function expectTrue(text: string) {
-  expect(await runCompiled(text)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
+async function expectTrue(text: string, schedule?: Schedule) {
+  expect(await runCompiled(text, schedule)).toEqual({ stdout: "true\n", stderr: "", exitCode: 0 });
 }
 
 // One thread stops the others to make a change. It finds the main thread at the poll of a loop over what only that one uses.
@@ -376,7 +376,7 @@ describe("a store that gives an array its constructor", () => {
         const thread = new Thread(forEachList, list => list.slice());
         forEachList(list => list[0] === 100 ? Object.setPrototypeOf(list, Object.create(Array.prototype)) : (list.constructor = Object));
         thread.join();`;
-      const { stderr, exitCode } = await runCompiled(text, { BUN_JSC_logGC: "1" });
+      const { stderr, exitCode } = await runCompiled(text, { env: { BUN_JSC_logGC: "1" } });
       expect(stderr.split("one stopped the others").length - 1).toBeWithin(1, 50);
       expect(exitCode).toBe(0);
     },
@@ -518,10 +518,13 @@ test.concurrent.each(["throw error", "return Promise.reject(error)"])(
   120_000,
 );
 
-test.concurrent(
-  "an awaited call that another thread rejects at once is not an unhandled rejection",
-  () =>
-    expectTrue(`
+test.concurrent.each(
+  Object.entries({ "by default": {}, ...badSchedules }).filter(([name]) => /default|one core/.test(name)),
+)(
+  "an awaited call that another thread rejects at once is not an unhandled rejection, %s",
+  (_, schedule) =>
+    expectTrue(
+      `
       let unhandled = 0, next = null, isOver = false;
       process.on("unhandledRejection", () => unhandled++);
       async function inner(promise) { const list = [await promise]; list.push(await promise); return list[0]; }
@@ -537,7 +540,9 @@ test.concurrent(
         }
       }).asyncJoin();
       isOver = true;
-      process.on("exit", () => console.log(unhandled === 0));`),
+      process.on("exit", () => console.log(unhandled === 0));`,
+      schedule,
+    ),
   120_000,
 );
 

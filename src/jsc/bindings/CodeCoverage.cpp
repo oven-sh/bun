@@ -12,8 +12,9 @@ extern "C" bool CodeCoverage__withBlocksAndFunctions(
     void* ctx,
     void (*blockCallback)(void* ctx, FfiSlice<JSC::BasicBlockRange> ranges, size_t functionOffset))
 {
-
     VM& vm = *vmPtr;
+    // The report is written after the tests, when the API lock has been let go.
+    JSC::JSLockHolder locker(vm);
 
     auto basicBlocks = vm.controlFlowProfiler()->getBasicBlocksForSourceIDWithoutFunctionRange(
         sourceID, vm);

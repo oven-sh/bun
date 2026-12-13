@@ -1,16 +1,13 @@
-use core::ffi::c_void;
 use core::fmt;
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::Ordinal;
 use crate::internal_source_map::ObjectBrace;
 
 use crate::mapping;
 use crate::vlq::VLQ;
-use crate::{
-    BundledSource, InternalSourceMap, Mapping, ParseUrl, ParseUrlResultHint, SourceMapLoadHint,
-    SourceProvider,
-};
+use crate::{InternalSourceMap, Mapping, RegisteredSource, SourceMapLoadHint};
 
 /// ParsedSourceMap can be acquired by different threads via the thread-safe
 /// source map store (SavedSourceMap), so the reference count must be thread-safe.
@@ -55,106 +52,9 @@ impl Default for ParsedSourceMap {
     }
 }
 
-/// Type-erased `get_source_map` dispatch for a provider handle stored in a
-/// [`SourceContentPtr`]: one monomorphization of [`erased_get_source_map`]
-/// per [`SourceProvider`] impl. The handle round-trips as a plain pointer
-/// without this module naming any concrete provider type.
-type ErasedGetSourceMap = unsafe fn(
-    provider: *mut c_void,
-    source_filename: &[u8],
-    load_hint: SourceMapLoadHint,
-    result: ParseUrlResultHint,
-) -> Option<ParseUrl>;
-
-/// # Safety
-/// `provider` must be the pointer packed by
-/// [`AnySourceProvider::new`] for the same `P`, still live.
-unsafe fn erased_get_source_map<P: SourceProvider>(
-    provider: *mut c_void,
-    source_filename: &[u8],
-    load_hint: SourceMapLoadHint,
-    result: ParseUrlResultHint,
-) -> Option<ParseUrl> {
-    // SAFETY: caller contract — `provider` originates from
-    // `AnySourceProvider::new::<P>`, so it is a live
-    // `*const P` for the duration of this call.
-    let provider = unsafe { &*provider.cast::<P>() };
-    crate::get_source_map_impl(provider, source_filename, load_hint, result)
-}
-
-/// A source provider, in a [`SourceContentPtr`] or in an entry of `bun_jsc::SavedSourceMap`.
-#[derive(Clone)]
-pub enum AnySourceProvider {
-    Bundled(BundledSource),
-    /// Of a higher tier: the raw FFI handle plus the `get_source_map`
-    /// dispatch monomorphized for its concrete type.
-    Erased {
-        ptr: *mut c_void,
-        get_source_map: ErasedGetSourceMap,
-    },
-}
-
-// SAFETY: of `Bundled`, see there. An erased provider is only read.
-// FIXME: those are of a dev server or bake. A `Thread` can still read one while the VM's own thread destroys it.
-unsafe impl Send for AnySourceProvider {}
-// SAFETY: as above.
-unsafe impl Sync for AnySourceProvider {}
-
-impl AnySourceProvider {
-    /// Erases a provider handle. Like [`SourceContentPtr::from_source_provider`],
-    /// `p` must stay live for as long as the returned value (or any copy of
-    /// it) is dispatched through.
-    pub fn new<P: SourceProvider>(p: *const P) -> AnySourceProvider {
-        AnySourceProvider::Erased {
-            ptr: p.cast_mut().cast::<c_void>(),
-            get_source_map: erased_get_source_map::<P>,
-        }
-    }
-
-    /// Whether both are of one registration. Another provider can have the address of one that is gone, but not its text, which this owns.
-    pub fn is_same(&self, other: &AnySourceProvider) -> bool {
-        self.ptr() == other.ptr()
-            && match (self, other) {
-                (AnySourceProvider::Bundled(a), AnySourceProvider::Bundled(b)) => a.has_text_of(b),
-                (AnySourceProvider::Erased { .. }, AnySourceProvider::Erased { .. }) => true,
-                _ => false,
-            }
-    }
-
-    /// Only to compare: the provider can be gone.
-    pub fn ptr(&self) -> *mut c_void {
-        match self {
-            AnySourceProvider::Bundled(source) => source.provider().cast_mut().cast::<c_void>(),
-            AnySourceProvider::Erased { ptr, .. } => *ptr,
-        }
-    }
-
-    pub fn get_source_map(
-        &self,
-        source_filename: &[u8],
-        load_hint: SourceMapLoadHint,
-        result: ParseUrlResultHint,
-    ) -> Option<ParseUrl> {
-        match self {
-            AnySourceProvider::Bundled(source) => {
-                crate::get_source_map_impl(source, source_filename, load_hint, result)
-            }
-            AnySourceProvider::Erased {
-                ptr,
-                get_source_map,
-            } => {
-                // SAFETY: `ptr` and `get_source_map` were packed together by
-                // `AnySourceProvider::new`, whose caller keeps the provider
-                // alive. See the FIXME above.
-                unsafe { get_source_map(*ptr, source_filename, load_hint, result) }
-            }
-        }
-    }
-}
-
-/// A provider and a load hint.
+/// A source and a load hint.
 pub struct SourceContentPtr {
-    provider: Option<AnySourceProvider>,
+    provider: Option<Arc<RegisteredSource>>,
     load_hint: SourceMapLoadHint,
 }
 
@@ -164,29 +64,22 @@ impl SourceContentPtr {
         load_hint: SourceMapLoadHint::None,
     };
 
+    pub(crate) fn new(
+        provider: Arc<RegisteredSource>,
+        load_hint: SourceMapLoadHint,
+    ) -> SourceContentPtr {
+        SourceContentPtr {
+            provider: Some(provider),
+            load_hint,
+        }
+    }
+
     #[inline]
     pub(crate) fn load_hint(&self) -> SourceMapLoadHint {
         self.load_hint
     }
 
-    #[inline]
-    pub(crate) fn set_load_hint(&mut self, hint: SourceMapLoadHint) {
-        self.load_hint = hint;
-    }
-
-    pub(crate) fn new(provider: AnySourceProvider) -> SourceContentPtr {
-        SourceContentPtr {
-            provider: Some(provider),
-            load_hint: SourceMapLoadHint::None,
-        }
-    }
-
-    /// Pack a provider handle, as [`AnySourceProvider::new`] does.
-    pub fn from_source_provider<P: SourceProvider>(p: *const P) -> SourceContentPtr {
-        Self::new(AnySourceProvider::new(p))
-    }
-
-    pub fn provider(&self) -> Option<&AnySourceProvider> {
+    pub fn provider(&self) -> Option<&Arc<RegisteredSource>> {
         self.provider.as_ref()
     }
 }

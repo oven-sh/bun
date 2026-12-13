@@ -158,29 +158,36 @@ impl CommentTracker {
     /// Returns false for any other node.
     #[inline(always)]
     fn update_only_last_pending_comments(&mut self, finished: Candidate) -> bool {
+        enum Side {
+            Following,
+            Preceding,
+        }
         let Some((last, earlier)) = self.pending.split_last_mut() else {
             return false;
         };
-        let is_after_last = finished.start > last.start;
-        // The earlier comments already have a following node that starts before `finished`, so `finished` isn't closer
-        // to them.
-        let is_only_before_last = finished.end <= last.start
+        let side = if finished.start > last.start {
+            Side::Following
+        } else if finished.end <= last.start
+            // The earlier comments already have a following node that starts before `finished`, so `finished` isn't
+            // closer to them.
             && (earlier.last()).is_none_or(|comments| {
                 !comments.following.is_none() && comments.following.start < finished.start
-            });
-        if !is_after_last && !is_only_before_last {
+            })
+        {
+            Side::Preceding
+        } else {
             return false;
-        }
+        };
         self.last_finished = (finished.node, self.undo_log.len());
-        let is_better = match is_after_last {
-            true => finished.is_better_following_node_than(last.following),
-            false => finished.is_better_preceding_node_than(last.preceding),
+        let is_better = match side {
+            Side::Following => finished.is_better_following_node_than(last.following),
+            Side::Preceding => finished.is_better_preceding_node_than(last.preceding),
         };
         if is_better {
             self.undo_log.push(*last);
-            match is_after_last {
-                true => last.following = finished,
-                false => last.preceding = finished,
+            match side {
+                Side::Following => last.following = finished,
+                Side::Preceding => last.preceding = finished,
             }
         }
         true

@@ -1,5 +1,6 @@
-// `exports.other` is an alias for what's assigned to it, so TypeScript resolves `exports.listn` before the properties of `exports` are known. Its error has no
-// suggestion. A second error with a suggestion was reported at the same place.
+// `exports.other` is an alias for what's assigned to it, so TypeScript resolves `exports.listn` before the properties
+// of `exports` are known. TypeScript 7.0.2 reports the error right then, so it has no suggestion (TS2339). TypeScript
+// 7.1 defers the error until the file has been checked, so it has the suggestion (TS2551). It's reported once.
 import { expect, test } from "bun:test";
 import { bunEnv, bunExe, tempDir } from "harness";
 import { run } from "../../aot/harness/run";
@@ -16,15 +17,15 @@ const compilerOptions = {
   types: [],
 };
 
-// The files, and the places and the codes of what TypeScript reports.
+// The files, and the places and the codes of what TypeScript 7.1 reports.
 const programs: Record<string, { files: Record<string, string>; errors: string[] }> = {
   "a property of exports": {
     files: { "a.js": "exports.listen = 1;\nexports.other = exports.listn;\n" },
-    errors: ["a.js(2,25): error TS2339"],
+    errors: ["a.js(2,25): error TS2551"],
   },
   "a property of module.exports": {
     files: { "a.js": "module.exports.listen = 1;\nexports.other = module.exports.listn;\n" },
-    errors: ["a.js(2,32): error TS2339"],
+    errors: ["a.js(2,32): error TS2551"],
   },
   "the default export": {
     files: {
@@ -34,14 +35,14 @@ exports.default = module.exports.listn;
 `,
       "b.ts": 'import * as a from "./a";\na.listen();\n',
     },
-    errors: ["a.js(3,34): error TS2339"],
+    errors: ["a.js(3,34): error TS2551"],
   },
   "an export that is imported": {
     files: {
       "a.js": "exports.listen = 1;\nexports.other = exports.listn;\n",
       "b.ts": 'import { other } from "./a";\nother;\n',
     },
-    errors: ["a.js(2,25): error TS2339"],
+    errors: ["a.js(2,25): error TS2551"],
   },
   // It isn't an alias.
   "a variable": {

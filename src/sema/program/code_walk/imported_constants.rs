@@ -2,6 +2,7 @@ use super::*;
 use crate::bind::{Binding, BindingInitializer, BindingKind};
 use crate::fold::{Constant, FoldedValue};
 use crate::hir::ExprFlags;
+use crate::hir::ImportPhase;
 use crate::module_format::ModuleFormat;
 use crate::resolve::{CodeResolution, SiteResolution};
 use bun_sort::{SortByNumber, number_of_pair};
@@ -77,7 +78,7 @@ impl NamesLookedUp<'_> {
             .code
             .targets
             .iter()
-            .any(|it| it.has_type_of_shared_kind)
+            .any(|it| it.shared_type.is_some())
         {
             self.with_shared_types_since.push(file);
         }
@@ -240,7 +241,9 @@ impl<'s> Exports<'_, 's, '_> {
                 Some(&Decl::ImportDefault(import)) => {
                     self.resolve_in_target(file, ImportSiteKind::Import(import), known::default)
                 }
-                Some(&Decl::ImportNamespace(import)) if !hir[import].is_deferred => {
+                Some(&Decl::ImportNamespace(import))
+                    if hir[import].phase == ImportPhase::Evaluation =>
+                {
                     self.namespace_of_target(file, ImportSiteKind::Import(import))
                 }
                 _ => Export::Unknown,
@@ -602,7 +605,7 @@ fn find_forms_that_share_a_module(
     for &importer in parsed {
         let importer = &files[importer as usize];
         for (target, &form) in importer.code_targets().iter().zip(&importer.targets) {
-            if !target.has_type_of_shared_kind || form == NOT_LOADED {
+            if target.shared_type.is_none() || form == NOT_LOADED {
                 continue;
             }
             let forms = match forms_of_shared_types.get_mut(target.key.path) {

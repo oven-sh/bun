@@ -166,7 +166,10 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
+    if let bun_jsc::CallKind::Async {
+        deferred_error: Some(err),
+    } = slice.call
+    {
         return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
     }
     Ok(ParsedAsyncArgs::Args(args))
@@ -310,18 +313,9 @@ impl Binding {
         args: &[JsLocal<'_>],
     ) -> JsResult<JSValue> {
         let cx = cx.js_thread();
-        let global = cx.global();
         let mut slice = ArgumentsSlice::init(cx.vm(), JsLocal::to_js_slice(args));
 
-        let wf_args = fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?;
-
-        match self
-            .node_fs
-            .with_mut(|nfs| nfs.watch_file(wf_args, Flavor::Sync))
-        {
-            Err(ref err) => Err(global.throw_value(err.to_js(global))),
-            Ok(res) => Ok(res),
-        }
+        Ok(fs::StatWatcher::Arguments::from_js(&cx, &mut slice)?.create_stat_watcher())
     }
 }
 

@@ -72,7 +72,7 @@ pub fn parent_node(e: Expr<'_>) -> Option<Node<'_>> {
 
 /// `Expression::as_member_expression`: `e` if it's a `Dot` or an `Index`, and neither parenthesized nor a whole
 /// optional chain.
-#[inline]
+#[inline(never)]
 pub fn as_member_expression(e: Expr<'_>) -> Option<Expr<'_>> {
     (matches!(e.tag(), ExprTag::Dot | ExprTag::Index) && is_plain(e)).then_some(e)
 }
@@ -116,7 +116,7 @@ pub fn static_string(e: Expr<'_>) -> Option<Name<'_>> {
 }
 
 /// `Expression::get_member_expr`: `e` if it's a `Dot` or an `Index`, optional or not.
-#[inline]
+#[inline(never)]
 pub fn get_member_expr(e: Expr<'_>) -> Option<Expr<'_>> {
     Some(get_inner_expression(e)).filter(|it| matches!(it.tag(), ExprTag::Dot | ExprTag::Index))
 }
@@ -136,7 +136,7 @@ pub fn static_property_info(member: Expr<'_>) -> Option<(Span, Name<'_>)> {
 }
 
 /// `MemberExpression::static_property_name`
-#[inline]
+#[inline(never)]
 pub fn static_property_name(member: Expr<'_>) -> Option<Name<'_>> {
     match member.member_name() {
         Some(name) => (!member.is_private_member()).then(|| name.name()),

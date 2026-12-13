@@ -263,21 +263,14 @@ impl DevServer {
         debug_assert!(route_bundle.server_state == route_bundle::State::Loaded);
         debug_assert!(html.html_bundle.dev_server_id.get() == Some(route_bundle_index));
         debug_assert!(html.cached_response.is_none());
-        // `report_html_routes_without_html` keeps a route without these out of the loaded state.
-        let script_injection_offset = html
-            .script_injection_offset
-            .expect("loaded html route has no script injection offset")
-            .get_usize();
-        let bundled_html = html
-            .bundled_html_text
-            .as_ref()
-            .expect("loaded html route has no bundled html");
+        // `report_html_routes_without_html` keeps a route without this out of the loaded state.
+        let bundled = (html.bundled_html.as_ref()).expect("loaded html route has no bundled html");
 
         // The bundler records an offsets in development mode, splitting the HTML
         // file into two chunks. DevServer is able to insert style/script tags
         // using the information available in IncrementalGraph.
-        let before_head_end = &bundled_html[..script_injection_offset];
-        let after_head_end = &bundled_html[script_injection_offset..];
+        let (before_head_end, after_head_end) =
+            (bundled.text).split_at(bundled.script_injection_offset.get_usize());
 
         let mut display_name = strings::without_suffix_comptime(
             paths::basename(&html.html_bundle.bundle.path),
@@ -298,7 +291,7 @@ impl DevServer {
 
         let css_ids: &[u64] = &graphs.client.current_css_files;
 
-        let payload_size = bundled_html.len()
+        let payload_size = bundled.text.len()
             + ("<link rel=\"stylesheet\" href=\"".len()
                 + ASSET_PREFIX.len()
                 + "/0000000000000000.css\">".len())
@@ -586,14 +579,17 @@ impl DevServer {
             this.graphs
                 .client
                 .take_js_bundle(&incremental_graph::TakeJSBundleOptionsClient {
-                    kind: crate::bake::dev_server::ChunkKind::InitialResponse,
-                    root: &this.graphs.root,
-                    configuration_hash_key: &this.configuration_hash_key,
-                    initial_response_entry_point: initial_entry,
-                    react_refresh_entry_point: react_fast_refresh_id,
+                    chunk: incremental_graph::ClientChunk::InitialResponse(
+                        incremental_graph::InitialResponse {
+                            root: &this.graphs.root,
+                            configuration_hash_key: &this.configuration_hash_key,
+                            entry_point: initial_entry,
+                            react_refresh_entry_point: react_fast_refresh_id,
+                            console_log: this.should_receive_console_log_from_browser(),
+                            route_page_files: route_page_files.as_ref(),
+                        },
+                    ),
                     script_id,
-                    console_log: this.should_receive_console_log_from_browser(),
-                    route_page_files: route_page_files.as_ref(),
                 })?;
         Ok(client_bundle)
     }

@@ -62,7 +62,6 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/MimallocOverrideDarwin.cpp",
 
   // No longer heavy; kept standalone so webcore bundle composition stays put.
-  "src/jsc/bindings/webcore/HTTPParsers.cpp",
   "src/jsc/bindings/webcore/JSWasmStreamingCompiler.cpp",
 
   // The ahead-of-time compiler's files: standalone, so that they move no other file into another bundle.
@@ -73,10 +72,6 @@ const noUnify: readonly string[] = [
   "src/jsc/bindings/BunCompilers.cpp",
   "src/jsc/bindings/BunSignalActions.cpp",
   "src/jsc/bindings/RemovedFeature.cpp",
-
-  // Duplicates static MIME-parsing helpers from JSMIMEParams.cpp verbatim;
-  // both end up in the same bundle. TODO: extract helpers to a shared header.
-  "src/jsc/bindings/webcore/JSMIMEType.cpp",
 
   // These instantiate JSDOMConvert templates with JSC::* types whose toJS()
   // overloads live in namespace WebCore — ADL can't find them, so they rely

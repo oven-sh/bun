@@ -10,7 +10,7 @@ use crate::results::FileResult;
 use bun_lint::js_plugin::{
     self, Block, EslintFailure, Processor, Route, read_messages, write_messages,
 };
-use bun_lint::linter::{FileConfig, LintResult, ResolvedConfig, RuleId};
+use bun_lint::linter::{FileConfig, LintResult, LintStatus, ResolvedConfig, RuleId};
 use std::sync::Arc;
 
 #[derive(Copy, Clone)]
@@ -25,7 +25,7 @@ struct Text<'t> {
 
 fn thrown(message: Vec<u8>) -> LintResult {
     LintResult {
-        thrown: Some(message),
+        status: LintStatus::Thrown(message),
         ..LintResult::default()
     }
 }
@@ -35,7 +35,7 @@ fn thrown(message: Vec<u8>) -> LintResult {
 /// one.
 fn needs_eslint() -> LintResult {
     LintResult {
-        needs_another_linter: true,
+        status: LintStatus::NeedsAnotherLinter,
         ..LintResult::default()
     }
 }
@@ -89,6 +89,12 @@ impl Context<'_, '_> {
                     let it = Text { path, text, ..file };
                     self.verify_with_eslint(loaded, it, config).0
                 }
+                // Installing `eslint` wouldn't help.
+                None if loaded.flavor == Flavor::EslintRc => {
+                    let file = (path.to_vec(), loaded.flavor);
+                    self.needs_eslint.lock().push(file);
+                    LintResult::default()
+                }
                 None => {
                     self.unread.lock().push(path.to_vec());
                     LintResult::default()
@@ -131,7 +137,7 @@ impl Context<'_, '_> {
         };
         let result = self.verify_routed(loaded, block, &own);
         // The file's other blocks are still linted, so the warning lists only this one.
-        if result.needs_another_linter {
+        if result.status == LintStatus::NeedsAnotherLinter {
             self.needs_eslint.lock().push((path, loaded.flavor));
             return LintResult::default();
         }
@@ -166,7 +172,7 @@ impl Context<'_, '_> {
             self.verify_in_language(it.path, len, it.text, (config, dialect), it.fixes)
         });
         match (
-            linted.filter(|it| !it.needs_another_linter),
+            linted.filter(|it| it.status != LintStatus::NeedsAnotherLinter),
             &loaded.for_eslint,
         ) {
             (Some(result), _) => result,
@@ -198,11 +204,11 @@ impl Context<'_, '_> {
                     lists.push(b',');
                 }
                 let result = self.verify_block(loaded, file, config, block);
-                if let Some(thrown) = result.thrown {
+                if let LintStatus::Thrown(thrown) = result.status {
                     return Err(thrown);
                 }
                 // An unread result only gets here if the block is the whole file.
-                needs_another_linter |= result.needs_another_linter;
+                needs_another_linter |= result.status == LintStatus::NeedsAnotherLinter;
                 let (Block::Unnamed(text) | Block::Named { text, .. }) = block;
                 write_messages(&mut lists, &result.messages, &result.suppressed, text);
             }
@@ -332,12 +338,12 @@ impl Context<'_, '_> {
                 }
                 _ => self.verify_routed(loaded, it, config),
             };
-            needs_another_linter |= result.needs_another_linter;
+            needs_another_linter |= result.status == LintStatus::NeedsAnotherLinter;
             // ESLint and processors always produce fixes, whether or not they're read.
             if !reads_fixes {
                 for message in result.messages.iter_mut().chain(&mut result.suppressed) {
                     message.fix = None;
-                    message.suggestions = Vec::new();
+                    message.take_suggestions();
                 }
             }
             result

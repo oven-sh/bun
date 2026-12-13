@@ -637,9 +637,9 @@ pub enum SourceHandle {
     /// The `'static` bound erases the `&JSGlobalObject` borrow carried in
     /// `Subprocess<'a>`; the pointed-at allocation outlives this handle.
     Subprocess(BackRef<crate::api::bun::subprocess::Subprocess<'static>>),
-    FetchResponseBody(BackRef<crate::webcore::fetch::fetch_tasklet::FetchTasklet, bun_ptr::Mut>),
+    FetchResponseBody(BackRef<crate::webcore::fetch::fetch_tasklet::FetchTasklet>),
     ServerRequestBody(crate::server::AnyRequestContext),
-    S3DownloadBody(BackRef<crate::webcore::s3::client::S3DownloadStreamWrapper>),
+    S3DownloadBody(BackRef<crate::webcore::s3::client::S3HttpDownloadStreamingTask>),
     HTMLRewriter(BackRef<crate::api::html_rewriter::RewriterPipe>),
     /// `bun:internal-for-testing` only: `ready()` re-enters the stream's
     /// `on_cancel`, making consumed-during-`signal_drained` re-entrancy
@@ -846,6 +846,13 @@ pub(crate) enum HTTPServerWritableState {
     Aborted,
 }
 
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub(crate) enum ResponseEnd {
+    NotRequested,
+    Requested,
+    Ended,
+}
+
 /// `SSL` only selects which JS sink class (`HTTPResponseSink` /
 /// `HTTPSResponseSink`) wraps this; the response itself is dispatched at
 /// runtime through `uws::AnyResponse`, so one instantiation serves HTTP/1.1,
@@ -873,8 +880,6 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     pub global_this: BackRef<JSGlobalObject>,
     pub(crate) high_water_mark: BlobSizeType,
 
-    pub(crate) requested_end: bool,
-
     pub(crate) has_backpressure: bool,
     /// `write()` returned `Backpressure` to the upstream source (so it is
     /// parked on the sink). `on_writable` fires `source.ready()` only when
@@ -883,7 +888,7 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     /// `FileSink::source_pending_pull`.
     pub(crate) source_pending_pull: bool,
     pub(crate) end_len: usize,
-    /// This sink fully ended the uWS response (`res.end()` / a completed
+    /// `Ended`: this sink fully ended the uWS response (`res.end()` / a completed
     /// `res.try_end()`). On HTTP/1 that drops `onAborted`, so the owning
     /// `RequestContext` is never told the peer went away and must not
     /// dereference `resp` again: uSockets may have freed or recycled the
@@ -891,7 +896,7 @@ pub(crate) struct HTTPServerWritable<const SSL: bool> {
     /// `handle_reject_stream` read this instead of the response state, and
     /// act on it only for HTTP/1. An H2/H3 `resp` is still alive there, and
     /// `on_abort` ends those requests when the transport frees the stream.
-    pub(crate) ended_response: bool,
+    pub(crate) response_end: ResponseEnd,
 
     pub(crate) auto_flusher: AutoFlusher,
 }
@@ -922,11 +927,10 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             wrote_at_start_of_flush: 0,
             global_this: BackRef::new(global_this),
             high_water_mark: 2048,
-            requested_end: false,
             has_backpressure: false,
             source_pending_pull: false,
             end_len: 0,
-            ended_response: false,
+            response_end: ResponseEnd::NotRequested,
             auto_flusher: AutoFlusher::default(),
         }
     }
@@ -995,10 +999,14 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.has_backpressure && self.end_len > 0
     }
 
+    fn requested_end(&self) -> bool {
+        self.response_end != ResponseEnd::NotRequested
+    }
+
     /// uWS `end()`/`try_end()` just completed; the response is still live here, so release the request-body pause too.
     fn mark_response_ended(&mut self) {
         self.has_backpressure = false;
-        self.ended_response = true;
+        self.response_end = ResponseEnd::Ended;
         if let Some(res) = self.any_res() {
             res.resume();
         }
@@ -1013,7 +1021,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     /// drains via `flush_promise()` → `pending.run()` and `source.ready()`.
     #[inline]
     fn writable_result(&mut self, len: BlobSizeType) -> Writable<'_> {
-        if self.has_backpressure && !self.is_done() && !self.requested_end {
+        if self.has_backpressure && !self.is_done() && !self.requested_end() {
             self.source_pending_pull = true;
             if matches!(
                 self.source,
@@ -1040,7 +1048,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             return false;
         };
 
-        if self.requested_end && !res.state().is_http_write_called() {
+        if self.requested_end() && !res.state().is_http_write_called() {
             let success = res.try_end(buf, self.end_len, false);
             if success {
                 self.mark_response_ended();
@@ -1063,7 +1071,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // up. Track that so the JS writer can pause; the owning RequestContext
         // holds the on_writable registration and forwards the drain to
         // `on_writable()` below.
-        if self.requested_end {
+        if self.requested_end() {
             res.end(buf, false);
             self.mark_response_ended();
         } else {
@@ -1110,7 +1118,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // Over HTTP/1 the head can be out before the first byte of the body, and `try_end` continues either framing.
         let can_try_end = matches!(res, uws::AnyResponse::SSL(_) | uws::AnyResponse::TCP(_))
             || !res.state().is_http_write_called();
-        if self.requested_end && can_try_end {
+        if self.requested_end() && can_try_end {
             let end_len = self.end_len;
             let success = res.try_end(&self.buffer[base..], end_len, false);
             if success {
@@ -1131,7 +1139,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         self.end_len = 0;
         let buf_len = self.buffer.len().saturating_sub(base);
         // See `send_without_auto_flusher`.
-        if self.requested_end {
+        if self.requested_end() {
             res.end(&self.buffer[base..], false);
             self.mark_response_ended();
         } else {
@@ -1191,7 +1199,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             if core::mem::take(&mut self.source_pending_pull)
                 && !had_flush_waiter
                 && !self.is_done()
-                && !self.requested_end
+                && !self.requested_end()
                 && !self.has_backpressure()
             {
                 self.source.ready(None, None);
@@ -1235,8 +1243,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             }
             total_written = chunk_len as u64;
 
-            if self.requested_end {
-                debug_assert!(self.ended_response);
+            if self.requested_end() {
+                debug_assert!(self.response_end == ResponseEnd::Ended);
                 if let Some(res) = self.any_res() {
                     res.clear_on_writable();
                 }
@@ -1254,7 +1262,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         // pending_flush or callback could have caused another send()
         // so we check again if we should report readiness
         let had_pending_pull = core::mem::take(&mut self.source_pending_pull);
-        if !self.is_done() && !self.requested_end && !self.has_backpressure() {
+        if !self.is_done() && !self.requested_end() && !self.has_backpressure() {
             if (total_written > 0 || (had_pending_pull && !had_flush_waiter))
                 && self.readable_slice().is_empty()
             {
@@ -1266,7 +1274,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     pub(crate) fn start(&mut self, stream_start: &Start) -> bun_sys::Result<()> {
-        if self.is_aborted() || self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.is_aborted() || self.any_res().is_none_or(|res| res.has_responded()) {
             self.mark_done();
             self.source.close(None);
             return bun_sys::Result::Ok(());
@@ -1379,7 +1387,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     pub(crate) fn write(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
-        if self.is_done() || self.requested_end {
+        if self.is_done() || self.requested_end() {
             return Writable::Owned(0);
         }
 
@@ -1419,11 +1427,11 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     pub(crate) fn write_latin1(&mut self, data: &StreamResult<'_>) -> Writable<'_> {
-        if self.is_done() || self.requested_end {
+        if self.is_done() || self.requested_end() {
             return Writable::Owned(0);
         }
 
-        if self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.any_res().is_none_or(|res| res.has_responded()) {
             self.source.close(None);
             self.mark_done();
             return Writable::Done;
@@ -1477,11 +1485,11 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     }
 
     pub(crate) fn write_utf16(&mut self, text: &[u16]) -> Writable<'_> {
-        if self.is_done() || self.requested_end {
+        if self.is_done() || self.requested_end() {
             return Writable::Owned(0);
         }
 
-        if self.res.is_none() || self.any_res().unwrap().has_responded() {
+        if self.any_res().is_none_or(|res| res.has_responded()) {
             self.source.close(None);
             self.mark_done();
             return Writable::Done;
@@ -1522,7 +1530,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     pub(crate) fn fail(&mut self) {
         bun_core::scoped_log!(HTTPServerWritableLog, "fail()");
 
-        if self.requested_end {
+        if self.requested_end() {
             return;
         }
 
@@ -1540,19 +1548,19 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
     fn finish(&mut self, global_this: &JSGlobalObject) -> bun_sys::Result<JSValue> {
         bun_core::scoped_log!(HTTPServerWritableLog, "endFromJS()");
 
-        if self.requested_end {
+        if self.requested_end() {
             return bun_sys::Result::Ok(JSValue::from(0i32));
         }
 
-        if self.is_done() || self.res.is_none() || self.any_res().unwrap().has_responded() {
-            self.requested_end = true;
+        if self.is_done() || self.any_res().is_none_or(|res| res.has_responded()) {
+            self.response_end = ResponseEnd::Requested;
             self.source.close(None);
             self.mark_done();
             self.finalize();
             return bun_sys::Result::Ok(JSValue::from(0i32));
         }
 
-        self.requested_end = true;
+        self.response_end = ResponseEnd::Requested;
         let readable_len = self.readable_slice().len();
         self.end_len = readable_len;
 
@@ -1565,7 +1573,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             self.mark_response_ended();
         }
 
-        debug_assert!(self.ended_response);
+        debug_assert!(self.response_end == ResponseEnd::Ended);
         self.mark_done();
         self.flush_promise();
         self.source.close(None);
@@ -1608,8 +1616,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
 
     /// Returns true if the sink ended the response, parked an `end()` or queued a flush. Each completes the head.
     pub(crate) fn sends_head_itself(&self) -> bool {
-        self.ended_response
-            || self.requested_end
+        self.requested_end()
             || (self.auto_flusher.registered.get() && !self.readable_slice().is_empty())
     }
 
@@ -1652,8 +1659,8 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
         }
         self.auto_flusher.registered.set(false);
 
-        if self.requested_end {
-            debug_assert!(self.ended_response);
+        if self.requested_end() {
+            debug_assert!(self.response_end == ResponseEnd::Ended);
             if let Some(res) = self.any_res() {
                 res.clear_on_writable();
             }
@@ -1700,7 +1707,7 @@ impl<const SSL: bool> HTTPServerWritable<SSL> {
             // chunk and `markDone()`d the response), `end_stream()` would
             // write a second `0\r\n\r\n` that corrupts the next response on a
             // keep-alive connection.
-            if !self.ended_response {
+            if self.response_end != ResponseEnd::Ended {
                 if let Some(res) = self.any_res() {
                     // is actually fine to call this if the socket is closed because of flushNoWait, the free will be defered by usockets
                     res.end_stream(false);

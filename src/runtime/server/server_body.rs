@@ -1,6 +1,5 @@
 use core::cell::{Cell, OnceCell, RefCell};
 use core::ffi::c_void;
-use core::ptr::NonNull;
 use std::io::Write as _;
 
 use crate::api::js_bundler::PluginJscExt as _;
@@ -22,8 +21,8 @@ use crate::webcore::response::HeadersRef;
 use crate::webcore::{AbortSignal, AnyBlob, Blob, FetchHeaders, Request, Response, request};
 use ::bstr::BStr;
 use bun_collections::HashMap;
-use bun_core::{EncodedSlice, String as BunString, StringView, Utf8Bytes, strings};
 use bun_core::{Output, fmt as bun_fmt};
+use bun_core::{String as BunString, StringView, Utf8Bytes, strings};
 use bun_http::header_has_token;
 use bun_http::{self as http, Method, MimeType};
 use bun_http_jsc::method_jsc;
@@ -31,9 +30,10 @@ use bun_http_types::Method::OwnedMethod;
 use bun_jsc::Debugger::DebuggerId;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsWrapper};
 use bun_jsc::uuid::UUID;
+use bun_jsc::webcore::DOMURL;
 use bun_jsc::{
-    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsError, JsResult,
-    Node, PendingAbortSignal, StringJsc as _, VirtualMachine,
+    self as jsc, ArrayBuffer, GlobalRef, JSGlobalObject, JSPromise, JSValue, JsResult, Node,
+    PendingAbortSignal, StringJsc as _, VirtualMachine,
 };
 use bun_paths as paths;
 use bun_paths::Path;
@@ -499,7 +499,7 @@ pub(crate) struct ServePlugins {
 enum ServePluginsState {
     Unqueued(Box<[Box<[u8]>]>),
     Pending {
-        /// `None` while `load_and_resolve_plugins_for_serve` runs and after it threw.
+        /// `None` until `load_and_resolve_plugins_for_serve` has returned.
         plugin: Option<JSBundler::OwnedPlugin>,
         /// Promise may be empty if the plugin load finishes synchronously.
         promise: jsc::JSPromiseStrong,
@@ -566,7 +566,7 @@ impl ServePlugins {
         global: &JSGlobalObject,
         cb: ServePluginsCallback<'_>,
         server: super::AnyServer,
-    ) -> JsResult<GetOrStartLoadResult<'a>> {
+    ) -> GetOrStartLoadResult<'a> {
         let this: &Self = self;
         // Keeps `this` alive across re-entrant JS in `load_and_resolve_plugins`.
         let this_ref = self.clone();
@@ -586,23 +586,30 @@ impl ServePlugins {
                             this.dev_server.set(Some(server));
                         }
                     }
-                    return Ok(GetOrStartLoadResult::Pending);
+                    return GetOrStartLoadResult::Pending;
                 }
                 ServePluginsState::Settled => {
-                    return Ok(match this.loaded.get() {
+                    return match this.loaded.get() {
                         Some(plugins) => GetOrStartLoadResult::Ready(Some(plugins)),
                         None => GetOrStartLoadResult::Err,
-                    });
+                    };
                 }
             }
             // could jump to any branch if synchronously resolved
-            this_ref.load_and_resolve_plugins(global)?;
+            if let Err(err) = this_ref.load_and_resolve_plugins(global) {
+                this.handle_on_reject(global, global.take_exception(err));
+            }
         }
     }
 
+    /// After an `Err` the state is `Pending`.
     fn load_and_resolve_plugins(self: &RefPtr<Self>, global: &JSGlobalObject) -> JsResult<()> {
-        let state = self.state.borrow();
-        let ServePluginsState::Unqueued(plugin_list) = &*state else {
+        let unqueued = self.state.replace(ServePluginsState::Pending {
+            promise: jsc::JSPromiseStrong::init(global),
+            plugin: None,
+            html_bundle_routes: Vec::new(),
+        });
+        let ServePluginsState::Unqueued(plugin_list) = &unqueued else {
             unreachable!()
         };
         let bunfig_path: &[u8] = &global.bun_vm().transpiler.get().options.bunfig_path;
@@ -620,7 +627,6 @@ impl ServePlugins {
         }
         let plugin_js_array =
             bun_string_jsc::to_js_array(global, StringView::as_strings(&bunstring_array))?;
-        drop(state);
         // `bun bake`: the plugin objects of `bake.config.ts`, after the names of bunfig.toml.
         if let Some(config_plugins) = global.bun_vm().bake_config_plugins.get().get() {
             let mut iter = config_plugins.array_iterator(global)?;
@@ -629,12 +635,6 @@ impl ServePlugins {
             }
         }
         let bunfig_folder_bunstr = bun_string_jsc::create_utf8_for_js(global, bunfig_folder)?;
-
-        self.state.replace(ServePluginsState::Pending {
-            promise: jsc::JSPromiseStrong::init(global),
-            plugin: None,
-            html_bundle_routes: Vec::new(),
-        });
 
         let result = {
             let _entered = global.bun_vm().enter_event_loop_scope();
@@ -796,14 +796,10 @@ pub(crate) fn on_reject_plugins(
 /// The `options` argument of `server.upgrade(request, options)`. Each property is read once.
 struct UpgradeOptions {
     data: JSValue,
-    headers: Option<NonNull<FetchHeaders>>,
+    headers: Option<HeadersRef>,
     /// `Sec-WebSocket-Protocol` from `headers`. An empty value rejects every protocol the
     /// client offered.
     protocol: Option<bun_core::Utf8Bytes<'static>>,
-    /// These keep `headers` alive. It points into either the caller's `Headers` object or the
-    /// `FetchHeaders` converted from the caller's HeadersInit.
-    _headers_object: jsc::EnsureStillAlive,
-    _headers_converted: Option<HeadersRef>,
 }
 
 impl UpgradeOptions {
@@ -812,8 +808,6 @@ impl UpgradeOptions {
             data: JSValue::ZERO,
             headers: None,
             protocol: None,
-            _headers_object: jsc::EnsureStillAlive(JSValue::UNDEFINED),
-            _headers_converted: None,
         };
         if options.is_undefined_or_null() {
             return Ok(this);
@@ -832,35 +826,26 @@ impl UpgradeOptions {
         else {
             return Ok(this);
         };
-        if let Some(headers) = FetchHeaders::cast_as_init(&headers_value) {
-            this.headers = NonNull::new(headers.as_ptr());
-            this._headers_object = jsc::EnsureStillAlive(headers_value);
+        if let Some(headers) = HeadersRef::cast_as_init(global, headers_value) {
+            this.headers = Some(headers);
         } else if headers_value.is_object() {
             // `None` for an empty HeadersInit.
-            this._headers_converted = HeadersRef::create_from_js(global, headers_value)?;
-            this.headers = this._headers_converted.as_deref().map(NonNull::from);
+            this.headers = HeadersRef::create_from_js(global, headers_value)?;
         } else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "upgrade options.headers must be a Headers or an object"
             )));
         }
-        if let Some(headers) = this.headers()
+        if let Some(headers) = &this.headers
             && headers.fast_has(jsc::HTTPHeaderName::SecWebSocketProtocol)
         {
             this.protocol = Some(
                 headers
                     .fast_get(jsc::HTTPHeaderName::SecWebSocketProtocol)
-                    .map_or(bun_core::Utf8Bytes::EMPTY, |protocol| {
-                        protocol.to_utf8().into_owned()
-                    }),
+                    .unwrap_or(bun_core::Utf8Bytes::EMPTY),
             );
         }
         Ok(this)
-    }
-
-    fn headers(&self) -> Option<&FetchHeaders> {
-        // SAFETY: `_headers_object` or `_headers_converted` keeps the headers alive.
-        self.headers.map(|headers| unsafe { headers.as_ref() })
     }
 }
 
@@ -874,30 +859,12 @@ fn idle_timeout_warning_user_data() -> *mut c_void {
 }
 
 #[inline(never)] // Once, not once for each kind of server.
-fn copy_url_and_headers_of_mux_request(
-    request_object: &Request,
-    req: &uws::H3::Request,
-    is_https: bool,
-) {
-    request_object.set_fetch_headers(Some(HeadersRef::create_from_h3(req)));
+fn copy_url_and_headers_of_mux_request(request_object: &Request, req: &uws::H3::Request) {
+    request_object.set_fetch_headers(Some(HeadersRef::create_from_request(req)));
     let prefix: Option<Vec<u8>> = req
         .header(b"host")
         .filter(|host| Request::is_valid_host_header(host))
-        .map(|host| {
-            let fmt = bun_fmt::HostFormatter {
-                is_https,
-                host,
-                port: None,
-            };
-            let mut s = Vec::new();
-            let _ = write!(
-                &mut s,
-                "{}://{}",
-                if is_https { "https" } else { "http" },
-                fmt
-            );
-            s
-        });
+        .map(|host| [request_object.get_protocol(), host].concat());
     let path = req.url();
     if !path.is_empty() && path[0] == b'/' {
         if let Some(mut s) = prefix {
@@ -1077,7 +1044,7 @@ fn request_ip(config: &ServerConfig, cx: &mut JsScope<'_>, request: &Request) ->
         cx.global(),
         &info.ip,
         u16::try_from(info.port).expect("int cast"),
-        info.is_ipv6,
+        info.family,
     )
 }
 
@@ -1123,13 +1090,7 @@ impl<const SSL: bool> NewServer<SSL> {
         if let Some(p) = self.plugins.get() {
             let global = self.global();
             let server = self.as_any_server();
-            return match p.get_or_start_load(&global, callback, server) {
-                Ok(r) => r,
-                Err(JsError::Thrown | JsError::Terminated) => {
-                    panic!("unhandled exception from ServePlugins.getStartOrLoad")
-                }
-                Err(JsError::OutOfMemory) => bun_core::out_of_memory(),
-            };
+            return p.get_or_start_load(&global, callback, server);
         }
         // no plugins
         GetOrStartLoadResult::Ready(None)
@@ -1288,10 +1249,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let Some(head) = request.get_fetch_headers_unless_empty() else {
             return Ok(false);
         };
-        let header = |name: HTTPHeaderName| {
-            head.fast_get(name)
-                .map_or(Utf8Bytes::EMPTY, |value| value.to_utf8().into_owned())
-        };
+        let header = |name: HTTPHeaderName| head.fast_get(name).unwrap_or(Utf8Bytes::EMPTY);
         let upgrade_header = header(HTTPHeaderName::Upgrade);
         let sec_websocket_key = header(HTTPHeaderName::SecWebSocketKey);
         let sec_websocket_version = header(HTTPHeaderName::SecWebSocketVersion);
@@ -1329,7 +1287,6 @@ impl<const SSL: bool> NewServer<SSL> {
             return Ok(false);
         }
 
-        // `CookieMapRef` releases the moved-out ref once `cookies_to_write` drops.
         let cookies_to_write = upgrader.cookies.replace(None);
 
         let mut upgraded: JsResult<bool> = Ok(false);
@@ -1337,7 +1294,7 @@ impl<const SSL: bool> NewServer<SSL> {
         resp.corked(|| {
             if options.headers.is_some() || cookies_to_write.is_some() {
                 resp.write_status(b"101 Switching Protocols");
-                if let Some(headers) = options.headers() {
+                if let Some(headers) = &options.headers {
                     headers.to_uws_response_for_websocket_upgrade(resp);
                 }
                 if let Some(c) = &cookies_to_write
@@ -1868,8 +1825,8 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_url(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
-        let global = cx.global();
-        bun_string_jsc::to_jsdomurl(&self.get_url_as_string(), global)
+        let url = DOMURL::create(&cx.heap, self.get_url_as_string());
+        (url.map(JsWrapper::to_js)).map_err(|error| error.into_js_error(cx.global()))
     }
 
     pub(crate) fn get_hostname(&self, cx: &mut JsScope<'_>) -> JsResult<JSValue> {
@@ -1902,7 +1859,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     pub(crate) fn get_development(&self) -> bool {
-        self.is_development
+        self.development.is_development()
     }
 
     pub(crate) fn finalize(&self) {
@@ -2115,7 +2072,7 @@ impl<const SSL: bool> NewServer<SSL> {
     }
 
     fn should_warn_about_idle_timeout(&self) -> bool {
-        self.is_development
+        self.development.is_development()
             && !self.config.get().has_idle_timeout
             && !IDLE_TIMEOUT_WARNED.load(core::sync::atomic::Ordering::Relaxed)
             && !self.vm().transpiler.get().options.cli_args().silent
@@ -2204,7 +2161,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let request = RefPtr::new(Request::init(
             ctx.method,
             AnyRequestContext::init(ctx_ptr.as_ptr()),
-            SSL,
+            Self::SCHEME,
             Some(signal),
             body_hive,
         ));
@@ -2212,10 +2169,10 @@ impl<const SSL: bool> NewServer<SSL> {
 
         // `Request.url` and `.headers` read a `uws::Request` lazily. HTTP/2 and HTTP/3 have none, so both are filled in now.
         if MUX && let uws::AnyRequest::H3(req) = req {
-            copy_url_and_headers_of_mux_request(&request, req, SSL);
+            copy_url_and_headers_of_mux_request(&request, req);
         }
 
-        if self.is_development {
+        if self.development.is_development() {
             ctx.flags.set_is_web_browser_navigation(
                 req.header(b"sec-fetch-dest")
                     .is_some_and(|fetch_dest| fetch_dest == b"document"),
@@ -2399,35 +2356,5 @@ unsafe extern "C" {
         socket: *mut c_void,
         global: &JSGlobalObject,
         socket_handlers: *const c_void,
-    ) -> JSValue;
-
-    pub(super) fn Bun__ServerRouteList__callRoute(
-        global: &JSGlobalObject,
-        index: u32,
-        request: RefPtr<Request>,
-        server_object: JSValue,
-        route_list_object: JSValue,
-        request_object: &mut JSValue,
-        req: &uws::Request,
-    ) -> JSValue;
-
-    pub(super) fn Bun__ServerRouteList__callRouteH3(
-        global: &JSGlobalObject,
-        index: u32,
-        request: RefPtr<Request>,
-        server_object: JSValue,
-        route_list_object: JSValue,
-        request_object: &mut JSValue,
-        req: &uws::H3::Request,
-    ) -> JSValue;
-
-    // `global` is the live VM global; `callbacks`/`paths` are the ptr/len of
-    // local scratch `Vec`s that C++ reads (and copies) synchronously.
-    // Module-private — sole caller (`on_listen` in mod.rs) passes live slices.
-    pub(super) safe fn Bun__ServerRouteList__create(
-        global: *const JSGlobalObject,
-        callbacks: *mut JSValue,
-        paths: *mut EncodedSlice,
-        paths_length: usize,
     ) -> JSValue;
 }

@@ -1,5 +1,6 @@
 mod support;
 use bun_sema::fold::MadeByCall;
+use bun_sema::resolve::ScriptKind;
 use support::*;
 
 use Data::{Boolean, Number, String as Text};
@@ -1131,8 +1132,7 @@ fn check_specifiers(rows: &[SpecifierRow]) {
 
 fn nested_arrays<'s>(w: &Workspace<'s>, depth: usize) -> (File<'s>, ExprId) {
     let mut file = FileBuilder {
-        kind: FileKind::Tsx,
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Jsx),
         ..FileBuilder::default()
     };
     let mut root = file.expr(ExprKind::Array(IdList::EMPTY), 0, 0);
@@ -1334,6 +1334,41 @@ const INITIALIZED_READS: &[(&str, &str, bool)] = &[
         "a.mjs",
         r#"import "./b"; var X = 1; function g() { v(X); }"#,
         true,
+    ),
+    (
+        "a.cjs",
+        "var A = 1, B = 2; var X = (A + B + 1); function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var A = 15; var B = (1 << A) - 1; var X = -B | 0; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.mjs",
+        "const A = 1; const X = A * 2; function g() { v(X); }",
+        true,
+    ),
+    (
+        "a.cjs",
+        "var X = A + 1; var A = 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; A = 2; var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; g(); var X = A + 1; function g() { v(X); }",
+        false,
+    ),
+    (
+        "a.cjs",
+        "var A = 1; var X = A + f(); function g() { v(X); }",
+        false,
     ),
     ("a.cjs", "v(X); var X = 1;", false),
     ("a.cjs", "var X = 1; X = 2; v(X);", false),

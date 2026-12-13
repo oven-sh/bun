@@ -24,8 +24,7 @@ use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::bindgen::{self, JsHeap, JsLocal, JsScope, JsStructure, JsWrapper};
 use bun_jsc::{
-    self as jsc, EventLoopHandle, JSGlobalObject, JSValue, JsCell, JsRef, JsResult,
-    MarkedArrayBuffer, SysErrorJsc,
+    self as jsc, JSGlobalObject, JSValue, JsCell, JsRef, JsResult, MarkedArrayBuffer, SysErrorJsc,
 };
 use bun_ptr::OptionCellExt as _;
 #[cfg(unix)]
@@ -65,8 +64,7 @@ pub(crate) struct Terminal {
     cols: Cell<u16>,
     rows: Cell<u16>,
 
-    /// Event loop handle for callbacks. Read-only after construction.
-    event_loop_handle: EventLoopHandle,
+    vm: &'static jsc::virtual_machine::VirtualMachine,
 
     /// Global object reference. Read-only after construction.
     global_this: bun_ptr::BackRef<JSGlobalObject>,
@@ -322,7 +320,7 @@ impl Terminal {
             } else {
                 options.rows
             }),
-            event_loop_handle: EventLoopHandle::init(global_object.bun_vm().event_loop_ptr()),
+            vm: global_object.bun_vm(),
             global_this: bun_ptr::BackRef::new(global_object),
             writer: StreamingWriter::default(),
             reader: BufferedReader::init(),
@@ -343,7 +341,7 @@ impl Terminal {
             terminal.reader.set_owner(owner(PollTag::TerminalReader));
             terminal.writer.set_owner(owner(PollTag::TerminalWriter));
         }
-        let event_loop = terminal.event_loop_handle.as_event_loop_ctx();
+        let event_loop = terminal.vm.loop_ctx();
 
         // Start writer with the write fd - adds a ref.
         match terminal
@@ -983,7 +981,9 @@ impl Terminal {
                 TermiosField::Lflag => termios_data.c_lflag = bits,
                 TermiosField::Cflag => termios_data.c_cflag = bits,
             }
-            let _ = set_termios(self.master_fd(), &termios_data);
+            // Like a closed terminal, one that refuses the flags keeps its own, which the getter shows.
+            let fd = self.master_fd().native();
+            let _ = sys::posix::tcsetattr(fd, sys::posix::TCSA::Now, &termios_data);
             Ok(())
         }
     }
@@ -1229,12 +1229,6 @@ fn get_termios(fd: Fd) -> Option<Termios> {
     sys::posix::tcgetattr(fd.native()).ok()
 }
 
-/// Set terminal attributes using tcsetattr (TCSANOW = immediate)
-#[cfg(unix)]
-fn set_termios(fd: Fd, termios_p: &Termios) -> bool {
-    sys::posix::tcsetattr(fd.native(), sys::posix::TCSA::Now, termios_p).is_ok()
-}
-
 impl Terminal {
     /// Reference the terminal to keep the event loop alive
     pub(crate) fn do_ref(&self) {
@@ -1323,7 +1317,7 @@ impl Terminal {
     }
 
     pub(crate) fn read(&self, event: Option<IoEvent>) {
-        let event_loop = self.event_loop_handle.as_event_loop_ctx();
+        let event_loop = self.vm.loop_ctx();
         let result = self.reader.read_chunks(event_loop, event, |chunk, _| {
             self.on_read_chunk(&chunk);
             true

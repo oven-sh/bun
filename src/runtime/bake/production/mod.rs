@@ -182,12 +182,10 @@ pub(crate) fn build_command(ctx: Context) -> crate::Result<()> {
     // releases the lock.
     let _api_lock = vm.jsc_vm().get_api_lock();
 
-    // Note: `PerThread` owns its data. Start with an empty placeholder so Drop
-    // (which detaches the C++-side per-thread pointer) runs in this frame's
-    // LIFO order — under the API lock.
-    let mut pt = PerThread::placeholder(vm);
+    // Lives in this frame so that it is still attached while an error is printed.
+    let mut pt = None;
 
-    match build_with_vm(ctx, &cwd, &mut pt) {
+    match build_with_vm(ctx, &cwd, vm, &mut pt) {
         Err(crate::Error::JSError) => {
             let err_value = vm.global().take_exception(jsc::JsError::Thrown);
             vm.print_error_like_object_to_console(err_value.to_error().unwrap_or(err_value));
@@ -231,8 +229,12 @@ fn write_sourcemap_to_disk(
     Ok(())
 }
 
-fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<()> {
-    let vm = pt.vm;
+fn build_with_vm(
+    ctx: Context,
+    cwd: &[u8],
+    vm: &'static VirtualMachine,
+    pt: &mut Option<PerThread>,
+) -> crate::Result<()> {
     let global = vm.global();
     // allocator = bun.default_allocator — dropped per §Allocators
 
@@ -672,7 +674,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
                                 OutputFileIndex::init(u32::try_from(i).expect("int cast")),
                             )?;
                         }
-                        OutputKind::Asset => {}
+                        OutputKind::Asset | OutputKind::Declaration | OutputKind::AotSource => {}
                         OutputKind::Bytecode => {}
                         OutputKind::Sourcemap => {}
                         OutputKind::ModuleInfo
@@ -712,14 +714,14 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
         }
     }
 
-    *pt = PerThread::init(
-        pt.vm,
+    let pt = pt.insert(PerThread::init(
+        vm,
         entry_points,
         bundled_outputs_list,
         module_keys,
         &output_module_map,
         source_maps,
-    )?;
+    )?);
     pt.attach();
 
     // Static site generator
@@ -1046,7 +1048,7 @@ fn build_with_vm(ctx: Context, cwd: &[u8], pt: &mut PerThread) -> crate::Result<
     let render_promise = BakeRenderRoutesForProdStatic(
         global,
         &StringView::from_bytes(&root_dir_path),
-        pt.all_server_files.as_ref().unwrap().get(),
+        pt.all_server_files.get(),
         server_render_funcs,
         server_param_funcs,
         client_entry_urls,

@@ -27,7 +27,7 @@ test("a build says nothing of a walk that it takes back", async () => {
   using dir = tempDir("walk-taken-back", { "main.mjs": source });
   const outfile = join(String(dir), process.platform === "win32" ? "main.exe" : "main");
   await using build = Bun.spawn({
-    cmd: [bunExe(), "build", "--no-install", "--compile", "--aot", "./main.mjs", "--outfile", outfile],
+    cmd: [bunExe(), "build", "--compile", "--aot", "./main.mjs", "--outfile", outfile],
     cwd: String(dir),
     env: bunEnv,
     stdout: "pipe",

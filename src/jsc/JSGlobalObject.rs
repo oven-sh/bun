@@ -353,35 +353,12 @@ impl JSGlobalObject {
 
     #[cold]
     #[inline(never)]
-    pub fn throw_missing_arguments_value(&self, arg_names: &[&str]) -> JsError {
-        match arg_names.len() {
-            0 => unreachable!("requires at least one argument"),
-            1 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!("The \"{}\" argument must be specified", arg_names[0]),
-                )
-                .throw(),
-            2 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\" and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1]
-                    ),
-                )
-                .throw(),
-            3 => self
-                .err(
-                    JscError::MISSING_ARGS,
-                    format_args!(
-                        "The \"{}\", \"{}\", and \"{}\" arguments must be specified",
-                        arg_names[0], arg_names[1], arg_names[2]
-                    ),
-                )
-                .throw(),
-            _ => unreachable!("implement this message"),
-        }
+    pub fn throw_missing_argument(&self, name: &str) -> JsError {
+        self.err(
+            JscError::MISSING_ARGS,
+            format_args!("The \"{name}\" argument must be specified"),
+        )
+        .throw()
     }
 
     /// "Expected {field} to be a {typename} for '{name}'."
@@ -1543,6 +1520,12 @@ unsafe extern "C" {
         name: CStrRef<'static>,
         expected: CStrRef<'static>,
     );
+    safe fn Bun__throwInvalidArgInstance(
+        global: &JSGlobalObject,
+        value: JsLocal<'_>,
+        name: CStrRef<'static>,
+        expected: CStrRef<'static>,
+    );
     safe fn Bun__Process__emitWorkerEvent(global: &JSGlobalObject, worker: JsLocal<'_>);
     safe fn Bun__loadNodeWorkerThreadsModule(global: &JSGlobalObject);
 }
@@ -1625,6 +1608,19 @@ impl<'a> JsScope<'a> {
     ) -> JsError {
         let global = self.global();
         let throw = || Bun__throwInvalidArgType(global, value, name.into(), expected.into());
+        crate::call_check_slow(global, throw).expect_err("it throws")
+    }
+
+    /// As [`throw_invalid_arg_type`](Self::throw_invalid_arg_type), with "an instance of" for "of type".
+    #[cold]
+    pub fn throw_invalid_arg_instance(
+        &mut self,
+        name: &'static CStr,
+        expected: &'static CStr,
+        value: JsLocal<'a>,
+    ) -> JsError {
+        let global = self.global();
+        let throw = || Bun__throwInvalidArgInstance(global, value, name.into(), expected.into());
         crate::call_check_slow(global, throw).expect_err("it throws")
     }
 

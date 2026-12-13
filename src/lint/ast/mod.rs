@@ -54,8 +54,8 @@ pub use stmt::*;
 pub use ty::*;
 
 pub use bun_sema::hir::{
-    BinOp, Chain, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind, PropKind,
-    UnOp, VarKind,
+    BinOp, Chain, ClassSide, ExprTag, FileKind, Flags, FnKind, Keyword, MappedModifier, MemberKind,
+    PropKind, UnOp, VarKind,
 };
 
 use crate::language::LanguageOptions;
@@ -129,7 +129,6 @@ slices! {
         with_bodies: (u32, u32),
         detached_semicolons: (u32, u32),
         import_attributes: (u32, hir::ExprId),
-        deferred_import_calls: (hir::ExprId, u32),
         jsdoc_comments: (u32, u32),
         comments: hir::Comment,
         keyword_identifier_positions: u32,
@@ -151,6 +150,7 @@ slices! {
         param_fn: hir::FnId,
         type_param_scope: bind::ScopeId,
         fns: bind::FnInfo,
+        yields: (hir::FnId, hir::IdList<hir::ExprId>),
         class_owner: bind::ClassOwner,
         class_scope: bind::ScopeId,
         enum_member_owner: hir::EnumId,
@@ -222,6 +222,8 @@ pub(crate) struct Lazy {
     has_error_types: OnceCell<bool>,
     /// [`crate::utils::oxlint::source_type`]
     pub(crate) oxc_source_type: OnceCell<crate::language::SourceType>,
+    /// [`crate::utils::oxlint::has_module_syntax`]
+    pub(crate) has_module_syntax: OnceCell<bool>,
     /// [`File::backslashes`]
     backslashes: OnceCell<Box<[u32]>>,
     /// The offset of every `\u` in the text, in order.
@@ -273,7 +275,6 @@ pub struct File<'a> {
     body: hir::IdList<hir::StmtId>,
     path: &'a [u8],
     kind: FileKind,
-    is_js: bool,
     is_flow: bool,
     /// True if there may be casts synthesized from JSDoc comments.
     hides_casts: bool,
@@ -301,7 +302,7 @@ impl<'a> File<'a> {
             }
             _ => language,
         };
-        let hides_casts = hir.is_js && !hir.jsdoc_comments.is_empty();
+        let hides_casts = hir.is_js() && !hir.jsdoc_comments.is_empty();
         // Every lookup in the list is a binary search by the keyword's position.
         debug_assert!(hir.import_attributes.is_sorted_by_key(|it| it.0));
         File {
@@ -309,7 +310,6 @@ impl<'a> File<'a> {
             configured_language,
             body: hir.body,
             kind: hir.kind,
-            is_js: hir.is_js,
             is_flow: hir.is_flow,
             hides_casts,
             plain_exprs: match hides_casts {
@@ -406,7 +406,7 @@ impl<'a> File<'a> {
     /// `.js`, `.jsx`, `.mjs`, `.cjs`
     #[inline]
     pub fn is_javascript(&self) -> bool {
-        self.is_js
+        self.kind.is_js()
     }
 
     /// True if `hir::File::rare_syntax` has `bit`, a `hir::rare` flag. With several flags, true if any is set.
@@ -760,7 +760,7 @@ impl<'a> File<'a> {
     /// instead, because its tree has no parentheses and TypeScript 6 attaches the cast to the parentheses.
     #[inline]
     pub(crate) fn types_follow_jsdoc_casts(&self) -> bool {
-        self.hides_casts && (self.language.is_oxlint || self.language.has_no_foreign_config)
+        self.hides_casts && (self.language.is_oxlint() || self.language.has_no_foreign_config())
     }
 
     /// `id`, or its operand if it's a cast synthesized from a JSDoc comment.
@@ -782,7 +782,7 @@ impl<'a> File<'a> {
 
     /// `flags` without the modifiers that come from JSDoc tags such as `@private`. Of those flags, it keeps only the
     /// ones in `source_modifiers`, the modifiers in the source.
-    #[inline]
+    #[inline(never)]
     pub(crate) fn source_flags(
         &'a self,
         flags: Flags,

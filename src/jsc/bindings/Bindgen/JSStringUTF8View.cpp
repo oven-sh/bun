@@ -10,7 +10,7 @@ std::span<char8_t> JSStringUTF8View::tryAllocate(size_t size)
 {
     if (size <= m_inlineBuffer.size())
         return m_inlineBuffer;
-    m_heapBuffer = MallocSpan<char8_t>::tryMalloc(size);
+    m_heapBuffer = MallocSpan<char8_t, WTF::StringImplMalloc>::tryMalloc(size);
     return m_heapBuffer->mutableSpan();
 }
 

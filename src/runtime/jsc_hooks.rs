@@ -20,11 +20,11 @@ use core::ptr;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
-use bun_jsc::resolved_source::Bytecode;
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
     AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
-    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
+    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine, VmThread,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
@@ -34,6 +34,7 @@ use bun_jsc::{
 
 use bun_ast::ImportKind;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_bundler::options::{self, ModuleType};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
@@ -240,7 +241,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::O
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let config = vm.tls_config(Default::default(), false);
+        let config = vm.tls_config(Default::default(), TlsRole::Client);
         let opts = config.as_usockets();
         match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
@@ -338,9 +339,8 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
-    // workers.
-    if opts.worker_kind.is_none() {
+    // debugger, so keep `vm.debugger == None` for workers.
+    if !matches!(opts.thread, VmThread::Worker { .. }) {
         configure_debugger(vm, &opts.debugger);
     }
 
@@ -1058,11 +1058,8 @@ fn process_exit(global: &JSGlobalObject, code: u8) {
 pub(crate) fn ipc_child_singleton_deinit() {
     // `InternalMsgHolder`'s owned fields (`Strong`s, map, `Vec`) all impl
     // `Drop`; taking the `Option` runs them. What node:cluster hasn't read yet stays for it.
-    // SAFETY: JS-thread-only mutable static (see `child_singleton()` doc).
-    unsafe {
-        (*crate::node::node_cluster_binding::CHILD_SINGLETON.get())
-            .take_if(|holder| holder.is_ready());
-    }
+    crate::node::node_cluster_binding::CHILD_SINGLETON
+        .with_mut(|singleton| singleton.take_if(|holder| holder.is_ready()));
 }
 
 mod without_on_load_plugins {
@@ -1525,6 +1522,7 @@ fn console_on_before_print() {
 }
 
 use bun_io::AsFmt;
+use bun_uws::TlsRole;
 
 /// `ConsoleObject.Formatter.printAs(.Private, …)` runtime-type chain — see
 /// [`RuntimeHooks::console_print_runtime_object`]. Returns `true` when `value`
@@ -1605,7 +1603,7 @@ fn console_print_runtime_object_inner<const C: bool>(
         let result = archive.write_format::<_, _, C>(formatter, &mut w);
         return rethrow_pending(global, result.is_err());
     }
-    if bun_jsc::FetchHeaders::cast(&value).is_some() {
+    if value.is::<bun_jsc::webcore::Headers>() {
         if let Some(to_json_function) = value.get(formatter.global_this, "toJSON")? {
             formatter.add_for_new_line("Headers ".len());
             let _ = bun_io::Write::write_all(writer_, pf!("<r>Headers ").as_bytes());
@@ -1628,6 +1626,24 @@ fn console_print_runtime_object_inner<const C: bool>(
             return Ok(true);
         }
         // Spec falls through (no `return`) when `toJSON` is absent.
+    }
+    if value.is::<crate::webcore::DOMFormData>() {
+        use bun_jsc::console_object::formatter::{TagPayload, TagResult};
+        let (tag, printed, cell) = match value.get(global, "toJSON")? {
+            Some(to_json) => {
+                let json = to_json.call(global, value, &[])?;
+                (TagPayload::Object, json, bun_jsc::JSType::Object)
+            }
+            None => (
+                TagPayload::Undefined,
+                JSValue::UNDEFINED,
+                bun_jsc::JSType::Cell,
+            ),
+        };
+        let prev_quote_keys = core::mem::replace(&mut formatter.quote_keys, true);
+        let result = formatter.format::<C>(TagResult { tag, cell }, writer_, printed, global);
+        formatter.quote_keys = prev_quote_keys;
+        return result.map(|()| true);
     }
     if let Some((id, repeats)) = timeout_id_and_repeats(value) {
         formatter.add_for_new_line("Timeout(# ) ".len() + bun_core::fmt::digit_count(id));
@@ -1745,7 +1761,11 @@ fn note_compile_cache_parse_failure(
     if bun_jsc::node_compile_cache::is_enabled() && loader.is_java_script_like() && path.is_file() {
         bun_jsc::node_compile_cache::note_parse_failure(
             path.text,
-            !matches!(module_type, ModuleType::Esm),
+            if matches!(module_type, ModuleType::Esm) {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
         );
     }
 }
@@ -2043,8 +2063,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
-                    inject_jest_globals: options.rewrite_jest_for_tests,
-                    is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
+                    test_role: if !options.rewrite_jest_for_tests {
+                        TestRunRole::None
+                    } else if is_main || is_preload {
+                        TestRunRole::EntryPoint
+                    } else {
+                        TestRunRole::Import
+                    },
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2317,7 +2342,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         None
                     };
-                    let is_commonjs_module = entry.metadata.module_type == CacheModuleType::Cjs;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
                     // output would hash differently than the print path — skip.
@@ -2328,7 +2357,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     {
                         bun_jsc::node_compile_cache::fetch(
                             source.path.text,
-                            is_commonjs_module,
+                            system,
                             entry.output_code.byte_slice(),
                         )
                     } else {
@@ -2339,7 +2368,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // CJS but lives inside a `"type":"module"` package, emit
                     // `package_json_type_module` so the C++ loader applies the
                     // correct evaluation context on cache hits.
-                    let tag = if is_commonjs_module && source.path.is_file() {
+                    let tag = if system == ModuleSystem::CommonJs && source.path.is_file() {
                         let dir_info = jsc_vm.log.redirect_to(args.log, || {
                             // SAFETY: JS thread;
                             // `read_dir_info` is re-entrant on the JS
@@ -2366,7 +2395,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     return Ok(ResolvedSource {
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
-                        is_commonjs_module,
+                        is_commonjs_module: system == ModuleSystem::CommonJs,
                         module_info,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
@@ -2385,17 +2414,17 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 )?;
 
                 let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
-                let is_commonjs_module = printed_ast.is_commonjs_module;
+                let system = printed_ast.system;
                 // Collect the ESM record while printing, for the isolation
                 // source-provider cache (same shape as `RuntimeTranspilerStore`).
                 let mut module_info: Option<
                     Box<bun_bundler::analyze_transpiled_module::ModuleInfo>,
                 > = if jsc_vm.use_isolation_source_provider_cache()
-                    && !is_commonjs_module
+                    && system == ModuleSystem::Esm
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None
@@ -2449,7 +2478,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         && path.is_file()
                         && loader.is_java_script_like()
                     {
-                        bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                        bun_jsc::node_compile_cache::fetch(path.text, system, written)
                     } else {
                         None
                     };
@@ -2505,7 +2534,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && path.is_file()
                     && loader.is_java_script_like()
                 {
-                    bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                    bun_jsc::node_compile_cache::fetch(path.text, system, written)
                 } else {
                     None
                 };
@@ -3823,6 +3852,8 @@ fn transpile_file<const DATA_ONLY: bool>(
 
             let aot_package_config = (jsc_vm.transpiler)
                 .with_mut(|t| t.find_aot_package_config(lr.path.text, concurrent_loader));
+            let extra_cjs_extensions =
+                (jsc_vm.transpiler.get().resolver.opts.extra_cjs_extensions).clone();
             return jsc_vm.transpiler_store.transpile(
                 jsc_vm,
                 global,
@@ -3832,6 +3863,7 @@ fn transpile_file<const DATA_ONLY: bool>(
                 concurrent_loader,
                 lr.package_json,
                 aot_package_config,
+                extra_cjs_extensions,
                 module_loader,
             );
         }
@@ -4166,7 +4198,7 @@ pub(crate) fn resolve_embedded_file(input_path: &[u8], extname: &[u8]) -> Option
         return Some(bun_paths::Path::from(&path));
     }
     let file = bun_standalone_graph::Graph::get_ref()?.find_library(input_path)?;
-    let file_contents: &[u8] = file.contents.as_bytes();
+    let file_contents: &[u8] = file.contents();
 
     // `.bun-{uid}-{wyhash(contents)}.{ext}`: the hash dedupes; the uid keeps
     // users on a shared `/tmp` from colliding.
@@ -4263,11 +4295,11 @@ fn write_next_to_libraries(addon_path: &[u8]) -> Option<Vec<u8>> {
     if files.is_empty() {
         return None;
     }
-    let mut hash = bun_wyhash::hash(addon.contents.as_bytes());
+    let mut hash = bun_wyhash::hash(addon.contents());
     for (path, contents) in &files {
         hash = hash.rotate_left(7) ^ bun_wyhash::hash(path) ^ bun_wyhash::hash(contents);
     }
-    files.push((addon.name, addon.contents.as_bytes()));
+    files.push((addon.name, addon.contents()));
 
     let uid = extract_owner_uid();
     let name = format!(".bun-{uid}-{hash:x}");

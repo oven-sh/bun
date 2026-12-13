@@ -302,7 +302,7 @@ pub(crate) fn post_process_js_chunk(
     let mut module_info: Option<Box<ModuleInfo>> = c.options.generates_module_info().then(|| {
         let loader =
             c.parse_graph().input_files.items_loader()[chunk.entry_point.source_index() as usize];
-        ModuleInfo::create(loader.is_type_script())
+        ModuleInfo::create(loader)
     });
 
     let worker_arena: &Arena = worker.arena();
@@ -1249,7 +1249,6 @@ pub(crate) fn generate_entry_point_tail_js(
                                             E::String {
                                                 // SAFETY: alias is an arena `*const [u8]`; never null.
                                                 data: export_item.alias.slice().into(),
-                                                is_utf16: false,
                                                 ..Default::default()
                                             },
                                             export_item.alias_loc,

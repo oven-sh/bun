@@ -3,7 +3,8 @@ use crate::Error;
 use crate::lexer::T;
 use crate::p::P;
 use crate::parser::{
-    FnOrArrowDataParse, ParseStatementOptions, SkipTypeParameterResult, TypeParameterFlag,
+    FnOrArrowDataParse, ParseStatementOptions, SkipTypeParameterResult, TypeArgumentsIn,
+    TypeParameterFlag,
 };
 use crate::typescript;
 use crate::typescript::SkipTypeOptions;
@@ -655,7 +656,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                     // "let foo: any \n <number>foo" must not become a single type
                     if check_type_parameters && !self.lexer.has_newline_before {
-                        let _ = self.skip_type_script_type_arguments::<false, false>()?;
+                        let _ =
+                            self.skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
                     }
                 }
                 T::TTypeof => {
@@ -700,7 +702,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         }
 
                         if !self.lexer.has_newline_before {
-                            let _ = self.skip_type_script_type_arguments::<false, false>()?;
+                            let _ = self
+                                .skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
                         }
                     }
                 }
@@ -915,7 +918,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                         // "{ <A extends B>(): c.d \n <E extends F>(): g.h }" must not become a single type
                         if !self.lexer.has_newline_before {
-                            let _ = self.skip_type_script_type_arguments::<false, false>()?;
+                            let _ = self
+                                .skip_type_script_type_arguments::<{ TypeArgumentsIn::Type }>()?;
                         }
 
                         if !GET_METADATA || names.is_empty() {
@@ -1217,21 +1221,15 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
                 if self.lexer.is_contextual_keyword(b"out") {
                     let r = self.lexer.range();
-                    if invalid_modifier_range.len == 0
-                        && !flags.contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS)
-                    {
-                        // Valid:
-                        //   "type Foo<out T> = T"
-                        // Invalid:
-                        //   "type Foo<out out T> = T"
-                        //   "type Foo<in out T> = T"
-                        invalid_modifier_range = r;
-                    }
-
                     self.lexer.next()?;
+                    // Otherwise "out" is the name of the type parameter.
+                    let is_modifier =
+                        matches!(self.lexer.token, T::TIn | T::TConst | T::TIdentifier);
                     if invalid_modifier_range.len == 0
-                        && has_out
-                        && (self.lexer.token == T::TIn || self.lexer.token == T::TIdentifier)
+                        && is_modifier
+                        && (has_out
+                            || !flags
+                                .contains(TypeParameterFlag::ALLOW_IN_OUT_VARIANCE_ANNOTATIONS))
                     {
                         // Valid:
                         //   "type Foo<out T> = T"
@@ -1239,9 +1237,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                         //   "type Foo<out out, T> = T"
                         //   "type Foo<out out = T> = T"
                         //   "type Foo<out out extends T> = T"
+                        //   "function foo<out>() {}"
                         // Invalid:
                         //   "type Foo<out out in T> = T"
                         //   "type Foo<out out T> = T"
+                        //   "function foo<out T>() {}"
                         invalid_modifier_range = r;
                     }
                     has_out = true;
@@ -1304,7 +1304,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         &mut self,
         opts: &mut ParseStatementOptions,
     ) -> Result<(), Error> {
-        if opts.is_export {
+        if opts.is_export() {
             match self.lexer.token {
                 T::TOpenBrace => {
                     // "export type {foo}"
@@ -1398,10 +1398,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         Ok(())
     }
 
-    pub(crate) fn skip_type_script_type_arguments<
-        const IS_INSIDE_JSX_ELEMENT: bool,
-        const IS_PARSE_TYPE_ARGUMENTS_IN_EXPRESSION: bool,
-    >(
+    pub(crate) fn skip_type_script_type_arguments<const IN: TypeArgumentsIn>(
         &mut self,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
@@ -1426,23 +1423,19 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         }
 
         // This type argument list must end with a ">"
-        if !IS_PARSE_TYPE_ARGUMENTS_IN_EXPRESSION {
+        match IN {
             // Normally TypeScript allows any token starting with ">". For example,
             // "Array<Array<number>>()" is a type argument list even though there's
             // a ">>" token, because ">>" starts with ">".
-            self.lexer.expect_greater_than::<IS_INSIDE_JSX_ELEMENT>()?;
-        } else {
+            TypeArgumentsIn::Type => self.lexer.expect_greater_than::<false>()?,
+            TypeArgumentsIn::JsxElement => self.lexer.expect_greater_than::<true>()?,
             // However, when emulating the TypeScript compiler's
             // "parseTypeArgumentsInExpression" function, only the ">" token
             // itself is allowed. For example, "x < y >= z" is not a type argument
             // list. Nested type arguments ("Array<Array<number>>()") still work
             // because the inner list is in a type context and already stripped one
             // ">" from the ">>" before we see the outer closer here.
-            if IS_INSIDE_JSX_ELEMENT {
-                self.lexer.expect_inside_jsx_element(T::TGreaterThan)?;
-            } else {
-                self.lexer.expect(T::TGreaterThan)?;
-            }
+            TypeArgumentsIn::Expression => self.lexer.expect(T::TGreaterThan)?,
         }
         Ok(true)
     }
@@ -1464,6 +1457,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // Backtracking goes through a POD `LexerSnapshot` + `restore()`.
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1479,6 +1473,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1496,6 +1494,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.mark_type_script_only();
         let old_lexer = self.lexer.snapshot();
         let old_log_disabled = self.lexer.is_log_disabled;
+        let old_log = self.log_position();
         self.lexer.is_log_disabled = true;
         let mut backtrack = false;
         let mut exhausted = None;
@@ -1512,6 +1511,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         if backtrack {
             self.lexer.restore(&old_lexer);
+            // The parser's own errors are logged also while the lexer's are not.
+            if exhausted.is_none() {
+                self.restore_log(old_log);
+            }
         }
         self.lexer.is_log_disabled = old_log_disabled;
         if let Some(err) = exhausted {
@@ -1565,7 +1568,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
     pub(crate) fn skip_type_script_type_arguments_with_backtracking(
         &mut self,
     ) -> Result<bool, Error> {
-        if self.skip_type_script_type_arguments::<false, true>()? {
+        if self.skip_type_script_type_arguments::<{ TypeArgumentsIn::Expression }>()? {
             // Check the token after this and backtrack if it's the wrong one
             if !self.can_follow_type_arguments_in_expression() {
                 return Err(crate::Error::Backtrack);
@@ -1608,8 +1611,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         arrow_data: &FnOrArrowDataParse,
     ) -> Result<bool, Error> {
         self.mark_type_script_only();
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = self.lexer.start as u32;
+        let memo_key = self.lexer.start;
         if let Ok(i) = self
             .ts_conditional_arrow_attempts
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
@@ -1649,7 +1651,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             .binary_search_by_key(&memo_key, |&packed| packed >> 1)
         {
             self.ts_conditional_arrow_attempts
-                .insert(insert_at, (memo_key << 1) | is_arrow_fn as u32);
+                .insert(insert_at, (memo_key << 1) | is_arrow_fn as usize);
         }
         Ok(is_arrow_fn)
     }
@@ -1693,12 +1695,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         // which repeats the attempts nested inside it; without the memo that's
         // exponential for deeply nested `infer X extends` constraints inside
         // template literal types (found by fuzzing).
-        //
-        // Token offsets fit in 31 bits (`Loc` is an `i32`), so the offset and the
-        // flag bit pack into a `u32`.
-        debug_assert!(self.lexer.start <= (u32::MAX >> 1) as usize);
-        let memo_key = ((self.lexer.start as u32) << 1)
-            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as u32;
+        let memo_key = (self.lexer.start << 1)
+            | flags.contains(SkipTypeOptions::DisallowConditionalTypes) as usize;
         if self
             .ts_infer_constraint_backtracks
             .binary_search(&memo_key)

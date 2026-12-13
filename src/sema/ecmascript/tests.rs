@@ -1,4 +1,5 @@
 use super::*;
+use crate::resolve::ScriptKind;
 
 const COMMENT: (u32, u32) = (10, 40);
 const IN_COMMENT: u32 = 20;
@@ -6,7 +7,7 @@ const AFTER_COMMENT: u32 = 50;
 
 fn javascript_file(jsdoc_comments: &[(u32, u32)]) -> FileBuilder {
     FileBuilder {
-        is_js: true,
+        kind: FileKind::Code(ScriptKind::Js),
         jsdoc_comments: jsdoc_comments.to_vec(),
         ..Default::default()
     }

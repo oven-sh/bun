@@ -14,7 +14,7 @@ NEVER_INLINE bool MarkedList::tryGrow(size_t additional)
         return false;
     size_t bytes = capacity.value() * sizeof(JSValue);
     auto* old = mallocBase();
-    void* buffer = old ? FastMalloc::tryRealloc(old, bytes) : FastMalloc::tryMalloc(bytes);
+    void* buffer = old ? ValuesMalloc::tryRealloc(old, bytes) : ValuesMalloc::tryMalloc(bytes);
     if (!buffer)
         return false;
     m_buffer = buffer;

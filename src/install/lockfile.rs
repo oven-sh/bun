@@ -350,17 +350,16 @@ impl Scripts {
         "postprepare",
     ];
 
-    /// Indexed mutable access matching `NAMES` order.
-    pub(crate) fn hook_mut(&mut self, i: usize) -> &mut Vec<Box<[u8]>> {
-        match i {
-            0 => &mut self.preinstall,
-            1 => &mut self.install,
-            2 => &mut self.postinstall,
-            3 => &mut self.preprepare,
-            4 => &mut self.prepare,
-            5 => &mut self.postprepare,
-            _ => unreachable!(),
-        }
+    /// In `NAMES` order.
+    pub(crate) fn hooks_mut(&mut self) -> [&mut Vec<Box<[u8]>>; Self::NAMES.len()] {
+        [
+            &mut self.preinstall,
+            &mut self.install,
+            &mut self.postinstall,
+            &mut self.preprepare,
+            &mut self.prepare,
+            &mut self.postprepare,
+        ]
     }
 
     /// (name, &entries) in `NAMES` order — single source of truth for the name half.
@@ -1466,8 +1465,8 @@ impl Lockfile {
             );
         }
 
-        if log_level.is_verbose() {
-            clean_verbose_report_cold(old, &new, timer.as_ref());
+        if let Some(timer) = &timer {
+            clean_verbose_report_cold(old, &new, timer);
         }
 
         Ok(new)
@@ -1489,13 +1488,12 @@ fn clean_verbose_timer_start() -> Result<Timer, BunError> {
 
 #[cold]
 #[inline(never)]
-fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: Option<&Timer>) {
+fn clean_verbose_report_cold(old: &Lockfile, new: &Lockfile, timer: &Timer) {
     bun_core::pretty_errorln!(
         "Clean lockfile: {} packages -> {} packages in {}\n",
         old.packages.len(),
         new.packages.len(),
-        // SAFETY: only entered when `log_level.is_verbose()`, which set `timer = Some(..)`.
-        bun_core::fmt::fmt_duration_one_decimal(timer.unwrap().read()),
+        bun_core::fmt::fmt_duration_one_decimal(timer.read()),
     );
 }
 
@@ -1969,8 +1967,8 @@ impl<'a> Printer<'a> {
             let _ = sys::chdir(&Path::from(bun_paths::dirname_or_root(&lockfile_path)));
         }
 
-        // An entry point (`bun bun.lockb`): the resolver FS singleton may not exist yet.
-        let _ = FileSystem::init(None)?;
+        // An entry point (`bun bun.lockb`): the resolver FS singleton may not be initialized yet.
+        FileSystem::init(None)?;
 
         let mut lockfile = Box::<Lockfile>::default();
 

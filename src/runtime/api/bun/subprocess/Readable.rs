@@ -109,32 +109,26 @@ impl Readable {
     }
 
     pub(crate) fn to_js(&mut self, cx: &bun_jsc::JsThread<'_>) -> JsResult<JSValue> {
-        match self {
-            Readable::Fd(fd) => Ok(fd.to_js(cx.global())),
-            Readable::Pipe(_) => {
-                let Readable::Pipe(pipe) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-                pipe.to_js(cx)
+        match mem::replace(self, Readable::Closed) {
+            Readable::Fd(fd) => {
+                *self = Readable::Fd(fd);
+                Ok(fd.to_js(cx.global()))
             }
-            Readable::Buffer(_) => {
-                let Readable::Buffer(buffer) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
-
+            Readable::Pipe(pipe) => pipe.to_js(cx),
+            Readable::Buffer(buffer) => {
                 if buffer.is_empty() {
                     return ReadableStream::empty(cx.global());
                 }
 
                 ReadableStream::from_owned_slice(cx, buffer.into_vec(), 0)
             }
-            Readable::Errored(..) => {
-                let Readable::Errored(buffer, err) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
+            Readable::Errored(buffer, err) => {
                 ReadableStream::from_bytes_then_error(cx, buffer.into_vec(), err)
             }
-            _ => Ok(JSValue::UNDEFINED),
+            other => {
+                *self = other;
+                Ok(JSValue::UNDEFINED)
+            }
         }
     }
 
@@ -145,10 +139,9 @@ impl Readable {
                 *self = Readable::Closed;
                 Ok(JSValue::UNDEFINED)
             }
-            Readable::Buffer(_) => {
-                let Readable::Buffer(buffer) = mem::replace(self, Readable::Closed) else {
-                    unreachable!()
-                };
+            Readable::Buffer(buffer) => {
+                let buffer = mem::take(buffer);
+                *self = Readable::Closed;
                 JSValue::create_buffer_from_box(global, buffer)
             }
             _ => Ok(JSValue::UNDEFINED),

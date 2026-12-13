@@ -2,6 +2,7 @@ use core::cell::Cell;
 use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use bun_collections::{ArrayHashMap, DynamicBitSet};
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_core::{MutableString, ZStr};
 #[cfg(windows)]
@@ -1436,13 +1437,10 @@ impl PackageFiles<'_> {
 
         #[cold]
         fn copy_failed(err: crate::Error, path: &OSPathSlice, file: &mut Vec<u8>) -> crate::Error {
-            use std::io::Write;
-            write!(
-                file,
+            file.push_fmt(format_args!(
                 "{}",
                 bun_core::fmt::fmt_os_path(path, Default::default())
-            )
-            .expect("infallible: in-memory write");
+            ));
             err
         }
         let mut failed_file = Vec::new();

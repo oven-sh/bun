@@ -101,16 +101,14 @@ pub fn populate_manifest_cache(
     // not resized by anything below, so derive the slices through a raw
     // provenance root and reborrow `manager` per-call.
     let cache_ctx = manager.manifest_disk_cache_ctx();
-    let manager_ptr: *mut PackageManager = manager;
+    let manager = core::ptr::NonNull::from(manager);
+    let manager_ptr: *mut PackageManager = manager.as_ptr();
     // BACKREF wrapper over the same provenance root for the read-only
     // `options` projections in the loop body — collapses four per-site raw
     // `(*manager_ptr).options` derefs into safe `Deref` through
     // `ParentRef::get()`. Mutation (`manifests`, whole-`&mut PackageManager`)
-    // still goes through `manager_ptr` directly. Safe `From<NonNull>`
-    // construction — `manager_ptr` was just derived from `&mut *manager`.
-    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(
-        core::ptr::NonNull::new(manager_ptr).expect("derived from &mut, non-null"),
-    );
+    // still goes through `manager_ptr` directly.
+    let mgr_ref = bun_ptr::ParentRef::<PackageManager>::from(manager);
     // SAFETY: `manager_ptr` is the live exclusive borrow's address; we only
     // take *shared* projections of `lockfile` here, and the loop body never
     // mutates `lockfile.buffers` / `lockfile.packages`.

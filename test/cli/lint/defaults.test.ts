@@ -1,6 +1,6 @@
 // Tests for what `bun lint` does in a project without an ESLint or oxlint config.
 import { afterAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, normalizeBunSnapshot, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isDebug, normalizeBunSnapshot, tempDir } from "harness";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { endChildren, spawn } from "../children";
@@ -1114,6 +1114,18 @@ describe.concurrent("JSX uses the function it compiles to", () => {
 });
 
 describe.concurrent("--fix-suggestions never deletes code that does something", () => {
+  test("decides what is safe to delete from a long script in linear time", async () => {
+    const length = isDebug || isASAN ? 4_000 : 60_000;
+    using dir = tempDir("bun-lint-defaults-script", {
+      "a.js": Array.from({ length }, (_, i) => `var a${i} = 0;\n`).join(""),
+    });
+    const cmd = [bunExe(), "lint", "-f", "json"];
+    await using proc = spawn({ cmd, env, cwd: String(dir), stdout: "pipe", stderr: "ignore" });
+    const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
+    expect(JSON.parse(stdout)[0].warningCount).toBe(length);
+    expect(exitCode).toBe(0);
+  });
+
   test("an unused variable stays if its initializer can have side effects", async () => {
     const code = `const sent = sendEmail(user);
 const last = queue.pop();

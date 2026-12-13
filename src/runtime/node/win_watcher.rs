@@ -195,13 +195,13 @@ impl PathWatcher {
 
     /// One task per event, so that microtasks run between events.
     fn enqueue_event(&self, event: Event, kind: WatchItemKind) {
-        FSWatcher::on_path_update(Some(self.owner), event, kind);
-        FSWatcher::on_update_end(Some(self.owner));
+        FSWatcher::on_path_update(self.owner, event, kind);
+        FSWatcher::on_update_end(self.owner);
     }
 
     fn enqueue_pathless_event(&self, event: Event) {
-        FSWatcher::on_pathless_event(Some(self.owner), event);
-        FSWatcher::on_update_end(Some(self.owner));
+        FSWatcher::on_pathless_event(self.owner, event);
+        FSWatcher::on_update_end(self.owner);
     }
 
     fn emit(&self, name: &[u16], event_type: WatchEventKind) {

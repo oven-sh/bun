@@ -1,6 +1,7 @@
 // Fuzz/robustness tests for Bun.sliceAnsi.
 // These complement sliceAnsi.test.ts with property-based and adversarial cases.
 
+import { jscDescribe } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
 import { isASAN, isDebug } from "harness";
 
@@ -138,8 +139,8 @@ describe("sliceAnsi invariants", () => {
       const e = ellipses[Math.floor(rng() * ellipses.length)];
       const out = Bun.sliceAnsi(s, 0, n, e);
       // The ellipsis is counted against the range: a wide cluster that does
-      // not fit beside it is dropped, so there is no +1 here. An empty
-      // ellipsis is a plain slice and keeps the +1 from above. If the
+      // not fit beside it is dropped, so there is no +1 here. An ellipsis
+      // of width 0 is a plain slice and keeps the +1 from above. If the
       // ellipsis itself is wider than n (degenerate), it's returned as-is.
       const ew = visibleWidth(e);
       const tolerance = ew === 0 ? 1 : Math.max(0, ew - n);
@@ -164,6 +165,34 @@ describe("sliceAnsi invariants", () => {
       // Negative indices resolve the same range through the pre-pass.
       if (b < w) expect(Bun.stringWidth(Bun.sliceAnsi(s, a - w, b - w, e))).toBeLessThanOrEqual(budget);
     }
+  });
+
+  // A non-negative end finds the cut during the walk. A negative end knows of it from the pre-pass.
+  // When the content end (b - width(e)) is inside a cluster, both drop that cluster and return the same string.
+  test.each([false, true])("ellipsis: both forms of the end index agree (codes inside clusters: %p)", insideCluster => {
+    const rng = makeRng(0xe113);
+    let compared = 0;
+    for (let i = 0; i < 300; i++) {
+      const pieces = randomWidePieces(rng, 2, 24, insideCluster);
+      const s = pieces.join("");
+      const w = Bun.stringWidth(s);
+      const clusterStarts = new Set<number>();
+      let column = 0;
+      for (const piece of pieces) {
+        const pieceWidth = Bun.stringWidth(piece);
+        if (pieceWidth > 0) clusterStarts.add(column);
+        column += pieceWidth;
+      }
+      for (const e of ["…", ">>", "..."]) {
+        const ew = Bun.stringWidth(e);
+        for (let b = ew + 1; b < w; b++) {
+          if (clusterStarts.has(b - ew)) continue;
+          compared++;
+          expect(Bun.sliceAnsi(s, 0, b - w, e)).toBe(Bun.sliceAnsi(s, 0, b, e));
+        }
+      }
+    }
+    expect(compared).toBeGreaterThan(1000);
   });
 });
 
@@ -500,6 +529,12 @@ function randomAnsiAscii(rng: () => number, minLen: number, maxLen: number): str
 // conjunct) with some ASCII and SGR / OSC 8 codes between them, so most cut
 // columns land inside a cluster. Lengths are in pieces, not columns.
 function randomWideString(rng: () => number, minLen: number, maxLen: number): string {
+  return randomWidePieces(rng, minLen, maxLen).join("");
+}
+
+// The pieces of randomWideString: each is one cluster or one code. With `insideCluster`, half of the
+// clusters of several codepoints also have a code between two of their codepoints.
+function randomWidePieces(rng: () => number, minLen: number, maxLen: number, insideCluster = false): string[] {
   const clusters = [
     "\u{1F469}\u200D\u{1F4BB}",
     "\u{1F1FA}\u{1F1F8}",
@@ -513,12 +548,25 @@ function randomWideString(rng: () => number, minLen: number, maxLen: number): st
     if (r < 0.3) pieces.push(String.fromCharCode(0x21 + Math.floor(rng() * 94)));
     else if (r < 0.55) pieces.push(String.fromCodePoint(0x4e00 + Math.floor(rng() * 0x5000)));
     else if (r < 0.65) pieces.push(String.fromCodePoint(0x1f600 + Math.floor(rng() * 50)));
-    else if (r < 0.8) pieces.push(clusters[Math.floor(rng() * clusters.length)]);
-    else if (r < 0.9) pieces.push(`\x1b[${30 + Math.floor(rng() * 10)}m`);
+    else if (r < 0.8) {
+      let cluster = clusters[Math.floor(rng() * clusters.length)];
+      if (insideCluster && rng() < 0.5) {
+        const codepoints = [...cluster];
+        const at = 1 + Math.floor(rng() * (codepoints.length - 1));
+        const code =
+          rng() < 0.5
+            ? `\x1b[${30 + Math.floor(rng() * 10)}m`
+            : rng() < 0.5
+              ? `\x1b]8;;http://e.x/${Math.floor(rng() * 10)}\x07`
+              : "\x1b]8;;\x07";
+        cluster = codepoints.slice(0, at).join("") + code + codepoints.slice(at).join("");
+      }
+      pieces.push(cluster);
+    } else if (r < 0.9) pieces.push(`\x1b[${30 + Math.floor(rng() * 10)}m`);
     else if (r < 0.95) pieces.push(`\x1b]8;;http://e.x/${Math.floor(rng() * 10)}\x07`);
     else pieces.push("\x1b]8;;\x07");
   }
-  return pieces.join("");
+  return pieces;
 }
 
 // ============================================================================
@@ -636,6 +684,46 @@ describe("sliceAnsi encoding equivalence", () => {
     for (let a = 0; a <= 4; a++) {
       for (let b = a; b <= 4; b++) {
         expect(Bun.sliceAnsi(s16, a, b)).toBe(Bun.sliceAnsi(s8, a, b));
+      }
+    }
+  });
+
+  test("a wide Latin-1 cluster cut beside an ellipsis, in both encodings", () => {
+    // With ambiguousIsNarrow: false, § ± é are 2 columns and so is "…". An ellipsis that is not Latin-1
+    // makes the result of an 8-bit input 16-bit: at the start before the dropped cluster, at the end after it.
+    const opt = { ambiguousIsNarrow: false };
+    const E = "\u2026";
+    expect(Bun.stringWidth(E, opt)).toBe(2);
+    expect(jscDescribe("a\u00A7\u00A7\u00A7")).toContain("8Bit:(1)");
+    expect(Bun.sliceAnsi("a\u00A7\u00A7\u00A7", 0, 4, { ellipsis: E, ...opt })).toBe("a" + E);
+    expect(Bun.sliceAnsi("abc\u00A7xyzw", 0, 6, { ellipsis: E, ...opt })).toBe("abc" + E);
+    expect(Bun.sliceAnsi("xa\u00A7\u00A7\u00A7", 1, 4, { ellipsis: "\u203A", ...opt })).toBe("\u203A\u203A");
+    expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, 6, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
+    expect(Bun.sliceAnsi("xyab\u00A7\u00A7cd", 1, -4, { ellipsis: "\u203A", ...opt })).toBe("\u203Aab\u203A");
+
+    const red = "\x1b[31m",
+      reset = "\x1b[39m";
+    const samples = [
+      "a\u00A7b\u00B1\u00E9c\u00A7\u00A7d",
+      "xy" + red + "a\u00A7" + reset + "bc\u00E9\u00E9" + red + "de" + reset,
+    ];
+    for (const s8 of samples) {
+      expect(jscDescribe(s8)).toContain("8Bit:(1)");
+      // The same text as a string that is 16-bit for JSC.
+      const s16 = new TextDecoder("utf-16le").decode(Buffer.from(s8, "utf16le"));
+      expect(jscDescribe(s16)).toContain("8Bit:(0)");
+      const total = Bun.stringWidth(s8, opt);
+      for (const e of [".", "\u203A", E, "\u6F22"]) {
+        const ew = Bun.stringWidth(e, opt);
+        for (let start = 0; start < total; start++) {
+          for (let end = start + ew + 1; end <= total; end++) {
+            for (const b of end < total ? [end, end - total] : [end]) {
+              const out = Bun.sliceAnsi(s8, start, b, { ellipsis: e, ...opt });
+              expect(Bun.sliceAnsi(s16, start, b, { ellipsis: e, ...opt })).toBe(out);
+              expect(Bun.stringWidth(out, opt)).toBeLessThanOrEqual(end - start);
+            }
+          }
+        }
       }
     }
   });

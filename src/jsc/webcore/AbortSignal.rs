@@ -60,20 +60,20 @@ struct Links {
     dependents: RefCell<Ordered<Weak<AbortSignal>, 1>>,
     /// How many objects of `dependents` the object keeps.
     kept_dependents: Cell<u32>,
-    /// How many objects it has had since there was one to keep. A slot of an earlier one is gone.
+    /// Which object that is: one more for each that is made again. The slots of an earlier one went with it.
     objects: Cell<u32>,
 }
 
-/// A signal that aborts a dependent one, which holds it: a source with a timer stays armed for as long.
+/// A signal that aborts a dependent one. The dependent holds it, so a source with a timer stays armed for as long.
 struct Source {
     signal: AbortSignalRef,
     /// The dependent signal among the `dependents` of `signal`.
     id: u64,
-    /// While the dependent signal has a listener: what aborts a source aborts it, and script would notice.
+    /// While the dependent signal has a listener. Script need not keep it for the listener to be called.
     kept: Option<Kept>,
 }
 
-/// Where the object of a source keeps that of a dependent signal.
+/// Where the object of a source keeps the object of a dependent signal, which lives as long as what can abort it.
 #[derive(Clone, Copy)]
 struct Kept {
     slot: Slot,
@@ -262,7 +262,7 @@ impl AbortSignal {
         self.object_in(JsHeap::from_global(global)).to_js()
     }
 
-    /// A signal of its own for what `source` is given to, as `AbortSignal.any([source])` makes one:
+    /// A signal of its own for what `source` is given to, as `AbortSignal.any([source])` makes it:
     /// https://dom.spec.whatwg.org/#create-a-dependent-abort-signal
     pub fn following<'a>(heap: &JsHeap<'a>, source: &AbortSignal) -> JsWrapper<'a, AbortSignalRef> {
         let signal = Self::in_context(WeakDomContext::current(heap));
@@ -324,27 +324,30 @@ impl AbortSignal {
         self.has_js_listener.get() || !self.followers.is_empty()
     }
 
-    /// Native code can abort it, whether script has its object or not.
-    fn is_aborted_by_native_code(&self) -> bool {
+    /// Whether script has its object or not.
+    fn native_code_can_abort(&self) -> bool {
         self.pending.get() > 0 || (self.links.get()).is_some_and(|it| it.timeout.borrow().is_some())
     }
 
-    /// Its object keeps `dependent`, unless only script can abort it and has lost it.
+    /// Its object keeps `dependent`, the object of a signal that it aborts. Only script can abort a signal that
+    /// has no object and that native code does not abort, and script has lost that one: `None`.
     fn keep_dependent<'a>(
         &self,
         heap: &JsHeap<'a>,
         dependent: JsLocal<'a, JSObject>,
     ) -> Result<'a, Option<Kept>> {
-        let is_rooted = self.is_aborted_by_native_code();
+        let native_code_can_abort = self.native_code_can_abort();
         let object = match self.object(heap) {
             Some(object) => object,
-            None if is_rooted => self.object_in(self.context.realm(heap).unwrap_or(heap)),
+            None if native_code_can_abort => {
+                self.object_in(self.context.realm(heap).unwrap_or(heap))
+            }
             None => return Ok(None),
         };
         let slot = EventTarget::keep(object.base(), heap, dependent)?;
         let links = self.links();
         links.kept_dependents.update(|it| it + 1);
-        if is_rooted {
+        if native_code_can_abort {
             self.did_gain_observer();
         }
         let object = links.objects.get();

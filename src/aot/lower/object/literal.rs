@@ -107,7 +107,22 @@ impl FileLowering<'_, '_, '_, '_> {
         if names_are_unknown {
             return true;
         }
-        matches!(self.queries.expression_type(source), Ok(ty) if self.is_dictionary_type(ty))
+        let Ok(ty) = self.queries.expression_type(source) else {
+            return false;
+        };
+        self.is_dictionary_type(ty) || self.is_dictionary_with_optional_members(ty)
+    }
+
+    fn is_dictionary_with_optional_members(&mut self, ty: CheckerTypeId) -> bool {
+        matches!(self.queries.type_shape(ty), Ok(shape) if matches!(shape.kind, ShapeKind::Object))
+            && matches!(
+                self.queries.index_signatures(ty),
+                Ok(signatures) if find_signature(signatures, IndexKey::String).is_some()
+            )
+            && matches!(
+                self.queries.member_presence(ty),
+                Ok(members) if members.iter().all(|member| member.is_optional)
+            )
     }
 
     fn begins_as_copy(&mut self, literal: ExprId) -> bool {

@@ -168,6 +168,32 @@ describe("bun --useJSThreads", () => {
     expect([stdout.replace(/q+/g, "q"), stdout.length, await proc.exited]).toEqual(["q<>q", 4_000_002, 0]);
   });
 
+  test.concurrent.skipIf(isWindows).each([
+    ["has ended", "", "close"],
+    ["ends without a turn", "postMessage(0); require('node:fs').readSync(0, Buffer.alloc(1));", "message"],
+  ])("queued output does not wait for a Worker that %s", async (_, beforeExit, event) => {
+    const source = `
+      const fs = require("node:fs");
+      const code = "process.stdout.write(Buffer.alloc(4_000_000, 'abcdefg')); ${beforeExit} process.exit()";
+      await require("node:events").once(new Worker(URL.createObjectURL(new Blob([code]))), "${event}");
+      setInterval(() => {}, 1e6);
+      fs.writeSync(2, "queued");`;
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "--useJSThreads", "-e", source],
+      env: bunEnv,
+      stdin: "pipe",
+      stderr: "pipe",
+      lazy: true,
+    });
+    expect(Buffer.from((await proc.stderr.getReader().read()).value!).toString()).toBe("queued");
+    let stdout = "";
+    for await (const chunk of proc.stdout) {
+      if (!stdout) proc.stdin.end();
+      if ((stdout += Buffer.from(chunk).toString()).length >= 4_000_000) break;
+    }
+    expect([stdout.replaceAll("abcdefg", ""), stdout.length]).toEqual(["abcd", 4_000_000]);
+  });
+
   test.concurrent("node:cluster is the main thread's", async () => {
     const files = {
       "main.js": `

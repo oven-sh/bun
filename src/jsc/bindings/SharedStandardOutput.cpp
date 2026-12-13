@@ -12,6 +12,7 @@
 #include <JavaScriptCore/VMGroup.h>
 #include <wtf/Condition.h>
 #include <wtf/NeverDestroyed.h>
+#include <wtf/Scope.h>
 #include <wtf/Threading.h>
 
 extern "C" int32_t bun_stdio_tty[3];
@@ -152,11 +153,16 @@ private:
         if (m_isAwaitedByOthers)
             return;
         m_hasWriterTurned = false;
-        Bun__VmHandle__postTaskTo(output.writer.get(), output.addressee, new WebCore::EventLoopTask([this](WebCore::ScriptExecutionContext&) {
-            Locker locker { m_lock };
-            m_hasWriterTurned = true;
-            m_didChange.notifyAll();
-        }));
+        {
+            // A Worker that ends drops the task, which counts as a turn. One that has ended drops it here.
+            DropLockForScope unlocker { locker };
+            auto turn = makeScopeExit([this] {
+                Locker locker { m_lock };
+                m_hasWriterTurned = true;
+                m_didChange.notifyAll();
+            });
+            Bun__VmHandle__postTaskTo(output.writer.get(), output.addressee, new WebCore::EventLoopTask([turn = WTF::move(turn)](WebCore::ScriptExecutionContext&) {}));
+        }
         while (!m_hasWriterTurned && !m_isAwaitedByOthers)
             m_didChange.wait(m_lock);
     }

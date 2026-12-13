@@ -257,6 +257,22 @@ export function nodeExeAtLeast(version: string): string | null {
   }
 }
 
+let openProcess: ((access: number, inherit: number, pid: number) => bigint) | undefined;
+
+/**
+ * For processes that are running now, and that the test signals or asks for after they may have ended. Windows gives the
+ * pid to another process as soon as no handle to the old one is open. This opens one, for the life of this process.
+ */
+export function reservePids(...pids: number[]) {
+  if (!isWindows) return;
+  openProcess ??= require("bun:ffi").dlopen("kernel32.dll", {
+    OpenProcess: { args: ["u32", "i32", "u32"], returns: "i64" },
+  }).symbols.OpenProcess;
+  for (const pid of pids) {
+    if (!openProcess!(0x100000 /* SYNCHRONIZE */, 0, pid)) throw new Error(`Process ${pid} is gone`);
+  }
+}
+
 let abiMatchingNode: Promise<string> | undefined;
 
 /**

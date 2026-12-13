@@ -3,7 +3,7 @@
 // happened to be running when it was opened.
 import { afterAll, beforeAll, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "fs";
-import { bunEnv, bunExe, isCI, isWindows, tempDir, tls as tlsCertificate } from "harness";
+import { bunEnv, bunExe, isCI, isWindows, reservePids, tempDir, tls as tlsCertificate } from "harness";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { EventEmitter, once } from "node:events";
 import http from "node:http";
@@ -2386,6 +2386,8 @@ async function newGraph(options: ConstructorParameters<typeof ModuleGraph>[0] = 
 async function openIn(run: (fn: () => unknown) => unknown, app: any, kind: string, state: State) {
   await run(() => app.open[kind](state, ...(kinds[kind].args?.(state) ?? [])));
   await until(() => kinds[kind].alive(state));
+  if (kind === "spawn") reservePids(state.pid!);
+  if (kind === "shell") reservePids(Number(readFileSync(state.file, "utf8")));
 }
 const runInHost = (fn: () => unknown) => fn();
 
@@ -4273,11 +4275,13 @@ test("ModuleGraph isolation: a Bun.$ script of a disposed graph stops: the runni
     b.graph.run(() => b.app.open.shellScript(ofB, bunExe()));
     // Both are on their second command (spawned from a process-exit callback, not from the graph's code).
     await until(() => running(ofA.file) && running(ofB.file));
+    reservePids(pidOf(ofA.file), pidOf(ofB.file));
     a.graph.dispose();
     await until(() => !running(ofA.file));
     // B's goes on when its long-running command ends; A's does not.
     process.kill(pidOf(ofB.file));
     await until(() => running(ofB.file + ".second"));
+    reservePids(pidOf(ofB.file + ".second"));
     expect({ a: existsSync(ofA.file + ".after"), b: existsSync(ofB.file + ".after") }).toEqual({ a: false, b: true });
     expect({ a: pidOf(ofA.file + ".second"), settled: ofA.settled }).toEqual({ a: 0, settled: undefined });
     b.graph.dispose();

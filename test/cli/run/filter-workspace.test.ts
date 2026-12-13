@@ -8,6 +8,7 @@ import {
   isWindows,
   makeTreeSync,
   MAX_PATH_BYTES,
+  reservePids,
   runBunInstall,
   tempDir,
   tempDirWithFiles,
@@ -1277,6 +1278,7 @@ describe.skipIf(!isWindows).each([
           throw new Error(`leaf never wrote pidfile; stderr:\n${stderr}`);
         }
         expect(isAlive(leafPid)).toBe(true);
+        reservePids(leafPid);
 
         // TerminateProcess on the parent — same effect as the second Ctrl+C
         // (default handler) or the first Ctrl+C's abort() path once the direct
@@ -1411,13 +1413,13 @@ describe("output timing", () => {
       }),
       "packages/late/late.js": `
         const child = Bun.spawn({
-          cmd: [process.execPath, "-e", "await Bun.sleep(30_000); console.log('late-line')"],
+          // 30 s, or until the test removes the folder.
+          cmd: [process.execPath, "-e", "for (let i = 0; i < 1500 && fs.existsSync('late.js'); i++) await Bun.sleep(20); console.log('late-line')"],
           stdio: ["ignore", "inherit", "inherit"],
           // Windows: keep the child out of this process's kill-on-close job.
           detached: true,
         });
         child.unref();
-        await Bun.write("pid.txt", String(child.pid));
         console.log("early-line");
       `,
     });
@@ -1432,12 +1434,6 @@ describe("output timing", () => {
       stderr: "pipe",
     });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-    // Reap the pipe-holding child so nothing outlives the test. Guard the pid:
-    // kill(0) would signal this whole process group.
-    try {
-      const pid = Number(await Bun.file(join(String(dir), "packages", "late", "pid.txt")).text());
-      if (Number.isInteger(pid) && pid > 0) process.kill(pid, "SIGKILL");
-    } catch {}
     expect(stdout).toContain("early-line");
     expect(stdout).toContain("Exited with code 0");
     // The run ends when the script exits; the child's much later write goes to

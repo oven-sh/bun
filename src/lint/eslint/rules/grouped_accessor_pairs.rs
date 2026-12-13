@@ -1,4 +1,4 @@
-use super::accessor_pairs::{self, AccessorKind, ByName, ListId, key_of};
+use super::accessor_pairs::{self, AccessorKind, ByName, Members, key_of};
 use bun_lint::prelude::*;
 
 /// Require grouped accessor pairs in object literals and classes.
@@ -70,7 +70,7 @@ impl GroupedAccessorPairs {
     fn check_list<'a>(
         &self,
         func: Func<'a>,
-        list: ListId,
+        list: (Members, usize),
         accessors: &mut dyn Iterator<Item = Accessor<'a>>,
         cx: &mut Cx<'a, Self>,
     ) {
@@ -134,7 +134,7 @@ impl GroupedAccessorPairs {
     fn check_signatures<'a>(&self, func: Func<'a>, owner: Span, members: List<'a, Member<'a>>, cx: &mut Cx<'a, Self>) {
         self.check_list(
             func,
-            (owner.start, false, members.len()),
+            (Members::OfType(owner), members.len()),
             &mut members.iter().enumerate().filter_map(|(index, member)| Accessor::from_member(index, member)),
             cx,
         );
@@ -181,7 +181,7 @@ impl GroupedAccessorPairs {
                 {
                     self.check_list(
                         func,
-                        (object.span().start, false, props.len()),
+                        (Members::OfObject(object.span()), props.len()),
                         &mut props.iter().enumerate().filter_map(|(index, prop)| Accessor::from_prop(index, prop)),
                         cx,
                     );
@@ -197,7 +197,7 @@ impl GroupedAccessorPairs {
                             .then(|| Accessor::from_member(index, member))
                             .flatten()
                     });
-                    let list = (class.span().start, is_static, class.members().len());
+                    let list = (Members::beside(member, class), class.members().len());
                     self.check_list(func, list, &mut accessors, cx);
                 }
                 Node::Type(ty) if self.enforce_for_ts_types => {

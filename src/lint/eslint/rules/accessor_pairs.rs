@@ -77,7 +77,7 @@ impl<'a> Accessor<'a> {
 }
 
 /// The accessors of each long list of members, by the hash of their names.
-pub struct ByName<T>(FxHashMap<(u32, bool), FxHashMap<u64, SmallVec<[T; 2]>>>);
+pub struct ByName<T>(FxHashMap<Members, FxHashMap<u64, SmallVec<[T; 2]>>>);
 
 impl<T> Default for ByName<T> {
     fn default() -> Self {
@@ -85,14 +85,27 @@ impl<T> Default for ByName<T> {
     }
 }
 
-/// Which list of members: where its owner starts, whether these are the static ones, and how many members there are.
-pub(super) type ListId = (u32, bool, usize);
+/// The members whose accessors can pair up, by the span of their owner.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Members {
+    OfObject(Span),
+    OfType(Span),
+    Instance(Span),
+    Static(Span),
+}
+
+impl Members {
+    pub(super) fn beside(member: Member<'_>, class: Class<'_>) -> Members {
+        if member.is_static() { Members::Static(class.span()) } else { Members::Instance(class.span()) }
+    }
+}
 
 impl<T: Copy> ByName<T> {
     /// Those of `accessors` that can have the key `of`, in order. Equal keys have the same `name`.
+    /// `len` is how many members the owner has.
     pub(super) fn candidates<'a>(
         &mut self,
-        (start, is_static, len): ListId,
+        (members, len): (Members, usize),
         of: Option<Key<'a>>,
         accessors: &mut dyn Iterator<Item = T>,
         key: impl Fn(&T) -> Key<'a>,
@@ -106,7 +119,7 @@ impl<T: Copy> ByName<T> {
             KeyKind::Computed(e) if let Some(name) = e.as_private_identifier() => FxBuildHasher.hash_one(name),
             _ => FxBuildHasher.hash_one(name(key)),
         };
-        let by_name = self.0.entry((start, is_static)).or_insert_with(|| {
+        let by_name = self.0.entry(members).or_insert_with(|| {
             let mut by_name: FxHashMap<u64, SmallVec<[T; 2]>> = FxHashMap::default();
             accessors.for_each(|it| by_name.entry(hash(key(&it))).or_default().push(it));
             by_name
@@ -176,7 +189,7 @@ impl AccessorPairs {
     fn check<'a>(
         &self,
         func: Func<'a>,
-        list: ListId,
+        list: (Members, usize),
         accessors: &mut dyn Iterator<Item = Accessor<'a>>,
         missing_getter: &'static Message,
         missing_setter: &'static Message,
@@ -214,7 +227,7 @@ impl AccessorPairs {
     fn check_type<'a>(&self, func: Func<'a>, owner: Span, members: List<'a, Member<'a>>, cx: &mut Cx<'a, Self>) {
         self.check(
             func,
-            (owner.start, false, members.len()),
+            (Members::OfType(owner), members.len()),
             &mut members.iter().filter_map(Accessor::from_member),
             MISSING_GETTER_IN_TYPE,
             MISSING_SETTER_IN_TYPE,
@@ -318,7 +331,7 @@ impl AccessorPairs {
                 {
                     self.check(
                         func,
-                        (object.span().start, false, props.len()),
+                        (Members::OfObject(object.span()), props.len()),
                         &mut props.iter().filter_map(Accessor::from_prop),
                         MISSING_GETTER_IN_OBJECT_LITERAL,
                         MISSING_SETTER_IN_OBJECT_LITERAL,
@@ -336,7 +349,7 @@ impl AccessorPairs {
                     });
                     self.check(
                         func,
-                        (class.span().start, is_static, class.members().len()),
+                        (Members::beside(member, class), class.members().len()),
                         &mut methods.filter_map(Accessor::from_member),
                         MISSING_GETTER_IN_CLASS,
                         MISSING_SETTER_IN_CLASS,

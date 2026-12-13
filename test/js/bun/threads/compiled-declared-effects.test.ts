@@ -29,6 +29,31 @@ test.concurrent.each([
   120_000,
 );
 
+const snapshots = {
+  "for V8": `JSON.parse(Bun.generateHeapSnapshot("v8"))`,
+  "for V8, as bytes": `JSON.parse(Buffer.from(Bun.generateHeapSnapshot("v8", "arraybuffer")).toString())`,
+  "for the inspector": `Bun.generateHeapSnapshot()`,
+  "for debugging": `require("bun:jsc").generateHeapSnapshotForDebugging()`,
+};
+test.concurrent.each(Object.entries(snapshots))(
+  "no other collection runs during a heap snapshot %s",
+  async (_, snapshot) => {
+    const text = `
+      class Holder { value = 1; read = () => this.value; }
+      function allocate(kept, count) { let sum = 0; for (let i = 0; i < count; i++) { kept[i & 63] = new Holder(); sum += kept[i & 63].read(); } return sum; }
+      // The sizes vary, so that some snapshot begins when a collection is almost due.
+      function takeSnapshots(count) { const kept = []; let taken = 0; for (let i = 0; i < count; i++) taken += allocate(kept, 1e6 + i * 7777) > 0 && ${snapshot}.nodes.length > 0; return taken; }
+      console.log(takeSnapshots(20));
+      const stop = new Int32Array(new SharedArrayBuffer(4));
+      const others = [false, true].map(asks => new Thread(() => { for (const kept = []; !Atomics.load(stop, 0); asks && Bun.gc(false)) allocate(kept, 1e5); }));
+      console.log(takeSnapshots(5), new Thread(takeSnapshots, 5).join());
+      Atomics.store(stop, 0, 1);
+      for (const thread of others) thread.join();`;
+    expect(await compileAndRun(text)).toEqual({ stdout: "20\n5 5\n", stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
 test.concurrent(
   "the shared heirs of a frozen array cannot be given its elements",
   async () => {

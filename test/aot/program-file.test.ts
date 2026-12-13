@@ -285,7 +285,10 @@ process.send("script:" + process.env.BUN_BE_BUN + ":" + nested.stdout.toString()
       if (isLinux) {
         // A thread that runs while the file is cut short ends the process before Bun can speak.
         proc.kill("SIGSTOP");
-        while (!readFileSync(`/proc/${proc.pid}/stat`, "utf8").includes(") T ")) await Bun.sleep(1);
+        const stat = () => readFileSync(`/proc/${proc.pid}/stat`, "utf8");
+        const deadline = Date.now() + 30_000;
+        while (!stat().includes(") T ") && Date.now() < deadline) await Bun.sleep(1);
+        expect(stat()).toContain(") T ");
       }
       change(join(folder, path));
       proc.kill("SIGSEGV");

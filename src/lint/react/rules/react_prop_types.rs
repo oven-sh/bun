@@ -1,5 +1,5 @@
 use crate::util_components::Components;
-use crate::util_components_list::{Children, Component, DeclaredPropType, DeclaredPropTypes, UsedPropType};
+use crate::util_components_list::{Component, DeclaredPropType, DeclaredPropTypes, PropTypeKind, UsedPropType};
 use crate::util_prop_types::{declared, is_in_object_prototype};
 use crate::util_used_prop_types::used;
 use bun_core::strings;
@@ -103,12 +103,13 @@ fn internal_is_declared_in_component(declared_prop_types: Option<&DeclaredPropTy
 /// The rest of `internalIsDeclaredInComponent`, once it has the `propType` for `key_list`'s first key.
 fn accepts(prop_type: &DeclaredPropType<'_>, key_list: &[&[u8]]) -> bool {
     let rest = key_list.get(1..).unwrap_or_default();
-    match &prop_type.children {
-        _ if prop_type.kind.is_none() => true,
+    match &prop_type.kind {
+        PropTypeKind::Any => true,
         // At the last key, a union accepts anything.
-        Children::Union(union_types) => rest.is_empty() || union_types.iter().any(|it| accepts(it, key_list)),
-        Children::Named(children) => internal_is_declared_in_component(Some(children), rest),
-        Children::None => internal_is_declared_in_component(None, rest),
+        PropTypeKind::Union(union_types) => rest.is_empty() || union_types.iter().any(|it| accepts(it, key_list)),
+        PropTypeKind::Shape(children) | PropTypeKind::Exact(children) | PropTypeKind::Object(children) => {
+            internal_is_declared_in_component(Some(children), rest)
+        }
     }
 }
 

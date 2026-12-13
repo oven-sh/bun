@@ -14,7 +14,9 @@ use bun_core::{self as core, Global, Output, ZStr};
 use bun_core::{pretty, pretty_errorln, prettyln};
 use bun_dotenv as DotEnv;
 use bun_jsc::js_promise::Status as PromiseStatus;
-use bun_jsc::virtual_machine::{InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine};
+use bun_jsc::virtual_machine::{
+    ErrorOrigin, InitOptions as VmInitOptions, MainEntryPoint, VirtualMachine, VmThread,
+};
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
 use bun_options_types::schema::api;
@@ -49,9 +51,16 @@ impl NpmArgs {
 /// behavior.
 #[derive(Clone, Copy)]
 pub(crate) struct ExecCfg {
-    pub(crate) bin_dirs_only: bool,
+    pub(crate) invocation: Invocation,
     pub(crate) log_errors: bool,
-    pub(crate) allow_fast_run_for_extensions: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Invocation {
+    /// `bun <target>`: a file with a known extension comes before a script, and `$PATH` is not searched.
+    Bare,
+    /// `bun run <target>`
+    Run,
 }
 
 /// Per-caller knobs for [`RunCommand::configure_env_for_run`] and
@@ -988,7 +997,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             smol: ctx.runtime_options.smol,
             mini_mode: ctx.runtime_options.smol,
             eval_mode: ctx.runtime_options.eval.eval_and_print,
-            is_main_thread: true,
+            thread: VmThread::Main,
             graph: crate::cli::run_compiled::graph(),
             ..Default::default()
         };
@@ -1036,10 +1045,10 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             let escaped_period = escape_for_js_string(&ctx.runtime_options.cron_period);
             let cron_script = format!(
                 "const mod = await import(\"{path}\");\n\
-                 const scheduled = (mod.default || mod).scheduled;\n\
-                 if (typeof scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
+                 const handler = mod.default || mod;\n\
+                 if (typeof handler.scheduled !== \"function\") throw new Error(\"Module does not export default.scheduled()\");\n\
                  const controller = {{ cron: \"{period}\", type: \"scheduled\", scheduledTime: Date.now() }};\n\
-                 await scheduled(controller);\n",
+                 await handler.scheduled(controller);\n",
                 path = bstr::BStr::new(&escaped_path),
                 period = bstr::BStr::new(&escaped_period),
             );
@@ -1172,7 +1181,6 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
             args: ctx.args.clone(),
             argv: std::mem::take(&mut ctx.passthrough).leak(),
             graph: Some(graph),
-            is_main_thread: true,
             smol: ctx.runtime_options.smol,
             // `Options::dns_result_order` is `u8` until the
             // b2-cycle widens it to `bun_dns::Order`; the enum is
@@ -1492,8 +1500,12 @@ impl Run<'_> {
                     // A CJS entry runs synchronously in Node, so its top-level
                     // throw is an uncaughtException; only an ESM entry
                     // rejection reports origin "unhandledRejection".
-                    let is_rejection = !vm.entry_point_is_commonjs();
-                    let handled = vm.uncaught_exception(global, result, is_rejection);
+                    let origin = if vm.entry_point_is_commonjs() {
+                        ErrorOrigin::UncaughtException
+                    } else {
+                        ErrorOrigin::UnhandledRejection
+                    };
+                    let handled = vm.uncaught_exception(global, result, origin);
                     promise.set_handled();
                     vm.pending_internal_promise_reported_at
                         .set(vm.hot_reload_counter.get());
@@ -2229,7 +2241,6 @@ impl RunCommand {
     /// Dispatch `bun run <target>`: classify as file path vs. package.json
     pub(crate) fn exec_with_cfg(ctx: &mut ContextData, cfg: ExecCfg) -> crate::Result<bool> {
         crate::cli::run_compiled::read_no_environment_file_again(ctx);
-        let bin_dirs_only = cfg.bin_dirs_only;
         let log_errors = cfg.log_errors;
 
         // ── find what to run ────────────────────────────────────────────────
@@ -2255,7 +2266,7 @@ impl RunCommand {
         if (!target_name.is_empty() && target_name[0] == b'.') || paths::is_absolute(target_name) {
             try_fast_run = true;
             skip_script_check = true;
-        } else if cfg.allow_fast_run_for_extensions {
+        } else if cfg.invocation == Invocation::Bare {
             if let Some(l) = Self::default_loader_for(target_name) {
                 if l.can_be_run_by_bun() || l == Loader::Md {
                     try_fast_run = true;
@@ -2556,7 +2567,7 @@ impl RunCommand {
             let top_level_dir = fs.top_level_dir();
             let path = env_loader.get(b"PATH").unwrap_or(b"");
             let mut path_for_which = path;
-            if bin_dirs_only {
+            if cfg.invocation == Invocation::Bare {
                 if original_path.len() < path.len() {
                     path_for_which = &path[..path.len() - (original_path.len() + 1)];
                 } else {
@@ -3030,7 +3041,6 @@ impl RunCommand {
                 Default::default(),
                 b"",
                 b"",
-                None,
                 None,
                 bun_http::FetchRedirect::Follow,
             )

@@ -23,12 +23,14 @@ use bun_http_jsc::method_jsc::{self, MethodJsc as _};
 use bun_http_types::FetchCacheMode::FetchCacheMode;
 use bun_http_types::FetchRedirect::FetchRedirect;
 use bun_http_types::FetchRequestMode::FetchRequestMode;
+use bun_http_types::HttpScheme;
 use bun_http_types::Method::{Method, OwnedMethod};
 use bun_jsc::AbortSignalRef;
 use bun_jsc::EncodedSliceJsc as _;
 use bun_jsc::HasJsRef as _;
 use bun_jsc::StringJsc as _;
 use bun_jsc::bindgen::{JsLocal, JsScope, JsStructure, JsWrapper};
+use bun_jsc::webcore_types::BlobInterface;
 use bun_ptr::RefPtr;
 use bun_ptr::weak_ptr::WeakPtrData;
 
@@ -93,10 +95,10 @@ pub(crate) struct Flags {
     pub(crate) redirect: FetchRedirect,
     pub(crate) cache: FetchCacheMode,
     pub(crate) mode: FetchRequestMode,
-    pub(crate) https: bool,
+    pub(crate) scheme: HttpScheme,
 }
 
-bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, https @ 3);
+bun_core::assert_ffi_layout!(Flags, 4, 1; redirect @ 0, cache @ 1, mode @ 2, scheme @ 3);
 
 impl Default for Flags {
     fn default() -> Self {
@@ -104,7 +106,7 @@ impl Default for Flags {
             redirect: FetchRedirect::Follow,
             cache: FetchCacheMode::Default,
             mode: FetchRequestMode::Cors,
-            https: false,
+            scheme: HttpScheme::Http,
         }
     }
 }
@@ -453,7 +455,7 @@ impl Request {
                         empty.write_format::<F, W, ENABLE_ANSI_COLORS>(&mut formatter, writer)?;
                     } else {
                         crate::webcore::blob::write_format_for_size::<W, ENABLE_ANSI_COLORS>(
-                            false,
+                            BlobInterface::Blob,
                             size as usize,
                             writer,
                         )?;
@@ -578,11 +580,7 @@ impl Request {
     }
 
     pub(crate) fn get_protocol(&self) -> &'static [u8] {
-        if self.flags.https {
-            return b"https://";
-        }
-
-        b"http://"
+        self.flags.scheme.url_prefix()
     }
 
     fn request_target_path(target: &[u8]) -> Cow<'_, [u8]> {
@@ -834,8 +832,7 @@ impl Request {
         // `new Request()` also copies a Request that is `init`, so the readers below tell the kinds of object apart.
         let sources = InitSources {
             init,
-            request: None,
-            object: input,
+            input: input.map(request_init::Input::Object),
         };
 
         let body = sources.object_member(|object| {
@@ -1014,7 +1011,7 @@ impl Request {
     pub(crate) fn init(
         method: Method,
         request_context: AnyRequestContext,
-        https: bool,
+        scheme: HttpScheme,
         signal: Option<AbortSignalRef>,
         body: BodyHiveHandle,
     ) -> Request {
@@ -1026,7 +1023,7 @@ impl Request {
             js_ref: JsCell::new(JsRef::empty()),
             method: method.into(),
             flags: Flags {
-                https,
+                scheme,
                 ..Flags::default()
             },
             request_context: Cell::new(request_context),

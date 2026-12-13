@@ -187,6 +187,13 @@ impl BodyFacts {
 // Blob
 // ──────────────────────────────────────────────────────────────────────────
 
+/// The Web interface that a blob is exposed as.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BlobInterface {
+    Blob,
+    File,
+}
+
 /// What a JS `Blob` wraps (`src/runtime/webcore/Blob.bind.ts`).
 ///
 /// Every JS-facing host-fn takes `&Blob` (not `&mut Blob`)
@@ -204,8 +211,7 @@ pub struct Blob {
     pub content_type_was_set: Cell<bool>,
     /// Cached encoding probe of `shared_view()`.
     pub charset: Cell<AsciiStatus>,
-    /// Was it created via the `File` constructor?
-    pub is_jsdom_file: Cell<bool>,
+    pub interface: Cell<BlobInterface>,
     /// Set while these are, or were, the bytes of a Request or Response body.
     pub body_facts: Cell<BodyFacts>,
     pub global_this: Cell<Option<GlobalRef>>,
@@ -236,7 +242,7 @@ impl Default for Blob {
             content_type: JsCell::new(BlobContentType::default()),
             content_type_was_set: Cell::new(false),
             charset: Cell::new(AsciiStatus::Unknown),
-            is_jsdom_file: Cell::new(false),
+            interface: Cell::new(BlobInterface::Blob),
             body_facts: Cell::new(BodyFacts::empty()),
             global_this: Cell::new(None),
             last_modified: Cell::new(0.0),
@@ -409,7 +415,7 @@ impl Blob {
             content_type: JsCell::new(self.content_type.get().clone()),
             content_type_was_set: Cell::new(self.content_type_was_set.get()),
             charset: Cell::new(self.charset.get()),
-            is_jsdom_file: Cell::new(self.is_jsdom_file.get()),
+            interface: Cell::new(self.interface.get()),
             body_facts: Cell::new(self.body_facts.get()),
             global_this: Cell::new(self.global_this.get()),
             last_modified: Cell::new(self.last_modified.get()),

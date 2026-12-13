@@ -22,7 +22,7 @@ impl Rule for NoDupeClassMembers {
     fn class<'a>(&self, class: Class<'a>, cx: &mut Cx<'a, Self>) {
         let mut seen = std::mem::take(&mut cx.state);
         // In oxlint this is ESLint's rule, so it treats computed names the way ESLint does.
-        check(class, !cx.language().is_oxlint, &mut seen, cx);
+        check(class, !cx.language().is_oxlint(), &mut seen, cx);
         cx.state = seen;
     }
 }

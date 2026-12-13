@@ -43,10 +43,10 @@ describe("Bun.build({ dts: true })", () => {
     expect(built.logs).toEqual([]);
     expect(filesIn(join(root, "out"))).toEqual(WRITTEN);
     expect(described(root, built.outputs)).toEqual([
-      ["/out/index.aot.ts", "asset", "ts"],
-      ["/out/index.d.ts", "asset", "ts"],
+      ["/out/index.aot.ts", "aot-source", "ts"],
+      ["/out/index.d.ts", "declaration", "ts"],
       ["/out/index.js", "entry-point", "ts"],
-      ["/out/join.d.ts", "asset", "ts"],
+      ["/out/join.d.ts", "declaration", "ts"],
     ]);
     for (const output of built.outputs) expect(await output.text()).toBe(readFileSync(output.path, "utf8"));
     const read = (name: string) => readFileSync(join(root, "out", name), "utf8");
@@ -77,10 +77,10 @@ export { join };
     });
     expect(built.logs).toEqual([]);
     expect(described(root, built.outputs)).toEqual([
-      ["index.aot.ts", "asset", "ts"],
-      ["index.d.ts", "asset", "ts"],
+      ["index.aot.ts", "aot-source", "ts"],
+      ["index.d.ts", "declaration", "ts"],
       ["index.js", "entry-point", "ts"],
-      ["join.d.ts", "asset", "ts"],
+      ["join.d.ts", "declaration", "ts"],
     ]);
     const typed = built.outputs.find(output => output.path.endsWith("index.aot.ts"))!;
     expect(await typed.text()).toContain("function greet(options: Options): string {");
@@ -269,6 +269,28 @@ export { join };
       stderr: "",
       exitCode: 0,
     });
+  });
+
+  test.each([
+    ["a.conf", `declare const value: {\n    a: number;\n};\nexport = value;\n`],
+    ["a.ts", `export declare const a = "written";\n`],
+  ])("a plugin makes data of %s", async (entryPoint, types) => {
+    using dir = tempDir("build-api-dts-data", {
+      "tsconfig.json": project["tsconfig.json"],
+      [entryPoint]: `export const a = "written";\n`,
+    });
+    const built = await Bun.build({
+      entrypoints: [join(String(dir), entryPoint)],
+      format: "cjs",
+      dts: true,
+      plugins: [
+        {
+          name: "data",
+          setup: build => void build.onLoad({ filter: /./ }, () => ({ contents: "a: 1", loader: "yaml" })),
+        },
+      ],
+    });
+    expect(await built.outputs.find(it => it.path.endsWith("a.d.ts"))?.text()).toBe(types);
   });
 
   test("cannot be used with compile", () => {

@@ -28,14 +28,11 @@ pub struct JSPropertyIteratorOptions {
 impl JSPropertyIteratorOptions {
     /// Shorthand for the most common call-site shape; the remaining
     /// options take the [`Default`] values.
-    pub const fn new(skip_empty_name: bool, include_value: bool) -> Self {
+    #[inline]
+    pub fn with_values() -> Self {
         Self {
-            skip_empty_name,
-            include_value,
-            own_properties_only: true,
-            observable: true,
-            only_non_index_properties: false,
-            include_symbols: false,
+            include_value: true,
+            ..Self::default()
         }
     }
 }
@@ -65,7 +62,11 @@ pub struct PropertyIteratorOptions {
 impl From<PropertyIteratorOptions> for JSPropertyIteratorOptions {
     #[inline]
     fn from(o: PropertyIteratorOptions) -> Self {
-        Self::new(o.skip_empty_name, o.include_value)
+        Self {
+            skip_empty_name: o.skip_empty_name,
+            include_value: o.include_value,
+            ..Self::default()
+        }
     }
 }
 

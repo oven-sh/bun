@@ -17,6 +17,7 @@ use bun_core::{Global, Output, ZStr, env_var};
 use bun_options_types::context::ContextData;
 use bun_options_types::schema::api::TransformOptions;
 use bun_paths::Path;
+use bun_sema::resolve::CaseSensitivity;
 use bun_sema_driver::format::{self, Layout, Style};
 use bun_sema_driver::host::{AlreadyRead, BeforeRead, Provided, Transport, check_entry_point_dirs};
 use bun_sema_driver::{
@@ -106,7 +107,7 @@ const OTHERS: &[clap::Param<clap::Help>] = &[
     ),
     clap::param!("--timing           Print load and check times, and the slowest files"),
     clap::param!(
-        "--aot              Also report the errors <b>bun compile<r> would report for these entry points"
+        "--aot              (EXPERIMENTAL) Also report the errors <b>bun compile<r> would report for these entry points"
     ),
     clap::param!(
         "--explain <report>?...  With --aot: list the code that would compile to a slow path and how to fix it, worst first. Other reports: <b>guards<r>, <b>json<r>, <b>trim<r>"
@@ -563,8 +564,8 @@ fn style_for(cwd: &[u8], pretty: Option<bool>, to: Destination, show_all: bool) 
         layout,
         color: layout == Layout::Pretty && to.colors,
         cwd,
-        // Callers that print a report override this with `Report::is_case_sensitive`.
-        is_case_sensitive: true,
+        // Callers that print a report override this with `Report::case_sensitivity`.
+        case_sensitivity: CaseSensitivity::Sensitive,
         github_annotations: Output::is_github_action(),
         width: if to.is_tty {
             bun_core::output::File::from(to.fd)
@@ -642,7 +643,7 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
     let display_cwd = bun_sema_driver::host::from_native(cwd);
     let summary_style = Style {
         color: Output::enable_ansi_colors_stderr(),
-        is_case_sensitive: report.is_case_sensitive,
+        case_sensitivity: report.case_sensitivity,
         ..style_for(
             &display_cwd,
             options.pretty,
@@ -656,7 +657,7 @@ fn print_report(report: &Report, options: &Options, cwd: &[u8]) -> u8 {
         &mut out,
         report,
         &Style {
-            is_case_sensitive: report.is_case_sensitive,
+            case_sensitivity: report.case_sensitivity,
             ..style_for(
                 &display_cwd,
                 options.pretty,
@@ -1023,7 +1024,13 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     } else if let Ok(Ok(mut walker)) =
         // `scanSync`'s defaults: files only.
         BunGlobWalker::init_with_cwd(
-            page, cwd, false, false, false, false, true, None,
+            page,
+            cwd,
+            walk::Options {
+                only_files: true,
+                ..Default::default()
+            },
+            None,
         )
     {
         let mut matches = walk::Iterator::new(&mut walker);
@@ -1101,7 +1108,7 @@ fn check_and_report(args: &TransformOptions, paths: &Paths, provided: Provided) 
     }
     let display_cwd = bun_sema_driver::host::from_native(&cwd);
     let style = Style {
-        is_case_sensitive: report.is_case_sensitive,
+        case_sensitivity: report.case_sensitivity,
         ..style_for(&display_cwd, None, Destination::stderr(), false)
     };
     let mut out = Vec::new();

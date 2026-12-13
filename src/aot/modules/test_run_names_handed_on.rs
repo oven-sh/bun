@@ -7,12 +7,16 @@ use bun_sema::atom::Atom;
 use bun_sema::program::FileId;
 use bun_sema::util::{FxHashMap, FxHashSet, SharedSort};
 
+enum Mocks {
+    None,
+    LedToBy(FxHashSet<FileId>),
+    OfAnyModule,
+}
+
 pub(super) struct NamesHandedOn<'a> {
     scans: &'a Scans,
     tables: &'a ExportTables,
-    leads_to_mock: FxHashSet<FileId>,
-    is_any_module_mocked: bool,
-    mocks_any_module: bool,
+    mocks: Mocks,
 }
 
 impl<'a> NamesHandedOn<'a> {
@@ -24,14 +28,18 @@ impl<'a> NamesHandedOn<'a> {
         named_by_mocks: &FxHashSet<ModuleRef>,
         mocks_any_module: bool,
     ) -> NamesHandedOn<'a> {
+        let mocks = if mocked.is_empty() && named_by_mocks.is_empty() {
+            Mocks::None
+        } else if mocks_any_module {
+            Mocks::OfAnyModule
+        } else {
+            let leading = find_files_that_lead_to_mocks(scans, tables, modules, named_by_mocks);
+            Mocks::LedToBy(leading)
+        };
         NamesHandedOn {
             scans,
             tables,
-            leads_to_mock: find_files_that_lead_to_mocks(scans, tables, modules, named_by_mocks),
-            is_any_module_mocked: mocked.is_every_module()
-                || mocked.iter().next().is_some()
-                || !named_by_mocks.is_empty(),
-            mocks_any_module,
+            mocks,
         }
     }
 
@@ -40,7 +48,7 @@ impl<'a> NamesHandedOn<'a> {
         file: FileId,
         is_compiled: bool,
     ) -> Vec<(Atom, (ModuleRef, Atom))> {
-        if !is_compiled || !self.is_any_module_mocked {
+        if !is_compiled || matches!(self.mocks, Mocks::None) {
             return Vec::new();
         }
         let names = self.tables.own_names(file).iter().enumerate();
@@ -54,13 +62,15 @@ impl<'a> NamesHandedOn<'a> {
     }
 
     pub(super) fn files_named_by_stars(&self, file: FileId, is_compiled: bool) -> Vec<FileId> {
-        if !is_compiled || !self.is_any_module_mocked {
+        if !is_compiled {
             return Vec::new();
         }
-        let named = self.tables.files_named_by_stars(file);
-        named
-            .filter(|next| self.mocks_any_module || self.leads_to_mock.contains(next))
-            .collect()
+        let named = || self.tables.files_named_by_stars(file);
+        match &self.mocks {
+            Mocks::None => Vec::new(),
+            Mocks::LedToBy(leading) => named().filter(|next| leading.contains(next)).collect(),
+            Mocks::OfAnyModule => named().collect(),
+        }
     }
 
     pub(super) fn names_of_unlisted_stars(
@@ -68,8 +78,11 @@ impl<'a> NamesHandedOn<'a> {
         file: FileId,
         is_compiled: bool,
     ) -> Vec<(Atom, FileId)> {
-        let leads_to_mock = |file: &FileId| self.leads_to_mock.contains(file);
-        if !is_compiled || self.mocks_any_module || !leads_to_mock(&file) {
+        let Mocks::LedToBy(leading) = &self.mocks else {
+            return Vec::new();
+        };
+        let leads_to_mock = |file: &FileId| leading.contains(file);
+        if !is_compiled || !leads_to_mock(&file) {
             return Vec::new();
         }
         let stars = self.tables.files_named_by_stars(file);

@@ -133,7 +133,7 @@ macro_rules! maybe_debug_params {
     };
 }
 
-const BASE_PARAMS_: &[ParamType] = concat_params!(
+pub(crate) const BASE_PARAMS_: &[ParamType] = concat_params!(
     maybe_debug_params!(),
     &[
         parse_param!(
@@ -227,7 +227,7 @@ const RUNTIME_PARAMS_: &[ParamType] = &[
         "--runExternalCode                 With --check: run the programs from <b>node_modules<r> that <b>contentMappers<r> in tsconfig.json lists"
     ),
     parse_param!(
-        "--aot                             Check the program like bun compile does, then run it with built-in objects read-only. <b>bun test<r> compiles it and runs the compiled code"
+        "--aot                             (EXPERIMENTAL) Check the program like bun compile does, then run it with built-in objects read-only. <b>bun test<r> compiles it and runs the compiled code"
     ),
     parse_param!(
         "--aot-allow-code-from-disk        With --aot: let import() and require() load code from disk that wasn't compiled. The build takes longer"
@@ -675,7 +675,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--production                     Set NODE_ENV=production and enable minification"
         ),
         parse_param!(
-            "--compile                        Generate a standalone Bun executable containing your bundled code. Implies --production"
+            "--compile                        Generate a standalone Bun executable containing your bundled code"
         ),
         parse_param!(
             "--compile-exec-argv <STR>       Prepend arguments to the standalone executable's execArgv"
@@ -717,7 +717,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--asset <STR>...                 Embed a file or directory into the compiled executable, preserving its relative path (requires --compile)"
         ),
         parse_param!(
-            "--aot                            Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
+            "--aot                            (EXPERIMENTAL) Compile JavaScript and TypeScript to machine code at build time. Requires --compile"
         ),
         parse_param!(
             "--explain <STR>?...              With --aot: list the code that compiled to a slow path and how to fix it, worst first. Other reports: json, guards, guards-json, trim, allocations"
@@ -732,7 +732,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--compile-in-place               With --aot: keep modules at their paths on disk and load anything that wasn't compiled from there. The executable only runs on the machine that built it"
         ),
         parse_param!(
-            "--trim                           Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile"
+            "--trim                           (EXPERIMENTAL) Remove the Bun and Node.js APIs your code never calls from the executable. Requires --compile"
         ),
         parse_param!(
             "--trim-locales <STR>...          Keep only these locales, such as en,de-AT. Implies --trim"
@@ -747,7 +747,7 @@ pub(crate) const BUILD_ONLY_PARAMS: &[ParamType] = concat_params!(
             "--aot-allow-code-from-disk       With --aot: let import(), require() and new Worker() load code that isn't in the executable from disk at run time. Makes it larger and slower"
         ),
         parse_param!(
-            "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, ignore-told-ranges. Runs slower"
+            "--aot-harden <STR>...            With --aot: make a bug in the compiler harder to turn into a memory bug. Takes proof-checks, bounds-checks. Runs slower"
         ),
         parse_param!(
             "--disallow-code-generation-from-strings <STR>?  In the executable, eval() and new Function() throw an EvalError. \"strict\" also blocks every other way to run code from a string. Requires --compile"
@@ -1418,8 +1418,6 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     });
 
     opts.main_fields = slice_to_owned(args.options(b"--main-fields"));
-    // we never actually supported inject.
-    // opts.inject = args.options(b"--inject");
     opts.env_files = slice_to_owned(args.options(b"--env-file"));
     opts.extension_order = slice_to_owned(args.options(b"--extension-order"));
 
@@ -1926,6 +1924,9 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
 
         compile_options::parse_runtime_flags(cmd, &args, ctx);
+        if cmd == CommandTag::TestCommand {
+            flags_for_test_workers(&args, &mut ctx.test_options.flags_for_workers);
+        }
     }
 
     if let (Some(port), true) = (opts.port, opts.origin.is_none()) {
@@ -2136,6 +2137,41 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     }
 
     Ok(opts)
+}
+
+/// The flags that `parse` acts on at once, so `build_worker_argv` in `test/parallel/runner.rs` finds them in no option.
+#[cold]
+#[inline(never)]
+fn flags_for_test_workers(args: &clap::Args<clap::Help>, flags: &mut Vec<Box<[u8]>>) {
+    bun_removable_features::removable_definition!(TestCommand, flags_for_test_workers);
+    macro_rules! forward {
+        ($($method:ident: $($name:literal)*;)*) => {$($(
+            forward!(@ $method $name);
+        )*)*};
+        (@ flag $name:literal) => {
+            if args.flag($name) {
+                flags.push(Box::from(&$name[..]));
+            }
+        };
+        (@ option $name:literal) => {
+            if let Some(value) = args.option($name) {
+                flags.push([&$name[..], b"=", value].concat().into());
+            }
+        };
+        (@ options $name:literal) => {
+            for value in args.options($name) {
+                flags.push([&$name[..], b"=", value].concat().into());
+            }
+        };
+    }
+    forward! {
+        flag: b"--insecure-http-parser" b"--experimental-stream-iter" b"--expose-internals"
+            b"--no-deprecation" b"--throw-deprecation" b"--trace-deprecation" b"--pending-deprecation"
+            b"--no-warnings" b"--trace-warnings" b"--zero-fill-buffers";
+        option: b"--console-depth" b"--max-http-header-size" b"--redirect-warnings" b"--title"
+            b"--unhandled-rejections" b"--user-agent";
+        options: b"--disable-warning";
+    }
 }
 
 /// Cold path: `bun test` option-group parsing — timeout / coverage / reporter /
@@ -2573,6 +2609,9 @@ fn parse_build_command_options(
         ctx.bundler_options.outdir = cli::compile_command::DEFAULT_LIBRARY_OUTDIR.into();
         ctx.bundler_options.env_behavior = options::EnvBehavior::LoadAllWithoutInlining;
         opts.target = Some(api::Target::Node);
+    }
+    if cmd == CommandTag::CompileCommand || args.flag(b"--aot") {
+        compile_options::reject_unknown_compile_flags(cmd, unknown_long_flags);
     }
     ctx.bundler_options.library = library;
     ctx.bundler_options.dts = library || args.flag(b"--dts");

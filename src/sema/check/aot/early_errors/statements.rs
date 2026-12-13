@@ -1,3 +1,4 @@
+use super::patterns::ForLoop;
 use crate::bind::Parent;
 use crate::check::explain::NO_LENGTH;
 use crate::check::*;
@@ -56,14 +57,14 @@ impl Checker<'_, '_> {
             }
             StmtKind::ForIn { left, .. } => {
                 self.check_grammar_for_in_or_for_of_statement(file, s, left);
-                self.check_loop_head(hir, file, s, left, true);
+                self.check_loop_head(hir, file, s, left, ForLoop::In);
             }
             StmtKind::ForOf { left, is_await, .. } => {
                 self.check_grammar_for_in_or_for_of_statement(file, s, left);
                 if is_await {
                     self.check_for_await_in_class_static_block(file, s);
                 }
-                self.check_loop_head(hir, file, s, left, false);
+                self.check_loop_head(hir, file, s, left, ForLoop::Of);
             }
             StmtKind::Return(_) => {
                 self.check_grammar_return_statement(file, s);
@@ -102,7 +103,7 @@ impl Checker<'_, '_> {
             }
             StmtKind::Import(_) if hir.is_in_jsdoc(hir[s].start) => {}
             StmtKind::Import(import) => {
-                let code = if hir.is_js { 1473 } else { 1232 };
+                let code = if hir.is_js() { 1473 } else { 1232 };
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1147);
                 self.check_import_attribute_values(hir, file, s);
@@ -118,7 +119,7 @@ impl Checker<'_, '_> {
                 }
             }
             StmtKind::ExportNamed(_) | StmtKind::ExportStar { .. } => {
-                let code = if hir.is_js { 1474 } else { 1233 };
+                let code = if hir.is_js() { 1474 } else { 1233 };
                 self.check_module_syntax_position(hir, bound, file, s, code);
                 self.check_module_syntax_in_namespace(file, s, 1194);
                 self.check_import_attribute_values(hir, file, s);
@@ -170,14 +171,13 @@ impl Checker<'_, '_> {
         file: FileId,
         s: StmtId,
         left: StmtId,
-        is_for_in: bool,
+        for_loop: ForLoop,
     ) {
         match hir[left].kind {
             StmtKind::Var(decls) => {
-                let list_parent = if is_for_in {
-                    Kind::ForInStatement
-                } else {
-                    Kind::ForOfStatement
+                let list_parent = match for_loop {
+                    ForLoop::In => Kind::ForInStatement,
+                    ForLoop::Of => Kind::ForOfStatement,
                 };
                 self.check_variable_declarations(hir, file, decls, list_parent);
             }
@@ -185,7 +185,7 @@ impl Checker<'_, '_> {
                 if self.is_for_async_of(file, s) {
                     self.early_grammar_error_on_node(file, target, 1106, &[]);
                 }
-                self.check_loop_target_early_errors(file, target, is_for_in);
+                self.check_loop_target_early_errors(file, target, for_loop);
             }
             StmtKind::Empty
             | StmtKind::Debugger

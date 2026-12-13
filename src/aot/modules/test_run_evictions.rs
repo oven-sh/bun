@@ -91,7 +91,7 @@ pub(super) fn find_statement_checking_files(
     let loads = &input.run.loads;
     if !input.runs_in_several_realms
         || input.entry_points_run_again
-        || loads.is_any_file_taken_out
+        || loads.is_any_file_taken_out()
         || loads.why_every_file.is_empty()
     {
         return None;
@@ -755,7 +755,7 @@ pub(super) fn fill_plan_of_reloads(
 pub(super) fn find_files_that_leave(input: &BindInput<'_, '_>, scans: &Scans) -> Vec<ModuleRef> {
     let loads = &input.run.loads;
     if !input.runner_starts_entry_points
-        || (input.any_module_loads_again && loads.is_any_file_taken_out)
+        || (input.any_module_loads_again && loads.is_any_file_taken_out())
     {
         return Vec::new();
     }
@@ -839,15 +839,17 @@ fn find_mocked_import_cycles(
         .collect()
 }
 
-#[derive(Default)]
-pub(super) struct NamedByCopies {
-    is_every_file: bool,
-    is_named: Vec<bool>,
+pub(super) enum NamedByCopies {
+    EveryFile,
+    Files(Vec<bool>),
 }
 
 impl NamedByCopies {
     pub(super) fn contains(&self, module: ModuleRef) -> bool {
-        self.is_every_file || is_marked(&self.is_named, module)
+        match self {
+            NamedByCopies::EveryFile => true,
+            NamedByCopies::Files(is_named) => is_marked(is_named, module),
+        }
     }
 }
 
@@ -963,8 +965,8 @@ pub(super) fn fill_plan_of_copies(
     for module in library_modules {
         plan.expose_runtime_module(module);
     }
-    plan.named_by_copies = NamedByCopies {
-        is_every_file,
-        is_named,
+    plan.named_by_copies = match is_every_file {
+        true => NamedByCopies::EveryFile,
+        false => NamedByCopies::Files(is_named),
     };
 }

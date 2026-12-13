@@ -1,4 +1,4 @@
-use super::accessor_pairs;
+use super::accessor_pairs::{self, AccessorKind};
 use bun_lint::prelude::*;
 use smallvec::SmallVec;
 
@@ -28,7 +28,7 @@ const INVALID_ORDER: &Message = &Message::new(
 struct Accessor<'a> {
     /// Its index among all the members of the object literal, class or type.
     index: usize,
-    is_getter: bool,
+    kind: AccessorKind,
     key: Key<'a>,
     func: Func<'a>,
 }
@@ -37,7 +37,7 @@ impl<'a> Accessor<'a> {
     fn at(index: usize, accessor: accessor_pairs::Accessor<'a>) -> Self {
         Accessor {
             index,
-            is_getter: accessor.is_getter,
+            kind: accessor.kind,
             key: accessor.key,
             func: accessor.func,
         }
@@ -83,12 +83,12 @@ impl GroupedAccessorPairs {
 
     /// Checks `getter` and `setter`, the only two accessors with that name.
     fn check_pair<'a>(&self, getter: Accessor<'a>, setter: Accessor<'a>, cx: &Cx<'a, Self>) {
-        if setter.is_getter || !getter.is_getter {
+        if setter.kind == AccessorKind::Getter || getter.kind == AccessorKind::Setter {
             return;
         }
         let is_getter_first = getter.index < setter.index;
         let (former, latter) = if is_getter_first { (getter, setter) } else { (setter, getter) };
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         let is_grouped = getter.index.abs_diff(setter.index) <= 1;
         let is_in_order = match self.order {
             Order::GetBeforeSet => is_getter_first,

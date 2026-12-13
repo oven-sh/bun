@@ -5,15 +5,16 @@
 //! where it ends and what's wrong with it, and those nodes are dropped. Where reparser.go clones it (`reparse`), it's
 //! parsed a second time, into the file.
 //!
-//! All of this only runs with `Options::reads_jsdoc`. Without it, a node that can have comments costs one flag test.
+//! All of this only runs with `JsDocComments::Read`. Without it, a node that can have comments costs one flag test.
 
+use super::module::ImportOrExport;
 use super::reparse::Host;
 use super::runtime_syntax::{CodeDialect, class_in_comment};
 use super::stmt::{ModifiersOf, Start};
 use super::{Checkpoint, ListKind, Parser, ctx, take_span};
 use crate::lexer::Mark;
 use crate::token::T;
-use crate::{Options, Rejection};
+use crate::{Language, Options, Rejection};
 use bun_core::strings;
 use bun_sema::atom::{Atom, known};
 use bun_sema::check::jsdoc::syntax::{
@@ -68,10 +69,13 @@ pub(crate) struct State {
 impl State {
     /// `reads_typescript` is the result of `is_read_by_checker` for a file that's being parsed a second time.
     pub(crate) fn new(options: &Options, has_interner: bool, reads_typescript: bool) -> State {
-        let is_script = options.is_javascript && !options.is_json;
+        let is_script = options.language.is_javascript_code();
         let is_other_dialect =
             is_script && (options.dialect.ecmascript && !options.compiles || options.dialect.flow);
-        let reads = options.reads_jsdoc && has_interner && !options.is_json && !is_other_dialect;
+        let reads = options.jsdoc == crate::JsDocComments::Read
+            && has_interner
+            && options.language != Language::Json
+            && !is_other_dialect;
         State {
             reads: reads && (is_script || reads_typescript),
             ..State::default()
@@ -213,13 +217,15 @@ struct FirstParse {
 }
 
 /// The result of `parseJSDocType`.
-struct JsDocType {
-    /// Without the `...` and the `=`.
-    ty: TypeNodeId,
-    has_dots: bool,
-    has_equals: bool,
-    /// True if no token was consumed.
-    is_missing: bool,
+enum JsDocType {
+    /// No token was consumed.
+    Missing(TypeNodeId),
+    Written {
+        /// Without the `...` and the `=`.
+        ty: TypeNodeId,
+        has_dots: bool,
+        has_equals: bool,
+    },
 }
 
 /// `isJSDocLikeText`
@@ -330,14 +336,21 @@ impl<const GENERAL: bool> Syntax for Parser<'_, GENERAL> {
         let pos = at.start as u32;
         let first = self.begin_first_parse();
         let parsed = self.jsdoc_type(at);
-        let shape = match (parsed.has_dots, parsed.has_equals) {
-            (false, false) => self.shape_of(parsed.ty, pos),
-            (true, false) => TypeShape::VARIADIC,
-            (false, true) => TypeShape::OPTIONAL,
-            (true, true) => TypeShape::VARIADIC | TypeShape::OPTIONAL,
+        let shape = match parsed {
+            JsDocType::Missing(ty) => self.shape_of(ty, pos),
+            JsDocType::Written {
+                ty,
+                has_dots,
+                has_equals,
+            } => match (has_dots, has_equals) {
+                (false, false) => self.shape_of(ty, pos),
+                (true, false) => TypeShape::VARIADIC,
+                (false, true) => TypeShape::OPTIONAL,
+                (true, true) => TypeShape::VARIADIC | TypeShape::OPTIONAL,
+            },
         };
         let mut after = self.end_first_parse(&first);
-        if parsed.is_missing && !self.has_failed() {
+        if matches!(parsed, JsDocType::Missing(_)) && !self.has_failed() {
             after = at;
         }
         let expr = TypeExpr {
@@ -586,23 +599,17 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             let pos = at.full_start as u32;
             let name = self.f.entity_name(std::iter::once((known::empty, pos)));
             let args = IdList::EMPTY;
-            return JsDocType {
-                ty: self.add_type(TypeNodeKind::Ref { name, args }, pos, pos),
-                has_dots: false,
-                has_equals: false,
-                is_missing: true,
-            };
+            return JsDocType::Missing(self.add_type(TypeNodeKind::Ref { name, args }, pos, pos));
         }
         self.lx.skips_jsdoc_asterisks = true;
         self.resume(at);
         let has_dots = self.eat(T::DotDotDot);
         let ty = self.type_or_type_predicate();
         self.lx.skips_jsdoc_asterisks = false;
-        JsDocType {
+        JsDocType::Written {
             ty,
             has_dots,
             has_equals: self.eat(T::Equals),
-            is_missing: false,
         }
     }
 
@@ -704,7 +711,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             }
         }
         let attributes_base = self.f.import_attributes.len();
-        let mode = self.import_attributes_of_declaration(false);
+        let mode = self.import_attributes_of_declaration(ImportOrExport::Import);
         let attributes = self.attributes_since(attributes_base);
         self.lx.skips_jsdoc_asterisks = false;
         // The specifiers store the index the declaration was expected to get.
@@ -886,7 +893,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         // "move jsdoc diagnostics to jsdocDiagnostics -- for JS files only". Done once, no matter how many nodes the
         // comment is attached to.
         if self.f.diagnostics.len() > outer.diagnostics {
-            if self.f.is_js && !self.jsdoc.attached.contains(&start) {
+            if self.f.is_js() && !self.jsdoc.attached.contains(&start) {
                 self.jsdoc.attached.push(start);
                 for error in self.f.diagnostics.iter_mut().skip(outer.diagnostics) {
                     error.kind = DiagnosticKind::JsDoc;
@@ -913,7 +920,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
         let parsed = self.jsdoc_type(expr.entry);
         self.keep_checker_errors(outer.diagnostics, reach);
         self.leave_comment(outer);
-        let mut ty = parsed.ty;
+        let (JsDocType::Missing(mut ty) | JsDocType::Written { mut ty, .. }) = parsed;
         let Some(&TypeNode { end, .. }) = self.f.types.get(ty.idx()) else {
             return TypeNodeId::NONE;
         };
@@ -925,7 +932,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Variadic,
-                is_postfix: false,
+                fixity: Fixity::Prefix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }
@@ -933,7 +940,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             let kind = TypeNodeKind::JSDoc {
                 ty,
                 kind: JSDocTypeKind::Optional,
-                is_postfix: true,
+                fixity: Fixity::Postfix,
             };
             ty = self.add_type(kind, expr.pos, end);
         }
@@ -1046,7 +1053,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
             return;
         }
         let attached = self.jsdoc_before(token, full_start, with_trailing);
-        if self.f.is_js
+        if self.f.is_js()
             && let Some(comments) = attached.range
         {
             let mut tags = attached.docs.iter().flat_map(|doc| &doc.tags);
@@ -1131,7 +1138,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn parameters_jsdoc(&mut self, params: Span<ParamId>) {
-        if !self.f.is_js || self.jsdoc.is_in_comment {
+        if !self.f.is_js() || self.jsdoc.is_in_comment {
             return;
         }
         for id in params.iter() {
@@ -1216,7 +1223,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn parenthesized_jsdoc(&mut self, open: u32, expression: ExprId) -> ExprId {
-        if !self.f.is_js {
+        if !self.f.is_js() {
             return expression;
         }
         let full_start = full_start_before(&self.lx.comments, open);
@@ -1336,7 +1343,7 @@ impl<'a, const GENERAL: bool> Parser<'a, GENERAL> {
     #[cold]
     #[inline(never)]
     pub(crate) fn finish_jsdoc(&mut self) {
-        if self.f.is_js {
+        if self.f.is_js() {
             self.f.jsdoc_asterisks = std::mem::take(&mut self.lx.jsdoc_asterisks);
             finish_jsdoc_lists(&mut self.f, self.lx.src, &self.lx.comments);
         }

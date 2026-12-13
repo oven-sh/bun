@@ -3,6 +3,7 @@ use core::num::NonZeroU32;
 use bstr::BStr;
 use bun_aot::report;
 use bun_aot::report::build_rows::{format_line_count, format_rate, format_untyped_files};
+use bun_aot::report::message::LineFormat;
 use bun_core::{Global, Output};
 use bun_options_types::aot_options::{AotOptions, DependencyTypeErrors, ExplainSet};
 use bun_options_types::context::ContextData;
@@ -151,7 +152,7 @@ fn report_compile_check(
         }
     }
     if let Some(outcome) = &outcome {
-        report::write_lines(&outcome.report_messages, true, &mut out);
+        report::write_lines(&outcome.report_messages, LineFormat::Json, &mut out);
     }
     let _ = Output::writer().write_all(&out);
     if log.has_errors() {
@@ -178,7 +179,7 @@ fn report_compile_check(
     let has_failed = outcome.is_none();
     if let Some(outcome) = outcome {
         let mut lines = Vec::new();
-        report::write_lines(&outcome.report_messages, false, &mut lines);
+        report::write_lines(&outcome.report_messages, LineFormat::Text, &mut lines);
         compile_command::print_report_messages(outcome.report_messages);
         lines.extend_from_slice(&outcome.summary);
         let _ = Output::error_writer().write_all(&lines);

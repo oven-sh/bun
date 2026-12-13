@@ -21,9 +21,9 @@ use crate::bind::{AssignmentKind, ClassOwner, Decl, Parent, PatParent, SymbolId}
 use crate::content_mapper::{
     extension_rewrite, filter_extension_rewrites, rewrite_extension, should_rewrite_extension,
 };
-use crate::program::{TypeOnlyDeclaration, source_file_may_be_emitted};
+use crate::program::{TypeOnlyDeclaration, TypeOnlyKind, source_file_may_be_emitted};
 use crate::resolve::{
-    JsxEmit, ModuleKind, Options, ScriptTarget, file_extension_is,
+    JsxEmit, ModuleKind, Options, ScriptKind, ScriptTarget, file_extension_is,
     get_relative_path_from_directory, is_declaration_file_name, parent_directory, path_is_relative,
     to_path, try_extract_ts_extension,
 };
@@ -42,19 +42,44 @@ const ALL_MEANINGS: SymFlags = SymFlags::VALUE
 /// The properties of `location` that `resolveExternalModule` queries.
 #[derive(Copy, Clone, Default)]
 pub(super) struct SpecifierSite {
-    /// `IsEmittableImport` of its enclosing node.
-    pub(super) is_emittable: bool,
-    /// `IsPartOfTypeOnlyImportOrExportDeclaration` is true for every node the module is requested from.
-    pub(super) is_type_only: bool,
-    /// `import type .. from`
-    pub(super) is_type_only_import: bool,
+    pub(super) usage: SpecifierUsage,
     pub(super) is_ambient: bool,
-    /// `isForAugmentation`
-    pub(super) is_for_augmentation: bool,
-    /// `moduleNotFoundError == nil`: the name of an augmentation in an ambient context.
-    pub(super) is_not_validated: bool,
     /// The second argument of `import()`.
     pub(super) import_call_options: Option<ExprId>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Default)]
+pub(super) enum SpecifierUsage {
+    #[default]
+    Unemitted,
+    /// `IsEmittableImport` of its enclosing node.
+    Emittable,
+    /// `export type * from`, `import type a = require()`
+    TypeOnly,
+    /// `import type a from`, `import type * as a from`
+    TypeOnlyImport,
+    /// `import type { a } from`: the module is requested from the declaration itself, which has no `type` keyword.
+    TypeOnlyNamedImports,
+    Augmentation,
+    /// `moduleNotFoundError == nil`: the name of an augmentation in an ambient context.
+    AmbientAugmentation,
+}
+
+impl SpecifierUsage {
+    /// `IsPartOfTypeOnlyImportOrExportDeclaration` is true for every node the module is requested from.
+    fn is_type_only(self) -> bool {
+        matches!(self, Self::TypeOnly | Self::TypeOnlyImport)
+    }
+
+    /// `import type .. from`
+    fn is_type_only_import(self) -> bool {
+        matches!(self, Self::TypeOnlyImport | Self::TypeOnlyNamedImports)
+    }
+
+    /// `isForAugmentation`
+    fn is_for_augmentation(self) -> bool {
+        matches!(self, Self::Augmentation | Self::AmbientAugmentation)
+    }
 }
 
 /// `directivesByLine` of a file that has comment directives.
@@ -179,11 +204,11 @@ impl Checker<'_, '_> {
 
     // ───────────────────────────── type-only declarations ─────────────────────────────
 
-    /// `addTypeOnlyDeclarationRelatedInfo`: 1377 at `type_only` if `is_export`, otherwise 1376.
+    /// `addTypeOnlyDeclarationRelatedInfo`: 1376 or 1377 at `type_only`.
     pub(super) fn aliases_type_only_related(
         &self,
         type_only: TypeOnlyDeclaration,
-        is_export: bool,
+        kind: TypeOnlyKind,
         name: Vec<u8>,
     ) -> Vec<Reported> {
         let declaration_span = match type_only {
@@ -197,7 +222,10 @@ impl Checker<'_, '_> {
         match declaration_span {
             Some(at) => vec![Reported::new(
                 at,
-                if is_export { 1377 } else { 1376 },
+                match kind {
+                    TypeOnlyKind::Export => 1377,
+                    TypeOnlyKind::Import => 1376,
+                },
                 held(vec![name]),
             )],
             None => Vec::new(),
@@ -220,8 +248,8 @@ impl Checker<'_, '_> {
         let (files, hir) = (self.files(), self.hir(file));
         let (options, module) = (self.module_options(file), files.module(file));
         !options.no_emit
-            && matches!(hir.kind, FileKind::Ts | FileKind::Tsx)
-            && source_file_may_be_emitted(files.options, module, files.is_case_sensitive)
+            && matches!(hir.kind, FileKind::Code(_))
+            && source_file_may_be_emitted(files.options, module, files.case_sensitivity)
             && (files.js_file_path(file)).is_some_and(|output| !files.is_emit_blocked(&output))
     }
 
@@ -229,7 +257,7 @@ impl Checker<'_, '_> {
     fn elides_imports(&self, file: FileId) -> bool {
         self.is_javascript_emitted(file)
             && !self.module_options(file).verbatim_module_syntax
-            && !self.hir(file).is_js
+            && !self.hir(file).is_js()
     }
 
     /// True if `CommonJSModuleTransformer` transforms `file` and asks the checker about its identifiers, where
@@ -244,7 +272,7 @@ impl Checker<'_, '_> {
         };
         // `getScriptTransformers`: under `isolatedModules` the reference resolver is the binder's, unless the JSX
         // transformer or the one of decorator metadata runs. A JavaScript file has the JSX language variant.
-        let transforms_jsx = (hir.kind == FileKind::Tsx || hir.is_js)
+        let transforms_jsx = (hir.kind == FileKind::Code(ScriptKind::Tsx) || hir.is_js())
             && matches!(
                 options.jsx,
                 JsxEmit::React | JsxEmit::ReactJsx | JsxEmit::ReactJsxDev
@@ -297,7 +325,7 @@ impl Checker<'_, '_> {
         let logged = self.task.diagnostics.len();
         for &file in files.iter().rev() {
             // Nothing that mentions a leaf may be published. Such a program has none (`Files::load_in_scope`).
-            debug_assert!(!self.files().module(file).is_leaf);
+            debug_assert!(!self.files().module(file).is_leaf());
             if self.keeps_bodies_private {
                 let trees = self.module_trees(file);
                 self.task.own.add_private_bodies(file, trees);
@@ -624,7 +652,7 @@ impl Checker<'_, '_> {
         let files = self.files();
         self.are_module_exports_checked(module, file)
             || files.files_with_alias_from_exports_of(module).any(|other| {
-                (other == file || !files.module(other).is_leaf)
+                (other == file || !files.module(other).is_leaf())
                     && self.is_checked_no_later_than(other, file)
             })
     }
@@ -662,18 +690,17 @@ impl Checker<'_, '_> {
         }
     }
 
-    /// `c.error(..)`, then `addTypeOnlyDeclarationRelatedInfo`. The flag next to `type_only` is true if it counts as an
-    /// export.
+    /// `c.error(..)`, then `addTypeOnlyDeclarationRelatedInfo`.
     pub(super) fn aliases_error_about_type_only(
         &mut self,
         at: (FileId, u32, u32),
         code: u32,
         args: &[Arg<'_>],
-        type_only: Option<(TypeOnlyDeclaration, bool)>,
+        type_only: Option<(TypeOnlyDeclaration, TypeOnlyKind)>,
         name: Atom,
     ) {
-        let related = type_only.map_or_else(Vec::new, |(type_only, is_export)| {
-            self.aliases_type_only_related(type_only, is_export, self.atom_text(name))
+        let related = type_only.map_or_else(Vec::new, |(type_only, kind)| {
+            self.aliases_type_only_related(type_only, kind, self.atom_text(name))
         });
         let related = related
             .into_iter()
@@ -712,7 +739,7 @@ impl Checker<'_, '_> {
         // only apply to JavaScript and `isolatedModules`.
         let meanings =
             SymFlags::VALUE | SymFlags::EXPORT_VALUE | SymFlags::TYPE | SymFlags::NAMESPACE;
-        if !hir.is_js && !options.isolated_modules && !files.flags(symbol).intersects(meanings) {
+        if !hir.is_js() && !options.isolated_modules && !files.flags(symbol).intersects(meanings) {
             return;
         }
         let target = self.resolve_alias(sym);
@@ -737,7 +764,7 @@ impl Checker<'_, '_> {
             _ => None,
         };
         // A type-only import or export already has a grammar error in a JavaScript file.
-        if hir.is_js && is_type && !is_type_only {
+        if hir.is_js() && is_type && !is_type_only {
             // `node.PropertyNameOrName()`
             let name_start = match decl {
                 Decl::ImportDefault(x) => hir[x].default_pos,
@@ -837,7 +864,7 @@ impl Checker<'_, '_> {
             .flatten();
         let related = type_only_alias
             .filter(|_| !is_type)
-            .map(|type_only| (type_only, type_only.is_export()));
+            .map(|type_only| (type_only, type_only.kind()));
         // `node.PropertyNameOrName().Text()`
         let name = match decl {
             Decl::ImportSpec(s) => hir[s].imported,
@@ -892,7 +919,7 @@ impl Checker<'_, '_> {
         // `IsVariableDeclaration(node) || IsBindingElement(node)`
         let is_require = matches!(decl, Decl::Require(_));
         if !is_import_equals && self.modules_emits_commonjs(file) {
-            if is_verbatim && !hir.is_js {
+            if is_verbatim && !hir.is_js() {
                 let code = self.verbatim_module_syntax_error_message(file);
                 self.error_at(at, code, &[]);
             } else if options.module == ModuleKind::Preserve && !is_require {
@@ -931,11 +958,11 @@ impl Checker<'_, '_> {
                 continue;
             };
             // `NodeKindIs(typeOnlyDeclaration, KindExportSpecifier, KindExportDeclaration)`
-            let is_export = matches!(
-                type_only,
+            let (kind, code) = match type_only {
                 TypeOnlyDeclaration::Alias(_, _, Decl::ExportSpec(_))
-                    | TypeOnlyDeclaration::ExportStar(..)
-            );
+                | TypeOnlyDeclaration::ExportStar(..) => (TypeOnlyKind::Export, 1379),
+                TypeOnlyDeclaration::Alias(..) => (TypeOnlyKind::Import, 1380),
+            };
             let (start, end) = self.get_error_range_for_node(file, reference);
             let at = (file, start, end);
             let name = match type_only {
@@ -943,8 +970,7 @@ impl Checker<'_, '_> {
                 TypeOnlyDeclaration::ExportStar(..) => self.atoms().intern(b"*"),
                 TypeOnlyDeclaration::Alias(alias, ..) => files.symbol(alias).name,
             };
-            let code = if is_export { 1379 } else { 1380 };
-            self.aliases_error_about_type_only(at, code, &[], Some((type_only, is_export)), name);
+            self.aliases_error_about_type_only(at, code, &[], Some((type_only, kind)), name);
             return;
         }
     }
@@ -1334,19 +1360,19 @@ impl Checker<'_, '_> {
                 Some(path) => self.atoms().bytes(path),
                 None => target.file_name(),
             };
-            let is_case_sensitive = files.is_case_sensitive;
+            let case_sensitivity = files.case_sensitivity;
             // What the specifier is rewritten to is decided by the file that its spelling names, and what the file it
             // resolves to is built into by that file.
             let rewrites = options.content_mapper_rewrites_for_import(importing.file_name(), text);
-            let mapped_specifier = rewrite_extension(text, rewrites, is_case_sensitive);
+            let mapped_specifier = rewrite_extension(text, rewrites, case_sensitivity);
             let resolved_rewrites = filter_extension_rewrites(
                 &options.content_mapper_extension_rewrites,
                 (options.content_mapper_file_matcher).extension_for_file_name(target.file_name()),
-                is_case_sensitive,
+                case_sensitivity,
             );
             let mapped_source = (target.content_mapped)
                 .and_then(|_| {
-                    extension_rewrite(target.file_name(), resolved_rewrites, is_case_sensitive)
+                    extension_rewrite(target.file_name(), resolved_rewrites, case_sensitivity)
                 })
                 .filter(|it| it.source != it.target);
             // `checkDeclarationRewrite`: the declaration file gets the rewritten specifier, even of a type-only import.
@@ -1360,7 +1386,7 @@ impl Checker<'_, '_> {
                 || options.rewrite_relative_import_extensions)
                 && is_declaration_file_name(text);
             if using_ts_extension && is_declaration_name {
-                if site.is_emittable {
+                if site.usage == SpecifierUsage::Emittable {
                     let is_esm = (ModuleKind::Es2015..=ModuleKind::EsNext)
                         .contains(&options.module)
                         || mode == ResolutionMode::Import;
@@ -1373,7 +1399,7 @@ impl Checker<'_, '_> {
                 && !options.allow_importing_ts_extensions
                 && !is_declaration_file_name(importing.file_name())
             {
-                if site.is_emittable {
+                if site.usage == SpecifierUsage::Emittable {
                     // An extension that a pattern of `imports` or `paths` matched may be anywhere in the specifier.
                     let extension = try_extract_ts_extension(text).or_else(|| {
                         [
@@ -1393,19 +1419,19 @@ impl Checker<'_, '_> {
             } else if options.rewrite_relative_import_extensions
                 && (!site.is_ambient || checks_declaration_rewrite)
                 && !is_declaration_name
-                && (kind != SpecifierKind::ImportType && !site.is_type_only
+                && (kind != SpecifierKind::ImportType && !site.usage.is_type_only()
                     || checks_declaration_rewrite)
             {
-                let should_rewrite = should_rewrite_extension(text, rewrites, is_case_sensitive);
+                let should_rewrite = should_rewrite_extension(text, rewrites, case_sensitivity);
                 let resolved_specifier =
-                    rewrite_extension(text, resolved_rewrites, is_case_sensitive);
+                    rewrite_extension(text, resolved_rewrites, case_sensitivity);
                 let using_extra_extension = importing.extra_extension_imports.contains(&key);
                 // `resolvedUsingRewritableExtension`
                 let using_ts_extension =
                     using_ts_extension || mapped_source.is_some() && using_extra_extension;
                 let canonical = |specifier: &Option<Vec<u8>>| {
                     let specifier = specifier.as_deref().unwrap_or(text);
-                    to_path(specifier, is_case_sensitive).into_owned()
+                    to_path(specifier, case_sensitivity).into_owned()
                 };
                 // The two rewrites differ: the mapper that reads the file isn't the one that the specifier names.
                 let depends_on_resolution = path_is_relative(text)
@@ -1435,13 +1461,13 @@ impl Checker<'_, '_> {
                     let path = relative_from_file(
                         importing.file_name(),
                         resolved_file_name,
-                        files.is_case_sensitive,
+                        files.case_sensitivity,
                     );
                     self.error_at(at, 2876, &[Arg::Bytes(&path)]);
                 } else if using_ts_extension
                     && !should_rewrite
                     && (mapped_source.is_some()
-                        || source_file_may_be_emitted(options, target, files.is_case_sensitive))
+                        || source_file_may_be_emitted(options, target, files.case_sensitivity))
                 {
                     // `GetAnyExtensionFromPath`
                     let base =
@@ -1465,7 +1491,7 @@ impl Checker<'_, '_> {
                         out_dir => out_dir,
                     };
                     let relative = |from: &[u8], to: &[u8]| {
-                        get_relative_path_from_directory(from, to, files.is_case_sensitive)
+                        get_relative_path_from_directory(from, to, files.case_sensitivity)
                     };
                     let root_dir_path = relative(own_root_dir, other_root_dir);
                     let out_dir_path = relative(own_out_dir, other_out_dir);
@@ -1478,7 +1504,7 @@ impl Checker<'_, '_> {
                 if found.is_some() {
                     return true;
                 }
-                if !is_side_effect && !site.is_not_validated {
+                if !is_side_effect && site.usage != SpecifierUsage::AmbientAugmentation {
                     self.error_at(at, 2306, &[Arg::Path(resolved_file_name)]);
                 }
                 return false;
@@ -1501,7 +1527,8 @@ impl Checker<'_, '_> {
                     SpecifierKind::Require => (1471, None),
                     // The `JSImportDeclaration` of an `@import` tag isn't an `ImportDeclaration`.
                     SpecifierKind::Import
-                        if site.is_type_only_import && !self.hir(file).is_in_jsdoc(start) =>
+                        if site.usage.is_type_only_import()
+                            && !self.hir(file).is_in_jsdoc(start) =>
                     {
                         (1541, self.create_mode_mismatch_details(file, at))
                     }
@@ -1519,15 +1546,18 @@ impl Checker<'_, '_> {
         if needs_jsx.is_none()
             && let Some(index) = importing.untyped_imports.iter().position(|&u| u == key)
         {
-            if site.is_for_augmentation {
+            if site.usage.is_for_augmentation() {
                 let path = self.atoms().bytes(importing.untyped_import_files[index].0);
                 self.error_at(at, 2665, &[Arg::Atom(spec), Arg::Path(path)]);
-            } else if options.no_implicit_any && !site.is_not_validated && !is_side_effect {
+            } else if options.no_implicit_any
+                && site.usage != SpecifierUsage::AmbientAugmentation
+                && !is_side_effect
+            {
                 self.error_on_implicit_any_module(file, spec, mode, at);
             }
             return false;
         }
-        if site.is_not_validated {
+        if site.usage == SpecifierUsage::AmbientAugmentation {
             return false;
         }
         // "See if this was possibly a projectReference redirect"
@@ -1559,7 +1589,7 @@ impl Checker<'_, '_> {
         let mut extensionless = importing.extensionless_imports.iter();
         if !options.resolve_json_module && file_extension_is(text, b".json") {
             self.error_at(at, 2732, &[Arg::Atom(spec)]);
-        } else if options.resolves_like_node
+        } else if options.resolves_like_node()
             && mode == ResolutionMode::Import
             && let Some(&(_, extension)) = extensionless.find(|e| e.0 == spec)
         {
@@ -1574,7 +1604,7 @@ impl Checker<'_, '_> {
             };
         } else if let Some(code) = module_not_found_error {
             self.error_at(at, code, &[Arg::Atom(spec)]);
-        } else if site.is_for_augmentation {
+        } else if site.usage.is_for_augmentation() {
             self.error_at(at, 2664, &[Arg::Atom(spec)]);
         } else if is_side_effect {
             self.error_at(at, 2882, &[Arg::Atom(spec)]).subject =
@@ -1588,7 +1618,7 @@ impl Checker<'_, '_> {
             let code = if uses_wildcard_types { 2580 } else { 2591 };
             self.error_at(at, code, &[Arg::Atom(spec)]);
         } else {
-            let is_js = self.hir(file).is_js;
+            let is_js = self.hir(file).is_js();
             let reported = self.error_at(at, 2307, &[Arg::Atom(spec)]);
             reported.subject = DiagnosticSubject::ModuleSpecifier(spec);
             reported.is_dropped_by_first = is_js;

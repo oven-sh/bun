@@ -57,7 +57,6 @@ pub(crate) struct JSTranspiler {
 
 fn default_transform_options() -> api::TransformOptions {
     api::TransformOptions {
-        disable_hmr: true,
         target: Some(api::Target::Browser),
         ..Default::default()
     }
@@ -715,8 +714,7 @@ impl TransformTask {
                 .unwrap_or(true),
             macro_last_argument: None,
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,
@@ -1041,8 +1039,7 @@ impl JSTranspiler {
                 .and_then(|ts| ts.use_define_for_class_fields)
                 .unwrap_or(true),
             opened_file: None,
-            inject_jest_globals: false,
-            is_test_entry_point: false,
+            test_role: bun_ast::runtime::TestRunRole::None,
             set_breakpoint_on_first_line: false,
             remove_cjs_module_wrapper: false,
             dont_bundle_twice: false,

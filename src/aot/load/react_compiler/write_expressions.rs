@@ -559,15 +559,11 @@ impl TreeWriter<'_, '_> {
             ExprKind::Call(call) => self.file[call].chain,
             _ => Chain::No,
         };
-        let is_base_in_chain = match base_chain {
-            Chain::Start | Chain::Continue => true,
-            Chain::No => false,
-        };
-        let chain = match (link, is_base_in_chain) {
+        let chain = match (link, base_chain) {
             (Some(OptionalChain::Start), _) => Chain::Start,
-            (Some(OptionalChain::Continuation), true) => Chain::Continue,
-            (Some(OptionalChain::Continuation), false) | (None, false) => Chain::No,
-            (None, true) => {
+            (Some(OptionalChain::Continuation), Chain::Start | Chain::Continue) => Chain::Continue,
+            (Some(OptionalChain::Continuation) | None, Chain::No) => Chain::No,
+            (None, Chain::Start | Chain::Continue) => {
                 self.parenthesize(written);
                 Chain::No
             }
@@ -697,7 +693,7 @@ impl TreeWriter<'_, '_> {
         first_expression: usize,
         position: u32,
     ) -> ParamId {
-        if self.file.is_js || !matches!(kind, FnKind::Decl | FnKind::Expr) {
+        if self.file.is_js() || !matches!(kind, FnKind::Decl | FnKind::Expr) {
             return ParamId::NONE;
         }
         let mut written = self.file.exprs[first_expression..].iter();
@@ -751,8 +747,7 @@ impl TreeWriter<'_, '_> {
             anchor: start,
             start,
             text_start: start,
-            is_strict: self.function.is_strict,
-            is_strict_by_syntax: self.function.is_strict_by_syntax,
+            strictness: self.function.strictness,
         });
         let body_start = self.range_of(body.loc).0;
         self.file.body_starts.push((id, body_start));
@@ -880,7 +875,7 @@ fn operator_of(code: OpCode) -> Operator {
 }
 
 fn string_text(text: &E::EString) -> Cow<'_, [u8]> {
-    if text.is_utf16 {
+    if text.is_utf16() {
         return Cow::Owned(wtf16_to_wtf8(text.slice16()));
     }
     let bytes = match text.next {

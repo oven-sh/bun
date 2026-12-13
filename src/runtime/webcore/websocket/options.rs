@@ -11,6 +11,7 @@ use bun_jsc::fetch_headers::HeadersInit;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_jsc::webcore::DOMURL;
 use bun_jsc::{HeadersRef, JSObject, JSValue, JsResult};
+use bun_uws::TlsRole;
 
 use super::client::ConnectedOptions;
 use super::request::Proxy;
@@ -89,7 +90,12 @@ fn read_tls<'a>(
     let rejects_unauthorized = (get(cx, tls, "rejectUnauthorized")?.map(JsLocal::to_js))
         .filter(|it| it.is_boolean())
         .map(JSValue::as_boolean);
-    let config = ParsedTls::from_js(VirtualMachine::get(), cx.global(), tls.to_js(), false)?;
+    let config = ParsedTls::from_js(
+        VirtualMachine::get(),
+        cx.global(),
+        tls.to_js(),
+        TlsRole::Client,
+    )?;
     let options = TlsOptions {
         config: config.or_none().map(Box::new),
         rejects_unauthorized,

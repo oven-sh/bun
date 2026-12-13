@@ -37,30 +37,22 @@ pub mod js_lexer {
 
 pub mod js_printer {
     use super::strings::Encoding;
+    use crate::string::printer::{StringSyntax, write_pre_quoted_string};
     use core::fmt;
     /// Always valid JSON and valid UTF-8: lone surrogates become `\u` escapes, malformed bytes U+FFFD.
     pub fn write_json_string(input: &[u8], f: &mut impl fmt::Write, enc: Encoding) -> fmt::Result {
         f.write_char('"')?;
-        write_pre_quoted_string(input, f, b'"', false, enc)?;
+        write_pre_quoted_json_string(input, f, enc)?;
         f.write_char('"')
     }
-    /// The escaped body without the quotes, in JSON mode (`json = true`).
-    pub(crate) fn write_pre_quoted_string(
+    /// The escaped body without the quotes.
+    pub(crate) fn write_pre_quoted_json_string(
         input: &[u8],
         f: &mut impl fmt::Write,
-        quote: u8,
-        ascii_only: bool,
         enc: Encoding,
     ) -> fmt::Result {
-        crate::string::printer::write_pre_quoted_string(
-            input,
-            &mut FmtSink(f),
-            quote,
-            ascii_only,
-            true,
-            enc,
-        )
-        .map_err(|_| fmt::Error)
+        write_pre_quoted_string(input, &mut FmtSink(f), StringSyntax::Json, false, enc)
+            .map_err(|_| fmt::Error)
     }
 
     /// `string::printer` writes escapes, ASCII runs and whole code points, so each chunk is UTF-8 on its own.
@@ -447,7 +439,7 @@ impl Display for JSONFormatterUTF8<'_> {
         if self.opts.quote {
             js_printer::write_json_string(self.input, f, strings::Encoding::Utf8)
         } else {
-            js_printer::write_pre_quoted_string(self.input, f, b'"', false, strings::Encoding::Utf8)
+            js_printer::write_pre_quoted_json_string(self.input, f, strings::Encoding::Utf8)
         }
     }
 }
@@ -1197,51 +1189,40 @@ pub fn format_latin1(slice_: &[u8], writer: &mut impl fmt::Write) -> fmt::Result
 // URLFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-pub struct URLFormatter<'a> {
-    pub proto: URLProto,
-    pub hostname: Option<&'a [u8]>,
-    pub port: Option<u16>,
-}
-
-impl Default for URLFormatter<'_> {
-    fn default() -> Self {
-        Self {
-            proto: URLProto::Http,
-            hostname: None,
-            port: None,
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum URLProto {
-    Http,
-    Https,
-    Unix,
-    Abstract,
+pub enum URLFormatter<'a> {
+    Http {
+        hostname: Option<&'a [u8]>,
+        port: u16,
+    },
+    Https {
+        hostname: Option<&'a [u8]>,
+        port: u16,
+    },
+    Unix(&'a [u8]),
+    Abstract(&'a [u8]),
 }
 
 impl Display for URLFormatter<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        match self.proto {
-            URLProto::Http => f.write_str("http://")?,
-            URLProto::Https => f.write_str("https://")?,
-            URLProto::Unix => {
-                let path = self.hostname.unwrap_or(b"");
+        let (scheme, default_port, hostname, port) = match *self {
+            Self::Http { hostname, port } => ("http://", 80, hostname, port),
+            Self::Https { hostname, port } => ("https://", 443, hostname, port),
+            Self::Unix(path) => {
                 // Without a leading `/`, the URL parser reads the first segment as the host.
                 let host_len = strings::index_of_char_usize(path, b'/').unwrap_or(path.len());
                 f.write_str("unix://")?;
-                write_socket_path(f, &path[..host_len], true)?;
-                return write_socket_path(f, &path[host_len..], false);
+                write_socket_path(f, &path[..host_len], UrlPart::Host)?;
+                return write_socket_path(f, &path[host_len..], UrlPart::Path);
             }
-            URLProto::Abstract => {
+            Self::Abstract(name) => {
                 f.write_str("abstract://")?;
-                write_socket_path(f, self.hostname.unwrap_or(b""), true)?;
+                write_socket_path(f, name, UrlPart::Host)?;
                 return f.write_str("/");
             }
-        }
+        };
+        f.write_str(scheme)?;
 
-        if let Some(hostname) = self.hostname {
+        if let Some(hostname) = hostname {
             let needs_brackets =
                 hostname[0] != b'[' && crate::ip_address::is_ipv6_address(hostname);
             if needs_brackets {
@@ -1253,26 +1234,29 @@ impl Display for URLFormatter<'_> {
             f.write_str("localhost")?;
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.proto == URLProto::Https && self.port == Some(443))
-            || (self.proto == URLProto::Http && self.port == Some(80));
-        if is_port_optional {
+        if port == default_port {
             f.write_str("/")
         } else {
-            write!(f, ":{}/", self.port.unwrap())
+            write!(f, ":{port}/")
         }
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UrlPart {
+    Path,
+    Host,
+}
+
 /// Percent-encodes `%` and every byte the URL parser rejects, strips, encodes or reads as a delimiter.
-fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt::Result {
+fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], part: UrlPart) -> fmt::Result {
     for &b in bytes {
         let encode = match b {
             0..=b' ' | 0x7F.. | b'#' | b'%' | b'<' | b'>' | b'?' | b'^' => true,
             // Forbidden host code points.
-            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => is_host,
+            b'/' | b':' | b'@' | b'[' | b'\\' | b']' | b'|' => part == UrlPart::Host,
             // The rest of the path percent-encode set.
-            b'"' | b'`' | b'{' | b'}' => !is_host,
+            b'"' | b'`' | b'{' | b'}' => part == UrlPart::Path,
             _ => false,
         };
         if encode {
@@ -1288,12 +1272,12 @@ fn write_socket_path(f: &mut Formatter<'_>, bytes: &[u8], is_host: bool) -> fmt:
 // HostFormatter
 // ───────────────────────────────────────────────────────────────────────────
 
-/// Writes `host`, then `:port` unless `host` already carries one or `port` is the scheme default.
+/// Writes `host`, then `:port` unless `host` already carries one or `port` is `default_port`.
 pub struct HostFormatter<'a> {
     /// `example.com`, `example.com:8080`, `[::1]` or `[::1]:8080`.
     pub host: &'a [u8],
     pub port: Option<u16>,
-    pub is_https: bool,
+    pub default_port: u16,
 }
 
 impl HostFormatter<'_> {
@@ -1315,13 +1299,10 @@ impl Display for HostFormatter<'_> {
             return Ok(());
         }
 
-        let is_port_optional = self.port.is_none()
-            || (self.is_https && self.port == Some(443))
-            || (!self.is_https && self.port == Some(80));
-        if !is_port_optional {
-            write!(f, ":{}", self.port.unwrap())?;
+        match self.port {
+            Some(port) if port != self.default_port => write!(f, ":{port}"),
+            Some(_) | None => Ok(()),
         }
-        Ok(())
     }
 }
 

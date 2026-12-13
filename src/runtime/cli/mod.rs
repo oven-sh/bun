@@ -481,7 +481,7 @@ pub(crate) mod help_command {
   <b><blue>why<r>       <d>{:<16}<r>     Explain why a package is installed
 
   <b><yellow>build<r>     <d>./a.ts ./b.jsx<r>       Bundle TypeScript & JavaScript into a single file
-  <b><yellow>compile<r>   <d>./cli.ts<r>             Compile TypeScript & JavaScript into a standalone executable
+  <b><yellow>compile<r>   <d>./cli.ts<r>             Compile TypeScript & JavaScript into a standalone executable <d>(experimental)<r>
 
   <b><cyan>init<r>                           Start an empty Bun project from a built-in template
   <b><cyan>create<r>    <d>{:<16}<r>     Create a new project from a template <d>(bun c)<r>
@@ -1330,9 +1330,12 @@ pub(crate) mod command {
 
         if !ctx.positionals.is_empty() {
             let cfg = run_command::ExecCfg {
-                bin_dirs_only: tag == Tag::AutoCommand,
+                invocation: if tag == Tag::AutoCommand {
+                    run_command::Invocation::Bare
+                } else {
+                    run_command::Invocation::Run
+                },
                 log_errors: tag != Tag::AutoCommand || !ctx.runtime_options.if_present,
-                allow_fast_run_for_extensions: tag == Tag::AutoCommand,
             };
             if run_command::RunCommand::exec_with_cfg(ctx, cfg)? {
                 return Ok(());
@@ -2015,7 +2018,7 @@ A full list of flags is available at <magenta>https://bun.com/docs/bundler<r>
                 pretty!(
                     "\
 <b>Usage<r>: <b><green>bun compile<r> <cyan>[flags]<r> <blue>[\\<entrypoint\\>]<r>
-  Compile TypeScript & JavaScript into a standalone executable, ahead of time.
+  (EXPERIMENTAL) Compile TypeScript & JavaScript into a standalone executable, ahead of time.
 
   Short for <b>bun build --compile --aot<r>. Without an entry point, it compiles the file that \"bin\" in
   <b>package.json<r> points to, then \"module\", then \"main\", then index.ts, index.tsx, index.mts or index.js.
@@ -2077,7 +2080,7 @@ Full documentation is available at <magenta>https://bun.com/docs/compiler/aot<r>
   <d>Type check the test files and what they import, then run them<r>
   <b><green>bun test<r> <cyan>--check<r>
 
-  <d>Compile the test files ahead of time, then run them<r>
+  <d>Compile the test files ahead of time, then run them (experimental)<r>
   <b><green>bun test<r> <cyan>--aot<r>
 
 Full documentation is available at <magenta>https://bun.com/docs/cli/test<r>

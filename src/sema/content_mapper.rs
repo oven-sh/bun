@@ -11,8 +11,9 @@
 use crate::config::SpecMatcher;
 use crate::json::Json;
 use crate::resolve::{
-    displayed_path, equate_string_case_insensitive, file_extension_is, is_declaration_file_name,
-    is_rooted_disk_path, join, parent_directory, path_is_relative, to_path,
+    CaseSensitivity, displayed_path, equate_string_case_insensitive, file_extension_is,
+    is_declaration_file_name, is_rooted_disk_path, join, parent_directory, path_is_relative,
+    to_path,
 };
 use crate::util::SharedSort;
 use crate::verify::{ConfigLocation, Problem};
@@ -89,14 +90,14 @@ pub(crate) fn has_reserved_source_extension(extension: &[u8]) -> bool {
 pub(crate) fn longest_extension<'p, 'e>(
     path: &'p [u8],
     extensions: impl IntoIterator<Item = &'e [u8]>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> &'p [u8] {
     let path = strings::without_trailing_slash(path);
     let mut longest: &[u8] = b"";
     for extension in extensions {
         if extension.len() > longest.len() && path.len() >= extension.len() {
             let end = &path[path.len() - extension.len()..];
-            if equal(end, extension, is_case_sensitive) {
+            if equal(end, extension, case_sensitivity) {
                 longest = end;
             }
         }
@@ -104,8 +105,9 @@ pub(crate) fn longest_extension<'p, 'e>(
     longest
 }
 
-fn equal(a: &[u8], b: &[u8], is_case_sensitive: bool) -> bool {
-    a == b || !is_case_sensitive && equate_string_case_insensitive(a, b)
+fn equal(a: &[u8], b: &[u8], case_sensitivity: CaseSensitivity) -> bool {
+    a == b
+        || case_sensitivity == CaseSensitivity::Insensitive && equate_string_case_insensitive(a, b)
 }
 
 /// `ContentMapperExtensions`: the extensions of all the mappers, each once.
@@ -128,7 +130,7 @@ pub fn has_extension_of(mappers: &[Mapper], path: &[u8]) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct FileMatcher {
     mappers: Vec<MapperFiles>,
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 }
 
 /// The files that one mapper reads.
@@ -142,15 +144,19 @@ struct MapperFiles {
 
 impl FileMatcher {
     /// `NewFileMatcher`. The specs of an `include` are relative to `base_directory`.
-    pub fn new(mappers: &[Mapper], base_directory: &[u8], is_case_sensitive: bool) -> FileMatcher {
+    pub fn new(
+        mappers: &[Mapper],
+        base_directory: &[u8],
+        case_sensitivity: CaseSensitivity,
+    ) -> FileMatcher {
         let files_of = |mapper: &Mapper| MapperFiles {
             extensions: mapper.extensions.clone(),
             include: (mapper.include.as_ref())
-                .map(|specs| SpecMatcher::of_include(specs, base_directory, is_case_sensitive)),
+                .map(|specs| SpecMatcher::of_include(specs, base_directory, case_sensitivity)),
         };
         FileMatcher {
             mappers: mappers.iter().map(files_of).collect(),
-            is_case_sensitive,
+            case_sensitivity,
         }
     }
 
@@ -161,7 +167,7 @@ impl FileMatcher {
         let mut fallback: Option<(usize, &[u8])> = None;
         for (index, mapper) in self.mappers.iter().enumerate() {
             let extensions = mapper.extensions.iter().map(Vec::as_slice);
-            let extension = longest_extension(file_name, extensions, self.is_case_sensitive);
+            let extension = longest_extension(file_name, extensions, self.case_sensitivity);
             if extension.is_empty() {
                 continue;
             }
@@ -195,7 +201,7 @@ impl FileMatcher {
     pub fn has_registered_extension(&self, file_name: &[u8]) -> bool {
         self.mappers.iter().any(|mapper| {
             let extensions = mapper.extensions.iter().map(Vec::as_slice);
-            !longest_extension(file_name, extensions, self.is_case_sensitive).is_empty()
+            !longest_extension(file_name, extensions, self.case_sensitivity).is_empty()
         })
     }
 
@@ -234,12 +240,12 @@ pub(crate) fn has_filtered_extension_rewrite(rewrites: &[ExtensionRewrite]) -> b
 pub(crate) fn filter_extension_rewrites<'r>(
     rewrites: &'r [ExtensionRewrite],
     extension: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> &'r [ExtensionRewrite] {
     if extension.is_empty() {
         return &[];
     }
-    let canonical = |extension: &[u8]| to_path(extension, is_case_sensitive).into_owned();
+    let canonical = |extension: &[u8]| to_path(extension, case_sensitivity).into_owned();
     let extension = canonical(extension);
     let found = rewrites
         .iter()
@@ -251,12 +257,14 @@ pub(crate) fn filter_extension_rewrites<'r>(
 pub(crate) fn output_extension<'m>(
     mapper: &'m Mapper,
     source: &[u8],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<&'m [u8]> {
     let outputs = &mapper.output_extensions;
     let exact = outputs.iter().find(|it| it.0 == source);
     let found = exact.or_else(|| {
-        let mut outputs = outputs.iter().filter(|_| !is_case_sensitive);
+        let mut outputs = outputs
+            .iter()
+            .filter(|_| case_sensitivity == CaseSensitivity::Insensitive);
         outputs.find(|it| it.0.eq_ignore_ascii_case(source))
     });
     found.map(|it| &it.1[..])
@@ -265,14 +273,14 @@ pub(crate) fn output_extension<'m>(
 /// `computeContentMapperExtensionRewrites`. Empty unless some extension maps to a different one.
 pub(crate) fn extension_rewrites(
     mappers: &[Mapper],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Vec<ExtensionRewrite> {
     let mut rewrites = Vec::new();
     let mut has_non_identity_mapping = false;
     for mapper in mappers {
         for source in &mapper.extensions {
-            let target = output_extension(mapper, source, is_case_sensitive)
-                .filter(|target| !equal(target, source, is_case_sensitive));
+            let target = output_extension(mapper, source, case_sensitivity)
+                .filter(|target| !equal(target, source, case_sensitivity));
             has_non_identity_mapping |= target.is_some();
             rewrites.push(ExtensionRewrite {
                 source: source.clone(),
@@ -293,7 +301,7 @@ pub(crate) fn extension_rewrites(
 pub(crate) fn extension_rewrite<'r>(
     path: &[u8],
     rewrites: &'r [ExtensionRewrite],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<&'r ExtensionRewrite> {
     let mut best: Option<&ExtensionRewrite> = None;
     for rewrite in rewrites {
@@ -303,7 +311,7 @@ pub(crate) fn extension_rewrite<'r>(
             && equal(
                 &path[path.len() - length..],
                 &rewrite.source,
-                is_case_sensitive,
+                case_sensitivity,
             )
         {
             best = Some(rewrite);
@@ -316,10 +324,10 @@ pub(crate) fn extension_rewrite<'r>(
 pub(crate) fn rewrite_extension(
     path: &[u8],
     rewrites: &[ExtensionRewrite],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> Option<Vec<u8>> {
-    let rewrite = extension_rewrite(path, rewrites, is_case_sensitive)?;
-    if equal(&rewrite.source, &rewrite.target, is_case_sensitive) {
+    let rewrite = extension_rewrite(path, rewrites, case_sensitivity)?;
+    if equal(&rewrite.source, &rewrite.target, case_sensitivity) {
         return None;
     }
     let stem = &path[..path.len() - rewrite.source.len()];
@@ -330,13 +338,13 @@ pub(crate) fn rewrite_extension(
 pub(crate) fn should_rewrite_extension(
     specifier: &[u8],
     rewrites: &[ExtensionRewrite],
-    is_case_sensitive: bool,
+    case_sensitivity: CaseSensitivity,
 ) -> bool {
     if !path_is_relative(specifier) || is_declaration_file_name(specifier) {
         return false;
     }
-    match extension_rewrite(specifier, rewrites, is_case_sensitive) {
-        Some(rewrite) => !equal(&rewrite.source, &rewrite.target, is_case_sensitive),
+    match extension_rewrite(specifier, rewrites, case_sensitivity) {
+        Some(rewrite) => !equal(&rewrite.source, &rewrite.target, case_sensitivity),
         None => crate::resolve::has_ts_implementation_extension(specifier),
     }
 }
@@ -361,7 +369,7 @@ impl crate::resolve::Options {
         }
         let path = join(parent_directory(importing_file), specifier);
         let extension = (self.content_mapper_file_matcher).extension_for_file_name(&path);
-        filter_extension_rewrites(rewrites, extension, self.use_case_sensitive_file_names)
+        filter_extension_rewrites(rewrites, extension, self.case_sensitivity)
     }
 
     /// `rewriteModuleSpecifier` of the declaration transformer: returns `specifier` as a declaration file has it, if
@@ -379,9 +387,9 @@ impl crate::resolve::Options {
             Some(file) => self.content_mapper_rewrites_for_import(file, specifier),
             None => &self.content_mapper_extension_rewrites[..],
         };
-        let is_case_sensitive = self.use_case_sensitive_file_names;
-        should_rewrite_extension(specifier, rewrites, is_case_sensitive)
-            .then(|| rewrite_extension(specifier, rewrites, is_case_sensitive))?
+        let case_sensitivity = self.case_sensitivity;
+        should_rewrite_extension(specifier, rewrites, case_sensitivity)
+            .then(|| rewrite_extension(specifier, rewrites, case_sensitivity))?
     }
 }
 
@@ -437,6 +445,15 @@ pub struct SpanMap {
     segments: Vec<Segment>,
 }
 
+/// The end of a span that is mapped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Edge {
+    /// `mapLow`
+    Start,
+    /// `mapHigh`
+    End,
+}
+
 impl SpanMap {
     /// `VirtualToOriginalSpan`
     pub fn virtual_to_original_span(&self, start: u32, end: u32) -> MappedSpan {
@@ -476,21 +493,21 @@ impl SpanMap {
             };
         }
         // `mapLow` and `mapHigh`
-        let boundary = |position: u32, place: Place, is_high: bool| match place {
+        let boundary = |position: u32, place: Place, edge: Edge| match place {
             Place::After(previous) => self.insertion_point(previous),
             Place::Inside(index) => {
                 let segment = &self.segments[index];
-                match (segment.kind, is_high) {
+                match (segment.kind, edge) {
                     (SegmentKind::Verbatim, _) => segment.interpolate(position),
-                    (_, false) => segment.original_start,
-                    (_, true) => segment.original_end,
+                    (_, Edge::Start) => segment.original_start,
+                    (_, Edge::End) => segment.original_end,
                 }
             }
         };
-        let from = boundary(start, first, false);
+        let from = boundary(start, first, Edge::Start);
         MappedSpan {
             start: from,
-            end: boundary(end, last, true).max(from),
+            end: boundary(end, last, Edge::End).max(from),
             fidelity: Fidelity::Approximate,
         }
     }
@@ -689,6 +706,13 @@ pub trait Transport: Send + Sync {
     fn close(&self);
 }
 
+#[derive(Default, PartialEq)]
+enum FramePart {
+    #[default]
+    Header,
+    Message,
+}
+
 /// `jsonrpc.Reader`: splits what a process writes into messages. Each message follows a header that ends with an empty
 /// line and has a `Content-Length`.
 #[derive(Default)]
@@ -700,8 +724,7 @@ struct FrameDecoder {
     searched: usize,
     /// The `Content-Length` of the header that's being read.
     content_length: u64,
-    /// The header is complete, and its message isn't.
-    is_in_message: bool,
+    reading: FramePart,
 }
 
 impl FrameDecoder {
@@ -717,7 +740,7 @@ impl FrameDecoder {
     /// Returns the next complete message, or `None` if more bytes are needed. The buffer only grows by the bytes that
     /// arrive, whatever length a header announces. An error is the text of the original's error.
     fn next(&mut self) -> Result<Option<&[u8]>, Vec<u8>> {
-        while !self.is_in_message {
+        while self.reading == FramePart::Header {
             let from = self.searched.max(self.consumed);
             let Some(found) = strings::index_of_char_usize(&self.buffer[from..], b'\n') else {
                 self.searched = self.buffer.len();
@@ -729,7 +752,7 @@ impl FrameDecoder {
                 if self.content_length == 0 {
                     return Err(b"jsonrpc: no content length".to_vec());
                 }
-                self.is_in_message = true;
+                self.reading = FramePart::Message;
                 break;
             }
             let Some(colon) = strings::index_of_char_usize(line, b':') else {
@@ -744,7 +767,7 @@ impl FrameDecoder {
         }
         let from = self.consumed;
         self.consumed += self.content_length as usize;
-        (self.content_length, self.is_in_message) = (0, false);
+        (self.content_length, self.reading) = (0, FramePart::Header);
         Ok(Some(&self.buffer[from..self.consumed]))
     }
 }
@@ -1362,8 +1385,16 @@ impl Processes {
 struct ProjectEntry {
     /// `projectHandle`. Empty until the first `openProject`.
     handle: Vec<u8>,
-    is_open: bool,
-    option_diagnostics: Vec<OptionDiagnostic>,
+    state: ProjectState,
+}
+
+#[derive(Default)]
+enum ProjectState {
+    #[default]
+    Closed,
+    Open {
+        option_diagnostics: Vec<OptionDiagnostic>,
+    },
 }
 
 /// The bookkeeping of `fileLoader` about one mapper.
@@ -1523,7 +1554,7 @@ impl<'a> Project<'a> {
         let mut entry = self.entries[mapper_index].lock();
         let initialized = self.processes.connection_for(mapper);
         let initialized = initialized.map_err(TransformError::Initialize)?;
-        if entry.is_open {
+        if let ProjectState::Open { .. } = entry.state {
             return Ok(OpenProject {
                 handle: entry.handle.clone(),
                 initialized,
@@ -1554,10 +1585,10 @@ impl<'a> Project<'a> {
         let response = response.map_err(|_| TransformError::Project(ProjectError::Failed))?;
         let response = response.ok_or(TransformError::Project(ProjectError::MalformedResponse))?;
         let source = &initialized.diagnostic_source;
-        entry.option_diagnostics =
+        let option_diagnostics =
             decode_open_project_result(&response, mapper, mapper_index, source)
                 .map_err(TransformError::Project)?;
-        entry.is_open = true;
+        entry.state = ProjectState::Open { option_diagnostics };
         Ok(OpenProject {
             handle: entry.handle.clone(),
             initialized,
@@ -1569,10 +1600,12 @@ impl<'a> Project<'a> {
         let mut option_diagnostics = Vec::new();
         for (mapper, entry) in self.mappers.iter().zip(&self.entries) {
             let mut entry = entry.lock();
-            if !entry.is_open {
-                continue;
+            match &mut entry.state {
+                ProjectState::Closed => continue,
+                ProjectState::Open {
+                    option_diagnostics: of_project,
+                } => option_diagnostics.append(of_project),
             }
-            option_diagnostics.append(&mut entry.option_diagnostics);
             let handle = Json::String(std::mem::take(&mut entry.handle));
             // Nothing depends on the answer, so this doesn't wait for it. The original does, after it has printed
             // the errors, and never exits if the mapper doesn't answer.

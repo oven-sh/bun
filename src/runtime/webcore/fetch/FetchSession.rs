@@ -14,6 +14,7 @@ use bun_jsc::{
     URLJsc as _,
 };
 use bun_ptr::RefPtr;
+use bun_uws::TlsRole;
 
 use super::request_init::HeadersInit;
 use crate::generated_bindgen::ssl_config::TLSOptions;
@@ -46,7 +47,7 @@ pub(crate) fn resolve_tls(
     vm: &VirtualMachine,
     given: http::ssl_config::Builder,
 ) -> http::ssl_config::SharedPtr {
-    http::ssl_config::global_registry::intern(vm.tls_config(given, false))
+    http::ssl_config::global_registry::intern(vm.tls_config(given, TlsRole::Client))
 }
 
 pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOption> {
@@ -74,7 +75,7 @@ pub(crate) fn parse_tls(global: &JSGlobalObject, tls: JSValue) -> JsResult<TlsOp
         }
     }
     // `tls: {}` is a request without TLS options.
-    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, false)?;
+    parsed.given = ParsedTls::given(global, &TLSOptions::from_js(global, tls)?, TlsRole::Client)?;
     Ok(parsed)
 }
 

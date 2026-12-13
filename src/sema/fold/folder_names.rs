@@ -425,12 +425,49 @@ impl<'s> Folder<'_, 's> {
         {
             return;
         }
-        let FoldedValue::Constant(constant) = self.folded_value(init) else {
+        let Some(constant) = self.find_constant_of_initializer(init) else {
             return;
         };
         let order = self.run_order.get_or_init(|| RunOrder::new(self.hir));
         if order.is_initialized_at(self.hir, self.bound, ident, init) {
             self.constant_reads.push((ident, constant));
+            self.initialized_reads.insert(ident.idx());
+        }
+    }
+
+    fn find_constant_of_initializer(&self, init: ExprId) -> Option<Constant> {
+        if let FoldedValue::Constant(constant) = self.folded_value(init) {
+            return Some(constant);
+        }
+        let folded = self.folded(init).value;
+        match folded {
+            Value::Known(number)
+                if folded.is_number() && self.computes_with_initialized_reads(init) =>
+            {
+                Some(self.evaluator.to_constant(number))
+            }
+            _ => None,
+        }
+    }
+
+    fn computes_with_initialized_reads(&self, mut e: ExprId) -> bool {
+        loop {
+            e = self.hir.skip_type_assertions(e);
+            match self.hir[e].kind {
+                ExprKind::Number(_) => return true,
+                ExprKind::Ident(_) => return self.initialized_reads.contains(e.idx()),
+                ExprKind::Unary {
+                    op: UnOp::Plus | UnOp::Minus | UnOp::BitNot,
+                    operand,
+                } => e = operand,
+                ExprKind::Binary { left, right, .. } => {
+                    if !self.computes_with_initialized_reads(right) {
+                        return false;
+                    }
+                    e = left;
+                }
+                _ => return false,
+            }
         }
     }
 

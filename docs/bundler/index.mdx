@@ -1381,6 +1381,8 @@ Writes the types of a library beside its JavaScript, without running `tsc`. Bun 
 | `index.d.ts`   | The types of what the source file exports          | One for each source file | Editors, `tsc`, `bun check`    |
 | `index.aot.ts` | `index.js` with the types of your sources put back | One for each entry point | [`bun compile`](/compiler/aot) |
 
+<Warning>The `.aot.ts` files are experimental.</Warning>
+
 Bun writes the `.d.ts` file of an entry point beside its bundle. Every other `.d.ts` file is where its source file is relative to [`root`](#root). Where one imports another, Bun writes the file name that Node.js would need, so `"./area"` becomes `"./area.js"`. TypeScript finds `area.d.ts` under that name with every `moduleResolution`.
 
 Bun copies the hand-written `.d.ts` files that your types import. It adds these files when your types need them:
@@ -1396,10 +1398,11 @@ Bun copies the hand-written `.d.ts` files that your types import. It adds these 
 
 Point `"types"` in your `package.json` at `index.d.ts`, and the `"aot"` condition of `"exports"` at `index.aot.ts`: see [Publish a library](/compiler/libraries). [`bun build --library`](/compiler/libraries) runs the same build and writes the `package.json` too.
 
-- **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "asset"`.
+- **The CLI needs `--outdir`.** `Bun.build()` without `outdir` writes nothing and returns the files in `outputs`. They have `kind: "declaration"` or `kind: "aot-source"`.
 - **Add `outdir` to `exclude` in `tsconfig.json`.** Otherwise `bun check` and `tsc` see the globals that you publish twice.
 - **`dts` can't be used with `compile`.**
 - **A JavaScript entry point gets a `.d.ts` file only.** Bun copies the one that you wrote: the one beside it, or the one that `"types"` names in `package.json`. If there is none, Bun infers it from the code and its JSDoc comments.
+- **A JSON, TOML, YAML or XML entry point gets the type of its value.** To write the types of `data.yaml` yourself, put them in `data.d.yaml.ts` or `data.yaml.d.ts`. A date in TOML is `{}`. With `--no-bundle`, these entry points get no types.
 - **Some options leave out `index.aot.ts`.** With `--minify-identifiers` (which `--minify` includes), `--no-bundle`, `--sourcemap=inline` or a `--format` other than `esm`, Bun writes the `.d.ts` files and warns about the rest.
 
 ```txt
@@ -1699,7 +1702,7 @@ interface BuildOutput {
 }
 
 interface BuildArtifact extends Blob {
-  kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
+  kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode" | "declaration" | "aot-source";
   path: string;
   loader: Loader;
   hash: string | null;
@@ -2084,7 +2087,7 @@ interface BuildArtifact extends Blob {
   path: string;
   loader: Loader;
   hash: string | null;
-  kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode";
+  kind: "entry-point" | "chunk" | "asset" | "sourcemap" | "bytecode" | "declaration" | "aot-source";
   sourcemap: BuildArtifact | null;
 }
 

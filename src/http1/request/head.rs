@@ -152,7 +152,7 @@ impl<'a> Request<'a> {
     }
 
     pub fn is_http_1_0(&self) -> bool {
-        self.line.is_http_1_0
+        self.line.version == Version::Http10
     }
 
     pub(super) fn is_connect(&self) -> bool {
@@ -243,10 +243,16 @@ impl<'a> Request<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Version {
+    Http10,
+    Http11,
+}
+
 struct RequestLine<'a> {
     method: &'a [u8],
     target: &'a [u8],
-    is_http_1_0: bool,
+    version: Version,
     is_connect: bool,
 }
 
@@ -291,9 +297,9 @@ impl<'a> RequestLine<'a> {
 
         const HTTP_1_1: &[u8; 11] = b" HTTP/1.1\r\n";
         const HTTP_1_0: &[u8; 11] = b" HTTP/1.0\r\n";
-        let (is_http_1_0, rest) = match rest.split_first_chunk() {
-            Some((HTTP_1_1, rest @ [_, ..])) => (false, rest),
-            Some((HTTP_1_0, rest @ [_, ..])) => (true, rest),
+        let (version, rest) = match rest.split_first_chunk() {
+            Some((HTTP_1_1, rest @ [_, ..])) => (Version::Http11, rest),
+            Some((HTTP_1_0, rest @ [_, ..])) => (Version::Http10, rest),
             _ if HTTP_1_1.starts_with(rest) || HTTP_1_0.starts_with(rest) => {
                 return Err(Stop::Short);
             }
@@ -302,7 +308,7 @@ impl<'a> RequestLine<'a> {
         let line = Self {
             method,
             target,
-            is_http_1_0,
+            version,
             is_connect,
         };
         Ok((line, rest))

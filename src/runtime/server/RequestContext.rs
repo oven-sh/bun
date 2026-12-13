@@ -206,6 +206,7 @@ use crate::node::types::PathLikeExt as _;
 use crate::server::{AnyRequestContext, FileResponseStream, HTTPStatusText, file_response_stream};
 use crate::webcore::blob::BodyFacts;
 use crate::webcore::sink::ReadableSinkController;
+use crate::webcore::streams::ResponseEnd;
 use crate::webcore::{Blob, body as Body};
 use bun_core::Output;
 use bun_core::strings;
@@ -1116,7 +1117,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     }
 
     /// `end_stream()` for a response the sink already ended
-    /// (`HTTPServerWritable::ended_response`), where `resp` must no longer be
+    /// (`ResponseEnd::Ended`), where `resp` must no longer be
     /// dereferenced. `markDone()` already did what `detach_response()` would.
     ///
     /// HTTP/1 arrives from the stream's resolve/reject reaction, by then
@@ -1128,7 +1129,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
     /// `onAborted` before the context goes, or it fires on a freed pool slot.
     pub(crate) fn end_already_responded_stream(&self) {
         ctx_log!("endAlreadyRespondedStream");
-        // `resp` may be freed (see above); the sink resumed it at `ended_response = true`.
+        // `resp` may be freed (see above); the sink resumed it at `ResponseEnd::Ended`.
         self.flags.set_request_body_paused(false);
         if let Some((_, _base_ref)) = self.resp.take() {
             self.flags.set_is_waiting_for_request_body(false);
@@ -1260,9 +1261,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         // SAFETY: adopts the initial ref of the value written below. `from_raw` does not read the slot.
         let base_ref = unsafe { RefPtr::from_raw(root) };
         let flags = Flags::default();
-        flags.set_is_development(server.is_development);
+        flags.set_is_development(server.development.is_development());
         // SAFETY: unchecked invariant of this type: code that ends, aborts or upgrades the response must clear the
-        // `resp` field. A sink that ends it with `end` or `try_end` sets `ended_response` instead. After `to_async`,
+        // `resp` field. A sink that ends it with `end` or `try_end` sets `ResponseEnd::Ended` instead. After `to_async`,
         // a close invokes the abort handler, or the call that disabled that handler also ends the response.
         let resp = unsafe { uws::StoredResponse::new(resp) };
         let this = slot.write(Self {
@@ -1688,9 +1689,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             fd,
             opened,
             file_type,
-            pollable,
-            is_regular,
-            size: stat_size,
+            regular_size,
         } = match BodyFile::open(&file.pathlike, global_this) {
             Ok(opened) => opened,
             Err((js_err, errno)) => {
@@ -1704,13 +1703,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             _ => unreachable!(),
         };
 
-        self.flags.set_needs_content_length(is_regular);
+        self.flags.set_needs_content_length(regular_size.is_some());
         let mut sendfile = SendfileContext {
             remain: blob_offset + original_size,
             offset: blob_offset,
             total: 0,
         };
-        if is_regular {
+        if let Some(stat_size) = regular_size {
             sendfile.offset = sendfile.offset.min(stat_size);
             sendfile.remain = sendfile
                 .remain
@@ -1743,10 +1742,11 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             false
         };
         let is_whole_file = blob_offset == 0
-            && (original_size == crate::webcore::blob::MAX_SIZE || original_size == stat_size);
+            && (original_size == crate::webcore::blob::MAX_SIZE
+                || Some(original_size) == regular_size);
         // RFC 9110 §14.2: Range is only defined for GET (HEAD mirrors GET's headers).
         let method_allows_range = self.method == Method::GET || self.method == Method::HEAD;
-        if is_regular
+        if let Some(stat_size) = regular_size
             && method_allows_range
             && !user_handles_range
             && is_whole_file
@@ -1774,9 +1774,9 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         resp.run_corked_with_type(Self::render_metadata, self);
 
         let sendfile = self.sendfile.get();
-        if (is_regular && sendfile.remain == 0) || !self.method.has_body() {
+        if (regular_size.is_some() && sendfile.remain == 0) || !self.method.has_body() {
             drop(opened);
-            if !is_regular {
+            if regular_size.is_none() {
                 // A pipe or a device has no length to report.
                 return self.end_head_without_length();
             }
@@ -1789,7 +1789,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
         // A closed HTTP/1 socket takes no handler, so `FileResponseStream` would not hear of the close.
         if !MUX && resp.is_closed() {
-            if is_regular {
+            if regular_size.is_some() {
                 let _base_ref = self.detach_response();
                 self.end_request_streaming_and_drain();
             }
@@ -1817,13 +1817,8 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             resp: unsafe { uws::StoredResponse::new(resp) },
             vm: bun_ptr::BackRef::new(server.vm()),
             file_type,
-            pollable,
             offset: sendfile.offset as u64,
-            length: if is_regular {
-                Some(sendfile.remain as u64)
-            } else {
-                None
-            },
+            length: regular_size.map(|_| sendfile.remain as u64),
             owner: file_response_stream::StreamOwner::Ctx {
                 ctx: self.as_ctx_ptr().cast::<c_void>(),
                 on_complete: Self::on_file_stream_complete,
@@ -2571,7 +2566,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
             let aborted = self.flags.aborted() || sink.is_aborted();
             self.flags.set_aborted(aborted);
             wrote_anything = sink.wrote > 0;
-            ended_response = sink.ended_response;
+            ended_response = sink.response_end == ResponseEnd::Ended;
             if ended_response {
                 // `resp` may be freed; the sink already resumed it. Clear these
                 // before `detach()` below re-enters JS so any drain callback /
@@ -2652,7 +2647,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         if let Some(owned_sink) = self.sink.take() {
             // SAFETY: the pump has settled, so nothing else borrows the sink.
             let sink = unsafe { &mut *owned_sink.as_ptr() };
-            ended_response = sink.ended_response;
+            ended_response = sink.response_end == ResponseEnd::Ended;
             if ended_response {
                 // `resp` may be freed; the sink already resumed it. Clear before JS below.
                 self.flags.set_request_body_paused(false);
@@ -3291,14 +3286,14 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         let vm = server.vm();
         // A missing or unreadable `Bun.file()` isn't an unhandled error, so it gets no dev error page and leaves the exit code alone.
         if matches!(status, 403 | 404) {
-            if server.is_development {
+            if server.development.is_development() {
                 vm.run_error_handler(value, None);
             }
             self.render_production_error(status);
             vm.log.reset();
             return;
         }
-        if server.is_development {
+        if server.development.is_development() {
             let mut exception_list: jsc::ExceptionList = Vec::new();
             let prev_exception_list = vm.on_unhandled_rejection_exception_list.get();
             vm.on_unhandled_rejection_exception_list
@@ -3802,13 +3797,13 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
 
     /// `resp` for everything outside the end/abort paths (`server.requestIP()`,
     /// `server.timeout()`, request-body resume): `None` once a streaming sink
-    /// has set `ended_response`, after which `resp` may point at a freed
+    /// has set `ResponseEnd::Ended`, after which `resp` may point at a freed
     /// `us_socket_t` (see `end_already_responded_stream`; the sink resumed it).
     #[inline]
     fn live_resp(&self) -> Option<uws::AnyResponse<'_>> {
         if let Some(sink) = self.sink.get() {
             // SAFETY: `sink` is owned by this context and freed in `handle_resolve_stream`/`deinit`.
-            if unsafe { (*sink.as_ptr()).ended_response } {
+            if unsafe { (*sink.as_ptr()).response_end } == ResponseEnd::Ended {
                 return None;
             }
         }
@@ -3952,7 +3947,7 @@ impl<const SSL_ENABLED: bool, const MUX: bool> RequestContext<SSL_ENABLED, MUX> 
         Some(uws::SocketAddress {
             ip: info.ip().to_vec().into_boxed_slice(),
             port: info.port,
-            is_ipv6: info.is_ipv6,
+            family: info.family,
         })
     }
 
@@ -4061,9 +4056,8 @@ struct BodyFile {
     /// `None` if `fd` is the caller's.
     opened: Option<bun_sys::File>,
     file_type: bun_io::FileType,
-    pollable: bool,
-    is_regular: bool,
-    size: BlobSizeType,
+    /// The size, if it is a regular file.
+    regular_size: Option<BlobSizeType>,
 }
 
 impl BodyFile {
@@ -4110,21 +4104,20 @@ impl BodyFile {
             sys.message = BunString::static_("Cannot stream a directory as a response body");
             return Err((sys.to_error_instance(global_this), Some(bun_sys::E::EISDIR)));
         }
-        let (file_type, pollable) = if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
-            (bun_io::FileType::Pipe, true)
+        let file_type = if bun_sys::S::ISFIFO(mode) || bun_sys::S::ISCHR(mode) {
+            bun_io::FileType::Pipe
         } else if bun_sys::S::ISSOCK(mode) {
-            (bun_io::FileType::Socket, true)
+            bun_io::FileType::Socket
         } else {
-            (bun_io::FileType::File, false)
+            bun_io::FileType::File
         };
 
         Ok(Self {
             fd,
             opened,
             file_type,
-            pollable,
-            is_regular: bun_sys::S::ISREG(mode),
-            size: BlobSizeType::try_from(stat.st_size.max(0)).unwrap(),
+            regular_size: bun_sys::S::ISREG(mode)
+                .then(|| BlobSizeType::try_from(stat.st_size.max(0)).unwrap()),
         })
     }
 }
@@ -4315,9 +4308,8 @@ fn get_content_type(headers: Option<&FetchHeaders>, blob: &AnyBlob) -> (MimeType
 
     let content_type: MimeType = 'brk: {
         if let Some(headers_) = headers {
+            needs_content_type = !headers_.fast_has(jsc::HTTPHeaderName::ContentType);
             if let Some(content) = headers_.fast_get(jsc::HTTPHeaderName::ContentType) {
-                needs_content_type = false;
-
                 break 'brk MimeType::init(content.slice());
             }
         }

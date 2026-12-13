@@ -752,7 +752,7 @@ impl<'p> Checker<'p, '_> {
         let hir = self.hir(file);
         // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its
         // members.
-        if hir.is_js
+        if hir.is_js()
             && let Some(&(_, Decl::ThisProperty(first))) = self
                 .declarations_of_member(file, Decl::Property(literal_member))
                 .first()
@@ -1236,13 +1236,15 @@ impl<'p> Checker<'p, '_> {
         if hir[class].members.len() > FEW_MEMBERS {
             return Some((class, self.private_member(file, class, name)?));
         }
-        let declared = |is_static: bool| {
+        let declared = |side: ClassSide| {
             hir[class].members.iter().find(|&m| {
-                hir[m].key == PropKey::Private(name)
-                    && hir[m].flags.contains(Flags::STATIC) == is_static
+                hir[m].key == PropKey::Private(name) && ClassSide::of(hir[m].flags) == side
             })
         };
-        Some((class, declared(false).or_else(|| declared(true))?))
+        Some((
+            class,
+            declared(ClassSide::Instance).or_else(|| declared(ClassSide::Static))?,
+        ))
     }
 
     /// The member of `class` that `this.#name` refers to.
@@ -1252,10 +1254,10 @@ impl<'p> Checker<'p, '_> {
             let hir = self.hir(file);
             known.0 = Some((file, class));
             known.1.clear();
-            for is_static in [true, false] {
+            for side in [ClassSide::Static, ClassSide::Instance] {
                 for m in hir[class].members.iter().rev() {
                     if let PropKey::Private(name) = hir[m].key
-                        && hir[m].flags.contains(Flags::STATIC) == is_static
+                        && ClassSide::of(hir[m].flags) == side
                     {
                         known.1.insert(name, m);
                     }

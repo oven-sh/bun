@@ -108,9 +108,15 @@ impl SecureContext {
     }
 
     fn config_from_js(global: &JSGlobalObject, options: JSValue) -> JsResult<SSLConfig> {
-        let given = ParsedTls::given(global, &TLSOptions::from_js(global, options)?, false)?;
+        let given = ParsedTls::given(
+            global,
+            &TLSOptions::from_js(global, options)?,
+            TlsRole::Client,
+        )?;
         // Only a server reads `rejectUnauthorized` back from a context (`server_ctx_rejects_unauthorized`).
-        Ok(global.bun_vm().tls_config(given.unwrap_or_default(), true))
+        Ok(global
+            .bun_vm()
+            .tls_config(given.unwrap_or_default(), TlsRole::Server))
     }
 
     /// `SecureContext.parsePkcs12(pfx, passphrase)` - parses a PKCS#12 blob
@@ -479,6 +485,7 @@ const TICKET_KEYS_LEN: usize = 48;
 /// `SSL_MAX_SID_CTX_LENGTH`, Node's limit.
 const SESSION_NAME_MAX: usize = 32;
 
+use bun_uws::TlsRole;
 use bun_uws_sys::socket_context::c;
 
 mod cpp {

@@ -166,7 +166,10 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
+    if let bun_jsc::CallKind::Async {
+        deferred_error: Some(err),
+    } = slice.call
+    {
         return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
     }
     Ok(ParsedAsyncArgs::Args(args))

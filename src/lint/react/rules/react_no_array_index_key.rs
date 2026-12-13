@@ -42,7 +42,7 @@ impl<'a> State<'a> {
 /// oxlint only recognizes `React.cloneElement`. For upstream a named import from `react` can also create elements.
 fn may_create_elements(file: &File) -> bool {
     file.mentions("cloneElement")
-        || (!file.language().is_oxlint
+        || (!file.language().is_oxlint()
             && file.mentions_any(&["createElement", "react", "#createElement", "#cloneElement"]))
 }
 
@@ -65,7 +65,7 @@ impl Rule for NoArrayIndexKey {
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         match e.tag() {
             ExprTag::Jsx => {
                 let Some(jsx) = as_jsx_element(e) else {
@@ -83,20 +83,22 @@ impl Rule for NoArrayIndexKey {
                 };
                 // oxlint's AST has a node for parentheses.
                 let Some(ExprKind::Object(properties)) =
-                    call.args().get(1).filter(|it| !is_oxlint || !it.is_parenthesized()).map(Expr::kind)
+                    call.args().get(1).filter(|it| tool == Tool::Eslint || !it.is_parenthesized()).map(Expr::kind)
                 else {
                     return;
                 };
                 // Upstream treats `[key]` as `key`.
                 let is_key = |it: &Prop<'a>| match it.key() {
-                    Some(key) if is_oxlint => matches!(key.kind(), KeyKind::Ident(name) if name.is("key")),
+                    Some(key) if tool == Tool::Oxlint => matches!(key.kind(), KeyKind::Ident(name) if name.is("key")),
                     Some(key) => name_of_key(key).is_some_and(|name| name == b"key"),
                     None => false,
                 };
                 let is_creation = properties.iter().any(|it| is_key(&it))
-                    && match is_oxlint {
-                        true => is_method_call(call, Some(&["React"]), Some(&["cloneElement"]), Some(2), Some(3)),
-                        false => is_create_clone_element(call.callee(), cx),
+                    && match tool {
+                        Tool::Oxlint => {
+                            is_method_call(call, Some(&["React"]), Some(&["cloneElement"]), Some(2), Some(3))
+                        }
+                        Tool::Eslint => is_create_clone_element(call.callee(), cx),
                     };
                 if is_creation {
                     cx.state.add_candidate_keys(&mut properties.iter().filter(is_key));
@@ -112,11 +114,11 @@ impl Rule for NoArrayIndexKey {
         if keys.is_empty() {
             return;
         }
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let file = cx.file();
-        let pragma = if is_oxlint { &b""[..] } else { cx.state.pragma(file) };
+        let pragma = if tool == Tool::Oxlint { &b""[..] } else { cx.state.pragma(file) };
         let calls = file.exprs_of_kind(ExprTag::Call);
-        let mut calls: Vec<_> = calls.filter_map(|it| IteratorCall::new(it, is_oxlint, pragma)).collect();
+        let mut calls: Vec<_> = calls.filter_map(|it| IteratorCall::new(it, tool, pragma)).collect();
         if calls.is_empty() {
             return;
         }
@@ -134,16 +136,17 @@ impl Rule for NoArrayIndexKey {
                 enclosing_calls.push(call);
             }
             enclosing_calls.close_until(at);
-            let innermost = enclosing_calls.calls.last().filter(|_| is_oxlint).and_then(|it| it.index?.symbol());
-            let is_array_index = |it: Expr<'a>| match is_oxlint {
+            let innermost =
+                enclosing_calls.calls.last().filter(|_| tool == Tool::Oxlint).and_then(|it| it.index?.symbol());
+            let is_array_index = |it: Expr<'a>| match tool {
                 // oxlint only accepts the innermost call's parameter, and looks through TypeScript wrappers.
-                true => innermost.is_some() && get_inner_expression(it).symbol() == innermost,
-                false => it.as_ident().is_some_and(|name| enclosing_calls.names.contains_key(&name)),
+                Tool::Oxlint => innermost.is_some() && get_inner_expression(it).symbol() == innermost,
+                Tool::Eslint => it.as_ident().is_some_and(|name| enclosing_calls.names.contains_key(&name)),
             };
             let mut is_reported = false;
-            check_prop_value(value, is_oxlint, &is_array_index, &mut |node| {
+            check_prop_value(value, tool, &is_array_index, &mut |node| {
                 // oxlint reports the attribute or property, once.
-                if !is_oxlint {
+                if tool == Tool::Eslint {
                     cx.report(node, NO_ARRAY_INDEX);
                 } else if !std::mem::replace(&mut is_reported, true) {
                     cx.report(key, NO_ARRAY_INDEX_KEY);
@@ -174,17 +177,17 @@ struct IteratorCall<'a> {
 
 impl<'a> IteratorCall<'a> {
     /// upstream's `getMapIndexParamName`
-    fn new(e: Expr<'a>, is_oxlint: bool, pragma: &[u8]) -> Option<IteratorCall<'a>> {
+    fn new(e: Expr<'a>, tool: Tool, pragma: &[u8]) -> Option<IteratorCall<'a>> {
         let call = e.as_call()?;
         let callee = call.callee();
         // oxlint's AST has a node for parentheses.
-        if callee.is_chain_root() || (is_oxlint && callee.is_parenthesized()) {
+        if callee.is_chain_root() || (tool == Tool::Oxlint && callee.is_parenthesized()) {
             return None;
         }
         let method = match callee.kind() {
             ExprKind::Dot { name, .. } => name.name(),
             // Upstream treats `a[map]` as `a.map`.
-            ExprKind::Index { index, .. } if !is_oxlint => index.as_ident()?,
+            ExprKind::Index { index, .. } if tool == Tool::Eslint => index.as_ident()?,
             _ => return None,
         };
         let position = match method.bytes() {
@@ -193,17 +196,17 @@ impl<'a> IteratorCall<'a> {
             _ => return None,
         };
         // oxlint doesn't recognize `Children.map(children, callback)`.
-        let callback = usize::from(!is_oxlint && is_using_react_children(callee, method, pragma));
-        let callback = call.args().get(callback).filter(|it| !is_oxlint || !it.is_parenthesized());
+        let callback = usize::from(tool == Tool::Eslint && is_using_react_children(callee, method, pragma));
+        let callback = call.args().get(callback).filter(|it| tool == Tool::Eslint || !it.is_parenthesized());
         let callback = callback.and_then(Expr::as_fn);
-        let index = callback.and_then(|it| match is_oxlint {
-            true => it.params().get(position),
+        let index = callback.and_then(|it| match tool {
+            Tool::Oxlint => it.params().get(position),
             // For upstream `this` counts as a parameter, and `index = 0` has no name.
-            false => it.params_with_this().nth(position).filter(|it| it.default().is_none()),
+            Tool::Eslint => it.params_with_this().nth(position).filter(|it| it.default().is_none()),
         });
         let index = index.filter(|it| !it.is_rest()).map(Param::pat).filter(|it| it.as_ident().is_some());
         // oxlint stops at the innermost call, whether it has an index or not.
-        (is_oxlint || index.is_some()).then(|| IteratorCall { span: e.span(), index })
+        (tool == Tool::Oxlint || index.is_some()).then(|| IteratorCall { span: e.span(), index })
     }
 }
 
@@ -248,11 +251,11 @@ impl<'a> EnclosingCalls<'a> {
 }
 
 /// `BinaryExpression`: not `a && b` or `a, b`. For oxlint not `#a in b` either.
-fn as_binary_expression(expr: Expr<'_>, is_oxlint: bool) -> Option<[Expr<'_>; 2]> {
+fn as_binary_expression(expr: Expr<'_>, tool: Tool) -> Option<[Expr<'_>; 2]> {
     match expr.kind() {
         ExprKind::Binary { op, left, right }
             if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma)
-                && (!is_oxlint || left.tag() != ExprTag::PrivateIdentifier) =>
+                && (tool == Tool::Eslint || left.tag() != ExprTag::PrivateIdentifier) =>
         {
             Some([left, right])
         }
@@ -262,7 +265,7 @@ fn as_binary_expression(expr: Expr<'_>, is_oxlint: bool) -> Option<[Expr<'_>; 2]
 
 fn check_prop_value<'a>(
     node: Expr<'a>,
-    is_oxlint: bool,
+    tool: Tool,
     is_array_index: &dyn Fn(Expr<'a>) -> bool,
     report: &mut dyn FnMut(Expr<'a>),
 ) {
@@ -271,7 +274,7 @@ fn check_prop_value<'a>(
         return report(node);
     }
     // oxlint's AST has a node for parentheses.
-    let is_plain = |it: Expr<'a>| !is_oxlint || !it.is_parenthesized();
+    let is_plain = |it: Expr<'a>| tool == Tool::Eslint || !it.is_parenthesized();
     if !is_plain(node) {
         return;
     }
@@ -287,7 +290,7 @@ fn check_prop_value<'a>(
                 if is_array_index(side) {
                     report(node);
                 } else if is_plain(side)
-                    && let Some(sides) = as_binary_expression(side, is_oxlint)
+                    && let Some(sides) = as_binary_expression(side, tool)
                 {
                     pending.extend(sides);
                 }
@@ -301,7 +304,7 @@ fn check_prop_value<'a>(
                 ExprKind::Dot { obj, name, .. } if name.name().is("toString") && is_array_index(obj) => report(node),
                 // Upstream treats `bar[toString]` as `bar.toString`.
                 ExprKind::Index { obj, index, .. }
-                    if !is_oxlint && index.is_ident("toString") && is_array_index(obj) =>
+                    if tool == Tool::Eslint && index.is_ident("toString") && is_array_index(obj) =>
                 {
                     report(node);
                 }

@@ -107,7 +107,7 @@ impl Host for Tester<'_> {
                     );
                     linted.messages
                 }
-                Some(framework) if config.language.is_oxlint => {
+                Some(framework) if config.language.is_oxlint() => {
                     let linted = context.verify_scripts(framework, case.path, case.code, &config);
                     linted.messages
                 }

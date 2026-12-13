@@ -9,11 +9,12 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use crate::api::h2::connection::{Connection, FeedEnd, Sink, lib_error};
+use crate::api::h2::connection::{Connection, FeedEnd, Role, Sink, lib_error};
+use crate::api::h2::field_checks::Section;
 use crate::api::h2::inbound_fields::InboundFields;
-use crate::api::h2::outbound_fields::{BlockRole, collect_fields, header_value_bytes};
+use crate::api::h2::outbound_fields::{BlockRole, Staging, collect_fields, header_value_bytes};
 use crate::api::h2::stream::{
-    PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
+    OpenedBy, PaddingStrategy, PendingFrame, RequestMethod, ResetBy, Stream, update,
 };
 use crate::api::socket::{TCPSocket, TLSSocket};
 use crate::node::{Encoding, StringOrBuffer};
@@ -2574,9 +2575,9 @@ impl Sink for H2FrameParser {
         (self.inbound_fields).with_mut(|it| it.push(name, value, never_index));
     }
 
-    fn on_headers_complete(&self, stream_id: u32, flags: u8, is_request: bool) {
+    fn on_headers_complete(&self, stream_id: u32, flags: u8, section: Section) {
         // Like node, maxSessionRejectedStreams counts rejections in a row.
-        if is_request || !self.engine.is_server.get() {
+        if section.opens_stream() || self.engine.role.get() == Role::Client {
             self.rejected_streams.set(0);
         }
         let g = self.global();
@@ -3186,7 +3187,7 @@ impl H2FrameParser {
         bun_output::scoped_log!(
             H2FrameParser,
             "HTTP_FRAME_DATA {} sendData({}, {}, {})",
-            if self.engine.is_server.get() {
+            if self.engine.role.get() == Role::Server {
                 "server"
             } else {
                 "client"
@@ -3455,7 +3456,6 @@ impl H2FrameParser {
         collect_fields(
             cx.global(),
             headers.to_js(),
-            JSValue::UNDEFINED,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
             None,
@@ -3480,10 +3480,12 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Trailers,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         // node submits an empty END_STREAM DATA frame when the trailers have no fields.
@@ -3602,7 +3604,7 @@ impl H2FrameParser {
     /// saturates; callers that open the stream reject anything above `MAX_STREAM_ID`.
     fn get_next_stream_id(&self) -> u32 {
         let stream_id = self.engine.last_stream_id.get();
-        if self.engine.is_server.get() {
+        if self.engine.role.get() == Role::Server {
             if stream_id.is_multiple_of(2) {
                 stream_id.saturating_add(2)
             } else {
@@ -3617,7 +3619,7 @@ impl H2FrameParser {
 
     pub(crate) fn set_next_stream_id(&self, _: &mut JsScope<'_>, next_stream_id: u32) {
         // Store the id `get_next_stream_id` steps from. 0, and 1 on a client, have no predecessor, so the subtraction saturates.
-        let last_stream_id = if self.engine.is_server.get() {
+        let last_stream_id = if self.engine.role.get() == Role::Server {
             if next_stream_id.is_multiple_of(2) {
                 next_stream_id.saturating_sub(2)
             } else {
@@ -3642,7 +3644,7 @@ impl H2FrameParser {
             return -1;
         }
         // RFC 9113 §5.1.2. Like node, a server's pushes aren't held to the client's limit.
-        if !self.engine.is_server.get()
+        if self.engine.role.get() == Role::Client
             && self.engine.streams.open_local()
                 >= self.engine.remote_settings.get().max_concurrent_streams
         {
@@ -3672,17 +3674,21 @@ impl H2FrameParser {
         collect_fields(
             global_object,
             headers,
-            sensitive_headers,
             BlockRole::Request,
             self.strict_single_value_fields.get(),
-            Some(&mut scratch.block),
+            Some(Staging {
+                block: &mut scratch.block,
+                sensitive: sensitive_headers,
+            }),
         )?;
 
         self.cork();
         let Some(promised) = self.engine.streams.get(promised_id).filter(|promised| {
-            self.engine.is_server.get()
+            self.engine.role.get() == Role::Server
                 && promised.state() == State::Idle
-                && self.open_stream(parent_id).is_some_and(|p| !p.is_local)
+                && self
+                    .open_stream(parent_id)
+                    .is_some_and(|p| p.opened_by == OpenedBy::Peer)
         }) else {
             return Err(global_object
                 .err(
@@ -3783,7 +3789,7 @@ impl H2FrameParser {
     /// The peer's GOAWAY says that it ignores them (RFC 9113 §6.8), so they get no RST_STREAM either.
     pub(crate) fn refuse_pushes_above(&self, _: &mut JsScope<'_>, last_stream_id: u32) {
         for stream in self.engine.streams.snapshot() {
-            if stream.is_local && stream.id > last_stream_id {
+            if stream.opened_by == OpenedBy::Us && stream.id > last_stream_id {
                 self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
             }
         }
@@ -3824,14 +3830,16 @@ impl H2FrameParser {
             collect_fields(
                 global_object,
                 headers,
-                sensitive_headers,
-                if self.engine.is_server.get() {
+                if self.engine.role.get() == Role::Server {
                     BlockRole::Response
                 } else {
                     BlockRole::Request
                 },
                 self.strict_single_value_fields.get(),
-                Some(&mut scratch.block),
+                Some(Staging {
+                    block: &mut scratch.block,
+                    sensitive: sensitive_headers,
+                }),
             )?;
             if !options.is_object() {
                 return Ok(());
@@ -3886,7 +3894,7 @@ impl H2FrameParser {
         let mut flags: u8 = if end_stream { flags::END_STREAM } else { 0 };
 
         // A server only gets here for a stream that's already open. Like Node, a client's own streams don't count here.
-        if !self.engine.is_server.get()
+        if self.engine.role.get() == Role::Client
             && self.buffered_output() > self.engine.max_session_memory.get()
         {
             self.rejected_streams.set(self.rejected_streams.get() + 1);
@@ -3910,7 +3918,7 @@ impl H2FrameParser {
                 JSValue::js_number(FrameType::Headers as u8 as f64),
                 JSValue::js_number(ErrorCode::FRAME_SIZE_ERROR.0 as f64),
             );
-            if !self.engine.is_server.get() {
+            if self.engine.role.get() == Role::Client {
                 // The peer never saw this request, so it gets no RST_STREAM.
                 self.reset_stream(&stream, ErrorCode::REFUSED_STREAM, false);
             } else if !informational {
@@ -3943,7 +3951,7 @@ impl H2FrameParser {
         let _ = self.engine.streams.apply(&stream, StreamEvent::SendHeaders);
         stream.sent_final_headers.set(!informational);
         stream.final_headers_end_stream.set(end_stream);
-        if !self.engine.is_server.get() {
+        if self.engine.role.get() == Role::Client {
             self.hold_answers_until_caller_returns();
         }
         self.write_header_block(FrameType::Headers, flags, stream_id, b"", &scratch.encoded);
@@ -4351,8 +4359,12 @@ impl H2FrameParser {
                 }
             }
         }
-        let is_server = options.session_type == 0;
-        this_ref.engine.is_server.set(is_server);
+        let role = if options.session_type == 0 {
+            Role::Server
+        } else {
+            Role::Client
+        };
+        this_ref.engine.role.set(role);
         js::context_set_cached(js_value, global_object, options.context.to_js());
 
         this_value.set_js_ref_strong(global_object);
@@ -4363,7 +4375,7 @@ impl H2FrameParser {
             unsafe { bun_jsc::AbortHandle::arm_owner(this, context) };
         }
 
-        if !is_server {
+        if role == Role::Client {
             // consider that we need to queue until the first flush
             this_ref.has_nonnative_backpressure.set(true);
             let _ = this_ref.write(CONNECTION_PREFACE);

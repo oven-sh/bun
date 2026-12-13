@@ -1,6 +1,7 @@
 use core::ffi::c_void;
 
 use crate::generated_bindgen::virtual_machine_exports::RustDomains;
+use crate::virtual_machine::ErrorOrigin;
 use crate::webcore::structured_clone::Message;
 use crate::{JSGlobalObject, JSPromise, JSValue, Strong, VirtualMachineRef as VirtualMachine};
 use bun_core::String as BunString;
@@ -81,7 +82,9 @@ pub fn report_unhandled_error(global: &JSGlobalObject, value: JSValue) {
     // A TerminationException is not an error to report, and not this frame's to take: it stays pending for
     // the frames still unwinding above the caller, up to the landing frame (WebCore::reportException alike).
     if !value.is_termination_exception() {
-        let _ = global.bun_vm().uncaught_exception(global, value, false);
+        let _ = global
+            .bun_vm()
+            .uncaught_exception(global, value, ErrorOrigin::UncaughtException);
     }
 }
 

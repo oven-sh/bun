@@ -444,11 +444,10 @@ impl WorkspaceMap {
                 let mut walker = match GlobWalker::init_with_cwd(
                     glob_pattern,
                     root_dir,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
+                    glob::walk::Options {
+                        only_files: true,
+                        ..Default::default()
+                    },
                     Some(ignored_workspace_paths),
                 )? {
                     Ok(mut w) => {

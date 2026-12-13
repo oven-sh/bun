@@ -12,7 +12,7 @@ use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{Around, Level, Printer, append_printed_name, is_truthy};
+use super::{Around, Level, PrintedOperand, Printer, append_printed_name, is_truthy};
 use crate::ir::generated::SourceRange;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::lower::FileLowering;
@@ -156,6 +156,13 @@ impl<'f> Printer<'f, '_, '_, '_, '_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatementList {
+    /// Also the statements of a `case`.
+    Block,
+    FunctionBody,
+}
+
 impl Printer<'_, '_, '_, '_, '_> {
     fn open_function(&mut self, start_in_file: u32) -> OpenFunction {
         self.whole.functions_around += 1;
@@ -231,12 +238,12 @@ impl Printer<'_, '_, '_, '_, '_> {
         (sign == Some(&b',')).then_some(second)
     }
 
-    fn statements(&mut self, statements: IdList<StmtId>, is_body_of_function: bool) {
+    fn statements(&mut self, statements: IdList<StmtId>, list: StatementList) {
         let mut before = None;
         let mut ends_with_expression = false;
         for statement in self.file.hir.ids(statements) {
             let is_printed_before =
-                !is_body_of_function && self.find_block_function(statement).is_some();
+                list == StatementList::Block && self.find_block_function(statement).is_some();
             if !self.is_printed_statement(statement) || is_printed_before {
                 continue;
             }
@@ -272,16 +279,20 @@ impl Printer<'_, '_, '_, '_, '_> {
             || match hir[expression].kind {
                 ExprKind::This | ExprKind::Regex { .. } | ExprKind::Fn(_) => true,
                 ExprKind::Ident(_) => {
-                    matches!(self.file.bound.binding(expression), Binding::Symbol(_))
+                    matches!(
+                        self.file.bound.static_binding(expression),
+                        Some(Binding::Symbol(_))
+                    )
                 }
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     left,
                     right,
                 } => self.does_nothing(left) && self.does_nothing(right),
-                ExprKind::Binary { op, left, .. } => {
-                    matches!(self.find_left_constant(op, left), Some((_, false)))
-                }
+                ExprKind::Binary { op, left, .. } => matches!(
+                    self.find_printed_operand(op, left),
+                    Some(PrintedOperand::Left(_))
+                ),
                 _ => false,
             }
     }
@@ -395,7 +406,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let Some(function) = self.find_block_function(statement) else {
                 continue;
             };
-            if !hir[function].is_strict {
+            if !hir[function].is_strict() {
                 self.gaps += 1;
             }
             match count {
@@ -413,15 +424,15 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn block(&mut self, statements: IdList<StmtId>) {
-        self.braces(statements, false);
+        self.braces(statements, StatementList::Block);
     }
 
-    fn braces(&mut self, statements: IdList<StmtId>, is_body_of_function: bool) {
+    fn braces(&mut self, statements: IdList<StmtId>, list: StatementList) {
         self.text.push(b'{');
-        if !is_body_of_function {
+        if list == StatementList::Block {
             self.block_functions(statements);
         }
-        self.statements(statements, is_body_of_function);
+        self.statements(statements, list);
         self.closing_brace();
     }
 
@@ -737,7 +748,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                 Some(StmtKind::Block(statements)) if has_one => self.block(statements),
                 _ => {
                     self.block_functions(case.body);
-                    self.statements(case.body, false);
+                    self.statements(case.body, StatementList::Block);
                 }
             }
         }
@@ -940,7 +951,7 @@ impl Printer<'_, '_, '_, '_, '_> {
         let written = self.file.hir[function];
         self.parameters(function);
         match written.body {
-            FnBody::Block(statements) => self.braces(statements, true),
+            FnBody::Block(statements) => self.braces(statements, StatementList::FunctionBody),
             FnBody::Expr(_) | FnBody::None => self.gaps += 1,
         }
     }
@@ -972,7 +983,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             (FnKind::Arrow, FnBody::Block(statements)) => {
                 self.parameters(function);
                 self.few_characters(b"=>");
-                self.braces(statements, true);
+                self.braces(statements, StatementList::FunctionBody);
             }
             _ => {
                 self.word(b"function");
@@ -1049,7 +1060,7 @@ impl Printer<'_, '_, '_, '_, '_> {
             let open = self.open_function(hir[member.func].text_start);
             self.word(b"static");
             match hir[member.func].body {
-                FnBody::Block(statements) => self.braces(statements, true),
+                FnBody::Block(statements) => self.braces(statements, StatementList::FunctionBody),
                 FnBody::Expr(_) | FnBody::None => self.gaps += 1,
             }
             self.close_function(open, self.file.find_end_of_function(member.func));

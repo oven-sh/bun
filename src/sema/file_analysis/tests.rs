@@ -5,8 +5,8 @@ use crate::fold::{Constant, Decision, FoldErrorKind, FoldOptions, FoldedValue};
 use crate::hir::{
     BinOp, Call, Chain, ExportId, ExprKind, FileBuilder, Flags, FnBody, FnKind, Func, Import,
     ImportId, ImportPhase, ImportSpec, ImportSpecId, ListAt, NameKind, NodeData, ParamId, PatKind,
-    Prop, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, TextRange, TypeNodeId,
-    VarDecl, VarKind, rare,
+    Prop, PropKey, PropKind, ResolutionMode, Span, StmtId, StmtKind, Strictness, TextRange,
+    TypeNodeId, VarDecl, VarKind, rare,
 };
 use crate::hir_from_data::DataValue;
 use crate::import_sites::ImportSpecifier;
@@ -247,8 +247,7 @@ fn add_async_arrow_function(file: &mut FileBuilder, body: &[StmtId]) -> StmtId {
         anchor: 0,
         start: 0,
         text_start: 0,
-        is_strict: false,
-        is_strict_by_syntax: false,
+        strictness: Strictness::Sloppy,
     });
     let function = file.expr(ExprKind::Fn(function), 0, 0);
     file.stmt(StmtKind::Expr(function), 0)
@@ -311,7 +310,7 @@ fn empty_file_format() {
         (DeclaredModuleType::CommonJs, ModuleFormat::CommonJs),
         (DeclaredModuleType::Esm, ModuleFormat::Esm),
     ];
-    let mut hir = File::empty_in(workspace.arena, &session);
+    let mut hir = File::empty_in(workspace.arena);
     hir.finish_nodes();
     for (declared_module_type, format) in cases {
         let file = FileInputs {
@@ -322,7 +321,7 @@ fn empty_file_format() {
         let analysis = &analyzed.analysis;
         assert_eq!(analysis.module_format, format);
         assert_eq!(
-            analyzed.hir.is_strict,
+            analyzed.hir.is_strict(),
             format == ModuleFormat::Esm,
             "{format:?}"
         );
@@ -432,7 +431,7 @@ fn second_fold_replaces_limit_subjects() {
     let sum = add_sum(&mut file, text, text);
     let body = [eval, sum].map(|e| file.stmt(StmtKind::Expr(e), 0));
     let analyzed = workspace.analyze(file, &body);
-    assert!(analyzed.hir.is_strict);
+    assert!(analyzed.hir.is_strict());
     let eval_scopes = analyzed.bound.runtime.eval_scopes();
     assert_eq!(eval_scopes.len(), 1);
     assert!(!eval_scopes[0].1.is_sloppy);

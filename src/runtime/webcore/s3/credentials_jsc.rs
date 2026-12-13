@@ -105,7 +105,7 @@ pub(crate) fn get_credentials_with_options(
 
                                 // Default to https://
                                 // Only use http:// if the endpoint specifically starts with 'http://'
-                                new_credentials.credentials.insecure_http = parsed.is_http;
+                                new_credentials.credentials.scheme = parsed.scheme;
 
                                 new_credentials.changed_credentials = true;
                             } else if !endpoint.is_empty() {

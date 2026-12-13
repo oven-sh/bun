@@ -2,6 +2,7 @@
 mod tests;
 
 use bun_sema::atom::{Atom, Interner, known};
+use bun_sema::check::services::SignatureKind;
 use bun_sema::hir::{
     BinOp, Chain, ExprId, ExprKind, File, FileBuilder, Flags, FnBody, FnKind, Func,
     FunctionWrittenByLoader, ImportPhase, Keyword, ModuleName, Param, ParamId, PatKind,
@@ -22,7 +23,7 @@ enum Argument {
 #[derive(Copy, Clone)]
 struct EvaluatedImport {
     expression: ExprId,
-    is_new: bool,
+    invocation: SignatureKind,
     function: Option<FunctionParts>,
     text: Atom,
     argument: Argument,
@@ -159,9 +160,9 @@ fn find_evaluated_import(
     atoms: &Interner<'_>,
     expression: ExprId,
 ) -> Option<EvaluatedImport> {
-    let (call, is_new) = match hir[expression].kind {
-        ExprKind::New(call) => (hir[call], true),
-        ExprKind::Call(call) => (hir[call], false),
+    let (call, invocation) = match hir[expression].kind {
+        ExprKind::New(call) => (hir[call], SignatureKind::Construct),
+        ExprKind::Call(call) => (hir[call], SignatureKind::Call),
         _ => return None,
     };
     let callee = match hir[hir.skip_type_assertions(call.callee)].kind {
@@ -199,17 +200,17 @@ fn find_evaluated_import(
             }
             Some(EvaluatedImport {
                 expression,
-                is_new,
+                invocation,
                 function: Some(FunctionParts { parameter, body }),
                 text: body,
                 argument: read_function_body(atoms, parameter, body)?,
             })
         }
-        b"eval" if !is_new && texts.next().is_none() => {
+        b"eval" if invocation == SignatureKind::Call && texts.next().is_none() => {
             let specifier = read_plain_string(read_import(atoms.bytes(first))?)?;
             Some(EvaluatedImport {
                 expression,
-                is_new,
+                invocation,
                 function: None,
                 text: first,
                 argument: Argument::Specifier(atoms.intern(specifier)),
@@ -274,7 +275,7 @@ impl Writer<'_, '_> {
     }
 
     fn parameter(&mut self, name: Atom) -> Span<ParamId> {
-        let ty = match self.file.is_js {
+        let ty = match self.file.is_js() {
             true => TypeNodeId::NONE,
             false => self.any(),
         };
@@ -311,8 +312,7 @@ impl Writer<'_, '_> {
             anchor: self.pos,
             start: self.pos,
             text_start: self.pos,
-            is_strict: self.file.is_strict,
-            is_strict_by_syntax: self.file.is_strict_by_syntax,
+            strictness: self.file.strictness,
         });
         let start_in_text = self.written.len() as u32;
         self.written.extend_from_slice(b"function anonymous(");
@@ -340,7 +340,7 @@ impl Writer<'_, '_> {
             Some(parts) => self.function(parts, found.argument),
             None => self.import(None, found.argument),
         };
-        let expression = match self.file.is_js {
+        let expression = match self.file.is_js() {
             true => {
                 self.file[found.expression].kind = kind;
                 found.expression
@@ -357,7 +357,7 @@ impl Writer<'_, '_> {
         let arguments = self.file.list(&arguments);
         self.file.replaced_evaluations.push(ReplacedEvaluation {
             expression,
-            is_new: found.is_new,
+            invocation: found.invocation,
             arguments,
         });
     }

@@ -20,11 +20,11 @@ use core::ptr;
 use bun_jsc::bindgen::{JsLocal, JsScope};
 use bun_jsc::bun_string_jsc;
 use bun_jsc::module_loader::{ArenaResetGuard, FetchFlags};
-use bun_jsc::resolved_source::Bytecode;
+use bun_jsc::resolved_source::{Bytecode, ModuleSystem};
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::{
     AfterPreloads, CancelHotRunTimers, InitOptions, MainEntryPoint, RuntimeHooks,
-    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine,
+    RuntimeState as OpaqueRuntimeState, SweepResult, TimersLeft, VirtualMachine, VmThread,
     WorkerExecArgvFlags,
 };
 use bun_jsc::{
@@ -34,6 +34,7 @@ use bun_jsc::{
 
 use bun_ast::ImportKind;
 use bun_ast::Loader;
+use bun_ast::runtime::TestRunRole;
 use bun_bundler::options::{self, ModuleType};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_resolve_builtins::Module as HardcodedModule;
@@ -240,7 +241,7 @@ pub(crate) fn default_client_ssl_ctx(vm: &VirtualMachine) -> bun_boringssl::c::O
         // weak cache so a `tls.connect()` with default options later resolves
         // to the same CTX rather than building a second one with the same
         // digest. The +1 ref returned here is held, so the entry never tombstones.
-        let config = vm.tls_config(Default::default(), false);
+        let config = vm.tls_config(Default::default(), TlsRole::Client);
         let opts = config.as_usockets();
         match SSLContextCache::get_or_create_digest(&opts, opts.digest(), &mut err) {
             Some(ctx) => slot.set(Some(ctx)),
@@ -338,9 +339,8 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
     // break.
 
     // Worker init routes through this same hook but must not configure a
-    // debugger, so gate on `worker_kind` to keep `vm.debugger == None` for
-    // workers.
-    if opts.worker_kind.is_none() {
+    // debugger, so keep `vm.debugger == None` for workers.
+    if !matches!(opts.thread, VmThread::Worker { .. }) {
         configure_debugger(vm, &opts.debugger);
     }
 
@@ -1525,6 +1525,7 @@ fn console_on_before_print() {
 }
 
 use bun_io::AsFmt;
+use bun_uws::TlsRole;
 
 /// `ConsoleObject.Formatter.printAs(.Private, …)` runtime-type chain — see
 /// [`RuntimeHooks::console_print_runtime_object`]. Returns `true` when `value`
@@ -1763,7 +1764,11 @@ fn note_compile_cache_parse_failure(
     if bun_jsc::node_compile_cache::is_enabled() && loader.is_java_script_like() && path.is_file() {
         bun_jsc::node_compile_cache::note_parse_failure(
             path.text,
-            !matches!(module_type, ModuleType::Esm),
+            if matches!(module_type, ModuleType::Esm) {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
         );
     }
 }
@@ -2061,8 +2066,13 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     dont_bundle_twice: true,
                     allow_commonjs: true,
                     module_type: module_type_only_for_wrappables,
-                    inject_jest_globals: options.rewrite_jest_for_tests,
-                    is_test_entry_point: (is_main || is_preload) && options.rewrite_jest_for_tests,
+                    test_role: if !options.rewrite_jest_for_tests {
+                        TestRunRole::None
+                    } else if is_main || is_preload {
+                        TestRunRole::EntryPoint
+                    } else {
+                        TestRunRole::Import
+                    },
                     keep_json_and_toml_as_one_statement: true,
                     allow_bytecode_cache: true,
                     set_breakpoint_on_first_line,
@@ -2335,7 +2345,11 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     } else {
                         None
                     };
-                    let is_commonjs_module = entry.metadata.module_type == CacheModuleType::Cjs;
+                    let system = if entry.metadata.module_type == CacheModuleType::Cjs {
+                        ModuleSystem::CommonJs
+                    } else {
+                        ModuleSystem::Esm
+                    };
                     // Node compile cache hook (transpiler-cache-hit path); must
                     // read `output_code` before it is consumed below. UTF-16
                     // output would hash differently than the print path — skip.
@@ -2346,7 +2360,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     {
                         bun_jsc::node_compile_cache::fetch(
                             source.path.text,
-                            is_commonjs_module,
+                            system,
                             entry.output_code.byte_slice(),
                         )
                     } else {
@@ -2357,7 +2371,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     // CJS but lives inside a `"type":"module"` package, emit
                     // `package_json_type_module` so the C++ loader applies the
                     // correct evaluation context on cache hits.
-                    let tag = if is_commonjs_module && source.path.is_file() {
+                    let tag = if system == ModuleSystem::CommonJs && source.path.is_file() {
                         let dir_info = jsc_vm.log.redirect_to(args.log, || {
                             // SAFETY: JS thread;
                             // `read_dir_info` is re-entrant on the JS
@@ -2384,7 +2398,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     return Ok(ResolvedSource {
                         source_code,
                         source_url: input_specifier.create_if_different(path.text),
-                        is_commonjs_module,
+                        is_commonjs_module: system == ModuleSystem::CommonJs,
                         module_info,
                         tag,
                         bytecode_cache: node_compile_cache_blob.unwrap_or_default(),
@@ -2403,17 +2417,17 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                 )?;
 
                 let printed_ast = bun_jsc::resolved_source::PrintedAst::new(&parse_result.ast);
-                let is_commonjs_module = printed_ast.is_commonjs_module;
+                let system = printed_ast.system;
                 // Collect the ESM record while printing, for the isolation
                 // source-provider cache (same shape as `RuntimeTranspilerStore`).
                 let mut module_info: Option<
                     Box<bun_bundler::analyze_transpiled_module::ModuleInfo>,
                 > = if jsc_vm.use_isolation_source_provider_cache()
-                    && !is_commonjs_module
+                    && system == ModuleSystem::Esm
                     && loader.is_java_script_like()
                 {
                     Some(bun_bundler::analyze_transpiled_module::ModuleInfo::create(
-                        loader.is_type_script(),
+                        loader,
                     ))
                 } else {
                     None
@@ -2467,7 +2481,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                         && path.is_file()
                         && loader.is_java_script_like()
                     {
-                        bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                        bun_jsc::node_compile_cache::fetch(path.text, system, written)
                     } else {
                         None
                     };
@@ -2523,7 +2537,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
                     && path.is_file()
                     && loader.is_java_script_like()
                 {
-                    bun_jsc::node_compile_cache::fetch(path.text, is_commonjs_module, written)
+                    bun_jsc::node_compile_cache::fetch(path.text, system, written)
                 } else {
                     None
                 };

@@ -205,7 +205,7 @@ fn describe(
 ) -> Vec<(&'static str, String)> {
     #[rustfmt::skip]
     let BoundIn {
-        block: _, ran_out_of_stack, is_unbound, is_bound_in_part, symbols, scopes, tables: _, entries, name_slots: _,
+        block: _, ran_out_of_stack, extent, symbols, scopes, tables: _, entries, name_slots: _,
         has_signature_that_names_a_local, nested_names, ids,
         file_symbol, export_stars, ambient_modules, pattern_ambient_modules, global_augmentations,
         redeclarations, umd_globals, specifiers, module_augmentations, ambient_specifiers,
@@ -291,7 +291,7 @@ fn describe(
         }),
     ));
 
-    push_fields!(described, scalar_text: ran_out_of_stack, is_unbound, is_bound_in_part, file_symbol, commonjs_indicator,
+    push_fields!(described, scalar_text: ran_out_of_stack, extent, file_symbol, commonjs_indicator,
         module_exports_property, flow_depth, has_loop_types_that_depend_on_order, has_signature_that_names_a_local,
         has_calls_in_comma_expressions, lists_assignment_patterns);
     push_fields!(described, list_text: entries, nested_names, export_stars, ambient_modules,

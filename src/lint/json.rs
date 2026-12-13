@@ -235,7 +235,7 @@ fn from_expr(expr: &Expr, room: NestingLimit) -> Option<Json> {
         // Infinity stays a number: YAML's `.inf`, TOML's `inf`, JSON5's `Infinity`. NaN becomes `null`, as in
         // `JSON.stringify`.
         Data::ENumber(it) if !it.value().is_nan() => Json::Number(it.value()),
-        Data::EString(it) if it.is_utf16 => Json::String(string_from_code_points(
+        Data::EString(it) if it.is_utf16() => Json::String(string_from_code_points(
             it.slice16().iter().map(|unit| u32::from(*unit)),
         )),
         Data::EString(it) => Json::String(it.slice8().to_vec()),

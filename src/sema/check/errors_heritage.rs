@@ -130,9 +130,9 @@ impl Checker<'_, '_> {
             }
         }
         let locals = self.members_of_declarations(sym);
-        self.check_index_constraints(file, class_type, Ok(&locals), false, None);
+        self.check_index_constraints(file, class_type, Ok(&locals), ClassSide::Instance, None);
         let static_type = self.type_of_symbol(sym);
-        self.check_index_constraints(file, static_type, Ok(&locals), true, None);
+        self.check_index_constraints(file, static_type, Ok(&locals), ClassSide::Static, None);
     }
 
     /// The members whose `getParentOfSymbol` is `sym`: those of the class and of every interface merged with it.
@@ -949,7 +949,7 @@ impl Checker<'_, '_> {
         let fallback = interface_declaration
             .filter(|&(f, _)| f == file && !is_class)
             .map(|(_, id)| (self.hir(file).node(id), sym));
-        self.check_index_constraints(file, ty, locals, false, fallback);
+        self.check_index_constraints(file, ty, locals, ClassSide::Instance, fallback);
     }
 
     /// `checkInheritedPropertiesAreIdentical`. `type_node` is where to report, if at all.
@@ -1050,7 +1050,7 @@ impl Checker<'_, '_> {
         file: FileId,
         ty: TypeId,
         locals: Result<&[(FileId, Span<MemberId>)], Sym>,
-        is_static: bool,
+        side: ClassSide,
         interface: Option<(Node, Sym)>,
     ) {
         let Some(members) = self.members(ty) else {
@@ -1108,7 +1108,7 @@ impl Checker<'_, '_> {
         }
         for index in reported_here {
             let prop = &props[index as usize];
-            if !(is_static && prop.name == known::prototype) {
+            if !(side == ClassSide::Static && prop.name == known::prototype) {
                 let prop_type = self.type_of_prop_as_read(prop, members.mapper);
                 let declaration = local.declarations[index as usize];
                 self.check_index_constraint_for_property(&cx, prop, None, prop_type, declaration);
@@ -1124,7 +1124,7 @@ impl Checker<'_, '_> {
                     continue;
                 };
                 if !matches!(self.bound(f).member_owner[m.idx()], MemberOwner::Class(_))
-                    || member.flags.contains(Flags::STATIC) != is_static
+                    || ClassSide::of(member.flags) != side
                     || !matches!(
                         member.kind,
                         MemberKind::Property

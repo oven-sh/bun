@@ -1181,14 +1181,36 @@ pub(crate) fn parse_color_function<'bump>(
     }}
 }
 
+/// How the arguments of a color function are written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ColorSyntax {
+    /// `rgb(0, 0, 0, 0.5)`
+    Legacy,
+    /// `rgb(0 0 0 / 0.5)`
+    Modern,
+}
+
+impl ColorSyntax {
+    fn parse_alpha<'bump>(
+        self,
+        input: &mut css::Parser<'_, 'bump>,
+        parser: &ComponentParser,
+    ) -> CssResult<'bump, f32> {
+        match self {
+            ColorSyntax::Legacy => parse_legacy_alpha(input, parser),
+            ColorSyntax::Modern => parse_alpha(input, parser),
+        }
+    }
+}
+
 /// The channels of an `rgb()` / `rgba()` call, up to but not including the
 /// alpha: 0..=255 in the legacy comma syntax, otherwise 0..=1 (NaN for `none`).
 pub(crate) struct RgbComponents {
     pub(crate) r: f32,
     pub(crate) g: f32,
     pub(crate) b: f32,
-    /// `rgb(0, 0, 0, 0.5)`: the alpha that follows is comma-separated too.
-    pub(crate) is_legacy: bool,
+    /// That of the alpha that follows, too.
+    pub(crate) syntax: ColorSyntax,
 }
 
 pub(crate) fn parse_rgb_components<'bump>(
@@ -1201,11 +1223,16 @@ pub(crate) fn parse_rgb_components<'bump>(
 
     let red = parser.parse_number_or_percentage(input)?;
 
-    let is_legacy_syntax = parser.from.is_none()
+    let syntax = if parser.from.is_none()
         && !red.unit_value(255.0).is_nan()
-        && input.try_parse(|i| i.expect_comma()).is_ok();
+        && input.try_parse(|i| i.expect_comma()).is_ok()
+    {
+        ColorSyntax::Legacy
+    } else {
+        ColorSyntax::Modern
+    };
 
-    let (r, g, b) = if is_legacy_syntax {
+    let (r, g, b) = if syntax == ColorSyntax::Legacy {
         match red {
             NumberOrPercentage::Number { value } => {
                 let r = value.round().clamp(0.0, 255.0);
@@ -1244,15 +1271,10 @@ pub(crate) fn parse_rgb_components<'bump>(
         )
     };
 
-    if is_legacy_syntax && (g.is_nan() || b.is_nan()) {
+    if syntax == ColorSyntax::Legacy && (g.is_nan() || b.is_nan()) {
         return Err(input.new_custom_error(css::ParserError::invalid_value));
     }
-    Ok(RgbComponents {
-        r,
-        g,
-        b,
-        is_legacy: is_legacy_syntax,
-    })
+    Ok(RgbComponents { r, g, b, syntax })
 }
 
 fn map_gamut<T>(color: T) -> T
@@ -1397,12 +1419,8 @@ pub(crate) fn parse_hsl_hwb<'bump, T: Colorspace + ColorGamut>(
 ) -> CssResult<'bump, CssColor> {
     input.parse_nested_block(|i| {
         parser.parse_relative::<T, CssColor, _>(i, |i, p| {
-            let (h, a, b, is_legacy) = parse_hsl_hwb_components(i, p, allows_legacy)?;
-            let alpha = if is_legacy {
-                parse_legacy_alpha(i, p)?
-            } else {
-                parse_alpha(i, p)?
-            };
+            let (h, a, b, syntax) = parse_hsl_hwb_components(i, p, allows_legacy)?;
+            let alpha = syntax.parse_alpha(i, p)?;
 
             Ok(func(h, a, b, alpha))
         })
@@ -1413,41 +1431,45 @@ pub(crate) fn parse_hsl_hwb_components<'bump>(
     input: &mut css::Parser<'_, 'bump>,
     parser: &mut ComponentParser,
     allows_legacy: bool,
-) -> CssResult<'bump, (f32, f32, f32, bool)> {
+) -> CssResult<'bump, (f32, f32, f32, ColorSyntax)> {
     if let Some(from) = &mut parser.from {
         from.scale = (1.0, 100.0, 100.0);
         constrain_hue(&mut from.components.0);
     }
 
     let h = parse_angle_or_number(input, parser)?;
-    let is_legacy_syntax = allows_legacy
+    let syntax = if allows_legacy
         && parser.from.is_none()
         && !h.is_nan()
-        && input.try_parse(|i| i.expect_comma()).is_ok();
+        && input.try_parse(|i| i.expect_comma()).is_ok()
+    {
+        ColorSyntax::Legacy
+    } else {
+        ColorSyntax::Modern
+    };
 
     // The legacy syntax takes no number: `hsl(120, 50, 40)` is invalid.
     let parse_channel = |input: &mut css::Parser<'_, 'bump>| -> CssResult<'bump, f32> {
-        let unit_value = if is_legacy_syntax {
-            parser.parse_percentage(input)?
-        } else {
-            parser.parse_number_or_percentage(input)?.unit_value(100.0)
+        let unit_value = match syntax {
+            ColorSyntax::Legacy => parser.parse_percentage(input)?,
+            ColorSyntax::Modern => parser.parse_number_or_percentage(input)?.unit_value(100.0),
         };
         parser.clamp_unit(input, unit_value)
     };
 
     let a = parse_channel(input)?;
 
-    if is_legacy_syntax {
+    if syntax == ColorSyntax::Legacy {
         input.expect_comma()?;
     }
 
     let b = parse_channel(input)?;
 
-    if is_legacy_syntax && (a.is_nan() || b.is_nan()) {
+    if syntax == ColorSyntax::Legacy && (a.is_nan() || b.is_nan()) {
         return Err(input.new_custom_error(css::ParserError::invalid_value));
     }
 
-    Ok((h, a, b, is_legacy_syntax))
+    Ok((h, a, b, syntax))
 }
 
 pub(crate) fn parse_angle_or_number<'bump>(
@@ -1472,15 +1494,11 @@ fn parse_rgb<'bump>(
     // https://drafts.csswg.org/css-color-4/#rgb-functions
     input.parse_nested_block(|i| {
         parser.parse_relative::<SRGB, CssColor, _>(i, |i, p| {
-            let RgbComponents { r, g, b, is_legacy } = parse_rgb_components(i, p)?;
-            let alpha = if is_legacy {
-                parse_legacy_alpha(i, p)?
-            } else {
-                parse_alpha(i, p)?
-            };
+            let RgbComponents { r, g, b, syntax } = parse_rgb_components(i, p)?;
+            let alpha = syntax.parse_alpha(i, p)?;
 
             if !r.is_nan() && !g.is_nan() && !b.is_nan() && !alpha.is_nan() {
-                if is_legacy {
+                if syntax == ColorSyntax::Legacy {
                     return Ok(CssColor::Rgba(RGBA::new(r as u8, g as u8, b as u8, alpha)));
                 }
 

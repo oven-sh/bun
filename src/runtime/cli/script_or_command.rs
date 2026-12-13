@@ -148,6 +148,14 @@ pub(crate) fn count_before_command(positionals: &[&[u8]]) -> usize {
     positionals.iter().position(is_command).unwrap_or(0)
 }
 
+/// Whether `long`, a part of an argument of this process, is a flag of `bun` before the command, as in `bun --smol compile`.
+pub(crate) fn is_flag_of_bun_before_command(long: &[u8]) -> bool {
+    let args: Vec<&[u8]> = bun_core::argv().into_iter().collect();
+    let mut before = args[..place_of_first_word(&args).unwrap_or(0)].iter();
+    values_of(&|names| names.matches_long(long)).is_some()
+        && before.any(|arg| arg.as_ptr_range().contains(&long.as_ptr()))
+}
+
 /// `bun --cwd <dir> lint`: the command, which comes after the flags of `bun` and their values.
 #[cold]
 #[inline(never)]

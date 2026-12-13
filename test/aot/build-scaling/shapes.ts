@@ -6235,8 +6235,8 @@ console.log(typeof outmost.inner);
   {
     name: "closures that are each handed to a function with a loop, with a store into what they capture behind each",
     counted: "closures",
-    // At a quarter of this size what the shape adds is so little that a million instructions more or less moved its growth across the bound.
-    size: 8000,
+    // Size 0 holds its most memory in another stage, 9 MB above where the straight line of the larger sizes starts: 8,000 and 16,000 read 2.10 to 2.19 times, 32,000 and 64,000 2.01 to 2.03.
+    size: 32000,
     entry: "main.js",
     write: size => ({
       "main.js": rowBehindAFunctionWithALoop(size, index => `{ let c = ${index}; const f = () => c++; pick({ k: f, next: null }, 0); c += 1; }`),
@@ -8681,6 +8681,56 @@ export {};
       }),
     }),
   ),
+  {
+    // Each assignment under a symbol asked for the symbols of all the assignments in front of it.
+    name: "constructor functions with a field under a symbol on their prototypes",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype[k${index}] = undefined;\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\nC${index}.prototype.get = function () { return this[k${index}]; };\nnew C${index}().set(${index});`) +
+        `console.log(${size});\n`,
+    }),
+  },
+  {
+    // Each such function looked for what is on its prototype among all the assignments of the file.
+    name: "constructor functions whose methods store under a symbol, among many assignments",
+    counted: "functions",
+    size: 1000,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const o = { x: 0 };\n` +
+        lines(size, index => `const k${index} = Symbol();\nfunction C${index}() { this.a = ${index}; }\nC${index}.prototype.set = function (value) { this[k${index}] = value; };\n${`o.x = ${index};\n`.repeat(20)}`) +
+        `console.log(o.x);\n`,
+    }),
+  },
+  {
+    // Each such store compared the beginning of its name with every name of the program.
+    name: "classes that get a method under a name of which the beginning is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["A", "B"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype["read" + kind] = function () { return this.own(); };\nsum += new C${index}().readA();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
+  {
+    name: "classes that get a method under a name of which the end is written, among many names",
+    counted: "classes",
+    size: 500,
+    entry: "main.js",
+    write: size => ({
+      "main.js":
+        `const kinds = JSON.parse('["a", "b"]');\nconst o = {};\nlet sum = 0;\n` +
+        lines(size, index => `class C${index} { own() { return ${index}; } }\nfor (const kind of kinds) C${index}.prototype[kind + "Sync"] = function () { return this.own(); };\nsum += new C${index}().aSync();\n${upTo(40, name => `o.name${index}_${name} = ${index};`).join(" ")}`) +
+        `console.log(sum, Object.keys(o).length);\n`,
+    }),
+  },
 ];
 
 if (import.meta.main) {

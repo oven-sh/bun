@@ -226,12 +226,13 @@ impl BuildCommand {
                 loaders: &this_transpiler.options.loaders,
                 entry_points: &mut entry_points.map(|path| &**path),
                 sources: &mut core::iter::empty(),
+                values: &[],
                 completion: None,
                 outdir: &ctx.bundler_options.outdir,
                 root_dir: None,
-                is_external: &|it| {
+                linkage_of: &|it| {
                     (are_packages_external || options::is_marked_external(external, it))
-                        .then_some(true)
+                        .then_some(bun_sema::check::Linkage::External)
                 },
                 declared_exports: &mut Vec::new(),
             };
@@ -1215,12 +1216,7 @@ impl BuildCommand {
                     let color = match f.output_kind {
                         options::OutputKind::EntryPoint => bun_core::pretty_fmt!("<blue>", true),
                         options::OutputKind::Chunk => bun_core::pretty_fmt!("<cyan>", true),
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            bun_core::pretty_fmt!("<d>", true)
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
+                        options::OutputKind::Declaration | options::OutputKind::AotSource => {
                             bun_core::pretty_fmt!("<d>", true)
                         }
                         options::OutputKind::Asset => bun_core::pretty_fmt!("<magenta>", true),
@@ -1247,7 +1243,9 @@ impl BuildCommand {
                     // highlight big files
                     let warn_threshold: usize = match f.output_kind {
                         options::OutputKind::EntryPoint | options::OutputKind::Chunk => 128 * 1024,
-                        options::OutputKind::Asset => 16 * 1024 * 1024,
+                        options::OutputKind::Asset
+                        | options::OutputKind::Declaration
+                        | options::OutputKind::AotSource => 16 * 1024 * 1024,
                         _ => usize::MAX,
                     };
                     if f.size > warn_threshold {
@@ -1277,14 +1275,8 @@ impl BuildCommand {
                     match f.output_kind {
                         options::OutputKind::EntryPoint => "entry point",
                         options::OutputKind::Chunk => "chunk",
-                        options::OutputKind::Asset
-                            if super::compile_command::is_declaration_file(f) =>
-                        {
-                            "declaration"
-                        }
-                        options::OutputKind::Asset if super::compile_command::is_typed_file(f) => {
-                            "aot source"
-                        }
+                        options::OutputKind::Declaration => "declaration",
+                        options::OutputKind::AotSource => "aot source",
                         options::OutputKind::Asset => "asset",
                         options::OutputKind::Sourcemap => "source map",
                         options::OutputKind::Bytecode => "bytecode",

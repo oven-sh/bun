@@ -14,8 +14,8 @@ use bun_core::{CStrRef, ZStr};
 // callers no longer shim-convert between two layout-identical structs.
 
 pub use bun_uws_sys::{
-    AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, WebSocketBehavior,
-    WebSocketUpgradeContext, us_socket_t,
+    AddressFamily, AnyWebSocket, BodyReaderMixin, ConnectingSocket, NewApp, Request, TlsRole,
+    WebSocketBehavior, WebSocketUpgradeContext, us_socket_t,
 };
 
 /// `#[uws_callback]` — wraps a `&self`/`&mut self` method in an `extern "C"`
@@ -69,7 +69,7 @@ pub use bun_uws_sys::{Opcode, SendStatus, create_bun_socket_error_t, us_bun_veri
 pub struct SocketAddress {
     pub ip: Box<[u8]>,
     pub port: i32,
-    pub is_ipv6: bool,
+    pub family: AddressFamily,
 }
 
 pub use bun_uws_sys::loop_::free_thread_loop;
@@ -195,6 +195,7 @@ pub mod ssl_wrapper {
     }
 
     use crate::us_bun_verify_error_t;
+    use bun_uws_sys::TlsRole;
     use bun_uws_sys::ssl::*;
 
     bun_core::define_scoped_log!(log, SSLWrapper, hidden);
@@ -490,16 +491,16 @@ pub mod ssl_wrapper {
 
     impl SSLWrapper {
         /// Drops `ctx`: the `SSL` holds a reference of its own.
-        pub fn init_with_ctx(ctx: boring_sys::OwnedSslCtx, is_client: bool) -> Self {
+        pub fn init_with_ctx(ctx: boring_sys::OwnedSslCtx, role: TlsRole) -> Self {
             bun_boringssl::load();
-            let owned_ssl = us_ssl_new(&ctx, c_int::from(is_client));
+            let owned_ssl = us_ssl_new(&ctx, c_int::from(role == TlsRole::Client));
             let ssl = owned_ssl.as_non_null();
             let bio =
                 boring_sys::BIO_new(bio_method()).unwrap_or_else(|| bun_core::out_of_memory());
             drop(ctx);
 
             let flags = Flags::default();
-            flags.set_is_client(is_client);
+            flags.set_is_client(role == TlsRole::Client);
 
             let inner = AliasableBox::new(Inner {
                 owned_ssl: Cell::new(Some(owned_ssl)),

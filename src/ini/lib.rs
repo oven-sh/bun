@@ -1246,7 +1246,7 @@ mod draft {
             return value.into();
         }
         let mut decoded = vec![0u8; bun_base64::decode_lenient_len(value.len())];
-        let count = bun_base64::decode_lenient(&mut decoded[..], value, false);
+        let count = bun_base64::decode_lenient(&mut decoded[..], value, Alphabet::Standard);
         decoded.truncate(count);
         decoded.into_boxed_slice()
     }
@@ -1599,9 +1599,10 @@ mod draft {
         Ok(())
     }
 
+    use bun_base64::Alphabet;
     use bun_install_types::NodeLinker::{
         Behavior as PnpmBehavior, FromExprError, Matcher as PnpmMatcherEntry, PnpmMatcher,
-        create_matcher,
+        Polarity, create_matcher,
     };
 
     /// `PnpmMatcher.fromExpr` operating on `bun_ast::Expr`. The matcher construction is delegated
@@ -1634,8 +1635,8 @@ mod draft {
                 return Err(FromExprError::UnexpectedExpr);
             };
             let matcher = create_matcher(pattern);
-            has_include = has_include || !matcher.is_exclude;
-            has_exclude = has_exclude || matcher.is_exclude;
+            has_include = has_include || matcher.polarity == Polarity::Include;
+            has_exclude = has_exclude || matcher.polarity == Polarity::Exclude;
             matchers.push(matcher);
         }
 

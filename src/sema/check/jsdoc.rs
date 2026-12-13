@@ -15,6 +15,7 @@ use self::syntax::{
     Template, TypeArguments, TypeExpr, TypeParameter, TypeShape, Typedef,
 };
 use super::spans::{end_of_brackets, skip_trivia, token_end};
+use crate::check::spans::LanguageVariant;
 use crate::hir::Flags;
 use bstr::ByteSlice;
 use bun_core::{lexer, strings};
@@ -348,7 +349,7 @@ fn is_object_or_object_array_type_reference(text: &[u8]) -> bool {
         {
             start = skip_trivia(text, start + 1);
         }
-        (start, token_end(text, start, false))
+        (start, token_end(text, start, LanguageVariant::Standard))
     };
     let (start, mut end) = token_after(0);
     if !matches!(&text[start..end], b"Object" | b"object") {
@@ -814,7 +815,7 @@ impl<'a, 's> Reader<'a, 's> {
         }
         let (text, full_start) = (self.text, self.scanner.pos);
         let start = skip_trivia(text, full_start);
-        let pos = token_end(text, start, false);
+        let pos = token_end(text, start, LanguageVariant::Standard);
         let token = match text.get(start) {
             None => JSDocToken::EndOfFile,
             Some(b'@') => JSDocToken::At,

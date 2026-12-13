@@ -12,6 +12,7 @@ use bun_sema::hir::{
     ResolutionMode, Span, SpecifierKind, SpecifierUse, StmtId, StmtKind, TextRange,
     TextWrittenByLoader, TypeNodeId, TypeNodeKind, rare, start_of,
 };
+use bun_sema::module_format::ModuleFormat;
 use bun_sema::resolve::{EarlyTransformRequest, TreeChange};
 use bun_sema::session::Arena;
 use bun_sema_driver::host::to_native;
@@ -77,7 +78,7 @@ struct Writer<'a, 's> {
     file: FileBuilder,
     atoms: &'a Interner<'s>,
     head: Vec<StmtId>,
-    is_common_js: bool,
+    format: ModuleFormat,
     add_module: &'a dyn Fn(&[u8], Vec<u8>),
     pos: u32,
     end: u32,
@@ -115,7 +116,7 @@ impl Writer<'_, '_> {
     }
 
     fn untyped(&mut self, expr: ExprId) -> ExprId {
-        if self.file.is_js {
+        if self.file.is_js() {
             return expr;
         }
         let kind = self.as_any(expr);
@@ -181,8 +182,7 @@ impl Writer<'_, '_> {
             anchor: self.pos,
             start: self.pos,
             text_start: self.pos,
-            is_strict: self.file.is_strict,
-            is_strict_by_syntax: self.file.is_strict_by_syntax,
+            strictness: self.file.strictness,
         });
         let written = FunctionWrittenByLoader {
             function,
@@ -208,7 +208,7 @@ impl Writer<'_, '_> {
 
     fn then_export(&mut self, import: ExprId, name: &[u8]) -> ExprId {
         let parameter = self.atoms.intern(b"m");
-        let ty = match self.file.is_js {
+        let ty = match self.file.is_js() {
             true => TypeNodeId::NONE,
             false => self.any(),
         };
@@ -329,13 +329,13 @@ impl Writer<'_, '_> {
     fn eager_entry(&mut self, files: &ImportMetaGlobFiles, path: &[u8]) -> ExprId {
         let number = self.file.exprs.len().to_string();
         let local = (self.atoms).intern(&[LOCAL_NAME_PREFIX, number.as_bytes()].concat());
-        match self.is_common_js {
-            true => self.write_require(files, path, local),
-            false => self.write_import(files, path, local),
+        match self.format {
+            ModuleFormat::CommonJs => self.write_require(files, path, local),
+            ModuleFormat::Esm => self.write_import(files, path, local),
         }
         self.written += &format!("$glob${number}");
         let entry = self.expression(ExprKind::Ident(local));
-        if !self.is_common_js {
+        if self.format == ModuleFormat::Esm {
             return entry;
         }
         self.written += &format!(".{EXPORT_OF_EAGER_ENTRY}");
@@ -366,7 +366,7 @@ impl Writer<'_, '_> {
         }
         self.written += " })";
         self.finish_text(self.pos, self.end);
-        let kind = if self.file.is_js {
+        let kind = if self.file.is_js() {
             self.object_kind(&properties)
         } else {
             let object = self.object(&properties);
@@ -485,12 +485,16 @@ pub(crate) fn expand_calls<'s>(
     if !calls.iter().any(|call| find_expanded(call).is_some()) {
         return TreeChange::Unchanged;
     }
-    let is_common_js = !request.takes_import_statements;
+    let format = if request.takes_import_statements {
+        ModuleFormat::Esm
+    } else {
+        ModuleFormat::CommonJs
+    };
     let mut writer = Writer {
         file: FileBuilder::from_file(request.hir),
         atoms,
         head: Vec::new(),
-        is_common_js,
+        format,
         add_module,
         pos: POSITION,
         end: POSITION,
@@ -505,7 +509,7 @@ pub(crate) fn expand_calls<'s>(
         (writer.pos, writer.end) = (written.pos, written.end);
         match &found.result {
             Ok(files)
-                if is_common_js
+                if format == ModuleFormat::CommonJs
                     && (runs_tests || source.plugin_module.is_some())
                     && files.eager
                     && !files.only_keys

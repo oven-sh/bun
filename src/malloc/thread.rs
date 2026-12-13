@@ -37,6 +37,9 @@ pub(crate) struct Thread {
     pub(crate) lock: Lock,
     shards: Link<Shard>,
     pub(crate) random: AtomicU64,
+    /// On Windows: when it may again wait for memory that it was refused.
+    #[cfg(windows)]
+    pub(crate) waits_from: AtomicU64,
     /// A sweep ends an epoch if that has lasted for `purge_holes_min_interval`.
     pub(crate) next_epoch_at: AtomicU64,
     /// Since an epoch last ended with the thread idle.
@@ -149,6 +152,8 @@ impl Thread {
         let thread = THREADS.take()?;
         thread.number.set(orphans::new_thread_number());
         thread.attach(&thread.main, &MAIN);
+        #[cfg(windows)]
+        thread.waits_from.set(0);
         os::tls::set(thread);
         os::call_at_thread_exit(thread);
         stats::THREADS.add(1);

@@ -10,6 +10,7 @@ use crate::common::utypes::*;
 use crate::i18n::double_conversion::digits_to_double;
 use crate::i18n::number_affixutils::{estimate_length, has_currency_plural_name};
 use crate::i18n::number_decimfmtprops::DecimalFormatProperties;
+use crate::i18n::number_modifiers::Affix;
 use crate::i18n::number_padding::{PadPosition, Padder};
 use std::ops::Range;
 
@@ -441,10 +442,10 @@ impl ParsedPatternInfo {
             && (self.negative.iter()).all(|negative| matches!(self.texts(negative), [[MINUS], []]))
     }
 
-    /// Replaces `output` with the prefix or suffix for `sign_type`, still in pattern syntax.
+    /// Replaces `output` with the affix for `sign_type`, still in pattern syntax.
     pub(crate) fn write_affix(
         &self,
-        is_prefix: bool,
+        affix: Affix,
         sign_type: PatternSignType,
         approximately: bool,
         per_mille_replaces_percent: bool,
@@ -462,14 +463,15 @@ impl ParsedPatternInfo {
         let has_sign = approximately || adds_plus || is_negative;
         let negative = (self.negative.as_ref())
             .filter(|negative| is_negative || (negative.has_minus_sign && has_sign));
-        let prepends_sign = is_prefix && has_sign && negative.is_none();
+        let prepends_sign = affix == Affix::Prefix && has_sign && negative.is_none();
         let Affixes { prefix, suffix, .. } = negative.unwrap_or(&self.positive);
-        let affix = self
-            .pattern
-            .slice(if is_prefix { prefix } else { suffix }.clone());
+        let text = self.pattern.slice(match affix {
+            Affix::Prefix => prefix.clone(),
+            Affix::Suffix => suffix.clone(),
+        });
         output.clear();
-        _ = output.reserve_append(affix.len() + usize::from(prepends_sign));
-        for &unit in prepends_sign.then_some(&MINUS).into_iter().chain(affix) {
+        _ = output.reserve_append(text.len() + usize::from(prepends_sign));
+        for &unit in prepends_sign.then_some(&MINUS).into_iter().chain(text) {
             match unit {
                 MINUS => output.add_all(sign),
                 PERCENT if per_mille_replaces_percent => output.add(PER_MILLE),

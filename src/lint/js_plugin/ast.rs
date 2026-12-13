@@ -15,6 +15,7 @@ use super::wire;
 use crate::ast::File;
 use crate::code_path;
 use crate::estree::{Dialect, NodeType, Nodes, Object, Sink, VNode, Value};
+use crate::language::Tool;
 use crate::selector::{EsNode, Selector};
 use crate::span::Span;
 use bun_core::strings::Utf16OffsetTable;
@@ -227,7 +228,7 @@ pub(super) struct Writer<'a, 's> {
     text: &'a [u8],
     dialect: Dialect,
     shortens_nodes: bool,
-    is_oxlint: bool,
+    tool: Tool,
     offsets: &'s Utf16OffsetTable,
     selectors: &'s [Option<&'s Selector>],
     /// The nodes that match each of `selectors`.
@@ -387,11 +388,14 @@ impl<'a> Writer<'a, '_> {
         self.tree.ends.push(self.offsets.to_utf16(span.end));
         self.tree.parents.push(parent);
         let open_before = self.open.len();
-        let without_typescript =
-            self.dialect == Dialect::Espree || (self.shortens_nodes && is_short(node_type));
+        // A short node has espree's fields.
+        let dialect = match self.shortens_nodes && is_short(node_type) {
+            true => Dialect::Espree,
+            false => self.dialect,
+        };
         node_type.emit_fields(
             node,
-            without_typescript,
+            dialect,
             &mut Fields {
                 writer: self,
                 id,
@@ -436,7 +440,7 @@ impl<'a> Writer<'a, '_> {
                 word(Tag::BigInt, self.tree.lists.len() - 1)
             }
             // oxlint keeps which flags there are, and writes them in the order of the alphabet.
-            Value::Object(Object::Regex { pattern, flags }) if self.is_oxlint => {
+            Value::Object(Object::Regex { pattern, flags }) if self.tool == Tool::Oxlint => {
                 let mut sorted = flags.to_vec();
                 sorted.sort_numbers();
                 self.pair(Tag::RegExpParts, Some(pattern), &sorted, span)
@@ -549,7 +553,7 @@ impl<'a> Writer<'a, '_> {
 /// a node of a JavaScript file has them anyway: an `Identifier` has `decorators`, `optional` and `typeAnnotation`.
 /// There they're always `[]`, `false` and `null`, which `layouts.rs` sends once per type.
 pub(super) fn shortens_nodes(file: &File) -> bool {
-    file.language().is_oxlint && file.is_javascript()
+    file.language().is_oxlint() && file.is_javascript()
 }
 
 /// The types whose TypeScript-only fields are the same in every node of a JavaScript file, because anything that would
@@ -593,7 +597,7 @@ pub(super) fn walk<'a, 's>(
         text: file.text(),
         dialect: Dialect::of(file),
         shortens_nodes: shortens_nodes(file),
-        is_oxlint: file.language().is_oxlint,
+        tool: file.language().tool(),
         offsets,
         selectors,
         matches: vec![Vec::new(); selectors.len()],

@@ -261,7 +261,7 @@ pub fn is_module_exports_inside_parentheses(hir: &File, e: ExprId) -> bool {
 
 /// `GetAssignmentDeclarationKind`, for the kinds that only JavaScript has.
 pub fn assignment_declaration_kind(hir: &File, e: ExprId) -> JsDeclarationKind {
-    if !hir.is_js {
+    if !hir.is_js() {
         return JsDeclarationKind::None;
     }
     let (target, value) = match hir[e].kind {
@@ -866,8 +866,25 @@ pub enum AccessKind {
 #[derive(Copy, Clone, PartialEq, Eq)]
 pub enum AssignmentKind {
     None,
+    /// The type of such a target is the declared type, regardless of narrowing.
     Definite,
     Compound,
+}
+
+impl AssignmentKind {
+    #[inline]
+    pub(crate) fn of_target(target: Option<AssignmentTarget>) -> AssignmentKind {
+        match target {
+            None => AssignmentKind::None,
+            Some(
+                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
+                | AssignmentTarget::ForInOrOf,
+            ) => AssignmentKind::Definite,
+            Some(AssignmentTarget::Assign(Some(_)) | AssignmentTarget::Unary) => {
+                AssignmentKind::Compound
+            }
+        }
+    }
 }
 
 /// Declares an enum whose variants carry one id or nothing, plus a 32-bit packed form of it. The first variant packs to 0.
@@ -1093,6 +1110,18 @@ impl PatParent {
             PatParent::Prop(_, prop) => hir[prop].default,
             PatParent::Elem(_, elem) => hir[elem].default,
             PatParent::None => ExprId::NONE,
+        }
+    }
+
+    /// What `initializer` has as its parent.
+    #[inline]
+    fn parent_of_initializer(self) -> Parent {
+        match self {
+            PatParent::Var(d) => Parent::VarInit(d),
+            PatParent::Param(p) => Parent::ParamDefault(p),
+            PatParent::Prop(_, prop) => Parent::PatPropDefault(prop),
+            PatParent::Elem(_, elem) => Parent::PatElemDefault(elem),
+            PatParent::None => Parent::None,
         }
     }
 
@@ -1608,6 +1637,17 @@ macro_rules! long_lists {
     };
 }
 
+/// How much of a file its side tables cover.
+#[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
+pub enum BindExtent {
+    #[default]
+    Whole,
+    /// `Host::read_part_seen_by_every_file`
+    Part,
+    /// `Bound::unbound_in`
+    Unbound,
+}
+
 /// Side tables parallel to the vectors of a [`File`].
 #[derive(Default)]
 pub struct BoundIn<S: Storage> {
@@ -1615,10 +1655,7 @@ pub struct BoundIn<S: Storage> {
     pub block: S::Block,
     /// The HIR was too deep to bind. No other field is filled in.
     pub ran_out_of_stack: bool,
-    /// `Bound::unbound_in`
-    pub is_unbound: bool,
-    /// These are the side tables of `Host::read_part_seen_by_every_file`.
-    pub is_bound_in_part: bool,
+    pub extent: BindExtent,
     /// A name in front of a function's body resolves to a declaration in it: `function f(): typeof a { const a = 1; }`.
     pub has_signature_that_names_a_local: bool,
     pub symbols: S::Symbols,
@@ -2357,7 +2394,7 @@ impl<S: Storage> BoundIn<S> {
     /// `getExternalModuleMember` looks up. That's the text of `PropertyNameOrName()`, or `NONE` if
     /// it's neither an identifier nor a string literal.
     pub fn required_by(&self, hir: &File, pat: PatId) -> Option<(Atom, Option<Atom>)> {
-        if !hir.is_js {
+        if !hir.is_js() {
             return None;
         }
         cold_path();
@@ -2637,14 +2674,7 @@ impl Bound<'_> {
 
     /// `getAssignmentTargetKind`
     pub fn get_assignment_target_kind(&self, hir: &File, e: ExprId) -> AssignmentKind {
-        match self.get_assignment_target(hir, e) {
-            None => AssignmentKind::None,
-            Some(
-                AssignmentTarget::Assign(None | Some(BinOp::And | BinOp::Or | BinOp::Nullish))
-                | AssignmentTarget::ForInOrOf,
-            ) => AssignmentKind::Definite,
-            Some(_) => AssignmentKind::Compound,
-        }
+        AssignmentKind::of_target(self.get_assignment_target(hir, e))
     }
 
     /// `accessKind`
@@ -3079,8 +3109,7 @@ impl BoundBuilder {
         let BoundIn {
             block: (),
             ran_out_of_stack,
-            is_unbound,
-            is_bound_in_part,
+            extent,
             has_signature_that_names_a_local,
             symbols,
             scopes,
@@ -3184,8 +3213,7 @@ impl BoundBuilder {
             runtime,
         } = self;
         *ran_out_of_stack = Default::default();
-        *is_unbound = Default::default();
-        *is_bound_in_part = Default::default();
+        *extent = Default::default();
         *has_signature_that_names_a_local = Default::default();
         symbols.clear();
         scopes.clear();
@@ -3311,8 +3339,7 @@ impl BoundBuilder {
             stmt_flow: Narrow::moved_into(&mut block, arena, &mut self.stmt_flow),
             block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
-            is_unbound: self.is_unbound,
-            is_bound_in_part: self.is_bound_in_part,
+            extent: self.extent,
             has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: {
                 let exact = Symbols::of(&self.symbols, arena);
@@ -3457,8 +3484,7 @@ impl Bound<'_> {
         Bound {
             block: ListBlock::default(),
             ran_out_of_stack: self.ran_out_of_stack,
-            is_unbound: self.is_unbound,
-            is_bound_in_part: self.is_bound_in_part,
+            extent: self.extent,
             has_signature_that_names_a_local: self.has_signature_that_names_a_local,
             symbols: self.symbols.copy_in(arena),
             scopes: Fixed::shared(&self.scopes),
@@ -3650,8 +3676,7 @@ impl<'s> Bound<'s> {
                     $($list: Default::default(),)*
                     block: ListBlock::default(),
                     ran_out_of_stack: false,
-                    is_unbound: false,
-                    is_bound_in_part: false,
+                    extent: BindExtent::Whole,
                     has_signature_that_names_a_local: false,
                     symbols: Symbols::of(&[], arena),
                     file_symbol: Default::default(),
@@ -3716,7 +3741,7 @@ impl<'s> Bound<'s> {
     pub fn unbound_in(arena: &'s Arena, mut specifiers: Vec<Atom>) -> Bound<'s> {
         let mut block = ListBlock::new_in(arena, ListBlock::room_for(&specifiers));
         Bound {
-            is_unbound: true,
+            extent: BindExtent::Unbound,
             specifiers: block.take(&mut specifiers, arena),
             block,
             ..Bound::empty_in(arena)

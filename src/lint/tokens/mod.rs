@@ -61,6 +61,7 @@ mod scan;
 use crate::ast::File;
 use crate::span::{Span, Spanned};
 use bun_sema::check::spans;
+use bun_sema::check::spans::LanguageVariant;
 use std::borrow::Cow;
 use std::cell::OnceCell;
 
@@ -94,7 +95,7 @@ pub fn skip_trivia_back(text: &[u8], at: u32) -> u32 {
 /// - In a JSX tag, the name `a-b` ends at the `-`, and a `\` in a string skips a character.
 #[inline]
 pub fn token_len(text: &[u8]) -> usize {
-    spans::token_end(text, 0, false)
+    spans::token_end(text, 0, LanguageVariant::Standard)
 }
 
 /// Returns the token after `at`, skipping whitespace and comments. Empty at the end of the text.
@@ -328,6 +329,14 @@ impl Spanned for Token<'_> {
     }
 }
 
+/// The order in which `next` yields the tokens.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Forward,
+    /// Nearest first, as `tokens_before` returns them.
+    Backward,
+}
+
 /// A run of consecutive tokens in a file. [`Tokens::with_comments`] adds the comments among them.
 #[derive(Copy, Clone)]
 pub struct Tokens<'a> {
@@ -337,8 +346,7 @@ pub struct Tokens<'a> {
     comments: &'a [RawToken],
     /// The text range `tokens` was selected by. `with_comments` selects the comments by it too.
     within: Span,
-    /// Nearest first, as `tokens_before` returns them.
-    is_reversed: bool,
+    direction: Direction,
 }
 
 impl<'a> Tokens<'a> {
@@ -376,9 +384,9 @@ impl<'a> Iterator for Tokens<'a> {
 
     #[inline]
     fn next(&mut self) -> Option<Token<'a>> {
-        let raw = match self.is_reversed {
-            true => self.back(),
-            false => self.front(),
+        let raw = match self.direction {
+            Direction::Backward => self.back(),
+            Direction::Forward => self.front(),
         }?;
         Some(Token {
             file: self.file,
@@ -396,9 +404,9 @@ impl<'a> Iterator for Tokens<'a> {
 impl DoubleEndedIterator for Tokens<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        let raw = match self.is_reversed {
-            true => self.front(),
-            false => self.back(),
+        let raw = match self.direction {
+            Direction::Backward => self.front(),
+            Direction::Forward => self.back(),
         }?;
         Some(Token {
             file: self.file,
@@ -479,13 +487,13 @@ impl<'a> File<'a> {
         raw.map(|&raw| Token { file: self, raw })
     }
 
-    fn tokens_within(&'a self, span: Span, is_reversed: bool) -> Tokens<'a> {
+    fn tokens_within(&'a self, span: Span, direction: Direction) -> Tokens<'a> {
         Tokens {
             file: self,
             tokens: within(self.raw_tokens(), span),
             comments: &[],
             within: span,
-            is_reversed,
+            direction,
         }
     }
 
@@ -496,28 +504,31 @@ impl<'a> File<'a> {
             tokens: self.raw_tokens(),
             comments: &[],
             within: self.span(),
-            is_reversed: false,
+            direction: Direction::Forward,
         }
     }
 
     /// A node's tokens.
     pub fn tokens_in(&'a self, at: impl Spanned) -> Tokens<'a> {
-        self.tokens_within(at.span(), false)
+        self.tokens_within(at.span(), Direction::Forward)
     }
 
     /// The tokens after a node, a token or a comment, to the end of the file.
     pub fn tokens_after(&'a self, at: impl Spanned) -> Tokens<'a> {
-        self.tokens_within(Span::new(at.span().end, self.span().end), false)
+        self.tokens_within(
+            Span::new(at.span().end, self.span().end),
+            Direction::Forward,
+        )
     }
 
     /// The tokens before a node, a token or a comment, **nearest first**.
     pub fn tokens_before(&'a self, at: impl Spanned) -> Tokens<'a> {
-        self.tokens_within(Span::before(0, at.span()), true)
+        self.tokens_within(Span::before(0, at.span()), Direction::Backward)
     }
 
     /// The tokens between the end of `a` and the start of `b`.
     pub fn tokens_between(&'a self, a: impl Spanned, b: impl Spanned) -> Tokens<'a> {
-        self.tokens_within(a.span().between(b.span()), false)
+        self.tokens_within(a.span().between(b.span()), Direction::Forward)
     }
 
     /// A node's first token.
@@ -579,7 +590,7 @@ impl<'a> File<'a> {
             tokens: &[],
             comments: within(self.raw_comments(), span),
             within: span,
-            is_reversed: false,
+            direction: Direction::Forward,
         }
     }
 
@@ -624,7 +635,7 @@ impl<'a> File<'a> {
             tokens: &[],
             comments: &comments[first..after],
             within: Span::new(start, end),
-            is_reversed: false,
+            direction: Direction::Forward,
         }
     }
 
@@ -647,7 +658,7 @@ impl<'a> File<'a> {
             tokens: &[],
             comments: &comments[first..after],
             within: Span::new(start, end),
-            is_reversed: false,
+            direction: Direction::Forward,
         }
     }
 

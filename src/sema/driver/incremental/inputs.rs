@@ -5,7 +5,7 @@ use bun_sema::atom::Interner;
 use bun_sema::hir;
 use bun_sema::json::Json;
 use bun_sema::program::surface::{hash_of, hash_of_bytes};
-use bun_sema::resolve::{Host, ParseOptions, ScriptKind};
+use bun_sema::resolve::{CaseSensitivity, Host, ParseOptions, ScriptKind};
 use bun_sema::session::{Arena, Session};
 use bun_sema::util::{ShardedMap, SharedSort};
 use bun_threading::Guarded;
@@ -248,7 +248,7 @@ impl Host for IncrementalHost<'_> {
 
     forward! {
         fn take_unreadable() -> Vec<Vec<u8>>;
-        fn is_case_sensitive() -> bool;
+        fn case_sensitivity() -> CaseSensitivity;
         fn script_kind(path: &[u8]) -> Option<ScriptKind>;
         fn extra_file_extensions() -> &[(Vec<u8>, ScriptKind)];
         fn scripts_of_page(page: &[u8]) -> Vec<Vec<u8>>;

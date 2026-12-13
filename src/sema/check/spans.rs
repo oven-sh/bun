@@ -12,6 +12,7 @@ use crate::hir::{
     TypeNodeId, TypeParamId, VarDeclId, is_parenthesized,
 };
 use crate::program::FileId;
+use crate::resolve::ScriptKind;
 use bun_core::lexer;
 use bun_core::strings::wtf8_byte_sequence_length;
 use std::borrow::Cow;
@@ -218,20 +219,26 @@ pub(super) fn skip_trivia_ex(text: &[u8], mut at: usize, stop_after_line_break: 
 
 /// `GetLeadingCommentRanges`
 pub(super) fn get_leading_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, false)
+    iterate_comment_ranges(text, pos, CommentSide::Leading)
 }
 
 /// `GetTrailingCommentRanges`
 pub(super) fn get_trailing_comment_ranges(text: &[u8], pos: usize) -> Vec<(usize, usize)> {
-    iterate_comment_ranges(text, pos, true)
+    iterate_comment_ranges(text, pos, CommentSide::Trailing)
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum CommentSide {
+    Leading,
+    Trailing,
 }
 
 /// `iterateCommentRanges`: the spans of the comments that follow `pos`. A `//` comment extends to
 /// its line break. Comments on `pos`'s line are trailing comments of the preceding token. They're
-/// skipped unless `trailing` is set, which also stops the scan at the end of that line.
-fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(usize, usize)> {
+/// skipped unless `side` is `Trailing`, which also stops the scan at the end of that line.
+fn iterate_comment_ranges(text: &[u8], mut pos: usize, side: CommentSide) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
-    let mut collecting = trailing;
+    let mut collecting = side == CommentSide::Trailing;
     if pos == 0 {
         collecting = true;
         // `isShebangTrivia`, `scanShebangTrivia`
@@ -247,7 +254,7 @@ fn iterate_comment_ranges(text: &[u8], mut pos: usize, trailing: bool) -> Vec<(u
                 } else {
                     1
                 };
-                if trailing {
+                if side == CommentSide::Trailing {
                     break;
                 }
                 collecting = true;
@@ -482,14 +489,24 @@ fn jsx_string_end(text: &[u8], at: usize) -> usize {
         .map_or(text.len(), |end| at + end + 2)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum TemplateTextEnd {
+    /// `` ` ``, or the end of the file.
+    Tail,
+    /// `${`
+    Substitution,
+}
+
 /// `scanTemplateAndSetTokenValue`, starting inside a template's text. Returns the end of the text,
-/// past the `` ` `` or `${`, and true if it ended with `${`.
-pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, bool) {
+/// past the `` ` `` or `${`.
+pub(super) fn template_text(text: &[u8], mut at: usize) -> (usize, TemplateTextEnd) {
     loop {
         match text.get(at) {
-            None => return (text.len(), false),
-            Some(b'`') => return (at + 1, false),
-            Some(b'$') if text.get(at + 1) == Some(&b'{') => return (at + 2, true),
+            None => return (text.len(), TemplateTextEnd::Tail),
+            Some(b'`') => return (at + 1, TemplateTextEnd::Tail),
+            Some(b'$') if text.get(at + 1) == Some(&b'{') => {
+                return (at + 2, TemplateTextEnd::Substitution);
+            }
             Some(b'\\') => at += 2,
             Some(_) => at += 1,
         }
@@ -687,9 +704,16 @@ const LONG_OPERATORS: [&[u8]; 28] = [
     b"**", b"<<", b"?.",
 ];
 
+/// `LanguageVariant`
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LanguageVariant {
+    Standard,
+    Jsx,
+}
+
 /// `Scan`: the end of the token that starts at `at`. A template ends at its first `${`, and a `/`
 /// is never a regular expression.
-pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
+pub fn token_end(text: &[u8], at: usize, variant: LanguageVariant) -> usize {
     let Some(&first) = text.get(at) else {
         return at.min(text.len());
     };
@@ -700,7 +724,10 @@ pub fn token_end(text: &[u8], at: usize, is_jsx: bool) -> usize {
         b'0'..=b'9' => return number_end(text, at),
         b'.' if next_is_digit(at + 1) => return number_end(text, at),
         b'#' => return ident_end(text, at + 1),
-        b'<' if is_jsx && text.get(at + 1) == Some(&b'/') && text.get(at + 2) != Some(&b'*') => {
+        b'<' if variant == LanguageVariant::Jsx
+            && text.get(at + 1) == Some(&b'/')
+            && text.get(at + 2) != Some(&b'*') =>
+        {
             return at + 2;
         }
         b'?' if text.get(at + 1) == Some(&b'.') && next_is_digit(at + 2) => return at + 1,
@@ -913,12 +940,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = true;
             }
             b'}' if open.last() == Some(&b'`') => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if !is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Tail {
                     open.pop();
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b')' | b']' | b'}' => {
                 at += 1;
@@ -937,12 +964,12 @@ fn try_close_from(text: &[u8], start: usize, closer: u8, jsx_depth: u32) -> Opti
                 expression_can_start = false;
             }
             b'`' => {
-                let (end, is_substitution) = template_text(text, at + 1);
-                if is_substitution {
+                let (end, ends_with) = template_text(text, at + 1);
+                if ends_with == TemplateTextEnd::Substitution {
                     open.push(b'`');
                 }
                 at = end;
-                expression_can_start = is_substitution;
+                expression_can_start = ends_with == TemplateTextEnd::Substitution;
             }
             b'/' if expression_can_start => {
                 at = regex_end(text, at);
@@ -1028,15 +1055,22 @@ impl<'a, 's> Spans<'a, 's> {
         }
     }
 
-    /// `LanguageVariantJSX`
-    fn is_jsx(self) -> bool {
-        matches!(self.hir.kind, FileKind::Tsx | FileKind::Json) || self.hir.is_js
+    fn language_variant(self) -> LanguageVariant {
+        match self.hir.kind {
+            FileKind::Code(ScriptKind::Js | ScriptKind::Jsx | ScriptKind::Tsx) | FileKind::Json => {
+                LanguageVariant::Jsx
+            }
+            FileKind::Code(ScriptKind::Ts) | FileKind::Declaration => LanguageVariant::Standard,
+        }
     }
 
     /// `close_from`: `at` is directly inside brackets, and the result is the position after the
     /// matching `closer`.
     fn close(self, at: usize, closer: u8) -> usize {
-        let jsx_depth = if self.is_jsx() { MAX_JSX_DEPTH } else { 0 };
+        let jsx_depth = match self.language_variant() {
+            LanguageVariant::Jsx => MAX_JSX_DEPTH,
+            LanguageVariant::Standard => 0,
+        };
         close_from(self.text, at, closer, jsx_depth)
     }
 
@@ -1052,7 +1086,7 @@ impl<'a, 's> Spans<'a, 's> {
 
     /// `GetRangeOfTokenAtPosition`
     fn token(self, at: usize) -> usize {
-        token_end(self.text, at, self.is_jsx())
+        token_end(self.text, at, self.language_variant())
     }
 
     /// `Loc.End()` of a diagnostic stored with `start` and `end` (`hir::Diagnostic::end`).
@@ -1066,7 +1100,7 @@ impl<'a, 's> Spans<'a, 's> {
             end if end != 0 && (end >= start || self.hir.kind == FileKind::Json) => end,
             // `jsErrorAtRange`: so does a missing node, which starts after the trivia it precedes.
             end if end != 0
-                && self.hir.is_js
+                && self.hir.is_js()
                 && self.skip_trivia(end as usize) == start as usize =>
             {
                 end

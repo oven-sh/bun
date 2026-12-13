@@ -4625,7 +4625,7 @@ fn finds_paths_passed_to_packages() {
 
 #[test]
 fn finds_paths_needed_on_disk() {
-    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.is_needed_on_disk);
+    check_named_paths(PATHS_NEEDED_ON_DISK, |it| it.needed_on_disk.is_some());
 }
 
 #[test]

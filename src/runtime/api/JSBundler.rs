@@ -25,7 +25,7 @@ use bun_standalone_graph::StandaloneModuleGraph;
 
 use crate::api::js_bundle_completion_task::{BuildOwner, JSBundleCompletionTask, park, unpark};
 use crate::cli::compile_command::RequestOrigin;
-use crate::cli::compile_options::{self, CompileFlags, OptionError, TrimFlags};
+use crate::cli::compile_options::{self, AotRequest, CompileFlags, OptionError, TrimFlags};
 
 // `CompileTarget.fromJS` / `.fromSlice` are JSC-aware option parsers shared
 // with the CLI build path; live in `bun_bundler_jsc::options_jsc`.
@@ -356,7 +356,11 @@ pub(crate) mod js_bundler {
         ensure_included(global_this, jit, "compile", "the JIT compilers", "jit")
     }
 
-    fn check_compile_keys(global_this: &JSGlobalObject, compile: JSValue) -> JsResult<()> {
+    fn check_compile_keys(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        is_aot: bool,
+    ) -> JsResult<()> {
         let Some(compile_object) = compile.get_object() else {
             return Ok(());
         };
@@ -371,7 +375,9 @@ pub(crate) mod js_bundler {
         )?;
         while let Some((key, _)) = keys.next()? {
             let key = key.to_utf8();
-            if let Some(error) = compile_options::misplaced_key(key.slice(), true) {
+            if let Some(error) = compile_options::unknown_compile_key(key.slice(), is_aot)
+                && compile.get_own_truthy(global_this, key.slice())?.is_some()
+            {
                 return Err(throw_option_error(global_this, error));
             }
         }
@@ -432,6 +438,19 @@ pub(crate) mod js_bundler {
             .map_err(|error| throw_option_error(global_this, error))?;
         *exec_argv = OwnedString { list };
         Ok(())
+    }
+
+    /// The member `key` of `compile`, or else the one with the name that canary builds gave it.
+    fn get_renamed(
+        global_this: &JSGlobalObject,
+        compile: JSValue,
+        key: &str,
+        earlier_key: &str,
+    ) -> JsResult<Option<JSValue>> {
+        match compile.get(global_this, key)? {
+            Some(value) => Ok(Some(value)),
+            None => compile.get(global_this, earlier_key),
+        }
     }
 
     /// A member of `compile` that holds a string or an array of strings.
@@ -508,22 +527,27 @@ pub(crate) mod js_bundler {
                 aot: compile
                     .get_boolean_loose(global_this, "aot")?
                     .unwrap_or(false),
-                omits_function_source: compile.get_boolean_loose(global_this, "functionSource")?
-                    == Some(false),
+                omits_function_source: (compile.get(global_this, "functionSource")?)
+                    .is_some_and(|value| !value.is_null() && !value.to_boolean()),
                 obfuscates: compile
                     .get_boolean_loose(global_this, "obfuscate")?
                     .unwrap_or(false),
                 admits_inspector: compile
                     .get_boolean_loose(global_this, "inspector")?
                     .unwrap_or(false),
-                allows_code_from_disk: compile
-                    .get_boolean_loose(global_this, "allowCodeFromDisk")?
-                    .unwrap_or(false),
+                allows_code_from_disk: get_renamed(
+                    global_this,
+                    compile,
+                    "aotAllowCodeFromDisk",
+                    "allowCodeFromDisk",
+                )?
+                .is_some_and(JSValue::to_boolean),
                 ..Default::default()
             };
 
-            if let Some(explain) = compile.get(global_this, "aotExplain")?
+            if let Some(explain) = get_renamed(global_this, compile, "explain", "aotExplain")?
                 && !explain.is_undefined_or_null()
+                && explain != JSValue::FALSE
             {
                 if explain.is_array() {
                     let mut iter = explain.array_iterator(global_this)?;
@@ -598,8 +622,11 @@ pub(crate) mod js_bundler {
         ) -> CompileFlags<'a> {
             CompileFlags {
                 is_executable: true,
-                aot: self.aot,
-                no_aot: false,
+                aot: if self.aot {
+                    AotRequest::On
+                } else {
+                    AotRequest::Off
+                },
                 explain: self.explain.iter().map(Vec::as_slice).collect(),
                 has_huge_heap: false,
                 is_in_place: false,
@@ -669,7 +696,7 @@ pub(crate) mod js_bundler {
                 }
             };
 
-            check_compile_keys(global_this, object)?;
+            check_compile_keys(global_this, object, asks_for_aot(global_this, config)?)?;
 
             if let Some(target) = object.get_own(global_this, &BunString::static_("target"))? {
                 this.compile_target = compile_target_from_js(global_this, target)?;
@@ -964,8 +991,9 @@ pub(crate) mod js_bundler {
                     function,
                     config,
                     onstart_promise_array,
-                    iter.i == iter.len,
-                    false,
+                    PluginHost::Build {
+                        is_last_plugin: iter.i == iter.len,
+                    },
                 )?;
                 if plugin_result.as_promise().is_some() {
                     return Ok(Some(plugin_result));
@@ -1656,10 +1684,11 @@ pub(crate) mod js_bundler {
                 }
             }
 
-            for key in compile_options::COMPILE_AOT_KEYS {
-                if config.get(global_this, key)?.is_some()
-                    && let Some(error) = compile_options::misplaced_key(key.as_bytes(), false)
-                {
+            let is_aot = asks_for_aot(global_this, config)?;
+            for key in compile_options::keys_refused_beside_compile(is_aot) {
+                if config.get(global_this, key)?.is_some() {
+                    let key = key.as_bytes();
+                    let error = OptionError::KeyBelongsInCompile { key };
                     return Err(throw_option_error(global_this, error));
                 }
             }
@@ -1887,7 +1916,7 @@ pub(crate) mod js_bundler {
         match config.get_array(global_this, "plugins")? {
             Some(array) => {
                 let iter = array.array_iterator(global_this)?;
-                continue_build(config, target, array, iter, JSValue::UNDEFINED, None, None)
+                continue_build(config, target, array, iter, JSValue::UNDEFINED, None)
             }
             None => start_build(global_this, config, target, None, None),
         }
@@ -1938,9 +1967,9 @@ pub(crate) mod js_bundler {
         array: JSValue,
         mut iter: jsc::JSArrayIterator<'_>,
         onstart_promise_array: JSValue,
-        mut plugins: Option<OwnedPlugin>,
-        returned: Option<Returned>,
+        resumed: Option<(OwnedPlugin, Returned)>,
     ) -> JsResult<JSValue> {
+        let (mut plugins, returned) = resumed.unzip();
         let global = iter.global;
         let context = global.bun_vm().context_of_caller();
         let Some(setup) = Config::for_target(global, target)?.set_up_plugins(
@@ -1990,7 +2019,7 @@ pub(crate) mod js_bundler {
         let (promise, config, target, array) = (get(0)?, get(1)?, get(2)?, get(3)?);
         let (i, len) = (get(4)?.as_number() as u32, get(5)?.as_number() as u32);
         // SAFETY: `continue_build` put it there.
-        let plugins = Some(unsafe { OwnedPlugin::from_js(get(6)?) });
+        let plugins = unsafe { OwnedPlugin::from_js(get(6)?) };
         let iter = jsc::JSArrayIterator::resume(array, global, i, len);
         let onstart_promise_array = onstart_promise_array.to_js();
         let err = match continue_build(
@@ -1999,8 +2028,7 @@ pub(crate) mod js_bundler {
             array,
             iter,
             onstart_promise_array,
-            plugins,
-            Some((parked, promise)),
+            Some((plugins, (parked, promise))),
         ) {
             Ok(_) => return Ok(()),
             Err(err @ jsc::JsError::Thrown) if !global.has_pending_termination_exception() => {
@@ -2357,6 +2385,12 @@ pub(crate) mod js_bundler {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(crate) enum PluginHost {
+        Build { is_last_plugin: bool },
+        Bake,
+    }
+
     /// JSC-aware methods on the C++ `JSBundlerPlugin` opaque. The opaque type
     /// itself is owned by `bun_bundler` (lower tier, no JSC dep), so these are
     /// added as an extension trait rather than an inherent `impl`.
@@ -2379,8 +2413,7 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue>;
         /// Thin FFI forward; the host-call wrapper / exception check is the
         /// caller's responsibility (`jsc::host_fn::from_js_host_call`).
@@ -2447,11 +2480,14 @@ pub(crate) mod js_bundler {
             object: JSValue,
             config: JSValue,
             onstart_promises_array: JSValue,
-            is_last: bool,
-            is_bake: bool,
+            host: PluginHost,
         ) -> JsResult<JSValue> {
             jsc::mark_binding();
             let _tracer = bun_core::perf::trace("JSBundler.addPlugin");
+            let (is_last, is_bake) = match host {
+                PluginHost::Build { is_last_plugin } => (is_last_plugin, false),
+                PluginHost::Bake => (false, true),
+            };
             jsc::from_js_host_call(self.global_object(), || {
                 JSBundlerPlugin__runSetupFunction(
                     self,

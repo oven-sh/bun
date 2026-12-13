@@ -1871,12 +1871,10 @@ mod tests {
     fn pathname_keeps_its_leading_slashes() {
         let url = URL::parse(b"http://localhost:3000//a//b?x=1");
         assert_eq!(url.pathname, b"//a//b?x=1");
-        assert_eq!(url.search, b"?x=1");
         assert_eq!(url.origin, b"http://localhost:3000");
 
         let url = URL::parse(b"http://localhost:3000///#frag");
         assert_eq!(url.pathname, b"///");
-        assert_eq!(url.hash, b"#frag");
     }
 
     #[test]

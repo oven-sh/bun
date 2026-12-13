@@ -643,10 +643,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         let symbol = &self.symbols[ref_.inner_index() as usize];
         if symbol.kind == SymbolKind::Constant || !symbol.has_been_assigned_to() {
             self.const_values.put(ref_, value).expect("oom");
-            self.may_have_const_value.insert(ref_);
         } else {
             self.assigned_macro_results.push((ref_, value));
         }
+        self.may_have_const_value.insert(ref_);
     }
 
     /// A macro runs before any assignment does.

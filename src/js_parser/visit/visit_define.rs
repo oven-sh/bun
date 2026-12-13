@@ -129,10 +129,8 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             self.symbols[it.ref_.inner_index() as usize].kind != symbol::Kind::Unbound
         });
         if is_shadowed {
-            let is_strict = match self.options.bundle {
-                true => self.options.output_format == Format::Esm,
-                false => self.is_strict_mode(),
-            };
+            let is_strict = self.is_strict_mode()
+                || (self.options.bundle && self.options.output_format == Format::Esm);
             return (!is_strict).then_some(id);
         }
         Some(self.instantiate_define_parts(loc, &[b"globalThis", name], UsedAs::DeleteTarget))

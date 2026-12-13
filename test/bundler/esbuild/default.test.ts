@@ -5047,6 +5047,7 @@ describe.concurrent("bundler", () => {
         "/entry.js": /* js */ `
           const local = { foo: globalThis.foo = 1 }
           function remove(globalThis) { return delete window.foo }
+          globalThis.Strict = class { remove(globalThis) { return delete window.foo } }
           console.log(remove(local), local.foo, typeof foo)
         `,
       },
@@ -5056,6 +5057,27 @@ describe.concurrent("bundler", () => {
       run: { stdout: format === "cjs" ? "true 1 undefined" : "true 1 number" },
     });
   }
+  itBundled("default/LastCallThroughNamespaceIsKept", {
+    files: {
+      "/entry.js": `import * as ns from "./lib.js"; String(Math); ns.id(typeof Math)`,
+      "/lib.js": `export function id(a) { return a }`,
+    },
+    minifySyntax: true,
+    onAfterBundle: api => api.expectFile("/out.js").toContain("id(typeof Math)"),
+  });
+  itBundled("default/MacroRunsOnceBesideReassignedNoSideEffectsFunction", {
+    backend: "cli",
+    files: {
+      "/entry.js": /* js */ `
+        import { next } from "./macro.js" with { type: "macro" }
+        /* @__NO_SIDE_EFFECTS__ */ function f() {}
+        f = console.log
+        f(next())
+      `,
+      "/macro.js": `let n = 0; export const next = () => ++n`,
+    },
+    run: { stdout: "1" },
+  });
   itBundled("default/DefineDeleteTargetInStrictMode", {
     files: {
       "/entry.js": /* js */ `

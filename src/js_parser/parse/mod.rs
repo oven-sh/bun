@@ -167,8 +167,11 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 s.func.flags |= Flags::Function::HasNoSideEffectsComment;
                 if self.annotated_functions.is_empty() && !self.options.reassigns_annotated_function
                 {
+                    // "eval" can assign to it, and parsing again would run a macro twice.
+                    let has =
+                        |text: &[u8]| bun_core::strings::contains(self.source.contents(), text);
                     self.options.reassigns_annotated_function =
-                        bun_core::strings::contains(self.source.contents(), b"eval(");
+                        has(b"eval(") || has(b"\"macro") || has(b"'macro");
                 }
                 if let Some(name) = s.func.name
                     && !self.options.reassigns_annotated_function

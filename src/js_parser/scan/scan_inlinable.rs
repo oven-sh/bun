@@ -192,7 +192,10 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let Some(ref_) = callee_of(call) else { return };
         let mut names = call.args.iter().filter_map(|arg| arg.data.e_identifier());
         // "id?.(a?.b).c" is not "a?.b.c"
-        if call.optional_chain.is_some() || names.any(|id| self.is_only_arg(id.ref_)) {
+        if call.optional_chain.is_some()
+            || self.last_calls.contains(&call.close_paren_loc)
+            || names.any(|id| self.is_only_arg(id.ref_))
+        {
             return self.keep_call(call);
         }
         let may_be_inlined = (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| {

@@ -61,7 +61,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     pub(super) fn transform_commonjs_exports(&mut self) {
         let file = self.file();
         let (hir, bound) = (self.c.hir(file), self.c.bound(file));
-        if !hir.is_js || !self.c.files().module(file).is_commonjs() {
+        if !hir.is_js() || !self.c.files().module(file).is_commonjs() {
             return;
         }
         let by_kind = self.c.exprs_by_kind(file);
@@ -457,7 +457,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
     pub(super) fn collect_this_property_assignments(&mut self, c: ClassId) -> Vec<Vec<u8>> {
         let file = self.file();
         let (hir, bound, files) = (self.c.hir(file), self.c.bound(file), self.c.files());
-        if !hir.is_js {
+        if !hir.is_js() {
             return Vec::new();
         }
         // `thisPropertyAssignmentKey`: the name, `isStatic`. `getThisPropertyAssignmentKey`: a name that's dynamic, or

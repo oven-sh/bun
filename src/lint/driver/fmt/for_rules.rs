@@ -262,7 +262,7 @@ impl<'e> ForRules<'e> {
             Language::Unknown | Language::Other => return Err(Reason::Language),
         }
         let mut resolved = configs.options_for(&scope, path).map_err(unreadable)?;
-        if !allows_unsupported && resolved.has_unsupported_option {
+        if !allows_unsupported && resolved.frontend.has_unsupported_option() {
             return Err(Reason::Option);
         }
         if Kind::with_options(path, &resolved.options).is_none() {

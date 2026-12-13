@@ -250,7 +250,7 @@ impl FileLowering<'_, '_, '_, '_> {
         let mut changes = None;
         let ranges = find_type_ranges_beside_what_is_laid(hir, replaced, |types, replaced| {
             if lays_heads {
-                if !hir.is_js {
+                if !hir.is_js() {
                     let mut parentheses = find_parentheses_left_by_types(hir, replaced);
                     replaced.append(&mut parentheses);
                 }

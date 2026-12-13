@@ -106,7 +106,7 @@ pub(crate) fn count_cached_packages(base: &[u8]) -> usize {
     let mut count = 0;
     while let Ok(Some(entry)) = entries.next() {
         // The files are the locks beside the trees.
-        count += usize::from(entry.kind != bun_sys::EntryKind::File);
+        count += usize::from(entry.kind() != bun_sys::EntryKind::File);
     }
     count
 }
@@ -442,7 +442,7 @@ impl BunxCommand {
                 |name: &[u8]| package_bin(name, &[&dir_name, &b"/"[..], name].concat());
             let mut first: Option<PackageBin> = None;
             while let Ok(Some(current)) = iterator.next() {
-                if current.kind == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
+                if current.kind() == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
                     if current.name.slice_u8() == preferred {
                         return Ok(bin_in_dir(preferred));
                     }

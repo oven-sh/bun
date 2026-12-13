@@ -88,6 +88,17 @@ struct Incoming {
     draining: bool,
 }
 
+/// Who made the tarball.
+#[derive(Clone, Copy)]
+enum Origin {
+    /// Also a tarball from a URL.
+    Npm,
+    /// The first entry is going to tell the name.
+    GithubUnnamed,
+    /// The name is written to `.bun-tag` and used for the cache folder name.
+    Github(&'static [u8]),
+}
+
 /// What the decoder's events are applied to. Nothing in here is touched by the HTTP thread, so the
 /// drain task can hold `&mut` to it for as long as it likes.
 struct Extraction {
@@ -107,11 +118,7 @@ struct Extraction {
     /// After `dest`: Windows can't remove a directory that is open.
     staging: Option<UnfinishedEntry>,
 
-    /// Resolved first-directory name for GitHub tarballs (written to
-    /// `.bun-tag` and used for the cache folder name).
-    resolved_github_dirname: &'static [u8],
-    want_first_dirname: bool,
-    npm_mode: bool,
+    origin: Origin,
 
     /// Compressed bytes the decoder has consumed so far.
     bytes_consumed: usize,
@@ -157,11 +164,12 @@ impl TarballStream {
                 ResolutionTag::Github | ResolutionTag::RemoteTarball | ResolutionTag::LocalTarball
             );
 
-        let npm_mode = tarball.resolution.tag != ResolutionTag::Github;
-        // An existing lockfile bun-tag keys the cache lookup; prefer it over the root dir name.
-        let resolved_github_dirname = tarball.github_resolved;
-        let want_first_dirname =
-            tarball.resolution.tag == ResolutionTag::Github && resolved_github_dirname.is_empty();
+        let origin = match (tarball.resolution.tag, tarball.github_resolved) {
+            (ResolutionTag::Github, []) => Origin::GithubUnnamed,
+            // An existing lockfile bun-tag keys the cache lookup; prefer it over the root dir name.
+            (ResolutionTag::Github, resolved) => Origin::Github(resolved),
+            _ => Origin::Npm,
+        };
         let hasher = integrity::Streaming::init(
             &if tarball.skip_verify {
                 Integrity::default()
@@ -185,9 +193,7 @@ impl TarballStream {
                     write_strategy: bun_archive::WriteStrategy::default(),
                     dest: None,
                     staging: None,
-                    resolved_github_dirname,
-                    want_first_dirname,
-                    npm_mode,
+                    origin,
                     bytes_consumed: 0,
                     entry_count: 0,
                     fail_detail: Vec::new(),
@@ -349,10 +355,9 @@ impl DrainState {
             }
             // A .tgz sent with `Content-Encoding: gzip` arrives as plain tar.
             let gzip = head.starts_with(&[0x1f, 0x8b]);
-            let dialect = if self.extraction.npm_mode {
-                tar::Dialect::Npm
-            } else {
-                tar::Dialect::General
+            let dialect = match self.extraction.origin {
+                Origin::Npm => tar::Dialect::Npm,
+                Origin::GithubUnnamed | Origin::Github(_) => tar::Dialect::General,
             };
             self.decoder = Some(
                 tar::Decoder::new(tar::Options::for_host(dialect), gzip)
@@ -461,31 +466,18 @@ impl Extraction {
         let mut os_path_buf: Vec<OSPathChar> = Vec::new();
         let pathname: &[OSPathChar] = bun_archive::os_path(entry, &mut os_path_buf)?;
 
-        if self.want_first_dirname {
-            self.want_first_dirname = false;
+        if let Origin::GithubUnnamed = self.origin {
             // GitHub's first entry is the folder `repo-sha/`. A mirror's may be `repo-sha/file`.
             let root = bun_archive::first_path_component(pathname);
             #[cfg(windows)]
-            {
-                let result = strings::to_utf8_list_with_type(Vec::new(), root)?;
-                self.resolved_github_dirname = FileSystem::get()
-                    .dirname_store()
-                    .append(&result)
-                    .expect("unreachable");
-            }
-            #[cfg(not(windows))]
-            {
-                // bun.asByteSlice(root) — on posix OSPathChar==u8, so this is a no-op cast.
-                self.resolved_github_dirname = FileSystem::get()
-                    .dirname_store()
-                    .append(root)
-                    .expect("unreachable");
-            }
+            let root: &[u8] = &strings::to_utf8_list_with_type(Vec::new(), root)?;
+            let name = FileSystem::get().dirname_store().append(root);
+            self.origin = Origin::Github(name.expect("unreachable"));
         }
 
         let kind = entry.kind();
 
-        if self.npm_mode && kind != FileKind::File {
+        if matches!(self.origin, Origin::Npm) && kind != FileKind::File {
             // npm tarballs only contain files; like Archiver.extractToDir
             // we skip everything else.
             return Ok(());
@@ -497,10 +489,11 @@ impl Extraction {
         let Some(rest) = bun_archive::skip_path_components(pathname, 1) else {
             return Ok(());
         };
-        let destination = if self.npm_mode {
-            bun_archive::npm_entry_destination(entry)?
-        } else {
-            bun_archive::unrooted_entry_destination(rest)
+        let destination = match self.origin {
+            Origin::Npm => bun_archive::npm_entry_destination(entry)?,
+            Origin::GithubUnnamed | Origin::Github(_) => {
+                bun_archive::unrooted_entry_destination(rest)
+            }
         };
         let Some(path) = destination else {
             bun_core::warn!(
@@ -655,23 +648,22 @@ impl DrainState {
             tarball.warn_about_skipped_header(log);
         }
 
-        if tarball.resolution.tag == ResolutionTag::Github {
-            'insert_tag: {
-                if self.extraction.resolved_github_dirname.is_empty() {
-                    break 'insert_tag;
-                }
-                let dest = self.extraction.dest.as_ref().unwrap().fd();
-                if File::openat(
-                    dest,
-                    bun_core::zstr!(".bun-tag"),
-                    O::WRONLY | O::CREAT | O::TRUNC | if cfg!(windows) { 0 } else { O::NOFOLLOW },
-                    0o664,
-                )
-                .and_then(|f| f.write_all(self.extraction.resolved_github_dirname))
-                .is_err()
-                {
-                    let _ = bun_sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
-                }
+        let resolved: &[u8] = match self.extraction.origin {
+            Origin::Github(name) => name,
+            Origin::Npm | Origin::GithubUnnamed => b"",
+        };
+        if !resolved.is_empty() {
+            let dest = self.extraction.dest.as_ref().unwrap().fd();
+            if File::openat(
+                dest,
+                bun_core::zstr!(".bun-tag"),
+                O::WRONLY | O::CREAT | O::TRUNC | if cfg!(windows) { 0 } else { O::NOFOLLOW },
+                0o664,
+            )
+            .and_then(|f| f.write_all(resolved))
+            .is_err()
+            {
+                let _ = bun_sys::unlinkat(dest, bun_core::zstr!(".bun-tag"));
             }
         }
 
@@ -683,7 +675,6 @@ impl DrainState {
         let integrity = tarball.lockfile_integrity(|| self.hasher.final_());
         let staging = self.extraction.staging.take().unwrap();
         let mut result = staging.finish(|staged| {
-            let resolved = self.extraction.resolved_github_dirname;
             tarball.move_to_cache_directory(log, staged, name, basename, resolved, &integrity)
         })?;
         result.integrity = integrity;

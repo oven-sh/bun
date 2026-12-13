@@ -358,7 +358,7 @@ impl DirEntry {
     ) -> crate::CrateResult<Option<&Entry>> {
         use bun_sys::FileKind as DK;
         let name_slice = entry.name.slice_u8();
-        let found_kind: Option<EntryKind> = match entry.kind {
+        let found_kind: Option<EntryKind> = match entry.kind() {
             DK::Directory => Some(EntryKind::Dir),
             DK::File => Some(EntryKind::File),
 

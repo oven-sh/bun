@@ -4,7 +4,7 @@ use bun_aot::diagnostic_codes::Code;
 use bun_aot::diagnostics::log_diagnostic;
 use bun_aot::engine::{ExecutableIdentity, TargetImageForm};
 use bun_aot::options::{
-    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions,
+    Externals, LoadOptions, Options, PathFilter, PathOptions, RemovableOptions, TestRunOptions,
 };
 use bun_ast::{Loader, Loc, Log};
 use bun_core::strings;
@@ -300,10 +300,11 @@ fn load_options(input: &OptionsInput<'_, '_, '_>) -> LoadOptions {
         in_memory_file_keys: in_memory_file_keys(input),
         entry_texts: Vec::new(),
         omits_builtin_modules: input.aot.omits_builtin_modules,
-        runs_tests: input.aot.runs_tests,
-        has_globals_of_vitest: input.aot.has_globals_of_vitest,
-        // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
-        entry_point_imports_vitest: input.aot.runs_tests,
+        test_run: input.aot.runs_tests.then_some(TestRunOptions {
+            has_globals_of_vitest: input.aot.has_globals_of_vitest,
+            // Nobody reads the test files ahead of the build, so any of them may import it. A file that they share asks as it loads.
+            entry_point_imports_vitest: true,
+        }),
         replaced_builtins: sorted_unique(input.aot.replaced_by_tests.builtins.iter().copied()),
         test_files: follow_links(input, input.aot.replaced_by_tests.test_files.clone()),
         paths_of_preloads: paths_of_preloads(input),

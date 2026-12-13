@@ -4234,6 +4234,60 @@ it("close-delimited streaming writes carry raw bytes with no chunk framing artif
   }
 });
 
+// Node sends the length of a body that end() sends with the head, whether or not Transfer-Encoding was removed.
+it.each([
+  ["end(body)", res => res.end("hello"), "hello"],
+  ["end()", res => res.end(), ""],
+  [
+    "a replaced writeHead() and end(body)",
+    res => {
+      res.writeHead = function (...args: any) {
+        return ServerResponse.prototype.writeHead.apply(this, args);
+      };
+      res.end("hello");
+    },
+    "hello",
+  ],
+] as [string, (res: ServerResponse) => void, string][])(
+  "removing Transfer-Encoding before %s keeps the connection",
+  async (_, send, body) => {
+    await using server = createServer((req, res) => {
+      res.sendDate = false;
+      res.removeHeader("transfer-encoding");
+      send(res);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    const request = (connection: string) => `GET / HTTP/1.1\r\nHost: a\r\nConnection: ${connection}\r\n\r\n`;
+    socket.write(request("keep-alive") + request("close"));
+    const received = (await Array.fromAsync(socket)).join("");
+    const response = (connection: string) =>
+      `HTTP/1.1 200 OK\r\n${connection}\r\nContent-Length: ${body.length}\r\n\r\n${body}`;
+    expect(received).toBe(response("Connection: keep-alive\r\nKeep-Alive: timeout=5") + response("Connection: close"));
+  },
+);
+
+it.each([
+  ["writeHead() and end(body)", res => res.writeHead(200).end("hello")],
+  ["write() and end(body)", res => (res.write("hel"), res.end("lo"))],
+  ["end(body) with Content-Length removed too", res => (res.removeHeader("content-length"), res.end("hello"))],
+] as [string, (res: ServerResponse) => void][])(
+  "removing Transfer-Encoding before %s ends the body at the close",
+  async (_, send) => {
+    await using server = createServer((req, res) => {
+      res.removeHeader("transfer-encoding");
+      send(res);
+    });
+    await once(server.listen(0, "127.0.0.1"), "listening");
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1").setEncoding("latin1");
+    socket.write("GET / HTTP/1.1\r\nHost: a\r\n\r\n");
+    const received = (await Array.fromAsync(socket)).join("");
+    expect(received).toMatch(/\r\nConnection: close\r\n/i);
+    expect(received).not.toMatch(/\r\nContent-Length:/i);
+    expect(received).toEndWith("\r\n\r\nhello");
+  },
+);
+
 // A bare `new IncomingMessage(null)` has httpVersionMajor/Minor === null;
 // `null < 1` is true, so the ServerResponse constructor's HTTP/1.0 branch
 // (matching node v26.3.0 lib/_http_server.js L214) sets shouldKeepAlive=false

@@ -9,6 +9,7 @@ use crate::common::uresimp::{ures_get_all_items_with_fallback, ures_open};
 use crate::common::utypes::*;
 use crate::i18n::formatted_string_builder::Field;
 use crate::i18n::number_decimalquantity::DecimalQuantity;
+use crate::i18n::number_fluent::CompactStyle;
 use crate::i18n::number_modifiers::MiddleModifier;
 use crate::i18n::number_patternmodifier::{ImmutablePatternModifier, PatternModifier};
 use crate::i18n::number_patternstring::ParsedPatternInfo;
@@ -50,7 +51,7 @@ impl CompactData {
     fn for_locale(
         locale: &Locale,
         ns_name: &[u8],
-        is_long: bool,
+        compact_style: CompactStyle,
         is_currency: bool,
     ) -> Result<Self, UErrorCode> {
         let bundle = ures_open(None, locale.get_name())?;
@@ -61,10 +62,9 @@ impl CompactData {
             largest_magnitude: 0,
             is_empty: true,
         };
-        let styles: &[&[u8]] = if is_long {
-            &[b"/patternsLong", b"/patternsShort"]
-        } else {
-            &[b"/patternsShort"]
+        let styles: &[&[u8]] = match compact_style {
+            CompactStyle::Short => &[b"/patternsShort"],
+            CompactStyle::Long => &[b"/patternsLong", b"/patternsShort"],
         };
         let format: &[u8] = if is_currency {
             b"/currencyFormat"
@@ -208,11 +208,11 @@ impl CompactHandler {
     pub(crate) fn new(
         locale: &Locale,
         ns_name: &[u8],
-        is_long: bool,
+        compact_style: CompactStyle,
         is_currency: bool,
         rules: PluralRules,
     ) -> Result<Self, UErrorCode> {
-        let data = CompactData::for_locale(locale, ns_name, is_long, is_currency)?;
+        let data = CompactData::for_locale(locale, ns_name, compact_style, is_currency)?;
         Ok(Self {
             rules,
             may_lack_pattern: data.may_lack_pattern(),

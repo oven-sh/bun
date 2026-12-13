@@ -270,7 +270,7 @@ impl<'a> Shapes<'a> {
 /// Whether the calls in the workspace say all there is about the arguments.
 pub fn is_only_called(world: &World, func: Def) -> bool {
     let is_declared = world.func(func).is_some_and(|it| it.declared_by.is_some());
-    world.callers_are_known(func) && (is_declared || !world.calls().callers(func).is_empty())
+    world.callers_are_known(func) && (is_declared || !world.may_call().callers(func).is_empty())
 }
 
 /// What is in a cell.

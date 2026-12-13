@@ -542,8 +542,10 @@ impl Checker<'_, '_> {
         });
         let ambient = ambient.map(|(_, &symbol)| files.sym(file, symbol));
         let mut modules: SmallVec<[(Sym, bool); 4]> = SmallVec::new();
+        let (mut seen, mut listed) = (SmallVec::<[Sym; 4]>::new(), Default::default());
         for module in own.into_iter().chain(ambient) {
-            if !modules.iter().any(|it| it.0 == module) {
+            if !crate::util::is_listed(&seen, &mut listed, module) {
+                seen.push(module);
                 modules.push((module, self.are_module_exports_checked(module, file)));
             }
         }

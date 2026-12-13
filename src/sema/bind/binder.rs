@@ -311,6 +311,8 @@ pub(super) struct Binder<'f, 's> {
     /// An index in `label_edges` and an antecedent of that label. See `Label::indexed_edges`.
     edges_of_long_labels: crate::util::FxHashSet<(usize, FlowId)>,
     private_names_of_classes: crate::util::FxHashSet<(ClassId, Atom)>,
+    /// The symbol in `ambient_modules` for a container and a name.
+    ambient_modules_by_name: FxHashMap<(ScopeId, Atom), SymbolId>,
     /// `FlowFlagsReferenced`, one bit per flow node.
     referenced: Vec<u64>,
     /// The start flow node for functions without a body, where no outer narrowing applies.
@@ -443,6 +445,7 @@ impl<'f, 's> Binder<'f, 's> {
             label_edges: std::mem::take(&mut buffers.label_edges),
             edges_of_long_labels: Default::default(),
             private_names_of_classes: Default::default(),
+            ambient_modules_by_name: Default::default(),
             referenced: Vec::new(),
 
             start_of_signatures: FlowId::NONE,
@@ -3332,16 +3335,11 @@ impl<'f, 's> Binder<'f, 's> {
                     self.b.module_augmentations.push(name);
                 }
                 // `declareSymbol(GetLocals(container), ..)`: one symbol in each container.
-                let b = &self.b;
-                let is_in_container = |symbol: SymbolId| {
-                    matches!(b.symbols[symbol.idx()].decls.first(), Some(&Decl::Module(first))
-                        if b.container_scope(b.scopes[b.module_scope[first.idx()].idx()].parent)
-                            == container)
-                };
-                let existing = (b.ambient_modules.iter())
-                    .find(|a| a.0 == name && is_in_container(a.1))
-                    .map(|a| a.1);
-                match existing {
+                match self
+                    .ambient_modules_by_name
+                    .get(&(container, name))
+                    .copied()
+                {
                     Some(symbol) => {
                         self.add_declaration_to_symbol(symbol, Decl::Module(m), flags);
                         symbol
@@ -3349,6 +3347,7 @@ impl<'f, 's> Binder<'f, 's> {
                     None => {
                         let symbol = self.bind_anonymous_declaration(Decl::Module(m), flags, name);
                         self.b.ambient_modules.push((name, symbol, is_global));
+                        (self.ambient_modules_by_name).insert((container, name), symbol);
                         symbol
                     }
                 }

@@ -74,7 +74,6 @@ macro_rules! parser_options {
         parser_options!(
             $given;
             tables,
-            strikethrough,
             tasklists,
             hard_soft_breaks,
             wiki_links,
@@ -121,6 +120,9 @@ macro_rules! parser_options {
                 }
                 None => {}
             }
+            if given.strikethrough == Some(false) {
+                options.strikethrough = md::Strikethrough::Off;
+            }
             $(
                 if let Some(value) = given.$flag {
                     options.$flag = value;
@@ -129,6 +131,18 @@ macro_rules! parser_options {
         }
         options
     }};
+}
+
+/// Ahead of everything that copies a buffer.
+fn reject_oversized_buffer(global: &JSGlobalObject, input: JSValue) -> JsResult<()> {
+    match input.as_array_buffer(global) {
+        Some(buffer) if buffer.byte_len > MAX_INPUT_LEN => Err(parser_err_to_js(
+            global,
+            ParserError::InputTooLarge,
+            buffer.byte_len,
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Pins a buffer input for the render, which can re-enter JS; `None` for a string.
@@ -140,7 +154,7 @@ fn pin(global: &JSGlobalObject, input: &StringOrBuffer) -> JsResult<Option<Pinne
     // A view without an `ArrayBuffer` has nothing to pin.
     if value.materialize_array_buffer_view_buffer()
         && let Some(mut pinned) = PinnedArrayBuffer::pin(global, value)
-        && pinned.copy_if_freeable_while_pinned(global)
+        && pinned.copy_for_call_if_freeable_while_pinned()
     {
         return Ok(Some(pinned));
     }
@@ -216,6 +230,7 @@ pub(crate) fn render<'a>(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
@@ -300,6 +315,7 @@ fn render_ast(
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));
     }
 
+    reject_oversized_buffer(global_this, input_value)?;
     let Some(buffer) = StringOrBuffer::from_js_stable(global_this, input_value)? else {
         return Err(global_this
             .throw_invalid_arguments(format_args!("Expected a string or buffer to render")));

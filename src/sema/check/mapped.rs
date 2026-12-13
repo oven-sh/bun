@@ -1918,7 +1918,7 @@ impl<'p, 's> Checker<'p, 's> {
         let TypeNodeKind::Tuple(elems) = hir[node].kind else {
             return None;
         };
-        (!elems.is_empty() && elems.iter().all(|e| !hir[e].optional && !hir[e].is_rest()))
+        (!elems.is_empty() && elems.iter().all(|e| hir[e].form == TupleElemForm::Required))
             .then(|| elems.iter().count())
     }
 
@@ -3793,14 +3793,11 @@ impl<'p, 's> Checker<'p, 's> {
             if !self.check_cross_product_union(types) {
                 return TypeId::ERROR;
             }
-            let parts = self.parts(types[at]).to_vec();
-            let mut results = Vec::with_capacity(parts.len());
-            for part in parts {
+            return self.map_type(types[at], |checker, part| {
                 let mut with = types.to_vec();
                 with[at] = part;
-                results.push(self.template_type(texts, &with));
-            }
-            return self.union(&results);
+                checker.template_type(texts, &with)
+            });
         }
         if types.contains(&TypeId::WILDCARD) {
             return TypeId::WILDCARD;

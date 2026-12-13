@@ -1129,7 +1129,7 @@ impl<'p, 's> Checker<'p, 's> {
         let Some((first, _)) = self.first_identifier(file, name) else {
             return false;
         };
-        self.is_entity_name_visible(first, None, Meaning::ValueOfName, at, false)
+        self.is_entity_name_visible(first, None, Meaning::ValueOfName, at)
             .is_accessible()
     }
 
@@ -1546,7 +1546,7 @@ impl<'p, 's> Checker<'p, 's> {
                     let is_element = root != pat;
                     // `const { a } = require("m")` in JavaScript
                     let is_import_like = flags.contains(SymFlags::ALIAS)
-                        && hir.is_js
+                        && hir.is_js()
                         && matches!(bound.pat_parent[pat.idx()], PatParent::Prop(outer, _) | PatParent::Elem(outer, _)
                             if outer == root)
                         && !hir[d].flags.contains(Flags::EXPORT);
@@ -1591,15 +1591,14 @@ impl<'p, 's> Checker<'p, 's> {
         Some(aliases)
     }
 
-    /// `isEntityNameVisible` for a name that starts with the identifier `first`. `start` is its position in the file of
-    /// `at`, for `ErrorNode`.
+    /// `isEntityNameVisible` for a name that starts with the identifier `first`. `emitted_from` is its position in the
+    /// file of `at`, for `ErrorNode`, if the name is emitted (`shouldComputeAliasToMakeVisible`).
     pub(super) fn is_entity_name_visible(
         &mut self,
         first: Atom,
-        start: Option<u32>,
+        emitted_from: Option<u32>,
         meaning: Meaning,
         at: Enclosing,
-        should_compute_alias_to_make_visible: bool,
     ) -> Access {
         // With `SymbolFlagsExportValue`, an exported declaration is found as its local symbol. That has only the
         // declarations of this file, also if the export merges with an alias.
@@ -1616,13 +1615,13 @@ impl<'p, 's> Checker<'p, 's> {
         if meaning == Meaning::Type && self.flags_of(symbol).contains(SymFlags::TYPE_PARAMETER) {
             return Access::Accessible(Vec::new());
         }
-        match self.has_visible_declarations(symbol, should_compute_alias_to_make_visible) {
+        match self.has_visible_declarations(symbol, emitted_from.is_some()) {
             Some(aliases) => Access::Accessible(aliases),
             None => Access::Denied(DeniedAccess {
                 denial: Denial::NotAccessible,
                 symbol_name: self.atom_text(first),
                 module_name: Vec::new(),
-                error_node: start.map(|start| (start, self.end_of_name_at(at.file, start))),
+                error_node: emitted_from.map(|start| (start, self.end_of_name_at(at.file, start))),
             }),
         }
     }
@@ -2776,7 +2775,7 @@ impl<'p, 's> Checker<'p, 's> {
             result.module_name = self.symbol_text(module);
             // `ErrorNode`
             let enclosing_declaration = self.node_of_enclosing_declaration(at);
-            if enclosing_declaration.is_some() && self.hir(at.file).is_js {
+            if enclosing_declaration.is_some() && self.hir(at.file).is_js() {
                 let range = self.get_error_range_for_node(at.file, enclosing_declaration);
                 result.error_node = Some(range);
             }
@@ -3141,7 +3140,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         statements.extend(combined);
         let (file, files) = (self.file(), self.c.files());
         let module = files.module(file);
-        if hir.is_js
+        if hir.is_js()
             && (module.is_module() || module.is_commonjs())
             && let Some(equals) = files.export(files.file_symbol(file), known::export_equals)
             && files.decls_of(equals).len() > 1
@@ -5175,7 +5174,9 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 let name = self.text_of(ReusedNode::EntityName(class.extends));
                 let arguments = self.type_arguments_text(class.extends_args);
                 heritage = [b" extends ", &name[..], &arguments[..]].concat();
-            } else if matches!(hir[class.extends].kind, ExprKind::Null) {
+            } else if matches!(hir[class.extends].kind, ExprKind::Null)
+                && !is_parenthesized(hir, class.extends)
+            {
                 heritage = b" extends null".to_vec();
             } else if hir.kind(hir.node(c)) == Kind::ClassDeclaration {
                 self.tracker.get_symbol_accessibility_diagnostic = Context::ExtendsClause(base);
@@ -5340,7 +5341,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 Some(_) => self.unique_name(self.name(own_name)),
                 None => self.name(own_name).to_vec(),
             }
-        } else if is_export_equals && hir.is_js {
+        } else if is_export_equals && hir.is_js() {
             self.unique_name(b"_exports")
         } else {
             self.unique_name(b"_default")
@@ -5830,7 +5831,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
         let at = self.enclosing;
         let access = self
             .c
-            .is_entity_name_visible(first, Some(start), meaning, at, true);
+            .is_entity_name_visible(first, Some(start), meaning, at);
         self.tracker
             .handle_symbol_accessibility_error(self.c, access);
     }
@@ -6045,7 +6046,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             && !matches!(hir.data(node), NodeData::Param(p)
                 if self.c.requires_adding_implicit_undefined(file, p, Some(self.enclosing)))
         {
-            if !hir.is_js {
+            if !hir.is_js() {
                 self.visit_type(annotation, false);
                 return Ensured::Type(self.text_of(ReusedNode::Type(annotation)));
             }
@@ -6072,7 +6073,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
                 }
                 _ => None,
             },
-            NodeData::Expr(e) if hir.is_js && !self.c.bound(file).is_expando_declaration(e) => {
+            NodeData::Expr(e) if hir.is_js() && !self.c.bound(file).is_expando_declaration(e) => {
                 let ty = self.type_of_commonjs_declaration(e);
                 ty.map(|ty| self.c.widen_literal(ty))
             }

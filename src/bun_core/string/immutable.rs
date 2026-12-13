@@ -1926,28 +1926,16 @@ pub fn split_first_with_expected(self_: &[u8], expected: u8) -> Option<&[u8]> {
     None
 }
 
-#[derive(thiserror::Error, Debug, strum::IntoStaticStr)]
-pub enum PercentEncodeError {
-    #[error("OutOfMemory")]
-    OutOfMemory,
-    #[error("IncompleteUTF8")]
-    IncompleteUTF8,
-}
-
-pub fn percent_encode_write(
-    utf8_input: &[u8],
-    writer: &mut Vec<u8>,
-) -> Result<(), PercentEncodeError> {
+pub fn percent_encode_write(utf8_input: &[u8], writer: &mut Vec<u8>) {
     let mut remaining = utf8_input;
     while let Some(j) = index_of_needs_url_encode(remaining) {
         let j = j as usize;
         let safe = &remaining[0..j];
         remaining = &remaining[j..];
-        let code_point_len: usize = wtf8_byte_sequence_length_with_invalid(remaining[0]) as usize;
-        if remaining.len() < code_point_len {
-            crate::hint::cold();
-            return Err(PercentEncodeError::IncompleteUTF8);
-        }
+        let continuation = remaining[1..]
+            .iter()
+            .take_while(|&&byte| !is_utf8_char_boundary(byte));
+        let code_point_len = 1 + continuation.count();
 
         let to_encode = &remaining[0..code_point_len];
         remaining = &remaining[code_point_len..];
@@ -1966,7 +1954,6 @@ pub fn percent_encode_write(
 
     // Write the rest of the string
     writer.extend_from_slice(remaining);
-    Ok(())
 }
 
 /// JavaScript's `encodeURIComponent` on bytes: every byte but `A-Z a-z 0-9 - _ . ! ~ * ' ( )` becomes `%XX`.

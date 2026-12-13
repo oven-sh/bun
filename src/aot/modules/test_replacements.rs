@@ -39,7 +39,7 @@ enum LoadedObjectUse {
 
 impl FileBinder<'_, '_> {
     pub(super) fn note_what_a_spy_may_reach(&mut self) {
-        if !self.context.runs_tests {
+        if !self.context.runs_tests() {
             return;
         }
         let Some(source) = parsed_source(self.context.files, self.file) else {
@@ -194,7 +194,7 @@ impl FileBinder<'_, '_> {
     }
 
     pub(super) fn note_loads_handed_out(&mut self) {
-        if !self.context.runs_tests {
+        if !self.context.runs_tests() {
             return;
         }
         let (hir, bound, analysis, scan) = (self.hir, self.bound, self.analysis, self.scan);

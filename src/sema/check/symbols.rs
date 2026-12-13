@@ -9,7 +9,7 @@ use super::shape::{SpreadSymbolOptions, assignment_declaration};
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent, ScopeId, UNREACHABLE};
 use crate::check::services::SignatureKind;
-use crate::program::{EntityNameLookup, TransientKind, alias_like_expression};
+use crate::program::{EntityNameLookup, ExcludedMeanings, TransientKind, alias_like_expression};
 use smallvec::SmallVec;
 use std::rc::Rc;
 
@@ -497,11 +497,11 @@ impl<'p, 's> Checker<'p, 's> {
         // A stale entry above the alias hides it from `findResolutionCycleStartIndex`, so a nested
         // call may have resolved it too.
         let is_hidden_alias = table_flags.contains(SymFlags::ALIAS)
-            && self.hir(sym.file).is_js
+            && self.hir(sym.file).is_js()
             && self.is_below_stale_resolution(self.stack.len() - 1);
         let is_alias_in_cycle = table_flags.contains(SymFlags::ALIAS)
             && self.frames.last().is_some_and(|frame| frame.circular)
-            && self.hir(sym.file).is_js;
+            && self.hir(sym.file).is_js();
         let left = match is_module_exports {
             true => self.leave_without_pop(sym),
             false => self.leave(Query::Symbol(sym)),
@@ -616,7 +616,7 @@ impl<'p, 's> Checker<'p, 's> {
                 // As above. In JavaScript only if a nested call has assigned another type.
                 if table_flags.contains(SymFlags::ALIAS)
                     && ty != TypeId::UNRESOLVED
-                    && (!self.hir(sym.file).is_js
+                    && (!self.hir(sym.file).is_js()
                         || (self.p.symbol_types.get(&self.task, &sym))
                             .is_some_and(|assigned| assigned != ty))
                     && let Some(stored) = self.stored_in_cycle()
@@ -640,7 +640,7 @@ impl<'p, 's> Checker<'p, 's> {
                 let assigned = self.p.symbol_types.get(&self.task, &sym);
                 if assigned.is_none()
                     && table_flags.contains(SymFlags::ALIAS)
-                    && self.hir(sym.file).is_js
+                    && self.hir(sym.file).is_js()
                 {
                     self.provisional_aliases.insert(sym);
                 }
@@ -754,7 +754,7 @@ impl<'p, 's> Checker<'p, 's> {
         stored: Stored,
         serial: u64,
     ) -> TypeId {
-        if self.hir(alias.file).is_js
+        if self.hir(alias.file).is_js()
             && let Some(assigned) = self.p.symbol_types.get(&self.task, &alias)
             && assigned != ty
         {
@@ -1616,7 +1616,9 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSymbolFlagsEx(symbol, true /*excludeTypeOnlyMeanings*/, false /*excludeLocalMeanings*/)`
     pub(super) fn get_symbol_flags_ex(&mut self, symbol: Sym) -> SymFlags {
-        let table_flags = self.files().symbol_flags_ex(symbol, true, false);
+        let table_flags = self
+            .files()
+            .symbol_flags_ex(symbol, ExcludedMeanings::TypeOnly);
         self.symbol_flags_by_types(symbol, table_flags, true)
     }
 
@@ -2502,7 +2504,8 @@ impl<'p, 's> Checker<'p, 's> {
                 return;
             }
         }
-        if !self.report_errors_from_widening(ty) || self.hir(file).is_js && !self.is_check_js(file)
+        if !self.report_errors_from_widening(ty)
+            || self.hir(file).is_js() && !self.is_check_js(file)
         {
             return;
         }
@@ -2540,7 +2543,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// whose type resolves to `ty`: 7005, 7006 7019 7051, 7031.
     pub(super) fn report_implicit_any_of_name(&mut self, file: FileId, pat: PatId, ty: TypeId) {
         let (hir, bound) = (self.hir(file), self.bound(file));
-        if !self.module_options(file).no_implicit_any || hir.is_js && !self.is_check_js(file) {
+        if !self.module_options(file).no_implicit_any || hir.is_js() && !self.is_check_js(file) {
             return;
         }
         if let PatParent::Param(root) = root_declaration(bound, pat)
@@ -3814,7 +3817,7 @@ impl<'p, 's> Checker<'p, 's> {
         file: FileId,
         widened: TypeId,
     ) -> Option<TypeId> {
-        if !self.hir(file).is_js {
+        if !self.hir(file).is_js() {
             self.implicit_any_in_non_strict_file(file, widened)
         } else if self.is_empty_literal_type(widened) {
             Some(TypeId::ANY)
@@ -3827,7 +3830,7 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// Without `strictNullChecks`, `getWidenedType` turns `null` and `undefined` into `any`, and `[]` into `any[]`.
     fn implicit_any_in_non_strict_file(&mut self, file: FileId, widened: TypeId) -> Option<TypeId> {
-        if self.hir(file).is_js || !self.is_non_strict_file_in_strict_program(file) {
+        if self.hir(file).is_js() || !self.is_non_strict_file_in_strict_program(file) {
             None
         } else if matches!(widened, TypeId::NULL | TypeId::UNDEFINED) {
             Some(TypeId::ANY)
@@ -5405,7 +5408,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.get_accessor_of_kind(declarations, expected)
     }
 
-    fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
+    pub(super) fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
         let bound = self.bound(file);
         match bound.fns[func.idx()].owner {
             FnOwner::Member(m) => Some(Decl::Member(m)),
@@ -5514,7 +5517,7 @@ impl<'p, 's> Checker<'p, 's> {
         let closed_a_cycle = closed_a_cycle.map(|frame| frame.serial);
         let left = self.leave(Query::Return(file, func));
         if let Some(serial) = closed_a_cycle
-            && self.hir(file).is_js
+            && self.hir(file).is_js()
         {
             self.keep_types_found_in_cycle(file, func, ty, serial, left.is_err());
         }
@@ -6334,7 +6337,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.task.commit_only_between_files();
         let visited = self.task.file;
         self.task.discard_unless_first(|| {
-            visited.is_some_and(|file| self.files().module(file).is_closed)
+            visited.is_some_and(|file| self.files().module(file).is_closed())
                 && (!reports && self.stack.iter().all(|q| q.syntax() == visited)
                     || self.are_reachable_only_by_importers(&[Query::Shape(ty)]))
         });
@@ -7219,7 +7222,7 @@ impl<'p, 's> Checker<'p, 's> {
         if files.options.lib_replacement {
             return false;
         }
-        let is_lib = |file: FileId| files.module(file).is_lib;
+        let is_lib = |file: FileId| files.module(file).is_lib();
         let (Some(iterable), Some(interface)) = (
             files.global_type_of_arity(known::Iterable, 3),
             files.global_type_of_arity(name, arity),

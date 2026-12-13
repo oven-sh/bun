@@ -171,11 +171,11 @@
   "src/runtime/node/fs_events.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [
-      "CoreFoundation"
+      "CoreFoundation",
+      "StartedStream"
     ],
     "unsafe impl Sync": [
-      "CoreFoundation",
-      "FSEventsLoop"
+      "CoreFoundation"
     ]
   },
   "src/runtime/node/memory_pressure.rs": {
@@ -196,8 +196,7 @@
       "ReaddirSubtask"
     ],
     "unsafe impl Send": [
-      "AsyncFSTask<R, A, F>",
-      "AsyncReaddirRecursiveTask"
+      "AsyncFSTask<R, A, F>"
     ]
   },
   "src/runtime/node/node_fs_stat_watcher.rs": {

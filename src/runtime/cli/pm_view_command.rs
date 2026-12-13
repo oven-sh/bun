@@ -184,11 +184,7 @@ pub(crate) fn view(
     'brk: {
         let mut not_found = bun_install::Error::NoMatchingVersion;
         'from_versions: {
-            if let Some(versions_obj) = json.get_object(b"versions") {
-                let versions_e_obj = versions_obj
-                    .data
-                    .e_object()
-                    .expect("infallible: variant checked");
+            if let Some(versions_e_obj) = json.get(b"versions").and_then(|it| it.data.e_object()) {
                 let versions = versions_e_obj.properties.slice();
                 versions_len = versions.len();
 
@@ -210,7 +206,8 @@ pub(crate) fn view(
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
                     let parsed_version = Semver::Version::parse(sliced_version);
-                    if parsed_version.valid && parsed_version.version.max().eql(wanted_version) {
+                    if parsed_version.is_valid() && parsed_version.version.max().eql(wanted_version)
+                    {
                         let value = prop.value.expect("infallible: prop has value");
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
@@ -298,11 +295,7 @@ pub(crate) fn view(
 
     // Versions are handled specially, because npm normalizes them: only the valid ones, in semver
     // order.
-    if let Some(versions_object) = json.get_object(b"versions") {
-        let versions_e_obj = versions_object
-            .data
-            .e_object()
-            .expect("infallible: variant checked");
+    if let Some(versions_e_obj) = json.get(b"versions").and_then(|it| it.data.e_object()) {
         let mut keys: Vec<(Semver::Version, &[u8], ast::Expr)> = Vec::with_capacity(versions_len);
         for prop in versions_e_obj.properties.slice() {
             let Some(key) = prop.key else { continue };
@@ -310,7 +303,7 @@ pub(crate) fn view(
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
-            if parsed.valid {
+            if parsed.is_valid() {
                 keys.push((parsed.version.min(), text, key));
             }
         }
@@ -444,8 +437,8 @@ pub(crate) fn view(
         .filter(|license| !license.is_empty())
         .unwrap_or(b"Proprietary");
     let dependencies_object = manifest
-        .get_object(b"dependencies")
-        .map(|deps| deps.data.e_object().expect("infallible: variant checked"));
+        .get(b"dependencies")
+        .and_then(|deps| deps.data.e_object());
     let dependencies = (dependencies_object.as_ref())
         .map(|deps| deps.properties.slice())
         .unwrap_or_default();
@@ -546,15 +539,9 @@ pub(crate) fn view(
         }
     }
 
-    if let Some(tags_obj) = json.get_object(b"dist-tags") {
+    if let Some(tags_obj) = json.get(b"dist-tags").and_then(|it| it.data.e_object()) {
         prettyln!("\n<b>dist-tags<r><d>:<r>");
-        for prop in tags_obj
-            .data
-            .e_object()
-            .expect("infallible: variant checked")
-            .properties
-            .slice()
-        {
+        for prop in tags_obj.properties.slice() {
             let (Some(tag), Some(val)) = (
                 prop.key.and_then(|key| key.as_string(&bump)),
                 prop.value.and_then(|value| value.as_string(&bump)),

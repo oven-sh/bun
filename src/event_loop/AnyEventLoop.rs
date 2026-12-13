@@ -304,16 +304,6 @@ impl EventLoopHandle {
         EnteredEventLoop(self)
     }
 
-    /// Owning thread: the weak poster other threads use to deliver JS-loop
-    /// tasks to this handle's VM; `None` for a mini loop (post to it directly —
-    /// it is owned by, and outlives the work of, its thread).
-    pub fn js_poster(&self) -> Option<JsPoster> {
-        match self {
-            EventLoopHandle::Js { owner } => Some(owner.js_poster()),
-            EventLoopHandle::Mini(_) => None,
-        }
-    }
-
     pub fn r#loop(self) -> &'static UwsLoop {
         match self {
             EventLoopHandle::Js { owner } => owner.uws_loop(),

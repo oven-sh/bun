@@ -66,7 +66,6 @@ pub(crate) fn make_formatter(global: &JSGlobalObject) -> ConsoleObject::Formatte
     let mut formatter = ConsoleObject::Formatter::new(global);
     formatter.quote_strings = true;
     formatter.dom_printer = Some(super::dom_format::print_in_message);
-    formatter.call_own_getters = true;
     formatter
 }
 

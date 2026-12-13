@@ -1,25 +1,12 @@
-//! Which function can run which.
+//! All that a function can run, and more. What proves that something does not happen needs this,
+//! and what looks for a way that it does needs [`crate::calls`].
 
+use crate::calls::Edge;
 use crate::ir::*;
 use crate::{FastMap, FastSet, World};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub enum Edge {
-    /// The types decide the callee. A call of an `extern` declaration leads to the workspace's
-    /// definition of it too.
-    Direct,
-    /// To an implementation of the workspace's trait method that `dyn` or generic code calls.
-    Virtual,
-    /// To a closure or a function that the body hands on as a value.
-    Value,
-    /// To a `Drop::drop` that dropping a value can run.
-    Drop,
-    /// To a method that a function outside the workspace can call on what it is given.
-    Hook,
-}
-
 #[derive(Default)]
-pub struct Calls {
+pub struct MayCall {
     callees: FastMap<Def, Vec<(Def, Edge)>>,
     callers: FastMap<Def, Vec<(Def, Edge)>>,
     /// The bodies that call a function pointer, or a closure of a type that they do not know.
@@ -28,9 +15,9 @@ pub struct Calls {
     hooks: Vec<Vec<Def>>,
 }
 
-impl Calls {
-    pub(crate) fn new(world: &World) -> Calls {
-        let mut calls = Calls::default();
+impl MayCall {
+    pub(crate) fn new(world: &World) -> MayCall {
+        let mut calls = MayCall::default();
         let mut of_adt = FastMap::default();
         let mut methods: FastMap<Def, Vec<Def>> = FastMap::default();
         for func in world.funcs() {
@@ -84,7 +71,7 @@ impl Calls {
                     out.extend(self.drops(ty).iter().map(|&it| (it, Edge::Drop)));
                 }
                 Term::Call { callee, args, .. } => {
-                    let targets = world.targets(callee);
+                    let targets = targets(world, callee);
                     *indirect |= world.is_indirect(callee);
                     out.extend(targets);
                     if callee.resolved().is_some_and(|it| !world.is_member(it)) {
@@ -122,7 +109,7 @@ impl Calls {
                 let own = (of_adt.entry(*def)).or_insert_with(|| declared_drops(world, *def));
                 held.flatten().chain(own.iter()).copied().collect()
             }
-            TyKind::Tuple(items) | TyKind::Closure(_, items) => {
+            TyKind::Tuple(items) | TyKind::Closure(_, items, _) => {
                 let held = items.iter().flat_map(|&it| self.drops(it));
                 held.copied().collect()
             }
@@ -206,7 +193,7 @@ impl Calls {
     }
 }
 
-fn never_drops(path: &str) -> bool {
+pub(crate) fn never_drops(path: &str) -> bool {
     matches!(
         path,
         "core::mem::manually_drop::ManuallyDrop"
@@ -250,26 +237,25 @@ fn declared_drops(world: &World, start: Def) -> Vec<Def> {
     found
 }
 
-impl World {
-    /// The functions that a call can enter, as far as they are known.
-    pub fn targets(&self, callee: &Callee) -> Vec<(Def, Edge)> {
-        match *callee {
-            Callee::Pointer(_) => Vec::new(),
-            Callee::Fn {
-                resolved: Some(to), ..
-            } => [Some(to), self.linked(to)]
-                .into_iter()
-                .flatten()
-                .map(|it| (it, Edge::Direct))
-                .collect(),
-            Callee::Fn { def, .. } if self.is_member(def) => (self.implementors(def).iter())
-                .chain([&def])
-                .map(|&it| (it, Edge::Virtual))
-                .collect(),
-            Callee::Fn { def, .. } => vec![(def, Edge::Direct)],
-        }
+pub(crate) fn targets(world: &World, callee: &Callee) -> Vec<(Def, Edge)> {
+    match *callee {
+        Callee::Pointer(_) => Vec::new(),
+        Callee::Fn {
+            resolved: Some(to), ..
+        } => [Some(to), world.linked(to)]
+            .into_iter()
+            .flatten()
+            .map(|it| (it, Edge::Direct))
+            .collect(),
+        Callee::Fn { def, .. } if world.is_member(def) => (world.implementors(def).iter())
+            .chain([&def])
+            .map(|&it| (it, Edge::Virtual))
+            .collect(),
+        Callee::Fn { def, .. } => vec![(def, Edge::Direct)],
     }
+}
 
+impl World {
     pub fn is_indirect(&self, callee: &Callee) -> bool {
         match callee {
             Callee::Pointer(_) => true,
@@ -294,6 +280,6 @@ impl World {
         matches!(info.kind, DefKind::Fn | DefKind::Method)
             && !info.flags.has(outside)
             && self.func(def).is_some_and(|it| it.implements.is_none())
-            && !(self.calls().callers(def).iter()).any(|it| it.1 == Edge::Value)
+            && !(self.may_call().callers(def).iter()).any(|it| it.1 == Edge::Value)
     }
 }

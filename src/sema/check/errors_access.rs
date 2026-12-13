@@ -752,7 +752,7 @@ impl<'p> Checker<'p, '_> {
         let hir = self.hir(file);
         // `bindThisPropertyAssignment`: `this.name = value` in a member of the literal declares `name` among its
         // members.
-        if hir.is_js
+        if hir.is_js()
             && let Some(&(_, Decl::ThisProperty(first))) = self
                 .declarations_of_member(file, Decl::Property(literal_member))
                 .first()

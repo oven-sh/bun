@@ -117,13 +117,9 @@ impl<'bump> DashedIdentReference<'bump> {
                 }
                 _ => None,
             };
-            let name = dest.css_module.as_ref().unwrap().reference_dashed(
-                bump,
-                self.ident.v,
-                self.from,
-                specifier_path,
-                source_index,
-            );
+            let name = dest.css_module.as_ref().and_then(|module| {
+                module.reference_dashed(bump, self.ident.v, self.from, specifier_path, source_index)
+            });
             if let Some(name) = name {
                 dest.write_str(b"--")?;
                 return dest.serialize_name(name);

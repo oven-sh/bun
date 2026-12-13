@@ -120,21 +120,15 @@ impl<'a> Queue<'a> {
 
 // ───────────────────────────── what the stages store ─────────────────────────────
 
-/// `type` of a declared prop type.
-#[derive(Copy, Clone, PartialEq, Eq)]
-pub(crate) enum PropTypeKind {
-    Shape,
-    Exact,
-    Object,
-    Union,
-}
-
-/// `children` of a declared prop type.
+/// `type` of a declared prop type, with its `children`.
 #[derive(Clone, Default)]
-pub(crate) enum Children<'a> {
+pub(crate) enum PropTypeKind<'a> {
+    /// Neither is set.
     #[default]
-    None,
-    Named(DeclaredPropTypes<'a>),
+    Any,
+    Shape(DeclaredPropTypes<'a>),
+    Exact(DeclaredPropTypes<'a>),
+    Object(DeclaredPropTypes<'a>),
     Union(Vec<DeclaredPropType<'a>>),
 }
 
@@ -160,8 +154,7 @@ impl Requirement {
 /// default is `{}`, which accepts everything.
 #[derive(Clone, Default)]
 pub(crate) struct DeclaredPropType<'a> {
-    pub(crate) kind: Option<PropTypeKind>,
-    pub(crate) children: Children<'a>,
+    pub(crate) kind: PropTypeKind<'a>,
     pub(crate) full_name: Option<Cow<'a, [u8]>>,
     pub(crate) name: Option<Cow<'a, [u8]>>,
     pub(crate) node: Option<Node<'a>>,
@@ -255,27 +248,40 @@ impl<'a> DeclaredPropTypes<'a> {
     }
 }
 
+/// The syntax that reads a prop.
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(crate) enum PropRead {
+    /// `props.a`, `props[1]`
+    Member,
+    /// `{ a } = props`, where `node.kind === "init"`
+    PatternKey,
+    /// The same with a number: `{ 1: a } = props`
+    NumericPatternKey,
+}
+
 /// An element of `usedPropTypes`.
 #[derive(Clone)]
 pub(crate) struct UsedPropType<'a> {
     pub(crate) name: &'a [u8],
-    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
-    pub(crate) is_number: bool,
     pub(crate) all_names: SmallVec<[&'a [u8]; 2]>,
     /// The range of `node`.
     pub(crate) at: Span,
-    /// `node.kind === "init"`
-    pub(crate) is_property: bool,
+    pub(crate) read_by: PropRead,
 }
 
 impl<'a> UsedPropType<'a> {
+    /// `typeof name !== "string"`: a pattern's key `1`, as opposed to the `"1"` of `props[1]`.
+    pub(crate) fn is_number(&self) -> bool {
+        self.read_by == PropRead::NumericPatternKey
+    }
+
     /// The key upstream's `usedPropTypesAreEquivalent` compares: `name` and `allNames.join("")`.
     fn equivalence(&self) -> (&'a [u8], bool, Cow<'a, [u8]>) {
         let all_names = match self.all_names.as_slice() {
             [only] => Cow::Borrowed(*only),
             all_names => Cow::Owned(all_names.concat()),
         };
-        (self.name, self.is_number, all_names)
+        (self.name, self.is_number(), all_names)
     }
 }
 
@@ -472,7 +478,7 @@ impl<'a> ComponentList<'a> {
                 continue;
             };
             let used = uncertain.used_prop_types.iter().flatten();
-            let mut new_used_props = used.filter(|it| !it.is_property).cloned();
+            let mut new_used_props = used.filter(|it| it.read_by == PropRead::Member).cloned();
             let (props_list, equivalents) = used_prop_types.entry(component).or_default();
             equivalents.merge_used_prop_types(props_list, &mut new_used_props);
         }

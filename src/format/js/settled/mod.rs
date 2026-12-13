@@ -47,7 +47,7 @@ pub struct Scratch {
     reduced: Vec<u8>,
     /// See [`Parser::has_skipped`].
     has_skipped: bool,
-    has_semicolons: bool,
+    semicolons: Semicolons,
     has_carriage_returns: bool,
     /// The text without carriage returns
     lines: Vec<u8>,
@@ -222,14 +222,14 @@ fn check_with(
     let style = Style {
         quote: options.quote_style.as_byte(),
         jsx_quote: options.jsx_quote_style.as_byte(),
-        has_semicolons: options.semicolons.is_always(),
+        semicolons: options.semicolons,
         inside_braces: if options.bracket_spacing.value() {
             Gap::Space
         } else {
             Gap::None
         },
-        avoids_arrow_parentheses: options.arrow_parentheses.is_as_needed(),
-        has_one_attribute_per_line: options.attribute_position == AttributePosition::Multiline,
+        arrow_parentheses: options.arrow_parentheses,
+        attribute_position: options.attribute_position,
         has_consistent_keys: options.quote_properties.is_consistent(),
     };
     let (tree, buffers) = (
@@ -250,8 +250,8 @@ fn check_with(
     let verdict = match check_file(&mut parser, &mut formatter, file, imports, scratch) {
         Some(true) => Verdict::Formatted,
         Some(false) if !parser.are_statements_linked() && language != Language::Dts => {
-            scratch.has_skipped = parser.has_skipped;
-            scratch.has_semicolons = options.semicolons.is_always();
+            scratch.has_skipped = parser.has_skipped();
+            scratch.semicolons = options.semicolons;
             scratch.reduce(text)
         }
         _ => Verdict::Unknown,
@@ -285,17 +285,17 @@ impl Elision {
     }
 
     /// What's before and after the [`PLACEHOLDER`].
-    fn around_placeholder(self, has_semicolons: bool) -> [&'static [u8]; 2] {
-        let before: &[u8] = match (self.has_module_syntax, has_semicolons) {
+    fn around_placeholder(self, semicolons: Semicolons) -> [&'static [u8]; 2] {
+        let before: &[u8] = match (self.has_module_syntax, semicolons) {
             (false, _) => b"",
-            (true, true) => b"export {};\n",
-            (true, false) => b"export {}\n",
+            (true, Semicolons::Always) => b"export {};\n",
+            (true, Semicolons::AsNeeded) => b"export {}\n",
         };
-        let after: &[u8] = match (self.has_comments, has_semicolons) {
-            (false, false) => b"",
-            (false, true) => b";",
-            (true, false) => b" //",
-            (true, true) => b"; //",
+        let after: &[u8] = match (self.has_comments, semicolons) {
+            (false, Semicolons::AsNeeded) => b"",
+            (false, Semicolons::Always) => b";",
+            (true, Semicolons::AsNeeded) => b" //",
+            (true, Semicolons::Always) => b"; //",
         };
         [before, after]
     }
@@ -306,7 +306,7 @@ impl Scratch {
         self.reduced.clear();
         let mut at = 0;
         for &elision in &self.elisions {
-            let [before, after] = elision.around_placeholder(self.has_semicolons);
+            let [before, after] = elision.around_placeholder(self.semicolons);
             let kept = text.get(at..elision.start as usize).unwrap_or_default();
             if strings::contains(kept, PLACEHOLDER.as_bytes()) {
                 return Verdict::Unknown;
@@ -348,7 +348,7 @@ impl Scratch {
         require(!self.has_skipped && !self.has_carriage_returns)?;
         let (mut out, mut rest) = (Vec::with_capacity(text.len() + 64), formatted);
         for &elision in &self.elisions {
-            let [before, after] = elision.around_placeholder(self.has_semicolons);
+            let [before, after] = elision.around_placeholder(self.semicolons);
             let (kept, placeholder) = strings::split_once(rest, PLACEHOLDER.as_bytes())?;
             let kept = kept.strip_suffix(before)?;
             let lines = kept.strip_suffix(elision.indentation(text))?;

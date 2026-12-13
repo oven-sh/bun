@@ -122,14 +122,14 @@ impl Writable {
         // SAFETY: fn contract.
         let create_writer = |result, blob| unsafe { StaticPipeWriter::create(owner, result, blob) };
 
-        if matches!(stdio, Stdio::Pipe) {
-            let _ = bun_sys::set_nonblocking(result.as_ref().unwrap().fd());
-        }
-
         match stdio {
             Stdio::Dup2(_) => panic!("TODO dup2 stdio"),
             Stdio::Pipe | Stdio::ReadableStream(_) => {
-                let pipe_ref = match FileSink::create_with_pipe(evtloop, result.unwrap()) {
+                let pipe = result.unwrap();
+                if matches!(stdio, Stdio::Pipe) {
+                    let _ = bun_sys::set_nonblocking(pipe.fd());
+                }
+                let pipe_ref = match FileSink::create_with_pipe(evtloop, pipe) {
                     Ok(pipe_ref) => pipe_ref,
                     Err(err) => {
                         if let Stdio::ReadableStream(rs) = &mut stdio {

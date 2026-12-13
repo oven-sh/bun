@@ -1,7 +1,7 @@
 use super::view::NodeShape;
 use super::{DefaultHolder, PatternNode};
-use crate::ir::generated::{BlockRole, IteratorCompletion, IteratorKind};
-use crate::ir::{Edge, TypeTable, ValueId};
+use crate::ir::generated::{IteratorCompletion, IteratorKind};
+use crate::ir::{Edge, HandlerRole, TypeTable, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::control::{CleanupLanding, CleanupPath};
 use crate::lower::iteration::{IteratorStep, PatternShape};
@@ -24,7 +24,7 @@ pub(super) fn destructure_array(
     let iterator = lowering.emit_iterator_open(value, IteratorKind::Sync, Some(shape));
     let position = lowering.position();
     lowering.destructured_position = None;
-    lowering.begin_cleanup(BlockRole::IterationCleanup, Some(iterator));
+    lowering.begin_cleanup(HandlerRole::IterationCleanup(iterator));
     for (index, element) in elements.iter().enumerate() {
         let prepared = lowering.prepare_target(element.target);
         let read = if element.is_rest {

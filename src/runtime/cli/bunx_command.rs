@@ -106,7 +106,7 @@ pub(crate) fn count_cached_packages(base: &[u8]) -> usize {
     let mut count = 0;
     while let Ok(Some(entry)) = entries.next() {
         // The files are the locks beside the trees.
-        count += usize::from(entry.kind != bun_sys::EntryKind::File);
+        count += usize::from(entry.kind() != bun_sys::EntryKind::File);
     }
     count
 }
@@ -361,6 +361,7 @@ impl BunxCommand {
             && name != b".."
             && strings::index_of_char(name, b'/').is_none()
             && strings::index_of_char(name, b'\\').is_none()
+            && !strings::contains_char(name, 0)
     }
 
     /// Returns the package's bin named `preferred` if it has one, and otherwise its first bin.
@@ -414,6 +415,7 @@ impl BunxCommand {
                         && let Some(name) = name_expr.as_utf8_string_literal()
                         && !name.is_empty()
                         && let Some(target) = bin_expr.as_utf8_string_literal()
+                        && !strings::contains_char(target, 0)
                     {
                         let bin_name = bun_install::dependency::unscoped_package_name(name);
                         if Self::is_safe_bin_name(bin_name) {
@@ -440,7 +442,7 @@ impl BunxCommand {
                 |name: &[u8]| package_bin(name, &[&dir_name, &b"/"[..], name].concat());
             let mut first: Option<PackageBin> = None;
             while let Ok(Some(current)) = iterator.next() {
-                if current.kind == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
+                if current.kind() == bun_sys::EntryKind::File && !current.name.slice().is_empty() {
                     if current.name.slice_u8() == preferred {
                         return Ok(bin_in_dir(preferred));
                     }

@@ -812,7 +812,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
     fn flow_tuple_element(&mut self) {
         let start = self.pos();
         let has_dots = self.eat(T::DotDotDot);
-        let (mut name, mut optional, mut ty) = (Atom::NONE, false, TypeNodeId::NONE);
+        let (mut name, mut ty) = (Atom::NONE, TypeNodeId::NONE);
+        let mut form = match has_dots {
+            true => TupleElemForm::Rest,
+            false => TupleElemForm::Required,
+        };
         if !has_dots {
             let is_variance =
                 matches!(self.token(), T::Plus | T::Minus) || self.is_at_variance_keyword();
@@ -822,9 +826,11 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
         }
         if self.is_at_label() {
             (name, ..) = self.word();
-            optional = self.eat(T::Question);
-            if optional && has_dots {
-                self.fail();
+            if self.eat(T::Question) {
+                match has_dots {
+                    true => self.fail(),
+                    false => form = TupleElemForm::Optional,
+                }
             }
             self.expect(T::Colon);
         }
@@ -837,9 +843,7 @@ impl<const GENERAL: bool> Parser<'_, GENERAL> {
             written: ty,
             member_type: TupleMemberType::Plain,
             name,
-            optional,
-            rest: has_dots,
-            has_dots,
+            form,
             start,
             end: self.prev_end(),
         });

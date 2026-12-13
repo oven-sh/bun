@@ -18,14 +18,14 @@ use bun_lint::js_plugin::{Host, ParseAgain, Route};
 use bun_lint::language::Parser;
 use bun_lint::languages::{Dialect, LineBreaks, Parsed};
 use bun_lint::linter::{
-    Again, Ending, LintMessage, LintOptions, LintResult, ResolvedConfig, RuleId, Suggestion,
-    apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
+    Again, Ending, LintMessage, LintOptions, LintResult, LintStatus, ResolvedConfig, RuleId,
+    Suggestion, apply_fixes, is_parse_error, is_redeclaration, may_be_misread, redeclarations,
 };
 use bun_lint::rule::{Kind, Plugin};
 use bun_lint_graph::Graph;
 use bun_sema::atom::Intern;
 use bun_sema::bind::{BindOptions, Recycled, bind_for_lint_in};
-use bun_sema::resolve::ScriptKind;
+use bun_sema::resolve::{ScriptKind, SummaryOptions};
 use bun_sema::session::Session;
 use bun_threading::Guarded;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ pub(crate) struct Context<'c, 'm> {
     /// which is the only kind that files are handed to `eslint` with. They get no result. Also the blocks that processors
     /// find in files, like `a.md/0_0.css`.
     pub(crate) needs_eslint: &'c Guarded<Vec<(Vec<u8>, Flavor)>>,
-    /// Why files were [handed back](LintResult::handed_back), and how many for each reason.
+    /// Why files were [handed back](LintStatus::HandedBack), and how many for each reason.
     pub(crate) handed_back: &'c Guarded<Vec<(Reason, usize)>>,
     /// oxlint's errors about TypeScript config files that produced no program, so no rule that needs types ran on their
     /// files: `typescript(tsconfig-error)`.
@@ -418,7 +418,8 @@ impl Context<'_, '_> {
             physical_path_len: Some(physical_path_len),
             ..How::default()
         };
-        Some(self.verify_as(path, text, config, &how)).filter(|it| !it.needs_another_linter)
+        Some(self.verify_as(path, text, config, &how))
+            .filter(|it| it.status != LintStatus::NeedsAnotherLinter)
     }
 
     /// Like [`Self::verify`], for text in `dialect`, which isn't JavaScript. `physical_path_len` is set if the text is
@@ -489,9 +490,10 @@ impl Context<'_, '_> {
 
     /// Lints a file again. `modules` lists the files that need it once every file has been linted.
     pub(crate) fn lint_again(&self, result: &mut FileResult) -> Result<(), Fatal> {
-        let Some(config) = result.linted.as_ref().map(|it| Arc::clone(&it.config)) else {
+        let Some(before) = &mut result.linted else {
             return Ok(());
         };
+        let config = Arc::clone(&before.config);
         let path = paths::from_native(&result.path);
         let text = match result.text.take() {
             Some(text) => text,
@@ -506,7 +508,7 @@ impl Context<'_, '_> {
         let previous = LintResult {
             messages,
             suppressed: std::mem::take(&mut result.suppressed),
-            run_keys: std::mem::take(&mut result.run_keys),
+            run_keys: std::mem::take(&mut before.run_keys),
             ..LintResult::default()
         };
         let again = Again {
@@ -569,14 +571,11 @@ impl Context<'_, '_> {
             None => (as_what.script.map(|it| it.kind).or(how.script_kind), text),
         };
         bun_sema_parser::with_summary(
-            how.dialect,
+            SummaryOptions { script_kind, ..how },
             (arena, session),
             path,
-            script_kind,
             text,
             self.atoms.for_current_thread(),
-            how.experimental_decorators,
-            how.every_file_is_a_module,
             |hir, atoms| {
                 let bind_options = BindOptions {
                     emit_standard_class_fields: true,
@@ -672,7 +671,7 @@ impl Context<'_, '_> {
         // This is a processor's block that may be misread. Don't lint it. The caller decides what to do with it.
         if as_what.physical_path_len.is_some() && may_be_misread(file) {
             return LintResult {
-                needs_another_linter: true,
+                status: LintStatus::NeedsAnotherLinter,
                 ..LintResult::default()
             };
         }
@@ -766,7 +765,7 @@ impl Context<'_, '_> {
                     ..How::default()
                 };
                 let result = self.verify_as(path_to_verify, text, config, &how);
-                needs_types |= result.needs_types;
+                needs_types |= result.status == LintStatus::NeedsTypes;
                 result
             },
         );
@@ -834,11 +833,14 @@ impl Context<'_, '_> {
     ) -> FileResult {
         let counts = Counts::of(&result.messages);
         let is_reported = !result.messages.is_empty() || !result.suppressed.is_empty();
-        if config.may_hand_back() && text.len() < bun_lint::js_plugin::HEAVY && !result.needs_types
+        if config.may_hand_back()
+            && text.len() < bun_lint::js_plugin::HEAVY
+            && result.status != LintStatus::NeedsTypes
         {
-            (self.js_plugins).report_realm_need(text.len() as u64, result.handed_back.is_some());
+            let is_handed_back = matches!(result.status, LintStatus::HandedBack(_));
+            (self.js_plugins).report_realm_need(text.len() as u64, is_handed_back);
         }
-        if let Some(reason) = result.handed_back {
+        if let LintStatus::HandedBack(reason) = result.status {
             let mut all = self.handed_back.lock();
             match all.iter_mut().find(|it| it.0 == reason) {
                 Some(entry) => entry.1 += 1,
@@ -858,10 +860,15 @@ impl Context<'_, '_> {
             counts,
             text: (is_fixed || (self.keeps_text && is_reported)).then_some(text),
             line_starts: result.line_starts.filter(|_| !is_fixed && is_reported),
-            run_keys: result.run_keys,
             messages: result.messages,
             suppressed: result.suppressed,
-            thrown: result.thrown,
+            thrown: match result.status {
+                LintStatus::Thrown(thrown) => Some(thrown),
+                LintStatus::Linted
+                | LintStatus::HandedBack(_)
+                | LintStatus::NeedsAnotherLinter
+                | LintStatus::NeedsTypes => None,
+            },
             had_types: false,
             is_fixed,
             fixes: 0,
@@ -869,6 +876,7 @@ impl Context<'_, '_> {
             linted: Some(Linted {
                 config: Arc::clone(config),
                 has_source: !is_fixed && counts.errors + counts.warnings > 0,
+                run_keys: result.run_keys,
             }),
             deprecated: None,
         }

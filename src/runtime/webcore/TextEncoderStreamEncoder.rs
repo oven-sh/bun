@@ -142,7 +142,7 @@ impl TextEncoderStreamEncoder {
                     let converted = strings::utf16_codepoint_with_fffd(&[lead, maybe_trail]);
                     // shouldn't fail because `u16_is_trail` is true and `pending_lead_surrogate` is always
                     // a valid lead.
-                    debug_assert!(!converted.fail);
+                    debug_assert!(!converted.failed());
 
                     let sequence = strings::wtf8_sequence(converted.code_point);
 

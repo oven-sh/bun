@@ -355,20 +355,13 @@ fn ast_atom_to_json(atom: &ast::Atom<'_>, out: &mut Vec<u8>) {
 
 fn ast_group_to_json(group: &ast::Group<'_>, out: &mut Vec<u8>) {
     use std::io::Write as _;
-    out.extend_from_slice(b"{\"bubble_up\":");
     match group.bubble_up.get() {
-        None => out.extend_from_slice(b"null"),
-        Some(bubble_up) => {
+        None => out.extend_from_slice(b"{\"bubble_up\":null,\"bubble_up_next\":null"),
+        Some((bubble_up, next)) => {
             // Optional pointers are encoded as the pointer address.
-            let _ = write!(out, "{}", std::ptr::from_ref(bubble_up) as usize);
+            let address = std::ptr::from_ref(bubble_up) as usize;
+            let _ = write!(out, "{{\"bubble_up\":{address},\"bubble_up_next\":{next}");
         }
-    }
-    out.extend_from_slice(b",\"bubble_up_next\":");
-    match group.bubble_up_next.get() {
-        Some(n) => {
-            let _ = write!(out, "{}", n);
-        }
-        None => out.extend_from_slice(b"null"),
     }
     out.extend_from_slice(b",\"atoms\":");
     match &group.atoms {
@@ -406,9 +399,9 @@ pub mod ast {
     }
 
     pub struct Group<'a> {
-        /// BACKREF: child points back to owning parent Group (LIFETIMES.tsv).
-        pub(crate) bubble_up: Cell<Option<&'a Group<'a>>>,
-        pub(crate) bubble_up_next: Cell<Option<u16>>,
+        /// BACKREF: child points back to owning parent Group (LIFETIMES.tsv),
+        /// with the index of the parent's atom to go on at.
+        pub(crate) bubble_up: Cell<Option<(&'a Group<'a>, u16)>>,
         pub(crate) atoms: GroupAtoms<'a>,
     }
 
@@ -491,8 +484,7 @@ fn expand_nested<'a>(
 ) -> Result<(), ExpandError> {
     if let ast::GroupAtoms::Single(_) = root.atoms {
         if start > 0 {
-            if let Some(bubble_up) = root.bubble_up.get() {
-                let next = root.bubble_up_next.get().unwrap();
+            if let Some((bubble_up, next)) = root.bubble_up.get() {
                 return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
             }
             return Ok(());
@@ -501,8 +493,7 @@ fn expand_nested<'a>(
         match &root.atoms {
             ast::GroupAtoms::Single(ast::Atom::Text(txt)) => {
                 out[out_key].extend_from_slice(txt);
-                if let Some(bubble_up) = root.bubble_up.get() {
-                    let next = root.bubble_up_next.get().unwrap();
+                if let Some((bubble_up, next)) = root.bubble_up.get() {
                     return expand_nested(
                         bubble_up,
                         out,
@@ -516,8 +507,7 @@ fn expand_nested<'a>(
             ast::GroupAtoms::Single(ast::Atom::Expansion(expansion)) => {
                 let length = out[out_key].len();
                 for (j, group) in expansion.variants.iter().enumerate() {
-                    group.bubble_up.set(Some(root));
-                    group.bubble_up_next.set(Some(1));
+                    group.bubble_up.set(Some((root, 1)));
                     let new_key = if j == 0 {
                         out_key
                     } else {
@@ -546,8 +536,7 @@ fn expand_nested<'a>(
     let many_len = many.len();
 
     if start as usize >= many_len {
-        if let Some(bubble_up) = root.bubble_up.get() {
-            let next = root.bubble_up_next.get().unwrap();
+        if let Some((bubble_up, next)) = root.bubble_up.get() {
             return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
         }
         return Ok(());
@@ -563,8 +552,7 @@ fn expand_nested<'a>(
             ast::Atom::Expansion(expansion) => {
                 let length = out[out_key].len();
                 for (j, group) in expansion.variants.iter().enumerate() {
-                    group.bubble_up.set(Some(root));
-                    group.bubble_up_next.set(Some(i + 1));
+                    group.bubble_up.set(Some((root, i + 1)));
                     let new_key = if j == 0 {
                         out_key
                     } else {
@@ -583,8 +571,7 @@ fn expand_nested<'a>(
     }
 
     // After execution we need to go up a level
-    if let Some(bubble_up) = root.bubble_up.get() {
-        let next = root.bubble_up_next.get().unwrap();
+    if let Some((bubble_up, next)) = root.bubble_up.get() {
         return expand_nested(bubble_up, out, out_key, out_key_counter, u32::from(next));
     }
     Ok(())
@@ -693,18 +680,17 @@ impl<'a> Parser<'a> {
             }
         }
 
-        if nodes.len() == 1 {
-            let single = nodes.into_iter().next().unwrap();
+        if nodes.len() == 1
+            && let Some(single) = nodes.pop()
+        {
             Ok(ast::Group {
                 bubble_up: Cell::new(None),
-                bubble_up_next: Cell::new(None),
                 atoms: ast::GroupAtoms::Single(single),
             })
         } else {
             let many = nodes.into_bump_slice();
             Ok(ast::Group {
                 bubble_up: Cell::new(None),
-                bubble_up_next: Cell::new(None),
                 atoms: ast::GroupAtoms::Many(many),
             })
         }
@@ -740,18 +726,17 @@ impl<'a> Parser<'a> {
                     None => break true,
                 }
             };
-            if group.len() == 1 {
-                let single = group.into_iter().next().unwrap();
+            if group.len() == 1
+                && let Some(single) = group.pop()
+            {
                 variants.push(ast::Group {
                     bubble_up: Cell::new(None),
-                    bubble_up_next: Cell::new(None),
                     atoms: ast::GroupAtoms::Single(single),
                 });
             } else {
                 let many = group.into_bump_slice();
                 variants.push(ast::Group {
                     bubble_up: Cell::new(None),
-                    bubble_up_next: Cell::new(None),
                     atoms: ast::GroupAtoms::Many(many),
                 });
             }
@@ -837,8 +822,7 @@ pub fn calculate_expanded_amount(tokens: &[Token]) -> u32 {
             Token::Close => {
                 let entry = nested_brace_stack.pop().unwrap();
                 let total = entry.accumulator.saturating_add(entry.segment_product);
-                if nested_brace_stack.len() > 0 {
-                    let parent = nested_brace_stack.last_mut().unwrap();
+                if let Some(parent) = nested_brace_stack.last_mut() {
                     parent.segment_product = parent.segment_product.saturating_mul(total);
                 } else if variant_count == 0 {
                     variant_count = total;

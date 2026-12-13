@@ -946,7 +946,7 @@ pub(crate) fn run(ctx: &mut Command::ContextData) -> Result<core::convert::Infal
                 cwd: config.cwd.clone(),
                 stream: true,
                 #[cfg(windows)]
-                inherits_all_handles: true,
+                inherited_handles: bun_sys::windows::process::InheritedHandles::All,
                 ..Default::default()
             },
         });

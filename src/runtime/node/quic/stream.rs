@@ -1248,7 +1248,11 @@ pub(super) unsafe extern "C" fn on_new_stream(
     let id = s.id();
     let is_local = (id & 1 == 0) != session.is_server();
     let qs = if is_local {
-        let Some(qs) = session.take_pending_local_stream(id & STREAM_ID_UNI_BIT as u64 != 0) else {
+        let kind = match id & STREAM_ID_UNI_BIT as u64 {
+            0 => lsquic::StreamKind::Bidirectional,
+            _ => lsquic::StreamKind::Unidirectional,
+        };
+        let Some(qs) = session.take_pending_local_stream(kind) else {
             s.shutdown_internal();
             return null_mut();
         };

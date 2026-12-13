@@ -1144,7 +1144,8 @@ fn match_at_once(
     dots: Dots,
     style: PathStyle,
 ) -> Option<bool> {
-    let mut groups = Groups::new(shape);
+    let mut unprepared = Unprepared::default();
+    let mut groups = Groups::new(shape, &mut unprepared);
     let parsed = groups.parsed(glob);
     let walks = parsed.may_walk(dots);
     walks.then(|| match_groups(glob, glob_start, path, parsed, dots, shape.is_some(), style))
@@ -1162,7 +1163,8 @@ fn match_slowly(
     mut state: State,
 ) -> bool {
     let (dots, style) = (mode.dots, mode.style());
-    let mut groups = Groups::new(shape);
+    let mut unprepared = Unprepared::default();
+    let mut groups = Groups::new(shape, &mut unprepared);
     let mut is_strict = false;
     let start = Start {
         glob_start,
@@ -1234,14 +1236,13 @@ fn match_slowly(
             false => _ = match_more(glob, None, path, start, Some(&mut state)),
         }
     }
-    let is_kept = groups.prepared.is_some();
     match_groups(
         glob,
         glob_start,
         path,
         groups.parsed(glob),
         dots,
-        is_kept,
+        shape.is_some(),
         style,
     )
 }
@@ -2118,25 +2119,33 @@ enum Seen {
 }
 
 /// What a match has found out about the groups of its pattern.
-struct Groups<'s> {
+enum Groups<'s> {
     /// What's found out about the pattern is kept here, if the caller passed a shape in and this isn't its first match.
-    prepared: Option<&'s Shape>,
-    unprepared: Option<Parsed>,
-    unprepared_segment: Option<Option<Box<Segment>>>,
+    Prepared(&'s Shape),
+    Unprepared(&'s mut Unprepared),
+}
+
+/// [`Known`] for a single match.
+#[derive(Default)]
+struct Unprepared {
+    parsed: Option<Parsed>,
+    segment: Option<Option<Box<Segment>>>,
 }
 
 impl<'s> Groups<'s> {
     #[inline(always)]
-    fn new(prepared: Option<&'s Shape>) -> Groups<'s> {
-        Groups {
-            prepared,
-            unprepared: None,
-            unprepared_segment: None,
+    fn new(prepared: Option<&'s Shape>, unprepared: &'s mut Unprepared) -> Groups<'s> {
+        match prepared {
+            Some(shape) => Groups::Prepared(shape),
+            None => Groups::Unprepared(unprepared),
         }
     }
 
     fn is_parsed(&self) -> bool {
-        self.unprepared.is_some() || self.prepared.is_some_and(|it| it.parsed_so_far().is_some())
+        match self {
+            Groups::Prepared(shape) => shape.parsed_so_far().is_some(),
+            Groups::Unprepared(it) => it.parsed.is_some(),
+        }
     }
 
     /// Returns the segment of the pattern that `index` is in, read by itself, if it's a [`Segment`] as far as that shows without
@@ -2144,9 +2153,9 @@ impl<'s> Groups<'s> {
     /// Only one such segment is kept per pattern.
     fn segment_at(&mut self, glob: &[u8], index: u32) -> Option<&Segment> {
         let read = || Segment::of(glob, index as usize);
-        let it = match self.prepared {
-            Some(shape) => shape.known().segment.get_or_init(read),
-            None => self.unprepared_segment.get_or_insert_with(read),
+        let it = match self {
+            Groups::Prepared(shape) => shape.known().segment.get_or_init(read),
+            Groups::Unprepared(it) => it.segment.get_or_insert_with(read),
         };
         it.as_deref()
             .filter(|it| it.start <= index && index < it.end)
@@ -2155,14 +2164,16 @@ impl<'s> Groups<'s> {
     /// The pattern's groups. They are read when the loop gets to something that it can't judge by itself.
     #[inline(always)]
     fn parsed(&mut self, glob: &[u8]) -> &Parsed {
-        match (self.prepared, &mut self.unprepared) {
-            (Some(shape), _) => shape.parsed(glob),
-            (None, Some(parsed)) => parsed,
-            (None, unprepared) => {
-                let parsed = unprepared.insert(Parsed::new());
-                parsed.read(glob);
-                parsed
-            }
+        match self {
+            Groups::Prepared(shape) => shape.parsed(glob),
+            Groups::Unprepared(it) => match &mut it.parsed {
+                Some(parsed) => parsed,
+                unread => {
+                    let parsed = unread.insert(Parsed::new());
+                    parsed.read(glob);
+                    parsed
+                }
+            },
         }
     }
 }

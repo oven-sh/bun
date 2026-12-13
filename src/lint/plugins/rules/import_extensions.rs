@@ -9,7 +9,7 @@ use bun_lint::rule::Plugin;
 use bun_lint_oxlint::ast_util::is_enabled_global;
 use bun_lint_oxlint::import::is_nodejs_builtin_module;
 use bun_lint_oxlint::module_record::{
-    get_loaded_module, in_hash_order, is_waiting_for_modules, requested_modules,
+    ImportOrExport, get_loaded_module, in_hash_order, is_waiting_for_modules, requested_modules,
 };
 use bun_lint_oxlint::text::{file_extension, file_name, glob_match};
 use rustc_hash::FxHashMap;
@@ -422,7 +422,7 @@ impl Extensions {
             .filter(|it| !it.is_parenthesized())
             .filter_map(Expr::as_string)
         {
-            self.process_import(module_name, (e.span(), Some(e)), true, cx);
+            self.process_import(module_name, (e.span(), Some(e)), ImportOrExport::Import, cx);
         }
     }
 
@@ -433,7 +433,7 @@ impl Extensions {
                     self.process_import(
                         module_name,
                         (module.statement_span, None),
-                        module.is_import,
+                        module.keyword,
                         cx,
                     );
                 }
@@ -446,7 +446,7 @@ impl Extensions {
         &self,
         name: Name<'a>,
         at: (Span, Option<Expr<'a>>),
-        is_import: bool,
+        keyword: ImportOrExport,
         cx: &Cx<'a, Self>,
     ) {
         let module_name = name.bytes();
@@ -478,7 +478,7 @@ impl Extensions {
             resolved_extension,
             written_extension.as_deref(),
             at,
-            is_import,
+            keyword,
             cx,
         );
     }
@@ -488,10 +488,13 @@ impl Extensions {
         resolved_extension: Option<&[u8]>,
         written_extension: Option<&[u8]>,
         (span, call): (Span, Option<Expr<'a>>),
-        is_import: bool,
+        keyword: ImportOrExport,
         cx: &Cx<'a, Self>,
     ) {
-        let import_or_export = if is_import { "import" } else { "export" };
+        let import_or_export = match keyword {
+            ImportOrExport::Import => "import",
+            ImportOrExport::Export => "export",
+        };
         let report = |message: &'static Message| match call {
             Some(call) => cx.report(span, message).called_with(call),
             None => cx.report(span, message),

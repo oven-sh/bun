@@ -4,7 +4,7 @@ use super::bindings::{
 use super::imports::{FileBinder, NamedMember, PendingBinding, SpiedNames, find_names_spied_on};
 use super::interop::{ImportPhase, ModuleKind};
 use super::order::{PlannedSite, SiteKey, SitePosition};
-use super::plan::{Member, ModuleRef, View};
+use super::plan::{KnownMarker, Member, ModuleRef, View};
 use super::wrapped::InnerModuleKind;
 use crate::builtins::table;
 use crate::ir::generated::ModuleRequestKind;
@@ -537,7 +537,7 @@ impl FileBinder<'_, '_> {
             };
             let Branches { yes, no } = hir.branches(branches);
             let other = if yes == value { no } else { yes };
-            let is_chosen = !self.context.runs_tests
+            let is_chosen = !self.context.runs_tests()
                 && value != test
                 && decisions.is_dead_expr(other)
                 && matches!(
@@ -553,7 +553,7 @@ impl FileBinder<'_, '_> {
 
     fn is_marked(&self, answer: StandsFor) -> bool {
         let module = answer.module();
-        (self.context.marker)(module) == Some(true)
+        (self.context.marker)(module) == Some(KnownMarker::Present)
             && match answer {
                 StandsFor::RequiredNamespace(_) => {
                     self.resolve_name(module, known::__esModule).is_err()
@@ -649,7 +649,7 @@ impl FileBinder<'_, '_> {
             is_called_through: false,
         };
         let wrapping = |written: ExprId| {
-            let is_marked = (context.marker)(target) == Some(true);
+            let is_marked = (context.marker)(target) == Some(KnownMarker::Present);
             let exports_function = context.tables.commonjs.exports_function(target);
             (exports_function && !is_marked).then_some(CopiedExports {
                 written,
@@ -687,7 +687,8 @@ impl FileBinder<'_, '_> {
             }
             _ => self.exports_ordinary_object(target),
         };
-        let is_marked = self.is_commonjs(target) && (context.marker)(target) == Some(true);
+        let is_marked =
+            self.is_commonjs(target) && (context.marker)(target) == Some(KnownMarker::Present);
         let copy = CopiedExports {
             written,
             is_of_ordinary_object: is_ordinary_object,
@@ -746,7 +747,7 @@ impl FileBinder<'_, '_> {
             may_hold_answer: is_ordinary_object
                 && (asks_for_marker_alone
                     || passes_over_marker
-                    || (context.marker)(target) == Some(false)),
+                    || (context.marker)(target) == Some(KnownMarker::Absent)),
             ..copy
         })
     }

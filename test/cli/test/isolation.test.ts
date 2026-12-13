@@ -117,6 +117,32 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test("with --isolate, Bun.s3 and require.extensions are new for every file", async () => {
+    const file = `
+      import { test, expect } from "bun:test";
+      test("finds the defaults", () => {
+        expect(Bun.s3).toBeInstanceOf(Bun.S3Client);
+        expect(Bun.s3.leaked).toBeUndefined();
+        expect([require("./data.json"), require("./data.custom")]).toEqual([{ from: "file" }, { from: "file" }]);
+        expect(() => require("./data2")).toThrow("Cannot find module");
+
+        Bun.s3.leaked = true;
+        require.extensions[".json"] = require.extensions[".custom"] = module => (module.exports = { from: "handler" });
+        expect(require("./data2")).toEqual({ from: "handler" });
+      });
+    `;
+    using dir = tempDir("isolate-s3-extensions", {
+      "a.test.ts": file,
+      "b.test.ts": file,
+      "data.json": `{ "from": "file" }`,
+      "data.custom": `module.exports = { from: "file" };`,
+      "data2.custom": ``,
+    });
+    const { stderr, exitCode } = await runTests(String(dir), ["--isolate"], ["./a.test.ts", "./b.test.ts"]);
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, a file's tls.DEFAULT_CIPHERS and default CA list are undone before the next file", async () => {
     using dir = tempDir("isolate-tls-defaults", {
       "ca.pem": tls.cert,

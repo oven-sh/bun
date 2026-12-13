@@ -5332,6 +5332,11 @@ impl VirtualMachine {
             return;
         }
 
+        crate::node_module_module::forget_require_extensions(self);
+        if let Some(rare) = self.rare_data.get() {
+            rare.s3_default_client.set(Default::default());
+        }
+
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());
         self.global.0.set(new_global);

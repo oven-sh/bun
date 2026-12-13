@@ -72,6 +72,12 @@ const combining = "cafe\u0301 re\u0301sume\u0301 na\u0131\u0308ve pi\u00f1ata ".
 // Hyperlinks (OSC 8)
 const hyperlinks = link("https://bun.sh", "Check out Bun, it's fast! ").repeat(20);
 
+// The ANSI text as a 16-bit string (one character outside Latin-1 at the end).
+const ansiLong16 = ansiLong + "…";
+// Flags, keycaps and an emoji presentation sequence: clusters that get wider after their first codepoint.
+// 42 columns per repetition, and column 50 is inside a flag.
+const flags = "Teams: 🇯🇵 🇺🇸 🇩🇪 🇫🇷 🇧🇷 step 1️⃣ 2️⃣ 3️⃣ ok ☺️ ".repeat(4);
+
 // ============================================================================
 // Slice benchmarks (vs slice-ansi)
 // ============================================================================
@@ -114,10 +120,22 @@ summary(() => {
   maybeBench("ansi-dense (SGR every 2 chars) — Bun.sliceAnsi ", () => bunSlice(ansiDense, 0, 100));
 });
 
+summary(() => {
+  bench("ansi-long 16-bit [0,2000) — npm slice-ansi", () => npmSliceAnsi(ansiLong16, 0, 2000));
+  maybeBench("ansi-long 16-bit [0,2000) — Bun.sliceAnsi ", () => bunSlice(ansiLong16, 0, 2000));
+});
+
 // Tier 3: CJK (width 2, no clustering)
+// Column 100 is inside a character, which is left out: the result is 99 columns.
 summary(() => {
   bench("cjk [0,100) — npm slice-ansi", () => npmSliceAnsi(cjk, 0, 100));
   maybeBench("cjk [0,100) — Bun.sliceAnsi ", () => bunSlice(cjk, 0, 100));
+});
+
+// Column 99 is between two characters.
+summary(() => {
+  bench("cjk [0,99) — npm slice-ansi", () => npmSliceAnsi(cjk, 0, 99));
+  maybeBench("cjk [0,99) — Bun.sliceAnsi ", () => bunSlice(cjk, 0, 99));
 });
 
 summary(() => {
@@ -144,6 +162,13 @@ summary(() => {
 summary(() => {
   bench("combining-marks [0,100) — npm slice-ansi", () => npmSliceAnsi(combining, 0, 100));
   maybeBench("combining-marks [0,100) — Bun.sliceAnsi ", () => bunSlice(combining, 0, 100));
+});
+
+// The flag at column 49 is in the result when its second codepoint makes it 2 columns wide.
+// Bun.sliceAnsi then makes the slice a second time, on the input in front of the flag.
+summary(() => {
+  bench("flags [0,50) inside a flag — npm slice-ansi", () => npmSliceAnsi(flags, 0, 50));
+  maybeBench("flags [0,50) inside a flag — Bun.sliceAnsi ", () => bunSlice(flags, 0, 50));
 });
 
 // OSC 8 hyperlinks
@@ -211,6 +236,13 @@ if (useBun) {
     [ansiShort, 5, 30],
     [cjk, 0, 50],
   ];
+  // slice-ansi 9 and later leave out a wide character that would end past `end`. A Bun that keeps it
+  // (1.4 and earlier) is still measured, without these two checks.
+  if (Bun.sliceAnsi("安", 0, 1) === "") {
+    checks.push([cjk, 0, 51], [flags, 0, 50]);
+  } else {
+    console.log("[slice-ansi bench] this Bun keeps a wide character that crosses `end`: no check at such an end\n");
+  }
   for (const [s, a, b] of checks) {
     // slice-ansi and Bun.sliceAnsi may differ in exact ANSI byte ordering for
     // close codes, but stripped visible content should match.

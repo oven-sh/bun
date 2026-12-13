@@ -40,8 +40,8 @@ export async function run(selected) {
   const wrap = on.has("wrap") ? (s, n) => Bun.wrapAnsi(s, n, { hard: true, trim: false }) : s => s;
   const slice = on.has("slice") ? (s, a, b) => Bun.sliceAnsi(s, a, b) : (s, a, b) => s.slice(a, b);
   const pad = (s, n) => {
-    const k = width(s);
-    return k >= n ? slice(s, 0, n) : s + " ".repeat(n - k);
+    const cut = width(s) > n ? slice(s, 0, n) : s;
+    return cut + " ".repeat(Math.max(0, n - width(cut)));
   };
   const box = (title, lines, n) => [
     color(36, "╭─ " + bold(title) + " " + "─".repeat(Math.max(0, n - width(title) - 5)) + "╮"),

@@ -42,6 +42,9 @@ struct GraphemeWidthState {
     bool zwj = false;
     bool vs15 = false;
     bool vs16 = false;
+#if ASSERT_ENABLED
+    size_t widthOfFirstCp = 0;
+#endif
 
     void reset(uint32_t cp, bool ambiguousIsWide)
     {
@@ -59,6 +62,9 @@ struct GraphemeWidthState {
         baseWidth = w;
         nonEmojiWidth = w;
         emojiBase = Bun__isEmojiPresentation(cp);
+#if ASSERT_ENABLED
+        widthOfFirstCp = width();
+#endif
     }
 
     void add(uint32_t cp, bool ambiguousIsWide)
@@ -78,6 +84,17 @@ struct GraphemeWidthState {
             uint16_t newWidth = nonEmojiWidth + w;
             nonEmojiWidth = newWidth < 1023 ? newWidth : 1023;
         }
+        // A joined codepoint never makes the cluster narrower: a slice without an ellipsis cuts at
+        // the first codepoint of a cluster when that codepoint alone ends past `end` (widthOfFirst).
+        ASSERT(width() >= widthOfFirstCp);
+    }
+
+    // A lower bound of the width of a cluster that starts with `cp`: the width of `cp` alone.
+    static size_t widthOfFirst(uint32_t cp, bool ambiguousIsWide)
+    {
+        GraphemeWidthState first;
+        first.reset(cp, ambiguousIsWide);
+        return first.width();
     }
 
     size_t width() const
@@ -776,7 +793,7 @@ static SliceBounds resolveSliceBounds(double startD, double endD, size_t totalW)
 // totalWidth pre-pass — ONLY used when start or end is negative.
 // ============================================================================
 // Inline grapheme tracking mirrors the main emit walk. For non-negative
-// indices (the 99% case), we skip this entirely and emit in one pass.
+// indices (the 99% case), we skip this entirely.
 template<typename Char>
 static size_t computeTotalWidth(std::span<const Char> input, size_t asciiPrefix, bool ambiguousIsWide)
 {
@@ -875,6 +892,9 @@ static NEVER_INLINE void appendInsideCluster(StringBuilder& result, Pending& pen
 // Single-pass streaming emit with inline grapheme clustering.
 // ============================================================================
 // ONE walk of the input. No Vector. No pre-pass for non-negative indices.
+// A slice without an ellipsis walks a 16-bit input a second time when a kept cluster grew
+// past `end` after its first codepoint (a flag, a keycap, a conjunct) and an escape sequence
+// is in front of that cluster, inside it or after it: see `grownCluster`.
 //
 // Core invariant: `position` advances ONLY at cluster boundaries (when a new
 // cluster starts), so it's always correct at decision points. Inside a
@@ -893,11 +913,15 @@ static std::optional<WTF::String> emitSliceStreaming(
     StringView ellipsis, size_t ellipsisWidth,
     bool cutStartForEllipsis, // start > 0 before any ellipsis budget applied
     bool cutEndKnown, bool cutEndHint, // cutEndHint valid iff cutEndKnown
-    bool ambiguousIsWide)
+    bool ambiguousIsWide,
+    const Char* parseEnd, // end of the whole input. On the second walk `input` ends where the cut cluster starts, and an escape sequence is still read up to here
+    const Char*& grownCluster) // set, and the result is not used, when a slice without an ellipsis has to be made again: the caller walks the input in front of this cluster
 {
     const Char* data = input.data();
     const Char* const dataEnd = data + input.size();
     const bool endUnbounded = (end == SIZE_MAX);
+    // A slice without an ellipsis keeps only the clusters that end at or before `end`.
+    const bool plainBounded = ellipsisWidth == 0 && !endUnbounded;
 
     // Only the input and the ellipsis can put a 16-bit character into the result.
     const bool canUpconvert = sizeof(Char) == 2 || !ellipsis.is8Bit();
@@ -1062,6 +1086,16 @@ static std::optional<WTF::String> emitSliceStreaming(
     const Char* p = data + position;
     bool sawCutEnd = false; // visible content exists at/past specEnd
     bool pastSpecEnd = false; // scanning a zero-width tail at position == specEnd
+    // Without an ellipsis, a cluster that opens in the last column is the cut when its first codepoint is 2 columns wide.
+    const size_t openCutCol = plainBounded ? end - 1 : specEnd;
+    // A cluster gets wider after its first codepoint (a flag, a keycap, a conjunct) only in a
+    // 16-bit string: of the 8-bit characters only CR LF join, and that cluster has no width.
+    static constexpr bool clustersGrow = sizeof(Char) == 2;
+    struct {
+        const Char* clusterStart = nullptr; // first codepoint of the open cluster, set when a second codepoint joins it
+        const Char* includedAt = nullptr; // first codepoint of the cluster that turned `include` on
+        const Char* lastAnsiEnd = nullptr; // end of the last escape sequence that went to `pending`
+    } grown;
 
     // Visible-codepoint processing, extracted so it can be called from both
     // the SIMD-skipped tight loop and the false-positive fallback. Returns
@@ -1082,13 +1116,15 @@ static std::optional<WTF::String> emitSliceStreaming(
             const size_t clusterCol = position;
             if (hasPrev) position += gs.width();
 
-            if (!endUnbounded && position >= specEnd) {
+            if (!endUnbounded && position >= openCutCol && (position >= specEnd || position + GraphemeWidthState::widthOfFirst(cp, ambiguousIsWide) > end)) {
                 if (clusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
                 // A visible cut needs width past specEnd: the prior cluster
                 // overflowed, or this cp is visible. A zero-width cp exactly at
                 // specEnd (LF/CR/ZWSP) is not a cut; keep scanning, don't emit.
                 // Without an ellipsis the distinction is unobservable, so break
-                // immediately and keep the O(slice-length) scan bound.
+                // immediately and keep the O(slice-length) scan bound. There a
+                // cp that alone ends past `end` is a cut too, and nothing of
+                // its cluster is in `result` yet.
                 if (ellipsisWidth == 0 || position > specEnd
                     || Bun__codepointWidth(cp, ambiguousIsWide) > 0) {
                     sawCutEnd = true;
@@ -1105,6 +1141,7 @@ static std::optional<WTF::String> emitSliceStreaming(
 
             if (!include && position >= start) {
                 include = true;
+                if constexpr (clustersGrow) grown.includedAt = p;
                 if (fit.enabled) fit.contentEnd = end + (position - start);
                 activeStyles.emitOpenCodes(result);
                 if (needStartEllipsis) result.append(ellipsis);
@@ -1127,6 +1164,9 @@ static std::optional<WTF::String> emitSliceStreaming(
         } else {
             // JOIN: continuation, position unchanged. Pending is inside cluster.
             if (include && !pastSpecEnd) {
+                if constexpr (clustersGrow) {
+                    if (plainBounded && gs.count == 1) grown.clusterStart = (pending.isEmpty() ? p : pending.first().start) - U16_LENGTH(gs.firstCp);
+                }
                 if (fit.enabled) {
                     if (gs.count == 1) fit.clusterMark = lengthBefore(result, U16_LENGTH(gs.firstCp));
                     if (!pending.isEmpty()) appendInsideCluster(result, pending);
@@ -1287,8 +1327,9 @@ static std::optional<WTF::String> emitSliceStreaming(
             bool isSgr = false, isCanon = false, hlOpen = false;
             std::span<const Char> hlCode;
             String hlCP, hlTerm;
-            const Char* after = tryParseAnsi(p, dataEnd, type, isSgr, isCanon, hlOpen, hlCode, hlCP, hlTerm);
+            const Char* after = tryParseAnsi(p, parseEnd, type, isSgr, isCanon, hlOpen, hlCode, hlCP, hlTerm);
             if (after) {
+                ASSERT(after <= dataEnd); // the second walk ends at a codepoint the first walk took as visible
                 if (!include) {
                     switch (type) {
                     case TokenType::Sgr:
@@ -1311,6 +1352,7 @@ static std::optional<WTF::String> emitSliceStreaming(
                         return std::nullopt;
                     if (type == TokenType::Hyperlink && !pendingHl.tryAppend(std::make_tuple(hlCode, hlCP, hlTerm))) [[unlikely]]
                         return std::nullopt;
+                    if constexpr (clustersGrow) grown.lastAnsiEnd = after;
                 }
                 p = after;
                 continue;
@@ -1343,10 +1385,31 @@ walkDone:;
             position += gs.width();
             if (lastClusterCol < end && position > fit.contentEnd) openZoneAtCluster(gs, fit, result, enterSpecZone);
         }
-        // The last cluster may have overflowed specEnd (wide char straddling
-        // the boundary, or a Prepend-led cluster that started zero-width).
+        // The last cluster may have overflowed specEnd (with an ellipsis a
+        // wide char straddling the boundary, or a cluster that grew after
+        // its first codepoint, such as a Prepend-led one that started zero-width).
         if (!endUnbounded && position > specEnd) sawCutEnd = true;
     }
+
+    // Without an ellipsis, a kept cluster that ends past `end` grew after its first codepoint:
+    // one of the three places that close a cluster found it, and `result` already holds it.
+    if constexpr (clustersGrow) {
+        if (plainBounded && include && position > end) {
+            ASSERT(parseEnd == dataEnd);
+            // It is the cluster that turned `include` on: nothing is in the range.
+            if (grown.clusterStart == grown.includedAt) return emptyString();
+            // An escape sequence in front of the cluster, inside it or after it was flushed as for
+            // a kept cluster: the caller makes the slice again on the input in front of the cluster.
+            if (grown.lastAnsiEnd && grown.lastAnsiEnd >= grown.clusterStart) {
+                grownCluster = grown.clusterStart;
+                return WTF::String();
+            }
+            // `result` ends with the cluster, and the styles are those in front of it.
+            ASSERT(pending.isEmpty());
+            result.shrink(lengthBefore(result, static_cast<unsigned>(p - grown.clusterStart)));
+        }
+    } else
+        ASSERT(!(plainBounded && include && position > end));
 
     // Degenerate: something was cut but no ellipsis fit in the range →
     // bare ellipsis, mirroring the ASCII fast path's !doStart && !doEnd
@@ -1383,11 +1446,12 @@ walkDone:;
     }
 
     // Trailing ANSI: close-only when the last column reached the user's
-    // end bound (specEnd), unfiltered when the whole string fit inside.
+    // end bound (specEnd) or the input ends at a cut cluster (second walk),
+    // unfiltered when the whole string fit inside.
     // Pending that follows discarded spec-zone content goes with it;
     // emitCloseCodes re-closes so the ellipsis inherits the active style.
     if (reachedEOF && !discardedZone)
-        flushPending(/*filterCloseOnly=*/!endUnbounded && position >= specEnd);
+        flushPending(/*filterCloseOnly=*/parseEnd != dataEnd || (!endUnbounded && position >= specEnd));
 
     if (activeHyperlink) {
         result.append(activeHyperlinkClosePrefix);
@@ -1472,6 +1536,7 @@ static std::optional<WTF::String> sliceAnsiImpl(std::span<const Char> input, dou
     // Non-negative indices (99% case): ONE walk of input. totalWidth never
     //   computed; cutEnd detected lazily via the speculative zone.
     // Negative indices (rare): ONE width pre-pass + ONE emit walk.
+    // No ellipsis, a kept cluster grew past `end`, an escape sequence at that cluster (rare): one more emit walk.
 
     size_t start, end;
     bool cutEndKnown, cutEndHint;
@@ -1506,9 +1571,25 @@ static std::optional<WTF::String> sliceAnsiImpl(std::span<const Char> input, dou
         cutEndHint = b.cutEnd;
     }
 
-    return emitSliceStreaming<Char>(input, asciiPrefix, start, end,
-        ellipsis, ellipsisWidth, /*cutStartForEllipsis=*/start > 0, cutEndKnown, cutEndHint,
-        ambiguousIsWide);
+    // One call site, so the walk is instantiated once per encoding. Only a 16-bit input can ask
+    // for a second walk. It is the same code on the input in front of the cluster that grew:
+    // that cluster is then the end of the input.
+    const Char* const parseEnd = data + input.size();
+    for (size_t prefix = asciiPrefix;;) {
+        const Char* grownCluster = nullptr;
+        auto result = emitSliceStreaming<Char>(input, prefix, start, end,
+            ellipsis, ellipsisWidth, /*cutStartForEllipsis=*/start > 0, cutEndKnown, cutEndHint,
+            ambiguousIsWide, parseEnd, grownCluster);
+        if constexpr (sizeof(Char) == 1) {
+            return result;
+        } else {
+            if (!grownCluster) [[likely]]
+                return result;
+            input = input.first(grownCluster - data);
+            // The cluster can start with the last character of the printable ASCII prefix (a keycap).
+            prefix = std::min(prefix, input.size());
+        }
+    }
 }
 
 // ============================================================================

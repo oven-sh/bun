@@ -953,11 +953,26 @@ declare module "bun" {
    * hyperlinks, etc.) are preserved and correctly re-opened/closed at the
    * slice boundaries.
    *
+   * Without an ellipsis, a character is in the slice only if all of its
+   * columns are inside the range. A wide character (2 columns, such as a CJK
+   * character or an emoji) that starts before `end` and would end after it is
+   * left out, and so is one that starts before `start`. So `sliceAnsi(s, 0, n)`
+   * and `sliceAnsi(s, n)` together do not hold a wide character that
+   * straddles column `n`.
+   *
+   * The result is never wider than `end - start`, and it can be narrower.
+   * {@link stringWidth} of the result, with the same `ambiguousIsNarrow`, is
+   * the number of columns that it holds. Pad it with spaces when every column
+   * has to be filled, and start the next part where this one ended when a
+   * string is split (see the last example). The result has no columns when
+   * the first character of the range is wider than the range.
+   *
    * @category Utilities
    *
    * @param input The string to slice
    * @param start Starting column (default 0). Negative counts from end.
    * @param end Ending column, exclusive (default end of string). Negative counts from end.
+   *   Without an ellipsis, a character that would end past this column is left out.
    * @param options Optional behavior flags (such as `ellipsis` for truncation)
    * @returns The sliced string with ANSI codes intact
    *
@@ -969,10 +984,29 @@ declare module "bun" {
    * sliceAnsi("hello", 1, 4);                              // "ell"
    * sliceAnsi("\u001b[31mhello\u001b[39m", 1, 4);          // "\u001b[31mell\u001b[39m"
    * sliceAnsi("\u5b89\u5b81\u54c8", 0, 4);                 // "\u5b89\u5b81" (CJK: width 2 each)
+   * sliceAnsi("\u5b89\u5b81\u54c8", 0, 3);                 // "\u5b89" (the second character would end at column 4)
    *
    * // Truncation (replaces the `cli-truncate` npm package)
    * sliceAnsi("unicorn", 0, 4, "\u2026");           // "uni\u2026"
    * sliceAnsi("unicorn", -4, undefined, "\u2026");  // "\u2026orn"
+   *
+   * // Clip to `n` columns and fill each of them
+   * const cut = sliceAnsi(line, 0, n);
+   * const cell = cut + " ".repeat(n - Bun.stringWidth(cut));
+   *
+   * // Split into parts of at most `n` columns. Each part starts where the part before it ended.
+   * const parts: string[] = [];
+   * const width = Bun.stringWidth(line);
+   * for (let at = 0; at < width; ) {
+   *   let end = at + n;
+   *   let part = sliceAnsi(line, at, end);
+   *   // The next character is wider than `n`: it gets a part of its own.
+   *   while (Bun.stringWidth(part) === 0 && end < width) part = sliceAnsi(line, at, ++end);
+   *   const columns = Bun.stringWidth(part);
+   *   if (columns === 0) break;
+   *   parts.push(part);
+   *   at += columns;
+   * }
    * ```
    */
   function sliceAnsi(

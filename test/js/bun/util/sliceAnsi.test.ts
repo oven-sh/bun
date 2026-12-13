@@ -295,6 +295,17 @@ describe("Bun.sliceAnsi", () => {
     test("does not lose fullwidth characters", () => {
       expect(Bun.sliceAnsi("古古test", 0)).toBe("古古test");
     });
+
+    test("does not exceed endSlice for wide characters", () => {
+      const input = "あいう";
+      expect(Bun.sliceAnsi(input, 0, 0)).toBe("");
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe("あ");
+      expect(Bun.sliceAnsi(input, 0, 3)).toBe("あ");
+      expect(Bun.sliceAnsi(input, 0, 4)).toBe("あい");
+      expect(Bun.sliceAnsi(input, 0, 5)).toBe("あい");
+      expect(Bun.sliceAnsi(input, 0, 6)).toBe("あいう");
+    });
   });
 
   // ======================================================================
@@ -340,19 +351,42 @@ describe("Bun.sliceAnsi", () => {
     });
 
     test("supports unicode surrogate pairs", () => {
-      expect(Bun.sliceAnsi("a\uD83C\uDE00BC", 0, 2)).toBe("a\uD83C\uDE00");
+      expect(Bun.sliceAnsi("a\uD83C\uDE00BC", 0, 2)).toBe("a");
+      expect(Bun.sliceAnsi("a\uD83C\uDE00BC", 0, 3)).toBe("a\uD83C\uDE00");
     });
 
     test("does not split regional-indicator flag graphemes", () => {
       const input = "A🇮🇱B";
-      expect(Bun.sliceAnsi(input, 1, 2)).toBe("🇮🇱");
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("A");
+      expect(Bun.sliceAnsi(input, 1, 2)).toBe("");
+      expect(Bun.sliceAnsi(input, 1, 3)).toBe("🇮🇱");
       expect(Bun.sliceAnsi(input, 2, 3)).toBe("");
+      expect(Bun.sliceAnsi(input, 3, 4)).toBe("B");
     });
 
     test("does not split styled regional-indicator flag graphemes", () => {
       const input = "\u001B[31m🇮🇱\u001B[39m";
-      expect(Bun.sliceAnsi(input, 0, 1)).toBe(input);
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe(input);
       expect(Bun.sliceAnsi(input, 1, 2)).toBe("");
+    });
+
+    test("does not exceed endSlice for styled wide characters in the middle of a string", () => {
+      const input = "A\u001B[31mあ\u001B[39mB";
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe("A");
+      expect(stripForVisibleComparison(Bun.sliceAnsi(input, 1, 2))).toBe("");
+      expect(stripForVisibleComparison(Bun.sliceAnsi(input, 1, 3))).toBe("あ");
+    });
+
+    test("does not include hyperlink escapes when endSlice excludes a wide grapheme", () => {
+      const input = createHyperlink("あ", "https://example.com");
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe(input);
+
+      const prefixedInput = `A${input}B`;
+      expect(Bun.sliceAnsi(prefixedInput, 0, 2)).toBe("A");
+      expect(Bun.sliceAnsi(prefixedInput, 1, 2)).toBe("");
+      expect(Bun.sliceAnsi(prefixedInput, 1, 3)).toBe(input);
     });
 
     test("counts emoji-style graphemes as fullwidth", () => {
@@ -363,9 +397,20 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi("A\u{1F1E6}B", 1, 2)).toBe("\u{1F1E6}");
     });
 
+    test("does not exceed endSlice for styled emoji-style graphemes", () => {
+      const input = "\u001B[31m☺️\u001B[39mB";
+      expect(Bun.sliceAnsi(input, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(input, 0, 2)).toBe("\u001B[31m☺️\u001B[39m");
+    });
+
     test("does not treat text-presentation pictographs as fullwidth", () => {
       expect(Bun.sliceAnsi("A☺B", 2, 3)).toBe("B");
       expect(Bun.sliceAnsi("A☂B", 2, 3)).toBe("B");
+    });
+
+    test("omitted endSlice skips a wide grapheme when startSlice falls inside it", () => {
+      expect(Bun.sliceAnsi("AあB", 2)).toBe("B");
+      expect(Bun.sliceAnsi("A🇮🇱B", 2)).toBe("B");
     });
 
     test("weird null issue", () => {
@@ -476,6 +521,32 @@ describe("Bun.sliceAnsi", () => {
         for (let scalarIndex = 0; scalarIndex < scalarCount; scalarIndex++) {
           const styled = `A${hyperlinkScalarAtIndex(grapheme, scalarIndex, "https://example.com")}B`;
           assertSlicesMatchPlainReference(plain, styled);
+        }
+      }
+    });
+
+    test("slices every column range across independently styled graphemes", () => {
+      const graphemes = ["A", "e\u0301", "👨\u200D👩", "\u1100\u1161", "🇮🇱", "B"].map(
+        value => [value, Bun.stringWidth(value)] as const,
+      );
+      expect(graphemes.map(([, width]) => width)).toEqual([1, 1, 2, 2, 2, 1]);
+      const plain = graphemes.map(([value]) => value).join("");
+      const styled = [...plain]
+        .map((scalar, index) =>
+          index % 2 === 0 ? `\u001B[31m${scalar}\u001B[39m` : createHyperlink(scalar, "https://example.com"),
+        )
+        .join("");
+
+      for (let start = 0; start <= 10; start++) {
+        for (let end = start; end <= 10; end++) {
+          let position = 0;
+          let expected = "";
+          for (const [value, width] of graphemes) {
+            if (position >= start && position + width <= end) expected += value;
+            position += width;
+          }
+          expect(stripForVisibleComparison(Bun.sliceAnsi(styled, start, end))).toBe(expected);
+          expect(stripForVisibleComparison(Bun.sliceAnsi(plain, start, end))).toBe(expected);
         }
       }
     });
@@ -1070,13 +1141,13 @@ describe("Bun.sliceAnsi", () => {
       }
     });
 
-    test("sliced width for wide chars does not exceed requested + 1", () => {
-      const wideTestCases = ["你好世界", "👋🎉🚀"];
+    test("sliced width for wide chars does not exceed the range", () => {
+      const wideTestCases = ["你好世界", "👋🎉🚀", "a你b好🇮🇱c1\uFE0F\u20E3世"];
 
       for (const input of wideTestCases) {
         const totalWidth = Bun.stringWidth(input);
-        for (let start = 0; start < totalWidth; start += 2) {
-          for (let end = start + 2; end <= totalWidth; end += 2) {
+        for (let start = 0; start < totalWidth; start++) {
+          for (let end = start; end <= totalWidth; end++) {
             const sliced = Bun.sliceAnsi(input, start, end);
             const slicedWidth = Bun.stringWidth(sliced);
             expect(slicedWidth).toBeLessThanOrEqual(end - start);
@@ -1668,9 +1739,9 @@ describe("Bun.sliceAnsi", () => {
       expect(Bun.sliceAnsi(s, 0, 2, { ambiguousIsNarrow: false })).toBe("\u03B1");
       // [0,4) fits exactly 2 chars (width 2 each)
       expect(Bun.sliceAnsi(s, 0, 4, { ambiguousIsNarrow: false })).toBe("\u03B1\u03B2");
-      // [0,3): β starts at col 2 < 3 → atomically emitted (clusters whose
-      // START is in range go in whole, even if they extend past end).
-      expect(Bun.sliceAnsi(s, 0, 3, { ambiguousIsNarrow: false })).toBe("\u03B1\u03B2");
+      // [0,3): β starts at col 2 and would end at col 4 → left out (a
+      // cluster is in the slice only if it ends at or before `end`).
+      expect(Bun.sliceAnsi(s, 0, 3, { ambiguousIsNarrow: false })).toBe("\u03B1");
     });
 
     test("matches Bun.stringWidth semantics", () => {
@@ -1764,6 +1835,360 @@ describe("Bun.sliceAnsi", () => {
       // 👍🏿 at cols 8-10, slice to 10 should include the skin-tone
       // modifier (belongs to the base at col 8).
       expect(Bun.sliceAnsi("aaaaaaaa\u{1F44D}\u{1F3FF}", 0, 10)).toBe("aaaaaaaa\u{1F44D}\u{1F3FF}");
+    });
+  });
+
+  // ======================================================================
+  // The end of a slice without an ellipsis
+  // ======================================================================
+
+  // A slice without an ellipsis holds only the clusters that lie inside columns [start, end). The first cluster
+  // that starts before `end` and would end after it is the cut. It is left out whole, with the codes inside it.
+  // The codes in front of it are filtered as in front of any cut: a close of something active stays, the rest goes.
+  describe("the end of a slice without an ellipsis", () => {
+    const red = "\x1b[31m";
+    const close = "\x1b[39m";
+    const linkOpen = "\x1b]8;;https://example.com\x07";
+    const linkClose = "\x1b]8;;\x07";
+    // These are 2 columns from their first codepoint on: the cut is known when the cluster starts.
+    const wideFromTheStart = {
+      cjk: "安",
+      emoji: "\u{1F642}",
+      zwjSequence: "\u{1F469}\u200D\u{1F4BB}",
+      skinTone: "\u{1F44D}\u{1F3FF}",
+    };
+    // These get wider after their first codepoint: the cluster is in the result already when its width is
+    // known, and it is taken out again. The first codepoint is 0 columns (Prepend), 1 column, or 2 (the jamo).
+    const wideLater = {
+      flag: "\u{1F1EE}\u{1F1F1}",
+      keycap: "1\uFE0F\u20E3",
+      emojiPresentation: "\u263A\uFE0F",
+      prependLed: "\u0600漢",
+      conjunct: "\u0915\u094D\u0937\u094D\u092E",
+      halfwidthVoiced: "\uFF76\uFF9E",
+      jamoThenSyllable: "\u1100\uAC00",
+    };
+
+    test("a cluster that would end past `end` is left out", () => {
+      expect(Bun.sliceAnsi("安宁哈", 0, 3)).toBe("安");
+      expect(Bun.sliceAnsi("安宁哈", 0, 1)).toBe("");
+      expect(Bun.sliceAnsi("a安宁哈", 0, 2)).toBe("a");
+      expect(Bun.sliceAnsi("🙂🙂🙂", 0, 3)).toBe("🙂");
+      // A cluster that ends at `end` is kept.
+      expect(Bun.sliceAnsi("安宁哈", 0, 4)).toBe("安宁");
+      expect(Bun.sliceAnsi("安宁哈", 2, 6)).toBe("宁哈");
+      // The columns count, not the width of the result. A wide cluster that straddles `start` is left out
+      // too, and the column that it leaves unused does not move `end`.
+      expect(Bun.sliceAnsi("安宁哈", 1, 3)).toBe("");
+      expect(Bun.sliceAnsi("安宁哈", 1, 4)).toBe("宁");
+      expect(Bun.sliceAnsi("安宁哈", 2, 3)).toBe("");
+      expect(Bun.sliceAnsi("安宁哈", 3, 5)).toBe("");
+      expect(Bun.sliceAnsi("a安宁哈", 2, 4)).toBe("");
+      expect(Bun.sliceAnsi("a安宁哈", 2, 5)).toBe("宁");
+      // Without an `end` nothing is cut there.
+      expect(Bun.sliceAnsi("安宁哈", 1)).toBe("宁哈");
+      // A cluster wider than the whole range.
+      expect(Bun.sliceAnsi("ab" + wideLater.conjunct + "cd", 2, 4)).toBe("");
+      expect(Bun.sliceAnsi("ab" + wideLater.conjunct + "cd", 2, 5)).toBe(wideLater.conjunct);
+    });
+
+    describe.each(Object.entries({ ...wideFromTheStart, ...wideLater }))("%s", (_, cluster) => {
+      const width = Bun.stringWidth(cluster);
+
+      // The next cluster, a run of ASCII after a code, and the end of the input each end a cluster.
+      test.each([
+        ["the next cluster", "b"],
+        ["a run of ASCII", "\x1b[0mbcdefgh"],
+        ["the end of the input", ""],
+      ])("ended by %s", (_, after) => {
+        expect(width).toBeGreaterThan(1);
+        const input = "a" + cluster + after;
+        for (let end = 2; end <= width; end++) expect(Bun.sliceAnsi(input, 0, end)).toBe("a");
+        expect(Bun.sliceAnsi(input, 0, 1 + width)).toBe("a" + cluster);
+        // The cluster is the first one of the range.
+        expect(Bun.sliceAnsi(cluster + after, 0, width - 1)).toBe("");
+        expect(Bun.sliceAnsi(input, 1, width)).toBe("");
+        expect(Bun.sliceAnsi(input, 1, 1 + width)).toBe(cluster);
+        // A negative `end` is the same column.
+        const total = Bun.stringWidth(input);
+        if (total > 2) expect(Bun.sliceAnsi(input, 0, 2 - total)).toBe("a");
+      });
+
+      test("codes in front of the cut, inside the cluster and after it", () => {
+        // An open code in front of the cluster goes with it.
+        expect(Bun.sliceAnsi("a" + red + cluster + close, 0, 2)).toBe("a");
+        expect(Bun.sliceAnsi("a" + linkOpen + cluster + linkClose, 0, 2)).toBe("a");
+        expect(Bun.sliceAnsi(red + "a\x1b[1m" + cluster, 0, 2)).toBe(red + "a" + close);
+        // A close of an active style or link stays where it is.
+        expect(Bun.sliceAnsi(red + "a" + close + cluster, 0, 2)).toBe(red + "a" + close);
+        expect(Bun.sliceAnsi(linkOpen + "a" + linkClose + cluster, 0, 2)).toBe(linkOpen + "a" + linkClose);
+        expect(Bun.sliceAnsi(red + "a\x1b[1m" + close + cluster, 0, 2)).toBe(red + "a" + close);
+        // What is still active is closed at the end of the slice.
+        expect(Bun.sliceAnsi(red + "a" + cluster + close, 0, 2)).toBe(red + "a" + close);
+        expect(Bun.sliceAnsi(linkOpen + "a" + cluster + linkClose, 0, 2)).toBe(linkOpen + "a" + linkClose);
+        // A code that is no style and no link, a close of nothing and a link close with no link go.
+        expect(Bun.sliceAnsi("a\x1b[2K" + cluster, 0, 2)).toBe("a");
+        expect(Bun.sliceAnsi("a" + close + cluster, 0, 2)).toBe("a");
+        expect(Bun.sliceAnsi("a" + linkClose + cluster, 0, 2)).toBe("a");
+        // A code between two codepoints of the cluster goes with the cluster.
+        const codepoints = [...cluster];
+        if (codepoints.length > 1) {
+          const split = codepoints[0] + red + codepoints.slice(1).join("");
+          expect(Bun.stringWidth(split)).toBe(width);
+          expect(Bun.sliceAnsi("a" + split + "b" + close, 0, 2)).toBe("a");
+          expect(Bun.sliceAnsi(red + "a" + codepoints[0] + close + codepoints.slice(1).join("") + "b", 0, 2)).toBe(
+            red + "a" + close,
+          );
+        }
+        // Nothing is in the range: the result is empty and has no codes.
+        expect(Bun.sliceAnsi(red + cluster + close, 0, width - 1)).toBe("");
+        expect(Bun.sliceAnsi(linkOpen + cluster + linkClose, 0, width - 1)).toBe("");
+        expect(Bun.sliceAnsi("a" + red + cluster + close, 1, width)).toBe("");
+        // A zero-width cluster that starts before `end` is in the slice.
+        expect(Bun.sliceAnsi("a\u200B" + cluster, 0, 2)).toBe("a\u200B");
+        expect(Bun.sliceAnsi(red + "\u200B" + cluster + close, 0, 1)).toBe(red + "\u200B" + close);
+      });
+    });
+
+    test("every form of the call follows the rule", () => {
+      const s = "安宁哈";
+      // Negative indices resolve against the total width first.
+      expect(Bun.sliceAnsi(s, 0, -3)).toBe("安");
+      expect(Bun.sliceAnsi(s, -6, -3)).toBe("安");
+      expect(Bun.sliceAnsi(s, -5, -1)).toBe("宁");
+      expect(Bun.sliceAnsi(s, -5, 5)).toBe("宁");
+      expect(Bun.sliceAnsi(s, 1, -1)).toBe("宁");
+      expect(Bun.sliceAnsi("a" + wideLater.flag + "b", 0, -2)).toBe("a");
+      // An ellipsis of width 0 is ignored.
+      for (const ellipsis of ["", "\u200B", "\x1b[31m"]) {
+        expect(Bun.sliceAnsi(s, 0, 3, ellipsis)).toBe("安");
+        expect(Bun.sliceAnsi(s, 0, 3, { ellipsis })).toBe("安");
+        expect(Bun.sliceAnsi("a" + wideLater.keycap, 0, 2, ellipsis)).toBe("a");
+      }
+      expect(Bun.sliceAnsi(s, 0, 3, {})).toBe("安");
+      // @ts-expect-error an ellipsis that is no string is ignored
+      expect(Bun.sliceAnsi(s, 0, 3, { ellipsis: 1 })).toBe("安");
+      // Indices are coerced like those of String.prototype.slice.
+      // @ts-expect-error
+      expect(Bun.sliceAnsi(s, "0", "3")).toBe("安");
+      expect(Bun.sliceAnsi(s, 0, 3.9)).toBe("安");
+      // ambiguousIsNarrow in its three spellings: α and β are 2 columns each.
+      const greek = "\u03B1\u03B2\u03B3";
+      expect(Bun.sliceAnsi(greek, 0, 3, false)).toBe("\u03B1");
+      expect(Bun.sliceAnsi(greek, 0, 3, { ambiguousIsNarrow: false })).toBe("\u03B1");
+      expect(Bun.sliceAnsi(greek, 0, 3, undefined, false)).toBe("\u03B1");
+      expect(Bun.sliceAnsi(greek, 0, 3, "", false)).toBe("\u03B1");
+    });
+
+    test("a cluster that gets wider later, at the end of the printable ASCII prefix", () => {
+      // The digit of the keycap is the last character of the ASCII prefix of the input.
+      expect(Bun.sliceAnsi("ab" + wideLater.keycap, 0, 3)).toBe("ab");
+      expect(Bun.sliceAnsi("ab" + wideLater.keycap, 1, 3)).toBe("b");
+      expect(Bun.sliceAnsi("ab" + wideLater.keycap, 2, 3)).toBe("");
+      expect(Bun.sliceAnsi("ab" + wideLater.keycap + "cd", 0, 3)).toBe("ab");
+      expect(Bun.sliceAnsi(wideLater.keycap, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi("ab" + wideLater.keycap, 0, 4)).toBe("ab" + wideLater.keycap);
+    });
+
+    test("a cluster that gets wider later is taken out of the result, or the slice is made again", () => {
+      const flag = wideLater.flag;
+      // No escape sequence at the cluster: it is the end of the result and is taken out.
+      expect(Bun.sliceAnsi("ab" + flag + "cd", 0, 3)).toBe("ab");
+      expect(Bun.sliceAnsi("\u{1D400}".repeat(3) + flag + "bcdef", 0, 4)).toBe("\u{1D400}".repeat(3));
+      expect(Bun.sliceAnsi(red + "ab" + close + "cd" + flag, 0, 5)).toBe(red + "ab" + close + "cd");
+      // The cluster is the first one of the range: the result is empty.
+      expect(Bun.sliceAnsi(red + flag, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(linkOpen + flag, 0, 1)).toBe("");
+      expect(Bun.sliceAnsi(red + "a" + flag + "b", 1, 2)).toBe("");
+      // An escape sequence in front of the cluster, inside it or after it: the slice is made again.
+      expect(Bun.sliceAnsi("ab" + red + flag + "cd", 0, 3)).toBe("ab");
+      expect(Bun.sliceAnsi("abc\x1b\u{1F1EE}" + red + "\u{1F1F1}x", 0, 4)).toBe("abc\x1b");
+      expect(Bun.sliceAnsi(red + "ab" + flag + close + "cd", 0, 3)).toBe(red + "ab" + close);
+      expect(Bun.sliceAnsi(red + "ab" + flag + close, 0, 3)).toBe(red + "ab" + close);
+    });
+
+    // The next four tests are ported from slice-ansi 10.0.1.
+    test("rolls back hyperlink state together with output and styles", () => {
+      const open = `${ESCAPE}]8;;https://one.test${ANSI_BELL}`;
+      const otherOpen = `${ESCAPE}]8;;https://two.test${ANSI_BELL}`;
+      for (const transition of [otherOpen, linkClose, `${otherOpen}${linkClose}`]) {
+        expect(Bun.sliceAnsi(`${open}A${ESCAPE}[31m${transition}😀`, 0, 2)).toBe(`${open}A${linkClose}`);
+      }
+    });
+
+    test("discards styles before an excluded wide grapheme after replacing an empty hyperlink", () => {
+      const open1 = `${ESCAPE}]8;;https://a-very-long-url-one.test${ANSI_BELL}`;
+      const open2 = `${ESCAPE}]8;;https://two.test${ANSI_BELL}`;
+      expect(Bun.sliceAnsi(`X${open1}${ESCAPE}[1m${open2}😀${linkClose}`, 0, 2)).toBe("X");
+    });
+
+    test("a halfwidth voiced sound mark widens its cluster", () => {
+      // U+FF9E is a spacing mark, so ｶﾞ (U+FF76 U+FF9E) occupies two columns.
+      expect(Bun.sliceAnsi("\uFF76\uFF9E", 0, 1)).toBe("");
+      expect(Bun.sliceAnsi("\uFF76\uFF9E", 0, 2)).toBe("\uFF76\uFF9E");
+      expect(Bun.sliceAnsi("a\uFF9E", 0, 1)).toBe("");
+      expect(Bun.sliceAnsi("\uFF73\uFF9E\uFF70", 0, 2)).toBe("\uFF73\uFF9E");
+      expect(Bun.sliceAnsi("\uFF73\uFF9E\uFF70", 0, 3)).toBe("\uFF73\uFF9E\uFF70");
+      // A full slice of the text is unchanged.
+      expect(Bun.sliceAnsi("\uFF8A\uFF9E\uFF8A\uFF9E\uFF8A\uFF9E\uFF8A\uFF9E", 0, 8)).toBe(
+        "\uFF8A\uFF9E\uFF8A\uFF9E\uFF8A\uFF9E\uFF8A\uFF9E",
+      );
+      // Plain text is still one column per cluster.
+      expect(Bun.sliceAnsi("abc", 0, 1)).toBe("a");
+      expect(Bun.sliceAnsi("abc", 0, 3)).toBe("abc");
+      expect(Bun.sliceAnsi("\u00E1", 0, 1)).toBe("\u00E1");
+      expect(Bun.sliceAnsi("a\u0301", 0, 1)).toBe("a\u0301");
+    });
+
+    test("counts columns the same way as Bun.stringWidth", () => {
+      // Zero-width characters take no column, so they stay with the text after them.
+      expect(Bun.sliceAnsi("a\tb", 0, 1)).toBe("a");
+      expect(Bun.sliceAnsi("a\tb", 1, 2)).toBe("\tb");
+      expect(Bun.sliceAnsi("a\u200Bb", 0, 2)).toBe("a\u200Bb");
+      expect(Bun.sliceAnsi("a\u0001b", 0, 2)).toBe("a\u0001b");
+      // A lone regional indicator is one column, and a flag is two.
+      expect(Bun.sliceAnsi("A\u{1F1E6}B", 1, 2)).toBe("\u{1F1E6}");
+      // A leading Hangul jamo plus a syllable forms one cluster that is four columns wide.
+      expect(Bun.sliceAnsi("\u1100\uAC00B", 0, 3)).toBe("");
+      expect(Bun.sliceAnsi("\u1100\uAC00B", 0, 4)).toBe("\u1100\uAC00");
+
+      const inputs = [
+        "a\tb c",
+        "\u1100\uAC00 ab",
+        "\uFF76\uFF9E \u{1F1E6} x",
+        "e\u0301 \r\n 你好",
+        "👨\u200D👩\u200D👧 a\u200Bb",
+        `${red}\u1100\uAC00${close} \u001B[32ma\tb${close}`,
+      ];
+      for (const input of inputs) {
+        for (let end = 0; end <= Bun.stringWidth(input) + 1; end++) {
+          expect(Bun.stringWidth(Bun.sliceAnsi(input, 0, end))).toBeLessThanOrEqual(end);
+        }
+        expect(Bun.stringWidth(Bun.sliceAnsi(input, 0))).toBe(Bun.stringWidth(input));
+      }
+    });
+
+    test("an escape sequence in front of a cluster that gets wider later is read as in the whole input", () => {
+      // What follows these bytes decides how they are read: a lone ESC ends the OSC and the DCS in front
+      // of it, and is a zero-width character itself. The slice that is made again ends at the cluster.
+      const heads = {
+        "abc\x1b]0;t\x1b": "abc\x1b]0;t\x1b",
+        "abc\x1b": "abc\x1b",
+        "abc\x1bP1$r\x1b": "abc\x1bP1$r\x1b",
+        "abc\x1b]8;;http://x\x1b": "abc\x1b]8;;http://x\x1b",
+        "abc\x1b[31m\x1b": "abc\x1b[31m\x1b" + close,
+        "\x1b[31mabc\x1b[1m\x1b]0;t\x1b": "\x1b[31mabc\x1b[1m\x1b]0;t\x1b\x1b[22m" + close,
+      };
+      for (const [head, expected] of Object.entries(heads)) {
+        expect(Bun.sliceAnsi(head + "安x", 0, 4)).toBe(expected);
+        for (const cluster of [wideLater.flag, wideLater.emojiPresentation, wideLater.prependLed, wideLater.conjunct]) {
+          expect(Bun.sliceAnsi(head + cluster + "x", 0, 4)).toBe(expected);
+          expect(Bun.sliceAnsi(head + cluster, 0, 4)).toBe(expected);
+          // A code after the cluster or inside it: the slice is made again, and reads `head` again.
+          expect(Bun.sliceAnsi(head + cluster + red + "x", 0, 4)).toBe(expected);
+          const [first, ...rest] = [...cluster];
+          expect(Bun.sliceAnsi(head + first + red + rest.join("") + "x", 0, 4)).toBe(expected);
+        }
+      }
+    });
+
+    // Debug WTF refuses each allocation above BUN_JSC_maxSingleAllocationSize, here the buffer of the result
+    // (see "a result buffer that cannot be allocated"). The cluster at the cut is left out of a result that
+    // could not be written: before it is written, and by the slice that is made again.
+    test.skipIf(!isDebug)("throws a RangeError when the result buffer cannot be allocated", async () => {
+      const M = 1.5 * 1024 * 1024;
+      await using proc = Bun.spawn({
+        cmd: [
+          bunExe(),
+          "-e",
+          `const M = ${M};
+          const head = "\\x1b[31m" + Buffer.alloc(M, "a").toString();
+          const inputs = { wideFromTheStart: head + "安b", wideLater: head + "\\u{1F1EE}\\u{1F1F1}b" };
+          const results = {};
+          for (const [name, input] of Object.entries(inputs)) {
+            Bun.stringWidth(input); // makes the rope one string
+            try {
+              results[name] = "length " + Bun.sliceAnsi(input, 0, M + 1).length;
+            } catch (e) {
+              results[name] = e.name + ": " + e.message;
+            }
+          }
+          console.log(JSON.stringify(results));`,
+        ],
+        env: { ...bunEnv, BUN_JSC_maxSingleAllocationSize: String(4 * 1024 * 1024) },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+      const outOfMemory = "RangeError: Out of memory";
+      expect({ stdout: stdout ? JSON.parse(stdout) : stderr, exitCode }).toEqual({
+        stdout: { wideFromTheStart: outOfMemory, wideLater: outOfMemory },
+        exitCode: 0,
+      });
+    });
+
+    // The cut at the first codepoint of a cluster relies on one fact: a cluster is never narrower than its
+    // first codepoint alone. string-width 9 makes a wide BMP emoji 1 column when U+FE0E follows. Bun keeps 2.
+    test("a wide character does not get narrower when a codepoint joins it", () => {
+      for (const watch of ["\u231A\uFE0E", "\u{1F600}\uFE0E"]) {
+        expect(Bun.stringWidth(watch)).toBe(2);
+        expect(Bun.sliceAnsi("a" + watch + "b", 0, 2)).toBe("a");
+        expect(Bun.sliceAnsi("a" + watch + "b", 0, 3)).toBe("a" + watch);
+      }
+
+      // Every wide codepoint of the blocks with emoji and symbols, and one of each uniform wide range,
+      // with each kind of codepoint that can join it.
+      const joiners = ["\uFE0E", "\uFE0F", "\u200D", "\u20E3", "\u{1F3FB}", "\u0301", "\uFE0E\u200D"];
+      const blocks = [
+        [0x2300, 0x2bff],
+        [0x3000, 0x303f],
+        [0x3200, 0x32ff],
+        [0x1f000, 0x1faff],
+      ];
+      const uniform = [0x1100, 0x3042, 0x4e00, 0xa000, 0xac00, 0xf900, 0xfe30, 0xff21, 0x17000, 0x1b000, 0x20000];
+      const ambiguous = [0xa1, 0xa7, 0xb1, 0xe9, 0x3b1, 0x410, 0x2010, 0x2103, 0x2190, 0x2460, 0x2500, 0x25a0, 0x2605];
+      const narrower: string[] = [];
+      let pairs = 0;
+      const check = (codepoint: number, options?: { ambiguousIsNarrow: boolean }) => {
+        const first = String.fromCodePoint(codepoint);
+        if (Bun.stringWidth(first, options) !== 2) return;
+        for (const joiner of joiners) {
+          pairs++;
+          const width = Bun.stringWidth(first + joiner, options);
+          if (
+            width < 2 ||
+            Bun.sliceAnsi(first + joiner + "b", 0, width, options) !== first + joiner ||
+            Bun.sliceAnsi(first + joiner + "b", 0, 1, options) !== ""
+          )
+            narrower.push(`U+${codepoint.toString(16)} + ${JSON.stringify(joiner)}: ${width}`);
+        }
+      };
+      for (const [from, to] of blocks) for (let codepoint = from; codepoint <= to; codepoint++) check(codepoint);
+      for (const codepoint of uniform) check(codepoint);
+      for (const codepoint of [...ambiguous, ...uniform]) check(codepoint, { ambiguousIsNarrow: false });
+      expect(narrower).toEqual([]);
+      expect(pairs).toBeGreaterThan(10000);
+    });
+
+    // An 8-bit string has no cluster that gets wider after its first character: only CR LF join, with no
+    // width. The walk of an 8-bit string relies on it and does not look for such a cluster.
+    test("no pair of 8-bit characters is a cluster wider than its first character", () => {
+      const characters = Array.from({ length: 256 }, (_, unit) => String.fromCharCode(unit));
+      const joined: string[] = [];
+      let wide = 0;
+      for (const first of characters) {
+        // Every first character that has columns, and again as 2 columns where ambiguousIsNarrow: false makes it so.
+        for (const options of [undefined, { ambiguousIsNarrow: false }]) {
+          const width = Bun.stringWidth(first, options);
+          if (width === 0 || (options && width === 1)) continue;
+          if (width === 2) wide++;
+          for (const second of characters) {
+            if (Bun.sliceAnsi(first + second, 0, width, options) !== first) joined.push(JSON.stringify(first + second));
+          }
+        }
+      }
+      expect(joined).toEqual([]);
+      expect(wide).toBeGreaterThan(0);
     });
   });
 

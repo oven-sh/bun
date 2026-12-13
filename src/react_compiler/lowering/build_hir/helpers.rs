@@ -353,11 +353,6 @@ pub(super) fn lower_member_expression(
                 Some(obj) => obj,
                 None => lower_expression_to_temporary(builder, &i.target)?,
             };
-            if i.is_import_property_use {
-                builder
-                    .environment_mut()
-                    .note_import_property_target(&object);
-            }
             if let Data::EPrivateIdentifier(_) = &i.index.data {
                 builder.record_error(CompilerErrorDetail {
                     category: ErrorCategory::Todo,

@@ -771,15 +771,7 @@ impl TagExt for Tag {
         (self as u8) < 3
     }
 
-    fn infer(mut dependency: &[u8]) -> Tag {
-        // npm:package@1.2.3
-        while let Some(target) = dependency.strip_prefix(b"npm:") {
-            match split_npm_alias(target) {
-                (_, Some(version)) => dependency = version,
-                (_, None) => return Tag::Npm,
-            }
-        }
-
+    fn infer(dependency: &[u8]) -> Tag {
         // empty string means `latest`
         if dependency.is_empty() {
             return Tag::DistTag;
@@ -996,6 +988,17 @@ impl TagExt for Tag {
             b'l' => {
                 if dependency.starts_with(b"link:") {
                     return Tag::Symlink;
+                }
+            }
+            // newspeak.tgz
+            // newspeak/repo
+            // npm:package@1.2.3
+            b'n' => {
+                if let Some(target) = dependency.strip_prefix(b"npm:") {
+                    return match split_npm_alias(target) {
+                        (_, Some(version)) => Tag::infer(version),
+                        (_, None) => Tag::Npm,
+                    };
                 }
             }
             // v1.2.3

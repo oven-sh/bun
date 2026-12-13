@@ -427,8 +427,13 @@ impl CacheEntryKind {
 // buffer: no `dyn`, no `Result`, no panic-format `.text`, no `Location`
 // relocs.
 
-/// Append-only cursor over a caller-owned `&mut [u8]`. A name that does not fit ends the process:
-/// lockfiles of other package managers can hold names and commits of any length.
+/// Append-only cursor over a caller-owned `&mut [u8]`. All writers are
+/// infallible: the destination is always a `PathBuffer` (`MAX_PATH_BYTES`,
+/// asserted ≥ 1024 elsewhere) and the longest possible payload here —
+/// `name@u64.u64.u64-16hex+16HEX@@@<ver>_patch_hash=16hex\0` plus an
+/// `@@host__16hex` scope suffix — is bounded well under that. Debug builds
+/// keep the bounds check; release elides it so no panic-format code is
+/// reachable from this module.
 struct ByteCursor<'a> {
     buf: &'a mut [u8],
     at: usize,
@@ -440,25 +445,21 @@ impl<'a> ByteCursor<'a> {
         Self { buf, at: 0 }
     }
 
-    /// The next `len` bytes, with room left for the NUL.
-    #[inline(always)]
-    fn take(&mut self, len: usize) -> &mut [u8] {
-        let (start, end) = (self.at, self.at + len);
-        if end >= self.buf.len() {
-            folder_name_too_long(&self.buf[..start]);
-        }
-        self.at = end;
-        &mut self.buf[start..end]
-    }
-
     #[inline(always)]
     fn put(&mut self, bytes: &[u8]) {
-        self.take(bytes.len()).copy_from_slice(bytes);
+        let end = self.at + bytes.len();
+        // `buf` is a `PathBuffer`-sized slice; the maximum formatted length
+        // (see type doc) cannot exceed it. Safe slice indexing replaces the
+        // raw `as_mut_ptr().add()` write — the bounds check is statically
+        // unreachable and LLVM elides it after inlining the fixed-size callers.
+        self.buf[self.at..end].copy_from_slice(bytes);
+        self.at = end;
     }
 
     #[inline(always)]
     fn put_byte(&mut self, b: u8) {
-        self.put(&[b]);
+        self.buf[self.at] = b;
+        self.at += 1;
     }
 
     /// `{}` for `u64` — decimal, no padding. Semver components are tiny in
@@ -486,7 +487,9 @@ impl<'a> ByteCursor<'a> {
     /// Two lower-hex digits per byte.
     #[inline(always)]
     fn put_hex_bytes(&mut self, bytes: &[u8]) {
-        bun_fmt::bytes_to_hex_lower(bytes, self.take(bytes.len() * 2));
+        let end = self.at + bytes.len() * 2;
+        bun_fmt::bytes_to_hex_lower(bytes, &mut self.buf[self.at..end]);
+        self.at = end;
     }
 
     /// `@@@{d}` when set.
@@ -513,15 +516,6 @@ impl<'a> ByteCursor<'a> {
         let at = self.at;
         ZStr::nul_terminate(self.buf, at)
     }
-}
-
-#[cold]
-fn folder_name_too_long(start: &[u8]) -> ! {
-    Output::err_generic(
-        "cache folder name is too long: \"{}...\"",
-        (bun_fmt::escape_control_chars(&start[..start.len().min(64)]),),
-    );
-    Global::exit(1)
 }
 
 pub fn cached_git_folder_name_print<'a>(

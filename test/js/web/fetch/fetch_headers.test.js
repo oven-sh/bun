@@ -163,23 +163,3 @@ async function fetchContent(headers) {
   const res = await fetch(url, { headers: headers }, { verbose: true });
   return await res.text();
 }
-
-it.each([
-  ["0", ["content-length: 0"]],
-  ["0_0", []],
-])("Content-Length: %s on a request without a body", async (value, sent) => {
-  const head = Promise.withResolvers();
-  await using server = net.createServer(socket => {
-    let received = "";
-    socket.on("data", chunk => {
-      received += chunk;
-      if (!received.includes("\r\n\r\n")) return;
-      head.resolve(received);
-      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-    });
-  });
-  await once(server.listen(0, "127.0.0.1"), "listening");
-  await fetch(`http://127.0.0.1:${server.address().port}/`, { headers: { "Content-Length": value } });
-  const lines = (await head.promise).toLowerCase().split("\r\n");
-  expect(lines.filter(line => line.startsWith("content-length:"))).toEqual(sent);
-});

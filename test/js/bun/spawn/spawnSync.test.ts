@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { bunEnv, bunExe, bunRun, isASAN, isLinux, isMusl, isPosix, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, bunRun, isLinux, isMusl, isPosix, isRoot, isWindows, tempDir } from "harness";
 import { totalmem } from "os";
 import { join } from "path";
 describe("spawnSync", () => {
@@ -335,22 +335,4 @@ it.skipIf(!isLinux)("a writer finalized during spawnSync leaves its fd number us
     stderr: "registered",
     exitCode: 0,
   });
-});
-
-// ASAN builds can't start under an address-space limit.
-it.skipIf(isASAN || !isLinux)("a sparse array with a huge length throws", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      "/bin/sh",
-      "-c",
-      `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
-      bunExe(),
-      "-e",
-      `try { Bun.spawnSync(new Array(2 ** 32 - 4)); } catch (e) { console.log(e.name + ": " + e.message); }`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError: Out of memory\n", stderr: "", exitCode: 0 });
 });

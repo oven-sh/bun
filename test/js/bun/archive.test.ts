@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isASAN, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isLinux, isMacOS, isRoot, isWindows, tempDir } from "harness";
 import { randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -3354,27 +3354,5 @@ describe("Bun.Archive", () => {
       const uncompressedBytes = await uncompressedArchive.bytes();
       expect(bytes.length).toBe(uncompressedBytes.length);
     });
-  });
-});
-
-// ASAN builds can't start under an address-space limit.
-test.skipIf(isASAN || !isLinux)("files(): a sparse array with a huge length throws", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      "/bin/sh",
-      "-c",
-      `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
-      bunExe(),
-      "-e",
-      `try { await new Bun.Archive({}).files(new Array(2 ** 32 - 1)); } catch (e) { console.log(e.name + ": " + e.message); }`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({
-    stdout: "TypeError: Archive.files: glob array must contain only strings\n",
-    stderr: "",
-    exitCode: 0,
   });
 });

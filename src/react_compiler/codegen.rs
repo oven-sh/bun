@@ -2068,23 +2068,12 @@ fn codegen_base_instruction_value(
         } => {
             let obj = codegen_place_to_expression(cx, object)?;
             let prop = codegen_place_to_expression(cx, property)?;
-            let is_import_property_use = match (obj.data, prop.data) {
-                (ExprData::EImportIdentifier(_), ExprData::EString(name))
-                    if name.is_utf8()
-                        && cx.env.import_property_targets.contains(
-                            &cx.env.identifiers[object.identifier.0 as usize].declaration_id,
-                        ) =>
-                {
-                    cx.cg.host.record_import_property_use(&obj, name.slice8())
-                }
-                _ => false,
-            };
             Ok(Expr::init(
                 E::Index {
                     target: obj,
                     index: prop,
                     optional_chain: None,
-                    is_import_property_use,
+                    is_import_property_use: false,
                 },
                 loc,
             ))
@@ -3112,14 +3101,6 @@ fn note_call_target(cx: &mut Context, target: Expr) {
         cx.cg
             .host
             .record_import_property_call(import.ref_, dot.name.slice());
-    } else if let ExprData::EIndex(index) = target.data
-        && index.is_import_property_use
-        && let ExprData::EImportIdentifier(import) = index.target.data
-        && let ExprData::EString(name) = index.index.data
-    {
-        cx.cg
-            .host
-            .record_import_property_call(import.ref_, name.slice8());
     }
 }
 

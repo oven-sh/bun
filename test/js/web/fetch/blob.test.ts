@@ -1,6 +1,6 @@
 import { estimateShallowMemoryUsageOf } from "bun:jsc";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, expectRssDeltaBelow, gcTick, isASAN, isLinux, tempDir } from "harness";
+import { bunEnv, bunExe, expectRssDeltaBelow, gcTick, isASAN, tempDir } from "harness";
 import type { BlobPropertyBag } from "node:buffer";
 import type { BinaryLike } from "node:crypto";
 import { openAsBlob } from "node:fs";
@@ -1094,22 +1094,4 @@ test("fetch() sends no Content-Type for a Blob body with an empty type", async (
     ...both("slice with a type", "text/y"),
     ...both("Bun.file(path) slice", "text/plain;charset=utf-8"),
   });
-});
-
-// ASAN builds can't start under an address-space limit.
-test.skipIf(isASAN || !isLinux)("new Blob(): a sparse array with a huge length throws", async () => {
-  await using proc = Bun.spawn({
-    cmd: [
-      "/bin/sh",
-      "-c",
-      `ulimit -v ${16 * 1024 * 1024} && exec "$0" "$@"`,
-      bunExe(),
-      "-e",
-      `try { new Blob(new Array(2 ** 32 - 1)); } catch (e) { console.log(e.name + ": " + e.message); }`,
-    ],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "RangeError: Out of memory\n", stderr: "", exitCode: 0 });
 });

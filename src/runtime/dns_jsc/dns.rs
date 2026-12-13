@@ -820,7 +820,7 @@ pub(crate) mod internal {
     fn get_max_dns_time_to_live_seconds() -> u32 {
         *MAX_DNS_TIME_TO_LIVE_SECONDS.get_or_init(|| {
             let value = env_var::BUN_CONFIG_DNS_TIME_TO_LIVE_SECONDS.get();
-            value.unwrap_or(30).min(u32::MAX.into()) as u32
+            value.unwrap_or(30) as u32
         })
     }
 

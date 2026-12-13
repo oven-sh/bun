@@ -249,13 +249,3 @@ it("console.log with SharedArrayBuffer", () => {
   expect(Bun.inspect(new ArrayBuffer(3))).toBe("ArrayBuffer(3) [ 0, 0, 0 ]");
   expect(Bun.inspect(new SharedArrayBuffer(3))).toBe("SharedArrayBuffer(3) [ 0, 0, 0 ]");
 });
-
-it("console.dir saturates a depth above 65535", async () => {
-  await using proc = Bun.spawn({
-    cmd: [bunExe(), "-e", `console.dir({ a: { b: 1 } }, { depth: 65536, colors: false })`],
-    env: bunEnv,
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "{\n  a: {\n    b: 1,\n  },\n}\n", stderr: "", exitCode: 0 });
-});

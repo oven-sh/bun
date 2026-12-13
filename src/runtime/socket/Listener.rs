@@ -1211,8 +1211,6 @@ fn ask_server_name(tls: &RefPtr<TLSSocket>, hostname: CStrRef<'_>) -> ServerName
     .unwrap_or(JSValue::UNDEFINED);
     // Peer-supplied SNI bytes, decoded as Latin-1 like Node's `OneByteString`.
     let js_name = EncodedSlice::latin1(hostname.to_cstr().to_bytes()).to_js(&global);
-    // `SNICallback` runs to its end before its microtasks.
-    let _entered = handlers.vm.enter_event_loop_scope_without_checkpoint();
     let result = match callback.call(&global, this_value, &[this_value, js_name, socket_handle]) {
         Ok(v) => v,
         Err(err) => global.take_exception(err),

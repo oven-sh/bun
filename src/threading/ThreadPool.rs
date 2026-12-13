@@ -964,7 +964,6 @@ extern "C" fn Bun__ThreadPool__exitWithoutAnyThread() {
 #[cold]
 #[inline(never)]
 fn exit_spawn_failed(err: &std::io::Error) -> ! {
-    Output::Source::configure_thread_no_js();
     bun_core::err_generic!("Failed to start a thread of the thread pool: {}", err);
     if err.raw_os_error() == Some(libc::EAGAIN) {
         bun_core::note!(

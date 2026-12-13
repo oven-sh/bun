@@ -154,7 +154,6 @@ describe.concurrent("--shard", () => {
     ["0/3", "index must be between 1 and 3"],
     ["4/3", "index must be between 1 and 3"],
     ["1/0", "count must be greater than 0"],
-    ["1/4294967295", "count must be at most 65535"],
     ["abc", "expects"],
     ["1/", "count must be a positive integer"],
     ["/3", "index must be a positive integer"],

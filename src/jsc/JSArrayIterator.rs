@@ -49,13 +49,6 @@ impl<'a> JSArrayIterator<'a> {
         }
     }
 
-    /// Throws if the memory is not there: the length of a sparse array costs the script nothing.
-    pub fn reserve_in<T>(&self, items: &mut Vec<T>) -> JsResult<()> {
-        items
-            .try_reserve(self.len as usize)
-            .map_err(|_| self.global.throw_out_of_memory())
-    }
-
     pub fn next(&mut self) -> JsResult<Option<JSValue>> {
         if !(self.i < self.len) {
             return Ok(None);

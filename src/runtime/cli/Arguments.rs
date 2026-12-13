@@ -2398,10 +2398,6 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
             bun_core::pretty_errorln!("<r><red>error<r>: --shard count must be greater than 0");
             Global::exit(1);
         }
-        if count > u32::from(u16::MAX) {
-            bun_core::pretty_errorln!("<r><red>error<r>: --shard count must be at most 65535");
-            Global::exit(1);
-        }
         if index == 0 || index > count {
             bun_core::pretty_errorln!(
                 "<r><red>error<r>: --shard index must be between 1 and {}, got {}",

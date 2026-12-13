@@ -1064,7 +1064,6 @@ impl<'s> Program<'s> {
         *self.circular_constraint_origins_of_transforms.get_mut() = Vec::new();
         *self.late_bound_tables.get_mut() = Vec::new();
         *self.global_errors.get_mut() = Default::default();
-        self.package_names_of_linked_files = Default::default();
         self.exporting_modules = Default::default();
         self.call_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);
         self.decorator_diagnostics = ByNodeIndirect::new_in(&no_nodes, session);

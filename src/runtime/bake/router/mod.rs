@@ -484,7 +484,7 @@ pub(crate) trait InsertionHandler {
 
 /// Hash context (wyhash final4, seed 0) for the `zig_hash_map` rebuild below.
 ///
-/// `scan` walks `DirEntry.data` to discover routes; the resulting child
+/// `scan_inner` walks `DirEntry.data` to discover routes; the resulting child
 /// order is the map's iteration order, and the linear-probe bucket walk is
 /// what `test/bake/framework-router.test.ts` snapshots. `EntryMap` is a
 /// `std::collections::HashMap`, which has a different layout, so we rebuild
@@ -505,60 +505,59 @@ impl bun_collections::zig_hash_map::HashContext<Box<[u8]>> for ZigStringHashCont
     }
 }
 
-fn entries_in_route_order(
-    dir_info: &DirInfo,
-) -> std::vec::IntoIter<&'static bun_resolver::fs::Entry> {
-    let fs = bun_resolver::fs::FileSystem::get();
-    // Note: `entries.data` is backed by `std::collections::HashMap`,
-    // whose iteration order is unspecified. The route-tree child order
-    // is this iteration order (see `insert`), and
-    // `test/bake/framework-router.test.ts` snapshots it. Rebuild into a
-    // `zig_hash_map` (fixed wyhash/seed/probe) so the walk order is
-    // deterministic. Absent hash collisions (the common case for small
-    // dirs) the bucket order is fully determined by the hash, so
-    // re-insertion order is irrelevant.
-    let mut zig_order: bun_collections::zig_hash_map::HashMap<
-        Box<[u8]>,
-        &bun_resolver::fs::Entry,
-        ZigStringHashContext,
-    > = Default::default();
-    {
-        // Copy under the `entries` lock: other threads rewrite the cached
-        // `DirEntry` map in place under that lock. Dropped before the
-        // walk so that `read_dir_info_ignore_error` can re-lock.
-        let mut entries_map = fs.fs.entries.lock();
-        if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
-            for (k, &v) in entries.data.iter() {
-                let _ = zig_order.put(Box::from(&**k), v);
-            }
-        }
-    }
-    zig_order.values().copied().collect::<Vec<_>>().into_iter()
-}
-
 impl FrameworkRouter {
     pub(crate) fn scan(
         &mut self,
-        t_index: TypeIndex,
+        ty: TypeIndex,
         r: &mut Resolver,
         ctx: &mut dyn InsertionHandler,
     ) -> Result<(), AllocError> {
-        let abs_root: Box<[u8]> = self.types[t_index.get() as usize].abs_root.clone();
+        let abs_root: Box<[u8]> = self.types[ty.get() as usize].abs_root.clone();
+        debug_assert!(!abs_root.ends_with(b"/"));
         debug_assert!(paths::is_absolute(&abs_root));
         let Some(root_info) = r.read_dir_info_ignore_error(&abs_root) else {
             return Ok(());
         };
-        let arena_state = &mut Arena::new();
+        let mut arena_state = Arena::new();
+        self.scan_inner(ty, r, root_info, &mut arena_state, ctx)
+    }
+
+    fn scan_inner(
+        &mut self,
+        t_index: TypeIndex,
+        r: &mut Resolver,
+        dir_info: &DirInfo,
+        arena_state: &mut Arena,
+        ctx: &mut dyn InsertionHandler,
+    ) -> Result<(), AllocError> {
         let fs = bun_resolver::fs::FileSystem::get();
 
         {
-            // One iterator for each directory that is open, innermost last.
-            let mut open = vec![entries_in_route_order(root_info)];
-            'outer: while let Some(entries) = open.last_mut() {
-                let Some(file) = entries.next() else {
-                    open.pop();
-                    continue;
-                };
+            // Note: `entries.data` is backed by `std::collections::HashMap`,
+            // whose iteration order is unspecified. The route-tree child order
+            // is this iteration order (see `insert`), and
+            // `test/bake/framework-router.test.ts` snapshots it. Rebuild into a
+            // `zig_hash_map` (fixed wyhash/seed/probe) so the walk order is
+            // deterministic. Absent hash collisions (the common case for small
+            // dirs) the bucket order is fully determined by the hash, so
+            // re-insertion order is irrelevant.
+            let mut zig_order: bun_collections::zig_hash_map::HashMap<
+                Box<[u8]>,
+                &bun_resolver::fs::Entry,
+                ZigStringHashContext,
+            > = Default::default();
+            {
+                // Copy under the `entries` lock: other threads rewrite the cached
+                // `DirEntry` map in place under that lock. Dropped before the
+                // walk so the `read_dir_info_ignore_error` recursion can re-lock.
+                let mut entries_map = fs.fs.entries.lock();
+                if let Some(entries) = dir_info.get_cached_entries(&mut entries_map) {
+                    for (k, &v) in entries.data.iter() {
+                        let _ = zig_order.put(Box::from(&**k), v);
+                    }
+                }
+            }
+            'outer: for &file in zig_order.values() {
                 let base = file.base();
                 // Note: reshaped for borrowck — fetch type fields fresh each iteration.
                 match file.kind(&fs.fs, false) {
@@ -578,7 +577,7 @@ impl FrameworkRouter {
                             .build_abs_path()
                             .and_then(|path| r.read_dir_info_ignore_error(&path));
                         if let Some(child_info) = child_info {
-                            open.push(entries_in_route_order(child_info));
+                            self.scan_inner(t_index, r, child_info, arena_state, ctx)?;
                         }
                     }
                     bun_resolver::fs::EntryKind::File => {

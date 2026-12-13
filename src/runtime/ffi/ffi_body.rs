@@ -1758,7 +1758,7 @@ pub(super) fn generate_symbol_for_function(
 
         let mut array = args.array_iterator(global)?;
 
-        array.reserve_in(&mut abi_types)?;
+        abi_types.reserve_exact(array.len as usize);
         while let Some(val) = array.next()? {
             if val.is_empty_or_undefined_or_null() {
                 return Ok(Some(global.create_error_instance(format_args!(

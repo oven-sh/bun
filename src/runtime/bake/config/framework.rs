@@ -378,7 +378,9 @@ impl Framework {
                 break 'built_in_modules StringArrayHashMap::new();
             };
 
+            let len = array.get_length(global)?;
             let mut files: StringArrayHashMap<BuiltInModule> = StringArrayHashMap::new();
+            bun_core::handle_oom(files.ensure_total_capacity(len as usize));
 
             let mut it = array.array_iterator(global)?;
             let mut i: usize = 0;
@@ -412,7 +414,7 @@ impl Framework {
                         )));
                     };
 
-                bun_core::handle_oom(files.put(path.slice(), value));
+                files.put_assume_capacity(path.slice(), value);
                 i += 1;
             }
 
@@ -531,8 +533,8 @@ impl Framework {
                             }
                         } else if exts_js.is_array() {
                             let mut it_2 = exts_js.array_iterator(global)?;
-                            let mut extensions = Vec::new();
-                            it_2.reserve_in(&mut extensions)?;
+                            let mut extensions =
+                                Vec::with_capacity(exts_js.get_length(global)? as usize);
                             while let Some(array_item) = it_2.next()? {
                                 let slice = array_item.to_utf8(global)?;
                                 if slice.slice() == b"*" {
@@ -570,8 +572,7 @@ impl Framework {
                     'exts: {
                         if dirs_js.is_array() {
                             let mut it_2 = dirs_js.array_iterator(global)?;
-                            let mut dirs = Vec::new();
-                            it_2.reserve_in(&mut dirs)?;
+                            let mut dirs = Vec::with_capacity(dirs_js.get_length(global)? as usize);
                             while let Some(array_item) = it_2.next()? {
                                 dirs.push(array_item.to_utf8(global)?);
                             }

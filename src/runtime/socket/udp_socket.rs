@@ -1051,12 +1051,12 @@ impl UDPSocket {
         }
 
         let len = if connected { array_len } else { array_len / 3 };
-        let mut payload_vals: Vec<JSValue> = Vec::new();
-        let mut addrs: Vec<sockaddr_storage> = Vec::new();
-        // The length of a sparse array costs the script nothing.
-        if payload_vals.try_reserve(len).is_err() || addrs.try_reserve(len).is_err() {
-            return Err(global_this.throw_out_of_memory());
-        }
+
+        let mut payload_vals: Vec<JSValue> = Vec::with_capacity(len);
+        payload_vals.resize(len, JSValue::ZERO);
+        // `sockaddr_storage` is POD (`Zeroable + Copy`); zero-init so phase 1/2
+        // can index safely (no `set_len` over uninit memory).
+        let mut addrs: Vec<sockaddr_storage> = vec![bun_core::ffi::zeroed(); len];
 
         let mut iter = packets.array_iterator(global_this)?;
 
@@ -1098,8 +1098,7 @@ impl UDPSocket {
                     )));
                 };
                 payload_roots.append(payload_val);
-                payload_vals.push(payload_val);
-                addrs.push(bun_core::ffi::zeroed());
+                payload_vals[slice_idx] = payload_val;
             }
             if connected {
                 i += 1;

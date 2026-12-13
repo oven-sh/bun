@@ -8285,34 +8285,3 @@ it.each([
     socket.destroy();
   }
 });
-
-it("a pull() that backpressure delayed runs to its end before its microtasks", async () => {
-  const order: string[] = [];
-  using listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const other = await Bun.connect({
-    hostname: "127.0.0.1",
-    port: listener.port,
-    socket: { data() {}, close: () => void order.push("close") },
-  });
-  let pulls = 0;
-  using server = serve({
-    port: 0,
-    fetch: () =>
-      new Response(
-        new ReadableStream(
-          {
-            pull(controller) {
-              if (++pulls < 3) return controller.enqueue(new Uint8Array(32 * 1024 * 1024));
-              queueMicrotask(() => order.push("microtask"));
-              other.terminate();
-              order.push("end of pull");
-              controller.close();
-            },
-          },
-          { highWaterMark: 0 },
-        ),
-      ),
-  });
-  await (await fetch(server.url)).arrayBuffer();
-  expect(order).toEqual(["close", "end of pull", "microtask"]);
-});

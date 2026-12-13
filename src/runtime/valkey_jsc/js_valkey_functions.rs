@@ -561,8 +561,7 @@ impl JSValkeyClient {
             return Err(global.throw(format_args!("Arguments must be an array")));
         }
         let mut iter = args_array.array_iterator(global)?;
-        let mut args: Vec<JSArgument> = Vec::new();
-        iter.reserve_in(&mut args)?;
+        let mut args: Vec<JSArgument> = Vec::with_capacity(iter.len as usize);
 
         while let Some(arg_js) = iter.next()? {
             let Some(v) = from_js(global, arg_js)? else {
@@ -816,8 +815,8 @@ impl JSValkeyClient {
                 )));
             }
 
+            args.ensure_total_capacity(1 + iter.len as usize);
             args.push(key);
-            iter.reserve_in(&mut args)?;
 
             while let Some(field_js) = iter.next()? {
                 args.push(required(field_js, "field")?);
@@ -1223,8 +1222,9 @@ impl JSValkeyClient {
                     "subscribe requires at least one channel"
                 )));
             }
+            redis_channels.ensure_total_capacity(channel_or_many.get_length(global)? as usize);
+
             let mut array_iter = channel_or_many.array_iterator(global)?;
-            array_iter.reserve_in(&mut redis_channels)?;
             while let Some(channel_arg) = array_iter.next()? {
                 let Some(channel) = from_js(global, channel_arg)? else {
                     return Err(global.throw_invalid_argument_type(
@@ -1339,9 +1339,11 @@ impl JSValkeyClient {
                 )));
             }
 
+            redis_channels.reserve(
+                (channel_or_many.get_length(global)? as usize).saturating_sub(redis_channels.len()),
+            );
             // It is an array, so let's iterate over it
             let mut array_iter = channel_or_many.array_iterator(global)?;
-            array_iter.reserve_in(&mut redis_channels)?;
             while let Some(channel_arg) = array_iter.next()? {
                 let Some(channel) = from_js(global, channel_arg)? else {
                     return Err(global.throw_invalid_argument_type(

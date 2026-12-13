@@ -588,8 +588,8 @@ fn print_message(
         if opts.is_object() {
             if let Some(depth_prop) = opts.get(global, b"depth")? {
                 if depth_prop.is_number() {
-                    print_options.max_depth =
-                        depth_prop.to_int32().clamp(0, i32::from(u16::MAX)) as u16;
+                    // Clamp negatives to 0, then truncate (not saturate) to u16.
+                    print_options.max_depth = depth_prop.to_int32().max(0) as u32 as u16;
                 } else if depth_prop.is_big_int() {
                     print_options.max_depth =
                         depth_prop.to_int64().clamp(0, i64::from(u16::MAX)) as u16;

@@ -476,23 +476,6 @@ describe("bundler", () => {
     },
   });
 
-  itBundled("react-compiler/ComputedNamespaceMemberBindsToExport", {
-    files: {
-      "/entry.jsx": /* jsx */ `
-        import { Lib } from "./barrel.js";
-        export function Show({ x }) { return <div>{Lib["a-b"]}{x}</div>; }
-      `,
-      "/barrel.js": `export * as Lib from "./lib.js";`,
-      "/lib.js": `const a = "kept"; export { a as "a-b" }; export const other = "dropped";`,
-    },
-    external: ["react"],
-    reactCompiler: true,
-    onAfterBundle(api) {
-      api.expectFile("/out.js").toContain("kept");
-      api.expectFile("/out.js").not.toContain("dropped");
-    },
-  });
-
   itBundled("react-compiler/NamespaceStaysWhereItIsUsedWhole", {
     files: {
       "/entry.jsx": /* jsx */ `

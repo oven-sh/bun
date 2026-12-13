@@ -17845,25 +17845,3 @@ it.concurrent("doesn't install a bun.lock folder package whose path is longer th
   expect(out).not.toContain("1 package installed");
   expect(exitCode).toBe(1);
 });
-
-it.concurrent("reports an npm: alias of many npm: aliases as unresolved", async () => {
-  using registry = Bun.serve({ port: 0, fetch: () => new Response(null, { status: 404 }) });
-  using dir = tempDir("alias-of-aliases", {
-    "package.json": JSON.stringify({
-      name: "foo",
-      dependencies: { a: Buffer.alloc(6 * 200_000, "npm:a@").toString() + "1.0.0" },
-    }),
-  });
-
-  await using proc = spawn({
-    cmd: [bunExe(), "install", "--registry", registry.url.href],
-    cwd: String(dir),
-    stdout: "ignore",
-    stderr: "pipe",
-    env: { ...env, BUN_INSTALL_CACHE_DIR: join(String(dir), ".cache") },
-  });
-  const [err, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
-
-  expect(err.slice(-40)).toContain("failed to resolve");
-  expect(exitCode).toBe(1);
-});

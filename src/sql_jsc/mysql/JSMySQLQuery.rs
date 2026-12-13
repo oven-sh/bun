@@ -426,8 +426,7 @@ impl JSMySQLQuery {
     ) -> Result<Vec<Value<'a>>, AnyMySQLError::Error> {
         let mut iter =
             JSArrayIterator::init(binding_value, global_object).map_err(js_error_to_mysql)?;
-        let mut params = Vec::new();
-        iter.reserve_in(&mut params).map_err(js_error_to_mysql)?;
+        let mut params = Vec::with_capacity(iter.len as usize);
         while let Some(js_value) = iter.next().map_err(js_error_to_mysql)? {
             params.push(Value::from_js(global_object, js_value, roots)?);
         }

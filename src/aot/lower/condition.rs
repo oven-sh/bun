@@ -277,13 +277,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     Some(late) if !lowering.reads_only_variables(operand) => late.block,
                     _ => if_true,
                 };
-                for &operand in leading {
+                let tested_later = self.find_locals_tested_as_objects_later(op, &operands);
+                for (&operand, tested) in leading.iter().zip(tested_later) {
                     let next = self.create_block();
                     let (on_true, on_false) = if op == BinOp::And {
                         (next, if_false)
                     } else {
                         (target_of_true(self, operand), next)
                     };
+                    if let Some(local) = tested {
+                        let if_not_object = if op == BinOp::And { on_false } else { on_true };
+                        self.set_position(hir[operand].pos);
+                        self.leave_unless_object(local, if_not_object);
+                    }
                     self.lower_condition(operand, on_true, on_false);
                     self.continue_in(next);
                 }
@@ -338,6 +344,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             _ => self.lower_leaf_test(expression, if_true, if_false),
         }
+    }
+
+    fn leave_unless_object(&mut self, local: SymbolId, if_not_object: BlockId) {
+        let value = self.read_local(local);
+        let split = self.split_on_type(value, TypeTable::OBJECT);
+        let on_object = self.create_block();
+        self.finish_split_of_local(split, local, value, on_object, if_not_object);
+        self.continue_in(on_object);
     }
 
     fn lower_truthiness(&mut self, expression: ExprId, if_true: BlockId, if_false: BlockId) {

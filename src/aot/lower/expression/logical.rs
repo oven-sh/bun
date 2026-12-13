@@ -53,7 +53,7 @@ fn where_left_sides_go_at_once(
     answers
 }
 
-fn is_written_as_boolean(kind: ExprKind) -> bool {
+pub(in crate::lower) fn is_written_as_boolean(kind: ExprKind) -> bool {
     match kind {
         ExprKind::True | ExprKind::False | ExprKind::Unary { op: UnOp::Not, .. } => true,
         ExprKind::Binary { op, .. } => matches!(
@@ -124,6 +124,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         usage: ResultUsage,
         tail: Tail<'_>,
     ) -> ValueId {
+        if usage == ResultUsage::Value && self.is_boolean_chain_with_object_test(expression) {
+            return self.lower_condition_as_value(expression);
+        }
         let hir = self.file.hir;
         let decisions = self.file.decisions();
         let mut spine: SmallVec<[(ExprId, LogicalOperator, ExprId); 4]> = SmallVec::new();

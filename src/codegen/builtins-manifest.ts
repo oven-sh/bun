@@ -264,8 +264,11 @@ async function makeArchive(): Promise<Buffer> {
     const first = locateFirstText(file);
     if (first !== undefined) files.push([firstTexts + file, Buffer.from(readCode(first))]);
   }
-  const moduleOf = (name: string) =>
-    sourceFiles.indexOf(name.startsWith(firstTexts) ? name.slice(firstTexts.length) : name);
+  // A first text follows on the second, which repeats most of it.
+  const followsOn = (name: string) =>
+    name.startsWith(firstTexts)
+      ? Buffer.from(ownTexts.get(name.slice(firstTexts.length))!)
+      : evaluated[sourceFiles.indexOf(name)];
   for (const helper of helperModules)
     files.push([helper.path, fs.readFileSync(helper.source ?? options.bundledHelpers)]);
   files.push(["private.d.ts", Buffer.from(listOfModules.rest)]);
@@ -284,7 +287,7 @@ async function makeArchive(): Promise<Buffer> {
     };
     return promisify<Buffer, ZstdOptions, Buffer>(zstdCompress)(text, how);
   };
-  const frames = await Promise.all(files.map(([name, text]) => compress(text, evaluated[moduleOf(name)])));
+  const frames = await Promise.all(files.map(([name, text]) => compress(text, followsOn(name))));
   // The list of the files, compressed, stands behind its length. Its offsets count from where it ends.
   const records = Buffer.alloc(files.length * recordLength);
   let offset = 0;
@@ -296,7 +299,7 @@ async function makeArchive(): Promise<Buffer> {
     records.writeUInt32LE(offset, record + 1 + nameLength);
     records.writeUInt32LE(frames[i].length, record + 1 + nameLength + 4);
     // One more than the id of the module whose evaluated text the file follows on.
-    records.writeUInt32LE(moduleOf(name) + 1, record + 1 + nameLength + 8);
+    records.writeUInt32LE(sourceFiles.indexOf(name) + 1, record + 1 + nameLength + 8);
     offset += frames[i].length;
   }
   const list = await compress(records);

@@ -96,8 +96,13 @@ function readArchive(file: string) {
     const offset = records.readUInt32LE(record + 64);
     const frame = files.subarray(offset, offset + records.readUInt32LE(record + 68));
     const module = records.readUInt32LE(record + 72) - 1;
-    const dictionary = sourceFiles[module] === "node/os.ts" ? Buffer.from(evaluatedText, "latin1") : undefined;
-    frames.set(name, { frame, module, text: () => zstdDecompressSync(frame, { dictionary }) });
+    const dictionary = () =>
+      name.startsWith("first-texts/")
+        ? frames.get(name.slice("first-texts/".length))!.text()
+        : sourceFiles[module] === "node/os.ts"
+          ? Buffer.from(evaluatedText, "latin1")
+          : undefined;
+    frames.set(name, { frame, module, text: () => zstdDecompressSync(frame, { dictionary: dictionary() }) });
   }
   return { names: [...frames.keys()], read: (name: string) => frames.get(name)!.text().toString(), frames };
 }

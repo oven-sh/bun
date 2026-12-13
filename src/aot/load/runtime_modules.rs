@@ -2,7 +2,7 @@ use bun_sort::SortByNumber;
 use std::borrow::Cow;
 
 use bun_ast::Target;
-use bun_builtin_sources::{Archive, Manifest, PartSeenByEveryFile, VIRTUAL_ROOT};
+use bun_builtin_sources::{Archive, FIRST_TEXTS, Manifest, PartSeenByEveryFile, VIRTUAL_ROOT};
 use bun_core::strings;
 use bun_resolve_builtins::HardcodedModule::BUN_ALIASES;
 use bun_resolve_builtins::{Alias, Cfg, Module};
@@ -162,7 +162,7 @@ impl RuntimeModules {
     pub(crate) fn read(&self, path: &[u8]) -> Option<Cow<'static, [u8]>> {
         let file = self.files.get(path)?;
         if self.takes_first_texts && file.contents.is_none() {
-            let first = [b"first-texts/", &*file.archive_name].concat();
+            let first = [FIRST_TEXTS, &*file.archive_name].concat();
             if let Some(text) = Archive::read(&first) {
                 return Some(Cow::Owned(text));
             }

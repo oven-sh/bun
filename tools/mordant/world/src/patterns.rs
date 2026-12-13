@@ -19,16 +19,23 @@ enum OneOrMore {
 
 impl From<OneOrMore> for Patterns {
     fn from(given: OneOrMore) -> Self {
-        Patterns(match given {
-            OneOrMore::One(it) => vec![it],
-            OneOrMore::More(all) => all,
-        })
+        match given {
+            OneOrMore::One(it) => Patterns::new(&[it]),
+            OneOrMore::More(all) => Patterns::new(&all),
+        }
     }
 }
 
 impl Patterns {
     pub fn new(patterns: &[impl ToString]) -> Self {
-        Patterns(patterns.iter().map(ToString::to_string).collect())
+        let mut all: Vec<String> = patterns.iter().map(ToString::to_string).collect();
+        // Most of `std` is defined in `core` and `alloc`.
+        for at in 0..all.len() {
+            if all[at].trim_start_matches('!').starts_with("std::") {
+                all.extend(["core::", "alloc::"].map(|it| all[at].replacen("std::", it, 1)));
+            }
+        }
+        Patterns(all)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -104,10 +111,7 @@ fn keys_of(pattern: &str) -> [u64; 2] {
     if let Some(start) = pattern.strip_suffix("**") {
         return starts(start.split("::").next().unwrap_or_default());
     }
-    let mut back = pattern
-        .strip_prefix("std::")
-        .unwrap_or(pattern)
-        .rsplit("::");
+    let mut back = pattern.rsplit("::");
     let last = back.next().unwrap_or_default();
     match (last.split_once('*'), back.next()) {
         (Some(("", _)), Some(owner)) => starts(owner),
@@ -124,8 +128,6 @@ fn ends_in(path: &str, item: &str, pattern: &str) -> bool {
         return path.starts_with(start)
             || (start.strip_prefix(path)).is_some_and(|rest| item.starts_with(rest));
     }
-    // Most of `std` is defined in `core` and `alloc`.
-    let pattern = pattern.strip_prefix("std::").unwrap_or(pattern);
     let items = item.rsplit("::").filter(|it| !it.is_empty());
     let mut segments = items.chain(path.rsplit("::"));
     pattern.rsplit("::").enumerate().all(|(n, wanted)| {
@@ -156,4 +158,8 @@ fn a_pattern_is_the_end_of_a_path() {
     assert!(patterns.matches("alloc::vec::Vec::push"));
     assert!(patterns.matches("<app::io::File as app::Resource>::release"));
     assert!(!patterns.matches("app::iota::new"));
+    let patterns = Patterns::new(&["std::*", "std::mem::**", "!std::ptr::read"]);
+    assert!(!patterns.matches("app::run_all"));
+    assert!(patterns.matches("core::mem::drop"));
+    assert!(patterns.negated().matches("core::ptr::read"));
 }

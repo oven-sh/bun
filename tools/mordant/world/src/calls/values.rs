@@ -90,12 +90,8 @@ impl Values {
 }
 
 impl Builder<'_> {
-    /// The function that a closure is written in.
-    fn root(&self, (mut def, args): Instance) -> Instance {
-        while let Some(parent) = self.world.func(def).and_then(|it| it.parent) {
-            def = parent;
-        }
-        (def, args)
+    fn root(&self, (def, args): Instance) -> Instance {
+        (self.world.root(def), args)
     }
 
     /// The instances of a function share its cells, and each uses what it has made itself.

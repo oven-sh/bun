@@ -2392,6 +2392,14 @@ fn the_call_graph_answers_for_a_function_a_block_and_a_type() {
     assert_eq!(way, Some(vec![def("demo::yes_direct"), goal]));
 
     let reentry = Reentry::new(&world, &config.reentry_points);
+    let at_a_block = |path| {
+        let blocks = world.body(def(path)).expect("a body").blocks.len() as u32;
+        (0..blocks).any(|it| reentry.at(&world, def(path), it))
+    };
+    assert!(!at_a_block("demo::barrier"));
+    for path in ["demo::check", "demo::forever"] {
+        assert!(at_a_block(path) && !reentry.from(def(path)), "{path}");
+    }
     let in_drop =
         |path| reentry.in_drop(&world, world.body(def(path)).expect("a body").locals[1].ty);
     assert!(in_drop("demo::yes_drop_of_a_field"));
@@ -2417,6 +2425,7 @@ fn patterns_find_what_they_match() {
         ("demo::Script::**", "<demo::Script as demo::Job>::go"),
         ("**", "demo::odd"),
         ("std::mem::drop", "core::mem::drop"),
+        ("std::mem::**", "core::mem::drop"),
         (
             "a_name_longer_than_a_key_2",
             "demo::a_name_longer_than_a_key_2",

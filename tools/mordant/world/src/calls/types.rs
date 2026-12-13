@@ -172,7 +172,7 @@ impl<'a> Types<'a> {
                 inputs.iter().map(|&it| self.fill(it, env)).collect(),
                 self.fill(*output, env),
             ),
-            TyKind::Closure(def, _) if self.params(*def) == self.params(env.0) => {
+            TyKind::Closure(def, _) if world.root(*def) == world.root(env.0) => {
                 TyKind::FnDef(*def, self.args(env.1).into())
             }
             TyKind::Other => TyKind::Param(Sym::default()),

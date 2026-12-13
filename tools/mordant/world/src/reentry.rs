@@ -8,12 +8,13 @@ use crate::{FastSet, Patterns, World};
 pub struct Reentry {
     reach: Reach,
     from: FastSet<Def>,
+    never: FastSet<Def>,
 }
 
 impl Reentry {
     /// `points` are the functions that run such code themselves and, after a `!`, those that never
     /// do, whatever they call. Few releases of an `Rc` or an `Arc` are the last, so none counts.
-    /// Nor does what a function does on its way to a panic or an exit.
+    /// Nor does what a function does where it cannot return any more: its caller does not go on.
     pub fn new(world: &World, points: &Patterns) -> Self {
         let (calls, goals) = (world.calls(), points.find(world));
         let mut never = points.negated().find(world);
@@ -23,6 +24,7 @@ impl Reentry {
         Reentry {
             from: world.defs().filter(|&it| reach.from(world, it)).collect(),
             reach,
+            never,
         }
     }
 
@@ -32,9 +34,9 @@ impl Reentry {
     }
 
     /// In the call or the drop that ends the block. The most exact answer, and the only one
-    /// that sees through function pointers.
+    /// that sees through function pointers. It holds whether or not `func` returns afterwards.
     pub fn at(&self, world: &World, func: Def, block: Block) -> bool {
-        self.reach.at(world, func, block)
+        !self.never.contains(&func) && self.reach.at(world, func, block)
     }
 
     pub fn in_drop(&self, world: &World, ty: Ty) -> bool {

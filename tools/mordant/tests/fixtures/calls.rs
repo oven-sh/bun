@@ -30,6 +30,11 @@ fn check(fails: bool) {
         panic!();
     }
 }
+fn forever() -> ! {
+    loop {
+        run_script();
+    }
+}
 fn no_on_the_way_to_a_panic(fails: bool) {
     check(fails);
 }
@@ -55,6 +60,20 @@ fn yes_generic() {
 }
 fn no_generic() {
     generic(&Quiet);
+}
+impl<T> Job for Option<T> {
+    fn go(&self) {
+        run_script();
+    }
+}
+fn later<T: Job>(job: T) -> impl Fn() {
+    move || job.go()
+}
+fn wraps<T: Job>(job: T) {
+    later(Some(job))();
+}
+fn yes_closure_of_another_generic() {
+    wraps(Quiet);
 }
 fn yes_dyn(jobs: &[Box<dyn Job>]) {
     jobs[0].go();

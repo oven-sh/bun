@@ -438,6 +438,14 @@ impl Calls {
 }
 
 impl World {
+    /// The function that a closure is written in.
+    fn root(&self, mut def: Def) -> Def {
+        while let Some(parent) = self.func(def).and_then(|it| it.parent) {
+            def = parent;
+        }
+        def
+    }
+
     /// The functions that a call can enter with its arguments, as far as they are known.
     pub fn targets(&self, callee: &Callee) -> Vec<(Def, Edge)> {
         match *callee {

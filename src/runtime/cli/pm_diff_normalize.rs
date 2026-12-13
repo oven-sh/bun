@@ -213,7 +213,7 @@ fn print_pair(
     let renaming = Renaming {
         names: Arena::new(),
         all_names,
-        prints_apart,
+        otherwise,
         as_written: Cell::new(None),
     };
     let decode = |printed: Option<(Printed, Option<Printed>)>, source: &[u8]| {
@@ -231,7 +231,7 @@ fn print_pair(
                     options[0],
                     !all_names,
                     |o| {
-                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?);
+                        let (o, n) = renaming.symbols_for(o, locals.recv().ok()?).unzip();
                         send_symbols.send(n).ok()?;
                         o
                     },
@@ -282,9 +282,9 @@ fn print_pair(
                     options[0],
                     !all_names,
                     |o| {
-                        let (o, n) = renaming.symbols_for(o, n.take()?);
-                        symbols_n = n;
-                        o
+                        let (o, n) = renaming.symbols_for(o, n.take()?)?;
+                        symbols_n = Some(n);
+                        Some(o)
                     },
                 );
                 symbols_n.or_else(|| renaming.not_renamed(n?))
@@ -322,7 +322,7 @@ fn print_pair(
 struct Renaming {
     names: Arena,
     all_names: bool,
-    prints_apart: bool,
+    otherwise: Otherwise,
     as_written: Cell<Option<Vec<Vec<u8>>>>,
 }
 
@@ -332,24 +332,24 @@ type SymbolsToPrint<'a> = (Symbols<'a>, bool);
 
 impl Renaming {
     fn not_renamed<'a>(&self, side: Locals<'a>) -> Option<SymbolsToPrint<'a>> {
-        self.prints_apart.then_some((side.symbols, false))
+        match self.otherwise {
+            Otherwise::PrintApart => Some((side.symbols, false)),
+            Otherwise::GiveUp => None,
+        }
     }
 
     fn symbols_for<'r: 'o + 'n, 'o, 'n>(
         &'r self,
         old: Locals<'o>,
         new: Locals<'n>,
-    ) -> (Option<SymbolsToPrint<'o>>, Option<SymbolsToPrint<'n>>) {
+    ) -> Option<(SymbolsToPrint<'o>, SymbolsToPrint<'n>)> {
         if old.nesting.max(new.nesting) > MAX_NESTING {
-            return (self.not_renamed(old), self.not_renamed(new));
+            return self.not_renamed(old).zip(self.not_renamed(new));
         }
         let mut namer = Namer::new(&self.names, old, new, self.all_names);
         namer.plan(Some(0), Some(0), 0);
         self.as_written.set(Some(namer.taken));
-        (
-            Some((namer.old.symbols, true)),
-            Some((namer.new.symbols, true)),
-        )
+        Some(((namer.old.symbols, true), (namer.new.symbols, true)))
     }
 }
 

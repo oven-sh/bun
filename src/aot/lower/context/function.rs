@@ -3,10 +3,10 @@ use rustc_hash::FxHashMap;
 use super::FileLowering;
 use crate::builtins::id::BuiltinId;
 use crate::diagnostic_codes::Code;
-use crate::ir::generated::{BlockFrequency, BlockRole, ECMAMode, FunctionFlags};
+use crate::ir::generated::{BlockFrequency, ECMAMode, FunctionFlags};
 use crate::ir::{
-    BlockId, DeclaredType, Edge, FunctionBuilder, FunctionId, FunctionKey, Handler, Type, TypeId,
-    ValueId,
+    BlockId, DeclaredType, Edge, FunctionBuilder, FunctionId, FunctionKey, Handler, HandlerRole,
+    Type, TypeId, ValueId,
 };
 use crate::lower::appended_pieces::AppendedPiece;
 use crate::lower::captures;
@@ -245,8 +245,8 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
         self.handler
     }
 
-    pub(crate) fn create_handler(&mut self, role: BlockRole, subject: Option<ValueId>) -> Handler {
-        self.builder.create_handler(role, subject, self.handler)
+    pub(crate) fn create_handler(&mut self, role: HandlerRole) -> Handler {
+        self.builder.create_handler(role, self.handler)
     }
 
     pub(crate) fn enter_handler(&mut self, handler: Handler) -> Option<Handler> {

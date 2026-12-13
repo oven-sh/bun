@@ -143,7 +143,7 @@ impl PromiseFunctionAsync {
             // tsgolint passes `hasExplicitReturnType` as `matchAnyInstead`.
             Tool::Oxlint => contains_all_types_by_name_as_tsgolint(*ty, names, has_explicit_return_type),
             // Without an explicit return type, it's enough if one part of the return type is a Promise.
-            Tool::Eslint => contains_all_types_by_name(*ty, true, names, !has_explicit_return_type),
+            Tool::Eslint => contains_all_types_by_name(*ty, names, !has_explicit_return_type),
         });
         if !every_signature_returns_promise {
             return;
@@ -157,7 +157,7 @@ impl PromiseFunctionAsync {
                     })
             }
             Tool::Eslint => return_types.iter().any(|ty| {
-                ty.is_union() && !ty.types().iter().all(|part| contains_all_types_by_name(part, true, names, false))
+                ty.is_union() && !ty.types().iter().all(|part| contains_all_types_by_name(part, names, false))
             }),
         };
         let message = match is_hybrid_return_type {

@@ -33,7 +33,7 @@ pub(super) fn place_bindings(
     made_ahead.sort_numbers();
     let place = |binding: BindingRef| {
         let scope = context.storage_scope(binding);
-        let storage = if context.has_instances
+        let storage = if context.instances.is_some()
             && let Some(field) = find_by_key(&sharing.instance_fields, binding)
         {
             Storage::Instance { field }

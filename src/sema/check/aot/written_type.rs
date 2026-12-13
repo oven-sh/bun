@@ -113,7 +113,7 @@ fn has_declared_parts(data: &TypeData) -> bool {
 }
 
 fn tuple_element_type_node(hir: &hir::File<'_>, element: &TupleElem) -> TypeNodeId {
-    let rest_element = match element.has_dots {
+    let rest_element = match element.has_dots() {
         true => rest_element_type_node(hir, element),
         false => None,
     };

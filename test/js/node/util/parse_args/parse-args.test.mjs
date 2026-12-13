@@ -1150,6 +1150,40 @@ describe("parseArgs extra tests", () => {
   });
 });
 
+test("parseArgs names an option after the first toString() of its argument", async () => {
+  const code = /* js */ `
+    const { parseArgs } = require("util");
+    const options = { a: { type: "boolean", short: "a" }, f: { type: "string", short: "f" } };
+    for (const arg of ["--foo=bar", "-ab", "-afbar", "-af"]) {
+      for (const strict of [true, false]) {
+        let calls = 0;
+        const args = [{ toString: () => (calls++ ? "x" : arg) }, "-a"];
+        try {
+          console.log(arg, parseArgs({ args, options, strict, tokens: true }).tokens.map(token => token.rawName).join());
+        } catch (error) {
+          console.log(arg, error.message.split("\\n")[0]);
+        }
+      }
+    }
+  `;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", code], env: bunEnv, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout: stdout.trim().split("\n"), stderr, exitCode }).toEqual({
+    stdout: [
+      "--foo=bar Unknown option '--foo'",
+      "--foo=bar --foo,-a",
+      "-ab Unknown option 'b'",
+      "-ab -a,-b,-a",
+      "-afbar -a,-f,-a",
+      "-afbar -a,-f,-a",
+      "-af Option 'f' argument is ambiguous.",
+      "-af -a,-f",
+    ],
+    stderr: "",
+    exitCode: 0,
+  });
+});
+
 test("parseArgs does not leak argv strings", async () => {
   const code = /* js */ `
     const { parseArgs } = require("util");

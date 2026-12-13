@@ -4033,7 +4033,7 @@ impl<'a> HTTPClient<'a> {
         socket: HttpSocket<IS_SSL>,
     ) -> ControlFlow<NextStep> {
         bun_core::scoped_log!(fetch, "onPreconnect({})", BStr::new(self.url.get().href));
-        if socket.get_error() != 0 {
+        if socket.is_closed_or_has_error() {
             GenHttpContext::<IS_SSL>::close_socket(socket);
             return Break(NextStep::Finish);
         }

@@ -242,3 +242,23 @@ test.concurrent.each(["Object.freeze", "Thread.restrict"])(
   },
   120_000,
 );
+
+// The cell for the test of the key is made under a lock. A build with assertions refuses any lock while a list is held.
+test.concurrent(
+  "a loop over a list is the first to test for a symbol",
+  async () => {
+    const text = `
+      const keys = { weight: Symbol.for("weight"), tag: Symbol.toStringTag }, items = [], n = process.argv.length;
+      for (let i = 0; i < 1024; i++) items.push({ i, [Symbol.for("weight")]: 1, [Symbol.toStringTag]: 2 });
+      function sum() {
+        let total = 0;
+        for (let round = 0; round < n; round++) for (let i = 0; i < items.length; i++) total += items[i][keys.tag];
+        return total;
+      }
+      const thread = new Thread(sum);
+      if (n > 9) items.push(items[0]);
+      console.log(thread.join());`;
+    expect(await compileAndRunEach(text, ["sum"])).toEqual([{ stdout: "6144\n", stderr: "", exitCode: 0 }]);
+  },
+  120_000,
+);

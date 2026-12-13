@@ -21,11 +21,7 @@
 // at 2× the lanes of the f32 version it replaced.
 
 // clang-format off
-// What is newer than AVX3_DL compiles to the same code here. Unoptimized, all files share one hwy::ChosenTarget::GetIndex().
-#ifdef __OPTIMIZE__
-#undef HWY_DISABLED_TARGETS
-#define HWY_DISABLED_TARGETS ((HWY_ALL_SVE - HWY_SVE2_128) | (HWY_AVX3_DL - 1))
-#endif
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "image_resize.cpp"
 #include <hwy/foreach_target.h>

@@ -21,11 +21,7 @@
 // No "root.h" — like the sibling Highway TU image_resize.cpp, this file uses no
 // JSC/WTF symbols, so it starts straight at the Highway setup. (The build's
 // forced PCH still provides base headers; this TU adds none of its own.)
-// What is newer than AVX3_DL compiles to the same code here. Unoptimized, all files share one hwy::ChosenTarget::GetIndex().
-#ifdef __OPTIMIZE__
-#undef HWY_DISABLED_TARGETS
-#define HWY_DISABLED_TARGETS ((HWY_ALL_SVE - HWY_SVE2_128) | (HWY_AVX3_DL - 1))
-#endif
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 // Path relative to the build root (CMakeLists.txt), matching highway_strings.cpp.
 #define HWY_TARGET_INCLUDE "xxhash3.cpp"

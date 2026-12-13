@@ -34,11 +34,7 @@
 //   Muła, "SIMD base64 decoding"  http://0x80.pl/notesen/2016-01-17-sse-base64-decoding.html
 //   Lemire & Boytsov, "Masked VByte"  https://arxiv.org/abs/1503.07387
 
-// What is newer than AVX3_DL compiles to the same code here. Unoptimized, all files share one hwy::ChosenTarget::GetIndex().
-#ifdef __OPTIMIZE__
-#undef HWY_DISABLED_TARGETS
-#define HWY_DISABLED_TARGETS ((HWY_ALL_SVE - HWY_SVE2_128) | (HWY_AVX3_DL - 1))
-#endif
+#include "highway_up_to_avx3_dl.h"
 #undef HWY_TARGET_INCLUDE
 #define HWY_TARGET_INCLUDE "highway_sourcemap.cpp"
 #include <hwy/foreach_target.h> // Must come before highway.h

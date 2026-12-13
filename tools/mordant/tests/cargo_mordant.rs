@@ -2192,6 +2192,10 @@ fn a_baseline_that_cannot_be_lowered_fails_the_run() {
         fs::set_permissions(root.join("tests"), fs::Permissions::from_mode(mode)).expect("chmod")
     };
     set_mode(0o555);
+    // Root writes whatever the mode says.
+    if fs::write(root.join("tests/probe"), "").is_ok() {
+        return;
+    }
     let out = cargo_mordant_with(&root, &["--lower-baseline"], &[]);
     set_mode(0o755);
     let out = stderr_failed(&out, 101);

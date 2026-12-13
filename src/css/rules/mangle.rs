@@ -3,10 +3,9 @@
 use bun_core::StackCheck;
 
 use crate::css_rules::layer::LayerStatementRule;
-use crate::css_rules::style::StyleRule;
 use crate::css_rules::{CssRule, CssRuleList};
 use crate::media_query::MediaList;
-use crate::selectors::parser::{Component, Selector, SelectorList};
+use crate::selectors::parser::{Selector, SelectorList};
 use crate::{PrintErr, Printer, SmallList};
 
 #[derive(Clone, Copy)]
@@ -47,9 +46,7 @@ fn mangle_rules<'bump, R>(list: &mut CssRuleList<'bump, R>, context: &Context<'_
     list.v.retain_mut(|rule| {
         mangle_contents(rule, context);
         match rule {
-            // Without a dead rule between them, `minify` can merge nested rules again and again.
-            CssRule::Style(style) if context.is_in_style_rule => !style.is_empty(),
-            CssRule::Style(style) => !style.is_empty() && !is_dead(style),
+            CssRule::Style(style) => !style.is_empty(),
             // `minify` starts over on the rules that it merges across one that it drops.
             CssRule::Media(media) => !media.rules.v.is_empty() && !media.query.never_matches(),
             CssRule::Supports(supports) => !supports.rules.v.is_empty(),
@@ -178,13 +175,6 @@ impl<R> CssRule<'_, R> {
         }
         true
     }
-}
-
-/// `:is()` and `:where()` match nothing. A nested `:not(&)` still would.
-fn is_dead<R>(rule: &StyleRule<R>) -> bool {
-    let matches_nothing = |component: &Component| matches!(component, Component::Is(list) | Component::Where(list) if list.is_empty());
-    rule.rules.v.is_empty()
-        && (rule.selectors.v.slice().iter()).all(|one| one.components.iter().any(matches_nothing))
 }
 
 fn remove_duplicate_selectors<'bump>(list: &mut SelectorList<'bump>) {

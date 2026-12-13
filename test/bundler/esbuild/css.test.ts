@@ -889,10 +889,12 @@ describe("css parser", () => {
       "a{color:red}a{color:#bf5702;color:color(display-p3 .697529 .364974 .135177);color:lab(50% 40 59)}",
     ],
     ["a { &, & { & { top: 0 } & {} } } b { & { c {} } }", "a{top:0}"],
-    ["@layer a { @media print { :is() { top: 0 } } @supports (top: 0) {} }", "@layer a;"],
+    ["@layer a { @media print { a {} } @supports (top: 0) {} }", "@layer a;"],
     ["@layer a { @media not all { b { top: 0 } } c { @layer {} } }", "@layer a;"],
     ["a, #b { & { top: 0 } }", ":is(a,#b){top:0}"],
-    [":is() { top: 0 } a :where(), b:is() { top: 0 } :not(:is()) { top: 0 }", ":not(:is()){top:0}"],
+    ["a { top: 0 } :is() { top: 1px } b { top: 0 }", "a{top:0}:is(){top:1px}b{top:0}"],
+    [`${Array(16).fill("a")} { top: 0 }`, "a{top:0}"],
+    [`${Array(17).fill("a")} { top: 0 }`, `${Array(17).fill("a")}{top:0}`],
     [":is() { :not(&) { top: 0 } }", ":not(:is()){top:0}"],
   ]);
 

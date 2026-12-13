@@ -476,8 +476,53 @@ const cases = {
     process.stdin.pause();
   },
 
+  async "open stdin: a listener of another thread's exit can pause it"() {
+    process.stdin.resume();
+    process.on("exit", () => (process.exitCode = process.stdin.pause().isPaused() ? 0 : 2));
+    setImmediate(() => new Thread(() => process.exit(3)));
+  },
+
+  async "open stdin: a thread can pause it during its reader's exit"() {
+    new Thread(() => {}).join();
+    process.stdin.resume();
+    process.on("exit", () => (new Thread(() => void process.stdin.pause()).join(), (process.exitCode = 0)));
+    setImmediate(() => process.exit(3));
+  },
+
+  async "any thread can read stdin once it has ended"() {
+    const read = () => new Thread(() => process.stdin.resume().pause().read()).join();
+    assert.strictEqual(await new Promise(resolve => process.stdin.on("end", () => resolve(read())).resume()), null);
+  },
+
   async "a thread reads stdin"() {
     assert.strictEqual(await new Thread(text, process.stdin).join(), "input");
+    process.stdin.pause().destroy();
+  },
+
+  async "stdin can be tidied up after its reader has destroyed it"() {
+    await new Thread(async () => {
+      for await (const _ of process.stdin) break;
+    }).join();
+    process.stdin.pause().destroy();
+  },
+
+  async "a thread that is refused stdin does not take it"() {
+    Bun.stdin.stream();
+    new Thread(() => assert.throws(() => process.stdin.on("data", assert.fail), ConcurrentAccessError)).join();
+    assert.strictEqual(await text(process.stdin), "input");
+  },
+
+  async "a second thread cannot read stdin or pause its reader"() {
+    const { stdin } = process;
+    const expectRefusal = use => new Thread(() => assert.throws(use, ConcurrentAccessError)).join();
+    await require("node:events").once(stdin, "readable");
+    expectRefusal(() => stdin.read());
+    expectRefusal(() => stdin.on("data", assert.fail));
+    expectRefusal(() => stdin.resume());
+    await new Promise(resolve => setImmediate(resolve));
+    const data = require("node:events").once(stdin, "data");
+    expectRefusal(() => stdin.pause());
+    assert.strictEqual(String(await data), "input");
   },
 
   async "process.stdin keeps its input when Bun.stdin is replaced"() {

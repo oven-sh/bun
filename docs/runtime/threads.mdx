@@ -100,11 +100,13 @@ Once a thread has started to print a fatal error, other threads can't set the ex
 
 An exit from a thread has these limits:
 
-- **Listeners can't clean up for other threads.** Calling `kill()` on a subprocess or `stop()` on a server of the main thread throws a `ConcurrentAccessError`. Have the thread that owns them call `process.exit()`.
+- **Listeners can't clean up for other threads.** Calling `kill()` on a subprocess or `stop()` on a server of the main thread throws a `ConcurrentAccessError`. The same goes for an `"uncaughtException"` handler that runs on a thread. Have the thread that owns them call `process.exit()`.
 - **It can cut the main thread's output short.** After the listeners, the main thread has one second to shut down. If it stays in a native call, such as a `console.log()` that waits for a slow reader, the process ends without it, even with code 0. The exit does wait for a blocked write of an error that a listener of `process` has thrown.
 - **It can hide some failures of other threads.** A `process.exit(0)` that is under way wins over a later `process.exit(1)`, even one in an `"uncaughtException"` handler. It wins over `--unhandled-rejections=warn-with-error-code`, and over code 6, which an uncaught error gives when `process._fatalException` isn't a function. It wins over an uncaught error that hasn't started to print when the listeners are done. Inside a `Worker`, it wins over any uncaught error.
 - **It doesn't wait if an `"exit"` listener starts the program's first thread.** That thread's exit or uncaught error replaces the exit code at once and skips the remaining listeners. Start a thread before you exit.
 - **In a `node:worker_threads` `Worker`, listeners can only `write()` to `process.stdout` and `process.stderr`.** `end()` and `cork()` throw a `ConcurrentAccessError`. If you have passed the stream to `Thread.restrict()` or replaced its `_write()` or `_writev()`, its buffered output and what threads write during the exit can be lost. So can buffered output if Bun's own `"exit"` listener doesn't run: after `process.removeAllListeners("exit")`, with `process.reallyExit()`, or when a prepended listener throws or exits.
+- **A `Worker` that has failed can report code 0.** That happens after an unhandled rejection on the `Worker`'s own thread, such as one from `asyncJoin()`, and also in a program without threads. It can also happen when a thread's error races with `process.exit(0)` or `worker.terminate()`. In both cases the `"error"` event can be missing too. Catch rejections in the `Worker`, or `await` them at its top level.
+- **It can't take over from a `Worker` that has run out of work.** If that `Worker`'s `"exit"` listener waits for a signal from a thread that fails or exits instead, the `Worker` hangs. Wait for the thread with `join()` instead, and catch and report what it throws.
 - **The main thread can go on for up to a second if it was in a listener of `process`.** Bun ends the listener, and the code after the `emit()` can still run and change the exit code.
 - **Its code can be replaced while an `"uncaughtExceptionMonitor"` listener runs.** Bun goes on to handle that error, so a `process.exit(4)` in the listener can exit with 1.
 
@@ -420,7 +422,7 @@ A histogram from `monitorEventLoopDelay()` measures the event loop of the thread
 
 A `WebAssembly.Instance`, a `WebAssembly.Table` and a `WebAssembly.Memory` that isn't shared also belong to the thread that created them. Any thread can instantiate a `WebAssembly.Module`.
 
-`process.stdin` belongs to the first thread that reads it, which `resume()`, `ref()` and `Bun.stdin.stream()` count as. Call `unref()`, `pause()` and `destroy()` on that thread. On another thread, `pause()` and `destroy()` don't release it, and can cause an uncaught `ConcurrentAccessError`.
+`process.stdin` belongs to the first thread that reads it, which a `"data"` listener, `resume()`, `ref()` and `Bun.stdin.stream()` count as. From then on, call its methods only on that thread. On another thread, `unref()` throws a `ConcurrentAccessError`. So do `pause()` and `close()` of a `readline` interface while the stream is flowing. An `"exit"` listener on any thread may call those two. `pause()` and `destroy()` never release stdin from another thread, and can cause an uncaught `ConcurrentAccessError`.
 
 Bun opens `process.stdin` on that first read, by calling `Bun.stdin.stream()`. If you have stubbed that method, `process.stdin` reads the stub's stream or throws. If the read happens in a `Bun.ModuleGraph`, disposing the graph closes `process.stdin`.
 

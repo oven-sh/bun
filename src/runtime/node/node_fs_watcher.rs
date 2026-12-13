@@ -250,21 +250,21 @@ impl EventType {
 impl FSWatcher {
     /// Recover the `FSWatcher` from the `*mut c_void` userdata stashed in `init`.
     ///
-    /// Centralises the set-once `Option<*mut c_void> → &RefPtr` cast so the
+    /// Centralises the set-once `*mut c_void → &RefPtr` cast so the
     /// watcher-backend callbacks (`on_path_update`, `on_pathless_event`, `on_update_end`)
     /// stay safe at the call site. R-2: deref as shared — all `FSWatcher`
     /// mutation goes through `Cell`/`JsCell`.
     #[inline]
-    fn from_ctx(ctx: &Option<*mut c_void>) -> &RefPtr<FSWatcher> {
+    fn from_ctx(ctx: &*mut c_void) -> &RefPtr<FSWatcher> {
         // SAFETY: ctx was registered as `*mut FSWatcher` cast to `*mut c_void`
         // in `init`. The FSWatcher is heap-stable and
         // outlives every watcher callback — it owns the `path_watcher`
         // registration, which is dropped before the wrapper's ref in `finalize`.
         // `RefPtr` is a transparent pointer.
-        unsafe { &*core::ptr::from_ref(ctx.as_ref().unwrap()).cast() }
+        unsafe { &*core::ptr::from_ref(ctx).cast() }
     }
 
-    pub(crate) fn on_path_update(ctx: Option<*mut c_void>, event: Event, kind: WatchItemKind) {
+    pub(crate) fn on_path_update(ctx: *mut c_void, event: Event, kind: WatchItemKind) {
         let this = Self::from_ctx(&ctx);
 
         if this.verbose {
@@ -290,11 +290,11 @@ impl FSWatcher {
     }
 
     #[cfg(not(target_os = "macos"))]
-    pub(crate) fn on_pathless_event(ctx: Option<*mut c_void>, event: Event) {
+    pub(crate) fn on_pathless_event(ctx: *mut c_void, event: Event) {
         Self::from_ctx(&ctx).append_event(event);
     }
 
-    pub(crate) fn on_update_end(ctx: Option<*mut c_void>) {
+    pub(crate) fn on_update_end(ctx: *mut c_void) {
         let this = Self::from_ctx(&ctx);
         if this.verbose {
             Output::flush();

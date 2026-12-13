@@ -551,8 +551,10 @@ fn finalize_bundle_inner(
         // Drops the previous text and transfers ownership of the chunk's
         // compile-result code, leaving an empty
         // boxed slice behind in the chunk — nothing reads it after this.
-        html.bundled_html_text = Some(std::mem::take(compile_result_code));
-        html.script_injection_offset = Some(route_bundle::ByteOffset::init(compile_result_offset));
+        html.bundled_html = Some(route_bundle::BundledHtml {
+            text: std::mem::take(compile_result_code),
+            script_injection_offset: route_bundle::ByteOffset::init(compile_result_offset),
+        });
 
         chunk
             .entry_point

@@ -145,10 +145,9 @@ pub mod bun_spawn {
             flags: u32,
             mode: i32,
         ) -> Result<(), Error> {
-            self.paths.push(path.to_owned());
             // SAFETY: CString's heap buffer is stable across Vec<CString> reallocs;
             // pointer outlives this Action because both are owned by `self`.
-            let path_ptr = self.paths.last().unwrap().as_ptr();
+            let path_ptr = self.paths.push_mut(path.to_owned()).as_ptr();
             self.actions.push(Action {
                 kind: FileActionType::Open,
                 path: path_ptr,

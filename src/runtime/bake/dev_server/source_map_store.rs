@@ -494,27 +494,23 @@ impl SourceMapStore {
         key: Key,
         mode: RemoveOrUpgradeMode,
     ) -> bool {
-        if self.entries.get(&key).is_none() {
+        let Some(entry) = self.entries.get_mut(&key) else {
             return false;
-        }
-        let mut found = false;
-        for i in 0..self.weak_refs.readable_length() {
+        };
+        let weak_refs = &self.weak_refs;
+        if let Some(i) =
+            (0..weak_refs.readable_length()).find(|&i| weak_refs.peek_item(i).key() == key)
+        {
             let r = self.weak_refs.peek_item_mut(i);
-            if r.key() == key {
-                r.count = r.count.saturating_sub(1);
-                let r_count = r.count;
-                if mode == RemoveOrUpgradeMode::Remove {
-                    self.unref(key);
-                }
-                if r_count == 0 {
-                    self.weak_refs.ordered_remove_item(i);
-                }
-                found = true;
-                break;
+            r.count = r.count.saturating_sub(1);
+            let r_count = r.count;
+            if mode == RemoveOrUpgradeMode::Remove {
+                self.unref(key);
             }
-        }
-        if !found {
-            let entry = self.entries.get_mut(&key).unwrap();
+            if r_count == 0 {
+                self.weak_refs.ordered_remove_item(i);
+            }
+        } else {
             entry.ref_count += mode as u32;
         }
         let entry_ref_count = self.entries.get(&key).map(|e| e.ref_count).unwrap_or(0);

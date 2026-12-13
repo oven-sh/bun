@@ -1221,7 +1221,9 @@ impl PublishCommand {
         files: &PackageFiles<'_>,
     ) -> Result<(), AllocError> {
         let use_directories_bin = pack::non_empty_bin(json).is_none();
-        if let Some(bin_query) = json.as_property(b"bin") {
+        if let Some(root) = json.data.e_object_mut()
+            && let Some(bin_query) = root.as_property(b"bin")
+        {
             let mut bin_props: Vec<G::Property> = Vec::new();
             match &bin_query.expr.data {
                 ExprData::EString(bin_str) => {
@@ -1252,12 +1254,7 @@ impl PublishCommand {
                 _ => return Ok(()),
             }
 
-            json.data
-                .e_object_mut()
-                .expect("infallible: variant checked")
-                .properties
-                .slice_mut()[bin_query.i as usize]
-                .value = Some(object_expr(bin_props));
+            root.properties.slice_mut()[bin_query.i as usize].value = Some(object_expr(bin_props));
         }
 
         // An empty "bin" is `{}` by now. The listing replaces it.

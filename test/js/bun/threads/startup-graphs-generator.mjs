@@ -168,6 +168,9 @@ export function generate(seed) {
   if (route === routes.defer && reaches(target, starter)) refusal = "Unable to synchronously evaluate deferred module";
   if ((route === routes.require || route === routes.createRequire) && (isAsync(target) || reaches(target, entry)))
     refusal = "require() async module";
+  // A thread cannot require() the entry before it has begun, whether itself or in a file that it imports.
+  if (route.loads && target.isCommonJs && !reaches(entry, target) && reaches(target, entry))
+    refusal = "require() async module";
   const files = {
     [helpers]: lines(
       ...["begun", "ended", "ready"].map(name => `const ${name} = new Int32Array(${modules.length});`),

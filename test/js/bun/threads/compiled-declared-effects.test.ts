@@ -29,6 +29,27 @@ test.concurrent.each([
   120_000,
 );
 
+test.concurrent(
+  "at() of a shared array runs no other code",
+  async () => {
+    const text = `
+      const two = process.argv.length, list = [], sparse = [1, 2];
+      for (let i = 0; i < 4; i++) list.push(i + 0.5);
+      sparse[1e8] = 3;
+      new Thread(() => { list[0] = sparse[0] = 7; }).join();
+      console.log(list.at(-1), list.at(two / 3), list.at(99), list.at(-99), list.at(two / 0), list.at(), list.at(String(two)), sparse.at(-1), sparse.at(5));
+      let sum = 0;
+      for (let i = 0; i < 100; i++) sum += list.at(i / 25) + sparse.at(i & 1);
+      console.log(sum);`;
+    expect(await compileAndRun(text, "--aot-testing=CheckEffectsAtRunTime")).toEqual({
+      stdout: "3.5 7 undefined undefined undefined 7 2.5 3 undefined\n812.5\n",
+      stderr: "",
+      exitCode: 0,
+    });
+  },
+  120_000,
+);
+
 const snapshots = {
   "for V8": `JSON.parse(Bun.generateHeapSnapshot("v8"))`,
   "for V8, as bytes": `JSON.parse(Buffer.from(Bun.generateHeapSnapshot("v8", "arraybuffer")).toString())`,

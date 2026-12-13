@@ -1323,7 +1323,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
             p.visit_expr(&mut e_.no);
             if p.should_mangle() {
                 let mangled = simplify::mangle_if_expr(p, e.loc, e_.test, e_.yes, e_.no);
-                if !p.must_not_become_constant(mangled) {
+                if !mangled.can_be_const_value() || p.may_uncover_constants() {
                     *e = mangled;
                 }
             }

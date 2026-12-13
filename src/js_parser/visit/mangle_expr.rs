@@ -49,10 +49,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         self.options.bundle && result.known_primitive() == PrimitiveType::String
     }
 
-    /// A variable that holds a constant is inlined: as a path, or for a macro even if it changes.
-    pub(crate) fn must_not_become_constant(&self, result: Expr) -> bool {
-        result.can_be_const_value()
-            && (self.macro_call_count > 0 || self.hides_from_bundler(result))
+    /// A variable that holds a constant is inlined: into a path, or for a macro even if it changes.
+    pub(crate) fn may_uncover_constants(&self) -> bool {
+        !self.options.bundle && self.macro_call_count == 0
     }
 
     fn name_of_global(&self, expr: Expr) -> Option<&'a [u8]> {
@@ -146,6 +145,9 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         name: &[u8],
     ) -> Option<Expr> {
         let is_only_property = object.properties.len() == 1;
+        if !is_only_property && !self.may_uncover_constants() {
+            return None;
+        }
         let mut found = None;
         let mut has_null_prototype = false;
         for property in object.properties.iter() {
@@ -172,12 +174,10 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
 
         match found {
             Some(value) => (value.can_be_inlined_from_property_access()
-                && (is_only_property
-                    || !(self.hides_from_bundler(value) || self.must_not_become_constant(value)))
                 // "{ [name]: class {} }[name]" gives a name that survives minifying
                 && (!value.is_anonymous_named() || (!self.should_mangle() && self.may_lose_name_for_text())))
             .then_some(value),
-            None => (has_null_prototype && self.should_mangle())
+            None => (has_null_prototype && self.should_mangle() && self.may_uncover_constants())
                 .then(|| Expr::init(E::Undefined {}, loc)),
         }
     }

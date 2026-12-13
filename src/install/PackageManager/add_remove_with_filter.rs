@@ -312,7 +312,7 @@ pub(crate) fn local_relative_path(request: &UpdateRequest) -> Option<(&'static [
         dependency::Value::Symlink(_) => (b"link:", literal.strip_prefix(b"link:")?),
         _ => return None,
     };
-    let is_path = if prefix == b"link:" {
+    let is_path = if request.version.tag() == dependency::Tag::Symlink {
         dependency::is_link_path(path)
     } else {
         path.starts_with(b".") || (!path.is_empty() && !strings::contains(path, b"://"))
@@ -554,7 +554,7 @@ impl PendingWrite {
         manager: &mut PackageManager,
         updates: &mut [UpdateRequest],
     ) -> Result<(), Error> {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
+        let dependency_list = manager.options.update;
         let exact_versions = manager.options.enable.exact_versions();
         let summary_order: Vec<PackageNameHash> = updates.iter().map(|r| r.name_hash).collect();
 
@@ -639,7 +639,7 @@ pub(super) fn update_filtered_workspaces_and_install(
             })
             .collect()
     });
-    let dependency_list: &'static [u8] = manager.options.update.prop;
+    let dependency_list = manager.options.update;
     let exact_versions = manager.options.enable.exact_versions();
     let catalog_mode = subcommand == Subcommand::Add && manager.options.add_catalog.is_some();
     debug_assert!(manager.root_package_id.id.is_none());

@@ -17,6 +17,7 @@ use bun_install::PackageManager;
 use bun_install::package_manager::LogLevel;
 use bun_install::package_manager::workspace_manifests::WorkspaceManifests;
 use bun_install::package_manager::workspace_package_json_cache as WorkspacePackageJSONCache;
+use bun_install_types::DependencyGroup;
 use bun_js_printer as js_printer;
 use bun_parsers::json as JSON;
 use bun_paths::{self as path, Path, without_trailing_sep};
@@ -2452,23 +2453,22 @@ impl<'a> Substitution<'a> {
 /// Section order is the order errors get reported in.
 pub(crate) fn for_each_dependency(
     package_json: Expr,
-    mut f: impl FnMut(&'static [u8], &mut bun_ast::G::Property),
+    mut f: impl FnMut(DependencyGroup, &mut bun_ast::G::Property),
 ) {
-    use bun_install_types::DependencyGroup;
     for group in [
-        DependencyGroup::DEPENDENCIES,
-        DependencyGroup::DEV,
-        DependencyGroup::PEER,
-        DependencyGroup::OPTIONAL,
+        DependencyGroup::Dependencies,
+        DependencyGroup::Dev,
+        DependencyGroup::Peer,
+        DependencyGroup::Optional,
     ] {
-        let Some(section) = package_json.get(group.prop) else {
+        let Some(section) = package_json.get(group.prop()) else {
             continue;
         };
         let ExprData::EObject(mut dependencies) = section.data else {
             continue;
         };
         for dependency in dependencies.properties.slice_mut() {
-            f(group.prop, dependency);
+            f(group, dependency);
         }
     }
 }
@@ -2593,7 +2593,7 @@ fn edit_root_package_json(
         let Some(dependency_name) = name.as_utf8_string_literal() else {
             Output::err_generic(
                 "expected string value for dependency name in \"{}\"",
-                format_args!("{}", bstr::BStr::new(dependency_group)),
+                format_args!("{}", bstr::BStr::new(dependency_group.prop())),
             );
             Global::crash();
         };
@@ -2610,7 +2610,7 @@ fn edit_root_package_json(
                     (
                         what,
                         bstr::BStr::new(dependency_name),
-                        bstr::BStr::new(dependency_group),
+                        bstr::BStr::new(dependency_group.prop()),
                         why,
                     ),
                 );

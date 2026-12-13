@@ -45,7 +45,7 @@ pub(super) fn remove_dependencies_from_package_json(
     let mut any_changes = false;
     for request in updates.iter() {
         for list in DependencyGroup::FOUR {
-            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop, request.name);
+            any_changes |= PackageJSONEditor::remove_entry(package_json, list.prop(), request.name);
         }
     }
     any_changes
@@ -261,7 +261,7 @@ fn update_package_json_and_install_with_manager_with_updates(
             );
             Global::crash();
         } else if (DependencyGroup::FOUR.iter())
-            .all(|list| current_package_json_root.as_property(list.prop).is_none())
+            .all(|list| current_package_json_root.as_property(list.prop()).is_none())
         {
             bun_core::pretty_errorln!(
                 "package.json doesn't have dependencies, there's nothing to {}!",
@@ -271,7 +271,7 @@ fn update_package_json_and_install_with_manager_with_updates(
         }
     }
 
-    let dependency_list: &'static [u8] = manager.options.update.prop;
+    let dependency_list = manager.options.update;
     let mut any_changes = false;
 
     let mut not_in_workspace_root: Option<&PatchCommitResult> = None;
@@ -425,7 +425,7 @@ pub(super) fn remove_leftover_node_modules(manager: &mut PackageManager) {
                 && !manager
                     .options
                     .update
-                    .behavior
+                    .behavior()
                     .is_enabled(manager.options.local_package_features) =>
         {
             let Some(placed) = crate::prune::top_level_names(manager) else {

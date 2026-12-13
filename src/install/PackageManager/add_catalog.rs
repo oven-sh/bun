@@ -427,7 +427,7 @@ pub(crate) fn prepare(manager: &mut PackageManager, updates: &[UpdateRequest]) {
 
 fn existing_slot(package_json: &Expr, name: &[u8]) -> Option<StoreStr> {
     for group in DependencyGroup::FOUR {
-        let Some(list) = package_json.get(group.prop) else {
+        let Some(list) = package_json.get(group.prop()) else {
             continue;
         };
         if !matches!(list.data, ExprData::EObject(_)) {
@@ -569,9 +569,9 @@ fn drop_already_cataloged(
     }
 }
 
-fn keys_named(package_json: &Expr, dependency_list: &[u8], name: &[u8]) -> usize {
+fn keys_named(package_json: &Expr, dependency_list: DependencyGroup, name: &[u8]) -> usize {
     package_json
-        .get(dependency_list)
+        .get(dependency_list.prop())
         .and_then(|list| list.data.e_object())
         .map_or(0, |list| {
             list.properties
@@ -651,7 +651,7 @@ fn settle_resolved_positional(
     request: &UpdateRequest,
     lockfile: &Lockfile,
     package_json: &Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     flag: &[u8],
     e_string: StoreRef<E::EString>,
     target: &[u8],
@@ -700,7 +700,7 @@ pub(crate) fn edit_target(
     manager: &mut PackageManager,
     updates: &mut &mut [UpdateRequest],
     package_json: &mut Expr,
-    dependency_list: &[u8],
+    dependency_list: DependencyGroup,
     options: EditOptions,
 ) -> Result<(), AllocError> {
     if !manager.catalog_add.enabled {

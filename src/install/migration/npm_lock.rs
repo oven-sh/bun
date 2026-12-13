@@ -33,10 +33,10 @@ macro_rules! debug {
 }
 
 const DEPENDENCY_GROUPS: [DependencyGroup; 4] = [
-    DependencyGroup::DEPENDENCIES,
-    DependencyGroup::DEV,
-    DependencyGroup::OPTIONAL,
-    DependencyGroup::PEER,
+    DependencyGroup::Dependencies,
+    DependencyGroup::Dev,
+    DependencyGroup::Optional,
+    DependencyGroup::Peer,
 ];
 
 enum Bundle {
@@ -763,14 +763,14 @@ impl<'a> Migrator<'a> {
             pkg.get(b"peerDependenciesMeta").and_then(|m| m.as_object());
 
         for group in DEPENDENCY_GROUPS {
-            let Some(deps) = pkg.get(group.prop) else {
+            let Some(deps) = pkg.get(group.prop()) else {
                 continue;
             };
             let Some(deps_obj) = deps.as_object() else {
                 return Err(Error::InvalidNPMLockfile);
             };
-            let is_peer_group = group.behavior == Behavior::PEER;
-            let is_optional_group = group.behavior == Behavior::OPTIONAL;
+            let is_peer_group = group == DependencyGroup::Peer;
+            let is_optional_group = group == DependencyGroup::Optional;
 
             for prop in deps_obj.properties() {
                 let name = prop.key.slice();
@@ -801,7 +801,7 @@ impl<'a> Migrator<'a> {
                     continue;
                 };
 
-                let mut behavior = group.behavior;
+                let mut behavior = group.behavior();
                 if is_peer_group
                     && peer_meta
                         .and_then(|m| m.get(name))
@@ -1089,7 +1089,7 @@ impl<'a> Migrator<'a> {
         let pkg = entry_object(entry);
         let key = entry.key.slice();
         for group in DEPENDENCY_GROUPS {
-            let Some(deps) = pkg.get(group.prop).and_then(|d| d.as_object()) else {
+            let Some(deps) = pkg.get(group.prop()).and_then(|d| d.as_object()) else {
                 continue;
             };
             for prop in deps.properties() {

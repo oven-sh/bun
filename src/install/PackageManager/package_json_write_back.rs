@@ -111,7 +111,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     {
         return;
     }
-    let target_list = manager.options.update.prop;
+    let target_list = manager.options.update;
     let move_to_target = PackageJSONEditor::moves_to_target(manager);
     let targets: Vec<WorkspaceTarget> = manager
         .edited_package_jsons
@@ -122,7 +122,8 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
     let mut dropped: Vec<(PackageID, usize)> = Vec::new();
 
     for target in &targets {
-        let Some(written) = fetch_entry_root(manager, target).as_property(target_list) else {
+        let Some(written) = fetch_entry_root(manager, target).as_property(target_list.prop())
+        else {
             continue;
         };
         let requests = &manager.update_requests;
@@ -140,7 +141,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
             let rows = lockfile.buffers.dependencies.as_slice();
             let Some(positional) = range.clone().find(|&i| {
                 request.matches_exactly(&rows[i], buf)
-                    && DependencyGroup::prop_for_behavior(rows[i].behavior) == target_list
+                    && DependencyGroup::for_behavior(rows[i].behavior) == target_list
             }) else {
                 continue;
             };
@@ -184,7 +185,7 @@ pub(crate) fn fold_resolved_positionals(manager: &mut PackageManager) {
                     bun_core::note!("add only one of them");
                     Global::crash();
                 }
-                let declared_list = DependencyGroup::prop_for_behavior(declared.behavior);
+                let declared_list = DependencyGroup::for_behavior(declared.behavior);
                 match PackageJSONEditor::fate_of_declared(
                     declared_list,
                     target_list,
@@ -380,7 +381,7 @@ fn edit_cwd(
             PackageJSONEditor::edit_catalogs_after_update(manager, &ast)?;
         }
     } else {
-        let dependency_list: &'static [u8] = manager.options.update.prop;
+        let dependency_list = manager.options.update;
         let mut slice: &mut [UpdateRequest] = &mut updates[..];
         add_catalog::edit_target(manager, &mut slice, &mut ast, dependency_list, options)?;
     }

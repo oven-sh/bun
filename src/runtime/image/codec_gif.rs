@@ -1,20 +1,184 @@
-//! GIF89a/87a first-frame decode for `Bun.Image`.
+//! GIF89a/87a first-frame decode and single-frame encode for `Bun.Image`.
 //!
 //! LZW is inherently serial — each code's expansion depends on the dictionary
 //! built from all prior codes — so the bitstream decode is scalar by
 //! construction. The post-LZW palette→RGBA expand is a 4-byte gather per
 //! pixel; on the sizes GIF is actually used at it's memory-bandwidth-bound
-//! and a tight scalar loop already saturates that, so no Highway kernel here
-//! (the existing `NearestPaletteImpl` covers the encode-side colour match if
-//! we add `.gif()` later).
+//! and a tight scalar loop already saturates that, so no Highway kernel here.
 //!
 //! Scope: single-image, first frame; honours interlace and the GCE
 //! transparency index. Animated/disposal/NETSCAPE loop are skipped — Sharp's
 //! default `pages:1` does the same.
 
 use core::mem::MaybeUninit;
+use std::collections::HashMap;
 
-use super::codecs;
+use super::{codecs, quantize};
+
+const SUB_BLOCK_BYTES: usize = 256; // Length byte plus up to 255 bytes of data.
+
+pub(crate) fn encode(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    icc: Option<&[u8]>,
+) -> Result<Vec<u8>, codecs::Error> {
+    let w = u16::try_from(width).map_err(|_| codecs::Error::EncodeFailed)?;
+    let h = u16::try_from(height).map_err(|_| codecs::Error::EncodeFailed)?;
+    if w == 0 || h == 0 {
+        return Err(codecs::Error::EncodeFailed);
+    }
+    let q = quantize::quantize_gif(rgba)?;
+    let (palette, _) = q.palette.as_chunks::<4>();
+    let table_size = palette.len().next_power_of_two().max(2);
+    let table_bits = table_size.ilog2() as u8;
+    // GIF has RGB palette entries. A grayscale profile from a PNG cannot
+    // describe them. See ICC.1:2010 §7.2 and Annex B.5.
+    let profile = icc.filter(|p| p.len() >= 128 && &p[16..20] == b"RGB " && &p[36..40] == b"acsp");
+
+    let mut out = Vec::new();
+    let profile_bytes = profile.map_or(0, |p| 15 + p.len() + p.len().div_ceil(255));
+    out.try_reserve_exact(13 + table_size * 3 + profile_bytes + 8 + 11 + SUB_BLOCK_BYTES + 2)
+        .map_err(|_| codecs::Error::OutOfMemory)?;
+
+    // GIF89a §§17–23: the logical screen and image share the same dimensions.
+    let signature = if q.has_alpha || profile.is_some() {
+        b"GIF89a"
+    } else {
+        b"GIF87a"
+    };
+    out.extend_from_slice(signature);
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    // Global color table present, 8 bits per source channel, table size 2^table_bits.
+    out.extend_from_slice(&[0xf0 | (table_bits - 1), 0, 0]);
+    for color in palette {
+        out.extend_from_slice(&color[..3]);
+    }
+    out.resize(13 + table_size * 3, 0);
+
+    if let Some(profile) = profile {
+        // ICC.1:2010 Annex B.5: https://www.color.org/specification/ICC1v43_2010-12.pdf#page=102
+        out.extend_from_slice(b"\x21\xff\x0bICCRGBG1012");
+        for block in profile.chunks(255) {
+            out.push(block.len() as u8);
+            out.extend_from_slice(block);
+        }
+        out.push(0);
+    }
+    if q.has_alpha {
+        // Graphic control extension with transparent color index 0.
+        out.extend_from_slice(&[0x21, 0xf9, 4, 1, 0, 0, 0, 0]);
+    }
+    out.extend_from_slice(&[0x2c, 0, 0, 0, 0]); // Image descriptor at (0, 0).
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
+    out.push(0); // Non-interlaced image using the global color table.
+    let min_code = table_bits.max(2);
+    out.push(min_code);
+    encode_lzw(&mut out, &q.indices, min_code)?;
+    Ok(out)
+}
+
+/// GIF89a Appendix F: https://www.w3.org/Graphics/GIF/spec-gif89a.txt
+fn encode_lzw(out: &mut Vec<u8>, indices: &[u8], min_code: u8) -> Result<(), codecs::Error> {
+    const MAX_CODES: u16 = 1 << 12;
+    let (&first, rest) = indices.split_first().ok_or(codecs::Error::EncodeFailed)?;
+    let clear = 1u16 << min_code;
+    let end = clear + 1;
+    let mut next = end + 1;
+    let mut width = min_code + 1;
+    let mut dictionary = HashMap::new();
+    let mut bits = CodeWriter::new(out)?;
+    bits.write(clear, width)?;
+
+    let mut prefix = u16::from(first);
+    for &suffix in rest {
+        if let Some(&code) = dictionary.get(&(prefix, suffix)) {
+            prefix = code;
+            continue;
+        }
+        bits.write(prefix, width)?;
+        if next == MAX_CODES {
+            bits.write(clear, width)?;
+            width = min_code + 1;
+            next = end + 1;
+            dictionary.clear();
+        } else {
+            // The decoder adds the entry one code later than the encoder.
+            // Emit the preceding prefix at the old width before growing it.
+            if next == 1 << width {
+                width += 1;
+            }
+            dictionary.insert((prefix, suffix), next);
+            next += 1;
+        }
+        prefix = u16::from(suffix);
+    }
+    bits.write(prefix, width)?;
+    let end_width = width + u8::from(next == 1 << width && next < MAX_CODES);
+    bits.write(end, end_width)?;
+    bits.finish()
+}
+
+/// Writes LSB-first codes directly into GIF data sub-blocks.
+struct CodeWriter<'a> {
+    out: &'a mut Vec<u8>,
+    block: usize,
+    acc: u32,
+    nbits: u8,
+}
+
+impl<'a> CodeWriter<'a> {
+    fn new(out: &'a mut Vec<u8>) -> Result<Self, codecs::Error> {
+        out.try_reserve(SUB_BLOCK_BYTES)
+            .map_err(|_| codecs::Error::OutOfMemory)?;
+        let block = out.len();
+        out.push(0);
+        Ok(Self {
+            out,
+            block,
+            acc: 0,
+            nbits: 0,
+        })
+    }
+
+    fn byte(&mut self, byte: u8) -> Result<(), codecs::Error> {
+        if self.out.len() - self.block == SUB_BLOCK_BYTES {
+            self.out
+                .try_reserve(SUB_BLOCK_BYTES)
+                .map_err(|_| codecs::Error::OutOfMemory)?;
+            self.out[self.block] = 255;
+            self.block = self.out.len();
+            self.out.push(0);
+        }
+        self.out.push(byte);
+        Ok(())
+    }
+
+    fn write(&mut self, code: u16, width: u8) -> Result<(), codecs::Error> {
+        self.acc |= u32::from(code) << self.nbits;
+        self.nbits += width;
+        while self.nbits >= 8 {
+            self.byte(self.acc as u8)?;
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(), codecs::Error> {
+        if self.nbits != 0 {
+            self.byte(self.acc as u8)?;
+        }
+        self.out[self.block] = (self.out.len() - self.block - 1) as u8;
+        self.out
+            .try_reserve(2)
+            .map_err(|_| codecs::Error::OutOfMemory)?;
+        self.out.extend_from_slice(&[0, 0x3b]); // Sub-block terminator, then GIF trailer.
+        Ok(())
+    }
+}
 
 /// Sub-block-aware bit reader. GIF wraps the LZW bitstream in length-
 /// prefixed sub-blocks (≤255 bytes each, terminated by a 0 block), and

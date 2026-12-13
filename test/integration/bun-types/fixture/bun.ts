@@ -35,6 +35,11 @@ import * as tsd from "./utilities";
   tsd.expectType<FileBlob>(f);
 }
 {
+  const image = new Bun.Image("photo.png").resize(32);
+  tsd.expectType<Bun.Image>(image.gif());
+  tsd.expectType<Promise<number>>(image.gif().write("thumb.gif"));
+}
+{
   Bun.spawn(["anything"], {
     env: process.env,
   });

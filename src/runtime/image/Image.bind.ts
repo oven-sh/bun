@@ -33,6 +33,7 @@ export const Image = b.class({
     dataurl: settlingWith(table.string),
     flip: chainable,
     flop: chainable,
+    gif: chainable,
     heic: chainableWithOptions,
     /** Read-only after a pipeline has run; -1 before. */
     height: { getter: b.i32, pure: true },

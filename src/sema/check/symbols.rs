@@ -15,12 +15,23 @@ use std::rc::Rc;
 
 /// `WideningContext`
 pub(super) struct WideningContext<'p> {
-    parent: Option<usize>,
-    property_name: Atom,
-    siblings: Option<Rc<[TypeId]>>,
+    of: Widened,
     resolved_properties: Option<Rc<[&'p Prop<'p>]>>,
     child_contexts: FxHashMap<Atom, usize>,
     widened_types: FxHashMap<TypeId, TypeId>,
+}
+
+/// What a `WideningContext` is the context of.
+enum Widened {
+    Union {
+        siblings: Rc<[TypeId]>,
+    },
+    Property {
+        parent: usize,
+        name: Atom,
+        /// Filled by `get_siblings_of_context`.
+        siblings: Option<Rc<[TypeId]>>,
+    },
 }
 
 /// The result of `checkAndAggregateReturnExpressionTypes`.
@@ -2539,7 +2550,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         // `getTypeOfVariableOrParameterOrPropertyWorker` leaves this to `assignParameterType`.
         #[cfg(feature = "baselines")]
-        if self.questions.have_begun && self.is_unassigned_parameter_request(file, pat) {
+        if self.questions.have_begun() && self.is_unassigned_parameter_request(file, pat) {
             return;
         }
         let start = hir[pat].pos;
@@ -2682,7 +2693,8 @@ impl<'p, 's> Checker<'p, 's> {
         let result = match self.data(ty) {
             TypeData::Union(types) => {
                 let union_context = context.unwrap_or_else(|| {
-                    self.new_widening_context(None, Atom::NONE, Some(Rc::from(&types[..])))
+                    let siblings = Rc::from(&types[..]);
+                    self.new_widening_context(Widened::Union { siblings })
                 });
                 let each_by_itself =
                     context.is_none() && self.are_widened_each_by_itself(types, union_context);
@@ -2796,16 +2808,9 @@ impl<'p, 's> Checker<'p, 's> {
         (widened[..] != *types).then_some(widened)
     }
 
-    fn new_widening_context(
-        &mut self,
-        parent: Option<usize>,
-        property_name: Atom,
-        siblings: Option<Rc<[TypeId]>>,
-    ) -> usize {
+    fn new_widening_context(&mut self, of: Widened) -> usize {
         self.widening_contexts.push(WideningContext {
-            parent,
-            property_name,
-            siblings,
+            of,
             resolved_properties: None,
             child_contexts: FxHashMap::default(),
             widened_types: FxHashMap::default(),
@@ -2862,7 +2867,7 @@ impl<'p, 's> Checker<'p, 's> {
         // The own properties are widened before `getPropertiesOfContext` resolves those of the
         // siblings.
         if let Some(context) = context
-            && self.widening_contexts[context].siblings.is_none()
+            && let Widened::Property { siblings: None, .. } = self.widening_contexts[context].of
             && let Some(members) = self.members(ty)
         {
             let mapper = match self.data(ty) {
@@ -2989,7 +2994,7 @@ impl<'p, 's> Checker<'p, 's> {
         }
         shape.is_js_literal = self.has_js_literal_flag(ty);
         let result = self.synth(shape);
-        if self.widening_contexts[context].parent.is_some() {
+        if let Widened::Property { .. } = self.widening_contexts[context].of {
             self.widening_contexts[context]
                 .widened_types
                 .insert(ty, result);
@@ -3043,7 +3048,11 @@ impl<'p, 's> Checker<'p, 's> {
         {
             return cached;
         }
-        let result = self.new_widening_context(Some(context), property_name, None);
+        let result = self.new_widening_context(Widened::Property {
+            parent: context,
+            name: property_name,
+            siblings: None,
+        });
         self.widening_contexts[context]
             .child_contexts
             .insert(property_name, result);
@@ -3081,26 +3090,33 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getSiblingsOfContext`
     fn get_siblings_of_context(&mut self, context: usize) -> Rc<[TypeId]> {
-        let WideningContext {
-            parent,
-            property_name,
-            ref siblings,
-            ..
-        } = self.widening_contexts[context];
-        let (None, Some(parent)) = (siblings, parent) else {
-            return siblings.clone().unwrap_or_default();
+        let (parent, name) = match self.widening_contexts[context].of {
+            Widened::Union { ref siblings }
+            | Widened::Property {
+                siblings: Some(ref siblings),
+                ..
+            } => return Rc::clone(siblings),
+            Widened::Property {
+                parent,
+                name,
+                siblings: None,
+            } => (parent, name),
         };
         let mut siblings: Vec<TypeId> = Vec::new();
         for &t in self.get_siblings_of_context(parent).iter() {
             if self.is_object_literal_type(t)
-                && let Some((prop, mapper)) = self.prop_ref(t, property_name)
+                && let Some((prop, mapper)) = self.prop_ref(t, name)
             {
                 let prop_type = self.type_of_prop(prop, mapper);
                 siblings.extend_from_slice(self.parts(prop_type));
             }
         }
         let siblings: Rc<[TypeId]> = siblings.into();
-        self.widening_contexts[context].siblings = Some(Rc::clone(&siblings));
+        self.widening_contexts[context].of = Widened::Property {
+            parent,
+            name,
+            siblings: Some(Rc::clone(&siblings)),
+        };
         siblings
     }
 
@@ -5389,7 +5405,7 @@ impl<'p, 's> Checker<'p, 's> {
         self.get_accessor_of_kind(declarations, expected)
     }
 
-    fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
+    pub(super) fn declaration_of_accessor(&self, file: FileId, func: FnId) -> Option<Decl> {
         let bound = self.bound(file);
         match bound.fns[func.idx()].owner {
             FnOwner::Member(m) => Some(Decl::Member(m)),

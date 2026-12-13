@@ -113,8 +113,12 @@ pub(crate) enum DirectiveKind {
     Class,
     On,
     Let,
-    /// `in:`, `out:` or `transition:`. The fields are `intro` and `outro`.
-    Transition(bool, bool),
+    /// A transition with `intro`.
+    In,
+    /// A transition with `outro`.
+    Out,
+    /// A transition with both.
+    Transition,
 }
 
 impl DirectiveKind {
@@ -126,7 +130,9 @@ impl DirectiveKind {
             DirectiveKind::Class => "ClassDirective",
             DirectiveKind::On => "OnDirective",
             DirectiveKind::Let => "LetDirective",
-            DirectiveKind::Transition(..) => "TransitionDirective",
+            DirectiveKind::In | DirectiveKind::Out | DirectiveKind::Transition => {
+                "TransitionDirective"
+            }
         }
     }
 }

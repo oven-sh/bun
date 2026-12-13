@@ -817,7 +817,7 @@ impl Checker<'_, '_> {
                 continue;
             };
             from = host.start as usize;
-            let comments = jsdoc_comment_ranges(text, &host, hir.is_js);
+            let comments = jsdoc_comment_ranges(hir, &host);
             let is_stack_low = || self.is_stack_low();
             let links = (comments.iter())
                 .flat_map(|&(start, end)| super::jsdoc::links(text, start, end, &is_stack_low));
@@ -1118,7 +1118,8 @@ struct JSDocHost {
 
 /// `withJSDoc`, `GetJSDocCommentRanges`: the JSDoc comments of `host` that the parser parses while it parses the file
 /// (`EagerJSDoc`).
-fn jsdoc_comment_ranges(text: &[u8], host: &JSDocHost, is_js: bool) -> Vec<(usize, usize)> {
+fn jsdoc_comment_ranges(hir: &File, host: &JSDocHost) -> Vec<(usize, usize)> {
+    let text: &[u8] = &hir.text;
     // `isJSDocLikeText`
     let is_jsdoc = |&(start, end): &(usize, usize)| {
         let comment = &text[start..end];
@@ -1128,7 +1129,7 @@ fn jsdoc_comment_ranges(text: &[u8], host: &JSDocHost, is_js: bool) -> Vec<(usiz
     let trailing = super::spans::get_trailing_comment_ranges(text, pos);
     let leading = super::spans::get_leading_comment_ranges(text, pos);
     // `jsdocScannerInfo`: every comment before the host's first token sets that token's flags.
-    if !is_js
+    if !hir.is_js
         && !(trailing.iter().chain(&leading))
             .any(|comment| is_jsdoc(comment) && has_see_or_link_tag(&text[comment.0..comment.1]))
     {

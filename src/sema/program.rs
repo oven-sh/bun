@@ -370,7 +370,7 @@ impl<'s> ModuleTrees<'s> {
     pub(crate) fn empty_in(session: &'s Session) -> ModuleTrees<'s> {
         let arena = session.arena();
         ModuleTrees {
-            hir: hir::File::empty_in(arena, session),
+            hir: hir::File::empty_in(arena),
             bound: Bound::empty_in(arena),
             transient_symbols: ArenaVec::new_in(arena),
             kept_text: None,
@@ -476,17 +476,39 @@ pub struct ContentMapped {
     pub virtual_file_name: Vec<u8>,
     /// `OriginalText`: the text of the file on disk. Empty for a supplemental file, whose canonical file has it.
     pub original_text: Cow<'static, [u8]>,
-    /// `None` if the transform failed (`IsContentMapperFailureStub`). The generated text is empty then.
-    pub span_map: Option<SpanMap>,
+    pub transform: Transform,
     pub directives: Vec<DiagnosticDirective>,
     /// The mapper's syntax errors in the original text.
     pub diagnostics: Vec<ExternalDiagnostic>,
-    /// Why the transform failed, unless that's reported elsewhere.
-    pub error: Option<Problem>,
     /// `CanonicalSourceFile`: for a supplemental file, the name of the file on disk that it was generated from.
     pub canonical_file_name: Option<Vec<u8>>,
     /// `SupplementalSourceFiles`: their names.
     pub supplemental_file_names: Vec<Vec<u8>>,
+}
+
+pub enum Transform {
+    Succeeded(SpanMap),
+    /// `IsContentMapperFailureStub`. The generated text is empty.
+    Failed {
+        /// Why, unless that's reported elsewhere.
+        error: Option<Problem>,
+    },
+}
+
+impl Transform {
+    pub fn span_map(&self) -> Option<&SpanMap> {
+        match self {
+            Transform::Succeeded(span_map) => Some(span_map),
+            Transform::Failed { .. } => None,
+        }
+    }
+
+    pub fn error(&self) -> Option<&Problem> {
+        match self {
+            Transform::Succeeded(_) => None,
+            Transform::Failed { error } => error.as_ref(),
+        }
+    }
 }
 
 /// A file that a content mapper produced and that isn't loaded yet.
@@ -564,10 +586,9 @@ impl<'a> Mapping<'a> {
                         mapper,
                         virtual_file_name: [path, b".ts"].concat(),
                         original_text,
-                        span_map: None,
+                        transform: Transform::Failed { error },
                         directives: Vec::new(),
                         diagnostics: Vec::new(),
-                        error,
                         canonical_file_name: None,
                         supplemental_file_names: Vec::new(),
                     },
@@ -584,10 +605,9 @@ impl<'a> Mapping<'a> {
                     mapper,
                     virtual_file_name: name.clone(),
                     original_text: Cow::default(),
-                    span_map: Some(output.span_map),
+                    transform: Transform::Succeeded(output.span_map),
                     directives: output.directives,
                     diagnostics: Vec::new(),
-                    error: None,
                     canonical_file_name: Some(path.to_vec()),
                     supplemental_file_names: Vec::new(),
                 },
@@ -602,10 +622,9 @@ impl<'a> Mapping<'a> {
                 mapper,
                 virtual_file_name: [path, canonical.virtual_extension].concat(),
                 original_text,
-                span_map: Some(canonical.span_map),
+                transform: Transform::Succeeded(canonical.span_map),
                 directives: canonical.directives,
                 diagnostics: transformed.diagnostics,
-                error: None,
                 canonical_file_name: None,
                 supplemental_file_names,
             },
@@ -734,7 +753,7 @@ fn stub_of<'s>(hir: &mut hir::File<'s>) -> hir::File<'s> {
         has_errors: hir.has_errors,
         ran_out_of_stack: hir.ran_out_of_stack,
         has_parse_diagnostics: hir.has_parse_diagnostics || hir.has_parse_or_grammar_diagnostics(),
-        ..hir::File::empty_in(hir.arena(), hir.lazy.session)
+        ..hir::File::empty_in(hir.arena())
     }
 }
 
@@ -2290,7 +2309,7 @@ impl<'s, 'r, 'u: 's> FileLoader<'_, 's, 'r, 'u> {
                                 };
                                 let parse = run.parse(host, path, key, Some(text));
                                 Parse {
-                                    hir: parse.hir.share(arena, session),
+                                    hir: parse.hir.share(arena),
                                     bound: parse.bound.share(arena),
                                     is_shared: true,
                                 }
@@ -6392,8 +6411,10 @@ fn output_path_errors(
 /// its text, which isn't JSON, from a file on disk.
 fn has_module_format_check(module: &Module) -> bool {
     module.facts.kind != FileKind::Json
-        && (module.content_mapped)
-            .is_some_and(|mapped| mapped.span_map.is_some() && mapped.canonical_file_name.is_none())
+        && (module.content_mapped).is_some_and(|mapped| {
+            matches!(mapped.transform, Transform::Succeeded(_))
+                && mapped.canonical_file_name.is_none()
+        })
 }
 
 /// `getContentMapperModuleFormatDiagnostic` for every file: TS18125 for a file whose `VirtualFileName` has another
@@ -8042,8 +8063,13 @@ impl<'s> Files<'s> {
                 let mut by_lower_case: FxHashMap<Vec<u8>, Vec<(&[u8], FileId)>> =
                     FxHashMap::default();
                 for (name, file, _) in names().filter(|it| repeated.contains(&it.2)) {
-                    let names = by_lower_case.entry(to_file_name_lower_case(name));
-                    names.or_default().push((name, file));
+                    let names = by_lower_case
+                        .entry(to_file_name_lower_case(name))
+                        .or_default();
+                    // `files` can list a missing file more than once: `a.ts` and `./a.ts`.
+                    if !names.contains(&(name, file)) {
+                        names.push((name, file));
+                    }
                 }
                 case_variants.extend(by_lower_case.into_values().filter(|names| names.len() > 1));
             }
@@ -8604,7 +8630,7 @@ impl<'s> Files<'s> {
             };
             let parse = run.parse(host, path, key, None);
             debug_assert!(parse.bound.specifiers[..] == trees.bound.specifiers[..]);
-            module.set_trees(parse.hir.share(arena, session), parse.bound.share(arena));
+            module.set_trees(parse.hir.share(arena), parse.bound.share(arena));
             return;
         }
         // A module that waits has given up its tree, and its text unless other programs share it.
@@ -8823,7 +8849,8 @@ impl<'s> Files<'s> {
                 BindTime::Now,
             );
             rename_private_names(&mut hir, &bound, atoms, path);
-            hir.has_parse_diagnostics |= info.error.is_some() || !info.diagnostics.is_empty();
+            hir.has_parse_diagnostics |=
+                info.transform.error().is_some() || !info.diagnostics.is_empty();
             let mut loaded = Self::load_parsed(
                 arena,
                 host,
@@ -8865,7 +8892,7 @@ impl<'s> Files<'s> {
                 };
                 let parse = run.parse(host, path, key, text);
                 Parse {
-                    hir: parse.hir.share(arena, session),
+                    hir: parse.hir.share(arena),
                     bound: parse.bound.share(arena),
                     is_shared: true,
                 }
@@ -9377,8 +9404,8 @@ impl<'s> Files<'s> {
             && hir.has_module_syntax;
         let (type_resolutions_trace, resolutions_trace) =
             (types_tracer.into_traces(), tracer.into_traces());
-        let parse = parsed.unwrap_or_else(|parse| Parse {
-            hir: hir::File::empty_in(arena, parse.hir.lazy.session),
+        let parse = parsed.unwrap_or_else(|_| Parse {
+            hir: hir::File::empty_in(arena),
             bound: Bound::empty_in(arena),
             is_shared: false,
         });

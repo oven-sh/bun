@@ -865,8 +865,6 @@ fn fetch_registry_tree(
         scope,
         URL::parse(manifest_url.as_bytes()),
         true,
-        // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
-        Some(b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*"),
         Some((name, version)),
     )?;
 
@@ -960,7 +958,7 @@ fn fetch_registry_tree(
         versions.properties.slice().iter().find_map(|entry| {
             let key = entry.key.as_ref()?.as_string(&bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
-            if !parsed.valid || !parsed.version.min().eql(found.version) {
+            if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
             }
             Some(json_text(entry.value.as_ref()?, true))
@@ -986,7 +984,7 @@ fn fetch_registry_tree(
         Some(normalized) => (normalized, true),
         None => (tarball_url.into_boxed_slice(), false),
     };
-    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None, None)?;
+    let tarball = registry_get(pm, scope, URL::parse(&tarball_url), normalized, None)?;
     if pm.options.do_.contains(Do::VERIFY_INTEGRITY) {
         let locked = pm.lockfile.npm_integrity(name, found.version);
         for expected in [Some(found.integrity()), locked].into_iter().flatten() {
@@ -1015,13 +1013,15 @@ fn registry_get(
     scope: &npm::registry::Scope,
     url: URL<'_>,
     normalized: bool,
-    // `None` sends the HTTP client's default `Accept` header, as `bun install` does for a tarball.
-    accept: Option<&[u8]>,
-    for_error: Option<(&[u8], &[u8])>,
+    // `None` for a tarball, which gets the HTTP client's default `Accept` header as in `bun install`.
+    manifest_of: Option<(&[u8], &[u8])>,
 ) -> Result<MutableString, crate::Error> {
+    // The abbreviated packument has versions + dist, all this needs; full ones run to tens of MB.
+    const ACCEPT_MANIFEST: &[u8] =
+        b"application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*";
     let mut headers = http::HeaderBuilder::default();
-    if let Some(accept) = accept {
-        headers.count(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.count(b"Accept", ACCEPT_MANIFEST);
     }
     // The same rule as `bun install` decides which credentials, if any, follow the URL.
     let authorization = pm
@@ -1034,8 +1034,8 @@ fn registry_get(
         headers.count(b"npm-auth-type", b"legacy");
     }
     headers.allocate()?;
-    if let Some(accept) = accept {
-        headers.append(b"Accept", accept);
+    if manifest_of.is_some() {
+        headers.append(b"Accept", ACCEPT_MANIFEST);
     }
     // Raw-byte append: a non-UTF-8 token through Display would grow past the reserved count.
     if let Some((scheme, value)) = authorization {
@@ -1067,7 +1067,7 @@ fn registry_get(
     };
     if res.status_code() >= 400 {
         Status::clear();
-        npm::response_error::<false>(display_url, &res, for_error, &mut response_buf)?;
+        npm::response_error::<false>(display_url, &res, manifest_of, &mut response_buf)?;
     }
     Ok(response_buf)
 }
@@ -1167,7 +1167,7 @@ impl FileChange<'_> {
     fn is_parsed(&self, flags: DiffFlags, style: Style) -> bool {
         !flags.raw
             && normalize::kind_for(self.path).is_some()
-            && (self.new.is_some() || (style.pretty && style.hunks))
+            && (self.new.is_some() || (style.is_pretty() && style.hunks))
     }
 
     /// About how long comparing and coloring the file take, in bytes that are parsed or colored. Others take far less.
@@ -1599,7 +1599,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         shows_cr: !(old.iter().chain(&new)).all(|side| reads_crlf_as_lf(path, side)),
         ..style
     };
-    if style.pretty {
+    if style.is_pretty() {
         if let (Some(o), Some(n)) = (old, new) {
             if (o.len().abs_diff(n.len()) == 1
                 || strings::contains_char(o, b'\r')
@@ -1613,7 +1613,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     }
     // Like `formatting only`, a terminal-view summary; piped output stays a complete patch.
     let only_spacing = flags.ignore_space
-        && style.pretty
+        && style.is_pretty()
         && (old.zip(new)).is_some_and(|(o, n)| collapse_whitespace(o) == collapse_whitespace(n));
     // To Python, YAML, make, a shell's here-document or a string, spacing is not layout.
     if only_spacing && (flags.raw || new.is_some_and(|n| is_only_read(path, n))) {
@@ -1632,11 +1632,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         minify_syntax: flags.minify,
         dce: false,
         relayout: true,
-        source_map: style.pretty && (style.hunks || (old.is_some() && new.is_some())),
+        source_map: style.is_pretty() && (style.hunks || (old.is_some() && new.is_some())),
     };
     let popts = if readable_js {
         normalize::Options {
-            source_map: style.pretty && old.is_some() && new.is_some(),
+            source_map: style.is_pretty() && old.is_some() && new.is_some(),
             ..normalize::Options::KEY
         }
     } else {
@@ -1653,7 +1653,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 Pair::Apart { old, new } => (old, new),
             }
         }
-        (true, false, Some(o), Some(n)) if js_family && style.pretty => {
+        (true, false, Some(o), Some(n)) if js_family && style.is_pretty() => {
             match normalize::normalize_minified_pair(path, o, n, nopts, threads) {
                 Pair::Renamed {
                     old, new, apart, ..
@@ -1712,7 +1712,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
     match (old, new, &norm_old, &norm_new) {
         // Patch output must apply to the real files, so only the terminal view uses the re-print.
         (Some(o), Some(n), Some(no), Some(nn))
-            if style.pretty
+            if style.is_pretty()
                 && (js_family || no.was_minified || nn.was_minified)
                 && (no.was_minified || nn.was_minified || flags.unminify) =>
         {
@@ -1792,7 +1792,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 }
             }
         }
-        (Some(o), Some(n), Some(ko), Some(kn)) if style.pretty && js_family => {
+        (Some(o), Some(n), Some(ko), Some(kn)) if style.is_pretty() && js_family => {
             // Readable code: decide on the aggressive canonical form, show the author's lines.
             match (ko, kn) {
                 (ko, kn) if !ko.map.is_empty() && !kn.map.is_empty() => {
@@ -1822,11 +1822,11 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
                 _ => unified_hunks(o, n, flags.context, style, change),
             }
         }
-        (Some(_), Some(_), Some(_), Some(_)) if style.pretty && reprint_equal => {
+        (Some(_), Some(_), Some(_), Some(_)) if style.is_pretty() && reprint_equal => {
             // JSON / CSS: no source map to project through; an identical re-print is formatting.
             change.semantic = Semantic::FormattingOnly;
         }
-        (Some(_), Some(_), Some(no), Some(nn)) if style.pretty => {
+        (Some(_), Some(_), Some(no), Some(nn)) if style.is_pretty() => {
             // JSON / CSS with a real change: the canonical prints are what is compared and shown, so a
             // reformat around one edit is one edit.
             change.semantic = Semantic::Reprinted;
@@ -1849,7 +1849,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
             (None, None) => unreachable!(),
         };
         let shown = match norm {
-            Some(norm) if style.pretty && norm.was_minified => Some(with_banner(raw, norm))
+            Some(norm) if style.is_pretty() && norm.was_minified => Some(with_banner(raw, norm))
                 .filter(|shown| normalize::stands_for(path, norm, &shown.text, nopts)),
             _ => None,
         };
@@ -1875,7 +1875,7 @@ fn compare(change: &mut FileChange<'_>, flags: DiffFlags, style: Style, threads:
         if n > 0 {
             style.hunk_header(&mut change.hunks, range, true);
         }
-        let unterminated = !style.pretty && !body.is_empty() && !body.ends_with(b"\n");
+        let unterminated = !style.is_pretty() && !body.is_empty() && !body.ends_with(b"\n");
         for (i, line) in Lines(body).enumerate() {
             style.line(
                 &mut change.hunks,
@@ -1927,7 +1927,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         }
         changes.push(FileChange {
             path,
-            highlight: style.pretty && is_js_like(path),
+            highlight: style.is_pretty() && is_js_like(path),
             semantic: if old == new {
                 Semantic::ModeOnly
             } else {
@@ -1951,7 +1951,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         print_json(left, right, &changes, flags);
         return;
     }
-    if style.pretty {
+    if style.is_pretty() {
         prettyln!("");
     }
     print_header(left, right, style);
@@ -1959,17 +1959,17 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
         prettyln!("<d>No differences ({} files)<r>", left.files.len());
         return;
     }
-    if !style.pretty || flags.name_only || flags.stat {
+    if !style.is_pretty() || flags.name_only || flags.stat {
         prettyln!("");
     }
 
-    if style.pretty && style.hunks {
+    if style.is_pretty() && style.hunks {
         print_in_colors(&changes, style, pool);
         print_summary(left, right, &changes, style);
         return;
     }
 
-    let shown_path = if style.escape {
+    let shown_path = if style.escapes() {
         defang
     } else {
         defang_controls
@@ -2009,7 +2009,7 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             };
             let (bar_add, bar_del) = ("+".repeat(scale(c.added)), "-".repeat(scale(c.removed)));
             let padded = format!("{:<path_width$}", BStr::new(&shown_path(c.path)));
-            let sep = if style.pretty { "│" } else { "|" };
+            let sep = if style.is_pretty() { "│" } else { "|" };
             let invisible = c.invisible_label();
             if let Semantic::FormattingOnly
             | Semantic::WhitespaceOnly
@@ -2065,13 +2065,13 @@ fn print_diff(left: &Tree, right: &Tree, flags: DiffFlags, threads: Threads) {
             b"diff --bun "
         };
         let (mut a, mut b) = (patch_name(b"a/", c.path), patch_name(b"b/", c.path));
-        if style.escape {
+        if style.escapes() {
             (a, b) = (defang(&a).into_owned(), defang(&b).into_owned());
         }
         // Output that goes to a file is written as raw bytes, not through `Display`. A Latin-1
         // context line has to come out unchanged for the patch to apply.
         let put = |part: &[u8]| {
-            if style.escape {
+            if style.escapes() {
                 print_lossy(part);
             } else {
                 Output::print_bytes(part);
@@ -2257,7 +2257,7 @@ fn print_lossy(bytes: &[u8]) {
 fn print_header(left: &Tree, right: &Tree, style: Style) {
     // `react 18.2.0 → 19.0.0` when both sides are the same package, the two labels otherwise.
     match (split_label(&left.label), split_label(&right.label)) {
-        (Some((ln, lv)), Some((rn, rv))) if style.pretty && ln == rn => prettyln!(
+        (Some((ln, lv)), Some((rn, rv))) if style.is_pretty() && ln == rn => prettyln!(
             "<b>{}<r> <red>{}<r> <d>→<r> <green>{}<r>",
             BStr::new(&defang(ln)),
             BStr::new(&defang(lv)),
@@ -2287,7 +2287,7 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
     }
     prettyln!("");
     print_header(left, right, style);
-    if style.pretty {
+    if style.is_pretty() {
         pretty!(
             "<d>{} file{}<r>  <green>+{}<r> <red>-{}<r>",
             changes.len(),
@@ -2335,8 +2335,8 @@ fn print_summary(left: &Tree, right: &Tree, changes: &[FileChange<'_>], style: S
         );
     }
 
-    let notes = collect_notes(left, right, changes, style.pretty);
-    let mark = if style.pretty {
+    let notes = collect_notes(left, right, changes, style.is_pretty());
+    let mark = if style.is_pretty() {
         bun_core::pretty_fmt!("  <yellow>▲<r> ", true)
     } else {
         "  ! "
@@ -3141,10 +3141,7 @@ static PALETTES: [Palette; 4] = [
 /// Plain output is a valid unified patch; a terminal gets a gutter with line numbers instead of `@@` headers.
 #[derive(Clone, Copy)]
 struct Style {
-    pretty: bool,
-    /// True when the output goes to a terminal, either in color or (with `NO_COLOR`) as a plain
-    /// patch. Bytes from a package then go through `defang`.
-    escape: bool,
+    view: View,
     /// False with `--name-only` and `--stat`, which only count the changed lines.
     hunks: bool,
     /// The `\r` of a `\r\n` is compared and drawn.
@@ -3153,7 +3150,24 @@ struct Style {
     palette: &'static Palette,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Patch,
+    /// A patch on a terminal, with `NO_COLOR`.
+    EscapedPatch,
+    Pretty,
+}
+
 impl Style {
+    fn is_pretty(self) -> bool {
+        self.view == View::Pretty
+    }
+
+    /// The output goes to a terminal, so bytes from a package go through `defang`.
+    fn escapes(self) -> bool {
+        self.view != View::Patch
+    }
+
     fn detect(flags: DiffFlags) -> Style {
         let pretty = !flags.json && Output::enable_ansi_colors_stdout();
         // `| less -R` / `| head` still render on the terminal stderr is attached to; `COLUMNS` has the last word.
@@ -3180,8 +3194,13 @@ impl Style {
             &PALETTES[0]
         };
         Style {
-            pretty,
-            escape: pretty || (!flags.json && Output::is_stdout_tty()),
+            view: if pretty {
+                View::Pretty
+            } else if !flags.json && Output::is_stdout_tty() {
+                View::EscapedPatch
+            } else {
+                View::Patch
+            },
             hunks: !flags.name_only && !flags.stat,
             shows_cr: false,
             width,
@@ -3195,7 +3214,7 @@ impl Style {
         (old_start, old_len, new_start, new_len): (usize, usize, usize, usize),
         first: bool,
     ) {
-        if self.pretty {
+        if self.is_pretty() {
             if !first {
                 out.extend_from_slice("\x1b[2m    ⋮\x1b[0m\n".as_bytes());
             }
@@ -3225,9 +3244,9 @@ impl Style {
             Operation::Delete => b'-',
             Operation::Insert => b'+',
         };
-        if !self.pretty {
+        if !self.is_pretty() {
             out.push(sign);
-            if self.escape {
+            if self.escapes() {
                 out.extend_from_slice(&defang(text));
             } else {
                 out.extend_from_slice(text);
@@ -3582,7 +3601,7 @@ fn unified_hunks(
 ) {
     // The terminal view compares CRLF files as if they were LF, so a line-ending flip is not a wall of -/+.
     let (old_v, new_v);
-    let (old, new) = if style.pretty {
+    let (old, new) = if style.is_pretty() {
         (old_v, new_v) = (view_bytes(old, style), view_bytes(new, style));
         (&*old_v, &*new_v)
     } else {
@@ -3834,7 +3853,7 @@ fn render_ops(
                 pos,
             );
             let idx = start + k;
-            if !style.pretty
+            if !style.is_pretty()
                 && ((Some(idx) == last_old && old_unterminated)
                     || (Some(idx) == last_new && new_unterminated))
             {

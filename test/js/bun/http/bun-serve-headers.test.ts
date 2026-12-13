@@ -537,6 +537,24 @@ describe.concurrent("sends Connection: close in the last response on a connectio
   });
 });
 
+test("an empty Content-Type is the only Content-Type", async () => {
+  using server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: req =>
+      new Response(req.url.endsWith("/blob") ? new Blob(["hi"], { type: "text/html" }) : "hi", {
+        headers: { "Content-Type": "" },
+      }),
+  });
+  for (const path of ["/string", "/blob"]) {
+    const socket = net.connect(server.port!, "127.0.0.1").setEncoding("latin1");
+    socket.write(`GET ${path} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n`);
+    const received = (await Array.fromAsync(socket)).join("");
+    expect(received.match(/^content-type:.*$/gim)).toEqual(["Content-Type: "]);
+    expect(received).toEndWith("\r\n\r\nhi");
+  }
+});
+
 describe("Content-Encoding of a fetch() Response returned from the handler", () => {
   const payload = Buffer.alloc(2700, "The quick brown fox jumps over the lazy dog. ").toString();
   const gzipped = gzipSync(payload);

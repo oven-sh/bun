@@ -2004,6 +2004,13 @@ async function getPipeline(options: PipelineOptions = {}): Promise<Pipeline | un
   return { priority, steps: mergedSteps };
 }
 
+function isMordantFile(filename: string) {
+  return (
+    filename.startsWith("tools/mordant/") ||
+    ["mordant.toml", "mordant-baseline.toml", "scripts/rust-mordant.ts"].includes(filename)
+  );
+}
+
 async function main() {
   startGroup("Generating options...");
   const options = getPipelineOptions();
@@ -2022,6 +2029,10 @@ async function main() {
     }
     if (allFiles.length > 0 && allFiles.every(filename => filename.startsWith("docs/"))) {
       console.log(`- PR is only docs, skipping tests!`);
+      return;
+    }
+    if (allFiles.length > 0 && allFiles.every(isMordantFile)) {
+      console.log(`- PR only changes mordant, which GitHub Actions tests, skipping tests!`);
       return;
     }
     options.changedFiles = allFiles;

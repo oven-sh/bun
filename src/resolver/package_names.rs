@@ -331,7 +331,7 @@ impl Resolver<'_> {
         let Some(directory) = self.read_dir_info_ignore_error(folder) else {
             return Vec::new();
         };
-        let mut cache = self.rfs_ref().entries_mutex.lock();
+        let mut cache = self.rfs_ref().entries.lock();
         let entries = directory.get_entries_ref_locked(&mut cache, self.generation);
         let mut names: Vec<Vec<u8>> = entries.map_or_else(Vec::new, |entries| {
             entries.data.keys().map(|name| name.to_vec()).collect()

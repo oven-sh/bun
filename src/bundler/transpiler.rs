@@ -512,13 +512,13 @@ impl<'a> Transpiler<'a> {
                     merge_tsconfig_jsx_into(&tsconfig, &mut self.options.jsx);
                 }
 
-                // Copy the listing's basenames out under `entries_mutex`,
+                // Copy the listing's basenames out under the `entries` lock,
                 // refreshing it at our generation in the same critical
                 // section: concurrent resolvers rewrite the `DirEntry` map in
                 // place under that lock, and `dot_env::Loader::load` does
                 // file I/O between probes.
                 let dir = {
-                    let mut cache = Fs::FileSystem::get().fs.entries_mutex.lock();
+                    let mut cache = Fs::FileSystem::get().fs.entries.lock();
                     match dir_info.get_entries_ref_locked(&mut cache, self.resolver.generation) {
                         Some(entries) => dot_env::DirEntryKeys(
                             entries.data.iter().map(|(k, _)| Box::from(&**k)).collect(),

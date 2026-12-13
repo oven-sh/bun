@@ -2356,9 +2356,9 @@ pub fn init(
     // This is read before the project's `.env` files are loaded, so they cannot set it.
     let env_ignores_scripts = env_ignores_scripts(env);
     if cli.env_files.is_empty() && !cli.no_env_file && !ctx.args.disable_default_env_files {
-        // `.data` must only be probed while `entries_mutex` is held.
+        // `.data` must only be probed while `entries` is locked.
         let env_probe_keys = {
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock();
+            let _entries_lock = FileSystem::get().fs.entries.lock();
             dot_env::DirEntryKeys(
                 entries_option
                     .data
@@ -2764,8 +2764,8 @@ fn init_with_runtime_once(
     if let Ok(fs::EntriesOption::Entries(entries)) =
         FileSystem::get().read_directory(project_dir, 0, false)
         && {
-            // `.data` probes must hold `entries_mutex`.
-            let _entries_lock = FileSystem::get().fs.entries_mutex.lock();
+            // `.data` probes must hold the `entries` lock.
+            let _entries_lock = FileSystem::get().fs.entries.lock();
             entries.has_comptime_query(b"bun.lock") || entries.has_comptime_query(b"bun.lockb")
         }
         && let Ok(dir) = bun_sys::Dir::open(project_dir)

@@ -3254,7 +3254,7 @@ impl RunCommand {
                     .ok()
                     .flatten()
                 {
-                    let mut cache = bun_resolver::fs::FileSystem::get().fs.entries_mutex.lock();
+                    let mut cache = bun_resolver::fs::FileSystem::get().fs.entries.lock();
                     if let Some(entries) = bin_dir.get_entries_const(&mut cache) {
                         for &value in entries.data.values() {
                             if value.kind(&bun_resolver::fs::FileSystem::get().fs, true)
@@ -3286,7 +3286,7 @@ impl RunCommand {
                 .ok()
                 .flatten()
             {
-                let mut cache = bun_resolver::fs::FileSystem::get().fs.entries_mutex.lock();
+                let mut cache = bun_resolver::fs::FileSystem::get().fs.entries.lock();
                 if let Some(entries) = dir_info.get_entries_const(&mut cache) {
                     for &value in entries.data.values() {
                         let name = value.base();

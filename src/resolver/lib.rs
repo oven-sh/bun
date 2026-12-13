@@ -167,7 +167,7 @@ pub mod fs {
 
     static INSTANCE: FileSystem = FileSystem {
         fs: RealFS {
-            entries_mutex: Guarded::new(EntriesMap(())),
+            entries: Guarded::new(EntriesMap(())),
             #[cfg(not(windows))]
             file_limit: core::sync::atomic::AtomicUsize::new(0),
         },
@@ -640,24 +640,24 @@ pub mod fs {
         }
 
         /// Probe the cached listing for `query` and return the lookup plus the
-        /// listing fd, in one `entries_mutex` critical section. A
+        /// listing fd, in one `entries` critical section. A
         /// stale-generation re-read rewrites the slot's `DirEntry` (and frees
         /// the old map's buckets) in place under that lock, so the map must
         /// not be walked after unlock; the returned entry is
         /// EntryStore-owned and stays valid. The caller must NOT already hold
-        /// `entries_mutex` (it is non-recursive).
+        /// the `entries` lock (it is non-recursive).
         pub(crate) fn lookup(&self, query: &[u8]) -> (Option<crate::fs_full::EntryLookup>, Fd) {
-            let _lock = FileSystem::get().fs.entries_mutex.lock();
+            let _lock = FileSystem::get().fs.entries.lock();
             match self {
                 EntriesOption::Entries(entries) => (entries.get(query), entries.fd),
                 EntriesOption::Err(_) => (None, Fd::INVALID),
             }
         }
 
-        /// Listing dir snapshot under `entries_mutex` (watch
+        /// Listing dir snapshot under the `entries` lock (watch
         /// registration); `None` when the slot holds a read error.
         pub(crate) fn dir(&self) -> Option<&'static [u8]> {
-            let _lock = FileSystem::get().fs.entries_mutex.lock();
+            let _lock = FileSystem::get().fs.entries.lock();
             match self {
                 EntriesOption::Entries(entries) => Some(entries.dir),
                 EntriesOption::Err(_) => None,
@@ -678,12 +678,12 @@ pub mod fs {
     /// every call resolves to the `entries_option_map()` singleton; this keeps
     /// `RealFS` small without inlining the (large) backing array.
     ///
-    /// The only instance is guarded by `RealFS::entries_mutex`.
+    /// The only instance is in `RealFS::entries`.
     pub struct EntriesMap(());
     impl EntriesMap {
         #[inline]
         fn inner(&mut self) -> &mut EntriesOptionMap {
-            // SAFETY: the singleton is never freed, and `&mut self` proves that `entries_mutex` is held.
+            // SAFETY: the singleton is never freed, and `&mut self` proves that `entries` is locked.
             unsafe { &mut *entries_option_map() }
         }
         pub fn get(&mut self, key: &[u8]) -> Option<&mut EntriesOption> {
@@ -729,7 +729,7 @@ pub mod fs {
     /// Real-filesystem backend: directory-entry cache plus fd-limit
     /// bookkeeping.
     pub struct RealFS {
-        pub entries_mutex: Guarded<EntriesMap>,
+        pub entries: Guarded<EntriesMap>,
         #[cfg(not(windows))]
         file_limit: core::sync::atomic::AtomicUsize,
     }
@@ -888,7 +888,7 @@ pub mod fs {
             let dir = bun_paths::without_trailing_sep(dir_maybe_trail_slash);
 
             crate::Resolver::assert_valid_cache_key(dir);
-            let mut cache = self.entries_mutex.lock();
+            let mut cache = self.entries.lock();
 
             let mut in_place: Option<*mut DirEntry> = None;
 
@@ -898,7 +898,7 @@ pub mod fs {
                     // erase to raw immediately so the early-return reborrow
                     // doesn't conflict with the `cache` borrow above.
                     let cached_ptr = std::ptr::from_mut::<EntriesOption>(cached_result);
-                    // SAFETY: BSSMap-owned slot; uniquely held under `entries_mutex`.
+                    // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
                     // Single `&mut` reborrow — the catch-all arm binds and returns the
                     // scrutinee directly so no second `&mut *cached_ptr` is materialized
                     // while the first is on the borrow stack (Stacked Borrows hygiene).
@@ -947,7 +947,7 @@ pub mod fs {
 
             // Cache miss: read the directory entries
             let prev = in_place.map(|p| {
-                // SAFETY: BSSMap-owned, no aliasing here (entries_mutex held).
+                // SAFETY: BSSMap-owned, no aliasing here (`entries` locked).
                 unsafe { &mut (*p).data }
             });
             let mut entries = match self.readdir(prev, dir, generation, handle, iterator) {
@@ -969,7 +969,7 @@ pub mod fs {
                 None => bun_core::heap::into_raw(Box::new(DirEntry::init(dir, generation))),
             };
             if let Some(original) = in_place {
-                // SAFETY: BSSMap-owned; entries_mutex held.
+                // SAFETY: BSSMap-owned; `entries` locked.
                 unsafe { (*original).data.clear() };
             }
             if let Some(opened) = opened.filter(|_| store_fd && !self.need_to_close_files()) {
@@ -978,7 +978,7 @@ pub mod fs {
             }
 
             // SAFETY: `entries_ptr` is either a live BSSMap slot (`in_place`) or a fresh
-            // leaked Box; exclusively owned here under `entries_mutex`.
+            // leaked Box; exclusively owned here under the `entries` lock.
             unsafe { *entries_ptr = entries };
             let result = EntriesOption::Entries(
                 // SAFETY: see above — re-borrow as 'static for the BSSMap slot.
@@ -993,7 +993,7 @@ pub mod fs {
         /// Evicts `file_path` from the directory-entry cache; returns whether
         /// an entry was removed.
         pub(crate) fn bust_entries_cache(&self, file_path: &[u8]) -> bool {
-            self.entries_mutex.lock().remove(file_path)
+            self.entries.lock().remove(file_path)
         }
 
         /// lstat + (if symlink) open + fstat +
@@ -1213,7 +1213,7 @@ pub mod fs {
         /// re-read (open + readdir + cache replace) when the cached listing is
         /// stale. The generation-stale branch drops the existing `DirEntry`
         /// (and the bucket allocation behind its `data` map) in place, and
-        /// every `.data` reader holds `entries_mutex` for the probe.
+        /// every `.data` reader holds the `entries` lock for the probe.
         pub(crate) fn entries_at_locked<'l>(
             &self,
             cache: &'l mut EntriesMap,
@@ -1222,13 +1222,13 @@ pub mod fs {
         ) -> Option<&'l EntriesOption> {
             // erase to raw immediately so re-borrowing `cache` for
             // `open_dir`/`readdir`/`read_directory_error` doesn't conflict.
-            // `entries_mutex` held by the caller; sole `&mut` to this slot.
+            // `entries` locked by the caller; sole `&mut` to this slot.
             let result_ptr = std::ptr::from_mut::<EntriesOption>(cache.at_index(index)?);
-            // SAFETY: BSSMap-owned slot; uniquely held under `entries_mutex`.
+            // SAFETY: BSSMap-owned slot; uniquely held under the `entries` lock.
             if let EntriesOption::Entries(existing) = unsafe { &mut *result_ptr } {
                 if existing.is_stale_for(generation) {
                     let e_ptr: *mut DirEntry = std::ptr::from_mut::<DirEntry>(*existing);
-                    // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries_mutex` held.
+                    // SAFETY: BSSMap-owned `DirEntry` (boxed/leaked into `EntriesOption`); `entries` locked.
                     let dir = unsafe { (*e_ptr).dir };
                     let handle = match bun_sys::Dir::open(dir) {
                         Ok(handle) => handle,
@@ -1433,7 +1433,7 @@ pub mod dir_entry_accessor {
                     return Ok(None);
                 };
                 // This iterator holds a
-                // live `.data` iterator across calls, which `entries_mutex`
+                // live `.data` iterator across calls, which the `entries` lock
                 // cannot cover; it is only sound on the single-threaded CLI
                 // glob walk (`bun run --filter`), before any concurrent
                 // resolver exists to rewrite the map.

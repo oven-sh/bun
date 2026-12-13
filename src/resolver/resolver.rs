@@ -1691,7 +1691,7 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            // Probe the listing in one `entries_mutex` critical section: a
+            // Probe the listing in one `entries` critical section: a
             // concurrent resolver at another generation rewrites this `DirEntry`'s
             // map in place under that lock. The entry stays valid after
             // unlock (EntryStore-owned).
@@ -3342,10 +3342,10 @@ impl<'a> Resolver<'a> {
             // we've already looked up this package before
             return Ok(Some(dir_info));
         }
-        // Hold `entries_mutex` across the in-place `DirEntry` rewrite below and
+        // Hold the `entries` lock across the in-place `DirEntry` rewrite below and
         // the `dir_info_uncached` call, mirroring `dir_info_cached_miss`: the
         // route loaders iterate the `DirEntry.data` map under this lock.
-        let mut cache = self.rfs_ref().entries_mutex.lock();
+        let mut cache = self.rfs_ref().entries.lock();
         let mut cached_dir_entry_result = cache.get_or_put(dir_path)?;
 
         // NOTE: always assigned by either the cached-hit arm or the
@@ -3382,7 +3382,7 @@ impl<'a> Resolver<'a> {
         if needs_iter {
             // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point to
             // slots in `cache` (BSSMap singleton) or a fresh leaked Box; both outlive this fn and
-            // are accessed under `entries_mutex` (see LIFETIMES.tsv).
+            // are accessed under the `entries` lock (see LIFETIMES.tsv).
             let mut new_entry = Fs::file_system::DirEntry::init(
                 if let Some(existing) = in_place {
                     // SAFETY: see block-wide note above.
@@ -3619,12 +3619,12 @@ impl<'a> Resolver<'a> {
                     };
 
                 let base = bun_paths::basename(abs_esm_path);
-                // One `entries_mutex` critical section for the probe and the
+                // One `entries` critical section for the probe and the
                 // listing fd: a concurrent resolver at another generation
                 // rewrites the `DirEntry` in place under that lock. The entry
                 // stays valid after unlock (EntryStore-owned).
                 let looked_up = {
-                    let mut cache = self.rfs_ref().entries_mutex.lock();
+                    let mut cache = self.rfs_ref().entries.lock();
                     resolved_dir_info
                         .get_entries_ref_locked(&mut cache, self.generation)
                         .map(|entries| (entries.get(base), entries.fd))
@@ -3769,7 +3769,7 @@ impl<'a> Resolver<'a> {
     /// TypeScript rewrite (oven-sh/bun#10001) runs for every target, as in esbuild.
     ///
     /// Each probe goes through [`DirInfo::get_entry`] so the map walk happens
-    /// under `entries_mutex`; `dirname_fd` was captured under the caller's
+    /// under the `entries` lock; `dirname_fd` was captured under the caller's
     /// critical section.
     fn probe_target_extensions(
         &mut self,
@@ -4142,7 +4142,7 @@ impl<'a> Resolver<'a> {
 
         let mut top_parent = None;
 
-        let mut cache = self.rfs_ref().entries_mutex.lock();
+        let mut cache = self.rfs_ref().entries.lock();
 
         for top in bun_paths::ancestors(&path[..input_path_len]).skip(1) {
             let result = self.dir_cache.get_or_put(top);
@@ -4400,7 +4400,7 @@ impl<'a> Resolver<'a> {
             if needs_iter {
                 // SAFETY: (block-wide) `in_place`/`dir_entries_ptr`/`dir_entries_option` point
                 // to slots in `cache` (BSSMap singleton) or a fresh leaked Box; both outlive
-                // this fn and are accessed under `entries_mutex` (see LIFETIMES.tsv).
+                // this fn and are accessed under the `entries` lock (see LIFETIMES.tsv).
                 let mut new_entry = Fs::file_system::DirEntry::init(
                     if let Some(existing) = in_place {
                         // SAFETY: see block-wide note above.
@@ -4995,7 +4995,7 @@ impl<'a> Resolver<'a> {
         // for the rewrite this guards against); the fd gate matches
         // `DirInfo::get_file_descriptor`.
         let looked_up = {
-            let mut cache = self.rfs_ref().entries_mutex.lock();
+            let mut cache = self.rfs_ref().entries.lock();
             dir_info
                 .get_entries_ref_locked(&mut cache, self.generation)
                 .map(|entries| {
@@ -5464,7 +5464,7 @@ impl<'a> Resolver<'a> {
         }
 
         // Each probe of the listing goes through `EntriesOption::lookup`, a
-        // single `entries_mutex` critical section (see its doc for the
+        // single `entries` critical section (see its doc for the
         // in-place rewrite this guards against).
         let (plain_query, plain_dirname_fd) = dir_entry.get().lookup(base);
         if let Some(query) = plain_query {
@@ -5663,7 +5663,7 @@ impl<'a> Resolver<'a> {
         // SAFETY: `_entries` is a live slot (caller contract); the payload
         // `DirEntry` is a separate process-lifetime allocation, so the shared
         // `BackRef` survives entries-map traffic. All uses below are `&self`
-        // reads under `entries_mutex`.
+        // reads under the `entries` lock.
         let dir_entries = bun_ptr::BackRef::new(unsafe { &*_entries }.entries());
         macro_rules! entries {
             () => {

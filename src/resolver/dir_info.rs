@@ -95,7 +95,7 @@ impl DirInfo {
 
     pub(crate) fn get_file_descriptor(&self) -> Fd {
         if FeatureFlags::STORE_FILE_DESCRIPTORS {
-            let mut cache = fs::FileSystem::get().fs.entries_mutex.lock();
+            let mut cache = fs::FileSystem::get().fs.entries.lock();
             return self
                 .get_entries_const(&mut cache)
                 .map_or(Fd::INVALID, |e| e.fd);
@@ -116,7 +116,7 @@ impl DirInfo {
     }
 
     /// Generation-checked lookup of one basename in this directory's cached
-    /// listing, performed in a single `entries_mutex` critical section. A
+    /// listing, performed in a single `entries` critical section. A
     /// concurrent resolver with another generation rewrites the `DirEntry` in
     /// place under that lock ([`RealFS::entries_at_locked`](fs::RealFS::entries_at_locked)
     /// drops the old `data` map's buckets), so probing the map after the lock
@@ -127,7 +127,7 @@ impl DirInfo {
         query: &[u8],
     ) -> Option<fs::EntryLookup> {
         let rfs = &fs::FileSystem::get().fs;
-        rfs.entries_at_locked(&mut rfs.entries_mutex.lock(), self.entries, generation)?
+        rfs.entries_at_locked(&mut rfs.entries.lock(), self.entries, generation)?
             .as_entries()?
             .get(query)
     }

@@ -547,10 +547,10 @@ impl FrameworkRouter {
                 ZigStringHashContext,
             > = Default::default();
             {
-                // Copy under `entries_mutex`: other threads rewrite the cached
+                // Copy under the `entries` lock: other threads rewrite the cached
                 // `DirEntry` map in place under that lock. Dropped before the
                 // walk so the `read_dir_info_ignore_error` recursion can re-lock.
-                let mut cache = fs_ref.fs.entries_mutex.lock();
+                let mut cache = fs_ref.fs.entries.lock();
                 if let Some(entries) = dir_info.get_entries_const(&mut cache) {
                     for (k, &v) in entries.data.iter() {
                         let _ = zig_order.put(Box::from(&**k), v);

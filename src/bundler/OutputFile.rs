@@ -229,28 +229,23 @@ impl OutputFile {
     }
 
     pub(crate) fn copy_to(&self, rel_path: &[u8], dir: Fd) -> Result<(), Error> {
-        let fd_out = bun_sys::openat(
+        let file_out = bun_sys::File::openat(
             dir,
-            &bun_paths::Path::from(rel_path),
+            rel_path,
             bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC,
             0o644,
         )?;
-        let fd_in = bun_sys::openat(
-            Fd::cwd(),
-            &bun_paths::Path::from(&self.src_path),
-            bun_sys::O::RDONLY,
-            0,
-        )?;
+        let file_in = bun_sys::File::openat(Fd::cwd(), &self.src_path, bun_sys::O::RDONLY, 0)?;
 
         #[cfg(windows)]
         {
-            let _ = (fd_out, fd_in);
+            let _ = (file_out, file_in);
             // use paths instead of bun.getFdPathW()
             panic!("TODO windows");
         }
         #[cfg(not(windows))]
         {
-            bun_sys::copy_file(fd_in, fd_out)?;
+            bun_sys::copy_file(file_in.fd(), file_out.fd())?;
             Ok(())
         }
     }

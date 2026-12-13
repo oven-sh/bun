@@ -606,6 +606,22 @@ describe.concurrent("--no-bundle with --outdir", () => {
     expect(open.filter(target => /src\/(a\.ts|b\.css)$/.test(target))).toEqual([]);
   });
 
+  test.skipIf(!isLinux)("closes the files it has copied", async () => {
+    const files = Array.from({ length: 40 }, (_, i) => `src/${i}.bin`);
+    using dir = tempDir("no-bundle-outdir-copies", Object.fromEntries(files.map(file => [file, file])));
+
+    await using proc = Bun.spawn({
+      cmd: ["sh", "-c", `ulimit -n 40 && exec "$@"`, "sh", bunExe(), "build", "--no-bundle", ...files, "--outdir=dist"],
+      env: bunEnv,
+      cwd: String(dir),
+      stdout: "ignore",
+      stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+    expect(stderr).toBe("");
+    expect(exitCode).toBe(0);
+  });
+
   test("reports the size of the written file", async () => {
     using dir = tempDir("no-bundle-outdir-size", {
       "src/app.js": `console.log(1);\n`,

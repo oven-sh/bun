@@ -2609,6 +2609,17 @@ impl<const SSL: bool> NewSocket<SSL> {
         }
     }
 
+    /// An established session and a plain pipe take up to `i32::MAX` bytes before script runs, or close the socket.
+    fn send_can_leave_a_tail_after_script(&self, len: usize) -> bool {
+        let socket = self.socket.get();
+        socket.write_runs_js()
+            && (len > i32::MAX as usize
+                || socket.ssl().is_some_and(|ssl| {
+                    // SAFETY: the socket has just given it out, and nothing has run since.
+                    boringssl_sys::SSL_is_init_finished(unsafe { &*ssl }) == 0
+                }))
+    }
+
     /// Sends the queue. Returns the errno of a send that failed for good, which drops the queue.
     fn send_queue(&self, record: fn(&mut PendingWrites, sys::SystemErrno)) -> c_int {
         let (sent, fatal_errno) = self.send_queued(|bytes| self.send(bytes));
@@ -2947,7 +2958,7 @@ impl<const SSL: bool> NewSocket<SSL> {
         if matches!(
             &buffer,
             BlobOrStringOrBuffer::StringOrBuffer(StringOrBuffer::Buffer(_))
-        ) && self.socket.get().write_runs_js()
+        ) && self.send_can_leave_a_tail_after_script(bytes.len())
         {
             if copy.try_reserve_exact(bytes.len()).is_err() {
                 return WriteResult::OutOfMemory;
@@ -2962,6 +2973,7 @@ impl<const SSL: bool> NewSocket<SSL> {
             return WriteResult::SendFailed(fatal_errno);
         }
         if sent < bytes.len()
+            && !self.socket.get().is_detached()
             && (self.buffered_data_for_node_net)
                 .with_mut(|b| b.append_slice(&bytes[sent..]))
                 .is_err()

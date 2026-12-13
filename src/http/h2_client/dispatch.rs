@@ -8,10 +8,9 @@ use bun_http_types::h2::header_block::HeaderBlockError;
 use bun_http_types::h2::settings::{DEFAULT_MAX_FRAME_SIZE, SettingId};
 use bun_http_types::h2::stream::State as StreamState;
 
-use super::client_session::{ClientSession, stream_mut};
+use super::client_session::{Conn, Streams};
 use super::stream::Stream;
 use super::{LOCAL_MAX_CONTINUATIONS, LOCAL_MAX_HEADER_LIST_SIZE, WRITE_BUFFER_CONTROL_LIMIT};
-use bun_ptr::AliasableBox;
 
 use crate::Headers;
 
@@ -22,28 +21,28 @@ bun_core::declare_scope!(h2_client, hidden);
 /// `read_buffer`. Operating on a borrowed slice lets `onData` parse
 /// straight from the socket chunk in the common case where no partial
 /// frame is carried over, saving one memcpy of every body byte.
-pub(crate) fn parse_frames(session: &mut ClientSession, buf: &[u8]) -> usize {
+pub(crate) fn parse_frames(conn: &mut Conn, streams: &mut Streams, buf: &[u8]) -> usize {
     let mut consumed: usize = 0;
-    while session.fatal_error.is_none() {
+    while conn.fatal_error.is_none() {
         // We never advertise a SETTINGS_MAX_FRAME_SIZE above the default, which also caps `read_buffer`.
         match frame::next_frame(&buf[consumed..], DEFAULT_MAX_FRAME_SIZE) {
             Ok(NextFrame::Complete { header, payload }) => {
-                dispatch_frame(session, &header, payload);
+                dispatch_frame(conn, streams, &header, payload);
                 consumed += FRAME_HEADER_SIZE + payload.len();
             }
             Ok(NextFrame::NeedHeader | NextFrame::Partial { .. }) => break,
-            Err(err) => session.fatal_error = Some(error_for(err.code)),
+            Err(err) => conn.fatal_error = Some(error_for(err.code)),
         }
     }
     consumed
 }
 
 /// RFC 9113 §5.1.1: an id we never used. Push is disabled, so that includes every even id.
-fn is_idle_stream(session: &ClientSession, stream_id: u32) -> bool {
-    stream_id & 1 == 0 || stream_id >= session.next_stream_id
+fn is_idle_stream(conn: &Conn, stream_id: u32) -> bool {
+    stream_id & 1 == 0 || stream_id >= conn.next_stream_id
 }
 
-fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[u8]) {
+fn dispatch_frame(conn: &mut Conn, streams: &mut Streams, header: &FrameHeader, payload: &[u8]) {
     bun_core::scoped_log!(
         h2_client,
         "frame type={} len={} flags={} stream={}",
@@ -54,38 +53,33 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
     );
     let stream_id = header.stream_id;
 
-    if !session.header_block.admits(header) {
-        session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+    if !conn.header_block.admits(header) {
+        conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
         return;
     }
     // RFC 9113 §3.4: the server connection preface is a SETTINGS frame and
     // MUST be the first frame. Without this, GOAWAY-before-SETTINGS leaves
     // coalesced waiters in `pending_attach` forever (drainPending is gated
     // on settings_received and maybeRelease won't run while it's non-empty).
-    if !session.settings_received && header.frame_type != FrameType::Settings as u8 {
-        session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+    if !conn.settings_received && header.frame_type != FrameType::Settings as u8 {
+        conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
         return;
     }
 
     let frame = match Frame::parse(header, payload, usize::MAX) {
         Ok(frame) => frame,
         Err(err) if err.stream_id == 0 => {
-            session.fatal_error = Some(error_for(err.code));
+            conn.fatal_error = Some(error_for(err.code));
             return;
         }
         Err(err) => {
-            match session
-                .streams
-                .get(&err.stream_id)
-                .map(AliasableBox::as_ptr)
-            {
-                Some(stream_ptr) => {
-                    let stream = stream_mut(stream_ptr);
-                    session.rst_stream(stream, err.code);
+            match streams.get_mut(&err.stream_id) {
+                Some(stream) => {
+                    conn.rst_stream(stream, err.code);
                     stream.fatal_error = Some(error_for(err.code));
                 }
-                None if is_idle_stream(session, err.stream_id) => {
-                    session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+                None if is_idle_stream(conn, err.stream_id) => {
+                    conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                 }
                 None => {}
             }
@@ -97,21 +91,20 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
         Frame::Settings(entries) => {
             for (id, value) in entries {
                 match SettingId::from_u16(id) {
-                    Some(SettingId::MaxFrameSize) => session.remote_max_frame_size = value,
+                    Some(SettingId::MaxFrameSize) => conn.remote_max_frame_size = value,
                     Some(SettingId::MaxConcurrentStreams) => {
-                        session.remote_max_concurrent_streams = value;
+                        conn.remote_max_concurrent_streams = value;
                     }
                     Some(SettingId::HeaderTableSize) => {
-                        session.encoder.set_max_table_size(value);
+                        conn.encoder.set_max_table_size(value);
                     }
                     Some(SettingId::InitialWindowSize) => {
                         // RFC 9113 §6.9.2: the change applies to every open stream's window.
-                        let delta =
-                            i64::from(value) - i64::from(session.remote_initial_window_size);
-                        session.remote_initial_window_size = value;
-                        for s_ptr in session.streams.values().iter().map(AliasableBox::as_ptr) {
-                            if stream_mut(s_ptr).send_window.shift(delta).is_err() {
-                                session.fatal_error = Some(crate::Error::HTTP2FlowControlError);
+                        let delta = i64::from(value) - i64::from(conn.remote_initial_window_size);
+                        conn.remote_initial_window_size = value;
+                        for s in streams.values_mut() {
+                            if s.send_window.shift(delta).is_err() {
+                                conn.fatal_error = Some(crate::Error::HTTP2FlowControlError);
                                 return;
                             }
                         }
@@ -119,109 +112,105 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
                     _ => {}
                 }
             }
-            if session.write_buffer.size() >= WRITE_BUFFER_CONTROL_LIMIT {
-                session.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
+            if conn.write_buffer.size() >= WRITE_BUFFER_CONTROL_LIMIT {
+                conn.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
                 return;
             }
-            session.write_frame(FrameType::Settings, flags::ACK, 0, &[]);
-            session.settings_received = true;
+            conn.write_frame(FrameType::Settings, flags::ACK, 0, &[]);
+            conn.settings_received = true;
         }
         Frame::SettingsAck => {}
         Frame::WindowUpdate { increment } => {
             if stream_id == 0 {
-                if session.conn_send_window.increase(increment).is_err() {
-                    session.fatal_error = Some(crate::Error::HTTP2FlowControlError);
+                if conn.send_window.increase(increment).is_err() {
+                    conn.fatal_error = Some(crate::Error::HTTP2FlowControlError);
                     return;
                 }
-                session.stream_progressed = true;
-            } else if let Some(stream_ptr) =
-                session.streams.get(&stream_id).map(AliasableBox::as_ptr)
-            {
-                let stream = stream_mut(stream_ptr);
+                conn.stream_progressed = true;
+            } else if let Some(stream) = streams.get_mut(&stream_id) {
                 // §6.9.1: overflow on a stream is a stream error; RST_STREAM and fail just that one.
                 if let Err(code) = stream.send_window.increase(increment) {
-                    session.rst_stream(stream, code);
+                    conn.rst_stream(stream, code);
                     stream.fatal_error = Some(crate::Error::HTTP2FlowControlError);
                     return;
                 }
-                session.stream_progressed = true;
-            } else if is_idle_stream(session, stream_id) {
-                session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+                conn.stream_progressed = true;
+            } else if is_idle_stream(conn, stream_id) {
+                conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
             }
         }
         Frame::Ping {
             ack: false,
             payload,
         } => {
-            if session.write_buffer.size() >= WRITE_BUFFER_CONTROL_LIMIT {
-                session.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
+            if conn.write_buffer.size() >= WRITE_BUFFER_CONTROL_LIMIT {
+                conn.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
                 return;
             }
-            session.write_frame(FrameType::Ping, flags::ACK, 0, &payload);
+            conn.write_frame(FrameType::Ping, flags::ACK, 0, &payload);
         }
-        Frame::Ping { ack: true, .. } => session.awaiting_ping_ack = false,
+        Frame::Ping { ack: true, .. } => conn.awaiting_ping_ack = false,
         Frame::Headers {
             fragment,
             end_stream,
             end_headers,
         } => {
-            match session.streams.get(&stream_id).map(AliasableBox::as_ptr) {
-                Some(stream_ptr) => {
-                    session.stream_progressed = true;
-                    session.liveness_ping_spent = false;
-                    stream_mut(stream_ptr).headers_end_stream = end_stream;
+            match streams.get_mut(&stream_id) {
+                Some(stream) => {
+                    conn.stream_progressed = true;
+                    conn.liveness_ping_spent = false;
+                    stream.headers_end_stream = end_stream;
                 }
-                None if is_idle_stream(session, stream_id) => {
-                    session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+                None if is_idle_stream(conn, stream_id) => {
+                    conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                     return;
                 }
                 // Our RST_STREAM crossed this HEADERS.
-                None => reset_stream_frame_received(session),
+                None => reset_stream_frame_received(conn),
             }
-            if session.header_block.begin(stream_id, fragment, end_headers) {
-                on_header_block(session, stream_id);
+            if conn.header_block.begin(stream_id, fragment, end_headers) {
+                on_header_block(conn, streams, stream_id);
             }
         }
         Frame::Continuation {
             fragment,
             end_headers,
-        } => match session.header_block.push(
+        } => match conn.header_block.push(
             fragment,
             end_headers,
             LOCAL_MAX_CONTINUATIONS,
             LOCAL_MAX_HEADER_LIST_SIZE as usize,
         ) {
-            Ok(true) => on_header_block(session, stream_id),
+            Ok(true) => on_header_block(conn, streams, stream_id),
             Ok(false) => {}
             Err(HeaderBlockError::TooManyContinuations) => {
-                session.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
+                conn.fatal_error = Some(crate::Error::HTTP2EnhanceYourCalm);
             }
             Err(HeaderBlockError::TooLarge) => {
-                session.fatal_error = Some(crate::Error::HTTP2HeaderListTooLarge);
+                conn.fatal_error = Some(crate::Error::HTTP2HeaderListTooLarge);
             }
         },
         Frame::Data { data, end_stream } => {
             // Padding counts against both windows (§6.9.1).
-            session.conn_recv_window.on_data(payload.len());
-            if session.conn_recv_window.is_overflowed(0) {
-                session.fatal_error = Some(crate::Error::HTTP2FlowControlError);
+            conn.recv_window.on_data(payload.len());
+            if conn.recv_window.is_overflowed(0) {
+                conn.fatal_error = Some(crate::Error::HTTP2FlowControlError);
                 return;
             }
-            let Some(stream_ptr) = session.streams.get(&stream_id).map(AliasableBox::as_ptr) else {
+            let Some(stream) = streams.get_mut(&stream_id) else {
                 // DATA on a stream we already closed or reset is ignored.
-                if is_idle_stream(session, stream_id) {
-                    session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+                if is_idle_stream(conn, stream_id) {
+                    conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                 }
-                reset_stream_frame_received(session);
+                reset_stream_frame_received(conn);
                 return;
             };
-            let stream = stream_mut(stream_ptr);
-            session.stream_progressed = true;
-            session.liveness_ping_spent = false;
+            conn.stream_progressed = true;
+            conn.liveness_ping_spent = false;
             // §8.1.1: DATA before the *final* response HEADERS is malformed —
             // a 1xx alone (status_code still 0) doesn't satisfy this.
             if stream.status_code == 0 {
-                session.rst_stream(stream, ErrorCode::PROTOCOL_ERROR);
+                conn.rst_stream(stream, ErrorCode::PROTOCOL_ERROR);
                 stream.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                 return;
             }
@@ -238,7 +227,7 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
             stream.recv_window.on_data(payload.len());
             // The window is what bounds the bytes held for a paused consumer.
             if stream.recv_window.is_overflowed(0) {
-                session.rst_stream(stream, ErrorCode::FLOW_CONTROL_ERROR);
+                conn.rst_stream(stream, ErrorCode::FLOW_CONTROL_ERROR);
                 stream.fatal_error = Some(crate::Error::HTTP2FlowControlError);
                 return;
             }
@@ -248,14 +237,13 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
             stream.body_buffer.extend_from_slice(data);
         }
         Frame::RstStream { code } => {
-            if is_idle_stream(session, stream_id) {
-                session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+            if is_idle_stream(conn, stream_id) {
+                conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
                 return;
             }
-            let Some(stream_ptr) = session.streams.get(&stream_id).map(AliasableBox::as_ptr) else {
+            let Some(stream) = streams.get_mut(&stream_id) else {
                 return;
             };
-            let stream = stream_mut(stream_ptr);
             if stream.rst_done {
                 // First RST_STREAM wins; a later STREAM_CLOSED for in-flight DATA is ignored.
                 return;
@@ -279,11 +267,10 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
             code,
             ..
         } => {
-            session.goaway_received = true;
+            conn.goaway_received = true;
             let graceful = code == ErrorCode::NO_ERROR;
             let http1_required = code == ErrorCode::HTTP_1_1_REQUIRED;
-            for s_ptr in session.streams.values().iter().map(AliasableBox::as_ptr) {
-                let s = stream_mut(s_ptr);
+            for s in streams.values_mut() {
                 if s.id > last_stream_id {
                     s.http1_required |= http1_required;
                     s.fatal_error = Some(if graceful {
@@ -304,37 +291,36 @@ fn dispatch_frame(session: &mut ClientSession, header: &FrameHeader, payload: &[
         }
         // We send SETTINGS_ENABLE_PUSH = 0.
         Frame::PushPromise { .. } => {
-            session.fatal_error = Some(crate::Error::HTTP2ProtocolError);
+            conn.fatal_error = Some(crate::Error::HTTP2ProtocolError);
         }
         Frame::Priority | Frame::AltSvc | Frame::Origin | Frame::Unknown => {}
     }
 }
 
 /// END_HEADERS arrived. A block for a stream we no longer track is still decoded, to keep the HPACK table in sync (RFC 9113 §4.3).
-fn on_header_block(session: &mut ClientSession, stream_id: u32) {
-    let block = session.header_block.take();
-    match session.streams.get(&stream_id).map(AliasableBox::as_ptr) {
-        Some(stream_ptr) => {
-            let stream = stream_mut(stream_ptr);
+fn on_header_block(conn: &mut Conn, streams: &mut Streams, stream_id: u32) {
+    let block = conn.header_block.take();
+    match streams.get_mut(&stream_id) {
+        Some(stream) => {
             if stream.headers_end_stream {
                 stream.recv_end_stream();
             }
-            decode_header_block(session, stream, &block);
+            decode_header_block(conn, stream, &block);
         }
-        None => decode_and_discard(session, &block),
+        None => decode_and_discard(conn, &block),
     }
-    session.header_block.recycle(block);
+    conn.header_block.recycle(block);
 }
 
-fn decode_and_discard(session: &mut ClientSession, block: &[u8]) {
+fn decode_and_discard(conn: &mut Conn, block: &[u8]) {
     let mut scratch = Vec::new();
-    let mut fields = session.decoder.decode(block, &mut scratch);
+    let mut fields = conn.decoder.decode(block, &mut scratch);
     loop {
         match fields.next() {
             Ok(Some(_)) => {}
             Ok(None) => return,
             Err(_) => {
-                session.fatal_error = Some(crate::Error::HTTP2CompressionError);
+                conn.fatal_error = Some(crate::Error::HTTP2CompressionError);
                 return;
             }
         }
@@ -345,7 +331,7 @@ fn decode_and_discard(session: &mut ClientSession, block: &[u8]) {
 /// END_HEADERS so the dynamic table stays in sync regardless of how many
 /// HEADERS frames arrive in one read. 1xx and trailers are decoded then
 /// dropped; the final response is stored on the stream for delivery.
-fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: &[u8]) {
+fn decode_header_block(conn: &mut Conn, stream: &mut Stream, block: &[u8]) {
     let mut status: u32 = 0;
     let mut headers = Headers::default();
     // The size cap counts a value before the trim, so whitespace is not free.
@@ -359,7 +345,7 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
     let mut malformed = false;
 
     let mut scratch = Vec::new();
-    let mut fields = session.decoder.decode(block, &mut scratch);
+    let mut fields = conn.decoder.decode(block, &mut scratch);
     loop {
         let result = match fields.next() {
             Ok(Some(field)) => field,
@@ -370,7 +356,7 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
                 // now out of sync with the server's encoder. RFC 9113 §4.3:
                 // a decoding error MUST be treated as a connection error of
                 // type COMPRESSION_ERROR.
-                session.fatal_error = Some(crate::Error::HTTP2CompressionError);
+                conn.fatal_error = Some(crate::Error::HTTP2CompressionError);
                 return;
             }
         };
@@ -401,14 +387,14 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
         // refs can amplify a small block into huge name/value pairs.
         untrimmed_len += result.name.len() + result.value.len();
         if untrimmed_len > LOCAL_MAX_HEADER_LIST_SIZE as usize {
-            session.fatal_error = Some(crate::Error::HTTP2HeaderListTooLarge);
+            conn.fatal_error = Some(crate::Error::HTTP2HeaderListTooLarge);
             return;
         }
         headers.append(result.name, trim_response_value(result.value));
     }
 
     if malformed {
-        session.rst_stream(stream, ErrorCode::PROTOCOL_ERROR);
+        conn.rst_stream(stream, ErrorCode::PROTOCOL_ERROR);
         stream.fatal_error = Some(crate::Error::HTTP2ProtocolError);
         return;
     }
@@ -450,16 +436,16 @@ fn decode_header_block(session: &mut ClientSession, stream: &mut Stream, block: 
         // response can finish normally; Content-Length was already stripped
         // on this path so 0 bytes is not a §8.1.1 mismatch.
         stream.awaiting_continue = false;
-        session.write_frame(FrameType::Data, flags::END_STREAM, stream.id, &[]);
+        conn.write_frame(FrameType::Data, flags::END_STREAM, stream.id, &[]);
         stream.sent_end_stream();
     }
 }
 
 /// HEADERS or DATA the peer sent before it saw the RST_STREAM of their stream. They are in
 /// front of the ACK of a liveness PING, and a server's PING limit counts them as a response.
-fn reset_stream_frame_received(session: &mut ClientSession) {
-    session.stream_progressed |= session.awaiting_ping_ack;
-    session.liveness_ping_spent = false;
+fn reset_stream_frame_received(conn: &mut Conn) {
+    conn.stream_progressed |= conn.awaiting_ping_ack;
+    conn.liveness_ping_spent = false;
 }
 
 /// RFC 9113 §8.2 and RFC 9114 §4.2, for a response: no field of an HTTP/1.1 connection, `te` included.

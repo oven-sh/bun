@@ -1,81 +1,45 @@
-//! Process-global lazily-initialised on the HTTP thread. Owns the lsquic
+//! Created lazily, referenced by `HttpThread::h3_context`. Owns the lsquic
 //! client engine and the live-session registry. Never freed — the engine
 //! lives for the process, same as the HTTP thread itself.
 
+use core::cell::RefCell;
 use core::ptr::NonNull;
 
-use bun_ptr::RefPtr;
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_uws::quic;
 use bun_uws::quic::context::ConnectResult;
 
 use super::callbacks;
-use super::client_session::{ClientSession, quic_socket_mut, session_mut};
+use super::client_session::{ClientSession, quic_socket_mut};
 use super::pending_connect::PendingConnect;
-use crate::InFlightRequest;
 use crate::ssl_config::SSLConfig;
+use crate::{HTTPThread, InFlightRequest};
 
 use crate::h3_client::h3_client;
 
 pub(crate) struct ClientContext {
-    qctx: &'static mut quic::Context,
-    sessions: Vec<RefPtr<ClientSession>>,
+    qctx: &'static quic::Context,
+    sessions: RefCell<Vec<RefPtr<ClientSession>>>,
 }
 
-/// One instance per HTTP-thread loop. Stored as a process global only
-/// because `bun.http.http_thread` is itself a process singleton — the
-/// underlying lsquic engine is bound to the loop of the thread that calls
-/// `quic.Context.createClient` (it lives on `loop->data.quic_head` and is
-/// driven by that loop's pre/post hooks), so a second loop would get its
-/// own engine; this var would just need to become per-loop storage.
-// PORTING.md §Global mutable state: HTTP-thread-only singleton. AtomicCell
-// over RacyCell because the payload is a pointer-sized `Copy` value
-// (`Option<NonNull<_>>` has an `Atom` impl) so load/store are safe; the
-// uncontended atomic op is free on the single HTTP client thread.
-static INSTANCE: bun_core::AtomicCell<Option<NonNull<ClientContext>>> =
-    bun_core::AtomicCell::new(None);
-
 impl ClientContext {
-    /// Non-null pointer to the leaked process-lifetime singleton, if created.
-    /// Callers reborrow per-access — PORTING.md §Global mutable state.
-    pub(crate) fn get() -> Option<NonNull<ClientContext>> {
-        INSTANCE.load()
-    }
-
-    /// Upgrade the [`get`]/[`get_or_create`] handle to `&mut Self`.
-    ///
-    /// INVARIANT: `this` is the leaked-`Box` process-lifetime singleton stored
-    /// in `INSTANCE`; all access is HTTP-thread-only, so the returned `&mut`
-    /// is the sole live borrow for its (caller-chosen) lifetime. Mirrors the
-    /// `stream_mut` backref-upgrade helper in `client_session`.
-    #[inline]
-    pub(crate) fn as_mut<'a>(this: NonNull<Self>) -> &'a mut Self {
-        // SAFETY: see INVARIANT above — leaked Box, process-lifetime,
-        // HTTP-thread-confined singleton.
-        unsafe { &mut *this.as_ptr() }
-    }
-
-    pub(crate) fn get_or_create() -> Option<NonNull<ClientContext>> {
-        if let Some(i) = INSTANCE.load() {
-            return Some(i);
+    pub(crate) fn get_or_create(thread: &HTTPThread) -> Option<&'static ClientContext> {
+        if let Some(this) = thread.h3_context.get() {
+            return Some(this);
         }
         let qctx = quic::Context::create_client()?;
         callbacks::register(qctx);
-
-        // Process-lifetime singleton — published into `INSTANCE` below and
-        // never torn down (the lsquic engine outlives every request).
-        // `alloc_nn` is the
-        // `Box::into_raw`-as-`NonNull` spelling of that one-time hand-off.
-        let self_ = bun_core::heap::alloc_nn(ClientContext {
+        let this = Box::leak(Box::new(ClientContext {
             qctx,
-            sessions: Vec::new(),
-        });
-        INSTANCE.store(Some(self_));
-        Some(self_)
+            sessions: RefCell::default(),
+        }));
+        thread.h3_context.set(Some(this));
+        Some(this)
     }
 
     /// Find or open a connection to `port` on the host of `client` and queue `client` on it.
     pub(crate) fn connect(
-        &mut self,
+        &self,
         mut client: InFlightRequest,
         port: u16,
     ) -> Result<(), (InFlightRequest, crate::Error)> {
@@ -87,22 +51,17 @@ impl ClientContext {
             .clone()
             .filter(|tls| tls.get().requires_custom_request_ctx);
         let tls_props_ptr = SSLConfig::raw_ptr(tls_props.as_ref());
-        for s in self.sessions.iter().map(RefPtr::as_ptr) {
-            // sessions vec holds live ClientSession pointers; removed via
-            // unregister() before destroy — `session_mut` centralises that
-            // backref upgrade.
-            let s = session_mut(s);
-            if s.matches(hostname, port, reject, tls_props_ptr, client.pool.id) && s.has_headroom()
-            {
-                bun_core::scoped_log!(
-                    h3_client,
-                    "reuse session {}:{}",
-                    bstr::BStr::new(hostname),
-                    port,
-                );
-                s.enqueue(client);
-                return Ok(());
-            }
+        if let Some(s) = self.sessions.borrow().iter().find(|s| {
+            s.matches(hostname, port, reject, tls_props_ptr, client.pool.id) && s.has_headroom()
+        }) {
+            bun_core::scoped_log!(
+                h3_client,
+                "reuse session {}:{}",
+                bstr::BStr::new(hostname),
+                port,
+            );
+            s.enqueue(client);
+            return Ok(());
         }
 
         // Owned NUL-terminated buffer: copy the bytes
@@ -118,7 +77,7 @@ impl ClientContext {
         client.trace(|_| crate::request_trace::Event::Connecting);
         let ssl_ctx = tls_props
             .as_ref()
-            .map(|tls| crate::http_thread().quic_ssl_ctx(tls))
+            .map(|tls| client.thread().quic_ssl_ctx(tls))
             .transpose();
         let ssl_ctx = match ssl_ctx {
             Ok(ssl_ctx) => ssl_ctx,
@@ -129,31 +88,31 @@ impl ClientContext {
             .and_then(|tls| tls.get().server_name_cstr())
             .filter(|name| !name.to_bytes().is_empty())
             .unwrap_or(host_z);
-        let registry_ref = ClientSession::new(
-            hostname.to_vec(),
+        let session = ClientSession::new(
+            client.thread(),
+            hostname.into(),
             port,
             reject,
             tls_props.clone(),
             client.pool.id,
         );
-        let session = registry_ref.as_ptr();
-        // `session` was just allocated by ClientSession::new — `session_mut`
-        // upgrades the fresh heap pointer (sole owner) for these set-up writes.
-        session_mut(session).registry_index = u32::try_from(self.sessions.len()).expect("int cast");
-        self.sessions.push(registry_ref);
-        session_mut(session).enqueue(client);
+        session
+            .registry_index
+            .set(u32::try_from(self.sessions.borrow().len()).expect("int cast"));
+        self.sessions.borrow_mut().push(session.clone());
+        session.enqueue(client);
 
         let result = self
             .qctx
             .connect(host_z, port, sni, reject, ssl_ctx.as_ref());
         match result {
             ConnectResult::Socket(qs) => {
-                session_mut(session).qsocket = NonNull::new(qs);
+                session.qsocket.set(NonNull::new(qs));
                 // `qs` is a fresh lsquic-owned socket — route the backref deref
                 // through the centralised [`quic_socket_mut`] accessor and use
                 // the safe `&mut` ext-slot accessor it exposes (sized for
                 // `*mut ClientSession` in `get_or_create`).
-                *quic_socket_mut(qs).ext() = NonNull::new(session.cast());
+                *quic_socket_mut(qs).ext() = NonNull::new(session.as_ptr().cast());
                 bun_core::scoped_log!(
                     h3_client,
                     "connect {}:{} (sync)",
@@ -177,11 +136,9 @@ impl ClientContext {
                     bstr::BStr::new(hostname),
                     port,
                 );
-                let s = session_mut(session);
-                let client = s.pending[0].client.take().expect("enqueued above");
-                s.detach(s.pending[0].as_ptr());
-                let _registry_ref = self.unregister(s);
-                PendingConnect::fail_session(session, crate::Error::ConnectionRefused);
+                let mut stream = (session.pending.with_taken(Vec::pop)).expect("enqueued above");
+                let client = stream.client.take().expect("enqueued above");
+                PendingConnect::fail_session(&session, crate::Error::ConnectionRefused);
                 return Err((client, crate::Error::ConnectionRefused));
             }
         }
@@ -190,33 +147,25 @@ impl ClientContext {
 
     /// Returns the registry's ref, which the caller holds while it empties `pending`.
     #[must_use]
-    pub(crate) fn unregister(
-        &mut self,
-        session: &mut ClientSession,
-    ) -> Option<RefPtr<ClientSession>> {
-        let i = session.registry_index as usize;
-        if i >= self.sessions.len() || !core::ptr::eq(self.sessions[i].as_ptr(), session) {
+    pub(crate) fn unregister(&self, session: &ClientSession) -> Option<RefPtr<ClientSession>> {
+        let mut sessions = self.sessions.borrow_mut();
+        let i = session.registry_index.get() as usize;
+        if i >= sessions.len() || !core::ptr::eq(sessions[i].as_ptr(), session) {
             return None;
         }
-        let registry_ref = self.sessions.swap_remove(i);
-        if i < self.sessions.len() {
-            // The swapped-in element is a live registered session.
-            session_mut(self.sessions[i].as_ptr()).registry_index = session.registry_index;
+        let registry_ref = sessions.swap_remove(i);
+        if let Some(swapped_in) = sessions.get(i) {
+            (swapped_in.registry_index).set(session.registry_index.get());
         }
-        session.registry_index = u32::MAX;
+        session.registry_index.set(u32::MAX);
         Some(registry_ref)
     }
 
     /// Close the connections of fetch session `pool_id` that carry no request.
     #[inline(never)]
-    pub(crate) fn close_idle_sessions(pool_id: u64) {
-        let Some(this) = Self::get() else {
-            return;
-        };
-        // Leaked Box, process-lifetime, HTTP-thread only. `close_if_idle` doesn't unregister, so `sessions` is stable.
-        let ctx = bun_ptr::BackRef::from(this);
-        for s in ctx.sessions.iter().map(RefPtr::as_ptr) {
-            session_mut(s).close_if_idle(pool_id);
+    pub(crate) fn close_idle_sessions(&self, pool_id: u64) {
+        for s in self.sessions.borrow().iter() {
+            s.close_if_idle(pool_id);
         }
     }
 }

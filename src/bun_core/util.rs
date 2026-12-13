@@ -1561,7 +1561,7 @@ impl Version {
 /// the duration of a single statement.
 ///
 /// **Invariant the caller upholds:** all access is either single-threaded
-/// (e.g. HTTP-thread-only buffers, main-thread-only CLI state) or externally
+/// (e.g. main-thread-only CLI state) or externally
 /// synchronized. For anything actually shared across threads, use
 /// `Atomic*` / `OnceLock` / `Mutex` instead — `RacyCell` is the last resort
 /// for scratch buffers and FFI-shaped globals with proven thread-affinity.
@@ -1743,16 +1743,6 @@ impl Drop for ThreadLockGuard {
         // scope; the pointee outlives the guard. `unlock` takes `&self`.
         unsafe { (*self.0).unlock() }
     }
-}
-
-/// OS thread id for debug-only ownership assertions (`ThreadLock`,
-/// `ThreadCell`). `pub(crate)` so `atomic_cell` can reuse it; `#[doc(hidden)]`
-/// because it is not part of `bun_core`'s public surface.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-#[inline]
-pub(crate) fn debug_thread_id() -> u64 {
-    crate::thread_id::current() as u64
 }
 
 #[cfg(debug_assertions)]

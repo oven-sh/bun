@@ -8,7 +8,7 @@
 //! caching an unverified session would launder it into a later strict caller.
 //! HTTP-thread-only.
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
@@ -36,12 +36,6 @@ pub(crate) struct SessionCache {
 }
 
 impl SessionCache {
-    pub(crate) const fn new() -> Self {
-        Self {
-            entries: RefCell::new(Vec::new()),
-        }
-    }
-
     /// Remove and return the matching session. TLS 1.3 tickets are
     /// single-use, so a hit consumes the entry.
     pub(crate) fn take(
@@ -98,40 +92,42 @@ impl SessionCache {
 
 /// Per-`SSL` sink. Box-allocated; uSockets holds the raw pointer and frees the Box on `SSL_free`.
 pub(crate) struct SessionSink {
-    ctx: *const crate::HttpsContext,
+    cache: NonNull<SessionCache>,
     hostname: Box<[u8]>,
     port: u16,
     proxy_auth_hash: u64,
     unix_path: Box<[u8]>,
     /// Set once `checkServerIdentity` passes. TLS 1.2 delivers the session
     /// inside `SSL_do_handshake`, before `on_handshake` can verify the peer.
-    armed: bool,
-    pending: Option<OwnedSslSession>,
+    armed: Cell<bool>,
+    pending: Cell<Option<OwnedSslSession>>,
+}
+
+impl SessionSink {
+    fn flush(&self) {
+        let Some(session) = self.pending.take() else {
+            return;
+        };
+        // SAFETY: a context closes its sockets, which frees their sinks, before it is freed.
+        unsafe { self.cache.as_ref() }.insert(
+            &self.hostname,
+            self.port,
+            self.proxy_auth_hash,
+            &self.unix_path,
+            session,
+        );
+    }
 }
 
 /// BoringSSL's new-session callback. Runs inside `SSL_read`/`SSL_do_handshake`.
 extern "C" fn on_new_session(owner: *mut c_void, session: &SSL_SESSION) {
-    let Some(owner) = NonNull::new(owner.cast::<SessionSink>()) else {
+    // SAFETY: the box allocated by `install`. Nothing below closes the socket or installs another sink.
+    let Some(sink) = (unsafe { owner.cast::<SessionSink>().as_ref() }) else {
         return;
     };
-    let session = OwnedSslSession::retain(session);
-    // SAFETY: `owner` is the Box interior installed by [`install`]. Runs on
-    // the HTTP thread inside `SSL_read`/`SSL_do_handshake`; nothing else
-    // holds a borrow of the sink during that call.
-    let sink = unsafe { owner.as_ref() };
-    if sink.armed {
-        // SAFETY: `ctx` is the `HTTPContext<true>` owning this socket's
-        // group; it outlives every SSL attached to it.
-        unsafe { &*sink.ctx }.session_cache.insert(
-            &sink.hostname,
-            sink.port,
-            sink.proxy_auth_hash,
-            &sink.unix_path,
-            session,
-        );
-    } else {
-        // SAFETY: unique access on the HTTP thread (see above).
-        unsafe { (*owner.as_ptr()).pending = Some(session) };
+    sink.pending.set(Some(OwnedSslSession::retain(session)));
+    if sink.armed.get() {
+        sink.flush();
     }
 }
 
@@ -162,33 +158,27 @@ pub(crate) fn eligible(client: &crate::HTTPClient<'_>) -> bool {
             .unwrap_or(false)
 }
 
-/// Offer any cached session for this key and install an unarmed sink.
-///
-/// # Safety
-/// `ssl` is the pre-handshake `SSL` of `socket`; `ctx` must outlive `ssl`.
-pub(crate) unsafe fn install(
+/// Offer any cached session for this key and install an unarmed sink. Call before the handshake.
+pub(crate) fn install(
     socket: &bun_uws::us_socket_t,
     ssl: &SSL,
-    ctx: *const crate::HttpsContext,
     hostname: &[u8],
     port: u16,
     proxy_auth_hash: u64,
     unix_path: &[u8],
 ) {
-    debug_assert!(!ctx.is_null());
-    // SAFETY: caller contract.
-    let cache = unsafe { &(*ctx).session_cache };
+    let cache = &crate::HttpsContext::of(bun_uws::SocketTLS::from(socket)).session_cache;
     if let Some(session) = cache.take(hostname, port, proxy_auth_hash, unix_path) {
         SSL_set_session(ssl, &session);
     }
     let sink = Box::new(SessionSink {
-        ctx,
+        cache: cache.into(),
         hostname: Box::<[u8]>::from(hostname),
         port,
         proxy_auth_hash,
         unix_path: Box::<[u8]>::from(unix_path),
-        armed: false,
-        pending: None,
+        armed: Cell::new(false),
+        pending: Cell::new(None),
     });
     // SAFETY: Box ownership moves to uSockets.
     unsafe {
@@ -203,25 +193,10 @@ pub(crate) unsafe fn install(
 
 /// Flush the parked TLS 1.2 session and admit later TLS 1.3 tickets.
 pub(crate) fn arm(socket: &bun_uws::us_socket_t) {
-    let owner = us_socket_session_sink(socket);
-    let Some(mut owner) = NonNull::new(owner.cast::<SessionSink>()) else {
-        return;
-    };
-    // SAFETY: `owner` is the Box interior installed by [`install`], live
-    // until `SSL_free`; HTTP-thread-only so this `&mut` is unique.
-    let sink = unsafe { owner.as_mut() };
-    if sink.armed {
-        return;
-    }
-    sink.armed = true;
-    if let Some(session) = sink.pending.take() {
-        // SAFETY: `ctx` outlives `ssl` per [`install`]'s contract.
-        unsafe { &*sink.ctx }.session_cache.insert(
-            &sink.hostname,
-            sink.port,
-            sink.proxy_auth_hash,
-            &sink.unix_path,
-            session,
-        );
+    let sink = us_socket_session_sink(socket).cast::<SessionSink>();
+    // SAFETY: null, or the same as in `on_new_session`.
+    if let Some(sink) = unsafe { sink.as_ref() } {
+        sink.armed.set(true);
+        sink.flush();
     }
 }

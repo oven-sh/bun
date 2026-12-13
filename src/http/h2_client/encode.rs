@@ -1,8 +1,8 @@
 //! Outbound request encoding for the fetch() HTTP/2 client: connection
 //! preface, HEADERS/CONTINUATION serialisation via HPACK, and DATA framing
-//! under both flow-control windows. Free functions over `&mut ClientSession`.
+//! under both flow-control windows. Free functions over `&mut Conn`.
 
-use super::client_session::ClientSession;
+use super::client_session::{Conn, Streams};
 use super::stream::Stream;
 use super::{LOCAL_INITIAL_WINDOW_SIZE, LOCAL_MAX_HEADER_LIST_SIZE, WRITE_BUFFER_HIGH_WATER};
 use crate::http_request_body::HTTPRequestBody;
@@ -14,8 +14,8 @@ use bun_http_types::h2::flow_control::DEFAULT_WINDOW_SIZE;
 use bun_http_types::h2::frame::{CONNECTION_PREFACE, FrameType, flags};
 use bun_http_types::h2::settings::{self, SettingId};
 
-pub(crate) fn write_preface(session: &mut ClientSession) {
-    session.queue(CONNECTION_PREFACE);
+pub(crate) fn write_preface(conn: &mut Conn) {
+    conn.queue(CONNECTION_PREFACE);
 
     let settings = [
         settings::entry(SettingId::EnablePush as u16, 0),
@@ -28,13 +28,13 @@ pub(crate) fn write_preface(session: &mut ClientSession) {
             LOCAL_MAX_HEADER_LIST_SIZE,
         ),
     ];
-    session.write_frame(FrameType::Settings, 0, 0, settings.as_flattened());
+    conn.write_frame(FrameType::Settings, 0, 0, settings.as_flattened());
 
     // Connection-level window starts at 64 KiB regardless of SETTINGS;
     // open it to match the per-stream window so the first response isn't
     // throttled before our first WINDOW_UPDATE.
-    session.write_window_update(0, LOCAL_INITIAL_WINDOW_SIZE - DEFAULT_WINDOW_SIZE);
-    session.preface_sent = true;
+    conn.write_window_update(0, LOCAL_INITIAL_WINDOW_SIZE - DEFAULT_WINDOW_SIZE);
+    conn.preface_sent = true;
 }
 
 /// One classification pass per request header replaces a dozen case-insensitive
@@ -78,7 +78,7 @@ fn classify_request_header(name: &[u8]) -> Option<RequestHeader> {
 
 /// `Err` leaves the connection and its HPACK table as they were: nothing of the request was queued.
 pub(crate) fn write_request(
-    session: &mut ClientSession,
+    conn: &mut Conn,
     client: &HTTPClient,
     stream: &mut Stream,
     request: &Request<'_>,
@@ -128,10 +128,10 @@ pub(crate) fn write_request(
         return Err(crate::Error::UnableToEncode);
     }
 
-    // `write_header_block` takes `&mut *session`, so the scratch Vec moves out for the call.
-    let mut encoded = core::mem::take(&mut session.encode_scratch);
+    // `write_header_block` takes `&mut Conn`, so the scratch Vec moves out for the call.
+    let mut encoded = core::mem::take(&mut conn.encode_scratch);
     encoded.clear();
-    let mut block = session.encoder.block(&mut encoded);
+    let mut block = conn.encoder.block(&mut encoded);
     for (name, value) in pseudo_headers {
         block.field(name, value, Indexing::Allowed);
     }
@@ -171,22 +171,20 @@ pub(crate) fn write_request(
         block.field(name, h.value(), indexing);
     }
 
-    let body = client.state.outgoing_body();
+    let body = client.outgoing_body();
 
     if has_expect_continue && body != OutgoingBody::None {
         stream.awaiting_continue = true;
     }
 
-    write_header_block(session, stream.id, &encoded, body == OutgoingBody::None);
+    write_header_block(conn, stream.id, &encoded, body == OutgoingBody::None);
     if encoded.capacity() <= 64 * 1024 {
-        session.encode_scratch = encoded;
+        conn.encode_scratch = encoded;
     }
     match body {
         OutgoingBody::Inline => {
-            // request_body points into original_request_body.bytes (lives in client.state).
-            stream.pending_body = client.state.request_body;
             if !stream.awaiting_continue {
-                write_pending_body(session, stream, usize::MAX);
+                write_pending_body(conn, client, stream, usize::MAX);
             }
         }
         OutgoingBody::Streamed => {}
@@ -195,13 +193,8 @@ pub(crate) fn write_request(
     Ok(())
 }
 
-pub(crate) fn write_header_block(
-    session: &mut ClientSession,
-    stream_id: u32,
-    block: &[u8],
-    end_stream: bool,
-) {
-    let max: usize = session.remote_max_frame_size as usize;
+pub(crate) fn write_header_block(conn: &mut Conn, stream_id: u32, block: &[u8], end_stream: bool) {
+    let max: usize = conn.remote_max_frame_size as usize;
     let mut remaining = block;
     let mut first = true;
     loop {
@@ -215,7 +208,7 @@ pub(crate) fn write_header_block(
         if first && end_stream {
             frame_flags |= flags::END_STREAM;
         }
-        session.write_frame(
+        conn.write_frame(
             if first {
                 FrameType::Headers
             } else {
@@ -236,7 +229,7 @@ pub(crate) fn write_header_block(
 /// both flow-control windows. Returns bytes consumed; END_STREAM is set
 /// on the final frame only when `end_stream` and all of `data` fit.
 pub(crate) fn write_data_windowed(
-    session: &mut ClientSession,
+    conn: &mut Conn,
     stream: &mut Stream,
     data: &[u8],
     end_stream: bool,
@@ -248,13 +241,13 @@ pub(crate) fn write_data_windowed(
         let window = stream
             .send_window
             .available()
-            .min(session.conn_send_window.available());
+            .min(conn.send_window.available());
         if !remaining.is_empty() && window == 0 {
             break;
         }
         // Socket-side backpressure: don't keep memcpy'ing into write_buffer
         // once it's past the high-water mark — onWritable resumes us.
-        if !remaining.is_empty() && session.write_buffer.size() >= WRITE_BUFFER_HIGH_WATER {
+        if !remaining.is_empty() && conn.write_buffer.size() >= WRITE_BUFFER_HIGH_WATER {
             break;
         }
         if consumed >= cap && !remaining.is_empty() {
@@ -262,10 +255,10 @@ pub(crate) fn write_data_windowed(
         }
         let chunk_len = remaining
             .len()
-            .min(session.remote_max_frame_size as usize)
+            .min(conn.remote_max_frame_size as usize)
             .min(window);
         let last = chunk_len == remaining.len();
-        session.write_frame(
+        conn.write_frame(
             FrameType::Data,
             if last && end_stream {
                 flags::END_STREAM
@@ -276,7 +269,7 @@ pub(crate) fn write_data_windowed(
             &remaining[0..chunk_len],
         );
         stream.send_window.consume(chunk_len);
-        session.conn_send_window.consume(chunk_len);
+        conn.send_window.consume(chunk_len);
         consumed += chunk_len;
         remaining = &remaining[chunk_len..];
         if last {
@@ -288,37 +281,31 @@ pub(crate) fn write_data_windowed(
 
 /// Push as much of `stream`'s request body as the send windows allow.
 /// Buffers into `write_buffer`; caller flushes.
-pub(crate) fn drain_send_body(session: &mut ClientSession, stream: &mut Stream, cap: usize) {
+pub(crate) fn drain_send_body(conn: &mut Conn, stream: &mut Stream, cap: usize) {
     if let Some(mut client) = stream.client.take() {
-        write_body(session, &mut client, stream, cap);
+        write_body(conn, &mut client, stream, cap);
         client.trace_request_stage();
         stream.client = Some(client);
     }
 }
 
-fn write_pending_body(session: &mut ClientSession, stream: &mut Stream, cap: usize) {
-    let pending = stream.pending_body;
-    let sent = write_data_windowed(session, stream, pending.slice(), true, cap);
-    // pending_body[sent..] is a suffix of the original slice.
-    stream.pending_body = bun_ptr::RawSlice::new(&pending.slice()[sent..]);
-    if stream.pending_body.is_empty() {
+fn write_pending_body(conn: &mut Conn, client: &HTTPClient, stream: &mut Stream, cap: usize) {
+    let pending = &client.request_body()[stream.body_sent..];
+    let sent = write_data_windowed(conn, stream, pending, true, cap);
+    stream.body_sent += sent;
+    if sent == pending.len() {
         stream.sent_end_stream();
     }
 }
 
-fn write_body(
-    session: &mut ClientSession,
-    client: &mut HTTPClient,
-    stream: &mut Stream,
-    cap: usize,
-) {
+fn write_body(conn: &mut Conn, client: &mut HTTPClient, stream: &mut Stream, cap: usize) {
     if stream.local_closed() || stream.awaiting_continue || stream.fatal_error.is_some() {
         return;
     }
     match &mut client.state.original_request_body {
         HTTPRequestBody::Bytes(_) => {
-            write_pending_body(session, stream, cap);
-            if stream.pending_body.is_empty() {
+            write_pending_body(conn, client, stream, cap);
+            if stream.local_closed() {
                 client.state.request_stage = HTTPStage::Done;
             }
         }
@@ -329,16 +316,13 @@ fn write_body(
             };
             let mut locked = sb.lock();
             let buffer = &mut *locked;
-            let data_ptr = buffer.list.as_ptr();
-            let data_len = buffer.size();
-            let cursor = buffer.cursor;
+            let data = buffer.slice();
+            let data_len = data.len();
             if data_len == 0 && !ended {
                 drop(locked);
                 return;
             }
-            // SAFETY: data_ptr[cursor..cursor+data_len] is the readable slice.
-            let data = unsafe { bun_core::ffi::slice(data_ptr.add(cursor), data_len) };
-            let sent = write_data_windowed(session, stream, data, ended, cap);
+            let sent = write_data_windowed(conn, stream, data, ended, cap);
             buffer.cursor += sent;
             let drained = buffer.is_empty();
             if drained {
@@ -360,33 +344,26 @@ fn write_body(
 }
 
 /// True if it stopped at `WRITE_BUFFER_HIGH_WATER` with body bytes still sendable.
-pub(crate) fn drain_send_bodies(session: &mut ClientSession) -> bool {
+pub(crate) fn drain_send_bodies(conn: &mut Conn, streams: &mut Streams) -> bool {
     // Round-robin: each pass gives every uploader at most one
     // remote_max_frame_size slice before the next stream gets a turn, so
-    // the lowest-index stream can't monopolise conn_send_window.
-    let slice: usize = session.remote_max_frame_size as usize;
+    // the lowest-index stream can't monopolise `conn.send_window`.
+    let slice: usize = conn.remote_max_frame_size as usize;
     loop {
-        if session.conn_send_window.available() == 0 {
+        if conn.send_window.available() == 0 {
             return false;
         }
-        if session.write_buffer.size() >= WRITE_BUFFER_HIGH_WATER {
+        if conn.write_buffer.size() >= WRITE_BUFFER_HIGH_WATER {
             return true;
         }
         let mut progressed = false;
-        // Iterating `session.streams.values()` while passing `session` mutably
-        // to `drain_send_body` would conflict; iterate by index
-        // and re-borrow each pass.
-        let mut i = 0usize;
-        while i < session.streams.count() {
-            let stream = session.streams.values()[i].as_ptr();
-            let s = super::client_session::stream_mut(stream);
-            i += 1;
+        for s in streams.values_mut() {
             if s.local_closed() || s.send_window.available() == 0 {
                 continue;
             }
-            let before = session.conn_send_window;
-            drain_send_body(session, s, slice);
-            if session.conn_send_window != before || s.local_closed() {
+            let before = conn.send_window;
+            drain_send_body(conn, s, slice);
+            if conn.send_window != before || s.local_closed() {
                 progressed = true;
             }
         }

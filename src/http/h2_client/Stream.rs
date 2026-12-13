@@ -1,7 +1,6 @@
 //! One in-flight request on a multiplexed HTTP/2 `ClientSession`. Owned by the
 //! session's `streams` map.
 
-use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -15,8 +14,6 @@ use crate::InFlightRequest;
 pub struct Stream {
     // HTTP/2 stream IDs are 31-bit; the top bit must stay clear.
     pub(crate) id: u32,
-    // BACKREF: the session owns the stream through its `streams` map.
-    pub(crate) session: NonNull<super::ClientSession>,
     pub(crate) client: Option<InFlightRequest>,
     pub(crate) opened_at: Instant,
 
@@ -48,10 +45,8 @@ pub struct Stream {
     pub(crate) http1_required: bool,
     pub(crate) recv_window: RecvWindow,
     pub(crate) send_window: SendWindow,
-    /// Unsent suffix of a `.bytes` request body, parked while the send
-    /// window is exhausted. Borrows from `client.state.request_body`.
-    // BACKREF: only `write_pending_body` reads it, and its callers borrow the client that the bytes belong to.
-    pub(crate) pending_body: bun_ptr::RawSlice<u8>,
+    /// Number of bytes of `client.request_body()` already framed.
+    pub(crate) body_sent: usize,
 }
 
 impl Drop for Stream {
@@ -61,14 +56,9 @@ impl Drop for Stream {
 }
 
 impl Stream {
-    pub(crate) fn new(
-        id: u32,
-        session: NonNull<super::ClientSession>,
-        send_window: SendWindow,
-    ) -> Self {
+    pub(crate) fn new(id: u32, send_window: SendWindow) -> Self {
         Self {
             id,
-            session,
             client: None,
             opened_at: Instant::now(),
             body_buffer: Vec::new(),
@@ -83,15 +73,9 @@ impl Stream {
             http1_required: false,
             recv_window: RecvWindow::new(super::LOCAL_INITIAL_WINDOW_SIZE),
             send_window,
-            pending_body: bun_ptr::RawSlice::EMPTY,
+            body_sent: 0,
         }
     }
-
-    // No `rst()` here: re-entering the session via the `session` backref
-    // would autoref a second `&mut ClientSession` while
-    // `parse_frames`' `&mut ClientSession` is still live (Stacked-Borrows UB),
-    // so RST is routed through `ClientSession::rst_stream` instead — the
-    // session `&mut` is already in scope at every call site.
 
     pub(crate) fn sent_end_stream(&mut self) {
         self.state = transition(self.state, Event::SendEndStream).unwrap_or(self.state);

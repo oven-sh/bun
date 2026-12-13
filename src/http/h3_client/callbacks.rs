@@ -9,10 +9,10 @@ use core::ffi::{c_int, c_uint};
 use core::ptr::NonNull;
 
 use bstr::BStr;
+use bun_ptr::{AliasableBox, CellExt as _, VecCellExt as _};
 use bun_uws::quic;
 
-use super::client_context::ClientContext;
-use super::client_session::{ClientSession, quic_socket_mut, session_mut, stream_mut, stream_ref};
+use super::client_session::{ClientSession, quic_socket_mut, stream_mut};
 use super::encode;
 use super::stream::Stream;
 use crate::Headers;
@@ -24,16 +24,13 @@ use crate::h3_client::h3_client;
 ///
 /// INVARIANT: the slot is set by `ClientContext::connect` and lives until
 /// `on_conn_close` drops the registry's ref; the `ClientSession` outlives
-/// the callback. lsquic invokes these callbacks on the HTTP thread, so the
-/// returned `&mut` is the sole live borrow. The session is a distinct
+/// the callback, which lsquic invokes on the HTTP thread. The session is a distinct
 /// allocation from the `quic::Socket`, so the returned borrow does not alias
 /// the `&mut quic::Socket` the caller still holds.
 #[inline]
-fn session_of<'a>(qs: &mut quic::Socket) -> Option<&'a mut ClientSession> {
-    // Route through `client_session::session_mut` (one centralised unsafe);
-    // the ext slot holds a `ClientSession` pointer — exactly the
-    // backref-upgrade that accessor encapsulates.
-    qs.ext().map(|p| session_mut(p.cast().as_ptr()))
+fn session_of<'a>(qs: &mut quic::Socket) -> Option<&'a ClientSession> {
+    // SAFETY: see INVARIANT above.
+    qs.ext().map(|p| unsafe { p.cast().as_ref() })
 }
 
 /// Recover the h3 `Stream` from a `quic::Stream`'s ext slot.
@@ -75,7 +72,7 @@ extern "C" fn on_hsk_done(qs: &mut quic::Socket, ok: c_int) {
         session.mark_closed();
         return;
     }
-    session.handshake_done = true;
+    session.handshake_done.set(true);
     for _ in 0..session.pending.len() {
         qs.make_stream();
     }
@@ -104,7 +101,7 @@ extern "C" fn on_conn_close(qs: &mut quic::Socket) {
         return;
     };
     session.mark_closed();
-    session.qsocket = None;
+    session.qsocket.set(None);
     let mut buf = [0u8; 256];
     let st = qs.status(&mut buf);
     bun_core::scoped_log!(
@@ -114,20 +111,19 @@ extern "C" fn on_conn_close(qs: &mut quic::Socket) {
         BStr::new(bun_core::slice_to_nul(&buf)),
     );
     // This is lsquic's last callback for the socket.
-    let _registry_ref =
-        ClientContext::get().and_then(|ctx| ClientContext::as_mut(ctx).unregister(session));
-    if !session.handshake_done && !session.is_closed_by_us() {
-        super::alt_svc::report_unreachable(&session.hostname, session.port);
+    let ctx = session.thread.h3_context.get();
+    let _registry_ref = ctx.and_then(|ctx| ctx.unregister(session));
+    if !session.handshake_done.get() && !session.is_closed_by_us() {
+        let cache = &mut session.thread.alt_svc.borrow_mut();
+        super::alt_svc::report_unreachable(cache, &session.hostname, session.port);
     }
-    while !session.pending.is_empty() {
+    while let Some(stream) = session.first_pending() {
         // lsquic fires on_stream_close for every bound stream before
         // on_conn_closed, so anything still here never got a qstream.
-        let stream = session.pending[0].as_ptr();
-        // pending holds live Stream pointers owned by the session.
-        debug_assert!(stream_ref(stream).qstream.is_none());
+        debug_assert!((session.pending).read(|pending| pending[0].qstream.is_none()));
         session.retry_or_fail(
             stream,
-            if session.handshake_done {
+            if session.handshake_done.get() {
                 crate::Error::ConnectionClosed
             } else {
                 crate::Error::HTTP3HandshakeFailed
@@ -151,13 +147,11 @@ extern "C" fn on_stream_open(s: &mut quic::Stream, is_client: c_int) {
         return;
     };
     // Bind the next pending request to this stream.
-    let stream: *mut Stream = 'find: {
-        for st in session.pending.iter().map(|st| st.as_ptr()) {
-            // pending holds live Stream pointers owned by the session.
-            if stream_ref(st).qstream.is_none() {
-                break 'find st;
-            }
-        }
+    let unbound = session.pending.read(|pending| {
+        let unbound = pending.iter().find(|st| st.qstream.is_none());
+        unbound.map(AliasableBox::as_ptr)
+    });
+    let Some(stream) = unbound else {
         s.close();
         return;
     };
@@ -183,7 +177,7 @@ extern "C" fn on_stream_open(s: &mut quic::Stream, is_client: c_int) {
 
 extern "C" fn on_stream_headers(s: &mut quic::Stream) {
     let Some(stream) = stream_of(s) else { return };
-    let session = stream.session_mut();
+    let session = stream.session;
     if s.headers_too_large() {
         session.fail(stream, crate::Error::ResponseHeadersTooLarge);
         return;
@@ -248,6 +242,7 @@ extern "C" fn on_stream_data(s: &mut quic::Stream, data: *const u8, len: c_uint,
     // SAFETY: lsquic guarantees `data` points to `len` valid bytes (or `(null,0)`).
     let slice = unsafe { bun_core::ffi::slice(data, len as usize) };
     stream.body_buffer.extend_from_slice(slice);
+    let session = stream.session;
     // Without Content-Length, only the FIN says that the body is whole.
     if fin != 0
         && stream.headers_delivered
@@ -257,11 +252,9 @@ extern "C" fn on_stream_data(s: &mut quic::Stream, data: *const u8, len: c_uint,
             .as_ref()
             .is_some_and(|client| client.state.content_length.is_none())
     {
-        return stream
-            .session_mut()
-            .fail(stream, crate::Error::HTTP3ProtocolError);
+        return session.fail(stream, crate::Error::HTTP3ProtocolError);
     }
-    stream.session_mut().deliver(stream, fin != 0);
+    session.deliver(stream, fin != 0);
 
     let Some(stream) = stream_of(s) else { return };
     if fin != 0 {
@@ -279,8 +272,8 @@ extern "C" fn on_stream_writable(s: &mut quic::Stream) {
     let stream = stream_mut(stream_ptr);
     if !stream.headers_sent {
         stream.headers_sent = true;
-        let session = stream.session_mut();
-        if let Err(e) = encode::write_request(session, stream_mut(stream_ptr), s) {
+        let session = stream.session;
+        if let Err(e) = encode::write_request(&session, stream_mut(stream_ptr), s) {
             session.fail(stream_ptr, e);
         }
         return;
@@ -305,5 +298,6 @@ extern "C" fn on_stream_close(s: &mut quic::Stream) {
         stream.headers_delivered,
         peer_reset,
     );
-    stream.session_mut().on_stream_closed(stream, peer_reset);
+    let session = stream.session;
+    session.on_stream_closed(stream, peer_reset);
 }

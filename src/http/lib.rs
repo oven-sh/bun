@@ -348,10 +348,6 @@ fn parse_keepalive_timeout(value: &[u8]) -> Option<u32> {
     None
 }
 
-/// HTTP-thread-only scratch buffer for building NUL-terminated hostnames.
-pub(crate) static TEMP_HOSTNAME: bun_core::RacyCell<[u8; 8192]> =
-    bun_core::RacyCell::new([0; 8192]);
-
 const MAX_TLS_RECORD_SIZE: usize = 16 * 1024;
 
 /// REFUSED_STREAM or graceful GOAWAY past our id: the server promises it
@@ -746,10 +742,11 @@ pub(crate) enum Carrier {
     Tcp(bun_uws::SocketCell<false>),
     Tls(bun_uws::SocketCell<true>),
     /// In the `waiters` of a `PendingConnect` of this context, until another request's handshake tells whether the origin speaks HTTP/2.
-    H2Connect(*mut HttpsContext),
+    H2Connect(NonNull<HttpsContext>),
     /// In the session's `pending_attach`.
     H2Parked(NonNull<h2::ClientSession>),
-    H2(NonNull<h2::stream::Stream>),
+    /// At this index of the session's `streams`.
+    H2(NonNull<h2::ClientSession>, usize),
     H3(NonNull<h3::stream::Stream>),
 }
 
@@ -794,7 +791,9 @@ pub struct HTTPClient<'a> {
     pub(crate) tls_props: Option<ssl_config::SharedPtr>,
     /// The custom SSL context used for this request (None = default context).
     /// Set by HTTPThread.connect() when using custom TLS configs.
-    pub(crate) custom_ssl_ctx: Option<RefPtr<HttpsContext>>,
+    pub(crate) custom_ssl_ctx: Option<RefPtr<http_context::CustomSslContext>>,
+    /// `None` outside a request attempt.
+    pub(crate) thread: Option<&'static HTTPThread>,
 
     /// Some HTTP servers (such as npm) report Last-Modified times but ignore If-Modified-Since.
     /// This is a workaround for that.
@@ -847,43 +846,13 @@ pub(crate) enum NextStep {
     AttachH2,
 }
 
-// ── HTTP-thread globals (single-threaded; initialized by HTTPThread::on_start) ──
-// `MaybeUninit` (not `Option`) so the static const-evals to all-zero bytes and
-// lands in `.bss`. `Option<HTTPThread>::None` has a non-zero niche value, which
-// forced the entire ~27 KB struct into `.data` and thus into startup RSS for
-// every process.
-//
-// `ThreadCell` (not `RacyCell`) to encode "HTTP-thread-only after init" in the
-// type. `claim()` is invoked from `HTTPThread::on_start`.
-pub(crate) static HTTP_THREAD: bun_core::ThreadCell<core::mem::MaybeUninit<HTTPThread>> =
-    bun_core::ThreadCell::new(core::mem::MaybeUninit::uninit());
-static HTTP_THREAD_INIT: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-#[inline]
-pub(crate) fn http_thread() -> &'static mut HTTPThread {
-    // Release-mode guard, not `debug_assert!`: `HTTPThread` contains
-    // niche-bearing fields (`Box`, `Vec`, `NonNull`, `Option<Arc>` …), so
-    // `assume_init_mut()` on the uninitialized static is *immediate* UB — a
-    // `debug_assert!` leaves release builds unguarded. The `Acquire` load
-    // pairs with `init_once`'s `Release` store on `HTTP_THREAD_INIT`.
-    assert!(
-        HTTP_THREAD_INIT.load(core::sync::atomic::Ordering::Acquire),
-        "http_thread() called before HTTPThread::init()"
-    );
-    // SAFETY: `HTTP_THREAD_INIT == true` (checked above) is set only after
-    // `HTTP_THREAD.write(..)` in `init_once`, so the `MaybeUninit` is fully
-    // written. Thread-affinity is documented (HTTP-thread-only after
-    // `on_start`); the `ThreadCell` owner assert covers debug.
-    unsafe { (*HTTP_THREAD.get()).assume_init_mut() }
-}
-
 // ═══════════════════════════════════════════════════════════════════════
 // Prelude: imports, constants, helper fns, and bridge impls the
 // `impl HTTPClient` state machine needs. Kept separate from the head/tail
 // blocks so the state machine compiles standalone.
 // ═══════════════════════════════════════════════════════════════════════
 
+use core::cell::RefMut;
 use core::ffi::c_uint;
 use core::mem::ManuallyDrop;
 
@@ -900,7 +869,7 @@ use bun_wyhash::Wyhash;
 
 use crate::http_context::HTTPSocket as HttpSocket;
 use crate::http_request_body::StreamFraming;
-use crate::internal_state::{RequestStage, ResponseStage, TransportEnd, WaitingFor};
+use crate::internal_state::{OutgoingBody, RequestStage, ResponseStage, TransportEnd, WaitingFor};
 use crate::proxy_tunnel::TunnelClosed;
 use crate::ssl_wrapper::SSLWrapper;
 use crate::verbose::{CurlFormatter, HeaderFormatter, ResponseFormatter, trace_line_prefix};
@@ -908,8 +877,7 @@ use crate::verbose::{CurlFormatter, HeaderFormatter, ResponseFormatter, trace_li
 bun_core::declare_scope!(fetch, visible);
 
 /// Generic `HttpContext<const SSL>` alias — `crate::HttpsContext` (above) is
-/// the concrete-SSL alias; the state machine needs a const-generic spelling
-/// for `get_ssl_ctx<IS_SSL>()`.
+/// the concrete-SSL alias; the state machine needs a const-generic spelling.
 pub(crate) type GenHttpContext<const SSL: bool> = http_context::HTTPContext<SSL>;
 
 /// Scheme, host and effective port; `URL::origin` would also compare userinfo.
@@ -1065,24 +1033,22 @@ pub(crate) struct RequestBuffer<'a> {
     overflow: Vec<Header<'a>>,
 }
 
-/// Accessors for the HTTP-thread-only `RacyCell` scratch buffers.
-///
-/// INVARIANT: every caller is on the dedicated HTTP thread (the only thread
-/// that runs `HTTPClient` methods after `on_start`), and each buffer is fully
-/// overwritten before being read, so a fresh `&mut` here is the sole live
-/// borrow. Centralised so the SAFETY argument lives in one place instead of
-/// being repeated at every `&mut *X.get()` call site.
-mod scratch {
-    use super::*;
-    #[inline]
-    pub(crate) fn temp_hostname() -> &'static mut [u8; 8192] {
-        // SAFETY: see module-level INVARIANT.
-        unsafe { &mut *TEMP_HOSTNAME.get() }
-    }
+/// [`boringssl::configure_http_client_with_alpn`] with `hostname` as the SNI, unless it is an IP literal (RFC 6066).
+pub(crate) fn configure_tls_for_host(ssl: &boringssl::c::SSL, hostname: &[u8], offer: AlpnOffer) {
+    let mut inline = BoundedArray::<u8, 8192>::new();
+    let owned: bun_core::ZBox;
+    let sni = if bun_core::ip_address::is_ip_host(hostname) {
+        None
+    } else if inline.append_slice(hostname).is_ok() && inline.append(0).is_ok() {
+        Some(bun_core::CStrRef::from_slice_with_nul(&inline))
+    } else {
+        owned = bun_core::ZBox::from_bytes(hostname);
+        Some(owned.as_zstr().into())
+    };
+    boringssl::configure_http_client_with_alpn(ssl, sni, offer);
 }
-pub(crate) use scratch::temp_hostname;
 
-pub use bun_boringssl::{AlpnOffer, configure_http_client_with_alpn};
+pub use bun_boringssl::AlpnOffer;
 
 // ── EntryList column accessors ──────────────────────────────────────────
 use bun_http_types::ETag::HeaderEntryColumns;
@@ -1462,8 +1428,6 @@ pub(crate) fn get_cert_error_from_no(error_no: i32) -> crate::Error {
 }
 
 // ── HTTPClient field accessors ──────────────────────────────────────────
-// These helpers centralize the unsafe deref of the `Option<NonNull<_>>`
-// fields so the state-machine bodies stay readable.
 impl<'a> HTTPClient<'a> {
     #[inline]
     /// Whether closing this socket gracefully would queue our FIN behind
@@ -1488,11 +1452,23 @@ impl<'a> HTTPClient<'a> {
     }
 
     #[inline]
-    fn request_body(&self) -> &[u8] {
-        // `request_body` is a `RawSlice` into `original_request_body` (sibling
-        // field of `self`); the RawSlice invariant centralises the unsafe.
-        self.state.request_body.slice()
+    pub(crate) fn request_body(&self) -> &[u8] {
+        let body: &[u8] = if self.state.flags.body_compressed {
+            &self.compressed_request_body
+        } else {
+            self.state.original_request_body.slice()
+        };
+        &body[self.state.request_body_offset..]
     }
+
+    pub(crate) fn outgoing_body(&self) -> OutgoingBody {
+        match self.state.original_request_body {
+            HTTPRequestBody::Bytes(_) if !self.request_body().is_empty() => OutgoingBody::Inline,
+            HTTPRequestBody::Stream(_) => OutgoingBody::Streamed,
+            HTTPRequestBody::Bytes(_) | HTTPRequestBody::Sendfile(_) => OutgoingBody::None,
+        }
+    }
+
     fn report_progress(&self, completed: usize) {
         if let Some(progress) = &self.progress {
             progress.root().completed_items.set(completed);
@@ -1503,17 +1479,26 @@ impl<'a> HTTPClient<'a> {
 
 /// Messages from other threads for the request `async_http_id`, which this carrier owns.
 impl Carrier {
-    pub(crate) fn abort(self, async_http_id: u64) {
+    fn ref_to(session: NonNull<h2::ClientSession>) -> RefPtr<h2::ClientSession> {
+        // SAFETY: a carrier is read between two events, when `active_h2_sessions` holds a ref on each session that
+        // has a request.
+        unsafe { RefPtr::init_ref(session.as_ptr()) }
+    }
+
+    pub(crate) fn abort(self, thread: &HTTPThread, async_http_id: u64) {
         match self {
             Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
             Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.close_and_abort(s)),
-            Self::H2Connect(ctx) => HTTPClient::ssl_ctx_mut(ctx)
+            // SAFETY: the request holds a ref on a custom context, and the default one is never freed.
+            Self::H2Connect(ctx) => unsafe { ctx.as_ref() }
                 .take_pending_h2_waiter(async_http_id)
                 .fail(crate::Error::Aborted),
-            Self::H2Parked(session) => h2::ClientSession::abort_parked(session, async_http_id),
-            Self::H2(stream) => h2::ClientSession::abort_stream(stream),
+            Self::H2Parked(session) => Self::ref_to(session).abort_parked(async_http_id),
+            Self::H2(session, index) => Self::ref_to(session).abort_stream(index),
             Self::H3(stream) => h3::ClientSession::abort_stream(stream),
-            Self::None => InFlightRequest::take_held(async_http_id).fail(crate::Error::Aborted),
+            Self::None => {
+                InFlightRequest::take_held(thread, async_http_id).fail(crate::Error::Aborted)
+            }
         }
     }
 
@@ -1526,20 +1511,20 @@ impl Carrier {
             Self::Tls(socket) => {
                 HTTPContext::enter_carried(&socket, |c, s| c.on_request_stream_message(message, s))
             }
-            Self::H2(stream) => h2::ClientSession::stream_request_body(stream, message),
+            Self::H2(session, index) => Self::ref_to(session).stream_request_body(index, message),
             Self::H3(stream) => h3::ClientSession::stream_request_body(stream, message),
             Self::None | Self::H2Connect(_) | Self::H2Parked(_) => {}
         }
     }
 
     /// See [`HTTPClient::send_held_body`].
-    pub(crate) fn receive_resumed(self, async_http_id: u64) {
+    pub(crate) fn receive_resumed(self, thread: &HTTPThread, async_http_id: u64) {
         match self {
             Self::Tcp(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
             Self::Tls(socket) => HTTPContext::enter_carried(&socket, |c, s| c.resume_receive(s)),
-            Self::H2(stream) => h2::ClientSession::resume_receive(stream),
+            Self::H2(session, index) => Self::ref_to(session).resume_receive(index),
             Self::H3(stream) => h3::ClientSession::resume_receive(stream),
-            Self::None => InFlightRequest::take_held(async_http_id).resume_held(),
+            Self::None => InFlightRequest::take_held(thread, async_http_id).resume_held(),
             Self::H2Connect(_) | Self::H2Parked(_) => {}
         }
     }
@@ -1761,28 +1746,8 @@ impl<'a> HTTPClient<'a> {
             if let Some(ssl) = socket.get_native_handle() {
                 // SAFETY: a TLS socket's handle is its `SSL`; it has just opened, and nothing in this block closes it.
                 let ssl = unsafe { &*ssl.cast::<boringssl::c::SSL>() };
-                let raw_hostname = get_tls_hostname(self, self.http_proxy().is_some());
-
-                // Build a NUL-terminated SNI string only when the hostname is not an
-                // IP literal (RFC 6066 forbids IP SNI). ALPN/SCT/OCSP must still be
-                // configured regardless, so the helper is called unconditionally
-                // below with no SNI in the IP case.
-                let owned: bun_core::ZBox;
-                let host_z = if !bun_core::ip_address::is_ip_host(raw_hostname) {
-                    // SAFETY: TEMP_HOSTNAME only accessed from HTTP thread
-                    let temp = scratch::temp_hostname();
-                    if raw_hostname.len() < temp.len() {
-                        temp[..raw_hostname.len()].copy_from_slice(raw_hostname);
-                        Some(bun_core::ZStr::nul_terminate(temp, raw_hostname.len()).into())
-                    } else {
-                        owned = bun_core::ZBox::from_bytes(raw_hostname);
-                        Some(owned.as_zstr().into())
-                    }
-                } else {
-                    None
-                };
-
-                configure_http_client_with_alpn(ssl, host_z, self.alpn_offer());
+                let hostname = get_tls_hostname(self, self.http_proxy().is_some());
+                configure_tls_for_host(ssl, hostname, self.alpn_offer());
 
                 if self.flags.reject_unauthorized {
                     socket.set_inline_reject();
@@ -1794,26 +1759,18 @@ impl<'a> HTTPClient<'a> {
                     .filter(|_| crate::session_cache::eligible(self))
                 {
                     let want_tunnel = self.http_proxy().is_some() && self.url.get().is_https();
-                    // SAFETY: `ssl` is pre-handshake (uSockets starts
-                    // the handshake when the open callback returns); `get_ssl_ctx`
-                    // returns the static `https_context` or the heap context this
-                    // client holds a strong ref on, both of which outlive
-                    // every SSL attached to their socket group.
-                    unsafe {
-                        crate::session_cache::install(
-                            raw_socket,
-                            ssl,
-                            self.get_ssl_ctx::<true>(),
-                            self.connected_url().hostname,
-                            self.connected_url().get_port_auto(),
-                            if want_tunnel {
-                                self.proxy_auth_hash()
-                            } else {
-                                0
-                            },
-                            self.unix_socket_path,
-                        );
-                    }
+                    crate::session_cache::install(
+                        raw_socket,
+                        ssl,
+                        self.connected_url().hostname,
+                        self.connected_url().get_port_auto(),
+                        if want_tunnel {
+                            self.proxy_auth_hash()
+                        } else {
+                            0
+                        },
+                        self.unix_socket_path,
+                    );
                 }
             }
         }
@@ -1976,11 +1933,11 @@ impl<'a> HTTPClient<'a> {
                 // This arm needs HttpSocket<true>, but the const-generic isn't
                 // unified here, so rebuild from the InternalSocket.
                 let tls_socket = uws::SocketTLS::from_any(socket.socket);
-                let ctx = self.get_ssl_ctx::<true>();
-                // SAFETY: only the registry or the pool stores the session, and lets go of it when the socket closes.
+                // SAFETY: only `active_h2_sessions` or the keep-alive pool stores the session, and releases it
+                // when the socket closes.
                 let cell = unsafe { uws::SocketCell::new(tls_socket) };
-                let session = h2::ClientSession::create(ctx, cell, self);
-                Self::ssl_ctx_mut(ctx).register_h2(session.clone());
+                let session = h2::ClientSession::create(cell, self);
+                GenHttpContext::of(tls_socket).register_h2(session.clone());
                 GenHttpContext::<true>::tag_as_h2(tls_socket, session.as_ptr());
                 self.resolve_pending_h2(PendingH2Resolution::H2(&session));
                 return Break(NextStep::AttachH2);
@@ -2116,9 +2073,8 @@ impl<'a> HTTPClient<'a> {
     ///
     /// On https://, we are limited to a 16 KB TLS record size.
     #[inline]
-    fn get_request_body_send_buffer(&self) -> Vec<u8> {
-        let actual_estimated_size =
-            self.request_body().len() + self.estimated_request_header_byte_length();
+    fn get_request_body_send_buffer(&self, body_len: usize) -> Vec<u8> {
+        let actual_estimated_size = body_len + self.estimated_request_header_byte_length();
         let estimated_size = if HTTPClient::is_https(self) {
             actual_estimated_size.min(MAX_TLS_RECORD_SIZE)
         } else {
@@ -2214,41 +2170,19 @@ impl<'a> HTTPClient<'a> {
         if any { combined } else { 0 }
     }
 
-    /// Returns the SSL context for this client - either the custom context
-    /// (for mTLS/custom TLS) or the default global context.
-    pub(crate) fn get_ssl_ctx<const IS_SSL: bool>(&self) -> *mut GenHttpContext<IS_SSL> {
-        // Returns a raw ptr because the global/Arc lifetimes differ.
-        if IS_SSL {
-            if let Some(ctx) = self.custom_ssl_ctx.as_ref() {
-                return ctx.as_ptr().cast::<GenHttpContext<IS_SSL>>();
-            }
-            (&raw mut http_thread().https_context).cast::<GenHttpContext<IS_SSL>>()
-        } else {
-            (&raw mut http_thread().http_context).cast::<GenHttpContext<IS_SSL>>()
+    pub(crate) fn thread(&self) -> &'static HTTPThread {
+        self.thread.expect("in a request attempt")
+    }
+
+    /// The custom context (for mTLS/custom TLS) or the default one.
+    fn https_context(&self) -> &HttpsContext {
+        match &self.custom_ssl_ctx {
+            Some(ctx) => &ctx.context,
+            None => &self.thread().https_context,
         }
     }
 
-    /// Upgrade a `*mut GenHttpContext<SSL>` (the value [`get_ssl_ctx`]
-    /// produces) to `&mut`.
-    ///
-    /// INVARIANT: every value reaching here is one of two thread-owned,
-    /// set-once non-null pointers — `&raw mut http_thread().http(s)_context`
-    /// or the heap-boxed `custom_ssl_ctx` on which the client holds a strong
-    /// intrusive ref — both live for the call. The context is a separate
-    /// allocation from `HTTPClient`, so the returned `&mut` does not alias any
-    /// `&self` borrow used to compute the call's other arguments.
-    /// HTTP-thread-only — sole live `&mut`. Centralises the raw
-    /// `(*ctx).release_socket(..)` deref open-coded at the three
-    /// `release_socket` sites and the `resolve_pending_h2` upgrade.
-    #[inline]
-    fn ssl_ctx_mut<'c, const IS_SSL: bool>(
-        ctx: *mut GenHttpContext<IS_SSL>,
-    ) -> &'c mut GenHttpContext<IS_SSL> {
-        // SAFETY: see INVARIANT above.
-        unsafe { &mut *ctx }
-    }
-
-    pub(crate) fn set_custom_ssl_ctx(&mut self, ctx: RefPtr<HttpsContext>) {
+    pub(crate) fn set_custom_ssl_ctx(&mut self, ctx: RefPtr<http_context::CustomSslContext>) {
         self.custom_ssl_ctx = Some(ctx);
     }
 
@@ -2578,11 +2512,15 @@ impl InFlightRequest {
             // request lands back here with `forced_protocol` still `None` and
             // consults the cache for the new origin.
             if self.flags.forced_protocol != Some(Protocol::Http3) && self.can_try_h3_alt_svc() {
-                if let Some(alt_port) =
-                    h3::alt_svc::lookup(self.url.get().hostname, self.url.get().get_port_auto())
-                {
-                    if let Some(ctx) = h3::ClientContext::get_or_create() {
-                        match h3::ClientContext::as_mut(ctx).connect(self, alt_port) {
+                let (thread, url) = (self.thread(), self.url.get());
+                let alt_port = h3::alt_svc::lookup(
+                    &mut thread.alt_svc.borrow_mut(),
+                    url.hostname,
+                    url.get_port_auto(),
+                );
+                if let Some(alt_port) = alt_port {
+                    if let Some(ctx) = h3::ClientContext::get_or_create(thread) {
+                        match ctx.connect(self, alt_port) {
                             Ok(()) => return,
                             Err((unsent, _)) => self = unsent,
                         }
@@ -2620,17 +2558,17 @@ impl InFlightRequest {
             if self.has_tls_options_unsupported_by_h3() {
                 return self.fail(crate::Error::HTTP3Unsupported);
             }
-            let Some(ctx) = h3::ClientContext::get_or_create() else {
+            let Some(ctx) = h3::ClientContext::get_or_create(self.thread()) else {
                 return self.fail(crate::Error::HTTP3Unsupported);
             };
             let port = self.url.get().get_port_auto();
-            if let Err((unsent, err)) = h3::ClientContext::as_mut(ctx).connect(self, port) {
+            if let Err((unsent, err)) = ctx.connect(self, port) {
                 unsent.fail(err);
             }
             return;
         }
 
-        http_thread().connect::<IS_SSL>(self);
+        self.thread().connect::<IS_SSL>(self);
     }
 
     pub(crate) fn follow_redirect(mut self) {
@@ -2717,7 +2655,7 @@ pub(crate) enum Progress {
 
 impl<'a> HTTPClient<'a> {
     /// Body length for `Content-Length` — the compressed length once
-    /// [`compress_body_for_send`] has run, otherwise the original.
+    /// [`Self::compress_body_for_send`] has run, otherwise the original.
     #[inline]
     fn body_len_for_send(&self) -> usize {
         if self.state.flags.body_compressed {
@@ -2727,62 +2665,36 @@ impl<'a> HTTPClient<'a> {
         }
     }
 
-    /// Lazy one-shot request-body compression at write time. Re-seats
-    /// `state.request_body` (the send cursor) to the compressed bytes;
-    /// `state.original_request_body` stays as the original uncompressed slice
-    /// so redirects/retries can re-compress from it. When `into_shared` and
-    /// the bound fits, the cursor borrows `CompressorState::shared_buffer` —
-    /// callers must [`spill_compressed_body`] before returning to the event
-    /// loop with bytes left to send. Idempotent per attempt via
-    /// `state.flags.body_compressed`.
-    ///
-    /// [`spill_compressed_body`]: Self::spill_compressed_body
-    pub(crate) fn compress_body_for_send(&mut self, into_shared: bool) -> crate::Result<()> {
+    /// Compresses once per attempt. `Some` borrows `shared_buffer`: copy unsent bytes to `compressed_request_body`.
+    fn compress_body_for_send(&mut self) -> crate::Result<Option<RefMut<'static, [u8]>>> {
         let Some(opt) = self.compress else {
-            return Ok(());
+            return Ok(None);
         };
         if self.state.flags.body_compressed {
-            return Ok(());
+            return Ok(None);
         }
-        let HTTPRequestBody::Bytes(input) = self.state.original_request_body else {
-            return Ok(());
+        let HTTPRequestBody::Bytes(input @ [_, ..]) = self.state.original_request_body else {
+            return Ok(None);
         };
-        if input.is_empty() {
-            return Ok(());
-        }
 
-        let deflater = http_thread().deflater();
-        let out =
-            compress_body::compress_into(deflater, input, &opt, &mut self.compressed_request_body)?;
-        let slice: &[u8] = match out {
-            compress_body::CompressOutput::Shared(n) if into_shared => &deflater.shared_buffer[..n],
+        let mut deflater = self.thread().deflater();
+        let spill = &mut self.compressed_request_body;
+        let shared = match compress_body::compress_into(&mut deflater, input, &opt, spill)? {
             compress_body::CompressOutput::Shared(n) => {
-                self.compressed_request_body
-                    .extend_from_slice(&deflater.shared_buffer[..n]);
-                self.compressed_request_body.as_slice()
+                Some(RefMut::map(deflater, |d| &mut d.shared_buffer[..n]))
             }
-            compress_body::CompressOutput::Spilled => self.compressed_request_body.as_slice(),
+            compress_body::CompressOutput::Spilled => None,
         };
-        self.compressed_body_len = slice.len();
-        // The `Vec` is next rewritten only once `init()` has re-seated this cursor.
-        self.state.request_body = bun_ptr::RawSlice::new(slice);
+        self.compressed_body_len = shared.as_deref().unwrap_or(spill).len();
         self.state.flags.body_compressed = true;
-        Ok(())
+        Ok(shared)
     }
 
-    /// Copy any unsent compressed bytes still borrowing `shared_buffer` into
-    /// `compressed_request_body` and re-seat the cursor. No-op when the cursor
-    /// already points at the Vec (or is empty).
-    fn spill_compressed_body(&mut self) {
-        if !self.state.flags.body_compressed
-            || !self.compressed_request_body.is_empty()
-            || self.state.request_body.is_empty()
-        {
-            return;
+    pub(crate) fn compress_body_into_vec(&mut self) -> crate::Result<()> {
+        if let Some(shared) = self.compress_body_for_send()? {
+            self.compressed_request_body.extend_from_slice(&shared);
         }
-        self.compressed_request_body
-            .extend_from_slice(self.state.request_body.slice());
-        self.state.request_body = bun_ptr::RawSlice::new(self.compressed_request_body.as_slice());
+        Ok(())
     }
 
     fn estimated_request_header_byte_length(&self) -> usize {
@@ -2812,9 +2724,11 @@ impl<'a> HTTPClient<'a> {
         &mut self,
         socket: HttpSocket<IS_SSL>,
     ) -> crate::Result<InitialRequestPayloadResult> {
-        self.compress_body_for_send(true)?;
+        let shared = self.compress_body_for_send()?;
+        let shared = shared.as_deref();
 
-        let mut temporary_send_buffer = self.get_request_body_send_buffer();
+        let body_len = shared.unwrap_or_else(|| self.request_body()).len();
+        let mut temporary_send_buffer = self.get_request_body_send_buffer(body_len);
 
         if !self.state.partial_request_head.is_empty() {
             temporary_send_buffer.extend_from_slice(&self.state.partial_request_head);
@@ -2842,14 +2756,15 @@ impl<'a> HTTPClient<'a> {
         }
 
         let headers_len = temporary_send_buffer.len();
-        if !self.request_body().is_empty()
+        if body_len > 0
             && temporary_send_buffer.capacity() - temporary_send_buffer.len() > 0
             && !self.flags.proxy_tunneling
         {
             let spare = temporary_send_buffer.capacity() - temporary_send_buffer.len();
-            let wrote = spare.min(self.request_body().len());
+            let body = shared.unwrap_or_else(|| self.request_body());
+            let wrote = spare.min(body.len());
             debug_assert!(wrote > 0);
-            temporary_send_buffer.extend_from_slice(&self.request_body()[0..wrote]);
+            temporary_send_buffer.extend_from_slice(&body[0..wrote]);
         }
 
         let to_send = &temporary_send_buffer[self.state.request_sent_len..];
@@ -2869,7 +2784,8 @@ impl<'a> HTTPClient<'a> {
         if IS_FIRST_CALL {
             if amount == 0 {
                 // don't worry about it
-                self.spill_compressed_body();
+                self.compressed_request_body
+                    .extend_from_slice(shared.unwrap_or_default());
                 return Ok(InitialRequestPayloadResult {
                     has_sent_headers: self.state.request_sent_len >= headers_len,
                     has_sent_body: false,
@@ -2888,25 +2804,25 @@ impl<'a> HTTPClient<'a> {
                 &request,
                 this.url.get().href,
                 !this.flags.reject_unauthorized,
-                this.request_body(),
+                shared.unwrap_or_else(|| this.request_body()),
                 this.verbose == HTTPVerboseLevel::Curl,
             );
         }
 
-        if has_sent_headers && !self.request_body().is_empty() {
-            self.state.request_body = bun_ptr::RawSlice::new(
-                &self.state.request_body.slice()[self.state.request_sent_len - headers_len..],
-            );
+        let sent = if has_sent_headers && body_len > 0 {
+            self.state.request_sent_len - headers_len
+        } else {
+            0
+        };
+        match shared {
+            Some(shared) => self
+                .compressed_request_body
+                .extend_from_slice(&shared[sent..]),
+            None => self.state.request_body_offset += sent,
         }
 
-        let has_sent_body = if matches!(self.state.original_request_body, HTTPRequestBody::Bytes(_))
-        {
-            self.request_body().is_empty()
-        } else {
-            false
-        };
-
-        self.spill_compressed_body();
+        let has_sent_body = matches!(self.state.original_request_body, HTTPRequestBody::Bytes(_))
+            && sent == body_len;
 
         Ok(InitialRequestPayloadResult {
             has_sent_headers,
@@ -3187,6 +3103,7 @@ impl<'a> HTTPClient<'a> {
                     self.set_timeout(&socket);
                 }
 
+                let thread = self.thread();
                 match &mut self.state.original_request_body {
                     HTTPRequestBody::Bytes(_) => {
                         let to_send = self.request_body();
@@ -3199,8 +3116,7 @@ impl<'a> HTTPClient<'a> {
                             };
 
                             self.state.request_sent_len += sent;
-                            self.state.request_body =
-                                bun_ptr::RawSlice::new(&self.state.request_body.slice()[sent..]);
+                            self.state.request_body_offset += sent;
                         }
 
                         if self.request_body().is_empty() {
@@ -3216,7 +3132,9 @@ impl<'a> HTTPClient<'a> {
                         // sendfile(2) can't write through TLS, and XNU's can sleep uninterruptibly when mbufs run out.
                         let copy = IS_SSL || cfg!(target_os = "macos");
                         let status = if copy {
-                            sendfile.write_copy(|chunk| write_to_socket::<IS_SSL>(socket, chunk))
+                            sendfile.write_copy(thread, |chunk| {
+                                write_to_socket::<IS_SSL>(socket, chunk)
+                            })
                         } else {
                             // sendfile.write() takes the raw fd, not the socket handle.
                             sendfile.write(socket.fd())
@@ -3251,19 +3169,18 @@ impl<'a> HTTPClient<'a> {
                     {
                         self.set_timeout(&socket);
                     }
+                    let thread = self.thread();
                     match &mut self.state.original_request_body {
                         HTTPRequestBody::Bytes(_) => {
-                            let to_send = self.state.request_body;
                             // just wait and retry when onWritable!
                             let Some(sent) =
-                                self.write_to_proxy_tunnel(socket, lent_wrapper, to_send.slice())?
+                                self.write_to_proxy_tunnel(socket, lent_wrapper, None)?
                             else {
                                 return Continue(());
                             };
 
                             self.state.request_sent_len += sent;
-                            self.state.request_body =
-                                bun_ptr::RawSlice::new(&self.state.request_body.slice()[sent..]);
+                            self.state.request_body_offset += sent;
 
                             if self.request_body().is_empty() {
                                 self.state.request_stage = RequestStage::Done;
@@ -3275,7 +3192,7 @@ impl<'a> HTTPClient<'a> {
                         }
                         HTTPRequestBody::Sendfile(sendfile) => {
                             let mut closed = false;
-                            let status = sendfile.write_copy(|chunk| {
+                            let status = sendfile.write_copy(thread, |chunk| {
                                 if proxy.holds_refused_ciphertext(lent_wrapper) {
                                     return Ok(0);
                                 }
@@ -3306,7 +3223,7 @@ impl<'a> HTTPClient<'a> {
                     self.set_timeout(&socket);
                     // Proxy-tunnel writes can be partial across event-loop ticks
                     // — compress straight into the Vec.
-                    if let Err(e) = self.compress_body_for_send(false) {
+                    if let Err(e) = self.compress_body_into_vec() {
                         return self.close_and_fail::<IS_SSL>(e, socket);
                     }
                     let mut temporary_send_buffer: Vec<u8> = Vec::with_capacity(16 * 1024);
@@ -3338,7 +3255,8 @@ impl<'a> HTTPClient<'a> {
                             .close_and_fail::<IS_SSL>(crate::Error::ConnectionClosed, socket);
                     }
                     // just wait and retry when onWritable!
-                    let Some(amount) = self.write_to_proxy_tunnel(socket, lent_wrapper, to_send)?
+                    let Some(amount) =
+                        self.write_to_proxy_tunnel(socket, lent_wrapper, Some(to_send))?
                     else {
                         return Continue(());
                     };
@@ -3356,10 +3274,7 @@ impl<'a> HTTPClient<'a> {
                     self.hold_partial_request_head(&temporary_send_buffer[..headers_len]);
 
                     if has_sent_headers && !self.request_body().is_empty() {
-                        self.state.request_body = bun_ptr::RawSlice::new(
-                            &self.state.request_body.slice()
-                                [self.state.request_sent_len - headers_len..],
-                        );
+                        self.state.request_body_offset += self.state.request_sent_len - headers_len;
                     }
 
                     // Match send_initial_request_payload: a Stream/Sendfile
@@ -3682,10 +3597,8 @@ impl<'a> HTTPClient<'a> {
         // `pc_ptr` is a backref into the context's `pending_h2_connects` Vec,
         // set in `HTTPContext::connect`; unregister_from swaps the owning Box
         // out so we can iterate and drop it here.
-        let Some(pc) = h2::PendingConnect::unregister_from(
-            pc_ptr.as_ptr(),
-            Self::ssl_ctx_mut(self.get_ssl_ctx::<true>()),
-        ) else {
+        let Some(pc) = h2::PendingConnect::unregister_from(pc_ptr.as_ptr(), self.https_context())
+        else {
             return;
         };
 
@@ -3993,7 +3906,7 @@ impl<'a> HTTPClient<'a> {
                 t.record_verification(self);
             }
             let had_tunnel = tunnel.is_some();
-            Self::ssl_ctx_mut(self.get_ssl_ctx::<IS_SSL>()).release_socket(
+            GenHttpContext::release_socket(
                 socket,
                 self.flags.did_have_handshaking_error && !self.flags.reject_unauthorized,
                 self.pooled_socket_verification(),
@@ -4036,8 +3949,7 @@ impl<'a> HTTPClient<'a> {
             GenHttpContext::<IS_SSL>::close_socket(socket);
             return Break(NextStep::Finish);
         }
-        let ctx = self.get_ssl_ctx::<IS_SSL>();
-        Self::ssl_ctx_mut(ctx).release_socket(
+        GenHttpContext::release_socket(
             socket,
             self.flags.did_have_handshaking_error && !self.flags.reject_unauthorized,
             self.pooled_socket_verification(),
@@ -4423,6 +4335,7 @@ impl<'a> HTTPClient<'a> {
                         && h3_alt_svc_enabled()
                     {
                         h3::alt_svc::record(
+                            &mut self.thread().alt_svc.borrow_mut(),
                             self.url.get().hostname,
                             self.url.get().get_port_auto(),
                             header.value(),

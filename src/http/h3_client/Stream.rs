@@ -13,17 +13,17 @@ use super::ClientSession;
 use crate::h3_client as h3;
 use crate::{Headers, InFlightRequest};
 
-#[derive(Clone, Copy)]
 pub(crate) enum RequestBody {
-    // BACKREF: borrows the request body owned by `client`; not freed here.
-    // `RawSlice` carries the outlives-holder invariant.
-    Bytes(bun_ptr::RawSlice<u8>),
+    /// `sent` bytes of `client.request_body()` are already written.
+    Bytes {
+        sent: usize,
+    },
     Stream,
 }
 
 pub struct Stream {
     // BACKREF: owned by `session.pending`; session outlives every Stream it holds.
-    pub(crate) session: bun_ptr::BackRef<ClientSession, bun_ptr::Mut>,
+    pub(crate) session: bun_ptr::BackRef<ClientSession>,
     pub(crate) client: Option<InFlightRequest>,
     // FFI handle into lsquic; bound in `callbacks.onStreamOpen`, reset in `ClientSession::detach`.
     pub(crate) qstream: Option<NonNull<quic::Stream>>,
@@ -42,15 +42,15 @@ pub struct Stream {
 }
 
 impl Stream {
-    pub(crate) fn new(session: &mut ClientSession) -> Stream {
+    pub(crate) fn new(session: &ClientSession) -> Stream {
         Stream {
-            session: bun_ptr::BackRef::new_mut(session),
+            session: bun_ptr::BackRef::new(session),
             client: None,
             qstream: None,
             decoded_headers: Headers::default(),
             body_buffer: Vec::new(),
             status_code: 0,
-            request_body: RequestBody::Bytes(bun_ptr::RawSlice::EMPTY),
+            request_body: RequestBody::Bytes { sent: 0 },
             headers_sent: false,
             request_body_done: false,
             headers_delivered: false,
@@ -68,21 +68,6 @@ impl Stream {
     pub(crate) fn qstream_mut<'s>(&self) -> Option<&'s mut quic::Stream> {
         // SAFETY: see INVARIANT above.
         self.qstream.map(|mut qs| unsafe { qs.as_mut() })
-    }
-
-    /// Mutable access to the owning `ClientSession`.
-    ///
-    /// INVARIANT: `session` is a set-once `BackRef` recorded in
-    /// `Stream::new`; the session owns this `Stream` (in `pending`) and
-    /// strictly outlives it. The session is a distinct heap allocation from
-    /// `self`, so the returned `&mut` does not alias any borrow of `self`.
-    /// HTTP-thread-only — sole live `&mut ClientSession`. Centralises the
-    /// `BackRef::get_mut` upgrade repeated in every lsquic callback.
-    #[inline]
-    pub(crate) fn session_mut<'s>(&self) -> &'s mut ClientSession {
-        // Route through the shared `client_session::session_mut` accessor
-        // (one centralised unsafe); see INVARIANT above.
-        super::client_session::session_mut(self.session.as_ptr())
     }
 }
 

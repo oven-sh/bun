@@ -55,10 +55,8 @@ pub struct InternalState<'a> {
     /// How long the connection can be reused after this response, from its `Keep-Alive: timeout=N` header.
     pub(crate) keepalive_reuse_ms: Option<u32>,
     pub(crate) total_body_received: usize,
-    // Self-borrow into `original_request_body.bytes`; `RawSlice` carries the
-    // outlives-holder invariant (the backing `original_request_body` is a
-    // sibling field, so it lives exactly as long as this struct).
-    pub(crate) request_body: bun_ptr::RawSlice<u8>,
+    /// Offset of the first unsent byte; see `HTTPClient::request_body`.
+    pub(crate) request_body_offset: usize,
     pub(crate) original_request_body: HTTPRequestBody<'a>,
     pub(crate) request_sent_len: usize,
     /// The serialized request head, held from its first partial write until all of it is out.
@@ -168,7 +166,7 @@ impl Default for InternalState<'_> {
             content_length: None,
             keepalive_reuse_ms: None,
             total_body_received: 0,
-            request_body: bun_ptr::RawSlice::EMPTY,
+            request_body_offset: 0,
             original_request_body: HTTPRequestBody::Bytes(b""),
             request_sent_len: 0,
             partial_request_head: Vec::new(),
@@ -193,10 +191,8 @@ pub(crate) enum OutgoingBody {
 
 impl<'a> InternalState<'a> {
     pub(crate) fn init(body: HTTPRequestBody<'a>) -> InternalState<'a> {
-        let request_body = bun_ptr::RawSlice::new(body.slice());
         InternalState {
             original_request_body: body,
-            request_body,
             compressed_body: MutableString::init_empty(),
             decoded_body: MutableString::init_empty(),
             ..Default::default()
@@ -207,14 +203,6 @@ impl<'a> InternalState<'a> {
     pub(crate) fn rewind_request_head(&mut self) {
         self.request_sent_len = 0;
         self.partial_request_head = Vec::new();
-    }
-
-    pub(crate) fn outgoing_body(&self) -> OutgoingBody {
-        match self.original_request_body {
-            HTTPRequestBody::Bytes(_) if !self.request_body.is_empty() => OutgoingBody::Inline,
-            HTTPRequestBody::Stream(_) => OutgoingBody::Streamed,
-            HTTPRequestBody::Bytes(_) | HTTPRequestBody::Sendfile(_) => OutgoingBody::None,
-        }
     }
 
     pub(crate) fn is_chunked_encoding(&self) -> bool {

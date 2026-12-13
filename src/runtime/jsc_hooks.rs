@@ -284,7 +284,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
         body_value_pool: {
             // `Box::new(ManuallyDrop::new(HiveAllocator::init()))` still builds the
             // ~100 KB pool in a stack temporary before moving it into the box (see
-            // `HiveArray::new_boxed`). Allocate it on the heap and initialize it in
+            // `Fallback::new_boxed`). Allocate it on the heap and initialize it in
             // place instead — only the occupancy bitset is written.
             let pool = crate::webcore::body::HiveAllocator::new_boxed();
             // SAFETY: `into_raw` gives up a `Box<HiveAllocator>`; reclaim ownership of

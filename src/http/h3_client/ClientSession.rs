@@ -8,17 +8,16 @@ use core::ptr::NonNull;
 use core::sync::atomic::Ordering;
 
 use bun_core::strings;
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::{AliasableBox, CellExt as _, RefPtr, VecCellExt as _};
 use bun_uws::quic;
 
-use super::client_context::ClientContext;
 use super::encode;
 use super::stream::{RequestBody, Stream};
 use crate::h3_client as H3;
 use crate::http_thread::WriteMessageType;
 use crate::signals::Field as Signal;
 use crate::ssl_config::{SSLConfig, SharedPtr};
-use crate::{Carrier, InFlightRequest, Protocol, StreamProgress};
+use crate::{Carrier, HTTPThread, InFlightRequest, Protocol, StreamProgress};
 
 use crate::h3_client::h3_client;
 
@@ -26,23 +25,24 @@ use crate::h3_client::h3_client;
 pub struct ClientSession {
     /// Held by the `ClientContext.sessions` registry, and by `PendingConnect` while DNS is in flight.
     ref_count: Cell<u32>,
+    pub(crate) thread: &'static HTTPThread,
     /// Null while DNS is in flight; set once `us_quic_connect_addr` returns.
     // FFI handle that becomes dangling after onConnClose; raw is intentional.
-    pub(crate) qsocket: Option<NonNull<quic::Socket>>,
-    pub(crate) hostname: Vec<u8>,
+    pub(crate) qsocket: Cell<Option<NonNull<quic::Socket>>>,
+    pub(crate) hostname: Box<[u8]>,
     pub(crate) port: u16,
     pub(crate) reject_unauthorized: bool,
     /// The interned TLS options the connection was opened with, `None` for the default context.
     pub(crate) tls_props: Option<SharedPtr>,
     /// The fetch session whose requests may share this connection.
     pub(crate) pool_id: u64,
-    pub(crate) handshake_done: bool,
-    state: State,
-    pub(crate) registry_index: u32,
+    pub(crate) handshake_done: Cell<bool>,
+    state: Cell<State>,
+    pub(crate) registry_index: Cell<u32>,
 
     /// Requests waiting for `onStreamOpen` to hand them a stream. Order is
     /// FIFO; `lsquic_conn_make_stream` was already called once per entry.
-    pub(crate) pending: Vec<AliasableBox<Stream>>,
+    pub(crate) pending: Cell<Vec<AliasableBox<Stream>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,7 +55,8 @@ enum State {
 
 impl ClientSession {
     pub(crate) fn new(
-        hostname: Vec<u8>,
+        thread: &'static HTTPThread,
+        hostname: Box<[u8]>,
         port: u16,
         reject_unauthorized: bool,
         tls_props: Option<SharedPtr>,
@@ -64,30 +65,31 @@ impl ClientSession {
         H3::live_sessions.fetch_add(1, Ordering::Relaxed);
         RefPtr::new(ClientSession {
             ref_count: Cell::new(1),
-            qsocket: None,
+            thread,
+            qsocket: Cell::new(None),
             hostname,
             port,
             reject_unauthorized,
             tls_props,
             pool_id,
-            handshake_done: false,
-            state: State::Open,
-            registry_index: u32::MAX,
-            pending: Vec::new(),
+            handshake_done: Cell::new(false),
+            state: Cell::new(State::Open),
+            registry_index: Cell::new(u32::MAX),
+            pending: Cell::default(),
         })
     }
 
     pub(crate) fn is_closed(&self) -> bool {
-        self.state != State::Open
+        self.state.get() != State::Open
     }
 
     pub(crate) fn is_closed_by_us(&self) -> bool {
-        self.state == State::ClosedByUs
+        self.state.get() == State::ClosedByUs
     }
 
-    pub(crate) fn mark_closed(&mut self) {
-        if self.state == State::Open {
-            self.state = State::Closed;
+    pub(crate) fn mark_closed(&self) {
+        if self.state.get() == State::Open {
+            self.state.set(State::Closed);
         }
     }
 
@@ -117,18 +119,18 @@ impl ClientSession {
     #[inline]
     fn qsocket_mut<'s>(&self) -> Option<&'s mut quic::Socket> {
         // Route through the shared [`quic_socket_mut`] accessor; see INVARIANT.
-        self.qsocket.map(|qs| quic_socket_mut(qs.as_ptr()))
+        self.qsocket.get().map(|qs| quic_socket_mut(qs.as_ptr()))
     }
 
     /// `on_conn_close` runs from a later engine tick, so the registry is not
     /// touched from here.
-    pub(crate) fn close_if_idle(&mut self, pool_id: u64) {
-        if self.pool_id != pool_id || self.is_closed() || !self.pending.is_empty() {
+    pub(crate) fn close_if_idle(&self, pool_id: u64) {
+        if self.pool_id != pool_id || self.is_closed() || self.pending.len() > 0 {
             return;
         }
         if let Some(qs) = self.qsocket_mut() {
             // No later request may pick a connection that is going away.
-            self.state = State::ClosedByUs;
+            self.state.set(State::ClosedByUs);
             qs.close();
         }
     }
@@ -144,7 +146,7 @@ impl ClientSession {
         // lsquic's n_avail_streams already accounts for them — comparing
         // against pending.len would double-subtract. Before handshake nothing
         // is counted yet, so cap optimistically at the default MAX_STREAMS.
-        if !self.handshake_done {
+        if !self.handshake_done.get() {
             return self.pending.len() < 64;
         }
         qs.streams_avail() > 0
@@ -153,7 +155,7 @@ impl ClientSession {
     /// Queue `client` for a stream on this connection. The lsquic stream is
     /// created asynchronously, so the request goes into `pending` until
     /// `onStreamOpen` pops it.
-    pub(crate) fn enqueue(&mut self, mut client: InFlightRequest) {
+    pub(crate) fn enqueue(&self, mut client: InFlightRequest) {
         debug_assert!(!self.is_closed());
         client.flags.protocol = Protocol::Http3;
         client.allow_retry = false;
@@ -162,9 +164,9 @@ impl ClientSession {
         let _ = H3::live_streams.fetch_add(1, Ordering::Relaxed);
         client.carrier = Carrier::H3(stream.as_non_null());
         stream.client = Some(client);
-        self.pending.push(stream);
+        self.pending.with_taken(|pending| pending.push(stream));
 
-        if self.handshake_done {
+        if self.handshake_done.get() {
             // handshake_done implies qsocket is Some and valid.
             self.qsocket_mut().unwrap().make_stream();
         }
@@ -173,9 +175,8 @@ impl ClientSession {
     /// The request on `stream` was aborted.
     #[inline(never)]
     pub(crate) fn abort_stream(stream: NonNull<Stream>) {
-        stream_mut(stream.as_ptr())
-            .session_mut()
-            .fail(stream.as_ptr(), crate::Error::Aborted);
+        let session = stream_mut(stream.as_ptr()).session;
+        session.fail(stream.as_ptr(), crate::Error::Aborted);
     }
 
     /// The producer of the request's stream body has more bytes, or ended it.
@@ -189,9 +190,8 @@ impl ClientSession {
             return;
         };
         if message == WriteMessageType::LengthMismatch {
-            return stream
-                .session_mut()
-                .fail(stream_ptr.as_ptr(), crate::Error::RequestBodyLengthMismatch);
+            let session = stream.session;
+            return session.fail(stream_ptr.as_ptr(), crate::Error::RequestBodyLengthMismatch);
         }
         body.ended = message == WriteMessageType::End;
         if let Some(qs) = stream.qstream_mut() {
@@ -207,7 +207,8 @@ impl ClientSession {
             return;
         };
         if let Err(err) = client.send_held_body() {
-            return stream.session_mut().fail(stream_ptr.as_ptr(), err);
+            let session = stream.session;
+            return session.fail(stream_ptr.as_ptr(), err);
         }
         let hold = client.holds_off_receiving();
         if let Some(qs) = stream.qstream_mut() {
@@ -216,14 +217,14 @@ impl ClientSession {
     }
 
     /// Unlink and free `stream`, whose `client` the caller has taken.
-    pub(super) fn detach(&mut self, stream: *mut Stream) {
+    pub(super) fn detach(&self, stream: *mut Stream) {
         self.detach_with(stream, false);
     }
 
     /// `abort` kills the lsquic stream even when the request body is done (the response is not).
-    fn detach_with(&mut self, stream: *mut Stream, abort: bool) {
+    fn detach_with(&self, stream: *mut Stream, abort: bool) {
         let st = stream_mut(stream);
-        debug_assert!(core::ptr::eq(st.session.as_ptr(), self));
+        debug_assert!(core::ptr::eq(st.session.get(), self));
         let request_body_done = st.request_body_done;
         if let Some(qs) = st.qstream_mut() {
             *qs.ext() = None;
@@ -240,12 +241,18 @@ impl ClientSession {
             }
         }
         st.qstream = None;
-        if let Some(i) = self.pending.iter().position(|s| s.as_ptr() == stream) {
-            self.pending.remove(i);
-        }
+        self.pending.with_taken(|pending| {
+            if let Some(i) = pending.iter().position(|s| s.as_ptr() == stream) {
+                pending.remove(i);
+            }
+        });
     }
 
-    pub(crate) fn fail(&mut self, stream: *mut Stream, err: crate::Error) {
+    pub(super) fn first_pending(&self) -> Option<*mut Stream> {
+        (self.pending).read(|pending| pending.first().map(AliasableBox::as_ptr))
+    }
+
+    pub(crate) fn fail(&self, stream: *mut Stream, err: crate::Error) {
         let client = stream_mut(stream).client.take();
         self.detach_with(stream, true);
         if let Some(client) = client {
@@ -259,13 +266,13 @@ impl ClientSession {
     /// behavior for the GOAWAY / stateless-reset / port-reuse race where a
     /// pooled session goes stale between the `matches()` check and the first
     /// stream open.
-    pub(crate) fn retry_or_fail(&mut self, stream: *mut Stream, err: crate::Error) {
+    pub(crate) fn retry_or_fail(&self, stream: *mut Stream, err: crate::Error) {
         let st = stream_mut(stream);
         let Some(mut client) = st.client.take() else {
             return self.fail(stream, err);
         };
         // An Alt-Svc upgrade whose connection never came up goes back to TCP (RFC 7838 §2.4).
-        if !self.handshake_done && client.flags.forced_protocol != Some(Protocol::Http3) {
+        if !self.handshake_done.get() && client.flags.forced_protocol != Some(Protocol::Http3) {
             self.detach_with(stream, true);
             return client.h3_upgrade_failed(err);
         }
@@ -276,7 +283,7 @@ impl ClientSession {
             self.detach_with(stream, true);
             return client.fail(err);
         }
-        let Some(ctx) = ClientContext::get() else {
+        let Some(ctx) = self.thread.h3_context.get() else {
             self.detach_with(stream, true);
             return client.fail(err);
         };
@@ -296,13 +303,13 @@ impl ClientSession {
             bstr::BStr::new(err.name()),
         );
         self.detach_with(stream, true);
-        if let Err((client, _)) = ClientContext::as_mut(ctx).connect(client, port) {
+        if let Err((client, _)) = ctx.connect(client, port) {
             client.h3_upgrade_failed(err);
         }
     }
 
     /// The stream closed without a FIN (`deliver` detaches at the FIN), so a body that already started is truncated.
-    pub(crate) fn on_stream_closed(&mut self, stream: *mut Stream, peer_reset: bool) {
+    pub(crate) fn on_stream_closed(&self, stream: *mut Stream, peer_reset: bool) {
         let st = stream_mut(stream);
         if st
             .client
@@ -327,9 +334,9 @@ impl ClientSession {
 
     /// Runs from inside lsquic's process_conns via on_stream_{headers,data,close}.
     /// `done` = the FIN of the peer arrived; deliver whatever is buffered then
-    /// detach. Mirrors H2's `ClientSession.deliverStream` so the HTTPClient state
+    /// detach. Mirrors H2's `Conn::deliver_stream` so the HTTPClient state
     /// machine sees the same call sequence regardless of transport.
-    pub(crate) fn deliver(&mut self, stream: *mut Stream, done: bool) {
+    pub(crate) fn deliver(&self, stream: *mut Stream, done: bool) {
         let st = stream_mut(stream);
         let Some(mut client) = st.client.take() else {
             if done {
@@ -400,39 +407,9 @@ pub(super) fn stream_mut<'a>(p: *mut Stream) -> &'a mut Stream {
     unsafe { &mut *p }
 }
 
-/// Shared-borrow a `*mut Stream` (a live `session.pending` entry) to read
-/// `Copy` fields without forming `&mut Stream`. Same liveness invariant as
-/// [`stream_mut`]; used where the caller holds an iterator over `pending` and
-/// only needs a read.
-///
-/// Returns a [`bun_ptr::ParentRef`] (the session owns the stream ⇒ it
-/// outlives the handle) so the shared deref goes through the safe `Deref`
-/// impl instead of an open-coded raw-ptr reborrow.
-#[inline]
-pub(super) fn stream_ref(p: *mut Stream) -> bun_ptr::ParentRef<Stream> {
-    bun_ptr::ParentRef::from(NonNull::new(p).expect("pending entry is non-null"))
-}
-
-/// Upgrade a `*mut ClientSession` (a `ClientContext.sessions` registry entry,
-/// or a freshly `ClientSession::new`-allocated handle) to `&mut ClientSession`.
-///
-/// INVARIANT: the registry only holds live intrusive-refcounted sessions
-/// (removed via `ClientContext::unregister` before destroy); a fresh `new()`
-/// result is the sole reference to its allocation. Either way the session is a
-/// `heap::into_raw`-boxed allocation disjoint from `ClientContext`, and all
-/// access is HTTP-thread-only, so the returned `&mut` is the sole live borrow
-/// for its scope. Mirrors [`stream_mut`] — centralises the
-/// `unsafe { &mut *p }` backref upgrade repeated across `ClientContext` /
-/// `PendingConnect`.
-#[inline]
-pub(super) fn session_mut<'a>(p: *mut ClientSession) -> &'a mut ClientSession {
-    // SAFETY: see INVARIANT above.
-    unsafe { &mut *p }
-}
-
 impl Drop for ClientSession {
     fn drop(&mut self) {
         H3::live_sessions.fetch_sub(1, Ordering::Relaxed);
-        debug_assert!(self.pending.is_empty());
+        debug_assert!(self.pending.get_mut().is_empty());
     }
 }

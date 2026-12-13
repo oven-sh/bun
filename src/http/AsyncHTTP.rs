@@ -66,12 +66,6 @@ pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
 // helpers
 // ──────────────────────────────────────────────────────────────────────────
 
-/// Read the HTTP-thread monotonic timer in nanoseconds.
-#[inline]
-fn http_thread_timer_read() -> u64 {
-    crate::http_thread().timer.elapsed().as_nanos() as u64
-}
-
 /// A CR, LF or NUL ends the header line that a configured value (token, OTP, user agent) is written into as is.
 pub fn breaks_header_line(value: &[u8]) -> bool {
     bun_core::strings::contains_any(value, b"\r\n\0")
@@ -148,6 +142,7 @@ fn make_client<'a>(
         state: InternalState::default(),
         tls_props: None,
         custom_ssl_ctx: None,
+        thread: None,
         if_modified_since: Default::default(),
         proxy: None,
         proxy_headers,
@@ -533,10 +528,12 @@ impl core::ops::DerefMut for InFlightRequest {
 }
 
 impl InFlightRequest {
-    pub(crate) fn start(http: Box<AsyncHTTP<'static>>) {
+    pub(crate) fn start(thread: &'static crate::HTTPThread, http: Box<AsyncHTTP<'static>>) {
         let mut this = Self::new(http.into());
-        let in_flight = &mut crate::http_thread().in_flight;
+        this.thread = Some(thread);
+        let mut in_flight = thread.in_flight.borrow_mut();
         bun_core::handle_oom(in_flight.put(this.async_http_id, this.http.as_non_null()));
+        drop(in_flight);
         this.http.on_start();
         this.connect();
     }
@@ -561,7 +558,7 @@ impl InFlightRequest {
     /// See [`crate::HTTPClientResult::left_transport`].
     pub(crate) fn release_request_body(&mut self) {
         self.http.request_body = HTTPRequestBody::Bytes(b"");
-        self.state.request_body = bun_ptr::RawSlice::EMPTY;
+        self.state.request_body_offset = 0;
         self.state.original_request_body = HTTPRequestBody::Bytes(b"");
         self.compressed_request_body = Vec::new();
     }
@@ -577,11 +574,12 @@ impl InFlightRequest {
     /// Until the next resume.
     pub(crate) fn hold(self) {
         debug_assert!(matches!(self.carrier, crate::Carrier::None));
-        bun_core::handle_oom(crate::http_thread().held.put(self.async_http_id, self));
+        let mut held = self.thread().held.borrow_mut();
+        bun_core::handle_oom(held.put(self.async_http_id, self));
     }
 
-    pub(crate) fn take_held(async_http_id: u64) -> Self {
-        let held = &mut crate::http_thread().held;
+    pub(crate) fn take_held(thread: &crate::HTTPThread, async_http_id: u64) -> Self {
+        let held = &mut *thread.held.borrow_mut();
         let this = held.fetch_swap_remove(&async_http_id);
         release_past_peak(held);
         this.expect("a request with no carrier is held").1
@@ -600,12 +598,14 @@ impl InFlightRequest {
         }
         self.hold_slot(false);
 
-        let in_flight = &mut crate::http_thread().in_flight;
+        let thread = self.thread();
+        let mut in_flight = thread.in_flight.borrow_mut();
         let removed = in_flight.swap_remove(&self.async_http_id);
         assert!(removed, "in flight");
-        release_past_peak(in_flight);
+        release_past_peak(&mut in_flight);
+        drop(in_flight);
         let mut this = self.into_inner().into_box();
-        this.elapsed = http_thread_timer_read().saturating_sub(this.elapsed);
+        this.elapsed = thread.timer_read().saturating_sub(this.elapsed);
         bun_core::scoped_log!(AsyncHTTP, "finish: {:?}", this.elapsed);
 
         let mut result = this.client.to_result();
@@ -617,6 +617,7 @@ impl InFlightRequest {
         this.client.carrier = crate::Carrier::None;
         this.client.proxy_tunnel = None;
         this.client.custom_ssl_ctx = None;
+        this.client.thread = None;
         this.client.state = InternalState::default();
 
         this.client.take_owner().on_finish(this, result);
@@ -641,7 +642,7 @@ impl HTTPClient<'_> {
         }
         let active_requests = ACTIVE_REQUESTS_COUNT.fetch_sub(1, Ordering::Relaxed);
         debug_assert!(active_requests > 0);
-        if crate::http_thread().has_unstarted_tasks()
+        if self.thread().has_unstarted_tasks()
             && active_requests <= MAX_SIMULTANEOUS_REQUESTS.load(Ordering::Relaxed)
         {
             crate::HTTPThread::wakeup();
@@ -680,7 +681,7 @@ impl<'a> AsyncHTTP<'a> {
             self.client.proxy_authorization = basic_authorization(proxy);
         }
 
-        self.elapsed = http_thread_timer_read();
+        self.elapsed = self.client.thread().timer_read();
 
         let body = match self.request_body {
             // Stays for the next attempt.

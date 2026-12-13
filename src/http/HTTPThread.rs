@@ -1,4 +1,5 @@
 use bun_sort::SortByNumber;
+use core::cell::{Cell, RefCell, RefMut};
 use core::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::time::Instant;
@@ -7,11 +8,12 @@ use bun_boringssl_sys::OwnedSslCtx;
 use bun_collections::ArrayHashMap;
 use bun_core::{self, Output};
 use bun_errno::SystemErrno;
-use bun_ptr::RefPtr;
+use bun_ptr::{CellExt as _, RefPtr};
 use bun_threading::{Guarded, UnboundedQueue};
 use bun_uws as uws;
 
 use crate::async_http::{ACTIVE_REQUESTS_COUNT, MAX_SIMULTANEOUS_REQUESTS};
+use crate::http_context::{CustomSslContext, DeadSslContext};
 use crate::ssl_config::{self, SSLConfig};
 use crate::{AsyncHttp, Carrier, InFlightRequest, InitError, NewHttpContext, h3};
 
@@ -25,7 +27,7 @@ bun_core::declare_scope!(HTTPThread_log, visible); // log
 /// equality is sufficient for lookup. Each entry holds a ref on its SSLConfig.
 struct SslContextCacheEntry {
     /// The sockets, keep-alive pool and `SSL_CTX` of the config's TCP connections.
-    tcp: Option<RefPtr<NewHttpContext<true>>>,
+    tcp: Option<RefPtr<CustomSslContext>>,
     /// QUIC has its own `SSL_CTX`: TLS 1.3 only, with a verify step that reads each connection's `rejectUnauthorized`.
     quic: Option<OwnedSslCtx>,
     last_used_ns: u64,
@@ -33,30 +35,8 @@ struct SslContextCacheEntry {
     _config_ref: ssl_config::SharedPtr,
 }
 
-#[inline]
-fn https_context_mut<'a>(ctx: &RefPtr<NewHttpContext<true>>) -> &'a mut NewHttpContext<true> {
-    // SAFETY: the map and all callers are HTTP-thread-only, so this is the sole live borrow.
-    unsafe { &mut *ctx.as_ptr() }
-}
 const SSL_CONTEXT_CACHE_MAX_SIZE: usize = 60;
 const SSL_CONTEXT_CACHE_TTL_NS: u64 = 30 * (60 * 1_000_000_000); // 30 minutes
-
-// PORTING.md §Global mutable state: only ever accessed from the single HTTP
-// client thread after `on_start`. RacyCell — thread affinity is the contract.
-static CUSTOM_SSL_CONTEXT_MAP: bun_core::RacyCell<
-    Option<ArrayHashMap<*const SSLConfig, SslContextCacheEntry>>,
-> = bun_core::RacyCell::new(None);
-/// Borrow the (lazily-initialized) SSL-context cache. PORTING.md §Global
-/// mutable state: only ever accessed from the single HTTP client thread after
-/// `on_start`, so the `&'static mut` is the unique live borrow at every call
-/// site (callers must not hold the result across a call that re-enters this
-/// accessor; the prior `*mut` API enforced the same per-statement reborrow
-/// shape).
-fn custom_ssl_context_map() -> &'static mut ArrayHashMap<*const SSLConfig, SslContextCacheEntry> {
-    // SAFETY: HTTP-thread-only; initialized on first call. Every call site is
-    // a per-statement reborrow (audited in r3), so no two `&mut` overlap.
-    unsafe { (*CUSTOM_SSL_CONTEXT_MAP.get()).get_or_insert_with(ArrayHashMap::new) }
-}
 
 use bun_event_loop::MiniEventLoop as mini_event_loop;
 use bun_event_loop::MiniEventLoop::MiniEventLoop;
@@ -88,7 +68,7 @@ static INBOX: Inbox = Inbox {
 };
 
 pub struct HttpThread {
-    pub(crate) http_context: NewHttpContext<false>,
+    http_context: NewHttpContext<false>,
     pub(crate) https_context: NewHttpContext<true>,
     /// Stashed `InitOpts` for the default HTTPS context. When the user passed
     /// no explicit CA config, `on_start` defers
@@ -99,9 +79,9 @@ pub struct HttpThread {
     /// entirely. If `--cafile` / `--ca` *was* passed, `on_start` still runs
     /// init eagerly so a bad CA file crashes at thread start (the long-standing
     /// test contract) and this stays `None`. HTTP-thread-only after `on_start`;
-    /// `Option::take` is the once-guard (no atomics needed — `connect` is never
+    /// `Cell::take` is the once-guard (no atomics needed — `connect` is never
     /// reentrant).
-    lazy_https_init: Option<InitOpts>,
+    lazy_https_init: Cell<Option<InitOpts>>,
 
     /// Tasks popped from `INBOX.tasks` that couldn't start because
     /// `active_requests_count >= max_simultaneous_requests`. Kept in FIFO order
@@ -109,61 +89,50 @@ pub struct HttpThread {
     /// the HTTP thread; never accessed concurrently.
     // `Box` is load-bearing: `INBOX.tasks` and `on_finish` pass `Box<AsyncHTTP>`.
     #[expect(clippy::vec_box)]
-    deferred_tasks: Vec<Box<AsyncHttp<'static>>>,
+    deferred_tasks: RefCell<Vec<Box<AsyncHttp<'static>>>>,
     /// Set by `drainQueuedShutdowns` when a shutdown's `async_http_id` wasn't in
     /// `in_flight` — the request is either not yet started
     /// (still in `INBOX.tasks`/`deferred_tasks`) or already done. `drainEvents`
     /// uses this to decide whether it must scan the queued/deferred lists for
     /// aborted tasks when `active >= max`; without it the common at-capacity
     /// path stays O(1). Owned by the HTTP thread.
-    pub(crate) has_pending_queued_abort: bool,
+    has_pending_queued_abort: Cell<bool>,
 
     /// Custom TLS contexts with no ref left, see
-    /// `HTTPContext::destroy_between_ticks`.
-    pub(crate) dead_ssl_contexts: Vec<NonNull<NewHttpContext<true>>>,
+    /// `CustomSslContext::destroy_between_ticks`.
+    pub(crate) dead_ssl_contexts: RefCell<Vec<DeadSslContext>>,
 
-    pub(crate) timer: Instant,
-    pub(crate) lazy_compressor: Option<CompressorState>,
+    timer: Instant,
+    lazy_compressor: RefCell<Option<CompressorState>>,
 
     /// What each `InFlightRequest` owns, by the `async_http_id` that other threads' messages name.
-    pub(crate) in_flight: ArrayHashMap<u64, NonNull<AsyncHttp<'static>>>,
+    pub(crate) in_flight: RefCell<ArrayHashMap<u64, NonNull<AsyncHttp<'static>>>>,
     /// See `Carrier::None`.
-    pub(crate) held: ArrayHashMap<u64, InFlightRequest>,
+    pub(crate) held: RefCell<ArrayHashMap<u64, InFlightRequest>>,
+    custom_ssl_contexts: RefCell<ArrayHashMap<*const SSLConfig, SslContextCacheEntry>>,
+    pub(crate) alt_svc: RefCell<h3::alt_svc::Cache>,
+    pub(crate) h3_context: Cell<Option<&'static h3::ClientContext>>,
+    /// Allocated by the first `SendFile::write_copy`.
+    pub(crate) file_copy_buffer: RefCell<Option<Box<[u8]>>>,
 }
 
 impl HttpThread {
     fn new() -> Self {
         Self {
-            http_context: NewHttpContext::<false> {
-                ref_count: Cell::new(1),
-                pending_sockets: crate::http_context::LazyPool::new(),
-                pending_unix_sockets: crate::http_context::LazyPool::new(),
-                park_seq: 0,
-                group: uws::SocketGroup::default(),
-                secure: None,
-                active_h2_sessions: Vec::new(),
-                pending_h2_connects: Vec::new(),
-                session_cache: crate::session_cache::SessionCache::new(),
-            },
-            https_context: NewHttpContext::<true> {
-                ref_count: Cell::new(1),
-                pending_sockets: crate::http_context::LazyPool::new(),
-                pending_unix_sockets: crate::http_context::LazyPool::new(),
-                park_seq: 0,
-                group: uws::SocketGroup::default(),
-                secure: None,
-                active_h2_sessions: Vec::new(),
-                pending_h2_connects: Vec::new(),
-                session_cache: crate::session_cache::SessionCache::new(),
-            },
-            lazy_https_init: None,
-            deferred_tasks: Vec::new(),
-            has_pending_queued_abort: false,
-            dead_ssl_contexts: Vec::new(),
+            http_context: NewHttpContext::default(),
+            https_context: NewHttpContext::default(),
+            lazy_https_init: Cell::default(),
+            deferred_tasks: RefCell::default(),
+            has_pending_queued_abort: Cell::default(),
+            dead_ssl_contexts: RefCell::default(),
             timer: Instant::now(),
-            lazy_compressor: None,
-            in_flight: ArrayHashMap::new(),
-            held: ArrayHashMap::new(),
+            lazy_compressor: RefCell::default(),
+            in_flight: RefCell::default(),
+            held: RefCell::default(),
+            custom_ssl_contexts: RefCell::default(),
+            alt_svc: RefCell::default(),
+            h3_context: Cell::default(),
+            file_copy_buffer: RefCell::default(),
         }
     }
 }
@@ -269,47 +238,49 @@ impl HttpThread {
     /// `Instant::elapsed().as_nanos()` is u128; checked narrow to u64 —
     /// overflows only after ~584 years of process uptime.
     #[inline]
-    fn timer_read(&self) -> u64 {
+    pub(crate) fn timer_read(&self) -> u64 {
         u64::try_from(self.timer.elapsed().as_nanos()).expect("int cast")
     }
 
-    pub(crate) fn deflater(&mut self) -> &mut CompressorState {
-        self.lazy_compressor.get_or_insert_with(|| CompressorState {
-            compressor: Default::default(),
-            shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+    pub(crate) fn deflater(&self) -> RefMut<'_, CompressorState> {
+        RefMut::map(self.lazy_compressor.borrow_mut(), |state| {
+            state.get_or_insert_with(|| CompressorState {
+                compressor: Default::default(),
+                shared_buffer: Vec::with_capacity(SHARED_BUFFER_LEN),
+            })
         })
     }
 
     /// One-shot lazy init of the default HTTPS context. See
     /// [`HttpThread::lazy_https_init`] for rationale. Called on the HTTP
-    /// thread by `connect::<true>` and `default_ssl_ctx`; the `Option::take`
+    /// thread by `connect::<true>` and `default_ssl_ctx`; the `Cell::take`
     /// is the once-guard. On failure, `on_init_error` diverges.
     #[inline]
-    fn ensure_https_context_init(&mut self) {
+    fn ensure_https_context_init(&self) {
         if let Some(opts) = self.lazy_https_init.take() {
             self.init_https_context_cold(&opts);
         }
     }
 
     #[cold]
-    fn init_https_context_cold(&mut self, opts: &InitOpts) {
+    fn init_https_context_cold(&self, opts: &InitOpts) {
         if let Err(err) = self.https_context.init_with_thread_opts(opts) {
             (opts.on_init_error)(err, opts);
         }
     }
 
     /// A new reference to the default HTTPS context's `SSL_CTX`, which holds the CA options of [`InitOpts`].
-    fn default_ssl_ctx(&mut self) -> OwnedSslCtx {
+    fn default_ssl_ctx(&self) -> OwnedSslCtx {
         self.ensure_https_context_init();
         self.https_context
             .secure
-            .clone()
+            .read(Option::clone)
             .expect("init_with_thread_opts sets `secure` or diverges")
     }
 
     /// The `SSL_CTX` of a TLS connection over TCP with these options: the default one, unless they need their own.
     pub(crate) fn ssl_ctx_for(
-        &mut self,
+        &'static self,
         tls: Option<&ssl_config::SharedPtr>,
     ) -> crate::Result<OwnedSslCtx> {
         let Some(tls) = tls.filter(|tls| tls.get().requires_custom_request_ctx) else {
@@ -317,17 +288,15 @@ impl HttpThread {
         };
         Ok(self
             .custom_https_context(tls)?
+            .context
             .secure
-            .clone()
+            .read(Option::clone)
             .expect("init_with_config sets `secure` or fails"))
     }
 
     /// The `SSL_CTX` of this config's HTTP/3 connections. Fails like `custom_https_context`.
-    pub(crate) fn quic_ssl_ctx(
-        &mut self,
-        tls: &ssl_config::SharedPtr,
-    ) -> crate::Result<OwnedSslCtx> {
-        let entry = self.ssl_context_cache_entry(tls);
+    pub(crate) fn quic_ssl_ctx(&self, tls: &ssl_config::SharedPtr) -> crate::Result<OwnedSslCtx> {
+        let mut entry = self.ssl_context_cache_entry(tls);
         let mut err = uws::create_bun_socket_error_t::none;
         if entry.quic.is_none() {
             entry.quic = tls
@@ -344,26 +313,16 @@ impl HttpThread {
 
     /// The context of this config's TCP connections.
     fn custom_https_context(
-        &mut self,
+        &'static self,
         tls: &ssl_config::SharedPtr,
-    ) -> crate::Result<RefPtr<NewHttpContext<true>>> {
-        let entry = self.ssl_context_cache_entry(tls);
+    ) -> crate::Result<RefPtr<CustomSslContext>> {
+        let mut entry = self.ssl_context_cache_entry(tls);
         if let Some(ctx) = &entry.tcp {
             return Ok(ctx.clone());
         }
-        let ctx = RefPtr::new(NewHttpContext::<true> {
-            ref_count: Cell::new(1),
-            pending_sockets: crate::http_context::LazyPool::new(),
-            pending_unix_sockets: crate::http_context::LazyPool::new(),
-            park_seq: 0,
-            group: uws::SocketGroup::default(),
-            secure: None,
-            active_h2_sessions: Vec::new(),
-            pending_h2_connects: Vec::new(),
-            session_cache: crate::session_cache::SessionCache::new(),
-        });
-        // `init_with_config` fails before `group.init()` runs, which `impl Drop for HTTPContext` tolerates.
-        https_context_mut(&ctx)
+        let ctx = CustomSslContext::new(self);
+        // `init_with_config` fails before `group.init()` runs, which `DeadSslContext` tolerates.
+        ctx.context
             .init_with_config(tls.get())
             .map_err(|err| match err {
                 InitError::InvalidCRL => crate::Error::InvalidCRL,
@@ -378,14 +337,15 @@ impl HttpThread {
 
     /// The cache entry of an interned config, empty on first use.
     fn ssl_context_cache_entry(
-        &mut self,
+        &self,
         tls: &ssl_config::SharedPtr,
-    ) -> &'static mut SslContextCacheEntry {
+    ) -> RefMut<'_, SslContextCacheEntry> {
         self.evict_stale_ssl_contexts();
         let now = self.timer_read();
         let config: *const SSLConfig = tls.get();
-        if !custom_ssl_context_map().contains(&config) {
-            let _ = custom_ssl_context_map().put(
+        let mut map = self.custom_ssl_contexts.borrow_mut();
+        if !map.contains(&config) {
+            let _ = map.put(
                 config,
                 SslContextCacheEntry {
                     tcp: None,
@@ -394,18 +354,19 @@ impl HttpThread {
                     _config_ref: tls.clone(),
                 },
             );
-            if custom_ssl_context_map().count() > SSL_CONTEXT_CACHE_MAX_SIZE {
-                evict_oldest_ssl_context();
+            if map.count() > SSL_CONTEXT_CACHE_MAX_SIZE {
+                evict_oldest_ssl_context(&mut map);
             }
         }
-        let entry = custom_ssl_context_map()
-            .get_mut(&config)
-            .expect("the newest entry is never the one evicted");
+        let mut entry = RefMut::map(map, |map| {
+            map.get_mut(&config)
+                .expect("the newest entry is never the one evicted")
+        });
         entry.last_used_ns = now;
         entry
     }
 
-    pub(crate) fn connect<const IS_SSL: bool>(&mut self, mut client: InFlightRequest) {
+    pub(crate) fn connect<const IS_SSL: bool>(&'static self, mut client: InFlightRequest) {
         if IS_SSL {
             // First SSL connect: materialize the default HTTPS `SSL_CTX` +
             // socket group now (deferred from `on_start`). Runs once; every
@@ -425,15 +386,15 @@ impl HttpThread {
                     Err(err) => return client.fail(err),
                 };
                 client.set_custom_ssl_ctx(ctx.clone());
-                return Self::dial(https_context_mut(&ctx), client);
+                return Self::dial(&ctx.context, client);
             }
-            return Self::dial(&mut self.https_context, client);
+            return Self::dial(&self.https_context, client);
         }
-        Self::dial(&mut self.http_context, client)
+        Self::dial(&self.http_context, client)
     }
 
     /// Open the connection for `client` on `ctx`: unix path, HTTP proxy, or direct.
-    fn dial<const IS_SSL: bool>(ctx: &mut NewHttpContext<IS_SSL>, client: InFlightRequest) {
+    fn dial<const IS_SSL: bool>(ctx: &NewHttpContext<IS_SSL>, client: InFlightRequest) {
         if !client.unix_socket_path.is_empty() {
             return ctx.connect_socket(client);
         }
@@ -450,9 +411,9 @@ impl HttpThread {
     }
 
     /// Evict SSL context cache entries that haven't been used for ssl_context_cache_ttl_ns.
-    fn evict_stale_ssl_contexts(&mut self) {
+    fn evict_stale_ssl_contexts(&self) {
         let now = self.timer_read();
-        let map = custom_ssl_context_map();
+        let mut map = self.custom_ssl_contexts.borrow_mut();
         let mut i: usize = 0;
         while i < map.count() {
             let entry_last_used = map.values()[i].last_used_ns;
@@ -466,14 +427,14 @@ impl HttpThread {
 
     /// `None` unless the request has started and its last result hasn't gone out.
     fn carrier_of(&self, async_http_id: u64) -> Option<Carrier> {
-        let http = *self.in_flight.get(&async_http_id)?;
+        let http = *self.in_flight.borrow().get(&async_http_id)?;
         const { assert!(!core::mem::needs_drop::<Carrier>()) };
         // SAFETY: live until `finish` takes it out of `in_flight`, and not borrowed between two events.
         // The caller drops the copy within this tick.
         Some(unsafe { (&raw const (*http.as_ptr()).client.carrier).read() })
     }
 
-    fn drain_queued_shutdowns(&mut self) {
+    fn drain_queued_shutdowns(&self) {
         loop {
             // socket.close() can potentially be slow
             // Let's not block other threads while this runs.
@@ -481,9 +442,9 @@ impl HttpThread {
 
             for http in &queued_shutdowns {
                 match self.carrier_of(http.async_http_id) {
-                    Some(carrier) => carrier.abort(http.async_http_id),
+                    Some(carrier) => carrier.abort(self, http.async_http_id),
                     // Still in `INBOX.tasks` / `deferred_tasks`, or already done. `drain_events` scans those even when `active >= max`.
-                    None => self.has_pending_queued_abort = true,
+                    None => self.has_pending_queued_abort.set(true),
                 }
             }
             let len = queued_shutdowns.len();
@@ -495,7 +456,7 @@ impl HttpThread {
         }
     }
 
-    fn drain_queued_writes(&mut self) {
+    fn drain_queued_writes(&self) {
         loop {
             let queued_writes = core::mem::take(&mut *INBOX.writes.lock());
             for write in &queued_writes {
@@ -512,7 +473,7 @@ impl HttpThread {
         }
     }
 
-    fn drain_queued_cert_check_resumes(&mut self) {
+    fn drain_queued_cert_check_resumes(&self) {
         loop {
             let queued_cert_check_resumes = core::mem::take(&mut *INBOX.cert_check_resumes.lock());
             for resume in &queued_cert_check_resumes {
@@ -529,7 +490,7 @@ impl HttpThread {
         }
     }
 
-    fn drain_queued_pool_closes(&mut self) {
+    fn drain_queued_pool_closes(&self) {
         // Read before writing so an idle tick leaves the cache line shared. The
         // flag is a hint: the queue is published by its lock, and the producer
         // wakes the loop after raising the flag.
@@ -540,48 +501,45 @@ impl HttpThread {
             for pool_id in queued {
                 self.http_context.close_idle_sockets(pool_id);
                 self.https_context.close_idle_sockets(pool_id);
-                for ctx in custom_ssl_context_map()
-                    .values()
-                    .iter()
-                    .flat_map(|e| &e.tcp)
-                {
-                    https_context_mut(ctx).close_idle_sockets(pool_id);
+                for entry in self.custom_ssl_contexts.borrow().values() {
+                    if let Some(ctx) = &entry.tcp {
+                        ctx.context.close_idle_sockets(pool_id);
+                    }
                 }
-                if !crate::is_h3_removed() {
-                    h3::ClientContext::close_idle_sessions(pool_id);
+                if let Some(ctx) = self.h3_context.get() {
+                    ctx.close_idle_sessions(pool_id);
                 }
             }
         }
     }
 
     /// One resume per request. A resume can queue the next one, which waits for the next turn.
-    fn drain_queued_receive_resumes(&mut self) {
+    fn drain_queued_receive_resumes(&self) {
         let mut queued = core::mem::take(&mut *INBOX.receive_resumes.lock());
         queued.sort_numbers();
         queued.dedup();
         for id in queued {
             if let Some(carrier) = self.carrier_of(id) {
-                carrier.receive_resumed(id);
+                carrier.receive_resumed(self, id);
             }
         }
     }
 
     /// Parks a request that found every connection taken. Parked requests start in the order they
     /// came, except that the ones with `yields_to_other_requests` start after all the others.
-    fn defer(&mut self, http: Box<AsyncHttp<'static>>) {
+    fn defer(&self, http: Box<AsyncHttp<'static>>) {
+        let mut deferred_tasks = self.deferred_tasks.borrow_mut();
         let yields = |http: &AsyncHttp<'static>| http.client.flags.yields_to_other_requests;
         // The list keeps the requests that yield at its end, so the last one tells if there are any.
-        if yields(&http) || !self.deferred_tasks.last().is_some_and(|last| yields(last)) {
-            self.deferred_tasks.push(http);
+        if yields(&http) || !deferred_tasks.last().is_some_and(|last| yields(last)) {
+            deferred_tasks.push(http);
             return;
         }
-        let first_that_yields = self
-            .deferred_tasks
-            .partition_point(|parked| !yields(parked));
-        self.deferred_tasks.insert(first_that_yields, http);
+        let first_that_yields = deferred_tasks.partition_point(|parked| !yields(parked));
+        deferred_tasks.insert(first_that_yields, http);
     }
 
-    pub(crate) fn drain_events(&mut self) {
+    fn drain_events(&'static self) {
         // Process any pending writes **before** aborting.
         self.drain_queued_receive_resumes();
         self.drain_queued_writes();
@@ -605,7 +563,7 @@ impl HttpThread {
         // `has_pending_queued_abort` for any id it couldn't find in the `in_flight`
         // tracker. If that's clear, there's nothing to fail-fast and nothing can
         // start, so don't walk the lists.
-        if active >= max && !self.has_pending_queued_abort {
+        if active >= max && !self.has_pending_queued_abort.get() {
             return;
         }
 
@@ -629,19 +587,19 @@ impl HttpThread {
         // out before iterating so the field reflects only tasks still waiting, and
         // reload `active` from the atomic after every start rather than tracking
         // it locally.
-        self.has_pending_queued_abort = false;
+        self.has_pending_queued_abort.set(false);
         {
-            let pending = core::mem::take(&mut self.deferred_tasks);
+            let pending = self.deferred_tasks.take();
             for http in pending {
                 let aborted = http.client.signals.get(crate::signals::Field::Aborted);
                 if aborted || active < max {
-                    InFlightRequest::start(http);
+                    InFlightRequest::start(self, http);
                     if cfg!(debug_assertions) {
                         count += 1;
                     }
                     active = ACTIVE_REQUESTS_COUNT.load(Ordering::Relaxed);
                 } else {
-                    self.deferred_tasks.push(http);
+                    self.deferred_tasks.borrow_mut().push(http);
                 }
             }
         }
@@ -655,7 +613,7 @@ impl HttpThread {
                 self.defer(http);
                 continue;
             }
-            InFlightRequest::start(http);
+            InFlightRequest::start(self, http);
             if cfg!(debug_assertions) {
                 count += 1;
             }
@@ -668,7 +626,7 @@ impl HttpThread {
     }
 
     pub(crate) fn has_unstarted_tasks(&self) -> bool {
-        !INBOX.tasks.is_empty() || !self.deferred_tasks.is_empty()
+        !INBOX.tasks.is_empty() || !self.deferred_tasks.borrow().is_empty()
     }
 
     pub fn schedule_receive_resume(async_http_id: u64) {
@@ -717,14 +675,14 @@ impl HttpThread {
 
     /// Everything this thread runs is inside `drain_events` or `tick`, and
     /// this runs between the two, so no socket callback is on the stack.
-    fn free_dead_ssl_contexts(&mut self) {
-        // One at a time: a context's `Drop` closes its sockets, and a close
+    fn free_dead_ssl_contexts(&self) {
+        // One at a time: a context closes its sockets, and a close
         // handler is free to drop the last ref of another context.
-        while let Some(ctx) = self.dead_ssl_contexts.pop() {
-            // SAFETY: `HTTPContext::destroy_between_ticks` pushed it at
-            // refcount zero, so this is the sole owner of the `RefPtr::new`
-            // allocation.
-            unsafe { bun_core::heap::destroy(ctx.as_ptr()) };
+        loop {
+            let Some(ctx) = self.dead_ssl_contexts.borrow_mut().pop() else {
+                break;
+            };
+            drop(ctx);
         }
     }
 
@@ -734,20 +692,20 @@ impl HttpThread {
     /// `global_exit()` waiting on us and will not process the completion);
     /// only `release_at_shutdown` runs so the owner can drop the ref it
     /// took for the in-flight callback.
-    fn dealloc_in_flight_for_exit(&mut self) {
+    fn dealloc_in_flight_for_exit(&self) {
         bun_core::scoped_log!(
             HTTPThread,
             "dealloc_in_flight_for_exit: in_flight={} deferred={}",
-            self.in_flight.len(),
-            self.deferred_tasks.len()
+            self.in_flight.borrow().len(),
+            self.deferred_tasks.borrow().len()
         );
-        for http in core::mem::take(&mut self.deferred_tasks) {
+        for http in self.deferred_tasks.take() {
             http.release_at_shutdown();
         }
         while let Some(http) = self.pop_queued_task() {
             http.release_at_shutdown();
         }
-        for http in core::mem::take(&mut self.in_flight).values() {
+        for http in self.in_flight.take().values() {
             // SAFETY: from a `Box`. Its `InFlightRequest` is not used again: this thread parks for good.
             unsafe { bun_core::heap::take(http.as_ptr()) }.release_at_shutdown();
         }
@@ -775,15 +733,14 @@ impl HttpThread {
         }
     }
 
-    fn pop_queued_task(&mut self) -> Option<Box<AsyncHttp<'static>>> {
+    fn pop_queued_task(&self) -> Option<Box<AsyncHttp<'static>>> {
         // SAFETY: there is one `HttpThread`, and nothing else pops.
         unsafe { INBOX.tasks.pop() }
     }
 }
 
 /// Evict the least-recently-used SSL context cache entry.
-fn evict_oldest_ssl_context() {
-    let map = custom_ssl_context_map();
+fn evict_oldest_ssl_context(map: &mut ArrayHashMap<*const SSLConfig, SslContextCacheEntry>) {
     if map.count() == 0 {
         return;
     }
@@ -802,7 +759,7 @@ fn evict_oldest_ssl_context() {
 #[inline]
 fn assert_request_sockets_alive(thread: &HttpThread) {
     if cfg!(debug_assertions) {
-        for &id in thread.in_flight.keys() {
+        for &id in thread.in_flight.borrow().keys() {
             let carrier = thread.carrier_of(id);
             let socket = match &carrier {
                 Some(Carrier::Tcp(socket)) => socket.get().socket,
@@ -816,8 +773,6 @@ fn assert_request_sockets_alive(thread: &HttpThread) {
     }
 }
 
-use core::cell::Cell;
-
 // ═══════════════════════════════════════════════════════════════════════════
 // init / on_start / process_events — uses `bun_event_loop::MiniEventLoop`
 // (`on_start` calls
@@ -829,7 +784,7 @@ mod _event_loop_draft {
     use super::*;
     use std::sync::Once;
 
-    static INIT_ONCE: Once = Once::new();
+    pub(super) static INIT_ONCE: Once = Once::new();
     // Note: `Builder::spawn` allocates an `Arc<thread::Inner>` (48 B)
     // shared between the `JoinHandle` and the new thread's TLS `current()`.
     // Dropping the handle leaves the only strong ref inside the spawned
@@ -847,15 +802,6 @@ mod _event_loop_draft {
     }
 
     fn init_once(opts: &InitOpts) {
-        // Initialize the global (with timer
-        // started on the calling thread) BEFORE spawning, so `on_start`'s
-        // `crate::http_thread()` finds it initialized and can fill in the contexts.
-        // SAFETY: `init_once` runs under `Once`; only the thread spawned below
-        // reads `HTTP_THREAD`.
-        unsafe {
-            (*crate::HTTP_THREAD.get()).write(HttpThread::new());
-        }
-        crate::HTTP_THREAD_INIT.store(true, core::sync::atomic::Ordering::Release);
         let opts_copy = opts.clone();
         let thread = std::thread::Builder::new()
             .stack_size(bun_threading::thread_pool::DEFAULT_THREAD_STACK_SIZE as usize)
@@ -917,8 +863,8 @@ mod _event_loop_draft {
             }
         }
 
-        crate::HTTP_THREAD.claim();
-        let thread = crate::http_thread();
+        let thread = &*Box::leak(Box::new(HttpThread::new()));
+        bun_core::asan::ignore_object(core::ptr::from_ref(thread).cast());
         thread.http_context.init();
         // `https_context.init_with_thread_opts` eagerly builds the BoringSSL
         // `SSL_CTX` and the default root-CA store (`us_get_default_ca_store`),
@@ -941,7 +887,7 @@ mod _event_loop_draft {
             // No CA config — safe to defer the ~0.7 ms / ~400 KB root-cert
             // parse to the first SSL connect (warm-cache `bun install` makes
             // none).
-            thread.lazy_https_init = Some(opts);
+            thread.lazy_https_init.set(Some(opts));
         }
         let uws_loop = core::ptr::from_ref(loop_.loop_).cast_mut();
         INBOX.uws_loop.store(uws_loop, Ordering::Release);
@@ -949,7 +895,7 @@ mod _event_loop_draft {
     }
 
     impl HttpThread {
-        fn process_events(&mut self, loop_: &MiniEventLoop) -> ! {
+        fn process_events(&'static self, loop_: &MiniEventLoop) -> ! {
             let uws_loop = loop_.loop_;
             uws_loop.num_polls.set(uws_loop.num_polls.get().max(2));
 
@@ -996,9 +942,9 @@ static SHUTDOWN_DONE: (bun_threading::Guarded<bool>, bun_threading::Condvar) = (
     bun_threading::Condvar::new(),
 );
 
-/// Whether [`init`] has run; [`crate::http_thread`] panics before that.
+/// Whether [`init`] has run.
 pub fn is_initialized() -> bool {
-    crate::HTTP_THREAD_INIT.load(Ordering::Acquire)
+    _event_loop_draft::INIT_ONCE.is_completed()
 }
 
 /// Called from `bun_jsc::VirtualMachine::global_exit()` on the JS thread,

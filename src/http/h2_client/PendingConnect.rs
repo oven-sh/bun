@@ -5,6 +5,7 @@
 use core::ptr::NonNull;
 
 use bun_core::strings;
+use bun_ptr::CellExt as _;
 
 use crate::InFlightRequest;
 use crate::NewHTTPContext;
@@ -51,12 +52,12 @@ impl PendingConnect {
     /// Box until scope exit.
     pub(crate) fn unregister_from(
         this: *const Self,
-        ctx: &mut NewHTTPContext<true>,
+        ctx: &NewHTTPContext<true>,
     ) -> Option<Box<Self>> {
-        let list = &mut ctx.pending_h2_connects;
-        // reshaped for borrowck (was `for + swapRemove + return`)
-        list.iter()
-            .position(|p| core::ptr::eq(&raw const **p, this))
-            .map(|i| list.swap_remove(i))
+        ctx.pending_h2_connects.with_taken(|list| {
+            list.iter()
+                .position(|p| core::ptr::eq(&raw const **p, this))
+                .map(|i| list.swap_remove(i))
+        })
     }
 }

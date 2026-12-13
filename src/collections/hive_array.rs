@@ -79,7 +79,7 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
     }
 
     #[inline]
-    pub fn find_first_unset(&self) -> Option<usize> {
+    fn find_first_unset(&self) -> Option<usize> {
         let mut i = 0;
         while i < Self::NUM_WORDS {
             let live_mask = if i + 1 == Self::NUM_WORDS {
@@ -99,21 +99,6 @@ impl<const CAPACITY: usize> HiveBitSet<CAPACITY> {
     /// Forward iterator over set bits. Mirrors `IntegerBitSet::iter_set`.
     #[inline]
     pub fn iter_set(&self) -> HiveBitSetIter<CAPACITY> {
-        self.iterator::<true, true>()
-    }
-
-    /// Signature mirrors `IntegerBitSet::iterator` so existing
-    /// `hive.used.iterator::<true, true>()` callers compile unchanged. Only
-    /// the `<KIND_SET=true, DIR_FWD=true>` combination is implemented (the
-    /// only one used in-tree); other params assert.
-    #[inline]
-    pub fn iterator<const KIND_SET: bool, const DIR_FWD: bool>(&self) -> HiveBitSetIter<CAPACITY> {
-        const {
-            assert!(
-                KIND_SET && DIR_FWD,
-                "HiveBitSet::iterator only supports <true,true>"
-            )
-        };
         // Snapshot the live words into a non-`Cell` array so the iterator can
         // outlive transient mutations of the source bitset.
         HiveBitSetIter {
@@ -188,16 +173,6 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
         // `buffer: [UnsafeCell<MaybeUninit<T>>; CAPACITY]` intentionally untouched.
     }
 
-    /// Heap-allocate an empty hive without staging `Self` on the stack.
-    pub fn new_boxed() -> Box<Self> {
-        let mut out = Box::<Self>::new_uninit();
-        // SAFETY: fresh aligned allocation; `init_in_place` writes the only field that needs it.
-        unsafe {
-            Self::init_in_place(out.as_mut_ptr());
-            out.assume_init()
-        }
-    }
-
     /// Raw pointer to slot `index`. Carries the slot's `UnsafeCell` tag so
     /// it survives later `&self` reborrows. Safe to obtain; deref requires
     /// the slot to be claimed and initialized.
@@ -207,7 +182,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
     }
 
     /// Reserves a slot to [`write`](HiveSlot::write). `None` if the hive is full.
-    pub fn claim(&self) -> Option<HiveSlot<'_, T, CAPACITY>> {
+    fn claim(&self) -> Option<HiveSlot<'_, T, CAPACITY>> {
         let index = self.used.find_first_unset()?;
         self.used.set(index);
         let slot = NonNull::from_ref(&self.buffer[index]).cast::<MaybeUninit<T>>();
@@ -216,13 +191,6 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
             slot,
             owner: Some(self),
         })
-    }
-
-    pub fn at(&self, index: usize) -> *mut T {
-        debug_assert!(index < CAPACITY);
-        let ret = self.ptr_at(index);
-        asan::assert_unpoisoned(ret.cast::<u8>());
-        ret
     }
 
     fn index_of(&self, value: *const T) -> Option<usize> {
@@ -251,7 +219,7 @@ impl<T, const CAPACITY: usize> HiveArray<T, CAPACITY> {
     /// If `value` points into this hive, it must point to a fully-initialized
     /// `T` previously handed out by this hive and written by the caller. The slot is dropped in place; passing a moved-from or
     /// uninitialized slot is UB for `T` with drop glue.
-    pub unsafe fn put(&self, value: *mut T) -> bool {
+    unsafe fn put(&self, value: *mut T) -> bool {
         let Some(index) = self.index_of(value) else {
             return false;
         };
@@ -663,18 +631,16 @@ mod tests {
     }
 
     #[test]
-    fn at_returns_claimed_slot() {
+    fn ptr_at_returns_claimed_slot() {
         let a = HiveArray::<u64, 4>::init();
         let p0 = a.claim().unwrap().write(100);
         let p1 = a.claim().unwrap().write(200);
-        assert_eq!(a.at(0), p0.as_ptr());
-        assert_eq!(a.at(1), p1.as_ptr());
         assert_eq!(a.ptr_at(0), p0.as_ptr());
         assert_eq!(a.ptr_at(1), p1.as_ptr());
         // SAFETY: both slots are initialized.
         unsafe {
-            assert_eq!(*a.at(0), 100);
-            assert_eq!(*a.at(1), 200);
+            assert_eq!(*a.ptr_at(0), 100);
+            assert_eq!(*a.ptr_at(1), 200);
         }
         // SAFETY: only token for its slot.
         assert!(unsafe { a.put(p0.as_ptr()) });
@@ -918,12 +884,6 @@ mod tests {
         assert_eq!(a.used.find_first_unset(), Some(0));
 
         let mut it = a.used.iter_set();
-        assert_eq!(it.next(), Some(1));
-        assert_eq!(it.next(), Some(3));
-        assert_eq!(it.next(), None);
-
-        // The explicit-param form is the same as iter_set().
-        let mut it = a.used.iterator::<true, true>();
         assert_eq!(it.next(), Some(1));
         assert_eq!(it.next(), Some(3));
         assert_eq!(it.next(), None);

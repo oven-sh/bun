@@ -14,9 +14,9 @@ use crate::{
 };
 use bun_boringssl::ssl_ctx_setup;
 use bun_boringssl_sys::OwnedSslCtx;
-use bun_collections::{HiveArray, TaggedPtrUnion};
-use bun_core::{Timespec, strings};
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_collections::TaggedPtrUnion;
+use bun_core::{BoundedArray, Timespec, strings};
+use bun_ptr::{AliasableBox, CellExt as _, RefPtr, VecCellExt as _};
 use bun_uws as uws;
 use bun_uws::vtable::SocketWithExt;
 
@@ -26,35 +26,35 @@ const POOL_SIZE: usize = 64;
 const UNIX_POOL_SIZE: usize = 128;
 pub(crate) const MAX_KEEPALIVE_HOSTNAME: usize = 128;
 
-/// The const-generic `SSL` is load-bearing for monomorphization (gates hot
-/// inner-loop branches); do not demote to a runtime bool.
 #[derive(bun_ptr::CellRefCounted)]
-#[ref_count(destroy = Self::destroy_between_ticks)]
-pub struct HTTPContext<const SSL: bool> {
-    /// Heap-allocated custom-SSL contexts only. The cache entry in
-    /// custom_ssl_context_map holds 1; each in-flight HTTPClient that set
+#[ref_count(destroy_box = Self::destroy_between_ticks)]
+pub(crate) struct CustomSslContext {
+    /// The entry in `custom_ssl_contexts` holds 1; each in-flight HTTPClient that set
     /// `client.custom_ssl_ctx = this` holds 1. Eviction drops the cache
     /// ref but the context survives until the last client releases it,
     /// so deinit() never runs while a request is mid-flight. The last deref
-    /// does not run it in place either, see `destroy_between_ticks`. The global
-    /// http_context/https_context start at 1 and are never deref'd.
-    pub(crate) ref_count: Cell<u32>,
-    pub(crate) pending_sockets: LazyPool<SSL, POOL_SIZE>,
-    pub(crate) pending_unix_sockets: LazyPool<SSL, UNIX_POOL_SIZE>,
-    /// Incremented per park; the lowest value in a full pool is evicted.
-    pub(crate) park_seq: u64,
+    /// does not run it in place either, see `destroy_between_ticks`.
+    ref_count: Cell<u32>,
+    thread: &'static crate::HTTPThread,
+    pub(crate) context: HTTPContext<true>,
+}
+
+/// `SSL` gates hot inner-loop branches by monomorphization; do not demote it to a runtime bool.
+#[derive(Default)]
+pub struct HTTPContext<const SSL: bool> {
+    pending_sockets: LazyPool<SSL, POOL_SIZE>,
+    pending_unix_sockets: LazyPool<SSL, UNIX_POOL_SIZE>,
     /// Embedded sweep/iteration list-head for every socket this context
     /// owns (active clients + pooled keepalive). Address-stable: this
-    /// struct is either a `http_thread.{http,https}_context` static or a
-    /// `bun.default_allocator.create()` for custom-SSL entries.
-    pub(crate) group: uws::SocketGroup,
+    /// struct is a field of `HttpThread` or `CustomSslContext`.
+    group: uws::SocketGroup,
     /// Built from this context's SSLConfig (or the default `request_cert=1`
     /// opts). Only meaningful when `SSL`.
-    pub(crate) secure: Option<OwnedSslCtx>,
+    pub(crate) secure: Cell<Option<OwnedSslCtx>>,
     /// HTTP/2 sessions with at least one active stream or an unanswered
     /// liveness PING, available for concurrent attachment if `hasHeadroom()`.
     /// Each entry holds a ref.
-    pub(crate) active_h2_sessions: Vec<RefPtr<h2::ClientSession>>,
+    active_h2_sessions: Cell<Vec<RefPtr<h2::ClientSession>>>,
     /// HTTPClients whose fresh TLS connect is in flight and whose request
     /// is h2-capable. Subsequent h2-capable requests to the same origin
     /// coalesce onto the first one's session once ALPN resolves rather
@@ -63,27 +63,107 @@ pub struct HTTPContext<const SSL: bool> {
     // load-bearing: `client.pending_h2` holds `NonNull<PendingConnect>`
     // into the box interior; unboxing would dangle it on `Vec` realloc.
     #[expect(clippy::vec_box)]
-    pub(crate) pending_h2_connects: Vec<Box<h2::PendingConnect>>,
+    pub(crate) pending_h2_connects: Cell<Vec<Box<h2::PendingConnect>>>,
     /// Client-side TLS session cache; populated only when `SSL`.
     pub(crate) session_cache: crate::session_cache::SessionCache,
 }
 
 /// Keep-alive pool storage, allocated on the first park.
-pub(crate) struct LazyPool<const SSL: bool, const N: usize>(
-    Option<Box<HiveArray<PooledSocket<SSL>, N>>>,
-);
+#[derive(Default)]
+struct LazyPool<const SSL: bool, const N: usize>(Cell<Option<Box<Pool<SSL, N>>>>);
 
 impl<const SSL: bool, const N: usize> LazyPool<SSL, N> {
-    pub(crate) const fn new() -> Self {
-        Self(None)
+    fn park(&self, pooled: PooledSocket<SSL>, options: crate::PoolOptions) {
+        const { assert!(N <= u128::BITS as usize) };
+        let mut pool = self.0.take().unwrap_or_default();
+        HTTPContext::park_in(&mut pool, pooled, options);
+        self.0.put_back(Some(pool));
     }
 
-    fn get(&self) -> Option<&HiveArray<PooledSocket<SSL>, N>> {
-        self.0.as_deref()
+    fn find(&self, key: &PoolKey<'_>) -> Option<ExistingSocket<SSL>> {
+        (self.0).with_taken(|pool| HTTPContext::find_in(pool.as_mut()?, key))
     }
 
-    fn get_or_init(&mut self) -> &HiveArray<PooledSocket<SSL>, N> {
-        self.0.get_or_insert_with(HiveArray::new_boxed)
+    fn read_entry<R>(&self, index: usize, f: impl FnOnce(&PooledSocket<SSL>) -> R) -> R {
+        (self.0).read(|pool| f(pool.as_ref().expect("allocated by park").at(index)))
+    }
+
+    fn remove(&self, index: usize) {
+        (self.0).with_taken(|pool| pool.as_mut().expect("allocated by park").remove(index));
+    }
+
+    fn close_if(&self, kind: uws::CloseKind, f: impl Fn(&PooledSocket<SSL>) -> bool) {
+        self.0.with_taken(|pool| {
+            let Some(pool) = pool else { return };
+            for index in pool.used_indexes() {
+                if f(pool.at(index)) {
+                    pool.close(index, kind);
+                }
+            }
+        });
+    }
+}
+
+#[derive(Default)]
+struct Pool<const SSL: bool, const N: usize> {
+    slots: BoundedArray<Option<PooledSocket<SSL>>, N>,
+    /// Bit `i` is set if `slots[i]` is `Some`.
+    used: u128,
+    /// Incremented per park; the lowest value in a full pool is evicted.
+    park_seq: u64,
+}
+
+impl<const SSL: bool, const N: usize> Pool<SSL, N> {
+    /// The indexes of the slots that are occupied at the time of the call.
+    fn used_indexes(&self) -> impl Iterator<Item = usize> + use<SSL, N> {
+        let mut used = self.used;
+        core::iter::from_fn(move || {
+            let index = used.trailing_zeros();
+            used &= used.checked_sub(1)?;
+            Some(index as usize)
+        })
+    }
+
+    fn at(&self, index: usize) -> &PooledSocket<SSL> {
+        self.slots[index].as_ref().expect("in use")
+    }
+
+    /// The index of the longest-idle entry that matches `f`, and the number of matches.
+    fn oldest(&self, f: impl Fn(&PooledSocket<SSL>) -> bool) -> (Option<usize>, usize) {
+        let mut count = 0;
+        let oldest = self
+            .used_indexes()
+            .filter(|&index| f(self.at(index)))
+            .inspect(|_| count += 1)
+            .min_by_key(|&index| self.at(index).park_seq);
+        (oldest, count)
+    }
+
+    fn insert(&mut self, index: usize, pooled: PooledSocket<SSL>) -> &PooledSocket<SSL> {
+        self.used |= 1 << index;
+        self.park_seq += 1;
+        let pooled = self.slots[index].insert(pooled);
+        pooled.park_seq = self.park_seq;
+        pooled
+    }
+
+    /// Also marks the socket as dead.
+    fn remove(&mut self, index: usize) -> ExistingSocket<SSL> {
+        self.used &= !(1 << index);
+        let pooled = self.slots[index].take().expect("in use");
+        HTTPContext::set_socket_ext(pooled.http_socket.get(), dead_socket());
+        ExistingSocket {
+            socket: pooled.http_socket,
+            tunnel: pooled.proxy_tunnel,
+            h2_session: pooled.h2_session,
+            verification: pooled.verification,
+            endpoints: pooled.endpoints,
+        }
+    }
+
+    fn close(&mut self, index: usize, kind: uws::CloseKind) {
+        let ExistingSocket { socket, .. } = self.remove(index);
+        socket.get().close(kind);
     }
 }
 
@@ -106,9 +186,7 @@ impl<const SSL: bool> bun_ptr::tagged_pointer::UnionMember<ActiveSocketTypes<SSL
 {
     const TAG: bun_ptr::tagged_pointer::TagType = 1023;
 }
-impl<const SSL: bool> bun_ptr::tagged_pointer::UnionMember<ActiveSocketTypes<SSL>>
-    for PooledSocket<SSL>
-{
+impl<const SSL: bool> bun_ptr::tagged_pointer::UnionMember<ActiveSocketTypes<SSL>> for PoolSlot {
     const TAG: bun_ptr::tagged_pointer::TagType = 1022;
 }
 impl<const SSL: bool> bun_ptr::tagged_pointer::UnionMember<ActiveSocketTypes<SSL>>
@@ -117,27 +195,11 @@ impl<const SSL: bool> bun_ptr::tagged_pointer::UnionMember<ActiveSocketTypes<SSL
     const TAG: bun_ptr::tagged_pointer::TagType = 1021;
 }
 
-/// Typed accessors for the `ActiveSocket` tagged-pointer recovered from a
-/// socket's ext slot. Centralises the `unsafe { &mut *ptr }` upgrade that the
-/// socket-event dispatch handlers (and HTTPThread queue drains) repeat at
-/// every site.
-///
-/// INVARIANT: a tagged pointer stored in a live
-/// socket's ext slot identifies an object that is alive for the duration of
-/// the dispatched callback —
-/// `h2::ClientSession` while it is in `active_h2_sessions`, `PooledSocket`
-/// while its HiveArray bit is set. All accesses are HTTP-thread-only, so no
-/// concurrent `&mut` exists. Callers obtain the tagged value via
-/// [`HTTPContext::enter_client`] and
-/// must not retain the returned reference past the callback.
-///
-/// An h2 session is handed out as a new ref rather than a `&mut`:
-/// its entry points release the registry's ref themselves (the socket closing, or
-/// the last request finishing on an unpoolable connection), so a `&mut`
-/// argument to them could be freed while still live.
+/// INVARIANT: a tagged `h2::ClientSession` is kept alive by a ref that the registry or the running function owns.
 pub(crate) trait ActiveSocketExt<const SSL: bool>: Copy {
     fn session(self) -> Option<RefPtr<h2::ClientSession>>;
-    fn pooled_mut<'a>(self) -> Option<&'a mut PooledSocket<SSL>>;
+    /// The transport, which selects the pool, and the slot index in that pool.
+    fn pooled(self) -> Option<(Transport, usize)>;
 }
 
 impl<const SSL: bool> ActiveSocketExt<SSL> for ActiveSocket<SSL> {
@@ -148,11 +210,28 @@ impl<const SSL: bool> ActiveSocketExt<SSL> for ActiveSocket<SSL> {
         Some(unsafe { RefPtr::init_ref(session.as_ptr()) })
     }
     #[inline]
-    fn pooled_mut<'a>(self) -> Option<&'a mut PooledSocket<SSL>> {
-        // SAFETY: see [`ActiveSocketExt`] trait-level INVARIANT — the tagged pointer
-        // identifies an object live for the dispatched callback, HTTP-thread-only.
-        self.get::<PooledSocket<SSL>>().map(|p| unsafe { &mut *p })
+    fn pooled(self) -> Option<(Transport, usize)> {
+        Some(PoolSlot::decode(self.get::<PoolSlot>()?.addr()))
     }
+}
+
+/// Tag of a pooled socket. The tagged word stores the transport and the slot index, not an address.
+struct PoolSlot;
+
+impl PoolSlot {
+    fn decode(word: usize) -> (Transport, usize) {
+        let transport = if word & 1 == Transport::Tcp as usize {
+            Transport::Tcp
+        } else {
+            Transport::Unix
+        };
+        (transport, word >> 1)
+    }
+}
+
+fn pooled_socket<const SSL: bool>(transport: Transport, index: usize) -> ActiveSocket<SSL> {
+    let word = index << 1 | transport as usize;
+    ActiveSocket::init(core::ptr::without_provenance::<PoolSlot>(word))
 }
 
 /// How the peer on a pooled connection was authenticated. Connections are
@@ -198,6 +277,7 @@ pub struct PooledSocket<const SSL: bool> {
     pub(crate) hostname_len: u8,
     pub(crate) port: u16,
     pub(crate) transport: Transport,
+    /// Set by `Pool::insert`.
     pub(crate) park_seq: u64,
     /// If you set `rejectUnauthorized` to `false`, the connection fails to verify,
     pub(crate) did_have_handshaking_error_while_reject_unauthorized_is_false: bool,
@@ -207,8 +287,6 @@ pub struct PooledSocket<const SSL: bool> {
     pub(crate) verification: PeerVerification,
     /// `SSLConfig::content_hash` of the config this socket was created with; 0 = default context.
     pub(crate) ssl_config_hash: u64,
-    /// The context that owns this pooled socket's memory (for returning to correct pool).
-    pub(crate) owner: *mut HTTPContext<SSL>,
     /// If this socket carries an established CONNECT tunnel (HTTPS through
     /// an HTTP proxy), the tunnel is preserved here.
     /// None for direct connections.
@@ -232,36 +310,6 @@ pub struct PooledSocket<const SSL: bool> {
     pub(crate) reuse_deadline_ns: u64,
     /// If the request that parked it was traced.
     pub(crate) endpoints: Option<Arc<Endpoints>>,
-}
-
-/// `&mut` access to a pooled / found-slot HTTP/2 session, for the field
-/// writes and idle-frame handling that cannot release the session. Anything
-/// that can (`adopt`, the socket events) goes through a `RefPtr`
-/// instead.
-///
-/// INVARIANT: the holder owns one ref on the session, a distinct heap
-/// allocation; HTTP-thread-only, so no concurrent `&mut`. Each call re-derives
-/// a fresh `&mut`, so callers may interleave raw `as_ptr()` reads.
-#[inline]
-#[allow(clippy::mut_from_ref)]
-fn h2_session_mut(s: &RefPtr<h2::ClientSession>) -> &mut h2::ClientSession {
-    // SAFETY: see INVARIANT above.
-    unsafe { &mut *s.as_ptr() }
-}
-
-/// Upgrade a `*mut PooledSocket<SSL>` returned by `HiveArray::at` to `&mut`.
-///
-/// INVARIANT: every caller obtains `p` from `pending_sockets.at(idx)` while
-/// iterating `pending_sockets.used` (the slot's `used` bit is set), so the
-/// slot is an initialised `PooledSocket` written by `release_socket`. The
-/// HiveArray data array is disjoint from the `used` bitset the iterator
-/// borrows, so the returned `&mut` does not alias it. HTTP-thread-only.
-/// Centralises the raw `&mut *socket_ptr` upgrade repeated at each HiveArray
-/// scan.
-#[inline]
-fn pooled_socket_mut<'a, const SSL: bool>(p: *mut PooledSocket<SSL>) -> &'a mut PooledSocket<SSL> {
-    // SAFETY: see INVARIANT above.
-    unsafe { &mut *p }
 }
 
 #[derive(Clone, Copy)]
@@ -306,15 +354,32 @@ impl<const SSL: bool> HTTPContext<SSL> {
         uws::SocketKind::HttpClient
     };
 
-    fn mark_tagged_socket_as_dead(socket: HTTPSocket<SSL>, tagged: ActiveSocket<SSL>) {
-        if tagged.is::<PooledSocket<SSL>>() {
-            // SAFETY: tag check above guarantees the pointer is a PooledSocket<SSL>.
-            unsafe {
-                Handler::<SSL>::add_memory_back_to_pool(tagged.as_unchecked::<PooledSocket<SSL>>());
-            }
-        }
+    /// The context that opened `socket`.
+    pub(crate) fn of<'a>(socket: HTTPSocket<'a, SSL>) -> &'a Self {
+        let socket = socket.socket.get().expect("connected");
+        assert!(socket.kind() == Self::KIND);
+        // SAFETY: only `open` creates a socket of this kind, and the contract of `SocketGroup::init` keeps the context
+        // in place while the handle is used.
+        unsafe { &*socket.group_owner() }
+    }
 
-        Self::set_socket_ext(socket, dead_socket());
+    fn mark_tagged_socket_as_dead(socket: HTTPSocket<SSL>, tagged: ActiveSocket<SSL>) {
+        match tagged.pooled() {
+            Some((Transport::Tcp, index)) => Self::of(socket).pending_sockets.remove(index),
+            Some((Transport::Unix, index)) => Self::of(socket).pending_unix_sockets.remove(index),
+            None => Self::set_socket_ext(socket, dead_socket()),
+        }
+    }
+
+    fn read_pool_entry<R>(
+        &self,
+        (transport, index): (Transport, usize),
+        f: impl FnOnce(&PooledSocket<SSL>) -> R,
+    ) -> R {
+        match transport {
+            Transport::Tcp => self.pending_sockets.read_entry(index, f),
+            Transport::Unix => self.pending_unix_sockets.read_entry(index, f),
+        }
     }
 
     pub(crate) fn mark_socket_as_dead(socket: HTTPSocket<SSL>) {
@@ -463,68 +528,54 @@ impl<const SSL: bool> HTTPContext<SSL> {
         }
     }
 
-    pub(crate) fn register_h2(&mut self, session: RefPtr<h2::ClientSession>) {
-        debug_assert!(SSL && session.registry_index() == u32::MAX);
-        session.set_registry_index(u32::try_from(self.active_h2_sessions.len()).expect("int cast"));
-        self.active_h2_sessions.push(session);
+    pub(crate) fn register_h2(&self, session: RefPtr<h2::ClientSession>) {
+        debug_assert!(SSL && session.registry_index.get() == u32::MAX);
+        let sessions = &self.active_h2_sessions;
+        (session.registry_index).set(u32::try_from(sessions.len()).expect("int cast"));
+        sessions.with_taken(|sessions| sessions.push(session));
     }
 
     /// Takes a request off the in-flight TLS connect it was coalesced onto.
-    pub(crate) fn take_pending_h2_waiter(&mut self, async_http_id: u64) -> InFlightRequest {
-        self.pending_h2_connects
-            .iter_mut()
-            .find_map(|pc| {
+    pub(crate) fn take_pending_h2_waiter(&self, async_http_id: u64) -> InFlightRequest {
+        let waiter = self.pending_h2_connects.with_taken(|connects| {
+            connects.iter_mut().find_map(|pc| {
                 let i = (pc.waiters.iter()).position(|w| w.async_http_id == async_http_id)?;
                 Some(pc.waiters.remove(i))
             })
-            .expect("named by its carrier")
+        });
+        waiter.expect("named by its carrier")
     }
 
-    /// Take `session` out of `active_h2_sessions`, returning the registry's
-    /// ref. Takes the context as a raw pointer because it is reached on
-    /// re-entrant call paths (`connect` → `adopt` → `maybe_release` /
-    /// `fail_all` → `fail_streams`) where an ancestor stack frame already
-    /// holds `&mut HTTPContext<SSL>`. Upgrading the session's `ctx` backref to
-    /// a second `&mut Self` there would alias; this entry point instead
-    /// projects `active_h2_sessions` through a raw place expression so no
-    /// intermediate `&mut Self` is formed.
-    ///
-    /// # Safety
-    /// `ctx` must point to a live `HTTPContext<SSL>`; an ancestor frame may
-    /// hold a `&mut` to it but must not be mid-iteration over
-    /// `active_h2_sessions` (this swap_removes from that Vec).
+    /// Take `session` out of `active_h2_sessions`, returning the registry's ref.
     #[must_use]
-    pub(crate) unsafe fn unregister_h2_raw(
-        ctx: *mut Self,
+    pub(crate) fn unregister_h2(
+        socket: HTTPSocket<SSL>,
         session: &h2::ClientSession,
     ) -> Option<RefPtr<h2::ClientSession>> {
-        let idx = session.registry_index();
+        let idx = session.registry_index.replace(u32::MAX);
         if idx == u32::MAX {
             return None;
         }
-        session.set_registry_index(u32::MAX);
-        // SAFETY: `ctx` is live per caller contract. Project the field via raw
-        // place expression — no intermediate `&mut Self` is formed, so we do
-        // not alias an ancestor frame's `&mut HTTPContext`.
-        let list = unsafe { &mut (*ctx).active_h2_sessions };
-        let removed = list.swap_remove(idx as usize);
-        debug_assert!(core::ptr::eq(removed.as_ptr(), session));
-        if let Some(swapped_in) = list.get(idx as usize) {
-            swapped_in.set_registry_index(idx);
-        }
-        Some(removed)
+        Self::of(socket).active_h2_sessions.with_taken(|list| {
+            let removed = list.swap_remove(idx as usize);
+            debug_assert!(core::ptr::eq(removed.as_ptr(), session));
+            if let Some(swapped_in) = list.get(idx as usize) {
+                swapped_in.registry_index.set(idx);
+            }
+            Some(removed)
+        })
     }
 
     pub(crate) fn tag_as_h2(socket: HTTPSocket<SSL>, session: *const h2::ClientSession) {
         Self::set_socket_ext(socket, ActiveSocket::<SSL>::init(session));
     }
 
-    pub(crate) fn init_with_config(&mut self, config: &SSLConfig) -> Result<(), InitError> {
+    pub(crate) fn init_with_config(&self, config: &SSLConfig) -> Result<(), InitError> {
         self.init_with_opts(&config.as_usockets_for_client_verification())
     }
 
     fn init_with_opts(
-        &mut self,
+        &self,
         opts: &uws::SocketContext::BunSocketContextOptions,
     ) -> Result<(), InitError> {
         debug_assert!(SSL, "ssl only");
@@ -545,19 +596,20 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 });
             }
         };
-        ssl_ctx_setup(self.secure.insert(ctx));
+        ssl_ctx_setup(&ctx);
+        self.secure.set(Some(ctx));
         self.init_group();
         Ok(())
     }
 
-    fn init_group(&mut self) {
-        let owner_ptr = std::ptr::from_mut::<Self>(self).cast::<c_void>();
-        // SAFETY: it runs once, on a context that stays in place. See `destroy_between_ticks`.
+    fn init_group(&self) {
+        let owner_ptr = core::ptr::from_ref(self).cast_mut().cast::<c_void>();
+        // SAFETY: this runs once per context, and the context is not moved. See `destroy_between_ticks`.
         unsafe { self.group.init(uws::Loop::get(), None, owner_ptr) };
     }
 
     pub(crate) fn init_with_thread_opts(
-        &mut self,
+        &self,
         init_opts: &HTTPThreadInitOpts,
     ) -> Result<(), InitError> {
         debug_assert!(SSL, "ssl only");
@@ -571,27 +623,26 @@ impl<const SSL: bool> HTTPContext<SSL> {
         self.init_with_opts(&opts)
     }
 
-    pub(crate) fn init(&mut self) {
+    pub(crate) fn init(&self) {
         self.init_group();
         if SSL {
             let mut err = uws::create_bun_socket_error_t::none;
-            let ctx = self.secure.insert(
-                uws::SocketContext::BunSocketContextOptions {
-                    // we request the cert so we load root certs and can verify it
-                    request_cert: 1,
-                    // we manually abort the connection if the hostname doesn't match
-                    reject_unauthorized: 0,
-                    ..Default::default()
-                }
-                .create_ssl_context(&mut err)
-                .unwrap(),
-            );
-            ssl_ctx_setup(ctx);
+            let ctx = uws::SocketContext::BunSocketContextOptions {
+                // we request the cert so we load root certs and can verify it
+                request_cert: 1,
+                // we manually abort the connection if the hostname doesn't match
+                reject_unauthorized: 0,
+                ..Default::default()
+            }
+            .create_ssl_context(&mut err)
+            .unwrap();
+            ssl_ctx_setup(&ctx);
+            self.secure.set(Some(ctx));
         }
     }
 
     /// Attempt to keep the socket alive by reusing it for another request.
-    /// If no space is available, close the socket.
+    /// Closes it if it cannot be pooled.
     ///
     /// If `did_have_handshaking_error_while_reject_unauthorized_is_false`
     /// is set, then we can only reuse the socket for HTTP Keep Alive if
@@ -601,7 +652,6 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// tunnel. The caller has checked `get_error`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn release_socket(
-        &mut self,
         socket: HTTPSocket<SSL>,
         did_have_handshaking_error_while_reject_unauthorized_is_false: bool,
         verification: PeerVerification,
@@ -634,23 +684,20 @@ impl<const SSL: bool> HTTPContext<SSL> {
             && !(socket.is_closed() || socket.is_shutdown())
             && socket.is_established()
         {
-            let owner: *mut Self = self;
-            self.park_seq += 1;
             let had_tunnel = tunnel.is_some();
             let mut hostname_buf = [0u8; MAX_KEEPALIVE_HOSTNAME];
             hostname_buf[..hostname.len()].copy_from_slice(hostname);
             let pooled = PooledSocket {
-                // SAFETY: `park` drops it, or tags the socket with the pool entry, which the last event gives back.
+                // SAFETY: `park` tags the socket with the pool entry, which the last event gives back.
                 http_socket: unsafe { uws::SocketCell::new(socket) },
                 hostname_buf,
                 hostname_len: hostname.len() as u8, // @truncate
                 port,
                 transport,
-                park_seq: self.park_seq,
+                park_seq: 0,
                 did_have_handshaking_error_while_reject_unauthorized_is_false,
                 verification,
                 ssl_config_hash: ssl_config_hash(ssl_config.map(|c| &**c)),
-                owner,
                 proxy_tunnel: tunnel,
                 target_hostname: if (had_tunnel || transport == Transport::Unix)
                     && !target_hostname.is_empty()
@@ -672,88 +719,60 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 },
                 endpoints,
             };
-            let parked = match transport {
-                Transport::Tcp => Self::park(self.pending_sockets.get_or_init(), pooled, pool),
-                Transport::Unix => {
-                    Self::park(self.pending_unix_sockets.get_or_init(), pooled, pool)
-                }
-            };
-            if parked {
-                bun_core::scoped_log!(
-                    HTTPContext,
-                    "Keep-Alive release {}:{} tunnel={} target={}:{}",
-                    bstr::BStr::new(hostname),
-                    port,
-                    had_tunnel,
-                    bstr::BStr::new(target_hostname),
-                    target_port,
-                );
-                return;
+            let this = Self::of(socket);
+            match transport {
+                Transport::Tcp => this.pending_sockets.park(pooled, pool),
+                Transport::Unix => this.pending_unix_sockets.park(pooled, pool),
             }
+            bun_core::scoped_log!(
+                HTTPContext,
+                "Keep-Alive release {}:{} tunnel={} target={}:{}",
+                bstr::BStr::new(hostname),
+                port,
+                had_tunnel,
+                bstr::BStr::new(target_hostname),
+                target_port,
+            );
+            return;
         }
         bun_core::scoped_log!(HTTPContext, "close socket");
         Self::close_socket(socket);
     }
 
-    /// Park `pooled`, evicting the longest-idle entry when the pool is full. False on failure.
-    fn park<const N: usize>(
-        pool: &HiveArray<PooledSocket<SSL>, N>,
+    /// Park `pooled`, evicting the longest-idle entry when the pool is full.
+    fn park_in<const N: usize>(
+        pool: &mut Pool<SSL, N>,
         pooled: PooledSocket<SSL>,
         options: crate::PoolOptions,
-    ) -> bool {
-        // Oldest parked socket, of `options.id` only when `same_session`.
-        let oldest = |same_session: bool| -> (Option<*mut PooledSocket<SSL>>, usize) {
-            let mut oldest: Option<*mut PooledSocket<SSL>> = None;
-            let mut count = 0usize;
-            let mut iter = pool.used.iterator::<true, true>();
-            while let Some(idx) = iter.next() {
-                let ptr = pool.at(idx);
-                if same_session && pooled_socket_mut(ptr).pool_id != options.id {
-                    continue;
-                }
-                count += 1;
-                if oldest
-                    .is_none_or(|o| pooled_socket_mut(ptr).park_seq < pooled_socket_mut(o).park_seq)
-                {
-                    oldest = Some(ptr);
-                }
-            }
-            (oldest, count)
-        };
-        if options.max_idle_sockets > 0 {
-            if let (Some(evict), count) = oldest(true)
-                && count >= options.max_idle_sockets as usize
-            {
-                bun_core::scoped_log!(HTTPContext, "Keep-Alive context limit, evicting oldest");
-                Self::close_socket(pooled_socket_mut(evict).http_socket.get());
-            }
+    ) {
+        if options.max_idle_sockets > 0
+            && let (Some(evict), count) = pool.oldest(|p| p.pool_id == options.id)
+            && count >= options.max_idle_sockets as usize
+        {
+            bun_core::scoped_log!(HTTPContext, "Keep-Alive context limit, evicting oldest");
+            pool.close(evict, uws::CloseKind::Normal);
         }
-        if pool.used.find_first_unset().is_none() {
-            let (Some(oldest), _) = oldest(false) else {
-                return false;
-            };
+        if pool.used.trailing_ones() as usize == N
+            && let (Some(oldest), _) = pool.oldest(|_| true)
+        {
             bun_core::scoped_log!(HTTPContext, "Keep-Alive pool full, evicting oldest");
-            // The evicted connection is healthy: retire it with a FIN
-            // (`close_socket`), not the RST `terminate_socket` sends.
-            Self::close_socket(pooled_socket_mut(oldest).http_socket.get());
+            // The evicted connection is healthy: retire it with a FIN, not an RST.
+            pool.close(oldest, uws::CloseKind::Normal);
         }
-        let Some(slot) = pool.claim() else {
-            return false;
-        };
+        let index = pool.used.trailing_ones() as usize;
+        if index == pool.slots.len() {
+            pool.slots.append_assume_capacity(None);
+        }
+        let pooled = pool.insert(index, pooled);
         let socket = pooled.http_socket.get();
-        Self::set_socket_ext(
-            socket,
-            ActiveSocket::<SSL>::init(slot.addr().as_ptr().cast_const()),
-        );
+        Self::set_socket_ext(socket, pooled_socket(pooled.transport, index));
         // The sweep runs every 4 seconds, so this only closes the socket. `reuse_deadline_ns` is the exact bound on reuse.
         socket.set_timeout(pooled.idle_timeout_seconds);
-        slot.write(pooled);
-        true
     }
 
     #[allow(clippy::too_many_arguments)]
     fn existing_socket(
-        &mut self,
+        &self,
         required_for_socket: PeerVerification,
         required_for_target: PeerVerification,
         hostname: &[u8],
@@ -785,13 +804,13 @@ impl<const SSL: bool> HTTPContext<SSL> {
             pool_id,
         };
         match transport {
-            Transport::Tcp => Self::find_in(self.pending_sockets.get()?, &key),
-            Transport::Unix => Self::find_in(self.pending_unix_sockets.get()?, &key),
+            Transport::Tcp => self.pending_sockets.find(&key),
+            Transport::Unix => self.pending_unix_sockets.find(&key),
         }
     }
 
     fn find_in<const N: usize>(
-        pool: &HiveArray<PooledSocket<SSL>, N>,
+        pool: &mut Pool<SSL, N>,
         key: &PoolKey<'_>,
     ) -> Option<ExistingSocket<SSL>> {
         let PoolKey {
@@ -808,11 +827,8 @@ impl<const SSL: bool> HTTPContext<SSL> {
             transport,
             pool_id,
         } = *key;
-        let mut iter = pool.used.iterator::<true, true>();
-
-        while let Some(pending_socket_index) = iter.next() {
-            let socket_ptr = pool.at(pending_socket_index);
-            let socket = pooled_socket_mut(socket_ptr);
+        for index in pool.used_indexes() {
+            let socket = pool.at(index);
             debug_assert!(socket.transport == transport);
             if socket.port != port {
                 continue;
@@ -878,12 +894,12 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 let http_socket = socket.http_socket.get();
 
                 if http_socket.is_closed() {
-                    Self::mark_socket_as_dead(http_socket);
+                    pool.remove(index);
                     continue;
                 }
 
                 if http_socket.is_shutdown() || http_socket.get_error() != 0 {
-                    Self::terminate_socket(http_socket);
+                    pool.close(index, uws::CloseKind::Failure);
                     continue;
                 }
 
@@ -891,7 +907,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 if socket.reuse_deadline_ns != u64::MAX
                     && Timespec::now_coarse().ns() >= socket.reuse_deadline_ns
                 {
-                    Self::close_socket(http_socket);
+                    pool.close(index, uws::CloseKind::Normal);
                     continue;
                 }
 
@@ -906,55 +922,36 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     match http_socket.queued_input() {
                         uws::QueuedInput::None => {}
                         uws::QueuedInput::Eof => {
-                            Self::close_socket(http_socket);
+                            pool.close(index, uws::CloseKind::Normal);
                             continue;
                         }
                         uws::QueuedInput::Data | uws::QueuedInput::Error => {
-                            Self::terminate_socket(http_socket);
+                            pool.close(index, uws::CloseKind::Failure);
                             continue;
                         }
                     }
                 }
 
-                let tunnel = socket.proxy_tunnel.take();
-                let h2_session = socket.h2_session.take();
-                let verification = socket.verification;
-                let endpoints = socket.endpoints.take();
-                // SAFETY: `socket_ptr` is a fully-initialized hive slot. The caller drops the new
-                // cell within this tick.
-                let (http_socket, ok) = unsafe {
-                    (
-                        uws::SocketCell::new(socket.http_socket.get()),
-                        pool.put(socket_ptr),
-                    )
-                };
-                debug_assert!(ok);
-                Self::set_socket_ext(http_socket.get(), dead_socket());
+                let found = pool.remove(index);
                 bun_core::scoped_log!(
                     HTTPContext,
                     "+ Keep-Alive reuse {}:{}{}",
                     bstr::BStr::new(hostname),
                     port,
-                    if tunnel.is_some() {
+                    if found.tunnel.is_some() {
                         " (with tunnel)"
                     } else {
                         ""
                     }
                 );
-                return Some(ExistingSocket {
-                    socket: http_socket,
-                    tunnel,
-                    h2_session,
-                    verification,
-                    endpoints,
-                });
+                return Some(found);
             }
         }
 
         None
     }
 
-    pub(crate) fn connect_socket(&mut self, mut client: InFlightRequest) {
+    pub(crate) fn connect_socket(&self, mut client: InFlightRequest) {
         let socket_path = client.unix_socket_path;
         client.flags.reused_socket_verification = PeerVerification::None;
         if client.is_keep_alive_possible() {
@@ -984,18 +981,17 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
         let target = uws::ConnectTarget::Unix(socket_path);
-        let connected = Self::open(&self.group, self.secure.as_deref(), target);
+        let connected = self.open(target);
         Self::on_connecting(client, connected);
     }
 
-    fn open<'a>(
-        group: &'a uws::SocketGroup,
-        secure: Option<&uws::SslCtx>,
-        target: uws::ConnectTarget<'_>,
-    ) -> Option<HTTPSocket<'a, SSL>> {
+    fn open(&self, target: uws::ConnectTarget<'_>) -> Option<HTTPSocket<'_, SSL>> {
         let ext = ActiveSocketSlot(Cell::new(dead_socket::<SSL>().ptr()));
-        // SAFETY: a context is initialized before it is handed out, and `Handler` reads a tag from the ext.
-        unsafe { group.connect_with_ext(Self::KIND, secure, target, 0, ext) }.ok()
+        self.secure.read(|secure| {
+            let secure = secure.as_deref();
+            // SAFETY: a context is initialized before it is used, and `Handler` reads the ext as a tagged pointer.
+            unsafe { (self.group).connect_with_ext(Self::KIND, secure, target, 0, ext) }.ok()
+        })
     }
 
     fn on_connecting(mut client: InFlightRequest, connected: Option<HTTPSocket<SSL>>) {
@@ -1011,7 +1007,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
     }
 
     /// Connects to `client.connected_url().hostname`.
-    pub(crate) fn connect(&mut self, mut client: InFlightRequest, port: u16) {
+    pub(crate) fn connect(&self, mut client: InFlightRequest, port: u16) {
         if SSL {
             if client.can_offer_h2() {
                 let hostname = client.connected_url().hostname;
@@ -1020,16 +1016,18 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 // scan only reads; `adopt` runs after the iteration is over
                 // because it may end by unregistering the session it was
                 // given (swap-removing it from this Vec) and releasing it.
-                let reusable = self
-                    .active_h2_sessions
-                    .iter()
-                    .find(|s| {
-                        s.has_headroom()
-                            && s.matches(hostname, port, cfg, client.pool.id)
-                            // Same guard as the pool path (`existing_socket`).
-                            && client.socket_verification().admits(s.verification)
-                    })
-                    .cloned();
+                let reusable = self.active_h2_sessions.read(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|s| {
+                            let s = s.state.borrow();
+                            s.has_headroom()
+                                && s.matches(hostname, port, cfg, client.pool.id)
+                                // Same guard as the pool path (`existing_socket`).
+                                && client.socket_verification().admits(s.conn.verification)
+                        })
+                        .cloned()
+                });
                 if let Some(session) = reusable {
                     match session.adopt(client) {
                         Ok(()) => return,
@@ -1038,16 +1036,19 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 }
                 let hostname = client.connected_url().hostname;
                 let cfg_nn = cfg.and_then(|p| NonNull::new(p.cast_mut()));
-                for pc in &mut self.pending_h2_connects {
+                let mut connects = self.pending_h2_connects.take();
+                for pc in &mut connects {
                     // Same guard as the active-session loop above, applied to
                     // an in-flight connect before its session exists.
                     if pc.matches(hostname, port, cfg_nn, client.pool.id)
                         && client.socket_verification().admits(pc.verification)
                     {
-                        client.carrier = http::Carrier::H2Connect(client.get_ssl_ctx::<true>());
-                        return pc.waiters.push(client);
+                        client.carrier = http::Carrier::H2Connect(client.https_context().into());
+                        pc.waiters.push(client);
+                        return self.pending_h2_connects.put_back(connects);
                     }
                 }
+                self.pending_h2_connects.put_back(connects);
             }
         }
 
@@ -1061,7 +1062,13 @@ impl<const SSL: bool> HTTPContext<SSL> {
             } else {
                 0
             };
-            while let Some(mut found) = self.existing_socket(
+            while let Some(ExistingSocket {
+                socket,
+                tunnel,
+                h2_session,
+                verification,
+                mut endpoints,
+            }) = self.existing_socket(
                 client.socket_verification(),
                 client.target_verification(),
                 client.connected_url().hostname,
@@ -1084,12 +1091,12 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 Transport::Tcp,
                 client.pool.id,
             ) {
-                let sock = found.socket.get();
-                client.flags.reused_socket_verification = found.verification;
+                let sock = socket.get();
+                client.flags.reused_socket_verification = verification;
                 client.allow_retry = true;
-                if let Some(session) = found.h2_session.take() {
+                if let Some(session) = h2_session {
                     debug_assert!(SSL);
-                    debug_assert!(session.socket.get().socket == sock.socket);
+                    debug_assert!(session.state.borrow().conn.socket.get().socket == sock.socket);
                     self.register_h2(session.clone());
                     Self::tag_as_h2(sock, session.as_ptr());
                     match session.adopt(client) {
@@ -1099,9 +1106,9 @@ impl<const SSL: bool> HTTPContext<SSL> {
                     client.flags.reused_socket_verification = PeerVerification::None;
                     continue;
                 }
-                client.trace_socket(sock, &mut found.endpoints);
+                client.trace_socket(sock, &mut endpoints);
                 let slot = Self::ext_slot(&sock).expect("connected");
-                if let Some(tunnel) = found.tunnel {
+                if let Some(tunnel) = tunnel {
                     // Reattach the pooled tunnel BEFORE onOpen so the
                     // request/response stage is already .proxy_headers.
                     // onOpen only promotes .pending -> .opened, and
@@ -1120,7 +1127,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
         bun_removable_features::call_removable!(HttpClient, Abort, need_socket_handlers);
         let hostname = client.connected_url().hostname;
         let target = uws::ConnectTarget::Host(hostname, port as c_int, None);
-        let connected = Self::open(&self.group, self.secure.as_deref(), target);
+        let connected = self.open(target);
         if SSL {
             if connected.is_some() && client.can_offer_h2() {
                 let cfg = SSLConfig::raw_ptr(client.tls_props.as_ref())
@@ -1139,7 +1146,7 @@ impl<const SSL: bool> HTTPContext<SSL> {
                 // `pending_h2_connects`; the Box address is stable across the
                 // Vec push.
                 client.pending_h2 = Some(NonNull::from(&mut *pc));
-                self.pending_h2_connects.push(pc);
+                (self.pending_h2_connects).with_taken(|connects| connects.push(pc));
             }
         }
         Self::on_connecting(client, connected);
@@ -1148,47 +1155,31 @@ impl<const SSL: bool> HTTPContext<SSL> {
 
 impl<const SSL: bool> HTTPContext<SSL> {
     /// Retire every idle socket that belongs to fetch session `pool_id`.
-    pub(crate) fn close_idle_sockets(&mut self, pool_id: u64) {
-        fn close_in<const SSL: bool, const N: usize>(
-            pool: &HiveArray<PooledSocket<SSL>, N>,
-            pool_id: u64,
-        ) {
-            let mut iter = pool.used.iterator::<true, true>();
-            while let Some(idx) = iter.next() {
-                let pooled = pooled_socket_mut(pool.at(idx));
-                if pooled.pool_id == pool_id {
-                    // The close callback finds the slot through the socket's
-                    // ext and returns it to the pool.
-                    HTTPContext::<SSL>::close_socket(pooled.http_socket.get());
-                }
-            }
-        }
-        if let Some(pool) = self.pending_sockets.get() {
-            close_in(pool, pool_id);
-        }
-        if let Some(pool) = self.pending_unix_sockets.get() {
-            close_in(pool, pool_id);
-        }
+    pub(crate) fn close_idle_sockets(&self, pool_id: u64) {
+        let in_session = |pooled: &PooledSocket<SSL>| pooled.pool_id == pool_id;
+        (self.pending_sockets).close_if(uws::CloseKind::Normal, in_session);
+        (self.pending_unix_sockets).close_if(uws::CloseKind::Normal, in_session);
         // Collected first: closing a session takes it off the list.
-        let idle: Vec<_> = self
-            .active_h2_sessions
-            .iter()
-            .filter(|session| session.is_idle_in_pool(pool_id))
-            .cloned()
-            .collect();
+        let idle: Vec<_> = self.active_h2_sessions.read(|sessions| {
+            sessions
+                .iter()
+                .filter(|session| session.state.borrow().is_idle_in_pool(pool_id))
+                .cloned()
+                .collect()
+        });
         for session in idle {
             session.close_idle();
         }
     }
+}
 
-    fn drain_pool<const N: usize>(pool: &HiveArray<PooledSocket<SSL>, N>) {
-        let mut iter = pool.used.iterator::<true, true>();
-        while let Some(idx) = iter.next() {
-            let pooled = pooled_socket_mut(pool.at(idx));
-            pooled.proxy_tunnel = None;
-            pooled.h2_session = None;
-            pooled.http_socket.get().close(uws::CloseKind::Failure);
-        }
+impl CustomSslContext {
+    pub(crate) fn new(thread: &'static crate::HTTPThread) -> RefPtr<Self> {
+        RefPtr::new(Self {
+            ref_count: Cell::new(1),
+            thread,
+            context: HTTPContext::default(),
+        })
     }
 
     /// The last ref is gone. A request gives its ref up just before its result
@@ -1196,28 +1187,25 @@ impl<const SSL: bool> HTTPContext<SSL> {
     /// and uSockets reads `s->group` (the `group` field here) again when such
     /// a callback returns. So the HTTP thread frees the context between two
     /// loop ticks, whoever held the last ref.
-    fn destroy_between_ticks(this: *mut Self) {
-        // The two global contexts are never deref'd.
-        debug_assert!(SSL);
-        let this =
-            NonNull::new(this.cast::<HTTPContext<true>>()).expect("deref passes a live context");
-        crate::http_thread().dead_ssl_contexts.push(this);
+    fn destroy_between_ticks(this: AliasableBox<Self>) {
+        let mut dead = this.thread.dead_ssl_contexts.borrow_mut();
+        dead.push(DeadSslContext(this));
     }
 }
 
-impl<const SSL: bool> Drop for HTTPContext<SSL> {
+/// Closes the sockets on drop. A `Drop` on the context would take `&mut self`, which the close handlers alias.
+pub(crate) struct DeadSslContext(AliasableBox<CustomSslContext>);
+
+impl Drop for DeadSslContext {
     fn drop(&mut self) {
+        let context = &self.0.context;
         // Drain pooled keepalive sockets: drop their parked refs and force-close.
         // Must force-close (code != 0) because SSL clean shutdown (code=0) requires a
         // shutdown handshake with the peer, which won't complete during eviction.
         // Without force-close, the socket stays linked and the context refcount never
         // reaches 0, leaking the SSL_CTX.
-        if let Some(pool) = self.pending_sockets.get() {
-            Self::drain_pool(pool);
-        }
-        if let Some(pool) = self.pending_unix_sockets.get() {
-            Self::drain_pool(pool);
-        }
+        (context.pending_sockets).close_if(uws::CloseKind::Failure, |_| true);
+        (context.pending_unix_sockets).close_if(uws::CloseKind::Failure, |_| true);
 
         // Note: Vec drop subsumes `active_h2_sessions.deinit()`.
         // Note: Box<PendingConnect> Drop subsumes `pc.deinit()`; Vec drop
@@ -1227,10 +1215,10 @@ impl<const SSL: bool> Drop for HTTPContext<SSL> {
         // cache-miss error path frees the half-init context); tolerate that
         // here by skipping group teardown when it was never linked into the
         // loop.
-        if self.group.initialized().is_some() {
+        if context.group.initialized().is_some() {
             // Force-close any remaining sockets before unlinking the group so
             // the loop never dereferences a freed `*Context` via `group->ext`.
-            self.group.close_all();
+            context.group.close_all();
         }
     }
 }
@@ -1386,9 +1374,10 @@ impl<const SSL: bool> Handler<SSL> {
         }
 
         if handshake_success {
-            if let Some(pooled) = active.pooled_mut() {
+            if let Some(slot) = active.pooled() {
+                let context = HTTPContext::of(socket);
                 // Allow pooled sockets to be reused if the handshake was successful.
-                socket.set_timeout(pooled.idle_timeout_seconds);
+                socket.set_timeout(context.read_pool_entry(slot, |p| p.idle_timeout_seconds));
                 return;
             }
         }
@@ -1412,60 +1401,39 @@ impl<const SSL: bool> Handler<SSL> {
         }
     }
 
-    unsafe fn add_memory_back_to_pool(pooled_ptr: *mut PooledSocket<SSL>) {
-        // SAFETY: caller guarantees `pooled_ptr` points at a live HiveArray slot.
-        let (owner, transport) = unsafe { ((*pooled_ptr).owner, (*pooled_ptr).transport) };
-        // SAFETY: owner is the HiveArray backing this slot; address-stable
-        // (static or Box-allocated) and outlives any pooled entry.
-        let ok = unsafe {
-            match transport {
-                Transport::Tcp => (*owner)
-                    .pending_sockets
-                    .get()
-                    .is_some_and(|p| p.put(pooled_ptr)),
-                Transport::Unix => (*owner)
-                    .pending_unix_sockets
-                    .get()
-                    .is_some_and(|p| p.put(pooled_ptr)),
-            }
-        };
-        debug_assert!(ok);
-    }
-
     fn on_data(socket: HTTPSocket<SSL>, buf: &[u8]) {
         let tagged =
             HTTPContext::<SSL>::enter_client(socket, |client| client.on_data::<SSL>(buf, socket));
         let Some(tagged) = tagged else { return };
         if let Some(session) = tagged.session() {
             return session.on_data(buf);
-        } else if let Some(pooled) = tagged.pooled_mut() {
+        } else if let Some(slot) = tagged.pooled() {
             // If this pooled socket carries a CONNECT tunnel, any
             // idle data is inner-TLS traffic (close_notify, alert,
             // pipelined bytes) that we can't process without the
             // SSLWrapper. We'd hand back a tunnel whose inner state
             // diverged from ours. Evict it.
-            if pooled.proxy_tunnel.is_some() {
-                bun_core::scoped_log!(HTTPContext, "Data on idle pooled tunnel — evicting");
-                HTTPContext::<SSL>::terminate_socket(socket);
-                return;
-            }
-
-            if let Some(session) = pooled.h2_session.as_ref().map(h2_session_mut) {
-                session.on_idle_data(buf);
-                if !session.can_pool() {
-                    HTTPContext::<SSL>::terminate_socket(socket);
+            let can_pool = HTTPContext::of(socket).read_pool_entry(slot, |pooled| {
+                if pooled.proxy_tunnel.is_some() {
+                    bun_core::scoped_log!(HTTPContext, "Data on idle pooled tunnel — evicting");
+                    return false;
                 }
-                return;
+
+                if let Some(session) = &pooled.h2_session {
+                    return session.state.borrow_mut().on_idle_data(buf);
+                }
+
+                // trailing zero is fine to ignore
+                if buf == http::END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY {
+                    return true;
+                }
+
+                bun_core::scoped_log!(HTTPContext, "Unexpected data on socket");
+                false
+            });
+            if !can_pool {
+                HTTPContext::<SSL>::terminate_socket(socket);
             }
-
-            // trailing zero is fine to ignore
-            if buf == http::END_OF_CHUNKED_HTTP1_1_ENCODING_RESPONSE_BODY {
-                return;
-            }
-
-            bun_core::scoped_log!(HTTPContext, "Unexpected data on socket");
-            HTTPContext::<SSL>::terminate_socket(socket);
-
             return;
         }
         bun_core::scoped_log!(HTTPContext, "Unexpected data on unknown socket");
@@ -1479,7 +1447,7 @@ impl<const SSL: bool> Handler<SSL> {
         let Some(tagged) = tagged else { return };
         if let Some(session) = tagged.session() {
             return session.on_writable();
-        } else if tagged.is::<PooledSocket<SSL>>() {
+        } else if tagged.is::<PoolSlot>() {
             // it's a keep-alive socket
         } else {
             // don't know what this is, let's close it
@@ -1493,14 +1461,14 @@ impl<const SSL: bool> Handler<SSL> {
             HTTPContext::<SSL>::enter_client(socket, |client| client.on_timeout::<SSL>(socket));
         let Some(tagged) = tagged else { return };
         if let Some(session) = tagged.session() {
-            if session.outlives_timeout() {
+            if session.state.borrow().outlives_timeout() {
                 return;
             }
             HTTPContext::<SSL>::mark_socket_as_dead(socket);
             session.on_timeout();
         }
         // An idle keep-alive socket is healthy, so close it with a FIN, not a reset.
-        if tagged.is::<PooledSocket<SSL>>() {
+        if tagged.is::<PoolSlot>() {
             if !SSL {
                 return HTTPContext::<SSL>::close_socket(socket);
             }

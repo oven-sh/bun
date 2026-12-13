@@ -1,8 +1,7 @@
 //! One TCP+TLS connection running the HTTP/2 protocol for `fetch()`. Owns the
 //! socket, the connection-scoped HPACK tables, and a map of active `Stream`s.
 
-use core::cell::Cell;
-use core::ptr::NonNull;
+use core::cell::{Cell, RefCell};
 use core::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +14,7 @@ use bun_http_types::h2::frame::{ErrorCode, FrameHeader, FrameType, MAX_STREAM_ID
 use bun_http_types::h2::header_block::HeaderBlockAssembler;
 use bun_http_types::h2::settings::DEFAULT_MAX_FRAME_SIZE;
 use bun_http_types::h2::stream::State as StreamState;
-use bun_ptr::{AliasableBox, RefPtr};
+use bun_ptr::RefPtr;
 
 use super::stream::Stream;
 use super::{dispatch, encode};
@@ -49,12 +48,34 @@ type u24 = u32;
 pub struct ClientSession {
     /// One ref moves between `active_h2_sessions`, while the socket ext points here, and the keep-alive pool.
     pub(crate) ref_count: Cell<u32>,
+    /// Index in the context's `active_h2_sessions`, or `u32::MAX` when not listed.
+    pub(crate) registry_index: Cell<u32>,
+    /// Not borrowed across a re-dispatch: `HTTPContext::connect` borrows every listed session.
+    pub(crate) state: RefCell<State>,
+}
 
+pub(crate) type Streams = ArrayHashMap<u31, Box<Stream>>;
+
+/// A request detached from its stream, re-dispatched once `state` is released.
+enum Redispatch {
+    RetryFromH2(InFlightRequest),
+    RetryOverHttp1(InFlightRequest),
+    FollowRedirect(InFlightRequest),
+}
+
+pub(crate) struct State {
+    pub(crate) conn: Conn,
+    streams: Streams,
+    /// Buffers inbound bytes until a frame is complete.
+    read_buffer: Vec<u8>,
+}
+
+/// Connection-level state: all but the streams and the unparsed input.
+pub(crate) struct Conn {
     pub(crate) encoder: bun_hpack::Encoder,
     pub(crate) decoder: bun_hpack::Decoder,
     /// HTTP/2 only ever runs over TLS in this client (ALPN "h2").
     pub(crate) socket: bun_uws::SocketCell<true>,
-    pub(crate) ctx: *mut NewHTTPContext<true>, // BACKREF: context outlives and registers this session
 
     /// Pool key. Owned copy so the session can outlive the originating client.
     pub(crate) hostname: Box<[u8]>,
@@ -74,11 +95,6 @@ pub struct ClientSession {
     /// `flush()` drains as much as the socket accepts.
     pub(crate) write_buffer: bun_io::StreamBuffer,
 
-    /// Inbound bytes until a full 9-byte header + declared payload is
-    /// available, so frame handlers always see complete frames.
-    pub(crate) read_buffer: Vec<u8>,
-
-    pub(crate) streams: ArrayHashMap<u31, AliasableBox<Stream>>,
     pub(crate) next_stream_id: u31,
     /// The inbound HEADERS + CONTINUATION sequence in progress.
     pub(crate) header_block: HeaderBlockAssembler,
@@ -120,74 +136,31 @@ pub struct ClientSession {
     pub(crate) remote_initial_window_size: u32,
     /// Connection-level send window. Starts at the spec default regardless of
     /// SETTINGS; only WINDOW_UPDATE on stream 0 grows it.
-    pub(crate) conn_send_window: SendWindow,
-    pub(crate) conn_recv_window: RecvWindow,
-
-    /// Index in the context's active-session list while reachable for
-    /// concurrent attachment; maxInt when not listed.
-    pub(crate) registry_index: Cell<u32>,
-}
-
-/// Upgrade a `*mut Stream` from `self.streams` to `&mut Stream`.
-///
-/// INVARIANT: stream pointers stored in `ClientSession.streams` are
-/// `heap::alloc`-boxed allocations owned by the session, valid until removed
-/// via `remove_stream`/`fail_streams`/`Drop`. They are independent heap
-/// allocations, so `&mut Stream` is disjoint from `&mut ClientSession`.
-/// HTTP-thread-only.
-#[inline(always)]
-pub(super) fn stream_mut<'a>(ptr: *mut Stream) -> &'a mut Stream {
-    // SAFETY: see INVARIANT above.
-    unsafe { &mut *ptr }
-}
-
-/// Shared variant of [`stream_mut`]. Returns a [`bun_ptr::ParentRef`] so the
-/// shared deref goes through the safe `Deref` impl instead of an open-coded
-/// raw-ptr reborrow; same INVARIANT as [`stream_mut`] (heap-boxed, owned by
-/// `streams`, HTTP-thread-only) ⇒ the stream outlives the handle.
-#[inline(always)]
-fn stream_ref(ptr: *const Stream) -> bun_ptr::ParentRef<Stream> {
-    bun_ptr::ParentRef::from(NonNull::new(ptr.cast_mut()).expect("streams entry is non-null"))
+    pub(crate) send_window: SendWindow,
+    pub(crate) recv_window: RecvWindow,
 }
 
 impl ClientSession {
-    /// INVARIANT: a registry or pool entry holds a ref on `session`. HTTP-thread-only.
-    fn ref_to(session: NonNull<ClientSession>) -> RefPtr<Self> {
-        // SAFETY: see INVARIANT above.
-        unsafe { RefPtr::init_ref(session.as_ptr()) }
+    /// `self` owns a ref while `body` runs, so no release inside `body` frees the session.
+    fn enter<R>(self: RefPtr<Self>, body: impl FnOnce(&mut State, &RefPtr<Self>) -> R) -> R {
+        body(&mut self.state.borrow_mut(), &self)
     }
 
-    /// Run a `&mut self` body under a ref, so that no release inside the body is the last one.
-    fn enter<R>(self: RefPtr<Self>, body: impl FnOnce(&mut ClientSession) -> R) -> R {
-        // SAFETY: HTTP-thread-only, so this is the only borrow of the session for the duration of `body`.
-        body(unsafe { &mut *self.as_ptr() })
-    }
-
-    /// Socket onData entry point; see [`Self::handle_data`].
-    pub(crate) fn on_data(self: RefPtr<Self>, incoming: &[u8]) {
-        self.enter(|s| s.handle_data(incoming));
-    }
-
-    /// Socket onWritable entry point; see [`Self::handle_writable`].
+    /// Socket onWritable entry point; see [`State::handle_writable`].
     pub(crate) fn on_writable(self: RefPtr<Self>) {
-        self.enter(|s| s.handle_writable());
+        self.enter(State::handle_writable);
     }
 
     /// Socket onClose entry point. The socket is already gone, so
     /// every stream fails and the registry's ref is released.
     pub(crate) fn on_close(self: RefPtr<Self>, err: Error) {
-        self.enter(|s| s.fail_streams(err));
-    }
-
-    /// The JS thread can pause a body after the timer was armed. `resume_receive` arms it again.
-    pub(crate) fn outlives_timeout(&self) -> bool {
-        !self.awaiting_ping_ack && !self.streams.is_empty() && !self.waits_for_origin()
+        self.enter(|s, session| s.fail_streams(session, err));
     }
 
     /// Socket onTimeout entry point; see [`Self::on_close`]. When the wait for
     /// the ACK of a liveness PING ran out, the connection is lost.
     pub(crate) fn on_timeout(self: RefPtr<Self>) {
-        let err = if self.ping_cap_armed {
+        let err = if self.state.borrow().conn.ping_cap_armed {
             Error::ConnectionClosed
         } else {
             Error::Timeout
@@ -196,150 +169,141 @@ impl ClientSession {
     }
 
     /// Multiplex `client` onto an established (registered or pool-resumed)
-    /// session; see [`Self::adopt_client`].
+    /// session; see [`State::adopt_client`].
     pub(crate) fn adopt(
         self: RefPtr<Self>,
         client: InFlightRequest,
     ) -> Result<(), InFlightRequest> {
-        self.enter(|s| s.adopt_client(client))
+        self.enter(|s, session| s.adopt_client(session, client))
     }
 
     /// Open the first stream on a session `create` just returned, for the
     /// client whose connect negotiated h2. Unlike [`Self::adopt`] this does not
     /// wait for the server's SETTINGS: the leader's stream carries the preface.
     pub(crate) fn attach_leader(self: RefPtr<Self>, client: InFlightRequest) {
-        self.enter(|s| s.attach(client));
+        self.enter(|s, session| s.attach(session, client));
     }
 
-    /// The session of a stream that a request's `Carrier::H2` names.
-    fn of_stream(stream: NonNull<Stream>) -> RefPtr<Self> {
-        Self::ref_to(stream_ref(stream.as_ptr()).session)
-    }
-
-    /// The request on `stream` was aborted.
-    pub(crate) fn abort_stream(stream: NonNull<Stream>) {
-        Self::of_stream(stream).enter(|s| {
-            let opened_at = stream_ref(stream.as_ptr()).opened_at;
-            s.detach_with_failure(stream.as_ptr(), crate::Error::Aborted);
-            s.after_abort(s.last_read.max(opened_at));
+    /// The request on the stream at `index` was aborted.
+    pub(crate) fn abort_stream(self: RefPtr<Self>, index: usize) {
+        self.enter(|s, session| {
+            let opened_at = s.streams.values()[index].opened_at;
+            s.detach_with_failure(index, crate::Error::Aborted);
+            s.after_abort(session, s.conn.last_read.max(opened_at));
         });
     }
 
     /// A request in `pending_attach` was aborted.
-    pub(crate) fn abort_parked(session: NonNull<ClientSession>, async_http_id: u64) {
-        Self::ref_to(session).enter(|s| {
-            let i = (s.pending_attach.iter()).position(|c| c.async_http_id == async_http_id);
-            (s.pending_attach)
+    pub(crate) fn abort_parked(self: RefPtr<Self>, async_http_id: u64) {
+        self.enter(|s, session| {
+            let parked = &mut s.conn.pending_attach;
+            let i = parked.iter().position(|c| c.async_http_id == async_http_id);
+            parked
                 .remove(i.expect("named by its carrier"))
                 .fail(crate::Error::Aborted);
-            s.after_abort(s.last_read);
+            s.after_abort(session, s.conn.last_read);
         });
     }
 
-    /// HTTP-thread wake-up from `scheduleRequestWrite`; see [`Self::on_request_body`].
-    pub(crate) fn stream_request_body(stream: NonNull<Stream>, message: WriteMessageType) {
-        Self::of_stream(stream).enter(|s| s.on_request_body(stream.as_ptr(), message));
+    /// HTTP-thread wake-up from `schedule_request_write`; see [`State::on_request_body`].
+    pub(crate) fn stream_request_body(self: RefPtr<Self>, index: usize, message: WriteMessageType) {
+        self.enter(|s, session| s.on_request_body(session, index, message));
     }
 
     /// See [`crate::HTTPClient::send_held_body`].
-    pub(crate) fn resume_receive(stream: NonNull<Stream>) {
-        Self::of_stream(stream).enter(|s| {
-            let Some(client) = &mut stream_mut(stream.as_ptr()).client else {
+    pub(crate) fn resume_receive(self: RefPtr<Self>, index: usize) {
+        self.enter(|s, session| {
+            let Some(client) = &mut s.streams.values_mut()[index].client else {
                 return;
             };
             if let Err(err) = client.send_held_body() {
-                s.detach_with_failure(stream.as_ptr(), err);
+                s.detach_with_failure(index, err);
                 s.rearm_timeout();
-                return s.maybe_release();
+                return s.maybe_release(session);
             }
             let waits_for_origin = !client.holds_off_receiving();
             s.replenish_window();
             if waits_for_origin {
                 s.rearm_timeout();
             }
-            if let Err(err) = s.flush() {
-                s.fail_all(err);
+            if let Err(err) = s.conn.flush() {
+                s.fail_all(session, err);
             }
         });
     }
 
-    #[inline]
-    pub(crate) fn registry_index(&self) -> u32 {
-        self.registry_index.get()
-    }
-    #[inline]
-    pub(crate) fn set_registry_index(&self, i: u32) {
-        self.registry_index.set(i);
-    }
-
-    /// Send RST_STREAM for `stream` and mark it closed. Equivalent to
-    /// `Stream::rst` but routed through `self` directly so the stream's
-    /// `session` backref is not dereferenced while `&mut self` is already
-    /// live on the stack — re-entering via the raw backref would form a
-    /// second aliased `&mut ClientSession` (Stacked-Borrows UB).
-    pub(crate) fn rst_stream(&mut self, stream: &mut Stream, code: ErrorCode) {
-        if stream.rst_done || stream.state == StreamState::Closed {
-            return;
-        }
-        stream.rst_done = true;
-        stream.state = StreamState::Closed;
-        let value: [u8; 4] = code.0.to_be_bytes();
-        self.write_frame(FrameType::RstStream, 0, stream.id, &value);
-    }
-
     /// For a socket whose ALPN just selected h2: `register_h2`, `tag_as_h2` and [`Self::attach_leader`] follow.
-    pub(crate) fn create(
-        ctx: *mut NewHTTPContext<true>,
-        socket: bun_uws::SocketCell<true>,
-        client: &HTTPClient,
-    ) -> RefPtr<Self> {
+    pub(crate) fn create(socket: bun_uws::SocketCell<true>, client: &HTTPClient) -> RefPtr<Self> {
         let this = RefPtr::new(ClientSession {
             ref_count: Cell::new(1),
-            encoder: bun_hpack::Encoder::new(),
-            decoder: bun_hpack::Decoder::new(),
-            socket,
-            ctx,
-            hostname: Box::<[u8]>::from(client.connected_url().hostname),
-            port: client.connected_url().get_port_auto(),
-            ssl_config: client.tls_props.clone(),
-            did_have_handshaking_error: client.flags.did_have_handshaking_error,
-            verification: client.socket_verification(),
-            pool: client.pool,
-            endpoints: client.traced_endpoints(),
-            write_buffer: bun_io::StreamBuffer::default(),
-            read_buffer: Vec::new(),
-            streams: ArrayHashMap::default(),
-            next_stream_id: 1,
-            header_block: HeaderBlockAssembler::default(),
-            pending_attach: Vec::new(),
-            preface_sent: false,
-            settings_received: false,
-            goaway_received: false,
-            delivering: false,
-            stream_progressed: false,
-            last_read: Instant::now(),
-            awaiting_ping_ack: false,
-            ping_cap_armed: false,
-            liveness_ping_spent: false,
-            fatal_error: None,
-            encode_scratch: Vec::new(),
-            remote_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
-            remote_max_concurrent_streams: 100,
-            remote_initial_window_size: DEFAULT_WINDOW_SIZE,
-            conn_send_window: SendWindow::new(DEFAULT_WINDOW_SIZE),
-            conn_recv_window: RecvWindow::new(LOCAL_INITIAL_WINDOW_SIZE),
             registry_index: Cell::new(u32::MAX),
+            state: RefCell::new(State {
+                streams: ArrayHashMap::default(),
+                read_buffer: Vec::new(),
+                conn: Conn {
+                    encoder: bun_hpack::Encoder::new(),
+                    decoder: bun_hpack::Decoder::new(),
+                    socket,
+                    hostname: Box::<[u8]>::from(client.connected_url().hostname),
+                    port: client.connected_url().get_port_auto(),
+                    ssl_config: client.tls_props.clone(),
+                    did_have_handshaking_error: client.flags.did_have_handshaking_error,
+                    verification: client.socket_verification(),
+                    pool: client.pool,
+                    endpoints: client.traced_endpoints(),
+                    write_buffer: bun_io::StreamBuffer::default(),
+                    next_stream_id: 1,
+                    header_block: HeaderBlockAssembler::default(),
+                    pending_attach: Vec::new(),
+                    preface_sent: false,
+                    settings_received: false,
+                    goaway_received: false,
+                    delivering: false,
+                    stream_progressed: false,
+                    last_read: Instant::now(),
+                    awaiting_ping_ack: false,
+                    ping_cap_armed: false,
+                    liveness_ping_spent: false,
+                    fatal_error: None,
+                    encode_scratch: Vec::new(),
+                    remote_max_frame_size: DEFAULT_MAX_FRAME_SIZE,
+                    remote_max_concurrent_streams: 100,
+                    remote_initial_window_size: DEFAULT_WINDOW_SIZE,
+                    send_window: SendWindow::new(DEFAULT_WINDOW_SIZE),
+                    recv_window: RecvWindow::new(LOCAL_INITIAL_WINDOW_SIZE),
+                },
+            }),
         });
         super::live_sessions.fetch_add(1, Ordering::Relaxed);
         this
     }
 
+    /// For a request that was coalesced onto this session's connect; see [`State::park`].
+    pub(crate) fn enqueue(self: RefPtr<Self>, client: InFlightRequest) {
+        self.enter(|s, session| s.park(session, client));
+    }
+
+    /// Close a connection that `is_idle_in_pool`, which the ACK would otherwise park.
+    pub(crate) fn close_idle(self: RefPtr<Self>) {
+        self.enter(|s, session| {
+            s.conn.goaway_received = true;
+            s.maybe_release(session);
+        });
+    }
+}
+
+impl State {
+    /// The JS thread can pause a body after the timer was armed. `resume_receive` arms it again.
+    pub(crate) fn outlives_timeout(&self) -> bool {
+        !self.conn.awaiting_ping_ack && !self.streams.is_empty() && !self.waits_for_origin()
+    }
+
     pub(crate) fn has_headroom(&self) -> bool {
-        !self.goaway_received
-            && !self.awaiting_ping_ack
-            && self.fatal_error.is_none()
-            && self.streams.count() < self.remote_max_concurrent_streams as usize
-            && self.next_stream_id < MAX_STREAM_ID
+        !self.conn.goaway_received
+            && !self.conn.awaiting_ping_ack
+            && self.conn.fatal_error.is_none()
+            && self.streams.count() < self.conn.remote_max_concurrent_streams as usize
+            && self.conn.next_stream_id < MAX_STREAM_ID
     }
 
     pub(crate) fn matches(
@@ -350,25 +314,30 @@ impl ClientSession {
         pool_id: u64,
     ) -> bool {
         let mine: Option<*const ssl_config::SSLConfig> = self
+            .conn
             .ssl_config
             .as_ref()
             .map(|p| std::ptr::from_ref(p.get()));
-        self.port == port
-            && self.pool.id == pool_id
+        self.conn.port == port
+            && self.conn.pool.id == pool_id
             && mine == ssl_config
-            && strings::eql_long(&self.hostname, hostname)
+            && strings::eql_long(&self.conn.hostname, hostname)
     }
 
     /// Gives `client` back if the session has no room for it. `connect()` then places it elsewhere.
-    fn adopt_client(&mut self, client: InFlightRequest) -> Result<(), InFlightRequest> {
+    fn adopt_client(
+        &mut self,
+        session: &RefPtr<ClientSession>,
+        client: InFlightRequest,
+    ) -> Result<(), InFlightRequest> {
         // Park instead of attaching when (a) we're inside onData's deliver
         // loop — attach() mustn't mutate `streams` under iteration — or (b)
         // the server's first SETTINGS hasn't arrived yet, so the real
         // MAX_CONCURRENT_STREAMS isn't known and a non-replayable body
         // shouldn't risk a REFUSED_STREAM. The leader bypasses adopt() and
         // attaches directly so the preface still goes out.
-        if self.delivering || !self.settings_received {
-            self.park(client);
+        if self.conn.delivering || !self.conn.settings_received {
+            self.park(session, client);
             return Ok(());
         }
         // Belt-and-suspenders: callers gate on hasHeadroom(), but a session
@@ -376,128 +345,79 @@ impl ClientSession {
         // remote_max_concurrent_streams == 0 if a mid-connection SETTINGS
         // dropped it.
         if !self.has_headroom() {
-            self.maybe_release();
+            self.maybe_release(session);
             return Err(client);
         }
-        self.attach(client);
+        self.attach(session, client);
         if self.streams.count() == 0 {
-            // The request couldn't be encoded. `connect()` is on the stack and borrows the pool, so close instead of parking.
-            self.goaway_received = true;
-            self.maybe_release();
+            // The request couldn't be encoded: close the connection instead of parking it.
+            self.conn.goaway_received = true;
+            self.maybe_release(session);
         }
         Ok(())
     }
 
-    /// Park a request that was coalesced onto this session's connect until the
-    /// server's SETTINGS arrive; see [`Self::park`].
-    pub(crate) fn enqueue(self: RefPtr<Self>, client: InFlightRequest) {
-        self.enter(|s| s.park(client));
-    }
-
     /// Park a coalesced request until the server's SETTINGS arrive.
-    fn park(&mut self, mut client: InFlightRequest) {
-        client.carrier = Carrier::H2Parked(NonNull::from(&mut *self));
-        self.pending_attach.push(client);
+    fn park(&mut self, session: &RefPtr<ClientSession>, mut client: InFlightRequest) {
+        client.carrier = Carrier::H2Parked(session.as_non_null());
+        self.conn.pending_attach.push(client);
         self.rearm_timeout();
-    }
-
-    fn drain_pending(&mut self) {
-        if !self.settings_received || self.pending_attach.is_empty() {
-            return;
-        }
-        let waiters = core::mem::take(&mut self.pending_attach);
-        for client in waiters {
-            if let Some(err) = self.fatal_error {
-                client.fail(err);
-            } else if client.signals.get(signals::Field::Aborted) {
-                client.fail(crate::Error::Aborted);
-            } else if self.has_headroom() {
-                self.attach(client);
-            } else {
-                client.connect();
-            }
-        }
     }
 
     /// True when the connection can be parked in the keep-alive pool: no
     /// active streams, no GOAWAY/error, and no leftover bytes that would
     /// confuse the next request.
-    pub(crate) fn can_pool(&self) -> bool {
+    fn can_pool(&self) -> bool {
         self.streams.count() == 0
-            && !self.goaway_received
-            && self.fatal_error.is_none()
-            && !self.header_block.is_open()
+            && !self.conn.goaway_received
+            && self.conn.fatal_error.is_none()
+            && !self.conn.header_block.is_open()
             && self.read_buffer.is_empty()
-            && self.write_buffer.is_empty()
-            && self.remote_max_concurrent_streams > 0
-            && self.next_stream_id < MAX_STREAM_ID
+            && self.conn.write_buffer.is_empty()
+            && self.conn.remote_max_concurrent_streams > 0
+            && self.conn.next_stream_id < MAX_STREAM_ID
     }
 
     /// No request is left: the connection only waits for the ACK of its liveness PING.
     pub(crate) fn is_idle_in_pool(&self, pool_id: u64) -> bool {
-        self.pool.id == pool_id && self.streams.count() == 0 && self.pending_attach.is_empty()
-    }
-
-    /// Close such a connection, which the ACK would otherwise park.
-    pub(crate) fn close_idle(self: RefPtr<Self>) {
-        self.enter(|s| {
-            s.goaway_received = true;
-            s.maybe_release();
-        });
-    }
-
-    #[inline]
-    pub(crate) fn queue(&mut self, bytes: &[u8]) {
-        let _ = self.write_buffer.write(bytes);
-    }
-
-    pub(crate) fn write_frame(
-        &mut self,
-        frame_type: FrameType,
-        flags: u8,
-        stream_id: u32,
-        payload: &[u8],
-    ) {
-        self.queue(&FrameHeader::new(frame_type, flags, stream_id, payload.len()).to_bytes());
-        self.queue(payload);
+        self.conn.pool.id == pool_id
+            && self.streams.count() == 0
+            && self.conn.pending_attach.is_empty()
     }
 
     /// Allocate a stream for `client`, serialise its request as HEADERS +
     /// DATA, and flush.
-    fn attach(&mut self, mut client: InFlightRequest) {
+    fn attach(&mut self, session: &RefPtr<ClientSession>, mut client: InFlightRequest) {
         debug_assert!(self.has_headroom());
 
-        let owned = AliasableBox::new(Stream::new(
-            self.next_stream_id,
-            NonNull::from(&mut *self),
-            SendWindow::new(self.remote_initial_window_size),
+        let mut stream = Box::new(Stream::new(
+            self.conn.next_stream_id,
+            SendWindow::new(self.conn.remote_initial_window_size),
         ));
-        let stream = owned.as_ptr();
         super::live_streams.fetch_add(1, Ordering::Relaxed);
-        self.next_stream_id = self.next_stream_id.saturating_add(2);
-        let stream_ref = stream_mut(stream);
-        let _ = self.streams.put(stream_ref.id, owned);
-        client.carrier = Carrier::H2(NonNull::from(&mut *stream_ref));
+        self.conn.next_stream_id = self.conn.next_stream_id.saturating_add(2);
+        let index = self.streams.count();
+        client.carrier = Carrier::H2(session.as_non_null(), index);
         client.flags.protocol = Protocol::Http2;
         client.allow_retry = false;
 
-        if !self.preface_sent {
-            encode::write_preface(self);
+        if !self.conn.preface_sent {
+            encode::write_preface(&mut self.conn);
         }
 
         // DATA-frame encoding may yield mid-body — compress into the Vec so the
-        // cursor stays valid across event-loop ticks.
-        if let Err(e) = client.compress_body_for_send(false) {
-            self.remove_stream(stream);
+        // bytes stay valid across event-loop ticks.
+        if let Err(e) = client.compress_body_into_vec() {
+            drop(stream);
             return client.fail(e);
         }
         let mut buffer = RequestBuffer::default();
         let (request, sender) = client.build_request(&mut buffer);
-        if let Err(err) = encode::write_request(self, sender, stream_ref, &request) {
+        if let Err(err) = encode::write_request(&mut self.conn, sender, &mut stream, &request) {
             // No RST: the server never saw this stream id, and RST_STREAM on an idle stream is a connection error (RFC 9113 §5.1).
-            self.remove_stream(stream);
+            drop(stream);
             client.fail(err);
-            let _ = self.flush();
+            let _ = self.conn.flush();
             return;
         }
         if sender.verbose != HTTPVerboseLevel::None {
@@ -506,48 +426,53 @@ impl ClientSession {
                 &request,
                 sender.url.get().href,
                 !sender.flags.reject_unauthorized,
-                sender.state.request_body.slice(),
+                sender.request_body(),
                 sender.verbose == HTTPVerboseLevel::Curl,
             );
         }
-        client.state.request_stage = if stream_ref.local_closed() {
+        client.state.request_stage = if stream.local_closed() {
             HTTPStage::Done
         } else {
             HTTPStage::Body
         };
         client.state.response_stage = HTTPStage::Headers;
-        client.trace_socket(self.socket.get(), &mut self.endpoints);
+        client.trace_socket(self.conn.socket.get(), &mut self.conn.endpoints);
         client.trace_request_stage();
-        stream_ref.client = Some(client);
+        stream.client = Some(client);
+        let _ = self.streams.put(stream.id, stream);
 
         self.rearm_timeout();
         if let Err(err) = self.pump_send_bodies() {
-            self.fail_all(err);
+            self.fail_all(session, err);
             return;
         }
 
-        if let Some(client) = &mut stream_mut(stream).client
+        if let Some(client) = &mut self.streams.values_mut()[index].client
             && client.flags.is_streaming_request_body
         {
             client.send_partial_result();
         }
     }
 
-    /// Unlink `stream` from the session map and free it.
-    fn remove_stream(&mut self, stream: *mut Stream) {
-        let s = stream_mut(stream);
-        let id = s.id;
-        self.streams.swap_remove(&id);
+    /// Unlink the stream from the session map and free it.
+    fn remove_stream(&mut self, index: usize) {
+        self.streams.swap_remove_at(index);
+        if let Some(moved) = self.streams.values_mut().get_mut(index)
+            && let Some(client) = &mut moved.client
+            && let Carrier::H2(_, moved_index) = &mut client.carrier
+        {
+            *moved_index = index;
+        }
     }
 
-    /// Remove `stream` from the session, RST it, and fail its client. The
+    /// Remove the stream from the session, RST it, and fail its client. The
     /// session and socket stay up for siblings.
-    pub(crate) fn detach_with_failure(&mut self, stream: *mut Stream, err: Error) {
-        let s = stream_mut(stream);
-        self.rst_stream(s, ErrorCode::CANCEL);
-        let _ = self.flush();
+    fn detach_with_failure(&mut self, index: usize, err: Error) {
+        let s = &mut self.streams.values_mut()[index];
+        self.conn.rst_stream(s, ErrorCode::CANCEL);
+        let _ = self.conn.flush();
         let client = s.client.take();
-        self.remove_stream(stream);
+        self.remove_stream(index);
         if let Some(c) = client {
             c.fail(err);
         }
@@ -574,7 +499,7 @@ impl ClientSession {
                 fold(c.effective_idle_timeout_seconds());
             }
         }
-        for c in &self.pending_attach {
+        for c in &self.conn.pending_attach {
             fold(c.effective_idle_timeout_seconds());
         }
         // A client whose effective deadline is 0 ("no timeout": explicit
@@ -591,8 +516,8 @@ impl ClientSession {
         if !self.waits_for_origin() {
             want = 0;
         }
-        self.ping_cap_armed = false;
-        if self.awaiting_ping_ack {
+        self.conn.ping_cap_armed = false;
+        if self.conn.awaiting_ping_ack {
             let mut cap = PING_ACK_TIMEOUT_SECONDS;
             let global = crate::idle_timeout_seconds();
             if global != 0 {
@@ -600,15 +525,15 @@ impl ClientSession {
             }
             if want == 0 || cap < want {
                 want = cap;
-                self.ping_cap_armed = true;
+                self.conn.ping_cap_armed = true;
             }
         }
-        self.socket.get().set_timeout(want);
+        self.conn.socket.get().set_timeout(want);
     }
 
     /// False while every response waits for its reader or its decoder.
     fn waits_for_origin(&self) -> bool {
-        !self.pending_attach.is_empty()
+        !self.conn.pending_attach.is_empty()
             || self
                 .streams
                 .values()
@@ -618,9 +543,14 @@ impl ClientSession {
 
     /// New request body bytes (or end-of-body) are available in the request's
     /// ThreadSafeStreamBuffer.
-    fn on_request_body(&mut self, stream: *mut Stream, message: WriteMessageType) {
+    fn on_request_body(
+        &mut self,
+        session: &ClientSession,
+        index: usize,
+        message: WriteMessageType,
+    ) {
         {
-            let Some(client) = &mut stream_mut(stream).client else {
+            let Some(client) = &mut self.streams.values_mut()[index].client else {
                 return;
             };
             let HTTPRequestBody::Stream(ref mut st) = client.state.original_request_body else {
@@ -629,16 +559,358 @@ impl ClientSession {
             st.ended = message == WriteMessageType::End;
         }
         if message == WriteMessageType::LengthMismatch {
-            self.detach_with_failure(stream, Error::RequestBodyLengthMismatch);
+            self.detach_with_failure(index, Error::RequestBodyLengthMismatch);
             self.rearm_timeout();
-            self.maybe_release();
+            self.maybe_release(session);
             return;
         }
         self.rearm_timeout();
-        encode::drain_send_body(self, stream_mut(stream), usize::MAX);
+        let stream = &mut self.streams.values_mut()[index];
+        encode::drain_send_body(&mut self.conn, stream, usize::MAX);
         if let Err(err) = self.pump_send_bodies() {
-            self.fail_all(err);
+            self.fail_all(session, err);
         }
+    }
+
+    fn replenish_window(&mut self) {
+        if self.conn.recv_window.needs_update() {
+            let increment = self.conn.recv_window.take_update();
+            self.conn.write_window_update(0, increment);
+        }
+        for s in self.streams.values_mut() {
+            if !s.recv_window.needs_update() || s.remote_closed() {
+                continue;
+            }
+            if s.client.as_ref().is_some_and(|c| c.holds_off_receiving()) {
+                continue;
+            }
+            self.conn
+                .write_window_update(s.id, s.recv_window.take_update());
+        }
+    }
+}
+
+impl ClientSession {
+    fn drain_pending(self: &RefPtr<Self>) {
+        let mut state = self.state.borrow_mut();
+        if !state.conn.settings_received || state.conn.pending_attach.is_empty() {
+            return;
+        }
+        let waiters = core::mem::take(&mut state.conn.pending_attach);
+        drop(state);
+        for client in waiters {
+            if let Some(err) = self.state.borrow().conn.fatal_error {
+                client.fail(err);
+            } else if client.signals.get(signals::Field::Aborted) {
+                client.fail(crate::Error::Aborted);
+            } else if self.state.borrow().has_headroom() {
+                self.state.borrow_mut().attach(self, client);
+            } else {
+                client.connect();
+            }
+        }
+    }
+
+    /// Parse frames into per-stream state, deliver each ready stream to its
+    /// client, then pool or close if no streams remain. Structured "parse all
+    /// → deliver all" because delivering may finish the request.
+    pub(crate) fn on_data(self: RefPtr<Self>, incoming: &[u8]) {
+        let mut state = self.state.borrow_mut();
+        let State {
+            conn,
+            streams,
+            read_buffer,
+        } = &mut *state;
+        conn.last_read = Instant::now();
+        let was_awaiting_ping_ack = conn.awaiting_ping_ack;
+        conn.stream_progressed = false;
+        if read_buffer.is_empty() {
+            let consumed = dispatch::parse_frames(conn, streams, incoming);
+            if consumed < incoming.len() && conn.fatal_error.is_none() {
+                read_buffer.extend_from_slice(&incoming[consumed..]);
+            }
+        } else {
+            read_buffer.extend_from_slice(incoming);
+            let consumed = dispatch::parse_frames(conn, streams, read_buffer);
+            read_buffer.drain_front(consumed);
+        }
+
+        if conn.flush().is_err() {
+            conn.fatal_error = Some(crate::Error::WriteFailed);
+        }
+
+        if let Some(err) = conn.fatal_error {
+            return state.fail_all(&self, err);
+        }
+
+        drop(state);
+        self.drain_pending();
+        state = self.state.borrow_mut();
+        // attach()'s flush() can failAll() from inside the loop above; if so the
+        // session has already torn down — bail before maybeRelease() double-derefs.
+        if state.conn.fatal_error.is_some() {
+            return;
+        }
+        if let Err(err) = state.pump_send_bodies() {
+            return state.fail_all(&self, err);
+        }
+
+        // Deliver per-stream. Iterate by index because delivery may remove
+        // entries (swapRemove keeps earlier indices stable; revisiting the
+        // current index after a removal is intentional). `delivering` makes
+        // adopt() park retryFromH2/doRedirect re-dispatches in pending_attach
+        // so `streams` isn't mutated under this iteration.
+        state.conn.delivering = true;
+        let mut i: usize = 0;
+        let mut rst_any = false;
+        while i < state.streams.count() {
+            let State { conn, streams, .. } = &mut *state;
+            if let Some(redispatch) = conn.deliver_stream(&mut streams.values_mut()[i]) {
+                drop(state);
+                match redispatch {
+                    Redispatch::RetryFromH2(client) => client.retry_from_h2(),
+                    Redispatch::RetryOverHttp1(client) => client.retry_over_http1(),
+                    Redispatch::FollowRedirect(client) => client.follow_redirect(),
+                }
+                state = self.state.borrow_mut();
+            }
+            let State { conn, streams, .. } = &mut *state;
+            let s = &mut streams.values_mut()[i];
+            if s.client.is_none() {
+                // Any detach that leaves the stream open from the server's
+                // perspective (we never sent END_STREAM, *or* the server
+                // never did and hasn't RST'd) must signal abandonment so the
+                // server can release its concurrency slot. rst() is idempotent.
+                if s.state != StreamState::Closed {
+                    conn.rst_stream(s, ErrorCode::CANCEL);
+                    rst_any = true;
+                }
+                state.remove_stream(i);
+            } else {
+                i += 1;
+            }
+        }
+        state.conn.delivering = false;
+        state.replenish_window();
+        if rst_any || state.conn.write_buffer.is_not_empty() {
+            let _ = state.conn.flush();
+        }
+        // PING/SETTINGS-ACK alone don't reset the idle timer; only frames that
+        // moved a stream (HEADERS/DATA/WINDOW_UPDATE on an active id) do. The
+        // ACK of a liveness PING lifts that PING's cap.
+        if state.conn.stream_progressed || was_awaiting_ping_ack != state.conn.awaiting_ping_ack {
+            state.rearm_timeout();
+        }
+
+        // Retries/redirects that re-dispatched onto this session during the
+        // loop are parked in pending_attach; attach them now that iteration
+        // is finished.
+        if !state.conn.pending_attach.is_empty() {
+            drop(state);
+            self.drain_pending();
+            state = self.state.borrow_mut();
+            if state.conn.fatal_error.is_some() {
+                return;
+            }
+            if let Err(err) = state.conn.flush() {
+                return state.fail_all(&self, err);
+            }
+        }
+
+        state.maybe_release(&self);
+    }
+}
+
+impl State {
+    /// Drain and flush until backpressure or nothing is left: a full flush raises no onWritable.
+    fn pump_send_bodies(&mut self) -> Result<(), Error> {
+        loop {
+            let more = encode::drain_send_bodies(&mut self.conn, &mut self.streams);
+            let backpressured = self.conn.flush()?;
+            if !more || backpressured {
+                return Ok(());
+            }
+        }
+    }
+
+    fn handle_writable(&mut self, session: &RefPtr<ClientSession>) {
+        if let Err(err) = self.pump_send_bodies() {
+            return self.fail_all(session, err);
+        }
+        self.reap_aborted();
+        self.rearm_timeout();
+        self.maybe_release(session);
+    }
+
+    /// Called while the socket is parked in the pool with no clients; answers
+    /// PING/SETTINGS, records GOAWAY, discards anything stream-addressed.
+    /// Returns whether the session can stay pooled.
+    pub(crate) fn on_idle_data(&mut self, incoming: &[u8]) -> bool {
+        self.read_buffer.extend_from_slice(incoming);
+        let consumed = dispatch::parse_frames(&mut self.conn, &mut self.streams, &self.read_buffer);
+        let tail = self.read_buffer.len() - consumed;
+        if tail > 0 && consumed > 0 {
+            self.read_buffer.copy_within(consumed.., 0);
+        }
+        self.read_buffer.truncate(tail);
+        if self.conn.flush().is_err() {
+            self.conn.fatal_error = Some(crate::Error::WriteFailed);
+        }
+        self.can_pool()
+    }
+
+    /// Tear the session down once its socket is gone (or, via `fail_all`,
+    /// about to be closed): leave the registry, fail every parked and attached
+    /// request. Runs exactly once per session: the socket is dead afterwards,
+    /// so no further socket event reaches it, and every `fail_all` caller
+    /// returns straight away.
+    fn fail_streams(&mut self, session: &ClientSession, err: Error) {
+        let registry_ref = NewHTTPContext::unregister_h2(self.conn.socket.get(), session);
+        debug_assert!(registry_ref.is_some(), "h2 session torn down twice");
+        for client in core::mem::take(&mut self.conn.pending_attach) {
+            client.fail(err);
+        }
+        for stream in self.streams.values_mut() {
+            if let Some(c) = stream.client.take() {
+                c.fail(err);
+            }
+        }
+        // `on_data`'s deliver loop holds an index across the callback that re-entered here.
+        if !self.conn.delivering {
+            self.streams.clear_retaining_capacity();
+        }
+    }
+
+    fn fail_all(&mut self, session: &ClientSession, err: Error) {
+        self.conn.fatal_error = Some(self.conn.fatal_error.unwrap_or(err));
+        // RFC 9113 §5.4.1: an endpoint that encounters a connection error
+        // SHOULD first send GOAWAY. Best-effort only; the socket may already
+        // be dead.
+        if !self.conn.socket.get().is_closed_or_has_error() {
+            let mut goaway = [0u8; 8];
+            goaway[0..4].copy_from_slice(&0u32.to_be_bytes());
+            goaway[4..8].copy_from_slice(&dispatch::error_code_for(err).0.to_be_bytes());
+            self.conn.write_frame(FrameType::GoAway, 0, 0, &goaway);
+            let _ = self.conn.flush();
+        }
+        NewHTTPContext::<true>::mark_socket_as_dead(self.conn.socket.get());
+        self.fail_streams(session, err);
+        self.conn.socket.get().close(bun_uws::CloseKind::Failure);
+    }
+
+    /// One request was aborted; its siblings continue. See [`Self::probe_liveness`].
+    fn after_abort(&mut self, session: &ClientSession, silent_since: Instant) {
+        self.probe_liveness(silent_since);
+        self.rearm_timeout();
+        self.maybe_release(session);
+    }
+
+    /// Send a PING after an abort on a silent connection: the caller may have
+    /// given up on one that died with no FIN or RST to say so, which later
+    /// requests would otherwise keep joining.
+    fn probe_liveness(&mut self, silent_since: Instant) {
+        if self.conn.awaiting_ping_ack || silent_since.elapsed() < LIVENESS_GRACE {
+            return;
+        }
+        if self.conn.liveness_ping_spent {
+            // Another PING could trip that limit: take no new stream, as after a GOAWAY.
+            self.conn.goaway_received = true;
+            return;
+        }
+        self.conn.liveness_ping_spent = true;
+        self.conn.write_frame(FrameType::Ping, 0, 0, &[0; 8]);
+        self.conn.awaiting_ping_ack = self.conn.flush().is_ok();
+    }
+
+    fn reap_aborted(&mut self) {
+        let mut i: usize = 0;
+        while i < self.streams.count() {
+            let stream = &self.streams.values()[i];
+            let aborted = match &stream.client {
+                Some(c) => c.signals.get(signals::Field::Aborted),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if aborted {
+                self.detach_with_failure(i, crate::Error::Aborted);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Once the last request is gone, leave the registry and either park the
+    /// connection in the keep-alive pool (which takes over the registry's ref)
+    /// or close it and give that ref up. A connection that could be parked
+    /// first waits for the ACK of its liveness PING.
+    fn maybe_release(&mut self, session: &ClientSession) {
+        if self.streams.count() > 0 || !self.conn.pending_attach.is_empty() {
+            return;
+        }
+        if self.conn.awaiting_ping_ack && self.can_pool() {
+            return;
+        }
+        // Idempotent: a session is released exactly once. The registry index is
+        // the sentinel — `registerH2` re-arms it on keep-alive resume, and any
+        // path that has already unregistered (abort, a
+        // `fail_all` earlier in the same entry point) leaves it at maxInt so a
+        // second caller can't close the socket or give up the ref twice.
+        let registry_ref = NewHTTPContext::unregister_h2(self.conn.socket.get(), session);
+        if registry_ref.is_none() {
+            return;
+        }
+        if self.can_pool() && !self.conn.socket.get().is_closed_or_has_error() {
+            // Pool stores the live *ClientSession so a later fetch can resume
+            // the multiplexed connection; the registry's ref moves to it.
+            NewHTTPContext::release_socket(
+                self.conn.socket.get(),
+                self.conn.did_have_handshaking_error,
+                self.conn.verification,
+                &self.conn.hostname,
+                self.conn.port,
+                self.conn.ssl_config.as_ref(),
+                None,
+                b"",
+                0,
+                0,
+                registry_ref,
+                b"",
+                self.conn.pool,
+                None,
+            );
+        } else {
+            NewHTTPContext::<true>::close_socket(self.conn.socket.get());
+        }
+    }
+}
+
+impl Conn {
+    pub(crate) fn rst_stream(&mut self, stream: &mut Stream, code: ErrorCode) {
+        if stream.rst_done || stream.state == StreamState::Closed {
+            return;
+        }
+        stream.rst_done = true;
+        stream.state = StreamState::Closed;
+        let value: [u8; 4] = code.0.to_be_bytes();
+        self.write_frame(FrameType::RstStream, 0, stream.id, &value);
+    }
+
+    #[inline]
+    pub(crate) fn queue(&mut self, bytes: &[u8]) {
+        let _ = self.write_buffer.write(bytes);
+    }
+
+    pub(crate) fn write_frame(
+        &mut self,
+        frame_type: FrameType,
+        flags: u8,
+        stream_id: u32,
+        payload: &[u8],
+    ) {
+        self.queue(&FrameHeader::new(frame_type, flags, stream_id, payload.len()).to_bytes());
+        self.queue(payload);
     }
 
     pub(crate) fn write_window_update(&mut self, stream_id: u32, increment: u31) {
@@ -646,42 +918,15 @@ impl ClientSession {
         self.write_frame(FrameType::WindowUpdate, 0, stream_id, &bytes);
     }
 
-    fn replenish_window(&mut self) {
-        if self.conn_recv_window.needs_update() {
-            let increment = self.conn_recv_window.take_update();
-            self.write_window_update(0, increment);
-        }
-        // Collect (id, increment) pairs before mutating self.
-        let mut updates: Vec<(u32, u32)> = Vec::new();
-        for s in self.streams.values().iter().map(AliasableBox::as_ptr) {
-            let s = stream_mut(s);
-            if !s.recv_window.needs_update() || s.remote_closed() {
-                continue;
-            }
-            if s.client.as_ref().is_some_and(|c| c.holds_off_receiving()) {
-                continue;
-            }
-            updates.push((s.id, s.recv_window.take_update()));
-        }
-        for (id, increment) in updates {
-            self.write_window_update(id, increment);
-        }
-        // PERF: could iterate and write in one pass; profile if extra Vec matters.
-    }
-
     pub(crate) fn flush(&mut self) -> Result<bool, Error> {
-        // Captured as `bun_ptr::RawSlice` (encapsulated outlives-holder
-        // invariant) so the loop can borrow `self.socket` while still
-        // subslicing `write_buffer`. The buffer is not reallocated until
-        // `wrote()` after the loop.
-        let pending = bun_ptr::RawSlice::new(self.write_buffer.slice());
+        let pending = self.write_buffer.slice();
         if pending.is_empty() {
             return Ok(false);
         }
         let len = pending.len();
         let mut total: usize = 0;
         while total < len {
-            let wrote = self.socket.get().write(&pending.slice()[total..]);
+            let wrote = self.socket.get().write(&pending[total..]);
             if wrote < 0 {
                 return Err(crate::Error::WriteFailed);
             }
@@ -699,301 +944,21 @@ impl ClientSession {
         Ok(true)
     }
 
-    /// Parse frames into per-stream state, deliver each ready stream to its
-    /// client, then pool or close if no streams remain. Structured "parse all
-    /// → deliver all" because delivering may finish the request.
-    fn handle_data(&mut self, incoming: &[u8]) {
-        self.last_read = Instant::now();
-        let was_awaiting_ping_ack = self.awaiting_ping_ack;
-        self.stream_progressed = false;
-        if self.read_buffer.is_empty() {
-            let consumed = dispatch::parse_frames(self, incoming);
-            if consumed < incoming.len() && self.fatal_error.is_none() {
-                self.read_buffer.extend_from_slice(&incoming[consumed..]);
-            }
-        } else {
-            self.read_buffer.extend_from_slice(incoming);
-            // `parse_frames` takes `&mut self` plus a view into
-            // `self.read_buffer`, so capture the view as `bun_ptr::RawSlice`:
-            // read_buffer is not reallocated during parse_frames (only
-            // consumed), so the outlives-holder invariant holds for the call.
-            let buf = bun_ptr::RawSlice::new(self.read_buffer.as_slice());
-            let consumed = dispatch::parse_frames(self, buf.slice());
-            self.read_buffer.drain_front(consumed);
-        }
-
-        if self.flush().is_err() {
-            self.fatal_error = Some(crate::Error::WriteFailed);
-        }
-
-        if let Some(err) = self.fatal_error {
-            return self.fail_all(err);
-        }
-
-        self.drain_pending();
-        // attach()'s flush() can failAll() from inside the loop above; if so the
-        // session has already torn down — bail before maybeRelease() double-derefs.
-        if self.fatal_error.is_some() {
-            return;
-        }
-        if let Err(err) = self.pump_send_bodies() {
-            return self.fail_all(err);
-        }
-
-        // Deliver per-stream. Iterate by index because delivery may remove
-        // entries (swapRemove keeps earlier indices stable; revisiting the
-        // current index after a removal is intentional). `delivering` makes
-        // adopt() park retryFromH2/doRedirect re-dispatches in pending_attach
-        // so `streams` isn't mutated under this iteration.
-        self.delivering = true;
-        let mut i: usize = 0;
-        let mut rst_any = false;
-        while i < self.streams.count() {
-            let stream = self.streams.values()[i].as_ptr();
-            self.deliver_stream(stream);
-            let s = stream_mut(stream);
-            if s.client.is_none() {
-                // Any detach that leaves the stream open from the server's
-                // perspective (we never sent END_STREAM, *or* the server
-                // never did and hasn't RST'd) must signal abandonment so the
-                // server can release its concurrency slot. rst() is idempotent.
-                if s.state != StreamState::Closed {
-                    self.rst_stream(s, ErrorCode::CANCEL);
-                    rst_any = true;
-                }
-                self.remove_stream(stream);
-            } else {
-                i += 1;
-            }
-        }
-        self.delivering = false;
-        self.replenish_window();
-        if rst_any || self.write_buffer.is_not_empty() {
-            let _ = self.flush();
-        }
-        // PING/SETTINGS-ACK alone don't reset the idle timer; only frames that
-        // moved a stream (HEADERS/DATA/WINDOW_UPDATE on an active id) do. The
-        // ACK of a liveness PING lifts that PING's cap.
-        if self.stream_progressed || was_awaiting_ping_ack != self.awaiting_ping_ack {
-            self.rearm_timeout();
-        }
-
-        // Retries/redirects that re-dispatched onto this session during the
-        // loop are parked in pending_attach; attach them now that iteration
-        // is finished.
-        if !self.pending_attach.is_empty() {
-            self.drain_pending();
-            if self.fatal_error.is_some() {
-                return;
-            }
-            if let Err(err) = self.flush() {
-                return self.fail_all(err);
-            }
-        }
-
-        self.maybe_release();
-    }
-
-    /// Drain and flush until backpressure or nothing is left: a full flush raises no onWritable.
-    fn pump_send_bodies(&mut self) -> Result<(), Error> {
-        loop {
-            let more = encode::drain_send_bodies(self);
-            let backpressured = self.flush()?;
-            if !more || backpressured {
-                return Ok(());
-            }
-        }
-    }
-
-    fn handle_writable(&mut self) {
-        if let Err(err) = self.pump_send_bodies() {
-            return self.fail_all(err);
-        }
-        self.reap_aborted();
-        self.rearm_timeout();
-        self.maybe_release();
-    }
-
-    /// Called while the socket is parked in the pool with no clients; answers
-    /// PING/SETTINGS, records GOAWAY, discards anything stream-addressed.
-    pub(crate) fn on_idle_data(&mut self, incoming: &[u8]) {
-        self.read_buffer.extend_from_slice(incoming);
-        // See on_data note — `RawSlice` carries the outlives-holder invariant
-        // (read_buffer is not reallocated during parse_frames).
-        let buf = bun_ptr::RawSlice::new(self.read_buffer.as_slice());
-        let consumed = dispatch::parse_frames(self, buf.slice());
-        let tail = self.read_buffer.len() - consumed;
-        if tail > 0 && consumed > 0 {
-            self.read_buffer.copy_within(consumed.., 0);
-        }
-        self.read_buffer.truncate(tail);
-        if self.flush().is_err() {
-            self.fatal_error = Some(crate::Error::WriteFailed);
-        }
-    }
-
-    /// Tear the session down once its socket is gone (or, via `fail_all`,
-    /// about to be closed): leave the registry, fail every parked and attached
-    /// request. Runs exactly once per session: the socket is dead afterwards,
-    /// so no further socket event reaches it, and every `fail_all` caller
-    /// returns straight away.
-    fn fail_streams(&mut self, err: Error) {
-        // SAFETY: ctx back-ref is valid for the session's lifetime. This is
-        // reachable synchronously from connect() → adopt() → attach() flush
-        // failure → fail_all() while connect() still holds `&mut HTTPContext`,
-        // so route through the raw-ptr helper instead of forming a second
-        // aliased `&mut NewHTTPContext` via autoref.
-        let registry_ref = unsafe { NewHTTPContext::<true>::unregister_h2_raw(self.ctx, self) };
-        debug_assert!(registry_ref.is_some(), "h2 session torn down twice");
-        for client in core::mem::take(&mut self.pending_attach) {
-            client.fail(err);
-        }
-        for stream in self.streams.values() {
-            if let Some(c) = stream_mut(stream.as_ptr()).client.take() {
-                c.fail(err);
-            }
-        }
-        // `handle_data`'s deliver loop holds a stream across the callback that re-entered here.
-        if !self.delivering {
-            self.streams.clear_retaining_capacity();
-        }
-    }
-
-    fn fail_all(&mut self, err: Error) {
-        self.fatal_error = Some(self.fatal_error.unwrap_or(err));
-        // RFC 9113 §5.4.1: an endpoint that encounters a connection error
-        // SHOULD first send GOAWAY. Best-effort only; the socket may already
-        // be dead.
-        if !self.socket.get().is_closed_or_has_error() {
-            let mut goaway = [0u8; 8];
-            goaway[0..4].copy_from_slice(&0u32.to_be_bytes());
-            goaway[4..8].copy_from_slice(&dispatch::error_code_for(err).0.to_be_bytes());
-            self.write_frame(FrameType::GoAway, 0, 0, &goaway);
-            let _ = self.flush();
-        }
-        NewHTTPContext::<true>::mark_socket_as_dead(self.socket.get());
-        self.fail_streams(err);
-        self.socket.get().close(bun_uws::CloseKind::Failure);
-    }
-
-    /// One request was aborted; its siblings continue. See [`Self::probe_liveness`].
-    fn after_abort(&mut self, silent_since: Instant) {
-        self.probe_liveness(silent_since);
-        self.rearm_timeout();
-        self.maybe_release();
-    }
-
-    /// Send a PING after an abort on a silent connection: the caller may have
-    /// given up on one that died with no FIN or RST to say so, which later
-    /// requests would otherwise keep joining.
-    fn probe_liveness(&mut self, silent_since: Instant) {
-        if self.awaiting_ping_ack || silent_since.elapsed() < LIVENESS_GRACE {
-            return;
-        }
-        if self.liveness_ping_spent {
-            // Another PING could trip that limit: take no new stream, as after a GOAWAY.
-            self.goaway_received = true;
-            return;
-        }
-        self.liveness_ping_spent = true;
-        self.write_frame(FrameType::Ping, 0, 0, &[0; 8]);
-        self.awaiting_ping_ack = self.flush().is_ok();
-    }
-
-    fn reap_aborted(&mut self) {
-        let mut i: usize = 0;
-        while i < self.streams.count() {
-            let stream = self.streams.values()[i].as_ptr();
-            let aborted = match &stream_ref(stream).client {
-                Some(c) => c.signals.get(signals::Field::Aborted),
-                None => {
-                    i += 1;
-                    continue;
-                }
-            };
-            if aborted {
-                self.detach_with_failure(stream, crate::Error::Aborted);
-            } else {
-                i += 1;
-            }
-        }
-    }
-
-    /// Once the last request is gone, leave the registry and either park the
-    /// connection in the keep-alive pool (which takes over the registry's ref)
-    /// or close it and give that ref up. A connection that could be parked
-    /// first waits for the ACK of its liveness PING.
-    fn maybe_release(&mut self) {
-        if self.streams.count() > 0 || !self.pending_attach.is_empty() {
-            return;
-        }
-        if self.awaiting_ping_ack && self.can_pool() {
-            return;
-        }
-        // Idempotent: a session is released exactly once. The registry index is
-        // the sentinel — `registerH2` re-arms it on keep-alive resume, and any
-        // path that has already unregistered (abort, a
-        // `fail_all` earlier in the same entry point) leaves it at maxInt so a
-        // second caller can't close the socket or give up the ref twice.
-        // SAFETY: ctx back-ref is valid for the session's lifetime. This path
-        // is reachable re-entrantly via HTTPContext::connect() → adopt() while
-        // connect() still holds `&mut HTTPContext<true>`, so we MUST NOT
-        // materialise a second `&mut NewHTTPContext` from the backref —
-        // unregister_h2_raw operates via raw-ptr place projection instead.
-        let registry_ref = unsafe { NewHTTPContext::<true>::unregister_h2_raw(self.ctx, self) };
-        if registry_ref.is_none() {
-            return;
-        }
-        if self.can_pool() && !self.socket.get().is_closed_or_has_error() {
-            // Pool stores the live *ClientSession so a later fetch can resume
-            // the multiplexed connection; the registry's ref moves to it.
-            // ctx back-ref is valid for the session's lifetime. Unlike
-            // `unregister_h2_raw` above, this branch is *not* reachable on the
-            // re-entrant `connect()` → `adopt()` path: every adopt-side entry
-            // into `maybe_release` has `goaway_received`, `!has_headroom()`
-            // (goaway/fatal/stream-id-exhausted/unanswered PING), or `streams.count() > 0` —
-            // all of which short-circuit before reaching `can_pool()`. So no
-            // ancestor frame holds `&mut NewHTTPContext` here and forming one
-            // from the backref is sound — route through the centralised
-            // [`HTTPClient::ssl_ctx_mut`] accessor (same set-once invariant).
-            HTTPClient::ssl_ctx_mut(self.ctx).release_socket(
-                self.socket.get(),
-                self.did_have_handshaking_error,
-                self.verification,
-                &self.hostname,
-                self.port,
-                self.ssl_config.as_ref(),
-                None,
-                b"",
-                0,
-                0,
-                registry_ref,
-                b"",
-                self.pool,
-                None,
-            );
-        } else {
-            NewHTTPContext::<true>::close_socket(self.socket.get());
-        }
-    }
-
     /// Deliver any ready headers/body/error on `stream` to its client.
     /// Leaves `stream.client` empty when the stream is finished and should be removed.
-    fn deliver_stream(&mut self, stream_ptr: *mut Stream) {
-        let stream = stream_mut(stream_ptr);
-        let Some(mut client) = stream.client.take() else {
-            return;
-        };
+    fn deliver_stream(&mut self, stream: &mut Stream) -> Option<Redispatch> {
+        let mut client = stream.client.take()?;
 
         if client.signals.get(signals::Field::Aborted) {
             self.rst_stream(stream, ErrorCode::CANCEL);
             let _ = self.flush();
-            return client.fail(crate::Error::Aborted);
+            client.fail(crate::Error::Aborted);
+            return None;
         }
 
         if let Some(err) = stream.fatal_error {
             if stream.http1_required && stream.status_code == 0 && client.can_retry_over_http1() {
-                return client.retry_over_http1();
+                return Some(Redispatch::RetryOverHttp1(client));
             }
             // Only transparently retry when the server refused the stream
             // before producing any of it (REFUSED_STREAM after HEADERS would
@@ -1007,14 +972,15 @@ impl ClientSession {
                     HTTPRequestBody::Bytes(_)
                 )
             {
-                return client.retry_from_h2();
+                return Some(Redispatch::RetryFromH2(client));
             }
-            return client.fail(err);
+            client.fail(err);
+            return None;
         }
 
         if stream.status_code == 0 {
             stream.client = Some(client);
-            return;
+            return None;
         }
         let head = core::mem::take(&mut stream.headers_ready).then(|| {
             Response::from_fields(
@@ -1025,13 +991,14 @@ impl ClientSession {
         let progress =
             client.receive_from_stream(head, &stream.body_buffer, stream.remote_closed());
         stream.body_buffer.clear();
-        // `handle_data` resets a stream that the server still has open.
+        // `on_data` resets a stream that the server still has open.
         match progress {
             Ok(StreamProgress::Open) => stream.client = Some(client),
             Ok(StreamProgress::Complete) => client.deliver(),
-            Ok(StreamProgress::Redirect) => client.follow_redirect(),
+            Ok(StreamProgress::Redirect) => return Some(Redispatch::FollowRedirect(client)),
             Err(err) => client.fail(err),
         }
+        None
     }
 }
 

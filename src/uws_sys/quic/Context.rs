@@ -19,7 +19,7 @@ unsafe extern "C" {
     ) -> Option<&'static mut Context>;
 
     fn us_quic_socket_context_connect(
-        ctx: *mut Context,
+        ctx: &Context,
         host: *const c_char,
         port: c_int,
         sni: *const c_char,
@@ -84,7 +84,7 @@ impl Context {
     }
 
     pub fn connect(
-        &mut self,
+        &self,
         host: &CStr,
         port: u16,
         sni: &CStr,

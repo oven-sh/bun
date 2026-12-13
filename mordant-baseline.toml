@@ -67,13 +67,7 @@
 
 [bun_http]
 "const_param_copies_code:src/http/lib.rs" = 1
-"safe_fn_returns_shared_mut:src/http/HTTPContext.rs" = 1
-"safe_fn_returns_shared_mut:src/http/HTTPThread.rs" = 1
-"safe_fn_returns_shared_mut:src/http/h2_client/ClientSession.rs" = 1
-"safe_fn_returns_shared_mut:src/http/h3_client/AltSvc.rs" = 1
-"safe_fn_returns_shared_mut:src/http/h3_client/ClientContext.rs" = 1
-"safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 3
-"safe_fn_returns_shared_mut:src/http/lib.rs" = 3
+"safe_fn_returns_shared_mut:src/http/h3_client/ClientSession.rs" = 2
 
 [bun_icu]
 "generic_body_not_generic:src/icu/capi/ffi/status.rs" = 1

@@ -89,26 +89,11 @@ fn on_tunnel_open(client: &mut HTTPClient<'_>, wrapper: &SSLWrapper) {
     client.state.response_stage = HTTPStage::ProxyHandshake;
     client.state.request_stage = HTTPStage::ProxyHandshake;
     if let Some(ssl_ptr) = wrapper.ssl() {
-        let _hostname = crate::get_tls_hostname(client, false);
+        let hostname = crate::get_tls_hostname(client, false);
 
         // SAFETY: `ssl_ptr` is the live SSL handle from the tunnel's SSLWrapper.
         let ssl = unsafe { ssl_ptr.as_ref() };
-        let owned: bun_core::ZBox;
-        let host_z = if bun_core::ip_address::is_ip_host(_hostname) {
-            // IP literal — no SNI.
-            None
-        } else {
-            // SAFETY: TEMP_HOSTNAME is only accessed from the single HTTP thread.
-            let temp_hostname = crate::temp_hostname();
-            if _hostname.len() < temp_hostname.len() {
-                temp_hostname[.._hostname.len()].copy_from_slice(_hostname);
-                Some(bun_core::ZStr::nul_terminate(temp_hostname, _hostname.len()).into())
-            } else {
-                owned = bun_core::ZBox::from_bytes(_hostname);
-                Some(owned.as_zstr().into())
-            }
-        };
-        crate::configure_http_client_with_alpn(ssl, host_z, AlpnOffer::H1);
+        crate::configure_tls_for_host(ssl, hostname, AlpnOffer::H1);
     }
 }
 
@@ -322,16 +307,17 @@ fn is_reusable(wrapper: &SSLWrapper) -> bool {
 }
 
 impl HTTPClient<'_> {
-    /// [`ProxyTunnel::write`] for data that does not borrow `self`.
+    /// [`ProxyTunnel::write`] for `buf`, or for the unsent body if `None`.
     pub(crate) fn write_to_proxy_tunnel<const IS_SSL: bool>(
         &mut self,
         socket: HTTPSocket<IS_SSL>,
         lent_wrapper: Option<&SSLWrapper>,
-        buf: &[u8],
+        buf: Option<&[u8]>,
     ) -> ControlFlow<NextStep, Option<usize>> {
         let Some(tunnel) = &self.proxy_tunnel else {
             return Continue(None);
         };
+        let buf = buf.unwrap_or_else(|| self.request_body());
         match tunnel.write(socket.into(), lent_wrapper, buf) {
             Ok(written) => Continue(written),
             Err(TunnelClosed) => self
@@ -382,7 +368,7 @@ impl ProxyTunnel {
     /// Gives `this` a tunnel, and returns its wrapper.
     fn create(this: &mut HTTPClient) -> Result<SSLWrapper, Error> {
         // The context a direct connection with these options uses.
-        let ssl_ctx = crate::http_thread().ssl_ctx_for(this.tls_props.as_ref())?;
+        let ssl_ctx = this.thread().ssl_ctx_for(this.tls_props.as_ref())?;
         let wrapper = SSLWrapper::init_with_ctx(ssl_ctx, TlsRole::Client);
         wrapper.enable_server_identity_check();
         // The inner connection's form of the `set_inline_reject` call in `HTTPClient::configure_tls`.

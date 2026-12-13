@@ -119,29 +119,14 @@ pub(crate) fn parse(field_value: &[u8]) -> Result<Option<Entry>, ParseError> {
 
 /// HTTP-thread-only Alt-Svc cache. Key is `"hostname:port"` of the origin the
 /// header was received from; value is the advertised h3 port + expiry.
+pub(crate) type Cache = StringHashMap<Record>;
+
 #[derive(Copy, Clone)]
-struct Record {
+pub(crate) struct Record {
     h3_port: u16,
     expires_at: i64,
     /// `lookup()` skips the alternative until then, see `report_unreachable()`.
     broken_until: i64,
-}
-
-// module-level mutable state; safe because
-// every access is on the single HTTP thread (see module doc).
-// PORTING.md §Global mutable state: HTTP-thread-only map → RacyCell.
-static CACHE: bun_core::RacyCell<Option<StringHashMap<Record>>> = bun_core::RacyCell::new(None);
-
-/// Borrow the (lazily-initialized) per-HTTP-thread cache. PORTING.md §Global
-/// mutable state: only ever accessed from the single HTTP thread (see module
-/// doc), so the `&'static mut` is the unique live borrow at every call site.
-/// Callers must not hold the result across a call that re-enters this
-/// accessor (per-statement reborrow shape — same contract the prior `*mut`
-/// API imposed, now centralized here).
-fn cache() -> &'static mut StringHashMap<Record> {
-    // SAFETY: HTTP-thread only; lazy init cannot race. Every call site is a
-    // per-statement reborrow (audited in r3); no two `&mut` overlap.
-    unsafe { (*CACHE.get()).get_or_insert_with(StringHashMap::default) }
 }
 
 /// Hard cap on cached origins. When reached, `record()` first sweeps expired
@@ -165,29 +150,27 @@ fn key<'a>(buf: &'a mut [u8], hostname: &[u8], port: u16) -> &'a [u8] {
     &buf[..written]
 }
 
-fn sweep_expired(now: i64) {
+fn sweep_expired(cache: &mut Cache, now: i64) {
     // `retain` (hashbrown, via DerefMut) is removal-safe during iteration;
     // dropping each removed entry frees its owned key.
-    cache().retain(|_, v| now < v.expires_at);
+    cache.retain(|_, v| now < v.expires_at);
 }
 
 /// Remember (or refresh / clear) the h3 alternative for `origin_host:origin_port`
 /// from a received `Alt-Svc` field-value. Runs on the HTTP thread inside
 /// `handleResponseMetadata`.
 #[inline(never)]
-pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
+pub(crate) fn record(cache: &mut Cache, origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
     let mut buf = [0u8; 256 + 8];
     if origin_host.len() > 256 {
         return;
     }
     let k = key(&mut buf, origin_host, origin_port);
 
-    // SAFETY: HTTP-thread only; reborrowed per-statement (no overlap with
-    // `sweep_expired`'s internal borrow — that call takes its own).
     let entry = match parse(field_value) {
         Err(ParseError::Clear) => {
             // `clear`
-            cache().remove(k);
+            cache.remove(k);
             bun_core::scoped_log!(h3_client, "alt-svc clear {}", bstr::BStr::new(k));
             return;
         }
@@ -196,19 +179,19 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
     };
 
     let now = timestamp();
-    if cache().len() >= MAX_ENTRIES && !cache().contains_key(k) {
-        sweep_expired(now);
-        if cache().len() >= MAX_ENTRIES {
+    if cache.len() >= MAX_ENTRIES && !cache.contains_key(k) {
+        sweep_expired(cache, now);
+        if cache.len() >= MAX_ENTRIES {
             return;
         }
     }
     // The origin repeats the header on every response, which says nothing new about the alternative.
-    let broken_until = cache()
+    let broken_until = cache
         .get(k)
         .filter(|rec| rec.h3_port == entry.port)
         .map_or(0, |rec| rec.broken_until);
     // `StringHashMap::put` dupes the key on insert.
-    let _ = cache().put(
+    let _ = cache.put(
         k,
         Record {
             h3_port: entry.port,
@@ -229,16 +212,16 @@ pub(crate) fn record(origin_host: &[u8], origin_port: u16, field_value: &[u8]) {
 /// Expired entries are dropped on access. Runs on the HTTP thread inside
 /// `start_()`.
 #[inline(never)]
-pub(crate) fn lookup(origin_host: &[u8], origin_port: u16) -> Option<u16> {
+pub(crate) fn lookup(cache: &mut Cache, origin_host: &[u8], origin_port: u16) -> Option<u16> {
     let mut buf = [0u8; 256 + 8];
     if origin_host.len() > 256 {
         return None;
     }
     let k = key(&mut buf, origin_host, origin_port);
-    let rec = *cache().get(k)?;
+    let rec = *cache.get(k)?;
     let now = timestamp();
     if now >= rec.expires_at {
-        cache().remove(k);
+        cache.remove(k);
         return None;
     }
     if now < rec.broken_until {
@@ -251,9 +234,9 @@ pub(crate) fn lookup(origin_host: &[u8], origin_port: u16) -> Option<u16> {
 const BROKEN_SECS: i64 = 300;
 
 /// No QUIC connection to the alternative `host:port` could be established, so `lookup()` skips it for `BROKEN_SECS`.
-pub(crate) fn report_unreachable(host: &[u8], port: u16) {
+pub(crate) fn report_unreachable(cache: &mut Cache, host: &[u8], port: u16) {
     let until = timestamp() + BROKEN_SECS;
-    for (origin, rec) in cache().iter_mut() {
+    for (origin, rec) in cache.iter_mut() {
         // Alternatives are same-host, so the origin's key is `host:<origin port>`.
         let colon = strings::last_index_of_char(origin, b':').unwrap_or(0);
         let origin_host = &origin[..colon];

@@ -31,10 +31,9 @@ pub(crate) fn write_request(
     let verbose = client.verbose;
     let reject_unauthorized = client.flags.reject_unauthorized;
     // h3 body bytes flow into lsquic's send buffer asynchronously — compress
-    // into the Vec so the cursor stays valid across event-loop ticks.
-    client.compress_body_for_send(false)?;
-    let req_body: bun_ptr::RawSlice<u8> = client.state.request_body;
-    let outgoing = client.state.outgoing_body();
+    // into the Vec so they stay valid across event-loop ticks.
+    client.compress_body_into_vec()?;
+    let outgoing = client.outgoing_body();
 
     let mut buffer = RequestBuffer::default();
     let (request, client) = client.build_request(&mut buffer);
@@ -44,7 +43,7 @@ pub(crate) fn write_request(
         return Err(crate::Error::HTTP3HeaderEncodingError);
     }
     if verbose != HTTPVerboseLevel::None {
-        let body = req_body.slice();
+        let body = client.request_body();
         crate::print_request(
             Protocol::Http3,
             &request,
@@ -98,7 +97,7 @@ pub(crate) fn write_request(
         }
     }
     if authority.is_empty() {
-        authority = session.hostname.as_slice();
+        authority = &session.hostname;
     }
     headers[2] = quic::Header::init(b":authority", authority, Some(Qpack::Authority));
 
@@ -112,10 +111,7 @@ pub(crate) fn write_request(
     drop(headers);
 
     match outgoing {
-        OutgoingBody::Inline => {
-            stream.request_body = RequestBody::Bytes(req_body);
-            drain_send_body(stream, qs);
-        }
+        OutgoingBody::Inline => drain_send_body(stream, qs),
         OutgoingBody::Streamed => {
             stream.request_body = RequestBody::Stream;
             drain_send_body(stream, qs);
@@ -153,7 +149,7 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         return;
     };
 
-    let RequestBody::Bytes(mut remaining) = stream.request_body else {
+    let RequestBody::Bytes { sent } = &mut stream.request_body else {
         let HTTPRequestBody::Stream(body) = &mut client.state.original_request_body else {
             unreachable!()
         };
@@ -193,13 +189,15 @@ pub(crate) fn drain_send_body(stream: &mut Stream, qs: &mut quic::Stream) {
         return;
     };
 
+    let body = client.request_body();
+    let mut remaining = &body[*sent..];
     while !remaining.is_empty() {
-        let Ok(w @ 1..) = usize::try_from(qs.write(remaining.slice())) else {
+        let Ok(w @ 1..) = usize::try_from(qs.write(remaining)) else {
             break;
         };
-        remaining = bun_ptr::RawSlice::new(&remaining.slice()[w..]);
+        remaining = &remaining[w..];
     }
-    stream.request_body = RequestBody::Bytes(remaining);
+    *sent = body.len() - remaining.len();
     if remaining.is_empty() {
         stream.request_body_done = true;
         qs.shutdown();

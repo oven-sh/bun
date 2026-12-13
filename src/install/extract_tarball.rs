@@ -9,7 +9,7 @@ use bun_paths::{Path, PathBuffer};
 use bun_semver::Version;
 use bun_sys as sys;
 
-use bun_archive::{ArchiveAppender, ExtractOptions};
+use bun_archive::{ArchiveAppender, ExtractOptions, SymlinkPolicy};
 use bun_install::install::{self as Install, ExtractData};
 use bun_install::integrity::Integrity;
 use bun_install::npm::registry::FolderCacheKey;
@@ -343,9 +343,7 @@ impl ExtractTarball {
                             // for GitHub tarballs, the root dir is always <user>-<repo>-<commit_id>
                             depth_to_skip: 1,
                             log: PackageManager::verbose_install(),
-                            skip_symlinks: true,
-                            new_destination: true,
-                            ..Default::default()
+                            symlinks: SymlinkPolicy::SkipInNewDestination,
                         },
                     )?;
 

@@ -552,13 +552,20 @@ pub mod archiver {
     pub struct ExtractOptions {
         pub depth_to_skip: usize,
         pub log: bool,
-        pub skip_symlinks: bool,
-        /// Only this call writes to the destination, so it holds no symlink until the last entry is out.
-        pub new_destination: bool,
+        pub symlinks: SymlinkPolicy,
+    }
+
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    pub enum SymlinkPolicy {
+        /// Symlink entries are extracted, and the destination may already hold symlinks.
+        #[default]
+        Extract,
+        /// Symlink entries are skipped, and only this call writes to the destination, so it never holds one.
+        SkipInNewDestination,
     }
 }
 
-pub use archiver::{Context, ExtractOptions, Plucker};
+pub use archiver::{Context, ExtractOptions, Plucker, SymlinkPolicy};
 
 pub trait ArchiveAppender {
     /// Mirrors `@hasDecl(Child, "onFirstDirectoryName")`.
@@ -647,10 +654,9 @@ impl Archiver {
         let mut deferred_symlinks: Vec<DeferredSymlink> = Vec::new();
 
         #[cfg(unix)]
-        let symlinks = if options.new_destination {
-            Symlinks::Follow
-        } else {
-            Symlinks::FollowInside
+        let symlinks = match options.symlinks {
+            SymlinkPolicy::Extract => Symlinks::FollowInside,
+            SymlinkPolicy::SkipInNewDestination => Symlinks::Follow,
         };
 
         let mut write_strategy = WriteStrategy::default();
@@ -676,7 +682,9 @@ impl Archiver {
 
             let kind = entry.kind();
 
-            if options.skip_symlinks && kind == bun_sys::FileKind::SymLink {
+            if options.symlinks == SymlinkPolicy::SkipInNewDestination
+                && kind == bun_sys::FileKind::SymLink
+            {
                 continue;
             }
 

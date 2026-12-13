@@ -141,6 +141,7 @@ fn main() {
     padded_by::<3>(&mut log);
     padded_by::<4>(&mut log);
     hooks(&mut log);
+    asks(&mut log);
 }
 
 // Fine: there is one closure, and its copies are the cost of the generic caller.
@@ -196,4 +197,49 @@ fn hooks(log: &mut Log) {
     let _ = framed_boxed(log, 2, &|log: &mut Log| log.0.push(2));
     let _ = framed_boxed(log, 3, &|log: &mut Log| log.0.push(3));
     let _ = framed_boxed(log, 4, &|log: &mut Log| log.0.push(4));
+}
+
+// Fine: a call asks about the type itself.
+fn framed_sized<W: Fn(&mut Log)>(log: &mut Log, id: u32, write: &W) -> usize {
+    let start = log.0.len() as u32;
+    log.0.push(id.rotate_left(17) ^ start);
+    log.0.push(id.wrapping_mul(47).wrapping_add(start >> 2));
+    log.0.push((id & 0x2f) | (start << 8));
+    write(log);
+    let end = log.0.len() as u32;
+    log.0.push(end.wrapping_sub(start).rotate_right(19));
+    log.0.push((end ^ id).wrapping_mul(31));
+    log.0.push(end.count_ones() + id.leading_zeros());
+    size_of::<W>()
+}
+
+fn once(log: &mut Log, run: impl FnOnce(&mut Log)) {
+    run(log);
+}
+
+// Fine: its closure does.
+fn framed_late<W: Fn(&mut Log)>(log: &mut Log, id: u32, write: &W) {
+    let start = log.0.len() as u32;
+    log.0.push(id.rotate_left(21) ^ start);
+    log.0.push(id.wrapping_mul(53).wrapping_add(start >> 2));
+    log.0.push((id & 0x4f) | (start << 8));
+    once(log, |log| {
+        write(log);
+        log.0.reserve(size_of::<W>());
+    });
+    let end = log.0.len() as u32;
+    log.0.push(end.wrapping_sub(start).rotate_right(23));
+    log.0.push((end ^ id).wrapping_mul(41));
+    log.0.push(end.count_ones() + id.leading_zeros());
+}
+
+fn asks(log: &mut Log) {
+    let _ = framed_sized(log, 1, &|log: &mut Log| log.0.push(1));
+    let _ = framed_sized(log, 2, &|log: &mut Log| log.0.push(2));
+    let _ = framed_sized(log, 3, &|log: &mut Log| log.0.push(3));
+    let _ = framed_sized(log, 4, &|log: &mut Log| log.0.push(4));
+    let _ = framed_late(log, 1, &|log: &mut Log| log.0.push(1));
+    let _ = framed_late(log, 2, &|log: &mut Log| log.0.push(2));
+    let _ = framed_late(log, 3, &|log: &mut Log| log.0.push(3));
+    let _ = framed_late(log, 4, &|log: &mut Log| log.0.push(4));
 }

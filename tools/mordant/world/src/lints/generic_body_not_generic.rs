@@ -80,38 +80,45 @@ fn is_dispatchable(world: &World, method: Def, of_trait: Def) -> bool {
 }
 
 fn is_erasable(world: &World, func: &Func, body: &Body, name: Sym) -> bool {
-    let bounds = world.generics(func.def).map_or(&[][..], |it| &it.bounds);
+    func.inputs.iter().any(|&it| is_param(world, it, name))
+        && !names_param(world, func.output, name)
+        && suits_dyn(world, func.def, body, name)
+}
+
+/// Whether `dyn` can do all that the body of `def` and its closures do with the parameter.
+fn suits_dyn(world: &World, def: Def, body: &Body, name: Sym) -> bool {
+    let bounds = world.generics(def).map_or(&[][..], |it| &it.bounds);
     let is_bounded =
         |args: &[Arg]| crate::first_ty(args).is_some_and(|it| is_param(world, it, name));
     let mut traits = bounds.iter().filter(|it| is_bounded(&it.1));
     let is_callable = traits.any(|it| is_fn_trait(world.path(it.0)));
-    let is_held_well = |&ty: &Ty| match world.ty(ty) {
-        TyKind::Param(it) if *it == name => is_callable,
-        TyKind::Closure(..) => true,
+    let is_held_well = |ty: Ty| match *world.ty(ty) {
+        TyKind::Param(it) if it == name => is_callable,
+        TyKind::Closure(it, ..) => (world.func(it).filter(|it| it.parent == Some(def)))
+            .and_then(|it| world.body(it.def))
+            .is_none_or(|body| suits_dyn(world, it, &body, name)),
+        TyKind::Ref(_, to) if matches!(*world.ty(to), TyKind::Closure(it, ..) if it == def) => true,
         _ => is_param(world, ty, name) || !names_param(world, ty, name),
     };
     let is_used_well = |data: &BlockData| {
         let Term::Call {
             callee: Callee::Fn { def, args, .. },
+            args: given,
             ..
         } = &data.term
         else {
             return true;
         };
         let parent = world.generics(*def).and_then(|it| it.parent);
+        let is_named = |it: &Arg| matches!(*it, Arg::Ty(ty) if names_param(world, ty, name));
+        let is_value = |it| names_param(world, world.operand_ty(body, it), name);
         match parent.filter(|&it| world.def(it).kind == DefKind::Trait && is_bounded(args)) {
             Some(it) => is_fn_trait(world.path(it)) || is_dispatchable(world, *def, it),
-            None => true,
+            None => !args.iter().any(is_named) || given.iter().any(is_value),
         }
     };
     let reads_it = |it: &Const| it.item.is_some() && is_bounded(&it.args);
-    func.inputs.iter().any(|&it| is_param(world, it, name))
-        && !names_param(world, func.output, name)
-        && (func
-            .inputs
-            .iter()
-            .chain(body.locals.iter().map(|it| &it.ty)))
-        .all(is_held_well)
+    body.locals.iter().all(|it| is_held_well(it.ty))
         && body.blocks.iter().all(is_used_well)
         && !(body.operands().into_iter().filter_map(Operand::constant)).any(reads_it)
 }

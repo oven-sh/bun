@@ -963,6 +963,23 @@ test.concurrent(
             return console.log([await new Thread(load).asyncJoin(), await new Thread(load).asyncJoin(), await load()].join());
           }
           if (how === "missing") return console.log(new Thread(() => outcome(() => require("./above.mjs"))).join(), ...Object.keys(runs));
+          if (how === "parent") {
+            const first = await new Thread(() => settled(import("./top.mjs"))).asyncJoin();
+            const load = () => settled(import("./app.mjs"));
+            return console.log([first, await new Thread(load).asyncJoin(), await load()].join());
+          }
+          if (how === "evicted" || how === "retried") {
+            const load = () => new Thread(() => settled(import("./hoists.mjs"))).asyncJoin();
+            await load();
+            if (how === "retried") await load();
+            for (const path in require.cache) if (path.endsWith("index.mjs")) delete require.cache[path];
+            Bun.plugin({ setup: build => void build.onLoad({ filter: /index.mjs$/ }, () => ({ contents: "export const value = 2;", loader: "js" })) });
+            return console.log(String(await load()));
+          }
+          if (how === "unlinked") {
+            const first = await new Thread(() => settled(import("./hoists.mjs"))).asyncJoin();
+            return console.log([first, await settled(import("./cycle.mjs"))].join());
+          }
           if (how === "order") return console.log(new Thread(() => require("./polyfilled.mjs").seen).join());
           Bun.plugin({ name: "plugin", setup: build => void build.onLoad({ filter: /hooked.mjs$/ }, onLoad) });
           const thread = new Thread(() => settled(import("./root.mjs")));
@@ -980,6 +997,12 @@ test.concurrent(
       "broken.mjs": `import "./missing.mjs";`,
       "before.cjs": `require("./helpers.cjs").ran("before");`,
       "after.cjs": `require("./helpers.cjs").ran("after");`,
+      "top.mjs": `export { value } from "./app.mjs";`,
+      "hoists.mjs": `
+        export { value } from "package/index.mjs"; import { EOL } from "node:os"; import * as other from "package/hooked.mjs";
+        export function read() { return EOL.length + other.value; }`,
+      "cycle.mjs": `import "./calls.mjs"; import { read } from "./hoists.mjs"; export function get() { return read(); }`,
+      "calls.mjs": `import { get } from "./cycle.mjs"; console.log(get());`,
       "polyfilled.mjs": `import "package/polyfill.mjs"; export { seen } from "./user.cjs";`,
       "user.cjs": `exports.seen = globalThis.polyfill;`,
       "node_modules/package/polyfill.mjs": `import "./polyfill.cjs";`,
@@ -997,6 +1020,10 @@ test.concurrent(
     }
     const expected = {
       throw: ["RangeError,RangeError,RangeError\n", "", 0],
+      parent: ["RangeError,RangeError,RangeError\n", "", 0],
+      evicted: ["2\n", "", 0],
+      retried: ["RangeError\n", "", 0],
+      unlinked: ["RangeError,RangeError\n", "", 0],
       order: ["polyfill\n", "", 0],
       // As on the main thread, the files of a level run before the next level is resolved.
       missing: ["ResolveMessage before after\n", "", 0],

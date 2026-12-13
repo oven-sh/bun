@@ -171,6 +171,11 @@ pub trait CodeHost: Host {
         true
     }
 
+    /// `add_re_export_import_record` of the parser.
+    fn is_ignored_by_re_export(&self, _type_attribute: &[u8], _specifier: &[u8]) -> bool {
+        false
+    }
+
     fn is_implied_by_extension(&self, _path: &[u8], _loader: HostLoader) -> bool {
         false
     }

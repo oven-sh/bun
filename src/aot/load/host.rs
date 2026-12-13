@@ -1647,6 +1647,18 @@ impl CodeHost for LoadHost<'_> {
         script_kind_of(self.requested_loader(loader, path)).is_some()
     }
 
+    fn is_ignored_by_re_export(&self, type_attribute: &[u8], specifier: &[u8]) -> bool {
+        let own = loader_by_path(
+            &self.input.options.load.loaders,
+            specifier,
+            CodeImportKind::Import,
+        );
+        Loader::from_type_attribute(type_attribute) == Some(Loader::Json)
+            && (Loader::Json.is_ignored_by_re_export_of(specifier)
+                || own.is_data()
+                || own.is_javascript_like())
+    }
+
     fn is_implied_by_extension(&self, path: &[u8], loader: HostLoader) -> bool {
         (self.requested_loader(loader, path)).is_implied_by_extension(bun_paths::extension(path))
     }

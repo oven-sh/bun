@@ -382,7 +382,7 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
       "./a.conf",
       "./sub/bun.lock",
       "pkg/conf.base",
-      "./a.jsonc?v=1.2",
+      "./c.js?v=1.2",
     ];
     const commented = `// comment\n{ "a": 1, }`;
     expect(
@@ -396,6 +396,7 @@ describe.concurrent.each(["run", "test --isolate", "bundle"])("%s", mode => {
         "b.jsonc": commented,
         "a.json5": commented,
         "a.conf": commented,
+        "c.js": `export default { a: 1 };`,
         "sub/bun.lock": commented,
         "node_modules/pkg/package.json": JSON.stringify({ exports: { "./conf.base": "./a.jsonc" } }),
         "node_modules/pkg/a.jsonc": commented,

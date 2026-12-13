@@ -4,8 +4,28 @@ import { runInNewContext } from "node:vm";
 
 const state = { step: 0 };
 const go = step => (Atomics.store(state, "step", step), Atomics.notify(state, "step"));
-function until(step) {
-  for (let now; (now = Atomics.load(state, "step")) < step;) Atomics.wait(state, "step", now);
+// Atomics.wait() and join() would pass this thread's copies on.
+function poll(isDone) {
+  for (const deadline = performance.now() + 60_000; !isDone(); Bun.sleepSync(1))
+    if (performance.now() > deadline) assert.fail("timed out");
+}
+const until = step => poll(() => Atomics.load(state, "step") >= step);
+// Starts the Thread now. It calls `run` when the result is called.
+function onAnotherThread(step, run) {
+  const box = { outcome: null };
+  new Thread(() => {
+    until(step);
+    try {
+      Atomics.store(box, "outcome", { value: run() });
+    } catch (error) {
+      Atomics.store(box, "outcome", { error });
+    }
+  });
+  return () => {
+    (go(step), poll(() => Atomics.load(box, "outcome")));
+    assert.ifError(box.outcome.error);
+    return box.outcome.value;
+  };
 }
 const start = run => new Thread(run).asyncJoin();
 
@@ -31,6 +51,11 @@ function has(limit, hook = original) {
     if (hook === original) assert.strictEqual(stack.match(/^ +at (?!async )/gm).length, limit);
     else assert.strictEqual(hook === toFrames ? toCount(null, stack) : stack, limit);
   }
+}
+
+function comesToHave(limit) {
+  poll(() => below(30, () => new Error()).stack === limit);
+  has(limit, toCount);
 }
 
 async function allHave(limit, hook) {
@@ -154,12 +179,68 @@ const cases = {
     }
   },
 
-  async "a Thread that join() runs does not see the swap of its joiner"() {
-    await start(() => {
-      const child = new Thread(() => (until(1), has(10)));
-      swap(3, toFrames, () => (go(1), child.join()));
-    });
-    await allHave(10);
+  async "a wait passes a restore on"() {
+    const [lock, condition, array] = [new Lock(), new Condition(), new Int32Array(new SharedArrayBuffer(4))];
+    const flag = { isSet: 0 };
+    const waits = [
+      () => Atomics.wait(flag, "isSet", 0),
+      () => Atomics.wait(array, 0, 0),
+      () =>
+        lock.hold(() => {
+          while (!flag.isSet) condition.wait(lock);
+        }),
+      reader => reader.join(),
+    ];
+    async function check(wait) {
+      state.step = flag.isSet = array[0] = 0;
+      assign(3, toCount);
+      const reader = new Thread(() => {
+        try {
+          (until(1), comesToHave(10), new Thread(assign, 11, toCount).join());
+        } finally {
+          lock.hold(() => (Atomics.store(flag, "isSet", 1), condition.notify()));
+          (Atomics.notify(flag, "isSet"), Atomics.store(array, 0, 1), Atomics.notify(array, 0));
+        }
+      });
+      (await nextTurn(), assign(10, toCount), go(1), wait(reader), has(11, toCount));
+      await reader.asyncJoin();
+    }
+    for (const wait of waits) (await check(wait), await start(() => check(wait)));
+  },
+
+  async "waiting for a Lock does not pass a swap on"() {
+    const lock = new Lock();
+    async function check() {
+      state.step = 0;
+      const holder = start(() =>
+        lock.hold(() => {
+          (go(1), until(2));
+          for (let i = 0; i < 10; i++) (Atomics.wait(state, "step", 2, 1), has(10));
+        }),
+      );
+      (until(1), assign(3, toFrames), go(2));
+      lock.hold(() => has(3, toFrames));
+      (assign(10, original), await holder);
+    }
+    (await check(), await start(check));
+  },
+
+  async "a store that is passed on after Error has been frozen has no effect"() {
+    const thread = start(() => (assign(3, toFrames), go(1), until(2), has(20, toCount)));
+    (until(1), assign(20, toCount), Object.freeze(Error), await nextTurn(), go(2));
+    (await thread, await allHave(20, toCount));
+  },
+
+  async "a change of attributes loses no store"() {
+    const hide = { stackTraceLimit: { enumerable: false }, prepareStackTrace: { enumerable: true } };
+    const thread = start(() => (has(10), go(1), until(2), void Object.defineProperties(Error, hide)));
+    (until(1), assign(24, toFrames), await nextTurn(), go(2), await thread, await allHave(24, toFrames));
+    assert.deepStrictEqual(Object.keys(Error), ["prepareStackTrace"]);
+
+    const seal = onAnotherThread(3, () => Object.seal(Error));
+    (assign(25, toCount), seal(), await allHave(25, toCount));
+    assert.ok(Object.isSealed(Error));
+    (assign(10, original), await overlap());
   },
 
   async "a hook is kept alive"() {
@@ -230,25 +311,27 @@ const cases = {
   },
 
   async "a listener for unhandled rejections has a turn of its own"() {
-    const thread = new Thread(() => (until(1), has(23, toCount)));
+    const look = onAnotherThread(1, () => has(23, toCount));
     await new Promise(resolve => {
       process.once("unhandledRejection", () => {
         assign(23, toCount);
-        setImmediate(() => (go(1), resolve(thread.join())));
+        setImmediate(() => resolve(look()));
       });
       setTimeout(() => void Promise.reject(), 1);
     });
   },
 
   "there are copies for eight realms"() {
-    const all = [Error, ...Array.from({ length: 8 }, () => runInNewContext("Error"))];
-    const [eight, nine] = [1, 2].map(
-      step => new Thread(() => (until(step), all.filter(it => it.stackTraceLimit !== 10).length)),
+    const all = [Error, ...Array.from({ length: 11 }, () => runInNewContext("Error"))];
+    const [eight, nine] = [1, 2].map(step =>
+      onAnotherThread(step, () => all.filter(it => it.stackTraceLimit !== 10).length),
     );
-    for (const it of all.slice(0, 8)) it.stackTraceLimit = 3;
-    (go(1), assert.strictEqual(eight.join(), 0));
+    for (const it of all.slice(0, 7)) it.stackTraceLimit = 3;
+    for (const it of all.slice(9)) assert.strictEqual(it.stackTraceLimit, 10);
+    all[7].stackTraceLimit = 3;
+    assert.strictEqual(eight(), 0);
     all[8].stackTraceLimit = 3;
-    (go(2), assert.strictEqual(nine.join(), 1));
+    assert.strictEqual(nine(), 1);
   },
 
   async "each realm has its own limit"() {
@@ -275,12 +358,7 @@ const cases = {
 
   async "a turn without microtasks"() {
     const write = limit => void setTimeout(assign, 1, limit, toCount);
-    const read = limit => {
-      const deadline = performance.now() + 30_000;
-      while (below(30, () => new Error()).stack !== limit && performance.now() < deadline)
-        Atomics.wait(state, "step", 0, 1);
-      has(limit, toCount);
-    };
+    const read = comesToHave;
     await Promise.all([start(() => read(20)), write(20)]);
     await Promise.all([
       start(() => read(22)),
@@ -301,18 +379,18 @@ const cases = {
 
   "a swap to the old value after the start of a Thread"() {
     assign(5, toCount);
-    const thread = new Thread(() => (until(1), has(5, toCount)));
-    (assign(10, original), has(10), go(1), thread.join(), assign(5, toCount));
+    const look = onAnotherThread(1, () => has(5, toCount));
+    (assign(10, original), has(10), look(), assign(5, toCount));
   },
 
   async "the turn that ends last wins"() {
-    const thread = new Thread(() => (until(1), assign(21, toCount)));
-    (assign(20, toFrames), go(1), thread.join(), has(20, toFrames));
+    const store = onAnotherThread(1, () => new Thread(assign, 21, toCount).join());
+    (assign(20, toFrames), store(), has(20, toFrames));
     (await nextTurn(), await allHave(20, toFrames));
   },
 
   async "the start of a Thread refreshes the copy"() {
-    (has(10), new Thread(assign, 20, toCount).join());
+    (has(10), new Thread(assign, 20, toCount), comesToHave(20));
     (assign(10, original), swap(3, toFrames, () => {}));
     await allHave(10);
   },
@@ -321,7 +399,7 @@ const cases = {
     async function serve() {
       using server = Bun.serve({
         port: 0,
-        fetch: () => (swap(2, toFrames, () => Atomics.wait(state, "step", 0, 1)), has(10), new Response("ok")),
+        fetch: () => (swap(2, toFrames, () => Bun.sleepSync(1)), has(10), new Response("ok")),
       });
       for (let i = 0; i < 20; i++) assert.strictEqual(await (await fetch(server.url)).text(), "ok");
     }

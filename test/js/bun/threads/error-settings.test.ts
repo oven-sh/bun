@@ -44,7 +44,10 @@ describe.each([
       "what is left is everybody's after each turn",
       "a new Thread has what its starter has stored",
       "a restore does not undo what another thread has installed",
-      "a Thread that join() runs does not see the swap of its joiner",
+      "a wait passes a restore on",
+      "waiting for a Lock does not pass a swap on",
+      "a store that is passed on after Error has been frozen has no effect",
+      "a change of attributes loses no store",
       "a hook is kept alive",
       "built-in modules do not pass a swap on",
       "a limit that has been deleted or redefined is an ordinary property",
@@ -77,7 +80,10 @@ test.concurrent.each([
   "Object.defineProperty(Error, key, { get: () => value })",
   "Object.defineProperty(Error, key, { value, writable: false })",
   "Error[key] = value, Object.freeze(Error)",
-  "Object.seal(Error)",
+  // Without threads a hook that is stored after this is never called.
+  "if (key === 'stackTraceLimit') Object.seal(Error)",
+  "Error[key] = value, Object.seal(Error)",
+  "Error[key] = value, Object.seal(Error), console.log([{ configurable: true }, { enumerable: true }, { enumerable: false }, { get() {} }, {}, { writable: false }, { writable: true }].map(it => Reflect.defineProperty(Error, key, it)))",
   "require('bun:test').spyOn(Error, key, 'get').mockRestore()",
   "require('bun:test').spyOn(Error, key, 'set').mockRestore()",
   "const spy = require('bun:test').spyOn(Error, key); console.log(typeof Error[key], spy.mock.calls), spy.mockRestore()",
@@ -103,10 +109,11 @@ test.concurrent.each([
 test.concurrent("toThrow() does not pass a swap on", async () => {
   const source = `
     const { expect } = require("bun:test"), state = { step: 0 };
-    const thread = new Thread(() => (Atomics.wait(state, "step", 0), Error.stackTraceLimit));
+    new Thread(() => (Atomics.wait(state, "step", 0), Atomics.store(state, "step", Error.stackTraceLimit)));
     Error.stackTraceLimit = 3;
     expect(async () => { throw new Error(); }).toThrow();
     Atomics.store(state, "step", 1), Atomics.notify(state, "step");
-    console.log(thread.join(), Error.stackTraceLimit);`;
+    for (let i = 0; i < 60_000 && Atomics.load(state, "step") === 1; i++) Bun.sleepSync(1);
+    console.log(state.step, Error.stackTraceLimit);`;
   expect(await run([bunExe(), "--useJSThreads", "-e", source])).toEqual({ stdout: "10 3\n", stderr: "", exitCode: 0 });
 });

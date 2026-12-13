@@ -10,18 +10,18 @@ pub(super) struct Args(u32);
 /// A function, closure, constant or static with the arguments that it is compiled for.
 pub(super) type Instance = (Def, Args);
 
-/// The world's types and those that only filling in makes. A closure of a generic function is
-/// filled in as a `FnDef` with the arguments of that function.
+/// The world's types and those that only filling in makes.
 pub(super) struct Types<'a> {
     pub world: &'a World,
     first_own: u32,
     own: Vec<(TyKind, u8)>,
     numbers: FastMap<TyKind, Ty>,
-    lists: Vec<Box<[Arg]>>,
+    lists: Vec<(Box<[Arg]>, Args)>,
     list_numbers: FastMap<Box<[Arg]>, Args>,
     filled: FastMap<(Ty, Instance), Ty>,
-    /// What filling in could not work out.
+    /// What filling in could not work out. Only the workspace's traits are followed on it.
     pub unknown: Ty,
+    normalizing: Vec<(Def, Args)>,
     impls: FastMap<(Def, Head), Vec<&'a Impl>>,
     methods: FastMap<(Def, Def), Def>,
     items: FastMap<Def, Vec<Def>>,
@@ -36,7 +36,8 @@ enum Head {
     Other,
 }
 
-const MAX_DEPTH: u8 = 10;
+const MAX_DEPTH: u8 = 16;
+const MAX_GUESSES: usize = 64;
 
 impl<'a> Types<'a> {
     pub fn new(world: &'a World) -> Self {
@@ -49,17 +50,18 @@ impl<'a> Types<'a> {
             list_numbers: FastMap::default(),
             filled: FastMap::default(),
             unknown: Ty(0),
+            normalizing: Vec::new(),
             impls: FastMap::default(),
             methods: FastMap::default(),
             items: FastMap::default(),
             trait_of_assoc_ty: FastMap::default(),
         };
         types.list(&[]);
-        types.unknown = types.intern(TyKind::Param(Sym::default()), 0);
+        types.unknown = types.intern(TyKind::Param(Sym::default()));
         for imp in world.impls.iter().filter(|it| !it.is_negative) {
             let key = (imp.of_trait, types.head(imp.self_ty));
             types.impls.entry(key).or_default().push(imp);
-            let assoc = imp.assoc_tys.iter().map(|it| (it.0, imp.of_trait));
+            let assoc = imp.assoc_tys.iter().map(|it| (it.item, imp.of_trait));
             types.trait_of_assoc_ty.extend(assoc);
         }
         for func in world.funcs() {
@@ -79,6 +81,10 @@ impl<'a> Types<'a> {
         }
     }
 
+    pub fn is_own(&self, ty: Ty) -> bool {
+        ty.0 >= self.first_own
+    }
+
     /// Whether the compiler says that dropping a value of the type runs nothing.
     pub fn is_plain(&self, ty: Ty) -> bool {
         ty.0 < self.first_own && !(self.world.flags(ty)).has(TyFlags::NEEDS_DROP | TyFlags::GENERIC)
@@ -88,14 +94,21 @@ impl<'a> Types<'a> {
         (ty.0.checked_sub(self.first_own)).map_or(0, |n| self.own[n as usize].1)
     }
 
-    fn intern(&mut self, kind: TyKind, depth: u8) -> Ty {
-        if depth > MAX_DEPTH {
-            return self.unknown;
-        }
+    fn intern(&mut self, kind: TyKind) -> Ty {
         if let Some(known) =
             (self.numbers.get(&kind).copied()).or_else(|| self.world.find_ty(&kind))
         {
             return known;
+        }
+        let around = match &kind {
+            TyKind::Closure(.., args) => tys_in(args),
+            TyKind::FnPtr(inputs, output) => inputs.iter().chain([output]).copied().collect(),
+            _ => Vec::new(),
+        };
+        let named = parts(&kind).into_iter().chain(around);
+        let depth = named.map(|it| self.depth(it)).max().unwrap_or(0) + 1;
+        if depth > MAX_DEPTH {
+            return self.unknown;
         }
         let ty = Ty(self.first_own + self.own.len() as u32);
         self.numbers.insert(kind.clone(), ty);
@@ -107,14 +120,24 @@ impl<'a> Types<'a> {
         if let Some(&known) = self.list_numbers.get(args) {
             return known;
         }
+        let unknown = Arg::Ty(self.unknown);
+        let alike = args.contains(&unknown).then(|| {
+            let open = |&it| if it == unknown { Arg::Unknown } else { it };
+            self.list(&args.iter().map(open).collect::<Vec<_>>())
+        });
         let number = Args(self.lists.len() as u32);
         self.list_numbers.insert(args.into(), number);
-        self.lists.push(args.into());
+        self.lists.push((args.into(), alike.unwrap_or(number)));
         number
     }
 
     pub fn args(&self, args: Args) -> &[Arg] {
-        &self.lists[args.0 as usize]
+        &self.lists[args.0 as usize].0
+    }
+
+    /// With unknown types as `open` writes them.
+    pub fn alike(&self, args: Args) -> Args {
+        self.lists[args.0 as usize].1
     }
 
     pub fn params(&self, def: Def) -> &'a [Sym] {
@@ -172,50 +195,103 @@ impl<'a> Types<'a> {
                 inputs.iter().map(|&it| self.fill(it, env)).collect(),
                 self.fill(*output, env),
             ),
-            TyKind::Closure(def, _) if world.root(*def) == world.root(env.0) => {
-                TyKind::FnDef(*def, self.args(env.1).into())
-            }
+            TyKind::Closure(def, captures, args) => TyKind::Closure(
+                *def,
+                captures.iter().map(|&it| self.fill(it, env)).collect(),
+                self.fill_args(args, env),
+            ),
             TyKind::Other => TyKind::Param(Sym::default()),
             kind => kind.clone(),
         };
         let filled = match kind {
-            TyKind::Alias(def, args) => self.normalize(def, &args),
-            kind => {
-                let depth = parts(&kind).iter().map(|&it| self.depth(it)).max();
-                self.intern(kind, depth.unwrap_or(0) + 1)
-            }
+            TyKind::Alias(def, args) => self.normalize(def, args),
+            kind => self.intern(kind),
         };
         self.filled.insert((ty, env), filled);
         filled
     }
 
-    fn normalize(&mut self, item: Def, args: &[Arg]) -> Ty {
-        let Some(&Arg::Ty(self_ty)) = args.first() else {
-            return self.unknown;
-        };
-        if let Some(&of_trait) = self.trait_of_assoc_ty.get(&item)
-            && let [(imp, env)] = self.candidates(of_trait, args)[..]
-            && let Some(&(_, ty)) = imp.assoc_tys.iter().find(|it| it.0 == item)
-        {
-            return self.fill(ty, env);
-        }
-        match (self.world.path(item), self.kind(self_ty)) {
-            ("core::ops::deref::Deref::Target", TyKind::Ref(_, to)) => *to,
-            ("core::ops::function::FnOnce::Output", TyKind::FnPtr(_, output)) => *output,
-            ("core::ops::function::FnOnce::Output", _) => {
-                let callable = self.callable(self_ty);
-                let output = callable.and_then(|it| Some((self.world.func(it.0)?.output, it)));
-                output.map_or(self.unknown, |(output, env)| self.fill(output, env))
+    fn normalize(&mut self, item: Def, args: Box<[Arg]>) -> Ty {
+        let key = (item, self.list(&args));
+        match args.first() {
+            Some(&Arg::Ty(ty)) if ty != self.unknown && !self.normalizing.contains(&key) => {
+                self.normalizing.push(key);
+                let normal = self.project(item, ty, &args);
+                self.normalizing.pop();
+                normal.unwrap_or_else(|| self.intern(TyKind::Alias(item, args)))
             }
             _ => self.unknown,
         }
     }
 
+    fn project(&mut self, item: Def, self_ty: Ty, args: &[Arg]) -> Option<Ty> {
+        if let Some(&of_trait) = self.trait_of_assoc_ty.get(&item)
+            && !self.is_unknown(self_ty)
+            && let [(imp, env)] = self.candidates(of_trait, args)[..]
+            && let Some(assoc) = imp.assoc_tys.iter().find(|it| it.item == item)
+        {
+            let args = match self.world.generics(assoc.owner)?.parent == Some(imp.def) {
+                true => self.rebase(imp, env, args),
+                false => self.list(args),
+            };
+            return Some(self.fill(assoc.ty, (assoc.owner, args)));
+        }
+        match (self.world.path(item), self.kind(self_ty)) {
+            ("core::ops::deref::Deref::Target", TyKind::Ref(_, to)) => Some(*to),
+            ("core::ops::function::FnOnce::Output", _) => self.output(self_ty),
+            _ => None,
+        }
+    }
+
+    fn output(&mut self, callable: Ty) -> Option<Ty> {
+        if let TyKind::FnPtr(_, output) = *self.kind(callable) {
+            return Some(output);
+        }
+        let env = self.callable(callable)?;
+        Some(self.fill(self.world.func(env.0)?.output, env))
+    }
+
+    /// What an associated type of an impl out of sight can be or hold: what the type that has it
+    /// is made of, or what a callable in there returns.
+    pub fn guesses(&mut self, alias: Ty, only_owned: bool) -> Vec<Ty> {
+        let (mut found, mut seen, mut queue) = (Vec::new(), Vec::new(), vec![(alias, only_owned)]);
+        while let Some((ty, only_owned)) = queue.pop() {
+            if seen.contains(&ty) || seen.len() > MAX_GUESSES {
+                continue;
+            }
+            seen.push(ty);
+            let is_ours =
+                |ty| matches!(*self.kind(ty), TyKind::Adt(it, _) if self.world.is_member(it));
+            match *self.kind(ty) {
+                TyKind::Dyn(_) => found.push(ty),
+                TyKind::Closure(..) | TyKind::FnDef(..) | TyKind::FnPtr(..) => {
+                    found.push(ty);
+                    queue.extend(self.output(ty).map(|it| (it, only_owned)));
+                }
+                _ if is_ours(ty) => found.push(ty),
+                TyKind::Ref(Mutability::Not, _) | TyKind::Ptr(..) if only_owned => {}
+                TyKind::Ref(_, to) if only_owned && is_ours(to) => {}
+                TyKind::Adt(def, _) if only_owned && lends(self.world.path(def)) => {}
+                ref kind => {
+                    let clones =
+                        matches!(*kind, TyKind::Adt(it, _) if self.world.name(it) == "Cloned");
+                    queue.extend(
+                        parts(kind)
+                            .into_iter()
+                            .map(|it| (it, only_owned && !clones)),
+                    );
+                }
+            }
+        }
+        found
+    }
+
     /// The function or closure that is the one value of the type.
     pub fn callable(&mut self, ty: Ty) -> Option<Instance> {
         match self.kind(ty) {
-            TyKind::FnDef(def, args) => Some((*def, self.list(&args.clone()))),
-            TyKind::Closure(def, _) => Some(self.open(*def)),
+            TyKind::FnDef(def, args) | TyKind::Closure(def, _, args) => {
+                Some((*def, self.list(&args.clone())))
+            }
             _ => None,
         }
     }
@@ -233,6 +309,10 @@ impl<'a> Types<'a> {
             TyKind::Param(_) | TyKind::Alias(..) | TyKind::Other => Head::Blanket,
             _ => Head::Other,
         }
+    }
+
+    pub fn is_known(&self, arg: &Arg) -> bool {
+        !matches!(*arg, Arg::Unknown) && !matches!(*arg, Arg::Ty(ty) if self.is_unknown(ty))
     }
 
     /// The workspace's impls of the trait for these arguments, of which the first is known.
@@ -253,7 +333,9 @@ impl<'a> Types<'a> {
                     }
                 }
             }
-            if !found.is_empty() || head == Head::Blanket {
+            let mut given = args.iter().take(self.params(of_trait).len());
+            let is_exact = !found.is_empty() && given.all(|it| self.is_known(it));
+            if is_exact || head == Head::Blanket {
                 break;
             }
         }
@@ -265,16 +347,20 @@ impl<'a> Types<'a> {
         let world = self.world;
         let bounds = world.generics(env.0).map_or(&[][..], |it| &it.bounds);
         bounds.iter().all(|(of_trait, args)| {
+            if !world.is_member(*of_trait) {
+                return true;
+            }
             let head = match self.fill_args(args, env).first() {
                 Some(&Arg::Ty(ty)) => self.head(ty),
                 _ => Head::Blanket,
             };
-            !world.is_member(*of_trait)
-                || head == Head::Blanket
-                || head == Head::Named(*of_trait)
-                || [head, Head::Blanket]
+            match head {
+                Head::Named(it) if world.def(it).kind == DefKind::Trait => true,
+                Head::Blanket => true,
+                Head::Named(_) | Head::Other => [head, Head::Blanket]
                     .iter()
-                    .any(|&it| self.impls.contains_key(&(*of_trait, it)))
+                    .any(|&it| self.impls.contains_key(&(*of_trait, it))),
+            }
         })
     }
 
@@ -330,9 +416,14 @@ impl<'a> Types<'a> {
         args: &[Arg],
     ) -> Option<Instance> {
         let method = *self.methods.get(&(imp.def, item))?;
+        Some((method, self.rebase(imp, env, args)))
+    }
+
+    /// From the arguments of a trait's item to those of the impl's.
+    fn rebase(&mut self, imp: &Impl, env: Instance, args: &[Arg]) -> Args {
         let own = args.get(imp.trait_args.len()..).unwrap_or_default();
         let args: Vec<Arg> = self.args(env.1).iter().chain(own).copied().collect();
-        Some((method, self.list(&args)))
+        self.list(&args)
     }
 
     /// Every method of the impl, with nothing known about the arguments of their own.
@@ -349,19 +440,28 @@ impl<'a> Types<'a> {
     }
 }
 
+fn lends(path: &str) -> bool {
+    super::unseen::borrows(path)
+        || super::unseen::counts_references(path)
+        || crate::may_call::never_drops(path)
+}
+
 /// The types that a type names.
 pub(super) fn parts(kind: &TyKind) -> Vec<Ty> {
     match kind {
         TyKind::Ref(_, it) | TyKind::Ptr(_, it) | TyKind::Array(it, _) | TyKind::Slice(it) => {
             vec![*it]
         }
-        TyKind::Tuple(items) | TyKind::Closure(_, items) => items.to_vec(),
-        TyKind::Adt(_, args) | TyKind::FnDef(_, args) | TyKind::Alias(_, args) => (args.iter())
-            .filter_map(|it| match it {
-                Arg::Ty(ty) => Some(*ty),
-                _ => None,
-            })
-            .collect(),
+        TyKind::Tuple(items) | TyKind::Closure(_, items, _) => items.to_vec(),
+        TyKind::Adt(_, args) | TyKind::FnDef(_, args) | TyKind::Alias(_, args) => tys_in(args),
         _ => Vec::new(),
     }
+}
+
+pub(super) fn tys_in(args: &[Arg]) -> Vec<Ty> {
+    let ty = |it: &Arg| match it {
+        Arg::Ty(ty) => Some(*ty),
+        _ => None,
+    };
+    args.iter().filter_map(ty).collect()
 }

@@ -14,7 +14,7 @@ pub struct Dir {
 }
 
 impl Drop for Dir {
-    #[inline]
+    #[inline(never)]
     fn drop(&mut self) {
         if self.fd != Fd::cwd() {
             let _ = close(self.fd);

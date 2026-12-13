@@ -429,13 +429,13 @@ impl<B: PathBackend, S: PathStyle> GenericPath<B, S> {
         Ok(())
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub(crate) fn try_join<C: PathUnit>(&mut self, parts: &[&[C]]) -> Result<(), B::Error> {
         let max_len = self.len + max_joined_len::<B::Unit, C>(parts);
         self.edit_or_retry_on_heap(max_len, |buf| buf.join(parts))
     }
 
-    #[inline(always)]
+    #[inline(never)]
     fn try_resolve<C: PathUnit>(&mut self, parts: &[&[C]]) -> Result<(), B::Error> {
         let (kept_len, parts) = match last_absolute_posix_part::<S>(parts) {
             Some(index) => (0, &parts[index..]),

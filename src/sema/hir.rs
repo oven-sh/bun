@@ -3823,7 +3823,7 @@ impl<S: Storage> FileIn<S> {
 
     /// `NodeFlagsJSDoc`, `NodeFlagsReparsed` for the node at `pos`: true if it's in a JSDoc comment of a JavaScript
     /// file.
-    #[inline]
+    #[inline(never)]
     pub fn is_in_jsdoc(&self, pos: u32) -> bool {
         !self.jsdoc_comments.is_empty() && self.is_in_jsdoc_comment(pos)
     }

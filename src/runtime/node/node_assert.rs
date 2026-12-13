@@ -191,7 +191,7 @@ impl<'a, C: CodeUnit> DiffText<C> for &'a [C] {
     }
 }
 
-#[inline]
+#[inline(never)]
 fn append_ascii<C: CodeUnit>(out: &mut Vec<C>, bytes: &[u8]) {
     out.extend(bytes.iter().map(|&b| C::from(b)));
 }

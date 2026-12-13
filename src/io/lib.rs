@@ -211,11 +211,11 @@ pub fn js_vm_ctx() -> EventLoopCtx {
 }
 
 impl EventLoopCtx {
-    #[inline]
+    #[inline(never)]
     pub(crate) fn loop_ref(&self) {
         self.loop_().ref_();
     }
-    #[inline]
+    #[inline(never)]
     pub(crate) fn loop_unref(&self) {
         self.loop_().unref();
     }

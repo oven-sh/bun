@@ -413,8 +413,18 @@ pub enum BuilderMethod {
 pub(crate) enum Layout {
     /// Every package is placed where bun.lock has it.
     Locked,
-    /// See `Builder::older_layout`.
+    /// As Bun 1.4.3 and earlier did: skipped dependencies are not placed at all, so other packages
+    /// hoist higher. See `prune::remove_copies_of_the_older_layout`.
     Older,
+}
+
+/// What tells the dependencies that an install skips.
+#[derive(Clone, Copy)]
+pub(crate) struct InstallFilter<'a> {
+    pub(crate) manager: &'a PackageManager,
+    pub(crate) workspace_filters: &'a [WorkspaceFilter],
+    pub(crate) install_root_dependencies: bool,
+    pub(crate) packages_to_install: Option<&'a [PackageID]>,
 }
 
 /// What `Lockfile::hoist` returns, besides the trees it stores in the lockfile.
@@ -464,7 +474,7 @@ fn places_of(
     places
 }
 
-// `manager` and the three fields from `workspace_filters` on: only for `METHOD == .Filter`.
+// `filter`: only for `METHOD == .Filter`.
 pub struct Builder<'a, const METHOD: BuilderMethod> {
     pub(crate) list: MultiArrayList<BuilderEntry>,
     pub(crate) resolutions: &'a mut [PackageID],
@@ -495,11 +505,8 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     /// Peers that `bind_peer` resolved by version, each with the different package that its
     /// dependent finds from the first tree it is placed in. See `bind_served_peers`.
     pub(crate) served: Vec<(DependencyID, PackageID)>,
-    pub(crate) manager: Option<&'a PackageManager>,
+    pub(crate) filter: Option<InstallFilter<'a>>,
     pub(crate) sort_buf: Vec<DependencyID>,
-    pub(crate) workspace_filters: &'a [WorkspaceFilter],
-    pub(crate) install_root_dependencies: bool,
-    pub(crate) packages_to_install: Option<&'a [PackageID]>,
     /// Workspace package ids that are hoisting barriers (self-contained node_modules).
     pub(crate) self_contained: Vec<PackageID>,
     pub(crate) peer_probes: PeerProbes,
@@ -521,10 +528,8 @@ pub struct Builder<'a, const METHOD: BuilderMethod> {
     /// `Filter` only: the rows this install keeps, each mapped to the dependency id that `clean`
     /// writes in its place for the installer to read. `None` keeps every row as it is.
     pub(crate) kept: Option<RowMap>,
-    /// Builds the `Filter` tree as Bun 1.4.3 and earlier did: skipped dependencies are not placed
-    /// at all, so other packages hoist higher. See `prune::remove_copies_of_the_older_layout`.
-    pub(crate) older_layout: bool,
-    /// The `place_key` of every row, with the package placed there. Left empty when `older_layout`
+    pub(crate) layout: Layout,
+    /// The `place_key` of every row, with the package placed there. Left empty when `Layout::Older`
     /// would place every row that this install keeps exactly where it is now.
     pub(crate) places: Vec<(u64, PackageID)>,
     pub(crate) linked: reachable::Linked,
@@ -891,18 +896,15 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
         bun_core::Global::crash();
     }
 
-    /// Returns `None` without a `manager`: there is no install, so no dependency is skipped.
+    /// Returns `None` without a `filter`: there is no install, so no dependency is skipped.
     fn linked_rows(&mut self) -> Option<LinkedRows<'_>> {
         Some(LinkedRows {
-            manager: self.manager?,
+            filter: self.filter?,
             lockfile: self.lockfile.get(),
             trees: self.list.items_tree(),
             dependencies: self.dependencies,
             resolutions: &*self.resolutions,
             resolution_lists: self.resolution_lists,
-            workspace_filters: self.workspace_filters,
-            install_root_dependencies: self.install_root_dependencies,
-            packages_to_install: self.packages_to_install,
             placed: &self.placed,
             replaced_row: self.replaced_row,
             shipped_rows: &self.shipped_rows,
@@ -913,7 +915,7 @@ impl<'a, const METHOD: BuilderMethod> Builder<'a, METHOD> {
 
     /// Computes `kept`, and also `places` if the older layout could differ from this one.
     pub(crate) fn keep_linked_rows(&mut self) {
-        if self.older_layout {
+        if self.layout == Layout::Older {
             return;
         }
         let Some(mut rows) = self.linked_rows() else {
@@ -1001,15 +1003,12 @@ impl RowMap {
 
 /// The parts of a `Builder` that `keep_linked_rows` reads once the `Filter` tree is built.
 struct LinkedRows<'b> {
-    manager: &'b PackageManager,
+    filter: InstallFilter<'b>,
     lockfile: &'b Lockfile,
     trees: &'b [Tree],
     dependencies: &'b [Dependency],
     resolutions: &'b [PackageID],
     resolution_lists: &'b [DependencyIDSlice],
-    workspace_filters: &'b [WorkspaceFilter],
-    install_root_dependencies: bool,
-    packages_to_install: Option<&'b [PackageID]>,
     placed: &'b Placed,
     replaced_row: bool,
     shipped_rows: &'b bun_collections::HashMap<(Id, DependencyID), ()>,
@@ -1022,7 +1021,7 @@ impl LinkedRows<'_> {
     /// apply to a copy of `pkg_id` that's bundled in another package's tarball, which skips
     /// nothing.
     fn leaves_out(&mut self, dep_id: DependencyID, pkg_id: PackageID) -> bool {
-        let (manager, lockfile) = (self.manager, self.lockfile);
+        let (manager, lockfile) = (self.filter.manager, self.lockfile);
         let dep = &self.dependencies[dep_id as usize];
         let target = self.resolutions[dep_id as usize];
         if target == invalid_package_id {
@@ -1033,13 +1032,13 @@ impl LinkedRows<'_> {
             return false;
         }
         // As in `build_store`, `packages_to_install` replaces the filters for the root's own rows.
-        let filtered = match self.packages_to_install.filter(|_| pkg_id == 0) {
+        let filtered = match self.filter.packages_to_install.filter(|_| pkg_id == 0) {
             Some(packages_to_install) => !packages_to_install.contains(&target),
             None => is_filtered_dependency_or_workspace(
                 dep_id,
                 pkg_id,
-                self.workspace_filters,
-                self.install_root_dependencies,
+                self.filter.workspace_filters,
+                self.filter.install_root_dependencies,
                 manager,
                 lockfile,
                 self.resolutions,
@@ -1164,7 +1163,7 @@ impl LinkedRows<'_> {
         (Some(kept), can_differ)
     }
 
-    /// Returns true if `older_layout` could place a kept row somewhere else. That layout only
+    /// Returns true if `Layout::Older` could place a kept row somewhere else. That layout only
     /// hoists the dependencies that this install keeps, so it only differs if a skipped one moved a
     /// kept row.
     fn older_layout_can_differ(&self, kept: &RowMap, mut idle: Vec<bool>, walked: &[bool]) -> bool {
@@ -1479,7 +1478,7 @@ impl Tree {
             {
                 continue;
             }
-            if builder.older_layout
+            if builder.layout == Layout::Older
                 && !shipped
                 && (builder.linked_rows())
                     .is_some_and(|mut rows| rows.leaves_out(dep_id, parent_pkg_id))

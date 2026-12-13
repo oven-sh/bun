@@ -193,6 +193,94 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     [1, true],
   ],
   [
+    "a thread does not begin a possible cycle with a file that is first neither by level nor by depth",
+    {
+      "main.mjs": `new Thread(() => require("./root.mjs")).join(); export default Object.keys(runs);`,
+      "root.mjs": `import "./upper.mjs"; import { sep } from "node:path"; import "./near.cjs"; import "./back.cjs"; export { sep };`,
+      "upper.mjs": `import "./lower.mjs"; import "./between.cjs";`,
+      "lower.mjs": `import "./deep.cjs";`,
+      "deep.cjs": `ran("deep");`,
+      "between.cjs": `ran("between");`,
+      "near.cjs": `ran("near");`,
+      "back.cjs": `if (runs.never) require("./root.mjs");`,
+    },
+    ["deep", "between", "near"],
+  ],
+  [
+    "a thread comes to a file of a possible cycle depth first",
+    {
+      "main.mjs": `new Thread(() => require("./root.mjs")).join(); export default Object.keys(runs);`,
+      "root.mjs": `import "./middle.mjs"; import "./back.cjs";`,
+      "middle.mjs": `import "./deep.cjs";`,
+      "deep.cjs": `ran("deep");`,
+      "back.cjs": `ran("back"); if (runs.never) require("./root.mjs");`,
+    },
+    ["deep", "back"],
+  ],
+  [
+    "a module in a possible cycle joins a thread that imports it",
+    {
+      "main.mjs": `export default await (await import("./root.mjs")).seen;`,
+      "root.mjs": `
+        import "./file.cjs";
+        export const early = 1, seen = new Thread(async () => (await import("./root.mjs")).early).join();`,
+      "file.cjs": `if (runs.never) require("./root.mjs");`,
+    },
+    1,
+  ],
+  [
+    "a thread's imports of a possible cycle settle in turn when a body runs the microtasks",
+    {
+      "main.mjs": `
+        const late = async () => (await import("./root.mjs")).late;
+        export default await new Thread(async () => [await Promise.all([late(), late()]), await require("./file.cjs").done]).asyncJoin();`,
+      "root.mjs": `import "./back.cjs"; import { drainMicrotasks } from "bun:jsc"; drainMicrotasks(); export const late = Number("1");`,
+      "drains.mjs": `import "./back.cjs"; import { drainMicrotasks } from "bun:jsc"; drainMicrotasks();`,
+      "above.mjs": `import "./back.cjs"; import "./file.cjs";`,
+      "back.cjs": `if (runs.never) require("./root.mjs"), require("./drains.mjs"), require("./above.mjs");`,
+      "file.cjs": `exports.done = import("./above.mjs").then(() => true); require("./drains.mjs");`,
+    },
+    [[1, 1], true],
+  ],
+  [
+    "a thread takes the exports of built-in modules in their turn, in a possible cycle",
+    {
+      "main.mjs": `export default new Thread(() => require("./root.mjs").default).join();`,
+      "root.mjs": `
+        import "./middle.mjs"; import { isAscii, isUtf8 } from "node:buffer"; import "./later.cjs"; import "./back.cjs";
+        export default [isAscii(new Uint8Array(1)), isUtf8(new Uint8Array(1))];`,
+      "middle.mjs": `import "./earlier.cjs";`,
+      "earlier.cjs": `require("node:buffer").isAscii = () => "patched";`,
+      "later.cjs": `require("node:buffer").isUtf8 = () => "patched";`,
+      "back.cjs": `if (runs.never) require("./root.mjs");`,
+    },
+    ["patched", true],
+  ],
+  [
+    "later importers get all exports of a file whose cycle a thread has loaded",
+    {
+      "main.mjs": `
+        const late = async () => (await import("./file.cjs")).late;
+        new Thread(() => require("./file.cjs")).join();
+        export default [await new Thread(late).asyncJoin(), await late(), runs];`,
+      "back.mjs": `import * as file from "./file.cjs"; export const early = file.early;`,
+      "file.cjs": `ran("file"); exports.early = 1; exports.late = require("./back.mjs").early + 1;`,
+    },
+    [2, 2, { file: 1 }],
+  ],
+  ...["root.mjs", "file.cjs"].map((first): (typeof cases)[number] => [
+    `importers get the error of a file whose cycle a thread has entered at ${first}`,
+    {
+      "main.mjs": `
+        const first = new Thread(() => outcome(() => require("./${first}"))).join();
+        export default [first, await import("./file.cjs").catch(error => error.name), outcome(() => require("./root.mjs"))];`,
+      "root.mjs": `import "./file.cjs";`,
+      "back.mjs": `import "./file.cjs";`,
+      "file.cjs": `if (!runs.file) { ran("file"); require("./back.mjs"); } throw new RangeError();`,
+    },
+    Array(3).fill("RangeError"),
+  ]),
+  [
     "the last files of a large CommonJS cycle load as fast as the first",
     {
       "main.mjs": `
@@ -715,41 +803,6 @@ test.concurrent(
 );
 
 test.concurrent(
-  "another thread in the file of a pending factory is not taken for the factory",
-  async () => {
-    const testFile = (starts: string, asks: string) => `
-      import { expect, mock, test } from "bun:test";
-      const here = fn => fn(), thread = fn => new Thread(fn).asyncJoin();
-      const state = { started: false, asked: false };
-      const until = async name => { while (!Atomics.load(state, name)) await new Promise(setImmediate); };
-      mock.module("./mocked.mjs", async () => {
-        await new Promise(setImmediate);
-        Atomics.store(state, "started", true);
-        await until("asked");
-        return { value: "mock of " + (await thread(() => import("./mocked.mjs"))).value };
-      });
-      test("mock", async () => {
-        const first = ${starts}(() => import("./mocked.mjs"));
-        const second = ${asks}(async () => {
-          await until("started");
-          const loading = import("./mocked.mjs");
-          Atomics.store(state, "asked", true);
-          return loading;
-        });
-        expect([(await first).value, (await second).value]).toEqual(["mock of real", "mock of real"]);
-      });`;
-    using tests = tempDir("threads-compiled-mocks", {
-      "mocked.mjs": `export const value = "real";`,
-      "main-starts.test.js": testFile("here", "thread"),
-      "main-asks.test.js": testFile("thread", "here"),
-      "threads.test.js": testFile("thread", "thread"),
-    });
-    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(3));
-  },
-  120_000,
-);
-
-test.concurrent(
   "a thread loads code from disk",
   async () => {
     const inner = `${isWindows ? "B:/~BUN" : "/$bunfs"}/root/inner.mjs`;
@@ -831,23 +884,35 @@ test.concurrent(
   120_000,
 );
 
-test.concurrent.each(["file", "sibling"])(
-  "a module does not run inside a file that it imports and that a thread waits for: the %s can require it",
-  async requirer => {
+test.concurrent.each([
+  ["main.cjs", "file"],
+  ["main.cjs", "sibling"],
+  ["main.mjs", "file"],
+])(
+  "%s gets a module after a file that it imports and that a thread waits for, on the main thread: the %s can require it",
+  async (entry, requirer) => {
     const untaken = `if (globalThis.never) require("./root.mjs");`;
     const importer = `${requirer === "sibling" ? `import "./sibling.cjs";` : ""} import * as file from "./file.cjs"; export const seen = file.late;`;
+    const print = `console.log([seen, Thread.current === main, thread.join()].join());`;
     using own = tempDir("threads-compiled-inside", {
       "helpers.cjs": helpers,
-      "main.cjs": `
+      "main.cjs": `const { main, thread } = require("./start.cjs"); const { seen } = require("./root.mjs"); ${print}`,
+      "main.mjs": `import { main, thread } from "./start.cjs"; import { seen } from "./root.mjs"; ${print}`,
+      "start.cjs": `
         const { signal, until } = require("./helpers.cjs");
-        const thread = new Thread(() => (until("runs"), signal("asks"), require("./other.mjs").seen));
-        console.log(String(require("./root.mjs").seen), String(thread.join()));`,
+        exports.main = Thread.current;
+        exports.thread = new Thread(() => {
+          until("runs");
+          // There is one carrier, so this runs when require() has blocked.
+          new Thread(() => signal("waits"));
+          return require("./other.mjs").seen;
+        });`,
       "root.mjs": `import "package/lib.mjs"; ${importer}`,
       "other.mjs": importer,
       "sibling.cjs": untaken,
       "file.cjs": `
-        const { signal, until, letOthersBlock } = require("./helpers.cjs");
-        signal("runs"); until("asks"); letOthersBlock();
+        const { signal, until } = require("./helpers.cjs");
+        signal("runs"); until("waits");
         require("package/lib.mjs");
         ${requirer === "file" ? untaken : ""}
         exports.late = 2;`,
@@ -855,9 +920,85 @@ test.concurrent.each(["file", "sibling"])(
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
     const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
-    expect(await run(bunExe(), "compile", join(String(own), "main.cjs"), ...flags)).toMatchObject({ exitCode: 0 });
-    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
-    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["2 2\n", "", 0]);
+    expect(await run(bunExe(), "compile", join(String(own), entry), ...flags)).toMatchObject({ exitCode: 0 });
+    const env = { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env, stderr: "pipe" });
+    expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["2,true,2\n", "", 0]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "threads import what throws in a cycle, is a polyfill, is missing, or is loaded by a plugin for two at once",
+  async () => {
+    using own = tempDir("threads-compiled-outcomes", {
+      "helpers.cjs": helpers,
+      "main.mjs": `
+        import { outcome, runs, signal, until } from "./helpers.cjs";
+        const how = process.argv[2];
+        const main = Thread.current;
+        const settled = promise => promise.then(module => module.value, error => error.name);
+        function onLoad() {
+          signal("calls");
+          until("calls", 2);
+          if (Thread.current === main) until("waits");
+          // There is one carrier, so this runs when the load has ended or blocked.
+          else new Thread(() => signal("waits"));
+          if (how === "syntax") return { contents: "export const value;", loader: "js" };
+          return new Promise(setImmediate).then(() => {
+            if (how === "reject") throw new RangeError();
+            return { contents: "export const value = 1;", loader: "js" };
+          });
+        }
+        setImmediate(async () => {
+          if (how === "throw") {
+            const load = () => settled(import("./app.mjs"));
+            return console.log([await new Thread(load).asyncJoin(), await new Thread(load).asyncJoin(), await load()].join());
+          }
+          if (how === "missing") return console.log(new Thread(() => outcome(() => require("./above.mjs"))).join(), ...Object.keys(runs));
+          if (how === "order") return console.log(new Thread(() => require("./polyfilled.mjs").seen).join());
+          Bun.plugin({ name: "plugin", setup: build => void build.onLoad({ filter: /hooked.mjs$/ }, onLoad) });
+          const thread = new Thread(() => settled(import("./root.mjs")));
+          until("calls");
+          const loads = [settled(import("package/hooked.mjs")), thread.asyncJoin()];
+          if (how === "fulfill") loads.push(settled(import("./plain.mjs")));
+          console.log((await Promise.all(loads)).join());
+        });`,
+      "root.mjs": `import "./back.cjs"; export { value } from "package/hooked.mjs";`,
+      "back.cjs": `if (globalThis.never) require("./root.mjs");`,
+      "plain.mjs": `export { value } from "package/hooked.mjs";`,
+      "app.mjs": `export { value } from "package/index.mjs"; import "./helper.cjs";`,
+      "helper.cjs": `require("package/index.mjs");`,
+      "above.mjs": `import "./before.cjs"; import "./broken.mjs"; import "./after.cjs";`,
+      "broken.mjs": `import "./missing.mjs";`,
+      "before.cjs": `require("./helpers.cjs").ran("before");`,
+      "after.cjs": `require("./helpers.cjs").ran("after");`,
+      "polyfilled.mjs": `import "package/polyfill.mjs"; export { seen } from "./user.cjs";`,
+      "user.cjs": `exports.seen = globalThis.polyfill;`,
+      "node_modules/package/polyfill.mjs": `import "./polyfill.cjs";`,
+      "node_modules/package/polyfill.cjs": `globalThis.polyfill = exports.name = "polyfill";`,
+      "node_modules/package/hooked.mjs": `export const value = 0;`,
+      "node_modules/package/index.mjs": `import "./throws.cjs"; export const value = 1;`,
+      "node_modules/package/throws.cjs": `require("./index.mjs"); throw new RangeError();`,
+    });
+    const outfile = join(String(own), isWindows ? "program.exe" : "program");
+    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    const env = { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+    async function output(how: string) {
+      await using proc = Bun.spawn({ cmd: [outfile, how], cwd: String(own), env, stderr: "pipe" });
+      return [how, await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])];
+    }
+    const expected = {
+      throw: ["RangeError,RangeError,RangeError\n", "", 0],
+      order: ["polyfill\n", "", 0],
+      // As on the main thread, the files of a level run before the next level is resolved.
+      missing: ["ResolveMessage before after\n", "", 0],
+      reject: ["RangeError,RangeError\n", "", 0],
+      syntax: ["BuildMessage,BuildMessage\n", "", 0],
+      fulfill: ["1,1,1\n", "", 0],
+    };
+    expect(Object.fromEntries(await Promise.all(Object.keys(expected).map(output)))).toEqual(expected);
   },
   120_000,
 );
@@ -881,6 +1022,41 @@ test.concurrent(
     expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n1\n", "", 0]);
+  },
+  120_000,
+);
+
+test.concurrent(
+  "another thread in the file of a pending factory is not taken for the factory",
+  async () => {
+    const testFile = (starts: string, asks: string) => `
+      import { expect, mock, test } from "bun:test";
+      const here = fn => fn(), thread = fn => new Thread(fn).asyncJoin();
+      const state = { started: false, asked: false };
+      const until = async name => { while (!Atomics.load(state, name)) await new Promise(setImmediate); };
+      mock.module("./mocked.mjs", async () => {
+        await new Promise(setImmediate);
+        Atomics.store(state, "started", true);
+        await until("asked");
+        return { value: "mock of " + (await thread(() => import("./mocked.mjs"))).value };
+      });
+      test("mock", async () => {
+        const first = ${starts}(() => import("./mocked.mjs"));
+        const second = ${asks}(async () => {
+          await until("started");
+          const loading = import("./mocked.mjs");
+          Atomics.store(state, "asked", true);
+          return loading;
+        });
+        expect([(await first).value, (await second).value]).toEqual(["mock of real", "mock of real"]);
+      });`;
+    using tests = tempDir("threads-compiled-mocks", {
+      "mocked.mjs": `export const value = "real";`,
+      "main-starts.test.js": testFile("here", "thread"),
+      "main-asks.test.js": testFile("thread", "here"),
+      "threads.test.js": testFile("thread", "thread"),
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot", "--isolate")).toMatchObject(endOfCompiledTestRun(3));
   },
   120_000,
 );

@@ -1758,6 +1758,22 @@ describe.skipIf(isWindows)("cache directory", () => {
     expect([bunxEntries(box.home), bunxEntries(box.tmp)]).toEqual([[], []]);
   });
 
+  it.concurrent.each([
+    ["target", "cli.sh\0.txt"],
+    ["name", { "tool\0x": "cli.sh" }],
+  ])("a bin with a null byte in its %s is not run", async (_, bin) => {
+    using box = sandbox(undefined, {
+      cwd: {
+        "package.json": "{}",
+        "node_modules/tool/package.json": JSON.stringify({ name: "tool", version: "1.0.0", bin }),
+        "node_modules/tool/cli.sh": "#!/bin/sh\necho ran\n",
+      },
+    });
+    chmodSync(join(box.cwd, "node_modules/tool/cli.sh"), 0o755);
+
+    expect(await box.run(["--no-install", "tool"])).toMatchObject({ stdout: "", exitCode: 1 });
+  });
+
   it.concurrent("a root that is not a private directory of this user is not used", async () => {
     using box = sandbox();
     // This is what a finished install leaves behind.

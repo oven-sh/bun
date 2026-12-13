@@ -227,7 +227,6 @@
 "bool_picks_one_of_two:src/parsers/xml.rs" = 1
 "generic_body_not_generic:src/parsers/xml.rs" = 1
 "parallel_vecs:src/parsers/xml.rs" = 1
-"unused_pub:src/parsers/yaml.rs" = 2
 
 [bun_ptr]
 "bound_checked_only_in_debug:src/ptr/weak_ptr.rs" = 1

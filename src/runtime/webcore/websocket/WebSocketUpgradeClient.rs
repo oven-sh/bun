@@ -21,13 +21,13 @@
 
 use core::cell::Cell;
 use core::ffi::c_int;
-use std::io::Write as _;
 
 use bun_boringssl as boringssl;
 use bun_collections::StringSet;
 use bun_core::String as BunString;
 use bun_core::ZBox;
 use bun_core::fmt::HostFormatter;
+use bun_core::fmt::PushFmt as _;
 use bun_core::strings;
 use bun_http::HeaderValueIterator;
 use bun_http::header_has_token;
@@ -1377,7 +1377,7 @@ fn build_request_body(
                 host: &request.host,
                 port: Some(request.port),
             };
-            write!(&mut body, "Host: {host_fmt}\r\n").expect("infallible: in-memory write");
+            body.push_fmt(format_args!("Host: {host_fmt}\r\n"));
         }
     }
     body.extend_from_slice(

@@ -1,6 +1,5 @@
 use core::fmt;
 use core::fmt::Write as _;
-use std::io::Write as _;
 
 use bun_core::EncodedSlice;
 use bun_jsc::EncodedSliceJsc as _;
@@ -438,15 +437,13 @@ impl PasswordOp for VerifyOp {
 /// Build the JS `Error` instance for a failed hash/verify, with `code` set
 /// to `PASSWORD_<SCREAMING_SNAKE_ERROR_NAME>`.
 fn password_error_instance(err: &HashError, verb: &str, g: &JSGlobalObject) -> JSValue {
-    let mut error_code: Vec<u8> = Vec::new();
-    write!(
-        &mut error_code,
+    let error_code = format!(
         "PASSWORD{}",
         PascalToUpperUnderscoreCaseFormatter {
             input: err.name().as_bytes()
         }
     )
-    .expect("unreachable"); // bun.handleOom
+    .into_bytes();
     let instance = g.create_error_instance(format_args!(
         "Password {verb} failed with error \"{}\"",
         err.name()

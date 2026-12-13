@@ -489,13 +489,12 @@ impl Image {
         // coerce_int for the same NaN/Inf/huge-finite reasons as everywhere else;
         // ±1e15 is plenty of headroom for "any multiple of 90 a user might pass".
         let raw: i64 = coerce_int!(i64, degrees.as_number(), -1e15, 1e15);
-        let deg: u32 = u32::try_from(raw.rem_euclid(360)).unwrap();
-        if deg != 0 && deg != 90 && deg != 180 && deg != 270 {
+        let Ok(deg @ (0 | 90 | 180 | 270)) = u16::try_from(raw.rem_euclid(360)) else {
             return Err(global.throw_invalid_arguments(format_args!(
                 "rotate: only multiples of 90 are supported"
             )));
-        }
-        self.update_pipeline(|p| p.rotate = u16::try_from(deg).expect("int cast"));
+        };
+        self.update_pipeline(|p| p.rotate = deg);
         Ok(this_value)
     }
 
@@ -1553,7 +1552,7 @@ impl PipelineTask {
                 });
                 return;
             }
-            let file_size = u64::try_from(st.st_size.max(0)).expect("int cast");
+            let file_size = u64::try_from(st.st_size).unwrap_or(0);
             if slice.map_or(file_size, |it| it.len(file_size)) > MAX_INPUT_FILE_BYTES {
                 self.result = TaskResult::Err(codecs::Error::TooManyPixels);
                 return;
@@ -1851,7 +1850,7 @@ impl PipelineTask {
     fn apply_pipeline(&self, d: &mut codecs::Decoded) -> Result<(), codecs::Error> {
         let p = &self.pipeline;
         if p.rotate != 0 {
-            let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(p.rotate))?;
+            let next = codecs::rotate(&d.rgba, d.width, d.height, p.rotate)?;
             // Assignment drops
             // the old `Vec<u8>`/owned buffer.
             d.rgba = next.rgba;
@@ -1941,12 +1940,14 @@ fn resolve_resize(r: Resize, sw: u32, sh: u32) -> (u32, u32) {
     // Widen before multiplying — `r.w` is user-controlled and `sh` is
     // bounded only by `max_pixels`, so the u32 product can wrap; and the
     // quotient can exceed u32 for tall-thin sources (1×5M with .resize(1k)
-    // → 5e9), so clamp to the same per-side cap `resize` uses before the
-    // narrowing cast. The maxPixels guard then rejects the product.
+    // → 5e9), so clamp to the same per-side cap `resize` uses. The
+    // maxPixels guard then rejects the product.
     let mut h: u32 = if r.h != 0 {
         r.h
     } else {
-        u32::try_from((0x3FFFFu64).min(1u64.max((r.w as u64) * (sh as u64) / (sw as u64)))).unwrap()
+        u32::try_from((r.w as u64) * (sh as u64) / (sw as u64))
+            .unwrap_or(u32::MAX)
+            .clamp(1, 0x3FFFF)
     };
     if r.fit == Fit::Inside {
         // Shrink the box so the source's aspect ratio is preserved and
@@ -1975,7 +1976,7 @@ fn apply_orientation(
     if t.rotate != 0 {
         // Swap pixel slots only — `next` carries no ICC profile, and the
         // one on `d` (set by decode) must survive EXIF auto-orient.
-        let next = codecs::rotate(&d.rgba, d.width, d.height, u32::from(t.rotate))?;
+        let next = codecs::rotate(&d.rgba, d.width, d.height, t.rotate)?;
         d.rgba = next.rgba;
         d.width = next.width;
         d.height = next.height;

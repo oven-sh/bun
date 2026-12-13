@@ -2926,6 +2926,17 @@ describe("bundler", () => {
     dce: true,
   });
 
+  itBundled("minify/OptionalCallDoesNotJoinChains", {
+    files: {
+      "/entry.js": /* js */ `
+        function id(a) { return a; }
+        try { id?.(id(globalThis.none?.a)).b; } catch (e) { console.log(e.name); }
+      `,
+    },
+    minifySyntax: true,
+    run: { stdout: "TypeError" },
+  });
+
   itBundled("minify/FoldingUncoversNothing", {
     files: {
       "/entry.js": /* js */ `

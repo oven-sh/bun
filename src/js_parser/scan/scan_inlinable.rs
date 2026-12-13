@@ -192,11 +192,7 @@ impl<const TYPESCRIPT: bool> P<'_, '_, TYPESCRIPT> {
         let Some(ref_) = callee_of(call) else { return };
         let mut names = call.args.iter().filter_map(|arg| arg.data.e_identifier());
         // "id?.(a?.b).c" is not "a?.b.c"
-        let joins_chains = call.optional_chain.is_some()
-            && call
-                .single_non_spread_arg()
-                .is_some_and(bun_ast::simplify::is_optional_chain);
-        if joins_chains || names.any(|id| self.is_only_arg(id.ref_)) {
+        if call.optional_chain.is_some() || names.any(|id| self.is_only_arg(id.ref_)) {
             return self.keep_call(call);
         }
         let may_be_inlined = (self.symbols.get(ref_.inner_index() as usize)).is_some_and(|it| {

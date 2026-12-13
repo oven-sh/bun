@@ -428,11 +428,13 @@ fn find_files(
         let walked = BunGlobWalker::init_with_cwd(
             glob,
             &pattern.dir,
-            exhaustive,
-            true,
-            true,
-            false,
-            true,
+            bun_glob::walk::Options {
+                dot: exhaustive,
+                absolute: true,
+                follow_symlinks: true,
+                error_on_broken_symlinks: false,
+                only_files: true,
+            },
             (!exhaustive).then_some(is_node_modules as fn(&[u8]) -> bool),
         )
         .and_then(|walker| match walker {

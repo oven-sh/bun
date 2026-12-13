@@ -250,7 +250,7 @@ impl Program<'_> {
                     ..Reported::external(file, d)
                 }));
                 // `filterAndSortDiagnostics`: generated code that nobody wrote isn't reported as unused.
-                if let Some(span_map) = &mapped.span_map {
+                if let Some(span_map) = mapped.transform.span_map() {
                     out.retain(|d| {
                         d.is_external
                             || !reports_unnecessary(d.code)
@@ -510,7 +510,7 @@ impl Checker<'_, '_> {
         if let Some(mapped) = self.files().module(file).content_mapped {
             let external = mapped.diagnostics.iter();
             let external = external.map(|d| Reported::external(file, d));
-            let failure = mapped.error.iter();
+            let failure = mapped.transform.error().into_iter();
             let failure = failure.map(|problem| Reported::at_start_of_file(file, problem));
             self.reported.extend(external.chain(failure));
         }
@@ -2286,7 +2286,7 @@ impl Checker<'_, '_> {
     /// The classes whose types `checkAndReportErrorForMissingPrefix` gets for the identifier `e`.
     fn classes_around_this(&self, file: FileId, e: ExprId) -> Vec<Sym> {
         let hir = self.hir(file);
-        let mut at = hir.get_this_container(hir.node(e), false, false);
+        let mut at = hir.get_this_container(hir.node(e));
         let mut classes = Vec::new();
         while hir.parent(at).is_some() {
             at = hir.parent(at);
@@ -2461,7 +2461,7 @@ impl Checker<'_, '_> {
         if hir.is_in_type_query(location) {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut is_in_class = false;
         let mut at = container;
         while hir.parent(at).is_some() {
@@ -2961,7 +2961,7 @@ impl Checker<'_, '_> {
         {
             return false;
         }
-        let container = hir.get_this_container(location, false, false);
+        let container = hir.get_this_container(location);
         let mut at = container;
         while hir.parent(at).is_some() {
             if let Some(class) = hir.class_of(hir.parent(at)).some() {

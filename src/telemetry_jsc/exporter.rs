@@ -10,7 +10,7 @@ use bun_http::async_http::Options as HttpOptions;
 use bun_http::compress_body::{CompressEncoding, CompressOption};
 use bun_http::{
     AsyncHTTP, FetchRedirect, FinishedRequest, HTTPClientResult, HTTPResponseMetadata, HTTPThread,
-    HeaderBuilder, Method, ProxySettings, RequestOwner,
+    HeaderBuilder, Method, ProxySettings, RequestOwner, signals,
 };
 use bun_jsc::bindgen::{JsHeap, JsLocal};
 use bun_jsc::js_promise::Status;
@@ -54,7 +54,7 @@ unsafe impl Sync for OtlpHttpExporter {}
 
 struct Deadline {
     async_http_id: u64,
-    aborted: Arc<AtomicBool>,
+    signals: Arc<signals::Store>,
     at: MonoInstant,
 }
 
@@ -249,13 +249,13 @@ impl OtlpHttpExporter {
     }
 
     fn send(self: Arc<Self>, attempt: ExportAttempt) {
-        let aborted = Arc::new(AtomicBool::new(false));
+        let signals = Arc::new(signals::Store::default());
         // SAFETY: each is behind an `Arc` that `Request` holds until the client is gone.
-        let (exporter, payload, signal) = unsafe {
+        let (exporter, payload, store) = unsafe {
             (
                 &*Arc::as_ptr(&self),
                 &*Arc::as_ptr(attempt.payload()),
-                &*Arc::as_ptr(&aborted),
+                &*Arc::as_ptr(&signals),
             )
         };
         let mut http = AsyncHTTP::init(
@@ -270,10 +270,7 @@ impl OtlpHttpExporter {
                 proxy_settings: ProxySettings::fixed(&exporter.proxy),
                 reject_unauthorized: Some(exporter.reject_unauthorized),
                 idle_timeout_seconds: Some(exporter.timeout.as_secs() as u32 + 1),
-                signals: Some(bun_http::Signals {
-                    aborted: Some(signal),
-                    ..Default::default()
-                }),
+                signals: Some(store.to()),
                 compress: (exporter.compression == Compression::Gzip).then_some(CompressOption {
                     encoding: CompressEncoding::Gzip,
                     level: None,
@@ -285,13 +282,13 @@ impl OtlpHttpExporter {
         let async_http_id = http.client.async_http_id;
         self.in_flight.lock().push(Deadline {
             async_http_id,
-            aborted: Arc::clone(&aborted),
+            signals: Arc::clone(&signals),
             at: MonoInstant::now() + self.timeout,
         });
         let request = Unique::from(Box::new(Request {
             exporter: self,
             attempt,
-            aborted,
+            signals,
             async_http_id,
             began_at_exit: processor::global().is_closing(),
         }));
@@ -390,7 +387,7 @@ pub(crate) fn is_http_thread_stuck() -> bool {
 struct Request {
     exporter: Arc<OtlpHttpExporter>,
     attempt: ExportAttempt,
-    aborted: Arc<AtomicBool>,
+    signals: Arc<signals::Store>,
     async_http_id: u64,
     began_at_exit: bool,
 }
@@ -429,7 +426,7 @@ impl Request {
             self.exporter.pass_turn(spans, true);
             return self.attempt.done(ExportResult::Success);
         };
-        if self.aborted.load(Ordering::Relaxed) {
+        if self.signals.aborted.load(Ordering::Relaxed) {
             error = SendError::OutOfTime;
         }
         if matches!(error, SendError::Status { .. })
@@ -466,7 +463,7 @@ impl Exporter for OtlpHttpExporter {
 
     fn tick(&self, now: MonoInstant) {
         for overdue in self.in_flight.lock().extract_if(.., |d| now >= d.at) {
-            overdue.aborted.store(true, Ordering::Relaxed);
+            overdue.signals.aborted.store(true, Ordering::Relaxed);
             HTTPThread::schedule_shutdown(overdue.async_http_id);
         }
     }

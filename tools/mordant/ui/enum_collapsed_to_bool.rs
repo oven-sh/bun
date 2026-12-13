@@ -89,7 +89,18 @@ extern "C" fn callback(tabs: bool) -> usize {
     usize::from(tabs)
 }
 
+// Flagged: the callers that pass a literal can name the variant.
+fn fill(with_tabs: bool) -> bool {
+    with_tabs
+}
+
+// Flagged: a setter can take the enum.
+fn tabs(tabs: bool) -> bool {
+    tabs
+}
+
 fn main() {
+    let _ = [fill(Indent::Tabs.is_tabs()), fill(true), fill(false), tabs(Indent::Tabs.is_tabs())];
     let count = std::env::args().count();
     let indent = if count > 1 { Indent::Tabs } else { Indent::Spaces };
     let printer = printer(indent, count);

@@ -958,7 +958,7 @@ fn fetch_registry_tree(
         versions.properties.slice().iter().find_map(|entry| {
             let key = entry.key.as_ref()?.as_string(&bump)?;
             let parsed = bun_semver::Version::parse(bun_semver::SlicedString::init(key, key));
-            if !parsed.valid || !parsed.version.min().eql(found.version) {
+            if !parsed.is_valid() || !parsed.version.min().eql(found.version) {
                 return None;
             }
             Some(json_text(entry.value.as_ref()?, true))

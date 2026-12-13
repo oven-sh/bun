@@ -5,7 +5,7 @@ use super::bindings::{
     AnswerMember, CopiedExports, Holder, ImportBinding, ModuleExport, ModuleRequest,
     SyntheticExportId, list_in_order_of_stars,
 };
-use super::commonjs_exports::AliasTarget;
+use super::commonjs_exports::FixedTarget;
 use super::failures::ModuleFailureId;
 use super::graph::{ModuleGraph, find};
 use super::imports::{MockedModules, NamedMember};
@@ -708,9 +708,8 @@ pub(super) struct Plan {
     files_with_late_stars: Vec<FileId>,
     mocked_runtime_modules: Vec<RuntimeModule>,
     may_mock_every_module: bool,
-    originals_beside_mocks_may_run: bool,
     /// The files that a mock names and that lie on no cycle of loads, where originals of mocks may run.
-    runs_as_original: Vec<bool>,
+    runs_as_original: Option<Vec<bool>>,
     exposed_runtime_modules: Vec<RuntimeModule>,
     exposes_all_runtime_modules: bool,
     runs_tests: bool,
@@ -770,8 +769,7 @@ impl Plan {
             files_with_late_stars: Vec::new(),
             mocked_runtime_modules: Vec::new(),
             may_mock_every_module: false,
-            originals_beside_mocks_may_run: false,
-            runs_as_original: Vec::new(),
+            runs_as_original: None,
             exposed_runtime_modules: Vec::new(),
             exposes_all_runtime_modules: false,
             runs_tests: false,
@@ -915,8 +913,7 @@ impl Plan {
     }
 
     pub(super) fn set_originals_beside_mocks_may_run(&mut self, runs_as_original: Vec<bool>) {
-        self.originals_beside_mocks_may_run = true;
-        self.runs_as_original = runs_as_original;
+        self.runs_as_original = Some(runs_as_original);
     }
 
     pub(super) fn set_files_with_late_stars(&mut self, files: Vec<FileId>) {
@@ -1248,17 +1245,18 @@ impl ModuleGraph {
                 return None;
             }
             let getter = self.commonjs().read_getter(module, name)?;
-            let (source, name_there) = match getter.target {
-                AliasTarget::Binding { symbol, .. } => {
+            let (source, name_there, id) = match getter.target {
+                FixedTarget::Binding(symbol) => {
                     let member = Member::Binding(symbol);
                     return Some(MemberBehindGetters { holders, member });
                 }
-                AliasTarget::Member { module, name, .. } => (module, name),
+                FixedTarget::Member {
+                    module,
+                    name,
+                    holder,
+                } => (module, name, holder),
             };
-            holders.push(Sym {
-                file,
-                id: getter.holder?,
-            });
+            holders.push(Sym { file, id });
             match self.member(file, getter.returned)? {
                 Member::OnObject => (module, name) = (source, name_there),
                 Member::Copy(_) => return None,
@@ -1641,15 +1639,17 @@ impl ModuleGraph {
     }
 
     pub fn originals_beside_mocks_may_run(&self) -> bool {
-        self.plan.originals_beside_mocks_may_run
+        self.plan.runs_as_original.is_some()
     }
 
     /// Whether the compiled code of a CommonJS file may run a second time, as the original of its mock.
     pub fn may_run_as_original(&self, file: FileId) -> bool {
+        let Some(runs_as_original) = &self.plan.runs_as_original else {
+            return false;
+        };
         let module = ModuleRef::File(file);
-        self.plan.originals_beside_mocks_may_run
-            && self.kind(file) == ModuleKind::CommonJs
-            && self.plan.runs_as_original.get(file.idx()) == Some(&true)
+        self.kind(file) == ModuleKind::CommonJs
+            && runs_as_original.get(file.idx()) == Some(&true)
             && matches!(self.shape(module), Shape::Value | Shape::AsToday)
     }
 

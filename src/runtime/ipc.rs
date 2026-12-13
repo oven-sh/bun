@@ -120,34 +120,7 @@ pub(crate) enum SerializeAndSendResult {
     Backoff,
 }
 
-/// Mode of Inter-Process Communication.
-#[repr(u8)]
-#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
-pub enum Mode {
-    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
-    /// The first packet sent here is a version packet so that the version of the other end is known.
-    Advanced,
-    /// Uses JSON messages, one message per line.
-    /// This must match the behavior of node.js, and supports bun <--> node.js/etc communication.
-    Json,
-}
-
-bun_core::comptime_string_map! {
-    static MODE_MAP: Mode = {
-        b"advanced" => Mode::Advanced,
-        b"json" => Mode::Json,
-    };
-}
-
-impl Mode {
-    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<Mode>> {
-        use bun_jsc::ComptimeStringMapExt as _;
-        if !value.is_string() {
-            return Ok(None);
-        }
-        MODE_MAP.from_js(global, value)
-    }
-}
+pub(crate) use bun_jsc::virtual_machine::IpcMode as Mode;
 
 #[derive(Clone, Copy)]
 pub(crate) enum DecodedIPCMessage {
@@ -1269,6 +1242,8 @@ impl SendQueue {
                     // Like node, a message held back until an earlier handle is acked gets no answer.
                     answer &= !has_handle;
                 }
+                // These root the cluster worker, which holds the owner.
+                self.internal_msg_queue.set(InternalMsgHolder::default());
                 if let Some(owner) = self.owner.get() {
                     owner.handle_ipc_close();
                 }

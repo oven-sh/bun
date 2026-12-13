@@ -16,6 +16,7 @@ mod xml;
 use crate::configs::Flavor;
 use crate::results::{Counts, FileResult};
 use crate::run::Pool;
+use crate::suppressions::Saved;
 use bun_core::fmt::TerminalHyperlink;
 use bun_lint::language::Tool;
 use bun_lint::linter::{LintMessage, RuleId};
@@ -182,8 +183,8 @@ pub(crate) struct Meta<'m> {
     pub(crate) found: Counts,
     /// How many files `--fix` wrote.
     pub(crate) fixed: usize,
-    /// Set if this run wrote `oxlint-suppressions.json`. `Some(true)` if the file already existed.
-    pub(crate) updated_suppressions: Option<bool>,
+    /// Set if this run wrote `oxlint-suppressions.json`.
+    pub(crate) saved_suppressions: Option<Saved>,
     /// `--all`: don't group identical problems.
     pub(crate) shows_all: bool,
     /// Also print the `github` format, because this runs in GitHub Actions.

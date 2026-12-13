@@ -606,7 +606,7 @@ impl Conversion {
                 let object = value.get_object().expect("unreachable");
                 // SAFETY: `roots` keeps it for as long as `self`, which owns the iterator.
                 let object = unsafe { bun_ptr::detach_lifetime_ref(object) };
-                let options = JSPropertyIteratorOptions::new(false, true);
+                let options = JSPropertyIteratorOptions::with_values();
                 let properties = JSPropertyIterator::init(global, object, options)?;
                 self.next_cells.push(Strong::create(value, global));
                 let node = self.add(Node::Object(Vec::new()));

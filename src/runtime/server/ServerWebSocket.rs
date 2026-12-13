@@ -350,7 +350,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), payload.opcode(), compress, true),
+            ws.send(bytes.slice(), payload.opcode(), compress),
             bytes.len(),
             fn_name,
         ))
@@ -373,7 +373,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), opcode, compress, fin),
+            ws.send_frame(bytes.slice(), opcode, compress, fin),
             bytes.len(),
             "send",
         ))
@@ -401,7 +401,7 @@ impl ServerWebSocket {
             return Ok(JSValue::js_number(0.0));
         };
         Ok(send_status_to_js(
-            ws.send(bytes.slice(), opcode, false, true),
+            ws.send(bytes.slice(), opcode, false),
             bytes.len(),
             fn_name,
         ))

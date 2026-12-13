@@ -362,9 +362,17 @@ impl AbortSignal {
 
     // ── what aborts it ──
 
-    /// When `AbortSignal.timeout()` aborts this signal, if the real clock decides that.
+    /// When `AbortSignal.timeout()` aborts this signal or the first of its sources, if the real clock decides that.
     pub fn real_timeout(&self) -> Option<Timespec> {
-        self.links.get()?.timeout.borrow().as_ref()?.real_deadline()
+        let links = self.links.get()?;
+        if !links.is_dependent.get() {
+            return links.timeout.borrow().as_ref()?.real_deadline();
+        }
+        let sources = links.sources.borrow();
+        let deadlines = sources
+            .iter()
+            .filter_map(|it| it.0.upgrade()?.real_timeout());
+        deadlines.min_by(Timespec::order)
     }
 
     pub(crate) fn cancel_timeout(&self) {

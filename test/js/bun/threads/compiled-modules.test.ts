@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 import { endOfCompiledTestRun } from "./compiled-test-run";
 
 const helpers = /* js */ `
@@ -618,6 +619,14 @@ async function run(...cmd: string[]) {
   return { stdout: stdout.trim(), stderr, exitCode };
 }
 
+/** Returns whether there is an executable. A hardened build must refuse to make one. */
+async function compileWithPackagesOnDisk(entry: string, outfile: string) {
+  const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
+  const refusal = { stderr: expect.stringContaining(`${flags[0]} is not available in this build`), exitCode: 1 };
+  expect(await run(bunExe(), "compile", entry, ...flags)).toMatchObject(isHardened ? refusal : { exitCode: 0 });
+  return !isHardened;
+}
+
 beforeAll(async () => {
   const names = "{ runs, ran, signal, until, inParallel, letOthersBlock, outcome }";
   const loads = cases.map(([name], index) => `${JSON.stringify(name)}: () => import("./${index}/main.mjs")`);
@@ -810,8 +819,7 @@ test.concurrent(
       "retried.mjs": `export { value } from "package/virtual";`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
-    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
-    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
     const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
     expect(stderr).toBe("");
@@ -854,8 +862,7 @@ test.concurrent.each(["file", "sibling"])(
       "node_modules/package/lib.mjs": `export const value = 1;`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
-    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
-    expect(await run(bunExe(), "compile", join(String(own), "main.cjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    if (!(await compileWithPackagesOnDisk(join(String(own), "main.cjs"), outfile))) return;
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["2 2\n", "", 0]);
   },
@@ -877,8 +884,7 @@ test.concurrent(
       "node_modules/package/value.mjs": `export const value = 1;`,
     });
     const outfile = join(String(own), isWindows ? "program.exe" : "program");
-    const flags = ["--aot-allow-code-from-disk", "--external", "package/*", "--outfile", outfile];
-    expect(await run(bunExe(), "compile", join(String(own), "main.mjs"), ...flags)).toMatchObject({ exitCode: 0 });
+    if (!(await compileWithPackagesOnDisk(join(String(own), "main.mjs"), outfile))) return;
     await using proc = Bun.spawn({ cmd: [outfile], cwd: String(own), env: bunEnv, stderr: "pipe" });
     expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["1\n1\n", "", 0]);
   },

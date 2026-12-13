@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isDebug, isWindows, tempDir } from "harness";
 import { join } from "node:path";
+import { isHardened } from "../../../aot/hardened";
 import { generate } from "./module-graphs-generator.mjs";
 
 const isSlow = isDebug || isASAN;
@@ -24,7 +25,10 @@ let dir: ReturnType<typeof tempDir>;
 const executable = (name: string) => join(String(dir), isWindows ? `${name}.exe` : name);
 const builds = {
   "compiled": ["main.mjs"],
-  "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"],
+  // A hardened build loads no code from disk.
+  ...(isHardened
+    ? { "with-packages-compiled-in": ["packages.mjs"] }
+    : { "with-packages-from-disk": ["packages.mjs", "--aot-allow-code-from-disk", "--external", "package/*"] }),
 };
 
 async function run(...cmd: string[]) {

@@ -206,6 +206,20 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     },
     { b: 1 },
   ],
+  ...["load()", "new Thread(load).asyncJoin()"].map((call): (typeof cases)[number] => [
+    `a later importer gets all exports of a file that was imported back: ${call}`,
+    {
+      "main.mjs": `
+        new Thread(() => {}).join();
+        const load = () => require("./calls.mjs").default;
+        export default (await ${call}).count;`,
+      "calls.mjs": `export default import("./file.cjs").then(() => import("./later.mjs"));`,
+      "file.cjs": `exports.first = 1; require("./back.mjs"); exports.count = 7;`,
+      "back.mjs": `import * as file from "./file.cjs"; ran(Object.keys(file));`,
+      "later.mjs": `export { count } from "./file.cjs";`,
+    },
+    7,
+  ]),
   [
     "a thread waits for the rest of a cycle",
     {

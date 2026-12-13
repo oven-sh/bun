@@ -12,45 +12,32 @@ use bun_threading::thread_pool::Task as ThreadPoolTask;
 
 use bun_ast::ast_result::NamedExports;
 use bun_ast::{B, Binding, E, G, S, Stmt, symbol};
-use bun_ast::{ExprNodeList, LocRef, StmtOrExpr, UseDirective};
-use bun_ast::{ImportKind, ImportRecordFlags};
+use bun_ast::{ExprNodeList, LocRef, StmtOrExpr};
 
 use crate::AstBuilder::AstBuilder;
 use crate::JSAst;
 use crate::Worker;
 use crate::bundle_v2::BundleV2;
 use crate::cache::ExternalFreeFunction;
-use crate::options::{Loader, Target};
+use crate::options::Loader;
 use crate::parse_task::{self, ResultValue, Success};
 
 /// `'a` is the bundle's, as for [`parse_task::ParseTask`].
 pub(crate) struct ServerComponentParseTask<'a> {
     pub task: ThreadPoolTask,
-    pub data: Data<'a>,
+    pub data: ReferenceProxy<'a>,
     // BACKREF (LIFETIMES.tsv) — written through in `on_complete`.
     // `ParentRef` (write-provenance via `NonNull::from(&mut self)` at construction)
-    // so deref sites are safe; `None` only for the FRU `Default` placeholder.
-    pub ctx: Option<bun_ptr::ParentRef<BundleV2<'a>, bun_ptr::Mut>>,
+    // so deref sites are safe.
+    pub ctx: bun_ptr::ParentRef<BundleV2<'a>, bun_ptr::Mut>,
     pub source: Source<'a>,
 }
 
-#[allow(clippy::large_enum_variant)]
-pub enum Data<'a> {
-    /// Generate server-side code for a "use client" module. Given the
-    /// client ast, a "reference proxy" is created with identical exports.
-    ClientReferenceProxy(ReferenceProxy<'a>),
-
-    ClientEntryWrapper(ClientEntryWrapper),
-}
-
+/// Generate server-side code for a "use client" module. Given the
+/// client ast, a "reference proxy" is created with identical exports.
 pub struct ReferenceProxy<'a> {
     pub(crate) other_source: Source<'a>,
     pub(crate) named_exports: NamedExports,
-}
-
-pub struct ClientEntryWrapper {
-    // Owned copy.
-    pub(crate) path: Box<[u8]>,
 }
 
 /// Raw thread-pool callback. Takes the `ServerComponentParseTask` back from the
@@ -73,9 +60,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
     };
 
     // `ctx` is a `ParentRef` BACKREF to the owning BundleV2 (set at enqueue).
-    let ctx = task
-        .ctx
-        .expect("ServerComponentParseTask.ctx set at enqueue");
+    let ctx = task.ctx;
     let worker = Worker::get(ctx.get());
     let mut log = Log::new();
 
@@ -90,8 +75,7 @@ fn task_callback_wrap(thread_pool_task: *mut ThreadPoolTask) {
     drop(task);
 
     let result = Box::new(parse_task::Result {
-        // `ctx` already a `ParentRef<BundleV2>` with write provenance
-        // (constructed from `NonNull::from(&mut self)` in `bundle_v2.rs`).
+        // `ctx` already a `ParentRef<BundleV2>` with write provenance.
         ctx,
         // Placeholder; consumer overwrites before read.
         task: Default::default(),
@@ -108,27 +92,16 @@ fn task_callback(
     bump: &'static Arena,
 ) -> Result<Success<'static>, OOM> {
     // `ctx` is a `ParentRef` BACKREF to the owning BundleV2; safe `Deref`.
-    let ctx: &BundleV2 = task
-        .ctx
-        .as_deref()
-        .expect("ServerComponentParseTask.ctx set at enqueue");
+    let ctx: &BundleV2 = &task.ctx;
     // `Source` is not `Clone`; the original is consumed here.
     // Take it up-front so `ab`'s borrow of it ends
     // (via NLL) before we move it into `Success`.
     let source = core::mem::take(&mut task.source);
     let mut ab = AstBuilder::init(bump, &source, ctx.transpiler().options.hot_module_reloading)?;
 
-    match &task.data {
-        Data::ClientReferenceProxy(data) => generate_client_reference_proxy(ctx, data, &mut ab)?,
-        Data::ClientEntryWrapper(data) => generate_client_entry_wrapper(data, &mut ab)?,
-    }
+    generate_client_reference_proxy(ctx, &task.data, &mut ab)?;
 
-    let target = match &task.data {
-        // Server-side
-        Data::ClientReferenceProxy(_) => ctx.transpiler().options.target,
-        // Client-side,
-        Data::ClientEntryWrapper(_) => Target::Browser,
-    };
+    let target = ctx.transpiler().options.target;
     let hmr_api_ref = ab.hmr_api_ref;
     let mut bundled_ast: JSAst = ab.to_bundled_ast(target)?;
 
@@ -141,47 +114,30 @@ fn task_callback(
         source,
         loader: Loader::Js,
         log: core::mem::take(log),
-        use_directive: UseDirective::None,
+        boundary: None,
         side_effects: bun_ast::SideEffects::NoSideEffectsPureData,
         unique_key_for_additional_file: bun_ast::StoreStr::EMPTY,
         content_hash_for_additional_file: 0,
         package_name: bun_ast::StoreStr::EMPTY,
-        client_copy_options: None,
     })
 }
 
-impl Default for ServerComponentParseTask<'_> {
-    /// Callers (`bundle_v2.rs`) supply `data`/`ctx`/`source`
-    /// via FRU and rely on this for the intrusive `task` link.
-    fn default() -> Self {
+impl<'a> ServerComponentParseTask<'a> {
+    pub(crate) fn new(
+        bundle: &mut BundleV2<'a>,
+        data: ReferenceProxy<'a>,
+        source: Source<'a>,
+    ) -> Self {
         Self {
             task: ThreadPoolTask {
                 node: Default::default(),
                 callback: task_callback_wrap,
             },
-            data: Data::ClientEntryWrapper(ClientEntryWrapper {
-                path: Box::default(),
-            }),
-            ctx: None,
-            source: Source::default(),
+            data,
+            ctx: bun_ptr::ParentRef::from_ref_mut(bundle),
+            source,
         }
     }
-}
-
-fn generate_client_entry_wrapper(data: &ClientEntryWrapper, b: &mut AstBuilder) -> Result<(), OOM> {
-    let path = bun_ast::StoreStr::new(b.bump.alloc_slice_copy(&data.path));
-    let record = b.add_import_record(path.slice(), ImportKind::Stmt)?;
-    let namespace_ref = b.new_symbol(symbol::Kind::Other, b"main")?;
-    b.append_stmt(S::Import {
-        namespace_ref,
-        import_record_index: record,
-        is_single_line: true,
-        ..Default::default()
-    })?;
-    b.import_records[record as usize]
-        .flags
-        .insert(ImportRecordFlags::WAS_ORIGINALLY_BARE_IMPORT);
-    Ok(())
 }
 
 fn generate_client_reference_proxy(

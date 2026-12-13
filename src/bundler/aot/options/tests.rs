@@ -415,7 +415,7 @@ fn node_path_splits_and_resolves() {
 fn jsx_pragma_converts() {
     let code = convert_code(|options| {
         options.jsx.runtime = jsx::Runtime::Classic;
-        options.jsx.development = false;
+        options.jsx.mode = BuildMode::Production;
         options.jsx.factory = jsx::MemberList::Owned(Box::new([Box::from(&b"h"[..])]));
         options.jsx.package_name = Cow::Borrowed(b"preact");
     });
@@ -430,15 +430,15 @@ fn jsx_pragma_converts() {
 #[cfg_attr(miri, ignore)]
 fn node_env_decides_jsx_development() {
     let cases = [
-        (ForceNodeEnv::Production, true, false),
-        (ForceNodeEnv::Development, false, true),
-        (ForceNodeEnv::Unspecified, true, true),
-        (ForceNodeEnv::Unspecified, false, false),
+        (ForceNodeEnv::Production, BuildMode::Development, false),
+        (ForceNodeEnv::Development, BuildMode::Production, true),
+        (ForceNodeEnv::Unspecified, BuildMode::Development, true),
+        (ForceNodeEnv::Unspecified, BuildMode::Production, false),
     ];
-    for (node_env, is_pragma_development, expected) in cases {
+    for (node_env, pragma_mode, expected) in cases {
         let code = convert_code(|options| {
             options.force_node_env = node_env;
-            options.jsx.development = is_pragma_development;
+            options.jsx.mode = pragma_mode;
         });
         assert_eq!(code.forced_jsx_development, Some(expected), "{node_env:?}");
     }

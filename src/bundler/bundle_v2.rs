@@ -29,7 +29,7 @@ pub use bv2_impl::{DevServerInput, DevServerOutput, ImportTrackerIterator, Impor
 // `bundle_v2::Foo` rather than naming the implementation submodule.
 use self::bake_types as bake;
 pub use bv2_impl::{
-    BuildResult, DependenciesScanner, DependenciesScannerResult, OnDependenciesAnalyze,
+    BuildResult, DependenciesScanner, DependenciesScannerResult, Metafile, OnDependenciesAnalyze,
 };
 
 use crate::DeferredBatchTask::DeferredBatchTask;
@@ -2558,10 +2558,7 @@ pub mod bv2_impl {
             let mut task = Box::new(ParseTask::init(&result, path, source_index, self));
             task.loader = Some(loader);
             task.known_target = target;
-            task.jsx.development = self
-                .transpiler_for_target(target)
-                .options
-                .forced_jsx_development();
+            task.jsx.mode = self.transpiler_for_target(target).options.forced_jsx_mode();
 
             // Handle onLoad plugins as entry points
             if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
@@ -2661,10 +2658,7 @@ pub mod bv2_impl {
             task.loader = Some(loader);
             task.is_entry_point = is_entry_point;
             task.known_target = target;
-            task.jsx.development = self
-                .transpiler_for_target(target)
-                .options
-                .forced_jsx_development();
+            task.jsx.mode = self.transpiler_for_target(target).options.forced_jsx_mode();
 
             // Handle onLoad plugins as entry points
             if let Some(task) = self.enqueue_on_load_plugin_if_needed(task) {
@@ -3576,10 +3570,10 @@ pub mod bv2_impl {
             // pass, and the row is not replaced before the task has read it.
             let contents: &'a [u8] = unsafe { bun_ptr::detach_lifetime(stored.contents()) };
             let mut jsx = tsconfig_options.jsx;
-            jsx.development = self
+            jsx.mode = self
                 .transpiler_for_target(known_target)
                 .options
-                .forced_jsx_development();
+                .forced_jsx_mode();
             let task = Box::new(ParseTask {
                 ctx: Some(bun_ptr::ParentRef::from_ref_mut(self)),
                 path: task_path,
@@ -3620,7 +3614,7 @@ pub mod bv2_impl {
         /// `source_without_index` is copied and assigned a new source index. That index is returned.
         pub(crate) fn enqueue_server_component_generated_file(
             &mut self,
-            data: crate::ServerComponentParseTask::Data<'a>,
+            data: crate::ServerComponentParseTask::ReferenceProxy<'a>,
             source_without_index: bun_ast::Source<'a>,
         ) -> Result<IndexInt, AllocError> {
             let mut new_source = source_without_index;
@@ -3642,13 +3636,8 @@ pub mod bv2_impl {
             let _ = self.graph.ast.append(JSAst::empty_in(self.graph.heap)); // OOM/capacity: fire-and-forget
 
             // The pool's callback takes the box back.
-            let task = bun_core::heap::into_raw(Box::new(ServerComponentParseTask {
-                data,
-                ctx: Some(bun_ptr::ParentRef::from_ref_mut(self)),
-                source: task_source,
-                // `..Default::default()` supplies `task: ThreadPoolTask { callback: task_callback_wrap }`.
-                ..Default::default()
-            }));
+            let task = ServerComponentParseTask::new(self, data, task_source);
+            let task = bun_core::heap::into_raw(Box::new(task));
 
             self.increment_scan_counter();
 
@@ -3813,7 +3802,6 @@ pub mod bv2_impl {
                 return Ok(BuildResult {
                     output_files: Vec::new(),
                     metafile: None,
-                    metafile_markdown: None,
                 });
             }
 
@@ -3825,9 +3813,13 @@ pub mod bv2_impl {
             this.dump_pool_stats("print");
 
             // Generate metafile if requested (the CLI build command writes the files)
-            let metafile: Option<Box<[u8]>> = if linker.options.metafile {
+            let metafile = if linker.options.metafile {
                 match crate::linker_context::metafile_builder::generate(&linker, &chunks) {
-                    Ok(m) => Some(m),
+                    // Markdown is generated later by the CLI build command
+                    Ok(json) => Some(Metafile {
+                        json,
+                        markdown: None,
+                    }),
                     Err(err) => {
                         bun_core::warn!("Failed to generate metafile: {}", err);
                         None
@@ -3837,11 +3829,9 @@ pub mod bv2_impl {
                 None
             };
 
-            // Markdown is generated later by the CLI build command
             Ok(BuildResult {
                 output_files,
                 metafile,
-                metafile_markdown: None,
             })
         }
 
@@ -4821,36 +4811,35 @@ pub mod bv2_impl {
                 None
             };
 
-            // Generate markdown if metafile was generated and path specified
-            let metafile_markdown: Option<Box<[u8]>> = match &metafile {
-                Some(mf) if !self.transpiler.options.metafile_markdown_path.is_empty() => {
-                    match crate::linker_context::metafile_builder::generate_markdown(mf) {
+            let metafile = metafile.map(|json| {
+                let markdown = if self.transpiler.options.metafile_markdown_path.is_empty() {
+                    None
+                } else {
+                    match crate::linker_context::metafile_builder::generate_markdown(&json) {
                         Ok(m) => Some(m),
                         Err(err) => {
                             bun_core::warn!("Failed to generate metafile markdown: {}", err);
                             None
                         }
                     }
-                }
-                _ => None,
-            };
+                };
+                Metafile { json, markdown }
+            });
 
             // Write metafile outputs to disk and add them as OutputFiles.
             // Metafile paths are relative to outdir, like all other output files.
-            let outdir = &self.transpiler.resolver.opts.output_dir;
-            if !self.transpiler.options.metafile_json_path.is_empty() {
-                if let Some(mf) = &metafile {
+            if let Some(metafile) = &metafile {
+                let outdir = &self.transpiler.resolver.opts.output_dir;
+                if !self.transpiler.options.metafile_json_path.is_empty() {
                     write_metafile_output(
                         &mut output_files,
                         outdir,
                         &self.transpiler.options.metafile_json_path,
-                        mf,
+                        &metafile.json,
                         crate::options::OutputKind::MetafileJson,
                     )?;
                 }
-            }
-            if !self.transpiler.options.metafile_markdown_path.is_empty() {
-                if let Some(md) = &metafile_markdown {
+                if let Some(md) = &metafile.markdown {
                     write_metafile_output(
                         &mut output_files,
                         outdir,
@@ -4864,7 +4853,6 @@ pub mod bv2_impl {
             Ok(BuildResult {
                 output_files,
                 metafile,
-                metafile_markdown,
             })
         }
     }
@@ -5956,7 +5944,7 @@ pub mod bv2_impl {
                         // Use transpiler JSX options, applying force_node_env like the disk path does
                         let options = &self.transpiler_for_target(target).options;
                         let mut jsx = options.jsx.clone();
-                        jsx.development = options.forced_jsx_development();
+                        jsx.mode = options.forced_jsx_mode();
                         let mut resolve_task = Box::new(ParseTask::init(
                             &file_map_result,
                             file_map_result.path_pair.primary,
@@ -6366,10 +6354,7 @@ pub mod bv2_impl {
                     EntryRef::Vacant(entry) => entry,
                 };
 
-                let jsx_development = self
-                    .transpiler_for_target(target)
-                    .options
-                    .forced_jsx_development();
+                let jsx_mode = self.transpiler_for_target(target).options.forced_jsx_mode();
                 import_record.path = self
                     .path_with_pretty_initialized(path, target)
                     .expect("oom");
@@ -6390,7 +6375,7 @@ pub mod bv2_impl {
                 };
 
                 resolve_task.jsx = resolve_result.jsx.clone();
-                resolve_task.jsx.development = jsx_development;
+                resolve_task.jsx.mode = jsx_mode;
 
                 resolve_task.loader = Some(import_record_loader);
                 if let Some(secondary) = &resolve_result.path_pair.secondary {
@@ -7163,28 +7148,25 @@ pub mod bv2_impl {
                     // `result.ast` is moved into `graph.ast` and `result.source` was
                     // swapped earlier, so snapshot the data the use-directive block
                     // needs *before* the move. Only paid for files that hit the SCB gate.
-                    let named_exports_for_scb = if result.use_directive != crate::UseDirective::None
-                        && {
-                            let separate = this
-                                .framework
-                                .as_ref()
-                                .unwrap()
-                                .server_components
-                                .as_ref()
-                                .unwrap()
-                                .separate_ssr_graph;
-                            let is_client = result.use_directive == crate::UseDirective::Client;
-                            let is_browser = result_ast_target == Target::Browser;
-                            if separate {
-                                is_client == is_browser
-                            } else {
-                                is_client != is_browser
-                            }
-                        } {
-                        Some(result.ast.named_exports.clone().expect("oom"))
-                    } else {
-                        None
-                    };
+                    let boundary = result.boundary.take().filter(|boundary| {
+                        let separate = this
+                            .framework
+                            .as_ref()
+                            .unwrap()
+                            .server_components
+                            .as_ref()
+                            .unwrap()
+                            .separate_ssr_graph;
+                        let is_client = matches!(boundary, parse_task::Boundary::Client(_));
+                        let is_browser = result_ast_target == Target::Browser;
+                        if separate {
+                            is_client == is_browser
+                        } else {
+                            is_client != is_browser
+                        }
+                    });
+                    let boundary = boundary
+                        .map(|boundary| (boundary, result.ast.named_exports.clone().expect("oom")));
 
                     this.graph.ast.set(result_source_index, result.ast);
 
@@ -7199,10 +7181,13 @@ pub mod bv2_impl {
                         .expect("oom");
                     }
 
-                    if let Some(named_exports) = named_exports_for_scb {
-                        if result.use_directive == crate::UseDirective::Server {
-                            bun_core::todo_panic!("\"use server\"");
-                        }
+                    if let Some((boundary, named_exports)) = boundary {
+                        let tsconfig_options = match boundary {
+                            parse_task::Boundary::Client(options) => *options,
+                            parse_task::Boundary::Server => {
+                                bun_core::todo_panic!("\"use server\"")
+                            }
+                        };
 
                         let separate_ssr_graph = this
                             .framework
@@ -7220,9 +7205,6 @@ pub mod bv2_impl {
                             this.graph.input_files.items_loader()[result_source_index];
                         let source_module_type: options::ModuleType =
                             this.graph.ast.items_module_type()[result_source_index];
-                        let tsconfig_options =
-                            result.client_copy_options.take().unwrap_or_default();
-                        let tsconfig_options = *tsconfig_options;
 
                         let (reference_source_index, ssr_index) = if separate_ssr_graph {
                             // Enqueue two files, one in server graph, one in ssr graph.
@@ -7232,12 +7214,10 @@ pub mod bv2_impl {
                                 this.graph.input_files.items_source()[result_source_index].clone();
                             let reference_source_index = this
                                 .enqueue_server_component_generated_file(
-                                    crate::ServerComponentParseTask::Data::ClientReferenceProxy(
-                                        crate::ServerComponentParseTask::ReferenceProxy {
-                                            other_source,
-                                            named_exports,
-                                        },
-                                    ),
+                                    crate::ServerComponentParseTask::ReferenceProxy {
+                                        other_source,
+                                        named_exports,
+                                    },
                                     scb_source,
                                 )
                                 .expect("oom");
@@ -7301,7 +7281,7 @@ pub mod bv2_impl {
                             .server_component_boundaries
                             .put(
                                 result_source_index as IndexInt,
-                                result.use_directive,
+                                crate::UseDirective::Client,
                                 reference_source_index,
                                 ssr_index,
                             )
@@ -7737,8 +7717,12 @@ pub mod bv2_impl {
     /// Result of a `Bun.build` invocation handed back to the JS thread.
     pub struct BuildResult {
         pub output_files: Vec<crate::options::OutputFile>,
-        pub metafile: Option<Box<[u8]>>,
-        pub metafile_markdown: Option<Box<[u8]>>,
+        pub metafile: Option<Metafile>,
+    }
+
+    pub struct Metafile {
+        pub json: Box<[u8]>,
+        pub markdown: Option<Box<[u8]>>,
     }
 
     // re-exports

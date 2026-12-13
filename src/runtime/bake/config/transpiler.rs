@@ -3,6 +3,7 @@
 use super::{BuildConfigSubset, Framework};
 use crate::bake::{Graph, Mode, Side, dev_server};
 use bun_alloc::Arena;
+use bun_options_types::BuildMode;
 use bun_options_types::schema as bun_schema;
 use std::sync::Arc;
 
@@ -75,7 +76,11 @@ impl Framework {
             out.options.conditions.append_slice(&[b"node"])?;
         }
 
-        out.options.production = mode != Mode::Development;
+        let build_mode = match mode {
+            Mode::Development => BuildMode::Development,
+            Mode::ProductionStatic => BuildMode::Production,
+        };
+        out.options.build_mode = build_mode;
         out.options.tree_shaking = mode != Mode::Development;
         // The dev server never minifies.
         let minify = |option: Option<bool>| mode != Mode::Development && option.unwrap_or(true);
@@ -105,7 +110,7 @@ impl Framework {
         out.configure_from_tsconfig();
         out.configure_defines()?;
 
-        out.options.jsx.development = mode == Mode::Development;
+        out.options.jsx.mode = build_mode;
 
         add_import_meta_defines(
             &mut out.options.define,
@@ -122,14 +127,14 @@ impl Framework {
                 bundler_options.define.values.len()
             );
             use bun_bundler::DefineDataExt;
+            use bun_bundler::defines::{DefineData, DefineInput};
             for (k, v) in bundler_options
                 .define
                 .keys
                 .iter()
                 .zip(bundler_options.define.values.iter())
             {
-                let parsed =
-                    bun_bundler::defines::DefineData::parse(k, v, false, false, log, arena)?;
+                let parsed = DefineData::parse(k, DefineInput::Value(v), log, arena)?;
                 out.options.define.insert(k, parsed)?;
             }
         }

@@ -217,13 +217,9 @@ impl Entry {
             return bun_core::percent_encode_write(utf8_input, out)
                 .map_err(EncodeSourceMapPathError::from);
         }
-        bun_js_printer::write_pre_quoted_string::<
-            _,
-            b'"',
-            false,
-            true,
-            { bun_js_printer::Encoding::Utf8 },
-        >(utf8_input, out)
+        bun_js_printer::write_pre_quoted_json_string::<_, { bun_js_printer::Encoding::Utf8 }>(
+            utf8_input, out,
+        )
         .map_err(|_| EncodeSourceMapPathError::OutOfMemory)
     }
 

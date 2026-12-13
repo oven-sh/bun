@@ -5,7 +5,7 @@ use bun_options_types::bundle_enums::{Format, WindowsOptions};
 use bun_sys::Fd;
 
 use crate::StandaloneModuleGraph::{
-    CompileResult, CompileTarget, Flags, RuntimeOptions, to_bytes, to_executable,
+    CompileError, CompileResult, CompileTarget, Flags, RuntimeOptions, to_bytes, to_executable,
 };
 use crate::compiled_program::{
     CompiledProgramInput, EntryPointPathPointers, ImagePlace, append_record,
@@ -40,12 +40,6 @@ pub struct ExecutableDetails {
     pub size: u64,
     /// `bun_exe_format::build_id`, for an executable that holds a compiled program.
     pub build_id: Option<[u8; bun_exe_format::build_id::SIZE]>,
-}
-
-pub struct ExecutableOutcome {
-    pub result: CompileResult,
-    /// `Some` if and only if `result` is `Success`.
-    pub details: Option<ExecutableDetails>,
 }
 
 /// What `to_executable` takes and gives beyond a bundled program. The default adds nothing.
@@ -242,7 +236,9 @@ pub fn to_graph_bytes(request: &GraphRequest<'_>) -> crate::Result<Vec<u8>> {
     })
 }
 
-pub fn write_executable(request: &mut ExecutableRequest<'_>) -> crate::Result<ExecutableOutcome> {
+pub fn write_executable(
+    request: &mut ExecutableRequest<'_>,
+) -> crate::Result<Result<ExecutableDetails, CompileError>> {
     let graph = &mut request.graph;
     let mut additions = ExecutableAdditions {
         compiled_program: graph.compiled_program.as_mut(),
@@ -264,6 +260,8 @@ pub fn write_executable(request: &mut ExecutableRequest<'_>) -> crate::Result<Ex
         graph.runtime_options,
         &mut additions,
     )?;
-    let details = matches!(result, CompileResult::Success).then_some(additions.details);
-    Ok(ExecutableOutcome { result, details })
+    Ok(match result {
+        CompileResult::Success => Ok(additions.details),
+        CompileResult::Err(error) => Err(error),
+    })
 }

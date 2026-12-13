@@ -24,6 +24,12 @@ pub struct CompileTarget {
     pub(crate) libc: Libc,
 }
 
+pub enum ExePath {
+    Existing(Path),
+    /// Where the download goes.
+    NeedsDownload(Path),
+}
+
 impl Default for CompileTarget {
     fn default() -> Self {
         Self {
@@ -196,21 +202,18 @@ impl CompileTarget {
         &self,
         version_str: &ZStr,
         _env: &mut bun_dotenv::Loader,
-        needs_download: &mut bool,
-    ) -> Result<Path, NameTooLong> {
+    ) -> Result<ExePath, NameTooLong> {
         if self.is_default() {
             'brk: {
                 let Ok(self_exe_path) = bun_core::self_exe_path() else {
                     break 'brk;
                 };
-                *needs_download = false;
-                return Ok(Path::from(self_exe_path));
+                return Ok(ExePath::Existing(Path::from(self_exe_path)));
             }
         }
 
         if bun_sys::exists_at(Fd::cwd(), version_str) {
-            *needs_download = false;
-            return Ok(Path::from(version_str));
+            return Ok(ExePath::Existing(Path::from(version_str)));
         }
 
         // T1 fallback ignores `_env` (full env-override chain lives in bun_install).
@@ -218,11 +221,11 @@ impl CompileTarget {
         let top_level_dir = path::fs::FileSystem::instance().top_level_dir();
         let dest = Path::resolve(&[top_level_dir, &cache_dir, version_str]).check_len()?;
 
-        if bun_sys::exists_at(Fd::cwd(), &dest) {
-            *needs_download = false;
-        }
-
-        Ok(dest)
+        Ok(if bun_sys::exists_at(Fd::cwd(), &dest) {
+            ExePath::Existing(dest)
+        } else {
+            ExePath::NeedsDownload(dest)
+        })
     }
 
     // `download_to_path` moved up to `bun_standalone_graph` so it can name

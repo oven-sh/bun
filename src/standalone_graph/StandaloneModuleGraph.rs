@@ -40,8 +40,8 @@ use crate::executable_request::{
     ExecutableAdditions, GraphBytes, InjectionAdditions, append_compiled_program_record,
 };
 pub use crate::executable_request::{
-    ExecutableDetails, ExecutableOutcome, ExecutableRequest, GraphRequest, to_graph_bytes,
-    with_graph_slices, write_executable,
+    ExecutableDetails, ExecutableRequest, GraphRequest, to_graph_bytes, with_graph_slices,
+    write_executable,
 };
 
 bun_core::declare_scope!(StandaloneModuleGraph, hidden);
@@ -2794,6 +2794,7 @@ pub(crate) fn inject(
 
 use bun_core::Environment::OperatingSystem as CompileTargetOs;
 pub use bun_options_types::compile_target::CompileTarget;
+use bun_options_types::compile_target::ExePath;
 
 /// Moved up from `bun_options_types` (T3) so it can name
 /// `bun_http::AsyncHTTP` directly
@@ -2970,9 +2971,36 @@ pub fn target_executable(
         version_str.push(0);
         let version_zstr = ZStr::from_slice_with_nul(&version_str[..]);
 
-        let mut needs_download: bool = true;
-        let dest_z = match target.exe_path(version_zstr, env, &mut needs_download) {
-            Ok(dest) => dest,
+        let dest_z = match target.exe_path(version_zstr, env) {
+            Ok(ExePath::Existing(dest)) => dest,
+            Ok(ExePath::NeedsDownload(dest)) => {
+                if let Err(e) = download_to_path(target, env, &dest) {
+                    return Err(match e {
+                        crate::Error::TargetNotFound => CompileError::fmt(format_args!(
+                            "Target platform '{}' is not available for download. Check if this version of Bun supports this target.",
+                            target
+                        )),
+                        crate::Error::NetworkError => CompileError::fmt(format_args!(
+                            "Network error downloading executable for '{}'. Check your internet connection and proxy settings.",
+                            target
+                        )),
+                        crate::Error::InvalidResponse => CompileError::fmt(format_args!(
+                            "Downloaded file for '{}' appears to be corrupted. Please try again.",
+                            target
+                        )),
+                        crate::Error::ExtractionFailed => CompileError::fmt(format_args!(
+                            "Failed to extract executable for '{}'. The download may be incomplete.",
+                            target
+                        )),
+                        _ => CompileError::fmt(format_args!(
+                            "Failed to download '{}': {}",
+                            target,
+                            bstr::BStr::new(e.name())
+                        )),
+                    });
+                }
+                dest
+            }
             Err(_) => {
                 return Err(CompileError::fmt(format_args!(
                     "Cache directory path for '{}' is too long: {}",
@@ -2981,34 +3009,6 @@ pub fn target_executable(
                 )));
             }
         };
-
-        if needs_download {
-            if let Err(e) = download_to_path(target, env, &dest_z) {
-                return Err(match e {
-                    crate::Error::TargetNotFound => CompileError::fmt(format_args!(
-                        "Target platform '{}' is not available for download. Check if this version of Bun supports this target.",
-                        target
-                    )),
-                    crate::Error::NetworkError => CompileError::fmt(format_args!(
-                        "Network error downloading executable for '{}'. Check your internet connection and proxy settings.",
-                        target
-                    )),
-                    crate::Error::InvalidResponse => CompileError::fmt(format_args!(
-                        "Downloaded file for '{}' appears to be corrupted. Please try again.",
-                        target
-                    )),
-                    crate::Error::ExtractionFailed => CompileError::fmt(format_args!(
-                        "Failed to extract executable for '{}'. The download may be incomplete.",
-                        target
-                    )),
-                    _ => CompileError::fmt(format_args!(
-                        "Failed to download '{}': {}",
-                        target,
-                        bstr::BStr::new(e.name())
-                    )),
-                });
-            }
-        }
 
         bun_core::ZBox::from_vec_with_nul(dest_z.as_bytes().to_vec())
     })

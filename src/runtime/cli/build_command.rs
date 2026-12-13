@@ -582,7 +582,7 @@ impl BuildCommand {
             options::CompileTargetBuiltins::Host
         };
 
-        if !this_transpiler.options.production {
+        if this_transpiler.options.build_mode == options::BuildMode::Development {
             this_transpiler
                 .options
                 .conditions
@@ -595,10 +595,10 @@ impl BuildCommand {
         this_transpiler.sync_resolver_opts();
         this_transpiler.resolver.env_loader = core::ptr::NonNull::new(this_transpiler.env);
 
-        // Allow tsconfig.json overriding, but always set it to false if --production is passed.
+        // Allow tsconfig.json overriding, unless --production is passed.
         if ctx.bundler_options.production || ctx.bundler_options.library {
-            this_transpiler.options.jsx.development = false;
-            this_transpiler.resolver.opts.jsx.development = false;
+            this_transpiler.options.jsx.mode = options::BuildMode::Production;
+            this_transpiler.resolver.opts.jsx.mode = options::BuildMode::Production;
         }
 
         match &ctx.debug.macros {
@@ -714,7 +714,7 @@ impl BuildCommand {
             };
 
             // Write metafile if requested
-            if let Some(metafile_json) = build_result.metafile.as_deref() {
+            if let Some(metafile) = &build_result.metafile {
                 if !ctx.bundler_options.metafile.is_empty() {
                     // Use makeOpen which auto-creates parent directories on failure
                     let file = match bun_sys::File::make_open(
@@ -733,7 +733,7 @@ impl BuildCommand {
                         }
                     };
 
-                    match file.write_all(metafile_json) {
+                    match file.write_all(&metafile.json) {
                         Ok(()) => {}
                         Err(err) => {
                             Output::err(
@@ -749,7 +749,7 @@ impl BuildCommand {
 
                 // Write markdown metafile if requested
                 if !ctx.bundler_options.metafile_md.is_empty() {
-                    let metafile_md = match MetafileBuilder::generate_markdown(metafile_json) {
+                    let metafile_md = match MetafileBuilder::generate_markdown(&metafile.json) {
                         Ok(md) => Some(md),
                         Err(err) => {
                             bun_core::warn!("Failed to generate markdown metafile: {}", err.name(),);

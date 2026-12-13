@@ -134,7 +134,7 @@ use std::borrow::Cow;
 use crate::fs as Fs;
 use crate::fs::FilenameStoreAppender;
 use crate::node_fallbacks as NodeFallbackModules;
-use crate::package_json::{BrowserMap, ESModule, PackageJSON};
+use crate::package_json::{BrowserMap, ESModule, IncludeScripts, PackageJSON};
 use crate::tsconfig_json::TSConfigJSON;
 
 pub use crate::data_url::DataURL;
@@ -367,8 +367,7 @@ pub struct Resolver<'a> {
     pub(crate) extension_order: options::ExtOrder,
     pub(crate) timer: Timer,
 
-    pub care_about_bin_folder: bool,
-    pub care_about_scripts: bool,
+    pub include_scripts: IncludeScripts,
 
     /// Read the "browser" field in package.json files?
     /// For Bun's runtime, we don't.
@@ -500,8 +499,7 @@ impl<'a> Resolver<'a> {
             log,
             extension_order: from.extension_order,
             timer: Timer::start().unwrap_or_else(|_| panic!("Timer fail")),
-            care_about_bin_folder: from.care_about_bin_folder,
-            care_about_scripts: from.care_about_scripts,
+            include_scripts: from.include_scripts,
             care_about_browser_field: from.care_about_browser_field,
             // `DebugLogs` owns Vecs — per-worker fresh.
             debug_logs: None,
@@ -758,8 +756,7 @@ impl<'a> Resolver<'a> {
             log,
             extension_order: options::ExtOrder::DefaultDefault,
             care_about_browser_field,
-            care_about_bin_folder: false,
-            care_about_scripts: false,
+            include_scripts: IncludeScripts::IgnoreScripts,
             debug_logs: None,
             elapsed: 0,
             watcher: None,
@@ -1713,7 +1710,7 @@ impl<'a> Resolver<'a> {
                 result.primary_side_effects_data =
                     primary_side_effects(&existing.side_effects, path.text());
 
-                if existing.name.is_empty() || self.care_about_bin_folder {
+                if existing.name.is_empty() || self.runs_scripts() {
                     result.package_json = None;
                 }
             }
@@ -1729,7 +1726,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(own) = self.aot_package_config(path.text()) {
                 result.jsx = own.merge_jsx(options::jsx::Pragma {
-                    development: result.jsx.development,
+                    mode: result.jsx.mode,
                     ..Default::default()
                 });
                 (result.flags).set_emit_decorator_metadata(own.emit_decorator_metadata);
@@ -4049,6 +4046,11 @@ impl<'a> Resolver<'a> {
         BIN_FOLDERS.lock().const_slice().to_vec()
     }
 
+    /// Scripts need `node_modules/.bin` and the nearest package.json, named or not.
+    fn runs_scripts(&self) -> bool {
+        self.include_scripts == IncludeScripts::IncludeScripts
+    }
+
     fn add_bin_dir(&self, bin_path: &[u8]) {
         let mut folders = BIN_FOLDERS.lock();
         if !folders.const_slice().contains(&bin_path)
@@ -4064,15 +4066,11 @@ impl<'a> Resolver<'a> {
         dirname_fd: FD,
         package_id: Option<Install::PackageID>,
     ) -> crate::CrateResult<Option<&'static PackageJSON>> {
-        use crate::package_json::{IncludeDependencies, IncludeScripts};
+        use crate::package_json::IncludeDependencies;
         // NOTE: `IncludeDependencies` is a
         // const generic on `PackageJSON::parse`, `IncludeScripts` is runtime (it only
         // gates one branch).
-        let include_scripts = if self.care_about_scripts {
-            IncludeScripts::IncludeScripts
-        } else {
-            IncludeScripts::IgnoreScripts
-        };
+        let include_scripts = self.include_scripts;
         let pkg = if ALLOW_DEPENDENCIES {
             PackageJSON::parse::<{ IncludeDependencies::Local }>(
                 self,
@@ -5787,7 +5785,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        if self.care_about_bin_folder {
+        if self.runs_scripts() {
             if info.has_node_modules() {
                 self.add_bin_dir(&bun_paths::Path::from_parts(&[path, b"node_modules/.bin"]));
             } else if info.is_node_modules() && entries!().has_comptime_query(b".bin") {
@@ -5803,7 +5801,7 @@ impl<'a> Resolver<'a> {
 
             if let Some(parent_package_json) = parent_.package_json {
                 // https://github.com/oven-sh/bun/issues/229
-                if !parent_package_json.name.is_empty() || self.care_about_bin_folder {
+                if !parent_package_json.name.is_empty() || self.runs_scripts() {
                     info.enclosing_package_json = Some(parent_package_json);
                 }
 
@@ -5930,7 +5928,7 @@ impl<'a> Resolver<'a> {
                             info.flags.insert(DirInfo::Flag::IsBrowserScope);
                         }
 
-                        if !pkg.name.is_empty() || self.care_about_bin_folder {
+                        if !pkg.name.is_empty() || self.runs_scripts() {
                             info.enclosing_package_json = Some(pkg);
                         }
 

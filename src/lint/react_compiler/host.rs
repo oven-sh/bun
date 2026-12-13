@@ -2,7 +2,7 @@
 
 use crate::convert::Converted;
 use bun_ast::{Expr, ImportKind, ImportRecord, Loc, Ref, Symbol, scope::Members};
-use bun_react_compiler::{Host, JsxImportKind};
+use bun_react_compiler::{Host, JsxImportKind, RuntimeSentinel};
 
 pub(crate) struct LintHost<'c> {
     converted: &'c Converted<'c>,
@@ -72,7 +72,7 @@ impl Host for LintHost<'_> {
     fn new_local(&mut self, _: &[u8]) -> Ref {
         Ref::NONE
     }
-    fn runtime_sentinel(&mut self, _: bool) -> Ref {
+    fn runtime_sentinel(&mut self, _: RuntimeSentinel) -> Ref {
         Ref::NONE
     }
     fn record_usage(&mut self, _: Ref) {}

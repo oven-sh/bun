@@ -415,10 +415,10 @@ impl Route {
             config
                 .define
                 .put(b"process.env.NODE_ENV", b"\"production\"")?;
-            config.jsx.development = false;
+            config.jsx.mode = bundler_options::BuildMode::Production;
         } else {
             config.force_node_env = bundler_options::ForceNodeEnv::Development;
-            config.jsx.development = true;
+            config.jsx.mode = bundler_options::BuildMode::Development;
         }
         // Production defaults to no sourcemaps so original sources are not served publicly.
         config.source_map = if let Some(mode) = args.serve_sourcemap {

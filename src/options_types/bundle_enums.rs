@@ -88,6 +88,14 @@ pub enum BundlePackage {
 
 // ─── move-in: TYPE_ONLY from bun_bundler::options ─────────────────────────
 
+/// The discriminant is hashed into the key of the runtime transpiler cache.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub enum BuildMode {
+    Production = 0,
+    Development = 1,
+}
+
 /// Set by the process environment to override the JSX configuration. When
 /// `Unspecified`, tsconfig.json drives the choice between "react-jsx" and
 /// "react-jsx-dev-runtime".

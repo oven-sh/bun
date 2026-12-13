@@ -666,7 +666,9 @@ impl ServerConfig {
             args.development = DevelopmentOption::Production;
         }
 
-        if vm.transpiler.get().options.production || process_env_is_production(global)? {
+        if vm.transpiler.get().options.build_mode == bun_options_types::BuildMode::Production
+            || process_env_is_production(global)?
+        {
             args.development = DevelopmentOption::Production;
         }
 

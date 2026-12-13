@@ -177,7 +177,7 @@ pub mod bundle_options {
 // `bun_options_types::bundle_enums::ForceNodeEnv`. Re-exported so the
 // `options::ForceNodeEnv` path and the field on the local `BundleOptions`
 // subset stay source-compatible.
-pub use ::bun_options_types::ForceNodeEnv;
+pub use ::bun_options_types::{BuildMode, ForceNodeEnv};
 
 /// Bake `Framework` — only the
 /// `built_in_modules` field, which is the sole resolver-read member.
@@ -224,7 +224,6 @@ pub struct BundleOptions {
     /// The file at `tsconfig_override`, once `Resolver::tsconfig_override` has read it.
     /// `Some(None)`: it cannot be read.
     pub tsconfig_override_json: Option<Option<std::sync::Arc<crate::tsconfig_json::TSConfigJSON>>>,
-    pub production: bool,
     pub force_node_env: ForceNodeEnv,
     // Bundler-only fields read via `c.resolver.opts` in
     // `linker_context/*`. Projected by `bun_bundler` at link time.
@@ -243,10 +242,9 @@ impl BundleOptions {
         self.extension_order.required_by_package = owned_string_list(&[b".js", b".json", b".node"]);
     }
 
-    pub fn set_production(&mut self, value: bool) {
+    pub fn set_build_mode(&mut self, mode: BuildMode) {
         if self.force_node_env == ForceNodeEnv::Unspecified {
-            self.production = value;
-            self.jsx.development = !value;
+            self.jsx.mode = mode;
         }
     }
 }

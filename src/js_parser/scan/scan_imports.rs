@@ -1,7 +1,7 @@
 #![warn(unused_must_use)]
 use crate::lower::lower_esm_exports_hmr::ConvertESMExportsForHmr;
 use crate::p::P;
-use crate::parser::{ImportItemForNamespaceMap, Ref};
+use crate::parser::{ImportItemForNamespaceMap, Ref, WrapMode};
 use bun_ast::{self as js_ast, Expr, G, LocRef, S, Stmt, Symbol};
 use bun_ast::{ImportRecord, import_record};
 use bun_collections::VecExt;
@@ -28,7 +28,7 @@ impl<'a> ImportScanner<'a> {
     pub(crate) fn scan<'p, const TYPESCRIPT: bool>(
         p: &mut P<'p, '_, TYPESCRIPT>,
         stmts: &'a mut [Stmt],
-        will_transform_to_common_js: bool,
+        wrap_mode: WrapMode,
         mut hot_module_reloading_context: Option<&mut ConvertESMExportsForHmr>,
     ) -> Result<ImportScanner<'a>, crate::Error> {
         let is_hot_module_reloading = hot_module_reloading_context.is_some();
@@ -690,7 +690,7 @@ impl<'a> ImportScanner<'a> {
                     // exports.default =
                     // But only if it's anonymous
                     // This monomorphization is the parser `P` only (see fn-level TODO).
-                    if !is_hot_module_reloading && will_transform_to_common_js {
+                    if !is_hot_module_reloading && wrap_mode == WrapMode::BunCommonjs {
                         let expr = core::mem::take(&mut st.value).to_expr();
                         // Arena allocation that persists in the AST.
                         let export_default_args = p.arena.alloc_slice_fill_default::<Expr>(2);

@@ -55,7 +55,7 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
                 if let Some(member) = scope.get_member_with_hash(name, hash) {
                     declare_loc = member.loc;
                     // Unbound globals live in the module scope.
-                    scope_use = self.track_scope_uses
+                    scope_use = self.scope_uses.is_some()
                         && (scope.loc != LOC_MODULE_SCOPE
                             || self.symbols[member.ref_.inner_index() as usize].kind
                                 != js_ast::symbol::Kind::Unbound);

@@ -1,7 +1,7 @@
 use bun_aot::report::ReportMessage;
 use bun_ast::{Data, Kind, Log, Msg};
 use bun_bundler::aot::{MetafileFiles, write_metafile_files};
-use bun_bundler::bundle_v2::BuildResult;
+use bun_bundler::bundle_v2::{BuildResult, Metafile};
 use bun_bundler::options;
 use bun_options_types::WindowsOptions;
 use bun_options_types::aot_options::AotOptions;
@@ -272,17 +272,19 @@ pub(super) fn finish_compilation(
     entry.dest_path = full_path;
     entry.is_executable = true;
 
-    let metafile_markdown = metafile.as_deref().and_then(|json| {
+    let metafile = metafile.map(|json| {
         let files = MetafileFiles {
             output_directory: &config.outdir.list,
             json_path: &config.metafile_json_path.list,
             markdown_path: &config.metafile_markdown_path.list,
         };
-        write_metafile_files(json, &files)
+        Metafile {
+            markdown: write_metafile_files(&json, &files),
+            json: json.into_boxed_slice(),
+        }
     });
     Ok(BuildResult {
         output_files: vec![entry],
-        metafile: metafile.map(Vec::into_boxed_slice),
-        metafile_markdown,
+        metafile,
     })
 }

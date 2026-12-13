@@ -13,6 +13,7 @@ use crate::parser::options;
 use bun_ast::import_record::{Flags as ImportRecordFlags, ImportRecord};
 
 use crate::defines::Define;
+use crate::function_identities::Text;
 use crate::lexer as js_lexer;
 use crate::lower::hoist_test_mocks::MockHoistOrder;
 use crate::p::P;
@@ -91,8 +92,7 @@ pub struct ModuleSyntax {
 /// on a parse error.
 pub fn parse_only_text<R>(
     text: &[u8],
-    top_level_await: bool,
-    jsc_builtin_syntax: bool,
+    kind: Text,
     f: impl FnOnce(&ParsedOnly<'_, '_>) -> R,
 ) -> Option<R> {
     let arena = bun_alloc::Arena::new();
@@ -101,8 +101,8 @@ pub fn parse_only_text<R>(
     let source = bun_ast::Source::init_path_string(&b"chunk.js"[..], text);
     let mut options = Options::init(Default::default(), bun_ast::Loader::Js);
     options.features.no_macros = true;
-    options.features.top_level_await = top_level_await;
-    options.jsc_builtin_syntax = jsc_builtin_syntax;
+    options.features.top_level_await = kind == Text::Module;
+    options.jsc_builtin_syntax = kind == Text::Builtin;
     options.suppress_warnings_about_weird_code = true;
     let define = Define::default();
     let log = bun_ast::Log::init();
@@ -994,7 +994,7 @@ impl<'a, 'log> Parser<'a, 'log> {
         if p.options.features.react_compiler.is_enabled() {
             let rc_options = bun_react_compiler::ReactCompilerOptions {
                 enabled: true,
-                is_dev: p.options.jsx.development,
+                is_dev: p.options.jsx.mode == options::BuildMode::Development,
                 parse_test_pragmas: p.options.features.react_compiler_parse_test_pragmas,
                 output_mode: p
                     .options

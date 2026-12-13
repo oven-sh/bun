@@ -5,6 +5,7 @@
 //! `bun_clap::parse_param!` proc-macro (compile-time spec parsing) plus a
 //! const-fn slice concat (`bun_clap::concat_params!`).
 
+use bun_options_types::BuildMode;
 use bun_options_types::LoaderExt as _;
 
 use bstr::BStr;
@@ -18,7 +19,8 @@ use bun_jsc::RegularExpression;
 use bun_jsc::regular_expression::Flags as RegexFlags;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
-    Debugger, DebuggerEnable, HotReload, MacroOptions, Shard, TestEnvironment, TestGlobals,
+    CpuProf, CpuProfFormats, Debugger, DebuggerEnable, DebuggerStart, HeapProf, HotReload,
+    MacroOptions, Shard, TestEnvironment, TestGlobals,
 };
 use bun_options_types::schema::api;
 use bun_paths::portable::from_portable_rooted;
@@ -1726,66 +1728,41 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         }
 
         if let Some(inspect_flag) = args.option(b"--inspect") {
-            ctx.runtime_options.debugger = if inspect_flag.is_empty() {
-                Debugger::Enable(Default::default())
-            } else {
-                Debugger::Enable(DebuggerEnable {
-                    path_or_port: Box::<[u8]>::from(inspect_flag),
-                    ..Default::default()
-                })
-            };
+            ctx.runtime_options.debugger = Debugger::Enable(DebuggerEnable {
+                path_or_port: Box::<[u8]>::from(inspect_flag),
+                start: DebuggerStart::Run,
+            });
         } else if let Some(inspect_flag) = args.option(b"--inspect-wait") {
-            ctx.runtime_options.debugger = if inspect_flag.is_empty() {
-                Debugger::Enable(DebuggerEnable {
-                    wait_for_connection: true,
-                    ..Default::default()
-                })
-            } else {
-                Debugger::Enable(DebuggerEnable {
-                    path_or_port: Box::<[u8]>::from(inspect_flag),
-                    wait_for_connection: true,
-                    ..Default::default()
-                })
-            };
+            ctx.runtime_options.debugger = Debugger::Enable(DebuggerEnable {
+                path_or_port: Box::<[u8]>::from(inspect_flag),
+                start: DebuggerStart::WaitForConnection,
+            });
         } else if let Some(inspect_flag) = args.option(b"--inspect-brk") {
-            ctx.runtime_options.debugger = if inspect_flag.is_empty() {
-                Debugger::Enable(DebuggerEnable {
-                    wait_for_connection: true,
-                    set_breakpoint_on_first_line: true,
-                    ..Default::default()
-                })
-            } else {
-                Debugger::Enable(DebuggerEnable {
-                    path_or_port: Box::<[u8]>::from(inspect_flag),
-                    wait_for_connection: true,
-                    set_breakpoint_on_first_line: true,
-                    ..Default::default()
-                })
-            };
+            ctx.runtime_options.debugger = Debugger::Enable(DebuggerEnable {
+                path_or_port: Box::<[u8]>::from(inspect_flag),
+                start: DebuggerStart::BreakOnFirstLine,
+            });
         }
 
-        let cpu_prof_flag = args.flag(b"--cpu-prof");
-        let cpu_prof_md_flag = args.flag(b"--cpu-prof-md");
+        let cpu_prof_formats = match (args.flag(b"--cpu-prof"), args.flag(b"--cpu-prof-md")) {
+            (true, false) => Some(CpuProfFormats::Json),
+            (false, true) => Some(CpuProfFormats::Markdown),
+            (true, true) => Some(CpuProfFormats::Both),
+            (false, false) => None,
+        };
 
-        // --cpu-prof-md alone enables profiling with markdown format
-        // --cpu-prof alone enables profiling with JSON format
-        // Both flags together enable profiling with both formats
-        if cpu_prof_flag || cpu_prof_md_flag {
-            ctx.runtime_options.cpu_prof.enabled = true;
-            if let Some(name) = args.option(b"--cpu-prof-name") {
-                ctx.runtime_options.cpu_prof.name = replace_pid_placeholder(name);
-            }
-            if let Some(dir) = args.option(b"--cpu-prof-dir") {
-                ctx.runtime_options.cpu_prof.dir = dir;
-            }
-            // md_format is true if --cpu-prof-md is passed (regardless of --cpu-prof)
-            ctx.runtime_options.cpu_prof.md_format = cpu_prof_md_flag;
-            // json_format is true if --cpu-prof is passed (regardless of --cpu-prof-md)
-            ctx.runtime_options.cpu_prof.json_format = cpu_prof_flag;
-            if let Some(interval_str) = args.option(b"--cpu-prof-interval") {
-                ctx.runtime_options.cpu_prof.interval =
-                    strings::parse_int::<u32>(interval_str, 10).unwrap_or(1000);
-            }
+        if let Some(formats) = cpu_prof_formats {
+            ctx.runtime_options.cpu_prof = Some(CpuProf {
+                name: args
+                    .option(b"--cpu-prof-name")
+                    .map_or(b"", replace_pid_placeholder),
+                dir: args.option(b"--cpu-prof-dir").unwrap_or(b""),
+                interval: args
+                    .option(b"--cpu-prof-interval")
+                    .and_then(|interval| strings::parse_int::<u32>(interval, 10).ok())
+                    .unwrap_or(1000),
+                formats,
+            });
         } else {
             // Node parity: profiler-scoped options without a profiler flag are a
             // usage error printed as "<argv0>: <flag> must be used with --cpu-prof"
@@ -1820,29 +1797,18 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         let heap_prof_md = args.flag(b"--heap-prof-md");
 
         if heap_prof_v8 && heap_prof_md {
-            // Both flags specified - warn and use markdown format
             bun_core::warn!(
                 "Both --heap-prof and --heap-prof-md specified; using --heap-prof-md (markdown format)",
             );
-            ctx.runtime_options.heap_prof.enabled = true;
-            ctx.runtime_options.heap_prof.text_format = true;
-            if let Some(name) = args.option(b"--heap-prof-name") {
-                ctx.runtime_options.heap_prof.name = name;
-            }
-            if let Some(dir) = args.option(b"--heap-prof-dir") {
-                ctx.runtime_options.heap_prof.dir = dir;
-            }
-        } else if heap_prof_v8 || heap_prof_md {
+        }
+        if heap_prof_v8 || heap_prof_md {
             // --heap-prof-interval is accepted for node CLI parity but unused:
             // JSC has no allocation-site sampler to configure.
-            ctx.runtime_options.heap_prof.enabled = true;
-            ctx.runtime_options.heap_prof.text_format = heap_prof_md;
-            if let Some(name) = args.option(b"--heap-prof-name") {
-                ctx.runtime_options.heap_prof.name = name;
-            }
-            if let Some(dir) = args.option(b"--heap-prof-dir") {
-                ctx.runtime_options.heap_prof.dir = dir;
-            }
+            ctx.runtime_options.heap_prof = Some(HeapProf {
+                text_format: heap_prof_md,
+                name: args.option(b"--heap-prof-name").unwrap_or(b""),
+                dir: args.option(b"--heap-prof-dir").unwrap_or(b""),
+            });
         } else {
             // Node parity: heap-profiler-scoped options without a profiler flag
             // exit 9, like the --cpu-prof block above. The default interval
@@ -2032,7 +1998,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 } else {
                     api::JsxRuntime::Automatic
                 },
-                development: false,
+                mode: BuildMode::Production,
                 side_effects: jsx_side_effects,
             });
         } else {
@@ -2048,7 +2014,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
                 } else {
                     prev.runtime
                 },
-                development: false,
+                mode: BuildMode::Production,
                 side_effects: jsx_side_effects,
             });
         }

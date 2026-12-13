@@ -434,12 +434,12 @@ pub mod api {
     }
 
     /// JSX transform configuration (factory, fragment, runtime, …).
-    #[derive(Clone, Debug, Default)]
+    #[derive(Clone, Debug)]
     pub struct Jsx {
         pub factory: Box<[u8]>,
         pub runtime: JsxRuntime,
         pub fragment: Box<[u8]>,
-        pub development: bool,
+        pub mode: crate::BuildMode,
         pub import_source: Box<[u8]>,
         pub side_effects: bool,
     }

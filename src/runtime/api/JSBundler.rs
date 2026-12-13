@@ -186,8 +186,8 @@ pub(crate) mod js_bundler {
                     fragment: Box::default(),
                     runtime: api::JsxRuntime::Automatic,
                     import_source: Box::default(),
-                    development: true, // Default to development mode like old Pragma
-                    ..Default::default()
+                    mode: options::BuildMode::Development,
+                    side_effects: false,
                 },
                 force_node_env: options::ForceNodeEnv::Unspecified,
                 code_splitting: false,
@@ -1191,8 +1191,8 @@ pub(crate) mod js_bundler {
                         bun_core::copy_lowercase(&slice.slice()[0..len], &mut str_lower[0..len]);
                     if let Some(runtime) = options::JSX::RUNTIME_MAP.get(&str_lower[0..len]) {
                         this.jsx.runtime = jsx_runtime_to_api(runtime.runtime);
-                        if let Some(dev) = runtime.development {
-                            this.jsx.development = dev;
+                        if let Some(mode) = runtime.mode {
+                            this.jsx.mode = mode;
                         }
                     } else {
                         return Err(global_this.throw_invalid_arguments(format_args!(
@@ -1219,7 +1219,11 @@ pub(crate) mod js_bundler {
                 }
 
                 if let Some(dev) = jsx_value.get_boolean_loose(global_this, "development")? {
-                    this.jsx.development = dev;
+                    this.jsx.mode = if dev {
+                        options::BuildMode::Development
+                    } else {
+                        options::BuildMode::Production
+                    };
                 }
 
                 if let Some(val) = jsx_value.get_boolean_loose(global_this, "sideEffects")? {

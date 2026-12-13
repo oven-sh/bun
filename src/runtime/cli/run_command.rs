@@ -19,9 +19,10 @@ use bun_jsc::virtual_machine::{
 };
 use bun_jsc::{JSGlobalObject, JSValue};
 use bun_md::root as md;
+use bun_options_types::BuildMode;
 use bun_options_types::schema::api;
 use bun_paths::{self as paths, DELIMITER, Path};
-use bun_resolver::package_json::PackageJSON;
+use bun_resolver::package_json::{IncludeScripts, PackageJSON};
 use bun_sys::{self as sys, Fd};
 use bun_which::which;
 
@@ -593,8 +594,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
         env_loader.quiet = true;
         this_transpiler.options.env.prefix = Box::default();
 
-        this_transpiler.resolver.care_about_bin_folder = true;
-        this_transpiler.resolver.care_about_scripts = true;
+        this_transpiler.resolver.include_scripts = IncludeScripts::IncludeScripts;
         this_transpiler.resolver.store_fd = opts.store_root_fd;
         // The VM inherits this dir cache; only an auto-installing resolver records version ranges.
         this_transpiler.options.global_cache = ctx.debug.global_cache;
@@ -647,7 +647,7 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 
             if let Some(node_env) = env_loader.get(b"NODE_ENV") {
                 if node_env == b"production" {
-                    this_transpiler.options.production = true;
+                    this_transpiler.options.build_mode = BuildMode::Production;
                 }
             }
 
@@ -1251,14 +1251,12 @@ Full documentation is available at <magenta>https://bun.com/docs/cli/run<r>
 /// `--cpu-prof` and `--heap-prof`. `VirtualMachine::on_exit` writes the profiles.
 pub(crate) fn start_profilers(vm: &VirtualMachine, ctx: &ContextData) {
     // ── CPU profiler ────────────────────────────────────────────────────
-    if ctx.runtime_options.cpu_prof.enabled {
-        let opts = &ctx.runtime_options.cpu_prof;
+    if let Some(opts) = &ctx.runtime_options.cpu_prof {
         vm.cpu_profiler_config
             .set(Some(bun_jsc::bun_cpu_profiler::CPUProfilerConfig {
                 name: opts.name,
                 dir: opts.dir,
-                md_format: opts.md_format,
-                json_format: opts.json_format,
+                formats: opts.formats,
                 interval: opts.interval,
             }));
         bun_jsc::bun_cpu_profiler::set_sampling_interval(opts.interval);
@@ -1267,8 +1265,7 @@ pub(crate) fn start_profilers(vm: &VirtualMachine, ctx: &ContextData) {
     }
 
     // ── Heap profiler ───────────────────────────────────────────────────
-    if ctx.runtime_options.heap_prof.enabled {
-        let opts = &ctx.runtime_options.heap_prof;
+    if let Some(opts) = &ctx.runtime_options.heap_prof {
         vm.heap_profiler_config
             .set(Some(bun_jsc::bun_heap_profiler::HeapProfilerConfig {
                 name: opts.name,
@@ -3218,8 +3215,7 @@ impl RunCommand {
         // SAFETY: `Transpiler::env` is a non-null process-lifetime `*mut Loader`.
         unsafe { (*this_transpiler.env).quiet = true };
 
-        this_transpiler.resolver.care_about_bin_folder = true;
-        this_transpiler.resolver.care_about_scripts = true;
+        this_transpiler.resolver.include_scripts = IncludeScripts::IncludeScripts;
         this_transpiler.resolver.store_fd = true;
         this_transpiler.configure_from_tsconfig();
 
@@ -3230,8 +3226,7 @@ impl RunCommand {
             .ok()
             .flatten()
         else {
-            this_transpiler.resolver.care_about_bin_folder = false;
-            this_transpiler.resolver.care_about_scripts = false;
+            this_transpiler.resolver.include_scripts = IncludeScripts::IgnoreScripts;
             return Ok(shell_out);
         };
 
@@ -3240,7 +3235,7 @@ impl RunCommand {
 
             if let Some(node_env) = this_transpiler.env().get(b"NODE_ENV") {
                 if node_env == b"production" {
-                    this_transpiler.options.production = true;
+                    this_transpiler.options.build_mode = BuildMode::Production;
                 }
             }
         }
@@ -3455,8 +3450,7 @@ impl RunCommand {
             }
         }
 
-        this_transpiler.resolver.care_about_bin_folder = false;
-        this_transpiler.resolver.care_about_scripts = false;
+        this_transpiler.resolver.include_scripts = IncludeScripts::IgnoreScripts;
 
         // `ShellCompletions` borrows the keys for `'static`: the arena never runs `Drop`.
         let results: &'static ResultList = cli_arena().alloc(results);

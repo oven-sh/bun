@@ -46,10 +46,8 @@
 "field_valid_only_when:src/aot/options.rs" = 1
 
 [bun_ast]
-"bool_cluster:src/ast/g.rs" = 1
 "bound_checked_only_in_debug:src/ast/lib.rs" = 1
 "bound_checked_only_in_debug:src/ast/nodes.rs" = 2
-"field_valid_only_when:src/ast/ast_memory_allocator.rs" = 1
 "safe_fn_returns_shared_mut:src/ast/nodes.rs" = 1
 
 [bun_boringssl]
@@ -60,9 +58,6 @@
 "field_valid_only_when:src/brotli/encoder/windowed.rs" = 1
 
 [bun_bundler]
-"bool_cluster:src/bundler/defines.rs" = 2
-"bool_picks_one_of_two:src/bundler/options.rs" = 1
-"bool_tags_result:src/bundler/ParseTask.rs" = 2
 "bound_checked_only_in_debug:src/bundler/Chunk.rs" = 3
 "defaulted_failure:src/bundler/bundle_v2.rs" = 1
 "field_valid_only_when:src/bundler/ParseTask.rs" = 1
@@ -99,21 +94,15 @@
 "unused_pub:src/bun_core/lib.rs" = 1
 
 [bun_css]
-"bool_cluster:src/css/css_parser.rs" = 1
 "bool_cluster:src/css/printer.rs" = 1
 "bool_cluster:src/css/properties/font.rs" = 1
 "bool_cluster:src/css/properties/transition.rs" = 1
-"bool_picks_one_of_two:src/css/css_parser.rs" = 1
-"bool_picks_one_of_two:src/css/selectors/parser.rs" = 3
 "bound_checked_only_in_debug:src/css/css_parser.rs" = 1
-"derived_field:src/css/values/calc.rs" = 1
-"field_valid_only_when:src/css/css_parser.rs" = 2
 "field_valid_only_when:src/css/properties/border_image.rs" = 1
 "field_valid_only_when:src/css/properties/transform.rs" = 1
 "field_valid_only_when:src/css/properties/transition.rs" = 1
 "generic_body_not_generic:src/css/media_query.rs" = 2
 "generic_body_not_generic:src/css/values/color.rs" = 3
-"options_as_enum:src/css/properties/margin_padding.rs" = 1
 
 [bun_deflate]
 "bare_bool_args:src/deflate/encoder/parser.rs" = 1
@@ -231,20 +220,12 @@
 "unused_pub:src/io/PipeWriter.rs" = 2
 
 [bun_js_parser]
-"bare_bool_args:src/js_parser/lib.rs" = 1
-"bare_bool_args:src/js_parser/parse/parse_entry.rs" = 1
 "bool_cluster:src/js_parser/p.rs" = 1
-"bool_cluster:src/js_parser/parse/parse_entry.rs" = 1
 "bool_cluster:src/js_parser/parser.rs" = 2
 "bool_picks_one_of_two:src/js_parser/p.rs" = 1
-"bool_picks_one_of_two:src/js_parser/react_compiler_host.rs" = 1
-"bool_tags_result:src/js_parser/visit/visit_stmt.rs" = 1
 "bound_checked_only_in_debug:src/js_parser/p.rs" = 3
 "bound_checked_only_in_debug:src/js_parser/parse/parse_skip_typescript.rs" = 2
-"enum_collapsed_to_bool:src/js_parser/scan/scan_imports.rs" = 1
-"field_valid_only_when:src/js_parser/lower/import_meta_glob.rs" = 1
-"field_valid_only_when:src/js_parser/p.rs" = 1
-"field_valid_only_when:src/js_parser/parser.rs" = 5
+"field_valid_only_when:src/js_parser/parser.rs" = 2
 "generic_body_not_generic:src/js_parser/fold.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_decorators.rs" = 1
 "generic_body_not_generic:src/js_parser/lower/lower_esm_exports_hmr.rs" = 2
@@ -257,9 +238,7 @@
 "generic_body_not_generic:src/js_parser/visit/visit_stmt.rs" = 2
 
 [bun_js_printer]
-"bare_bool_args:src/js_printer/lib.rs" = 1
 "bool_picks_one_of_two:src/js_printer/lib.rs" = 3
-"field_valid_only_when:src/js_printer/lib.rs" = 1
 
 [bun_jsc]
 "bare_bool_args:src/jsc/JSPropertyIterator.rs" = 1
@@ -370,13 +349,6 @@
 [bun_node_path]
 "bool_picks_one_of_two:src/node_path/lib.rs" = 2
 
-[bun_options_types]
-"bool_cluster:src/options_types/context.rs" = 1
-"bool_picks_one_of_two:src/options_types/jsx.rs" = 1
-"bool_picks_one_of_two:src/options_types/schema.rs" = 1
-"bool_tags_result:src/options_types/compile_target.rs" = 1
-"field_valid_only_when:src/options_types/context.rs" = 2
-
 [bun_parsers]
 "bool_picks_one_of_two:src/parsers/xml.rs" = 2
 "bool_picks_one_of_two:src/parsers/yaml.rs" = 2
@@ -414,8 +386,6 @@
 
 [bun_resolver]
 "bool_cluster:src/resolver/tsconfig_json.rs" = 1
-"bool_picks_one_of_two:src/resolver/options.rs" = 1
-"enum_collapsed_to_bool:src/resolver/resolver.rs" = 1
 "field_valid_only_when:src/resolver/result.rs" = 1
 "generic_body_not_generic:src/resolver/data_url.rs" = 1
 "generic_body_not_generic:src/resolver/package_json.rs" = 2
@@ -628,7 +598,6 @@
 "bound_checked_only_in_debug:src/sourcemap/Chunk.rs" = 3
 "bound_checked_only_in_debug:src/sourcemap/InternalSourceMap.rs" = 4
 "field_valid_only_when:src/sourcemap/Chunk.rs" = 1
-"field_valid_only_when:src/sourcemap/lib.rs" = 1
 
 [bun_spawn]
 "field_valid_only_when:src/spawn/process.rs" = 1
@@ -651,7 +620,6 @@
 
 [bun_standalone_graph]
 "field_valid_only_when:src/standalone_graph/StandaloneModuleGraph.rs" = 1
-"field_valid_only_when:src/standalone_graph/executable_request.rs" = 1
 
 [bun_sys]
 "error_collapsed_to_bool:src/sys/lib.rs" = 4

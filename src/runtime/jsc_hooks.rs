@@ -353,7 +353,7 @@ fn init_runtime_state(vm: &VirtualMachine, opts: &InitOptions) -> OpaqueRuntimeS
 fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context::Debugger) {
     use bun_core::env_var;
     use bun_jsc::debugger::{Debugger, Mode, Wait};
-    use bun_options_types::context::Debugger as CliDebugger;
+    use bun_options_types::context::{Debugger as CliDebugger, DebuggerStart};
 
     if env_var::HYPERFINE_RANDOMIZED_ENVIRONMENT_OFFSET
         .get()
@@ -404,13 +404,14 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
             Some(Debugger {
                 path_or_port: Some(path_or_port),
                 from_environment_variable: unix,
-                wait_for_connection: Cell::new(if enable.wait_for_connection {
-                    Wait::Forever
-                } else {
-                    wait_for_connection
+                wait_for_connection: Cell::new(match enable.start {
+                    DebuggerStart::WaitForConnection | DebuggerStart::BreakOnFirstLine => {
+                        Wait::Forever
+                    }
+                    DebuggerStart::Run => wait_for_connection,
                 }),
                 set_breakpoint_on_first_line: set_breakpoint_on_first_line
-                    || enable.set_breakpoint_on_first_line,
+                    || enable.start == DebuggerStart::BreakOnFirstLine,
                 ..Default::default()
             })
         }
@@ -418,9 +419,11 @@ fn configure_debugger(vm: &VirtualMachine, cli_flag: &bun_options_types::context
 
     let Some(debugger) = debugger else { return };
     let flag = match cli_flag {
-        CliDebugger::Enable(enable) if enable.set_breakpoint_on_first_line => Some("--inspect-brk"),
-        CliDebugger::Enable(enable) if enable.wait_for_connection => Some("--inspect-wait"),
-        CliDebugger::Enable(_) => Some("--inspect"),
+        CliDebugger::Enable(enable) => Some(match enable.start {
+            DebuggerStart::BreakOnFirstLine => "--inspect-brk",
+            DebuggerStart::WaitForConnection => "--inspect-wait",
+            DebuggerStart::Run => "--inspect",
+        }),
         CliDebugger::Unspecified => None,
     };
     if !crate::cli::startup_options::is_debugger_admitted() {

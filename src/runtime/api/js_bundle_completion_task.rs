@@ -792,11 +792,11 @@ impl JSBundleCompletionTask {
                 // metafile: { json: <lazy parsed>, markdown?: string }
                 if let Some(metafile) = &build.metafile {
                     let metafile_js_str =
-                        match bun_string_jsc::create_utf8_for_js(global_this, metafile) {
+                        match bun_string_jsc::create_utf8_for_js(global_this, &metafile.json) {
                             Ok(v) => v,
                             Err(e) => return promise.reject(global_this, Err(e)),
                         };
-                    let metafile_md_str = match &build.metafile_markdown {
+                    let metafile_md_str = match &metafile.markdown {
                         Some(md) => match bun_string_jsc::create_utf8_for_js(global_this, md) {
                             Ok(v) => v,
                             Err(e) => return promise.reject(global_this, Err(e)),
@@ -888,7 +888,7 @@ impl JSBundleCompletionTask {
             )
             .unwrap_or(default_fragment),
             runtime: options::jsx::Runtime::from(config.jsx.runtime),
-            development: config.jsx.development,
+            mode: config.jsx.mode,
             package_name: if !jsx_import.is_empty() {
                 std::borrow::Cow::Owned(jsx_import.to_vec())
             } else {
@@ -1113,7 +1113,7 @@ impl JSBundleCompletionTask {
             _ => options::CompileTargetBuiltins::Host,
         };
 
-        if !transpiler.options.production {
+        if transpiler.options.build_mode == options::BuildMode::Development {
             transpiler
                 .options
                 .conditions

@@ -27,6 +27,7 @@ use bun_ast::{
 // re-export, so use that here.
 use crate::Index;
 use bun_ast::{E, G, S};
+use bun_js_parser::function_identities::Text;
 use bun_js_parser::lexer as lex;
 use bun_js_parser::parse::parse_entry::{ModuleSyntax, parse_only_text};
 use bun_js_printer::{self as js_printer, renamer};
@@ -1061,7 +1062,8 @@ impl<'l> LinkerOptions<'l> {
             if text.is_empty() {
                 continue;
             }
-            if let Some(piece) = parse_only_text(text, true, false, |parsed| parsed.module_syntax())
+            if let Some(piece) =
+                parse_only_text(text, Text::Module, |parsed| parsed.module_syntax())
             {
                 syntax.import_meta |= piece.import_meta;
                 syntax.top_level_await |= piece.top_level_await;
@@ -1204,8 +1206,8 @@ impl SourceMapColumn for QuotedContents {
             contents.len() + (contents.len() >> 3) + 8,
         );
         buf.push(b'"');
-        js_printer::write_pre_quoted_string_inner::<_, { js_printer::Encoding::Utf8 }>(
-            contents, &mut buf, b'"', false, true,
+        js_printer::write_pre_quoted_json_string::<_, { js_printer::Encoding::Utf8 }>(
+            contents, &mut buf,
         )
         .expect("OOM");
         buf.push(b'"');
@@ -1718,14 +1720,16 @@ impl<'a> LinkerContext<'_, 'a> {
             bundling: true,
             // TODO: IIFE
             indent: Default::default(),
-            commonjs_named_exports: Some(&ast.commonjs_named_exports),
+            commonjs_named_exports: Some(js_printer::CommonJSNamedExportsToPrint {
+                exports: &ast.commonjs_named_exports,
+                deoptimized: flags.wrap == WrapKind::Cjs,
+            }),
             commonjs_named_exports_ref: ast.exports_ref,
             commonjs_module_ref: if ast.flags.contains(AstFlags::USES_MODULE_REF) {
                 ast.module_ref
             } else {
                 Ref::NONE
             },
-            commonjs_named_exports_deoptimized: flags.wrap == WrapKind::Cjs,
             commonjs_module_exports_assigned_deoptimized: ast
                 .flags
                 .contains(AstFlags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED),

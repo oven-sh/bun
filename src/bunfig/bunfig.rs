@@ -19,6 +19,7 @@ use bun_paths::from_portable;
 use bun_paths::portable::from_portable_specifier;
 
 use bun_install_types::NodeLinker::FromExprError;
+use bun_options_types::BuildMode;
 use bun_options_types::LoaderExt as _;
 use bun_options_types::code_coverage_options::Reporters as CoverageReporters;
 use bun_options_types::context::{
@@ -1147,7 +1148,7 @@ impl Parser<'_, '_> {
         let mut jsx_fragment: Box<[u8]> = Box::default();
         let mut jsx_import_source: Box<[u8]> = Box::default();
         let mut jsx_runtime = api::JsxRuntime::Automatic;
-        let mut jsx_dev = true;
+        let mut jsx_mode = BuildMode::Development;
 
         if let Some(expr) = json.get(b"jsx") {
             if let Some(value) = expr.as_string(self.bump) {
@@ -1155,10 +1156,10 @@ impl Parser<'_, '_> {
                     jsx_runtime = api::JsxRuntime::Classic;
                 } else if value == b"react-jsx" {
                     jsx_runtime = api::JsxRuntime::Automatic;
-                    jsx_dev = false;
+                    jsx_mode = BuildMode::Production;
                 } else if value == b"react-jsxDEV" {
                     jsx_runtime = api::JsxRuntime::Automatic;
-                    jsx_dev = true;
+                    jsx_mode = BuildMode::Development;
                 } else {
                     self.add_error(
                         expr.loc,
@@ -1194,15 +1195,15 @@ impl Parser<'_, '_> {
                     jsx.import_source = jsx_import_source;
                 }
                 jsx.runtime = jsx_runtime;
-                jsx.development = jsx_dev;
+                jsx.mode = jsx_mode;
             } else {
                 self.ctx.args.jsx = Some(api::Jsx {
                     factory: jsx_factory,
                     fragment: jsx_fragment,
                     import_source: jsx_import_source,
                     runtime: jsx_runtime,
-                    development: jsx_dev,
-                    ..Default::default()
+                    mode: jsx_mode,
+                    side_effects: false,
                 });
             }
         }

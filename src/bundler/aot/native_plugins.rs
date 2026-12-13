@@ -86,23 +86,13 @@ fn run_plugins(
     log: &mut Log,
 ) -> Result<Option<Loaded>, Failed> {
     let mut file_path = task.path;
-    let mut from_plugin = false;
-    let entry = get_code_for_parse_task(
-        task,
-        log,
-        arena,
-        &mut file_path,
-        &mut loader,
-        &mut from_plugin,
-    );
-
-    match entry {
-        Ok(entry) if from_plugin => Ok(Some(Loaded::Source {
+    match get_code_for_parse_task(task, log, arena, &mut file_path, &mut loader) {
+        Ok((entry, SourceOrigin::Plugin)) => Ok(Some(Loaded::Source {
             contents: Cow::Owned(entry.contents.to_vec()),
             loader,
             origin: SourceOrigin::Plugin,
         })),
-        Ok(_) => Ok(None),
+        Ok((_, SourceOrigin::File)) => Ok(None),
         Err(error) => {
             if !log.has_errors() {
                 let path = BStr::new(task.path.text);

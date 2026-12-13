@@ -92,12 +92,8 @@ impl FunctionIdentities {
         {
             return None;
         }
-        let mut identities = parse_only_text(
-            text,
-            kind == Text::Module,
-            kind == Text::Builtin,
-            |parsed| Walker::run(parsed, kind, chunk_paths),
-        )?;
+        let mut identities =
+            parse_only_text(text, kind, |parsed| Walker::run(parsed, kind, chunk_paths))?;
         if let Some(first_non_ascii) = first_non_ascii {
             starts_in_code_units(&mut identities.functions, text, first_non_ascii as usize);
         }

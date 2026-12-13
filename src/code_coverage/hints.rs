@@ -37,8 +37,8 @@ fn split_word(text: &[u8]) -> (&[u8], &[u8]) {
 fn start_of_next_node(text: &[u8], token: u32) -> u32 {
     let end = token_end(text, token as usize, LanguageVariant::Standard);
     match text.get(token as usize..end).unwrap_or_default() {
-        b"?." => token,
-        b"else" | [b'&' | b'|' | b'?' | b':' | b',' | b'=', ..] => token_after(text, end as u32),
+        b"else" | b"?" | b":" | b"&&" | b"||" | b"??" | b"&&=" | b"||=" | b"??=" | b"=" | b"=>"
+        | b"," => token_after(text, end as u32),
         _ => token,
     }
 }

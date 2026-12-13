@@ -271,6 +271,12 @@ impl SectionParser<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThresholdTable {
+    Outermost,
+    Group,
+}
+
 impl Parser<'_, '_> {
     fn apply_coverage_reporter_item(&mut self, item: &Expr) -> crate::Result<()> {
         let item_str = item.as_string(self.bump).unwrap_or(b"");
@@ -290,7 +296,7 @@ impl Parser<'_, '_> {
         &mut self,
         expr: &Expr,
         thresholds: &mut CoverageThresholds,
-        is_nested: bool,
+        level: ThresholdTable,
     ) -> crate::Result<()> {
         if let Some(threshold) = expr.as_number() {
             thresholds.functions = Some(threshold);
@@ -299,12 +305,28 @@ impl Parser<'_, '_> {
         }
         self.expect(expr, ExprTag::EObject)?;
         let table = expr.data.e_object().expect("infallible: variant checked");
+        let global = (expr.get(b"global")).filter(|_| level == ThresholdTable::Outermost);
         for property in table.properties.slice() {
             let (Some(key), Some(value)) = (&property.key, &property.value) else {
                 continue;
             };
-            let is_group = !is_nested && value.data.tag() == ExprTag::EObject;
+            let is_group =
+                level == ThresholdTable::Outermost && value.data.tag() == ExprTag::EObject;
             let threshold = match key.as_string(self.bump).unwrap_or(b"") {
+                b"global" if is_group => {
+                    self.parse_coverage_thresholds(value, thresholds, ThresholdTable::Group)?;
+                    continue;
+                }
+                pattern if is_group => {
+                    self.expect_no_null_byte(key)?;
+                    let mut group = (pattern.into(), CoverageThresholds::default());
+                    self.parse_coverage_thresholds(value, &mut group.1, ThresholdTable::Group)?;
+                    (self.ctx.test_options.coverage.thresholds_by_pattern).push(group);
+                    continue;
+                }
+                name if global.is_some_and(|it| it.get(name).is_some()) => {
+                    return self.add_error(key.loc, b"This key is also set in \"global\"");
+                }
                 b"functions" => &mut thresholds.functions,
                 b"lines" => &mut thresholds.lines,
                 b"statements" => &mut thresholds.statements,
@@ -312,17 +334,6 @@ impl Parser<'_, '_> {
                 b"perFile" => {
                     self.expect(value, ExprTag::EBoolean)?;
                     thresholds.per_file = value.as_bool().expect("infallible: type checked");
-                    continue;
-                }
-                b"global" if is_group => {
-                    self.parse_coverage_thresholds(value, thresholds, true)?;
-                    continue;
-                }
-                pattern if is_group => {
-                    self.expect_no_null_byte(key)?;
-                    let mut group = (pattern.into(), CoverageThresholds::default());
-                    self.parse_coverage_thresholds(value, &mut group.1, true)?;
-                    (self.ctx.test_options.coverage.thresholds_by_pattern).push(group);
                     continue;
                 }
                 key => {
@@ -721,7 +732,11 @@ impl Parser<'_, '_> {
 
                 if let Some(expr) = test.get(b"coverageThreshold") {
                     let mut thresholds = CoverageThresholds::default();
-                    self.parse_coverage_thresholds(&expr, &mut thresholds, false)?;
+                    self.parse_coverage_thresholds(
+                        &expr,
+                        &mut thresholds,
+                        ThresholdTable::Outermost,
+                    )?;
                     self.ctx.test_options.coverage.thresholds = thresholds;
                 }
 

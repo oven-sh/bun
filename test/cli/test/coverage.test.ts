@@ -2519,16 +2519,23 @@ describe.concurrent("coverageThreshold", () => {
     [`{ "unloaded.ts" = { lines = 1 } }`, [unchecked("unloaded.ts")]],
     [`{ "unloaded.ts" = { lines = 80 } }`, [unchecked("unloaded.ts"), range]],
     [`{ "scr/**" = { lines = 1 } }`, [`error: No file matches "scr/**" in "coverageThreshold"`]],
+    [`{ functions = { lines = 1 } }`, [unchecked("functions")]],
+    [
+      `{ functions = { lines = 1 }, global = { functions = 0.76 } }`,
+      [below("functions", "75.00", 76), unchecked("functions")],
+    ],
     [`{ "s*" = 1 }`, [`warn: Ignoring "s*" in "coverageThreshold"`, keys]],
     [`{ "l*" = { "s*" = { lines = 1 } } }`, [`warn: Ignoring "s*" in "coverageThreshold"`, keys]],
     ["{ global = { lines = 0.9 } }", [below("lines", "80.00", 90)]],
-    ["{ global = { global = { lines = 0.9 } } }", [`warn: Ignoring "global" in "coverageThreshold"`, keys]],
+    ["{ functions = 0.76, global = { lines = 0.9 } }", [below("functions", "75.00", 76), below("lines", "80.00", 90)]],
+    ["{ global = { lines = 0, global = { lines = 0.9 } } }", [`warn: Ignoring "global" in "coverageThreshold"`, keys]],
   ])("%s", async (threshold, messages) => {
     using dir = tempDir("cov-threshold", {
       "bunfig.toml": bunfig(`coverageThreshold = ${threshold}`),
       "large.ts": `const a = () => 1;\nconst b = () => 2;\nconst c = (v: number) => (v ? a() : 0);\nb(), c(1); b();\n`,
       "small.ts": `export function never() { return 1; }\n`,
       "unloaded.ts": "Object();",
+      "functions/unloaded.ts": "Object();",
       "a.test.ts": `import "./large.ts"; import "./small.ts";`,
     });
     const { stderr, exitCode } = await bun(String(dir), ["test", "--coverage"]);
@@ -3581,6 +3588,9 @@ test.concurrent.each<[string, string[], string]>([
   [`coverageInclude = [1]`, [], `coverageInclude must be a string or array of strings`],
   [`coverageThreshold = { branches = "1" }`, [], `expected number but received string`],
   [`coverageThreshold = { src = { branches = "1" } }`, [], `expected number but received string`],
+  [`coverageThreshold = { src = { branches = {} } }`, [], `expected number but received object`],
+  [`coverageThreshold = { lines = 1, global = { lines = 0 } }`, [], `This key is also set in "global"`],
+  [`coverageThreshold = { global = { perFile = true }, perFile = false }`, [], `This key is also set in "global"`],
   [`coverageThreshold = { perFile = 1 }`, [], `expected boolean but received number`],
   [`coverageDir = "a.test.ts\\u0000"`, ["--coverage-reporter=lcov"], `expected a string without null bytes`],
   [`coverageInclude = "a\\u0000"`, [], `expected a string without null bytes`],

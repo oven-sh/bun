@@ -405,7 +405,9 @@ function nodes(v) {
   v /* istanbul ignore next */ ||= v;
   v /* istanbul ignore next */ &&= v;
   v /* istanbul ignore next */ ??= v;
-  v /* istanbul ignore next */ === (v ? v : v);
+  v /* istanbul ignore next */ === (v ? «1»v : «0»v);
+  v /* istanbul ignore next */ & (v ? «1»v : «0»v);
+  v /* istanbul ignore next */ |= v ? «1»v : «0»v;
   v /* istanbul ignore next */ ?.5 : «0»v;
   switch (v) {
     «1»case 1:

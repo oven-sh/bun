@@ -1,5 +1,6 @@
 //! What C code has for each thread.
 use crate::os::{Undisturbed, copies, give_back_pages, keep_copies, take_pages};
+use bun_cc::STARTS_AS_ZERO;
 use core::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::alloc::{Layout, handle_alloc_error};
 
@@ -75,6 +76,9 @@ pub(crate) struct Variable {
     /// Of an alias, which has no alignment: the distance to what it stands for.
     size: u32,
     alignment: u32,
+    /// Zero unless the loader keeps them.
+    #[cfg(unix)]
+    way_to_copies: u64,
 }
 
 #[cold]
@@ -87,6 +91,11 @@ unsafe fn first_access(initial: *const u8, variable: *const Variable) -> *mut u8
         };
         (&*variable, &*variable.byte_offset(distance))
     };
+    #[cfg(unix)]
+    if let way @ 1.. = alias.way_to_copies | variable.way_to_copies {
+        // SAFETY: from the loader.
+        return unsafe { crate::loader::copy_by(way) };
+    }
     let _undisturbed = Undisturbed::begin();
     let number = &variable.number;
     if number.load(SeqCst) == 0 {
@@ -111,9 +120,12 @@ unsafe fn first_access(initial: *const u8, variable: *const Variable) -> *mut u8
         }
         let place = &mut *place_in(copies(), number);
         if place.is_null() {
-            let (size, alignment) = (variable.size as usize, variable.alignment as usize);
-            *place = allocate(&mut (*copies()).latest, size.max(1), alignment);
-            place.copy_from_nonoverlapping(initial, size);
+            let size = variable.size as usize;
+            let alignment = (variable.alignment & !STARTS_AS_ZERO) as usize;
+            *place = allocate(&mut (*copies()).latest, size.max(1), alignment.max(1));
+            if variable.alignment & STARTS_AS_ZERO == 0 {
+                place.copy_from_nonoverlapping(initial, size);
+            }
         }
         *place
     }

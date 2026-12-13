@@ -100,7 +100,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - More than one file and flags (`flags.rs`) but for `cc()`.
 - In assembly: APX, SVE and SME, `__asm { }`, addresses in 32 bits, `.insn`, `.tfloat`, `@SIZE`, numbered labels and `.pushsection` that reach from one statement with operands to another, aliases of registers that mean something else from one function to the next, labels in functions that C knows by a name of the linker's like `end`, or that are in an inline function and named in another, and `.cfi_*`, which is ignored.
 - In object files and assembly: thread-local variables, indirect functions, and exceptions on macOS.
-- Of a linker: scripts but for lists of files, `--wrap`, `-rpath`, code on the stack, thread-local variables of shared libraries, and sets with code of both the program and object files.
+- Of a linker: scripts but for lists of files, `--wrap`, `-rpath`, code on the stack, and sets with code of both the program and object files.
 - In the optimizer: `restrict`, unrolling of loops with many turns, and `asm` that jumps to labels, aligns, or names a symbol in its text.
 - Rounding modes and exceptions for what the processor cannot compute, like `_Float128`.
 - Debug information, and unwind information but on Windows.
@@ -116,7 +116,7 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - On Apple's processors a thread cannot run such code while it writes some, and a signal may find a thread of JavaScriptCore doing that.
 - A program that is compiled while it runs reserves 1.5 GB of address space, and its code is writable. So are its constants, but for literals with `%n`, which `printf` refuses otherwise on macOS and with `_FORTIFY_SOURCE`. They stay read-only until the program asks `mprotect` for something else about any of its constants.
 - Shared libraries see neither the symbols of a program nor, with `dl_iterate_phdr`, its memory. A collector of garbage has to be compiled or linked statically.
-- What is compiled while the program runs misses an address when it gets to the code that needs it, even if the symbol has turned up since, and stays in the baseline if optimized code would need it too. It misses it at once in assembly, in a function that needs the optimizer for constants or for its place in a set, in compound literals, in static variables that are `used` or thread-local, have a label or a section, lead to labels or are read by initializers, and if the next item has come into play. The process then exits as by `exit`, be it in the handler of a signal. Strict seccomp leaves no way to tell.
+- What is compiled while the program runs misses an address when it gets to the code that needs it, even if the symbol has turned up since, and stays in the baseline if optimized code would need it too. It misses it at once in assembly, in a function that needs the optimizer for constants or for its place in a set, in compound literals, in static variables that are `used` or thread-local, have a label or a section, lead to labels or are read by initializers, and if the next item has come into play. The process then exits without what `atexit` has been given, and but for Windows flushes `stdout` and `stderr` only. Strict seccomp leaves no way to tell.
 - Static variables and functions that nothing uses may name missing symbols, unless they are thread-local, have a label or a section, or do so in assembly. They are part of the program all the same, and so is what they take from archives. A table of which one member is read counts as used.
 - What stays in the baseline cannot name a missing symbol in code that takes inlining to be found dead, if the program is compiled while it runs.
 - Where functions are compiled at the first call, one that only works with constants for arguments (for an operand of assembly or of an intrinsic) has to be `always_inline`, or `inline` with a constraint such as `"i"` in its own text.
@@ -125,6 +125,8 @@ Functions that ask for it (`optnone`, `optimize("O0")` and the like), have `__tr
 - The way into the compiler takes up to 4 KB of the stack of the program.
 - A program that is compiled while it runs is optimized no further once it has confined itself with seccomp, protected its code or constants, or shared its memory by `clone`.
 - On the way into the compiler registers are saved on the stack, where `explicit_bzero` does not reach them.
+- To find a thread-local variable of a library waits for those who are in `dl_iterate_phdr`, and its first use in a thread may allocate. On Linux it is that of the library that has been loaded first.
+- The exit waits for a thread that reads from a stream that can be written too, and with musl from any but `stdin`.
 - A thread keeps its copies of the thread-local variables of a program that is gone.
 - In an object file `__ImageBase` is the start of the program, which is no module.
 

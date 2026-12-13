@@ -1377,14 +1377,19 @@ describe.skipIf(!isSupported).concurrent("errors", () => {
       'undefined symbol "nowhere", which is thread-local',
     ],
     [
-      "thread-local variable of a library",
-      "extern _Thread_local int errno; int main(void) { return errno; }",
-      'undefined symbol "errno", which is thread-local',
+      "thread-local variable with the name of a function of the library",
+      "extern _Thread_local int puts; int main(void) { return puts; }",
+      'undefined symbol "puts", which is thread-local',
     ],
     [
       "thread-local variable with the name of a function of the library, and another name",
       '#pragma comment(linker, "/alternatename:puts=other")\nint other; extern _Thread_local int puts; int main(void) { return puts; }',
       'undefined symbol "puts", which is thread-local',
+    ],
+    [
+      "weak reference to a thread-local function",
+      'int f(void) { return 3; } static __thread int g(void) __attribute__((weakref("f")));',
+      "a function cannot be thread-local",
     ],
     [
       "message like that of the linker",
@@ -2540,11 +2545,161 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
     expect(result).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
+  test("a late error ends the process without the handlers of atexit", async () => {
+    const source = `#include <stdio.h>
+      #include <stdlib.h>
+      static void last(void) { printf(" last"); }
+      int late(void) { return missing; }
+      int main(void) { atexit(last); printf("first"); return late(); }`;
+    const { stdout, stderr, exitCode } = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(stderr).toContain("missing is not declared");
+    expect({ stdout, exitCode }).toEqual({ stdout: "first", exitCode: 1 });
+  });
+
+  test.skipIf(isWindows)("though the thread is about to be cancelled", async () => {
+    const source = `#include <pthread.h>
+      #include <stdio.h>
+      void absent(void);
+      int main(void) { printf("first"); pthread_cancel(pthread_self()); absent(); }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stdout: "first", stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+  });
+
+  // There it is no variable.
+  test.skipIf(isWindows || isMusl)("whatever has become of stdout", async () => {
+    const source = `#include <stdio.h>
+      void absent(void);
+      int main(void) { fclose(stdout); stdout = 0; absent(); }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+  });
+
+  describe.skipIf(isWindows)("a thread that holds a stream", () => {
+    const holding = (stream: string, how: string) => `#include <pthread.h>
+      #include <sched.h>
+      #include <stdio.h>
+      #include <unistd.h>
+      static FILE *file; static volatile int goes;
+      static void *hold(void *unused) { ${how} return 0; }
+      __attribute__((destructor)) static void last(void) { goes = 1; }
+      static void start(void) {
+        int ends[2]; pthread_t thread;
+        pipe(ends), dup2(ends[0], 0), file = fopen("file.txt", "a+");
+        pthread_create(&thread, 0, hold, 0);
+        while (!ftrylockfile(${stream})) funlockfile(${stream}), sched_yield();
+      }`;
+    async function written(source: string, end = "") {
+      using dir = tempDir("c-stream", { "held.c": source, "index.js": `require("./held.c").run(); ${end}` });
+      const result = await spawn([bunExe(), "index.js"], String(dir));
+      return { ...result, file: readFileSync(join(String(dir), "file.txt"), "utf8") };
+    }
+
+    // With ASAN the C library has the last word.
+    test.skipIf(isASAN).each(["", "process.exit();"])("for input does not hold up the exit: %s", async end => {
+      const source = `${holding("stdin", "getchar();")}
+        void run(void) { start(); fputs("kept", file); printf("flushed"); }`;
+      expect(await written(source, end)).toMatchObject({ stdout: "flushed", file: "kept", stderr: "", exitCode: 0 });
+    });
+
+    test.each([
+      ["stdout", "", { stdout: "end" }],
+      ["file", "getc(file); fseek(file, 0, SEEK_END);", { file: "end" }],
+    ])("for output gets to its end: %s", async (it, first, expected) => {
+      const how = `flockfile(${it}); ${first} while (!goes); usleep(20000); fputs("end", ${it}); funlockfile(${it});`;
+      const source = `${holding(it, how)}\nvoid run(void) { start(); }`;
+      expect(await written(source)).toMatchObject({ ...expected, stderr: "", exitCode: 0 });
+    });
+
+    test("does not hold up a late error", async () => {
+      const source = `${holding("stdout", "flockfile(stdout); pause();")}
+        void absent(void);
+        int main(void) { start(); absent(); }`;
+      const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+      expect(result).toMatchObject({ stderr: 'error: undefined symbol "absent"', exitCode: 1 });
+    });
+  });
+
+  const compiler = Bun.which("clang") ?? Bun.which("gcc") ?? Bun.which("cc");
+  test.skipIf(isWindows || !compiler)("the thread-local variables of a library", async () => {
+    const head = `#pragma comment(lib, "./shared.so")\n`;
+    const source = `${head}#include <pthread.h>
+      #include <stdio.h>
+      extern __thread int first[2]; extern __thread long each; long *where(void);
+      static void *add(void *what) { each += (long)what; printf("%d %ld %d|", &each == where(), *where(), first[1]++); return 0; }
+      int main(void) { pthread_t thread; add((void *)1); pthread_create(&thread, 0, add, (void *)2); pthread_join(thread, 0); add((void *)4); }`;
+    using dir = tempDir("c-thread-local", {
+      "shared.c": `__thread int first[2] = { 1, 2 }; __thread long each = 40; int plain; long *where(void) { return &each; }`,
+      "main.c": source,
+      "large.c": source + Buffer.alloc(1 << 20, "\n"),
+      "wrong.c": `${head}extern __thread int plain; int main(void) { return plain; }`,
+      "idle.c": `${head}#define _GNU_SOURCE
+        #include <dlfcn.h>
+        #include <pthread.h>
+        extern __thread long each; volatile int never, turns = 5, sum;
+        static void *idle(void *data) {
+          for (int i = 0; i < turns; i++) if (never) sum += each;
+        #ifdef __GLIBC__
+          dlinfo(dlopen("./shared.so", RTLD_NOW), RTLD_DI_TLS_DATA, &data);
+        #endif
+          return data;
+        }
+        int main(void) { pthread_t thread; void *data; pthread_create(&thread, 0, idle, 0); pthread_join(thread, &data); return !!data; }`,
+      "weak.c": `extern __thread long each __attribute__((weak)); int get(void) { return each; }`,
+      "both.js": `require("./main.c"); console.log(require("./weak.js").default.get());`,
+      "alias.c": `${head}#pragma comment(linker, "/alternatename:hook=own")
+        __thread int own = 5; extern __thread int hook; int main(void) { hook++; return own; }`,
+    });
+    for (const command of [
+      [compiler!, "-shared", "-fPIC", "shared.c", "-o", "shared.so"],
+      [bunExe(), "build", "--target=bun", "main.c", "wrong.c", "alias.c", "idle.c", "weak.c", "--outdir=."],
+      [bunExe(), "build", "--compile", "main.c", "--outfile=out"],
+    ])
+      expect(await spawn(command, String(dir))).toMatchObject({ stderr: "", exitCode: 0 });
+    const results = (...programs: string[]) => Promise.all(programs.map(it => spawn([bunExe(), it], String(dir))));
+    for (const result of [...(await results("main.c", "large.c", "main.js")), await spawn([executable], String(dir))])
+      expect(result).toMatchObject({ stdout: "1 41 2|1 42 2|1 45 3|", stderr: "", exitCode: 0 });
+    expect(await results("alias.js", "idle.js", "both.js")).toMatchObject([
+      { stderr: "", exitCode: 6 },
+      { stderr: "", exitCode: 0 },
+      { stdout: "40", stderr: "", exitCode: 0 },
+    ]);
+    for (const { stderr, exitCode } of await results("wrong.c", "wrong.js")) {
+      expect(stderr).toContain('undefined symbol "plain", which is thread-local');
+      expect(exitCode).toBe(1);
+    }
+  });
+
   test.skipIf(!isLinux)("a variable is shared with the library beside a missing thread-local one", async () => {
     const source = `int getopt(int, char *const *, const char *); extern _Thread_local int absent;
       int optind = 1;
       int main(void) { getopt(2, (char *[]){ "main", "-a", 0 }, "a"); return optind + sizeof absent; }`;
     expect(await run({ "main.c": source }, "main.c")).toMatchObject({ stderr: "", exitCode: 6 });
+  });
+
+  test
+    .skipIf(!isLinux)
+    .each([
+      `__asm__(".section .tdata, \\"awT\\"; .globl errno; errno: .long 9; .text");`,
+      `__asm__(".section .tdata, \\"awT\\"; errno: .long 9; .text");`,
+      `void f(void) { __asm__(".pushsection .tdata, \\"awT\\"; errno: .long 9; .popsection"); }`,
+    ])("the library does not stand in for a thread-local variable of assembly: %s", async definition => {
+    const source = `extern __thread int errno;\n${definition}\nint main(void) { return errno; }`;
+    const result = await run({ "main.c": source }, "main.c");
+    expect(result).toMatchObject({ stderr: 'error: undefined symbol "errno", which is thread-local', exitCode: 1 });
+  });
+
+  test.skipIf(!isLinux)("a handler inside dl_iterate_phdr names a missing thread-local variable", async () => {
+    const source = `#define _GNU_SOURCE
+      #include <link.h>
+      #include <signal.h>
+      extern __thread int absent __attribute__((weak)); static volatile int never, sum;
+      static int f(void) { return never ? absent : 5; }
+      static int (*volatile p)(void) = f;
+      static void handle(int number) { sum += p(); }
+      static int visit(struct dl_phdr_info *it, size_t size, void *data) { return !raise(SIGUSR1); }
+      int main(void) { signal(SIGUSR1, handle); dl_iterate_phdr(visit, 0); return sum; }`;
+    const result = await run({ "main.c": source + Buffer.alloc(1 << 20, "\n") }, "main.c");
+    expect(result).toMatchObject({ stderr: "", exitCode: 5 });
   });
 
   test.skipIf(!isLinux)("a label does not do for a thread-local variable that has a name of the library", async () => {
@@ -2753,7 +2908,6 @@ describe.skipIf(!isSupported).concurrent("bun file.c", () => {
       expect(await spawn([bunExe(), "index.js"], String(dir))).toMatchObject({ stdout: "7 5 8 111", exitCode: 0 });
     });
 
-    const compiler = Bun.which("clang") ?? Bun.which("gcc") ?? Bun.which("cc");
     const archiver = Bun.which("llvm-ar") ?? Bun.which("ar");
     test.skipIf(!compiler || !archiver)("beside what another compiler has made", async () => {
       using dir = tempDir("c-variables", {

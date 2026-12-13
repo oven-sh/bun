@@ -22,6 +22,8 @@ mod support;
 mod thread_local;
 
 pub use known::{describe_code_at, describe_work_of_this_thread, is_code, is_stand_in};
+#[cfg(unix)]
+pub use os::NotCancelled;
 pub use os::append_with_huge_pages;
 #[cfg(unix)]
 pub use program::ahead::note_that_there_is_one_thread;

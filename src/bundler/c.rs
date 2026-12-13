@@ -110,10 +110,18 @@ pub mod compiler {
     use bun_sys::{DynLib, FileKind};
     use core::ffi::{CStr, c_void};
     use core::mem::ManuallyDrop;
-    use core::sync::atomic::Ordering::Relaxed;
+    use core::sync::atomic::AtomicBool;
+    use core::sync::atomic::Ordering::{Relaxed, SeqCst};
     use std::sync::Arc;
 
     pub type Find<'a> = &'a dyn Fn(&CStr) -> *const c_void;
+
+    static HAS_FAILED: AtomicBool = AtomicBool::new(false);
+
+    /// The process is on its way out, from wherever the error has shown, be it the handler of a signal.
+    pub fn a_program_has_failed() -> bool {
+        HAS_FAILED.load(SeqCst)
+    }
 
     pub struct Process {
         /// Has the last word on what a name stands for.
@@ -237,11 +245,24 @@ pub mod compiler {
         }
 
         fn fail(&self, error: &Diagnostic) -> ! {
+            #[cfg(unix)]
+            let _to_the_end = bun_cc_runtime::NotCancelled::begin();
             bun_core::output::Source::configure_thread_no_js();
             let log = bun_ast::Log::init();
             log.errors.update(|n| n + 1);
             log.add_msg(*message_of(error));
             let _ = log.print(bun_core::Output::error_writer());
+            HAS_FAILED.store(true, SeqCst);
+            #[cfg(unix)]
+            {
+                unsafe extern "C" {
+                    safe fn Bun__onExit();
+                }
+                bun_core::sleep_forever_if_another_thread_is_crashing();
+                Bun__onExit();
+                bun_core::Global::_exit(1)
+            }
+            #[cfg(windows)]
             bun_core::Global::exit(1)
         }
     }

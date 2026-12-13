@@ -193,6 +193,11 @@ pub(crate) type Lookup<'a> = &'a dyn Fn(&CStr) -> *const c_void;
 pub(crate) fn resolve(symbol: Lookup<'_>, name: &[u8]) -> u64 {
     #[cfg(unix)]
     let _kept = crate::loader::ErrorKept::begin();
+    #[cfg(unix)]
+    if let Some(name) = name.strip_prefix(bun_cc::THREAD_LOCAL) {
+        let found = Some(resolve(symbol, name) as usize).filter(|&it| it != 0);
+        return found.and_then(crate::loader::way_to_copies).unwrap_or(0);
+    }
     #[cfg(target_os = "linux")]
     if let Some([name, version]) = bun_cc::name_and_version(name) {
         return crate::loader::with_version(resolve(symbol, name), name, version);

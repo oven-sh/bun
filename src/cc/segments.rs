@@ -545,8 +545,11 @@ fn fill(
     for it in imports {
         let address = host.symbol(it.name);
         if address == 0 && !it.may_be_null {
-            let name = lossy(it.name);
-            *undefined = Some(format!("undefined symbol \"{name}\"{missing}"));
+            let (name, kind) = match it.name.strip_prefix(THREAD_LOCAL) {
+                Some(name) => (lossy(name), ", which is thread-local"),
+                None => (lossy(it.name), ""),
+            };
+            *undefined = Some(format!("undefined symbol \"{name}\"{kind}{missing}"));
             return None;
         }
         found.push((word_at(it.at)?, address));

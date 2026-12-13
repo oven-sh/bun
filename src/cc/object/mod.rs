@@ -284,6 +284,8 @@ enum Resolved {
 
 #[derive(Default)]
 pub(crate) struct State {
+    /// What they define in that way stays undefined.
+    pub(crate) for_each_thread: BTreeSet<u32>,
     /// Asked ahead of the host.
     archives: Vec<Archive>,
     /// Asked if the host has no answer.
@@ -817,6 +819,8 @@ impl Link {
         };
         let within = object.sections.get(section).sound()?;
         if within.contents == Contents::ForEachThread {
+            let g = self.global(symbol.name, false);
+            self.objects.for_each_thread.insert(g);
             return Ok(Resolved::ForEachThread);
         }
         let is_code = within.contents == Contents::Code;
@@ -974,6 +978,9 @@ impl Link {
             let is_code = matches!(object.symbols[symbol].place, Place::In { section, .. }
                 if object.sections[section].contents == Contents::Code);
             self.define_as(self.aliased(g), resolved[symbol], is_code);
+            if let Resolved::ForEachThread = resolved[symbol] {
+                self.objects.for_each_thread.insert(self.aliased(g));
+            }
         }
         let starts = &mut self.objects.starts_of_code;
         starts[first_start..].sort_numbers();

@@ -1,11 +1,11 @@
 //! A compiled program whose areas have yet to be given their places.
-use crate::link::{AREAS, BSS, CODE, Link, ORIGIN, UNUSED, area_near, area_of};
+use crate::link::{AREAS, BSS, CODE, Link, ORIGIN, THREAD_LOCAL, UNUSED, area_near, area_of};
 use crate::program::Interface;
 use crate::target::Target;
 use bun_sort::SortByNumber;
 
 const MAGIC: &[u8] = b"\0bun cc\0";
-pub(crate) const VERSION: u32 = 11;
+pub(crate) const VERSION: u32 = 12;
 /// In place of the index among the programs of an executable.
 const FOLLOWS: u32 = u32::MAX;
 
@@ -72,11 +72,13 @@ fn table(link: &Link, addresses: Vec<[u32; 2]>, interface: &Interface) -> Vec<u8
     out.groups(addresses);
     out.word(link.libraries.len() as u32);
     link.libraries.iter().for_each(|name| out.bytes(name));
-    out.word(link.imports.n());
-    for &[at, symbol] in link.imports.all() {
+    let of_threads = link.thread_locals_of_libraries.iter();
+    out.word(link.imports.n() + of_threads.len() as u32);
+    let addresses = link.imports.all().iter().map(|it| (it, &b""[..]));
+    for (&[at, symbol], kind) in addresses.chain(of_threads.map(|it| (it, THREAD_LOCAL))) {
         out.word(at);
         out.word(link.may_be_null(symbol) as u32);
-        out.bytes(link.name(symbol));
+        out.bytes(&[kind, link.name(symbol)].concat());
     }
     for functions in [
         &interface.constructors,

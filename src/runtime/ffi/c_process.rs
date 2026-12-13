@@ -1,6 +1,6 @@
 //! What C code shares with the rest of the process: the arguments, the standard streams, the handlers of faults and the way out.
 
-use bun_bundler::c::compiler::Find;
+use bun_bundler::c::compiler::{Find, a_program_has_failed};
 use bun_cc::{Export, Interface};
 use bun_core::Mutex;
 use bun_jsc::JSType;
@@ -123,6 +123,9 @@ fn call_last_first(handlers: &Mutex<Vec<Handler>>, is_due: &dyn Fn(usize) -> boo
 }
 
 pub(super) extern "C" fn before_exit() {
+    if a_program_has_failed() {
+        return os::flush_output_at_once();
+    }
     call_last_first(&AT_EXIT, &|_| true);
     os::flush_streams();
 }
@@ -131,8 +134,8 @@ pub(super) extern "C" fn before_exit() {
 fn prepare() {
     static PREPARED: Once = Once::new();
     PREPARED.call_once(|| {
-        bun_core::Global::add_exit_callback(before_exit);
         os::prepare(Bun__onExit);
+        bun_core::Global::add_exit_callback(before_exit);
     });
 }
 
@@ -216,11 +219,16 @@ mod os {
     use crate::ffi::ffi_body::Bun__FFI__replaceSignalFunction;
     use bun_core::ffi::zeroed;
     use core::ffi::c_char;
+    use core::sync::atomic::{AtomicPtr, Ordering::SeqCst};
 
     unsafe extern "C" {
         #[cfg_attr(target_os = "macos", link_name = "__stdoutp")]
         static stdout: *mut libc::FILE;
+        #[cfg_attr(target_os = "macos", link_name = "__stderrp")]
+        static stderr: *mut libc::FILE;
         static environ: *mut *mut c_char;
+        fn ftrylockfile(stream: *mut libc::FILE) -> c_int;
+        fn funlockfile(stream: *mut libc::FILE);
         #[cfg(target_os = "linux")]
         safe fn bun_remember_inherited_file_descriptors();
         safe fn bun_give_back_file_descriptors();
@@ -231,9 +239,17 @@ mod os {
         __cxa_atexit(call, argument, 0);
     }
 
+    /// A program may put anything in their place.
+    static OUTPUT: [AtomicPtr<libc::FILE>; 2] =
+        [const { AtomicPtr::new(core::ptr::null_mut()) }; 2];
+
     pub(super) fn prepare(at_exit: extern "C" fn()) {
-        // SAFETY: a function without parameters.
-        unsafe { libc::atexit(at_exit) };
+        // SAFETY: pointers, and a function without parameters.
+        unsafe {
+            OUTPUT[0].store(stdout, SeqCst);
+            OUTPUT[1].store(stderr, SeqCst);
+            libc::atexit(at_exit);
+        }
     }
 
     /// Bun has looked for symbols that may be missing.
@@ -261,9 +277,132 @@ mod os {
         }
     }
 
+    #[cfg(not(target_env = "musl"))]
+    type Visit = unsafe extern "C" fn(*mut libc::FILE) -> c_int;
+
+    #[cfg(target_env = "gnu")]
+    mod streams {
+        use super::*;
+
+        unsafe extern "C" {
+            safe fn _IO_list_lock();
+            fn _IO_list_unlock();
+            safe fn _IO_iter_begin() -> *mut libc::FILE;
+            fn _IO_iter_next(stream: *mut libc::FILE) -> *mut libc::FILE;
+            fn __freading(stream: *mut libc::FILE) -> c_int;
+            fn __fwritable(stream: *mut libc::FILE) -> c_int;
+            fn __fsetlocking(stream: *mut libc::FILE, kind: c_int) -> c_int;
+        }
+
+        pub(super) fn visit_all(visit: Visit) -> c_int {
+            _IO_list_lock();
+            let (mut stream, mut result) = (_IO_iter_begin(), 0);
+            // SAFETY: what is in the list is open for as long as the lock is held.
+            unsafe {
+                while !stream.is_null() {
+                    result |= visit(stream);
+                    stream = _IO_iter_next(stream);
+                }
+                _IO_list_unlock();
+            }
+            result
+        }
+
+        pub(super) unsafe fn is_for_input(stream: *mut libc::FILE) -> bool {
+            const QUERY: c_int = 0;
+            const INTERNAL: c_int = 1;
+            // SAFETY: it is open. The others may have no lock.
+            unsafe { __fsetlocking(stream, QUERY) == INTERNAL && __fwritable(stream) == 0 }
+        }
+
+        pub(super) unsafe fn is_being_read(stream: *mut libc::FILE) -> bool {
+            // SAFETY: it is open.
+            unsafe { __freading(stream) != 0 }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod streams {
+        use super::*;
+
+        unsafe extern "C" {
+            #[link_name = "_fwalk"]
+            pub(super) safe fn visit_all(visit: Visit) -> c_int;
+        }
+
+        const IS_BEING_READ: i16 = 4;
+        const GOES_BOTH_WAYS: i16 = 16;
+
+        unsafe fn flags(stream: *mut libc::FILE) -> i16 {
+            /// The start of `FILE` in `stdio.h`.
+            #[repr(C)]
+            struct Stream(*mut u8, c_int, c_int, i16);
+            // SAFETY: it stays, also once it is closed.
+            unsafe { stream.cast::<Stream>().read_volatile().3 }
+        }
+
+        pub(super) unsafe fn is_for_input(stream: *mut libc::FILE) -> bool {
+            // SAFETY: passed on from the caller.
+            unsafe { flags(stream) & (IS_BEING_READ | GOES_BOTH_WAYS) == IS_BEING_READ }
+        }
+
+        pub(super) unsafe fn is_being_read(stream: *mut libc::FILE) -> bool {
+            // SAFETY: as above.
+            unsafe { flags(stream) & IS_BEING_READ != 0 }
+        }
+    }
+
+    /// `fflush` of all would wait for a thread that waits for input, for it holds the stream.
+    #[cfg(not(target_env = "musl"))]
+    pub(super) fn flush_streams() {
+        unsafe extern "C" fn is_held_for_input(stream: *mut libc::FILE) -> c_int {
+            // SAFETY: it is open.
+            unsafe {
+                if !streams::is_for_input(stream) {
+                    return 0;
+                }
+                let is_held = ftrylockfile(stream) != 0;
+                if !is_held {
+                    funlockfile(stream);
+                }
+                is_held.into()
+            }
+        }
+        unsafe extern "C" fn flush(stream: *mut libc::FILE) -> c_int {
+            // SAFETY: as above.
+            unsafe {
+                match streams::is_being_read(stream) {
+                    true => 0,
+                    false => libc::fflush(stream),
+                }
+            }
+        }
+        if streams::visit_all(is_held_for_input) == 0 {
+            // SAFETY: null stands for all streams.
+            unsafe { libc::fflush(core::ptr::null_mut()) };
+        } else {
+            let _with_the_list = bun_cc_runtime::NotCancelled::begin();
+            streams::visit_all(flush);
+        }
+    }
+
+    #[cfg(target_env = "musl")]
     pub(super) fn flush_streams() {
         // SAFETY: null stands for all streams.
         unsafe { libc::fflush(core::ptr::null_mut()) };
+    }
+
+    /// Unless another thread is at it.
+    pub(super) fn flush_output_at_once() {
+        for stream in OUTPUT.iter().map(|it| it.load(SeqCst)) {
+            // SAFETY: those of the C library stay.
+            unsafe {
+                if ftrylockfile(stream) == 0 {
+                    libc::fflush(stream);
+                    funlockfile(stream);
+                }
+            }
+        }
     }
 
     pub(in super::super) fn exit(status: c_int) -> ! {
@@ -497,7 +636,7 @@ mod os {
     use bun_sys::windows_format::command_line::push_argument;
 
     pub(in super::super) use c_library::exit;
-    pub(super) use c_library::{flush_streams, prepare};
+    pub(super) use c_library::{flush_streams, flush_streams as flush_output_at_once, prepare};
 
     pub(super) extern "C" fn exit_at_once(status: c_int) -> ! {
         bun_core::output::source::stdio::restore();

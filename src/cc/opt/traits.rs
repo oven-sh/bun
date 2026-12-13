@@ -36,6 +36,8 @@ const HAS_BEEN_LOOKED_UP: u16 = 1024;
 pub(super) const IS_DESCRIBED: u16 = 2048;
 /// Or call what does, so that it may never come to an end.
 pub(super) const MAY_CALL_ITSELF: u16 = 4096;
+/// Of a thread-local variable, which is harmless unless it is that of a library.
+pub(super) const FINDS_COPY: u16 = 8192;
 
 /// It may call all whose address has got around.
 const AS_STRANGERS: u64 = 1 << 63;
@@ -222,6 +224,7 @@ pub(super) fn described_by(text: &[u8]) -> Traits {
             (b'e', _) => it.fl |= SETS_ERRNO,
             (b'a', _) => it.fl |= ACTS,
             (b'h', _) => it.fl |= IS_HARMLESS,
+            (b't', _) => it.fl |= FINDS_COPY,
             (b's', _) => {
                 it = Traits {
                     fl: ACTS | LOOKS_AT_FLOATING_POINT_STATE,

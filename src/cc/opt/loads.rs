@@ -4,7 +4,7 @@ use super::alias::*;
 use super::cfg::{Cfg, frequencies};
 use super::func::*;
 use super::library::{CALLOC, IF_AVX2};
-use super::traits::IS_HARMLESS;
+use super::traits::{FINDS_COPY, IS_HARMLESS};
 use crate::ir::*;
 use std::collections::BTreeSet;
 
@@ -531,8 +531,11 @@ impl Loads<'_> {
                     }
                     CALL => {
                         let traits = self.objects.world.traits_of(&d);
-                        let is_there = !self.objects.world.link.may_be_null(d.callee());
-                        (is_sure || (traits.fl & IS_HARMLESS != 0 && is_there))
+                        let link = self.objects.world.link;
+                        let is_own = |it: &Inst| it.op == GADDR && link.defines(it.a);
+                        let is_harmless = traits.fl & IS_HARMLESS != 0
+                            || (traits.fl & FINDS_COPY != 0 && is_own(self.f.at(operands[0])));
+                        (is_sure || (is_harmless && !link.may_be_null(d.callee())))
                             && (traits.reads_nothing() || writes.is_empty())
                     }
                     // What is made of it knows what the guard has told.

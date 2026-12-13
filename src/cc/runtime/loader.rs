@@ -220,13 +220,36 @@ mod headers {
     use core::ffi::{c_int, c_void};
     use core::mem::MaybeUninit;
     use core::sync::atomic::Ordering::SeqCst;
-    use libc::{Elf64_Phdr, PF_R, PF_W, PF_X, PT_LOAD, dl_phdr_info};
+    use libc::{Elf64_Phdr, PF_R, PF_W, PF_X, PT_LOAD, PT_TLS, dl_phdr_info};
 
     type Visit = unsafe extern "C" fn(*mut dl_phdr_info, usize, *mut c_void) -> c_int;
 
     unsafe extern "C" {
         #[link_name = "dl_iterate_phdr"]
         fn visit_libraries(visit: Visit, data: *mut c_void) -> c_int;
+    }
+
+    /// `place` is an address, and gets the number of the library and the offset if it has it for this thread.
+    unsafe extern "C" fn find_copy(it: *mut dl_phdr_info, _: usize, place: *mut c_void) -> c_int {
+        // SAFETY: the description comes from the loader, and the rest from the function below.
+        let (it, place, headers) = unsafe {
+            let headers = core::slice::from_raw_parts((*it).dlpi_phdr, (*it).dlpi_phnum as usize);
+            (&*it, &mut *place.cast::<u64>(), headers)
+        };
+        let offset = place.wrapping_sub(it.dlpi_tls_data as u64);
+        let holds = |header: &Elf64_Phdr| header.p_type == PT_TLS && offset < header.p_memsz;
+        let is_there = !it.dlpi_tls_data.is_null() && headers.iter().any(holds);
+        if is_there {
+            *place = (it.dlpi_tls_modid as u64) << 32 | offset;
+        }
+        is_there as c_int
+    }
+
+    pub(super) fn library_and_offset(address: usize) -> Option<u64> {
+        let mut place = address as u64;
+        // SAFETY: `find_copy` takes such data.
+        let is_found = unsafe { visit_libraries(find_copy, (&raw mut place).cast()) } != 0;
+        is_found.then_some(place)
     }
 
     struct Tour {
@@ -286,6 +309,74 @@ mod headers {
         }
         result
     }
+}
+
+#[cfg(target_os = "linux")]
+use core::sync::atomic::Ordering::SeqCst;
+#[cfg(target_os = "linux")]
+static FIND_COPY: AtomicUsize = AtomicUsize::new(0);
+
+/// `address` is that of the copy of this thread, if the symbol is thread-local.
+#[cfg(target_os = "linux")]
+pub(crate) fn way_to_copies(address: usize) -> Option<u64> {
+    let mut info = core::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    // SAFETY: it is writable, and pointers may be null.
+    let is_in_library = unsafe {
+        libc::dladdr(address as *const c_void, info.as_mut_ptr());
+        info.assume_init().dli_saddr.addr() == address
+    };
+    // The next question has to wait for those who visit the libraries, and they may be waiting for the compiler.
+    if cfg!(target_env = "gnu") && is_in_library {
+        return None;
+    }
+    let way = headers::library_and_offset(address)?;
+    let find = of_system(c"__tls_get_addr").addr();
+    FIND_COPY.store(find, SeqCst);
+    (find != 0).then_some(way)
+}
+
+/// # Safety
+/// From `way_to_copies`.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn copy_by(way: u64) -> *mut u8 {
+    type Find = unsafe extern "C" fn(&[u64; 2]) -> *mut u8;
+    // SAFETY: the function of the loader, with the number of a library and an offset.
+    unsafe {
+        let find = core::mem::transmute::<usize, Find>(FIND_COPY.load(SeqCst));
+        find(&[way >> 32, way as u32 as u64])
+    }
+}
+
+/// `address` is that of a description for the loader, if the symbol is thread-local.
+#[cfg(target_os = "macos")]
+pub(crate) fn way_to_copies(address: usize) -> Option<u64> {
+    unsafe extern "C" {
+        fn getsectiondata(
+            header: *const c_void,
+            segment: *const c_char,
+            section: *const c_char,
+            size: &mut usize,
+        ) -> *const u8;
+    }
+    let (mut info, mut size) = (core::mem::MaybeUninit::<libc::Dl_info>::uninit(), 0);
+    // SAFETY: `dladdr` fills `info` unless it returns zero, and the names are terminated.
+    let start = unsafe {
+        if libc::dladdr(address as *const c_void, info.as_mut_ptr()) == 0 {
+            return None;
+        }
+        let names = [c"__DATA".as_ptr(), c"__thread_vars".as_ptr()];
+        getsectiondata(info.assume_init().dli_fbase, names[0], names[1], &mut size)
+    };
+    (address.wrapping_sub(start.addr()) < size).then_some(address as u64)
+}
+
+/// # Safety
+/// From `way_to_copies`.
+#[cfg(target_os = "macos")]
+pub(crate) unsafe fn copy_by(way: u64) -> *mut u8 {
+    type Find = unsafe extern "C" fn(u64) -> *mut u8;
+    // SAFETY: the description begins with the function that takes it.
+    unsafe { (*(way as *const Find))(way) }
 }
 
 pub(crate) fn replacement_of(symbol: Lookup<'_>, name: &[u8]) -> *const () {

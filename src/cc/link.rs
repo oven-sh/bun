@@ -144,6 +144,12 @@ pub const UNCHANGING: core::ops::Range<usize> = 0..AREAS[DATA] as usize;
 pub const START_OF_SEALED: usize = AREAS[SEALED] as usize;
 /// In the number with which code asks for a function.
 const IS_MISSING: u32 = 1 << 31;
+/// Ahead of the name of a symbol: not its address, but what leads to the copy of any thread.
+pub const THREAD_LOCAL: &[u8] = b"thread-local ";
+/// By alignment, unless more is asked for.
+const LARGEST_TYPE: u32 = 64;
+/// In the alignment of a thread-local variable.
+pub const STARTS_AS_ZERO: u32 = 1 << 31;
 /// In place of a place that is not to be written to after all.
 pub(crate) const UNUSED: u32 = MARGIN + 8;
 pub(crate) const DOES_NOT_FIT: &str =
@@ -392,6 +398,8 @@ pub(crate) struct Link {
     thread_locals_without_size: Vec<[u32; 2]>,
     pub(crate) spares_thread_locals: bool,
     undefined_thread_locals: Vec<[u32; 2]>,
+    /// The word that is to tell where the copies are, and the symbol.
+    pub(crate) thread_locals_of_libraries: Vec<[u32; 2]>,
     pub(crate) sets: object::Sets,
     pub(crate) provisional: Vec<Provisional>,
     pub(crate) inline_definitions: Vec<InlineDefinition>,
@@ -799,14 +807,14 @@ impl Link {
     pub(crate) fn end_function(&mut self, end: usize) {
         self.bump(CODE, end as u64 - self.top[CODE] as u64, 1);
     }
-    /// The words that hold the number of a thread-local variable, its size and its alignment.
+    /// The words that hold the number of a thread-local variable, its size, its alignment and the way to the copies of a library.
     /// An alias has no alignment, and for a size the distance to those of what it stands for.
     pub(crate) fn description_of_thread_local(&mut self, g: u32) -> u32 {
         let at = match self.thread_locals.binary_search_by_key(&g, |it| it[0]) {
             Ok(at) => return self.thread_locals[at][1],
             Err(at) => at,
         };
-        let words = self.words_to_write(16);
+        let words = self.words_to_write(24);
         self.thread_locals.insert(at, [g, words]);
         self.thread_locals_without_size.push([g, words]);
         words
@@ -814,34 +822,66 @@ impl Link {
     fn is_firm_thread_local(&self, g: u32) -> bool {
         self.syms[g].is_undefined_thread_local && !self.may_be_null(g)
     }
+    /// What leads to the copies of a thread-local variable of a library, or zero if that shows when the program is loaded.
+    fn way_to_copies_of(&self, g: u32) -> Option<u64> {
+        if self.target.follows_microsoft() || self.objects.for_each_thread.contains(&g) {
+            return None;
+        } else if !self.knows_what_is_missing() || (!self.runs_here() && self.may_be_null(g)) {
+            return Some(0);
+        }
+        let way = self.host.symbol(&[THREAD_LOCAL, self.name(g)].concat());
+        (way != 0).then_some(way)
+    }
     fn write_sizes_of_thread_locals(&mut self) {
         while let Some([g, words]) = self.thread_locals_without_size.pop() {
+            self.go_by_version(g);
+            let (to, it) = (self.aliased(g), self.syms[g]);
+            if !self.defines(g) {
+                self.undefined_thread_locals.push([g, words]);
+            }
             self.syms[g].is_undefined_thread_local = !self.defines(g) && !self.may_be_null(g);
             if self.syms[g].is_undefined_thread_local {
-                if !self.spares_thread_locals && !self.is_linked {
+                if !self.spares_thread_locals
+                    && !self.is_linked
+                    && (self.runs_here() || self.way_to_copies_of(to).is_none())
+                {
                     let name = lossy(self.name(g));
                     self.fail(format!("undefined thread-local variable \"{name}\""));
                 }
-                self.undefined_thread_locals.push([g, words]);
                 continue;
             }
-            let (to, GSym { size, align, .. }) = (self.aliased(g), self.syms[g]);
             let [size, align] = match to == g {
-                true => [size, align.max(1)],
+                true if self.defines(g) => [it.size, it.align.max(1)],
+                true => [
+                    it.declared_size,
+                    it.align.max(LARGEST_TYPE) | STARTS_AS_ZERO,
+                ],
                 false => [self.description_of_thread_local(to).wrapping_sub(words), 0],
             };
             self.store(words + 8, size as u64 | (align as u64) << 32);
         }
     }
-    /// Only C can define them.
+    /// Only C can define them, or a library.
     fn look_again_for_thread_locals(&mut self) {
         for [g, words] in core::mem::take(&mut self.undefined_thread_locals) {
             let to = self.aliased(g);
+            let is_imported = !self.defines(to) && self.syms[to].fl & G_IMPORT != 0;
+            if is_imported
+                && (self.syms[to].addr != 0 || !self.runs_here())
+                && let Some(way) = self.way_to_copies_of(to)
+            {
+                self.store(words + 16, way * self.runs_here() as u64);
+                self.thread_locals_of_libraries.push([words + 16, to]);
+                self.syms[g].is_undefined_thread_local = false;
+                continue;
+            } else if !self.syms[g].is_undefined_thread_local {
+                let may_come = !is_imported && !self.defines(to);
+                (self.undefined_thread_locals).extend(may_come.then_some([g, words]));
+                continue;
+            }
             let is_amiss = match self.defines(to) {
                 true => !self.syms[to].is_thread_local,
-                false => {
-                    self.syms[to].fl & G_IMPORT != 0 && !self.may_be_null(g) && !self.is_spared(to)
-                }
+                false => is_imported && !self.may_be_null(g) && !self.is_spared(to),
             };
             if is_amiss {
                 self.fail_for_want_of(g);
@@ -1519,7 +1559,7 @@ impl Link {
             return None;
         }
         let a = self.ask_host_for(g);
-        if a != 0 && self.is_firm_thread_local(g) {
+        if a != 0 && self.is_firm_thread_local(g) && self.way_to_copies_of(g).is_none() {
             return Some(0);
         } else if a == 0 && self.define_as_last_resort(g) {
             self.link_with_what_objects_name();
@@ -1539,7 +1579,9 @@ impl Link {
         let Some(a) = self.search_for(g) else {
             return self.final_address(g);
         };
-        let is_out_of_reach = self.is_firm_thread_local(g);
+        let is_out_of_reach = a == 0
+            && self.is_firm_thread_local(g)
+            && (self.knows_what_is_missing() || self.way_to_copies_of(g).is_none());
         self.syms[g].fl |= (self.rules.tolerates_missing && !is_out_of_reach) as u16 * G_WEAK;
         if a == 0
             && (self.knows_what_is_missing() || is_out_of_reach)
@@ -1557,12 +1599,12 @@ impl Link {
         a
     }
     pub(crate) fn fail_for_want_of(&mut self, g: u32) {
-        let name = lossy(self.name(g));
-        let missing = match self.is_firm_thread_local(g) {
+        let (name, missing) = (lossy(self.name(g)), &self.missing_libraries);
+        let kind = match self.is_firm_thread_local(g) {
             true => ", which is thread-local",
-            false => &self.missing_libraries,
+            false => "",
         };
-        self.fail(format!("undefined symbol \"{name}\"{missing}"));
+        self.fail(format!("undefined symbol \"{name}\"{kind}{missing}"));
     }
     /// It makes no difference among functions that are compiled here.
     pub(crate) fn refuse_convention_of(&mut self, g: u32) {

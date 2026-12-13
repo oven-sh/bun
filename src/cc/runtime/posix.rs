@@ -444,6 +444,25 @@ unsafe extern "C" {
 const PTHREAD_CANCEL_DEFERRED: c_int = if cfg!(target_os = "linux") { 0 } else { 2 };
 const PTHREAD_CANCEL_DISABLE: c_int = if cfg!(target_os = "linux") { 1 } else { 0 };
 
+/// For as long as it lives, the thread gets past the places at which it could be cancelled.
+pub struct NotCancelled(c_int);
+
+impl NotCancelled {
+    pub fn begin() -> NotCancelled {
+        let mut state = 0;
+        // SAFETY: it is writable.
+        unsafe { pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &raw mut state) };
+        NotCancelled(state)
+    }
+}
+
+impl Drop for NotCancelled {
+    fn drop(&mut self) {
+        // SAFETY: as above.
+        unsafe { pthread_setcancelstate(self.0, &raw mut self.0) };
+    }
+}
+
 /// Holds back cancellation and the signals whose handler could be C code that has yet to be compiled, and leaves `errno` as it was.
 pub(crate) struct Undisturbed {
     errno: c_int,

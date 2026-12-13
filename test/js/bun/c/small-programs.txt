@@ -8254,3 +8254,85 @@ int main(void) {
   for (int turn = 0; turn < 64; turn++) flags[turn >> 5] = turn & 16, all += sum(1 + turn % 2, turn % 4, turn >> 2 & 1, turn >> 3 & 1);
   printf("%d\n", all);
 }
+//// glibc: a thread-local variable of the C library
+//// 9 9
+#include <pthread.h>
+#include <stdio.h>
+#include <unistd.h>
+int *__errno_location(void);
+extern __thread int errno;
+static __thread int other __attribute__((weakref("errno")));
+static void *check(void *unused) { errno = 0; close(-1); return (void *)(long)(&errno == __errno_location() && &other == &errno ? errno : -1); }
+int main(void) {
+  void *there; pthread_t thread;
+  pthread_create(&thread, 0, check, 0); pthread_join(thread, &there);
+  printf("%ld %ld\n", (long)check(0), (long)there);
+}
+//// linux: dead code names a thread-local variable that the C library may have
+//// ok
+int printf(const char *, ...);
+extern __thread int errno;
+static int off(void) { return 0; }
+int main(void) { if (off()) return errno; printf("ok\n"); return 0; }
+//// posix: a weak reference to a thread-local variable
+//// 1 6 1 6 1 7
+#include <pthread.h>
+#include <stdio.h>
+__thread int own = 5;
+static __thread int other __attribute__((weakref("own")));
+static void *check(void *unused) { own++; printf("%d %d ", &other == &own, other); return 0; }
+int main(void) { pthread_t thread; check(0); pthread_create(&thread, 0, check, 0); pthread_join(thread, 0); check(0); puts(""); }
+//// linux: assembly in a function gives a thread-local variable a name of the C library
+//// 5 5
+int printf(const char *, ...); __thread int a = 4; extern __thread int errno; volatile int v;
+#define SET __asm__(".globl errno; .set errno, a")
+void k(void) { SET; }
+int f(void) { return ++errno; }
+int main(void) { v = sizeof errno; k(); v = f(); printf("%d %d\n", v, a); }
+//// glibc: a thread-local variable of the C library in a certain version
+//// 9 1
+int printf(const char *, ...); int *__errno_location(void); int close(int);
+extern __thread int errno;
+__asm__(".symver errno, errno@GLIBC_PRIVATE");
+int main(void) { close(-1); printf("%d %d\n", errno, &errno == __errno_location()); }
+//// linux: a weak thread-local variable that is missing has room for its type
+//// 7 7
+int printf(const char *, ...);
+extern __thread long absent[4] __attribute__((weak));
+static __thread volatile long after = 7;
+int main(void) { long *volatile p = absent; long before = after; if (p) p[1] = p[2] = p[3] = 99; printf("%ld %ld\n", before, after); }
+//// linux: and so does assembly in a later function
+//// 5 5
+int printf(const char *, ...); __thread int a = 4; extern __thread int errno; volatile int v;
+#define SET __asm__(".globl errno; .set errno, a")
+int f(void) { return ++errno; }
+int main(void) { SET; v = f(); printf("%d %d\n", v, a); }
+//// linux: a weak thread-local variable with the name of an ordinary one of the C library
+//// ok
+int printf(const char *, ...);
+extern __thread char signgam[1 << 22] __attribute__((weak));
+int main(void) { char *volatile p = signgam; printf("ok\n"); }
+//// linux: a later static thread-local variable has a name of the C library for a label
+//// 8 8
+int printf(const char *, ...); volatile int v = 1;
+extern __thread int errno; int get(void) { return errno; } static __thread volatile int mine __asm__("errno") = 7;
+int main(void) { mine += v; printf("%d %d\n", get(), mine); }
+//// linux: a weak thread-local variable that is missing is aligned
+//// 0
+int printf(const char *, ...);
+extern __thread char absent[100] __attribute__((weak, aligned(4096)));
+__thread char before = 1;
+int main(void) { char *volatile p = &before; printf("%ld\n", (long)absent & 4095); }
+//// linux: a thread-local variable gets its label late
+//// 41 41
+int printf(const char *, ...);
+#define TEXT(it) #it
+#define LABEL(prefix, it) __asm__(TEXT(prefix) it)
+#define NAMED(prefix, it) LABEL(prefix, it)
+extern __thread long mine[];
+static long *first(void) { return mine; }
+extern __thread long mine[1] NAMED(__USER_LABEL_PREFIX__, "each");
+extern __thread long other; int size = sizeof other;
+#pragma redefine_extname other each
+__thread long each[1] = { 41 };
+int main(void) { printf("%ld %ld\n", mine[0], *first()); }

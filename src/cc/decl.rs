@@ -2229,7 +2229,7 @@ impl Tu {
     pub(crate) fn keep_to_unit(&mut self, label: u32) -> u32 {
         let declared = self
             .declared_as(label)
-            .filter(|&s| self.syms[s].kind == SY_GLOBAL);
+            .filter(|&s| matches!(self.syms[s].kind, SY_GLOBAL | SY_TLS));
         let g = match declared {
             Some(s) => self.keep_declared_to_unit(s),
             None => {
@@ -2280,7 +2280,7 @@ impl Tu {
             return Ok(());
         }
         let mut older = s;
-        while self.syms[older].kind == SY_GLOBAL
+        while matches!(self.syms[older].kind, SY_GLOBAL | SY_TLS)
             && self.syms[older].v == 0
             && self.syms[older].depth == self.syms[s].depth
         {
@@ -2322,7 +2322,7 @@ impl Tu {
         let s = self.idents[name].sym;
         let d = self.syms[s];
         match (d.kind, d.fl & SF_STATIC, d.val, self.depth) {
-            (SY_GLOBAL, 0, 0, 0) => self.give_label(s, label),
+            (SY_GLOBAL | SY_TLS, 0, 0, 0) => self.give_label(s, label),
             _ => Ok(()),
         }
     }
@@ -3190,6 +3190,8 @@ impl Tu {
             } else if s.storage == K_REGISTER {
                 self.declare_global_register(name, ty, at.asm_name)?;
             } else if self.only_announces_intrinsic(name) {
+            } else if at.fl & A_THREAD != 0 && self.kind(ty) == KFUNC {
+                return self.err("a function cannot be thread-local");
             } else if let promised = self.compare_with_other_declarations(name, ty, &mut at)
                 && (at.fl & A_WEAKREF == 0 || at.alias == 0)
             {
@@ -3201,9 +3203,6 @@ impl Tu {
                     let former = self.t(self.syms[self.idents[name].sym].ty);
                     let fl = (former.kind == KFUNC) as u8 * (former.fl & TF_VARIADIC);
                     self.tm(ty).fl |= fl;
-                }
-                if is_fn && at.fl & A_THREAD != 0 {
-                    return self.err("a function cannot be thread-local");
                 }
                 if is_fn {
                     ty = self.called_as_declared(name, ty)?;
@@ -3291,7 +3290,7 @@ impl Tu {
                 }
                 self.note_alignment(sym, at.align * !is_fn as u32);
             } else {
-                self.declare_weak_reference(name, ty, at.alias);
+                self.declare_weak_reference(name, ty, &at);
             }
             if !self.has_further_declarator(&of_all, &mut s.at)? {
                 return self.expect(SEMI);
@@ -3299,8 +3298,11 @@ impl Tu {
         }
     }
     #[cold]
-    fn declare_weak_reference(&mut self, name: u32, ty: Ty, of: u32) {
-        let sym = self.declare_global(name, ty, K_EXTERN, SF_WEAK);
+    fn declare_weak_reference(&mut self, name: u32, ty: Ty, at: &Attr) {
+        let (sym, of) = (self.declare_global(name, ty, K_EXTERN, SF_WEAK), at.alias);
+        if at.fl & A_THREAD != 0 {
+            self.syms[sym].kind = SY_TLS;
+        }
         if self.syms[sym].fl & SF_STATIC != 0 {
             self.learn(name, News::Flags(A_WEAKREF), true);
             self.learn(name, News::Alias(self.name(of).to_vec()), true);

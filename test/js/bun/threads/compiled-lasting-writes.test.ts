@@ -307,6 +307,102 @@ test.concurrent(
   120_000,
 );
 
+test.concurrent(
+  "an export that is undefined is read as fast as another while its module runs",
+  () =>
+    compileAndRun(
+      {
+        "main.mjs": `
+      import * as namespace from "./main.mjs";
+      const word = new Int32Array(new SharedArrayBuffer(64)), key = "x".repeat(word[9] + 1), box = JSON.parse("{}");
+      new Thread(() => {}).join();
+      export const unset = box[key], set = word[9] + 1;
+      Reflect.set(box, key, namespace);
+      const hidden = word[9] ? JSON.parse(key) : Reflect.get(box, key);
+      function overUnset(ns) { for (let i = 0; i < 2000; i++) { if (ns.unset) word[0]++; globalThis.unknown?.(); } }
+      function overSet(ns) { for (let i = 0; i < 2000; i++) { if (ns.set) word[0]++; globalThis.unknown?.(); } }
+      let ofUnset = Infinity, ofSet = Infinity;
+      for (let round = 0; round < 200; round++) {
+        const start = performance.now();
+        overUnset(hidden);
+        const middle = performance.now();
+        overSet(hidden);
+        ofUnset = Math.min(ofUnset, middle - start);
+        ofSet = Math.min(ofSet, performance.now() - middle);
+      }
+      // Without a cache it takes forty times as long.
+      console.log(ofUnset < 8 * ofSet ? "ok" : ofUnset / ofSet);`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+const legacyDecorators = { "tsconfig.json": `{ "compilerOptions": { "experimentalDecorators": true } }` };
+
+test.concurrent.each([
+  ["@replace export class User {}", "User"],
+  ["@replace export default class User {}", "default"],
+  ["@replace export default class {}", "default"],
+  ["export class User { constructor(@replace x: number) {} }", "User"],
+])(
+  "a namespace gives the class that legacy decorators leave: %s",
+  (declaration, name) =>
+    compileAndRun(
+      {
+        ...legacyDecorators,
+        "registry.ts": `
+      import * as models from "./models.ts";
+      export function lookUp(name: string): any { return (models as any)[name]; }
+      export const key = () => Object.keys(models)[0];`,
+        "models.ts": `
+      import { key, lookUp } from "./registry.ts";
+      function replace(target: any, ...rest: any[]): any {
+        for (let i = 0; i < 100; i++) lookUp(key());
+        return class extends target { static isReplaced = true; };
+      }
+      ${declaration}`,
+        "main.ts": `
+      import { ${name} as User } from "./models.ts";
+      import { key, lookUp } from "./registry.ts";
+      new Thread(() => {}).join();
+      console.log(lookUp(key()) === User && lookUp(key()).isReplaced ? "ok" : "stale");`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
+test.concurrent.each([
+  ["a module", "", ""],
+  ["a function", "function main() {", "} for (let i = 0; i <= word[9]; i++) main();"],
+])(
+  "a thread that waits for it sees a legacy decorator replace a class of %s",
+  (_, open, close) =>
+    compileAndRun(
+      {
+        ...legacyDecorators,
+        "main.ts": `
+      const word = new Int32Array(new SharedArrayBuffer(64));
+      ${open}
+      let waiter: any;
+      function wait(old: any) { let i = 0; for (; i < 2e9 && User === old; i++) word[i & 1] = i; return i; }
+      function replace(target: any): any {
+        waiter = new Thread(() => wait(target));
+        while (Atomics.load(word, 1) < 9000);
+        return class extends target {};
+      }
+      @replace class User {}
+      const turns = waiter.join();
+      console.log(turns < 2e9 ? "ok" : turns);
+      ${close}
+      export {};`,
+      },
+      [""],
+    ),
+  120_000,
+);
+
 async function statisticOf(name: string, text: string) {
   using dir = tempDir("threads-compiled-lasting-writes", { "main.mjs": text });
   const [main, executable] = ["main.mjs", "main.exe"].map(file => join(String(dir), file));

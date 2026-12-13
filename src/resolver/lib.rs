@@ -184,7 +184,7 @@ pub mod fs {
 
     impl FileSystem {
         /// Generates a unique NUL-terminated temp filename into `buf` from
-        /// `extname`, `hash`, a per-process counter, and the current time.
+        /// `extname`, `hash`, the pid, a per-process counter, and the current time.
         pub fn tmpname<'b>(
             extname: &[u8],
             buf: &'b mut [u8],
@@ -195,7 +195,9 @@ pub mod fs {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            let hex_value: u64 = hash ^ (nanos as u64);
+            // Up there, the time makes up for another pid only seconds later.
+            let pid = u64::from(std::process::id()) << 32;
+            let hex_value: u64 = hash ^ pid ^ (nanos as u64);
 
             bun_core::fmt::buf_print_z(
                 buf,

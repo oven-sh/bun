@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
+  compileFixture,
   isArm64,
   isASAN,
   isDebug,
@@ -24,7 +25,9 @@ import {
   readdirSync,
   readFileSync,
   readSync,
+  rmSync,
   statSync,
+  watch,
   writeFileSync,
 } from "node:fs";
 import { builtinModules } from "node:module";
@@ -33,6 +36,12 @@ import { isHardened, locksEnvironment } from "../aot/hardened";
 
 // harness.ts takes the variable out of bunEnv where the environment is locked. An executable that is not compiled ahead of time reads it there too.
 const envWithInternals = { ...bunEnv, BUN_FEATURE_FLAG_INTERNAL_FOR_TESTING: "1" };
+
+// Linux 6.18 refuses to write to the executable of a process with threads for some milliseconds after its end.
+function replaceExecutable(path: string, bytes: Buffer) {
+  rmSync(path);
+  writeFileSync(path, bytes, { mode: 0o755 });
+}
 
 describe("Bun.build compile", () => {
   test("compile with current platform target string", async () => {
@@ -961,7 +970,7 @@ console.log(JSON.stringify({ n, anonKB: anon }));`,
             edited++;
           }
           expect(edited).toBe(1);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
 
           const unused = await record("unused.order");
           // app.js ran from its bytecode; lazy.js is neither evaluated nor not, and none of its functions is listed.
@@ -1931,7 +1940,7 @@ server.close();`;
           const { recordAt, regionEnds } = linkedLayout(outfile);
           const file = readFileSync(outfile);
           file.writeUInt32LE(regionEnds[1] + 1, recordAt + 8);
-          writeFileSync(outfile, file);
+          replaceExecutable(outfile, file);
           const edited = await runInternals(outfile);
           expect({ joined: edited.joined, fromBytecode: edited.fromBytecode }).toEqual({
             joined: unordered.joined,
@@ -3316,4 +3325,96 @@ describe("Bun.build compile optimize", () => {
       expect(exitCode).toBe(0);
     });
   });
+});
+
+// clock_gettime() cannot be replaced in a static executable.
+describe.skipIf(!isLinux || isMusl || !Bun.which("cc"))("two processes have two names for a temporary file", () => {
+  // The name was the time XOR a number that the other process has too, or nearly.
+  // Ahead of the clock of the kernel, or timed waits would end at once.
+  const now = BigInt(Date.now() + 3_600_000);
+  const clock = `
+    #include <stdlib.h>
+    #include <sys/syscall.h>
+    #include <time.h>
+    #include <unistd.h>
+    int clock_gettime(clockid_t clock, struct timespec *out) {
+      if (clock != CLOCK_REALTIME) return syscall(SYS_clock_gettime, clock, out);
+      unsigned long long now = ${now}500000ULL ^ (getenv("XOR_PID") ? getpid() : 0);
+      out->tv_sec = now / 1000000000;
+      out->tv_nsec = now % 1000000000;
+      return 0;
+    }
+  `;
+
+  /** The names that were in `dir`/out during two runs of `dir`/app.js. */
+  async function namesOfTwoRuns(dir: string, env: NodeJS.Dict<string>) {
+    await using build = Bun.spawn({
+      cmd: [bunExe(), "build", "--compile", "--bytecode", "app.js", "--outfile", "app"],
+      env: bunEnv,
+      cwd: dir,
+      stdout: "ignore",
+      stderr: "inherit",
+    });
+    expect(await build.exited).toBe(0);
+    const preload = [compileFixture(join(dir, "clock.c")), bunEnv.LD_PRELOAD].filter(Boolean).join(":");
+    const out = join(dir, "out");
+    const names = new Set<string>();
+    const sawAll = Promise.withResolvers<void>();
+    const watcher = watch(out, (_, name) => (name === "end" ? sawAll.resolve() : names.add(String(name))));
+    watcher.on("error", sawAll.reject);
+    try {
+      for (let i = 0; i < 2; i++) {
+        await using proc = Bun.spawn({
+          cmd: [join(dir, "app")],
+          env: { ...bunEnv, ...env, LD_PRELOAD: preload },
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+        expect(stderr).toBe("");
+        expect(Math.abs(Number(stdout) - Number(now))).toBeLessThan(10);
+        expect(exitCode).toBe(0);
+        for (const name of readdirSync(out)) rmSync(join(out, name));
+      }
+      writeFileSync(join(out, "end"), "");
+      await sawAll.promise;
+      return [...names];
+    } finally {
+      watcher.close();
+    }
+  }
+
+  test.concurrent.skipIf(locksEnvironment)(
+    "an order file",
+    async () => {
+      using dir = tempDir("build-compile-two-order-files", {
+        "app.js": "console.log(Date.now());",
+        "clock.c": clock,
+        "out": {},
+      });
+      const env = { XOR_PID: "1", BUN_BYTECODE_ORDER_OUT: join(String(dir), "out", "app.order") };
+      const names = await namesOfTwoRuns(String(dir), env);
+      expect(names.filter(name => name !== "app.order")).toHaveLength(2);
+    },
+    60_000,
+  );
+
+  test.concurrent(
+    "an embedded library",
+    async () => {
+      using dir = tempDir("build-compile-two-libraries", {
+        "app.js": `
+        require("bun:ffi").dlopen(require("./library.so"), { answer: { returns: "i32" } });
+        console.log(Date.now());
+      `,
+        "library.c": "int answer(void) { return 42; }",
+        "clock.c": clock,
+        "out": {},
+      });
+      cpSync(compileFixture(join(String(dir), "library.c")), join(String(dir), "library.so"));
+      const names = await namesOfTwoRuns(String(dir), { BUN_TMPDIR: join(String(dir), "out") });
+      expect(names.filter(name => !name.startsWith(".bun-"))).toHaveLength(2);
+    },
+    60_000,
+  );
 });

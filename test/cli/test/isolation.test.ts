@@ -208,6 +208,75 @@ describe.concurrent("bun test --isolate", () => {
     expect(exitCode).toBe(0);
   });
 
+  test.each([
+    ["is called by an entry", `require.extensions[".js"] = (...args) => (globalThis.calls++, load(...args));`, 1],
+    ["is put back", `require.extensions[".js"] = () => {}; require.extensions[".js"] = load;`, 0],
+  ])("with --isolate, the next file reuses what a loader makes that %s", async (_, setup, calls) => {
+    using dir = tempDir("isolate-reuse-require-extension", {
+      "preload.cjs": `globalThis.calls = 0; const load = (globalThis.load = require.extensions[".js"]); ${setup}`,
+      "a.test.js": `
+        const { test, expect } = require("bun:test");
+        test("loads", () => {
+          expect([require("./script.js"), require("./module.js").default]).toEqual(["first", "first"]);
+          require("fs").writeFileSync(require.resolve("./script.js"), 'module.exports = "second";');
+          require("fs").writeFileSync(require.resolve("./module.js"), 'export default "second";');
+        });
+      `,
+      "b.test.js": `
+        const { test, expect } = require("bun:test");
+        const Module = require("node:module");
+        test("loads", () => {
+          const before = calls;
+          expect([require("./script.js"), require("./module.js").default]).toEqual(["first", "first"]);
+          expect(calls - before).toBe(${2 * calls});
+          const own = new Module(require.resolve("./script.js"));
+          load(own, own.id);
+          expect(own.exports).toBe("second");
+          const listed = (require.cache[own.id] = new Module(own.id));
+          load(listed, own.id);
+          expect(listed.exports).toBe("second");
+          delete require.cache[own.id];
+          expect(require("./script.js")).toBe("second");
+        });
+      `,
+      "script.js": `module.exports = "first";`,
+      "module.js": `export default "first";`,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate", "--preload", "./preload.cjs"],
+      ["./a.test.js", "./b.test.js"],
+    );
+    expect(stderr).toContain(" 2 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
+  test("with --isolate, an entry of require.extensions gets the text in _compile after a file that did not ask", async () => {
+    const file = (hook: string, expected: string) => `
+      const { test, expect } = require("bun:test");
+      const load = require.extensions[".js"];
+      require.extensions[".js"] = (module, filename) => { ${hook} load(module, filename); };
+      test("loads", () => expect(require("./data.js")).toBe("${expected}"));
+    `;
+    const hook = `
+      const compile = module._compile;
+      module._compile = (text, name) => compile.call(module, text.replace("script", "changed"), name);
+    `;
+    using dir = tempDir("isolate-require-extension-compile", {
+      "a.test.js": file("", "script"),
+      "b.test.js": file(hook, "changed"),
+      "c.test.js": file("", "script"),
+      "data.js": `module.exports = "script";`,
+    });
+    const { stderr, exitCode } = await runTests(
+      String(dir),
+      ["--isolate"],
+      ["./a.test.js", "./b.test.js", "./c.test.js"],
+    );
+    expect(stderr).toContain(" 3 pass\n 0 fail\n");
+    expect(exitCode).toBe(0);
+  });
+
   test("with --isolate, what a preload puts in require.extensions runs in every file", async () => {
     const file = `
       const { test, expect } = require("bun:test");

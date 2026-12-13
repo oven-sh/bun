@@ -25,14 +25,22 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
     return true;
 }
 
-extern "C" bool NodeModuleModule__hasRequireExtensionFor(JSC::JSGlobalObject*, const BunString* filename);
+extern "C" BunLoaderType NodeModuleModule__loaderForRequire(JSC::JSGlobalObject*, const BunString* filename);
 
-bool IsolatedModuleCache::canUseForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute)
+std::optional<BunLoaderType> IsolatedModuleCache::loaderForRequire(Zig::GlobalObject* globalObject, const WTF::String& key, const BunString* typeAttribute, BunLoaderType called)
 {
     if (!canUse(globalObject->vm(), globalObject->bunVM(), typeAttribute))
-        return false;
+        return std::nullopt;
     BunString borrowedKey = Bun::toString(key);
-    return !NodeModuleModule__hasRequireExtensionFor(globalObject, &borrowedKey);
+    BunLoaderType loader = called != BunLoaderTypeNone ? called : NodeModuleModule__loaderForRequire(globalObject, &borrowedKey);
+    if (loader != BunLoaderTypeNone && loader != BunLoaderTypeJS && loader != BunLoaderTypeTS)
+        return std::nullopt;
+    return loader;
+}
+
+static WTF::String keyWithLoader(const WTF::String& key, BunLoaderType chosen)
+{
+    return chosen == BunLoaderTypeNone ? key : makeString(key, '\0', static_cast<char>(chosen));
 }
 
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
@@ -49,10 +57,10 @@ static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeStri
     return Bun__VM__hasGlobalsOfVitest(bunVM) ? ~hash : hash;
 }
 
-Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents)
+Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents, BunLoaderType chosen)
 {
     auto& cache = WebCore::clientData(vm)->isolationSourceProviderCache;
-    auto it = cache.find(key);
+    auto it = cache.find(keyWithLoader(key, chosen));
     if (it == cache.end())
         return nullptr;
     ASSERT(it->value);
@@ -60,14 +68,15 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
     return provider->m_madeFromHash == madeFromHash(vm, key, pluginContents) ? provider : nullptr;
 }
 
-void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents)
+void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents, BunLoaderType chosen)
 {
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
     provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
-    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, &provider);
+    WebCore::clientData(vm)->isolationSourceProviderCache.set(keyWithLoader(key, chosen), &provider);
 #if ENABLE(AOT)
-    didCacheSource(vm, key, !!pluginContents);
+    if (chosen == BunLoaderTypeNone)
+        didCacheSource(vm, key, !!pluginContents);
 #endif
 }
 
@@ -85,15 +94,16 @@ void IsolatedModuleCache::insertInternalModule(JSC::VM& vm, uint32_t id, const J
     modules[id] = { source, JSC::Strong<JSC::UnlinkedFunctionExecutable>(vm, executable) };
 }
 
-void IsolatedModuleCache::insertIfAbsent(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents)
+void IsolatedModuleCache::insertIfAbsent(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents, BunLoaderType chosen)
 {
-    if (!lookup(vm, key, pluginContents))
-        insert(vm, key, provider, pluginContents);
+    if (!lookup(vm, key, pluginContents, chosen))
+        insert(vm, key, provider, pluginContents, chosen);
 }
 
 void IsolatedModuleCache::evict(JSC::VM& vm, const WTF::String& key)
 {
-    WebCore::clientData(vm)->isolationSourceProviderCache.remove(key);
+    for (BunLoaderType chosen : { BunLoaderTypeNone, BunLoaderTypeJS, BunLoaderTypeTS })
+        WebCore::clientData(vm)->isolationSourceProviderCache.remove(keyWithLoader(key, chosen));
 }
 
 void IsolatedModuleCache::clear(JSC::VM& vm)

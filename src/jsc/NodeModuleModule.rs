@@ -18,6 +18,9 @@ pub(crate) struct ApiLoader(pub u8);
 impl ApiLoader {
     /// `_none = 254`.
     const NONE: Self = Self(api::Loader::_none as u8);
+    const JS: Self = Self(api::Loader::js as u8);
+    const TS: Self = Self(api::Loader::ts as u8);
+    const FILE: Self = Self(api::Loader::file as u8);
 
     /// Reconstruct the closed schema enum. Only valid when `self != NONE` is
     /// already established and the C++ caller honoured the `BunLoaderType`
@@ -212,21 +215,26 @@ pub fn find_longest_registered_extension<'a>(
     None
 }
 
+/// `NONE` for the default loader, `FILE` if an entry may hand the file to a function of the program.
 #[unsafe(no_mangle)]
-extern "C" fn NodeModuleModule__hasRequireExtensionFor(
+extern "C" fn NodeModuleModule__loaderForRequire(
     global: &JSGlobalObject,
     filename: &BunString,
-) -> bool {
+) -> ApiLoader {
     let vm = global.bun_vm();
     if vm.commonjs_custom_extensions.get().len() == 0 {
-        return false;
+        return ApiLoader::NONE;
     }
     let filename = filename.to_utf8();
     let filename = filename.slice();
     let query = strings::index_of_char_usize(filename, b'?').unwrap_or(filename.len());
-    [filename, &filename[..query]]
-        .iter()
-        .any(|it| find_longest_registered_extension(vm, it).is_some())
+    let decides = vm.has_mutated_built_in_extensions.get() > 0;
+    match [filename, &filename[..query]].map(|it| find_longest_registered_extension(vm, it)) {
+        [None, None] => ApiLoader::NONE,
+        [Some(CustomLoader::Loader(Loader::Js)), _] if decides => ApiLoader::JS,
+        [Some(CustomLoader::Loader(Loader::Ts)), _] if decides => ApiLoader::TS,
+        _ => ApiLoader::FILE,
+    }
 }
 
 #[unsafe(no_mangle)]

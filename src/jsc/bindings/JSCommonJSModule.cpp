@@ -1704,7 +1704,8 @@ void JSCommonJSModule::evaluate(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
     ResolvedSource& source,
-    bool isBuiltIn)
+    bool isBuiltIn,
+    BunLoaderType calledLoader)
 {
     auto& vm = JSC::getVM(globalObject);
 
@@ -1724,8 +1725,9 @@ void JSCommonJSModule::evaluate(
 
     auto sourceProvider = Zig::SourceProvider::create(globalObject, source, JSC::SourceProviderSourceType::Program, isBuiltIn);
     this->ignoreESModuleAnnotation = source.tag == ResolvedSourceTagPackageJSONTypeModule;
-    if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper && Bun::IsolatedModuleCache::canUseForRequire(globalObject, key)) {
-        Bun::IsolatedModuleCache::insertIfAbsent(vm, key, sourceProvider.get());
+    if (!isBuiltIn && !globalObject->hasOverriddenModuleWrapper) {
+        if (auto chosen = Bun::IsolatedModuleCache::loaderForRequire(globalObject, key, nullptr, calledLoader))
+            Bun::IsolatedModuleCache::insertIfAbsent(vm, key, sourceProvider.get(), nullptr, *chosen);
     }
     if (this->hasEvaluated)
         return;
@@ -1752,7 +1754,8 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
     Zig::GlobalObject* globalObject,
     const WTF::String& key,
     JSValue keyJSString,
-    ResolvedSource& source)
+    ResolvedSource& source,
+    BunLoaderType calledLoader)
 {
     if (JSValue compileFunction = this->m_overriddenCompile.get()) {
         auto& vm = globalObject->vm();
@@ -1783,7 +1786,7 @@ void JSCommonJSModule::evaluateWithPotentiallyOverriddenCompile(
         RETURN_IF_EXCEPTION(scope, );
         return;
     }
-    this->evaluate(globalObject, key, source, false);
+    this->evaluate(globalObject, key, source, false, calledLoader);
 }
 
 static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sourceOrigin, const WTF::String& sourceURL, JSModuleGraph*);

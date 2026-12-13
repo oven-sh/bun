@@ -1,46 +1,19 @@
 [bun_aot]
-"bool_cluster:src/aot/compile/load_stage.rs" = 1
-"bool_cluster:src/aot/compile/program_reach.rs" = 1
-"bool_cluster:src/aot/load/contents.rs" = 1
 "bool_cluster:src/aot/load/test_runner_names.rs" = 1
-"bool_cluster:src/aot/lower/commonjs/variables.rs" = 1
 "bool_cluster:src/aot/lower/scope/walk.rs" = 1
 "bool_picks_one_of_two:src/aot/lower/module/library.rs" = 1
 "bool_picks_one_of_two:src/aot/report/outline/tree.rs" = 1
-"bool_tags_result:src/aot/lower/quoted_source.rs" = 1
 "derived_field:src/aot/load/contents/worker_entries.rs" = 1
-"enum_collapsed_to_bool:src/aot/lower/fragment.rs" = 1
-"field_valid_only_when:src/aot/compile.rs" = 1
-"field_valid_only_when:src/aot/compile/runtime_reach.rs" = 1
-"field_valid_only_when:src/aot/ir/builder.rs" = 2
-"field_valid_only_when:src/aot/known_helpers/canonical.rs" = 1
-"field_valid_only_when:src/aot/lower/class.rs" = 2
-"field_valid_only_when:src/aot/lower/context/function.rs" = 1
-"field_valid_only_when:src/aot/lower/control.rs" = 2
-"field_valid_only_when:src/aot/lower/function/text_read_back.rs" = 1
-"field_valid_only_when:src/aot/lower/scope/eval.rs" = 1
-"field_valid_only_when:src/aot/lower/scope/plan.rs" = 1
-"field_valid_only_when:src/aot/modules/commonjs_exports.rs" = 2
-"field_valid_only_when:src/aot/modules/commonjs_exports/summary.rs" = 1
-"field_valid_only_when:src/aot/modules/evicted.rs" = 2
+"field_valid_only_when:src/aot/lower/class.rs" = 1
+"field_valid_only_when:src/aot/modules/evicted.rs" = 1
 "field_valid_only_when:src/aot/modules/imports.rs" = 1
-"field_valid_only_when:src/aot/modules/namespace_members.rs" = 1
-"field_valid_only_when:src/aot/modules/plan.rs" = 1
-"field_valid_only_when:src/aot/report/obfuscation_map.rs" = 1
 "option_bool_as_enum:src/aot/modules/commonjs_exports.rs" = 1
-"options_as_enum:src/aot/ir/builder.rs" = 1
 "options_as_enum:src/aot/known_helpers/resolve.rs" = 1
-"options_as_enum:src/aot/lower/known_call.rs" = 1
 "options_as_enum:src/aot/lower/module/test_run_ways.rs" = 1
-"options_as_enum:src/aot/test_runs/texts.rs" = 1
 
 [bun_aot_builtins]
-"bool_cluster:src/aot/builtins/resolve.rs" = 1
 "bool_cluster:src/aot/builtins/table/entries.rs" = 1
 "enum_collapsed_to_bool:src/aot/builtins/runtime_uses.rs" = 1
-"field_valid_only_when:src/aot/builtins/resolve/resolver.rs" = 2
-"options_as_enum:src/aot/builtins/resolve/resolver.rs" = 3
-"options_as_enum:src/aot/builtins/resolve/written_members.rs" = 1
 
 [bun_aot_interface]
 "field_valid_only_when:src/aot/options.rs" = 1

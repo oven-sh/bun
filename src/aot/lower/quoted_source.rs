@@ -212,6 +212,11 @@ struct PrintedSource {
     gaps: u32,
 }
 
+enum PrintedOperand {
+    Left(Constant),
+    Right,
+}
+
 struct OpenOperator {
     expression: ExprId,
     op: BinOp,
@@ -793,8 +798,8 @@ impl Printer<'_, '_, '_, '_, '_> {
         (start, wraps)
     }
 
-    /// Finds the constant on the left of `&&`, `||` or `??`, and whether the operand on the right is all that is printed.
-    fn find_left_constant(&self, op: BinOp, left: ExprId) -> Option<(Constant, bool)> {
+    /// Finds the one operand that is printed where a constant stands on the left of `&&`, `||` or `??`.
+    fn find_printed_operand(&self, op: BinOp, left: ExprId) -> Option<PrintedOperand> {
         if !matches!(op, BinOp::And | BinOp::Or | BinOp::Nullish) {
             return None;
         }
@@ -805,7 +810,10 @@ impl Printer<'_, '_, '_, '_, '_> {
             BinOp::Or => !is_truthy(constant, is_empty)?,
             _ => matches!(constant, Constant::Undefined | Constant::Null),
         };
-        Some((constant, prints_right))
+        Some(match prints_right {
+            true => PrintedOperand::Right,
+            false => PrintedOperand::Left(constant),
+        })
     }
 
     /// `true ? a : b` and `true && a` are printed as `a`.
@@ -823,9 +831,9 @@ impl Printer<'_, '_, '_, '_, '_> {
                         None => return expression,
                     }
                 }
-                ExprKind::Binary { op, left, right } => match self.find_left_constant(op, left) {
-                    Some((_, true)) => right,
-                    Some((_, false)) => left,
+                ExprKind::Binary { op, left, right } => match self.find_printed_operand(op, left) {
+                    Some(PrintedOperand::Right) => right,
+                    Some(PrintedOperand::Left(_)) => left,
                     None => return expression,
                 },
                 _ => return expression,
@@ -868,8 +876,8 @@ impl Printer<'_, '_, '_, '_, '_> {
                 self.constant(constant, level);
                 break;
             }
-            match self.find_left_constant(op, left) {
-                Some((_, true)) => {
+            match self.find_printed_operand(op, left) {
+                Some(PrintedOperand::Right) => {
                     if self.skip_replaced_texts_beside(right, expression) {
                         self.reference_as_value(right);
                         break;
@@ -877,7 +885,7 @@ impl Printer<'_, '_, '_, '_, '_> {
                     expression = right;
                     continue;
                 }
-                Some((constant, false)) => {
+                Some(PrintedOperand::Left(constant)) => {
                     self.skip_replaced_texts_of(expression);
                     self.constant(constant, level);
                     break;

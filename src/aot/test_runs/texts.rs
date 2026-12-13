@@ -93,32 +93,42 @@ fn trim_end_of_code(code: &[u8]) -> &[u8] {
     code
 }
 
-#[derive(Default)]
-struct PlaceInCode {
-    string: Option<usize>,
-    comment: Option<u8>,
+#[derive(Copy, Clone)]
+enum PlaceInCode {
+    Code,
+    String { open: usize },
+    LineComment,
+    BlockComment,
 }
 
 impl PlaceInCode {
     fn pass(&mut self, text: &[u8], mut at: usize) {
         while at < text.len() {
             let byte = text[at];
-            match (self.comment, self.string) {
-                (Some(b'/'), _) if byte == b'\n' => self.comment = None,
-                (Some(b'*'), _) if text[at..].starts_with(b"*/") => {
-                    self.comment = None;
+            match *self {
+                PlaceInCode::LineComment if byte == b'\n' => *self = PlaceInCode::Code,
+                PlaceInCode::BlockComment if text[at..].starts_with(b"*/") => {
+                    *self = PlaceInCode::Code;
                     at += 1;
                 }
-                (Some(_), _) => {}
-                (None, Some(_)) if byte == b'\\' => at += 1,
-                (None, Some(quote)) if byte == text[quote] || byte == b'\n' => self.string = None,
-                (None, Some(_)) => {}
-                (None, None) if matches!(byte, b'"' | b'\'' | b'`') => self.string = Some(at),
-                (None, None) if text[at..].starts_with(b"//") || text[at..].starts_with(b"/*") => {
-                    self.comment = Some(text[at + 1]);
+                PlaceInCode::LineComment | PlaceInCode::BlockComment => {}
+                PlaceInCode::String { .. } if byte == b'\\' => at += 1,
+                PlaceInCode::String { open } if byte == text[open] || byte == b'\n' => {
+                    *self = PlaceInCode::Code;
+                }
+                PlaceInCode::String { .. } => {}
+                PlaceInCode::Code if matches!(byte, b'"' | b'\'' | b'`') => {
+                    *self = PlaceInCode::String { open: at };
+                }
+                PlaceInCode::Code if text[at..].starts_with(b"//") => {
+                    *self = PlaceInCode::LineComment;
                     at += 1;
                 }
-                (None, None) => {}
+                PlaceInCode::Code if text[at..].starts_with(b"/*") => {
+                    *self = PlaceInCode::BlockComment;
+                    at += 1;
+                }
+                PlaceInCode::Code => {}
             }
             at += 1;
         }
@@ -149,7 +159,7 @@ enum StringsWithHoles {
 
 fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHoles) -> Vec<u8> {
     let mut text: Vec<u8> = Vec::new();
-    let mut place = PlaceInCode::default();
+    let mut place = PlaceInCode::Code;
     let mut string_without_end: Option<usize> = None;
     let (mut index, mut start) = (0, 0);
     while index < texts.len() {
@@ -163,10 +173,12 @@ fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHol
         let module = || [b"\"", MODULE_THAT_NOBODY_KNOWS, b"\""].concat();
         if strings_with_holes == StringsWithHoles::AreUnknown {
             place.pass(&text, passed);
-            if let Some(open) = place.string.filter(|_| place.string != string_without_end) {
+            if let PlaceInCode::String { open } = place
+                && Some(open) != string_without_end
+            {
                 if let Some((parts_passed, end)) = find_end_of_string(&texts[index..], text[open]) {
                     text.truncate(open);
-                    place.string = None;
+                    place = PlaceInCode::Code;
                     match names_module(&text) || trim_end_of_code(&text).ends_with(b"import") {
                         true => text.extend(module()),
                         false => text.extend_from_slice(VALUE_THAT_NOBODY_KNOWS),
@@ -174,7 +186,7 @@ fn join_texts(texts: &[&[u8]], filler: &[u8], strings_with_holes: StringsWithHol
                     (index, start) = (index + parts_passed, end + 1);
                     continue;
                 }
-                string_without_end = place.string;
+                string_without_end = Some(open);
             }
         }
         match names_module(part) {

@@ -472,9 +472,8 @@ fn make_readers<'r, 's>(
 }
 
 /// The functions of a file that are printed, beside what the file says of them.
-#[derive(Default)]
 pub(super) struct FunctionsToReadBack {
-    pub(super) printed: Option<PrintedFunctions>,
+    pub(super) printed: PrintedFunctions,
     /// Where each function is written and printed.
     pub(super) functions: Vec<(SourceRange, SourceRange)>,
     pub(super) jsx: Vec<(u32, u32)>,
@@ -539,7 +538,7 @@ pub(super) fn find_difference_in_printed_functions(
     path: &[u8],
     count_read_back: &mut u64,
 ) -> Option<Difference> {
-    let printed = beside.printed.as_ref()?;
+    let printed = &beside.printed;
     let session = Session::new();
     let atoms_of_text = Interner::new_in(&session);
     let Readers {
@@ -829,9 +828,10 @@ mod tests {
         let mut functions = PrintedFunctions::default();
         functions.text = printed.as_bytes().to_vec();
         let beside = FunctionsToReadBack {
-            printed: Some(functions),
+            printed: functions,
             functions: vec![(range_of(written), range_of(printed))],
-            ..FunctionsToReadBack::default()
+            jsx: Vec::new(),
+            text_replaced: Vec::new(),
         };
         let changes = ChangesOfText::default();
         find_difference_in_printed_functions(

@@ -2161,6 +2161,8 @@ impl VirtualMachine {
             self.close_sqlite_databases_for_exit();
             bun_core::Global::exit(u32::from(self.exit_handler.exit_code.get()))
         }
+        // SAFETY: no frame of this thread resumes.
+        unsafe { Self::abandon_thread_locks() };
         let this = Self::get_mut_ptr();
         // SAFETY: main-thread VM on the main thread; exit handlers have run.
         let can_drop = unsafe { self.teardown(Teardown::MainThreadExit) };
@@ -3711,12 +3713,41 @@ pub struct Options {
     pub argv: &'static [Box<[u8]>],
 }
 
+/// Mode of Inter-Process Communication.
+#[repr(u8)]
+#[derive(Copy, Clone, Eq, PartialEq, strum::IntoStaticStr)]
+pub enum IpcMode {
+    /// Uses structured clone to send data. Only valid for bun <--> bun communication.
+    /// The first packet sent here is a version packet so that the version of the other end is known.
+    Advanced,
+    /// Uses JSON messages, one message per line.
+    /// This must match the behavior of node.js, and supports bun <--> node.js/etc communication.
+    Json,
+}
+
+bun_core::comptime_string_map! {
+    static IPC_MODE_MAP: IpcMode = {
+        b"advanced" => IpcMode::Advanced,
+        b"json" => IpcMode::Json,
+    };
+}
+
+impl IpcMode {
+    pub fn from_js(global: &JSGlobalObject, value: JSValue) -> JsResult<Option<IpcMode>> {
+        use crate::ComptimeStringMapExt as _;
+        if !value.is_string() {
+            return Ok(None);
+        }
+        IPC_MODE_MAP.from_js(global, value)
+    }
+}
+
 /// Inherited IPC channel recorded at env load; consumed by `bun_runtime`'s
 /// `ipc_host::get_ipc_instance` when JS first attaches a listener.
 #[derive(Clone, Copy)]
 pub struct PendingIpc {
     pub fd: bun_sys::Fd,
-    pub advanced: bool,
+    pub mode: IpcMode,
     /// The primary waits for this side to close it, so it opens when the entry point starts to run.
     pub of_cluster_worker: bool,
 }
@@ -4056,18 +4087,19 @@ impl VirtualMachine {
         // Workers and macros have no process.send().
         if self.is_main_thread() && !self.runs_macros() {
             if let Some(fd_s) = bun_core::env_var::NODE_CHANNEL_FD.get() {
-                let advanced = bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE
-                    .get()
-                    .is_some_and(|v| bun_core::strings::eql(v, b"advanced"));
+                let mode = match bun_core::env_var::NODE_CHANNEL_SERIALIZATION_MODE.get() {
+                    Some(b"advanced") => IpcMode::Advanced,
+                    _ => IpcMode::Json,
+                };
                 match bun_core::fmt::parse_int::<i32>(fd_s, 10)
                     .ok()
                     .filter(|&n| n >= 0)
                 {
                     Some(fd) => {
-                        let _ = self.realm_state().ipc_is_advanced.set(advanced);
+                        let _ = self.realm_state().ipc_mode.set(mode);
                         self.pending_ipc.set(Some(PendingIpc {
                             fd: bun_sys::Fd::from_crt(fd),
-                            advanced,
+                            mode,
                             of_cluster_worker: map.get(b"NODE_UNIQUE_ID").is_some(),
                         }));
                     }
@@ -4338,8 +4370,8 @@ impl VirtualMachine {
     /// Starts the process again with the same arguments, as `--watch` does on a change. Emits the
     /// `--watch-kill-signal` JS handlers first, like node. On Windows, this needs the watcher-manager
     /// parent (`bun_sys::windows::become_watcher_manager`). Returns only when the restart failed and
-    /// `may_return` is true; the error is printed.
-    pub fn restart_process(&self, may_return: bool) {
+    /// `on_failure` is `Return`; the error is printed.
+    pub fn restart_process(&self, on_failure: bun_core::OnReloadFailure) {
         crate::posix_signal_handle::emit_watch_kill_signal_before_reload(self.global());
         let should_clear_terminal = !self
             .env_loader()
@@ -4349,7 +4381,7 @@ impl VirtualMachine {
         crate::node_compile_cache::persist_now();
         bun_core::Output::flush();
         bun_removable_features::removable_body!(HotReload, Abort, {
-            bun_core::reload_process(should_clear_terminal, may_return);
+            bun_core::reload_process(should_clear_terminal, on_failure);
         });
         crate::posix_signal_handle::did_not_restart();
     }
@@ -4359,8 +4391,8 @@ impl VirtualMachine {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
             // entry promise (node restarts regardless of child state).
-            self.restart_process(false);
-            unreachable!("reload_process returns only when may_return is true");
+            self.restart_process(bun_core::OnReloadFailure::Exit);
+            unreachable!("reload_process returns only with OnReloadFailure::Return");
         }
 
         if let Some(p) = self.pending_internal_promise() {
@@ -5554,6 +5586,8 @@ impl VirtualMachine {
             self.undo_synthetic_allocation_limit();
             return;
         }
+
+        crate::node_module_module::forget_require_extensions(self);
 
         let old_global = self.global.get();
         let new_global = JSGlobalObject::create_for_test_isolation(self.global());

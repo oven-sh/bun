@@ -213,7 +213,8 @@ pub(crate) fn view(
                     };
                     let sliced_version = Semver::SlicedString::init(version_str, version_str);
                     let parsed_version = Semver::Version::parse(sliced_version);
-                    if parsed_version.valid && parsed_version.version.max().eql(wanted_version) {
+                    if parsed_version.is_valid() && parsed_version.version.max().eql(wanted_version)
+                    {
                         let value = prop.value.expect("infallible: prop has value");
                         // The registry controls this value. `Expr::set` below requires an object.
                         if !value.is_object() {
@@ -313,7 +314,7 @@ pub(crate) fn view(
                 continue;
             };
             let parsed = Semver::Version::parse(Semver::SlicedString::init(text, text));
-            if parsed.valid {
+            if parsed.is_valid() {
                 keys.push((parsed.version.min(), text, key));
             }
         }

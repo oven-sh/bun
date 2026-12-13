@@ -6,6 +6,7 @@
 //!   body of an arrow function.
 //! - The message: something is missing, something is in excess, or just that the type isn't assignable.
 
+use super::context::PatternNames;
 use super::errors_iteration::ContextualParamType;
 use super::explain::NOWHERE;
 use super::explain_relation::{ExplainedRelation, RelationDiagnostic};
@@ -32,8 +33,7 @@ fn unwrap_unary_tuples(
         member_type: TupleMemberType::Plain,
         name: Atom::NONE,
         optional: false,
-        rest: false,
-        has_dots: false,
+        dots: TupleDots::None,
         start: hir[ty].pos,
         end: hir[ty].end,
     };
@@ -42,7 +42,7 @@ fn unwrap_unary_tuples(
         elem.ty.is_some()
             && elem.name.is_none()
             && !elem.optional
-            && !elem.rest
+            && !elem.is_rest()
             && super::spans::Spans::of(hir)
                 .parens_before(hir[parent].pos as usize, hir[elem.ty].pos as usize)
                 .next()
@@ -269,10 +269,10 @@ impl Checker<'_, '_> {
                 ExprKind::Call(_) | ExprKind::New(_) | ExprKind::Await(_)
             );
         // FOR SPEED: without an annotation the variable's type is the widened type of the initializer, except in a
-        // `for`-`of`, where it's the element type.
+        // `for`-`of`, where it's the element type, and in a `for`-`in`.
         if decl.ty.is_none()
             && !is_quick_type_of_signature
-            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } if left == stmt))
+            && !matches!(bound.parent_of_stmt(stmt), Parent::Stmt(p) if p.is_some() && matches!(hir[p].kind, StmtKind::ForOf { left, .. } | StmtKind::ForIn { left, .. } if left == stmt))
         {
             return;
         }
@@ -748,8 +748,7 @@ impl Checker<'_, '_> {
         else {
             return;
         };
-        // `Some(false)`: created from a pattern whose names are all known.
-        if self.pattern_of_type(context) != Some(false) {
+        if self.pattern_of_type(context) != Some(PatternNames::AllKnown) {
             return;
         }
         let Some(members) = self.members(context) else {
@@ -1160,7 +1159,7 @@ impl Checker<'_, '_> {
     /// `getTypeFromTypeNode` of a tuple element: `getTypeFromOptionalTypeNode`, `getTypeFromRestTypeNode`,
     /// `getTypeFromNamedTupleTypeNode`.
     pub(super) fn type_from_tuple_element(&mut self, file: FileId, elem: TupleElem) -> TypeId {
-        if elem.has_dots {
+        if elem.has_dots() {
             let element = super::errors_type_nodes::rest_element_type_node(self.hir(file), &elem);
             return self.type_from_node(file, element.unwrap_or(elem.ty));
         }

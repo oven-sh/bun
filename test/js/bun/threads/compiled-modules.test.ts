@@ -41,6 +41,41 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
     [four(1), { lib: 1 }],
   ],
   [
+    "threads first import an export of a built-in module that has a getter",
+    {
+      "main.mjs": `
+        const loads = [${[0, 1, 2, 3].map(index => `() => require("./lib${index}.mjs")`)}];
+        export default inParallel(i => (until("all", 4), loads[i]().names));`,
+      ...Object.fromEntries(
+        [0, 1, 2, 3].map(index => [
+          `lib${index}.mjs`,
+          `import { tmpdir } from "node:os";
+          import { AssertionError } from "node:assert/strict";
+          export const names = [tmpdir.name, AssertionError.name];`,
+        ]),
+      ),
+    },
+    four(["tmpdir", "AssertionError"]),
+  ],
+  [
+    "threads that first read many namespaces at once get the exports of each",
+    {
+      "main.mjs": `
+        const namespaces = await Promise.all([${many.map((_, index) => `import("./lib${index}.mjs")`)}]);
+        const sites = [${many.map((_, index) => `namespace => namespace.value${index}`)}];
+        const arrived = new Int32Array(namespaces.length);
+        export default inParallel(() => sites.filter((read, index) => {
+          until("all", 4);
+          Atomics.add(arrived, index, 1);
+          for (const end = performance.now() + 1; Atomics.load(arrived, index) < 4 && performance.now() < end; );
+          for (let reads = 40; reads--; ) if (read(namespaces[index]) !== index) return true;
+          return read(namespaces[index + 1] ?? {}) !== undefined;
+        }).length);`,
+      ...Object.fromEntries(many.map((_, index) => [`lib${index}.mjs`, `export const value${index} = ${index};`])),
+    },
+    four(0),
+  ],
+  [
     "threads require many CommonJS modules at once",
     {
       "main.mjs": `

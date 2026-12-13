@@ -1157,7 +1157,7 @@ struct Task {
 
 pub(crate) struct Printer<'o> {
     pub(crate) width: usize,
-    use_tabs: bool,
+    indent_style: IndentStyle,
     tab_width: usize,
     new_line: &'static [u8],
     /// Printed for a line break inside a text and for a literal line. See `FormatOptions::is_in_markdown`.
@@ -1196,7 +1196,7 @@ impl<'o> Printer<'o> {
         let start = out.len();
         Printer {
             width: options.line_width.value() as usize,
-            use_tabs: matches!(options.indent_style, IndentStyle::Tab),
+            indent_style: options.indent_style,
             tab_width: options.indent_width.value() as usize,
             new_line: match options.line_ending.resolve(text) {
                 LineEnding::Crlf => b"\r\n",
@@ -1286,7 +1286,7 @@ impl<'o> Printer<'o> {
         };
         let same = &self.indents[same_queue as usize];
         let (after, last, bytes, width) = match command {
-            IndentCommand::Indent if self.use_tabs => {
+            IndentCommand::Indent if self.indent_style.is_tab() => {
                 (same_queue, IndentPart::Tab, 1, self.tab_width)
             }
             IndentCommand::Indent => {

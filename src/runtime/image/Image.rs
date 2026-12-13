@@ -713,13 +713,7 @@ impl Image {
                             // SAFETY: classifier guarantees `ptr[0..len]` is
                             // valid for the duration of this call (JS thread).
                             let copied = unsafe { bun_core::ffi::slice(ptr, len) }.to_vec();
-                            Ok((
-                                Input {
-                                    copied: Some(copied),
-                                    ..Default::default()
-                                },
-                                Pin::NONE,
-                            ))
+                            Ok((Input::Copied(copied), Pin::NONE))
                         }
                     }
                     // 2: Wasteful/DataView/JSArrayBuffer, pinned by the helper (unpin when done).
@@ -735,10 +729,7 @@ impl Image {
                             // Js side, or the sync caller's scope).
                             let bytes = unsafe { bun_core::ffi::slice(ptr, len) };
                             Ok((
-                                Input {
-                                    bytes: bun_ptr::RawSlice::new(bytes),
-                                    ..Default::default()
-                                },
+                                Input::Borrowed(bun_ptr::RawSlice::new(bytes)),
                                 if kind == 2 { Pin(v) } else { Pin::NONE },
                             ))
                         }
@@ -749,17 +740,11 @@ impl Image {
             // SAFETY: `Owned` bytes outlive the task because `this_ref` is held
             // Strong while pending_tasks > 0 (see `schedule()`).
             Source::Owned(b) => Ok((
-                Input {
-                    bytes: bun_ptr::RawSlice::new(b.as_slice()),
-                    ..Default::default()
-                },
+                Input::Borrowed(bun_ptr::RawSlice::new(b.as_slice())),
                 Pin::NONE,
             )),
             Source::Path(p) => Ok((
-                Input {
-                    path: Some(std::ptr::from_ref::<ZStr>(p.as_zstr())),
-                    ..Default::default()
-                },
+                Input::Path(std::ptr::from_ref::<ZStr>(p.as_zstr())),
                 Pin::NONE,
             )),
             // schedule() peels this off before pin_for_task is reached.
@@ -1416,34 +1401,15 @@ impl jsc::JobContext for PipelineTask {
 }
 
 /// Bytes for the worker: a pinned/owned slice, a copy, or a path to read there.
-pub(crate) struct Input {
+pub(crate) enum Input {
     // Borrows pinned ArrayBuffer or `image.source.owned`; the owning `Image`
     // is held via BACKREF for the task's lifetime — `RawSlice` invariant.
-    bytes: bun_ptr::RawSlice<u8>,
+    Borrowed(bun_ptr::RawSlice<u8>),
     // Borrows `image.source.path` (NUL-terminated); the owning `Image` is
-    // held via BACKREF for the task's lifetime, same as `bytes` above.
-    path: Option<*const ZStr>,
+    // held via BACKREF for the task's lifetime, same as `Borrowed` above.
+    Path(*const ZStr),
     /// FastTypedArray inputs are tiny and GC-movable: copied instead of pinned.
-    copied: Option<Vec<u8>>,
-}
-
-impl Default for Input {
-    fn default() -> Self {
-        Self {
-            bytes: bun_ptr::RawSlice::EMPTY,
-            path: None,
-            copied: None,
-        }
-    }
-}
-
-impl Input {
-    fn slice(&self) -> &[u8] {
-        if let Some(c) = &self.copied {
-            return c.as_slice();
-        }
-        self.bytes.slice()
-    }
+    Copied(Vec<u8>),
 }
 
 #[derive(bun_jsc::JsAffine)]
@@ -1496,8 +1462,13 @@ impl PipelineTask {
         // `self.input` was prepared on the JS thread by `pin_for_task`: either a
         // pinned ArrayBuffer slice (pin lives until `then()` unpins), an owned
         // buffer, or a path to read here.
-        let owned_file: Option<Vec<u8>>;
-        let input: &[u8] = if let Some(p) = self.input.path {
+        let owned_file: Vec<u8>;
+        let input: &[u8] = 'input: {
+            let p = match &self.input {
+                Input::Borrowed(bytes) => break 'input bytes.slice(),
+                Input::Copied(bytes) => break 'input bytes,
+                Input::Path(p) => *p,
+            };
             // SAFETY: `p` borrows `image.source.path`, which outlives the task
             // because `this_ref` is held Strong while pending_tasks > 0.
             let p: &ZStr = unsafe { &*p };
@@ -1541,15 +1512,13 @@ impl PipelineTask {
                 return;
             }
             match file.read_to_end() {
-                Ok(bytes) => owned_file = Some(bytes),
+                Ok(bytes) => owned_file = bytes,
                 Err(e) => {
                     self.result = TaskResult::IoErr(e.with_path(p.as_bytes()));
                     return;
                 }
             }
-            owned_file.as_deref().unwrap()
-        } else {
-            self.input.slice()
+            &owned_file
         };
 
         // Header-only fast path for `.metadata()` — Sharp parses just the
@@ -1834,11 +1803,11 @@ impl PipelineTask {
             d.height = next.height;
         }
         if p.flip {
-            let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Vertical)?;
             d.rgba = next;
         }
         if p.flop {
-            let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+            let next = codecs::flip(&d.rgba, d.width, d.height, codecs::Mirror::Horizontal)?;
             d.rgba = next;
         }
         if let Some(r) = p.resize {
@@ -1941,12 +1910,8 @@ fn apply_orientation(
     orient: exif::Orientation,
 ) -> Result<(), codecs::Error> {
     let t = orient.transform();
-    if t.flip {
-        let next = codecs::flip(&d.rgba, d.width, d.height, false)?;
-        d.rgba = next;
-    }
-    if t.flop {
-        let next = codecs::flip(&d.rgba, d.width, d.height, true)?;
+    if let Some(mirror) = t.mirror {
+        let next = codecs::flip(&d.rgba, d.width, d.height, mirror)?;
         d.rgba = next;
     }
     if t.rotate != 0 {

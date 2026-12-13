@@ -21,6 +21,13 @@ use crate::webcore::streams;
 
 bun_core::declare_scope!(FileReader, visible);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Flow {
+    NotStarted,
+    Flowing,
+    Paused,
+}
+
 // Every method takes `&self`; per-field interior mutability via `Cell` (Copy) / `JsCell` (non-Copy).
 pub struct FileReader {
     pub(crate) reader: BufferedReader,
@@ -31,7 +38,7 @@ pub struct FileReader {
     pub(crate) start_offset: Option<usize>,
     /// Length of the slice window at `start_offset`; the reader is limited to it when it is started and ends the stream there. Read-only after init.
     pub(crate) max_size: Option<usize>,
-    pub(crate) started: Cell<bool>,
+    pub(crate) flow: Cell<Flow>,
     /// Held while a read can complete from the event loop, until the reader is done.
     pub(crate) io_ref: Cell<Option<NativeRef<FileReader>>>,
     pub(crate) event_loop: Cell<EventLoopHandle>,
@@ -41,7 +48,6 @@ pub struct FileReader {
     pub(crate) read_error: JsCell<Option<sys::Error>>,
     /// Read-only after construction.
     pub(crate) highwater_mark: usize,
-    pub(crate) flowing: Cell<bool>,
     /// Native sink attached by a hookup site (e.g. fetch request body). When
     /// set, `on_read_chunk` writes directly to it instead of the JS `pending`
     /// path; `pull_into_sink` is the drain-ack resume.
@@ -58,7 +64,7 @@ impl Default for FileReader {
             pending_value: JsCell::new(Strong::empty()),
             start_offset: None,
             max_size: None,
-            started: Cell::new(false),
+            flow: Cell::new(Flow::NotStarted),
             io_ref: Cell::new(None),
             // Sentinel only; never dispatched (callers must overwrite before use).
             event_loop: Cell::new(EventLoopHandle::init(core::ptr::null_mut())),
@@ -66,7 +72,6 @@ impl Default for FileReader {
             buffered: JsCell::new(Vec::new()),
             read_error: JsCell::new(None),
             highwater_mark: 16384,
-            flowing: Cell::new(true),
             sink: Cell::new(SinkHandle::None),
             sink_paused: Cell::new(false),
         }
@@ -243,7 +248,10 @@ impl FileReader {
     /// Does now what the armed poll would do later: the exit of the child can be ahead of it. Returns whether it read.
     #[cfg(unix)]
     pub(crate) fn read_before_exit(self: &Source) -> bool {
-        if !self.started.get() || self.reader.is_done() || !self.reader.has_pending_read() {
+        if self.flow.get() == Flow::NotStarted
+            || self.reader.is_done()
+            || !self.reader.has_pending_read()
+        {
             return false;
         }
         self.reader.reset_turn_budget();
@@ -341,7 +349,7 @@ impl FileReader {
         } else {
             #[cfg(unix)]
             {
-                if !self.started.get()
+                if self.flow.get() == Flow::NotStarted
                     && self.io_ref.is_none()
                     && self.reader.has_flag(ReaderFlags::POLLABLE)
                     && !self.reader.is_done()
@@ -353,7 +361,7 @@ impl FileReader {
             {
                 // Non-lazy fromPipe path (Bun.spawn stdout/stderr): hold a
                 // ref so the source is not finalized while it is read.
-                if !self.started.get()
+                if self.flow.get() == Flow::NotStarted
                     && self.io_ref.is_none()
                     && self.reader.has_source()
                     && !self.reader.is_done()
@@ -371,7 +379,9 @@ impl FileReader {
         #[cfg(unix)]
         self.reader.update_flags(|f| f.insert(ReaderFlags::PULLED));
 
-        self.started.set(true);
+        if self.flow.get() == Flow::NotStarted {
+            self.flow.set(Flow::Flowing);
+        }
 
         if self.reader.is_done() {
             self.consume_reader_buffer();
@@ -402,7 +412,7 @@ impl FileReader {
         self: &Source,
         global: &jsc::JSGlobalObject,
     ) -> Option<streams::Start> {
-        if self.started.get() {
+        if self.flow.get() != Flow::NotStarted {
             return None;
         }
         self.global_this.set(global.into());
@@ -547,9 +557,12 @@ impl FileReader {
             } else {
                 self.buffered.with_mut(|b| b.extend_from_slice(&chunk));
             }
-            // No JS read is waiting; stop at the highwater mark and let onPull restart. `started` gates it: a non-lazy `Bun.spawn` pipe is already reading before any consumer attaches, and throttling then deadlocks a child alternating stdout/stderr writes.
-            let keep_going = !self.started.get()
-                || (self.flowing.get() && self.buffered.get().len() < self.highwater_mark);
+            // No JS read is waiting; stop at the highwater mark and let onPull restart. Not before the start: a non-lazy `Bun.spawn` pipe is already reading before any consumer attaches, and throttling then deadlocks a child alternating stdout/stderr writes.
+            let keep_going = match self.flow.get() {
+                Flow::NotStarted => true,
+                Flow::Flowing => self.buffered.get().len() < self.highwater_mark,
+                Flow::Paused => false,
+            };
             // `false` only ends this read loop; `pause()` stops the reader and releases its hold on the event loop until `on_pull`.
             if !keep_going {
                 self.reader.pause();
@@ -760,15 +773,16 @@ impl FileReader {
             FileReader,
             "setFlowing({}) was={}",
             flag,
-            self.flowing.get()
+            self.flow.get() != Flow::Paused
         );
 
+        let flow = if flag { Flow::Flowing } else { Flow::Paused };
         // Before `on_start` the reader has no parent to hand a read to, and nothing to pause.
-        if !self.started.get() || self.flowing.get() == flag {
+        if self.flow.get() == Flow::NotStarted || self.flow.get() == flow {
             return;
         }
 
-        self.flowing.set(flag);
+        self.flow.set(flow);
 
         if flag {
             self.on_read_result(self.reader.unpause());
@@ -842,7 +856,7 @@ impl readable_stream::SourceContext for FileReader {
             return self.end_of_reader();
         }
 
-        if !self.reader.has_pending_read() && self.flowing.get() {
+        if !self.reader.has_pending_read() && self.flow.get() != Flow::Paused {
             // A consumer is pulling again: undo the highwater pause from `on_read_chunk`.
             self.on_read_result(self.reader.unpause());
             let (amount_read, state, result) = self.reader.read_into(self.event_loop_ctx(), buffer);
@@ -878,7 +892,7 @@ impl readable_stream::SourceContext for FileReader {
         let global = &*self.global_this();
         self.pending_value.with_mut(|p| p.set(global, array));
         #[cfg(windows)]
-        if self.flowing.get() {
+        if self.flow.get() != Flow::Paused {
             self.on_read_result(self.reader.unpause());
         }
 

@@ -7,7 +7,7 @@ use crate::types::{self, BlockType, Container, ContainerEnds, OFF};
 
 impl Parser<'_> {
     pub(crate) fn keeps_quotes(&self) -> bool {
-        self.track || compat::tag_does_not_end_a_list(&self.flags)
+        self.track.is_some() || compat::tag_does_not_end_a_list(&self.flags)
     }
 
     /// How many containers are open up to the innermost `>`, with it.
@@ -78,8 +78,8 @@ impl Parser<'_> {
         flags: u32,
         source: (OFF, OFF, u32),
     ) -> Result<(), parser::Error> {
-        if self.track {
-            self.container_sources.push(source);
+        if let Some(track) = &mut self.track {
+            track.container_sources.push(source);
         }
         self.append_block_header(BlockHeader {
             block_type,
@@ -260,10 +260,11 @@ impl Parser<'_> {
             let block_lines;
             (block_lines, lines) = lines.split_at(n_lines as usize);
 
-            if self.track
+            if let Some(track) = &self.track
                 && flags & (types::BLOCK_CONTAINER_OPENER | types::BLOCK_CONTAINER_CLOSER) != 0
             {
-                if let Some(&(beg, end, indent)) = self.container_sources.get(next_container_source)
+                if let Some(&(beg, end, indent)) =
+                    track.container_sources.get(next_container_source)
                 {
                     self.renderer.ptr.container_source(beg, end, indent);
                 }
@@ -309,11 +310,11 @@ impl Parser<'_> {
             }
 
             // Determine if we're in a tight list (md4c approach: check innermost container)
-            let is_in_tight_list = !self.track
+            let is_in_tight_list = self.track.is_none()
                 && self.n_containers > 0
                 && !self.containers[(self.n_containers - 1) as usize].is_loose;
             let is_read_by_consumer =
-                self.track && self.renderer.ptr.leaf_source(block_type, block_lines);
+                self.track.is_some() && self.renderer.ptr.leaf_source(block_type, block_lines);
 
             // Process leaf blocks — skip <p> enter/leave in tight lists
             if !is_in_tight_list || block_type != BlockType::P {

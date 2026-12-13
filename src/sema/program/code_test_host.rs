@@ -6,8 +6,8 @@ use crate::hir::ImportPhase;
 use crate::hir_from_data::{DataModule, DataModuleTree, DataValue, HostValue, module_from_data};
 use crate::resolve::{
     CaseSensitivity, CodeHost, CodeImportKind, CodeOptions, CodeParseRequest, CodeRead,
-    CodeRequest, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
-    ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
+    CodeRequest, FinishedFile, HostPayload, HostResolution, JsDocComments, LoaderRequest,
+    MacroRequest, ParsedCode, ParsedFile, TransformRequest, TreeChange, is_declaration_file_name,
     parent_directory,
 };
 use bun_threading::io_thread_pool;
@@ -429,7 +429,7 @@ impl CodeHost for StatementsHost {
             host_values,
             payload: Some(Box::new(ParsePayload {
                 path: request.path.to_vec(),
-                reads_jsdoc: request.reads_jsdoc,
+                reads_jsdoc: request.jsdoc == JsDocComments::Read,
             })),
         }
     }

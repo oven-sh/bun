@@ -82,12 +82,18 @@ enum ClassHelper {
     MustBeCertain,
 }
 
+/// `Object.defineProperty(Constructor, "prototype", { writable: false })`
+struct LockOfPrototype {
+    callee: ExprId,
+    name: ExprId,
+    descriptor: ExprId,
+}
+
 struct CreateClassPlan {
     defines_both_sides: bool,
     define_properties: ResolvedReference,
     define_property: ExprId,
-    lock_prototype: Option<(ExprId, ExprId)>,
-    lock_prototype_callee: Option<ExprId>,
+    lock_prototype: Option<LockOfPrototype>,
     converts_keys: bool,
     builtins_are_locked: bool,
     prototype_name: PropertyKeyId,
@@ -698,8 +704,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     (plan.define_property, BuiltinId::ObjectDefineProperty),
                     slow_path,
                 );
-                if let Some(path) = plan.lock_prototype_callee {
-                    self.guard_builtin_path((path, BuiltinId::ObjectDefineProperty), slow_path);
+                if let Some(lock) = &plan.lock_prototype {
+                    let path = (lock.callee, BuiltinId::ObjectDefineProperty);
+                    self.guard_builtin_path(path, slow_path);
                 }
                 define
             } else {
@@ -739,9 +746,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.emit_written_descriptor(&plan, define, target, literal);
             }
         }
-        if let Some(lock) = plan.lock_prototype {
+        if let Some(lock) = &plan.lock_prototype {
             let (name, descriptor) = match is_in_this_file {
-                true => (self.lower_expression(lock.0), self.lower_expression(lock.1)),
+                true => (
+                    self.lower_expression(lock.name),
+                    self.lower_expression(lock.descriptor),
+                ),
                 false => self.emit_lock_of_prototype(&plan),
             };
             let holder = self.emit_builtin_itself(BuiltinId::Object);
@@ -1685,7 +1695,7 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let define_property = find_callee(hir, find_last_of_sequence(hir, define, 0)?)?;
         let mut builtins_are_locked = find_define_property(define_property)?;
-        let (mut lock_prototype, mut lock_prototype_callee) = (None, None);
+        let mut lock_prototype = None;
         if locks_prototype {
             let statements = find_statements(hir, create_class);
             let lock = match statements[..] {
@@ -1706,15 +1716,17 @@ impl FileLowering<'_, '_, '_, '_> {
                 return None;
             };
             let site = hir[site];
-            lock_prototype = Some((hir.id_at(site.args, 1), hir.id_at(site.args, 2)));
-            lock_prototype_callee = Some(path);
+            lock_prototype = Some(LockOfPrototype {
+                callee: path,
+                name: hir.id_at(site.args, 1),
+                descriptor: hir.id_at(site.args, 2),
+            });
         }
         Some(CreateClassPlan {
             defines_both_sides,
             define_properties,
             define_property,
             lock_prototype,
-            lock_prototype_callee,
             converts_keys,
             builtins_are_locked,
             prototype_name: {

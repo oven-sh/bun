@@ -502,6 +502,11 @@ extern "C" void Bun__JSThreads__wakeWhenSettled(JSGlobalObject* globalObject, En
     uncheckedDowncast<JSPromise>(JSValue::decode(promise))->performPromiseThenWithContext(vm, globalObject, wake, wake, jsUndefined(), jsNull());
 }
 
+extern "C" void Bun__JSThreads__abandonLocks()
+{
+    ThreadLocks::suspend();
+}
+
 extern "C" void Bun__JSThreads__shutDown(VM* vm)
 {
     vm->group()->scheduler().shutDownThreads();

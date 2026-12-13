@@ -102,6 +102,12 @@ enum Tag {
 
 const USUAL_BYTES: usize = 256;
 
+/// Those of `CanonicalInput::known` that begin with the first `compared` bytes.
+struct Candidates<'a> {
+    known: &'a [Box<[u8]>],
+    compared: usize,
+}
+
 struct Writer<'a, 's> {
     input: &'a CanonicalInput<'a, 's>,
     locals: SmallVec<[SymbolId; 8]>,
@@ -109,9 +115,7 @@ struct Writer<'a, 's> {
     found: CanonicalFunction,
     root: FnId,
     is_unsupported: bool,
-    /// Those of `CanonicalInput::known` that begin with the first `compared` bytes.
-    known: Option<&'a [Box<[u8]>]>,
-    compared: usize,
+    candidates: Option<Candidates<'a>>,
 }
 
 pub(super) fn canonical_function(
@@ -128,8 +132,7 @@ pub(super) fn canonical_function(
         },
         root: function,
         is_unsupported: false,
-        known: input.known,
-        compared: 0,
+        candidates: input.known.map(|known| Candidates { known, compared: 0 }),
     };
     writer.function(function);
     (!writer.is_unsupported).then_some(writer.found)
@@ -149,18 +152,18 @@ impl Writer<'_, '_> {
     }
 
     fn may_become_known(&mut self) -> bool {
-        let Some(known) = self.known else {
+        let Some(candidates) = &mut self.candidates else {
             return true;
         };
-        let written = &self.found.bytes[self.compared..];
+        let (known, from) = (candidates.known, candidates.compared);
+        let written = &self.found.bytes[from..];
         if written.is_empty() {
             return !known.is_empty();
         }
-        let from = self.compared;
         let start = known.partition_point(|it| &it[from..] < written);
         let count = known[start..].partition_point(|it| it[from..].starts_with(written));
-        self.known = Some(&known[start..start + count]);
-        self.compared = self.found.bytes.len();
+        candidates.known = &known[start..start + count];
+        candidates.compared = self.found.bytes.len();
         count != 0
     }
 

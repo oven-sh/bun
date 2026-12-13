@@ -6,7 +6,10 @@
 
 use crate::atom::Atom;
 use crate::check::services::SignatureKind;
-pub use crate::node::{Kind, Node, NodeBases, NodeData, Part, RangeSet, ToNode};
+pub use crate::node::{
+    IncludeArrowFunctions, IncludeClassComputedPropertyName, Kind, Node, NodeBases, NodeData, Part,
+    RangeSet, ToNode,
+};
 use crate::session::{Arena, ArenaBox, ArenaVec, Session};
 use crate::util::{FxHashMap, FxHashSet, SharedSort, out_of_bounds};
 use bun_alloc::BlockChunk;
@@ -2640,6 +2643,15 @@ pub enum TupleMemberType {
     Optional,
 }
 
+/// The `...` that a tuple element starts with.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum TupleDots {
+    None,
+    Rest,
+    /// `...name?: T`, which isn't a rest element (`getTupleElementFlags`).
+    BeforeOptional,
+}
+
 #[derive(Copy, Clone, Debug)]
 pub struct TupleElem {
     pub ty: TypeNodeId,
@@ -2650,13 +2662,23 @@ pub struct TupleElem {
     pub member_type: TupleMemberType,
     pub name: Atom,
     pub optional: bool,
-    pub rest: bool,
-    /// It starts with `...`. `...name?: T` does but isn't `rest` (`getTupleElementFlags`).
-    pub has_dots: bool,
+    pub dots: TupleDots,
     /// Position of its first token: the `...`, the name, or the type.
     pub start: u32,
     /// `node.End()`
     pub end: u32,
+}
+
+impl TupleElem {
+    #[inline]
+    pub fn is_rest(&self) -> bool {
+        self.dots == TupleDots::Rest
+    }
+
+    #[inline]
+    pub fn has_dots(&self) -> bool {
+        self.dots != TupleDots::None
+    }
 }
 
 /// `Attributes` of an `ImportTypeNode`, by their `Token`.

@@ -329,7 +329,7 @@ pub(crate) mod Jest {
             let properties = jsc::JSPropertyIterator::init(
                 global_object,
                 from.to_object(global_object)?,
-                jsc::JSPropertyIteratorOptions::new(false, true),
+                jsc::JSPropertyIteratorOptions::with_values(),
             )?;
             while let Some((name, value)) = properties.next()? {
                 to.put(global_object, &*name, value);

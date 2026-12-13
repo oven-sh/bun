@@ -2041,7 +2041,7 @@ impl FetchTasklet {
         let is_stream = matches!(body, HTTPRequestBody::ReadableStream(_));
         // An upgraded connection tunnels its "body", so those bytes are not counted.
         if is_stream && !fetch_options.upgraded_connection {
-            fetch_tasklet.declared_request_body_len = fetch_options.stream_framing.content_length;
+            fetch_tasklet.declared_request_body_len = fetch_options.stream_framing.content_length();
         }
 
         let fetch_tasklet = RefPtr::from(fetch_tasklet);
@@ -2053,7 +2053,6 @@ impl FetchTasklet {
         };
 
         let signal_store = &tasklet.signal_store;
-        let mut signals = signal_store.to_with_backpressure();
         // The callback keeps a request on HTTP/1.1. Under `rejectUnauthorized:
         // false` its verdict is not enforced, so a request pinned to h2/h3
         // goes ahead without it.
@@ -2067,8 +2066,6 @@ impl FetchTasklet {
             && !advisory_on_pinned_protocol
         {
             signal_store.cert_errors.store(true, Ordering::Relaxed);
-        } else {
-            signals.cert_errors = None;
         }
 
         // This task gets queued on the HTTP thread.
@@ -2087,7 +2084,7 @@ impl FetchTasklet {
             http::async_http::Options {
                 proxy_settings,
                 proxy_headers: fetch_options.proxy_headers,
-                signals: Some(signals),
+                signals: Some(signal_store.to_with_backpressure()),
                 unix_socket_path: Some(&tasklet.unix_socket_path),
                 disable_timeout: Some(fetch_options.disable_timeout),
                 idle_timeout_seconds: fetch_options.idle_timeout_seconds,
@@ -2385,7 +2382,6 @@ impl FetchTasklet {
             return;
         };
         sink.ended.set(true);
-        sink.done.set(true);
         let is_native = matches!(
             sink.source.get(),
             SourceHandle::ByteStream(_) | SourceHandle::FileReader(_)
@@ -2412,7 +2408,6 @@ impl FetchTasklet {
             return None;
         }
         sink.ended.set(true);
-        sink.done.set(true);
         sink.source.take().detach(&self.global_this);
         sink.task.take()
     }

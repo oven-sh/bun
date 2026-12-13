@@ -12,7 +12,7 @@ use bun_sort::SortByNumber;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use super::{Around, Level, Printer, append_printed_name, is_truthy};
+use super::{Around, Level, PrintedOperand, Printer, append_printed_name, is_truthy};
 use crate::ir::generated::SourceRange;
 use crate::load::test_runner_names::written_name_of_local;
 use crate::lower::FileLowering;
@@ -289,9 +289,10 @@ impl Printer<'_, '_, '_, '_, '_> {
                     left,
                     right,
                 } => self.does_nothing(left) && self.does_nothing(right),
-                ExprKind::Binary { op, left, .. } => {
-                    matches!(self.find_left_constant(op, left), Some((_, false)))
-                }
+                ExprKind::Binary { op, left, .. } => matches!(
+                    self.find_printed_operand(op, left),
+                    Some(PrintedOperand::Left(_))
+                ),
                 _ => false,
             }
     }

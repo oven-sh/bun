@@ -3720,7 +3720,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = prop.value;
                     }
                     let element = PatParent::Prop(pat, p);
-                    self.element_default(prop.value, element, Parent::PatPropDefault(p));
+                    self.element_default(prop.value, element);
                     self.pat(prop.value, element, flags);
                     self.associated_declaration = associated;
                     self.scope_change_of = scope_change_of;
@@ -3734,7 +3734,7 @@ impl<'f, 's> Binder<'f, 's> {
                         self.associated_declaration = elem.pat;
                     }
                     let element = PatParent::Elem(pat, e);
-                    self.element_default(elem.pat, element, Parent::PatElemDefault(e));
+                    self.element_default(elem.pat, element);
                     self.pat(elem.pat, element, flags);
                     self.associated_declaration = associated;
                 }
@@ -3744,7 +3744,7 @@ impl<'f, 's> Binder<'f, 's> {
 
     /// Binds the default of the binding element `element`, whose name is `name`.
     /// `checkVariableLikeDeclaration` returns before it reaches the default of an alias.
-    fn element_default(&mut self, name: PatId, element: PatParent, parent: Parent) {
+    fn element_default(&mut self, name: PatId, element: PatParent) {
         let default = element.initializer(self.f);
         if default.is_none() {
             return;
@@ -3753,7 +3753,7 @@ impl<'f, 's> Binder<'f, 's> {
         let was_unchecked = self.is_unchecked;
         self.is_unchecked |= matches!(self.f[name].kind, PatKind::Ident(_))
             && self.b.required_by(self.f, name).is_some();
-        self.conditional_default(default, parent);
+        self.conditional_default(default, element.parent_of_initializer());
         self.is_unchecked = was_unchecked;
     }
 
@@ -4845,13 +4845,13 @@ impl<'f, 's> Binder<'f, 's> {
                 for e in elems.iter() {
                     let elem = &self.f[e];
                     // A `RestType`, or a `NamedTupleMember` with a `DotDotDotToken`.
-                    if elem.has_dots || elem.member_type == TupleMemberType::Rest {
+                    if elem.has_dots() || elem.member_type == TupleMemberType::Rest {
                         self.note_infer(elem.written, InferPosition::Rest);
                     }
                     // `T?` and `...T` without a name are separate nodes, which
                     // `isResolvedByTypeAlias` doesn't look through.
                     self.by_alias =
-                        by_alias && (elem.name.is_some() || !elem.optional && !elem.rest);
+                        by_alias && (elem.name.is_some() || !elem.optional && !elem.is_rest());
                     // Whichever of `ty` and `written` contains the other.
                     self.ty(match elem.member_type {
                         TupleMemberType::Optional => elem.ty,

@@ -228,7 +228,7 @@ impl Checker<'_, '_> {
         let index = self.exprs_by_kind(file);
         for &this in index.of(ExprTag::This) {
             let node = hir.node(this);
-            let code = match hir.kind(hir.get_this_container(node, false, false)) {
+            let code = match hir.kind(hir.get_this_container(node)) {
                 Kind::ModuleDeclaration => 2331,
                 Kind::EnumDeclaration => 2332,
                 _ => continue,

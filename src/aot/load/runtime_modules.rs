@@ -604,7 +604,7 @@ mod tests {
     #[test]
     fn a_file_that_waits_for_its_name_declares_nothing_for_other_files() {
         use bun_sema::hir::ModuleName;
-        use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+        use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
         let runtime = runtime_modules();
         let session = Session::new();
         let atoms = Interner::new_in(&session);
@@ -619,7 +619,7 @@ mod tests {
                 script_kind: None,
                 experimental_decorators: false,
                 every_file_is_a_module: true,
-                reads_jsdoc: false,
+                jsdoc: JsDocComments::Ignored,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
@@ -643,7 +643,7 @@ mod tests {
     #[test]
     fn the_part_that_every_file_sees_asks_and_declares_what_the_whole_file_does() {
         use bun_sema::hir::ModuleName;
-        use bun_sema_parser::{CompileParseOptions, parse_for_compile};
+        use bun_sema_parser::{CompileParseOptions, JsDocComments, parse_for_compile};
         let runtime = runtime_modules();
         let session = Session::new();
         let atoms = Interner::new_in(&session);
@@ -658,7 +658,7 @@ mod tests {
                 script_kind: None,
                 experimental_decorators: false,
                 every_file_is_a_module: true,
-                reads_jsdoc: false,
+                jsdoc: JsDocComments::Ignored,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };

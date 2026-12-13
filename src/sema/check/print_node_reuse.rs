@@ -1353,7 +1353,7 @@ impl<'p> Printer<'_, 'p, '_> {
                         self.indent = outer;
                         return None;
                     };
-                    let dots: &[u8] = if elem.has_dots { b"..." } else { b"" };
+                    let dots: &[u8] = if elem.has_dots() { b"..." } else { b"" };
                     parts.push(if elem.name.is_some() {
                         let question: &[u8] = if elem.optional { b"?" } else { b"" };
                         // `emitRestType`, `emitOptionalType`
@@ -2026,7 +2026,7 @@ impl<'p> Printer<'_, 'p, '_> {
         let scope = bound.type_scope[query.idx()];
         let this = hir.node(first_identifier(hir, expr));
         let declared = |symbol: SymbolId| symbol.is_some().then(|| files.sym(file, symbol));
-        let symbol = match hir.data(hir.get_this_container(this, false, false)) {
+        let symbol = match hir.data(hir.get_this_container(this)) {
             // A script has no symbol, and a module can be named by an `import` type.
             NodeData::File => return true,
             NodeData::Stmt(s) => match hir[s].kind {

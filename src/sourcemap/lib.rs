@@ -971,7 +971,7 @@ pub(crate) fn parse_json(source: &[u8], hint: ParseUrlResultHint) -> crate::Resu
         }
 
         let mut psm = map_data;
-        psm.external_source_names = source_paths_slice.unwrap();
+        psm.external_source_names = source_paths_slice.unwrap().into_boxed_slice();
         Some(Arc::new(psm))
     } else {
         None

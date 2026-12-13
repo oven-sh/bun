@@ -358,6 +358,11 @@ pub mod options {
         MetafileJson,
         #[strum(serialize = "metafile-markdown")]
         MetafileMarkdown,
+        #[strum(serialize = "declaration")]
+        Declaration,
+        /// `index.aot.ts`: `index.js` with its types, which `--aot` compiles.
+        #[strum(serialize = "aot-source")]
+        AotSource,
     }
 
     impl OutputKind {

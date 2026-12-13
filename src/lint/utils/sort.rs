@@ -17,6 +17,13 @@ pub use bun_collections::index_sort::{
     sort_slice_unstable_by_key as sort_unstable_by_key,
 };
 
+/// `"asc"` or `"desc"` in a rule's options.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SortOrder {
+    Ascending,
+    Descending,
+}
+
 /// Returns a hash table's items sorted by `key`, which must be unique. The table's own order depends on the machine, so
 /// printed output must never follow it.
 pub fn collect_sorted_by_key<T, K: Ord>(

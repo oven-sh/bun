@@ -144,11 +144,15 @@ pub(crate) struct ContentsInput<'a, 's> {
 
 const FILES_LOOKED_AT_IN_A_RUN: usize = 64;
 
-struct LookInput<'a, 's> {
-    files: &'a Files<'s>,
-    is_test_run: bool,
+#[derive(Copy, Clone)]
+struct FilesOfRun<'a> {
     whose: &'a [WhoseFile],
     rejects_uncompiled_code: &'a [bool],
+}
+
+struct LookInput<'a, 's> {
+    files: &'a Files<'s>,
+    run: Option<FilesOfRun<'a>>,
 }
 
 fn mocks_module_that_it_does_not_spell(files: &Files<'_>, file: FileId) -> bool {
@@ -239,7 +243,9 @@ impl FoundInFiles {
         };
         let (builtins, contents) = (&source.builtins, &source.contents);
         self.names_added.extend_from_slice(builtins.names_added());
-        if input.is_test_run && input.whose[file.idx()] != WhoseFile::OfProduct {
+        if let Some(run) = input.run
+            && run.whose[file.idx()] != WhoseFile::OfProduct
+        {
             (self.replaced_members).extend_from_slice(builtins.replaced_members());
             (self.opened_holders).extend_from_slice(builtins.opened_holders());
             let of_run = &source.of_run;
@@ -252,7 +258,7 @@ impl FoundInFiles {
         let stores_loader_functions = builtins.stores_loader_functions();
         let mocks_any_module =
             builtins.hands_mock_on() || mocks_module_that_it_does_not_spell(files, file);
-        let any_module_loads_again = !input.is_test_run
+        let any_module_loads_again = input.run.is_none()
             && (!builtins.keys_taken_out_of_module_cache().is_empty()
                 || builtins.loses_sight_of_module_cache()
                 || builtins.resets_modules());
@@ -262,7 +268,7 @@ impl FoundInFiles {
             false => {
                 let loads =
                     LoadsByUnknown::new(names.loads_by_unknown_name, names.loads_by_unknown_path);
-                match input.rejects_uncompiled_code.get(file.idx()) {
+                match (input.run).and_then(|run| run.rejects_uncompiled_code.get(file.idx())) {
                     Some(true) => loads - LoadsByUnknown::PATH_OF_CODE_ON_DISK,
                     Some(false) | None => loads,
                 }
@@ -581,9 +587,10 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let whose_files = is_test_run.then(|| find_whose_files(&run_input));
     let look_input = LookInput {
         files,
-        is_test_run,
-        whose: whose_files.as_ref().map_or(&[], |(whose, _)| whose),
-        rejects_uncompiled_code: whose_files.as_ref().map_or(&[], |(_, alone)| alone),
+        run: whose_files.as_ref().map(|(whose, alone)| FilesOfRun {
+            whose,
+            rejects_uncompiled_code: alone,
+        }),
     };
     let runs = files.compiled_files().chunks(FILES_LOOKED_AT_IN_A_RUN);
     let mut runs: Vec<(&[FileId], FoundInFiles)> =
@@ -651,7 +658,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
     let asking = take(&mut all.ask_for_names_that_are_not_listed);
     let added_through_helpers = match asking.is_empty() {
         true => Vec::new(),
-        false => list_names_that_tests_may_add(files, look_input.whose),
+        false => list_names_that_tests_may_add(files, look_input.run.map_or(&[], |run| run.whose)),
     };
     for &file in &asking {
         let Some(source) = parsed_source(files, file) else {
@@ -719,7 +726,7 @@ pub(crate) fn collect_program_contents(input: ContentsInput<'_, '_>) -> ProgramC
         method_that_hands_out_global_object_may_come_out: all
             .method_that_hands_out_global_object_may_come_out,
         any_module_loads_again: match is_test_run {
-            true => run.loads.is_every_file,
+            true => run.loads.is_every_file(),
             false => all.any_module_loads_again,
         },
         loads_by_unknown_name: all.loads_by_unknown.contains(LoadsByUnknown::NAME),

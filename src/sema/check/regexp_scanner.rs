@@ -1436,23 +1436,27 @@ impl<'a> RegExpParser<'a> {
                 let property_value = self.scan_word_characters();
                 if self.pos == property_value_start {
                     self.error(1525, self.pos, 0);
-                } else if let Some(&is_general_category) = values
-                    && !match is_general_category {
-                        true => GENERAL_CATEGORY_VALUES.contains(property_value),
-                        false => SCRIPT_VALUES.contains(property_value),
+                } else if let Some(&value_set) = values
+                    && !match value_set {
+                        UnicodeValueSet::GeneralCategory => {
+                            GENERAL_CATEGORY_VALUES.contains(property_value)
+                        }
+                        UnicodeValueSet::Script => SCRIPT_VALUES.contains(property_value),
                     }
                 {
                     let (start, length) = (property_value_start, property_value.len());
                     self.error(1526, start, length);
                     // `getSpellingSuggestionForUnicodePropertyValue`
-                    match is_general_category {
-                        true => self.suggest(
+                    match value_set {
+                        UnicodeValueSet::GeneralCategory => self.suggest(
                             start,
                             length,
                             property_value,
                             GENERAL_CATEGORY_VALUES.iter(),
                         ),
-                        false => self.suggest(start, length, property_value, SCRIPT_VALUES.iter()),
+                        UnicodeValueSet::Script => {
+                            self.suggest(start, length, property_value, SCRIPT_VALUES.iter())
+                        }
                     }
                 }
             } else if self.pos == property_name_or_value_start {
@@ -1784,12 +1788,18 @@ fn levenshtein_with_max(s1: &[char], s2: &[char], max_value: f64) -> Option<f64>
     (distance <= max_value).then_some(distance)
 }
 
+#[derive(Clone, Copy)]
+enum UnicodeValueSet {
+    GeneralCategory,
+    Script,
+}
+
 bun_core::comptime_string_map! {
-    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set. `true` means
-    /// `General_Category` values. `false` means `Script` values, which `Script_Extensions` also accepts.
-    static NON_BINARY_UNICODE_PROPERTIES: bool = {
-        b"General_Category" => true, b"gc" => true,
-        b"Script" => false, b"sc" => false, b"Script_Extensions" => false, b"scx" => false,
+    /// `nonBinaryUnicodeProperties`: maps a property name or alias to its value set.
+    static NON_BINARY_UNICODE_PROPERTIES: UnicodeValueSet = {
+        b"General_Category" => UnicodeValueSet::GeneralCategory, b"gc" => UnicodeValueSet::GeneralCategory,
+        b"Script" => UnicodeValueSet::Script, b"sc" => UnicodeValueSet::Script,
+        b"Script_Extensions" => UnicodeValueSet::Script, b"scx" => UnicodeValueSet::Script,
     };
 }
 

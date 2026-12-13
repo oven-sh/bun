@@ -6,6 +6,8 @@ use super::shape::{IgnoreReturnTypes, IgnoreThisTypes, PartialMatch};
 use super::symbols::IterationUse;
 use super::*;
 use crate::bind::{Decl, FnOwner, Parent, PatParent};
+use crate::check::services::SignatureKind;
+use crate::check::symbols::IterationProtocol;
 use crate::util::SharedSort;
 use smallvec::SmallVec;
 
@@ -609,8 +611,7 @@ impl<'p, 's> Checker<'p, 's> {
                         origin: OriginKey::None,
                         is_enum: false,
                         stored_under: None,
-                        is_array_literal: false,
-                        is_array_pattern: true,
+                        array_clone: ArrayClone::OfPattern,
                         has_other_instantiation: false,
                     },
                 ))
@@ -923,7 +924,7 @@ impl<'p, 's> Checker<'p, 's> {
     /// `getContextualTypeForDecorator`
     fn type_of_decorator(&mut self, file: FileId, decorated: DecoratorOwner) -> Option<TypeId> {
         let sig = self.decorator_call_signature(file, decorated)?;
-        Some(self.type_of_signature(sig, false))
+        Some(self.type_of_signature(sig, SignatureKind::Call))
     }
 
     #[inline(never)]
@@ -2192,23 +2193,24 @@ impl<'p, 's> Checker<'p, 's> {
                 let func = self.get_containing_function(file, parent)?;
                 let declared =
                     self.declared_or_contextual_return_type(file, func, context_flags)?;
-                let is_async = hir[func].flags.contains(Flags::ASYNC);
+                let protocol = IterationProtocol::of(hir[func].flags);
                 if !star {
-                    let declared = self.members_with_iteration_return_type(declared, is_async);
+                    let declared = self.members_with_iteration_return_type(declared, protocol);
                     let types =
-                        self.iteration_type_of_generator_function_return_type(declared, is_async);
+                        self.iteration_type_of_generator_function_return_type(declared, protocol);
                     return types.y;
                 }
                 // An iterable that yields the contextual yield type.
-                let types = self.generator_return_types(declared, is_async);
+                let types = self.generator_return_types(declared, protocol);
                 let yielded = types.y.unwrap_or(TypeId::SILENT_NEVER);
                 let returned = self
                     .contextual_type(file, parent, context_flags)
                     .unwrap_or(TypeId::SILENT_NEVER);
                 let next = types.n.unwrap_or(TypeId::UNKNOWN);
-                let generator = self.generator_of(yielded, returned, next, false);
-                if is_async {
-                    let asynchronous = self.generator_of(yielded, returned, next, true);
+                let generator = self.generator_of(yielded, returned, next, IterationProtocol::Sync);
+                if protocol == IterationProtocol::Async {
+                    let asynchronous =
+                        self.generator_of(yielded, returned, next, IterationProtocol::Async);
                     return Some(self.union(&[generator, asynchronous]));
                 }
                 Some(generator)
@@ -2631,7 +2633,8 @@ impl<'p, 's> Checker<'p, 's> {
         // The type of a parameter is asked for while the call is resolved, so the call is not.
         let callee = self.chain_receiver(file, callee, chain).0;
         let callee = self.non_null_type(callee);
-        !self.signatures(callee, false).is_empty() || !self.signatures(callee, true).is_empty()
+        !self.signatures(callee, SignatureKind::Call).is_empty()
+            || !self.signatures(callee, SignatureKind::Construct).is_empty()
     }
 
     /// `getContextualSignature`: the signature a function expression is expected to have.
@@ -2718,7 +2721,7 @@ impl<'p, 's> Checker<'p, 's> {
                     ret: TypeId::UNRESOLVED,
                     this,
                     of: self.list(&found),
-                    is_union: true,
+                    composite: CompositeKind::Union,
                 }))
             }
         }
@@ -2734,7 +2737,7 @@ impl<'p, 's> Checker<'p, 's> {
     ) -> Option<SigId> {
         let required = self.required_own_params(file, func);
         let mut fitting: SmallVec<[SigId; 4]> = SmallVec::new();
-        for s in self.signatures(ty, false) {
+        for s in self.signatures(ty, SignatureKind::Call) {
             if !self.is_arity_smaller(s, required) {
                 fitting.push(s);
             }
@@ -2763,7 +2766,7 @@ impl<'p, 's> Checker<'p, 's> {
                     if !self.type_parameters_identical(&left, &right) {
                         return None;
                     }
-                    self.combine_member_signatures(so_far, sig, false)
+                    self.combine_member_signatures(so_far, sig, CompositeKind::Intersection)
                 }
             });
         }
@@ -3025,7 +3028,11 @@ impl<'p, 's> Checker<'p, 's> {
                         None => false,
                     };
                 }
-                c.check_generator_instantiation_assignability_to_return_type(t, is_async, None)
+                c.check_generator_instantiation_assignability_to_return_type(
+                    t,
+                    IterationProtocol::of(f.flags),
+                    None,
+                )
             });
             return Some(fitting);
         }
@@ -3142,10 +3149,14 @@ impl<'p, 's> Checker<'p, 's> {
 
     /// `getContextualTypeForReturnExpression`, `getContextualTypeForYieldOperand`: returns the
     /// union members of a generator's return type that have an iteration return type.
-    fn members_with_iteration_return_type(&mut self, declared: TypeId, is_async: bool) -> TypeId {
+    fn members_with_iteration_return_type(
+        &mut self,
+        declared: TypeId,
+        protocol: IterationProtocol,
+    ) -> TypeId {
         if self.is_union(declared) {
             self.filter(declared, |c, t| {
-                let types = c.iteration_type_of_generator_function_return_type(t, is_async);
+                let types = c.iteration_type_of_generator_function_return_type(t, protocol);
                 types.r.is_some()
             })
         } else {
@@ -3174,9 +3185,9 @@ impl<'p, 's> Checker<'p, 's> {
         let mut declared = self.declared_or_contextual_return_type(file, func, context_flags)?;
         if f.flags.contains(Flags::GENERATOR) {
             // Its return value is the last result delivered to the consumer of the iterator.
-            let is_async = f.flags.contains(Flags::ASYNC);
-            declared = self.members_with_iteration_return_type(declared, is_async);
-            let types = self.iteration_type_of_generator_function_return_type(declared, is_async);
+            let protocol = IterationProtocol::of(f.flags);
+            declared = self.members_with_iteration_return_type(declared, protocol);
+            let types = self.iteration_type_of_generator_function_return_type(declared, protocol);
             declared = types.r?;
         }
         if f.flags.contains(Flags::ASYNC) {

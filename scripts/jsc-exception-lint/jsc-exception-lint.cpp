@@ -457,8 +457,10 @@ public:
   // Summaries of functions with visible bodies, for --export-summaries.
   static bool matchesAny(const std::string &file,
                          const std::vector<std::string> &unders) {
+    auto isVendored = [](StringRef s) { return s.contains("vendor/WebKit"); };
     for (const std::string &u : unders)
-      if (file.find(u) != std::string::npos)
+      if (file.find(u) != std::string::npos &&
+          (!isVendored(file) || isVendored(u)))
         return true;
     return false;
   }
@@ -490,8 +492,7 @@ public:
       if (!P.isValid())
         continue;
       std::string file = P.getFilename();
-      if (!matchesAny(file, under) ||
-          file.find("vendor/WebKit") != std::string::npos)
+      if (!matchesAny(file, under))
         continue;
       os << mangledKey(FD) << "\t" << summaryKey(FD) << "\t"
          << Summary::kindName(s.kind) << "\t" << s.exitStates << "\t"
@@ -847,9 +848,14 @@ private:
   }
 
   StateSet applyCallSummary(const FunctionDecl *FD, SourceLocation loc,
-                            const std::string &callee, const Summary &s,
-                            StateSet in, bool report, BodyResult &result,
-                            WalkCtx &ctx) {
+                            std::string callee, const Summary &s, StateSet in,
+                            bool report, BodyResult &result, WalkCtx &ctx) {
+    // It calls through a lambda, which has no exported summary.
+    const char *forwarder = "JSC::callWithCopyForThreads";
+    if (StringRef why = s.why;
+        why.consume_front("calls ") &&
+        (callee == forwarder || qualifiedName(FD) == forwarder))
+      callee = why.rsplit(" at ").first.str();
     switch (s.kind) {
     case Summary::Nothrow:
       return in;
@@ -1065,8 +1071,7 @@ private:
     if (file.find(m_onlyUnder) != std::string::npos)
       m_analyzer.analyzeFunction(FD);
     else if (!ExportSummaries.empty() &&
-             Analyzer::matchesAny(file, m_exportUnder) &&
-             file.find("vendor/WebKit") == std::string::npos)
+             Analyzer::matchesAny(file, m_exportUnder))
       m_analyzer.summarizeForExport(FD);
   }
 

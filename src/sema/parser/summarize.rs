@@ -8,8 +8,8 @@ pub use compile::{
     CompileParseOptions, parse_appended_expressions, parse_for_compile, parse_for_compile_in,
 };
 
-use crate::parser::FirstParseStage;
-use crate::{Options, Part, Rejection, Scratch};
+use crate::parser::{FirstParseStage, ReparsePlace};
+use crate::{ErrorOrder, Language, Options, Part, Rejection, Scratch};
 use bun_alloc::Arena;
 use bun_sema::atom::{Intern, Interner};
 use bun_sema::hir::{
@@ -174,7 +174,7 @@ fn parse_file(
     };
     // oxc treats it as a script no matter what's in it, and recovers from the error about a
     // top-level `await` expression.
-    let is_script_by_name = how.dialect.oxc && is_named([b".cjs", b".cts"]);
+    let is_script_by_name = how.dialect.is_oxc() && is_named([b".cjs", b".cts"]);
     if is_script_by_name && !how.dialect.script {
         return parse_file_as(scratch, as_script, text, atoms, false);
     }
@@ -183,7 +183,7 @@ fn parse_file(
     let (was_rejected, html_opens) = (is_rejected(&file), scratch.html_opens);
     let has_only_ambiguous_awaits = scratch.has_only_ambiguous_awaits;
     let may_be_script = html_opens.first.is_some() || has_only_ambiguous_awaits;
-    if how.dialect.module_or_script && !how.dialect.oxc && !how.dialect.script {
+    if how.dialect.module_or_script && !how.dialect.is_oxc() && !how.dialect.script {
         let is_module = file.has_module_syntax || file.rare_syntax & rare::IMPORT_META != 0;
         let is_same_in_a_script = match was_rejected {
             true => !may_parse_differently_as_script(text),
@@ -200,7 +200,7 @@ fn parse_file(
         scratch.recycle(script);
         return parse_file_as(scratch, how, text, atoms, false);
     }
-    if !how.dialect.oxc || how.dialect.script || !was_rejected && !may_be_script {
+    if !how.dialect.is_oxc() || how.dialect.script || !was_rejected && !may_be_script {
         return file;
     }
     // For oxc a file is a script unless something in it makes it a module. Only the constructs
@@ -263,7 +263,6 @@ fn parse_file_as(
     rejects_top_level_await: bool,
 ) -> Box<FileBuilder> {
     let ParseSettings { dialect, path, .. } = how;
-    let by_name = how.script_kind.is_none();
     let script_kind = how.script_kind.or_else(|| ScriptKind::from_file_name(path));
     let is_js = script_kind.is_some_and(ScriptKind::is_javascript);
     let is_json = is_json(path, how.script_kind);
@@ -272,16 +271,21 @@ fn parse_file_as(
         true => !dialect.script,
         false => how.every_file_is_a_module,
     };
+    let is_declaration_file =
+        how.script_kind.is_none() && bun_sema::resolve::is_declaration_file_name(path);
     let options = Options {
-        is_declaration_file: by_name && bun_sema::resolve::is_declaration_file_name(path),
-        is_jsx: is_js || is_json || script_kind == Some(ScriptKind::Tsx),
-        is_javascript: is_js || is_json,
-        is_json,
+        language: match script_kind {
+            _ if is_json => Language::Json,
+            _ if is_declaration_file => Language::Declaration,
+            Some(ScriptKind::Js | ScriptKind::Jsx) => Language::Jsx,
+            Some(ScriptKind::Tsx) => Language::Tsx,
+            Some(ScriptKind::Ts) | None => Language::Ts,
+        },
         // `flow-parser` treats `await` as a name outside an async function, even in a module.
         await_is_a_name: is_json
-            || (is_ecmascript || dialect.oxc) && dialect.script
-            || is_ecmascript && dialect.flow && !dialect.babel,
-        is_module_or_script: dialect.oxc
+            || (is_ecmascript || dialect.is_oxc()) && dialect.script
+            || is_ecmascript && dialect.flow && !dialect.is_babel(),
+        is_module_or_script: dialect.is_oxc()
             && !dialect.script
             && ![&b".mjs"[..], b".mts"].iter().any(|it| path.ends_with(it)),
         recovers: false,
@@ -316,7 +320,7 @@ fn parse_file_as(
                 && dialect == Dialect::default()
                 && !how.compiles
                 && !how.reads_as_bun_run
-                && !options.is_declaration_file
+                && options.language != Language::Declaration
                 && !options.await_is_a_name
         };
         if options.recovers
@@ -342,7 +346,7 @@ fn parse_file_as(
             }
             scratch.recycle(first);
             scratch.first_parse = std::mem::take(&mut scratch.recorded_first_parse);
-            scratch.first_parse.stage = FirstParseStage::Reparsed;
+            scratch.first_parse.stage = FirstParseStage::Reparsed(ReparsePlace::BetweenSpans);
             let second = once(options, scratch);
             scratch.first_parse = Default::default();
             return (second.map(|it| it.file)).map_err(|it| (it.why, it.at, it.after));
@@ -464,8 +468,12 @@ fn parse_file_as(
         // Nothing looks at the file any further. Its first error is the only thing reported.
         Err((why, at, _)) => {
             let is_too_deep = why == Rejection::TooDeep;
-            let is_first_in_text = dialect == Dialect::default();
-            let error = match scratch.error_before_rejection(is_first_in_text, text.len()) {
+            let order = if dialect == Dialect::default() {
+                ErrorOrder::Text
+            } else {
+                ErrorOrder::Reported
+            };
+            let error = match scratch.error_before_rejection(order, text.len()) {
                 Some(error) => error.clone(),
                 None => Diagnostic::new(DiagnosticKind::Parse, (at, 0), 1128, &[]),
             };
@@ -794,7 +802,7 @@ pub fn with_summary<R>(
                 then(*file, atoms)
             }
             Summary::InPlace(file) => {
-                let mut file = file.lend(arena, session);
+                let mut file = file.lend(arena);
                 file.finish_nodes();
                 file.text = std::borrow::Cow::Borrowed(text);
                 then(file, atoms)
@@ -918,7 +926,11 @@ impl<'t> Parts<'t> {
     ) -> Result<R, PartError> {
         let (text, scratch) = (self.text, self.scratch.get_or_insert_default());
         let options = |from: u32, until: u32| Options {
-            is_javascript,
+            language: if is_javascript {
+                Language::Js
+            } else {
+                Language::Ts
+            },
             dialect,
             part: Some(Part {
                 from,

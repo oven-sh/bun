@@ -277,13 +277,13 @@ impl Rule for PreferRegexLiterals {
     fn start<'a>(&self, file: &'a File<'a>) -> Option<()> {
         // Finding the calls requires resolving every name in the file. ESLint also finds `globalThis["Reg" + "Exp"]`.
         let may_be_computed = || file.mentions_any(&["global", "globalThis", "self", "window"]);
-        (file.mentions("RegExp") || !file.language().is_oxlint && may_be_computed()).then_some(())
+        (file.mentions("RegExp") || !file.language().is_oxlint() && may_be_computed()).then_some(())
     }
 
     fn narrow<'a>(&self, file: &'a File<'a>) -> On {
-        match file.language().is_oxlint {
-            true => On::new().exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
-            false => On::new().finish(),
+        match file.language().tool() {
+            Tool::Oxlint => On::new().exprs(&[ExprTag::New]).calls_named(&["RegExp"]),
+            Tool::Eslint => On::new().finish(),
         }
     }
 

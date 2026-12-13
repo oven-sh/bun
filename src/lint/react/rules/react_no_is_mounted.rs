@@ -24,39 +24,42 @@ impl Rule for NoIsMounted {
 
     fn start<'a>(&self, file: &'a File<'a>) -> Option<Self::State<'a>> {
         // oxlint only checks files that can contain JSX, and skips `this.#isMounted()`.
-        let is_candidate = match file.language().is_oxlint {
-            true => is_jsx(file) && file.mentions("isMounted"),
-            false => file.mentions("isMounted") || file.mentions("#isMounted"),
+        let is_candidate = match file.language().tool() {
+            Tool::Oxlint => is_jsx(file) && file.mentions("isMounted"),
+            Tool::Eslint => file.mentions("isMounted") || file.mentions("#isMounted"),
         };
         is_candidate.then(AncestorMemo::default)
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
-        let is_oxlint = cx.language().is_oxlint;
+        let tool = cx.language().tool();
         let Some(callee) = e.callee() else {
             return;
         };
         // oxlint accepts `this["isMounted"]` but not `this[isMounted]`. Its AST has a node for parentheses.
-        let is_called = match is_oxlint {
-            true => as_member_expression(callee).and_then(static_property_name).is_some_and(|it| it.is("isMounted")),
-            false => is_member_called(callee, "isMounted"),
+        let is_called = match tool {
+            Tool::Oxlint => {
+                as_member_expression(callee).and_then(static_property_name).is_some_and(|it| it.is("isMounted"))
+            }
+            Tool::Eslint => is_member_called(callee, "isMounted"),
         };
-        let is_this = |object: Expr| object.tag() == ExprTag::This && !(is_oxlint && object.is_parenthesized());
+        let is_this =
+            |object: Expr| object.tag() == ExprTag::This && !(tool == Tool::Oxlint && object.is_parenthesized());
         if !is_called || !callee.object().is_some_and(is_this) {
             return;
         }
         // oxlint doesn't count a pattern's property.
-        let is_method = |node: Node<'a>| match is_oxlint {
-            true => as_object_property(node).is_some() || as_method_definition(node).is_some(),
-            false => matches!(estree_type_name(node), "Property" | "MethodDefinition"),
+        let is_method = |node: Node<'a>| match tool {
+            Tool::Oxlint => as_object_property(node).is_some() || as_method_definition(node).is_some(),
+            Tool::Eslint => matches!(estree_type_name(node), "Property" | "MethodDefinition"),
         };
         if cx.state.find(Node::Expr(e), |_, parent| is_method(parent).then_some(())).is_none() {
             return;
         }
         // oxlint reports the call.
-        match is_oxlint {
-            true => cx.report(e, OXLINT),
-            false => cx.report(callee, NO_IS_MOUNTED),
+        match tool {
+            Tool::Oxlint => cx.report(e, OXLINT),
+            Tool::Eslint => cx.report(callee, NO_IS_MOUNTED),
         };
     }
 }

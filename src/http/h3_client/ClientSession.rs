@@ -13,7 +13,7 @@ use bun_uws::quic;
 
 use super::client_context::ClientContext;
 use super::encode;
-use super::stream::Stream;
+use super::stream::{RequestBody, Stream};
 use crate::h3_client as H3;
 use crate::http_thread::WriteMessageType;
 use crate::signals::Field as Signal;
@@ -253,7 +253,8 @@ impl ClientSession {
         }
         // RFC 9110 §9.2.2: the origin may have acted on a request that was written.
         let replay_safe = !st.headers_sent || st.peer_rejected || client.method.is_idempotent();
-        if client.flags.h3_retried || st.is_streaming_body || !replay_safe {
+        if client.flags.h3_retried || matches!(st.request_body, RequestBody::Stream) || !replay_safe
+        {
             self.detach_with(stream, true);
             return client.fail(err);
         }

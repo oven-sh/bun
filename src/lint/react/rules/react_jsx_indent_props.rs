@@ -24,10 +24,13 @@ const WRONG_INDENT: &Message = &Message::new(
 );
 
 /// Upstream's `line`. Upstream carries it over from one element to the next, whose own `<` resets it.
-#[derive(Copy, Clone, Default)]
-struct Line {
-    is_using_operator: bool,
-    current_operator: bool,
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum Line {
+    OutsideTernary,
+    /// Starts with `?` or `:`.
+    WithOperator,
+    /// Follows one that starts with `?` or `:`.
+    AfterOperator,
 }
 
 impl Rule for JsxIndentProps {
@@ -66,7 +69,7 @@ impl Rule for JsxIndentProps {
         ) {
             return;
         }
-        let mut line = Line::default();
+        let mut line = Line::OutsideTernary;
         let prop_indent = match self.indent.size() {
             None => i64::from(file.position(first_prop_node.span().start).column),
             Some(size) => self
@@ -106,13 +109,13 @@ impl JsxIndentProps {
         let src = strings::index_of_char_usize(src, b'\n')
             .and_then(|at| src.get(..at))
             .unwrap_or(src);
-        line.current_operator =
-            matches!(strings::trim_left(src, b" \t").first(), Some(b':' | b'?'));
-        if line.current_operator {
-            line.is_using_operator = true;
-        } else if strings::contains_char(src, b'<') {
-            line.is_using_operator = false;
-        }
+        *line = if matches!(strings::trim_left(src, b" \t").first(), Some(b':' | b'?')) {
+            Line::WithOperator
+        } else if strings::contains_char(src, b'<') || *line == Line::OutsideTernary {
+            Line::OutsideTernary
+        } else {
+            Line::AfterOperator
+        };
         strings::index_of_not_char(src, self.indent.character())
             .map_or(src.len() as i64, i64::from)
     }
@@ -127,13 +130,12 @@ impl JsxIndentProps {
         let mut nested_indent = indent;
         for node in nodes {
             let node_indent = self.get_node_indent(node.span(), &mut line, cx.file());
-            if line.is_using_operator
-                && !line.current_operator
+            if line == Line::AfterOperator
                 && !self.ignore_ternary_operator
                 && let Some(size) = self.indent.size()
             {
                 nested_indent = nested_indent.saturating_add(size);
-                line.is_using_operator = false;
+                line = Line::OutsideTernary;
             }
             if node_indent != nested_indent && is_node_first_in_line(cx.file(), node.span()) {
                 self.report(node.span(), nested_indent, node_indent, (opening, cx));

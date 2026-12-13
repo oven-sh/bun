@@ -32,38 +32,44 @@ const MISSING_GETTER_IN_TYPE: &Message =
 const MISSING_SETTER_IN_TYPE: &Message =
     &Message::new("missingSetterInType", "Setter is not present for type {{ name }}.");
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AccessorKind {
+    Setter,
+    Getter,
+}
+
 /// A `get` or `set` accessor in an object literal, class, interface or type literal.
 #[derive(Copy, Clone)]
 pub(super) struct Accessor<'a> {
     pub(super) key: Key<'a>,
     pub(super) func: Func<'a>,
-    pub(super) is_getter: bool,
+    pub(super) kind: AccessorKind,
 }
 
 impl<'a> Accessor<'a> {
     pub(super) fn from_prop(prop: Prop<'a>) -> Option<Self> {
-        let is_getter = match prop.kind() {
-            PropKind::Getter => true,
-            PropKind::Setter => false,
+        let kind = match prop.kind() {
+            PropKind::Getter => AccessorKind::Getter,
+            PropKind::Setter => AccessorKind::Setter,
             _ => return None,
         };
         Some(Accessor {
             key: prop.key()?,
             func: prop.func()?,
-            is_getter,
+            kind,
         })
     }
 
     pub(super) fn from_member(member: Member<'a>) -> Option<Self> {
-        let is_getter = match member.kind() {
-            MemberKind::Getter => true,
-            MemberKind::Setter => false,
+        let kind = match member.kind() {
+            MemberKind::Getter => AccessorKind::Getter,
+            MemberKind::Setter => AccessorKind::Setter,
             _ => return None,
         };
         Some(Accessor {
             key: member.key()?,
             func: member.func()?,
-            is_getter,
+            kind,
         })
     }
 }
@@ -73,13 +79,13 @@ fn are_equal_keys<'a>(file: &'a File<'a>, left: Key<'a>, right: Key<'a>) -> bool
     if let (KeyKind::Private(left), KeyKind::Private(right)) = (left.kind(), right.kind()) {
         return left == right;
     }
-    let is_oxlint = file.language().is_oxlint;
-    let name = |key: Key<'a>| match is_oxlint {
-        true => oxlint_static_name(key).map(Cow::Borrowed),
-        false => ast_utils::get_static_key_name(key),
+    let tool = file.language().tool();
+    let name = |key: Key<'a>| match tool {
+        Tool::Oxlint => oxlint_static_name(key).map(Cow::Borrowed),
+        Tool::Eslint => ast_utils::get_static_key_name(key),
     };
     let span = |key: Key<'a>| match key.kind() {
-        KeyKind::Computed(e) if is_oxlint => get_inner_expression(e).span(),
+        KeyKind::Computed(e) if tool == Tool::Oxlint => get_inner_expression(e).span(),
         _ => key.inner_span(file),
     };
     match (name(left), name(right)) {
@@ -124,22 +130,25 @@ impl AccessorPairs {
             return;
         };
         let is_paired = |other: &Accessor<'a>| {
-            other.is_getter != accessor.is_getter && are_equal_keys(cx.file(), other.key, accessor.key)
+            other.kind != accessor.kind && are_equal_keys(cx.file(), other.key, accessor.key)
         };
         let is_same = |other: &Accessor<'a>| {
-            other.is_getter == accessor.is_getter && are_equal_keys(cx.file(), other.key, accessor.key)
+            other.kind == accessor.kind && are_equal_keys(cx.file(), other.key, accessor.key)
         };
         // If a static name has several getters or setters, oxlint only looks at the last one.
-        let is_oxlint = cx.language().is_oxlint;
-        let uses_last_only = is_oxlint && accessor.key.name().is_some();
+        let tool = cx.language().tool();
+        let uses_last_only = tool == Tool::Oxlint && accessor.key.name().is_some();
         if accessors.iter().any(is_paired) || uses_last_only && accessors.iter().skip(i + 1).any(is_same) {
             return;
         }
-        let message = if accessor.is_getter { missing_setter } else { missing_getter };
+        let message = match accessor.kind {
+            AccessorKind::Getter => missing_setter,
+            AccessorKind::Setter => missing_getter,
+        };
         // oxlint reports at the key.
-        let report_span = match is_oxlint {
-            true => utils::oxlint::property_key_span(accessor.key, cx.file()),
-            false => ast_utils::get_function_head_loc(accessor.func),
+        let report_span = match tool {
+            Tool::Oxlint => utils::oxlint::property_key_span(accessor.key, cx.file()),
+            Tool::Eslint => ast_utils::get_function_head_loc(accessor.func),
         };
         cx.report(report_span, message)
             .data("name", ast_utils::get_function_name_with_kind(accessor.func));
@@ -158,7 +167,7 @@ impl AccessorPairs {
     /// True if an object literal in the file could be a property descriptor that gets reported.
     fn may_have_descriptors(&self, file: &File) -> bool {
         (self.set_without_get && file.mentions("set")
-            || self.get_without_set && !file.language().is_oxlint && file.mentions("get"))
+            || self.get_without_set && !file.language().is_oxlint() && file.mentions("get"))
             && (file.mentions("defineProperty") && file.mentions_any(&["Object", "Reflect"])
                 || file.mentions("Object") && file.mentions_any(&["create", "defineProperties"]))
     }
@@ -198,7 +207,7 @@ impl Rule for AccessorPairs {
             return;
         };
         let (mut has_getter, mut has_setter, mut key_of_setter) = (false, false, None);
-        let is_oxlint = cx.language().is_oxlint;
+        let is_oxlint = cx.language().is_oxlint();
         for prop in props {
             // oxlint only compares the name, however the key is written and whatever kind of property it is.
             let name = match (prop.key().map(Key::kind), prop.kind()) {
@@ -262,7 +271,7 @@ impl AccessorPairs {
                 Node::Class(class) if self.enforce_for_class_members => {
                     let is_static = member.is_static();
                     // An abstract accessor isn't a `MethodDefinition`, except in oxlint.
-                    let is_oxlint = cx.language().is_oxlint;
+                    let is_oxlint = cx.language().is_oxlint();
                     let methods = class.members().iter().filter(move |member| {
                         member.is_static() == is_static && (is_oxlint || !member.flags().contains(Flags::ABSTRACT))
                     });

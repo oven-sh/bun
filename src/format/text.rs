@@ -10,6 +10,14 @@ use bun_core::strings;
 
 pub(crate) use bun_lint::utils::text::{ends_with_ignore_ascii_case, to_lower_case};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommentKind {
+    /// `//`
+    Line,
+    /// `/* */`
+    Block,
+}
+
 pub(crate) const BOM: &[u8] = &strings::BOM::UTF8_BYTES;
 
 /// `/^\s/.test(text)`

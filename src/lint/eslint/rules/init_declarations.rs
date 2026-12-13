@@ -17,9 +17,9 @@ const NOT_INITIALIZED: &Message = &Message::new(
 );
 
 /// The options, shared with typescript-eslint's rule of the same name.
-pub struct Config {
-    pub is_never: bool,
-    ignore_for_loop_init: bool,
+pub enum Config {
+    Always,
+    Never { ignore_for_loop_init: bool },
 }
 
 /// A problem with a declarator, to report unless `declare` exempts it.
@@ -32,9 +32,19 @@ pub struct Finding<'a> {
 
 impl Config {
     pub fn new(options: &Options) -> Config {
-        Config {
-            is_never: options.str(0) == Some("never"),
-            ignore_for_loop_init: options.object(1).bool_or("ignoreForLoopInit", false),
+        match options.str(0) {
+            Some("never") => Config::Never {
+                ignore_for_loop_init: options.object(1).bool_or("ignoreForLoopInit", false),
+            },
+            _ => Config::Always,
+        }
+    }
+
+    #[inline]
+    fn accepts(&self, is_initialized: bool) -> bool {
+        match self {
+            Config::Always => is_initialized,
+            Config::Never { .. } => !is_initialized,
         }
     }
 
@@ -45,7 +55,7 @@ impl Config {
         };
         // Fast path for the common case.
         let is_in_loop = matches!(declaration.parent(), Node::Stmt(block) if block.is_loop());
-        if !is_in_loop && decl.init().is_some() != self.is_never {
+        if !is_in_loop && self.accepts(decl.init().is_some()) {
             return None;
         }
         self.check_slow_path(decl, declaration)
@@ -64,31 +74,29 @@ impl Config {
             _ => None,
         };
         let is_initialized = in_for_loop.unwrap_or_else(|| decl.init().is_some());
-        if is_initialized != self.is_never {
+        if self.accepts(is_initialized) {
             return None;
         }
         let name = decl.pat().as_ident()?;
         // For oxlint only a `const` has to be initialized.
-        let is_oxlint = decl.file().language().is_oxlint;
+        let is_oxlint = decl.file().language().is_oxlint();
         let has_to_be_initialized = match decl.var_kind() {
             VarKind::Var | VarKind::Let => false,
             VarKind::Const => true,
             VarKind::Using | VarKind::AwaitUsing => !is_oxlint,
         };
-        if self.is_never && has_to_be_initialized {
+        if matches!(self, Config::Never { .. }) && has_to_be_initialized {
             return None;
         }
         // The parameter of a `catch` is a `VarDecl` too.
         if declaration.tag() != StmtTag::Var {
             return None;
         }
-        let message = match self.is_never {
-            false if !is_initialized => INITIALIZED,
+        let message = match *self {
+            Config::Always => INITIALIZED,
             // With `ignoreForLoopInit` oxlint reports nothing at all.
-            true if is_initialized && !(self.ignore_for_loop_init && (in_for_loop.is_some() || is_oxlint)) => {
-                NOT_INITIALIZED
-            }
-            _ => return None,
+            Config::Never { ignore_for_loop_init: true } if in_for_loop.is_some() || is_oxlint => return None,
+            Config::Never { .. } => NOT_INITIALIZED,
         };
         Some(Finding {
             message,

@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use bun_ast::Loader;
+use bun_bundler::bytecode_order::Goal;
 use bun_bundler::options::{self, OutputFile};
 use bun_collections::StringArrayHashMap;
 use bun_core::strings;
@@ -30,7 +31,7 @@ use bun_sourcemap as SourceMap;
 use bun_sourcemap::SerializedSourceMap::SerializedSourceMap;
 use bun_sys::{self as Syscall, E, Fd, Stat, UnlinkOnDrop};
 
-use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload};
+use crate::compiled_program::{self, CompiledProgramInput, ImagePlace, Payload, SourcePathKind};
 use crate::executable_file::{
     ElfWriteError, ImageRange, MappedFile, Original, PayloadParts, TemplateBytes, find_code_range,
     with_executable_image, write_elf,
@@ -269,8 +270,12 @@ impl StandaloneModuleGraph {
         })
     }
 
-    /// `(entry, is_dir)`; `entry` is the basename, or the `name`-relative path when `recursive`.
-    pub fn readdir(&self, name: &[u8], recursive: bool) -> Option<Vec<(Box<[u8]>, bool)>> {
+    /// `(entry, kind)`; `entry` is the basename, or the `name`-relative path when `recursive`.
+    pub fn readdir(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Option<Vec<(Box<[u8]>, SourcePathKind)>> {
         let mut buf = path::Path::new();
         let found = self.directory_key(name, &mut buf)?;
         let mut listed = self.list_folder(found, recursive);
@@ -278,7 +283,7 @@ impl StandaloneModuleGraph {
         let (shared, folders) = others.unwrap_or_default();
         for folder in &folders {
             let more = self.list_folder(folder, recursive);
-            let is_new = |entry: &(Box<[u8]>, bool)| {
+            let is_new = |entry: &(Box<[u8]>, SourcePathKind)| {
                 let below = |folder: &[u8]| [folder, b"/", &entry.0[..]].concat();
                 !listed.iter().any(|it| it.0 == entry.0)
                     && self.is_named_at_root(&below(&shared), &below(folder))
@@ -293,8 +298,8 @@ impl StandaloneModuleGraph {
         }
         if !is_bun_standalone_file_path(name) {
             let name = path::without_trailing_sep(name);
-            listed.retain(|(below, is_folder)| {
-                self.holds_at_source_path(&[name, b"/", below].concat(), *is_folder)
+            listed.retain(|(below, kind)| {
+                self.holds_at_source_path(&[name, b"/", below].concat(), *kind)
             });
         }
         Some(listed)
@@ -305,23 +310,27 @@ impl StandaloneModuleGraph {
         keep_key_of_directory_with_code_alone(path::without_trailing_sep(path))
     }
 
-    pub(crate) fn list_folder(&self, name: &[u8], recursive: bool) -> Vec<(Box<[u8]>, bool)> {
+    pub(crate) fn list_folder(
+        &self,
+        name: &[u8],
+        recursive: bool,
+    ) -> Vec<(Box<[u8]>, SourcePathKind)> {
         let mut prefix: Vec<u8> = Vec::with_capacity(name.len() + 1);
         prefix.extend_from_slice(name);
         prefix.push(b'/');
 
-        let mut seen: StringArrayHashMap<bool> = StringArrayHashMap::new();
-        let mut push = |key: &[u8], is_dir: bool| {
+        let mut seen: StringArrayHashMap<SourcePathKind> = StringArrayHashMap::new();
+        let mut push = |key: &[u8], kind: SourcePathKind| {
             if key.len() <= prefix.len() || !key.starts_with(&prefix) {
                 return;
             }
             let rel = &key[prefix.len()..];
             if recursive {
-                let _ = seen.put(rel, is_dir);
+                let _ = seen.put(rel, kind);
             } else if let Some(sep) = strings::index_of_char(rel, b'/') {
-                let _ = seen.put(&rel[..sep as usize], true);
+                let _ = seen.put(&rel[..sep as usize], SourcePathKind::Directory);
             } else {
-                let _ = seen.put(rel, is_dir);
+                let _ = seen.put(rel, kind);
             }
         };
         // An entry point that was compiled ahead of time is listed below, under the name of its source, and so is an embedded copy of that source, which has a later record with the same module.
@@ -355,7 +364,7 @@ impl StandaloneModuleGraph {
                     && compiled_program::find_written_file(key).is_none()
             };
             if !is_listed_below(index, key) && !is_removed() && !self.has_file_vanished(key) {
-                push(key, false);
+                push(key, SourcePathKind::File);
             }
         }
         for key in self.dirs.keys() {
@@ -363,7 +372,7 @@ impl StandaloneModuleGraph {
                 && !compiled_program::is_removed_by_program(key)
                 && !self.has_folder_vanished(key)
             {
-                push(key, true);
+                push(key, SourcePathKind::Directory);
             }
         }
         let mut push_with_folders = |key: &[u8]| {
@@ -373,10 +382,10 @@ impl StandaloneModuleGraph {
                 && let Some(length) = strings::index_of_char(&key[end..], b'/')
             {
                 end += length as usize;
-                push(&key[..end], true);
+                push(&key[..end], SourcePathKind::Directory);
                 end += 1;
             }
-            push(key, false);
+            push(key, SourcePathKind::File);
         };
         compiled_program::for_each_written_file(name, &mut push_with_folders);
         if let Some(program) = &self.compiled_program {
@@ -385,21 +394,21 @@ impl StandaloneModuleGraph {
                 source_path.clear();
                 source_path.extend_from_slice(entry_point.source_path);
                 path::to_portable_in_place::<u8>(&mut source_path);
-                push(&source_path, false);
+                push(&source_path, SourcePathKind::File);
             }
             program.for_each_module_below(name, &mut |path| {
                 let mut end = prefix.len();
                 while recursive && let Some(length) = strings::index_of_char(&path[end..], b'/') {
                     end += length as usize;
-                    push(&path[..end], true);
+                    push(&path[..end], SourcePathKind::Directory);
                     end += 1;
                 }
-                push(path, false);
+                push(path, SourcePathKind::File);
                 true
             });
         }
 
-        let mut out: Vec<(Box<[u8]>, bool)> = Vec::with_capacity(seen.count());
+        let mut out: Vec<(Box<[u8]>, SourcePathKind)> = Vec::with_capacity(seen.count());
         for (k, v) in seen.iter() {
             out.push((Box::<[u8]>::from(&k[..]), *v));
         }
@@ -469,7 +478,7 @@ pub struct BytecodeModule {
     pub source: BunString,
     /// The path the bytecode is keyed on.
     pub origin_path: &'static [u8],
-    pub is_esm: bool,
+    pub goal: Goal,
     /// The payload the module's cache entry is in, and where in it.
     pub bytecode: *mut [u8],
     pub bytecode_entry_offset: u32,
@@ -553,7 +562,10 @@ impl StandaloneModuleGraph {
             each(BytecodeModule {
                 source: file.to_wtf_string(),
                 origin_path: file.bytecode_origin_path,
-                is_esm: file.module_format != ModuleFormat::Cjs,
+                goal: match file.module_format {
+                    ModuleFormat::Cjs => Goal::Script,
+                    ModuleFormat::None | ModuleFormat::Esm => Goal::Module,
+                },
                 bytecode: file.bytecode,
                 bytecode_entry_offset: file.bytecode_entry_offset,
             });
@@ -1099,10 +1111,10 @@ impl File {
                 let mut stored =
                     SourceMap::ParsedSourceMap::from_internal(parts.mapping_blob.into());
 
-                // PERF: `external_source_names` is `Vec<Box<[u8]>>` so we
+                // PERF: `external_source_names` owns its names so we
                 // copy the section bytes. Could switch
                 // the field to `Vec<&'static [u8]>` for the standalone path.
-                let file_names: Vec<Box<[u8]>> = (parts.file_names.iter())
+                let file_names: Box<[Box<[u8]>]> = (parts.file_names.iter())
                     .map(|name| Box::from(serialized.get(name.get()).unwrap_or_default()))
                     .collect();
                 let decompressed_contents_slice: Vec<std::sync::OnceLock<Vec<u8>>> =
@@ -2816,10 +2828,7 @@ pub(crate) fn download_to_path(
             // `refresher.end()` below is sufficient: no fallible call sits between
             // `refresher.start` and it, so every exit path (including the
             // error returns after it) ends the node exactly once.
-            // Note: reshaped for borrowck — `get_http_proxy_for` borrows
-            // `env` for the proxy URL lifetime; read the bool first.
             let reject_unauthorized = env.get_tls_reject_unauthorized();
-            let http_proxy: Option<bun_url::URL<'_>> = env.get_http_proxy_for(&url);
             refresher.start(b"Downloading", 0);
 
             let mut async_http = bun_http::AsyncHTTP::init_sync(
@@ -2828,7 +2837,6 @@ pub(crate) fn download_to_path(
                 Default::default(),
                 b"",
                 b"",
-                http_proxy,
                 bun_http::ProxySettings::from_env(env),
                 bun_http::FetchRedirect::Follow,
             );

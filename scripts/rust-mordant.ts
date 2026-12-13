@@ -94,7 +94,8 @@ if (process.env.MORDANT_BIN_DIR === undefined) {
 if (args.includes("--build")) process.exit(0);
 
 if (!args.includes("--baseline")) {
-  process.exit(mordant(TARGETS, ["--keep-going", ...(args.length ? args : ["--deny-stale-baseline"])]));
+  const isPartial = args.some(arg => /^(-p|--(package|exclude|lib|bins?|tests?|benche?s?|examples?)(=|$))/.test(arg));
+  process.exit(mordant(TARGETS, ["--keep-going", ...(isPartial ? [] : ["--deny-stale-baseline"]), ...args]));
 }
 
 // Write mode replaces a crate's section from every rustc process, and a run

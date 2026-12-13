@@ -391,6 +391,9 @@ fn main() -> ExitCode {
             || !left_out.is_empty()
             || meta.partly_built(&units).next().is_some())
     {
+        if let Some(finished) = &mut finished {
+            finished["success"] = Json::Bool(false);
+        }
         print_finished(&output, finished);
         return fail(
             "`--deny-stale-baseline` and `--lower-baseline` need a run over the whole workspace \
@@ -441,7 +444,7 @@ fn main() -> ExitCode {
         });
     }
     let (mut errors, mut over_baseline_lines) = (false, Vec::new());
-    let mut counts = stale_baseline::Counts::default();
+    let mut counts = stale_baseline::Counts::new(&analyses);
     for analysis in analyses {
         let (root, baseline) = (&meta.workspace_root, baseline.as_deref());
         let (failed, over) = report::report(
@@ -498,40 +501,37 @@ fn main() -> ExitCode {
             over_baseline::run_summary(&over_baseline_lines),
         );
     }
-    let mut is_stale = false;
+    let mut baseline_failed = false;
     if let Some(first) = units.first().filter(|_| stale != Stale::Ignore && !errors) {
         let compiled = units.iter().map(|it| &it.unit).chain(&build_scripts);
         let baseline_of = |unit: &records::Unit| {
             let package = meta.package_of(&unit.src)?.manifest_path.parent()?;
             Some(baseline_file::find(package, baseline.as_deref()?, false)?.1)
         };
-        if let Err(src) = counts.add_compilations(&facts, compiled, baseline_of) {
-            print_finished(&output, finished);
-            return fail(format_args!(
-                "`{}` left no count of its findings; remove `{}`, then run again",
-                src.display(),
-                facts.parent().unwrap_or(&facts).display(),
-            ));
-        }
         let mut printer = Printer::new(&meta.workspace_root, &output, styled, Some(first));
-        if stale == Stale::Lower {
-            eprintln!(
-                "mordant: took {} finding(s) out of the baseline",
-                counts.lower()
-            );
-        } else if let gone @ 1.. = counts.report(&meta.workspace_root, &mut printer, first) {
-            is_stale = true;
-            printer.plain(
-                Severity::Error,
-                format!(
-                    "mordant: the baseline allows {gone} finding(s) that are gone; edit it as \
-                     shown above, or run again with `--lower-baseline`"
-                ),
-            );
+        let gone = (counts.add_compilations(&facts, compiled, baseline_of)).and_then(|()| {
+            if stale == Stale::Lower {
+                let gone = counts.lower()?;
+                eprintln!("mordant: took {gone} finding(s) out of the baseline");
+                return Ok(0);
+            }
+            counts.report(&meta.workspace_root, &mut printer, first)
+        });
+        let message = match gone {
+            Ok(0) => None,
+            Ok(gone) => Some(format!(
+                "the baseline allows {gone} finding(s) that are gone; edit it as shown above, or \
+                 run again with `--lower-baseline`"
+            )),
+            Err(message) => Some(message),
+        };
+        if let Some(message) = message {
+            baseline_failed = true;
+            printer.plain(Severity::Error, format!("mordant: {message}"));
         }
     }
     if let Some(finished) = &mut finished {
-        finished["success"] = Json::Bool(!errors && !over && !is_stale);
+        finished["success"] = Json::Bool(!errors && !over && !baseline_failed);
     }
     // When `unused_pub` printed an error, `over-baseline.txt` stays as it was.
     if !errors
@@ -549,7 +549,7 @@ fn main() -> ExitCode {
     }
     print_finished(&output, finished);
     // What cargo exits with when a crate fails to compile.
-    if errors || over || is_stale {
+    if errors || over || baseline_failed {
         ExitCode::from(101)
     } else {
         ExitCode::SUCCESS

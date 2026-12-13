@@ -2163,3 +2163,49 @@ fn a_stale_baseline_is_not_judged_by_a_part_of_the_workspace() {
     let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
     assert_eq!(kept, baseline);
 }
+
+#[test]
+fn a_baseline_that_does_not_parse_is_left_alone() {
+    let baseline = "<<<<<<< HEAD\n[demo]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let root = stale_workspace("stale_broken", "fn main() {}\n", baseline);
+    for flag in [DENY_STALE, "--lower-baseline"] {
+        let out = stderr_failed(&cargo_mordant_with(&root, &[flag], &[]), 101);
+        assert!(out.contains("error: mordant: could not read `"), "{out}");
+    }
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_baseline_that_cannot_be_lowered_fails_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = "[mordant]\nbaseline = \"tests/baseline.toml\"\n";
+    let baseline = "[demo]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let files = [
+        ("src/main.rs", "fn main() {}\n"),
+        ("mordant.toml", config),
+        ("tests/baseline.toml", baseline),
+    ];
+    let root = workspace("stale_read_only", &files);
+    let set_mode = |mode| {
+        fs::set_permissions(root.join("tests"), fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    set_mode(0o555);
+    let out = cargo_mordant_with(&root, &["--lower-baseline"], &[]);
+    set_mode(0o755);
+    let out = stderr_failed(&out, 101);
+    assert!(out.contains("error: mordant: could not write `"), "{out}");
+}
+
+#[test]
+fn the_entries_of_a_workspace_lint_that_is_off_are_not_stale() {
+    let baseline = "[demo]\n\"options_as_enum:src/main.rs\" = 1\n";
+    let root = stale_workspace("stale_disabled", "fn main() {}\n", baseline);
+    let config = format!("{MORDANT_TOML}disabled = [\"options_as_enum\"]\n");
+    fs::write(root.join("mordant.toml"), config).expect("write the configuration");
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}

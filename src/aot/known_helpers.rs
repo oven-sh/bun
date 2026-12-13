@@ -12,7 +12,7 @@ mod tests;
 pub use self::find::{
     BindingValues, Certainty, FileHelpers, HeldFunction, KnownFunction, KnownReference,
 };
-use self::held_early::find_files_held_early;
+use self::held_early::find_load_order;
 pub(crate) use self::held_early::imports_drain_microtasks;
 pub use self::private_state::{FilePrivateStates, StateOwner};
 pub use self::published::{Helper, Shape};
@@ -135,10 +135,13 @@ impl KnownHelpers {
             return known;
         }
         let table = Table::get(&signatures);
-        let held_early = OnceLock::new();
+        let load_order = OnceLock::new();
         for_each_mut(&mut found, in_parallel, &|(file, candidates, helpers)| {
-            let is_held_early =
-                || held_early.get_or_init(|| find_files_held_early(files))[file.idx()];
+            let is_held_early = || {
+                load_order
+                    .get_or_init(|| find_load_order(files))
+                    .is_held_early(*file)
+            };
             *helpers = find::find_in_file(
                 files,
                 *file,
@@ -159,6 +162,25 @@ impl KnownHelpers {
                 .functions()
                 .any(|(_, function)| reads_private_state(function.shape.helper()));
             known.files[file.idx()] = helpers;
+        }
+        let mut imports: Vec<_> = files
+            .compiled_files()
+            .iter()
+            .map(|&file| (file, Box::default()))
+            .collect();
+        for_each_mut(&mut imports, in_parallel, &|(file, imports)| {
+            let find_order = || load_order.get_or_init(|| find_load_order(files));
+            *imports = find::find_imported_helpers(files, *file, &known.files, &find_order);
+        });
+        for (file, imports) in imports {
+            if imports.is_empty() {
+                continue;
+            }
+            let order = load_order.get_or_init(|| find_load_order(files));
+            let (hir, bound) = (files.hir(file), files.bound(file));
+            let functions_may_run_early =
+                order.is_held_early(file) && find::exports_function_declaration(hir, bound);
+            known.files[file.idx()].set_imports(imports, functions_may_run_early);
         }
         if has_private_state {
             known.private_states.resize_with(file_count, OnceLock::new);
@@ -190,6 +212,11 @@ impl KnownHelpers {
     pub fn has_functions(&self, file: FileId) -> bool {
         let helpers = self.file(file);
         helpers.is_some_and(|helpers| helpers.functions().len() != 0)
+    }
+
+    /// Whether the file has helpers or imports helpers of another file.
+    pub fn may_call_helpers(&self, file: FileId) -> bool {
+        self.has_functions(file) || self.file(file).is_some_and(FileHelpers::has_imports)
     }
 
     pub fn function(&self, file: FileId, function: FnId) -> Option<&KnownFunction> {
@@ -268,6 +295,20 @@ impl KnownHelpers {
         };
         let known = self.function(file, held.definition)?;
         (values.holds_from_the_start && known.relies_on_facts).then_some(known)
+    }
+
+    /// Like `certain_callee`, where the helper may be one of another file. What it names are names of that file.
+    pub fn certain_callee_of_any_file(
+        &self,
+        files: &Files<'_>,
+        file: FileId,
+        callee: ExprId,
+    ) -> Option<&KnownFunction> {
+        self.certain_callee(files, file, callee).or_else(|| {
+            let symbol = KnownHelpers::find_called_symbol(files, file, callee)?;
+            let (defined_in, function) = self.file(file)?.imported_function(symbol)?;
+            self.function(defined_in, function)
+        })
     }
 
     /// The function that `name` holds for good once its file has run, if all that it calls is known by then.

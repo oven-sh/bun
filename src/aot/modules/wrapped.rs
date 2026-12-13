@@ -429,7 +429,7 @@ impl Finder<'_, '_> {
         }
         let known = self
             .helpers
-            .certain_callee(self.files, self.file, site.callee)?;
+            .certain_callee_of_any_file(self.files, self.file, site.callee)?;
         let shape = classify(known.shape)?;
         let callback = self.find_callback(hir.id_at(site.args, 0), shape.takes_literal)?;
         if !self.can_be_body(callback, shape.kind, ThisOfBody::Unknown) {
@@ -631,9 +631,9 @@ impl Finder<'_, '_> {
             let known = self.helpers.function(self.file, factory);
             return known.is_some_and(|known| known.shape.helper() == Helper::Require);
         }
-        let Some(known) = self
-            .helpers
-            .certain_callee(self.files, self.file, site.callee)
+        let Some(known) =
+            self.helpers
+                .certain_callee_of_any_file(self.files, self.file, site.callee)
         else {
             return false;
         };
@@ -672,7 +672,10 @@ impl Finder<'_, '_> {
         if let Some(around) = outermost_first.find_map(|&it| self.candidate_of_callback(it)) {
             return Some(SiteTime::WithBodyOf(around));
         }
+        let helpers = self.helpers.file(self.file);
+        let may_run_early = helpers.is_some_and(|helpers| helpers.functions_may_run_early());
         Some(SiteTime::At(match hir[outermost].kind {
+            FnKind::Decl if may_run_early => 0,
             FnKind::Decl => end_of_head,
             _ => end_of_head.max(hir[outermost].start),
         }))
@@ -1174,7 +1177,7 @@ pub(super) fn is_closed_bundle(
         return false;
     };
     finder.collect_exported_symbols();
-    finder.collect_candidates(helpers.has_functions(file));
+    finder.collect_candidates(helpers.may_call_helpers(file));
     let end_of_head = finder.find_end_of_head();
     finder.read_mentions(end_of_head);
     finder.refuse_misfits();
@@ -1201,7 +1204,7 @@ fn find_in_file(
         return FileModules::default();
     };
     finder.collect_exported_symbols();
-    finder.collect_candidates(helpers.has_functions(file));
+    finder.collect_candidates(helpers.may_call_helpers(file));
     let once_callbacks = finder.find_once_callbacks();
     if finder.candidates.is_empty() {
         return FileModules {
@@ -1551,6 +1554,48 @@ var require_a = __commonJS({ "src/a.js"(exports) { exports.a = 1; } });
 lazy();
 "#;
         assert_eq!(holders_of(&[("main.mjs", main)], "main.mjs"), ["require_a"]);
+    }
+
+    #[test]
+    fn a_wrapper_that_another_file_defines_is_known() {
+        let shared = "var e = (cb, mod) => () => (mod || cb((mod = { exports: {} }).exports, mod), mod.exports);\nexport { e };";
+        let chunk = r#"import { e } from "./shared.mjs";
+var a = e((exports) => { exports.a = 1; }), b = e((exports, module) => { module.exports = a(); });
+export function run() { return b(); }
+"#;
+        let load = "const chunk = await import('./chunk.mjs'); chunk.run();";
+        let holders = |shared: &str, chunk: &str, load: &str| {
+            let files = [
+                ("main.mjs", load),
+                ("chunk.mjs", chunk),
+                ("shared.mjs", shared),
+            ];
+            holders_of(&files, "chunk.mjs")
+        };
+        assert_eq!(holders(shared, chunk, load), ["a", "b"]);
+        assert_eq!(
+            holders(shared, chunk, "import { run } from './chunk.mjs'; run();"),
+            ["a", "b"]
+        );
+        assert_eq!(
+            holders(shared, &chunk.replace("{ e }", "{ e as e2 }"), load),
+            [""; 0]
+        );
+        let stored_again = format!("{shared}\nexport function change() {{ e = null; }}");
+        assert_eq!(holders(&stored_again, chunk, load), [""; 0]);
+        let behind_code = format!("globalThis.start();\n{shared}");
+        assert_eq!(holders(&behind_code, chunk, load), [""; 0]);
+        let ring = format!("import './chunk.mjs';\n{shared}");
+        assert_eq!(holders(&ring, chunk, load), [""; 0]);
+        let required = "export const load = () => import.meta.require('./chunk.mjs');";
+        assert_eq!(holders(shared, chunk, required), [""; 0]);
+        let called_by_the_body = chunk.replace(
+            "export function run() { return b(); }",
+            "export function run() { return value; } export const value = b();",
+        );
+        assert_eq!(holders(shared, &called_by_the_body, required), ["a", "b"]);
+        let in_two_statements = chunk.replace("), b = e(", ");\nvar b = e(");
+        assert_eq!(holders(shared, &in_two_statements, required), ["a"]);
     }
 
     #[test]

@@ -174,6 +174,17 @@ export function appendGenerator(target: unknown[], items: Generator<unknown>): v
   for (const value of items) $arrayPush(target, value);
 }
 
+$visibility = "Private";
+export function splitIterable(taken: unknown[], rest: unknown[], items: Iterable<unknown>, count: number): void {
+  let left = count;
+  for (const value of items) {
+    if (left > 0) {
+      left--;
+      $arrayPush(taken, value);
+    } else $arrayPush(rest, value);
+  }
+}
+
 declare function $isArrayIterator(value: unknown): boolean;
 declare function $isMapIterator(value: unknown): boolean;
 declare function $isSetIterator(value: unknown): boolean;

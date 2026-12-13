@@ -228,6 +228,7 @@ const ITERATION_HELPERS: &[BuiltinId] = &[
     BuiltinId::CompilerHelpersCloseIteratorAfterThrow,
     BuiltinId::CompilerHelpersAppendGenerator,
     BuiltinId::CompilerHelpersAppendIterable,
+    BuiltinId::CompilerHelpersSplitIterable,
     BuiltinId::CompilerHelpersTakeFromIterable,
     BuiltinId::CompilerHelpersNextOfStepsOverText,
 ];

@@ -308,6 +308,25 @@ export default b.declarations(
       },
       implementation: b.compiled("prelude/iterator-consumers", "appendGenerator"),
     },
+    splitIterable: {
+      args: { taken: b.instance("Array"), rest: b.instance("Array"), items: b.any, count: b.any },
+      returns: b.undefined,
+      capability: "js",
+      throws: true,
+      runsOnlyOperandCode: true,
+      runsUnseenCode: false,
+      uses: {
+        taken: [b.readsContents(), b.writesContents()],
+        rest: [b.readsContents(), b.writesContents()],
+        items: [
+          b.runs("Iterate"),
+          b.iteratedValuesStoredIn(b.slot("taken", "element")),
+          b.iteratedValuesStoredIn(b.slot("rest", "element")),
+        ],
+        count: b.inspected,
+      },
+      implementation: b.compiled("prelude/iterator-consumers", "splitIterable"),
+    },
     takeFromIterable: {
       args: { items: b.any, count: b.any },
       returns: b.instance("Array").holding({ element: b.iterated("items") }).fresh,

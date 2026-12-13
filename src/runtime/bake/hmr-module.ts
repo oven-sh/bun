@@ -49,6 +49,7 @@ const enum ESMProps {
   stars,
   load,
   isAsync,
+  loadAsync,
 }
 
 /** Given an Id, return the module namespace object.
@@ -125,6 +126,10 @@ export class HMRModule {
   importers = new Set<HMRModule>();
   /** import.meta.hot.data rewrites to this */
   data: any = {};
+  /** What `loadModuleAsync` has returned. */
+  loading: Promise<HMRModule> | HMRModule | null = null;
+  /** An update can come before the last one has loaded. */
+  updates = 0;
 
   constructor(id: Id, isCommonJS: boolean) {
     this.id = id;
@@ -140,6 +145,7 @@ export class HMRModule {
   require(id: Id) {
     try {
       const mod = loadModuleSync(id, true, this);
+      if (side === "server" && pythonModules.has(id)) return mod.exports.default;
       return mod.esm ? (mod.cjs ??= toCommonJS(mod.exports)) : mod.cjs.exports;
     } catch (e: any) {
       if (e instanceof AsyncImportError) {
@@ -339,6 +345,7 @@ export function loadModuleSync(id: Id, isUserDynamic: boolean, importer: HMRModu
       if (importer) {
         mod.importers.add(importer);
       }
+      if (side === "server" && pythonModules.has(id)) Bun.python(mod.exports, false);
       return mod;
     }
   }
@@ -414,6 +421,7 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
       if (importer) {
         mod.importers.add(importer);
       }
+      if (side === "server" && pythonModules.has(id)) return Bun.python(mod.exports, true)?.then(() => mod) ?? mod;
       return mod;
     }
   }
@@ -440,9 +448,10 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
   } else {
     // ESM
     if (IS_BUN_DEVELOPMENT) assertUnloadedESM(loadOrEsmModule);
-    const { [ESMProps.imports]: deps, [ESMProps.load]: load } = loadOrEsmModule;
+    const { [ESMProps.imports]: deps, [ESMProps.loadAsync]: load = loadOrEsmModule[ESMProps.load] } = loadOrEsmModule;
 
     mod = prepareModule(mod, id, false, importer);
+    mod.loading = null;
 
     let list: (HMRModule | Promise<HMRModule>)[], isAsync: boolean;
     try {
@@ -460,20 +469,25 @@ export function loadModuleAsync<IsUserDynamic extends boolean>(
 
     // Running finishLoadModuleAsync synchronously when there are no promises is
     // not a performance optimization but a behavioral correctness issue.
-    return isAsync
+    return (mod.loading = isAsync
       ? Promise.all(list).then(
-          list => finishLoadModuleAsync(mod, load, list),
-          e => {
+          unlessUpdated(mod, list => finishLoadModuleAsync(mod, load, list)),
+          unlessUpdated(mod, e => {
             mod.state = State.Stale;
             throw e;
-          },
+          }),
         )
       : finishLoadModuleAsync(
           mod,
           load,
           list as HMRModule[], // no promises as by assert above
-        );
+        ));
   }
+}
+
+function unlessUpdated(mod: HMRModule, next: (value: any) => Promise<HMRModule> | HMRModule) {
+  const { updates } = mod;
+  return (value: any) => (mod.updates === updates ? next(value) : loadModuleAsync(mod.id, false, null));
 }
 
 function finishLoadModuleAsync(mod: HMRModule, load: UnloadedESM[3], modules: HMRModule[]) {
@@ -485,17 +499,17 @@ function finishLoadModuleAsync(mod: HMRModule, load: UnloadedESM[3], modules: HM
     mod.imports = modules;
     if (p) {
       return p.then(
-        () => {
+        unlessUpdated(mod, () => {
           mod.state = State.Loaded;
           finishESMExports(mod, exportsBefore);
           if (shouldPatchImporters) patchImporters(mod);
           return mod;
-        },
-        e => {
+        }),
+        unlessUpdated(mod, e => {
           mod.state = State.Error;
           mod.failure = e;
           throw e;
-        },
+        }),
       );
     }
     finishESMExports(mod, exportsBefore);
@@ -734,14 +748,23 @@ function disposeModules(toDispose: Set<HMRModule>): Promise<void>[] {
   return disposePromises;
 }
 
+function markStale(mod: HMRModule) {
+  const { selfAccept } = mod;
+  mod.state = State.Stale;
+  mod.updates++;
+  mod.selfAccept = null;
+  mod.depAccepts = null;
+  return selfAccept;
+}
+
 /** Returns a promise for each module that still loads, or that threw. */
 function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   const promises: Promise<HMRModule>[] = [];
+  // Python must not see old modules, since it cannot be patched.
+  const marked =
+    side === "server" && pythonModules.size > 0 && new Map([...toReload].map(mod => [mod, markStale(mod)]));
   for (const mod of toReload) {
-    mod.state = State.Stale;
-    const selfAccept = mod.selfAccept;
-    mod.selfAccept = null;
-    mod.depAccepts = null;
+    const selfAccept = marked ? marked.get(mod) : markStale(mod);
 
     let modOrPromise: HMRModule | Promise<HMRModule>;
     try {
@@ -770,8 +793,66 @@ function reloadModules(toReload: Set<HMRModule>): Promise<HMRModule>[] {
   return promises;
 }
 
+/** Server. What they may import. Python runs the imports by itself. See `_bun_build.py`. */
+const pythonModules = new Map<Id, Set<Id>>();
+const pathsForPython = new Map<Id, string>();
+const pythonImporter = /* @__PURE__ */ new HMRModule("python:", true);
+declare const Bun: { python: (...args: unknown[]) => any };
+
+function requireForPython(id: Id) {
+  if (pythonModules.has(id)) return pythonImporter.require(id);
+  const isNew = loadModuleAsync(id, false, pythonImporter) instanceof Promise;
+  const mod = registry.get(id)!;
+  if (mod.state !== State.Pending || !mod.esm) return mod.esm ? mod.exports : mod.cjs.exports;
+  Bun.python(mod.loading, false, undefined, isNew ? Bun.python() : 0);
+  const forward =
+    (_, trap) =>
+    (_, ...args) =>
+      Reflect[trap](mod.exports ?? {}, ...args);
+  return new Proxy({}, new Proxy({}, { get: forward }));
+}
+
+/** Python copies what it imports, so that a module has to run again with its imports. */
+function addPythonModules(modules: Record<Id, UnloadedModule>) {
+  const changed = new Set(Object.keys(modules).filter(id => unloadedModuleRegistry[id]));
+  for (const id in modules) {
+    const before = pythonModules.get(id);
+    pythonModules.delete(id);
+    if (modules[id][ESMProps.exports]?.[0] !== "__bunPython") continue;
+    const imports = new Set<Id>();
+    const note = (id: Id) => (imports.add(id), id);
+    const stub: any = { __proto__: pythonImporter, require: note, dynamicImport: note, requireBuiltin() {} };
+    modules[id][ESMProps.load](stub);
+    const [path, table, others] = stub.exports.__bunPython;
+    for (const key in table) {
+      const other = typeof table[key] === "function" && table[key]();
+      if (!imports.has(other)) continue;
+      if (key[1] === "\0") pathsForPython.set(other, key.slice(2));
+      (pythonImporter.depAccepts ??= {})[other] = { modules: [other], cb() {}, single: true };
+    }
+    others();
+    delete stub.requireBuiltin;
+    stub.require = requireForPython;
+    stub.dynamicImport = (id, options) => pythonImporter.dynamicImport(id, options);
+    Bun.python(path, false, [], table);
+    pythonModules.set(id, imports);
+    pathsForPython.set(id, path);
+    const load = (mayWait: boolean) => (mod: HMRModule) => Bun.python((mod.exports = Bun.python(path)), mayWait);
+    modules[id] = [[], [], [], load(false), false, load(true)];
+    // What has no file comes again with its importers.
+    if (path[0] !== "/" && before?.symmetricDifference(imports).size === 0) (changed.delete(id), delete modules[id]);
+  }
+  for (const id of changed) {
+    for (const [importer, imports] of pythonModules) if (imports.has(id)) changed.add(importer);
+  }
+  const paths = [...changed].flatMap(id => pathsForPython.get(id) ?? []);
+  if (paths.length > 0) Bun.python(null, paths);
+  for (const id of changed) modules[id] ??= unloadedModuleRegistry[id];
+}
+
 /** Called when modules are replaced. */
 export async function replaceModules(modules: Record<Id, UnloadedModule>, sourceMapId?: SourceMapURL) {
+  if (side === "server") addPythonModules(modules);
   Object.assign(unloadedModuleRegistry, modules);
 
   emitEvent("bun:beforeUpdate", null);

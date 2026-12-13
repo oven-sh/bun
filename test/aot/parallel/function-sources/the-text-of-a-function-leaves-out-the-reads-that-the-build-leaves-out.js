@@ -13,7 +13,7 @@ const forms = [
     return 2;
   },
   function () {
-    (void later, typeof later, !later);
+    (void later, typeof later, later === 1);
     [later, { a: later }];
     let later = 1;
     return 3;

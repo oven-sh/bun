@@ -20,6 +20,7 @@ pub mod c_str_list;
 pub mod ci_info;
 pub mod comptime_string_map;
 pub mod error;
+pub mod fork;
 pub mod hint;
 pub mod result;
 pub mod scoped;

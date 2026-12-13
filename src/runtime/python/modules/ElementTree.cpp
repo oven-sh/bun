@@ -86,7 +86,7 @@ struct PyElement : PyObject {
 
 static Maybe mergeAttributes(JSValue attributes, const Args& args)
 {
-    PyDict* keywords = args.keywords ? args.keywordsAsDict() : nullptr;
+    PyDict* keywords = args.keywords ? TRY(args.keywordsAsDict()) : nullptr;
     if (!attributes && keywords && (attributes = *keywords->pop(ID(attrib))) && !isAnyDict(attributes))
         return typeError("attrib must be dict or frozendict, not %T", attributes);
     if (!attributes)
@@ -209,7 +209,7 @@ DEF(Element, __setstate__)(PyElement* self, JSValue state)
     self->setText(orNone(values[2]), isExactList(orNone(values[2])));
     self->setTail(orNone(values[3]), isExactList(orNone(values[3])));
     if (JSValue children = values[4]) {
-        Values items = TRY(isList(children) ? asList(children) : typeError("'_children' is not a list"))->span();
+        Values items = TRY(givesList(children) ? asList(children) : typeError("'_children' is not a list"))->span();
         TRY(self->replace(0, self->count, { items.begin(), std::ranges::find_if_not(items, PyElement::check) }) && !hasError());
     }
     if (values[1] || values[4])

@@ -22,6 +22,7 @@ use crate::load::contents::load_names::{
 use crate::load::plugin_modules::FOLDER_OF_DATABASE_NAMESPACE;
 use crate::load::sources::{SourceKind, parsed_source};
 use crate::module_keys::DATABASE_NAMESPACE;
+use bun_ast::python::SET_UP_NAMESPACE;
 use bun_core::strings;
 use bun_resolve_builtins::Alias;
 use bun_sema::atom::Atom;
@@ -124,6 +125,9 @@ pub(super) fn request_folders_of_databases_first(
     };
     let mut folders = Vec::new();
     for &database in files.compiled_files() {
+        if namespace_of(database) == Some(SET_UP_NAMESPACE) {
+            folders.push((database, true));
+        }
         if namespace_of(database) != Some(DATABASE_NAMESPACE) {
             continue;
         }
@@ -461,7 +465,10 @@ fn scan_file(files: &Files<'_>, sources: &Sources, program: Program, file: FileI
         externals: Vec::new(),
         failures: Vec::new(),
     };
-    let sites = scanner.scan_sites();
+    let mut sites = scanner.scan_sites();
+    if scanner.hir.meets_python {
+        scanner.leave_python_to_loader(&mut sites);
+    }
     if parsed_source(files, file).is_some_and(|source| source.parse_failure.is_some()) {
         debug_assert!(sites.is_empty());
         let site = ImportSiteKind::ExportFrom(ExportId(0));
@@ -543,6 +550,46 @@ impl FileScanner<'_, '_> {
             ImportSpecifier::Pattern { .. }
             | ImportSpecifier::OneOf(_)
             | ImportSpecifier::Unknown => self.scan_computed_site(site, answer, asks_loader),
+        }
+    }
+
+    /// The compiled file that has the name of a Python module only serves as an entry point.
+    fn leave_python_to_loader(&mut self, sites: &mut [ScannedSite]) {
+        let files = self.files;
+        let find_key = |module: ModuleRef| {
+            let ModuleRef::File(file) = module else {
+                return None;
+            };
+            let &CodeAnswer::File(set_up) = files.compiled(file)?.code_answers.first()? else {
+                return None;
+            };
+            let name = parsed_source(files, set_up)?.plugin_module.as_ref();
+            let name = name.filter(|it| *it.namespace == *SET_UP_NAMESPACE)?;
+            let query = parsed_source(files, file)?.file_with_query.as_ref();
+            let query = query.map_or(&[][..], |it| &it.query);
+            Some(files.atoms.intern(&[&name.path, query].concat()))
+        };
+        let mut leave = |module: &mut ModuleRef| {
+            let specifier = find_key(*module)?;
+            (self.externals).push((specifier, ExternalKind::UncompiledCode));
+            *module = ModuleRef::External {
+                importer: self.file,
+                specifier,
+                type_attribute: None,
+            };
+            Some(*module)
+        };
+        for (site, answer) in self.compiled.analysis.import_sites.iter().zip(sites) {
+            match (site.kind, answer) {
+                (ImportSiteKind::RequireResolve(_) | ImportSiteKind::ImportMetaResolve(_), _) => {}
+                (_, ScannedSite::Module(module)) => _ = leave(module),
+                (_, ScannedSite::Candidates(range)) => {
+                    let spelled = &mut self.spellings[range.start as usize..range.end as usize];
+                    let left = spelled.iter_mut().filter_map(|it| leave(&mut it.module));
+                    self.candidates.extend(left);
+                }
+                _ => {}
+            }
         }
     }
 

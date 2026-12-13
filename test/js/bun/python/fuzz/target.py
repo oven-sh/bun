@@ -110,11 +110,13 @@ def show(x, depth):
     if function:
         return name_of(kind) + ' ' + function(x, depth)
     result = name_of(kind)
+    if result == 'Object' and x is show.world():
+        return 'globalThis'
     for base in mro_of(kind) or ():
         if function := KINDS.get(id(base)):
             result += function(x, depth)
             break
-        if type(represent := dict_of(base).get('__repr__')) is types.WrapperDescriptorType:
+        if type(represent := dict_of(base).get('__repr__')) is types.WrapperDescriptorType and name_of(base) != 'Object':
             try:
                 result += short(represent(x)) if depth else ''
             except BaseException as error:
@@ -124,12 +126,13 @@ def show(x, depth):
         for name, member in list(dict_of(base).items()) if base is not type else ():
             if type(member) is types.MemberDescriptorType or (show.deeply and type(member) is types.GetSetDescriptorType and member.__name__ == '__dict__'):
                 try:
-                    result += f' {member.__name__}={show(member.__get__(x), depth - 1)}'
+                    result = result.removesuffix(text := f' {member.__name__}={show(member.__get__(x), depth - 1)}') + text
                 except (AttributeError, TypeError):
                     pass
     return result
 
 
+show.world = functools.cache(lambda: __import__('js').globalThis)
 show.deeply = False  # Asking for __dict__ changes how an object is stored.
 
 
@@ -145,7 +148,8 @@ def E(error):
 def T(error):
     places, traceback = [], BaseException.__traceback__.__get__(error)
     while traceback:
-        places.append(f'{(code := traceback.tb_frame.f_code).co_name}:{code.co_filename[-2:] == ".c" or traceback.tb_lineno}:{traceback.tb_lasti}')
+        if (code := traceback.tb_frame.f_code).co_filename == 'program' or 'twins' not in sys.modules:
+            places.append(f'{code.co_name}:{code.co_filename[-2:] == ".c" or traceback.tb_lineno}:{traceback.tb_lasti}')
         traceback = traceback.tb_next
     try:
         text = short(str(error))
@@ -172,7 +176,7 @@ def C(source, mode='exec', flags=0, optimize=-1):
 
 def PROBE(value):
     def is_fixed(item):
-        return all(map(is_fixed, item)) if type(item) in (tuple, frozenset) else type(item).__hash__ not in (object.__hash__, types.BuiltinFunctionType.__hash__, types.MethodType.__hash__, types.MethodWrapperType.__hash__) and item == item
+        return all(map(is_fixed, item)) if type(item) in (tuple, frozenset) else type(item).__hash__ not in (object.__hash__, types.BuiltinFunctionType.__hash__, types.MethodType.__hash__, types.MethodWrapperType.__hash__, types.GenericAlias.__hash__, types.UnionType.__hash__) and item == item
 
     if issubclass(type(value), (set, frozenset)) and len(value) > 1 and not all(map(is_fixed, value)):
         note('ordered by address')
@@ -182,6 +186,14 @@ def PROBE(value):
 def B(value, other):
     object.__setattr__(value, 'b', other)
     return value
+
+
+def H(function, *kinds):
+    """Heats a function of JavaScript with values of its own."""
+    return sys.modules['js'].eval('''(g, a, b) => {
+        const make = [i => i, i => 2147483647 - i, i => i + .5, i => "a" + i, i => [i, 1], i => ({a: i}), i => i & 1 ? i : undefined, i => new Float64Array(2), i => class {}];
+        for (let i = 0; i < 70; i++) try { g(make[a](i), make[b](i), x => 3)?.catch?.(() => {}) } catch {}
+        return g }''')(function, *kinds)
 
 
 def run_async(awaitable):
@@ -236,7 +248,7 @@ class TestCase:
         raise AttributeError(name)
 
 
-HELPERS = dict(L=functools.partial(L), E=functools.partial(E), T=functools.partial(T), N=N, IS=IS, PROBE=PROBE, B=B, C=C, D=D, P=P, W=W, Y=Y, A=operator.call, AW=run_async, R=range(90), TestCase=TestCase)
+HELPERS = dict(L=functools.partial(L), E=functools.partial(E), T=functools.partial(T), N=N, IS=IS, PROBE=PROBE, B=B, C=C, D=D, H=H, P=P, W=W, Y=Y, A=operator.call, AW=run_async, R=range(90), TestCase=TestCase)
 
 
 def prepare(modules):
@@ -280,6 +292,8 @@ def run(source, collect=gc.collect, verify=gc.get_freeze_count, leave=os._exit, 
     variables = vars(module)
     code = compile(source, 'program', 'exec', dont_inherit=True)
     L(code)
+    if 'js' in sys.modules:
+        sys.modules['js'].Object(type('', (), dict(__del__=lambda self: note('collected')))())
     exec(code, variables)
     sys.settrace(None), sys.setprofile(None), sys.setrecursionlimit(1000)
     for tool in range(6 if 'monitoring' in source else 0):
@@ -295,7 +309,9 @@ def run(source, collect=gc.collect, verify=gc.get_freeze_count, leave=os._exit, 
         note('tie'), tie([variables.get(name) for name in names])
     for name in reversed(names):
         variables.pop(name, None)
-    note('collect'), collect(1 if len(source) % 4 and 'collect' not in source else 2), verify(), note('end'), flush()
+    for values in getattr(sys.modules.get('twins'), 'kept', ()):
+        values.clear()
+    note('collect'), collect(1 if len(source) % 4 and 'collect' not in source and 'js' not in sys.modules else 2), verify(), note('end'), flush()
     try:
         stdout.flush()
     finally:

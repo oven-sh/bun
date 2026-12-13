@@ -1705,7 +1705,7 @@ mod posix_impl {
                 let rc = $rc;
                 if rc < 0 {
                     let e = last_errno();
-                    if e == libc::EINTR {
+                    if e == libc::EINTR && crate::retries() {
                         continue;
                     }
                     return Err(Error::from_code_int(e, $tag));
@@ -1720,7 +1720,7 @@ mod posix_impl {
                 let rc = $rc;
                 if rc < 0 {
                     let e = last_errno();
-                    if e == libc::EINTR {
+                    if e == libc::EINTR && crate::retries() {
                         continue;
                     }
                     return Err(Error::from_code_int(e, $tag).with_path($path.as_bytes()));
@@ -1736,7 +1736,7 @@ mod posix_impl {
                 let rc = $rc;
                 if rc < 0 {
                     let e = last_errno();
-                    if e == libc::EINTR {
+                    if e == libc::EINTR && crate::retries() {
                         continue;
                     }
                     return Err(Error::from_code_int(e, $tag)
@@ -4235,7 +4235,7 @@ mod vectored {
                 return Ok(rc as usize);
             }
             let e = last_errno();
-            if e != libc::EINTR {
+            if e != libc::EINTR || !crate::retries() {
                 return Err(e);
             }
         }
@@ -4264,6 +4264,23 @@ mod vectored {
         // SAFETY: `count` buffers, which may be read.
         retry(|| unsafe { c::pwritev(fd.native(), raw, count, off) })
     }
+}
+
+thread_local! {
+    static MUST_STOP: core::cell::Cell<fn() -> bool> = const { core::cell::Cell::new(|| false) };
+}
+
+/// Opening, reading and writing in `job` fail with EINTR once they `must_stop`.
+pub fn interruptible(must_stop: fn() -> bool, job: impl FnOnce()) {
+    let outer = MUST_STOP.replace(must_stop);
+    job();
+    MUST_STOP.set(outer);
+}
+
+#[cfg(unix)]
+#[cold]
+fn retries() -> bool {
+    !MUST_STOP.get()()
 }
 
 /// `bun.sys.pwritev` — gather-write at `offset`. The write may be short.

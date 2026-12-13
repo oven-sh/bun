@@ -75,6 +75,7 @@ const structs: Record<string, string> = {
   PyFunctionObject:
     "2 PyObject *func_closure; 2 PyObject *func_globals, *func_builtins, *func_name, *func_qualname, *func_defaults, *func_kwdefaults;",
   PyListObject: "2",
+  PySetObject: "23",
   PyMemoryViewObject: "4 Py_buffer view;",
   PyCFunctionObject: "2 PyObject *_Py_FIELD(m_self), *_Py_FIELD(m_module); 1 PyMethodDef *m_ml;",
   PyUnicodeErrorObject: "PyObject *encoding, *object, *reason; Py_ssize_t start, end;",
@@ -99,6 +100,7 @@ const edits: [string | RegExp, string][] = [
 PyAPI_FUNC(void) _Py_SetType(PyObject *, PyTypeObject *);
 PyAPI_FUNC(int) PyUnstable_IsImmortal(PyObject *);
 PyAPI_FUNC(PyObject *) _PyObject_FromField(PyObject *);
+PyAPI_FUNC(void *) _PyException_Field(PyObject *, size_t);
 PyAPI_FUNC(PyObject **) _PySequence_ItemAddress(PyObject *, Py_ssize_t);
 PyAPI_FUNC(void) _PySequence_InitItem(PyObject *, Py_ssize_t, PyObject *);
 PyAPI_FUNC(void) _PyCell_InitValue(PyObject *, PyObject *);
@@ -153,11 +155,11 @@ PyAPI_FUNC(PyObject *) _PyObject_BorrowAttr(PyObject *, const char *);
       "#ifdef _Py_HIDE_FIELDS\n#  define _Py_FIELD(name) _##name\n#else\n#  define _Py_FIELD(name) name\n#endif\n\n#include <fenv.h>\n$&",
   ],
   [/(?<=Py_ssize_t )ob_size(?=;)/, "_Py_FIELD($&)"],
+  [/(?<=Py_ssize_t )written(?=;)/, "_Py_FIELD($&)"],
   ["*start, *stop, *step;", "*_Py_FIELD(start), *_Py_FIELD(stop), *_Py_FIELD(step);"],
-  ...["ob_ref", "func", "tzinfo", "msg|code|value|obj|myerrno|strerror|filename2?"].map((names): [RegExp, string] => [
-    new RegExp(`(?<=\n    PyObject \\*)(${names})(?=;\n)`, "g"),
-    "_Py_FIELD($&)",
-  ]),
+  ...["ob_ref", "func", "tzinfo", "msg|excs\\w*|code|value|obj|myerrno|strerror|filename2?"].map(
+    (names): [RegExp, string] => [new RegExp(`(?<=\n    PyObject \\*)(${names})(?=;\n)`, "g"), "_Py_FIELD($&)"],
+  ),
 ];
 
 const escape = (text: string) => text.replace(/[()]/g, "\\$&");

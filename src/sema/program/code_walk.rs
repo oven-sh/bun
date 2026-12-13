@@ -790,7 +790,8 @@ impl<'s: 'r, 'r> CodeWalk<'_, '_, 's, 'r> {
         debug_assert!(state.is_drained && state.in_progress == 0);
         state.importers_of_requires = ImportersOfRequires::default();
         loop {
-            let has_folded = fold_files_that_import_constants_again(context, &mut state);
+            let has_folded = fold_files_that_came_before_python_again(context, &mut state)
+                || fold_files_that_import_constants_again(context, &mut state);
             let has_learned = !has_folded && scan_importers_of_requires_again(context, &mut state);
             let goes_on = has_folded
                 || has_learned
@@ -1418,6 +1419,28 @@ fn drop_parsed_file(state: &mut WalkState<'_, '_>, index: u32) {
 fn forget_parsed_file(state: &mut WalkState<'_, '_>, index: u32) {
     drop_parsed_file(state, index);
     state.found.push(index);
+}
+
+fn fold_files_that_came_before_python_again(
+    context: &CodeLoadContext<'_, '_, '_>,
+    state: &mut WalkState<'_, '_>,
+) -> bool {
+    let mut has_found = false;
+    if !context.host.has_loaded_python() {
+        return false;
+    }
+    for index in 0..state.files.len() as u32 {
+        if let Some(parsed) = &mut state.files[index as usize].parsed
+            && !std::mem::replace(&mut parsed.parse.hir.meets_python, true)
+        {
+            has_found = true;
+            match parsed.parse.bound.has_decorated_classes() {
+                true => forget_parsed_file(state, index),
+                false => fold_parsed_file_again(state, index),
+            }
+        }
+    }
+    has_found
 }
 
 fn forget_files_folded_with_main_module(

@@ -813,18 +813,26 @@ pub(crate) enum NextStep {
     AttachH2,
 }
 
-// ── HTTP-thread globals (single-threaded; initialized by HTTPThread::on_start) ──
-// `MaybeUninit` (not `Option`) so the static const-evals to all-zero bytes and
-// lands in `.bss`. `Option<HTTPThread>::None` has a non-zero niche value, which
-// forced the entire ~27 KB struct into `.data` and thus into startup RSS for
-// every process.
-//
-// `ThreadCell` (not `RacyCell`) to encode "HTTP-thread-only after init" in the
-// type. `claim()` is invoked from `HTTPThread::on_start`.
-pub(crate) static HTTP_THREAD: bun_core::ThreadCell<core::mem::MaybeUninit<HTTPThread>> =
-    bun_core::ThreadCell::new(core::mem::MaybeUninit::uninit());
-static HTTP_THREAD_INIT: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
+bun_core::statics_of_threads! {
+    fn forget_state_of_thread;
+    // ── HTTP-thread globals (single-threaded; initialized by HTTPThread::on_start) ──
+    // `MaybeUninit` (not `Option`) so the static const-evals to all-zero bytes and
+    // lands in `.bss`. `Option<HTTPThread>::None` has a non-zero niche value, which
+    // forced the entire ~27 KB struct into `.data` and thus into startup RSS for
+    // every process.
+    //
+    // `ThreadCell` (not `RacyCell`) to encode "HTTP-thread-only after init" in the
+    // type. `claim()` is invoked from `HTTPThread::on_start`.
+    pub(crate) static HTTP_THREAD: bun_core::ThreadCell<core::mem::MaybeUninit<HTTPThread>> =
+        bun_core::ThreadCell::new(core::mem::MaybeUninit::uninit());
+    static HTTP_THREAD_INIT: core::sync::atomic::AtomicBool =
+        core::sync::atomic::AtomicBool::new(false);
+    // TODO: this needs to be freed when Worker Threads are implemented
+    // HTTP-thread-only; `RacyCell` is the alias-safe static cell.
+    pub(crate) static SOCKET_ASYNC_HTTP_ABORT_TRACKER: bun_core::RacyCell<
+        Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocket>>,
+    > = bun_core::RacyCell::new(None);
+}
 
 #[inline]
 pub(crate) fn http_thread() -> &'static mut HTTPThread {
@@ -843,12 +851,6 @@ pub(crate) fn http_thread() -> &'static mut HTTPThread {
     // `on_start`); the `ThreadCell` owner assert covers debug.
     unsafe { (*HTTP_THREAD.get()).assume_init_mut() }
 }
-
-// TODO: this needs to be freed when Worker Threads are implemented
-// HTTP-thread-only; `RacyCell` is the alias-safe static cell.
-pub(crate) static SOCKET_ASYNC_HTTP_ABORT_TRACKER: bun_core::RacyCell<
-    Option<bun_collections::ArrayHashMap<u32, bun_uws::AnySocket>>,
-> = bun_core::RacyCell::new(None);
 
 // ═══════════════════════════════════════════════════════════════════════
 // Prelude: imports, constants, helper fns, and bridge impls the

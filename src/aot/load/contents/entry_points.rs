@@ -871,6 +871,15 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
                 mentions.append(&mut self.mention_code_of_workers(code, found, levels, held));
             }
         }
+        mentions.extend(self.input.host.has_loaded_python().then(|| Mention {
+            named: Named::Url {
+                url: bun_ast::python::COMPILED_HOST.to_vec(),
+                levels: None,
+            },
+            because: FoundBecause::NamedByData,
+            started_at: None,
+            named_by: None,
+        }));
         // A name made at run time gets the module that a written URL has loaded. With =strict it gets none.
         if !self.is_strict() {
             let urls = self.input.host.data_urls_in_program().into_iter();
@@ -1326,7 +1335,9 @@ impl<'a, 'h> EntryPointFinder<'a, 'h> {
     ) -> bool {
         let fits = match loader_named_by_path(&self.input.options.load.loaders, path) {
             Some(loader) => {
-                script_kind_of(loader).is_some() || (gives_data(loader) && !because.is_for_worker())
+                script_kind_of(loader).is_some()
+                    || loader == bun_ast::Loader::Python
+                    || (gives_data(loader) && !because.is_for_worker())
             }
             None => {
                 let name = &path[strings::last_index_of_char(path, b'/').map_or(0, |at| at + 1)..];

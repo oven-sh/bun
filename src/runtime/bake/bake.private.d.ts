@@ -54,6 +54,8 @@ declare type UnloadedESM = [
   starImports: Id[],
   load: (mod: import("./hmr-module").HMRModule) => Promise<void>,
   isAsync: boolean,
+  /** Of a module that only waits if it has to. */
+  loadAsync?: UnloadedESM[3],
 ];
 declare type EncodedDependencyArray = (string | number)[];
 declare type UnloadedCommonJS = (

@@ -3127,7 +3127,16 @@ pub fn fast_random() -> u64 {
     thread_local! {
         static PRNG: Cell<Option<rand::DefaultPrng>> = const { Cell::new(None) };
     }
+    static GENERATION: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+    if GENERATION.load(O::Relaxed) != crate::fork::generation() {
+        GENERATION.store(crate::fork::generation(), O::Relaxed);
+        SEED.store(0, O::Relaxed);
+    }
+    thread_local!(static IS_SEEDED: crate::fork::Flag = Default::default());
     PRNG.with(|p| {
+        if !IS_SEEDED.with(|it| it.replace(true)) {
+            p.take();
+        }
         let prng = p
             .take()
             .or_else(|| random_seed().map(rand::DefaultPrng::init));

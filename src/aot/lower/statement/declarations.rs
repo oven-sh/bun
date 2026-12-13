@@ -16,6 +16,7 @@ use crate::lower::call::emit_call;
 use crate::lower::expression::{Evaluation, Tail, TailCast};
 use crate::lower::member::PropertyName;
 use crate::lower::object::finish_object;
+use crate::lower::overload::Site;
 use crate::lower::{FileLowering, FunctionLowering, control, scope};
 use crate::modules::{CopiedExports, ShownNames};
 
@@ -348,6 +349,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(hir[copy.written].pos);
         let modules = self.file.inputs.modules;
         let reads_default_alone = answer_alone.is_some()
+            && !hir.meets_python
             && modules
                 .names_read_on_answer(holder.file, holder.id)
                 .is_empty();
@@ -446,14 +448,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let split = self.split_on_type(answer, TypeTable::FUNCTION);
         self.builder.switch_to(split.not_taken);
-        self.hold_marked_answer(split.not_taken_value, (held, done), wraps);
+        self.hold_marked_answer(written, split.not_taken_value, (held, done), wraps);
         self.continue_in(wraps);
         let wrapper = self.emit_wrapper(written, answer);
         self.builder.write_variable(held, wrapper);
         self.jump(done);
         self.builder.switch_to(split.taken);
         let function = split.taken_value;
-        self.hold_marked_answer(function, (held, done), is_plain);
+        self.hold_marked_answer(written, function, (held, done), is_plain);
         self.continue_in(is_plain);
         let variable = VariableKey::RequiredAnswer(holder);
         let variable = self.file.ensure_variable(variable);
@@ -466,16 +468,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn hold_marked_answer(
         &mut self,
+        written: ExprId,
         answer: ValueId,
         (held, done): (LocalVariable, BlockId),
         otherwise: BlockId,
     ) {
-        let split = self.split_on_truthiness(answer);
-        self.builder.switch_to(split.not_taken);
-        self.jump(otherwise);
-        self.builder.switch_to(split.taken);
+        let test_by_helper = |it: &mut Self, site: Site, value: ValueId| {
+            let overload = it.overload_of_test_by_helper(site, value);
+            let truth = it.unless_overloaded(overload, |_| value);
+            it.go_on_if(truth, true, otherwise);
+        };
+        test_by_helper(self, Site::Conversion(written), answer);
         let marker = self.emit_named_read(answer, known::__esModule);
-        self.go_on_if(marker, true, otherwise);
+        test_by_helper(self, Site::Store(written), marker);
         self.builder.write_variable(held, answer);
         self.jump(done);
     }

@@ -14,6 +14,7 @@ use bun_ptr::{CellExt as _, Interned};
 use bun_resolver::fs::FileSystem;
 use bun_sys::Fd;
 use bun_test_schedule::{Schedule, Steal, TestFile};
+use bun_threading::Guarded;
 
 use super::aggregate;
 use super::channel::Channel;
@@ -63,8 +64,9 @@ pub(crate) fn run_as_coordinator(
     // SAFETY: env loader is initialized before the test runner runs.
     let env = unsafe { &mut *vm.transpiler.get().env };
     let n: u32 = u32::try_from(files.len()).unwrap();
-    let k: u32 = ctx.test_options.parallel.min(n);
-    if k <= 1 {
+    let k: u32 = ctx.test_options.parallel.min(n).max(1);
+    let continues_serial_run = vm.test_isolation_state.is_spent.get();
+    if k == 1 && !continues_serial_run {
         // Jest sets JEST_WORKER_ID=1 even with --maxWorkers=1; match that so
         // tests can rely on the var whenever --parallel is passed.
         for name in WORKER_ID_VARIABLES {
@@ -87,7 +89,7 @@ pub(crate) fn run_as_coordinator(
     for i in 0..k {
         let mut id = Vec::new();
         write!(&mut id, "{}", i + 1).unwrap();
-        for name in WORKER_ID_VARIABLES {
+        for name in WORKER_ID_VARIABLES.iter().filter(|_| !continues_serial_run) {
             let _ = env.map.put(name, &id);
         }
         envps.push(env.map.to_envp());
@@ -99,7 +101,8 @@ pub(crate) fn run_as_coordinator(
     if runs_compiled_code && let Some(timings) = timings.as_mut() {
         timings.record_workers(ctx.test_options.parallel);
     }
-    let schedule = make_schedule(files, k, timings.as_deref(), ctx.test_options.randomize);
+    let keeps_order = ctx.test_options.randomize || continues_serial_run;
+    let schedule = make_schedule(files, k, timings.as_deref(), keeps_order);
 
     let mut workers: Vec<Worker> = Vec::with_capacity(k as usize);
     for idx in 0..k {
@@ -111,6 +114,7 @@ pub(crate) fn run_as_coordinator(
             process: None,
             ipc: Channel::default(),
             captured: Vec::new(),
+            captured_stdout: continues_serial_run.then(Vec::new),
             alive: false,
             peak_rss_mb: 0,
             startup_failures: 0,
@@ -162,6 +166,14 @@ pub(crate) fn run_as_coordinator(
         aborted: None,
         stop_reason: None,
     };
+
+    if continues_serial_run && coverage_opts.enabled {
+        CommandLineReporter::add_compiled_files_to_coverage(vm);
+        CommandLineReporter::for_each_coverage_report(vm, coverage_opts, |report| {
+            let merged = bun_core::handle_oom(coord.coverage_files.get_or_put(&report.source_url));
+            bun_core::handle_oom(merged.value_ptr.add(&report));
+        });
+    }
 
     let abort_guard = abort_handler::install();
 
@@ -528,8 +540,35 @@ impl RunningFile {
             wf.u32(growth.largest_child);
             wf.u32(growth.peak);
             wf.str(&first_loads);
+            wf.u32(vm.test_isolation_state.is_spent.get().into());
         });
     }
+}
+
+/// `Some` where the coordinator watches them.
+static LOADED_FILES: Guarded<Option<Vec<Box<[u8]>>>> = Guarded::new(None);
+
+pub(crate) fn lists_loaded_files() -> bool {
+    LOADED_FILES.lock().is_some()
+}
+
+pub(crate) fn note_loaded_file(path: &[u8]) {
+    if let Some(files) = &mut *LOADED_FILES.lock() {
+        files.push(path.into());
+    }
+}
+
+extern "C" fn note_loaded_module(key: &bun_core::String) {
+    let key = key.to_utf8();
+    let end = bun_core::strings::index_of_char_usize(&key, b'?');
+    note_loaded_file(&key[..end.unwrap_or(key.len())]);
+}
+
+unsafe extern "C" {
+    safe fn Bun__TestFile__listModules(
+        global: &bun_jsc::JSGlobalObject,
+        visit: extern "C" fn(&bun_core::String),
+    );
 }
 
 /// Returns how many files it ran.
@@ -565,6 +604,7 @@ fn run_files(
     while let Some(mut run) = commands.wait_for_run(&link.channel, vm) {
         let (idx, path, first_loads) = (run.u32(), run.str(), run.str());
         let is_growth_written = run.u32() != 0;
+        *LOADED_FILES.lock() = (run.u32() != 0).then(Vec::new);
         if files_run == 0 {
             note_first_loads_of_earlier_process(vm, first_loads);
         }
@@ -587,6 +627,12 @@ fn run_files(
         };
         if let Err(err) = TestCommand::run(reporter, vm, path, first_last) {
             test_command::handle_top_level_test_error_before_javascript_start(&err);
+        }
+        if lists_loaded_files() {
+            Bun__TestFile__listModules(vm.global(), note_loaded_module);
+            for path in LOADED_FILES.lock().take().unwrap_or_default() {
+                link.emit(frame::Kind::LoadedFile, |wf| wf.str(&path));
+            }
         }
         if vm.test_isolation_enabled.get() {
             crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);

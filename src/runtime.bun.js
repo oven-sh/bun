@@ -2,7 +2,7 @@ export * from "./runtime";
 
 // TODO: these are duplicated from bundle_v2.js, can we ... not do that?
 export var __using = (stack, value, async) => {
-  if (value != null) {
+  if (value !== null && value !== void 0) {
     if (typeof value !== "object" && typeof value !== "function")
       throw TypeError('Object expected to be assigned to "using" declaration');
     let dispose;
@@ -24,7 +24,7 @@ export var __callDispose = (stack, error, hasError) => {
     next = it => {
       while ((it = stack.pop())) {
         try {
-          var result = it[1] && it[1].call(it[2]);
+          var result = it[1]?.call(it[2]);
           if (it[0]) return Promise.resolve(result).then(next, e => (fail(e), next()));
         } catch (e) {
           fail(e);

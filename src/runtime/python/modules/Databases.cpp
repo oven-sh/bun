@@ -107,7 +107,7 @@ DEF(dbm_module, open)(JSValue filename, CString& flags, int mode)
 {
     auto* self = make<PyDBM>(TYPE(dbm));
     self->flags = flags == "r" ? O_RDONLY : flags == "w" ? O_RDWR : flags == "rw" || flags == "c" ? O_RDWR | O_CREAT : flags == "n" ? O_RDWR | O_CREAT | O_TRUNC : -1;
-    const char* name = TRY(self->flags >= 0 ? fsConvert(filename) : raise(dbmError(), "arg 2 to open should be 'r', 'w', 'c', or 'n'"))->chars();
+    const char* name = TRY(self->flags >= 0 ? realFile(fsConvert(filename)) : raise(dbmError(), "arg 2 to open should be 'r', 'w', 'c', or 'n'"))->chars();
     return (self->handle = CALL_IN(ndbm, void*, dbm_open, name, self->flags, mode)) ? watch(self), self : raiseFromErrno(dbmError(), fsDecode(name));
 }
 
@@ -187,7 +187,7 @@ DEF(gdbm_module, open)(JSValue filename, CString& flags, int mode)
     TRY(bits >= 0 || raise(gdbmError(), "First flag must be one of 'r', 'w', 'c' or 'n'"));
     for (uint8_t flag : flags.view().substr(1))
         bits |= TRY(flag == 'f' ? 16 : flag == 's' ? 32 : flag == 'u' ? 64 : (raise(gdbmError(), "Flag '%c' is not supported.", flag), 0));
-    const char* name = TRY(fsConvert(filename))->chars();
+    const char* name = TRY(realFile(fsConvert(filename)))->chars();
     auto* self = make<PyGDBM>(TYPE(gnu));
     return (errno = 0, self->handle = CALL_IN(gdbm, void*, gdbm_open, name, 0, bits, mode, nullptr)) ? watch(self), self : failInGDBM(fsDecode(name));
 }

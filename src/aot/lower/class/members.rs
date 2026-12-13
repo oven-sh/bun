@@ -29,7 +29,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn emit_decorator_array(&mut self, modifiers: Span<ModifierId>) -> ValueId {
         let mut decorators: SmallVec<[ValueId; 4]> = SmallVec::new();
         for decorator in decorators_of(self.file.hir, modifiers) {
-            decorators.push(self.lower_expression(decorator));
+            decorators.push(self.lower_decorator(decorator));
         }
         self.builder
             .new_array(TypeTable::ANYTHING, &[], &decorators)

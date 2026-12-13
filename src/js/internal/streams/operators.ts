@@ -3,6 +3,7 @@
 const { validateAbortSignal, validateFunction, validateInteger, validateObject } = require("internal/validators");
 const { kWeakHandler, resistStopPropagation } = require("internal/shared");
 const { finished } = require("internal/streams/end-of-stream");
+const BooleanConstructor = Boolean;
 
 const MathFloor = Math.floor;
 const PromiseResolve = Promise.$resolve.bind(Promise);
@@ -173,7 +174,7 @@ async function every(this: $Node.Readable, fn: Operator, options: Options = unde
   return !(await some.$call(
     this,
     async (...args: Parameters<Operator>) => {
-      return !(await fn(...args));
+      return !BooleanConstructor(await fn(...args));
     },
     options,
   ));
@@ -199,7 +200,7 @@ async function forEach(this: $Node.Readable, fn: Operator, options?: Options) {
 function filter(this: $Node.Readable, fn: Operator, options?: Options) {
   validateFunction(fn, "fn");
   async function filterFn(value: unknown, options: { signal: AbortSignal }) {
-    if (await fn(value, options)) {
+    if (BooleanConstructor(await fn(value, options))) {
       return value;
     }
     return kEmpty;

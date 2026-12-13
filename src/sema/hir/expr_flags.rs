@@ -1,5 +1,8 @@
-use super::{Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, Storage};
-use crate::atom::Atom;
+use super::{
+    BinOp, Chain, Expr, ExprId, ExprKind, FAR_IN_BRACKETS, FileBuilder, FileIn, PropKey, Storage,
+    UnOp,
+};
+use crate::atom::{Atom, known};
 
 bitflags::bitflags! {
     #[derive(Copy, Clone, PartialEq, Eq, Hash, Debug, Default)]
@@ -111,6 +114,78 @@ impl<S: Storage> FileIn<S> {
     #[inline]
     pub fn is_written_in_brackets(&self, e: ExprId) -> bool {
         self.expr_flags(e).contains(ExprFlags::BRACKET_ACCESS)
+    }
+
+    pub fn keeps_brackets(&self, access: ExprId) -> bool {
+        self.keeps_overloads && self.is_written_in_brackets(access)
+    }
+
+    /// `bun_ast::python::may_be_object`, where the file keeps overloads.
+    pub fn may_be_overloaded(&self, e: ExprId, is_literal: &dyn Fn(ExprId) -> bool) -> bool {
+        self.keeps_overloads && self.may_be_object(e, is_literal, 0)
+    }
+
+    /// `SideEffects::asks_for_truth`
+    pub fn asks_for_truth(&self, mut test: ExprId, is_known: &dyn Fn(ExprId) -> bool) -> bool {
+        loop {
+            test = self.skip_type_assertions(test);
+            match self.exprs[test.idx()].kind {
+                _ if !self.keeps_overloads || is_known(test) => return false,
+                ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Comma,
+                    right,
+                    ..
+                } => test = right,
+                ExprKind::Call(call) | ExprKind::New(call) => return !self[call].is_pure,
+                ExprKind::Object(props) => {
+                    return (props.iter())
+                        .any(|it| self[it].key == PropKey::Name(known::__proto__));
+                }
+                ExprKind::Class(class) => return self[class].extends.is_some(),
+                ExprKind::ImportMeta
+                | ExprKind::Fn(_)
+                | ExprKind::Regex { .. }
+                | ExprKind::Array(_) => return false,
+                _ => return self.may_be_object(test, is_known, 0),
+            }
+        }
+    }
+
+    /// `__eq__` gets the other operand.
+    pub fn compares_alone(&self, op: BinOp) -> bool {
+        matches!(op, BinOp::EqEqEq | BinOp::NotEqEq)
+            || (matches!(op, BinOp::EqEq | BinOp::NotEq) && !self.meets_python)
+    }
+
+    fn may_be_object(&self, e: ExprId, is_literal: &dyn Fn(ExprId) -> bool, depth: u32) -> bool {
+        let may_be = |operand| depth > 8 || self.may_be_object(operand, is_literal, depth + 1);
+        let e = self.skip_type_assertions(e);
+        match self.exprs[e.idx()].kind {
+            _ if is_literal(e) => false,
+            ExprKind::Binary { op, left, right }
+            | ExprKind::Assign {
+                op: Some(op),
+                target: left,
+                value: right,
+            } => match op {
+                BinOp::EqEqEq | BinOp::NotEqEq | BinOp::Instanceof | BinOp::In | BinOp::UShr => {
+                    false
+                }
+                BinOp::Comma => may_be(right),
+                _ => may_be(right) || may_be(left),
+            },
+            ExprKind::Assign { value, .. } => may_be(value),
+            ExprKind::Unary { op, operand } => match op {
+                UnOp::Void | UnOp::Typeof | UnOp::Not | UnOp::Delete => false,
+                _ => may_be(operand),
+            },
+            ExprKind::Cond { branches, .. } => {
+                let branches = self.branches(branches);
+                may_be(branches.yes) || may_be(branches.no)
+            }
+            ExprKind::Template { .. } | ExprKind::BigInt(_) => false,
+            _ => true,
+        }
     }
 
     pub fn index_member_key(&self, index: ExprId) -> MemberKey {

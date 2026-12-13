@@ -43,11 +43,24 @@ impl SslContextCacheEntry {
 const SSL_CONTEXT_CACHE_MAX_SIZE: usize = 60;
 const SSL_CONTEXT_CACHE_TTL_NS: u64 = 30 * (60 * 1_000_000_000); // 30 minutes
 
-// PORTING.md §Global mutable state: only ever accessed from the single HTTP
-// client thread after `on_start`. RacyCell — thread affinity is the contract.
-static CUSTOM_SSL_CONTEXT_MAP: bun_core::RacyCell<
-    Option<ArrayHashMap<*const SSLConfig, SslContextCacheEntry>>,
-> = bun_core::RacyCell::new(None);
+bun_core::statics_of_threads! {
+    fn forget_inbox;
+    // PORTING.md §Global mutable state: only ever accessed from the single HTTP
+    // client thread after `on_start`. RacyCell — thread affinity is the contract.
+    static CUSTOM_SSL_CONTEXT_MAP: bun_core::RacyCell<
+        Option<ArrayHashMap<*const SSLConfig, SslContextCacheEntry>>,
+    > = bun_core::RacyCell::new(None);
+    static INBOX: Inbox = Inbox {
+        uws_loop: AtomicPtr::new(core::ptr::null_mut()),
+        tasks: Queue::new(),
+        shutdowns: Guarded::new(Vec::new()),
+        writes: Guarded::new(Vec::new()),
+        receive_resumes: Guarded::new(Vec::new()),
+        cert_check_resumes: Guarded::new(Vec::new()),
+        pool_closes: Guarded::new(Vec::new()),
+        has_pool_closes: AtomicBool::new(false),
+    };
+}
 /// Borrow the (lazily-initialized) SSL-context cache. PORTING.md §Global
 /// mutable state: only ever accessed from the single HTTP client thread after
 /// `on_start`, so the `&'static mut` is the unique live borrow at every call
@@ -78,16 +91,21 @@ struct Inbox {
     has_pool_closes: AtomicBool,
 }
 
-static INBOX: Inbox = Inbox {
-    uws_loop: AtomicPtr::new(core::ptr::null_mut()),
-    tasks: Queue::new(),
-    shutdowns: Guarded::new(Vec::new()),
-    writes: Guarded::new(Vec::new()),
-    receive_resumes: Guarded::new(Vec::new()),
-    cert_check_resumes: Guarded::new(Vec::new()),
-    pool_closes: Guarded::new(Vec::new()),
-    has_pool_closes: AtomicBool::new(false),
-};
+/// # Safety
+/// See `bun_core::fork::overwrite`.
+#[cfg(unix)]
+pub unsafe fn did_fork() {
+    // SAFETY: fn contract.
+    unsafe {
+        forget_inbox();
+        _event_loop_draft::forget_thread();
+        crate::forget_state_of_thread();
+        crate::async_http::forget_requests();
+        crate::h3_client::alt_svc::forget_cache();
+        crate::h3_client::client_context::forget_context();
+        crate::h3_client::pending_connect::forget_resolved();
+    }
+}
 
 pub struct HttpThread {
     pub(crate) http_context: NewHttpContext<false>,
@@ -920,18 +938,21 @@ mod _event_loop_draft {
     use super::*;
     use std::sync::Once;
 
-    static INIT_ONCE: Once = Once::new();
-    // Note: `Builder::spawn` allocates an `Arc<thread::Inner>` (48 B)
-    // shared between the `JoinHandle` and the new thread's TLS `current()`.
-    // Dropping the handle leaves the only strong ref inside the spawned
-    // thread's TLS, which LSAN does not scan as a root — so when the main
-    // thread reaches `Global::exit` *before* the HTTP thread has installed
-    // that TLS slot, LSAN reports the Arc as a direct leak and (with CI's
-    // `abort_on_error=1`) the process SIGABRTs (exit 134). Park the handle in
-    // a process-lifetime static so the Arc is always reachable from a global
-    // root, keeping detach semantics without the false positive.
-    static HTTP_THREAD_HANDLE: std::sync::OnceLock<std::thread::JoinHandle<()>> =
-        std::sync::OnceLock::new();
+    bun_core::statics_of_threads! {
+        pub(super) fn forget_thread;
+        static INIT_ONCE: Once = Once::new();
+        // Note: `Builder::spawn` allocates an `Arc<thread::Inner>` (48 B)
+        // shared between the `JoinHandle` and the new thread's TLS `current()`.
+        // Dropping the handle leaves the only strong ref inside the spawned
+        // thread's TLS, which LSAN does not scan as a root — so when the main
+        // thread reaches `Global::exit` *before* the HTTP thread has installed
+        // that TLS slot, LSAN reports the Arc as a direct leak and (with CI's
+        // `abort_on_error=1`) the process SIGABRTs (exit 134). Park the handle in
+        // a process-lifetime static so the Arc is always reachable from a global
+        // root, keeping detach semantics without the false positive.
+        static HTTP_THREAD_HANDLE: std::sync::OnceLock<std::thread::JoinHandle<()>> =
+            std::sync::OnceLock::new();
+    }
 
     pub(super) fn init(opts: &InitOpts) {
         INIT_ONCE.call_once(|| init_once(opts));

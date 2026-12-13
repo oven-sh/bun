@@ -28,14 +28,10 @@ impl Build<'_> {
         core::mem::take(&mut self.unreached_runtime_files)
     }
 
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "link is the last stage that reads the loaded and the bound build"
-    )]
     pub(super) fn link(
         &mut self,
-        loaded: LoadedBuild<'_, '_>,
-        bound: BoundBuild,
+        loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
         mut units: Vec<LinkUnit>,
     ) -> Result<FrontEndOutput, Stage> {
         self.clock.start(Stage::LinkAndEmit);
@@ -281,7 +277,7 @@ impl Build<'_> {
                         steps.end("link stage: built-ins that are replaced, names, stamps");
                         let listed_modules = (self.options.lists_modules).then(|| {
                             let mut listed =
-                                collect_module_list(&loaded, &bound, &modules, runs_tests);
+                                collect_module_list(loaded, bound, &modules, runs_tests);
                             let embedded = self.provider.list_files_embedded_implicitly();
                             listed.add_embedded_files(&embedded, &self.options.load.project_root);
                             listed
@@ -308,9 +304,6 @@ impl Build<'_> {
             entry_points,
             folders,
         };
-        let sources = loaded.projects.map(|_, project| project.sources);
-        self.leftovers.push(Box::new(sources));
-        self.leftovers.push(Box::new(bound));
         steps.end("what the link stage hands on");
         Ok(output)
     }

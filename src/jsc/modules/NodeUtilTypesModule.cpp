@@ -34,6 +34,9 @@
 #include <JavaScriptCore/SymbolObject.h>
 #include "JSKeyObject.h"
 
+#include <JavaScriptCore/AsyncGeneratorFunctionPrototype.h>
+#include <JavaScriptCore/PyHooks.h>
+
 #include "NodeUtilTypesModule.h"
 
 using namespace JSC;
@@ -61,7 +64,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsExternal,
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsDate, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->type() == JSDateType));
+    return JSValue::encode(jsBoolean(Py::apparentType(cell) == JSDateType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsArgumentsObject,
     (JSC::JSGlobalObject * globalObject,
@@ -104,7 +107,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsNumberObject,
 {
     GET_FIRST_VALUE
     return JSValue::encode(
-        jsBoolean(value.isCell() && value.asCell()->type() == NumberObjectType));
+        jsBoolean(value.isCell() && Py::apparentType(value.asCell()) == NumberObjectType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStringObject,
     (JSC::JSGlobalObject * globalObject,
@@ -112,7 +115,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsStringObject,
 {
     GET_FIRST_VALUE
     return JSValue::encode(jsBoolean(
-        value.isCell() && (value.asCell()->type() == StringObjectType || value.asCell()->type() == DerivedStringObjectType)));
+        value.isCell() && (value.asCell()->type() == StringObjectType || Py::apparentType(value.asCell()) == DerivedStringObjectType)));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsSymbolObject,
     (JSC::JSGlobalObject * globalObject,
@@ -675,6 +678,14 @@ static bool compareBranch(JSC::JSGlobalObject* globalObject, JSC::MarkedArgument
         return true;
     }
 
+    for (JSValue* value : { &actual, &expected }) {
+        if (value->isCell() && Py::apparentType(value->asCell()) == JSC::JSPromiseType)
+            return false;
+        if (value->isCell() && Py::apparentType(value->asCell()) != JSC::DerivedArrayType)
+            *value = Py::genuine(*value);
+        RETURN_IF_EXCEPTION(scope, false);
+    }
+
     const JSC::JSType actualType = actual.isCell() ? actual.asCell()->type() : JSC::JSType(0);
     const JSC::JSType expectedType = expected.isCell() ? expected.asCell()->type() : JSC::JSType(0);
 
@@ -964,11 +975,19 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsRegExp,
     return JSValue::encode(
         jsBoolean(value.isCell() && value.asCell()->type() == RegExpObjectType));
 }
+template<typename... Prototypes> static bool hasPrototype(JSGlobalObject* globalObject, JSValue function)
+{
+    JSValue prototype = function.getPrototype(globalObject);
+    return (prototype.inherits<Prototypes>() || ...);
+}
+
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAsyncFunction,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_VALUE
+    if (value.isCell() && value.asCell()->type() == PyCallableType)
+        return JSValue::encode(jsBoolean(hasPrototype<AsyncFunctionPrototype, AsyncGeneratorFunctionPrototype>(globalObject, value)));
 
     auto* function = dynamicDowncast<JSFunction>(value);
 #if ENABLE(AOT)
@@ -1003,6 +1022,8 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorFunction,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_VALUE
+    if (value.isCell() && value.asCell()->type() == PyCallableType)
+        return JSValue::encode(jsBoolean(hasPrototype<GeneratorFunctionPrototype, AsyncGeneratorFunctionPrototype>(globalObject, value)));
     auto* function = dynamicDowncast<JSFunction>(value);
 #if ENABLE(AOT)
     if (value.isCell() && value.asCell()->vm().hasCompiledCode()) {
@@ -1031,14 +1052,14 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsGeneratorObject,
     if (cell->vm().hasCompiledCode() && JSC::AOT::isGeneratorObject(cell))
         return JSValue::encode(jsBoolean(true));
 #endif
-    return JSValue::encode(jsBoolean(cell->type() == JSGeneratorType || cell->type() == JSAsyncGeneratorType));
+    return JSValue::encode(jsBoolean(Py::apparentType(cell) == JSGeneratorType || cell->type() == JSAsyncGeneratorType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsPromise,
     (JSC::JSGlobalObject * globalObject,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->type() == JSPromiseType));
+    return JSValue::encode(jsBoolean(Py::apparentType(cell) == JSPromiseType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsMap, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
@@ -1048,7 +1069,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsMap, (JSC::JSGlobalObject * globalObject, J
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsSet, (JSC::JSGlobalObject * globalObject, JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    return JSValue::encode(jsBoolean(cell->type() == JSSetType));
+    return JSValue::encode(jsBoolean(Py::apparentType(cell) == JSSetType));
 }
 JSC_DEFINE_HOST_FUNCTION(jsFunctionIsMapIterator,
     (JSC::JSGlobalObject * globalObject,
@@ -1135,7 +1156,7 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionIsBoxedPrimitive,
         JSC::CallFrame* callframe))
 {
     GET_FIRST_CELL
-    switch (cell->type()) {
+    switch (Py::apparentType(cell)) {
     case JSC::BooleanObjectType:
     case JSC::NumberObjectType:
     case JSC::StringObjectType:

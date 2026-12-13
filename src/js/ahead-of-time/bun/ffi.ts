@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/bun/ffi.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 61729387d07bbc1d660ef35053b022fb0ad6e6f309a018b8a549df55104f8888.
+// Written against that file with the SHA-256 169c0408de4d69410578d7db6cf121f83a4ca13ab0e92d121480f1bf6163726e.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 const FFIType = {
   "0": 0,

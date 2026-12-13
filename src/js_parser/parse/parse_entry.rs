@@ -250,6 +250,7 @@ impl<'a> Options<'a> {
                 remove_cjs_module_wrapper: f.remove_cjs_module_wrapper,
                 lower_using: f.lower_using,
                 ascii_only: f.ascii_only,
+                keeps_overloads: f.keeps_overloads,
                 bundler_feature_flags: None,
                 define_hash: f.define_hash,
                 repl_mode: f.repl_mode,

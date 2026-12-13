@@ -46,6 +46,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             .any(|decoration| decoration.group() == DecorationGroup::StaticMethod);
         let static_method_initializers = has_static_methods.then(|| self.emit_empty_list());
         let class_initializers = evaluation.class_decorators.map(|_| self.emit_empty_list());
+        let may_be_late =
+            class_initializers.is_some() && self.file.may_decorate_late(evaluation.class);
+        let late_decorators = may_be_late.then(|| self.emit_empty_list());
         let context = DecorationContext {
             metadata,
             static_method_initializers,
@@ -60,6 +63,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Some((decorators, initializers)) => {
                 let name = self.builder.string(evaluation.name);
                 let arguments = [decorators, class_object, name, metadata, initializers];
+                let arguments = Vec::from_iter(arguments.into_iter().chain(late_decorators));
                 let helper = BuiltinId::CompilerHelpersApplyClassDecorators;
                 Some(self.emit_builtin_call(helper, &arguments))
             }
@@ -75,7 +79,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         StandardDecorationResult {
             decorated_class,
             class_initializers,
+            late_decorators,
         }
+    }
+
+    pub(in crate::lower) fn apply_late_decorators(
+        &mut self,
+        late: ValueId,
+        class: ValueId,
+    ) -> ValueId {
+        let helper = BuiltinId::CompilerHelpersRunValueInitializers;
+        let receiver = self.builder.undefined();
+        self.emit_builtin_call(helper, &[late, receiver, class])
     }
 
     pub(in crate::lower) fn emit_initializer_run(

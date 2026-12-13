@@ -166,7 +166,7 @@ extern "C" EncodedJSValue Bun__JSPropertyIterator__getNameAndValueNonObservable(
     }
 
     PropertySlot slot(object, PropertySlot::InternalMethodType::VMInquiry, vm.ptr());
-    auto has = object->getNonIndexPropertySlot(globalObject, prop, slot);
+    auto has = object->getPropertySlot(globalObject, prop, slot);
     RETURN_IF_EXCEPTION(scope, {});
     if (!has) {
         return {};

@@ -35,6 +35,8 @@
 
 using namespace JSC;
 
+#include <JavaScriptCore/PyHooks.h>
+
 extern "C" size_t Bun__getEnvCount(JSGlobalObject* globalObject, void** list_ptr);
 extern "C" size_t Bun__getEnvKey(void* list, size_t index, unsigned char** out);
 extern "C" void Bun__getEnvValueAt(JSGlobalObject* globalObject, size_t index, EncodedSlice* value);
@@ -164,6 +166,16 @@ static void applyTLSRejectEnvValue(JSGlobalObject* globalObject, JSC::JSString* 
     applyTLSRejectFromString(globalObject, view->toString());
 }
 
+static bool shouldApplyTZSideEffect(JSGlobalObject*);
+
+// What Python starts and loads has the environment of the C library.
+static ALWAYS_INLINE void syncPythonEnv(JSCell* map, JSGlobalObject* globalObject, StringImpl* name, JSString* value)
+{
+    VM& vm = globalObject->vm();
+    if (vm.pythonRuntime && name && !name->isSymbol() && map == defaultGlobalObject(vm)->m_processEnvObject.get() && shouldApplyTZSideEffect(globalObject)) [[unlikely]]
+        JSC::Py::didSetVariable(name, value ? value->tryGetValue().data : String());
+}
+
 bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, PropertyName propertyName, JSValue value, PutPropertySlot& slot)
 {
     VM& vm = globalObject->vm();
@@ -199,6 +211,8 @@ bool JSEnvironmentVariableMap::put(JSCell* cell, JSGlobalObject* globalObject, P
     slot.disableCaching();
 
     JSString* string = coerceEnvValue(globalObject, scope, value);
+    RETURN_IF_EXCEPTION(scope, false);
+    syncPythonEnv(cell, globalObject, uid, string);
     RETURN_IF_EXCEPTION(scope, false);
 
     // PutById: a dictionary after 512 properties, not 128.
@@ -258,7 +272,14 @@ bool JSEnvironmentVariableMap::putByIndex(JSCell* cell, JSGlobalObject* globalOb
     // and coercion rules apply.
     JSString* string = coerceEnvValue(globalObject, scope, value);
     RETURN_IF_EXCEPTION(scope, false);
+    syncPythonEnv(cell, globalObject, String::number(index).impl(), string);
     RELEASE_AND_RETURN(scope, Base::putByIndex(cell, globalObject, index, string, shouldThrow));
+}
+
+bool JSEnvironmentVariableMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalObject, unsigned index)
+{
+    syncPythonEnv(cell, globalObject, String::number(index).impl(), nullptr);
+    return Base::deletePropertyByIndex(cell, globalObject, index);
 }
 
 static bool isHandedBackByCompiledObjects(JSObject* environment, JSGlobalObject* globalObject, PropertyName propertyName)
@@ -393,7 +414,10 @@ bool JSEnvironmentVariableMap::deleteProperty(JSCell* cell, JSGlobalObject* glob
     } else if (isProxyEnvVarName(vm, uid)) {
         removeNativeEnvValue(globalObject, String(uid));
     }
+    syncPythonEnv(cell, globalObject, uid, nullptr);
+    RETURN_IF_EXCEPTION(scope, false);
 
+    slot.disableCaching();
     RELEASE_AND_RETURN(scope, Base::deleteProperty(cell, globalObject, propertyName, slot));
 }
 
@@ -605,9 +629,8 @@ static ALWAYS_INLINE void syncWindowsEnv(SharedEnvStore* store, const String& ke
     BunString v = value ? Bun::toString(*value) : BunString { .tag = BunStringTag::Dead };
     Bun__Process__editWindowsEnvVar(&k, &v);
 #else
-    UNUSED_PARAM(store);
-    UNUSED_PARAM(key);
-    UNUSED_PARAM(value);
+    if (store && store->isMainRooted())
+        JSC::Py::didSetVariable(key, value ? *value : String());
 #endif
 }
 

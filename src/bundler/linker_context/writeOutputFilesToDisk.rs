@@ -65,6 +65,12 @@ pub(crate) fn write_output_files_to_disk(
         }
     };
 
+    for file in c.graph.additional_output_files.iter_mut() {
+        if bun_ast::python::is_generated(&file.src_path) {
+            crate::python::save_archive(&root_dir, file);
+        }
+    }
+
     // `code()`/`code_standalone()` take both `chunk` (an element of `chunks`)
     // and `chunks` as
     // `&Chunk` / `&[Chunk]` (read-only), so iterate by index and reborrow
@@ -570,6 +576,10 @@ pub(crate) fn write_output_files_to_disk(
             .iter_mut()
             .zip(additional_output_files.iter_mut())
         {
+            if let OutputFileValue::Saved(_) = src.value {
+                *dest = core::mem::replace(src, OutputFile::zero_value());
+                continue;
+            }
             let bytes = if let OutputFileValue::Buffer { bytes } = &mut src.value {
                 core::mem::take(bytes)
             } else {

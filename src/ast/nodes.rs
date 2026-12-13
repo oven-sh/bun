@@ -1027,6 +1027,9 @@ pub struct Part {
     /// don't have this flag enabled must be included.
     pub can_be_removed_if_unused: bool,
 
+    /// A class of Python hears of those that derive from it, and its instances are asked for their truth.
+    pub may_call_python: bool,
+
     /// This is used for generated parts that we don't want to be present if they
     /// aren't needed. This enables tree shaking for these parts even if global
     /// tree shaking isn't enabled.
@@ -1081,6 +1084,7 @@ impl Default for Part {
             import_symbol_property_uses: None,
             dependencies: Vec::new_in(bun_alloc::AstAlloc),
             can_be_removed_if_unused: false,
+            may_call_python: false,
             force_tree_shaking: false,
             tag: PartTag::None,
         }

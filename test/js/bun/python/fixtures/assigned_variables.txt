@@ -1,0 +1,16 @@
+'return a, h(), a' 248 1267495802
+'return a * (h() + a)' 649 3694409526
+'return g(a, b, a, b, a + b, h(), a)' 884 4056259869
+'return a < h() < b' 1666 1798981657
+'a += h(); return a' 418 4216412799
+'a[b] += h(); return a' 1866 1501368813
+'return a.m(h(), a)' 392 3714228829
+'return (a,\n b,\n a)' 266 1395239085
+'c = a; return (\n c)' 256 1347618720
+'c = a\n for i in gen(): return c' 546 3600635411
+'c = D(); c = b; return a' 729 40268998
+'c = D(); del c; return a + b' 1272 968553616
+"return a, sum(h() for i in 'ab'), a" 756 41173267
+'return a - b' 404 738962988
+'return a, -b, not b, b.p, a' 1280 769986598
+'try: return a + D().x\n except Exception: return a' 576 4163831143

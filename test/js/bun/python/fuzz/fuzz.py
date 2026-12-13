@@ -7,27 +7,28 @@ from mutate import *
 BASIC = 'sys gc weakref builtins operator itertools functools collections types math abc array io copy pickle marshal struct'
 TOPICS = dict(
     core=['operator itertools functools collections types math weakref _abc sys contextvars typing _typing annotationlib string.templatelib heapq bisect'], jit=['operator itertools functools collections math array heapq bisect struct'],
-    script=['operator itertools functools collections weakref asyncio'], syntax=['ast _tokenize _symtable dis'],
+    script=['operator itertools functools collections weakref asyncio' + more for more in ('', ' js', ' js decimal fractions datetime enum', ' js array types abc collections.abc')], syntax=['ast _tokenize _symtable dis'],
     library=['re _string string codecs _codecs unicodedata binascii _csv _json json _suggestions locale _locale', 'decimal math cmath math.integer _statistics _random fractions struct array', 'datetime time zoneinfo _zoneinfo _strptime',
              'io _io mmap os posix _stat select _queue tempfile errno', 'pickle _pickle marshal copyreg struct array copy', 'itertools collections _collections functools _functools operator heapq bisect _abc weakref contextvars types',
              'zlib _bz2 lzma _zstd compression.zstd hashlib _hashlib _md5 _sha1 _sha2 _sha3 _blake2 _hmac binascii', 'xml.etree.ElementTree _elementtree pyexpat xml.parsers.expat sqlite3 _dbm _gdbm', 'asyncio _asyncio contextvars socket _socket select _thread signal ssl',
              'ast dis opcode _opcode symtable tokenize typing _typing types inspect warnings _warnings traceback _imp importlib atexit sys', '_multibytecodec codecs _codecs_jp _codecs_cn _codecs_kr _codecs_tw _codecs_hk _codecs_iso2022 io',
              '_testcapi _testlimitedcapi _testbuffer _testclinic xxlimited xxsubtype', 'enum dataclasses typing abc contextlib numbers reprlib pprint pwd grp termios resource syslog _uuid _posixshmem _lsprof'])
+TOPICS['twin'] = TOPICS['jit'] * 6 + TOPICS['library']
 STRESS = ' stressPythonLifetimes=1 verifyPythonLifetimes='
 BASELINE = 'useConcurrentJIT=0 useDFGJIT=0 thresholdForJITAfterWarmUp=1 thresholdForJITSoon=1'
 SWITCHES = '''useObjectAllocationSinking=0 useArrayAllocationSinking=0 usePythonRetainSinking=0 usePutStackSinking=0 useMovHintRemoval=0 useValueRepElimination=0 useLoopUnrolling=0 useOSREntryToDFG=0 useOSREntryToFTL=0 maximumInliningDepth=0
     maximumInliningDepth=9 maximumInliningRecursion=4 maximumFunctionForCallInlineCandidateBytecodeCostForDFG=600 maximumFunctionForCallInlineCandidateBytecodeCostForFTL=900 osrExitCountForReoptimization=3 forceOSRExitToLLInt=1 airRandomizeRegs=1
-    pollInPythonLoops=1 validateBoundsCheckElimination=1 useRandomizingFuzzerAgent=1 useLICMFuzzing=1 forceGCSlowPaths=1 usePolymorphicCallInlining=0 random=1 random=1 validateAbstractInterpreterState=1
+    pollInPythonLoops=1 validateBoundsCheckElimination=1 useRandomizingFuzzerAgent=1 useLICMFuzzing=1 forceGCSlowPaths=1 usePolymorphicCallInlining=0 usePolyvariantDevirtualization=0 usePolymorphicCallInliningForNonStubStatus=1 random=1 validateAbstractInterpreterState=1
     validateDFGClobberize=1 validateFTLOSRExitLiveness=1 validateGraphAtEachPhase=1 verifyGC=1 useZombieMode=1 sweepSynchronously=1 useEagerCodeBlockJettisonTiming=1 useDoublePredictionFuzzerAgent=1 useWideningNumberPredictionFuzzerAgent=1
     useNarrowingNumberPredictionFuzzerAgent=1 validateVMEntryCalleeSaves=1 evacuateAuxiliaryBlocksAfterEveryFullCollection=1 forceFencedBarrier=1'''.split()
 
 
 def a_lane(role):
-    if role == 'jit' or chance(.15):
+    if role == 'jit' or chance(.6 if role in ('script', 'twin') else .15):
         dfg, ftl = choice(((10, 10), (10, 10), (20, 20), (20, 20), (10, 40), (30, 60)))
         lane = f'useConcurrentJIT={+chance(.06)} validateGraph=1 thresholdForJITAfterWarmUp=10 thresholdForJITSoon=10 ' + ' '.join([f'thresholdForOptimize{when}={dfg}' for when in ('Soon', 'AfterLongWarmUp', 'AfterWarmUp')])
         lane += ' useFTLJIT=0' if chance(.35) else f' thresholdForFTLOptimizeAfterWarmUp={ftl} thresholdForFTLOptimizeSoon={ftl}'
-        lane += f' stressPythonExits={choice((12, 300, 3000))}' * chance(.3) + ''.join(' ' + switch for switch in random.sample(SWITCHES, choice((0, 0, 1, 2, 4))))
+        lane += f' stressPythonExits={choice((12, 300, 3000))}' * chance(.3) + ''.join(' ' + switch for switch in random.sample(SWITCHES, choice((0, 0, 1, 2, 4))) if role != 'script' or switch != 'random=1')
     else:
         lane = random.choices(('useJIT=0', BASELINE, 'useJIT=0 compilePythonStatically=1'), (5, 3, .4 if role == 'library' else role != 'script'))[0]
     lane += random.choices((STRESS + '100000', STRESS + '499', ' verifyPythonLifetimes=100000'), (5, 1, 4 if role == 'jit' else 1))[0]
@@ -37,7 +38,7 @@ def a_lane(role):
 
 @functools.cache
 def symbols():
-    with open(WORK + '/symbols', 'rb') as file:
+    with open(f'{WORK}/symbols{CANDIDATE or ""}', 'rb') as file:
         addresses, names = marshal.load(file)
     return array.array('Q', addresses), names.split('\n')
 
@@ -45,7 +46,7 @@ def symbols():
 def list_symbols():
     listing = subprocess.check_output(['nm', '-nC', '--defined-only', os.path.realpath(prefix() + '/libexec/python3.15')], text=True, errors='replace')
     entries = [line.split(' ', 2) for line in listing.split('\n') if line[17:18] in ('t', 'T', 'W')]
-    with open(WORK + '/symbols', 'wb') as file:
+    with open(f'{WORK}/symbols{CANDIDATE or ""}', 'wb') as file:
         marshal.dump((array.array('Q', [int(entry[0], 16) for entry in entries]).tobytes(), '\n'.join(re.sub(r'JSC::(Py::)?|\(anonymous namespace\)::', '', entry[2])[:70] for entry in entries)), file)
 
 
@@ -92,6 +93,17 @@ def comparable(result):
     return re.sub(r'0x[0-9a-f]{5,}', '0x', result.text())
 
 
+def with_deaths_last(log):
+    log = re.sub(r'\b(js\.)?(Function|Generator)\b', lambda m: m[2].lower(), log)
+    return re.sub(DEATHS := '(?m)^(-|collected|warning|unraisable).*\n', '', log) + ''.join(sorted('\n' + kind for kind in re.findall(DEATHS, log) if kind != 'collected'))
+
+
+def sees_deaths_or_frames(text):
+    has = lambda node, *kinds: any(isinstance(child, kinds) for child in ast.walk(node))
+    return re.search(r'(?s:async def.*J\[)|(?s:\A(?=.*(\bM\b|\bJ\W+1[12]\d)).*(pickle\.dump|Pickler|__([gs]etstate|module|build_class|class_getitem|closure|code|qualname|name|defaults|kwdefaults|doc|mro|bases?|annotat\w+|dict|type_params|firstlineno|static_attributes|reduce\w*|weakref)__|\.__(init|new)__|\b(mro|locals|globals|vars|dir|inspect|dis|gi_\w+)\b))|eventfd|timerfd|memfd|openpt|statx|sizeof|_proxy|__dir__|\bdir\(|pipe|TextIOWrapper|\bH\b|\bopen\b|_dump_registry|weakref|__del__|memoryview|buffer|Buffer|iter_unpack|\b(_?io\.(?!StringIO|BytesIO)|gc\.|sys\.(?!max|intern))|__traceback__|_frame|exec\(.*yield|\b(locals|globals|vars|dir|super|eval|exec)\b(?!\()', text) or any(
+        has(node, ast.Yield, ast.YieldFrom, ast.Await) and has(node, ast.Try, ast.TryStar, ast.With, ast.AsyncWith, ast.YieldFrom, ast.Await) for node in ast.walk(ast.parse(text)) if isinstance(node, FUNCTIONS))
+
+
 def blur(line):
     return re.sub(r'\d+', '0', line)[:110]
 
@@ -127,9 +139,11 @@ class Worker:
         for engine in self.engines.values():
             engine.close()
         self.engines, self.topics, self.known = {}, topics.split(), patterns(HERE + '/known.txt', WORK + '/muted.txt')
-        self.modules = BASIC.split() + self.topics + ['test.support.os_helper'] * ('test.support' in topics)
+        self.modules = BASIC.split() + self.topics + ['test.support.os_helper'] * ('test.support' in topics) + ['twins'] * (self.role == 'twin')
 
     def engine(self, name):
+        if self.role == 'script' and name != 'explorer' and '=' not in name:  # The interpreter is the reference.
+            name = 'useJIT=0' + f' slowPathAllocsBetweenGCs={name[5:]}0 useConcurrentGC=0 numberOfGCMarkers=1' * (name[:5] == 'plain')
         if name not in self.engines:
             options = dict(option.split('=') for option in name.split() if '=' in option)
             self.engines[name] = (
@@ -144,20 +158,23 @@ class Worker:
 
     def execute(self, text, lane):
         source = 'exit' * ('exit=' in lane) + '\n' + lift(text)
-        expected = None if self.role == 'script' else self.engine('reference').run(source)
-        if expected and (expected.status >= TOO_TALKATIVE or expected.status == 256):
+        expected = self.engine('reference').run(source)
+        if expected.status >= TOO_TALKATIVE or expected.status == 256:
             return Outcome('useless', '', expected, None)
         actual = self.engine(lane).run(source)
-        is_comparable = expected and not expected.status & 255 and 'Loans' not in lane and not INCOMPARABLE.search(text)
-        if actual.status & 255 and not (expected and actual.status == expected.status and not actual.stderr):
-            return Outcome('both' if expected and (expected.status | self.engine('arbiter').run(source).status) & 255 else 'crash', describe_crash(actual), expected, actual)
+        is_comparable = not expected.status & 255 and 'Loans' not in lane and not INCOMPARABLE.search(text) and not (self.role == 'script' and re.search('Recursion|RangeError|random=', expected.log + actual.log + lane))
+        is_comparable = is_comparable and not (self.role == 'twin' and (len(expected.log) > 50000 or '\nend' not in expected.log or sees_deaths_or_frames(text) or re.search(r'(?m)^incomparable|forwarder|<lambda>.<locals>.<lambda>|should return None|Recursion|already executing|fd=|name=\d|Bad file|line_buffering', expected.text())))
+        if actual.status & 255 and not (actual.status == expected.status and not actual.stderr):
+            return Outcome('both' if self.role != 'script' and (expected.status | self.engine('arbiter').run(source).status) & 255 else 'crash', describe_crash(actual), expected, actual)
         if actual.status > TOO_TALKATIVE:
-            return Outcome('hang' if is_comparable and expected.microseconds < 30000 and 'MemoryError' not in expected.text() else 'useless', f'status {actual.status >> 8}', expected, actual)
+            return Outcome('hang' if is_comparable and expected.microseconds < 30000 and 'BetweenGCs=10' not in lane and 'MemoryError' not in expected.text() else 'useless', f'status {actual.status >> 8}', expected, actual)
         if not is_comparable:
             return Outcome('incomparable', '', expected, actual)
         if expected.log == actual.log and expected.stdout == actual.stdout and expected.status == actual.status or (a := comparable(expected)) == (b := comparable(actual)):
             return Outcome('same', '', expected, actual)
-        if re.search(r'collect\)?\(|exit=', text + lane) and sorted(a.split('\n')) == sorted(b.split('\n')):  # The order of finalizers, for what has survived a collection.
+        if self.role == 'twin' and (a := with_deaths_last(a)) == (b := with_deaths_last(b)):
+            return Outcome('same', '', expected, actual)
+        if (re.search(r'collect\)?\(|exit=|Bun\.gc|\bjs\b.*BetweenGCs', text + lane, re.S) or re.search('(?ms)^collected$.*^collect$', a) or re.search('(?ms)^collected$.*^collect$', b)) and sorted(a.split('\n')) == sorted(b.split('\n')):  # The order of finalizers, for what has survived a collection.
             return Outcome('incomparable', '', expected, actual)
         a, b = next(pair for pair in zip(a.split('\n') + [''], b.split('\n') + ['']) if pair[0] != pair[1])
         if 'MemoryError' in a:
@@ -166,11 +183,12 @@ class Worker:
         return Outcome('difference', f'{blur(a[:24])} .. {blur(a[start:])} => {blur(b[start:])}', expected, actual, f'{a[start:start + 150]}\n   {b[start:start + 150]}')
 
     def is_steady(self, text, lane, outcome, effort):
-        source, expected = 'exit' * ('exit=' in lane) + '\n' + lift(text), comparable(outcome.expected)
+        arrange = (lambda result: sorted(comparable(result).split('\n'))) if self.role == 'script' else comparable
+        source, expected = 'exit' * ('exit=' in lane) + '\n' + lift(text), arrange(outcome.expected)
         names = [f'plain{i % (9 if "random" in lane else 3)}' for i in range(1, effort + 1)] + ['arbiter'] * (effort // 3)
         if effort > 2 and 'ordered by address' in self.engine('plain0').run('\n' + lift(normal(Probe().visit(ast.parse(text))))).log:
             return False
-        return all(comparable(self.engine(name).run('+' * i + source)) == expected for i, name in enumerate(names))
+        return all(arrange(self.engine(name).run('+' * i + source)) == expected for i, name in enumerate(names))
 
     def report(self, text, lane, outcome):
         kind, signature = outcome[:2]
@@ -209,7 +227,7 @@ class Worker:
             self.spent += time.time() - start
 
     def keep(self, text, lane, outcome, reduces=True):
-        engines = [self.engine(name) for name in ['reference'] * bool(outcome.expected and not outcome.expected.status) + [lane] * ('useConcurrentJIT=1' not in lane)]
+        engines = [self.engine(name) for name in ['reference'] * (self.role != 'script' and not outcome.expected.status) + [lane] * (not CANDIDATE and 'useConcurrentJIT=1' not in lane)]
         if not (wanted := [(engine, edges) for engine in engines if (edges := engine.new_edges())]):
             return False
         holds = lambda candidate: all(not engine.run('exit' * ('exit=' in lane) + '\n' + lift(candidate)).status and len(engine.reached(edges)) == len(edges) for engine, edges in wanted)
@@ -234,15 +252,15 @@ class Worker:
     # Mutating
 
     def refresh(self):
-        for folder in dict(core='core', jit='jit core', script='script core', syntax='syntax', library='library core')[self.role].split():
+        for folder in dict(core='core', jit='jit core', script='script core', twin='twin jit core library', syntax='syntax', library='library core')[self.role].split():
             for path in set(glob.glob(f'{WORK}/corpus/{folder}/*.py')) - self.known_files:
                 self.known_files.add(path)
                 self.corpus.append([*load(path), 0, folder])
         topics = {topic.strip('_').split('.')[0] for topic in self.topics}
         self.weights, total = [], 0
         for header, text, age, folder in self.corpus:
-            is_relevant = folder == self.role and (folder != 'library' or not topics.isdisjoint(re.findall(r'(?m)^(?:import|from) _?(\w+)', text)))
-            total += (1 if is_relevant else .002 if folder == 'library' else .1) * (1 if header['kind'] == 'same' or self.role == 'script' else .05) / (age + 1) ** 1.5 / (1 + math.log(1 + text.count('\n')) ** 2) / (1 + header['time'] / 30000)
+            is_relevant = self.role in (folder, 'twin') and (folder != 'library' or not topics.isdisjoint(re.findall(r'(?m)^(?:import|from) _?(\w+)', text)))
+            total += (1 if is_relevant else .002 if folder == 'library' else .1) * (1 if header['kind'] == 'same' or self.role == 'script' else .05) * (4 if self.role == 'twin' and folder in 'twin jit' else 1) / (age + 1) ** 1.5 / (1 + math.log(1 + text.count('\n')) ** 2) / (1 + header['time'] / 30000)
             self.weights.append(total)
 
     def pick(self, age=.2):
@@ -267,7 +285,7 @@ class Worker:
     def fuzz_one(self, lanes):
         parent, mistakes = self.pick(1) if self.corpus and chance(.93) else Program(''), None
         for _ in range(6):
-            how = 'explore' if parent.text.count('\n') < 3 and chance(.7) else 'repeat' if self.role == 'jit' and ' in R:' not in parent.text else weighted(MUTATORS[self.role])
+            how = 'explore' if parent.text.count('\n') < 3 and chance(.7) else 'repeat' if self.role == 'jit' and ' in R:' not in parent.text else 'touch' if self.role == 'twin' and classify(parent.text) != 'twin' else weighted(MUTATORS[self.role])
             if text := self.mutate(parent, how):
                 verdict, outcome = self.test(text, choice(lanes), how)
                 if verdict in ('same', 'new') or (verdict == 'incomparable' and mistakes is None):
@@ -293,7 +311,7 @@ def types_in(outcome):
 
 def classify(text):
     modules = set(re.findall(r'(?m)^ *(?:import|from) ([\w.]+)', text))
-    return 'script' if 'js' in modules else 'jit' if ' in R:' in text else 'syntax' if re.search(r'\bC\(|\bcompile\(|ast\.parse|_tokenize|_symtable', text) else 'library' if modules - {*BASIC.split(), *TOPICS['core'][0].split()} else 'core'
+    return 'script' if 'js' in modules else 'twin' if re.search(r'\b[JKM]\b', text) else 'jit' if ' in R:' in text else 'syntax' if re.search(r'\bC\(|\bcompile\(|ast\.parse|_tokenize|_symtable', text) else 'library' if modules - {*BASIC.split(), *TOPICS['core'][0].split()} else 'core'
 
 
 def supervise(role, number):
@@ -309,7 +327,7 @@ def supervise(role, number):
 
 
 def run(*arguments):
-    roles = dict(core=7, jit=10, library=7, syntax=1, script=1) | {role: int(count) for role, count in (argument.split('=') for argument in arguments)}
+    roles = dict(core=7, jit=10, library=7, syntax=1, script=1, twin=1) | {role: int(count) for role, count in (argument.split('=') for argument in arguments)}
     roles, processes = [role for role, count in roles.items() for _ in range(count)], {}
     for path in glob.glob(WORK + '/status/*'):
         os.unlink(path)
@@ -404,7 +422,7 @@ def is_fixed(path):
 
 def check():
     """Puts aside what has been fixed."""
-    os.makedirs(WORK + '/fixed', exist_ok=True)
+    os.makedirs(WORK + '/fixed', exist_ok=True), list_symbols()
     with multiprocessing.get_context('fork').Pool(12) as pool:
         paths = glob.glob(WORK + '/findings/*.py')
         fixed = [path for path, result in zip(paths, pool.map(is_fixed, paths)) if result and '-once-' not in path]

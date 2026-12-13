@@ -63,7 +63,7 @@ fn retry<T>(mut f: impl FnMut() -> rustix::io::Result<T>) -> Result<T, i32> {
     loop {
         match f() {
             Ok(v) => return Ok(v),
-            Err(Errno::INTR) => continue,
+            Err(Errno::INTR) if crate::retries() => continue,
             Err(e) => return Err(raw(e)),
         }
     }

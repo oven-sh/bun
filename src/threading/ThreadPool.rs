@@ -244,6 +244,19 @@ impl Default for Config {
 }
 
 impl ThreadPool {
+    /// # Safety
+    /// See `bun_core::fork::overwrite`.
+    pub(crate) unsafe fn forget_threads(&self) {
+        use bun_core::fork::overwrite;
+        // SAFETY: fn contract.
+        unsafe {
+            overwrite(&raw const self.sync, AtomicSync::new(Sync::zero()));
+            overwrite(&raw const self.idle_event, Event::default());
+            overwrite(&raw const self.run_queue, node::Queue::default());
+        }
+        self.threads.store(ptr::null_mut(), Ordering::Relaxed);
+    }
+
     /// Statically initialize the thread pool using the configuration.
     pub fn init(config: Config) -> ThreadPool {
         ThreadPool {

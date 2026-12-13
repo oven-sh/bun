@@ -246,7 +246,7 @@ static_assert(sizeof(ResolvedSource) == 136 && OBJECT_OFFSETOF(ResolvedSource, i
 inline constexpr uint32_t ResolvedSourceTagPackageJSONTypeModule = 1;
 using ErrorableResolvedSource = Errorable<ResolvedSource>;
 static_assert(sizeof(ErrorableResolvedSource) == 144 && alignof(ErrorableResolvedSource) == 8, "ErrorableResolvedSource layout is mirrored in src/jsc/Errorable.rs");
-static_assert(JSC::CompiledEnvironmentType == 33 && JSC::ObjectType == 34 && JSC::JSFunctionType == 37 && JSC::CompiledClosureType == 38 && JSC::InternalFunctionType == 39 && JSC::PyCallableType == 48 && JSC::PyTupleType == 59 && JSC::PyDerivedTupleType == 60 && JSC::ArrayType == 61 && JSC::Int8ArrayType == 64 && JSC::DataViewType == 76 && JSC::WebAssemblyGCObjectType == 109 && JSC::CompiledObjectType == 110 && JSC::SlimClosureType == 111 && JSC::SlimClosureWithPropertiesType == 112 && JSC::StringObjectType == 113 && JSC::DerivedStringObjectType == 114, "JSType numbers are mirrored in src/jsc/JSType.rs");
+static_assert(JSC::CompiledEnvironmentType == 33 && JSC::ObjectType == 34 && JSC::JSFunctionType == 37 && JSC::CompiledClosureType == 38 && JSC::InternalFunctionType == 39 && JSC::PyCallableType == 48 && JSC::PyObjectType == 50 && JSC::PyDictType == 52 && JSC::PySetType == 57 && JSC::PyTupleType == 59 && JSC::PyDerivedTupleType == 60 && JSC::ArrayType == 61 && JSC::Int8ArrayType == 64 && JSC::DataViewType == 76 && JSC::WebAssemblyGCObjectType == 109 && JSC::CompiledObjectType == 110 && JSC::SlimClosureType == 111 && JSC::SlimClosureWithPropertiesType == 112 && JSC::StringObjectType == 113 && JSC::DerivedStringObjectType == 114, "JSType numbers are mirrored in src/jsc/JSType.rs");
 
 typedef struct SystemError {
     int errno_;
@@ -370,6 +370,7 @@ inline constexpr BunLoaderType BunLoaderTypeYAML = 19;
 inline constexpr BunLoaderType BunLoaderTypeJSON5 = 20;
 inline constexpr BunLoaderType BunLoaderTypeMD = 21;
 inline constexpr BunLoaderType BunLoaderTypeXML = 22;
+inline constexpr BunLoaderType BunLoaderTypePython = 23;
 
 #pragma mark - Stream
 

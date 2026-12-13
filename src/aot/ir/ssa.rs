@@ -869,6 +869,15 @@ impl FunctionBuilder {
         )
     }
 
+    pub fn is_primitive(&self, value: ValueId) -> bool {
+        let operators = Opcode::Add.to_wire()..=Opcode::ToPropertyKey.to_wire();
+        self.is_constant(value)
+            || self.opcode_of(value).is_some_and(|opcode| {
+                operators.contains(&opcode.to_wire())
+                    || matches!(opcode, Opcode::TypeTest | Opcode::PropHas | Opcode::ElemHas)
+            })
+    }
+
     pub fn is_new_closure(&self, value: ValueId) -> bool {
         matches!(self.opcode_of(value), Some(Opcode::NewClosure))
     }

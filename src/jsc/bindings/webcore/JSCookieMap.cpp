@@ -19,6 +19,7 @@
 #include "JSDOMIterator.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/DateInstance.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <variant>
@@ -65,6 +66,8 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieMapDOMConstructo
     } else if (initValue.isString()) {
         init = WTF::move(initString);
     } else if (initValue.isObject()) {
+        initValue = JSC::Py::genuineIf(JSC::DerivedArrayType, initValue);
+        RETURN_IF_EXCEPTION(throwScope, {});
         auto* object = initValue.getObject();
 
         // Note: isArray() accepts Proxy->Array, but jsDynamicCast returns null for Proxy.
@@ -77,6 +80,8 @@ template<> JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES JSCookieMapDOMConstructo
                 auto element = array->getIndex(lexicalGlobalObject, i);
                 RETURN_IF_EXCEPTION(throwScope, {});
 
+                element = JSC::Py::genuineIf(JSC::DerivedArrayType, element);
+                RETURN_IF_EXCEPTION(throwScope, {});
                 if (!element.isObject() || !dynamicDowncast<JSArray>(element)) {
                     throwTypeError(lexicalGlobalObject, throwScope, "Expected each element to be an array of two strings"_s);
                     return {};

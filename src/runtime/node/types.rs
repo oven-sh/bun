@@ -863,10 +863,7 @@ impl PathLikeExt for PathLike<'_> {
         let Some(arg) = arguments.next() else {
             return Ok(None);
         };
-        if arg.js_type() == jsc::JSType::String
-            && bun_core::working_directory_in_executable().is_none()
-            && !bun_standalone_graph::has_written_files()
-        {
+        if arg.js_type() == jsc::JSType::String && !may_mean_another_path() {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
             let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
@@ -893,13 +890,14 @@ impl PathLikeExt for PathLike<'_> {
         let will_be_async = arguments.will_be_async;
         let from_string =
             |str: bun_core::String| path_like_resolved_by(ctx, str, relative_paths, will_be_async);
-        let Some(arg) = arguments.next() else {
+        let Some(given) = arguments.next() else {
             return Ok(None);
         };
+        let arg = given.python_fspath(ctx)?;
         use jsc::JSType;
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
-                let mut buffer = if arguments.will_be_async {
+                let mut buffer = if arguments.will_be_async || arg != given {
                     PinnedArrayBuffer::root(ctx, arg)
                 } else {
                     PinnedArrayBuffer::pin(ctx, arg)
@@ -1008,6 +1006,7 @@ fn join_onto_working_directory_in_executable(path: &[u8]) -> Option<Vec<u8>> {
 fn may_mean_another_path() -> bool {
     bun_standalone_graph::has_written_files()
         || bun_core::working_directory_in_executable().is_some()
+        || crate::python::has_started()
 }
 
 /// The path that `path` means, where the system would take it for another: a relative one starts at the working directory of the program, and a file of the executable that the program has written is on the disk.
@@ -1016,8 +1015,10 @@ fn find_path_meant(path: &[u8], relative_paths: RelativePaths) -> Option<PathLik
         RelativePaths::StartAtWorkingDirectory => join_onto_working_directory_in_executable(path),
         RelativePaths::StayAsWritten => None,
     };
-    let on_disk = bun_standalone_graph::find_written_file(joined.as_deref().unwrap_or(path));
-    let joined = on_disk.map(<[u8]>::into_vec).or(joined)?;
+    let whole = joined.as_deref().unwrap_or(path);
+    let on_disk = bun_standalone_graph::find_written_file(whole).map(<[u8]>::into_vec);
+    let on_disk = on_disk.or_else(|| crate::python::find_real_file(whole));
+    let joined = on_disk.or(joined)?;
     Some(PathLike::Joined(Box::new(bun_jsc::node_path::JoinedPath {
         joined,
         written: path.to_vec(),

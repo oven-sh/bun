@@ -205,7 +205,7 @@ pub fn lower_and_link_program<R>(
             let bound = build.bind_modules(&loaded)?;
             build.stop_if_errors(Stage::BindModules)?;
             let units = build.check_and_lower(&loaded, &bound);
-            build.link(loaded, bound, units)
+            build.link(&loaded, &bound, units)
         })?;
         let FrontEndOutput {
             mut program,

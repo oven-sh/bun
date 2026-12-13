@@ -218,6 +218,20 @@ fn vm_console(global: &JSGlobalObject) -> &ConsoleObject {
 static STDERR_MUTEX: Semaphore = Semaphore::with_permits(1);
 static STDOUT_MUTEX: Semaphore = Semaphore::with_permits(1);
 
+/// # Safety
+/// See `bun_core::fork::overwrite`.
+#[cfg(unix)]
+pub(crate) unsafe fn did_fork() {
+    for (mutex, count) in [
+        (&STDERR_MUTEX, &STDERR_LOCK_COUNT),
+        (&STDOUT_MUTEX, &STDOUT_LOCK_COUNT),
+    ] {
+        let permits = Semaphore::with_permits(usize::from(count.get() == 0));
+        // SAFETY: fn contract.
+        unsafe { bun_core::fork::overwrite(mutex, permits) };
+    }
+}
+
 bun_core::vm_local! {
     static STDERR_LOCK_COUNT: Cell<u16> = const { Cell::new(0) };
     static STDOUT_LOCK_COUNT: Cell<u16> = const { Cell::new(0) };

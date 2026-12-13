@@ -901,6 +901,9 @@ pub mod bv2_impl {
                     path: &crate::bun_fs::Path,
                     is_on_load: bool,
                 ) -> bool {
+                    if bun_ast::python::is_generated(path.text) {
+                        return false;
+                    }
                     let mut namespace_string = if path.is_file() {
                         BunString::EMPTY
                     } else {
@@ -2028,8 +2031,18 @@ pub mod bv2_impl {
                             // build's browser-side files cannot call `import.meta.require`.
                             let target_is_bun = self.split_require
                                 && self.all_targets[source_index.get() as usize].is_bun();
+                            let is_python = |file: Index| {
+                                file.is_valid()
+                                    && self.all_loaders[file.get() as usize] == Loader::Python
+                            };
+                            import_record.flags.set(
+                                bun_ast::ImportRecordFlags::IMPORTS_PYTHON,
+                                is_python(next_source),
+                            );
                             let mut was_dynamic_import = CHECK_DYNAMIC_IMPORTS
-                                && import_record.kind.can_be_lazy_chunk(target_is_bun);
+                                && !is_python(next_source)
+                                && (import_record.kind)
+                                    .can_be_lazy_chunk(target_is_bun && !is_python(source_index));
                             // A `require()` splits only when it targets another ES
                             // module; the flag is the linker's and printer's signal.
                             if was_dynamic_import && import_record.kind == ImportKind::Require {
@@ -3731,6 +3744,7 @@ pub mod bv2_impl {
             }
             this.fail_if_no_entry_points()?;
             this.type_check()?;
+            this.add_host_of_python()?;
 
             this.scan_for_secondary_paths();
             this.disambiguate_pretty_paths();
@@ -4703,6 +4717,7 @@ pub mod bv2_impl {
             }
             self.fail_if_no_entry_points()?;
             self.type_check()?;
+            self.add_host_of_python()?;
 
             self.scan_for_secondary_paths();
             self.disambiguate_pretty_paths();
@@ -4857,7 +4872,7 @@ pub mod bv2_impl {
             namespace == b"file" && bun_paths::is_absolute(path) && self.should_add_watcher(path)
         }
 
-        fn should_add_watcher(&self, path: &[u8]) -> bool {
+        pub(crate) fn should_add_watcher(&self, path: &[u8]) -> bool {
             if self.dev_server.is_some() {
                 strings::index_of(path, b"/node_modules/").is_none()
                     && !(cfg!(windows) && strings::contains(path, bun_paths::NODE_MODULES_NEEDLE))
@@ -5350,6 +5365,7 @@ pub mod bv2_impl {
                     bun_http_types::MimeType::Category::Javascript => Loader::Js,
                     bun_http_types::MimeType::Category::Css => Loader::Css,
                     bun_http_types::MimeType::Category::Json => Loader::Json,
+                    _ if parse.path.text.starts_with(b"data:text/x-python") => Loader::Python,
                     _ => parse.loader.unwrap_or(Loader::File),
                 });
             }

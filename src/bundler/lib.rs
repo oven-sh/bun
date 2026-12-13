@@ -242,6 +242,8 @@ pub mod linker_context {
     #[path = "postProcessJSChunk.rs"]
     pub mod post_process_js_chunk;
 
+    mod python;
+
     #[path = "renameSymbolsInChunk.rs"]
     pub(crate) mod rename_symbols_in_chunk;
 

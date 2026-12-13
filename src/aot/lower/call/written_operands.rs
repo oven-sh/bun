@@ -740,6 +740,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 .lower_definition_by_descriptors(call, site)
                 .or_else(|| self.lower_definitions_of_written_map(call, site)),
             Some(BuiltinId::ArrayFrom) => self.lower_array_from(call, site, tail),
+            Some(BuiltinId::Boolean) => self.lower_call_of_boolean(call, site),
             Some(BuiltinId::Object) => self.lower_empty_object(call, site),
             Some(BuiltinId::ObjectCreate) => self
                 .lower_object_made_by_maker(call, site)

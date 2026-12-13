@@ -9,8 +9,11 @@ use crate::builtins::{
     Intrinsic, IntrinsicPosition, Mutability, Resolved, SourceDialect, find_intrinsic,
     find_symbol_key,
 };
+use crate::ir::TypeTable;
 use crate::ir::generated::NameClass;
+use crate::ir::generated::OverloadedOperator;
 use crate::ir::{PropertyKey, PropertyKeyId, PropertyKeyKind, StringId, ValueId, WellKnownSymbol};
+use crate::lower::overload::{Expects, Site};
 use crate::lower::{FileLowering, FunctionLowering, expression};
 use crate::modules::ModuleRef;
 
@@ -105,7 +108,7 @@ impl FileLowering<'_, '_, '_, '_> {
         self.fragment.property_keys.intern(key)
     }
 
-    fn find_constant_in_brackets(&self, key: ExprId) -> Option<Constant> {
+    pub(in crate::lower) fn find_constant_in_brackets(&self, key: ExprId) -> Option<Constant> {
         let constant = expression::find_constant(self, key);
         constant.or_else(|| self.find_signed_enum_member(key))
     }
@@ -234,11 +237,19 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let found = constant.and_then(|constant| self.file.find_key_of_constant(constant));
         found.or_else(|| {
             let text = self.builder.constant_string(value)?;
-            Some(self.file.text_key(text))
+            let key = self.file.text_key(text);
+            let may_differ_from_number = self.expects == Expects::Overloads;
+            (!may_differ_from_number || self.file.find_element_index(key).is_none()).then_some(key)
         })
     }
 
-    pub(crate) fn lower_computed_name_read_by_pattern(&mut self, computed: ExprId) -> PropertyName {
+    /// `object`: what decides whether the key has to be a name.
+    pub(crate) fn lower_computed_name_read_by_pattern(
+        &mut self,
+        computed: ExprId,
+        property: u32,
+        object: Option<ValueId>,
+    ) -> PropertyName {
         if let Some(found) = self.file.find_constant_key(computed) {
             return PropertyName::Constant(found);
         }
@@ -248,6 +259,25 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Some(found) => {
                 self.set_position(position);
                 PropertyName::Constant(found)
+            }
+            None if self.asks_for_overload(Site::ReadByPattern(property)) => {
+                let (site, name) = (Site::KeyOfPattern(property), PropertyName::Computed(value));
+                let overload = object.and_then(|object| {
+                    self.overload_of_subscript(site, OverloadedOperator::ToKey, object, name, None)
+                });
+                PropertyName::Computed(self.unless_overloaded(overload, |it| {
+                    let join = it.create_block();
+                    let key = it.builder.add_parameter(join, None);
+                    let split = it.split_on_type(value, TypeTable::NUMBER);
+                    it.builder.switch_to(split.taken);
+                    it.jump_with(join, &[split.taken_value]);
+                    it.builder.switch_to(split.not_taken);
+                    let converted = it.builder.to_property_key(split.not_taken_value);
+                    it.continue_in_new_block();
+                    it.jump_with(join, &[converted]);
+                    it.continue_in(join);
+                    key
+                }))
             }
             None => PropertyName::Computed(self.builder.to_property_key(value)),
         }

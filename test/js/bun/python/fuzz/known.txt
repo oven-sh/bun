@@ -9,7 +9,8 @@ algorithms_available|malformed database schema|unable to serialize|unrecognized 
 Options0 => Options0
 # Names of the implementation
 0t\.so|'bun-0'|GetMagicTag
-# The number of suffixes of extension modules
+# The number of suffixes of extension modules, and of finders
+\A(?=.*(settrace|setprofile|set_events))(?=.*(\.(en|de)code\(|coding|\bstr\(b'|\bimport |pickle\.))
 (settrace|setprofile|set_events|\(str\)).*\b(__(lazy_)?import__|import_module|open)\(
 # Misuse of the C API
 ^both .*\b(import|from) _test
@@ -23,8 +24,10 @@ returned NULL wi.* =>
 get_asyncgen_hooks
 watcher callback for function  at
 split must return exceptions
+\A(?=.*end => )(?=.*(maxsize|\d{19}))
+(v\d+)\.__getstate__\(v\d+\).*\.clear\(
 object has no attributes \(|co_branches
-\(str\):.*__str__.*__slots__
+\(str\):.*__slots__
 OrderedDict.*\bdict\.\w+\(v
 Exception ignored in __release_buffer__ .* => 
 # Events that depend on how the reference has specialized or instrumented the code so far
@@ -34,6 +37,8 @@ set_(local_)?events\(.*, 1024\)
 bytearray\(\d{9,}\)
 # How often the name of an argument is hashed
 \(str\):.*__hash__.*(\*\*|newobj_ex)
+# How often keys are compared when the table grows
+int 0 => .*OrderedDict.*def __eq__
 # Events after DISABLE may be spurious
 DISABLE.*, 262144\)
 # The order in which garbage is finalized, for what got its finalizer late
@@ -53,7 +58,8 @@ int 0 => .*= gc\.collect\(
 = bytes .*(\.__getnewargs__\(|\(str\):.*pickle)
 # The order of the names in a native module
 \w\.__dict__\)?\s*$|vars\(sqlite
-# What errno and the standard files happen to hold
+# What errno, the standard files and fresh memory happen to hold
+\.dup\(|__vectorcalloffset__|arrayarray.*__index__|sqlite3?\.connect.* in R:
 epoll\.fromfd|\bpread\(|mmap\([012],|(read|open)\([012]\b
 # The address of what has none
 (int|NoneType) object at|_deepcopy_\w+\(-?\d|\.__(repr|str)__\(.|type_clearcache|\.__hash__\(\).*\bin \{|repr\(None\.
@@ -61,3 +67,24 @@ epoll\.fromfd|\bpread\(|mmap\([012],|(read|open)\([012]\b
 frame \(NoneType , int
 # Time
  => Executing <
+# Both keep what `format > 2` returns if it is not a bool
+__gt__.*__annotate
+# The optimizing tiers of JavaScript word this differently.
+Object\.assign requires that input
+# Functions, generators, classes and objects of JavaScript have items, and some methods that are written in Python
+TypeError.*('(function|generator|A)'|function\(\)|generator\.|list\.|iterator').* => .*(\bM\b|\bJ\W+1[12])
+__alloc__
+type object 'A' has no attribute '__getitem__'|\bM\b.*\.(throw|send)\b|_testcapi\.(function_|add_func_|watch_dict).*\bM\b|\bM\b.*_testcapi\.function_|reverseiterator.*\bM\b|pprint.*\bM\b|\[function\]|abstract class A|cannot pickle 'js\.|not an acceptable base type.*\bK\b
+'(function|bytearray)' object has no attribute .* => .*\bM\b|globals must be a real dict|\bJ\W.*\b125\b.*__(init|class)__|subtype of 'A'
+# Maps and brackets take 1.0 for 1
+Map0.*float.* => .*int|\bJ\W+113.*\d\.0: 
+# Plain objects have attributes
+'dict' object has no attribute .* => .*\b[JKM]\b
+# Keys without a name are looked up again in plain objects and in proxies. Proxies of lists are changed by way of a copy.
+\A(?=.*def __hash__)(?=.*(\bM\b|\bJ\W+11[2-5]))
+\A(?=.*(sort|heap))(?=.*(def __lt__|cmp_to_key|key=))(?=.*\bM\b)
+\.\.\.\].*\bM\b|changed size during iter.* => .*\bM\b|float.* => .*int.*(\bM\b|\bJ\W+115)|\bK\b.*\.sort\(
+<iterator object|=> .*modified during sort|unhashable type.* => .*\bM\b|\bM\b.* is |'0': .*\bM\b|\bM\b.*'0': 
+type_get_tp_mro|GetModuleDict
+# A proxy is not its target, and constructors of JavaScript drop arguments on the way to it
+\bV\b.* is |expected 0 argument.* => .*\bM\W+V\b|not all arguments converted.* => .*(\bM\b|\bJ\W+11)

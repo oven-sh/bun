@@ -116,6 +116,8 @@ pub(super) fn load_code_file<'s, 'r>(
     if tree.hir.text.is_empty() && tree.hir.source_len as usize == tree.text.len() {
         tree.hir.text = std::mem::take(&mut tree.text);
     }
+    tree.hir.keeps_overloads = context.host.keeps_overloads();
+    tree.hir.meets_python = context.host.has_loaded_python();
     let (bound, analyzed) = analyze(context, arena, key, settings, stored_by_mocks, &mut tree);
     if !tree.request.options.keeps_comments {
         let words = crate::import_sites::MockWordsInText::of(&tree.hir.text);

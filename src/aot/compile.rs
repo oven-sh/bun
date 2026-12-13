@@ -48,7 +48,7 @@ use crate::engine::{self, EngineOptions, EngineRequest, EngineResult, position_o
 use crate::ir::generated::{UnseenCodeCause, Witness};
 use crate::ir::{Id, ModuleId, Program};
 use crate::known_helpers::KnownHelpers;
-use crate::link::{Leftovers, LinkedFunctions, run_beside, run_one_after_the_other};
+use crate::link::{Leftovers, LinkUnit, LinkedFunctions, run_beside, run_one_after_the_other};
 use crate::load::contents::ProgramContents;
 use crate::load::contents::entry_points::{
     NameOfLoad, join_below_root, name_from_working_directory,
@@ -56,6 +56,7 @@ use crate::load::contents::entry_points::{
 use crate::load::contents::worker_entries::{find_file_named_as_in_executable, source_path_of};
 use crate::load::source_provider::{PathsOfProgram, SourceProvider};
 use crate::load::{PerProject, ProjectId, Sources, host_platform};
+use crate::lower::Overloads;
 use crate::module_keys::is_name_of_text;
 use crate::module_list::ModuleList;
 use crate::modules::ModuleGraph;
@@ -178,6 +179,8 @@ pub(crate) struct Build<'a> {
     pub(crate) stays_in_compiled_files: bool,
     keeps_library_code_without_names: bool,
     hands_code_over_beside_program: bool,
+    engine_options: Option<EngineOptions>,
+    overloads: Overloads,
 }
 
 pub(crate) struct LoadedProject<'b, 's> {
@@ -406,6 +409,7 @@ pub fn compile(
     let caches = ThreadCaches::default();
     let mut build = Build::new(options, provider, &caches, engine_options.limit_values());
     build.hands_code_over_beside_program = options.aot.ir_output_path.is_none();
+    build.engine_options = Some(engine_options);
     let output = match build.run_front_end() {
         Ok(output) => output,
         Err(stage) => return Err(build.finish::<()>(Err(stage), log).unwrap_err()),
@@ -520,6 +524,8 @@ impl<'a> Build<'a> {
             stays_in_compiled_files: false,
             keeps_library_code_without_names: false,
             hands_code_over_beside_program: false,
+            engine_options: None,
+            overloads: Overloads::Nowhere,
         }
     }
 
@@ -533,7 +539,10 @@ impl<'a> Build<'a> {
             (loaded.finish_asset_reads)();
             build.diagnostics.add_load_messages(loaded.messages);
             build.stop_if_errors(Stage::Lower)?;
-            let output = build.link(loaded, bound, units);
+            let output = build.link(&loaded, &bound, units);
+            let sources = loaded.projects.map(|_, project| project.sources);
+            build.leftovers.push(Box::new(sources));
+            build.leftovers.push(Box::new(bound));
             steps_behind_link = Some(crate::statistics::StepClock::new(Stage::LinkAndEmit));
             output
         });
@@ -606,6 +615,39 @@ impl<'a> Build<'a> {
                 Err(Stage::LinkAndEmit)
             }
         }
+    }
+
+    /// What is wrong with the program is said where it is lowered for good.
+    fn find_overloads(
+        &mut self,
+        loaded: &LoadedBuild<'_, '_>,
+        bound: &BoundBuild,
+        units: Vec<LinkUnit>,
+    ) -> Option<Overloads> {
+        let mut options = self.engine_options?;
+        let mut trial = Build {
+            unreached_runtime_files: self.unreached_runtime_files.clone(),
+            adjacent_web_assembly: self.adjacent_web_assembly.clone(),
+            stays_in_compiled_files: self.stays_in_compiled_files,
+            hands_code_over_beside_program: true,
+            ..Build::new(
+                self.options,
+                self.provider,
+                self.caches,
+                options.limit_values(),
+            )
+        };
+        let output = trial.link(loaded, bound, units).ok()?;
+        let (bytes, output) = trial.emit(output).ok()?;
+        options.find_overloads();
+        if self.stays_in_compiled_files {
+            options.refuse_code_outside_image();
+        }
+        options.limit_threads(self.threads_of_engine(&bytes));
+        let engine = engine::compile(bytes, &options, &output.texts, &[], &[]);
+        let runs_tests = self.options.aot.runs_tests;
+        (trial.diagnostics).add_engine_records(&engine, &output.texts, runs_tests, false);
+        (!trial.diagnostics.has_errors()).then(|| Overloads::found(engine.overloads()))
     }
 
     /// The program, and behind it the options that the engine is about to get with it.

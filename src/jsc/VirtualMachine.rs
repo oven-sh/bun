@@ -327,6 +327,7 @@ pub struct VirtualMachine {
     pending_internal_promise: JsCell<crate::strong::Optional>,
     pub pending_internal_promise_reported_at: Cell<u32>,
     pub hot_reload_deferred: Cell<bool>,
+    pub python_main: Cell<PythonMain>,
     pub entry_point_result: EntryPointResult,
 
     pub on_unhandled_rejection: Cell<OnUnhandledRejection>,
@@ -437,6 +438,8 @@ pub struct TestIsolationState {
     pub synthetic_allocation_limit: Cell<Option<usize>>,
     /// `--isolate=modules`: all files share one global object, and each gets its own `Bun.ModuleGraph`.
     pub shares_global: Cell<bool>,
+    /// A file has loaded Python, whose extension modules cannot be loaded again. The next file needs another process.
+    pub is_spent: Cell<bool>,
     /// The context of the running file's graph. Its callbacks run in this context.
     pub file_context: Cell<crate::ContextId>,
     /// What the outgoing file gives back once its realm is retired. See
@@ -667,6 +670,15 @@ impl UnhandledRejectionScope {
         vm.on_unhandled_rejection_ctx.set(self.ctx);
         vm.unhandled_error_counter.set(self.count);
     }
+}
+
+/// An entry point that runs outside the event loop, because it may run the loop itself.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PythonMain {
+    None,
+    Due,
+    Running,
+    Ended,
 }
 
 #[derive(Clone, Copy)]
@@ -1816,7 +1828,7 @@ impl VirtualMachine {
 
     #[cold]
     pub fn run_error_handler(&self, result: JSValue, exception_list: Option<&mut ExceptionList>) {
-        if result.is_termination_exception() {
+        if result.is_termination_exception() || Self::take_request_to_exit(result) {
             return;
         }
         // Save/restore `had_errors` around
@@ -1923,6 +1935,15 @@ impl VirtualMachine {
             && !bun_removable_features::is_removed(bun_removable_features::Feature::Worker)
     }
 
+    /// `SystemExit` and `KeyboardInterrupt` of Python, which only make a test fail.
+    fn take_request_to_exit(uncaught: JSValue) -> bool {
+        unsafe extern "C" {
+            safe fn Bun__Python__takeRequestToExit(value: JSValue) -> bool;
+        }
+        !isBunTest.load(core::sync::atomic::Ordering::Relaxed)
+            && Bun__Python__takeRequestToExit(uncaught)
+    }
+
     pub fn uncaught_exception(
         &self,
         global_object: &JSGlobalObject,
@@ -1932,6 +1953,10 @@ impl VirtualMachine {
         // A VM that has stopped (or is being torn down) has nobody to report to; and what a caller took
         // to be an error may be its termination.
         if self.is_shutting_down() || !self.script_allowed() || err.is_termination_exception() {
+            return true;
+        }
+
+        if Self::take_request_to_exit(err) {
             return true;
         }
 
@@ -2131,6 +2156,29 @@ impl VirtualMachine {
         save.cell(&self.on_unhandled_rejection_exception_list, None);
     }
 
+    /// # Safety
+    /// See `bun_core::fork::overwrite`.
+    #[cfg(unix)]
+    pub unsafe fn did_fork(&self) {
+        // SAFETY: fn contract.
+        unsafe {
+            self.regular_event_loop.forget_tasks();
+            self.macro_event_loop.forget_tasks();
+            crate::console_object::did_fork();
+            if let Some(rare) = self.rare_data.get() {
+                rare.did_fork();
+            }
+        }
+        self.child_workers.with_mut(Vec::clear);
+        self.auto_killer.clear();
+        self.active_tasks.set(0);
+        self.take_pending_unref();
+    }
+
+    pub fn has_other_script_threads(&self) -> bool {
+        self.worker_ref().is_some() || !self.child_workers.get().is_empty()
+    }
+
     /// Async-signal-safe.
     pub fn wake_from_any_thread(global: &JSGlobalObject) {
         // SAFETY: the VM outlives its global object, and `wakeup` only reads a pointer that is set once.
@@ -2167,11 +2215,16 @@ impl VirtualMachine {
 
         {
             unsafe extern "C" {
-                safe fn Bun__Python__finalize(global: &JSGlobalObject, exit_code: i32) -> i32;
+                safe fn Bun__Python__finalize(
+                    global: &JSGlobalObject,
+                    exit_code: i32,
+                    is_stopped_by_parent: bool,
+                ) -> i32;
             }
             let global = self.global();
+            let is_stopped = self.worker_ref().is_some_and(|w| w.stopped_by_parent());
             (self.exit_handler.exit_code)
-                .update(|code| Bun__Python__finalize(global, code.into()) as u8);
+                .update(|code| Bun__Python__finalize(global, code.into(), is_stopped) as u8);
         }
 
         // process.exit() never reaches drain_microtasks; flush AutoFlusher sinks here.
@@ -3115,6 +3168,7 @@ impl VirtualMachine {
             // Not `hot_reload_counter`'s 0, or a reload that races the first load drops its error.
             pending_internal_promise_reported_at: Cell::new(u32::MAX),
             hot_reload_deferred: Cell::new(false),
+            python_main: Cell::new(PythonMain::None),
             entry_point_result: Default::default(),
             on_unhandled_rejection: Cell::new(VirtualMachine::default_on_unhandled_rejection),
             on_unhandled_rejection_ctx: Cell::new(None),
@@ -4152,6 +4206,10 @@ impl VirtualMachine {
             return;
         }
 
+        if Self::take_request_to_exit(reason) {
+            return;
+        }
+
         if owner.is_cell()
             && Bun__ModuleGraph__handleUnhandledRejection(global_object, reason, owner)
         {
@@ -4350,7 +4408,7 @@ impl VirtualMachine {
     }
 
     /// Performs a hot reload: re-evaluates the entry point once any pending entry-point load settles.
-    pub(crate) fn reload(&self) {
+    pub fn reload(&self) {
         if self.hot_reload.get() == HotReload::Watch {
             // Watch reload replaces the process: never defer on a pending
             // entry promise (node restarts regardless of child state).
@@ -4359,7 +4417,7 @@ impl VirtualMachine {
         }
 
         // Reloading while `load_preloads` ticks would clear the list it's iterating.
-        if self.is_in_preload.get() {
+        if self.is_in_preload.get() || self.python_main.get() == PythonMain::Running {
             self.hot_reload_deferred.set(true);
             return;
         }
@@ -4420,6 +4478,10 @@ impl VirtualMachine {
             (hooks.end_hot_run_timers)(self, cancel);
         }
         self.hot_reload_counter.update(|n| n + 1);
+        if self.python_main.get() != PythonMain::None && self.pending_internal_promise().is_none() {
+            return self.python_main.set(PythonMain::Due);
+        }
+        self.python_main.set(PythonMain::None);
         // reload_entry_point() stores into pending_internal_promise whenever it returns a promise.
         if let Err(err) = self.reload_entry_point(self.main()) {
             self.reject_failed_reload(err);
@@ -5519,16 +5581,16 @@ impl VirtualMachine {
     }
 
     pub fn set_process_cwd(&self, to: &bun_core::ZStr) -> bun_sys::Result<()> {
-        let fs = self.fs();
         bun_sys::chdir(to)?;
+        Self::adopt_process_cwd().inspect_err(|_| {
+            let _ = bun_sys::chdir(&bun_paths::Path::from(self.fs().top_level_dir()));
+        })
+    }
+
+    pub fn adopt_process_cwd() -> bun_sys::Result<()> {
+        let fs = bun_resolver::fs::FileSystem::get();
         let mut buf = bun_paths::path_buffer_pool::get();
-        let mut cwd = match bun_sys::getcwd_z(&mut buf) {
-            bun_sys::Result::Ok(cwd) => bun_paths::Path::from(cwd),
-            bun_sys::Result::Err(err) => {
-                let _ = bun_sys::chdir(&bun_paths::Path::from(fs.top_level_dir()));
-                return bun_sys::Result::Err(err);
-            }
-        };
+        let mut cwd = bun_paths::Path::from(bun_sys::getcwd_z(&mut buf)?);
         cwd.push_trailing_sep();
         fs.set_top_level_dir(Self::intern_cwd(fs, &cwd));
         Ok(())
@@ -5636,8 +5698,18 @@ impl VirtualMachine {
         }
         let _ = self.event_loop().drain_microtasks();
 
+        unsafe extern "C" {
+            safe fn Bun__Python__retire(vm: &crate::VM) -> bool;
+        }
+        let is_spent = Bun__Python__retire(self.jsc_vm());
+        self.test_isolation_state.is_spent.set(is_spent);
+
         let _ = self.auto_killer.kill();
         self.auto_killer.clear();
+        #[cfg(unix)]
+        if is_spent {
+            bun_io::ParentDeathWatchdog::kill_descendants();
+        }
 
         // The outgoing file's exit: work it left in flight (thread-pool jobs,
         // the children just killed) lands later and must not resume its script.
@@ -5806,17 +5878,6 @@ impl VirtualMachine {
         // tail instead of via a drop guard (the body has no early-`?` returns
         // once the AggregateError branch is taken).
         let global_ref = self.global();
-
-        unsafe extern "C" {
-            safe fn Bun__Python__formatException(value: JSValue) -> JSValue;
-        }
-        let traceback = Bun__Python__formatException(value);
-        if !traceback.is_empty()
-            && let Ok(traceback) = traceback.to_bun_string(global_ref)
-        {
-            let _ = writer.write_all(traceback.to_utf8().slice());
-            return;
-        }
 
         let errors = if value.is_aggregate_error(global_ref) {
             match value.fast_get(global_ref, jsc::BuiltinName::errors) {
@@ -6646,6 +6707,15 @@ impl VirtualMachine {
             run: allow_side_effects && bun_core::Output::is_github_action(),
             exception: &*exception,
         };
+
+        unsafe extern "C" {
+            safe fn Bun__Python__formatException(has_colors: bool, value: JSValue) -> JSValue;
+        }
+        let traceback = Bun__Python__formatException(allow_ansi_color, error_instance);
+        if !traceback.is_empty() {
+            let traceback = traceback.to_bun_string(self.global())?;
+            return Ok(writer.write_all(traceback.to_utf8().slice())?);
+        }
 
         // `pretty_fmt!` takes a `const` color parameter, so route the runtime
         // `allow_ansi_color` bool through a local wrapper.

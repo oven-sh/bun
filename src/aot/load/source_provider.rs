@@ -158,6 +158,20 @@ pub trait SourceProvider: Sync {
         true
     }
 
+    /// The JavaScript that stands for a Python module. `written` is its text, unless that is on the disk.
+    fn write_stub_of_python(
+        &self,
+        _module: ModuleName<'_>,
+        _written: Option<&[u8]>,
+        _log: &mut Log,
+    ) -> Result<Vec<u8>, Failed> {
+        Err(Failed)
+    }
+
+    fn has_loaded_python(&self) -> bool {
+        false
+    }
+
     /// The machine code of the Python modules that were loaded.
     fn compile_python(&self, _log: &mut Log) -> Result<Vec<u8>, Failed> {
         Ok(Vec::new())

@@ -233,6 +233,10 @@ impl StabilityPass<'_, '_> {
                 self.add(inner, Decl::Class(id));
                 if let Some(own) = bound.own_binding_of_decorated_class(inner) {
                     self.add(own, Decl::Class(id));
+                    // Decorators of Python come after the static fields.
+                    if hir.meets_python {
+                        self.add_repeated(inner);
+                    }
                 }
             }
         }

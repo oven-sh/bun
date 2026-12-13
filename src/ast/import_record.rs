@@ -112,6 +112,9 @@ bitflags::bitflags! {
 
         /// The resolver made the import external. A module of the bundle can have the same path: it is not that module.
         const IS_EXTERNAL = 1 << 21;
+
+        /// A chunk could not export what the module has.
+        const IMPORTS_PYTHON = 1 << 22;
     }
 }
 

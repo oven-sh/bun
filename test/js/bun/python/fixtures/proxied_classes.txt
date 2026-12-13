@@ -1,0 +1,140 @@
+isinstance(P, type) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+type(P).__name__ ["'type'", "'type'", "'…12661608719934909143
+P.__class__.__name__ ["'type'", "'type'"…4765692881536656812
+inspect.isclass(P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+isinstance(o, P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+issubclass(T, P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+issubclass(P, T) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+issubclass(P, object) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+issubclass(P, P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+isinstance(o, (str, P)) ['True', 'True',…10309462881934833631
+isinstance(o, str | P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+str(P | None)[-8:] ["'C | None'", "'E | …11173444696347682926
+str(None | P)[:4] ["'None'", "'None'", "…6262858509151956010
+raises(P) ["'TypeError'", "'E'", "'TypeE…10021791969495988335
+catches(P, T) ['TypeError', "'caught'", …5946768194449018321
+catches2(P, T) ['TypeError', "'caught'",…1449895888357714766
+star(P, T) ['TypeError', "'caught'", 'Ty…6764668589280164531
+cause(P) ['TypeError', "'E'", 'TypeError…10322483567590936065
+match(P, o) ["'yes'", "'yes'", "'yes'", "'yes'", "'yes'", "'yes'", "'yes'"]
+throw(P) ["'TypeError'", "'E'", "'TypeEr…9313782960399912168
+sub(P) ["['D', 'C']", "['D', 'E']", "['D…4960505567279024518
+type('D', (P,), {}).__base__ is T ['True…1682868985077674825
+types.new_class('D', (P,)).__base__ is T…4224729624889125138
+setcls(P, T) ['True', 'True', 'True', 'TypeError', 'True', 'True', 'TypeError']
+setbases(P, T) ['True', 'True', 'True', …8767986431280477924
+reg(P, T) ['(True, True)', '(True, True)…6616474573756927156
+disp(P, o) ["'special'", "'special'", "'…334629936642285488
+sup(P, o) ['TypeError', "'suppressed'", …4176681818712168851
+super(P, o).__init__ ["<method-wrapper '…8477237306861586441
+super(P, P).__new__ ['<built-in method _…10508049911753349643
+super(T, P).__init_subclass__() ['None',…15493464071766326547
+type(object.__new__(P)) is T ['True', 'T…14284086181429313866
+type(T.__new__(P)) is T ['True', 'True',…7813490734200898027
+type(P.__new__(P)) is T ['True', 'True',…7254101822666337612
+P[int] ["('item', <class 'int'>)", 'Type…12950404521698477018
+P.c() ["'C'", 'AttributeError', 'Attribu…17373131268922758332
+P.m(o) ["'m'", 'AttributeError', 'Attrib…5207625476220707771
+P.x ['1', 'AttributeError', 'AttributeEr…9372712482655428688
+P.__name__ ["'C'", "'E'", "'A'", "'N'", "'S'", "'G'", "'K'"]
+P.__qualname__ ["'classes.<locals>.C'", …7659645693405540790
+P.__module__ ["'__main__'", "'__main__'"…12135264686202958114
+P.__doc__ ['None', 'None', 'None', 'None', 'None', 'None', 'None']
+P.__mro__[0] is T ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P.mro()[0] is T ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P.__bases__ ["(<class 'object'>,)", "(<c…15404795978478755039
+P.__subclasses__() ['[]', '[]', '[]', '[]', '[]', '[]', '[]']
+type.mro(P)[0] is T ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+type.__subclasses__(P) ['[]', '[]', '[]', '[]', '[]', '[]', '[]']
+type.__dict__['__name__'].__get__(P) ["'…4752491428979876841
+type.__repr__(P) ['"<class \'__main__.cl…910246124100135783
+repr(P) ['"<class \'__main__.classes.<lo…15238955736504137146
+str(P) ['"<class \'__main__.classes.<loc…10047460794733179398
+format(P) ['"<class \'__main__.classes.<…14016268078928065101
+sorted(vars(P)) == sorted(vars(T)) ['Tru…17015333175055995198
+type(vars(P)).__name__ ["'mappingproxy'"…15524920404869831961
+type(P.__dict__).__name__ ["'mappingprox…11213567713099903394
+dir(P) == dir(T) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+callable(P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+bool(P) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+len(P) ['TypeError', 'TypeError', 'TypeE…13445141104373490288
+list(P) ['TypeError', 'TypeError', 'Type…8089580047315625595
+P.a ['AttributeError', 'AttributeError',…9145699743726351956
+P['a'] ["('item', 'a')", 'TypeError', 'T…2708117870713732421
+P(1) ['<__main__.classes.<locals>.C obje…15321968735263947246
+1 in P ['TypeError', 'TypeError', 'TypeE…819681940738537001
+P.__members__ ['AttributeError', 'Attrib…1272176689901866969
+hash(P) == hash(T) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P == T ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+T == P ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P != T ['False', 'False', 'False', 'False', 'False', 'False', 'False']
+{T: 1}.get(P) ['1', '1', '1', '1', '1', '1', '1']
+P in (T,) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+copy.copy(P) is P ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+copy.deepcopy(P) is P ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+weakref.ref(P)() is P ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+str(inspect.signature(P)) ["'(a=0)'", 'V…16910292072854582753
+inspect.getmro(P)[0] is T ['True', 'True…6013404193365449122
+typing.get_type_hints(P) ['{}', '{}', '{}', '{}', '{}', '{}', '{}']
+typing.Optional[P] ['__main__.classes.<l…15789043140819536448
+list[P] ['list[__main__.classes.<locals>…15803557240474587548
+typing.cast(P, 1) ['1', '1', '1', '1', '1', '1', '1']
+dataclasses.dataclass(P).__name__ ["'C'"…4891710175332308546
+type(mock.create_autospec(P)).__name__ […5925795023332126233
+isinstance(mock.Mock(spec=P), T) ['True'…15104511253276380459
+ctypes.sizeof(P) ['TypeError', 'TypeErro…9451800870535951511
+ctypes.POINTER(P).__name__ ['TypeError',…16353727700749884658
+(P * 2).__name__ ['TypeError', 'TypeErro…3056150001623220563
+ctypes.alignment(P) ['TypeError', 'TypeE…14394725105887032466
+P.from_buffer_copy(bytes(4)).a ['Attribu…12332671985912455850
+type('Q', (ctypes.Structure,), {'_fields…4416628326633090414
+setattr(P, 'y', 2) or T.y ['2', '2', '2', '2', '2', '2', '2']
+setattr(T, 'y', 2) or delattr(P, 'y') or…3801118093798417399
+delattr(P, 'nope') ['AttributeError', 'A…431616836286862095
+P.nope ['AttributeError', 'AttributeErro…899344849877531639
+setattr(P, '__name__', 'Z') or T.__name_…7095121482440050655
+setattr(P, '__len__', lambda s: 3) or le…2718985087476513417
+type.__setattr__(P, 'y', 3) or T.y ['3', '3', '3', '3', 'TypeError', '3', '3']
+type.__getattribute__(P, 'x') ['1', 'Att…1901031261927639557
+type.__call__(P).a ['0', 'AttributeError…14916355312380995683
+object.__getattribute__(P, '__name__') […4553681178096054270
+P.__init__ ['<function classes.<locals>.…6538302259335862775
+P.__init__(o) ['None', 'None', 'None', 'None', 'None', 'None', 'None']
+P.__reduce_ex__(o, 2)[0].__name__ ["'__n…5702771951974236594
+P.__eq__(o, o) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P.__hash__ is T.__hash__ ['True', 'True'…3055407615400934749
+P.__instancecheck__(o) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P.__subclasscheck__(T) ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+P.__sizeof__(o) > 0 ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+sys.getsizeof(P) > 0 ['True', 'True', 'True', 'True', 'True', 'True', 'True']
+vars(T)['c'].__get__(None, P)() ["'C'", …11650349112269431365
+T.m.__get__(None, P) ['<function classes…13816363692049278174
+dict.__dict__['fromkeys'].__get__(None, …8000977970105960407
+warnings.warn('a', P) ['TypeError', 'Typ…1704337862120743816
+types.MethodType(len, P).__self__ is P […9181761911902349786
+classmethod(len).__get__(None, P).__self…8801938109152744440
+types.GenericAlias(P, (int,)).__origin__…3692624606704761879
+type(types.GenericAlias(P, (int,))()) is…6754959853273532554
+operator.index(P) ['TypeError', 'TypeErr…5663482371672497911
+types.get_original_bases(P) ["(<class 'o…8307852174014233349
+ExceptionGroup('', [o]).split(P)[1] ['Va…14381594827387913104
+ExceptionGroup('', [o]).subgroup((P,)) i…15557300151820501597
+inspect.getattr_static(P, 'x') ['1', 'At…12740407143732417117
+inspect.isabstract(P) ['False', 'False',…4595971771309218566
+pickle.dumps(P) == pickle.dumps(T) ['Pic…4744391680412726215
+typing.is_protocol(P) ['False', 'False',…5212013080469120065
+P.__abstractmethods__ ['AttributeError',…10529873648450260637
+P.__annotations__ ['{}', '{}', '{}', '{}', '{}', '{}', '{}']
+P.__type_params__ ['()', '()', '()', '()', '()', '(T,)', '()']
+P.__orig_bases__ ['AttributeError', 'Att…3727641726868244731
+P.__static_attributes__ ['()', '()', '()', '()', '()', '()', '()']
+P.__weakref__ ["<attribute '__weakref__'…2440230356325774880
+P.__prepare__('a', ()) ['{}', '{}', '{}'…7696411158681644381
+P.__or__ ["<method-wrapper '__or__' of t…18211964493113229358
+P.__call__ ["<method-wrapper '__call__' …2640562455349112825
+P.__text_signature__ ['None', 'None', 'None', 'None', 'None', 'None', 'None']
+P.__base__ ["<class 'object'>", "<class …623637504195679753
+P.__dictoffset__ ['-1', '16', '-1', '-1', '-1', '-1', '-1']
+P.name ['AttributeError', 'AttributeErro…9888072304750359644
+P.call ['AttributeError', 'AttributeErro…7828303857506293261
+P.length ['AttributeError', 'AttributeEr…9073128810269973798

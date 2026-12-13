@@ -178,8 +178,13 @@ impl Removable<'_, '_> {
                 BinOp::EqEq | BinOp::NotEq | BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
                     self.is_primitive_whatever_it_does(left)
                         && self.is_primitive_whatever_it_does(right)
+                        && !(self.hir)
+                            .may_be_overloaded(expression, &|part| self.literal(part).is_some())
                 }
-                BinOp::And | BinOp::Or | BinOp::Nullish => self.simplify_unused(right, simplified),
+                BinOp::And | BinOp::Or => {
+                    self.simplify_unused(right, simplified) && !self.asks_for_truth(left)
+                }
+                BinOp::Nullish => self.simplify_unused(right, simplified),
                 _ => false,
             };
             if !is_simplified {
@@ -220,13 +225,14 @@ impl Removable<'_, '_> {
                 let branches = hir.branches(branches);
                 let is_nothing_left =
                     self.simplify_all_unused([branches.yes, branches.no].into_iter(), simplified);
-                if !is_nothing_left {
+                if !is_nothing_left || self.asks_for_truth(test) {
                     return false;
                 }
                 simplified.in_part.push(expression);
                 self.simplify_unused(test, simplified)
             }
             ExprKind::Unary { op, operand } => match op {
+                UnOp::Not if self.asks_for_truth(operand) => false,
                 UnOp::Void | UnOp::Not => self.simplify_unused(operand, simplified),
                 UnOp::Typeof => {
                     let name = hir.skip_type_assertions(operand);

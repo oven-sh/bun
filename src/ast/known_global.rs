@@ -85,6 +85,7 @@ impl KnownGlobal {
         symbols: &[Symbol],
         loc: crate::Loc,
         minify_whitespace: bool,
+        gets_result_of_overload: bool,
     ) -> Option<js_ast::Expr> {
         let id = if let js_ast::ExprData::EIdentifier(ident) = e.target.data {
             ident.ref_
@@ -101,6 +102,10 @@ impl KnownGlobal {
         // before `P` teardown).
         let original_name = symbol.original_name.slice();
         let constructor = lookup(original_name)?;
+        let known_primitive = |argument: &js_ast::Expr| match gets_result_of_overload {
+            true => js_ast::expr::PrimitiveType::Unknown,
+            false => argument.known_primitive(),
+        };
 
         match constructor {
             // Error constructors can be called without 'new' with identical behavior
@@ -174,7 +179,7 @@ impl KnownGlobal {
                         }
 
                         // For other types, check via knownPrimitive
-                        let primitive = arg.known_primitive();
+                        let primitive = known_primitive(&arg);
                         // Only convert if we know for certain it's not a number
                         // unknown could be a number at runtime, so we must preserve Array() call
                         match primitive {
@@ -318,7 +323,7 @@ impl KnownGlobal {
                 }
 
                 if n == 1 {
-                    match e.args.slice()[0].known_primitive() {
+                    match known_primitive(&e.args.slice()[0]) {
                         js_ast::expr::PrimitiveType::Null
                         | js_ast::expr::PrimitiveType::Undefined
                         | js_ast::expr::PrimitiveType::Boolean
@@ -390,7 +395,7 @@ impl KnownGlobal {
                 }
 
                 if n == 1 {
-                    match e.args.slice()[0].known_primitive() {
+                    match known_primitive(&e.args.slice()[0]) {
                         js_ast::expr::PrimitiveType::Null
                         | js_ast::expr::PrimitiveType::Undefined
                         | js_ast::expr::PrimitiveType::Boolean

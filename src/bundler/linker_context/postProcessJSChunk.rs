@@ -813,12 +813,24 @@ pub(crate) fn generate_entry_point_tail_js(
     arena: &Arena,
     temp_arena: &Arena,
     r: js_printer::renamer::Renamer,
-    module_info: Option<&mut ModuleInfo>,
+    mut module_info: Option<&mut ModuleInfo>,
     cross_chunk_exports: &[bun_ast::ClauseItem],
 ) -> CompileResult {
     let flags: crate::js_meta::Flags = c.graph.meta.items_flags()[source_index as usize];
     let mut stmts: Vec<Stmt> = Vec::new();
     let ast = c.graph.ast.get(source_index as usize);
+    let mut records = Vec::new();
+    let module_exports = || {
+        Expr::init(
+            E::Dot {
+                target: Expr::init_identifier(c.unbound_module_ref, bun_ast::Loc::EMPTY),
+                name: b"exports".into(),
+                name_loc: bun_ast::Loc::EMPTY,
+                ..Default::default()
+            },
+            bun_ast::Loc::EMPTY,
+        )
+    };
 
     match c.options.output_format {
         options::OutputFormat::Esm => {
@@ -846,8 +858,20 @@ pub(crate) fn generate_entry_point_tail_js(
                     ));
                 }
                 _ => {
-                    if flags.wrap == crate::WrapKind::Esm && ast.wrapper_ref.is_valid() {
-                        if flags.is_async_or_has_async_dependency {
+                    stmts.extend(c.export_stars_from_python(arena, &mut records, source_index));
+                    if c.is_python(source_index) {
+                        stmts.push(c.run_python_entry_point(arena, source_index));
+                        stmts.extend(c.export_from_python(
+                            arena,
+                            &mut records,
+                            ast.exports_ref,
+                            b"default",
+                            b"default",
+                        ));
+                    } else if flags.wrap == crate::WrapKind::Esm && ast.wrapper_ref.is_valid() {
+                        if c.asks_whether_to_wait(source_index) {
+                            stmts.push(c.await_in_chunk(arena, source_index));
+                        } else if flags.is_async_or_has_async_dependency {
                             // "await init_foo();"
                             stmts.push(Stmt::alloc(
                                 S::SExpr {
@@ -943,11 +967,18 @@ pub(crate) fn generate_entry_point_tail_js(
 
                             // Exports of imports need EImportIdentifier in case they need to be re-
                             // written to a property access later on
-                            if c.graph
-                                .symbol(resolved_export_data.import_ref)
-                                .namespace_alias
-                                .is_some()
-                            {
+                            let symbol = c.graph.symbol(resolved_export_data.import_ref);
+                            if let Some(member) = &symbol.namespace_alias {
+                                if let Some(export) = c.export_from_python(
+                                    arena,
+                                    &mut records,
+                                    member.namespace_ref,
+                                    member.alias.slice(),
+                                    alias,
+                                ) {
+                                    stmts.push(export);
+                                    continue;
+                                }
                                 let temp_ref = cjs_export_copies[i];
 
                                 // Create both a local variable and an export clause for that variable.
@@ -1176,18 +1207,7 @@ pub(crate) fn generate_entry_point_tail_js(
                 crate::WrapKind::Cjs => {
                     // "module.exports = require_foo();"
                     stmts.push(Stmt::assign(
-                        Expr::init(
-                            E::Dot {
-                                target: Expr::init_identifier(
-                                    c.unbound_module_ref,
-                                    bun_ast::Loc::EMPTY,
-                                ),
-                                name: b"exports".into(),
-                                name_loc: bun_ast::Loc::EMPTY,
-                                ..Default::default()
-                            },
-                            bun_ast::Loc::EMPTY,
-                        ),
+                        module_exports(),
                         Expr::init(
                             E::Call {
                                 target: Expr::init_identifier(ast.wrapper_ref, bun_ast::Loc::EMPTY),
@@ -1196,6 +1216,11 @@ pub(crate) fn generate_entry_point_tail_js(
                             bun_ast::Loc::EMPTY,
                         ),
                     ));
+                }
+                crate::WrapKind::Esm if c.is_python(source_index) => {
+                    let module = c.python_module(arena, source_index);
+                    stmts.push(c.run_python_entry_point(arena, source_index));
+                    stmts.push(Stmt::assign(module_exports(), module));
                 }
                 // A file without a wrapper symbol prints unwrapped (`needs_wrapper_ref`
                 // in the parser), so there is no `init_foo` to call.
@@ -1230,6 +1255,10 @@ pub(crate) fn generate_entry_point_tail_js(
         }
     }
 
+    if let Some(info) = module_info.as_deref_mut() {
+        info.flags.has_tla |= super::generate_code_for_file_in_chunk_js::awaits_wrapper(&stmts);
+    }
+
     if stmts.is_empty() {
         return CompileResult::Javascript {
             source_index,
@@ -1255,6 +1284,7 @@ pub(crate) fn generate_entry_point_tail_js(
         minify_syntax: c.options.minify_syntax,
         mangled_props: Some(&c.mangled_props),
         module_info,
+        module_type: c.options.output_format,
         // .const_values = c.graph.const_values,
         ..Default::default()
     };
@@ -1266,7 +1296,7 @@ pub(crate) fn generate_entry_point_tail_js(
             &ast.as_printer_view(),
             c.get_source(source_index),
             print_options,
-            ast.import_records.as_slice(),
+            &records,
             &[Part {
                 stmts: bun_ast::StoreSlice::new_mut(stmts.as_mut_slice()),
                 ..Default::default()

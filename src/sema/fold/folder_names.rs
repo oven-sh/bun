@@ -468,7 +468,9 @@ impl<'s> Folder<'_, 's> {
                 self.decide(ident, Decision::Constant(constant))
             }
             _ => {
-                self.copy_condition(ident, init);
+                if self.condition(init).is_some() && !self.may_get_python_class(symbol, init) {
+                    self.copy_condition(ident, init);
+                }
                 let effects = match is_const {
                     true if self.note_constant_of_enum_member(ident, init) => {
                         self.folded(init).effects

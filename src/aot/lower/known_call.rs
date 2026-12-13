@@ -15,11 +15,12 @@ use super::captures::Capture;
 use super::expression::Tail;
 use super::function::EntryArguments;
 use super::member::PropertyName;
+use super::overload::Site;
 use super::scope::{BindingForm, BindingRef, Storage};
 use super::{FileLowering, FunctionLowering, module};
 use crate::builtins::Resolved;
 use crate::builtins::id::BuiltinId;
-use crate::ir::generated::{ECMAMode, IllTypedCause, OperandKind};
+use crate::ir::generated::{ECMAMode, IllTypedCause, OperandKind, OverloadedOperator};
 use crate::ir::{
     BlockId, DeclaredType, Edge, FunctionId, FunctionKey, PropertyKeyId, TypeTable, ValueId,
 };
@@ -172,6 +173,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     /// `__privateWrapper(object, state)._++`
     pub(in crate::lower) fn try_lower_update_of_private_state(
         &mut self,
+        update: ExprId,
         stepped: ExprId,
         is_increment: bool,
         is_old_kept: bool,
@@ -206,7 +208,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let done = self.create_block();
         let read = self.emit_state_get(access);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let (old, updated) = self.emit_step(update, read, is_increment, is_old_kept);
         self.emit_state_set(access, updated);
         let answer = if is_old_kept { old } else { updated };
         self.builder.write_variable(result, answer);
@@ -222,7 +224,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         let name = PropertyName::Constant(self.file.name_key(name));
         let read = self.emit_get(wrapper, name);
-        let (old, updated) = self.emit_step(read, is_increment, is_old_kept);
+        let (old, updated) = self.emit_step(update, read, is_increment, is_old_kept);
         self.emit_set(wrapper, name, updated);
         let answer = if is_old_kept { old } else { updated };
         self.builder.write_variable(result, answer);
@@ -230,23 +232,6 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
         self.continue_in(done);
         Some(self.builder.read_variable(result))
-    }
-
-    fn emit_step(
-        &mut self,
-        read: ValueId,
-        is_increment: bool,
-        is_old_kept: bool,
-    ) -> (ValueId, ValueId) {
-        let old = match is_old_kept {
-            true => self.builder.to_numeric(read),
-            false => read,
-        };
-        let updated = match is_increment {
-            true => self.builder.increment(old),
-            false => self.builder.decrement(old),
-        };
-        (old, updated)
     }
 
     fn emit_slow_call(
@@ -815,7 +800,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let descriptor = self.lower_expression(literal);
         let enumerable_name = PropertyName::Constant(plan.enumerable_name);
         let enumerable = self.emit_get(descriptor, enumerable_name);
-        let is_set = self.builder.to_boolean(enumerable);
+        let is_set = self.emit_test_by_helper(Site::Conversion(literal), enumerable);
         let value = self.builder.create_variable(None);
         let (set, unset, joined) = (
             self.create_block(),
@@ -929,7 +914,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             // `this` of a derived class is read out of a variable that is empty until `super()` answers, and it always answers with an object.
             object = self.claim_operand_kind(object, OperandKind::Object);
         }
-        let has = self.emit_has(object, key);
+        let (asked, operator) = (Site::Conversion(call), OverloadedOperator::Contains);
+        let overload = self.overload_of_subscript(asked, operator, object, key, None);
+        let has = self.unless_overloaded(overload, |it| it.emit_has(object, key));
         self.builder
             .branch(has, Edge::to(is_there), Edge::to(is_not));
         self.continue_in(is_there);
@@ -943,7 +930,11 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         );
         self.jump(done);
         self.continue_in(is_not);
-        self.emit_set_in_mode(object, key, value, mode);
+        let overload = self.overload_of_store_by_helper(call, object, key, value, mode);
+        self.unless_overloaded(overload, |it| {
+            it.emit_set_in_mode(object, key, value, mode);
+            value
+        });
         self.builder.write_variable(
             result,
             match callee.answer {
@@ -1003,6 +994,27 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(hir[call].pos);
         let join = self.create_block();
         let result = self.builder.add_parameter(join, None);
+        let overloads = [
+            (Site::Conversion(call), answered),
+            (Site::Store(call), this),
+        ]
+        .map(|(site, value)| self.overload_of_test_by_helper(site, value));
+        if overloads.iter().any(Option::is_some) {
+            let as_written = self.create_block();
+            for overload in overloads {
+                self.leave_if_overloaded(overload, as_written);
+            }
+            let (plain, not_this) = (self.builder.current_block(), self.create_block());
+            self.continue_in(as_written);
+            let returned = self.emit_call_of_helper(call, site, &[this, answered]);
+            let is_this = self.builder.strict_eq(returned, this);
+            self.emit_guard(is_this, not_this);
+            self.jump_with(join, &[this]);
+            self.continue_in(not_this);
+            let object = self.builder.to_object(answered, None);
+            self.jump_with(join, &[object]);
+            self.builder.switch_to(plain);
+        }
         let on_object = self.split_on_type(answered, TypeTable::OBJECT);
         self.continue_in(on_object.taken);
         let object = self.builder.to_object(on_object.taken_value, None);
@@ -1098,14 +1110,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.create_block(),
             self.create_block(),
         );
-        let is_something = self.builder.to_boolean(value);
+        let is_something = self.emit_test_by_helper(Site::Conversion(call), value);
         self.builder
             .branch(is_something, Edge::to(asked), Edge::to(wrapped));
         self.continue_in(asked);
         let text = self.file.intern_bytes(b"__esModule");
         let marker = self.file.text_key(text);
         let marker = self.emit_get(value, PropertyName::Constant(marker));
-        let is_marked = self.builder.to_boolean(marker);
+        let is_marked = self.emit_test_by_helper(Site::Store(call), marker);
         self.builder
             .branch(is_marked, Edge::to(marked), Edge::to(wrapped));
         self.continue_in(marked);

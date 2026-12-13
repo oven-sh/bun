@@ -250,6 +250,8 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
 
     pub(crate) has_top_level_return: bool,
     pub(crate) latest_return_had_semicolon: bool,
+    /// While a part is judged.
+    may_call_python: Option<bool>,
     pub(crate) has_import_meta: bool,
     pub(crate) has_es_module_syntax: bool,
     pub(crate) top_level_await_keyword: bun_ast::Range,
@@ -2756,6 +2758,12 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     }
                 }
                 js_ast::StmtData::SIf(mut if_stmt) => {
+                    if self.options.features.keeps_overloads
+                        && matches!(if_stmt.test.data, js_ast::ExprData::EIdentifier(_))
+                        && bun_ast::python::is_tested_in_parts(&replacement.data)
+                    {
+                        return false;
+                    }
                     break 'brk js_ast::StoreRef::from_bump(&mut if_stmt.test);
                 }
                 js_ast::StmtData::SSwitch(mut switch_stmt) => {
@@ -3239,6 +3247,13 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         replacement: Expr,
         replacement_can_be_removed: bool,
     ) -> Option<Substitution> {
+        if self.options.features.keeps_overloads
+            && matches!(slot.data, js_ast::ExprData::EIdentifier(_))
+            && bun_ast::python::may_test_operand(&parent.data)
+            && bun_ast::python::is_tested_in_parts(&replacement.data)
+        {
+            return Some(Substitution::Failure(parent));
+        }
         match self.substitute_single_use_symbol_in_expr(
             *slot,
             r#ref,
@@ -5557,6 +5572,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             // shared), then decay it to a raw `*mut` for storage in `Part` so no
             // outstanding `&mut` aliases the stored pointer afterwards.
             let final_stmts = bun_ast::StoreSlice::from_bump(part_stmts);
+            self.may_call_python = Some(false);
             let can_be_removed_if_unused = self.stmts_can_be_removed_if_unused(final_stmts.slice());
 
             let symbol_uses = self.take_symbol_uses()?;
@@ -5588,6 +5604,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                     .into_bump_slice_mut(),
                 ),
                 can_be_removed_if_unused,
+                may_call_python: self.may_call_python.take() == Some(true),
                 tag: if self.had_commonjs_named_exports_this_visit {
                     bun_ast::PartTag::CommonjsNamedExport
                 } else {
@@ -6086,6 +6103,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             if !self.expr_can_be_removed_if_unused_without_dce_check(extends) {
                 return false;
             }
+            let is_global = matches!(extends.data, js_ast::ExprData::EIdentifier(name)
+                if self.symbols[name.ref_.inner_index() as usize].kind == js_ast::symbol::Kind::Unbound);
+            if self.options.features.keeps_overloads && !is_global && !self.leave_it_to_linker() {
+                return false;
+            }
         }
 
         // arena-owned `StoreSlice<Property>` valid for parser 'a; no aliasing &mut outstanding
@@ -6150,6 +6172,17 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             return false;
         }
         self.expr_can_be_removed_if_unused_without_dce_check(expr)
+    }
+
+    /// It knows whether there is any Python to be called.
+    fn leave_it_to_linker(&mut self) -> bool {
+        self.may_call_python.as_mut().map(|it| *it = true).is_some()
+    }
+
+    fn test_can_be_removed_if_unused(&mut self, test: &Expr) -> bool {
+        self.expr_can_be_removed_if_unused_without_dce_check(test)
+            && (!crate::scan::scan_side_effects::SideEffects::asks_for_truth(self, *test)
+                || self.leave_it_to_linker())
     }
 
     fn expr_can_be_removed_if_unused_without_dce_check(&mut self, expr: &Expr) -> bool {
@@ -6232,7 +6265,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 return true;
             }
             js_ast::ExprData::EIf(ex) => {
-                return self.expr_can_be_removed_if_unused_without_dce_check(&ex.test)
+                return self.test_can_be_removed_if_unused(&ex.test)
                     && (self.is_side_effect_free_unbound_identifier_ref(ex.yes, ex.test, true)
                         || self.expr_can_be_removed_if_unused_without_dce_check(&ex.yes))
                     && (self.is_side_effect_free_unbound_identifier_ref(ex.no, ex.test, false)
@@ -6305,9 +6338,10 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             js_ast::ExprData::EUnary(ex) => match ex.op {
                 // These operators must not have any type conversions that can execute code
                 // such as "toString" or "valueOf". They must also never throw any exceptions.
-                js_ast::op::Code::UnVoid | js_ast::op::Code::UnNot => {
+                js_ast::op::Code::UnVoid => {
                     return self.expr_can_be_removed_if_unused_without_dce_check(&ex.value);
                 }
+                js_ast::op::Code::UnNot => return self.test_can_be_removed_if_unused(&ex.value),
 
                 // The "typeof" operator doesn't do any type conversions so it can be removed
                 // if the result is unused and the operand has no side effects. However, it
@@ -6343,14 +6377,14 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 }
                 // Special-case "||" to make sure "typeof x === 'undefined' || x" can be removed
                 js_ast::op::Code::BinLogicalOr => {
-                    return self.expr_can_be_removed_if_unused_without_dce_check(&ex.left)
+                    return self.test_can_be_removed_if_unused(&ex.left)
                         && (self
                             .is_side_effect_free_unbound_identifier_ref(ex.right, ex.left, false)
                             || self.expr_can_be_removed_if_unused_without_dce_check(&ex.right));
                 }
                 // Special-case "&&" to make sure "typeof x !== 'undefined' && x" can be removed
                 js_ast::op::Code::BinLogicalAnd => {
-                    return self.expr_can_be_removed_if_unused_without_dce_check(&ex.left)
+                    return self.test_can_be_removed_if_unused(&ex.left)
                         && (self
                             .is_side_effect_free_unbound_identifier_ref(ex.right, ex.left, true)
                             || self.expr_can_be_removed_if_unused_without_dce_check(&ex.right));
@@ -9650,6 +9684,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             allow_private_identifiers: false,
             has_top_level_return: false,
             latest_return_had_semicolon: false,
+            may_call_python: None,
             has_import_meta: false,
             has_es_module_syntax: false,
             top_level_await_keyword: bun_ast::Range::NONE,

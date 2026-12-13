@@ -114,7 +114,7 @@ static RefPtr<TclObject> toTcl(JSValue value)
     }
     if (isFloat(value))
         return TCL_OBJECT(NewDoubleObj, floatValue(value));
-    if (TclObjects items; isTuple(value) || isList(value))
+    if (TclObjects items; isTuple(value) || givesList(value))
         return checkStack("") && toTcl((isTuple(value) ? asTuple(value) : TRY(asList(value)->toTuple()))->span(), items, isTuple(value) ? "tuple" : "list") ? TCL_OBJECT(NewListObj, items.size(), items.begin()) : nullptr;
     if (!isStr(value))
         return RefPtr(wrappedBy(value)) ?: toTcl(TRY(str(value)));
@@ -329,7 +329,7 @@ DEF(tkapp, exprdouble)(PyTkApp* self, Text& text) { return pyFloat(TRY(self->eva
 DEF(tkapp, exprboolean)(PyTkApp* self, Text& text) { return pyInt(TRY(self->evaluate<int>("Tcl_ExprBoolean", text))); }
 DEF(tkapp, splitlist)(PyTkApp* self, JSValue value)
 {
-    if (wrappedBy(value) || isTuple(value) || isList(value))
+    if (wrappedBy(value) || isTuple(value) || givesList(value))
         return wrappedBy(value) ? self->items(wrappedBy(value)) : isTuple(value) ? value : toTuple(value);
     TextOrBuffer data;
     TRY(isStr(value) || isBytes(value) || isByteArray(value) ? parseOne(value, data) : typeError("splitlist() argument must be str, bytes or bytearray, not %.50s", nameOfTypeOrNone(value)));
@@ -437,9 +437,9 @@ PY_MODULE(tkinter, "_tkinter")(PyModule* module)
 }
 static bool flatten(PyList* result, JSValue sequence, int depth)
 {
-    TRY(depth > 1000 ? valueError("nesting too deep in _flatten") : isTuple(sequence) || isList(sequence) || typeError("argument must be sequence"));
-    for (JSValue item : isTuple(sequence) ? asTuple(sequence)->span() : asList(sequence)->span())
-        TRY(isTuple(item) || isList(item) ? flatten(result, item, depth + 1) : isNone(item) || result->append(item));
+    TRY_KEEPING(depth > 1000 ? valueError("nesting too deep in _flatten") : isTuple(sequence) || givesList(sequence) || typeError("argument must be sequence"));
+    for (JSValue item : (isTuple(sequence) ? asTuple(sequence) : TRY(asList(sequence)->toTuple()))->span())
+        TRY(isTuple(item) || givesList(item) ? flatten(result, item, depth + 1) : isNone(item) || result->append(item));
     return true;
 }
 DEF(tkinter, _flatten)(JSValue sequence)

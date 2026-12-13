@@ -671,6 +671,7 @@ fn check_generated_program(threads: usize, passes: usize) -> BuildSummary<usize>
             &|_, file, _| Some(file.idx()),
             &|_, _| {},
             &Passes {
+                are_repeated: false,
                 count: PassCount::Exactly(passes),
                 before_next: &|| {
                     renewals.fetch_add(1, Ordering::Relaxed);
@@ -749,6 +750,7 @@ fn first_pass_takes_large_scripts() {
             &|_, _, _| Some(renewals.load(Ordering::Relaxed)),
             &|_, _| {},
             &Passes {
+                are_repeated: false,
                 count: PassCount::Exactly(2),
                 before_next: &|| {
                     renewals.fetch_add(1, Ordering::Relaxed);

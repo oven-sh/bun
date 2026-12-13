@@ -1,0 +1,290 @@
+; return result } 52 2068288438
+kept.push(a), kept.length > 9 && kept.sh 52 2068288438
+new Map([[a, a]]); return result } 52 2068288438
+new Set([a]); return result } 52 2068288438
+kept.push(0) < 3 && Bun.gc(true); return 52 2068288438
+kept.push(0) < 9 && Bun.gc(false); retur 52 2068288438
+[a, a]; return result } 52 2068288438
+({a}); return result } 52 2068288438
+a === a; return result } 52 2068288438
+typeof a; return result } 52 2068288438
+Object.defineProperty(Array.prototype, 9 52 2068288438
+Object.prototype.z$ = 1, delete Object.p 52 2068288438
+b = Array.prototype, c = b[Symbol.iterat 52 2068288438
+b = Array.prototype, b.constructor = 0,  52 2068288438
+Object.create(a); return result } 37 1408983168
+new Proxy(a, {}); return result } 37 1408983168
+new WeakMap([[a, a]]); return result } 37 1408983168
+for (; a !== null; a = Object.getPrototy 37 1408983168
+Reflect.defineProperty(a, Symbol(), {val 37 1408983168
+new (class extends (function () { return 37 1408983168
+Object.setPrototypeOf({}, a); return res 37 1408983168
+Object.setPrototypeOf([1], a); return re 37 1408983168
+Object.isExtensible(a); return result } 37 1408983168
+Array.isArray(a); return result } 37 1408983168
+a instanceof Object; return result } 37 1408983168
+new FinalizationRegistry(() => {}).regis 37 1408983168
+Object.create(Object.getPrototypeOf(a)); 37 1408983168
+a.unshift(0), a.shift(); return result } 4 3684200469
+a.push(0), a.pop(); return result } 4 3684200469
+a.length += 3, a.length -= 3; return res 4 3684200469
+b = a.length, a[99999] = 1, a.length = b 4 3684200469
+a.reverse().reverse(); return result } 4 3684200469
+a.splice(0, 0); return result } 4 3684200469
+a.splice(0, 9, ...a.slice(0, 9)); return 4 3684200469
+a.x = 1, delete a.x; return result } 4 3684200469
+a.x$ = a; return result } 4 3684200469
+a.copyWithin(0, 0); return result } 4 3684200469
+Object.setPrototypeOf(a, null), Object.s 4 3684200469
+b = [...a], a.length = 0, a.push(...b);  4 3684200469
+for (b in a) c = a[b], delete a[b], a[b] 4 3684200469
+for (b in a) Object.defineProperty(a, b, 4 3684200469
+a.push(...Array(99)), a.length -= 99; re 4 3684200469
+for (b in a) c = a[b], Object.defineProp 4 3684200469
+for (let i = 0; i < 99; i++) a[i % a.len 4 3684200469
+for (b = 0; b < a.length; b++) if (a[b]  4 3684200469
+Reflect.ownKeys(a); return result } 14 366310754
+Object.entries(a); return result } 14 366310754
+({...a}); return result } 14 366310754
+for (b in a);; return result } 14 366310754
+Object.getOwnPropertyDescriptors(a); ret 14 366310754
+Object.isFrozen(a); return result } 14 366310754
+a.constructor; return result } 14 366310754
+a.length; return result } 14 366310754
+for (let i = 0; i < 99; i++) a.a; return 14 366310754
+Object.freeze(a); return result } 2 1140594012
+Object.seal(a); return result } 2 1140594012
+Object.preventExtensions(a); return resu 2 1140594012
+a.buffer; return result } 2 2648124510
+a.subarray(1); return result } 2 2648124510
+new DataView(a.buffer); return result } 2 2648124510
+Buffer.from(a.buffer); return result } 2 2648124510
+new Uint8Array(a); return result } 2 2648124510
+kept.push(a.subarray()); return result } 2 2648124510
+a.prototype; return result } 4 1239382379
+Reflect.ownKeys(a.prototype); return res 4 1239382379
+Object.getOwnPropertyDescriptors(a.proto 4 1239382379
+Object.create(a.prototype); return resul 4 1239382379
+a.prototype.z$ = 1, delete a.prototype.z 4 1239382379
+a.z$ = 1, delete a.z$; return result } 4 1239382379
+({}) instanceof a; return result } 4 1239382379
+kept.push(class extends a {}); return re 4 1239382379
+kept.push(class extends a { a() {} stati 4 1239382379
+a.length; return result } 3 1550928530
+a.name; return result } 3 1550928530
+a.bind(a); return result } 3 1550928530
+Function.prototype.toString.call(a); ret 3 1550928530
+a.prototype; return result } 3 1550928530
+Reflect.ownKeys(a); return result } 3 1550928530
+[...a] 4 3684200469
+a.slice() 4 3684200469
+Array.from(a) 4 3684200469
+a.map(x => x) 4 3684200469
+[].concat(a) 4 3684200469
+((...x) => x)(...a) 4 3684200469
+Array.of(...a) 4 3684200469
+a.toReversed().reverse() 4 3684200469
+Object.assign(Array(a.length), a) 4 3684200469
+a.toSpliced(0, 0) 4 3684200469
+a.values().toArray() 4 3684200469
+{ for (c of (b = [], a)) b.push(c); retu 4 3684200469
+({...a}) 2 1043083711
+Object.fromEntries(Object.entries(a)) 2 1043083711
+Object.assign({}, a) 2 1043083711
+Object.assign(Object.create(null), a) 2 1043083711
+a.slice(0, 1) + a.slice(1) 3 1738146550
+`${a}` 3 1738146550
+("ሴ" + a).slice(1) 3 1738146550
+a.split("").join("") 3 1738146550
+Object.keys({[a]: 1})[0] 3 1738146550
+(a + "x".repeat(99)).substring(0, a.leng 3 1738146550
+BigInt(a) 3 242800430
+BigInt(a) * 3n / 3n 3 242800430
+Number(a) * .5 * 2 2 3443610496
+new Float64Array([Number(a)])[0] 2 3443610496
+Number(String(a)) 2 3443610496
+[a, .5][0] 2 3443610496
+[a][0] 3 1376309902
+[.5, a].pop() 3 1376309902
+({a}).a 3 1376309902
+{ b = [.5]; b[0] = a; return b[0] } 3 1376309902
+null 1 2559791403
+(function* () { for (const x of a) yield 3 3124445935
+new Proxy(a, {}) 4 3684200469
+(py.update(b = {}, a), b) 3 2258700241
+(py.update(b = Object.create(null), a),  3 2258700241
+py.Map(a) 3 3275468886
+(b = new Uint8Array(new ArrayBuffer(a.le 1 2440753670
+(...x) => a(...x) 3 1550928530
+function (...x) { return a(...x) } 3 1550928530
+py.settle(class A extends a {}) 2 4234950536
+py.settle(class A extends a { m() { retu 2 4234950536
+{ b = null; class A { constructor(...x)  2 4167606600
+(function* () { return yield* a })() 2 2776143153
+py.settle(class A {}) 104 132405784
+py.settle(class A { static a = 1 }) 104 132405784
+new TypeError("a") 104 3719040092
+[a, b, c] 104 3447770608
+[] 104 1830864523
+[1, 2, 3] 104 1143144972
+[1.5, 2.5] 104 1975069494
+["a", "b"] 104 2217801147
+Array(3).fill(a) 104 2886498018
+Array(3) 104 672849476
+[a, , b] 104 2582139510
+({a, b}) 104 655551554
+({}) 104 1179965319
+JSON.parse('[[1], {"a": [1.5]}]') 104 4025068691
+"a b".split(" ") 104 2217801147
+void a.push(b) 8 3356761626
+void a.push(b, c) 8 2427686150
+a.pop() 8 1339435681
+a.shift() 8 689109099
+void a.unshift(b) 8 1935153042
+void a.reverse() 8 3851259257
+{ a.length = 0 } 8 703471385
+{ a.length += 2 } 8 2678500054
+void a.fill(b) 8 1663721872
+{ a[a.length] = b } 8 3356761626
+{ a[a.length + 1] = b } 8 801348683
+a.length 8 2703189473
+[b, ...a, c] 8 817191642
+{ a[b] = c } 6 73142629
+a.splice(b, 1) 6 1306347427
+void a.splice(b, 0, c) 6 761229834
+{ a.length = b } 6 2466397087
+{ delete a[b] } 6 3940819436
+a.slice(b) 6 1836795396
+a.with(b, c) 6 3790946020
+a[b] 13 3535616253
+a.at(b) 13 3535616253
+Reflect.get(a, b) 13 3535616253
+[...a] 13 851636041
+a.length 13 400202214
+a.concat(b) 16 2678833378
+void a.push(...b) 16 3159446454
+[a, b].flatMap(x => [...x]) 16 2678833378
+{ a[b] = c } 3 991405986
+void a.fill(c) 3 2512499443
+void Uint8Array.prototype.reverse.call(a 3 1200367459
+new DataView(a.buffer, a.byteOffset).set 3 991405986
+a[b] 6 3621910497
+{ a[b] = c } 6 3591494560
+{ delete a[b] } 6 2803872126
+b in a 6 3872022776
+Object.hasOwn(a, b) 6 3872022776
+void Reflect.set(a, b, c) 6 3591494560
+a.a 6 3933645745
+{ a.a = c } 6 752610722
+void Object.assign(a, {a: b, b: c}) 6 140656443
+void Object.defineProperty(a, b, {value: 6 3591494560
+Object.keys(a) 4 2763297195
+Object.values(a) 4 684617621
+Object.entries(a) 4 2425163642
+{ for (b in a) delete a[b] } 4 3954227040
+{ for (c in a) a[c] = b } 4 1027826471
+void a.add(b) 4 2017445362
+a.size 4 385907709
+[...a] 4 3193685684
+a.clear() 4 1903886404
+a.has(b) 4 2233223296
+void a.delete(b) 4 1762831819
+a + b 4 2491048565
+a.slice(c) 4 2906450664
+[...a] 4 468386648
+a.repeat(c) 4 3908739341
+a === b 4 1573478164
+a < b 4 2502754551
+`${a}${b}${a}` 4 3136490964
+[a, a].join(b) 4 3136490964
+a + b 9 2581128970
+a * b 9 2986145262
+a - b 9 1323703766
+a & b 9 2954062605
+a + .5 9 2452015572
+BigInt(a) ** 5n 9 792569843
+a[b] 4 3448842457
+a.a 4 3978850539
+Reflect.get(a, b) 4 3448842457
+{ try { a[b] = c } catch {} } 4 3480179422
+{ try { a.a = c } catch {} } 4 1804139649
+{ try { a.b = c } catch {} } 4 3857562792
+Array.from({length: 30}, () => a.a)[0] 4 3978850539
+{ delete a[b] } 2 3006220147
+a instanceof b 90 3413547258
+{ a[b] = c } 4 2476106820
+{ a.prototype[b] = c } 4 2476106820
+a() 2 4051983577
+{ try { return a() } catch (e) { return  2 4051983577
+Array.from({length: 30}, () => a()) 2 1840938082
+a(b) 2 2905349204
+a.call(c, b) 2 2905349204
+[b].map(a)[0] 2 2905349204
+a.bind(c, b)() 2 2905349204
+[b, c].map(x => a(x)) 2 4219757214
+new Proxy(a, {})(b) 2 2905349204
+a(b, c) 2 179448430
+a(...[b, c]) 2 179448430
+Reflect.apply(a, b, [b, c]) 2 179448430
+[b, c].reduce(a) 2 179448430
+a() 18 2787786432
+a(b) 18 3669622617
+a(b, c) 18 4132783685
+{ try { return a(b) } catch (e) { return 18 3669622617
+{ try { return a(b) } finally { c = 0 }  18 3669622617
+{ try { return a(b) } catch (e) { throw  18 3669622617
+{ try { return a(b) } catch (e) { return 18 2319885649
+a(a(b)) 18 4216970544
+new a(b) 2 1533630511
+a(b) 2 1533630511
+Reflect.construct(a, [b]) 2 1533630511
+{ throw a } 4 372215733
+{ try { throw a } catch (e) { return e } 4 372215733
+{ for (c of (b = [], a)) if (b.push(c) = 54 1691694941
+(c = a.next(), [c.done, c.value]) 4 2167027957
+void a.return() 4 2115084284
+(c = a.next(b), [c.done, c.value]) 2 3478577092
+!!a 2 2707479909
+a ? true : false 2 2707479909
+!a 2 3692811322
+a && b 2 2477163479
+Boolean(a) 2 2707479909
+a + b 13 899304145
+a - b 8 3825674120
+a * b 10 4046688207
+a / b 4 3235907600
+a % b 2 1497407095
+a ** b 4 55741275
+a << b 2 2401340941
+a >> b 2 2401340941
+a & b 4 2771179957
+a ^ b 4 2396297335
+a < b 12 692943198
+a <= b 12 1906034757
+a > b 12 653911006
+a >= b 12 3538984930
+a += b 6 1293938201
+a -= b 4 151262984
+a *= b 4 1034969031
+a &= b 3 4073955977
+a ^= b 3 2959392119
+a == b 15 93978654
+a != b 13 1065022054
+-a 6 1317128095
+~a 2 888776666
++a 6 3699393066
+a[b] 7 1475836457
+{ a[b] = c } 2 3582856586
+{ delete a[b] } 2 1374748675
+new Proxy(a, {}) 14 1569421930
+new Proxy(a, {get: Reflect.get, set: Ref 14 1569421930
+new Proxy(a, {get: (t, k) => t[k], set:  14 1569421930
+new Proxy(a, {get: (t, k, v) => typeof ( 14 1569421930
+new Proxy(a, {}) 0 223132457
+new Proxy(a, {get: Reflect.get, set: Ref 0 223132457
+new Proxy(a, {get: (t, k) => t[k], set:  0 223132457
+new Proxy(a, {get: (t, k, v) => typeof ( 0 223132457
+new Proxy(a, Reflect) 0 223132457
+new Proxy(a, new Proxy({}, {get() { thro 0 223132457
+new Proxy(a, {get: () => a, apply: () => 0 223132457
+new Proxy(a, {get: (t, k) => (Bun.gc(tru 0 223132457

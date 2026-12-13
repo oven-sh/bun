@@ -496,7 +496,7 @@ DEF(context, _set_alpn_protocols)(PySSLContext* self, Buffer& protocols)
 }
 static std::optional<const char*> pathOf(JSValue value, const char* what, bool isOptional = true)
 {
-    const char* path = isNone(value) && isOptional ? nullptr : TRY(fsConvert(value) ?: swallow(ty().TypeError) ? typeError("%s should be a valid filesystem path", what) : static_cast<PyBytes*>(nullptr))->chars();
+    const char* path = isNone(value) && isOptional ? nullptr : TRY(realFile(fsConvert(value)) ?: swallow(ty().TypeError) ? typeError("%s should be a valid filesystem path", what) : static_cast<PyBytes*>(nullptr))->chars();
     return TRY(!path || what[2] == 'p' || !access(path, R_OK) || (what[1] == 'a' ? osError() : osError(fsDecode(path)))), path;
 }
 static PyBytes* passwordFrom(JSValue value, const char* complaint) { return isStr(value) ? encodeUTF8(value) : isBytes(value) || isByteArray(value) ? bytesFromObject(value) : typeError(complaint); }
@@ -657,7 +657,7 @@ GETTER(context, verify_flags)(PySSLContext* self) { return pyInt(X509_VERIFY_PAR
 SETTER(context, verify_flags)(PySSLContext* self, Given value)
 {
     Masked<unsigned long> flags;
-    TRY(parseTuple(nullptr, Args(Values(&value, 1)), 1, flags));
+    TRY(parseOne(value, flags));
     return X509_VERIFY_PARAM_clear_flags(SSL_CTX_get0_param(*self), ~flags) && X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(*self), flags);
 }
 GETTER(context, verify_mode)(PySSLContext* self) { return pyInt((SSL_CTX_get_verify_mode(*self) + 1) / 2); }

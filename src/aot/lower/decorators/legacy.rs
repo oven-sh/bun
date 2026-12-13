@@ -90,7 +90,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn lower_decorator_list(&mut self, modifiers: Span<ModifierId>, list: &mut DecoratorList) {
         for decorator in decorators_of(self.file.hir, modifiers) {
-            list.push(self.lower_expression(decorator));
+            list.push(self.lower_decorator(decorator));
         }
     }
 

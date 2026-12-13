@@ -80,10 +80,12 @@ def spin(n):
     t = 0; f = 0.0
     while not ev: t += 1; f += 0.5
     return t == f * 2
-signal.signal(signal.SIGALRM, lambda s, f: ev.append(f.f_locals['t'] * 0.5 - f.f_locals['f']))
+def has_begun(f): return f.f_code.co_name.startswith('spin') and f.f_locals.get('t') or not signal.setitimer(signal.ITIMER_REAL, 0.02)
+signal.signal(signal.SIGALRM, lambda s, f: has_begun(f) and ev.append(f.f_locals['t'] * 0.5 - f.f_locals['f']))
 for i in range(8):
     signal.setitimer(signal.ITIMER_REAL, 0.03); print(spin(0), ev); ev.clear()
-def boom(s, f): raise KeyboardInterrupt
+def boom(s, f):
+    if has_begun(f): raise KeyboardInterrupt
 signal.signal(signal.SIGALRM, boom)
 def spin2():
     t = 0

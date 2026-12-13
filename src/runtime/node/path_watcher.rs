@@ -56,11 +56,14 @@ use crate::node::fs_events as fsevents;
 
 bun_output::define_scoped_log!(log, fs_watch, hidden);
 
-/// Process-global manager. Created on first `fs.watch()`, never destroyed (matches
-/// the FSEvents loop and Windows libuv loop lifetimes).
-static DEFAULT_MANAGER: OnceLock<Guarded<PathWatcherManager>> = OnceLock::new();
-/// Serializes the fallible init, which a later `get()` retries.
-static DEFAULT_MANAGER_MUTEX: Mutex = Mutex::new();
+bun_core::statics_of_threads! {
+    pub(crate) fn did_fork;
+    /// Process-global manager. Created on first `fs.watch()`, never destroyed (matches
+    /// the FSEvents loop and Windows libuv loop lifetimes).
+    static DEFAULT_MANAGER: OnceLock<Guarded<PathWatcherManager>> = OnceLock::new();
+    /// Serializes the fallible init, which a later `get()` retries.
+    static DEFAULT_MANAGER_MUTEX: Mutex = Mutex::new();
+}
 
 // ────────────────────────────────────────────────────────────────────────────────
 // PathWatcherManager
@@ -178,7 +181,7 @@ pub(crate) struct PathWatcher {
 unsafe impl Send for PathWatcher {}
 
 /// What a handler holds until it detaches.
-pub(crate) struct Handle(WatcherId);
+pub(crate) struct Handle(WatcherId, u8);
 
 /// Per-handler duplicate suppression.
 ///
@@ -283,7 +286,10 @@ impl PathWatcher {
 
     /// JS-thread entry point from `FSWatcher.detach()`. Removes one handler; if it was
     /// the last, tears down the OS watch and frees.
-    pub(crate) fn detach(Handle(id): Handle, ctx: *mut c_void) {
+    pub(crate) fn detach(Handle(id, generation): Handle, ctx: *mut c_void) {
+        if generation != bun_core::fork::generation() {
+            return;
+        }
         let mut locked = DEFAULT_MANAGER.wait().lock();
         let manager = &mut *locked;
 
@@ -377,7 +383,7 @@ pub(crate) fn watch(
     if let Some(&existing) = manager.by_path.get(key) {
         let handlers = &mut manager.watchers[existing].handlers;
         handle_oom(handlers.put(ctx, ChangeEvent::default()));
-        return Ok(Handle(existing));
+        return Ok(Handle(existing, bun_core::fork::generation()));
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "freebsd")))]
@@ -410,7 +416,7 @@ pub(crate) fn watch(
         drop(locked);
         fsevents::reschedule();
     }
-    Ok(Handle(id))
+    Ok(Handle(id, bun_core::fork::generation()))
 }
 
 // ────────────────────────────────────────────────────────────────────────────────

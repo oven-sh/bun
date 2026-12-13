@@ -13,6 +13,7 @@
 const { validateObject, validateString, validateBoolean, validateArray } = require("internal/validators");
 const { join, resolve, basename, dirname, isAbsolute } = require("node:path");
 const { kEmptyObject } = require("internal/shared");
+const BooleanConstructor = Boolean;
 
 const isWindows = process.platform === "win32";
 const isMacOS = process.platform === "darwin";
@@ -415,7 +416,7 @@ class Glob {
         this.#isExcluded = makeMatchersExclude(matchers);
         this.#results.setup(this.#root, this.#isExcluded);
       } else {
-        this.#exclude = exclude;
+        this.#exclude = entry => BooleanConstructor(exclude(entry));
       }
     }
     let patterns: string[];

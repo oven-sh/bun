@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include <JavaScriptCore/PyHooks.h>
 #include "JavaScriptCore/PropertySlot.h"
 #include "JavaScriptCore/ExecutableInfo.h"
 #include "JavaScriptCore/WriteBarrierInlines.h"
@@ -1401,6 +1402,8 @@ JSC_DEFINE_HOST_FUNCTION(vmModuleCompileFunction, (JSGlobalObject * globalObject
             return ERR::INVALID_ARG_INSTANCE(scope, globalObject, "params"_s, "Array"_s, paramsArg);
         }
 
+        paramsArg = JSC::Py::genuineIf(JSC::DerivedArrayType, paramsArg);
+        RETURN_IF_EXCEPTION(scope, {});
         auto* paramsArray = dynamicDowncast<JSArray>(paramsArg);
         if (!paramsArray) [[unlikely]] {
             // isArray() accepts Proxy->Array, but jsDynamicCast returns null.
@@ -1944,6 +1947,8 @@ bool CompileFunctionOptions::fromJS(JSC::JSGlobalObject* globalObject, JSC::VM& 
                     return ERR::INVALID_ARG_INSTANCE(scope, globalObject, "options.contextExtensions"_s, "Array"_s, contextExtensionsValue);
 
                 // Validate that all items in the array are objects
+                contextExtensionsValue = JSC::Py::genuineIf(JSC::DerivedArrayType, contextExtensionsValue);
+                RETURN_IF_EXCEPTION(scope, {});
                 auto* contextExtensionsArray = dynamicDowncast<JSArray>(contextExtensionsValue);
                 if (!contextExtensionsArray) [[unlikely]] {
                     // isArray() accepts Proxy->Array, but jsDynamicCast returns null.

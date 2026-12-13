@@ -202,6 +202,10 @@ impl<'s> LoadedProgram<'s> {
         }
     }
 
+    pub(crate) fn forget_cycles_entered(&self, first_round: u32) {
+        (self.cycles_entered.lock()).retain(|noted| noted.0 != first_round);
+    }
+
     pub(crate) fn cycles_entered(&self) -> CyclesEntered {
         let mut noted = self.cycles_entered.lock();
         noted.shared_sort_by_key(|&(stage, rank, noted_before, _)| (stage, rank, noted_before));

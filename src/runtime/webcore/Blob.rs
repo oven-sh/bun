@@ -39,7 +39,7 @@ use store::{FileExt as _, S3Ext as _, StoreExt as _};
 pub(crate) mod copy_file;
 #[cfg(not(windows))]
 #[path = "blob/fd_job.rs"]
-mod fd_job;
+pub(crate) mod fd_job;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[path = "blob/memfd.rs"]
 mod memfd;

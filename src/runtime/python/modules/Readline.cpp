@@ -142,7 +142,7 @@ PY_MODULE(rl, "readline")(PyModule* module)
 
 static JSValue withFile(JSValue filename, const char* usual, JSString* mode, const auto& function)
 {
-    PyBytes* name = isNone(filename) ? nullptr : TRY(fsConvert(filename));
+    PyBytes* name = isNone(filename) ? nullptr : TRY(realFile(fsConvert(filename)));
     return noneIf(AUDIT("open", name ? filename : newStr(usual), mode, pyInt(0)) && (!(errno = function(name ? name->chars() : nullptr)) || osError()));
 }
 // The function of libedit drops the line that marks its files.

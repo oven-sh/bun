@@ -6915,7 +6915,8 @@ declare module "bun" {
     | "text"
     | "md"
     | "css"
-    | "html";
+    | "html"
+    | "python";
 
   interface PluginConstraints {
     /**

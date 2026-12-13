@@ -1,14 +1,16 @@
 use bun_sema::bind::Binding;
-use bun_sema::hir::{ExprId, ExprKind, PatId, PatKind, PropKey};
+use bun_sema::hir::{ExprId, ExprKind, NameKind, PatId, PatKind, PropKey};
 use smallvec::SmallVec;
 
 use super::view::PatternProperty;
 use super::{DefaultHolder, PatternNode};
 use crate::builtins::table::BuiltinId;
+use crate::ir::generated::OverloadedOperator;
 use crate::ir::generated::RuntimeErrorKind;
 use crate::ir::{LayoutId, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::member::PropertyName;
+use crate::lower::overload::{Overload, Site};
 use crate::modules::ModuleRef;
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -71,7 +73,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             }
             let name = match property.key {
                 PropKey::Computed(key) => {
-                    let name = self.lower_computed_name_read_by_pattern(key);
+                    let asked = (!has_rest).then_some(object);
+                    let name =
+                        self.lower_computed_name_read_by_pattern(key, property.position, asked);
                     self.report_destructuring_after(key);
                     name
                 }
@@ -86,15 +90,43 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(property.position);
             let read = match self.find_locked_builtin_bound_by(property.target) {
                 Some(builtin) => self.emit_locked_builtin(builtin),
-                None => self.emit_get(object, name),
+                None => {
+                    let overload = self.overload_of_read(property, object, name);
+                    self.unless_overloaded(overload, |it| it.emit_get(object, name))
+                }
             };
             let holder = DefaultHolder::ObjectPattern;
             let read = super::apply_default(self, read, property.default, property.target, holder);
             self.finish_target(property.target, prepared, read);
             if has_rest {
-                read_names.push(name);
+                read_names.push(match name {
+                    PropertyName::Computed(key) if !self.builder.is_primitive(key) => {
+                        PropertyName::Computed(self.builder.to_property_key(key))
+                    }
+                    name => name,
+                });
             }
         }
+    }
+
+    fn overload_of_read(
+        &mut self,
+        property: &PatternProperty,
+        object: ValueId,
+        name: PropertyName,
+    ) -> Option<Overload> {
+        let site = Site::ReadByPattern(property.position);
+        let (name, key) = match (property.key, name) {
+            _ if !self.asks_for_overload(site) => return None,
+            (PropKey::Computed(key), _) => (name, Some(key)),
+            (_, PropertyName::Constant(key)) if property.name_kind != NameKind::ComputedString => {
+                let index = self.file.find_element_index(key)?;
+                let index = self.builder.integer(i64::from(index));
+                (PropertyName::Computed(index), None)
+            }
+            _ => (name, None),
+        };
+        self.overload_of_subscript(site, OverloadedOperator::GetItem, object, name, key)
     }
 
     fn find_locked_builtin_bound_by(&self, target: PatternNode) -> Option<BuiltinId> {

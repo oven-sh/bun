@@ -548,17 +548,13 @@ impl RunCommand {
     /// The path of a link to this executable whose name makes it behave like `python`. The name is
     /// not one that a script finds through `PATH`.
     #[cold]
+    #[cfg(unix)]
     pub fn create_python_shim(suffix: &str) -> Option<Vec<u8>> {
-        #[cfg(not(windows))]
-        {
-            let executable = bun_core::self_exe_path().ok()?;
-            let hash = bun_wyhash::hash(executable.as_bytes());
-            let name = format!("/python-{hash:x}{suffix}");
-            Self::link_into_shim_dir(executable, &[name.as_bytes()])
-                .then(|| [Self::bun_node_dir().as_bytes(), name.as_bytes()].concat())
-        }
-        #[cfg(windows)]
-        None
+        let executable = bun_core::self_exe_path().ok()?;
+        let hash = bun_wyhash::hash(executable.as_bytes());
+        let name = format!("/python-{hash:x}{suffix}");
+        Self::link_into_shim_dir(executable, &[name.as_bytes()])
+            .then(|| [Self::bun_node_dir().as_bytes(), name.as_bytes()].concat())
     }
 
     /// Symlinks/hardlinks the running bun binary as

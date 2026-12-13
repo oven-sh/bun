@@ -222,7 +222,8 @@ pub(crate) struct BundlerServices {
     refused_names: Guarded<Vec<RefusedName>>,
     /// `CompiledProgram::refused_data`
     refused_data: Guarded<Vec<u8>>,
-    python_modules: Guarded<Vec<Vec<u8>>>,
+    python_set_ups: Guarded<Vec<(Vec<u8>, Vec<u8>)>>,
+    python_to_compile: Guarded<Vec<u8>>,
     files_for_file_system: Guarded<FilesForFileSystem>,
     /// What `--asset` names, by absolute paths.
     assets: Box<[Vec<u8>]>,
@@ -235,10 +236,6 @@ pub(crate) struct BundlerServices {
 pub(super) fn is_at_or_below(path: &[u8], ancestor: &[u8]) -> bool {
     let rest = path.strip_prefix(ancestor);
     rest.is_some_and(|rest| rest.first().is_none_or(|&byte| bun_paths::is_sep(byte)))
-}
-
-fn is_python(module: ModuleName<'_>) -> bool {
-    module.namespace == b"python" || module.path.ends_with(b".py")
 }
 
 fn is_package_json(path: &[u8]) -> bool {
@@ -431,6 +428,7 @@ pub(crate) struct NamesWanted {
     pub(crate) runs_in_place: bool,
     pub(crate) loads_code_from_disk: bool,
     pub(crate) root_directory: Box<[u8]>,
+    pub(crate) main: Option<Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -465,7 +463,8 @@ impl BundlerServices {
             embedded: EmbeddedFiles::default(),
             file_finders: Guarded::new(Vec::new()),
             refused_names: Guarded::new(Vec::new()),
-            python_modules: Guarded::new(Vec::new()),
+            python_set_ups: Guarded::new(Vec::new()),
+            python_to_compile: Guarded::new(Vec::new()),
             refused_data: Guarded::new(Vec::new()),
             files_for_file_system: Guarded::new(FilesForFileSystem::default()),
             assets: Box::default(),
@@ -473,6 +472,29 @@ impl BundlerServices {
             names_wanted,
             names_of_packages: Guarded::new(NamesOfPackages::default()),
         }
+    }
+
+    fn python_build(&self) -> python::Build<'_> {
+        python::Build {
+            root: match self.names_wanted.runs_in_place {
+                true => b"",
+                false => &self.names_wanted.root_directory,
+            },
+            bundle: self.context.bundle(),
+        }
+    }
+
+    fn with_file_finder<R>(&self, work: impl FnOnce(&mut FileFinder) -> R) -> R {
+        let idle = self.file_finders.lock().pop();
+        let create = || {
+            let conditions = [AOT_CONDITION.to_vec()];
+            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
+            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
+        };
+        let mut finder = idle.unwrap_or_else(create);
+        let result = work(&mut finder);
+        self.file_finders.lock().push(finder);
+        result
     }
 
     pub(crate) fn with_assets(
@@ -783,16 +805,25 @@ impl SourceProvider for BundlerServices {
     }
 
     fn resolve(&self, request: &ResolveRequest<'_>, log: &mut Log) -> Result<Resolution, Failed> {
-        if request.specifier.starts_with(b"python:") {
+        if let Some(key) = request.specifier.strip_prefix(b"python::set-up:") {
             return Ok(Resolution::Module {
-                namespace: b"python".to_vec(),
-                path: request.specifier.to_vec(),
+                namespace: bun_ast::python::SET_UP_NAMESPACE.to_vec(),
+                path: key.to_vec(),
             });
         }
-        match &self.plugins {
-            Some(plugins) => plugins.resolve(request, log),
-            None => Ok(Resolution::NotHandled),
-        }
+        let resolution = match &self.plugins {
+            Some(plugins) => plugins.resolve(request, log)?,
+            None => Resolution::NotHandled,
+        };
+        Ok(match resolution {
+            Resolution::NotHandled if request.specifier.starts_with(b"python:") => {
+                Resolution::Module {
+                    namespace: b"python".to_vec(),
+                    path: request.specifier.to_vec(),
+                }
+            }
+            resolution => resolution,
+        })
     }
 
     fn has_resolve_plugins(&self) -> bool {
@@ -800,15 +831,7 @@ impl SourceProvider for BundlerServices {
     }
 
     fn find_file(&self, _host: &dyn Host, search: &FileSearch<'_>) -> FoundCode {
-        let idle = self.file_finders.lock().pop();
-        let create = || {
-            let conditions = [AOT_CONDITION.to_vec()];
-            // SAFETY: `build` keeps the carrier and its transpiler as they are until `shut_down` has returned.
-            unsafe { FileFinder::new(self.context.bundle().transpiler(), &conditions) }
-        };
-        let mut finder = idle.unwrap_or_else(create);
-        let found = finder.find(search);
-        self.file_finders.lock().push(finder);
+        let found = self.with_file_finder(|finder| finder.find(search));
         if let FoundCode::NotFound(failure) = found
             && failure.is_refusal_of_package_json()
             && search.kind != CodeImportKind::EntryPoint
@@ -825,15 +848,11 @@ impl SourceProvider for BundlerServices {
     }
 
     fn load(&self, request: &LoadRequest<'_>, log: &mut Log) -> Result<Loaded, Failed> {
-        let is_for_plugin = |plugins| PluginRequests::has_load_plugin(plugins, request.module);
-        if request.module.namespace == b"python"
-            || (request.default_loader == Loader::Python
-                && !self.plugins.as_ref().is_some_and(is_for_plugin))
-        {
-            let (root, path) = (&self.names_wanted.root_directory, request.module.path);
-            self.python_modules.lock().push(path.to_vec());
+        if request.module.namespace == bun_ast::python::SET_UP_NAMESPACE {
+            let texts = self.python_set_ups.lock();
+            let text = texts.iter().find(|it| it.0 == request.module.path);
             return Ok(Loaded::Source {
-                contents: python::stub(root, path, true, log).ok_or(Failed)?.into(),
+                contents: text.ok_or(Failed)?.1.clone().into(),
                 loader: Loader::Js,
                 is_from_plugin: true,
             });
@@ -842,7 +861,55 @@ impl SourceProvider for BundlerServices {
             Some(plugins) => plugins.load(request, log)?,
             None => WithoutServices.load(request, log)?,
         };
+        if request.module.namespace == b"python" && matches!(loaded, Loaded::NotFound) {
+            return Ok(Loaded::from_file(Some(Default::default()), Loader::Python));
+        }
         native_plugins::run_before_parse(&self.context, request.module, loaded, log)
+    }
+
+    fn write_stub_of_python(
+        &self,
+        module: ModuleName<'_>,
+        written: Option<&[u8]>,
+        log: &mut Log,
+    ) -> Result<Vec<u8>, Failed> {
+        let path = &python::path_of(module.namespace, module.path, written.is_some())[..];
+        let form: &[u8] = match self.names_wanted.main.as_deref() == Some(path) {
+            true => b"compiled-main",
+            false => b"compiled",
+        };
+        let resolve = |directory: &[u8], specifier: &[u8], is_require| {
+            let search = FileSearch {
+                directory,
+                specifier,
+                kind: match is_require {
+                    true => CodeImportKind::Require,
+                    false => CodeImportKind::Import,
+                },
+                prefers_module_field: !self.names_wanted.runs_in_place,
+            };
+            match self.with_file_finder(|finder| finder.find(&search)) {
+                FoundCode::File { path, .. } | FoundCode::External(path) => Some(path),
+                FoundCode::NotFound(_) => None,
+            }
+        };
+        let has_load_plugin = |path: &[u8]| {
+            let namespace = b"file";
+            let file = ModuleName { namespace, path };
+            (self.plugins.as_ref()).is_some_and(|it| it.has_load_plugin(file))
+        };
+        let build = self.python_build();
+        let stub = python::stub(&build, path, written, form, log, resolve, has_load_plugin);
+        let stub = stub.ok_or(Failed)?;
+        let parts: Vec<&[u8]> = bun_core::strings::split(&stub, b"\0").collect();
+        let &[entry_point, key, set_up, needs] = &parts[..] else {
+            return Err(Failed);
+        };
+        (self.python_set_ups.lock()).push((key.to_vec(), set_up.to_vec()));
+        let mut to_compile = self.python_to_compile.lock();
+        to_compile.extend(python::item(&[b"\0", key].concat(), needs));
+        to_compile.extend(written.map_or_else(Vec::new, |text| python::item(path, text)));
+        Ok(entry_point.to_vec())
     }
 
     fn has_load_plugin(&self, module: ModuleName<'_>) -> bool {
@@ -850,16 +917,18 @@ impl SourceProvider for BundlerServices {
             .as_ref()
             .is_some_and(|plugins| plugins.has_load_plugin(module))
             || native_plugins::has_before_parse_plugins(&self.context)
-            || is_python(module)
+    }
+
+    fn has_loaded_python(&self) -> bool {
+        !self.python_to_compile.lock().is_empty()
     }
 
     fn compile_python(&self, log: &mut Log) -> Result<Vec<u8>, Failed> {
-        let mut modules = self.python_modules.lock();
-        if modules.is_empty() {
+        let input = self.python_to_compile.lock();
+        if input.is_empty() {
             return Ok(Vec::new());
         }
-        modules.sort_unstable();
-        python::machine_code(&self.names_wanted.root_directory, &modules, log).ok_or(Failed)
+        python::machine_code(&self.python_build(), &input, log).ok_or(Failed)
     }
 
     fn finish_deferred_loads(&self, log: &mut Log) -> Vec<DeferredLoad> {
@@ -1240,6 +1309,7 @@ mod tests {
                         runs_in_place: true,
                         loads_code_from_disk: false,
                         root_directory: Box::default(),
+                        main: None,
                     },
                 );
                 for namespace in [&b"file"[..], b"virtual"] {

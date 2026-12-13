@@ -53,6 +53,15 @@ pub fn current_thread_id() -> u64 {
     bun_safety::thread_id::current() as u64
 }
 
+/// # Safety
+/// See `bun_core::fork::overwrite`.
+pub unsafe fn did_fork() {
+    for pool in [&work_pool::POOL, &io_thread_pool::POOL] {
+        // SAFETY: fn contract.
+        pool.get().inspect(|pool| unsafe { pool.forget_threads() });
+    }
+}
+
 /// For a thread whose work should only use processors that would otherwise be idle. It can't be undone on Linux.
 pub fn lower_current_thread_priority() {
     #[cfg(any(target_os = "linux", target_os = "android"))]

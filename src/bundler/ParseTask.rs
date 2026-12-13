@@ -444,6 +444,57 @@ export var __chunks = (base, ids, nodes, entry) => {
 };
 ";
 
+// The wrappers return a promise if they have to be waited for. See `Load` in linker_context/python.rs for `how`.
+const RUNTIME_PYTHON: &str = "
+var __importCall, __importer;
+var __importLater = load => {
+  var promise = (async awaited => {
+    await 0;
+    __importCall = promise;
+    try {
+      awaited = load(-1);
+    } finally {
+      __importCall = void 0;
+    }
+    await awaited;
+  })();
+  return promise;
+};
+export var __pythonNamespace = names => Bun.python(names);
+export var __python = (namespace, name, awaits, setUp) => {
+  setUp();
+  return function load(how, names, areOptional) {
+    if (how === 2) return __importLater(load);
+    return how === 3 ? Bun.python(name, names) : Bun.python(namespace, how ? how < 0 : awaits, __importCall, names, areOptional);
+  };
+};
+export var __wait = promise => promise && __importer.pending.push(promise);
+export var __esmAsync = (imports, body, isMain) => {
+  var self = { pending: [], load }, order = isMain ? -1 : 0, promise, error;
+  function load(how) {
+    if (how === 2) return __importLater(load);
+    var importer = __importer, root = self, member = !how && importer;
+    if (!('importer' in self)) {
+      self.importer = member, self.isRunning = __importer = self;
+      try {
+        imports();
+        __importer = void 0, order ||= Bun.python();
+        promise = self.pending.length ? (async () => { await Promise.all(self.pending); await body() })() : body();
+      } catch (e) {
+        error = [e];
+      }
+      self.isRunning = false, __importer = importer;
+    }
+    if (error) throw error[0];
+    while (root.root) root = root.root;
+    while (member && member !== root) member = member.importer;
+    for (; member && importer !== root; importer = importer.importer) importer.root = root;
+    return (root !== self && !member && root.load(how)) || ((promise || self.isRunning) && Bun.python(promise, how !== 1, __importCall, order));
+  }
+  return load;
+};
+";
+
 // JavaScriptCore supports `using` / `await using` natively (see
 // `lower_using = !target.isBun()` below), so these helpers are unused
 // when bundling for Bun and will be tree-shaken. They are still defined
@@ -452,7 +503,7 @@ export var __chunks = (base, ids, nodes, entry) => {
 // SuppressedError, so no polyfills are needed.
 const RUNTIME_USING_BUN: &str = "\
 export var __using = (stack, value, async) => {
-  if (value != null) {
+  if (value !== null && value !== void 0) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
     let dispose
     if (async) dispose = value[Symbol.asyncDispose]
@@ -470,7 +521,7 @@ export var __callDispose = (stack, error, hasError) => {
     , next = (it) => {
       while (it = stack.pop()) {
         try {
-          var result = it[1] && it[1].call(it[2])
+          var result = it[1]?.call(it[2])
           if (it[0]) return Promise.resolve(result).then(next, (e) => (fail(e), next()))
         } catch (e) {
           fail(e)
@@ -489,7 +540,7 @@ var __dispose = Symbol.dispose || /* @__PURE__ */ Symbol.for('Symbol.dispose');
 var __asyncDispose =  Symbol.asyncDispose || /* @__PURE__ */ Symbol.for('Symbol.asyncDispose');
 
 export var __using = (stack, value, async) => {
-  if (value != null) {
+  if (value !== null && value !== void 0) {
     if (typeof value !== 'object' && typeof value !== 'function') throw TypeError('Object expected to be assigned to \"using\" declaration')
     var dispose
     if (async) dispose = value[__asyncDispose]
@@ -509,7 +560,7 @@ export var __callDispose = (stack, error, hasError) => {
     next = (it) => {
       while (it = stack.pop()) {
         try {
-          var result = it[1] && it[1].call(it[2])
+          var result = it[1]?.call(it[2])
           if (it[0]) return Promise.resolve(result).then(next, (e) => (fail(e), next()))
         } catch (e) {
           fail(e)
@@ -562,7 +613,8 @@ pub mod parse_worker {
                     RUNTIME_PRELOAD_BROWSER,
                 ),
             };
-            [include_str!("../runtime.js"), require, using, preload]
+            let shared = include_str!("../runtime.js");
+            [shared, require, using, preload, RUNTIME_PYTHON]
                 .concat()
                 .into_bytes()
                 .into_boxed_slice()
@@ -1539,14 +1591,55 @@ pub mod parse_worker {
         from_plugin: &mut bool,
     ) -> core::result::Result<CacheEntry<'bump>, AnyError> {
         if *loader == Loader::Python {
-            if let ContentsOrFd::Contents(_) = task.contents_or_fd {
-                log.add_error(None, Loc::EMPTY, b"A Python module has to be a file.");
+            if !task.known_target.is_bun() {
+                log.add_error(None, Loc::EMPTY, b"Python modules need --target=bun.");
                 return Err(AnyError::ParserError);
             }
             let ctx = task.ctx.expect("ParseTask.ctx unset");
-            let root = &ctx.transpiler().options.root_dir;
-            let stub = crate::python::stub(root, file_path.text, task.is_entry_point, log);
-            *loader = Loader::Js;
+            let options = &ctx.transpiler().options;
+            let form: &[u8] = match options.output_format {
+                options::Format::InternalBakeDev => b"served",
+                options::Format::Iife => {
+                    let message = b"Python modules need --format=esm or --format=cjs.";
+                    log.add_error(None, Loc::EMPTY, message);
+                    return Err(AnyError::ParserError);
+                }
+                _ if options.compile_mode.is_executable() => b"embedded",
+                _ => b"bundled",
+            };
+            let mut unread_log = Log::init();
+            let mut resolver = bun_resolver::Resolver::for_worker(
+                &ctx.transpiler().resolver,
+                core::ptr::NonNull::from(&mut unread_log),
+                crate::transpiler::resolver_bundle_options_subset(options),
+            );
+            let resolve = |directory: &[u8], specifier: &[u8], is_require| {
+                let kind = match is_require {
+                    true => bun_ast::ImportKind::Require,
+                    false => bun_ast::ImportKind::Stmt,
+                };
+                let found = resolver.resolve(&[directory, b"/"].concat(), specifier, kind);
+                Some(found.ok()?.path_const()?.text.to_vec())
+            };
+            use crate::python;
+            let text = match task.contents_or_fd {
+                ContentsOrFd::Contents(contents) => Some(contents),
+                _ => ctx.file_map.and_then(|it| it.get(file_path.text)),
+            };
+            let path = python::path_of(file_path.namespace, file_path.text, text.is_some());
+            let build = python::Build {
+                root: if form == b"served" || options.framework.is_some() {
+                    b""
+                } else {
+                    &options.root_dir
+                },
+                bundle: &ctx,
+            };
+            let has_load_plugin = |file: &[u8]| {
+                (ctx.plugins_ref())
+                    .is_some_and(|it| it.has_any_matches(&Fs::Path::init(file), true))
+            };
+            let stub = python::stub(&build, &path, text, form, log, resolve, has_load_plugin);
             return Ok(CacheEntry {
                 contents: bump.alloc_slice_copy(&stub.ok_or(AnyError::ParserError)?),
                 file: None,
@@ -2128,8 +2221,14 @@ pub mod parse_worker {
             &mut loader,
             &mut contents_came_from_plugin,
         );
-        if result.is_err() {
-            transpiler.reset_store();
+        match &result {
+            Ok(entry) if bun_ast::python::is_bundle_with_archives(entry.contents) => {
+                let path = bun_core::fmt::quote(file_path.pretty);
+                let message = "has Python modules bundled with it, so it has to be external";
+                log.add_error_fmt(None, Loc::EMPTY, format_args!("{path} {message}"));
+            }
+            Ok(_) => {}
+            Err(_) => transpiler.reset_store(),
         }
         result
     }
@@ -2328,6 +2427,7 @@ pub mod parse_worker {
         // targeting Bun there is no need to lower them.
         opts.features.lower_using = !target.is_bun();
         opts.features.ascii_only = target.is_bun();
+        opts.features.keeps_overloads = target.is_bun();
         opts.features.hot_module_reloading =
             output_format == options::Format::InternalBakeDev && !task.source_index.is_runtime();
         opts.features.auto_polyfill_require =
@@ -2522,6 +2622,15 @@ pub mod parse_worker {
 
         ast.target = target;
         ast.module_type = task.module_type;
+        if loader == Loader::Python {
+            task.side_effects = bun_ast::SideEffects::HasSideEffects;
+            if output_format == options::Format::Esm && crate::python::has_await(contents) {
+                ast.top_level_await_keyword = bun_ast::Range {
+                    loc: Loc { start: 3 },
+                    len: 5,
+                };
+            }
+        }
         if ast.parts.len() <= 1
             && stylesheet.is_none()
             && (task.loader.is_none() || task.loader.unwrap() != Loader::Html)

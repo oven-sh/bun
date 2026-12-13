@@ -241,7 +241,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         Callee {
             function,
             this: Some(base),
-            key: property.key_operands().1,
+            key: (property.key_operands().1)
+                .filter(|_| !self.file.gives_result_of_overload(access)),
             name,
         }
     }
@@ -409,7 +410,7 @@ impl FileLowering<'_, '_, '_, '_> {
                     return false;
                 }
                 let name = self.queries.atom_bytes(name);
-                if hir.is_name_resolved_by_transpiler(inner, name) {
+                if hir.is_name_resolved_by_transpiler(inner, name) && !hir.keeps_brackets(inner) {
                     path.extend_from_slice(if chain == Chain::Start { b"?." } else { b"." });
                     append_printed_name(written_name(name), path);
                 } else {

@@ -275,6 +275,7 @@ impl<'s> Folder<'_, 's> {
             self.is_always_string(e)
                 || matches!(self.hir[e].kind, ExprKind::Binary { op: BinOp::Add, left, right }
                     if self.is_always_string(left) || self.is_always_string(right))
+                    && !self.may_be_overloaded(e)
         };
         let operands = [(left, right), (right, left)];
         let found = operands.iter().find(|it| is_empty(it.1) && is_text(it.0));
@@ -449,7 +450,6 @@ impl<'s> Folder<'_, 's> {
                 | ExprKind::Array(_)
                 | ExprKind::BigInt(_) => Some(false),
                 ExprKind::New(_) => self.is_truthy_in_bun_run(e).map(|_| false),
-                ExprKind::Unary { op, .. } => Some(op == UnOp::Void),
                 ExprKind::Binary {
                     op: BinOp::Comma,
                     right,
@@ -458,6 +458,8 @@ impl<'s> Folder<'_, 's> {
                     e = right;
                     continue;
                 }
+                _ if self.may_be_overloaded(e) => None,
+                ExprKind::Unary { op, .. } => Some(op == UnOp::Void),
                 ExprKind::Binary { .. } => Some(false),
                 ExprKind::Assign { op: Some(op), .. } => (!is_logical(op)).then_some(false),
                 _ => None,
@@ -487,6 +489,10 @@ impl<'s> Folder<'_, 's> {
         if let Some(is_nullish) = self.is_nullish_in_bun_run(result) {
             self.nullish_logical_results.insert(e, is_nullish);
         }
+    }
+
+    fn may_be_overloaded(&self, e: ExprId) -> bool {
+        (self.hir).may_be_overloaded(e, &|part| self.is_literal_to_bun_run(part))
     }
 
     pub(super) fn is_literal_to_bun_run(&self, e: ExprId) -> bool {

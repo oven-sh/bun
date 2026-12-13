@@ -373,6 +373,7 @@ export default b.declarations(
         name: kept,
         metadata: calledOrChanged,
         initializers: calledOrChanged,
+        late: calledOrChanged,
       },
       applyMethodDecorators: {
         decorators: calledOrChanged,

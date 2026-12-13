@@ -5,6 +5,8 @@
 
 extern "C" void Bun__eventLoop__setKeptAlive(bool);
 
+extern "C" uint8_t Bun__generationOfProcess;
+
 namespace Bun {
 
 // Keeps the event loop of this thread's VM alive while it is active. An inactive one can be destroyed on any thread.
@@ -15,22 +17,22 @@ public:
     EventLoopKeepAlive() = default;
     ~EventLoopKeepAlive() { setActive(false); }
 
-    bool isActive() const { return m_isActive; }
+    bool isActive() const { return m_activeIn == Bun__generationOfProcess; }
     void setActive(bool isActive)
     {
-        if (m_isActive == isActive)
+        if (this->isActive() == isActive)
             return;
 #if ASSERT_ENABLED
         uint32_t thread = Thread::currentSingleton().sequence();
         ASSERT(isActive || m_thread == thread);
         m_thread = thread;
 #endif
-        m_isActive = isActive;
+        m_activeIn = isActive ? Bun__generationOfProcess : 0;
         Bun__eventLoop__setKeptAlive(isActive);
     }
 
 private:
-    bool m_isActive { false };
+    uint8_t m_activeIn { 0 };
 #if ASSERT_ENABLED
     uint32_t m_thread { 0 };
 #endif

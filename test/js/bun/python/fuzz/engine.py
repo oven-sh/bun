@@ -4,7 +4,7 @@ from ctypes import POINTER, byref, c_char_p, c_int, c_uint32, c_uint64, c_void_p
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORK = os.environ.get('FUZZ_WORK', '/tmp/python-fuzz')
-CANDIDATE = os.environ.get('FUZZ_CANDIDATE')  # An installation without coverage, for `check` and `try`.
+CANDIDATE = os.environ.get('FUZZ_CANDIDATE')  # An installation without coverage, for `check`, `try` and `run`.
 TOO_TALKATIVE, TOO_SLOW, BLOCKED, TOO_BIG = (code << 8 for code in range(249, 253))
 library = ctypes.CDLL(WORK + '/fuzzilli.so')
 library.reprl_create_context.restype = c_void_p

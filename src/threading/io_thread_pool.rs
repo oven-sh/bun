@@ -7,7 +7,7 @@ use bun_core::env_var;
 
 use crate::ThreadPool;
 
-static POOL: OnceLock<ThreadPool> = OnceLock::new();
+pub(crate) static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 pub fn get() -> &'static ThreadPool {
     POOL.get_or_init(|| {

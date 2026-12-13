@@ -1430,7 +1430,7 @@ pub trait JsClass: Sized {
 /// Track whether an object should keep the event loop alive
 #[derive(Default)]
 pub struct Ref {
-    pub has: core::cell::Cell<bool>,
+    pub has: bun_core::fork::Flag,
 }
 
 impl Ref {

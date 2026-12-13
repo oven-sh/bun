@@ -3,6 +3,7 @@
 //! definitions win wherever they are linked.
 
 use core::ffi::{c_char, c_int, c_void};
+use core::sync::atomic::AtomicI64;
 use std::time::Duration;
 
 macro_rules! not_called_by_tests {
@@ -55,7 +56,15 @@ not_called_by_tests! {
     JSBundlerPlugin__freezeFilters
     JSBundlerPlugin__callOnBeforeParsePlugins
     JSBundlerPlugin__anyMatches
+    Bun__registerSignalsForForwarding
+    Bun__unregisterSignalsForForwarding
+    Bun__sendPendingSignalIfNecessary
+    posix_spawn_bun
 }
+
+#[unsafe(no_mangle)]
+#[linkage = "weak"]
+static Bun__currentSyncPID: AtomicI64 = AtomicI64::new(0);
 
 #[unsafe(no_mangle)]
 #[linkage = "weak"]

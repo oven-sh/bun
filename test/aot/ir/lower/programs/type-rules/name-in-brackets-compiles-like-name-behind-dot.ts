@@ -9,9 +9,9 @@
 // CHECK-NEXT: = PropGet [[dotted]] key="value"
 // CHECK: DefineMethod {{*}}key=@@iterator
 // CHECK-LABEL: function {{*}}name="leaves"
-// CHECK: = Call {{*}}calleeKey="exit" calleeName="process.exit"
+// CHECK: = Call {{*}}calleeKey="exit" calleeName="process[{{*}}exit{{*}}]"
 // CHECK-LABEL: function {{*}}name="collects"
-// CHECK: = Call {{*}}calleeKey="push" calleeName="list.push"
+// CHECK: = Call {{*}}calleeKey="push" calleeName="list[{{*}}push{{*}}]"
 
 // `a["b"]` compiles to what `a.b` compiles to. TypeScript has other type errors for one spelling than for the other, and a build reports none of them.
 const point = { x: 1 }; // @ts-expect-error

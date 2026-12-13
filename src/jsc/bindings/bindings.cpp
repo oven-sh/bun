@@ -514,8 +514,10 @@ AsymmetricMatcherResult matchAsymmetricMatcherAndGetFlags(JSGlobalObject* global
         JSValue expectedArrayValue = expectArrayContaining->m_arrayValue.get();
 
         // Note: isArray() accepts Proxy->Array, but jsDynamicCast returns null for Proxy.
-        JSArray* expectedArray = dynamicDowncast<JSArray>(expectedArrayValue);
-        JSArray* otherArray = dynamicDowncast<JSArray>(otherProp);
+        JSArray* expectedArray = dynamicDowncast<JSArray>(Py::genuineIf(DerivedArrayType, expectedArrayValue));
+        RETURN_IF_EXCEPTION(throwScope, AsymmetricMatcherResult::FAIL);
+        JSArray* otherArray = dynamicDowncast<JSArray>(Py::genuineIf(DerivedArrayType, otherProp));
+        RETURN_IF_EXCEPTION(throwScope, AsymmetricMatcherResult::FAIL);
         if (expectedArray && otherArray) {
             unsigned expectedLength = expectedArray->length();
             unsigned otherLength = otherArray->length();
@@ -1392,7 +1394,7 @@ bool Bun__deepEquals(JSC::JSGlobalObject* globalObject, JSValue v1, JSValue v2, 
     if (v1Array != v2Array)
         return false;
 
-    if (v1Array && v2Array && !(o1->isProxy() || o2->isProxy())) {
+    if (v1Array && o1->inherits<JSArray>() && o2->inherits<JSArray>()) {
         JSC::JSArray* array1 = uncheckedDowncast<JSC::JSArray>(v1);
         JSC::JSArray* array2 = uncheckedDowncast<JSC::JSArray>(v2);
 
@@ -2642,7 +2644,7 @@ bool Bun__deepMatch(
     bool subsetIsArray = objIsArray && isArray(globalObject, subsetValue);
     RETURN_IF_EXCEPTION(throwScope, false);
     if (subsetIsArray) {
-        if (obj->getArrayLength() != subsetObj->getArrayLength()) {
+        if (obj->inherits<JSArray>() == subsetObj->inherits<JSArray>() && obj->getArrayLength() != subsetObj->getArrayLength()) {
             return false;
         }
         PropertyNameArrayBuilder objProps(vm, PropertyNameMode::StringsAndSymbols, PrivateSymbolMode::Include);
@@ -3158,6 +3160,10 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__unwrapBoxedPrimitive(JSGlobalObject
     }
 
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    if (Py::apparentType(value.asCell()) != JSPromiseType) {
+        value = Py::genuine(value);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     JSObject* object = asObject(value);
 
     if (object->inherits<NumberObject>()) {
@@ -3452,7 +3458,7 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
         if (auto* object = dynamicDowncast<JSObject>(cell)) {
             auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
             scope.release(); // the extern-C caller checks for the pending exception
-            JSValue lengthValue = object->getIfPropertyExists(globalObject, globalObject->vm().propertyNames->length);
+            JSValue lengthValue = object->getIfPropertyExists(globalObject, Py::apparentType(cell) == JSSetType ? globalObject->vm().propertyNames->size : globalObject->vm().propertyNames->length);
             RETURN_IF_EXCEPTION(scope, 0);
             if (lengthValue) {
                 return lengthValue.toNumber(globalObject);
@@ -3464,16 +3470,73 @@ double JSC__JSValue__getLengthIfPropertyExistsInternal(JSC::EncodedJSValue value
     return std::numeric_limits<double>::infinity();
 }
 
+// For callers that cannot throw.
+extern "C++" template<typename T> static T* genuineOrNull(JSC::JSType type, JSC::JSValue value)
+{
+    if (auto* result = dynamicDowncast<T>(value); result || !value.isCell() || Py::apparentType(value.asCell()) != type)
+        return result;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(value.asCell()->vm());
+    if (scope.exception())
+        return nullptr;
+    value = Py::genuine(value);
+    if (scope.exception()) {
+        (void)scope.tryClearException();
+        return nullptr;
+    }
+    return dynamicDowncast<T>(value);
+}
+
+extern "C" JSC::JSType Bun__Python__apparentType(JSC::EncodedJSValue value)
+{
+    JSCell* cell = JSValue::decode(value).asCell();
+    JSC::JSType type = Py::apparentType(cell);
+    if (type == DerivedArrayType || type == DerivedStringObjectType || type == JSDateType || type == JSSetType)
+        return type;
+    return cell->isCallable() ? PyCallableType : cell->type();
+}
+
+extern "C" bool Bun__Python__isTruthy(JSC::EncodedJSValue value, JSC::JSGlobalObject* globalObject)
+{
+    return Py::isTruthy(globalObject, JSValue::decode(value));
+}
+
+extern "C" JSC::EncodedJSValue Bun__Python__toCloneable(JSC::EncodedJSValue value)
+{
+    JSObject* original = asObject(JSValue::decode(value));
+    auto scope = DECLARE_THROW_SCOPE(original->vm());
+    JSObject* result = Py::toCloneable(original);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result ? result : jsNull());
+}
+
+extern "C" JSC::EncodedJSValue Bun__Python__pathOf(JSC::EncodedJSValue value)
+{
+    JSObject* original = asObject(JSValue::decode(value));
+    auto scope = DECLARE_THROW_SCOPE(original->vm());
+    JSValue result = Py::pathOf(original);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
+}
+
+extern "C" JSC::EncodedJSValue Bun__Python__genuineDate(JSC::EncodedJSValue value)
+{
+    JSValue original = JSValue::decode(value);
+    auto scope = DECLARE_THROW_SCOPE(original.asCell()->vm());
+    JSValue result = Py::genuineIf(JSDateType, original);
+    RETURN_IF_EXCEPTION(scope, {});
+    return JSValue::encode(result);
+}
+
 JSC::JSPromise* JSC__JSValue__asInternalPromise(JSC::EncodedJSValue JSValue0)
 {
     JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    return dynamicDowncast<JSC::JSPromise>(value);
+    return genuineOrNull<JSC::JSPromise>(JSPromiseType, value);
 }
 
 JSC::JSPromise* JSC__JSValue__asPromise(JSC::EncodedJSValue JSValue0)
 {
     JSC::JSValue value = JSC::JSValue::decode(JSValue0);
-    return dynamicDowncast<JSC::JSPromise>(value);
+    return genuineOrNull<JSC::JSPromise>(JSPromiseType, value);
 }
 
 JSC::EncodedJSValue JSC__JSValue__createInternalPromise(JSC::JSGlobalObject* globalObject)
@@ -3556,7 +3619,7 @@ void JSC__JSValue___then(JSC::EncodedJSValue JSValue0, JSC::JSGlobalObject* arg1
 
     auto* cell = JSC::JSValue::decode(JSValue0).asCell();
 
-    if (JSC::JSPromise* promise = dynamicDowncast<JSC::JSPromise>(cell)) {
+    if (JSC::JSPromise* promise = genuineOrNull<JSC::JSPromise>(JSPromiseType, cell)) {
         handlePromise<JSC::JSPromise, false>(promise, arg1, arg2, ArgFn3, ArgFn4);
     }
 }
@@ -3678,7 +3741,7 @@ static JSObject* shallowCopyForDeepMatch(JSGlobalObject* globalObject, ThrowScop
     if (isJSArray(object)) {
         copy = constructEmptyArray(globalObject, nullptr, 0);
         RETURN_IF_EXCEPTION(scope, nullptr);
-    } else if (object->type() == FinalObjectType || JSC::AOT::PropertyWalk::isCompiledObject(object)) {
+    } else if (object->type() == FinalObjectType || object->type() == PyDictType || JSC::AOT::PropertyWalk::isCompiledObject(object)) {
         JSValue prototype = object->getPrototypeDirect();
         copy = prototype.isObject() ? constructEmptyObject(globalObject, asObject(prototype)) : constructEmptyObject(vm, globalObject->nullPrototypeObjectStructure());
     } else {
@@ -4165,7 +4228,7 @@ static PinKind pinStorage(JSC::JSValue value)
     else if (auto* view = dynamicDowncast<JSC::JSArrayBufferView>(value)) {
         if (view->isDetached())
             return PinKind::None;
-        if (!view->hasArrayBuffer() && view->mode() == JSC::OversizeTypedArray)
+        if (!view->hasArrayBuffer() && view->mode() == JSC::OversizeTypedArray && !JSC::Py::mayHaveThreads(view->vm()))
             return PinKind::Held;
         buf = view->possiblySharedBuffer();
     }
@@ -6019,7 +6082,10 @@ extern "C" JSC::EncodedJSValue JSC__JSValue__fastGetOwn(JSC::EncodedJSValue JSVa
 __attribute__((__always_inline__)) bool JSC__JSValue__toBoolean(JSC::EncodedJSValue JSValue0)
 {
     // We count masquerades as undefined as true.
-    return JSValue::decode(JSValue0).pureToBoolean() != TriState::False;
+    JSValue value = JSValue::decode(JSValue0);
+    if (value.isCell() && (value.asCell()->type() == PyStandInType || value.asCell()->type() == PyObjectType)) [[unlikely]]
+        return !Py::isPlainlyFalse(value.asCell());
+    return value.pureToBoolean() != TriState::False;
 }
 
 extern "C" void JSGlobalObject__throwStackOverflow(JSC::JSGlobalObject* globalObject)
@@ -6281,8 +6347,10 @@ restart:
                     }
                 }
 
-                JSC::PropertySlot slot(object, PropertySlot::InternalMethodType::Get);
-                bool hasProperty = object->getPropertySlot(globalObject, property, slot);
+                // A Python object runs its getter to fill the slot.
+                bool asksHolder = object->structure()->typeInfo().isPythonObject();
+                JSC::PropertySlot slot(asksHolder ? iterating : object, asksHolder ? PropertySlot::InternalMethodType::GetOwnProperty : PropertySlot::InternalMethodType::Get);
+                bool hasProperty = asksHolder ? iterating->methodTable()->getOwnPropertySlot(iterating, globalObject, property, slot) : object->getPropertySlot(globalObject, property, slot);
                 // Ignore exceptions from "Get" proxy traps and lazy initializers; they also report the property as not found.
                 CLEAR_IF_EXCEPTION(scope);
                 if (!hasProperty)
@@ -6757,7 +6825,7 @@ extern "C" WebCore::AbortSignal* WebCore__AbortSignal__fromJS(JSC::EncodedJSValu
 CPP_DECL double JSC__JSValue__getUnixTimestamp(JSC::EncodedJSValue timeValue)
 {
     JSC::JSValue decodedValue = JSC::JSValue::decode(timeValue);
-    JSC::DateInstance* date = dynamicDowncast<JSC::DateInstance>(decodedValue);
+    JSC::DateInstance* date = genuineOrNull<JSC::DateInstance>(JSDateType, decodedValue);
     if (!date)
         return PNaN;
 
@@ -7004,7 +7072,7 @@ extern "C" EncodedJSValue JSC__JSValue__dateInstanceFromNullTerminatedString(JSC
 // Returns -1 when `dateValue` is not a Date or its time value is NaN.
 extern "C" int JSC__JSValue__toISOString(EncodedJSValue dateValue, JSC::JSGlobalObject* globalObject, char buf[64])
 {
-    JSC::DateInstance* thisDateObj = dynamicDowncast<JSC::DateInstance>(JSC::JSValue::decode(dateValue));
+    JSC::DateInstance* thisDateObj = genuineOrNull<JSC::DateInstance>(JSDateType, JSC::JSValue::decode(dateValue));
     if (!thisDateObj)
         return -1;
 
@@ -7890,7 +7958,9 @@ extern "C" uint64_t Bun__JSArray__nextPresentIndex(
 {
     static constexpr uint64_t notFound = std::numeric_limits<uint64_t>::max();
 
-    JSC::JSArray* array = uncheckedDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
+    JSC::JSArray* array = dynamicDowncast<JSC::JSArray>(JSC::JSValue::decode(encodedValue).asCell());
+    if (!array)
+        return notFound;
 
     switch (array->indexingType()) {
     case ALL_BLANK_INDEXING_TYPES:

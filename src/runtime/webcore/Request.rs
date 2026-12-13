@@ -975,7 +975,9 @@ impl Request {
             let explicit_check = values_to_try.len() == 2
                 && matches!(
                     value_type,
-                    bun_jsc::JSType::FinalObject | bun_jsc::JSType::CompiledObject
+                    bun_jsc::JSType::FinalObject
+                        | bun_jsc::JSType::CompiledObject
+                        | bun_jsc::JSType::PyDict
                 )
                 && values_to_try[1].js_type() == bun_jsc::JSType::DOMWrapper;
             if value_type == bun_jsc::JSType::DOMWrapper {

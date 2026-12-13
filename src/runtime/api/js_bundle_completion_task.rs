@@ -42,7 +42,7 @@ use crate::node::types::{FileSystemFlags, PathLike, PathOrFileDescriptor, String
 use crate::server::html_bundle;
 
 #[path = "bundle_thread.rs"]
-mod bundle_thread;
+pub(crate) mod bundle_thread;
 #[path = "compile_ahead_of_time.rs"]
 mod compile_ahead_of_time;
 

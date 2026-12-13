@@ -41,6 +41,8 @@ pub(crate) struct Worker {
     /// Worker stdout+stderr since the last `test_done`. Flushed atomically
     /// under the right file header so concurrent files don't interleave.
     pub(crate) captured: Vec<u8>,
+    /// `Some` where stdout stays apart, as in the serial run that the worker continues.
+    pub(crate) captured_stdout: Option<Vec<u8>>,
     pub(crate) alive: bool,
     /// Highest peak RSS among this slot's exited processes.
     pub(crate) peak_rss_mb: u32,
@@ -87,7 +89,10 @@ impl Worker {
                     break;
                 }
                 match bun_sys::read(descriptor, &mut chunk) {
-                    Ok(count) if count > 0 => self.captured.extend_from_slice(&chunk[..count]),
+                    Ok(count) if count > 0 => (self.captured_stdout.as_mut())
+                        .filter(|_| descriptor == self.out.get_fd())
+                        .unwrap_or(&mut self.captured)
+                        .extend_from_slice(&chunk[..count]),
                     _ => break,
                 }
             }
@@ -260,14 +265,15 @@ impl Worker {
     }
 
     pub(crate) fn on_io(&mut self, kind: Kind, event: IoEvent) {
-        let reader = match kind {
-            Kind::Stdout => &self.out,
-            Kind::Stderr => &self.err,
+        let (reader, captured) = match kind {
+            Kind::Stdout => (&self.out, self.captured_stdout.as_mut()),
+            Kind::Stderr => (&self.err, None),
         };
+        let captured = captured.unwrap_or(&mut self.captured);
         let event_loop = self.event_loop.as_event_loop_ctx();
         // Ignored: `on_process_exit` ends the worker.
         let _ = reader.read_chunks(event_loop, Some(event), |chunk, _| {
-            self.captured.extend_from_slice(&chunk);
+            captured.extend_from_slice(&chunk);
             true
         });
     }
@@ -297,12 +303,14 @@ impl Worker {
         file_idx: usize,
         file: &[u8],
         is_growth_written: bool,
+        is_watching: bool,
     ) {
         f.begin(frame::Kind::Run);
         f.u32(file_idx as u32);
         f.str(file);
         f.str(&self.first_loads);
         f.u32(u32::from(is_growth_written));
+        f.u32(u32::from(is_watching));
         self.ipc.send(f.finish());
     }
 

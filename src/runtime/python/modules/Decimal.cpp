@@ -159,8 +159,9 @@ static std::optional<std::string> textOfTuple(JSValue sequence)
         result += equalStrings(asStr(items[2]), "F") ? "Inf" : equalStrings(asStr(items[2]), "n") ? "NaN" : TRY(equalStrings(asStr(items[2]), "N") ? "sNaN" : valueError("string argument in the third position must be 'F', 'n' or 'N'"));
     else
         exponent = 'E' + std::to_string(TRY(isInt(items[2]) ? intToSize(items[2]) : valueError("exponent must be an integer")));
-    TRY(isTuple(items[1]) || isList(items[1]) || valueError("coefficient must be a tuple of digits"));
-    for (JSValue item : FastSequence(items[1]).span())
+    JSValue digits = items[1];
+    TRY_KEEPING(isTuple(digits) || givesList(digits) || valueError("coefficient must be a tuple of digits"));
+    for (JSValue item : FastSequence(digits).span())
         result.append(!result.ends_with('f'), '0' + TRY(digit(item, 10, "coefficient must be a tuple of digits")));
     return result.append(result.size() == 1, '0') + exponent;
 }
@@ -197,7 +198,7 @@ struct PyDecimalContext : PyObject {
     {
         PoolScope poolScope;
         uint32_t result = 0;
-        if (mayBeList && isList(value)) {
+        if (mayBeList && givesList(value)) {
             for (JSValue item : asList(value)->span())
                 result |= TRY(flagOf(item));
         } else if (typeOf(value) == signalDictType())
@@ -243,7 +244,7 @@ struct PyDecimalContext : PyObject {
             return mpd_isnan(*number) && number->number.digits > settings.prec - settings.clamp ? fromText(type, "", false) : rounded(number);
         if (isStr(value))
             return fromText(type, numericText(value, mustBeExact), mustBeExact);
-        if (isTuple(value) || isList(value))
+        if (isTuple(value) || givesList(value))
             return fromText(type, TRY(textOfTuple(value)), mustBeExact);
         return isInt(value) ? fromInt(value, type, mustBeExact) : !isFloat(value) ? cannotConvert(value) : signal(floatOperation) ? fromDouble(floatValue(value), type, mustBeExact) : nullptr;
     }

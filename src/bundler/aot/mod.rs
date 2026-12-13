@@ -206,6 +206,8 @@ pub fn build(request: AotBuildRequest<'_, '_>) -> Result<AotBuild, AotBuildFailu
             runs_in_place: aot.runs_in_place,
             loads_code_from_disk: aot.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
+            main: (options.entry_points.first())
+                .map(|main| paths::absolute_path(working_directory, main)),
         },
     )
     .with_assets(assets_by_absolute_paths, assets_root);

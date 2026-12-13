@@ -6,6 +6,7 @@ use std::io::Write as _;
 
 use bun_alloc::AllocError;
 use bun_ast::ImportKind;
+use bun_ast::python::is_generated;
 use bun_ast::{Ref, Stmt};
 use bun_collections::{ArrayHashMap, AutoBitSet, VecExt, index_sort};
 use bun_core::{FeatureFlags, Output};
@@ -586,10 +587,23 @@ impl IntermediateOutput {
                 // esbuild's `pathBetweenChunks`: with a public path configured, every
                 // reference is `publicPath + outdir-relative path`. Importer-relative
                 // paths would escape the prefix from chunks in subdirectories.
-                let use_outdir_relative_path = from_chunk_dir.is_empty()
-                    || reference_path_style == ReferencePathStyle::OutdirRelative
-                    || !import_prefix.is_empty();
-                let reference_to = |file_path: &[u8]| {
+                // The runtime reads what Python needs from the disk.
+                let prefix_of = |query: Query| {
+                    let (files, index) = (&graph.input_files, query.index() as usize);
+                    let is_for_python = match query.kind() {
+                        QueryKind::Asset => is_generated(files.items_source()[index].path.text),
+                        QueryKind::Scb => files.items_loader()[index] == Loader::Python,
+                        _ => false,
+                    };
+                    match reference_path_style {
+                        ReferencePathStyle::ImporterRelative if is_for_python => &b""[..],
+                        _ => import_prefix,
+                    }
+                };
+                let reference_to = |import_prefix: &[u8], file_path: &[u8]| {
+                    let use_outdir_relative_path = from_chunk_dir.is_empty()
+                        || reference_path_style == ReferencePathStyle::OutdirRelative
+                        || !import_prefix.is_empty();
                     let file_path: &[u8] = &chunk.as_referenced(file_path);
                     let path = if use_outdir_relative_path {
                         Path::from(file_path)
@@ -678,7 +692,8 @@ impl IntermediateOutput {
                                 QueryKind::None | QueryKind::ChunkId => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
+                            let import_prefix = prefix_of(piece.query);
+                            let reference = reference_to(import_prefix, file_path);
                             let cheap_normalizer =
                                 cheap_prefix_normalizer(import_prefix, &reference);
                             count += cheap_normalizer[0].len() + cheap_normalizer[1].len();
@@ -840,7 +855,8 @@ impl IntermediateOutput {
                                 _ => unreachable!(),
                             };
 
-                            let reference = reference_to(file_path);
+                            let import_prefix = prefix_of(piece.query);
+                            let reference = reference_to(import_prefix, file_path);
                             let cheap_normalizer =
                                 cheap_prefix_normalizer(import_prefix, &reference);
 

@@ -22,7 +22,7 @@
 // CHECK-LABEL: function {{*}}name="transaction"
 // CHECK-NOT: expectedResult=
 // CHECK-LABEL: function {{*}}name="underKey"
-// CHECK: = Call {{*}}calleeName="Bun.sql" expectedResult=
+// CHECK: = Call {{*}}calleeName="Bun[{{*}}sql{{*}}]" expectedResult=
 // CHECK-LABEL: function {{*}}name="untyped"
 // CHECK-NOT: expectedResult=
 // CHECK-LABEL: function {{*}}kind=Arrow

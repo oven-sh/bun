@@ -346,7 +346,7 @@ class Scope:
     def attempt(self, text, names=(), keep=None, prefix='', shown='', bare=None):
         """Runs new code. What raises is sometimes kept as well."""
         hole = self.hole
-        if FORBIDDEN.search(text) or '_x' in re.findall(r'\w+', text) or (INCOMPARABLE.search(text) and state.role != 'script' and chance(.97)):
+        if FORBIDDEN.search(text) or '_x' in re.findall(r'\w+', text) or (INCOMPARABLE.search(text) and chance(.97)):
             return False
         try:
             code = runnable(prefix + text)
@@ -668,8 +668,23 @@ class Scope:
                             f'C({self.pick(is_a(sys.modules["ast"].mod))})')), keep=.5)
 
     def do_script(self):
-        name = self.need('any')
-        self.assign(f'{self.imported("js")}.eval({choice(SCRIPTS)!r})({name}, {self.get()}, {self.get("callable")})')
+        function = f'{self.imported("js")}.eval({"(a, b, f) => " + (choice(SCRIPTS) if chance(.3) else a_script("@" if chance(.8) else choice(STATEMENTS)))!r})'
+        function = f'H({function}, {randrange(9)}, {randrange(9)})' if chance(.5) else function
+        arguments = lambda: f'{self.need(choice(("any", "any", "instance", "mutable")))}, {self.get()}, {self.get("callable")}'
+        if self.depth or chance(.6):
+            return self.assign(f'{function}({arguments()})', keep=.25)
+        name = self.assign(function, True)
+        if chance(.5):
+            return some(lambda: self.assign(f'{name}({arguments()})', keep=.25), 2, 4)
+        surprise = f'    if {(i := fresh())} == {randrange(30, 89)}:\n{indent(self.block(kind="surprise"))}\n' * chance(.5) or f'    {i}\n'
+        self.compose(f'for {i} in R:\n{surprise}    try:\n        L({name}(*(({arguments()}) if {i} {choice("<%")} {randrange(30, 89)} else ({arguments()}))))\n    except Exception as e:\n        E(e)')
+
+    def do_twin(self):
+        if (twins := sys.modules.get('twins')) and chance(.3):
+            self.assign(f'K({self.need("mutable")}, {randrange(999)})')
+        elif twins:
+            first, *others = twins.TABLE[n := randrange(twins.HARMLESS, len(twins.TABLE))][0].split()
+            self.assign(f'J[{n}]({", ".join([self.need(first), *map(self.get, others)])})', keep=.25)
 
     def compose(self, text):
         known = set(self.variables)
@@ -797,16 +812,43 @@ class Scope:
 COMMON = dict(value=5, expression=10, method=8, builtin=5, invoke=5, log=2, update=3, store=5, unpack=2, comprehension=2, disguise=1, damage=1, lifetime=3, reshape=1, drive=3, copy=.5, function=3, module=1, arithmetic=3, introspect=.5, trace=.15,
               **{'if': 2, 'loop': 2, 'try': 2, 'with': 1, 'match': 1, 'raise': .7, 'class': 2})
 WEIGHTS = dict(core=COMMON, jit=COMMON | dict(repeat=2, arithmetic=6, loop=4, module=.5), library=COMMON | dict(module=30, method=40, copy=4, disguise=3, damage=2, store=6), syntax=dict(compile=12, store=2, method=1, expression=1),
-               script=COMMON | dict(script=14, lifetime=8, repeat=.5), surprise=dict(damage=3, reshape=4, store=2, lifetime=2, trace=.5, introspect=.5, update=1))
+               script=COMMON | dict(script=14, lifetime=8, repeat=.5), twin=COMMON | dict(twin=25, repeat=2, loop=4, lifetime=.5, introspect=0, trace=0), surprise=dict(twin=8, damage=3, reshape=4, store=2, lifetime=2, trace=.5, introspect=.5, update=1))
 SCRIPTS = '''a|[a, b]|({a, b})|() => a|f(a)|f(a, b)|new f(a)|a.a|(a.a = b, a)|delete a.a|a[0]|(a[0] = b)|a.push(b)|a.pop()|(a.length = 0)|(a.length = 9, a)|(delete a[0], a)|a.sort(f)|a.map(f)|a.splice(1, 1, b, b)|a.reverse()|a.concat(b)|[...a]|({...a})|
     Object.keys(a)|Object.entries(a)|Object.freeze(a)|Object.seal(a)|Object.create(a)|Object.setPrototypeOf(a, b)|Object.getPrototypeOf(a)|Object.defineProperty(a, "a", {get: f})|Object.defineProperty(a, 0, {get: f})|Object.assign(a, b)|
     new Proxy(a, {get: f})|new Proxy(f, {})|new WeakRef(a)|new WeakMap([[a, b]])|new Map([[a, b]])|new Set([a, b])|new Map(a)|(globalThis.kept = a)|(delete globalThis.kept)|globalThis.kept|class extends a {}|class extends a { constructor() { super(b); this.c = f } }|
-    a + b|a == b|a < b|`${a}`|+a|JSON.stringify(a)|structuredClone(a)|Bun.inspect(a)|Bun.deepEquals(a, b)|Bun.gc(true)|Bun.gc(false)|a instanceof b|b in a|typeof a|{ throw a }|{ try { f(a) } catch (e) { return e } }|{ try { f() } catch (e) { return e.stack } }|
+    a + b|a == b|a < b|`${a}`|+a|JSON.stringify(a)|structuredClone(a)|Bun.inspect(a)|Bun.deepEquals(a, b)|void Bun.gc(true)|void Bun.gc(false)|a instanceof b|b in a|typeof a|{ throw a }|{ try { f(a) } catch (e) { return e } }|{ try { f() } catch (e) { return e.stack } }|
     new Error(a, {cause: b})|{ for (const x of a) f(x) }|{ for (const x of a) break }|{ for (const x in a) f(x) }|(function*() { yield a; yield* b })()|(async () => await a)()|Promise.resolve(a).then(f)|f.bind(a, b)|f.call(a, b)|f.apply(a, b)|Reflect.ownKeys(a)|
     new Uint8Array(a)|new Float64Array(4)|new ArrayBuffer(8, {maxByteLength: 64})|a.transfer()|a.resize(1)|a.buffer|Buffer.from(a)|Symbol("a")|(a[Symbol.iterator] = f)|10n ** 30n|BigInt(a)|-0|NaN|2 ** 53|null|"\\ud83d" + a|a.slice(1)|new Date(0)|/a/g|
     [1.5, 2.5]|[1, , 3]|new Array(5)|Array.from(a, f)|a.next(b)|a.return(b)|a.throw(b)|a.fill(b)|a.unshift(b)|a.shift()|a.copyWithin(0, 1)|Array.prototype.push.call(a, b)|new FinalizationRegistry(f).register(a, b)|
     { let s = 0; for (let i = 0; i < 300; i++) s += f(a) ? 1 : 0; return s }|{ for (let i = 0; i < 300; i++) a.a = [b, a.a][i & 1]; }|{ for (let i = 0; i < 300; i++) a[i & 3] = b }'''
-SCRIPTS = ['(a, b, f) => ' + script.strip() for script in SCRIPTS.split('|')]
+SCRIPTS = [script.strip() for script in SCRIPTS.split('|')]
+LEAVES = [*'ab' * 14] + 'f f a.a a[0] a[b] a.length f(a) f() (0) (1) (-1) (2) 1.5 (-0) (2147483647) (4294967295) "a" "" "0" null undefined true 1n [] [a] ({}) Symbol.iterator'.split()
+OPERATORS = '+ + - * / % ** << >> >>> & | ^'.split()
+TERMS = [re.sub(r'(?<![\w."/])[ab]\b(?!"| =)', '@', script) for script in SCRIPTS if script[0] != '{' and '({' not in script] + 3 * [
+    *(f'@ {operator} @' for operator in OPERATORS + '< <= > >= == != === !== && || ?? in instanceof ,'.split()), *(f'~ {operator}= @' for operator in OPERATORS + ['', '&&', '||', '??']),
+    *r"""-@;+@;\~@;!@;!!@;++~;--~;~++;~--;@ ? @ : @;@ == null;@ != undefined;@ | 0;(@ + @) ^ @;(@ * 3) & @;@[@];@?.[@];@["a"];@[-1];delete @[@];"a" in @;"x" + @ + @;@ + "x" + @ + "y";"" + @;`${@}${@}`;Boolean(@);Number(@);String(@);
+    [a, b = @] = @;[...@, @];{a, [@]: b} = @;{0: a, ...b} = @;{[@]: @};{__proto__: @, `};{...@, a: @};f(...@);@(@);@.a(@);@?.a;new (@)(@);new (class extends @ { ` ` })(@);class extends @ { ` ` ` };class { ` ` };[@, @].sort();[@].includes(@);[@].indexOf(@);
+    [@].filter(x => x);[@, @].reduce((x, y) => x + y);Math.max(@, @);Reflect.get(@, @, @);Reflect.set(@, @, @, @);Reflect.has(@, @);Reflect.construct(f, [@], @);Object.hasOwn(@, @);@.prototype;@.constructor;@.__class__;f.callKwargs(@, {a: @})""".replace('\n    ', '').split(';')]
+STATEMENTS = """{ if (@) return @; return @ };{ let x = @; if (@) x = @; return @ ^ x };{ for (let i = 0; i < 3 && @; i++) a = @; return a };{ for (const x in @) if (x in a) b = a[x]; return b };{ for (const x in a) a[x] = @ };{ for (const [x, y] of @) a = @; return a };
+    { switch (@) { case @: return 1; case @: return 2 } };{ try { return @ } catch (e) { return [e, @] } finally { @ } };{ "use strict"; return @ };{ with (@) return a };{ using x = @; return @ };{ let i = 0; do b = @; while (++i < 3 && @); return b }""".replace('\n    ', '').split('};')
+STATEMENTS = [statement.removesuffix('}') + '}' for statement in STATEMENTS]
+PROTOCOLS = 'toString valueOf toJSON next return then has get set keys [Symbol.iterator] [Symbol.toPrimitive] [Symbol.dispose] [Symbol.hasInstance]'.split()
+
+
+def a_member(depth):
+    name = choice(PROTOCOLS) if chance(.3) else choice(list(METHODS))
+    return a_script(choice((f'{name}(a, b) {{ return @ }}', f'{name}(a, b) {{ return @ }}', f'{name}(...x) {{ return super{"." * (name[0] != "[")}{name}(...x) }}', f'get {choice(("a", "length", "size", "0"))}() {{ return @ }}', 'set a(b) { @ }')), depth)
+
+
+def a_script(template, depth=0):
+    """@ is a value, ~ a place and a lone ` a member."""
+    def part(match):
+        match match[0]:
+            case '@': return f'({a_script(choice(TERMS), depth + 1)})' if chance((1, .4, .25, .1, 0)[min(depth, 4)]) else choice(LEAVES)
+            case '~': return a_script(choice(('a', 'b', 'a.a', 'a[@]', 'a[0]', 'a["a"]', 'b[a]', 'a.length', 'globalThis.kept')), depth + 2)
+            case ' `': return ' ' + (a_member(depth + 1) if 'class' not in template or chance(.75) else a_script(choice(('a = @;', 'static a = @;', '#a = @;', 'constructor(...x) { super(...x); this.c = @ }', 'static { this.a = @ }', '')), depth + 1))
+        return '~'
+    return re.sub(r'@|\\?~| `', part, template)
 
 
 def interrupt(*arguments):

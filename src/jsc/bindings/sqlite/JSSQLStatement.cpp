@@ -14,6 +14,7 @@
 
 #include "JSSQLStatement.h"
 #include "ScriptExecutionContext.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/JSObjectInlines.h>
 #include <JavaScriptCore/MathCommon.h>
 #include <limits>
@@ -866,7 +867,13 @@ void JSSQLStatement::destroy(JSC::JSCell* cell)
 // A Date, a Map or a Promise is a value (one that cannot be bound), not an object of named parameters.
 static bool holdsNamedParameters(JSC::JSObject* object)
 {
-    switch (object->type()) {
+    switch (Py::apparentType(object)) {
+    case PyObjectType:
+    case PyInstanceType:
+        return !object->isCallable();
+    case PyDictType:
+    case PyDerivedDictType:
+    case PyFrozenDictType:
     case FinalObjectType:
     case ObjectType:
     case CompiledObjectType:
@@ -949,6 +956,8 @@ struct SQLiteBinder {
             if (!values->length())
                 return true;
             first = element(values, 0);
+            RETURN_IF_EXCEPTION(scope, false);
+            first = Py::genuineIf(DerivedArrayType, first);
             RETURN_IF_EXCEPTION(scope, false);
         }
 

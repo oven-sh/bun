@@ -149,6 +149,9 @@ impl Folder<'_, '_> {
             }),
             StmtKind::If { test, yes, no } => {
                 let condition = self.is_test_truthy_in_bun_run(test);
+                if self.asks_for_truth(test) {
+                    return false;
+                }
                 let rule = condition.map_or(Rule::UndecidedTest, |_| unused);
                 parts.push((TreeNode::Expr(test), rule));
                 let branches = [(yes, true), (no, false)];
@@ -229,7 +232,8 @@ impl Folder<'_, '_> {
                 } else {
                     push(&[operand]);
                 }
-                matches!(op, UnOp::Void | UnOp::Not | UnOp::Typeof)
+                matches!(op, UnOp::Void | UnOp::Typeof)
+                    || (op == UnOp::Not && !self.asks_for_truth(operand))
             }
             ExprKind::Binary { op, left, right } => {
                 let is_decided_by_left = match op {
@@ -243,12 +247,8 @@ impl Folder<'_, '_> {
                     push(&[right]);
                 }
                 match op {
-                    BinOp::EqEqEq
-                    | BinOp::NotEqEq
-                    | BinOp::Comma
-                    | BinOp::And
-                    | BinOp::Or
-                    | BinOp::Nullish => true,
+                    BinOp::EqEqEq | BinOp::NotEqEq | BinOp::Comma | BinOp::Nullish => true,
+                    BinOp::And | BinOp::Or => !self.asks_for_truth(left),
                     BinOp::EqEq | BinOp::NotEq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         match rule {
                             Rule::UnusedValue => {
@@ -273,7 +273,7 @@ impl Folder<'_, '_> {
                     Some(false) => push(&[test, branches.no]),
                     None => push(&[test, branches.yes, branches.no]),
                 }
-                true
+                !self.asks_for_truth(test)
             }
             ExprKind::Array(items) => {
                 let spread_array = |item: ExprId| match hir[item].kind {
@@ -333,6 +333,15 @@ impl Folder<'_, '_> {
             }),
             _ => false,
         }
+    }
+
+    fn asks_for_truth(&self, test: ExprId) -> bool {
+        self.hir.asks_for_truth(test, &|e| match self.hir[e].kind {
+            _ if self.is_truthy_in_bun_run(e).is_some() => true,
+            ExprKind::Ident(_) => !matches!(self.bound.binding(e), Binding::Symbol(_)),
+            ExprKind::This => self.is_this_of_file(e),
+            kind => matches!(kind, ExprKind::Dot { .. } | ExprKind::New(_)),
+        })
     }
 
     fn is_listed_read(&self, e: ExprId) -> bool {

@@ -8,13 +8,14 @@ use crate::hir::{
     StmtKind, UnOp,
 };
 use crate::util::FxHashMap;
-use smallvec::SmallVec;
+use smallvec::{SmallVec, smallvec};
 use std::cell::{OnceCell, RefCell};
 
 #[derive(Default)]
 pub(super) struct OwnObjects {
     names_by_variable: OnceCell<Vec<(SymbolId, ExprId)>>,
     literals: RefCell<FxHashMap<SymbolId, Option<OwnLiteral>>>,
+    handed_on: RefCell<FxHashMap<SymbolId, bool>>,
     types_of_reads: FxHashMap<ExprId, Atom>,
 }
 
@@ -79,9 +80,132 @@ impl Folder<'_, '_> {
             return;
         };
         self.own_objects.types_of_reads.insert(e, type_name);
-        self.conditions.insert(e, true);
+        if !self.may_have_python_class(e) {
+            self.conditions.insert(e, true);
+        }
         self.effects[e.idx()] = Effects::MemberRead;
         self.mark_folded_by_build_alone(e);
+    }
+
+    fn may_have_python_class(&self, e: ExprId) -> bool {
+        let hir = self.hir;
+        let (object, name) = match hir.member_key(e) {
+            Some((object, MemberKey::Name(name))) => (hir.skip_type_assertions(object), Some(name)),
+            _ => (e, None),
+        };
+        let Some(Binding::Symbol(variable)) = self.bound.static_binding(object) else {
+            return false;
+        };
+        let (true, Some(literal)) = (hir.meets_python, self.find_literal_of(variable)) else {
+            return false;
+        };
+        let Some(name) = name else {
+            return self.condition(literal).is_none()
+                || self.may_get_python_class(variable, literal);
+        };
+        let is_kept = || {
+            self.condition(self.find_value_of_field(literal, name)?)?;
+            let unit = self.find_declaration_unit(variable)?;
+            let calls = self.climb(e, unit, Repeats::Never)?;
+            let users = self.names_of(variable).iter();
+            let mut users = users.filter_map(|it| self.parent_expr(self.outermost_assertion(it.1)));
+            Some(users.all(|user| {
+                user == e
+                    || !matches!(hir[user].kind, ExprKind::Dot { name: read, .. } if read == name)
+                    || !self.hands_on(user)
+                    || self.is_evaluated_behind(user, e, &calls, unit)
+            }))
+        };
+        is_kept() != Some(true)
+    }
+
+    /// Whoever gets the object can change its prototype.
+    pub(super) fn may_get_python_class(&self, variable: SymbolId, value: ExprId) -> bool {
+        if !self.hir.meets_python || !self.makes_object(value) {
+            return false;
+        }
+        let mut known = self.own_objects.handed_on.borrow_mut();
+        *known.entry(variable).or_insert_with(|| {
+            self.is_exported_variable(variable)
+                || self.bound.is_visible_to_eval(variable)
+                || self.bound.runtime.is_named_implicitly(variable)
+                || (self.names_of(variable).iter()).any(|it| self.hands_on(it.1))
+        })
+    }
+
+    fn makes_object(&self, value: ExprId) -> bool {
+        let mut pending: SmallVec<[ExprId; 4]> = smallvec![value];
+        while let Some(part) = pending.pop() {
+            match self.hir[self.hir.skip_type_assertions(part)].kind {
+                ExprKind::Binary { left, right, .. } => pending.extend([left, right]),
+                ExprKind::Cond { branches, .. } => {
+                    let branches = self.hir.branches(branches);
+                    pending.extend([branches.yes, branches.no]);
+                }
+                ExprKind::Object(_)
+                | ExprKind::Array(_)
+                | ExprKind::Fn(_)
+                | ExprKind::Class(_)
+                | ExprKind::Regex { .. }
+                | ExprKind::New(_)
+                | ExprKind::Dot { .. }
+                | ExprKind::Index { .. } => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn hands_on(&self, mut e: ExprId) -> bool {
+        let hir = self.hir;
+        loop {
+            e = self.outermost_assertion(e);
+            let user = match self.bound.parent_of_expr(e) {
+                Parent::Expr(user) if user.is_some() => user,
+                Parent::Stmt(user) => {
+                    return !matches!(
+                        hir[user].kind,
+                        StmtKind::Expr(_)
+                            | StmtKind::If { .. }
+                            | StmtKind::For { .. }
+                            | StmtKind::While { .. }
+                            | StmtKind::DoWhile { .. }
+                    );
+                }
+                _ => return true,
+            };
+            match hir[user].kind {
+                ExprKind::Cond { test, .. } if test == e => return false,
+                ExprKind::Cond { .. }
+                | ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or | BinOp::Nullish | BinOp::Comma,
+                    ..
+                } => e = user,
+                ExprKind::Binary { op, .. } => {
+                    return !matches!(op, BinOp::EqEqEq | BinOp::NotEqEq);
+                }
+                ExprKind::Unary { op, .. } => {
+                    return !matches!(op, UnOp::Typeof | UnOp::Not | UnOp::Void);
+                }
+                ExprKind::Dot { name, .. } => {
+                    return name == known::__proto__ || self.is_called_or_deleted(user);
+                }
+                ExprKind::Call(call) => return hir[call].callee != e,
+                ExprKind::Assign { op, target, .. } => return op.is_some() || target != e,
+                _ => return true,
+            }
+        }
+    }
+
+    fn find_value_of_field(&self, literal: ExprId, name: Atom) -> Option<ExprId> {
+        let hir = self.hir;
+        let ExprKind::Object(properties) = hir[literal].kind else {
+            return None;
+        };
+        properties
+            .iter()
+            .find(|&it| matches!(hir.runtime_property_key(it), PropKey::Name(key) if key == name))
+            .map(|it| hir.skip_type_assertions(hir[it].value))
     }
 
     pub(super) fn type_of_own_object(&self, operand: ExprId) -> Option<Atom> {
@@ -163,14 +287,7 @@ impl Folder<'_, '_> {
 
     fn find_type_of_own_field(&self, read: ExprId, variable: SymbolId, name: Atom) -> Option<Atom> {
         let hir = self.hir;
-        let literal = self.find_literal_of(variable)?;
-        let ExprKind::Object(properties) = hir[literal].kind else {
-            return None;
-        };
-        let value = properties
-            .iter()
-            .find(|&it| matches!(hir.runtime_property_key(it), PropKey::Name(key) if key == name))
-            .map(|it| hir.skip_type_assertions(hir[it].value))?;
+        let value = self.find_value_of_field(self.find_literal_of(variable)?, name)?;
         let type_name = match hir[value].kind {
             ExprKind::Object(_) | ExprKind::Array(_) | ExprKind::Regex { .. } => known::object,
             ExprKind::Fn(_) => known::function,

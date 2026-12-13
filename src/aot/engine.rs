@@ -40,9 +40,9 @@ pub use crate::ir::generated::{
     AccessCountRecord, AccessRecord, AllocationRemarkRecord, BuiltinUseRecord, FeatureUseRecord,
     FormBytesRecord, FunctionNameRecord, InlinedStringRecord, InternalErrorRecord,
     LayoutNameRecord, LocaleUseRecord, MissingFunctionRecord, MissingModuleRecord,
-    ModuleBytesRecord, ObfuscatedSiteRecord, SourceLocation, TextRange, TypeOriginRecord,
-    TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, Witness, WorkerEntryRecord,
-    WorkerStartRecord, WorkerURLStartRecord,
+    ModuleBytesRecord, ObfuscatedSiteRecord, OverloadRecord, SourceLocation, TextRange,
+    TypeOriginRecord, TypeTestRecord, UnseenCodeRecord, UserDiagnosticRecord, Witness,
+    WorkerEntryRecord, WorkerStartRecord, WorkerURLStartRecord,
 };
 use crate::ir::generated::{
     AdmittedCode, CompileAction, CompileOptions, ExcludedCode, ImageForm, OutputOptions,
@@ -214,6 +214,10 @@ impl EngineOptions {
 
     pub fn check_only(&mut self) {
         self.record.action = CompileAction::CheckOnly;
+    }
+
+    pub fn find_overloads(&mut self) {
+        self.record.action = CompileAction::FindOverloads;
     }
 
     pub fn refuse_code_outside_image(&mut self) {
@@ -537,6 +541,7 @@ result_records! {
     bytes_by_module: ModuleBytesRecord = BytesByModule,
     accesses: AccessRecord = Accesses,
     type_origins: TypeOriginRecord = TypeOrigins,
+    overloads: OverloadRecord = Overloads,
     access_counts: AccessCountRecord = AccessCounts,
     type_tests: TypeTestRecord = TypeTests,
     allocation_remarks: AllocationRemarkRecord = AllocationRemarks,

@@ -21,6 +21,7 @@ const { dirname, isAbsolute, join, parse, resolve, sep } = require("node:path");
 const { EEXIST, EISDIR, EINVAL, ENOTDIR } = $processBindingConstants.os.errno;
 
 const ArrayPrototypeEvery = Array.prototype.every;
+const BooleanConstructor = Boolean;
 const ArrayPrototypeFilter = Array.prototype.filter;
 const StringPrototypeSplit: (this: string, separator: string, limit?: number) => string[] = String.prototype.split;
 
@@ -212,7 +213,7 @@ function checkPathsSync(src: string, dest: string, opts: CpOptions): CheckedPath
     if ($isPromise(shouldCopy)) {
       throw $ERR_INVALID_RETURN_VALUE("boolean", "filter", shouldCopy);
     }
-    if (!shouldCopy) return { __proto__: null, skipped: true };
+    if (!BooleanConstructor(shouldCopy)) return { __proto__: null, skipped: true };
   }
   const { srcStat, destStat } = getStatsSync(src, dest, opts);
 

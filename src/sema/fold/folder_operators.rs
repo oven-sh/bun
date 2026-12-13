@@ -4,7 +4,7 @@ use super::inputs::RuntimeValueKind;
 use super::{Constant, Decision, literal_constant};
 use crate::atom::{Atom, known};
 use crate::bind::{Binding, CommonJsVariable};
-use crate::hir::{BinOp, Branches, Chain, ExprId, ExprKind, IdList, UnOp};
+use crate::hir::{BinOp, Branches, Chain, ExprId, ExprKind, IdList, PropId, PropKey, UnOp};
 use crate::import_sites::is_free_common_js;
 
 #[derive(Copy, Clone)]
@@ -93,7 +93,13 @@ impl<'s> Folder<'_, 's> {
             }
             ExprKind::Object(props) => {
                 self.note_object_literal(e, props);
-                self.conditions.insert(e, true);
+                let is_proto = |prop: PropId| hir[prop].key == PropKey::Name(known::__proto__);
+                if !hir.keeps_overloads || !props.iter().any(is_proto) {
+                    self.conditions.insert(e, true);
+                }
+                Folded::UNKNOWN
+            }
+            ExprKind::Class(class) if hir.keeps_overloads && hir[class].extends.is_some() => {
                 Folded::UNKNOWN
             }
             ExprKind::Regex { .. } | ExprKind::Fn(_) | ExprKind::Class(_) => {
@@ -288,7 +294,13 @@ impl<'s> Folder<'_, 's> {
             (self.is_nullish(left), self.is_nullish(right)),
             (Some(true), Some(false)) | (Some(false), Some(true))
         );
-        if !is_only_one_nullish {
+        let is_truthy_either_way = |e: ExprId| {
+            let kind = self.hir[self.hir.skip_type_assertions(e)].kind;
+            matches!(kind, ExprKind::Binary { .. } | ExprKind::Cond { .. })
+        };
+        if !is_only_one_nullish
+            || (!self.hir.compares_alone(op) && [left, right].into_iter().any(is_truthy_either_way))
+        {
             return self.fold_operands(op, left, right);
         }
         let effects = self.folded(left).effects.min(self.folded(right).effects);

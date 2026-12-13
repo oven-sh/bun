@@ -344,7 +344,8 @@ impl<'a> Coordinator<'a> {
             Next::Run(idx) => {
                 let is_growth_written = self.children_of_workers.is_some();
                 let file = self.schedule.path(idx);
-                w.dispatch(&mut self.frame, idx, file, is_growth_written);
+                let is_watching = self.spawn.vm.is_watcher_enabled();
+                w.dispatch(&mut self.frame, idx, file, is_growth_written, is_watching);
             }
             Next::Wait => {}
             Next::ShutDown => w.shutdown(&mut self.frame),
@@ -422,6 +423,15 @@ impl<'a> Coordinator<'a> {
 
     /// Under the header of `file_idx`, if any.
     fn flush_captured(&mut self, slot: usize, file_idx: Option<usize>) {
+        let stdout = self.workers[slot].captured_stdout.as_mut();
+        if let Some(stdout) = stdout.map(core::mem::take).filter(|it| !it.is_empty()) {
+            if let Some(idx) = file_idx {
+                self.ensure_header(idx);
+            }
+            Output::flush();
+            let _ = Output::writer().write_all(&stdout);
+            Output::flush();
+        }
         if self.workers[slot].captured.is_empty() {
             return;
         }
@@ -507,6 +517,7 @@ impl<'a> Coordinator<'a> {
             frame::Kind::RefusedChange => {
                 crate::cli::run_compiled::add_refused_change(rd.str().to_vec());
             }
+            frame::Kind::LoadedFile => crate::jsc_hooks::auto_watch_file(self.spawn.vm, rd.str()),
             frame::Kind::Run | frame::Kind::Shutdown => {}
         }
     }
@@ -526,6 +537,7 @@ impl<'a> Coordinator<'a> {
         let (growth_of_worker, largest_child) = (rd.u32(), rd.u32());
         self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
         rd.str().clone_into(&mut self.workers[slot].first_loads);
+        let is_spent = rd.u32() != 0;
         // Of the two views of the children, one sees the short-lived and one sees those that run at once.
         let growth = growth_of_worker + largest_child.max(self.take_highest_of_children(slot));
         if let Some(file) = self.test_records.get_mut(idx) {
@@ -544,6 +556,10 @@ impl<'a> Coordinator<'a> {
             }
         }
         self.bail_out_if_due();
+        if is_spent {
+            // Its reap respawns the slot.
+            return self.workers[slot].shutdown(&mut self.frame);
+        }
         self.assign_work(free);
     }
 

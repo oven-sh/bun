@@ -744,6 +744,9 @@ impl<'a> LoadHost<'a> {
         if let Some(loader) = self.plugins.loader_of_entry_text(path) {
             return loader;
         }
+        if let Some((b"python", _)) = self.plugins.virtual_module(path) {
+            return Loader::Python;
+        }
         let loaders = &self.input.options.load.loaders;
         if !self.is_entry_point(path) {
             let carries = is_linked_by_bundler && !self.input.options.aot.runs_in_place;
@@ -771,6 +774,17 @@ impl<'a> LoadHost<'a> {
         let file = with_query.map_or(path, |module| &module.file);
         let module = self.plugins.loaded(file)?;
         module.is_from_plugin.then_some(module.loader)
+    }
+
+    fn is_python(&self, path: &[u8]) -> bool {
+        let file = self.modules_with_queries.file_behind(path);
+        match self.plugin_loader(path) {
+            Some(loader) => loader == Loader::Python,
+            None => {
+                self.default_loader(path) == Loader::Python
+                    || self.plugins.noted_python(file).is_some()
+            }
+        }
     }
 
     fn loader_in_place_of_typed_file(&self, path: &[u8]) -> Option<Loader> {
@@ -956,6 +970,9 @@ impl Host for LoadHost<'_> {
             return Cow::Owned(text.to_vec());
         }
         let path = self.modules_with_queries.file_behind(path);
+        if let Some(stub) = self.plugins.noted_python(path).and_then(|it| it.get()) {
+            return Cow::Owned(stub.clone());
+        }
         let is_on_disk = matches!(self.served_by(path), ServedBy::Disk);
         if is_on_disk && !self.plugins.was_read(path) && !self.is_background_read(path) {
             return self.disk.read_source(path);
@@ -1036,6 +1053,7 @@ impl Host for LoadHost<'_> {
             return self.runs_despite_its_name(path).then_some(ScriptKind::Ts);
         }
         let loader = match self.plugin_loader(path) {
+            _ if self.is_python(path) => Loader::Js,
             Some(loader) if self.loader_in_place_of_typed_file(path).is_none() => loader,
             Some(_) | None => self.default_loader(path),
         };
@@ -1426,6 +1444,14 @@ impl CodeHost for LoadHost<'_> {
         self.input.options.load.runs_tests
     }
 
+    fn keeps_overloads(&self) -> bool {
+        true
+    }
+
+    fn has_loaded_python(&self) -> bool {
+        self.input.provider.has_loaded_python()
+    }
+
     fn types_asked_where_options_are_unread(&self, path: &[u8]) -> &'static [&'static [u8]] {
         const ALL: &[&[u8]] = &[
             b"json", b"jsonc", b"json5", b"toml", b"yaml", b"xml", b"text", b"file",
@@ -1442,8 +1468,9 @@ impl CodeHost for LoadHost<'_> {
         query: &[u8],
         kind: CodeImportKind,
     ) -> Option<Vec<u8>> {
-        let is_program =
-            kind != CodeImportKind::Require && script_kind_of(self.default_loader(path)).is_some();
+        let loader = self.default_loader(path);
+        let is_program = loader == Loader::Python
+            || (kind != CodeImportKind::Require && script_kind_of(loader).is_some());
         let is_file_of_program = matches!(self.served_by(path), ServedBy::Disk)
             && !is_bundled(path)
             && !is_declaration_file_name(path);
@@ -1549,6 +1576,9 @@ impl CodeHost for LoadHost<'_> {
                 None => return without_attribute(),
             },
         };
+        if chosen == Loader::Python {
+            (self.plugins).note_python(self.modules_with_queries.file_behind(path));
+        }
         to_host_loader_of_attribute(chosen)
     }
 
@@ -1628,7 +1658,7 @@ impl CodeHost for LoadHost<'_> {
     }
 
     fn is_plugin_source(&self, path: &[u8]) -> bool {
-        self.plugin_loader(path).is_some()
+        self.plugin_loader(path).is_some() || self.is_python(path)
     }
 
     fn object_prototype_takes_names(&self) -> bool {
@@ -1688,6 +1718,33 @@ impl CodeHost for LoadHost<'_> {
             namespace: namespace.into(),
             path: path.into(),
         });
+        if loader == Loader::Python {
+            let file = self.modules_with_queries.file_behind(path);
+            let is_written = is_from_plugin || self.is_given_in_memory(file);
+            let stub = self
+                .plugins
+                .stub_of_python(file, is_written.then_some(text));
+            let options = CompileParseOptions {
+                path,
+                script_kind: Some(ScriptKind::Js),
+                experimental_decorators: false,
+                every_file_is_a_module: true,
+                reads_jsdoc: false,
+                ignores_pure_comments: false,
+            };
+            let mut hir = parse_for_compile(arena, &options, stub, atoms);
+            hir.text = Cow::Owned(stub.to_vec());
+            return ParsedCode {
+                hir,
+                host_values: &[],
+                payload: Some(Box::new(ParsedSource {
+                    plugin_module,
+                    file_with_query: self.file_with_query(path),
+                    byte_count: text.len(),
+                    ..ParsedSource::new(SourceKind::Program, Loader::Js)
+                })),
+            };
+        }
         let is_named_as_code =
             !is_from_plugin && script_kind_of(self.default_loader(path)).is_some();
         let parse_data = |loader: Loader, plugin_module: Option<PluginModuleName>| {
@@ -1820,6 +1877,9 @@ impl CodeHost for LoadHost<'_> {
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
         };
+        if bun_ast::python::is_bundle_with_archives(text) {
+            self.refuse_file(b"a file that has Python modules bundled with it", path);
+        }
         let is_bundled_commonjs = is_bundled_commonjs(text);
         let mut body_of_bundle = match is_bundled_commonjs {
             true => blank_commonjs_wrapper(text),

@@ -56,6 +56,10 @@ void adjustPositionBackwards(ZigStackFramePosition& pos, int amount, CodeBlock* 
 
 ZigStackFramePosition getAdjustedPositionForBytecode(JSC::CodeBlock* code, JSC::BytecodeIndex bc)
 {
+    if (code->isPython()) {
+        auto [line, column] = code->lineColumnForBytecodeIndex(bc);
+        return { .line_zero_based = static_cast<int>(line - 1), .column_zero_based = static_cast<int>(column - 1), .byte_position = -1 };
+    }
     auto expr = code->expressionInfoForBytecodeIndex(bc);
     // Expression info has offsets only. The provider derives the line and the column from the divot.
     auto lineColumn = code->source().provider()->documentLineColumnForOffset(expr.divot);

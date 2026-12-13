@@ -21,12 +21,13 @@ pub(crate) enum Kind {
     /// 10 × u32: file_idx, pass, fail, skip, todo, expectations, skipped_label,
     /// files, shuffled, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
     /// and the worker's peak RSS so far
-    /// then str: `runner::first_loads`
+    /// then str: `runner::first_loads`; u32: 1 where the worker can run no further file
     FileDone,
     /// 3 × str: failures, skips, todos (verbatim repeat-buffer bytes)
     RepeatBufs,
     // coordinator → worker
-    /// u32 file_idx, str path, str: what the last FileDone of the worker's slot said of first loads, u32: 1 where growth is written
+    /// u32 file_idx, str path, str: what the last FileDone of the worker's slot said of first loads, u32: 1 where growth is written,
+    /// u32: 1 where LoadedFile is wanted
     Run,
     /// (empty)
     Shutdown,
@@ -36,6 +37,8 @@ pub(crate) enum Kind {
     CoverageFile,
     /// str line — one write to a read-only built-in that failed in a file that ran compiled, sent ahead of the file's FileDone
     RefusedChange,
+    /// str path, to be watched
+    LoadedFile,
 }
 
 impl TryFrom<u8> for Kind {

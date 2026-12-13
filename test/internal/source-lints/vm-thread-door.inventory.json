@@ -171,6 +171,9 @@
       "PathWatcher"
     ]
   },
+  "src/runtime/python/library.rs": {
+    "thread spawn": 1
+  },
   "src/runtime/read_ahead.rs": {
     "thread spawn": 1,
     "unsafe impl Send": [

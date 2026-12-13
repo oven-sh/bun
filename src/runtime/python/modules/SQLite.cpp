@@ -34,13 +34,20 @@ static Failure failWith(int code, const char* message)
 
 struct Database {
     ~Database() { close(); }
+    void closeBlobs()
+    {
+        for (sqlite3_blob** blob : std::exchange(blobs, { }))
+            sqlite3_blob_close(std::exchange(*blob, nullptr));
+    }
     void close()
     {
+        closeBlobs();
         while (auto* statement = db ? sqlite3_next_stmt(db, nullptr) : nullptr)
             sqlite3_finalize(statement);
         sqlite3_close_v2(std::exchange(db, nullptr));
     }
     sqlite3* db { nullptr };
+    Vector<sqlite3_blob**> blobs;
 };
 struct PyStatement : PyObject {
     PY_CELL(PyStatement, PyObject)
@@ -52,7 +59,7 @@ struct PyStatement : PyObject {
 PY_TYPE(statement, "sqlite3.Statement", PyStatement, object)
 struct PyConnection : PyObject {
     PY_CELL(PyConnection, PyObject)
-    PY_FIELDS(JSValue, rowFactory, JSValue, textFactory, JSValue, cache, PyDict*, kept, Untraversed<PyDict*>, functions, PyList*, blobs)
+    PY_FIELDS(JSValue, rowFactory, JSValue, textFactory, JSValue, cache, PyDict*, kept, Untraversed<PyDict*>, functions)
     static PyType* pythonType();
     operator sqlite3*() { return database->db; }
     bool isOnItsThread() { return !thread || thread == currentThreadIdent() || fail(ProgrammingError, "SQLite objects created in a thread can only be used in that same thread. The object was created in thread id %lu and this is thread id %lu.", thread, currentThreadIdent()); }
@@ -195,7 +202,7 @@ struct PyCursor : PyObject {
         for (PoolMark mark; JSValue parameters = isMany ? TRY(next(iterator)) : std::exchange(iterator, { }); mark.reset()) {
             TRY_OR(return true, TRY(connection->isOpen() && bind(parameters)) && statement->handle);
             int result = connection->step(statement->handle);
-            TRY((result == SQLITE_DONE || result == SQLITE_ROW || connection->check(result)) && describe());
+            TRY((result == SQLITE_DONE || result == SQLITE_ROW || connection->check(result)) && !hasError() && describe());
             if (result == SQLITE_DONE || isMany)
                 rowCount += statement->modifies && result == SQLITE_DONE ? sqlite3_changes(*connection) : 0, sqlite3_reset(statement->handle);
         }
@@ -230,7 +237,7 @@ struct PyCursor : PyObject {
             connection->check(result != SQLITE_DONE), reset();
         return hasError() ? JSValue() : row;
     }
-    int64_t rowCount { -1 };
+    int64_t rowCount { 0 };
     unsigned arraySize { 0 };
     bool isLocked { false }, isClosed { false };
 };
@@ -320,7 +327,7 @@ struct Range : PySlice::Range { ssize count { 1 }; };
 struct PyBlob : PyObject {
     PY_CELL(PyBlob, PyObject)
     PY_FIELDS(PyConnection*, connection)
-    void willDie() { sqlite3_blob_close(std::exchange(blob, nullptr)); }
+    void willDie() { blob && database->blobs.removeFirst(&blob), sqlite3_blob_close(std::exchange(blob, nullptr)); }
     bool isUsable() { return connection->isUsable() && (blob || fail(ProgrammingError, "Cannot operate on a closed blob.")); }
     ssize size() { return sqlite3_blob_bytes(blob); }
     PyBytes* read(ssize start, ssize count)
@@ -339,13 +346,13 @@ struct PyBlob : PyObject {
         return isValidIndex(range.start, size()) ? std::optional(range) : indexError("Blob index out of range");
     }
     sqlite3_blob* blob { nullptr };
+    std::shared_ptr<Database> database;
     ssize offset { 0 };
 };
 PY_TYPE(blob, "sqlite3.Blob", PyBlob, object)
-static void closeBlob(JSValue self) { self ? as<PyBlob>(self)->willDie() : void(); }
-DEF(blob, close)(PyBlob* self) { return TRY(self->connection->isUsable()), closeBlob(self), None; }
+DEF(blob, close)(PyBlob* self) { return TRY(self->connection->isUsable()), self->willDie(), None; }
 DEF(blob, __enter__)(PyBlob* self) { return TRY(self->isUsable()), self; }
-DEF(blob, __exit__)(PyBlob* self, JSValue, JSValue, JSValue) { return TRY(self->isUsable()), closeBlob(self), False; }
+DEF(blob, __exit__)(PyBlob* self, JSValue, JSValue, JSValue) { return TRY(self->isUsable()), self->willDie(), False; }
 DEF(blob, tell)(PyBlob* self) { return TRY(self->isUsable()), pyInt(self->offset); }
 DEF(blob, read)(PyBlob* self, int count)
 {
@@ -408,7 +415,7 @@ template<char kind> static void aggregate(sqlite3_context* context, int count, s
         setItem(kept, key, *instance = TRY_OR(return reportTo(context, "user-defined aggregate's '__init__' method raised error"), call(callbackOf(sqlite3_user_data(context)))));
     JSValue method = getAttr(TRY_VOID(*instance), intern(name.c_str())), result = method ? afterUsing(method, callWith(method, count, arguments)) : JSValue();
     if (kind == 's' || kind == 'i' ? !result : !setResult(context, result))
-        reportTo(context, result && kind == 'v' ? "unable to set result from user-defined aggregate's 'value' method" : "user-defined aggregate's '" + name + (method ? "' method raised error" : "' method not defined"));
+        reportTo(context, result && kind == 'v' ? "unable to set result from user-defined aggregate's 'value' method" : "user-defined aggregate's '" + name + (method && (kind == 's' || kind == 'i' || !errorMatches(ty().AttributeError)) ? "' method raised error" : "' method not defined"));
     if (kind == 'f')
         delItem(kept, key);
 }
@@ -419,7 +426,7 @@ PyType* PyConnection::pythonType() { return TYPE(connection); }
 bool PyConnection::close(bool keepsFunctions)
 {
     TRY(!depth || fail(ProgrammingError, "Cannot close the database connection from within a callback function."));
-    std::ranges::for_each(blobs->span(), closeBlob, weakRefTarget);
+    database->closeBlobs();
     bool succeeded = !database->db || autocommit || sqlite3_get_autocommit(*this) || run("ROLLBACK");
     return database->close(), functions = keepsFunctions ? functions.get() : newDict(), kept = newDict(), succeeded;
 }
@@ -431,19 +438,21 @@ static bool parseIsolation(JSValue value, const char*& result)
     }
     return isStr(value) ? TRY(utf8WithoutNulls(value)), valueError("isolation_level string must be '', 'DEFERRED', 'IMMEDIATE', or 'EXCLUSIVE'") : typeError("isolation_level must be str or None");
 }
+struct Isolation { const char* level { "" }; };
+static bool convert(JSValue value, Isolation& result, Parameter) { return parseIsolation(value, result.level); }
 static std::optional<int> parseAutocommit(JSValue value) { return value.isBoolean() || (isInt(value) && clampToInt64(value) == -1) ? toCInt(value) : valueError("autocommit must be True, False, or sqlite3.LEGACY_TRANSACTION_CONTROL"); }
-INIT(connection, "(database, *, timeout=5.0, detect_types=0, isolation_level='', check_same_thread=True, factory=None, cached_statements=128, uri=False, autocommit=-1)")(PyConnection* self, JSValue path, double timeout, int detectTypes, JSValue isolation, bool checksThread, JSValue, int cacheSize, bool isURI, JSValue autocommit)
+INIT(connection, "(database, *, timeout=5.0, detect_types=0, isolation_level='', check_same_thread=True, factory=None, cached_statements=128, uri=False, autocommit=-1)")(PyConnection* self, JSValue path, double timeout, int detectTypes, Isolation isolation /* = { } */, bool checksThread, JSValue, int cacheSize, bool isURI, JSValue autocommit)
 {
     int mode = TRY(parseAutocommit(autocommit));
-    PyBytes* name = TRY(parseIsolation(isolation, self->isolation) && AUDIT("sqlite3.connect", path) ? fsConvert(path) : nullptr);
+    PyBytes* name = TRY(AUDIT("sqlite3.connect", path) ? realFile(fsConvert(path)) : nullptr);
     TRY(!self->depth || self->close());
     self->database = std::make_shared<Database>();
     if (!self->check(sqlite3_open_v2(name->chars(), &self->database->db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX | (isURI ? SQLITE_OPEN_URI : 0), nullptr)))
         return self->database = nullptr, false;
     auto database = std::exchange(self->database, nullptr);
     self->cache = TRY(call(call(cacheDecorator(), pyInt(cacheSize)), self)), self->database = database;
-    self->detectTypes = detectTypes, self->autocommit = mode, self->thread = checksThread ? currentThreadIdent() : 0;
-    self->rowFactory = None, self->textFactory = ty().str, self->functions = newDict(), self->kept = newDict(), self->blobs = newList();
+    self->detectTypes = detectTypes, self->isolation = isolation.level, self->autocommit = mode, self->thread = checksThread ? currentThreadIdent() : 0;
+    self->rowFactory = None, self->textFactory = ty().str, self->functions = newDict(), self->kept = newDict();
     sqlite3_busy_timeout(*self, std::min(timeout, 2e6) * 1000);
     return AUDIT("sqlite3.connect/handle", self) && (mode || self->run("BEGIN"));
 }
@@ -572,7 +581,7 @@ DEF(connection, blobopen)(PyConnection* self, CString& table, CString& column, J
     auto* blob = make<PyBlob>(TYPE(blob));
     int64_t id = TRY(isInt(row) ? toInt64(row) : typeError("expected 'int'"));
     TRY(self->isUsable() && self->check(sqlite3_blob_open(*self, name.data(), table.data(), column.data(), id, !isReadOnly, &blob->blob)));
-    return blob->connection = self, self->blobs->append(newWeakRef(blob)), blob;
+    return blob->connection = self, (blob->database = self->database)->blobs.append(&blob->blob), blob;
 }
 DEF(connection, backup)(PyConnection* self, PyConnection* target, int pages, JSValue progress, CString& name, double pause)
 {
@@ -584,7 +593,7 @@ DEF(connection, backup)(PyConnection* self, PyConnection* target, int pages, JSV
     }
     return TRY(target->check(!backup || sqlite3_backup_finish(backup) || hasError())), None;
 }
-template<int kind> static JSValue errorTypeOf(JSValue self) { return as<PyConnection>(self)->database ? errorType<kind>() : None; }
+template<int kind> static JSValue errorTypeOf(JSValue self) { return as<PyConnection>(self)->textFactory ? errorType<kind>() : None; }
 USE_GETSET(connection, Warning, errorTypeOf<Warning + 1>, nullptr)
 USE_GETSET(connection, Error, errorTypeOf<Error + 1>, nullptr)
 USE_GETSET(connection, InterfaceError, errorTypeOf<InterfaceError + 1>, nullptr)

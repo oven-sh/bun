@@ -74,10 +74,13 @@ impl<'s> Folder<'_, 's> {
     fn is_this_of_commonjs_file(&self, e: ExprId) -> bool {
         matches!(self.hir[e].kind, ExprKind::This)
             && self.loader_names().esm_syntax == EsmSyntax::None
-            && self
-                .this_of_file
-                .get_or_init(|| collect_this_of_file(self.hir))
-                .contains(e.idx())
+            && self.is_this_of_file(e)
+    }
+
+    pub(super) fn is_this_of_file(&self, this: ExprId) -> bool {
+        (self.this_of_file)
+            .get_or_init(|| collect_this_of_file(self.hir))
+            .contains(this.idx())
     }
 
     pub(super) fn note_loader_value(&mut self, e: ExprId) -> Folded {

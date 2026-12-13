@@ -16,6 +16,7 @@
 #include <node_version.h>
 #include <node/zlib.h>
 #include <wtf/Scope.h>
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/AOTBuiltinModules.h>
 #include <JavaScriptCore/ExceptionHelpers.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -1004,6 +1005,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionHRTime, (JSC::JSGlobalObject * globalOb
 
     auto arg0 = callFrame->argument(0);
     if (callFrame->argumentCount() > 0 && !arg0.isUndefined()) {
+        arg0 = JSC::Py::genuineIf(JSC::DerivedArrayType, arg0);
+        RETURN_IF_EXCEPTION(throwScope, {});
         JSArray* relativeArray = dynamicDowncast<JSC::JSArray>(arg0);
         if (!relativeArray) {
             return Bun::ERR::INVALID_ARG_INSTANCE(throwScope, globalObject, "time"_s, "Array"_s, arg0);
@@ -4646,6 +4649,8 @@ JSC_DEFINE_HOST_FUNCTION(Process_functionsetgroups, (JSGlobalObject * globalObje
     auto scope = DECLARE_THROW_SCOPE(vm);
     auto groups = callFrame->argument(0);
     Bun::V::validateArray(scope, globalObject, groups, "groups"_s, jsUndefined());
+    RETURN_IF_EXCEPTION(scope, {});
+    groups = JSC::Py::genuineIf(JSC::DerivedArrayType, groups);
     RETURN_IF_EXCEPTION(scope, {});
     auto* groupsArray = dynamicDowncast<JSC::JSArray>(groups);
     if (!groupsArray) [[unlikely]] {

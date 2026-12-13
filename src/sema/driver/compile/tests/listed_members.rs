@@ -177,6 +177,7 @@ fn visit_user(threads: usize, asked: usize) -> Vec<Visit> {
                 }
             },
             &Passes {
+                are_repeated: false,
                 count: PassCount::Exactly(1),
                 before_next: &|| {},
             },

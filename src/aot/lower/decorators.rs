@@ -58,4 +58,6 @@ impl Decoration {
 pub(in crate::lower) struct StandardDecorationResult {
     pub(in crate::lower) decorated_class: Option<ValueId>,
     pub(in crate::lower) class_initializers: Option<ValueId>,
+    /// The class decorators of Python.
+    pub(in crate::lower) late_decorators: Option<ValueId>,
 }

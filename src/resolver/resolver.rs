@@ -365,7 +365,7 @@ fn path_for_tsconfig(text: &[u8], as_written: bool) -> Cow<'_, [u8]> {
 // This is a global so even if multiple resolvers are created, the mutex will still work
 // `pub(crate)` so the `fs::EntriesMap::inner` debug-assert can verify it is held
 // (the resolver mutex is one of the two documented guards for the entries singleton).
-static RESOLVER_MUTEX: Mutex = Mutex::new();
+pub static RESOLVER_MUTEX: Mutex = Mutex::new();
 
 static BIN_FOLDERS: bun_threading::Guarded<BoundedArray<&'static [u8], 128>> =
     bun_threading::Guarded::new(BoundedArray::new());
@@ -921,7 +921,10 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn is_external_pattern(&self, import_path: &[u8]) -> bool {
-        if self.opts.packages == options::Packages::External && is_package_path(import_path) {
+        if self.opts.packages == options::Packages::External
+            && is_package_path(import_path)
+            && !import_path.starts_with(b"python:")
+        {
             return true;
         }
         self.matches_user_external_pattern(import_path)
@@ -931,6 +934,9 @@ impl<'a> Resolver<'a> {
     /// pattern. Does NOT consider `packages = external`; use
     /// `isExternalPattern` for the combined check.
     pub(crate) fn matches_user_external_pattern(&self, import_path: &[u8]) -> bool {
+        if bun_ast::python::is_generated(import_path) {
+            return false;
+        }
         for pattern in self.opts.external.patterns.iter() {
             if import_path.len() >= pattern.prefix.len() + pattern.suffix.len()
                 && (import_path.starts_with(pattern.prefix.as_ref())

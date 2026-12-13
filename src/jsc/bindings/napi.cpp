@@ -17,6 +17,7 @@
 #include "napi_type_tag.h"
 
 #include "helpers.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/FrameTracers.h>
 #include <JavaScriptCore/VMTrapsInlines.h>
 #include <JavaScriptCore/JSObjectInlines.h>
@@ -500,7 +501,8 @@ extern "C" napi_status napi_get_date_value(napi_env env, napi_value value, doubl
     NAPI_CHECK_ARG(env, result);
     NAPI_CHECK_ARG(env, value);
 
-    JSValue jsValue = toJS(value);
+    JSValue jsValue = Py::genuineIf(JSDateType, toJS(value));
+    NAPI_RETURN_IF_EXCEPTION(env);
 
     auto* date = dynamicDowncast<JSC::DateInstance>(jsValue);
     NAPI_RETURN_EARLY_IF_FALSE(env, date != nullptr, napi_date_expected);

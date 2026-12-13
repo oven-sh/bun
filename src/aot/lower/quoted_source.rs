@@ -558,7 +558,10 @@ impl Printer<'_, '_, '_, '_, '_> {
     }
 
     fn has_dot_where_syntax_is_minified(&self, name: &[u8]) -> bool {
-        self.minifies_syntax() && name.is_ascii() && is_identifier(name)
+        self.minifies_syntax()
+            && !self.file.hir.keeps_overloads
+            && name.is_ascii()
+            && is_identifier(name)
     }
 
     fn begin_link(&mut self, chain: Chain, around: &mut Around) -> bool {

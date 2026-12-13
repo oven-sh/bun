@@ -277,6 +277,7 @@ pub struct FilePoll {
     /// on macOS kevent64 has an extra pointer field so we use it for that
     /// linux doesn't have a field like that
     generation_number: KQueueGenerationNumber,
+    is_counted_as_active: bun_core::fork::Flag,
     next_to_free: Cell<*mut FilePoll>,
 
     /// Where it is registered and counted, and whose `Store` the slot is from.
@@ -394,17 +395,18 @@ impl FilePoll {
     /// "active" controls whether or not the event loop should potentially idle
     pub fn disable_keeping_process_alive(&self) {
         self.event_loop
-            .loop_sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
+            .loop_sub_active(self.is_counted_as_active.get() as u32);
 
-        self.remove_flags(Flags::KeepsEventLoopAlive | Flags::HasIncrementedActiveCount);
+        self.remove_flags(Flags::KeepsEventLoopAlive);
+        self.is_counted_as_active.set(false);
     }
 
     pub fn enable_keeping_process_alive(&self) {
         self.event_loop
-            .loop_add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
+            .loop_add_active((!self.is_counted_as_active.get()) as u32);
 
         self.set_flag(Flags::KeepsEventLoopAlive);
-        self.set_flag(Flags::HasIncrementedActiveCount);
+        self.is_counted_as_active.set(true);
     }
 
     pub(crate) fn set_keeping_process_alive(&self, value: bool) {
@@ -422,8 +424,9 @@ impl FilePoll {
         }
         self.remove_flags(Flags::HasIncrementedPollCount);
 
-        loop_.sub_active(self.has_flag(Flags::HasIncrementedActiveCount) as u32);
-        self.remove_flags(Flags::KeepsEventLoopAlive | Flags::HasIncrementedActiveCount);
+        loop_.sub_active(self.is_counted_as_active.get() as u32);
+        self.remove_flags(Flags::KeepsEventLoopAlive);
+        self.is_counted_as_active.set(false);
     }
 
     /// Only intended to be used from EventLoop.Pollable
@@ -434,8 +437,8 @@ impl FilePoll {
         self.set_flag(Flags::HasIncrementedPollCount);
 
         if self.has_flag(Flags::KeepsEventLoopAlive) {
-            loop_.add_active((!self.has_flag(Flags::HasIncrementedActiveCount)) as u32);
-            self.set_flag(Flags::HasIncrementedActiveCount);
+            loop_.add_active((!self.is_counted_as_active.get()) as u32);
+            self.is_counted_as_active.set(true);
         }
     }
 
@@ -539,7 +542,11 @@ impl FilePoll {
             // `Pollable`. `reset` removes the entry, or leaves one that `EPOLLONESHOT` disarmed
             // when it fired, which is not reported again. `Store::put` then holds the slot back,
             // marked `IgnoreUpdates`, until a tick returns, when no event fetched for it is left.
-            let ctl = unsafe { linux::epoll_ctl(watcher_fd, op, fd.native(), &event) };
+            let control = |op| unsafe { linux::epoll_ctl(watcher_fd, op, fd.native(), &event) };
+            let mut ctl = control(op);
+            if sys::get_errno(ctl) == sys::E::ENOENT && bun_core::fork::generation() != 1 {
+                ctl = control(EPOLL::CTL_ADD);
+            }
             self.set_flag(Flags::WasEverRegistered);
             if let Some(errno) = errno_sys(ctl, sys::Tag::epoll_ctl) {
                 self.deactivate(loop_);
@@ -1024,7 +1031,6 @@ pub enum Flags {
     NeedsRearm,
 
     HasIncrementedPollCount,
-    HasIncrementedActiveCount,
 
     KeepsEventLoopAlive,
 
@@ -1167,7 +1173,7 @@ impl Store {
                 poll.event_loop.is(EventLoopCtxKind::Js)
                     && poll.has_flag(Flags::HasIncrementedPollCount)
                     && poll.has_flag(Flags::NeedsRearm)
-                    && !poll.has_flag(Flags::HasIncrementedActiveCount),
+                    && !poll.is_counted_as_active.get(),
             );
         }
         count
@@ -1235,6 +1241,7 @@ impl<const FORCE_UNREGISTER: bool> OwnedFilePoll<FORCE_UNREGISTER> {
             fd,
             flags: Cell::new(FlagsSet::empty()),
             owner: Cell::new(owner),
+            is_counted_as_active: Default::default(),
             next_to_free: Cell::new(ptr::null_mut()),
             event_loop,
             #[cfg(all(target_os = "macos", debug_assertions))]

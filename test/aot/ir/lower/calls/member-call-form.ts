@@ -6,7 +6,7 @@
 // CHECK: = Call [[awaitedArea]], [[ownS]], {{*}}calleeKey="area" calleeName="s.area"
 // CHECK-LABEL: function {{*}}name="bracket"
 // CHECK: [[bracketArea]] = PropGet [[s]] key="area"
-// CHECK-NEXT: = Call [[bracketArea]], [[s]], {{*}}calleeKey="area" calleeName="s.area"
+// CHECK-NEXT: = Call [[bracketArea]], [[s]], {{*}}calleeKey="area" calleeName="s[{{*}}area{{*}}]"
 // CHECK-LABEL: function {{*}}name="call"
 // CHECK: [[callArea]] = PropGet [[s]] key="area"
 // CHECK: = Call {{*}}calleeName="f"

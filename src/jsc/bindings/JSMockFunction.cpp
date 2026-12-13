@@ -6,6 +6,8 @@
 #include <JavaScriptCore/JSPromise.h>
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/InternalFunction.h>
+#include <JavaScriptCore/PyHooks.h>
+#include "BunPython.h"
 #include <JavaScriptCore/Completion.h>
 #include <JavaScriptCore/ObjectConstructor.h>
 #include "ExtendedDOMClientIsoSubspaces.h"
@@ -26,6 +28,9 @@
 #include <JavaScriptCore/JSModuleEnvironment.h>
 #include <JavaScriptCore/JSModuleNamespaceObject.h>
 #include <JavaScriptCore/JSBoundFunction.h>
+#include <JavaScriptCore/JSNativeStdFunction.h>
+#include <wtf/Box.h>
+#include <wtf/Scope.h>
 #include <JavaScriptCore/JSMapInlines.h>
 #include <JavaScriptCore/ArrayConstructor.h>
 #include <JavaScriptCore/ObjectPrototypeInlines.h>
@@ -101,6 +106,8 @@ inline To tryJSDynamicCast(const JSC::WriteBarrier<WriteBarrierT>& from)
 
 JSC_DECLARE_HOST_FUNCTION(jsMockFunctionCall);
 JSC_DECLARE_HOST_FUNCTION(jsMockFunctionConstruct);
+JSC_DECLARE_HOST_FUNCTION(jsMockFunctionHasInstance);
+JSC_DECLARE_HOST_FUNCTION(jsCreateAutomock);
 JSC_DECLARE_CUSTOM_GETTER(jsMockFunctionGetter_protoImpl);
 JSC_DECLARE_CUSTOM_GETTER(jsMockFunctionGetter_mock);
 JSC_DECLARE_CUSTOM_GETTER(jsMockFunctionGetter_prototype);
@@ -300,6 +307,8 @@ static bool isModuleNamespace(JSObject* object)
 
 static bool isOpaqueProperty(JSGlobalObject* globalObject, JSObject* object, PropertyName key)
 {
+    if (JSC::Py::belongsToPython(object) || (object->structure()->typeInfo().isBelowPython() && object->isCallable())) [[unlikely]]
+        return true;
     if (!object->structure()->typeInfo().prohibitsPropertyCaching()) [[likely]]
         return false;
     if (auto* contextGlobal = dynamicDowncast<NodeVMGlobalObject>(object)) {
@@ -448,11 +457,12 @@ public:
     // The object materializePrototype() made, and the parent setPrototypeParent() last gave it.
     JSC::WriteBarrier<JSC::JSObject> ownPrototype;
     JSC::WriteBarrier<JSC::JSObject> ownPrototypeParent;
-    bool isAutomock { false };
+    JSC::WriteBarrier<JSC::Unknown> automocked;
     bool isVitest { false };
     // Made through `jest`. With neither flag it comes from bun:test's mock() or spyOn(), and its mock name is its `name`.
     bool isJest { false };
     bool isSpy { false };
+    bool wrapsPythonClass { false };
     // `prototype` is still the CustomValue shared by all mocks, which creates the object on first read.
     bool hasLazyPrototype { true };
     // Preloads and their beforeAll() hooks run once for all test files, so the end of a test file leaves it alone.
@@ -493,7 +503,7 @@ public:
     {
         auto scope = DECLARE_THROW_SCOPE(vm);
         JSObject* fn = value.getObject();
-        if (!fn || !isJSFunctionOrCompiledCallee(fn))
+        if (!fn || !(isJSFunctionOrCompiledCallee(fn) || JSC::Py::belongsToPython(fn)))
             return;
         JSValue length = fn->get(global, vm.propertyNames->length);
         RETURN_IF_EXCEPTION(scope, );
@@ -547,10 +557,40 @@ public:
             RETURN_IF_EXCEPTION(scope, );
         } else if (auto* fn = dynamicDowncast<InternalFunction>(value)) {
             nameToUse = fn->name();
+        } else if (value.isObject() && JSC::Py::belongsToPython(asObject(value))) {
+            useNameProperty(asObject(value));
+            RETURN_IF_EXCEPTION(scope, );
+            this->copyLength(vm, global, value);
+            RETURN_IF_EXCEPTION(scope, );
         } else {
             nameToUse = "mockConstructor"_s;
         }
         this->setName(nameToUse);
+    }
+
+    JSObject* wrappedPythonObject()
+    {
+        JSObject* prototype = this->getPrototypeDirect().getObject();
+        return prototype && JSC::Py::belongsToPython(prototype) ? prototype : nullptr;
+    }
+
+    // The mock of a class or of a callable instance inherits from it, and Python takes it for the original.
+    void inheritIfPython(JSGlobalObject* globalObject, JSObject* original)
+    {
+        auto& vm = this->vm();
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        if (!JSC::Py::belongsToPython(original) || JSC::Py::isRoutine(original))
+            return;
+        JSObject* methods = asObject(this->getPrototypeDirect());
+        for (auto& entry : methods->structure()->getPropertiesConcurrently()) {
+            putOwnPropertyStorage(globalObject, this, entry.key(), methods->getDirect(entry.offset()), entry.attributes() | PropertyAttribute::DontEnum, false);
+            RETURN_IF_EXCEPTION(scope, );
+        }
+        this->wrapsPythonClass = JSC::Py::isClassObject(original);
+        if (this->wrapsPythonClass)
+            this->putDirectNativeFunction(vm, globalObject, vm.propertyNames->hasInstanceSymbol, 1, jsMockFunctionHasInstance, ImplementationVisibility::Public, NoIntrinsic, static_cast<unsigned>(PropertyAttribute::DontEnum));
+        scope.release();
+        asObject(this)->setPrototype(vm, globalObject, original);
     }
 
     static bool isOwnPropertyOfEveryFunction(JSC::VM& vm, UniquedStringImpl* key)
@@ -825,11 +865,14 @@ public:
     {
         auto& vm = this->vm();
         auto scope = DECLARE_THROW_SCOPE(vm);
-        if (this->isAutomock)
+        if (this->automocked)
             return;
         if (this->hasLazyPrototype)
             this->materializePrototype(vm);
         JSValue prototype = this->getDirect(vm, vm.propertyNames->prototype);
+        bool isBorrowed = this->wrapsPythonClass && prototype == JSValue(this->ownPrototypeParent.get());
+        if (isBorrowed)
+            prototype = this->ownPrototype.get();
         if (!prototype || prototype != JSValue(this->ownPrototype.get()))
             return;
 
@@ -842,6 +885,8 @@ public:
         }
         if (prototype == parent)
             return;
+        if (this->wrapsPythonClass)
+            this->setPrototypeProperty(vm, constructor == this->wrappedPythonObject() ? parent : prototype);
         JSValue currentParent = asObject(prototype)->getPrototype(globalObject);
         RETURN_IF_EXCEPTION(scope, );
         if (currentParent == parent || currentParent != JSValue(this->ownPrototypeParent.get()))
@@ -857,6 +902,16 @@ public:
             return;
         auto* next = tryJSDynamicCast<JSMockImplementation*, Unknown>(m_configuration.implementation);
         this->setPrototypeParent(globalObject, next && next->kind == JSMockImplementation::Kind::Call ? next->underlyingValue.get() : JSValue());
+    }
+
+    JSValue model()
+    {
+        if (JSObject* wrapped = this->wrappedPythonObject())
+            return wrapped;
+        auto* next = tryJSDynamicCast<JSMockImplementation*, Unknown>(m_configuration.implementation);
+        if (JSValue original = automocked ? automocked.get() : m_initialImplementation.get())
+            return original;
+        return next && next->kind == JSMockImplementation::Kind::Call ? next->underlyingValue.get() : jsUndefined();
     }
 
     bool isAccessorOf(GetterSetter* accessor)
@@ -1065,6 +1120,7 @@ void JSMockFunction::visitAdditionalChildrenInGCThread(Visitor& visitor)
     visitor.append(fn->ownPrototype);
     visitor.append(fn->ownPrototypeParent);
     visitor.append(fn->m_initialImplementation);
+    visitor.append(fn->automocked);
 }
 
 template<typename Visitor>
@@ -1082,6 +1138,12 @@ void JSMockFunction::visitOutputConstraintsImpl(JSCell* cell, Visitor& visitor)
     JSMockFunction* thisObject = uncheckedDowncast<JSMockFunction>(cell);
     ASSERT_GC_OBJECT_INHERITS(thisObject, info());
     thisObject->visitAdditionalChildrenInGCThread<Visitor>(visitor);
+}
+
+JSValue modelOfMockFunction(JSObject* function)
+{
+    auto* mock = dynamicDowncast<JSMockFunction>(function);
+    return mock ? mock->model() : JSValue();
 }
 
 DEFINE_VISIT_CHILDREN(JSMockFunction);
@@ -1666,6 +1728,8 @@ static ALWAYS_INLINE JSC::JSValue runMockImplementation(JSC::JSGlobalObject* glo
     if (impl->kind != JSMockImplementation::Kind::Call) [[unlikely]]
         RELEASE_AND_RETURN(scope, runMockImplementationThatIsNoFunction(globalObject, impl, thisValue));
     JSValue function = impl->underlyingValue.get();
+    if (globalObject->vm().pythonRuntime) [[unlikely]]
+        function = JSC::Py::implementationOfMock(globalObject->vm(), function, thisValue);
     JSC::CallData callData = JSC::getCallData(function);
     if (callData.type == JSC::CallData::Type::None) [[unlikely]] {
         throwTypeError(globalObject, scope, "Expected mock implementation to be callable"_s);
@@ -1678,6 +1742,12 @@ static void mockInstanceMethods(Zig::GlobalObject* globalObject, JSMockFunction*
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
+
+    if (fn->wrapsPythonClass) {
+        scope.release();
+        JSC::Py::callRegistry(vm, "mock_methods"_s, { fn, instance, JSC::JSFunction::create(vm, globalObject, 3, String(), jsCreateAutomock, ImplementationVisibility::Private) });
+        return;
+    }
 
     JSValue prototypeValue = fn->prototypeProperty(globalObject);
     RETURN_IF_EXCEPTION(scope, );
@@ -1721,6 +1791,49 @@ static void mockInstanceMethods(Zig::GlobalObject* globalObject, JSMockFunction*
     }
 }
 
+// (model, implementation, prototypeMock)
+JSC_DEFINE_HOST_FUNCTION(jsCreateAutomock, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
+{
+    auto* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    auto* mock = createMockFunction(vm, globalObject, true);
+    JSValue model = callframe->argument(0);
+    mock->automocked.set(vm, mock, model);
+    mock->copyNameAndLength(vm, globalObject, model);
+    RETURN_IF_EXCEPTION(scope, {});
+    if (auto* prototypeMock = dynamicDowncast<JSMockFunction>(callframe->argument(2))) {
+        mock->prototypeMock.set(vm, mock, prototypeMock);
+        mock->automocked.set(vm, mock, prototypeMock->model());
+    } else if (model.isObject()) {
+        mock->inheritIfPython(globalObject, asObject(model));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    if (callframe->argument(1).isCallable()) {
+        mock->setInitialImplementation(globalObject, callframe->argument(1));
+        RETURN_IF_EXCEPTION(scope, {});
+    }
+    return JSValue::encode(mock);
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsMockFunctionHasInstance, (JSGlobalObject * globalObject, CallFrame* callframe))
+{
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    JSObject* constructor = callframe->thisValue().getObject();
+    if (!constructor || !constructor->isCallable())
+        return JSValue::encode(jsBoolean(false));
+    auto* mock = dynamicDowncast<JSMockFunction>(constructor);
+    if (JSObject* wrapped = mock ? mock->wrappedPythonObject() : nullptr) {
+        bool isInstance = wrapped->hasInstance(globalObject, callframe->argument(0));
+        RETURN_IF_EXCEPTION(scope, {});
+        if (isInstance)
+            return JSValue::encode(jsBoolean(true));
+    }
+    RELEASE_AND_RETURN(scope, JSValue::encode(jsBoolean(constructor->hasInstance(globalObject, callframe->argument(0), globalObject->functionProtoHasInstanceSymbolFunction()))));
+}
+
+static EncodedJSValue constructMock(Zig::GlobalObject*, JSMockFunction*, const JSC::ArgList&, JSObject* newTarget, bool isCall);
+
 JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObject, CallFrame* callframe))
 {
     Zig::GlobalObject* globalObject = uncheckedDowncast<Zig::GlobalObject>(lexicalGlobalObject);
@@ -1734,6 +1847,14 @@ JSC_DEFINE_HOST_FUNCTION(jsMockFunctionCall, (JSGlobalObject * lexicalGlobalObje
 
     JSC::ArgList args = JSC::ArgList(callframe);
     JSValue thisValue = callframe->thisValue().toThis(globalObject, ECMAMode::strict());
+    if (fn->wrapsPythonClass) [[unlikely]] {
+        JSValue prototype = fn->get(globalObject, vm.propertyNames->prototype);
+        RETURN_IF_EXCEPTION(scope, {});
+        bool isSuperCall = prototype.isObject() && JSObject::defaultHasInstance(globalObject, thisValue, prototype);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!isSuperCall || JSC::Py::belongsToPython(asObject(thisValue)))
+            RELEASE_AND_RETURN(scope, constructMock(globalObject, fn, args, fn, true));
+    }
     JSC::JSArray* argumentsArray = createArgumentsArray(vm, globalObject, args);
     if (!argumentsArray) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
@@ -1783,8 +1904,14 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionConstruct, __attribute__(
         return {};
     }
 
-    JSC::ArgList args = JSC::ArgList(callframe);
-    JSObject* newTarget = asObject(callframe->newTarget());
+    RELEASE_AND_RETURN(scope, constructMock(globalObject, fn, JSC::ArgList(callframe), asObject(callframe->newTarget()), false));
+}
+
+// A Python class needs no `new`, and without it can return anything.
+__attribute__((minsize)) static EncodedJSValue constructMock(Zig::GlobalObject* globalObject, JSMockFunction* fn, const JSC::ArgList& args, JSObject* newTarget, bool isCall)
+{
+    auto& vm = JSC::getVM(globalObject);
+    auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSArray* argumentsArray = createArgumentsArray(vm, globalObject, args);
     if (!argumentsArray) [[unlikely]] {
         throwOutOfMemoryError(globalObject, scope);
@@ -1832,18 +1959,25 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(jsMockFunctionConstruct, __attribute__(
     }
 
     JSValue returnValue = jsUndefined();
-    if (constructs)
-        returnValue = JSC::construct(globalObject, constructor, constructData, args, newTarget);
+    bool isOriginal = constructs && newTarget == fn && constructor == fn->wrappedPythonObject();
+    if (isOriginal && isCall)
+        returnValue = JSC::call(globalObject, constructor, JSC::getCallData(constructor), jsUndefined(), args);
+    else if (constructs)
+        returnValue = JSC::construct(globalObject, constructor, constructData, args, isOriginal ? constructor : newTarget);
     else if (impl)
         returnValue = runMockImplementation(globalObject, impl, thisValue, args);
     // For `new`, Jest records what the implementation returned and Vitest records the instance.
     JSValue resultValue = returnValue;
     if (!scope.exception()) {
+        if (isCall && !returnValue.isObject() && (isOriginal || !returnValue.isUndefined())) {
+            completeMockResult(vm, globalObject, result, MockResultType::Return, returnValue);
+            return JSValue::encode(returnValue);
+        }
         if (!returnValue.isObject())
             returnValue = thisValue;
         if (fn->isVitest)
             resultValue = returnValue;
-        if (fn->isAutomock)
+        if (fn->automocked)
             mockInstanceMethods(globalObject, fn, asObject(returnValue));
     }
     if (auto* exception = scope.exception()) [[unlikely]] {
@@ -2537,6 +2671,7 @@ enum class AutomockKind : uint8_t {
     Object,
     Module,
     Function,
+    Python,
 };
 
 enum class AutomockRole : uint8_t {
@@ -2553,6 +2688,7 @@ struct Automocker {
     // Work list of (original, replacement, AutomockKind) triples.
     JSC::MarkedArgumentBuffer pending {};
     JSC::JSFunction* accessor { nullptr };
+    JSValue python {};
 
     AutomockKind kindOf(JSValue);
     JSValue replacementFor(JSValue, AutomockRole = AutomockRole::Member);
@@ -2614,14 +2750,38 @@ __attribute__((minsize)) JSValue Automocker::replacementFor(JSValue value, Autom
     RETURN_IF_EXCEPTION(scope, {});
     if (!known.isUndefined())
         return known;
+    bool isPythonModule = JSC::Py::isModuleObject(value);
+    // What a Python module has imported.
+    if (isPythonModule && role != AutomockRole::Exports)
+        return value;
 
-    AutomockKind kind = kindOf(value);
+    if (python && !isPythonModule && role != AutomockRole::Prototype) {
+        JSValue plan = JSC::call(globalObject, python, ArgList(std::bit_cast<EncodedJSValue*>(&value), 1), "Automock is not callable"_s);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (plan.isObject()) {
+            JSValue replacement = plan.get(globalObject, 0u);
+            RETURN_IF_EXCEPTION(scope, {});
+            JSValue rest = plan.get(globalObject, 1u);
+            RETURN_IF_EXCEPTION(scope, {});
+            JSC__JSMap__set(replacements, globalObject, JSValue::encode(value), JSValue::encode(replacement));
+            RETURN_IF_EXCEPTION(scope, {});
+            if (rest.isCallable()) {
+                pending.appendWithCrashOnOverflow(rest);
+                pending.appendWithCrashOnOverflow(rest);
+                pending.appendWithCrashOnOverflow(jsNumber(static_cast<uint8_t>(AutomockKind::Python)));
+            }
+            return replacement;
+        }
+    }
+
+    AutomockKind kind = isPythonModule ? AutomockKind::Module : kindOf(value);
     RETURN_IF_EXCEPTION(scope, {});
 
     JSObject* original = asObject(value);
     JSObject* replacement = nullptr;
     switch (kind) {
     case AutomockKind::Keep:
+    case AutomockKind::Python:
         return value;
     case AutomockKind::Array:
         replacement = JSC::constructEmptyArray(globalObject, nullptr);
@@ -2654,7 +2814,7 @@ __attribute__((minsize)) JSValue Automocker::replacementFor(JSValue value, Autom
         break;
     case AutomockKind::Function: {
         auto* mock = createMockFunction(vm, globalObject, true);
-        mock->isAutomock = true;
+        mock->automocked.set(vm, mock, value);
         mock->copyNameAndLength(vm, globalObject, value);
         RETURN_IF_EXCEPTION(scope, {});
         if (spy) {
@@ -2767,7 +2927,10 @@ __attribute__((minsize)) void Automocker::mockMembers(JSObject* original, JSObje
                 continue;
             }
 
-            JSValue mocked = replacementFor(value, isFunction && key == vm.propertyNames->prototype ? AutomockRole::Prototype : AutomockRole::Member);
+            bool isPythonModuleItself = key == vm.propertyNames->defaultKeyword && JSC::Py::isModuleObject(value);
+            bool isSpecialToPython = value.isObject() && JSC::Py::belongsToPython(asObject(value)) && key.string().startsWith("__"_s) && key.string().endsWith("__"_s);
+            auto role = isFunction && key == vm.propertyNames->prototype ? AutomockRole::Prototype : AutomockRole::Member;
+            JSValue mocked = isSpecialToPython ? value : replacementFor(value, isPythonModuleItself ? AutomockRole::Exports : role);
             RETURN_IF_EXCEPTION(scope, );
 
             if (inPlace) {
@@ -2800,6 +2963,19 @@ __attribute__((minsize)) static JSValue automock(Zig::GlobalObject* globalObject
     auto scope = DECLARE_THROW_SCOPE(vm);
 
     Automocker automocker { globalObject, spy, leaveOriginalAlone, JSC::JSMap::create(vm, globalObject->mapStructure()) };
+    auto current = Box<Automocker*>::create(&automocker);
+    auto didFinish = makeScopeExit([&] { *current = nullptr; });
+    if (vm.pythonRuntime && value.isObject()) {
+        JSC::PropertyDescriptor home(value, 0);
+        if (role == AutomockRole::Exports && !JSC::Py::isModuleObject(value))
+            asObject(value)->getOwnPropertyDescriptor(globalObject, vm.propertyNames->defaultKeyword, home);
+        RETURN_IF_EXCEPTION(scope, {});
+        auto* replace = JSC::JSNativeStdFunction::create(vm, globalObject, 1, String(), [current](JSGlobalObject*, CallFrame* callframe) {
+            return JSValue::encode(*current ? (*current)->replacementFor(callframe->argument(0)) : callframe->argument(0));
+        });
+        automocker.python = JSC::Py::callRegistry(vm, "Automock"_s, { home.isDataDescriptor() ? home.value() : value, jsBoolean(spy), jsBoolean(leaveOriginalAlone), replace, JSC::JSFunction::create(vm, globalObject, 3, String(), jsCreateAutomock, ImplementationVisibility::Private) });
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     JSValue result = automocker.replacementFor(value, role);
     RETURN_IF_EXCEPTION(scope, {});
 
@@ -2807,7 +2983,9 @@ __attribute__((minsize)) static JSValue automock(Zig::GlobalObject* globalObject
         auto kind = static_cast<AutomockKind>(automocker.pending.takeLast().asInt32());
         JSObject* replacement = asObject(automocker.pending.takeLast());
         JSObject* original = asObject(automocker.pending.takeLast());
-        if (kind == AutomockKind::Array)
+        if (kind == AutomockKind::Python)
+            JSC::call(globalObject, original, ArgList(), "Automock is not callable"_s);
+        else if (kind == AutomockKind::Array)
             automocker.mockElements(original, uncheckedDowncast<JSC::JSArray>(replacement));
         else
             automocker.mockMembers(original, replacement, kind);
@@ -2889,7 +3067,8 @@ BUN_DEFINE_HOST_FUNCTION(JSMock__jsSetSystemTime, (JSC::JSGlobalObject * globalO
 {
     auto& vm = JSC::getVM(globalObject);
     auto scope = DECLARE_THROW_SCOPE(vm);
-    JSValue argument0 = callframe->argument(0);
+    JSValue argument0 = Py::genuineIf(JSDateType, callframe->argument(0));
+    RETURN_IF_EXCEPTION(scope, {});
 
     // JSGlobalObject::overridenDateNow's "no override" sentinel is NaN (see
     // JSGlobalObject::jsDateNow()), so every real timestamp, including 0 and
@@ -2956,6 +3135,8 @@ __attribute__((minsize)) static void wrapFunction(Zig::GlobalObject* globalObjec
         mock->copyNameAndLength(vm, globalObject, function);
         RETURN_IF_EXCEPTION(scope, );
     }
+    mock->inheritIfPython(globalObject, asObject(function));
+    RETURN_IF_EXCEPTION(scope, );
     mock->copyStaticProperties(globalObject, asObject(function));
     RETURN_IF_EXCEPTION(scope, );
     scope.release();

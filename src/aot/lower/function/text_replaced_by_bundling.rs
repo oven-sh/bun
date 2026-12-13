@@ -232,6 +232,7 @@ impl Finder<'_, '_> {
         folded.dedup();
         folded.retain(|&expression| {
             let Some(printed) = decisions.find_operand_alone_in_bun_run(hir, expression) else {
+                self.add_branch_behind_test_that_stays(expression);
                 return false;
             };
             if !matches!(hir[expression].kind, ExprKind::Binary { left, .. } if left == printed) {
@@ -240,6 +241,20 @@ impl Finder<'_, '_> {
             true
         });
         folded
+    }
+
+    fn add_branch_behind_test_that_stays(&mut self, expression: ExprId) {
+        let hir = self.hir;
+        let ExprKind::Cond { branches, .. } = hir[expression].kind else {
+            return;
+        };
+        let branches = hir.branches(branches);
+        for branch in [branches.yes, branches.no] {
+            if self.decisions.is_dead_expr(branch) {
+                let (start, end) = (start_of(hir, branch), end_of_expr(hir, branch));
+                self.replace(start, end, Box::new(*b"0"));
+            }
+        }
     }
 
     fn find_operand_kept(&self, expression: ExprId) -> Option<ExprId> {

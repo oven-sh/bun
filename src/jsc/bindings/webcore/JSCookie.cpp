@@ -16,6 +16,7 @@
 #include "JSDOMGlobalObjectInlines.h"
 #include "JSDOMOperation.h"
 #include "JSDOMPrototype.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/SlotVisitorMacros.h>
 #include <JavaScriptCore/DateInstance.h>
@@ -29,6 +30,9 @@ static int64_t getExpiresValue(JSGlobalObject* lexicalGlobalObject, JSC::ThrowSc
     if (expiresValue.isUndefined() || expiresValue.isNull()) {
         return Cookie::emptyExpiresAtValue;
     }
+
+    expiresValue = Py::genuineIf(JSDateType, expiresValue);
+    RETURN_IF_EXCEPTION(throwScope, Cookie::emptyExpiresAtValue);
 
     if (auto* dateInstance = dynamicDowncast<JSC::DateInstance>(expiresValue)) {
         double date = dateInstance->internalNumber();

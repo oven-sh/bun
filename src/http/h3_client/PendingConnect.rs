@@ -100,12 +100,15 @@ impl PendingConnect {
     }
 }
 
-/// Queue of `PendingConnect`s whose DNS resolved off the HTTP thread, drained
-/// on the next `HTTPThread::drain_events`. Conceptually a field of
-/// [`HTTPThread`](crate::HTTPThread) (there is exactly one), but kept as a
-/// module static because `http_thread()` hands out `&'static mut HTTPThread`
-/// to the HTTP thread — projecting a shared `&` to an interior field from the
-/// DNS worker would alias that exclusive borrow under Stacked Borrows. A
-/// dedicated `Sync` static sidesteps that without weakening the singleton
-/// accessor's `&mut` contract.
-static RESOLVED: Guarded<Vec<PendingConnect>> = Guarded::new(Vec::new());
+bun_core::statics_of_threads! {
+    pub(crate) fn forget_resolved;
+    /// Queue of `PendingConnect`s whose DNS resolved off the HTTP thread, drained
+    /// on the next `HTTPThread::drain_events`. Conceptually a field of
+    /// [`HTTPThread`](crate::HTTPThread) (there is exactly one), but kept as a
+    /// module static because `http_thread()` hands out `&'static mut HTTPThread`
+    /// to the HTTP thread — projecting a shared `&` to an interior field from the
+    /// DNS worker would alias that exclusive borrow under Stacked Borrows. A
+    /// dedicated `Sync` static sidesteps that without weakening the singleton
+    /// accessor's `&mut` contract.
+    static RESOLVED: Guarded<Vec<PendingConnect>> = Guarded::new(Vec::new());
+}

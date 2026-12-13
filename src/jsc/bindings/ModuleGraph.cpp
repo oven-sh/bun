@@ -438,7 +438,7 @@ JSValue asyncContextWithoutModuleGraphs(Zig::GlobalObject* globalObject, JSValue
 
 static bool isPythonContext(JSValue storage)
 {
-    return storage.isCell() && storage.asCell()->type() == PyObjectType;
+    return storage && storage.isCell() && storage.asCell()->type() == PyObjectType;
 }
 
 JSObject* pythonContextIn(JSGlobalObject* globalObject, JSValue asyncContext)

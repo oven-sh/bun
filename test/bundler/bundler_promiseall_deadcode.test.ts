@@ -150,7 +150,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=B9EF7E5F2ACBD11D64756E2164756E21
+        //# debugId=D25FAB138852339964756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);
@@ -379,7 +379,7 @@ describe("bundler", () => {
         await Promise.resolve();
         AsyncEntryPoint();
 
-        //# debugId=6678C3B13A630A4064756E2164756E21
+        //# debugId=4F6C0F774ECC9F9764756E2164756E21
         //# sourceMappingURL=out.js.map
         "
       `);

@@ -193,9 +193,9 @@ class Mutation:
     def place(self):
         """Line, column and context for new statements."""
         statements = self.program.statements
-        if not statements or chance(.1 if self.role == 'jit' else .35):
+        if not statements or chance(.1 if self.role in ('jit', 'twin') else .35):
             return len(self.program.lines), 0, 0
-        inner = self.role == 'jit' and chance(.8) and [statement for statement in statements if statement.context & FUNCTION]
+        inner = self.role in ('jit', 'twin') and chance(.8) and [statement for statement in statements if statement.context & FUNCTION]
         statement = choice(inner or statements)
         is_final = type(statement.node) in (ast.Return, ast.Raise, ast.Break, ast.Continue)
         return statement.first if is_final or (chance(.3) and type(statement.node) not in (ast.Global, ast.Nonlocal)) else statement.last, statement.column, statement.context
@@ -219,6 +219,16 @@ class Mutation:
     def loose_input(self):
         expression = choice(self.program.values())
         return self.program.substitute((expression.node, choice(self.program.visible(expression.statement))))
+
+    def touch(self):
+        is_variable = lambda e: type(e.node) is ast.Name and e.node.id[0] == 'v'
+        test, share = choice(((lambda e: type(e.node) is not ast.Name or is_variable(e), 0), (lambda e: type(e.parent) in (ast.Assign, ast.For, ast.Return, ast.AugAssign), .7), (is_variable, .3),
+                              (lambda e: type(e.parent) in (ast.Call, ast.keyword) and (is_variable(e) or type(e.node) in (ast.List, ast.Dict, ast.Constant)) and self.program.source(e.parent)[:2] not in ('K(', 'M(', 'V('), .5)))
+        nodes, period = [e.node for e in self.program.values(test)], choice((1, 1, 1, 2, 7, 41, 71, 211))
+        helpers = choice(('KKM', 'KKM', 'V', 'KMV'))
+        nodes = [node for node in nodes if chance(share)] or [choice(nodes)]
+        inner = {child for node in nodes for child in ast.walk(node) if child is not node}
+        return self.program.substitute(*((node, f'{choice(helpers)}(({self.program.source(node)}), {randrange(999)}, {period})') for node in nodes if node not in inner))
 
     def surprise(self):
         program = self.program
@@ -405,7 +415,7 @@ class Mutation:
 
 
 MUTATORS = dict(explore=8, input=3, loose_input=2, operate=2, disguise=2, operation=4, splice=3, combine=.7, reshape=1, wrap=1.5, jump=1, hoist=1, inline=1.5, shuffle=1, repeat=.3)
-MUTATORS = dict(core=MUTATORS, script=MUTATORS, library=MUTATORS | dict(operation=8, disguise=3, wrap=.3, jump=.2, reshape=.3, repeat=.1), jit=MUTATORS | dict(surprise=4, repeat=.7, inline=2.5, jump=1.5), syntax=dict(explore=3, operation=10, wrap=1, splice=1))
+MUTATORS = dict(core=MUTATORS, script=MUTATORS, library=MUTATORS | dict(operation=8, disguise=3, wrap=.3, jump=.2, reshape=.3, repeat=.1), jit=MUTATORS | dict(surprise=4, repeat=.7, inline=2.5, jump=1.5), twin=MUTATORS | dict(touch=12, surprise=3, repeat=1), syntax=dict(explore=3, operation=10, wrap=1, splice=1))
 
 
 def inlinings(program):

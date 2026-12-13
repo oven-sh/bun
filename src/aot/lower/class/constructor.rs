@@ -146,7 +146,8 @@ pub(super) fn declare_constructor(
             let arguments = DeclaredType::from_compiler(TypeTable::ARRAY);
             header.parameters.push(arguments);
         }
-        if plan.this_binding_elements.is_empty()
+        if file.hir.meets_python
+            && plan.this_binding_elements.is_empty()
             && plan.instance_elements.is_empty()
             && !has_injected_steps(plan)
         {

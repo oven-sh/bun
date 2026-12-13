@@ -69,6 +69,7 @@ pub struct SpawnSyncEventLoop {
     #[cfg(windows)]
     uv_timer: core::cell::OnceCell<libuv::Owned<libuv::Timer>>,
     did_timeout: Cell<bool>,
+    pub(crate) is_prepared: Cell<bool>,
 }
 
 /// Minimal handler for the isolated loop
@@ -114,6 +115,7 @@ impl SpawnSyncEventLoop {
             #[cfg(windows)]
             uv_timer: Default::default(),
             did_timeout: Cell::new(false),
+            is_prepared: Cell::new(false),
             event_loop: Box::new(EventLoop::with_uws_loop(vm, loop_)),
         });
 
@@ -170,6 +172,7 @@ impl SpawnSyncEventLoop {
         let vm = self.event_loop.vm_ref();
         self.event_loop.global.set(NonNull::new(vm.global.get()));
         self.did_timeout.set(false);
+        self.is_prepared.set(true);
 
         #[cfg(windows)]
         let original_event_loop_handle = vm
@@ -204,6 +207,7 @@ impl core::ops::Deref for PreparedSpawnSyncEventLoop<'_> {
 
 impl Drop for PreparedSpawnSyncEventLoop<'_> {
     fn drop(&mut self) {
+        self.is_prepared.set(false);
         #[cfg(unix)]
         debug_assert!(
             self.uws_loop().num_polls.get() == 0 && self.uws_loop().active.get() == 0,
@@ -241,6 +245,18 @@ pub enum TickState {
 }
 
 impl PreparedSpawnSyncEventLoop<'_> {
+    #[cfg(unix)]
+    pub fn let_python_threads_run(&self, timeout: Option<&Timespec>) -> crate::JsResult<()> {
+        if self.uws_loop().num_polls.get() == 0 {
+            return Ok(());
+        }
+        let now = || Timespec::now(TimespecMockMode::ForceRealTime);
+        let left = timeout.map(|end| end.duration(&now()));
+        let limit = left.map_or(-1, |it| if it.sec < 0 { 0 } else { it.ns() as i64 });
+        let vm = self.event_loop.vm_ref().jsc_vm();
+        vm.let_python_threads_run_until_readable(self.uws_loop().fd(), limit)
+    }
+
     #[cfg(windows)]
     fn prepare_timer_on_windows(&self, ts: &Timespec) {
         self.uv_timer.get_or_init(|| {

@@ -534,9 +534,8 @@ impl<'a, 's> Text<'a, 's> {
                 ExprKind::Unary { op, .. } => matches!(op, UnOp::Not | UnOp::Typeof | UnOp::Void),
                 ExprKind::Cond { test, .. } => test == object,
                 ExprKind::Binary { op, left, .. } => match op {
-                    BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq => true,
                     BinOp::And => left == object,
-                    _ => false,
+                    _ => hir.compares_alone(op),
                 },
                 _ => false,
             },
@@ -2070,10 +2069,7 @@ impl Scan<'_, '_, '_> {
             return false;
         };
         match self.text.hir[user].kind {
-            ExprKind::Binary { op, .. } => matches!(
-                op,
-                BinOp::EqEqEq | BinOp::NotEqEq | BinOp::EqEq | BinOp::NotEq
-            ),
+            ExprKind::Binary { op, .. } => self.text.hir.compares_alone(op),
             ExprKind::Unary { op, .. } => matches!(op, UnOp::Typeof | UnOp::Not),
             _ => false,
         }

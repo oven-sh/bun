@@ -1,0 +1,45 @@
+optimized code meets lists that JavaScript has seen
+add {(True, 2)} 0
+add {(True, 2)} 0
+add {(True, 2)} 0
+extend {(False, 2)} 0
+extend {(False, 2)} 0
+extend {(False, 2)} 0
+append {(False, 2)} 0
+append {(False, 2)} 0
+append {(False, 2)} 0
+store {(False, 1)} 0
+store {(False, 1)} 0
+store {(False, 1)} 0
+values under keys of JavaScript stay alive
+91 0
+a list is found late, behind a weak map
+errors
+('KeyError(1)', "ZeroDivisionError('division by zero')")
+("TypeError('a')", "ZeroDivisionError('division by zero')")
+('KeyError(2)', "ZeroDivisionError('division by zero')")
+None ("TypeError('exceptions must be cla…4061682856105609736
+proxies of lists
+16 2 ('AttributeError("\'list\' object h…13286756287082436289
+("ZeroDivisionError('division by zero')"…10106784087884578010
+what is due is finalized before JavaScript runs
+finalized
+compared
+compared
+classes
+Meta (<class 'list'>,) []
+_TypedDictMeta (<class 'dict'>,) {}
+[]
+[]
+[]
+[]
+[]
+mappings
+1 {'a': 1}
+{'a': 1} {'b': 2} ('KeyError([])', 'None')
+what JavaScript waits for
+callback
+3 True [None, None, None] [1, 1, 1, 0]
+True
+brackets
+('TypeError(0)', 'None') 2

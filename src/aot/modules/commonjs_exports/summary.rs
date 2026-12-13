@@ -619,10 +619,7 @@ impl<'a, 'b, 's> SummaryWalk<'a, 'b, 's> {
     fn is_only_compared(&self, expression: ExprId) -> bool {
         matches!(self.parent(expression).1, Parent::Expr(user) if user.is_some() && matches!(
             self.hir[user].kind,
-            ExprKind::Binary {
-                op: BinOp::EqEq | BinOp::NotEq | BinOp::EqEqEq | BinOp::NotEqEq,
-                ..
-            }
+            ExprKind::Binary { op, .. } if self.hir.compares_alone(op)
         ))
     }
 

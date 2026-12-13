@@ -142,15 +142,15 @@ function createPublicAccess(name: any): any {
   const access: any = {};
   access.has = (object: any) => {
     ("frames are of bun:wrap");
-    return name in object;
+    return Reflect.has(object, name);
   };
   access.get = (object: any) => {
     ("frames are of bun:wrap");
-    return object[name];
+    return Reflect.get(object, name);
   };
   access.set = (object: any, value: any) => {
     ("frames are of bun:wrap");
-    return (object[name] = value);
+    return Reflect.set(object, name, value) ? value : throwTypeError("Attempted to assign to readonly property.");
   };
   return access;
 }
@@ -186,13 +186,23 @@ function takeAccessorResult(result: any, descriptor: any, valueInitializers: any
   expectFunction((part = result.init)) && valueInitializers.unshift(part);
 }
 
-export function applyClassDecorators(decorators: any, target: any, name: any, metadata: any, initializers: any): any {
+export function applyClassDecorators(
+  decorators: any,
+  target: any,
+  name: any,
+  metadata: any,
+  initializers: any,
+  late?: any,
+): any {
   ("frames are of bun:wrap");
   setFunctionName(target, name);
   for (let i = decorators.length - 1; i >= 0; i--) {
     const done: any = {};
-    const result = (0, decorators[i])(target, createClassContext(name, done, metadata, initializers));
+    const context = createClassContext(name, done, metadata, initializers);
+    let result = (0, decorators[i])(target, context);
     done._ = 1;
+    const python = context.__python__;
+    if (python) late ? late.push(python) : (result = python(target));
     expectFunction(result) && (target = result);
   }
   setDecoratorMetadata(target, metadata);
@@ -211,28 +221,31 @@ export function applyMethodDecorators(
     name = element.name;
   const key = kind === "method" ? "value" : kind === "getter" ? "get" : "set";
   const descriptor: any = Object.getOwnPropertyDescriptor(holder, name);
+  let python: any;
   for (let i = decorators.length - 1; i >= 0; i--) {
     const done: any = {};
     const access: any = {};
     access.has = (object: any) => {
       ("frames are of bun:wrap");
-      return name in object;
+      return Reflect.has(object, name);
     };
     if (kind === "setter")
       access.set = (object: any, value: any) => {
         ("frames are of bun:wrap");
-        return (object[name] = value);
+        return Reflect.set(object, name, value) ? value : throwTypeError("Attempted to assign to readonly property.");
       };
     else
       access.get = (object: any) => {
         ("frames are of bun:wrap");
-        return object[name];
+        return Reflect.get(object, name);
       };
-    const result = (0, decorators[i])(descriptor[key], createContext(element, done, metadata, initializers, access));
+    const context = createContext(element, done, metadata, initializers, access);
+    const result = (0, decorators[i])(descriptor[key], context);
     done._ = 1;
+    if (context.__python__ || result !== undefined) python = context.__python__;
     expectFunction(result) && (descriptor[key] = result);
   }
-  Object.defineProperty(holder, name, descriptor);
+  Object.defineProperty(holder, name, python || descriptor);
 }
 
 export function applyPrivateMethodDecorators(

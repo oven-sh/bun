@@ -3,8 +3,9 @@ use bun_sema::fold::Decision;
 use bun_sema::hir::{Chain, ExprId, ExprKind, MemberKey};
 
 use super::PropertyName;
-use crate::ir::generated::{NullishAccess, RuntimeErrorKind};
+use crate::ir::generated::{NullishAccess, OverloadedOperator, RuntimeErrorKind};
 use crate::ir::{StringId, TypeTable, ValueId, VariableId};
+use crate::lower::overload::Site;
 use crate::lower::scope::{self, IdentifierTarget};
 use crate::lower::{FunctionLowering, commonjs, expression};
 
@@ -139,6 +140,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn convert_key(
         &mut self,
+        access: ExprId,
         object: ValueId,
         name: PropertyName,
         conversion: KeyConversion,
@@ -151,6 +153,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let PropertyName::Computed(key) = name else {
             return name;
         };
+        let (site, operator) = (Site::Conversion(access), OverloadedOperator::ToKey);
+        let overload = self.overload_of_subscript(site, operator, object, name, None);
+        PropertyName::Computed(self.unless_overloaded(overload, |it| it.convert_object_to_key(key)))
+    }
+
+    fn convert_object_to_key(&mut self, key: ValueId) -> ValueId {
         let result = self.builder.create_variable(None);
         let join = self.create_block();
         let split = self.split_on_type(key, TypeTable::OBJECT);
@@ -165,7 +173,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.jump(join);
 
         self.continue_in(join);
-        PropertyName::Computed(self.builder.read_variable(result))
+        self.builder.read_variable(result)
     }
 
     pub(in crate::lower) fn get_reference(&mut self, reference: &Reference) -> ValueId {
@@ -222,7 +230,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             } => {
                 let converted = self.convert_to_member(access, value, source);
                 self.report_at_member(access);
-                self.emit_set(object, name, converted);
+                let (operator, stored) = (OverloadedOperator::SetItem, Some(converted));
+                let overload = self.overload_of_member(access, operator, object, name, stored);
+                self.unless_overloaded(overload, |it| {
+                    it.emit_set(object, name, converted);
+                    converted
+                });
                 return converted;
             }
             Reference::Property {
@@ -292,12 +305,12 @@ fn lower_member_reference(
         let base = lowering.builder.get_super_base(home_kind, home);
         let name = lowering.lower_member_key(member);
         lowering.set_position(hir[target].pos);
-        let name = lowering.convert_key(base, name, conversion);
+        let name = lowering.convert_key(target, base, name, conversion);
         return Reference::Super { base, name };
     }
     let (object, name) = super::lower_member_operands(lowering, target, None);
     lowering.set_position(hir[target].pos);
-    let name = lowering.convert_key(object, name, conversion);
+    let name = lowering.convert_key(target, object, name, conversion);
     Reference::Property {
         object,
         name,

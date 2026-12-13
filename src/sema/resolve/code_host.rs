@@ -104,6 +104,14 @@ pub trait CodeHost: Host {
         false
     }
 
+    fn keeps_overloads(&self) -> bool {
+        false
+    }
+
+    fn has_loaded_python(&self) -> bool {
+        false
+    }
+
     fn types_asked_where_options_are_unread(&self, _path: &[u8]) -> &'static [&'static [u8]] {
         &[]
     }

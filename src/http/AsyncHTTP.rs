@@ -62,7 +62,10 @@ unsafe impl bun_threading::Linked for AsyncHTTP<'static> {
     }
 }
 
-pub(crate) static ACTIVE_REQUESTS_COUNT: AtomicUsize = AtomicUsize::new(0);
+bun_core::statics_of_threads! {
+    pub(crate) fn forget_requests;
+    pub(crate) static ACTIVE_REQUESTS_COUNT: AtomicUsize = AtomicUsize::new(0);
+}
 pub static MAX_SIMULTANEOUS_REQUESTS: AtomicUsize = AtomicUsize::new(256);
 
 // ──────────────────────────────────────────────────────────────────────────

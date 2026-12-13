@@ -3027,6 +3027,10 @@ pub struct FileIn<S: Storage> {
     /// `is_script_for_project`, and what `bun run` drops of it stays global. Set by the loader.
     pub is_script_with_code: bool,
     pub runs_beside_loader: bool,
+    /// `bun run` leaves alone what objects of Python overload. Set by the loader.
+    pub keeps_overloads: bool,
+    /// The program has such objects. Set by the loader.
+    pub meets_python: bool,
     pub unknown_imports_of_texts: S::Few<ImportedName>,
     /// The imports that bind the `require` of another file. Set by the loader.
     pub imported_requires: S::Few<ImportedRequire>,
@@ -3913,6 +3917,8 @@ macro_rules! file_in_storage {
             is_script_for_project: $this.is_script_for_project,
             is_script_with_code: $this.is_script_with_code,
             runs_beside_loader: $this.runs_beside_loader,
+            keeps_overloads: $this.keeps_overloads,
+            meets_python: $this.meets_python,
             unknown_imports_of_texts: $few!($this.unknown_imports_of_texts),
             imported_requires: $few!($this.imported_requires),
             places_of_imported_requires: $few!($this.places_of_imported_requires),
@@ -4072,6 +4078,8 @@ impl FileBuilder {
             is_script_for_project,
             is_script_with_code,
             runs_beside_loader,
+            keeps_overloads,
+            meets_python,
             unknown_imports_of_texts,
             imported_requires,
             places_of_imported_requires,
@@ -4187,6 +4195,8 @@ impl FileBuilder {
         *is_script_for_project = Default::default();
         *is_script_with_code = Default::default();
         *runs_beside_loader = Default::default();
+        *keeps_overloads = Default::default();
+        *meets_python = Default::default();
         unknown_imports_of_texts.clear();
         imported_requires.clear();
         places_of_imported_requires.clear();

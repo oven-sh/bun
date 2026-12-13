@@ -280,6 +280,9 @@ impl JSType {
     pub(crate) const ClonedArguments: JSType = JSType(47);
 
     pub const PyCallable: JSType = JSType(48);
+    pub const PyObject: JSType = JSType(50);
+    pub const PyDict: JSType = JSType(52);
+    pub const PySet: JSType = JSType(57);
     pub const PyTuple: JSType = JSType(59);
     pub const PyDerivedTuple: JSType = JSType(60);
 
@@ -590,7 +593,7 @@ impl JSType {
         }
     }
 
-    pub(crate) fn is_python(self) -> bool {
+    pub fn is_python(self) -> bool {
         (JSType::PyCallable.0..=JSType::PyDerivedTuple.0).contains(&self.0)
     }
 

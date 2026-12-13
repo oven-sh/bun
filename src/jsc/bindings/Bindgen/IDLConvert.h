@@ -4,6 +4,7 @@
 #include "Bindgen/IDLTypes.h"
 #include "Bindgen/JSBytesView.h"
 #include "JSDOMConvert.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/ArgList.h>
 #include <JavaScriptCore/CallFrameInlines.h>
 #include <JavaScriptCore/JSArray.h>
@@ -14,6 +15,11 @@
 #include <utility>
 
 namespace Bun {
+ALWAYS_INLINE bool isStringObject(JSC::JSValue value)
+{
+    return value.isCell() && JSC::JSTypeRange { JSC::StringObjectType, JSC::DerivedStringObjectType }.contains(JSC::Py::apparentType(value.asCell()));
+}
+
 template<> struct IDLHumanReadableName<Bindgen::IDLStrictNull> : BaseIDLHumanReadableName {
     static constexpr auto humanReadableName = std::to_array("null");
 };
@@ -115,7 +121,7 @@ void throwNotUnsharedBufferSource(JSC::JSGlobalObject& globalObject, JSC::ThrowS
 // What `ToString` gives for a `String` object, which runs its `toString`. Any other value as it is.
 ALWAYS_INLINE JSC::JSValue stringOfStringObject(JSC::JSGlobalObject& globalObject, JSC::JSValue value)
 {
-    if (value.inherits<JSC::StringObject>()) [[unlikely]]
+    if (Bun::isStringObject(value)) [[unlikely]]
         return value.toString(&globalObject);
     return value;
 }
@@ -190,7 +196,7 @@ public:
     ALWAYS_INLINE void convertStringObjects(JSC::JSGlobalObject& globalObject)
     {
         for (size_t index = 0; index < m_size; ++index) {
-            if (at(index).inherits<JSC::StringObject>()) [[unlikely]]
+            if (Bun::isStringObject(at(index))) [[unlikely]]
                 return convertStringObjectsSlow(globalObject);
         }
     }
@@ -291,7 +297,7 @@ private:
         if constexpr (options.toStringOtherwise)
             isRefused = (options.refuseUndefined && value.isUndefined()) || (options.refuseNull && value.isNull());
         else
-            isRefused = options.refuseStringObject || !value.inherits<JSC::StringObject>();
+            isRefused = options.refuseStringObject || !Bun::isStringObject(value);
         if (isRefused) {
             ctx.throwTypeMustBe(globalObject, scope, expected);
             return false;
@@ -315,7 +321,7 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLStrictStringOrStringObject
     template<Bun::IDLConversionContext Ctx>
     static std::optional<WTF::String> tryConvert(JSC::JSGlobalObject& globalObject, JSC::JSValue value, Ctx&)
     {
-        if (!value.isString() && !value.inherits<JSC::StringObject>()) [[unlikely]]
+        if (!value.isString() && !Bun::isStringObject(value)) [[unlikely]]
             return std::nullopt;
         auto& vm = JSC::getVM(&globalObject);
         auto scope = DECLARE_THROW_SCOPE(vm);
@@ -359,7 +365,7 @@ struct WebCore::Converter<Bun::Bindgen::IDLStringView<allowStringObject>> : Bun:
         JSC::JSString* string;
         if (value.isString()) [[likely]]
             string = JSC::asString(value);
-        else if (allowStringObject && value.inherits<JSC::StringObject>()) {
+        else if (allowStringObject && Bun::isStringObject(value)) {
             string = value.toString(&globalObject);
             RETURN_IF_EXCEPTION(scope, false);
         } else {
@@ -431,6 +437,7 @@ template<> struct WebCore::Converter<Bun::Bindgen::IDLRawArray> : Bun::DefaultTr
     template<Bun::IDLConversionContext Ctx>
     static std::optional<JSC::JSValue> tryConvert(JSC::JSGlobalObject&, JSC::JSValue value, Ctx&)
     {
+        value = JSC::Py::genuineIf(JSC::DerivedArrayType, value);
         if (!value.inherits<JSC::JSArray>())
             return std::nullopt;
         return value;
@@ -623,6 +630,7 @@ struct WebCore::Converter<Bun::Bindgen::IDLArray<IDL>> : Bun::DefaultTryConverte
         JSC::JSValue value,
         Ctx& ctx)
     {
+        value = JSC::Py::genuineIf(JSC::DerivedArrayType, value);
         if (!value.inherits<JSC::JSArray>())
             return std::nullopt;
         auto& vm = JSC::getVM(&globalObject);

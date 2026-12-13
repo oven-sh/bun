@@ -2547,6 +2547,7 @@ pub mod g;
 pub mod known_global;
 pub mod new_store;
 pub mod op;
+pub mod python;
 pub mod s;
 pub mod scope;
 pub mod server_component_boundary;

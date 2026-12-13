@@ -576,6 +576,7 @@ pub(crate) fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JS
         GlobalCache::disable
     };
 
+    let mut paths = Vec::new();
     // Nothing writes `vm.preload` meanwhile: `reload()` defers while `is_in_preload`.
     for preload_slice in vm.preload.get() {
         // Strip "file://".
@@ -635,6 +636,7 @@ pub(crate) fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JS
                 .path()
                 .expect("resolver Success result has a primary path")
                 .text;
+            paths.push(path_text);
             vm.preload_hash
                 .set(bun_watcher::Watcher::get_hash(path_text));
             let imports_vitest =
@@ -687,6 +689,7 @@ pub(crate) fn load_preloads(vm: &VirtualMachine) -> bun_jsc::CrateResult<*mut JS
         }
         // `_protected` drops here → unprotect.
     }
+    crate::python::did_preload(vm, &paths);
 
     // Under --isolate each test file gets
     // a fresh global, so preloads must re-execute for every file. Otherwise,
@@ -1767,7 +1770,7 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
         && !(loader.is_java_script_like()
             || matches!(
                 loader,
-                L::Toml | L::Yaml | L::Json5 | L::Xml | L::Text | L::Json | L::Jsonc
+                L::Toml | L::Yaml | L::Json5 | L::Xml | L::Text | L::Json | L::Jsonc | L::Python
             ))
     {
         return Ok(ResolvedSource {
@@ -2526,11 +2529,18 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
             ))
             .into()),
 
-        L::Python if args.virtual_source.is_some() => Err(global_object
-            .throw_type_error(format_args!("A Python module has to be a file."))
-            .into()),
         L::Python => Ok(ResolvedSource {
-            source_code: bun_core::String::clone_utf8(path.text),
+            source_code: match args.virtual_source {
+                Some(source) => Some(source.contents().to_vec()),
+                None if disable_transpilying || specifier.starts_with(b"blob:") => {
+                    bun_sys::File::read_from(bun_sys::Fd::cwd(), path.text).ok()
+                }
+                None => (bun_resolver::DataURL::parse(path.text).ok().flatten())
+                    .and_then(|url| url.decode_data().ok()),
+            }
+            .map_or(bun_core::String::EMPTY, |text| {
+                bun_core::String::clone_utf8(&[&text[..], b"\n"].concat())
+            }),
             source_url: input_specifier.create_if_different(path.text),
             tag: bun_jsc::resolved_source::Tag::PythonModule,
             ..Default::default()
@@ -3239,7 +3249,7 @@ fn get_loader_and_virtual_source<'a>(
 
     // A `data:` URL has no file name. What follows its last "." is part of the module's text.
     let mut loader: Option<Loader> = if path.text.starts_with(b"data:") {
-        None
+        (path.text.starts_with(b"data:text/x-python")).then_some(Loader::Python)
     } else {
         loader_for_path(&path, &jsc_vm.transpiler.get().options.loaders)
     };

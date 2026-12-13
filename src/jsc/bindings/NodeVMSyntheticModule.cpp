@@ -7,6 +7,7 @@
 
 #include "wtf/Scope.h"
 
+#include <JavaScriptCore/PyHooks.h>
 #include "JavaScriptCore/JIT.h"
 #include "JavaScriptCore/JSModuleEnvironment.h"
 #include "JavaScriptCore/JSModuleRecord.h"
@@ -39,6 +40,8 @@ NodeVMSyntheticModule* NodeVMSyntheticModule::create(VM& vm, JSGlobalObject* glo
     }
 
     JSValue exportNamesValue = args.at(2);
+    exportNamesValue = JSC::Py::genuineIf(JSC::DerivedArrayType, exportNamesValue);
+    RETURN_IF_EXCEPTION(scope, nullptr);
     auto* exportNamesArray = dynamicDowncast<JSArray>(exportNamesValue);
     if (!exportNamesArray) {
         throwArgumentTypeError(*globalObject, scope, 2, "exportNames"_s, "Module"_s, "Module"_s, "Array"_s);

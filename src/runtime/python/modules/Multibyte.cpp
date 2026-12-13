@@ -30,7 +30,7 @@ struct PyMultibyte : PyObject {
         return start ? start(&state, codec) : 0, this;
     }
     // Returns the replacement.
-    JSValue recover(PyType* type, JSValue input, ssize length, ssize& position, ssize code, JSString* handler)
+    JSValue recover(PyType* type, JSValue input, ssize length, ssize& position, ssize code, JSString* handler, Held<>& error)
     {
         bool encodes = type == ty().UnicodeEncodeError;
         if (code < MBERR_TOOFEW)
@@ -38,7 +38,10 @@ struct PyMultibyte : PyObject {
         ssize size = code > 0 ? code : encodes ? position : length - position;
         if (equalStrings(handler, "ignore") || equalStrings(handler, "replace"))
             return position += size, equalStrings(handler, "ignore") ? STR("") : characterStr(encodes ? '?' : 0xfffd);
-        JSValue error = TRY(call(type, newStr(codec->encoding), input, pyInt(position), pyInt(position + size), code > 0 ? STR("illegal multibyte sequence") : STR("incomplete multibyte sequence")));
+        if (JSString* reason = code > 0 ? STR("illegal multibyte sequence") : STR("incomplete multibyte sequence"); auto* earlier = asOrNull<PyUnicodeError>(error.get()))
+            earlier->start = position, earlier->end = position + size, earlier->reason = reason;
+        else
+            error = TRY(call(type, newStr(codec->encoding), input, pyInt(position), pyInt(position + size), reason));
         if (equalStrings(handler, "strict"))
             return raiseObject(type, error);
         JSValue result = TRY(call(TRY(lookupErrorHandler(TRY(utf8(handler)).data())), error));
@@ -59,13 +62,14 @@ struct PyMultibyte : PyObject {
             ssize result = function(&destination, room);
             return out.shrink(destination - out.data()), result;
         };
+        Held error;
         for (PoolMark mark; position < characters.size(); mark.reset()) {
             ssize result = write((data.size() - position) * 2 + 16, [&](uint8_t** destination, ssize room) { return codec->encode(&state, codec, 4, data.begin(), &position, data.size(), destination, room, flags); });
             if (!result || (result == MBERR_TOOFEW && !(flags & MBENC_FLUSH)))
                 break;
             if (result == MBERR_TOOSMALL)
                 continue;
-            if (JSValue replacement = TRY(recover(ty().UnicodeEncodeError, text, data.size(), position, result, handler)); isBytes(replacement))
+            if (JSValue replacement = TRY(recover(ty().UnicodeEncodeError, text, data.size(), position, result, handler, error)); isBytes(replacement))
                 out.append(as<PyBytes>(replacement)->span());
             else
                 TRY(encode(out, replacement, ID(strict), MBENC_FLUSH));
@@ -94,6 +98,7 @@ struct PyMultibyte : PyObject {
         PyBytes* original = pendingBytes.exchange(emptyBytes());
         Vector<uint32_t, 64> characters(input->size() * 2);
         ssize position = 0;
+        Held error;
         for (PoolMark mark; position < input->size(); mark.reset()) {
             CJK::_PyUnicodeWriter writer { characters.begin() };
             const uint8_t* next = input->data() + position;
@@ -102,7 +107,7 @@ struct PyMultibyte : PyObject {
             out.append(newStr(std::span(reinterpret_cast<const char32_t*>(writer.data), writer.pos)));
             if (!result || (result == MBERR_TOOFEW && !isFinal))
                 break;
-            out.append(asStr(TRY_OR(return result == MBERR_TOOFEW && !(pendingBytes = original), recover(ty().UnicodeDecodeError, input, input->size(), position, result, errors))));
+            out.append(asStr(TRY_OR(return result == MBERR_TOOFEW && !(pendingBytes = original), recover(ty().UnicodeDecodeError, input, input->size(), position, result, errors, error))));
         }
         return setPending(newBytes(input->span().subspan(position)), STR("pending buffer overflow"));
     }

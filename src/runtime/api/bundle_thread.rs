@@ -24,17 +24,18 @@ struct State {
     last_started_addr: usize,
 }
 
-static STATE: Guarded<State> = Guarded::new(State {
-    waker: None,
-    queue: VecDeque::new(),
-    last_started_addr: 0,
-});
-
-/// Whether the build at `last_started_addr` is cancelled. Written under `STATE`'s lock.
-pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
-
-/// The thread's `Loop::get()`, in which the `MiniEventLoop` of a build waits for its plugins.
-static UWS_LOOP: AtomicPtr<bun_uws::Loop> = AtomicPtr::new(core::ptr::null_mut());
+bun_core::statics_of_threads! {
+    pub(crate) fn did_fork;
+    static STATE: Guarded<State> = Guarded::new(State {
+        waker: None,
+        queue: VecDeque::new(),
+        last_started_addr: 0,
+    });
+    /// Whether the build at `last_started_addr` is cancelled. Written under `STATE`'s lock.
+    pub(super) static CANCELLED: AtomicBool = AtomicBool::new(false);
+    /// The thread's `Loop::get()`, in which the `MiniEventLoop` of a build waits for its plugins.
+    static UWS_LOOP: AtomicPtr<bun_uws::Loop> = AtomicPtr::new(core::ptr::null_mut());
+}
 
 pub(super) fn enqueue(task: Box<JSBundleCompletionTask>, ticket: Ticket) {
     // The lock also blocks other callers until the thread is created.

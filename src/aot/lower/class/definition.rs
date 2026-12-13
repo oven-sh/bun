@@ -139,7 +139,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             member_names: values.names,
             unconverted_keys: values.unconverted_keys,
         };
-        let decoration = match plan.transform {
+        let mut decoration = match plan.transform {
             ClassTransform::Standard => self.emit_standard_decorations(&plan, &evaluation),
             ClassTransform::None | ClassTransform::Legacy => StandardDecorationResult::default(),
         };
@@ -153,6 +153,16 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             self.set_position(node.text_start);
             self.emit_call_on(initializer, class_object);
             self.set_position(node.start);
+        }
+        if heritage.is_some() {
+            self.tell_base_class(class, class_object);
+        }
+        if let Some((late, early)) = decoration.late_decorators.zip(decoration.decorated_class) {
+            let decorated = self.apply_late_decorators(late, early);
+            decoration.decorated_class = Some(decorated);
+            if let Some(inner) = inner {
+                scope::initialize_binding(self, inner, node.name, decorated);
+            }
         }
         let value = self.emit_class_result(&plan, &evaluation, decoration, outer);
 

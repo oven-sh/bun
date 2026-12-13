@@ -12,14 +12,16 @@ FIELDS = {
     "ob_bytes": ("PyByteArray_AsString(@)", None),
     "allocated": ("(Py_SIZE)(@)", None),
     "ma_used": ("PyDict_Size(@)", None),
+    "used": ("PySet_Size(@)", None),
     "length": ("_PyUnicode_Length(@)", None),
     "hash": ("_PyUnicode_CachedHash(@)", None),
     "utf8": ("((void)@, (char *)0)", None),
     "utf8_length": ("((void)@, (Py_ssize_t)0)", None),
     "ob_hash": ("((void)@, (Py_hash_t)-1)", "(void)"),
     **{name: (f"_PyObject_FromField(#_{name})", None) for name in """
-        im_func im_self m_self m_module ob_ref func tzinfo start stop step
-        context cause msg code value obj myerrno strerror filename filename2""".split()},
+        im_func im_self m_self m_module ob_ref func tzinfo start stop step context cause code value obj""".split()},
+    **{name: (f"{'_PyObject_FromField' * (name != 'written')}(*(__typeof__(#_{name}) *)_PyException_Field(@, __builtin_offsetof(__typeof__($), _{name})))", None)
+       for name in "msg excs excs_str myerrno strerror filename filename2 written".split()},
     **{"func_" + name.lower(): (f"PyFunction_Get{name}(@)", None) for name in ("Code", "Module", "Annotations")},
     **{"co_" + name: (f'_PyObject_BorrowAttr(@, "co_{name}")', None) for name in ("consts", "names", "linetable", "exceptiontable")},
 }
@@ -76,7 +78,7 @@ def rewrite(lines, line, column, field):
     elif field in FIELDS:
         read, write = FIELDS[field]
         target = f"((PyObject *){'&' * (access[1] == '.')}({operand}))"
-        new = read.replace("#", operand + access[1]).replace("@", target)
+        new = re.sub("[#@$]", lambda m: {"#": operand + access[1], "@": target, "$": "*" * (access[1] != ".") + operand}[m[0]], read)
         if field == "ob_item" and masked[end] == "[" and re.match(r"\s*=(?!=)", masked[(close := matching(masked, end, 1)) + 1:]):
             write, target, end = "_PySequence_InitItem", f"{target}, {text[end + 1:close]}", close + 1
         before, after = re.search(r"(\+\+|--)\s*$", masked[:start]), re.match(r"\s*(\+\+|--|[-+]?=(?!=))", masked[end:])
@@ -84,7 +86,7 @@ def rewrite(lines, line, column, field):
             start, end = (before.start(), end) if before else (start, end + after.end())
             new = f"_Py_AddToRefcnt({target}, {step[1][0]}1, {int(not before)})"
         elif after and not write:
-            new = f"{operand}{access[1]}_{field}" if "#" in read else None
+            new = new.removeprefix("_PyObject_FromField") if "#" in read else None
         elif after:
             value = end = end + after.end()
             while masked[end] not in ",;)]}":

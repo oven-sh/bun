@@ -24,7 +24,6 @@ predicates! {
     to_be_defined, "toBeDefined", |v| !v.is_undefined();
     to_be_even, "toBeEven", |v| is_odd(v) == Some(false);
     to_be_false, "toBeFalse", |v| v == JSValue::FALSE;
-    to_be_falsy, "toBeFalsy", |v| !v.to_boolean();
     to_be_finite, "toBeFinite", |v| v.is_number() && v.as_number().is_finite();
     to_be_function, "toBeFunction", |v| v.is_callable();
     to_be_integer, "toBeInteger", |v| v.is_any_int();
@@ -38,7 +37,6 @@ predicates! {
     to_be_string, "toBeString", |v| v.is_string();
     to_be_symbol, "toBeSymbol", |v| v.is_symbol();
     to_be_true, "toBeTrue", |v| v == JSValue::TRUE;
-    to_be_truthy, "toBeTruthy", |v| v.to_boolean();
     to_be_undefined, "toBeUndefined", |v| v.is_undefined();
 }
 
@@ -76,6 +74,16 @@ fn type_of(value: JSValue) -> Option<&'static str> {
 }
 
 impl Expect {
+    pub(crate) fn to_be_falsy(&self, this: This<'_>, cx: &mut JsScope<'_>) -> Verdict {
+        let (m, received) = this.start(cx, "toBeFalsy", NO_PARAMS)?;
+        if m.passes(!received.call_boolean(m.global)?) { m.pass() } else { m.fail_received(received) }
+    }
+
+    pub(crate) fn to_be_truthy(&self, this: This<'_>, cx: &mut JsScope<'_>) -> Verdict {
+        let (m, received) = this.start(cx, "toBeTruthy", NO_PARAMS)?;
+        if m.passes(received.call_boolean(m.global)?) { m.pass() } else { m.fail_received(received) }
+    }
+
     #[optimize(size)]
     pub(crate) fn to_be_object(&self, this: This<'_>, cx: &mut JsScope<'_>) -> Verdict {
         let (m, received) = this.start(cx, "toBeObject", NO_PARAMS)?;

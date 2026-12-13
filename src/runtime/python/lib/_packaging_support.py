@@ -1,5 +1,5 @@
-"""Called when the tools that install and build packages have been imported."""
-import functools, os, shlex, sys, sysconfig
+"""Called when the tools that install, build and read packages have been imported."""
+import functools, os, sys
 
 
 def accept_stable_abi(tags):
@@ -16,7 +16,13 @@ def accept_stable_abi(tags):
     tags.generic_tags = with_stable_abi
 
 
+def give_real_files(resources, real_file):
+    as_it_is = resources.as_file.dispatch(resources.pathlib.Path)
+    resources.as_file.register(resources.pathlib.Path, lambda path: as_it_is(path if (real := real_file(path)) == os.fspath(path) else type(path)(real)))
+
+
 def wrap_compilers():
+    import shlex, sysconfig
     wrapper = sys.base_prefix + "/libexec/compile"
     if os.access(wrapper, os.X_OK) and os.environ.get("RUSTC_WRAPPER") != wrapper:
         for name in "CC", "CXX":

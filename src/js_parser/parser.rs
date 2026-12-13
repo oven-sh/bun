@@ -256,6 +256,8 @@ pub mod Runtime {
 
         /// The printer escapes everything that is not ASCII.
         pub ascii_only: bool,
+        /// Python objects can overload operators where this runs.
+        pub keeps_overloads: bool,
 
         /// Feature flags for dead-code elimination via `import { feature } from "bun:bundle"`
         /// When `feature("FLAG_NAME")` is called, it returns true if FLAG_NAME is in this set.
@@ -322,6 +324,7 @@ pub mod Runtime {
                 remove_cjs_module_wrapper: false,
                 lower_using: true,
                 ascii_only: false,
+                keeps_overloads: false,
                 bundler_feature_flags: None,
                 define_hash: None,
                 repl_mode: false,
@@ -357,7 +360,7 @@ pub mod Runtime {
         //
         // Takes `Wyhash` (NOT `Wyhash11`).
         pub(crate) fn hash_for_runtime_transpiler(&self, hasher: &mut Wyhash) {
-            let bools: [bool; 19] = [
+            let bools: [bool; 20] = [
                 self.top_level_await,
                 self.auto_import_jsx,
                 self.allow_runtime,
@@ -377,6 +380,7 @@ pub mod Runtime {
                 self.lower_using,
                 self.repl_mode,
                 self.ascii_only,
+                self.keeps_overloads,
                 // `hash_test_features_for_runtime_transpiler` hashes `inject_jest_globals` and `vitest_globals`.
             ];
 

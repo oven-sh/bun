@@ -1,0 +1,107 @@
+text exact W f x y z
+text sub W f x y z
+text slots y z W f x
+br exact W f x y z
+br sub W f x y z
+br slots y z W f x
+bw exact W f x y z
+bw sub W f x y z
+bw slots y z W f x
+rand exact W f x y z
+rand sub W f x y z
+rand slots y z W f x
+pair exact W f g x y z
+pair sub W f g x y z
+pair slots y z W f g x
+os exact g x y z notes f cause context
+os sub W g x y z notes f cause context
+os slots y z g x notes f cause context
+exc exact x y z notes f cause context
+exc sub W x y z notes f cause context
+exc slots y z x notes f cause context
+stop exact x y z notes f cause context
+stop sub W x y z notes f cause context
+stop slots y z x notes f cause context
+exit exact x y z notes f cause context
+exit sub W x y z notes f cause context
+exit slots y z x notes f cause context
+imp exact g h x y z notes f cause context
+imp sub W g h x y z notes f cause context
+imp slots y z g h x notes f cause context
+attr exact h g x y z notes f cause context
+attr sub W h g x y z notes f cause context
+attr slots y z h g x notes f cause context
+name exact g x y z notes f cause context
+name sub W g x y z notes f cause context
+name slots y z g x notes f cause context
+syn exact x y z notes j i h g f cause context
+syn sub W x y z notes j i h g f cause context
+syn slots y z x notes j i h g f cause context
+part exact W f g h x y z
+part sub W f g h x y z
+part slots y z W f g h x
+od exact x y z W f
+od sub x y z W f
+od slots y z x W f
+dd exact f g
+dd sub W x y z f g
+dd slots y z f g
+sm exact f x y z
+sm sub W f x y z
+sm slots y z f x
+cm exact f x y z
+cm sub W f x y z
+cm slots y z f x
+prop exact f g h i
+prop sub W i x y z f g h
+prop slots y z f g h
+lru exact W f g x y z
+dq exact W f
+dq sub x y z W f
+dq slots y z W f
+l exact f
+l sub W x y z f
+l slots y z f
+t exact f
+t sub x y z f
+t slots y z f
+s exact W f
+s sub x y z W f
+s slots y z W f
+d exact f
+d sub W x y z f
+d slots y z f
+el exact W f g
+el sub x y z W f g
+el slots y z W f g
+grp exact W x y z notes f cause context
+grp sub W x y z notes f cause context
+grp slots W y z x notes f cause context
+pk exact f
+pk sub W x y z f
+pk slots y z f
+upk exact f
+upk sub W x y z f
+upk slots y z f
+en exact f
+en sub W x y z f
+en slots y z f
+mp exact g f
+mp sub W x y z g f
+mp slots y z g f
+ga exact W f g
+ga sub x y z W f g
+ga slots y z W f g
+tv exact f g x y z W
+nl exact f g
+nl sub W x y z f g
+nl slots y z f g
+ref exact f
+ref sub W x y z f
+ref slots y z f
+loc exact W
+loc sub x y z W
+loc slots y z W
+fut exact W x y z
+fut sub x y z W
+fut slots y z x W

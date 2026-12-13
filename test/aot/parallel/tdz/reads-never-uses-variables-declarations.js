@@ -140,15 +140,15 @@ a const returned 1
 left of a comma returned 2
 under void returned undefined
 under typeof returned 1
-under ! returned 1
+under ! ReferenceError
 in a list returned 1
 in a list behind holes returned 1
 in an object returned 1
-left of && returned 1
+left of && ReferenceError
 left of ?? returned 1
-a condition returned 1
+a condition ReferenceError
 compared returned 1
-the test of an empty if returned 1
+the test of an empty if ReferenceError
 in a block returned 1
 a variable of the function itself returned 1
 a class of the function itself returned 1

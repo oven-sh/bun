@@ -374,6 +374,7 @@ impl<'a, 's> Removable<'a, 's> {
         }
         if self.has_decorator(node.modifiers)
             || !node.other_extends.is_empty()
+            || self.may_tell_base_class(node.extends)
             || !self.with_value_taken(self.has_valid_heritage(class), || {
                 self.expression(node.extends)
             })
@@ -442,6 +443,7 @@ impl<'a, 's> Removable<'a, 's> {
                         || self.expression(branch)
                 };
                 self.expression(test)
+                    && !self.may_ask_python(test)
                     && !self.is_decided_by_member_read(test, &[branches.yes, branches.no])
                     && is_removable(branches.yes, true)
                     && is_removable(branches.no, false)
@@ -704,10 +706,11 @@ impl<'a, 's> Removable<'a, 's> {
 
     fn unary(&self, op: UnOp, operand: ExprId) -> bool {
         match op {
-            UnOp::Void => {
-                self.below_void(|| self.with_value_taken(false, || self.expression(operand)))
-            }
-            UnOp::Not => self.expression(operand),
+            UnOp::Void => self.with_value_taken(false, || {
+                self.below_void(|| self.expression(operand))
+                    || (!self.reckons_with_python() && self.expression(operand))
+            }),
+            UnOp::Not => self.expression(operand) && !self.may_ask_python(operand),
             UnOp::Typeof => {
                 let name = self.hir.skip_type_assertions(operand);
                 match self.find_static_binding(name) {
@@ -761,12 +764,8 @@ impl<'a, 's> Removable<'a, 's> {
 
     fn converts_nothing(&self, op: BinOp, left: ExprId, right: ExprId) -> bool {
         match op {
-            BinOp::EqEqEq
-            | BinOp::NotEqEq
-            | BinOp::Comma
-            | BinOp::Nullish
-            | BinOp::Or
-            | BinOp::And => true,
+            BinOp::EqEqEq | BinOp::NotEqEq | BinOp::Comma | BinOp::Nullish => true,
+            BinOp::Or | BinOp::And => !self.may_ask_python(left),
             BinOp::EqEq | BinOp::NotEq => {
                 let kind = self.primitive(left);
                 kind.is_one_kind() && kind == self.primitive(right)
@@ -780,6 +779,24 @@ impl<'a, 's> Removable<'a, 's> {
             }
             _ => false,
         }
+    }
+
+    fn asks_for_truth(&self, test: ExprId) -> bool {
+        self.hir.asks_for_truth(test, &|part| {
+            self.decided_expression(part) == Some(true)
+                || self.literal(part).is_some()
+                || self.is_builtin_read(part)
+                || matches!(self.find_static_binding(part), Some(Binding::CommonJs(_)))
+        })
+    }
+
+    /// What is below `void` goes because `bun run` drops it, which does not know the other files.
+    fn reckons_with_python(&self) -> bool {
+        self.hir.meets_python || self.is_below_void.get()
+    }
+
+    fn may_ask_python(&self, test: ExprId) -> bool {
+        self.reckons_with_python() && self.asks_for_truth(test)
     }
 
     fn is_decided_by_member_read(&self, test: ExprId, arms: &[ExprId]) -> bool {

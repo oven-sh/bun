@@ -588,6 +588,7 @@ mod _impl {
             ChdirTarget::OnDisk(path) => path,
             ChdirTarget::InExecutable(Ok(directory)) => {
                 bun_core::set_working_directory_in_executable(Some(directory));
+                crate::python::did_enter_directory_in_executable(directory);
                 return directory_in_executable_to_js(global_object, directory);
             }
             ChdirTarget::InExecutable(Err(errno)) => {

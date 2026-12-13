@@ -30,7 +30,7 @@ TypeError new Late(1).get is not a function. (In 'new Late(1).get()', 'new Late(
 TypeError make().get is not a function. (In 'make().get()', 'make().get' is undefined)
 TypeError new C().get is not a function. (In 'new C().get()', 'new C().get' is undefined)
 TypeError new Late(1).z.get is not a function. (In 'new Late(1).z.get()', 'new Late(1).z.get' is undefined)
-TypeError new Late(1).get is not a function. (In 'new Late(1).get()', 'new Late(1).get' is undefined)
+TypeError new Late(1)["get"] is not a function. (In 'new Late(1)["get"]()', 'new Late(1)["get"]' is undefined)
 TypeError [1].get is not a function. (In '[1].get()', '[1].get' is undefined)
 TypeError ({ a: 1 }).get is not a function. (In '({ a: 1 }).get()', '({ a: 1 }).get' is undefined)
 TypeError make().z.toFixed().get is not a function. (In 'make().z.toFixed().get(1, 2)', 'make().z.toFixed().get' is undefined)

@@ -55,6 +55,7 @@
 #include "StructuredSerializeOptions.h"
 #include "WorkerOptions.h"
 #include "ScriptExecutionContext.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/IteratorOperations.h>
 #include <JavaScriptCore/JSArray.h>
 #include <JavaScriptCore/JSCInlines.h>
@@ -172,6 +173,8 @@ template<> __attribute__((minsize)) JSC::EncodedJSValue JSC_HOST_CALL_ATTRIBUTES
         RETURN_IF_EXCEPTION(throwScope, {});
         if (preloadModulesValue) {
             if (!preloadModulesValue.isUndefinedOrNull()) {
+                preloadModulesValue = JSC::Py::genuineIf(JSC::DerivedArrayType, preloadModulesValue);
+                RETURN_IF_EXCEPTION(throwScope, {});
                 if (preloadModulesValue.isString()) {
                     auto str = preloadModulesValue.toWTFString(lexicalGlobalObject);
                     RETURN_IF_EXCEPTION(throwScope, {});

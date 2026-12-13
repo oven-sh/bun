@@ -159,6 +159,7 @@ void ScriptExecutionContext::moduleGraphDestroyed()
 }
 
 static Lock allScriptExecutionContextsMapLock;
+void ScriptExecutionContext::prepareForFork() { Thread::holdDuringFork(allScriptExecutionContextsMapLock); }
 static HashMap<ScriptExecutionContextIdentifier, ScriptExecutionContext*>& allScriptExecutionContextsMap() WTF_REQUIRES_LOCK(allScriptExecutionContextsMapLock)
 {
     static NeverDestroyed<HashMap<ScriptExecutionContextIdentifier, ScriptExecutionContext*>> contexts;

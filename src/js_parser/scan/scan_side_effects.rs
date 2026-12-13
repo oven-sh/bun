@@ -118,6 +118,48 @@ impl SideEffects {
         )
     }
 
+    /// Whether `__bool__` may have to tell.
+    pub(crate) fn asks_for_truth<'a, const TS: bool, const SCAN: bool>(
+        p: &P<'a, TS, SCAN>,
+        mut test: Expr,
+    ) -> bool {
+        if !p.options.features.keeps_overloads {
+            return false;
+        }
+        while let ExprData::EBinary(binary) = test.data
+            && bun_ast::python::passes_test_on(binary.op)
+        {
+            test = binary.right;
+        }
+        match test.data {
+            ExprData::EIdentifier(name) => {
+                !name.can_be_removed_if_unused()
+                    && name.ref_ != p.module_ref
+                    && name.ref_ != p.exports_ref
+            }
+            ExprData::EDot(dot) => !dot.can_be_removed_if_unused,
+            ExprData::ECall(call) => call.can_be_unwrapped_if_unused == CallUnwrap::Never,
+            ExprData::ENew(call) => call.can_be_unwrapped_if_unused == CallUnwrap::Never,
+            ExprData::EImportMeta(_) => false,
+            _ => {
+                bun_ast::python::may_be_object(&test.data)
+                    && Self::to_boolean(p, &test.data).is_none()
+            }
+        }
+    }
+
+    fn simplify_unused_test<'a, const TS: bool, const SCAN: bool>(
+        p: &mut P<'a, TS, SCAN>,
+        test: Expr,
+    ) -> Option<Expr> {
+        if !Self::asks_for_truth(p, test) {
+            return Self::simplify_unused_expr(p, test);
+        }
+        let right = p.new_expr(E::Number::new(0.0), test.loc);
+        let (op, left) = (Op::Code::BinLogicalAnd, test);
+        Some(p.new_expr(E::Binary { op, left, right }, test.loc))
+    }
+
     pub(crate) fn simplify_unused_expr<'a, const TS: bool, const SCAN: bool>(
         p: &mut P<'a, TS, SCAN>,
         expr: Expr,
@@ -185,7 +227,7 @@ impl SideEffects {
 
                 // "foo() ? 1 : 2" => "foo()"
                 if ternary.yes.is_empty() && ternary.no.is_empty() {
-                    return Self::simplify_unused_expr(p, ternary.test);
+                    return Self::simplify_unused_test(p, ternary.test);
                 }
 
                 // "foo() ? 1 : bar()" => "foo() || bar()"
@@ -210,6 +252,7 @@ impl SideEffects {
                 // These operators must not have any type conversions that can execute code
                 // such as "toString" or "valueOf". They must also never throw any exceptions.
                 match un.op {
+                    Op::Code::UnNot if Self::asks_for_truth(p, un.value) => {}
                     Op::Code::UnVoid | Op::Code::UnNot => {
                         return Self::simplify_unused_expr(p, un.value);
                     }
@@ -294,6 +337,11 @@ impl SideEffects {
                     | Op::Code::BinGt
                     | Op::Code::BinLe
                     | Op::Code::BinGe => {
+                        if p.options.features.keeps_overloads
+                            && bun_ast::python::may_be_object(&expr.data)
+                        {
+                            return Some(expr);
+                        }
                         if Self::is_primitive_with_side_effects(p, bin.left.loc, &bin.left.data)
                             && Self::is_primitive_with_side_effects(
                                 p,
@@ -346,7 +394,12 @@ impl SideEffects {
                         // expression is important for the branch.
 
                         if bin.right.is_empty() {
-                            return Self::simplify_unused_expr(p, bin.left);
+                            return match bin.op {
+                                Op::Code::BinNullishCoalescing => {
+                                    Self::simplify_unused_expr(p, bin.left)
+                                }
+                                _ => Self::simplify_unused_test(p, bin.left),
+                            };
                         }
                     }
 
@@ -359,31 +412,26 @@ impl SideEffects {
                 // "..." triggers code evaluation via getters. In that case, just trim
                 // the other items instead and leave the object expression there.
                 let len = e_object.properties.len_u32() as usize;
-                let mut has_spread = false;
-                for i in 0..len {
-                    if e_object.properties.at(i).kind == G::PropertyKind::Spread {
-                        has_spread = true;
-                        break;
-                    }
-                }
-                if has_spread {
+                let stays = e_object.properties.slice().iter().any(|property| {
+                    property.kind == G::PropertyKind::Spread
+                        || (p.options.features.keeps_overloads
+                            && (property.key)
+                                .is_some_and(|key| bun_ast::python::may_be_object(&key.data)))
+                });
+                if stays {
                     // Spread properties must always be evaluated
                     let mut end: usize = 0;
                     for j in 0..len {
                         let kind = e_object.properties.at(j).kind;
                         if kind != G::PropertyKind::Spread {
                             let prev_value = e_object.properties.at(j).value.unwrap();
-                            let is_computed = e_object
-                                .properties
-                                .at(j)
-                                .flags
-                                .contains(bun_ast::flags::Property::IsComputed);
+                            let flags = e_object.properties.at(j).flags;
                             let value = Self::simplify_unused_expr(p, prev_value);
                             if let Some(value) = value {
                                 e_object.properties.mut_(j).value = Some(value);
-                            } else if !is_computed {
+                            } else if !flags.contains(bun_ast::flags::Property::IsComputed) {
                                 continue;
-                            } else {
+                            } else if !flags.contains(bun_ast::flags::Property::IsMethod) {
                                 let zero = p.new_expr(E::Number::new(0.0), prev_value.loc);
                                 e_object.properties.mut_(j).value = Some(zero);
                             }
@@ -796,6 +844,17 @@ impl SideEffects {
             return None;
         }
         match exp {
+            ExprData::EBinary(e) if e.op == Op::Code::BinComma => {
+                Self::to_null_or_undefined(p, &e.right.data).map(|res| Known {
+                    value: res.value,
+                    side_effects: SideEffects::CouldHaveSideEffects,
+                })
+            }
+            ExprData::EUnary(_) | ExprData::EBinary(_)
+                if p.options.features.keeps_overloads && bun_ast::python::may_be_object(exp) =>
+            {
+                None
+            }
             // Never null or undefined
             ExprData::EBoolean(_)
             | ExprData::EBranchBoolean(_)
@@ -852,12 +911,6 @@ impl SideEffects {
                 | Op::Code::BinIn => {
                     Some(Known { value: false, side_effects: SideEffects::CouldHaveSideEffects })
                 }
-                Op::Code::BinComma => {
-                    Self::to_null_or_undefined(p, &e.right.data).map(|res| Known {
-                        value: res.value,
-                        side_effects: SideEffects::CouldHaveSideEffects,
-                    })
-                }
                 _ => None,
             },
             ExprData::EInlinedEnum(e) => Self::to_null_or_undefined(p, &e.value.data),
@@ -903,6 +956,16 @@ impl SideEffects {
                 value: true,
                 side_effects: SideEffects::NoSideEffects,
             }),
+            ExprData::EObject(object)
+                if p.options.features.keeps_overloads && object.has_property(b"__proto__") =>
+            {
+                None
+            }
+            ExprData::EClass(class)
+                if p.options.features.keeps_overloads && class.extends.is_some() =>
+            {
+                None
+            }
             ExprData::EObject(_) | ExprData::EArray(_) | ExprData::EClass(_) => Some(Known {
                 value: true,
                 side_effects: SideEffects::CouldHaveSideEffects,

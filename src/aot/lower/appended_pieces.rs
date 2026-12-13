@@ -141,7 +141,7 @@ impl FileLowering<'_, '_, '_, '_> {
                         target: stored,
                         value,
                     } if stored == target => match op {
-                        Some(BinOp::Add) => true,
+                        Some(BinOp::Add) => !self.gives_result_of_overload(assignment),
                         None => self.is_string_literal(value),
                         Some(_) => false,
                     },
@@ -344,7 +344,7 @@ impl PieceScan<'_, '_, '_, '_, '_> {
                 self.mentions_of_piece += 1;
                 let appends = self.value(value);
                 self.may_have_appended = true;
-                appends
+                appends && !self.file.gives_result_of_overload(expression)
             }
             ExprKind::Binary {
                 op: BinOp::Comma,
@@ -465,7 +465,7 @@ impl PieceScan<'_, '_, '_, '_, '_> {
         self.mentions_of_piece += 1;
         let mut front = value;
         while let ExprKind::Binary { left, right, .. } = hir[front].kind {
-            if !self.value(right) {
+            if !self.value(right) || self.file.gives_result_of_overload(front) {
                 return false;
             }
             front = left;

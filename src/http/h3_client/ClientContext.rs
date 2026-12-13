@@ -24,18 +24,21 @@ pub(crate) struct ClientContext {
     sessions: Vec<RefPtr<ClientSession>>,
 }
 
-/// One instance per HTTP-thread loop. Stored as a process global only
-/// because `bun.http.http_thread` is itself a process singleton — the
-/// underlying lsquic engine is bound to the `loop` passed to
-/// `quic.Context.createClient` (it lives on `loop->data.quic_head` and is
-/// driven by that loop's pre/post hooks), so a second loop would get its
-/// own engine; this var would just need to become per-loop storage.
-// PORTING.md §Global mutable state: HTTP-thread-only singleton. AtomicCell
-// over RacyCell because the payload is a pointer-sized `Copy` value
-// (`Option<NonNull<_>>` has an `Atom` impl) so load/store are safe; the
-// uncontended atomic op is free on the single HTTP client thread.
-static INSTANCE: bun_core::AtomicCell<Option<NonNull<ClientContext>>> =
-    bun_core::AtomicCell::new(None);
+bun_core::statics_of_threads! {
+    pub(crate) fn forget_context;
+    /// One instance per HTTP-thread loop. Stored as a process global only
+    /// because `bun.http.http_thread` is itself a process singleton — the
+    /// underlying lsquic engine is bound to the `loop` passed to
+    /// `quic.Context.createClient` (it lives on `loop->data.quic_head` and is
+    /// driven by that loop's pre/post hooks), so a second loop would get its
+    /// own engine; this var would just need to become per-loop storage.
+    // PORTING.md §Global mutable state: HTTP-thread-only singleton. AtomicCell
+    // over RacyCell because the payload is a pointer-sized `Copy` value
+    // (`Option<NonNull<_>>` has an `Atom` impl) so load/store are safe; the
+    // uncontended atomic op is free on the single HTTP client thread.
+    static INSTANCE: bun_core::AtomicCell<Option<NonNull<ClientContext>>> =
+        bun_core::AtomicCell::new(None);
+}
 
 impl ClientContext {
     /// Mutable access to the lsquic client engine.

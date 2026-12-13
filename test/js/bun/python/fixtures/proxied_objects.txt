@@ -1,0 +1,234 @@
+P.a ["(1, <__main__.Plain object at >) […11104940815182890264
+P.k ["(1, <__main__.Plain object at >) […16039809066891109350
+P.m(1) ["(('m', 1), <__main__.Plain obje…2043961004615183221
+P.p ["('p', <__main__.Plain object at >)…16222012909559504615
+P.ro ["(1, <__main__.Plain object at >) …7172610304114953679
+P.bad ["AttributeError ['a'] 1 None", 'A…12731697033119648545
+P.err ["KeyError ['a'] 1 None", 'Attribu…8265613973327113260
+P.cp ["(7, <__main__.Plain object at >) …2384384135316360039
+P.c() ["('Plain', <__main__.Plain object…14029181335775994404
+P.st() ["('st', <__main__.Plain object a…15276328552614679845
+P.none ["(None, <__main__.Plain object a…14240503083996753604
+P.nope ["AttributeError ['a'] 1 None", '…2766395318479449936
+P.zz ["AttributeError ['a'] 1 None", 'At…7495337045756035557
+P.unset ["AttributeError ['a'] 1 None", …15450076646297107552
+hasattr(P, 'bad') ["(False, <__main__.Pl…2488819664631326560
+hasattr(P, 'nope') ["(False, <__main__.P…17105782710559035065
+hasattr(P, 'none') ["(True, <__main__.Pl…3043242636919031816
+getattr(P, 'bad', 5) ["(5, <__main__.Pla…2903698490854726689
+P.__class__.__name__ ["('Plain', <__main…5632184744166636696
+type(P).__name__ ["('Plain', <__main__.P…11374059031085364052
+isinstance(P, type(o)) ["(True, <__main_…1048230033981086625
+P.__doc__ == o.__doc__ ["(True, <__main_…12639771747192738550
+P.__name__ ["AttributeError ['a'] 1 None…10286260222057372799
+P.__qualname__ ["AttributeError ['a'] 1 …8412223047471710874
+P.__wrapped__ ["AttributeError ['a'] 1 N…10628369883853077487
+P.__slots__ ["AttributeError ['a'] 1 Non…11008685148870598697
+P.__weakref__ ["(None, <__main__.Plain o…13498813930608397074
+P.__init__ ["(<method-wrapper '__init__'…4702691205712033905
+P.constructor ["AttributeError ['a'] 1 N…5613600786290429188
+P.toString ["AttributeError ['a'] 1 None…11254689226840884161
+P.length ["AttributeError ['a'] 1 None",…14455610890098774062
+P.size ["AttributeError ['a'] 1 None", '…17085452192417972850
+P.name ["AttributeError ['a'] 1 None", '…18425502676930644992
+P.then ["AttributeError ['a'] 1 None", '…14137471013069151495
+P.keys ["AttributeError ['a'] 1 None", '…10257297676754933948
+P.valueOf ["AttributeError ['a'] 1 None"…9739922360011274585
+P.push ["AttributeError ['a'] 1 None", '…3754504454806390602
+P.map ["AttributeError ['a'] 1 None", 'A…7842817950712791033
+P.has ["AttributeError ['a'] 1 None", 'A…7554695520763544396
+P.forEach ["AttributeError ['a'] 1 None"…4056639917157618869
+P.message ["AttributeError ['a'] 1 None"…3343065191820079845
+P.stack ["AttributeError ['a'] 1 None", …13303217353310136131
+P.call ["AttributeError ['a'] 1 None", '…15232162185624489440
+P.prototype ["AttributeError ['a'] 1 Non…3586948854815318748
+P.a = 2 ["(None, <__main__.Plain object …13223192755098697570
+P.new = 2 ["(None, <__main__.Plain objec…2351677824092361026
+P.p = 2 ["(None, <__main__.Plain object …14527213847500867048
+P.ro = 2 ["AttributeError ['a'] 1 None",…17849356230598703435
+P.err = 2 ["KeyError ['a'] 1 None", 'Att…14549653414266751143
+P.terr = 2 ["TypeError ['a'] 1 None", 'A…8589643130613550253
+P.k = 2 ["(None, <__main__.Plain object …3946785471416558158
+P.m = 2 ["(None, <__main__.Plain object …7197073199271289597
+P.none = None ["(None, <__main__.Plain o…7810065384660263509
+P.__x__ = 2 ["(None, <__main__.Plain obj…10333412965453372402
+P.__doc__ = "d" ["(None, <__main__.Plain…16539955842850141910
+P.__name__ = "d" ["(None, <__main__.Plai…902412363851984636
+P.x = 5 ["(None, <__main__.Plain object …7268240976774153632
+P.length = 0 ["(None, <__main__.Plain ob…6863616839096640887
+setattr(P, "0", 5) ["(None, <__main__.Pl…4999677561140930645
+P.__dict__ = {"q": 1} ["(None, <__main__…7345831755878970956
+P.__class__ = GA ["(None, <__main__.GA o…3597157239604773057
+P.__defaults__ = (5,) ["(None, <__main__…17605726813601899981
+P.a += 1 ["(None, <__main__.Plain object…13959419983763416620
+del P.a ['(None, <__main__.Plain object …3663951423372072931
+del P.p ["(None, <__main__.Plain object …16832830015952564774
+del P.ro ["AttributeError ['a'] 1 None",…11994627795214784088
+del P.k ["AttributeError ['a'] 1 None", …2377284553872421530
+del P.nope ["AttributeError ['a'] 1 None…13974050063804356207
+del P.unset ["AttributeError ['a'] 1 Non…10973903275635478538
+del P.m ["AttributeError ['a'] 1 None", …12003397573584768067
+del P.x ["AttributeError ['a'] 1 None", …10277855832656627680
+del P.__doc__ ["AttributeError ['a'] 1 N…14224665767226217399
+del P.__dict__ ['(None, <__main__.Plain …14579864794690073056
+del P.__name__ ["AttributeError ['a'] 1 …11407962816119525523
+del P.__defaults__ ["AttributeError ['a'…4755130300719328326
+P.cp; del P.cp ["(None, <__main__.Plain …10972075669525822850
+sorted(vars(P)) ["(['a'], <__main__.Plai…13249010720945591761
+sorted(P.__dict__) ["(['a'], <__main__.P…15512638484071120967
+vars(P)["v"] = 1 ["(None, <__main__.Plai…6988762067692977134
+vars(P).update(v=1) ["(None, <__main__.P…14943165837704965160
+vars(P).clear() ['(None, <__main__.Plain…8165195781499063723
+dir(P) == dir(o) ["(True, <__main__.Plai…3463498087815122900
+repr(P) ["('<__main__.Plain object at >'…318233362816358561
+str(P) ["('<__main__.Plain object at >',…3450306622144042424
+format(P) ["('<__main__.Plain object at …17084271031575992176
+f'{P:>5}' ["TypeError ['a'] 1 None", 'Ty…10703102054344251032
+bool(P) ["(True, <__main__.Plain object …18117109879903728054
+len(P) ["TypeError ['a'] 1 None", 'TypeE…16592616254207435836
+list(P) ["TypeError ['a'] 1 None", 'Type…17993851844599700916
+list(reversed(P)) ["TypeError ['a'] 1 No…17196883776371885050
+P[0] ["TypeError ['a'] 1 None", 'TypeErr…2372196060942418110
+P[-1] ["TypeError ['a'] 1 None", 'TypeEr…828520538034624690
+P[0:1] ["TypeError ['a'] 1 None", 'TypeE…15149237427353683437
+P['x'] ["TypeError ['a'] 1 None", 'TypeE…6010203665071700692
+P['a'] ["TypeError ['a'] 1 None", 'TypeE…12059943265207619279
+P[5] ["TypeError ['a'] 1 None", 'TypeErr…6208347287313319234
+1 in P ["TypeError ['a'] 1 None", 'TypeE…9252367816657399836
+'x' in P ["TypeError ['a'] 1 None", 'Typ…3865714814439645695
+'a' in P ["TypeError ['a'] 1 None", 'Typ…18098959502963385423
+next(P) ["TypeError ['a'] 1 None", 'Type…10544494980679480785
+P() ["TypeError ['a'] 1 None", 'TypeErro…5506589236563298918
+P(1) ["TypeError ['a'] 1 None", 'TypeErr…9244634106434043143
+P(b=2) ["TypeError ['a'] 1 None", 'TypeE…12108101895143708502
+P(1, 2, 3) ["TypeError ['a'] 1 None", 'T…15785146400151781304
+P(zz=1) ["TypeError ['a'] 1 None", 'Type…10521682758397808699
+callable(P) ["(False, <__main__.Plain ob…2261186786486714451
+w(P) ["TypeError ['a'] 1 None", 'TypeErr…8811932467358799480
+mt(P) ["('a', <__main__.Plain object at …7621007731334772191
+rs(P) ["('TypeError', <__main__.Plain ob…13972228571099408833
+P + P ["TypeError ['a'] 1 None", 'TypeEr…16617447897584222076
+P + o ["TypeError ['a'] 1 None", 'TypeEr…13292349431295130169
+o + P ["TypeError ['a'] 1 None", 'TypeEr…18299643501127110558
+P + 1 ["TypeError ['a'] 1 None", 'TypeEr…11601650219465147736
+1 + P ["TypeError ['a'] 1 None", 'TypeEr…12468130190059540682
+P * 2 ["TypeError ['a'] 1 None", 'TypeEr…9844745734974096019
+2 * P ["TypeError ['a'] 1 None", 'TypeEr…3348396067086503355
+P | P ["TypeError ['a'] 1 None", 'TypeEr…17466442647981959528
+P | o ["TypeError ['a'] 1 None", 'TypeEr…15813402545865293803
+o | P ["TypeError ['a'] 1 None", 'TypeEr…14037417555200316668
+P - o ["TypeError ['a'] 1 None", 'TypeEr…6451866678624781602
+-P ["TypeError ['a'] 1 None", 'TypeError…7410074792278381761
+P == copy.copy(o) ["(False, <__main__.Pl…13925722250225150015
+copy.copy(o) == P ["(False, <__main__.Pl…5712769819414056342
+P < o ["TypeError ['a'] 1 None", 'TypeEr…3036209972178039579
+o <= P ["TypeError ['a'] 1 None", 'TypeE…2948196148790380766
+hash(P) == hash(o) ["(True, <__main__.Pl…11606244124697934330
+operator.index(P) ["TypeError ['a'] 1 No…13545814227037993428
+int(P) ["TypeError ['a'] 1 None", 'TypeE…13361411593468271858
+float(P) ["TypeError ['a'] 1 None", 'Typ…4549870374649405670
+bytes(P) ["TypeError ['a'] 1 None", 'Typ…729518268112451652
+[0, 1, 2, 3][P] ["TypeError ['a'] 1 None…8892431545648949741
+range(P) ["TypeError ['a'] 1 None", 'Typ…13374617174826053271
+__import__('os').fspath(P) ["TypeError […10081174886991352489
+dict(P) ["TypeError ['a'] 1 None", 'Type…15605131556082177260
+{**P} ["TypeError ['a'] 1 None", 'TypeEr…6877455804685006885
+[*P] ["TypeError ['a'] 1 None", 'TypeErr…2828452725688301016
+fn(*P) ["TypeError ['a'] 1 None", 'TypeE…14105053745659910403
+tuple(P) ["TypeError ['a'] 1 None", 'Typ…17844463512504374548
+set(P) ["TypeError ['a'] 1 None", 'TypeE…17479917534414421583
+sorted(P) ["TypeError ['a'] 1 None", 'Ty…18307508717365850408
+''.join(P) ["TypeError ['a'] 1 None", 'T…2557067652773324101
+json.dumps(P) ["TypeError ['a'] 1 None",…3476500296972598099
+'%s' % P ["('<__main__.Plain object at >…8246987951731412908
+'%d' % P ["TypeError ['a'] 1 None", 'Typ…11871814493140258854
+'%(x)s' % P ["TypeError ['a'] 1 None", '…18254655506019638280
+sum(P) ["TypeError ['a'] 1 None", 'TypeE…4133957800719425103
+max(P) ["TypeError ['a'] 1 None", 'TypeE…4442542806337874592
+P[0] = 9 ["TypeError ['a'] 1 None", 'Typ…2126653640566426199
+P["n"] = 9 ["TypeError ['a'] 1 None", 'T…13320694052025945698
+del P[0] ["TypeError ['a'] 1 None", 'Typ…8900120021055019038
+del P["x"] ["TypeError ['a'] 1 None", 'T…4788939009882708614
+P += [1] ["TypeError ['a'] 1 None", 'Typ…13308575459702565545
+P |= {"z": 1} ["TypeError ['a'] 1 None",…5059725251250988876
+P |= {7} ["TypeError ['a'] 1 None", 'Typ…11523838873089531848
+P *= 2 ["TypeError ['a'] 1 None", 'TypeE…12215762573208178879
+P.append(1) ["AttributeError ['a'] 1 Non…1591999774982983301
+P.add(5) ["AttributeError ['a'] 1 None",…14399375126018782853
+P.update(z=1) ["AttributeError ['a'] 1 N…15433960727360072632
+P.clear() ["AttributeError ['a'] 1 None"…3447777568134260623
+P.pop() ["AttributeError ['a'] 1 None", …16734652987405693562
+P.pop("x") ["AttributeError ['a'] 1 None…2889063345739884422
+P.setdefault("s", 1) ["AttributeError ['…13400941961453373234
+P[1:] = [7, 8] ["TypeError ['a'] 1 None"…3890454828261356589
+P.sort(reverse=True) ["AttributeError ['…683243224761223643
+P.copy() ["AttributeError ['a'] 1 None",…14280562071439089605
+P.get('x') ["AttributeError ['a'] 1 None…4911503831656658804
+P.get('a') ["AttributeError ['a'] 1 None…10499023647392924369
+list(P.items()) ["AttributeError ['a'] 1…15674487718909767376
+P.index(2) ["AttributeError ['a'] 1 None…9132101107573309897
+P.upper() ["AttributeError ['a'] 1 None"…6584620971137366270
+P.read() ["AttributeError ['a'] 1 None",…3878724655034449359
+P.year ["AttributeError ['a'] 1 None", '…10755366981023263334
+P.bit_length() ["AttributeError ['a'] 1 …11594317197543470772
+P.args ["AttributeError ['a'] 1 None", '…6496714367075535487
+P._asdict() ["AttributeError ['a'] 1 Non…2113068161962082605
+P.most_common() ["AttributeError ['a'] 1…4727565111297171953
+copy.copy(P) ["(<__main__.Plain object a…290851263400273973
+vars(copy.copy(P)) ["({'a': 1}, <__main_…11372271503435280403
+copy.deepcopy(P) ["(<__main__.Plain obje…17959383711652135167
+vars(copy.deepcopy(P)) ["({'a': 1}, <__m…11993756431207103846
+pickle.loads(pickle.dumps(P)) ["(<__main…5229610433835475324
+vars(pickle.loads(pickle.dumps(P))) ["({…7117729452918426109
+P.__getstate__() ["({'a': 1}, <__main__.…15398154414872622522
+weakref.ref(P)() is P ["(True, <__main__…11895503066844313878
+inspect.getattr_static(P, 'a') ["(1, <__…5816059662522236447
+inspect.getattr_static(P, 'nope') ["Attr…3720932470131603505
+inspect.getattr_static(P, 'p') ["(<prope…16461047182057628993
+str(inspect.signature(P)) ["TypeError ['…650121296940425208
+inspect.isfunction(P) ["(False, <__main_…7636195189725037205
+inspect.ismethod(P) ["(False, <__main__.…5925839001208957063
+[n for n, _ in inspect.getmembers(P)] ==…1746622469694953952
+dataclasses.asdict(P) ["TypeError ['a'] …5042187429655029857
+dataclasses.replace(P, a=2) ["TypeError …18093438443461729161
+object.__getattribute__(P, 'a') ["(1, <_…8627619738421947450
+object.__getattribute__(P, 'nope') ["Att…14526501516961033179
+object.__setattr__(P, "new", 1) ["(None,…6587093580221464753
+object.__delattr__(P, "a") ['(None, <__m…12197032659546145107
+type(o).m(P) ["(('m', 0), <__main__.Plai…13573460518604611196
+super(type(o), P).m() ["(('m', 0), <__ma…12415148146217615594
+super(type(o), P).__repr__() ["('<__main…17675480425556377947
+type(o).__len__(P) ["AttributeError ['a'…9277466174733163045
+type(o).__repr__(P) ["('<__main__.Plain …516645047985695898
+type(o).p.fget(P) ["('p', <__main__.Plai…2935760966059244551
+isinstance(P, collections.abc.Sequence) …3186343763020585782
+isinstance(P, collections.abc.Mapping) […3633304061545887339
+isinstance(P, collections.abc.Hashable) …15580808816689143321
+isinstance(P, collections.abc.Callable) …4802809862096014488
+isinstance(P, collections.abc.Iterable) …6763423374295341484
+functools.wraps(P)(lambda: 0).__name__ […13967857774183358723
+P.__code__.co_name ["AttributeError ['a'…1407415218221313266
+P.__defaults__ ["AttributeError ['a'] 1 …10043314494570579627
+P.__kwdefaults__ ["AttributeError ['a'] …5352267978506436790
+P.__globals__ is globals() ["AttributeEr…11873919874441111020
+P.__get__(1)() ["AttributeError ['a'] 1 …17721374582038172294
+P.__self__.k ["AttributeError ['a'] 1 No…2354727211802881239
+P.__func__.__name__ ["AttributeError ['a…9810241042916949367
+memoryview(P).nbytes ["TypeError ['a'] 1…394173566113063941
+sys.getsizeof(P) > 0 ["(True, <__main__.…10158380195111006515
+P == o ["(True, <__main__.Plain object a…1675285207589674086
+o == P ["(True, <__main__.Plain object a…17175168034286034362
+P != o ["(False, <__main__.Plain object …14942142636623924800
+o in [P] ["(True, <__main__.Plain object…12704454000097832356
+{o: 1}[P] ["(1, <__main__.Plain object a…14711516506204371414
+P.m == o.m ["(True, <__main__.Plain obje…3669809097112835275
+"-".join([P]) ["TypeError ['a'] 1 None",…17928466812796122860
+P.field ["(None, <__main__.Plain object …13761961737651467497
+P.field = 2 ["(None, <__main__.Plain obj…10713119815938624284
+P.kept = 2 ["(None, <__main__.Plain obje…6827674186409840404
+P.later(1) ["(('m', 1), <__main__.Plain …18113974783989244238
+P.__call__(b=3) ["AttributeError ['a'] 1…16790369355089049534
+P.__get__(None, int) == P ["AttributeErr…3489352881926785202
+vars(P).update({1: 1, "2": 2, "length": …9287686816589353542
+vars(o).update({1: 1, "2": 2}) or vars(P…14205006017682631166
+P.__dict__ |= {"q": 1} ["(None, <__main_…18172654046224902520

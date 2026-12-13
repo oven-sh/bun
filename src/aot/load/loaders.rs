@@ -224,7 +224,7 @@ mod tests {
         let xml = HostLoaderKind::Loader(Loader::Xml);
         assert_eq!(host_loader_kind(BY_NAME), Some(HostLoaderKind::ByName));
         assert_eq!(host_loader_kind(HostLoader(22)), Some(xml));
-        for number in 23..=u8::MAX {
+        for number in 24..=u8::MAX {
             assert_eq!(host_loader_kind(HostLoader(number)), None);
         }
     }

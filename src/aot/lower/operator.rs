@@ -9,7 +9,9 @@ use smallvec::SmallVec;
 
 use super::FunctionLowering;
 use super::member::PropertyName;
+use super::overload::Site;
 use crate::ir::ValueId;
+use crate::ir::generated::OverloadedOperator;
 
 #[derive(Copy, Clone)]
 pub(in crate::lower) enum OperatorClass {
@@ -50,24 +52,34 @@ pub(in crate::lower) fn lower_unary(
         UnOp::Plus => {
             let value = lowering.lower_expression(operand);
             lowering.set_position(hir[expression].pos);
-            lowering.builder.to_number(value)
+            let site = Site::Result(expression);
+            let overload = lowering.overload_of_unary(site, OverloadedOperator::Plus, value);
+            lowering.unless_overloaded(overload, |it| it.builder.to_number(value))
         }
         UnOp::Minus => {
             let value = lowering.lower_expression(operand);
             lowering.set_position(hir[expression].pos);
-            lowering.builder.negate(value)
+            let site = Site::Result(expression);
+            let overload = lowering.overload_of_unary(site, OverloadedOperator::Negate, value);
+            lowering.unless_overloaded(overload, |it| it.builder.negate(value))
         }
         UnOp::BitNot => {
             let value = lowering.lower_expression(operand);
             lowering.set_position(hir[expression].pos);
-            lowering.builder.bit_not(value)
+            let site = Site::Result(expression);
+            let overload = lowering.overload_of_unary(site, OverloadedOperator::Invert, value);
+            lowering.unless_overloaded(overload, |it| it.builder.bit_not(value))
         }
         UnOp::Not => {
-            if lowering.file.is_test_of_several(operand) {
+            if lowering.file.is_test_of_several(operand)
+                && !lowering.file.has_overloaded_test(operand)
+            {
                 return lowering.lower_condition_as_value(expression);
             }
             let value = lowering.lower_expression(operand);
-            let boolean = lowering.builder.to_boolean(value);
+            let overload = lowering.overload_of_test(operand, value);
+            let truth = lowering.unless_overloaded(overload, |_| value);
+            let boolean = lowering.builder.to_boolean(truth);
             lowering.builder.logical_not(boolean)
         }
         UnOp::Typeof => {
@@ -117,10 +129,16 @@ pub(in crate::lower) fn lower_binary(
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(in crate::lower) fn emit_binary(
         &mut self,
+        expression: ExprId,
         op: BinOp,
         left: ValueId,
         right: ValueId,
     ) -> ValueId {
+        let overload = self.overload_of_binary(expression, op, [left, right], false);
+        self.unless_overloaded(overload, |it| it.emit_plain_binary(op, left, right))
+    }
+
+    fn emit_plain_binary(&mut self, op: BinOp, left: ValueId, right: ValueId) -> ValueId {
         match op {
             BinOp::Add => self.builder.add(left, right),
             BinOp::Sub => self.builder.sub(left, right),
@@ -204,7 +222,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 BinOp::Instanceof => self.report_at_operator(node),
                 _ => self.set_position(hir[node].pos),
             }
-            value = self.emit_binary(node_op, value, right_value);
+            value = self.emit_binary(node, node_op, value, right_value);
         }
         value
     }
@@ -217,7 +235,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let name = self.lower_computed_key(left);
         let object = self.lower_expression(right);
         self.report_at_operator(expression);
-        self.emit_has(object, name)
+        let (site, operator) = (Site::Result(expression), OverloadedOperator::Contains);
+        let overload = self.overload_of_subscript(site, operator, object, name, Some(left));
+        self.unless_overloaded(overload, |it| it.emit_has(object, name))
     }
 }
 

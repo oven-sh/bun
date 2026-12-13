@@ -1,4 +1,4 @@
-import gc, io, os, sys, threading, warnings, weakref
+import collections, gc, io, os, sys, threading, warnings, weakref
 warnings.simplefilter("ignore")
 def child():
     if pid := os.fork(): return print("forked", os.waitpid(pid, 0)[1])
@@ -24,3 +24,20 @@ class L(list): pass
 l = L([1]); l.x = 1; l += range(40); print(len(l), l.x, "\U0001f600a"[1], b"x" * 0 is bytes())
 def count(x): return sys.getrefcount(x)
 print(count(object()), count([]))
+class Key:
+    calls = 0
+    def __hash__(self): return 0
+    def __eq__(self, other): Key.calls += 1; return Key.calls == 2 and 1 / 0
+ordered = collections.OrderedDict({Key(): 0})
+try: ordered[Key()] = 1
+except ZeroDivisionError: print(Key.calls, len(ordered), dict.__len__(ordered))
+def started():
+    yield
+for i in range(2):
+    next(generator := started()), sys.settrace(lambda frame, event, argument: print(event)), generator.close(), sys.settrace(None)
+class Wrong:
+    def __init__(self, a, **others): return a
+    def __del__(self): print("instance")
+for i in range(3):
+    try: Wrong(1, b=Node())
+    except TypeError as error: print(error)

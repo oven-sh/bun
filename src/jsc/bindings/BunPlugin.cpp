@@ -45,6 +45,7 @@
 #include <wtf/text/WTFString.h>
 
 #include "BunClientData.h"
+#include "BunPython.h"
 #include "BuiltinModuleKeys.h"
 #include "CodeGenerationFromStrings.h"
 #include "JSCommonJSModule.h"
@@ -152,6 +153,8 @@ static JSC::EncodedJSValue jsFunctionAppendOnLoadPluginBody(JSC::JSGlobalObject*
     }
 
     plugin.append(vm, filter->regExp(), func.getObject(), namespaceString);
+    JSC::Py::callRegistry(vm, "sweep"_s);
+    RETURN_IF_EXCEPTION(scope, {});
 
     return JSValue::encode(callframe->thisValue().toThis(globalObject, JSC::ECMAMode::strict()));
 }
@@ -943,6 +946,13 @@ struct ExportVariable {
     JSC::ScopeOffset offset;
 };
 
+// Raised by the `__getattr__` of a Python module.
+static bool clearLazyExportError(JSC::ThrowScope& scope)
+{
+    JSObject* error = scope.exception() ? scope.exception()->value().getObject() : nullptr;
+    return error && JSC::Py::belongsToPython(error) && scope.tryClearException();
+}
+
 static ExportVariable findExportVariable(JSC::JSGlobalObject* globalObject, JSC::JSModuleNamespaceObject* moduleNamespace, const JSC::Identifier& name)
 {
     auto& vm = JSC::getVM(globalObject);
@@ -951,6 +961,12 @@ static ExportVariable findExportVariable(JSC::JSGlobalObject* globalObject, JSC:
     RETURN_IF_EXCEPTION(scope, {});
     if (resolution.type != JSC::AbstractModuleRecord::Resolution::Type::Resolved)
         return {};
+    if (resolution.moduleRecord->isPythonBinding()) {
+        JSC::Py::fillBinding(resolution.moduleRecord);
+        if (clearLazyExportError(scope))
+            return {};
+        RETURN_IF_EXCEPTION(scope, {});
+    }
     auto* environment = resolution.moduleRecord->moduleEnvironmentMayBeNull();
     if (!environment)
         return {};
@@ -992,6 +1008,7 @@ static JSValue importModuleKeySync(Zig::GlobalObject* globalObject, const String
     JSC::JSPromise* promise = nullptr;
     {
         JSC::VM::SynchronousModuleQueueScope queue(vm);
+        vm.m_synchronousModuleQueue->isForImportCall = true;
         promise = importModuleKey(globalObject, key);
         if (!scope.exception())
             JSC::JSModuleLoader::drainSynchronousModuleQueue(globalObject);
@@ -1036,6 +1053,11 @@ static JSValue requireModuleKey(Zig::GlobalObject* globalObject, const String& f
     RELEASE_AND_RETURN(scope, JSC::call(globalObject, require, JSC::getCallData(require), jsUndefined(), arguments));
 }
 
+static bool showsVariablesOfModule(JSValue exports)
+{
+    return exports.inherits<JSC::JSModuleNamespaceObject>() || JSC::Py::isModuleObject(exports);
+}
+
 // Null for the wrapper that require() of an ES module leaves in require.cache.
 static Bun::JSCommonJSModule* loadedCommonJSModule(Zig::GlobalObject* globalObject, const String& key)
 {
@@ -1048,7 +1070,7 @@ static Bun::JSCommonJSModule* loadedCommonJSModule(Zig::GlobalObject* globalObje
         return nullptr;
     JSValue exports = commonJSModule->exportsObject();
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return exports.inherits<JSC::JSModuleNamespaceObject>() ? nullptr : commonJSModule;
+    return showsVariablesOfModule(exports) ? nullptr : commonJSModule;
 }
 
 static JSObject* objectWithExports(Zig::GlobalObject* globalObject, const Vector<JSC::Identifier, 4>& names, const MarkedArgumentBuffer& values)
@@ -1101,6 +1123,10 @@ static JSObject* withoutUninitializedExports(Zig::GlobalObject* globalObject, JS
     bool isInitialized = true;
     for (auto& name : properties) {
         JSValue value = moduleNamespace->get(globalObject, name);
+        if (clearLazyExportError(scope)) {
+            isInitialized = false;
+            continue;
+        }
         if (auto* exception = scope.exception()) [[unlikely]] {
             if ((messageOfUninitializedVariableError(vm, exception->value()).isNull() && !isMissingExportError(vm, exception->value())) || !scope.tryClearException())
                 return nullptr;
@@ -1169,6 +1195,8 @@ __attribute__((minsize)) static JSObject* esmExportsBeforePatches(Zig::GlobalObj
             continue;
         if (!value) {
             value = loaded.esmNamespace->get(globalObject, name);
+            if (clearLazyExportError(scope))
+                continue;
             RETURN_IF_EXCEPTION(scope, nullptr);
         }
         names.append(name);
@@ -1793,7 +1821,7 @@ static JSValue requireOriginalModule(Zig::GlobalObject* globalObject, JSModuleMo
     if (auto file = mock->isFromPreload && mock->state == JSModuleMock::State::Running && globalObject->aotInstance() ? Bun::compiledModuleForPath(mock->specifier->tryGetValue().data) : std::nullopt; file && JSC::AOT::isESModule(*file) && JSC::AOT::wasOriginalRunForStatement(globalObject, *file))
         JSC::AOT::didRequireOwnOriginal(globalObject, *file);
 #endif
-    if (JSValue exports = mock->originalCommonJSExports.get(); exports && !exports.inherits<JSC::JSModuleNamespaceObject>())
+    if (JSValue exports = mock->originalCommonJSExports.get(); exports && !showsVariablesOfModule(exports))
         return exports;
     JSObject* exports = esmExportsBeforePatches(globalObject, mock);
     RETURN_IF_EXCEPTION(scope, {});
@@ -1914,7 +1942,7 @@ static JSValue mockExportsOfLoadedModule(Zig::GlobalObject* globalObject, const 
     } else if (JSObject* object = moduleNamespace.getObject())
         exports = withoutUninitializedExports(globalObject, object);
     RETURN_IF_EXCEPTION(scope, {});
-    RELEASE_AND_RETURN(scope, Bun::mockObject(globalObject, exports, spy));
+    RELEASE_AND_RETURN(scope, Bun::mockObject(globalObject, exports, spy, Bun::isKeyOfPythonLibrary(key)));
 }
 
 static JSObject* automockExports(Zig::GlobalObject* globalObject, JSModuleMock* mock, JSValue moduleNamespace)
@@ -2135,7 +2163,7 @@ __attribute__((minsize)) JSValue JSModuleMock::callFactory(Zig::GlobalObject* gl
 
     if (!factoryValue) {
         JSValue commonJSExports = originalCommonJSExports.get();
-        if (!commonJSExports || commonJSExports.inherits<JSC::JSModuleNamespaceObject>()) {
+        if (!commonJSExports || showsVariablesOfModule(commonJSExports)) {
             JSObject* exports = esmExportsBeforePatches(globalObject, this);
             RETURN_IF_EXCEPTION(scope, {});
             if (exports)
@@ -3283,6 +3311,7 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
         for (size_t i = 0; i < names.size(); ++i) {
             if (moduleNamespaceObject) {
                 moduleNamespaceObject->overrideExportValue(globalObject, names[i], values.at(i));
+                clearLazyExportError(scope);
                 RETURN_IF_EXCEPTION(scope, );
             }
 #if ENABLE(AOT)
@@ -3299,6 +3328,13 @@ __attribute__((minsize)) static void overrideLoadedModuleExports(Zig::GlobalObje
             RETURN_IF_EXCEPTION(scope, );
         }
 #endif
+    }
+
+    if (vm.pythonRuntime) {
+        JSValue patch = commonJSExports ? commonJSExports->exportsObject() : exports;
+        RETURN_IF_EXCEPTION(scope, );
+        JSC::Py::callRegistry(vm, "did_patch"_s, { mock->specifier.get(), patch, jsBoolean(commonJSExports || patch.isCallable()) });
+        RETURN_IF_EXCEPTION(scope, );
     }
 
     if (auto* moduleObject = loaded.commonJSModule) {
@@ -3357,7 +3393,7 @@ static void addRequirer(Zig::GlobalObject* globalObject, ModuleImporters& import
 
 static bool isInNodeModules(const String& path)
 {
-    return path.contains(makeString(PLATFORM_SEP, "node_modules"_s, PLATFORM_SEP));
+    return path.contains(makeString(PLATFORM_SEP, "node_modules"_s, PLATFORM_SEP)) || Bun::isKeyOfPythonLibrary(path);
 }
 
 extern "C" bool Bun__isESModuleByExtensionOrPackageType(JSC::JSGlobalObject*, const BunString* path);
@@ -3371,6 +3407,9 @@ static bool isExternalizedByVitest(Zig::GlobalObject* globalObject, const String
     auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(JSC::Identifier::fromString(globalObject->vm(), key));
     if (!entry || !dynamicDowncast<JSC::JSModuleRecord>(entry->record()))
         return true;
+    // "python:name" may be a file of the project.
+    if (Bun::isKeyOfPythonModule(key))
+        return !entry->record()->isPythonModule() || std::ranges::all_of(entry->record()->resolvedRequests().values(), [](auto& imported) { return isInNodeModules(String { imported.get() }) || isBuiltinModuleKey(String { imported.get() }); });
     size_t query = key.find('?');
     String path = query == notFound ? key : key.left(query);
     BunString borrowedPath = Bun::toString(path);
@@ -3594,6 +3633,8 @@ bool evictOriginalOfCommonJSFile(Zig::GlobalObject* globalObject, const String& 
     return evictsMock;
 }
 #endif
+
+static void restoreOverwrittenExports(Zig::GlobalObject*, JSC::JSModuleNamespaceObject*, JSObject* overwritten);
 
 __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalObject* globalObject, ModulesToEvict&& evict)
 {
@@ -3882,6 +3923,12 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
         }
         if (auto* mock = registeredModuleMock(globalObject, key)) {
             if (leavesRegistry) {
+                // It is not loaded again.
+                if (mock->patchedNamespace && mock->originalExports && Bun::isKeyOfPythonLibrary(key)) {
+                    restoreOverwrittenExports(globalObject, mock->patchedNamespace.get(), mock->originalExports.get());
+                    RETURN_IF_EXCEPTION(scope, );
+                    mock->patchedNamespace.clear();
+                }
                 if (mock->patchedNamespace && !mock->originalExportsOfEvictedModule)
                     mock->originalExportsOfEvictedModule.setMayBeNull(vm, mock, mock->originalExports.get());
                 mock->originalExports.clear();
@@ -3924,6 +3971,8 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             didSettle = JSC::JSFunction::create(vm, globalObject, 0, String(), jsFunctionEvictModulesThatHaveLoaded, ImplementationVisibility::Private);
         pendingLoad->performPromiseThenWithContext(vm, globalObject, didSettle, didSettle, jsUndefined(), jsUndefined());
     }
+    scope.release();
+    JSC::Py::callRegistry(vm, "sweep"_s);
 }
 
 static void evictModulesAndTheirImporters(Zig::GlobalObject* globalObject, Vector<String>&& modules)
@@ -4257,6 +4306,8 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
         restoreOverwrittenExports(globalObject, patched, saved);
         RETURN_IF_EXCEPTION(scope, );
     }
+    JSC::Py::callRegistry(vm, "did_unmock"_s, { mock->specifier.get() });
+    RETURN_IF_EXCEPTION(scope, );
     // A record with live exports was loaded as a mock, so it isn't the module that was patched.
     JSObject* overwritten = loaded.esmNamespace && loaded.esmNamespace->moduleRecord()->hasLiveExports() ? nullptr : mock->originalExports.get();
 
@@ -4449,8 +4500,9 @@ __attribute__((minsize)) static bool resolveModuleMockSpecifier(Zig::GlobalObjec
     if (result.isString()) {
         auto* specifierStr = asString(result);
         if (specifierStr->length() > 0) {
-            specifierString = specifierStr;
-            specifier = specifierString->value(globalObject);
+            specifier = Bun::keyToMock(globalObject, specifierStr->value(globalObject));
+            RETURN_IF_EXCEPTION(scope, false);
+            specifierString = jsString(vm, specifier);
             exists = true;
         }
         return false;
@@ -4521,6 +4573,8 @@ __attribute__((minsize)) static JSC::JSString* findManualModuleMock(Zig::GlobalO
         String cwdString = cwd.toWTFString(globalObject);
         RETURN_IF_EXCEPTION(scope, nullptr);
         candidate = makeString(cwdString, PLATFORM_SEP, "__mocks__"_s, PLATFORM_SEP, written.startsWith("node:"_s) ? StringView(written).substring(5) : StringView(written));
+        if (Bun::isKeyOfPythonLibrary(specifier))
+            candidate = makeString(cwdString, PLATFORM_SEP, "__mocks__"_s, PLATFORM_SEP, makeStringByReplacingAll(specifier.substring(7), '.', PLATFORM_SEP), ".py"_s);
     } else
         return nullptr;
 
@@ -6088,6 +6142,8 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
     if (globalObject->vm().hasCompiledCode())
         JSC::AOT::evictLoadedModules(globalObject);
 #endif
+    JSC::Py::callRegistry(vm, "sweep"_s);
+    RETURN_IF_EXCEPTION(scope, {});
     LoadedModule loaded = findLoadedModule(globalObject, specifierString);
     RETURN_IF_EXCEPTION(scope, {});
     JSModuleMock* previous = registeredModuleMock(globalObject, specifier);
@@ -6854,6 +6910,9 @@ __attribute__((minsize)) static JSC::EncodedJSValue mockModule(JSC::JSGlobalObje
 #endif
     }
 
+    JSC::Py::callRegistry(vm, "sweep"_s);
+    RETURN_IF_EXCEPTION(scope, {});
+
     JSObject* returned = nullptr;
     if (pendingFactory && isCurrent) {
         JSC::JSPromise* patched = patchWhenFactorySettles(globalObject, mock, pendingFactory);
@@ -7578,6 +7637,8 @@ __attribute__((minsize)) static void giveBackPreloadModules(Zig::GlobalObject* g
             RETURN_IF_EXCEPTION(scope, );
         }
     }
+    scope.release();
+    JSC::Py::callRegistry(vm, "sweep"_s);
 }
 
 // Called after the preloads and before the load of each test file, including the first. Modules loaded before the first call belong to a preload.
@@ -9163,9 +9224,21 @@ bool isModuleMockWaitingForFactory(Zig::GlobalObject* globalObject, const String
     return mock && (mock->state == Zig::JSModuleMock::State::Running || globalObject->onLoadPlugins.waitingModuleMocks.containsIf([&](auto& waiting) { return waiting.mock.get() == mock; }));
 }
 
-// A module that Vitest externalizes gets the original of what vi.mock() mocked. Jest's mocks reach packages too.
-String packageImportKey(Zig::GlobalObject* globalObject, const String& key, const String& importer, bool isESM)
+bool hasOnLoadPluginFor(Zig::GlobalObject* globalObject, const String& key)
 {
+    return Zig::isLoadedByPlugin(globalObject, key);
+}
+
+void didBeginToLoadModule(Zig::GlobalObject* globalObject, const String& key)
+{
+    if (isBunTest && !Zig::JSMock__isInPreload(globalObject))
+        globalObject->onLoadPlugins.testFileOfModule.set(key, globalObject->onLoadPlugins.testFile);
+}
+
+// A module that Vitest externalizes gets the original of what vi.mock() mocked. Jest's mocks reach packages too.
+String packageImportKey(Zig::GlobalObject* globalObject, const String& resolved, const String& importer, bool isESM)
+{
+    String key = keyToImport(globalObject, resolved);
     if (!Zig::isInNodeModules(importer) || Zig::isBuiltinModuleKey(key))
         return key;
     auto* mock = Zig::registeredModuleMock(globalObject, key);
@@ -9229,6 +9302,7 @@ __attribute__((minsize)) String keyOfImportWhileModuleMocksRun(Zig::GlobalObject
     // It imports nothing, so it waits for no mock, and only its own key is served.
     if (Zig::isModuleMockEvaluatorKey(key))
         return key;
+    guessImportsOfPythonModules(globalObject, key);
 
     // A fetch in flight for a mock that has since been replaced still waits for the old factory.
     // A new import of that module, or of one that waits for it, ends the wait, and everyone gets what the module is now.

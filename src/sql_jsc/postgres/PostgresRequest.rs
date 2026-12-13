@@ -190,6 +190,7 @@ pub(crate) fn bind_and_execute(
     let mut iter = JSArrayIterator::init(values, global).map_err(js_error_to_postgres)?;
     let mut i: usize = 0;
     while let Some(value) = iter.next().map_err(js_error_to_postgres)? {
+        let value = value.genuine_date(global).map_err(js_error_to_postgres)?;
         // User code can have read another ParameterDescription since `len`.
         let tag = match i < len {
             true => parameter_tag(statement, i),

@@ -542,7 +542,9 @@ pub(crate) fn is_external_dynamic_import(
         return false;
     }
     let crosses_chunk = match record.kind {
-        ImportKind::Dynamic => true,
+        ImportKind::Dynamic => !record
+            .flags
+            .contains(bun_ast::ImportRecordFlags::IMPORTS_PYTHON),
         ImportKind::Require => record
             .flags
             .contains(bun_ast::ImportRecordFlags::CROSS_CHUNK_REQUIRE),
@@ -897,7 +899,8 @@ impl<'a> LinkerGraph<'a> {
         }
     }
 
-    pub(crate) fn propagate_async_dependencies(&mut self) -> Result<(), crate::Error> {
+    /// Returns whether it has found any. An import cycle can take several calls.
+    pub(crate) fn propagate_async_dependencies(&mut self) -> Result<bool, crate::Error> {
         // Explicit-stack postorder DFS (was per-edge recursive). A parent's
         // flag is read from each child after that child's subtree is fully
         // processed; `AfterChild` is the resumption point for that read.
@@ -912,6 +915,7 @@ impl<'a> LinkerGraph<'a> {
         let len = import_records.len();
         let mut visited = AutoBitSet::init_empty(self.ast.len())?;
         let mut stack: Vec<Frame> = Vec::new();
+        let mut has_found = false;
 
         for root in 0..len {
             if visited.is_set(root) {
@@ -923,6 +927,7 @@ impl<'a> LinkerGraph<'a> {
                 match frame {
                     Frame::AfterChild { parent, child } => {
                         if flags[child].is_async_or_has_async_dependency {
+                            has_found = true;
                             flags[parent].is_async_or_has_async_dependency = true;
                         }
                     }
@@ -978,7 +983,7 @@ impl<'a> LinkerGraph<'a> {
                 }
             }
         }
-        Ok(())
+        Ok(has_found)
     }
 }
 

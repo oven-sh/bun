@@ -83,6 +83,8 @@ pub(crate) struct LinkerContext<'l, 'a> {
 
     /// We may need to refer to the CommonJS "module" symbol for exports
     pub(crate) unbound_module_ref: Ref,
+    pub(crate) has_python: bool,
+    pub(crate) bundles_python: bool,
 
     /// We may need to refer to the "__promiseAll" runtime symbol
     pub(crate) promise_all_runtime_ref: Ref,
@@ -328,6 +330,15 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             cjs_runtime_ref: runtime_export(b"__commonJS").expect("infallible: runtime export"),
             esm_runtime_ref: runtime_export(b"__esm").expect("infallible: runtime export"),
             unbound_module_ref: Ref::NONE,
+            has_python: reachable.iter().any(|file| {
+                let records = graph.ast.items_import_records()[file.get() as usize].as_slice();
+                parse_graph.input_files.items_loader()[file.get() as usize] == Loader::Python
+                    || records
+                        .iter()
+                        .any(|it| bun_ast::python::is_specifier(it.path.text))
+            }),
+            bundles_python: bundle.transpiler.options.output_format != Format::InternalBakeDev
+                && (parse_graph.input_files.items_loader()).contains(&Loader::Python),
             promise_all_runtime_ref: runtime_export(b"__promiseAll")
                 .expect("infallible: runtime export"),
             // Browser runtime only (`RUNTIME_PRELOAD_BROWSER`).
@@ -349,6 +360,14 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             inits_already_done: None,
             entry_point_part_indices: Vec::new(),
         };
+
+        if this.has_python {
+            for parts in this.graph.ast.items_parts_mut() {
+                for part in parts.iter_mut() {
+                    part.can_be_removed_if_unused &= !part.may_call_python;
+                }
+            }
+        }
 
         if this.options.output_format == Format::Cjs {
             this.unbound_module_ref = this.graph.generate_new_symbol(
@@ -493,7 +512,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
         use crate::options::OutputKind;
         if matches!(chunk.content, crate::chunk::Content::Css(_)) {
             OutputKind::Asset
-        } else if chunk.entry_point.is_entry_point() {
+        } else if chunk.entry_point.is_entry_point() && !self.hosts_python(chunk) {
             self.graph.files.items_entry_point_kind()[chunk.entry_point.source_index() as usize]
                 .output_kind()
         } else {
@@ -527,6 +546,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
 
         // Validate top-level await for all files first.
         if self.bundle.has_any_top_level_await_modules {
+            self.keep_await_of_python_main_to_itself();
             let input_files = self.parse_graph().input_files.items_source();
             let css_asts = &self.parse_graph().css_asts;
             let ast = self.graph.ast.split_mut();
@@ -562,6 +582,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     ast.top_level_await_keyword,
                     ast.tla_check,
                     input_files,
+                    |file| self.bundles_python && ast.target[file as usize].is_bun(),
                     flags,
                     import_records_list,
                 );
@@ -570,7 +591,7 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             }
 
             // after validation propagate async through all importers.
-            self.graph.propagate_async_dependencies()?;
+            while self.graph.propagate_async_dependencies()? && self.bundles_python {}
         }
 
         scan_imports_and_exports(self, log)?;
@@ -1371,6 +1392,7 @@ impl<'a> LinkerContext<'_, 'a> {
         tla_keywords: &[Range],
         tla_checks: &mut [TlaCheck],
         input_files: &[Source],
+        is_beside_python: impl Fn(u32) -> bool,
         meta_flags: &mut [crate::js_meta::Flags],
         ast_import_records: &[bun_ast::import_record::List<'a>],
     ) {
@@ -1461,7 +1483,7 @@ impl<'a> LinkerContext<'_, 'a> {
                     }
 
                     // Require of a top-level await chain is forbidden
-                    if record.kind == ImportKind::Require {
+                    if record.kind == ImportKind::Require && !is_beside_python(source_index) {
                         let mut notes: Vec<Data> = Vec::new();
 
                         let mut tla_pretty_path: &[u8] = b"";
@@ -1569,6 +1591,11 @@ impl<'a> LinkerContext<'_, 'a> {
         if record.flags.contains(bun_ast::ImportRecordFlags::IS_UNUSED) {
             return Ok(true);
         }
+        // Python runs its imports by itself.
+        if self.is_python(ast.exports_ref.source_index()) {
+            return Ok(true);
+        }
+        let is_beside_python = self.is_beside_python(ast.exports_ref.source_index());
         // Is this an external import?
         if !record.source_index.is_valid() {
             // Keep the "import" statement if import statements are supported
@@ -1602,6 +1629,7 @@ impl<'a> LinkerContext<'_, 'a> {
                     record.range.loc,
                 ))
                 .expect("unreachable");
+            stmts.inside_wrapper_prefix.keep_order(is_beside_python);
             return Ok(true);
         }
 
@@ -1646,6 +1674,7 @@ impl<'a> LinkerContext<'_, 'a> {
                         },
                         loc,
                     ))?;
+                stmts.inside_wrapper_prefix.keep_order(is_beside_python);
             }
             WrapKind::Esm => {
                 // Ignore this file if it's not included in the bundle. This can happen for
@@ -1662,6 +1691,11 @@ impl<'a> LinkerContext<'_, 'a> {
                 let wrapper_ref =
                     self.graph.ast.items_wrapper_ref()[record.source_index.get() as usize];
                 if wrapper_ref.is_empty() {
+                    return Ok(true);
+                }
+
+                if is_beside_python {
+                    self.append_init_beside_python(alloc, stmts, ast, import_record_index);
                     return Ok(true);
                 }
 
@@ -2094,7 +2128,10 @@ impl js_printer::RequireOrImportMetaSource for LinkerContext<'_, '_> {
             } else {
                 Ref::NONE
             },
-            is_wrapper_async: flags.is_async_or_has_async_dependency && wrapper_ref.is_valid(),
+            is_wrapper_async: (flags.is_async_or_has_async_dependency
+                || self.is_python(source_index))
+                && wrapper_ref.is_valid(),
+            asks_whether_to_wait: self.asks_whether_to_wait(source_index),
             wrapper_ref,
 
             was_unwrapped_require: was_unwrapped_require
@@ -2796,7 +2833,8 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                     }
                 }
 
-                let needs_promise_all = async_import_count >= 2;
+                let needs_promise_all =
+                    async_import_count >= 2 && !self.is_beside_python(source_index);
 
                 let esm_parts: &[u32] = if wrapper_ref.is_valid()
                     && self.options.output_format != Format::InternalBakeDev
@@ -2854,7 +2892,12 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
                 debug_assert!(part_index != bun_ast::NAMESPACE_EXPORT_PART_INDEX);
                 self.graph.meta.items_wrapper_part_index_mut()[source_index as usize] =
                     crate::Index::part(part_index);
-                if wrapper_ref.is_valid() && self.options.output_format != Format::InternalBakeDev {
+                if wrapper_ref.is_valid() && self.asks_whether_to_wait(source_index) {
+                    self.use_symbols_of_wrapper_that_asks(source_index, part_index)
+                        .expect("OOM");
+                } else if wrapper_ref.is_valid()
+                    && self.options.output_format != Format::InternalBakeDev
+                {
                     self.graph
                         .generate_symbol_import_and_use(
                             source_index,
@@ -4498,6 +4541,18 @@ impl InsideWrapperPrefix {
     pub(crate) fn append_non_dependency_slice(&mut self, stmts: &[Stmt]) -> Result<(), AllocError> {
         self.stmts.extend_from_slice(stmts);
         Ok(())
+    }
+
+    pub(crate) fn append_in_order(&mut self, stmt: Stmt) {
+        self.stmts.insert(self.sync_dependencies_end, stmt);
+        self.sync_dependencies_end += 1;
+    }
+
+    /// Moves the last statement among the dependencies.
+    pub(crate) fn keep_order(&mut self, is_beside_python: bool) {
+        if is_beside_python && let Some(stmt) = self.stmts.pop() {
+            self.append_in_order(stmt);
+        }
     }
 
     fn append_sync_dependency(&mut self, call_expr: Expr) -> Result<(), AllocError> {

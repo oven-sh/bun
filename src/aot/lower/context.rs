@@ -160,6 +160,7 @@ pub struct LoweringInputs<'a> {
     pub options: LoweringOptions,
     pub said_types: &'a SaidTypes,
     pub alias_mentions: &'a AliasMentions,
+    pub overloads: &'a super::Overloads,
 }
 
 impl<'a> LoweringInputs<'a> {

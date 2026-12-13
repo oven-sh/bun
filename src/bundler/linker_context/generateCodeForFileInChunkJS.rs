@@ -33,7 +33,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     stmts: &mut StmtList,
     arena: &Bump,
     temp_arena: &Bump,
-    module_info: Option<&mut ModuleInfo>,
+    mut module_info: Option<&mut ModuleInfo>,
 ) -> js_printer::PrintResult {
     let source_index = part_range.source_index.get() as usize;
     let source_ref = &c.parse_graph().input_files.items_source()[source_index];
@@ -448,6 +448,14 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
     // evaluated (well, except for cyclic import scenarios). We need to preserve
     // these semantics even when modules imported via ES6 import statements end
     // up being CommonJS modules.
+    if let Some(info) = module_info.as_deref_mut() {
+        info.flags.has_tla |= !needs_wrapper && awaits_wrapper(&stmts.inside_wrapper_prefix.stmts);
+    }
+    let asks_whether_to_wait =
+        needs_wrapper && ast.wrapper_ref.is_valid() && c.asks_whether_to_wait(source_index as u32);
+    if asks_whether_to_wait {
+        stmts.inside_wrapper_prefix.append_in_order(Stmt::empty());
+    }
     stmts
         .all_stmts
         .reserve(stmts.inside_wrapper_prefix.stmts.len() + stmts.inside_wrapper_suffix.len());
@@ -780,7 +788,7 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                     )]);
 
                     // "var init_foo = __esm(...);"
-                    let value = Expr::init(
+                    let mut value = Expr::init(
                         E::Call {
                             target: Expr::init_identifier(c.esm_runtime_ref, bun_ast::Loc::EMPTY),
                             args: esm_args,
@@ -788,6 +796,10 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
                         },
                         bun_ast::Loc::EMPTY,
                     );
+                    if asks_whether_to_wait {
+                        let (file, stmts) = (source_index as u32, inner_stmts.slice_mut());
+                        value = c.wrapper_that_asks(temp_arena, file, stmts);
+                    }
 
                     let decls = G::DeclList::from_slice(&[G::Decl {
                         binding: Binding::alloc(
@@ -894,6 +906,15 @@ pub(crate) fn generate_code_for_file_in_chunk_js(
         source_ref,
         module_info,
     )
+}
+
+/// `await init_foo()`, or `other || await init_foo()`
+pub(crate) fn awaits_wrapper(generated: &[Stmt]) -> bool {
+    let values = generated
+        .iter()
+        .filter_map(|it| Some(it.data.s_expr()?.value));
+    let mut values = values.map(|it| it.data.e_binary().map_or(it, |either| either.right));
+    values.any(|it| matches!(it.data, ExprData::EAwait(_)))
 }
 
 fn merge_adjacent_local_stmts(stmts: &mut Vec<Stmt>, _arena: &Bump) {

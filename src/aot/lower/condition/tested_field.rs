@@ -22,7 +22,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> Option<TestedField> {
         let access = self.file.skip_type_syntax(expression);
         let (object, member_key) = self.file.hir.member_key(access)?;
-        if self.file.is_chain_root(access) {
+        if self.file.is_chain_root(access)
+            || self.file.hir.keeps_brackets(access) && self.file.gives_result_of_overload(access)
+        {
             return None;
         }
         let identifier = self.file.find_holder_identifier(object)?;
@@ -44,7 +46,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> Option<TestedField> {
         let access = self.file.skip_type_syntax(expression);
         let (object, _) = self.file.hir.member_key(access)?;
-        if !self.file.has_union_type(object) {
+        if !self.file.has_union_type(object) || self.file.has_overloaded_test(access) {
             return None;
         }
         self.find_tested_field(expression)

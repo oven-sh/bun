@@ -8,7 +8,9 @@ use bun_core::ffi::FfiSlice;
 use bun_exe_format::identity::{HostDescription, IdentityError, find_process_identity};
 use bun_options_types::standalone_path::is_bun_standalone_file_path;
 use bun_resolver::StandaloneModuleGraph;
-use bun_resolver::compiled_program::{CompiledEntryPoint, CompiledProgram, compare_source_paths};
+use bun_resolver::compiled_program::{
+    CompiledEntryPoint, CompiledProgram, compare_source_paths, name_in_plain_executable,
+};
 
 use crate::virtual_machine::standalone_module_graph;
 use crate::{JSGlobalObject, JSValue};
@@ -294,6 +296,22 @@ pub extern "C" fn Bun__AOT__pathInExecutable(path: &bun_core::String) -> bun_cor
         Some(path) => bun_core::String::clone_utf8(&path),
         None => bun_core::String::DEAD,
     }
+}
+
+/// Python names what lies above the root directory of the build as plain executables do.
+pub fn respell(path: &[u8], is_for_python: bool) -> Option<Vec<u8>> {
+    let graph = standalone_module_graph()?;
+    let root = graph.base_public_path_with_default_suffix();
+    let program = graph.compiled_program()?;
+    if is_for_python {
+        let name = name_in_plain_executable(root, program.levels_above_root(), path)?;
+        return Some([root, &name].concat());
+    }
+    let name = path.strip_prefix(root)?;
+    let levels = name.as_chunks::<5>().0.iter();
+    let levels = levels.take_while(|&it| it == b"_.._/").count();
+    let path = [b"./", &b"../".repeat(levels)[..], &name[5 * levels..]].concat();
+    program.join_public_asset_path(root, &path)
 }
 
 fn image_of(program: &CompiledProgram) -> FfiSlice<'_> {

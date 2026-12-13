@@ -46,7 +46,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         if self.file.decisions().is_truthy_without_effects(expression) {
             self.lower_member_reads(expression);
             let value = self.builder.boolean(true);
-            self.branch_on_truthiness(value, if_true, if_false);
+            self.branch_on_truthiness(expression, value, if_true, if_false);
         } else if self.file.is_statically_resolved(expression) {
             self.lower_truthiness(expression, if_true, if_false);
         } else {
@@ -109,11 +109,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             } => {
                 let value = self.lower_tested_operand(operand, is_typeof);
                 self.set_position(self.file.hir[expression].pos);
-                let test = self.builder.type_test(value, tested);
-                Some(match is_negated {
-                    true => self.builder.logical_not(test),
-                    false => test,
-                })
+                let overload = self.overload_of_nullish_test(expression, value, tested, false);
+                Some(self.unless_overloaded(overload, |it| {
+                    let test = it.builder.type_test(value, tested);
+                    match is_negated {
+                        true => it.builder.logical_not(test),
+                        false => test,
+                    }
+                }))
             }
             LeafTest::TypeofObject { .. } => Some(self.lower_condition_as_value(expression)),
             LeafTest::Truthiness | LeafTest::IsArray { .. } | LeafTest::Comparison { .. } => None,
@@ -291,7 +294,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.set_position(hir[expression].pos);
                 let right_block = self.create_block();
                 let present = self.branch_if_expression_nullish(left, value, right_block);
-                self.branch_on_truthiness(present, if_true, if_false);
+                self.branch_on_truthiness(expression, present, if_true, if_false);
                 self.continue_in(right_block);
                 self.lower_condition(right, if_true, if_false);
             }
@@ -321,7 +324,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let evaluation = Evaluation::in_chain(exit, Tail::No);
                 let value = self.lower_expression_in(expression, evaluation);
                 self.set_position(hir[expression].pos);
-                self.branch_on_truthiness(value, if_true, if_false);
+                self.branch_on_truthiness(expression, value, if_true, if_false);
                 self.continue_in(exit);
                 self.jump(if_false);
             }
@@ -335,7 +338,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(self.file.hir[expression].pos);
         let local = scope::find_tested_local(self, expression);
         let local = local.filter(|&local| self.read_local(local) == value);
-        let split = self.split_on_truthiness(value);
+        let split = self.split_on_truth_of(expression, value);
         let Some(field) = field else {
             return match local {
                 Some(local) => {
@@ -355,8 +358,14 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         }
     }
 
-    fn branch_on_truthiness(&mut self, value: ValueId, if_true: BlockId, if_false: BlockId) {
-        let split = self.split_on_truthiness(value);
+    fn branch_on_truthiness(
+        &mut self,
+        tested: ExprId,
+        value: ValueId,
+        if_true: BlockId,
+        if_false: BlockId,
+    ) {
+        let split = self.split_on_truth_of(tested, value);
         self.finish_split(split, if_true, if_false);
     }
 
@@ -373,6 +382,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 let local = scope::find_tested_local(self, operand);
                 let local = local.filter(|&local| self.read_local(local) == value);
                 self.set_position(self.file.hir[expression].pos);
+                let overload = self.overload_of_nullish_test(expression, value, tested, true);
+                self.jump_if_overloaded(overload, if_true, if_false);
                 let split = self.split_on_type(value, tested);
                 let (passed, failed) = order_targets(is_negated, if_true, if_false);
                 match local {
@@ -395,7 +406,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 self.jump_by_typeof(value, local, &[(known::object, passed)], failed);
             }
             LeafTest::Comparison { op, left, right } => {
-                self.lower_comparison(op, left, right, if_true, if_false);
+                self.lower_comparison(expression, op, [left, right], if_true, if_false);
             }
         }
     }
@@ -444,9 +455,9 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
 
     fn lower_comparison(
         &mut self,
+        expression: ExprId,
         op: BinOp,
-        left: ExprId,
-        right: ExprId,
+        [left, right]: [ExprId; 2],
         if_true: BlockId,
         if_false: BlockId,
     ) {
@@ -456,6 +467,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let left_field = left_field.filter(|&field| self.is_holder_unchanged(field));
         let right_field = self.find_compared_field(op, right, left);
         self.set_position(self.file.hir[left].pos);
+        let overload = self.overload_of_binary(expression, op, [left_value, right_value], true);
+        self.jump_if_overloaded(overload, if_true, if_false);
         let (test, is_negated) = operator::emit_comparison(self, op, left_value, right_value);
         let (on_taken, on_not_taken) = order_targets(is_negated, if_true, if_false);
         let fields = [left_field, right_field];

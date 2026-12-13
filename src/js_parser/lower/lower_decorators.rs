@@ -51,6 +51,8 @@ struct ClassDecorators {
     evaluate: Expr,
     /// What the decorators returned.
     decorated: Ref,
+    /// Applies those of Python, after the class.
+    apply_late: Option<Expr>,
     /// Runs their extra initializers, once the class is bound to its name.
     run_extra_initializers: Expr,
 }
@@ -771,6 +773,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let rebind = self.assign_to(name.ref_, decorated, name.loc);
         out.push(self.expr_stmt(decorators.evaluate, stmt.loc));
         out.push(stmt);
+        out.extend(decorators.apply_late.map(|it| self.expr_stmt(it, stmt.loc)));
         out.push(self.expr_stmt(rebind, stmt.loc));
         out.push(self.expr_stmt(decorators.run_extra_initializers, stmt.loc));
     }
@@ -795,7 +798,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         let decorated = self.use_ref(decorators.decorated, expr.loc);
         let value = Expr::join_all_with_comma(&[
             decorators.evaluate,
-            expr,
+            (decorators.apply_late).map_or(expr, |it| Expr::join_all_with_comma(&[expr, it])),
             decorators.run_extra_initializers,
             decorated,
         ]);
@@ -1224,11 +1227,11 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 });
                 let this = p.new_expr(E::This {}, loc);
                 let member = p.new_expr(
-                    E::Index {
+                    E::Dot {
                         target: this,
-                        index: key,
-                        optional_chain: None,
-                        is_import_property_use: false,
+                        name: b"__decorators".into(),
+                        name_loc: loc,
+                        ..Default::default()
                     },
                     loc,
                 );
@@ -1287,12 +1290,28 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 };
                 let this = p.new_expr(E::This {}, loc);
                 let name = p.new_expr(E::EString::init(name), loc);
-                let decorated = p.decorate_element(init_ref, 0.0, name, dec, this, None, loc);
+                let flags = if p.options.features.keeps_overloads {
+                    32.0
+                } else {
+                    0.0
+                };
+                let decorated = p.decorate_element(init_ref, flags, name, dec, this, None, loc);
                 leading.push(p.assign_to(decorated_ref, decorated, loc));
+                let apply_late = p.options.features.keeps_overloads.then(|| {
+                    let args = [
+                        p.use_ref(init_ref, loc),
+                        p.new_expr(E::Number::new(-2.0), loc),
+                        p.new_expr(E::Number::new(0.0), loc),
+                        p.use_ref(decorated_ref, loc),
+                    ];
+                    let value = p.call_rt(loc, b"__runInitializers", &args);
+                    p.assign_to(decorated_ref, value, loc)
+                });
                 let decorated = p.use_ref(decorated_ref, loc);
                 class_decorators_result = Some(ClassDecorators {
                     evaluate,
                     decorated: decorated_ref,
+                    apply_late,
                     run_extra_initializers: p.run_initializers(init_ref, 1.0, decorated, loc),
                 });
             } else {

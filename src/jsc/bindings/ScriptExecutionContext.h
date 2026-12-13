@@ -86,6 +86,7 @@ public:
     // event loop, which is what then lets go of this context.
     void moduleGraphDestroyed();
     bool isContextThread();
+    static void prepareForFork();
 
     // Active objects are not garbage collected even if inaccessible, e.g. because their activity may result in callbacks being invoked.
     void stopActiveDOMObjects();

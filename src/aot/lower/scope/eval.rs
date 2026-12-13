@@ -251,7 +251,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         };
         let right = self.lower_expression(joined.right);
         self.set_position(self.file.hir[joined.expression].pos);
-        let text = self.emit_binary(BinOp::Add, left[0], right);
+        let text = self.emit_binary(joined.expression, BinOp::Add, left[0], right);
         Arguments::Values(smallvec![text])
     }
 

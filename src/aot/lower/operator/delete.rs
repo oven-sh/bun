@@ -2,7 +2,7 @@ use bun_sema::atom::Atom;
 use bun_sema::fold::Decision;
 use bun_sema::hir::{ExprId, ExprKind, MemberKey};
 
-use crate::ir::generated::RuntimeErrorKind;
+use crate::ir::generated::{OverloadedOperator, RuntimeErrorKind};
 use crate::ir::{BlockId, ValueId};
 use crate::lower::FunctionLowering;
 use crate::lower::expression::ShortCircuit;
@@ -81,5 +81,7 @@ fn delete_member(
         MemberKey::PrivateName(_) => return lowering.builder.boolean(true),
     };
     lowering.report_at_deletion(access);
-    lowering.emit_delete(base, name)
+    let operator = OverloadedOperator::DeleteItem;
+    let overload = lowering.overload_of_member(access, operator, base, name, None);
+    lowering.unless_overloaded(overload, |it| it.emit_delete(base, name))
 }

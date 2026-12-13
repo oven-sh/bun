@@ -1,3 +1,5 @@
+use core::ffi::c_void;
+
 use crate::{JSGlobalObject, JSValue, JsError};
 
 // All JSC__VM__* shims take only a `JSC::VM*` (and at most a
@@ -22,6 +24,14 @@ unsafe extern "C" {
     safe fn JSC__VM__setStartupJITDeferralScale(vm: &VM, scale: f64);
     safe fn JSC__VM__executionForbidden(vm: &VM) -> bool;
     safe fn JSC__VM__notifyNeedTermination(vm: &VM);
+    safe fn Bun__Python__mindsBlocking(vm: &VM) -> bool;
+    safe fn Bun__Python__mustStopBlocking() -> bool;
+    safe fn Bun__Python__waitForFile(vm: &VM, file: i32, nanoseconds: i64) -> bool;
+    fn Bun__Python__block(
+        vm: &VM,
+        call: unsafe extern "C" fn(*mut c_void),
+        context: *mut c_void,
+    ) -> bool;
     safe fn JSC__VM__enterOrderedScope(vm: &VM) -> u32;
     safe fn JSC__VM__leaveOrderedScope(vm: &VM, outer: u32);
     safe fn JSC__VM__isEntered(vm: &VM) -> bool;
@@ -47,6 +57,36 @@ impl Drop for OrderedScope<'_> {
 }
 
 impl VM {
+    pub fn python_minds_blocking(&self) -> bool {
+        Bun__Python__mindsBlocking(self)
+    }
+
+    /// Before a call that would block. They can run any script. -1 is no file, or no limit.
+    pub fn let_python_threads_run_until_readable(
+        &self,
+        file: i32,
+        nanoseconds: i64,
+    ) -> crate::JsResult<()> {
+        (Bun__Python__waitForFile(self, file, nanoseconds).then_some(()))
+            .ok_or(crate::JsError::Thrown)
+    }
+
+    /// # Safety
+    /// `job` does not have the VM: it could as well run on another thread.
+    pub unsafe fn let_python_threads_run_during<F: FnMut()>(
+        &self,
+        mut job: F,
+    ) -> crate::JsResult<()> {
+        unsafe extern "C" fn call<F: FnMut()>(job: *mut c_void) {
+            // SAFETY: the `job` below, which nothing else uses meanwhile.
+            let job = unsafe { &mut *job.cast::<F>() };
+            bun_sys::interruptible(|| Bun__Python__mustStopBlocking(), job);
+        }
+        // SAFETY: `call` runs before this returns.
+        let is_done = unsafe { Bun__Python__block(self, call::<F>, (&raw mut job).cast()) };
+        is_done.then_some(()).ok_or(crate::JsError::Thrown)
+    }
+
     pub fn ordered_scope(&self) -> OrderedScope<'_> {
         OrderedScope(self, JSC__VM__enterOrderedScope(self))
     }

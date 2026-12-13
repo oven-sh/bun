@@ -18,6 +18,7 @@ use crate::scan::scan_side_effects::SideEffects;
 use bun_alloc::ArenaVecExt as _;
 use bun_ast as js_ast;
 use bun_ast::flags as Flags;
+use bun_ast::python::may_be_object;
 use bun_ast::{E, Expr, ExprNodeIndex, ExprNodeList, G, Stmt, Symbol};
 
 // Local short-hands used heavily in the visitor bodies.
@@ -932,6 +933,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
 
                     *e = dot;
                     p.visit_expr_as(e, used_as);
+                    if p.options.features.keeps_overloads
+                        && let Data::EDot(visited) = e.data
+                        && visited.name_loc == e_.index.loc
+                        && !visited.can_be_removed_if_unused
+                        && visited.call_can_be_unwrapped_if_unused == E::CallUnwrap::Never
+                    {
+                        e_.target = visited.target;
+                        e_.is_import_property_use = visited.is_import_property_use;
+                        *e = expr;
+                    }
                     return;
                 }
             }
@@ -1037,6 +1048,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         // "enum A { B = 'b' }; a[A.B]" => "a.b"
                         if p.options.features.minify_syntax
                             && !p.options.features.is_library
+                            && !p.options.features.keeps_overloads
                             && s.is_identifier(p.arena)
                         {
                             let dot = p.new_expr(
@@ -1280,7 +1292,16 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                         }
 
                         if p.options.features.minify_syntax {
-                            if let Some(exp) = Expr::maybe_simplify_not(&e_.value, p.arena) {
+                            let is_overloadable = p.options.features.keeps_overloads
+                                && match e_.value.data {
+                                    Data::EUnary(inner) => may_be_object(&inner.value.data),
+                                    Data::EBinary(inner) if inner.op == Op::BinComma => true,
+                                    Data::EBinary(_) => may_be_object(&e_.value.data),
+                                    _ => false,
+                                };
+                            if !is_overloadable
+                                && let Some(exp) = Expr::maybe_simplify_not(&e_.value, p.arena)
+                            {
                                 *e = exp;
                                 return;
                             }
@@ -2449,6 +2470,9 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             p.visit_expr(arg);
         }
 
+        let gets_result_of_overload = p.options.features.keeps_overloads
+            && matches!(e_.args.slice(), [only] if may_be_object(&only.data)
+                && only.known_primitive() != js_ast::expr::PrimitiveType::Unknown);
         if p.options.features.minify_syntax {
             if let Some(minified) = js_ast::known_global::KnownGlobal::minify_global_constructor(
                 p.arena,
@@ -2456,6 +2480,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
                 &p.symbols,
                 expr.loc,
                 p.options.features.minify_whitespace,
+                gets_result_of_overload,
             ) {
                 *e = minified;
                 return;

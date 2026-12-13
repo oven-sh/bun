@@ -271,7 +271,11 @@ pub(crate) fn convert_stmts_for_chunk(
                             let other_source_index = record.source_index.get() as usize;
                             let flag = c.graph.meta.items_flags()[other_source_index];
                             let wrapper_ref = c.graph.ast.items_wrapper_ref()[other_source_index];
-                            if flag.wrap == WrapKind::Esm && wrapper_ref.is_valid() {
+                            if flag.wrap != WrapKind::Esm || !wrapper_ref.is_valid() {
+                            } else if c.is_beside_python(source_index) {
+                                let record = s.import_record_index;
+                                c.append_init_beside_python(bump, stmts, ast, record);
+                            } else {
                                 stmts
                                     .inside_wrapper_prefix
                                     .append_non_dependency(Stmt::alloc(
@@ -296,8 +300,12 @@ pub(crate) fn convert_stmts_for_chunk(
                             }
                         }
 
+                        let imports_python =
+                            record.flags.contains(ImportRecordFlags::IMPORTS_PYTHON);
                         if is_module_exports_of_wrapped_file {
-                            let value = if record.source_index.is_valid()
+                            let value = if imports_python {
+                                c.python_module(bump, record.source_index.get())
+                            } else if record.source_index.is_valid()
                                 && c.graph.ast.items_exports_kind()
                                     [record.source_index.get() as usize]
                                     != ExportsKind::Cjs
@@ -325,6 +333,11 @@ pub(crate) fn convert_stmts_for_chunk(
                             .contains(ImportRecordFlags::CALLS_RUNTIME_RE_EXPORT_FN)
                         {
                             let target: Expr = 'brk: {
+                                if imports_python {
+                                    let files = [record.source_index.get()];
+                                    break 'brk c.python_namespace_for_export_star(bump, &files);
+                                }
+
                                 if record.source_index.is_valid()
                                     && c.graph.ast.items_exports_kind()
                                         [record.source_index.get() as usize]
@@ -386,6 +399,10 @@ pub(crate) fn convert_stmts_for_chunk(
                                     },
                                     stmt.loc,
                                 ))?;
+                            stmts.inside_wrapper_prefix.keep_order(
+                                c.is_beside_python(source_index)
+                                    && matches!(target.data, bun_ast::ExprData::ERequireString(_)),
+                            );
                         }
 
                         // Remove the export star statement

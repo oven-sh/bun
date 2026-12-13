@@ -3189,7 +3189,15 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
-                Self::run_all_tests(reporter, vm, test_files);
+                let left = Self::run_all_tests(reporter, vm, test_files);
+                ran_parallel = !left.is_empty()
+                    && ParallelRunner::run_as_coordinator(
+                        reporter,
+                        vm,
+                        left,
+                        &mut *ctx,
+                        &mut coverage_options,
+                    )?;
             }
         }
 
@@ -3641,18 +3649,19 @@ impl TestCommand {
         }
     }
 
-    pub(crate) fn run_all_tests(
+    /// Returns the files that this process cannot run any more.
+    pub(crate) fn run_all_tests<'a>(
         reporter_: &'static CommandLineReporter,
-        vm_: &VirtualMachine,
-        files_: &[Interned],
-    ) {
+        vm_: &'a VirtualMachine,
+        files_: &'a [Interned],
+    ) -> &'a [Interned] {
         struct Context<'a> {
             reporter: &'static CommandLineReporter,
             vm: &'a VirtualMachine,
             files: &'a [Interned],
         }
         impl<'a> Context<'a> {
-            fn begin(&self) {
+            fn begin(&self) -> &'a [Interned] {
                 let reporter = self.reporter;
                 let vm = self.vm;
                 let files = self.files;
@@ -3685,6 +3694,9 @@ impl TestCommand {
                                 .bun_test_root
                                 .reset_preload_for_test_isolation();
                             crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                            if vm.test_isolation_state.is_spent.get() {
+                                return &files[i + 1..];
+                            }
                         }
                     }
                 }
@@ -3703,6 +3715,7 @@ impl TestCommand {
                     handle_top_level_test_error_before_javascript_start(&err);
                 }
                 reporter.record_timing(last.as_bytes(), started);
+                &[]
             }
         }
 
@@ -3714,7 +3727,7 @@ impl TestCommand {
                 files: files_,
             }
             .begin()
-        });
+        })
     }
 
     // Not inlined: the bytes of the resolver's result that nothing wrote are old stack, and the GC scans `run`'s frame while the file runs.

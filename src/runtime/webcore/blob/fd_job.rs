@@ -52,7 +52,10 @@ unsafe impl Waiter for Parked {
     }
 }
 
-static POLLER: LazyPoller<Parked> = LazyPoller::new();
+bun_core::statics_of_threads! {
+    pub(crate) fn did_fork;
+    static POLLER: LazyPoller<Parked> = LazyPoller::new();
+}
 
 pub(crate) struct FdJob<Op> {
     op: Op,

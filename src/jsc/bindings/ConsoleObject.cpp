@@ -1,5 +1,6 @@
 #include "root.h"
 
+#include <JavaScriptCore/PyHooks.h>
 #include "JavaScriptCore/ArgList.h"
 #include "headers.h"
 #include "ConsoleObject.h"
@@ -53,7 +54,7 @@ void ConsoleObject::messageWithTypeAndLevel(MessageType type, MessageLevel level
         jsArgs[i] = JSC::JSValue::encode(val);
     }
 
-    if (type == MessageType::Table && count >= 2 && !args->argumentAt(1).isUndefined() && !JSC::isJSArray(args->argumentAt(1))) [[unlikely]] {
+    if (type == MessageType::Table && count >= 2 && !args->argumentAt(1).isUndefined() && !args->argumentAt(1).inherits<JSC::JSArray>() && !(args->argumentAt(1).isCell() && JSC::Py::apparentType(args->argumentAt(1).asCell()) == JSC::DerivedArrayType)) [[unlikely]] {
         JSC::throwTypeError(globalObject, scope, "The \"properties\" argument must be an instance of Array."_s);
         return;
     }

@@ -378,6 +378,13 @@ pub(crate) fn scan_imports_and_exports(
             }
         }
 
+        for id in reachable.iter().map(|it| it.get() as usize) {
+            if this.bundles_python && loaders[id] == Loader::Python {
+                ast.exports_kind[id] = ExportsKind::EsmWithDynamicFallback;
+                meta.flags[id].wrap = WrapKind::Esm;
+            }
+        }
+
         // Step 2: Propagate dynamic export status for export star statements that
         // are re-exports from a module whose exports are not statically analyzable.
         // In this case the export star must be evaluated at run time instead of at
@@ -608,6 +615,10 @@ pub(crate) fn scan_imports_and_exports(
         // global-allocator `Vec`s (`part.dependencies`, `declared_symbols`),
         // which are thread-safe to grow per-row, and never pushes to the
         // arena-backed `PartList`/import-record columns.
+    }
+
+    if this.bundles_python {
+        this.create_python_namespaces(&reachable)?;
     }
 
     if FeatureFlags::HELP_CATCH_MEMORY_ISSUES {
@@ -1198,7 +1209,10 @@ pub(crate) fn scan_imports_and_exports(
                             // code should see "__esModule". This is an extremely complex
                             // and subtle set of transpiler interop issues. See for example
                             // https://github.com/evanw/esbuild/issues/1591.
-                            if kind == ImportKind::Require {
+                            if kind == ImportKind::Require
+                                && loaders[id] != Loader::Python
+                                && loaders[other_id] != Loader::Python
+                            {
                                 ast.import_records[id].as_mut_slice()[import_record_index as usize]
                                     .flags
                                     .insert(ImportRecordFlags::WRAP_WITH_TO_COMMONJS);

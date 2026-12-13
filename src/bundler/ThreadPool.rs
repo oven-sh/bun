@@ -152,7 +152,9 @@ impl ThreadPool {
         mut parse_task: Box<ParseTask<'_>>,
         schedule_fn: fn(&ThreadPoolLib::ThreadPool, ThreadPoolLib::Batch),
     ) {
-        if let ContentsOrFd::Contents(contents) = parse_task.contents_or_fd {
+        if let ContentsOrFd::Contents(contents) = parse_task.contents_or_fd
+            && parse_task.loader != Some(bun_ast::Loader::Python)
+        {
             parse_task.stage = ParseTaskStage::NeedsParse(CacheEntry {
                 contents,
                 file: None,

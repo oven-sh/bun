@@ -18,7 +18,8 @@ use crate::load::sources::{may_replace_evaluators, parsed_source};
 use crate::load::{PerProject, ProjectId, Sources};
 use crate::lower::{
     FileInputs, KnownHelpersLowered, LibraryFunctions, LoweredFile, LoweringInputs,
-    LoweringOptions, NamesCreatedOnExports, SaidTypes, lower_file, lower_file_that_throws,
+    LoweringOptions, NamesCreatedOnExports, Overloads, SaidTypes, lower_file,
+    lower_file_that_throws,
 };
 use crate::modules::{Library, LinkedProject, ModuleGraph, ModuleKind};
 use crate::report;
@@ -159,7 +160,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
         lowered
     }
 
-    fn lower(&self) -> CheckedProgram<Option<LoweredUnit>> {
+    fn lower(&self, is_repeated: bool) -> CheckedProgram<Option<LoweredUnit>> {
         let request = &CompileRequest {
             threads: self.threads,
             left_out_bodies: Some(&self.decided.left_out_bodies),
@@ -180,6 +181,7 @@ impl<'a, 'b, 's> ProjectToLower<'a, 'b, 's> {
             &driver::Passes {
                 count: driver::PassCount::TwoAboveBytesOfText(TEXT_BYTES_OF_ONE_PASS),
                 before_next: &|| self.inputs.said_types.forget(),
+                are_repeated: is_repeated,
             },
         )
     }
@@ -427,11 +429,21 @@ impl Build<'_> {
         files_to_lower.retain(|&file| reached.is_file_reached(file));
 
         self.clock.start(Stage::Lower);
-        let left_out = PerProject {
+        let left_out = || PerProject {
             application: bound.projects.application.left_out.functions.clone(),
             runtime: reached.left_out_functions.clone(),
         };
-        let checked = self.lower_projects(loaded, bound, &decided, left_out);
+        if self.provider.has_loaded_python() && !self.options.aot.checks_only {
+            self.overloads = Overloads::Everywhere;
+            let trial = self.lower_projects(loaded, bound, &decided, left_out(), true);
+            let lowered = trial.application.lowered.into_iter();
+            let lowered = lowered.chain(trial.runtime.lowered);
+            let units: Option<Vec<LinkUnit>> = lowered.map(|it| Some(*it.1?.unit)).collect();
+            if let Some(found) = units.and_then(|units| self.find_overloads(loaded, bound, units)) {
+                self.overloads = found;
+            }
+        }
+        let checked = self.lower_projects(loaded, bound, &decided, left_out(), false);
         LoweredApplication { decided, checked }
     }
 
@@ -494,6 +506,7 @@ impl Build<'_> {
         bound: &BoundBuild,
         decided: &PerProject<DecidedProject>,
         left_out: PerProject<FxHashSet<FunctionRef>>,
+        is_repeated: bool,
     ) -> PerProject<CheckedProgram<Option<LoweredUnit>>> {
         let library = loaded.project(ProjectId::Runtime).loaded.files();
         library.let_no_more_trees_go();
@@ -539,13 +552,13 @@ impl Build<'_> {
                         );
                         let (runtime, application) = match has_one_thread {
                             true => {
-                                let application = of_application.lower();
-                                (of_runtime.lower(), application)
+                                let application = of_application.lower(is_repeated);
+                                (of_runtime.lower(is_repeated), application)
                             }
                             false => run_on_one_thread_while(
                                 self.caches,
-                                || of_runtime.lower(),
-                                || of_application.lower(),
+                                || of_runtime.lower(is_repeated),
+                                || of_application.lower(is_repeated),
                             ),
                         };
                         if counts_instructions && instructions_of_all_threads().is_some() {
@@ -1142,6 +1155,7 @@ impl Build<'_> {
             options: self.lowering_options(),
             said_types: &SaidTypes::default(),
             alias_mentions: &AliasMentions::new(files.modules.len()),
+            overloads: &self.overloads,
         });
     }
 }

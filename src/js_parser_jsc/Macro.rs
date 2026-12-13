@@ -471,6 +471,12 @@ impl<'a> Run<'a> {
             T::String => self.coerce(T::String, value),
             T::Promise => self.coerce(T::Promise, value),
             _ => {
+                match value.python_to_cloneable(self.global)? {
+                    JSValue::NULL if value.is_array() => return self.coerce(T::Array, value),
+                    JSValue::NULL => {}
+                    plain if plain == value => return self.coerce(T::Object, value),
+                    plain => return self.run(plain.unwrap_boxed_primitive(self.global)?),
+                }
                 let name = value.get_class_info_name().unwrap_or(b"unknown");
 
                 self.log.add_error_fmt(

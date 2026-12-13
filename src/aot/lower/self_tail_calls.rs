@@ -10,6 +10,7 @@ use smallvec::SmallVec;
 
 use crate::ir::{BlockId, LocalVariable, PositionFlags, ValueId};
 use crate::lower::call::Arguments;
+use crate::lower::overload::Site;
 use crate::lower::scope::{BindingRef, Storage};
 use crate::lower::{FileLowering, FunctionLowering};
 
@@ -322,7 +323,10 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     } else {
                         argument
                     };
-                    let takes_default = held.is_none_or(|held| !is_never_undefined(hir, held));
+                    let takes_default = held.is_none_or(|held| {
+                        let result = Site::Result(hir.skip_type_assertions(held));
+                        !is_never_undefined(hir, held) || self.asks_for_overload(result)
+                    });
                     if takes_default || !bound.is_stable_binding(parameters[index].0) {
                         return None;
                     }

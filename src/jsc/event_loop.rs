@@ -305,18 +305,20 @@ impl Drop for EventLoopEnterNoCheckpointGuard<'_> {
 }
 
 /// RAII pairing for [`EventLoop::ref_keep_alive`] / [`EventLoop::unref_keep_alive`].
-struct KeptAlive<'a>(&'a EventLoop);
+struct KeptAlive<'a>(&'a EventLoop, u8);
 
 impl<'a> KeptAlive<'a> {
     fn new(loop_: &'a EventLoop) -> Self {
         loop_.ref_keep_alive();
-        Self(loop_)
+        Self(loop_, bun_core::fork::generation())
     }
 }
 
 impl Drop for KeptAlive<'_> {
     fn drop(&mut self) {
-        self.0.unref_keep_alive();
+        if self.1 == bun_core::fork::generation() {
+            self.0.unref_keep_alive();
+        }
     }
 }
 
@@ -1001,6 +1003,20 @@ impl EventLoop {
         }
     }
 
+    /// # Safety
+    /// See `bun_core::fork::overwrite`.
+    #[cfg(unix)]
+    pub(crate) unsafe fn forget_tasks(&self) {
+        self.release_pending_immediates();
+        drop(self.yield_tasks.take());
+        for queue in [&self.concurrent_tasks, &self.concurrent_plugin_requests] {
+            // SAFETY: fn contract.
+            unsafe { bun_core::fork::overwrite(queue, ConcurrentQueue::default()) };
+        }
+        while self.next_task().is_some() {}
+        self.concurrent_ref.store(0, Ordering::SeqCst);
+    }
+
     pub(crate) fn is_drained(&self) -> bool {
         !self.has_pending_tasks() && self.immediate_task_count() == 0
     }
@@ -1157,6 +1173,10 @@ impl EventLoop {
         }
         let _kept_alive = KeptAlive::new(self);
         self.auto_tick();
+    }
+
+    pub fn depth_of_callbacks(&self) -> isize {
+        self.entered_event_loop_count.get()
     }
 
     /// One turn for script that waits.

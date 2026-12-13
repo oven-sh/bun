@@ -136,7 +136,7 @@ pub(super) fn lower_assignment(
             let old = lowering.get_reference(&reference);
             let old = lowering.convert_through_assertions(target, old);
             let right = lowering.lower_expression(value);
-            let updated = lowering.emit_binary(op, old, right);
+            let updated = lowering.emit_binary(expression, op, old, right);
             lowering.set_position(lowering.file.hir[target].pos);
             lowering.put_reference(&reference, updated, Some(expression))
         }
@@ -236,7 +236,7 @@ fn lower_logical_assignment(
     let assign = lowering.create_block();
     let join = lowering.create_block();
     lowering.set_position(hir[expression].pos);
-    lowering.branch_on_logical_operator(old, operator, result, assign, join);
+    lowering.branch_on_logical_operator((target, old), operator, result, assign, join);
 
     lowering.continue_in(assign);
     let assigned = lowering.lower_assigned_value(target, value);
@@ -271,32 +271,14 @@ pub(super) fn lower_update(
     let is_postfix = matches!(op, UnOp::PostInc | UnOp::PostDec);
     let is_old_kept = is_postfix && usage == ResultUsage::Value;
     if let Some(value) =
-        lowering.try_lower_update_of_private_state(operand, is_increment, is_old_kept)
+        lowering.try_lower_update_of_private_state(expression, operand, is_increment, is_old_kept)
     {
         return value;
     }
     let reference = lowering.lower_reference(operand, KeyConversion::Once);
     let old = lowering.get_reference(&reference);
     let old = lowering.convert_through_assertions(operand, old);
-    let (is_increment, is_postfix) = match op {
-        UnOp::PreInc => (true, false),
-        UnOp::PreDec => (false, false),
-        UnOp::PostInc => (true, true),
-        UnOp::PostDec => (false, true),
-        _ => {
-            debug_assert!(false, "not an update operator");
-            return old;
-        }
-    };
-    let is_old_kept = is_postfix && usage == ResultUsage::Value;
-    let old = match is_old_kept {
-        true => lowering.builder.to_numeric(old),
-        false => old,
-    };
-    let updated = match is_increment {
-        true => lowering.builder.increment(old),
-        false => lowering.builder.decrement(old),
-    };
+    let (old, updated) = lowering.emit_step(expression, old, is_increment, is_old_kept);
     let stored = lowering.put_reference(&reference, updated, Some(expression));
     if is_old_kept { old } else { stored }
 }

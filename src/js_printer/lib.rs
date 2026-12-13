@@ -1424,6 +1424,8 @@ pub struct RequireOrImportMeta {
     pub wrapper_ref: Ref,
     pub exports_ref: Ref,
     pub is_wrapper_async: bool,
+    /// The wrapper is told whether it is called for `require()` or `import()`.
+    pub asks_whether_to_wait: bool,
     pub was_unwrapped_require: bool,
 }
 
@@ -2677,7 +2679,10 @@ pub(crate) mod __gated_printer {
                 if record.kind == ImportKind::Dynamic && meta.is_wrapper_async {
                     self.print_space_before_identifier();
                     self.print_symbol(meta.wrapper_ref);
-                    self.print(b"()");
+                    self.print(match meta.asks_whether_to_wait {
+                        true => b"(2)".as_slice(),
+                        false => b"()".as_slice(),
+                    });
                     if meta.exports_ref.is_valid() {
                         let _ = self.print_dot_then_prefix();
                         self.print_space_before_identifier();
@@ -2742,7 +2747,10 @@ pub(crate) mod __gated_printer {
                     if meta.wrapper_ref.is_valid() {
                         self.print_space_before_identifier();
                         self.print_symbol(meta.wrapper_ref);
-                        self.print(b"()");
+                        self.print(match meta.asks_whether_to_wait {
+                            true => b"(1)".as_slice(),
+                            false => b"()".as_slice(),
+                        });
 
                         if meta.exports_ref.is_valid() {
                             self.print(b",");
@@ -2773,6 +2781,9 @@ pub(crate) mod __gated_printer {
                         self.print_symbol(meta.exports_ref);
                         if wrap_with_to_cjs {
                             self.print(b")");
+                        }
+                        if record.flags.contains(ImportRecordFlags::IMPORTS_PYTHON) {
+                            self.print(b".default");
                         }
                     }
                 } else {
@@ -3029,7 +3040,10 @@ pub(crate) mod __gated_printer {
         }
 
         fn print_clause_item_as(&mut self, item: &js_ast::ClauseItem, as_: ClauseItemAs) {
-            let name = self.name_for_symbol(item.name.ref_);
+            let name = match item.name.ref_.is_valid() {
+                true => self.name_for_symbol(item.name.ref_),
+                false => item.original_name.slice(),
+            };
 
             match as_ {
                 ClauseItemAs::Import => {
@@ -5697,7 +5711,10 @@ pub(crate) mod __gated_printer {
                             id
                         };
                         for item in slice_of(s.items).iter() {
-                            let name = self.name_for_symbol(item.name.ref_);
+                            let name = match item.name.ref_.is_valid() {
+                                true => self.name_for_symbol(item.name.ref_),
+                                false => item.original_name.slice(),
+                            };
                             let mi = self.module_info().expect("infallible: module_info enabled");
                             let alias_id = mi.str(item.alias.slice());
                             let name_id = mi.str(name);

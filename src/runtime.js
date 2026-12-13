@@ -27,7 +27,7 @@ function __accessProp(key) {
 export var __reExport = (target, mod, secondTarget) => {
   // An external CommonJS re-export target may set "module.exports" to null,
   // undefined, or a primitive; only objects and functions have named exports.
-  var keys = (mod && typeof mod === "object") || typeof mod === "function" ? __getOwnPropNames(mod) : [];
+  var keys = Object(mod) === mod ? __getOwnPropNames(mod) : [];
   for (let key of keys)
     if (!__hasOwnProp.call(target, key) && key !== "default")
       __defProp(target, key, {
@@ -56,21 +56,21 @@ var __toESMCache_esm;
 // except outside node mode when "__esModule" is truthy and the module has its
 // own "default" property. `bun run` uses the same rule.
 export var __toESM = (mod, isNodeMode, target) => {
-  var canCache = mod != null && typeof mod === "object";
+  var canCache = mod !== null && typeof mod === "object";
   if (canCache) {
     var cache = isNodeMode ? (__toESMCache_node ??= new WeakMap()) : (__toESMCache_esm ??= new WeakMap());
     var cached = cache.get(mod);
-    if (cached) return cached;
+    if (cached !== void 0) return cached;
   }
-  target = mod != null ? __create(__getProtoOf(mod)) : {};
+  target = __create(__getProtoOf(mod ?? {}));
   const to =
-    isNodeMode || !mod || !mod.__esModule || !__hasOwnProp.call(mod, "default")
+    isNodeMode || !mod?.__esModule || !__hasOwnProp.call(mod, "default")
       ? __defProp(target, "default", { value: mod, enumerable: true })
       : target;
 
   // A CommonJS module may legitimately set "module.exports" to null,
   // undefined, or a primitive; only objects and functions have named exports.
-  if ((mod && typeof mod === "object") || typeof mod === "function")
+  if (Object(mod) === mod)
     for (let key of __getOwnPropNames(mod))
       if (!__hasOwnProp.call(to, key))
         __defProp(to, key, {
@@ -90,7 +90,7 @@ export var __toCommonJS = from => {
     desc;
   if (entry) return entry;
   entry = __defProp({}, "__esModule", { value: true });
-  if ((from && typeof from === "object") || typeof from === "function")
+  if (Object(from) === from)
     for (var key of __getOwnPropNames(from))
       if (!__hasOwnProp.call(entry, key))
         __defProp(entry, key, {
@@ -190,7 +190,14 @@ export var __merge = (props, defaultProps) => {
       : __mergeDefaultProps(props, defaultProps);
 };
 
+var __adaptPython = (decorators, adapt = globalThis[Symbol.for("python.decorator")]) =>
+  adapt ? decorators.map(adapt) : decorators;
+
+// An object of Python can be false.
+var __isSet = value => Object(value) === value || value;
+
 export var __legacyDecorateClassTS = function (decorators, target, key, desc) {
+  decorators = __adaptPython(decorators);
   var c = arguments.length,
     r = c < 3 ? target : desc === null ? (desc = Object.getOwnPropertyDescriptor(target, key)) : desc,
     d;
@@ -198,8 +205,9 @@ export var __legacyDecorateClassTS = function (decorators, target, key, desc) {
     r = Reflect.decorate(decorators, target, key, desc);
   else
     for (var i = decorators.length - 1; i >= 0; i--)
-      if ((d = decorators[i])) r = (c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key)) || r;
-  return (c > 3 && r && Object.defineProperty(target, key, r), r);
+      if (__isSet((d = decorators[i])) && __isSet((d = c < 3 ? d(r) : c > 3 ? d(target, key, r) : d(target, key))))
+        r = d;
+  return (c > 3 && __isSet(r) && Object.defineProperty(target, key, r), r);
 };
 
 export var __legacyDecorateParamTS = (index, decorator) => (target, key) => decorator(target, key, index);
@@ -242,12 +250,12 @@ export var __privateMethod = (obj, member, method) => (__accessCheck(obj, member
 
 export var __decoratorStart = base => [, , , __create(base?.[__knownSymbol("metadata")] ?? null)];
 var __decoratorStrings = ["class", "method", "getter", "setter", "accessor", "field", "value", "get", "set"];
-var __expectFn = fn => (fn !== void 0 && typeof fn !== "function" ? __typeError("Function expected") : fn);
+var __expectFn = fn => fn !== void 0 && (typeof fn === "function" || __typeError("Function expected"));
 var __decoratorContext = (kind, name, done, metadata, fns) => ({
   kind: __decoratorStrings[kind],
   name,
   metadata,
-  addInitializer: fn => (done._ ? __typeError("Already initialized") : fns.push(__expectFn(fn || null))),
+  addInitializer: fn => (done._ ? __typeError("Already initialized") : __expectFn(fn ?? null) && fns.push(fn)),
 });
 export var __decoratorMetadata = (array, target) => __defNormalProp(target, __knownSymbol("metadata"), array[3]);
 export var __runInitializers = (array, flags, self, value) => {
@@ -261,6 +269,7 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
     done,
     ctx,
     access,
+    python,
     k = flags & 7,
     s = !!(flags & 8),
     p = !!(flags & 16);
@@ -287,6 +296,7 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
         name,
       ));
   k ? p && k < 4 && __name(extra, (k > 2 ? "set " : k > 1 ? "get " : "") + name) : __name(target, name);
+  decorators = __adaptPython(decorators);
 
   for (var i = decorators.length - 1; i >= 0; i--) {
     ctx = __decoratorContext(k, name, (done = {}), array[3], extraInitializers);
@@ -294,13 +304,15 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
     if (k) {
       ((ctx.static = s),
         (ctx.private = p),
-        (access = ctx.access = { has: p ? x => __privateIn(target, x) : x => name in x }));
+        (access = ctx.access = { has: p ? x => __privateIn(target, x) : x => Reflect.has(x, name) }));
       if (k ^ 3)
         access.get = p
           ? x => (k ^ 1 ? __privateGet : __privateMethod)(x, target, k ^ 4 ? extra : desc.get)
-          : x => x[name];
+          : x => Reflect.get(x, name);
       if (k > 2)
-        access.set = p ? (x, y) => __privateSet(x, target, y, k ^ 4 ? extra : desc.set) : (x, y) => (x[name] = y);
+        access.set = p
+          ? (x, y) => __privateSet(x, target, y, k ^ 4 ? extra : desc.set)
+          : (x, y) => (Reflect.set(x, name, y) ? y : __typeError("Attempted to assign to readonly property."));
     }
 
     it = (0, decorators[i])(
@@ -308,6 +320,9 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
       ctx,
     );
     done._ = 1;
+    // Python replaces the whole property, and it decorates a class that has its static fields.
+    if ((fn = ctx.__python__) && !k) flags ? (array[-1] || (array[-1] = [])).push(fn) : (it = fn(target));
+    else if (fn || it !== void 0) python = fn;
 
     if (k ^ 4 || it === void 0)
       __expectFn(it) && (k > 4 ? initializers.unshift(it) : k ? (p ? (extra = it) : (desc[key] = it)) : (target = it));
@@ -320,7 +335,7 @@ export var __decorateElement = (array, flags, name, decorators, target, extra) =
 
   return (
     k || __decoratorMetadata(array, target),
-    desc && __defProp(target, name, desc),
+    desc && __defProp(target, name, python || desc),
     p ? (k ^ 4 ? extra : desc) : target
   );
 };

@@ -12,6 +12,7 @@ use smallvec::SmallVec;
 use super::call::emit_call;
 use super::known_call::resolve_input;
 use super::member::PropertyName;
+use super::overload::Site;
 use super::{FileLowering, FunctionLowering};
 use crate::builtins::id::BuiltinId;
 use crate::ir::{BlockId, FunctionKey, TypeTable, ValueId, WellKnownSymbol};
@@ -204,7 +205,11 @@ impl FileLowering<'_, '_, '_, '_> {
         };
         let asks = of_kind(ExprTag::NewTarget);
         let calls = of_kind(ExprTag::Call);
+        let mut returns = bound.ids(bound.fns[parent.function.idx()].returns);
+        let answers =
+            |it: StmtId| matches!(hir[it].kind, StmtKind::Return(value) if value.is_some());
         asks.is_empty()
+            && !(hir.meets_python && returns.any(answers))
             && calls.into_iter().all(|call| {
                 bound.eval_scope(call).is_none() && find_super_call(hir, bound, call).is_none()
             })
@@ -300,6 +305,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         self.set_position(hir[call].pos);
         self.file.known_helpers_lowered.calls += 1;
         let unexpected = self.create_block();
+        let overload = self.overload_of_test_by_helper(Site::Conversion(call), this);
+        self.leave_if_overloaded(overload, unexpected);
         let made =
             self.emit_construction_by_parent(this, own, &arguments, parent, check, unexpected);
         let join = self.create_block();
@@ -384,6 +391,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let name = self.file.bound.symbol(written.name).name;
         let own = self.get_binding(Binding::Symbol(written.name), name);
         let unexpected = lowered.slow_path;
+        let overload = self.overload_of_test_by_helper(Site::Conversion(call), this);
+        self.leave_if_overloaded(overload, unexpected);
         let result =
             self.emit_construction_by_parent(this, own, &arguments, parent, check, unexpected);
         Some(self.finish_with_slow_path(lowered, result))

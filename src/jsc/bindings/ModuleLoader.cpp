@@ -351,13 +351,15 @@ static OnLoadResult handleOnLoadResultNotPromise(Zig::GlobalObject* globalObject
                     loader = BunLoaderTypeText;
                 } else if (loaderString == "css"_s) {
                     loader = BunLoaderTypeCSS;
+                } else if (loaderString == "python"_s) {
+                    loader = BunLoaderTypePython;
                 }
             }
         }
     }
 
     if (loader == BunLoaderTypeNone) [[unlikely]] {
-        throwException(globalObject, scope, createError(globalObject, "Expected loader to be one of \"js\", \"jsx\", \"object\", \"ts\", \"tsx\", \"json\", \"jsonc\", \"json5\", \"toml\", \"yaml\", \"xml\", \"text\", \"md\", or \"css\""_s));
+        throwException(globalObject, scope, createError(globalObject, "Expected loader to be one of \"js\", \"jsx\", \"object\", \"ts\", \"tsx\", \"json\", \"jsonc\", \"json5\", \"toml\", \"yaml\", \"xml\", \"text\", \"md\", \"css\", or \"python\""_s));
         result.value.error = scope.exception();
         (void)scope.tryClearException();
         return result;
@@ -475,7 +477,9 @@ static JSValue handleVirtualModuleResult(
             RETURN_IF_EXCEPTION(scope, {});
             return commonJSModule;
         }
-        JSC::JSPromise* pending = Bun::runModuleMock(globalObject, moduleMock, specifier->toWTFString(BunString::ZeroCopy), !allowPromise || commonJSModule);
+        String key = specifier->toWTFString(BunString::ZeroCopy);
+        bool mayWait = allowPromise || (vm.synchronousModuleQueue() && vm.synchronousModuleQueue()->mayBeLeftPending && Bun::moduleMockImportsByKey(globalObject, key));
+        JSC::JSPromise* pending = Bun::runModuleMock(globalObject, moduleMock, key, !mayWait || commonJSModule);
         RETURN_IF_EXCEPTION(scope, {});
         if (pending)
             virtualModuleResult = pending;
@@ -907,6 +911,10 @@ JSValue fetchCommonJSModule(
     RETURN_IF_EXCEPTION(scope, {});
 
     if (Bun::hasCompiledModules() && !target->moduleGraph()) [[unlikely]] {
+        String key = keyOfPythonFileInExecutable(specifierWtfString);
+        RETURN_IF_EXCEPTION(scope, {});
+        if (!key.isNull() && !typeAttribute)
+            RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, key));
         String requesterPath = Bun::requesterForRequire(target, referrer ? referrer->toWTFString(BunString::ZeroCopy) : String());
         JSC::AOT::ModuleRequesterScope requesterScope(globalObject, requesterPath);
         bool hasRun = requireCompiledModule(globalObject, target, specifierWtfString, !!typeAttribute);
@@ -963,7 +971,7 @@ JSValue fetchCommonJSModule(
             return requireVirtualModule(globalObject, scope, loader, target, virtualModuleResult, res, &specifier, specifierWtfString, referrer, fetch, wasModuleMock);
     }
 
-    if (specifierWtfString.startsWith("python:"_s))
+    if (auto* entry = loader->registryEntry(JSC::Identifier::fromString(vm, specifierWtfString)); specifierWtfString.startsWith("python:"_s) || (entry && entry->record() && entry->record()->isPythonModule()))
         RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, specifierWtfString));
 
     if (hasAlreadyLoadedESMVersionSoWeShouldntTranspileItTwice(vm, loader, specifierWtfString)) {
@@ -1059,7 +1067,8 @@ JSValue fetchCommonJSModuleNonBuiltin(
         target->hasEvaluated = true;
         RELEASE_AND_RETURN(scope, target);
     } else if (res->result.value.tag == SyntheticModuleType::PythonModule) {
-        RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, res->result.value.source_code.toWTFString(BunString::NonNull)));
+        setTextOfPythonModule(globalObject, specifierWtfString, res->result.value.source_code.toWTFString());
+        RELEASE_AND_RETURN(scope, requirePythonModule(globalObject, target, specifierWtfString));
     } else if (res->result.value.tag == SyntheticModuleType::CommonJSCustomExtension) {
         if constexpr (isExtension) {
             ASSERT_NOT_REACHED();
@@ -1379,7 +1388,7 @@ static JSValue fetchESMSourceCode(
 
     if (String key = specifier->toWTFString(BunString::ZeroCopy); !pluginContents && key.startsWith("python:"_s)) {
         res->success = true;
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, key, key)));
+        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, key)));
     }
 
     const bool useIsolationCache = Bun::IsolatedModuleCache::canUse(vm, bunVM, typeAttribute);
@@ -1477,7 +1486,8 @@ static JSValue fetchESMSourceCode(
         RELEASE_AND_RETURN(scope, rejectOrResolve(createJSValueModuleSourceCode(vm, value, specifier->toWTFString(BunString::ZeroCopy))));
     }
     if (res->result.value.tag == SyntheticModuleType::PythonModule) {
-        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, specifier->toWTFString(BunString::ZeroCopy), res->result.value.source_code.toWTFString(BunString::NonNull))));
+        setTextOfPythonModule(globalObject, specifier->toWTFString(), res->result.value.source_code.toWTFString());
+        RELEASE_AND_RETURN(scope, rejectOrResolve(createPythonModuleSourceCode(vm, specifier->toWTFString(BunString::ZeroCopy))));
     }
     // TOML and JSONC may go through here
     else if (res->result.value.tag == SyntheticModuleType::ExportsObject) {

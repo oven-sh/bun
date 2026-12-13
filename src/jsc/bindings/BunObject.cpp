@@ -1,6 +1,7 @@
 #include "root.h"
 
 #include "JavaScriptCore/HeapProfiler.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/AOTMembersLeftOut.h>
 #include <JavaScriptCore/HeapSnapshotBuilder.h>
 #include "ZigGlobalObject.h"
@@ -134,6 +135,8 @@ JSC::EncodedJSValue flattenArrayOfBuffersIntoArrayBufferOrUint8Array(JSGlobalObj
 
     auto throwScope = DECLARE_THROW_SCOPE(vm);
 
+    arrayValue = JSC::Py::genuineIf(JSC::DerivedArrayType, arrayValue);
+    RETURN_IF_EXCEPTION(throwScope, {});
     auto array = dynamicDowncast<JSC::JSArray>(arrayValue);
     if (!array) [[unlikely]] {
         throwTypeError(lexicalGlobalObject, throwScope, "Argument must be an array"_s);
@@ -751,6 +754,12 @@ JSC_DEFINE_HOST_FUNCTION(functionBunSleep,
     auto& vm = JSC::getVM(globalObject);
 
     JSC::JSValue millisecondsValue = callFrame->argument(0);
+
+    if (millisecondsValue.isObject()) {
+        auto scope = DECLARE_THROW_SCOPE(vm);
+        millisecondsValue = Py::genuineIf(JSDateType, millisecondsValue);
+        RETURN_IF_EXCEPTION(scope, {});
+    }
 
     if (millisecondsValue.inherits<JSC::DateInstance>()) {
         auto now = MonotonicTime::now();

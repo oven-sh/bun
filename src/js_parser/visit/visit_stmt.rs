@@ -1935,7 +1935,8 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             }
 
             // TODO: more if statement syntax minification
-            let can_remove_test = p.expr_can_be_removed_if_unused(&data.test);
+            let can_remove_test = p.expr_can_be_removed_if_unused(&data.test)
+                && !SideEffects::asks_for_truth(p, data.test);
             match data.yes.data {
                 StmtData::SExpr(yes_expr) => {
                     if yes_expr.value.is_missing() {

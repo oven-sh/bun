@@ -1716,7 +1716,7 @@ fn function_source_folds_constants() {
             .collect()
     };
     let expected = "function shown(o) {\n  return [o.a, o.b, o.c, o.d, o.e, o.f, o.g,\n  \
-        o.h, (o.i++, true) ? o.j : o.k, (o.i++, 1) && o.l, [] && o.m];\n}";
+        o.h, (o.i++, true) ? o.j : 0, (o.i++, 1) && o.l, [] && o.m];\n}";
     let shown = texts_of("a.js", operators);
     assert!(shown.iter().any(|it| it == expected), "{shown:#?}");
     let shown = texts_of("a.ts", text);

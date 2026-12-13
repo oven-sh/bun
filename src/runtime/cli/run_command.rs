@@ -1513,7 +1513,7 @@ impl Run<'_> {
         };
         let loaded = match has_type_errors {
             true => None,
-            false if crate::python::is_main(entry) => crate::python::run_main(vm, entry),
+            false if crate::python::is_main(vm, entry) => crate::python::start_main(vm, entry),
             false => Some(vm.load_entry_point(entry)),
         };
         match loaded {
@@ -1553,6 +1553,7 @@ impl Run<'_> {
             }
             Some(Err(err)) => entry_point_load_failed(vm, &err.into()),
         }
+        crate::python::run_main_if_due(vm);
 
         // Drop what transpiling and linking the entry graph left behind before settling into the event loop. A
         // standalone executable has no transpiler garbage, and its unlinked code blocks came from the embedded bytecode
@@ -1586,12 +1587,14 @@ impl Run<'_> {
                         .update(|ran| ran | (vm.unhandled_error_counter.get() > 0));
                     vm.tick();
                     vm.report_exception_in_hot_reloaded_module_if_needed();
+                    crate::python::run_main_if_due(vm);
                     vm.auto_tick_active();
                 }
                 vm.on_before_exit();
                 vm.report_exception_in_hot_reloaded_module_if_needed();
                 // Watcher arm keeps the process alive across reloads.
                 vm.event_loop().tick_possibly_forever();
+                crate::python::run_main_if_due(vm);
             }
         } else {
             while vm.is_event_loop_alive() {

@@ -53,7 +53,7 @@
 // CHECK-LABEL: function {{*}}name="parenthesizedChainThenMemberTag"
 // CHECK: = Call {{*}}calleeName="(o?.a).t"
 // CHECK-LABEL: function {{*}}name="parenthesizedChainThenString"
-// CHECK: = Call {{*}}calleeName="(o?.a).m"
+// CHECK: = Call {{*}}calleeName="(o?.a)[{{*}}m{{*}}]"
 // CHECK-LABEL: function {{*}}name="parenthesizedLongerChainThenMember"
 // CHECK: = Call {{*}}calleeName="(o?.a.b).m"
 // CHECK-LABEL: function {{*}}name="tooLong"

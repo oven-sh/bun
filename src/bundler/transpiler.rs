@@ -1323,6 +1323,7 @@ impl<'a> Transpiler<'a> {
                 // when targeting Bun there is no need to lower them.
                 opts.features.lower_using = !target.is_bun();
                 opts.features.ascii_only = target.is_bun();
+                opts.features.keeps_overloads = target.is_bun();
 
                 opts.features.inject_jest_globals = this_parse.inject_jest_globals;
                 opts.features.is_test_entry_point = this_parse.is_test_entry_point;

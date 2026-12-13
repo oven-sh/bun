@@ -242,7 +242,7 @@ pub struct RareData {
 
     // proxy_env_storage moved to VirtualMachine — see comment there on why
     // lazy RareData creation raced with worker spawn.
-    spawn_sync_event_loop_: OnceCell<Box<SpawnSyncEventLoop>>,
+    spawn_sync_event_loops: JsCell<Vec<Box<SpawnSyncEventLoop>>>,
 
     pub path_buf: JsCell<PathBuf>,
 }
@@ -273,7 +273,7 @@ impl Default for RareData {
             node_quic_callbacks: JsCell::new(Strong::empty()),
             default_csrf_secret: OnceCell::new(),
             tls_default_ciphers: JsCell::new(None),
-            spawn_sync_event_loop_: OnceCell::new(),
+            spawn_sync_event_loops: JsCell::new(Vec::new()),
             path_buf: JsCell::default(),
         }
     }
@@ -736,14 +736,22 @@ impl RareData {
             .with_mut(|hooks| hooks.push(CleanupHook::from(global_this, ctx, func)));
     }
 
-    /// `None` if the loop cannot be created; nothing is cached, so a later call retries.
+    #[cfg(unix)]
+    pub(crate) fn did_fork(&self) {
+        self.entropy_cache.set(None);
+        self.spawn_sync_event_loops.take().leak();
+    }
+
+    /// One that no other Python thread waits in. `None` if the loop cannot be created; nothing is cached, so a later call retries.
     pub fn spawn_sync_event_loop(&self, vm: &VirtualMachine) -> Option<&SpawnSyncEventLoop> {
-        if self.spawn_sync_event_loop_.get().is_none() {
+        let loops = &self.spawn_sync_event_loops;
+        let unused = || loops.get().iter().find(|it| !it.is_prepared.get());
+        if unused().is_none() {
             // SAFETY: `self` keeps it, and is dropped with the VM.
             let el = unsafe { SpawnSyncEventLoop::init(vm) }?;
-            let _ = self.spawn_sync_event_loop_.set(el);
+            loops.with_mut(|loops| loops.push(el));
         }
-        self.spawn_sync_event_loop_.get().map(|el| &**el)
+        unused().map(|el| &**el)
     }
 
     // ── watch-mode listen sockets ─────────────────────────────────────────

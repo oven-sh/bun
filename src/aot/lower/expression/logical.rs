@@ -4,6 +4,7 @@ use smallvec::SmallVec;
 use super::{Evaluation, ResultUsage, Tail, is_decided};
 use crate::ir::{BlockId, LocalVariable, TypeTable, ValueId};
 use crate::lower::FunctionLowering;
+use crate::lower::overload::Expects;
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub(super) enum LogicalOperator {
@@ -76,14 +77,14 @@ fn is_written_as_boolean(kind: ExprKind) -> bool {
 impl FunctionLowering<'_, '_, '_, '_, '_> {
     pub(super) fn branch_on_logical_operator(
         &mut self,
-        left: ValueId,
+        (tested, left): (ExprId, ValueId),
         operator: LogicalOperator,
         result: Option<LocalVariable>,
         right: BlockId,
         join: BlockId,
     ) {
         let split = match operator {
-            LogicalOperator::And | LogicalOperator::Or => self.split_on_truthiness(left),
+            LogicalOperator::And | LogicalOperator::Or => self.split_on_truth_of(tested, left),
             LogicalOperator::Nullish => self.split_on_type(left, TypeTable::NULLISH),
         };
         let (right_edge, short_circuit_edge, short_circuit_value) = match operator {
@@ -109,6 +110,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         let result = self.builder.create_variable(None);
         let right = self.create_block();
         let join = self.create_block();
+        let left = (ExprId::NONE, left);
         self.branch_on_logical_operator(left, LogicalOperator::Nullish, Some(result), right, join);
         self.continue_in(right);
         let made = make(self);
@@ -126,6 +128,26 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
     ) -> ValueId {
         let hir = self.file.hir;
         let decisions = self.file.decisions();
+        if usage != ResultUsage::Value
+            && self.expects != Expects::NoPython
+            && let ExprKind::Binary {
+                op: op @ (BinOp::And | BinOp::Or),
+                left,
+                right,
+            } = hir[expression].kind
+            && !decisions.is_dead_expr(right)
+        {
+            let (rhs, join) = (self.create_block(), self.create_block());
+            match op {
+                BinOp::And => self.lower_condition(left, rhs, join),
+                _ => self.lower_condition(left, join, rhs),
+            }
+            self.continue_in(rhs);
+            self.lower_for_effect(right, usage);
+            self.jump(join);
+            self.continue_in(join);
+            return self.builder.undefined();
+        }
         let mut spine: SmallVec<[(ExprId, LogicalOperator, ExprId); 4]> = SmallVec::new();
         let mut innermost = expression;
         while let ExprKind::Binary { op, left, right } = hir[innermost].kind {
@@ -145,6 +167,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         spine.retain(|&mut (_, _, right)| !decisions.is_dead_expr(right));
         spine.reverse();
         let passes_by_operators = spine.len() > 1
+            && !self.file.has_overloaded_test(expression)
             && std::iter::once(innermost)
                 .chain(spine[..spine.len() - 1].iter().map(|&(_, _, right)| right))
                 .any(|tested| !is_written_as_boolean(hir[tested].kind));
@@ -171,6 +194,7 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
             Some(exit) => self.lower_expression_in(innermost, Evaluation::in_chain(exit, Tail::No)),
             None => self.lower_expression(innermost),
         };
+        let mut tested = innermost;
         for (number, &(node, operator, right)) in spine.iter().enumerate() {
             self.set_position(hir[node].pos);
             let is_outermost = node == expression;
@@ -181,7 +205,8 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                 true => goes_at_once[number],
                 false => (result, join),
             };
-            self.branch_on_logical_operator(value, operator, result_at_once, rhs, at_once);
+            let left = (std::mem::replace(&mut tested, node), value);
+            self.branch_on_logical_operator(left, operator, result_at_once, rhs, at_once);
             if let Some(exit) = exit_of_chain.take() {
                 self.continue_in(exit);
                 match (operator, result_at_once) {

@@ -35,6 +35,7 @@ pub fn check_and_lower<'s, T: Send>(
         &Passes {
             count: PassCount::Exactly(1),
             before_next: &|| {},
+            are_repeated: false,
         },
     )
 }
@@ -73,6 +74,8 @@ type LowerFile<'a, 's, T> =
 pub struct Passes<'a> {
     pub count: PassCount,
     pub before_next: &'a (dyn Fn() + Sync),
+    /// The same files are going to be lowered once more.
+    pub are_repeated: bool,
 }
 
 #[derive(Copy, Clone)]
@@ -141,7 +144,7 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
                 note_commit(file, product);
             }
         },
-        frees_tree: &|_| true,
+        frees_tree: &|_| !passes.are_repeated,
         is_last_pass: &|| passes_left.load(Ordering::Relaxed) == 0,
         note_cycles_entered: Some(&|file, cycles| {
             loaded.note_cycles_entered(LOWERING_ROUNDS, file, cycles);
@@ -166,7 +169,8 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
     let parts = cut_into_passes(files, to_check, pass_count);
     let logs = parts.len() > 1 && bun_core::env_var::BUN_JSC_logAOTPhaseTimes.get() == Some(true);
     let mut report: Option<crate::Report> = None;
-    passes_left.store(parts.len(), Ordering::Relaxed);
+    let pass_count = parts.len() + usize::from(passes.are_repeated);
+    passes_left.store(pass_count, Ordering::Relaxed);
     for part in parts {
         let began = std::time::Instant::now();
         if passes_left.fetch_sub(1, Ordering::Relaxed) == 1 {
@@ -208,10 +212,16 @@ pub fn check_and_lower_noting_commits<'s, T: Send>(
         });
     }
     let report = report.expect("there is a first pass");
-    files.watch_no_more();
-    for &file in &read_by_every_task {
-        // SAFETY: every task has ended, and nothing reads a tree after them.
-        unsafe { files.free_tree(file) };
+    if passes.are_repeated {
+        // SAFETY: as between passes.
+        unsafe { loaded.renew_checker(&|count, each| host.parallel(count, each)) };
+        loaded.forget_cycles_entered(LOWERING_ROUNDS);
+    } else {
+        files.watch_no_more();
+        for &file in &read_by_every_task {
+            // SAFETY: every task has ended, and nothing reads a tree after them.
+            unsafe { files.free_tree(file) };
+        }
     }
     let mut lowered: Vec<(FileId, T)> = files_to_lower
         .iter()

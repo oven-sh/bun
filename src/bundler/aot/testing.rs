@@ -104,6 +104,7 @@ pub fn with_front_end_inputs<R>(
             runs_in_place: inputs.options.runs_in_place,
             loads_code_from_disk: inputs.options.loads_code_from_disk,
             root_directory: Box::from(&options.paths.root_directory[..]),
+            main: None,
         },
     );
     let result = then(&options, &services, log);

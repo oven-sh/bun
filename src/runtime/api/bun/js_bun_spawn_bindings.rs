@@ -960,6 +960,7 @@ fn spawn_maybe_sync(
         && extra_fds.is_empty()
         && !jsc_vm.auto_killer.enabled.get()
         && !jsc_vm.is_inspector_enabled()
+        && !jsc_vm.jsc_vm().python_minds_blocking()
         && !bun_core::env_var::feature_flag::BUN_FEATURE_FLAG_DISABLE_SPAWNSYNC_FAST_PATH
             .get()
             .unwrap_or(false);
@@ -1633,11 +1634,12 @@ fn spawn_maybe_sync(
 
             // Tick the isolated event loop without passing timeout to avoid blocking
             // The timeout check is done at the top of the loop
-            match sync_loop.tick_with_timeout(if has_timespec && !did_timeout {
-                Some(&absolute_timespec)
-            } else {
-                None
-            }) {
+            let timeout = (has_timespec && !did_timeout).then_some(&absolute_timespec);
+            #[cfg(unix)]
+            if sync_loop.let_python_threads_run(timeout).is_err() {
+                let _ = subprocess.try_kill(bun_sys::SignalCode::SIGKILL);
+            }
+            match sync_loop.tick_with_timeout(timeout) {
                 TickState::Completed => {}
                 TickState::Timeout => {
                     now = Timespec::now(TimespecMockMode::ForceRealTime);

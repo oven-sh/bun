@@ -20,19 +20,63 @@ use crate::node::fs::{
 /// Returns bindings to call jsc.Node.fs.NodeFS.<function>.
 /// Async calls use a thread pool.
 
-fn run_sync_with<R: FsReturn, A: FsArgument>(
+fn run_sync_with<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
     cx: &mut JsScope<'_>,
     args: &[JsLocal<'_>],
     dispatch: impl FnOnce(&A) -> Maybe<R>,
-) -> JsResult<JSValue> {
+) -> JsResult<JSValue>
+where
+    Op<{ F }>: NodeFSDispatch<R, A>,
+{
+    use NodeFSFunctionEnum::{AppendFile, Open, Read, ReadFile, Readv, Write, WriteFile, Writev};
     let global = cx.global();
     let vm: &VirtualMachine = global.bun_vm();
+    if matches!(
+        F,
+        Open | Read | Readv | ReadFile | Write | Writev | WriteFile | AppendFile
+    ) && vm.jsc_vm().python_minds_blocking()
+    {
+        return run_beside_python::<R, A, F>(global, JsLocal::to_js_slice(args));
+    }
     let mut slice = ArgumentsSlice::init(vm, JsLocal::to_js_slice(args));
     let args = <A as FsArgument>::from_js(global, &mut slice)?;
     move_waiting_descriptors();
     match dispatch(&args) {
         Err(err) => Err(global.throw_value(err.to_js(global))),
         Ok(res) => res.fs_to_js(global),
+    }
+}
+
+/// One of its threads may have the other end of the file.
+#[cold]
+fn run_beside_python<R: FsReturn, A: FsArgument, const F: NodeFSFunctionEnum>(
+    global: &JSGlobalObject,
+    arguments: &[JSValue],
+) -> JsResult<JSValue>
+where
+    Op<{ F }>: NodeFSDispatch<R, A>,
+{
+    let mut args = match parse_async_args::<A>(global, arguments)? {
+        ParsedAsyncArgs::Args(args) => args,
+        ParsedAsyncArgs::Rejected(error) => return Err(global.throw_value(error)),
+    };
+    move_waiting_descriptors();
+    let (mut node_fs, mut result) = (NodeFS::default(), None);
+    let job = || {
+        result = Some(NodeFS::dispatch::<R, A, F>(
+            &mut node_fs,
+            &args,
+            Flavor::Async,
+        ))
+    };
+    // SAFETY: it is the job of `AsyncFSTask`.
+    unsafe { global.bun_vm().jsc_vm().let_python_threads_run_during(job) }?;
+    match result.expect("the job has run") {
+        Err(err) => Err(global.throw_value(err.to_js(global))),
+        Ok(res) => {
+            args.write_back(res.bytes_read());
+            res.fs_to_js(global)
+        }
     }
 }
 
@@ -48,7 +92,7 @@ where
     // R-2: `JsCell::with_mut` scopes the `&mut NodeFS` to the blocking
     // syscall; `dispatch` never re-enters JS, and `Maybe<R>` is fully owned
     // (`sys::Error.path` is `Box<[u8]>`, not a borrow into `sync_error_buf`).
-    run_sync_with::<R, A>(cx, args, |args| {
+    run_sync_with::<R, A, F>(cx, args, |args| {
         this.node_fs
             .with_mut(|nfs| NodeFS::dispatch::<R, A, F>(nfs, args, Flavor::Sync))
     })
@@ -63,7 +107,7 @@ where
     Op<{ F }>: NodeFSDispatch<R, A>,
 {
     let vm = cx.global().bun_vm();
-    run_sync_with::<R, A>(cx, args, |args| {
+    run_sync_with::<R, A, F>(cx, args, |args| {
         crate::jsc_hooks::with_node_fs(vm, |node_fs| {
             node_fs.vm = Some(vm);
             NodeFS::dispatch::<R, A, F>(node_fs, args, Flavor::Sync)

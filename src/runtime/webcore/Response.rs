@@ -850,6 +850,7 @@ impl Response {
         if json_value.is_undefined()
             || json_value.is_symbol()
             || json_value.js_type() == bun_jsc::JSType::JSFunction
+            || json_value.js_type() == bun_jsc::JSType::PyCallable
             || json_value.js_type() == bun_jsc::JSType::CompiledClosure
             || json_value.js_type() == bun_jsc::JSType::SlimClosure
             || json_value.js_type() == bun_jsc::JSType::SlimClosureWithProperties

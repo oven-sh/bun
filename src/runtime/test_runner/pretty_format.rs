@@ -557,6 +557,7 @@ impl Tag {
             JSType::ErrorInstance => Tag::Error,
             JSType::NumberObject => Tag::Double,
             _ if js_type.is_array() => Tag::Array,
+            _ if js_type.is_python() => Tag::Object,
             JSType::DerivedStringObject | JSType::String | JSType::StringObject => Tag::String,
             JSType::RegExpObject => Tag::String,
             JSType::Symbol => Tag::Symbol,

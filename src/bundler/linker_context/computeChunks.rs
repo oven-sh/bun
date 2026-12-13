@@ -595,6 +595,7 @@ pub(crate) fn compute_chunks<'a>(
         }
 
         let mirrors_source = chunk.entry_point.is_entry_point()
+            && !this.hosts_python(chunk)
             && (matches!(chunk.content, chunk::Content::Html)
                 || (kinds[chunk.entry_point.source_index() as usize]
                     == crate::EntryPoint::Kind::UserSpecified

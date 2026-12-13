@@ -19,6 +19,7 @@
 #include "WebStreamsInternals.h"
 #include "ZigGlobalObject.h"
 
+#include <JavaScriptCore/AsyncGeneratorFunctionPrototype.h>
 #include <JavaScriptCore/InternalFieldTuple.h>
 #include <JavaScriptCore/AOTHost.h>
 #include <JavaScriptCore/JSBoundFunction.h>
@@ -501,6 +502,8 @@ bool isNonHostAsyncGeneratorFunction(JSObject* object)
     if (object->vm().hasCompiledCode() && JSC::AOT::declaredAs(object) == JSC::AOT::DeclaredAs::AsyncGeneratorFunction)
         return true;
 #endif
+    if (object->type() == PyCallableType)
+        return object->getPrototype(object->realm()).inherits<AsyncGeneratorFunctionPrototype>();
     auto* function = dynamicDowncast<JSFunction>(object);
     return function && !function->isHostFunction() && function->jsExecutable() && function->jsExecutable()->isAsyncGenerator();
 }

@@ -772,6 +772,8 @@ impl Stretch {
             is_script_for_project: _,
             is_script_with_code: _,
             runs_beside_loader: _,
+            keeps_overloads: _,
+            meets_python: _,
             legacy_decorators: _,
             source_len: _,
             text: _,

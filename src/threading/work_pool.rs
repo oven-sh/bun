@@ -129,7 +129,7 @@ impl Batch {
     }
 }
 
-static POOL: OnceLock<ThreadPool> = OnceLock::new();
+pub(crate) static POOL: OnceLock<ThreadPool> = OnceLock::new();
 
 #[cold]
 fn create() -> ThreadPool {

@@ -1049,12 +1049,16 @@ pub mod waiter_thread_posix {
 
     const STACK_SIZE: usize = 512 * 1024;
 
-    static INSTANCE: WaiterThreadPosix = WaiterThreadPosix {
-        started: AtomicU32::new(0),
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        eventfd: AtomicI32::new(Fd::INVALID.native()),
-        js_process: ProcessQueue::new(),
-    };
+    bun_core::statics_of_threads! {
+        pub fn did_fork;
+        static INSTANCE: WaiterThreadPosix = WaiterThreadPosix {
+            started: AtomicU32::new(0),
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            eventfd: AtomicI32::new(Fd::INVALID.native()),
+            js_process: ProcessQueue::new(),
+        };
+        static START_LOCK: bun_threading::Mutex = bun_threading::Mutex::new();
+    }
 
     impl WaiterThreadPosix {
         #[inline]
@@ -1147,8 +1151,6 @@ pub mod waiter_thread_posix {
             }
         }
     }
-
-    static START_LOCK: bun_threading::Mutex = bun_threading::Mutex::new();
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     extern "C" fn wakeup(_: c_int) {

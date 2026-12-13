@@ -336,7 +336,11 @@ impl StandaloneModuleGraph {
                 compiled_program::is_removed_by_program(key)
                     && compiled_program::find_written_file(key).is_none()
             };
-            if !is_listed_below(index, key) && !is_removed() && !self.has_file_vanished(key) {
+            if !is_listed_below(index, key)
+                && !is_removed()
+                && !self.has_file_vanished(key)
+                && !self.files.values()[index].is_python_archive()
+            {
                 push(key, false);
             }
         }
@@ -970,9 +974,14 @@ impl File {
         self.loader == Loader::Text
     }
 
+    pub fn is_python_archive(&self) -> bool {
+        self.name.ends_with(b".pyarchive")
+    }
+
     pub fn appears_in_embedded_files_array(&self) -> bool {
         // A text module's bytes are not the file's UTF-8.
         !self.is_text_module()
+            && !self.is_python_archive()
             && (self.side == FileSide::Client || !self.loader.is_javascript_like())
     }
 

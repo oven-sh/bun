@@ -28,6 +28,7 @@ const {
   utimes,
 } = require("node:fs/promises");
 const { dirname, isAbsolute, join, parse, resolve } = require("node:path");
+const BooleanConstructor = Boolean;
 
 const PromisePrototypeThen = $Promise.prototype.$then;
 const PromiseReject = Promise.$reject;
@@ -64,7 +65,7 @@ interface SkippedPaths {
 async function checkPaths(src: string, dest: string, opts: CpOptions & { filter: undefined }): Promise<CheckedPaths>;
 async function checkPaths(src: string, dest: string, opts: CpOptions): Promise<CheckedPaths | SkippedPaths>;
 async function checkPaths(src: string, dest: string, opts: CpOptions): Promise<CheckedPaths | SkippedPaths> {
-  if (opts.filter && !(await opts.filter(src, dest))) {
+  if (opts.filter && !BooleanConstructor(await opts.filter(src, dest))) {
     return { __proto__: null, skipped: true };
   }
   const { 0: srcStat, 1: destStat } = await getStats(src, dest, opts);

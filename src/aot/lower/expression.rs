@@ -683,13 +683,18 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
                     self.lower_expression_for_effect(operand);
                 }
                 UnOp::Void => self.lower_operand_of_taken_void(operand),
-                UnOp::Not => self.lower_for_effect(operand, usage),
+                UnOp::Not if !self.file.asks_for_truth(operand) => {
+                    self.lower_for_effect(operand, usage);
+                }
+                UnOp::Not if !self.file.hir.meets_python => {
+                    self.lower_taken_value_for_effect(operand);
+                }
                 UnOp::Typeof
                     if usage == ResultUsage::Effect && !self.file.is_name_below_typeof(operand) =>
                 {
                     self.lower_expression_for_effect(operand);
                 }
-                UnOp::Plus | UnOp::Minus | UnOp::BitNot | UnOp::Typeof | UnOp::Delete => {
+                _ => {
                     self.lower_by_decision(expression, Evaluation::PLAIN);
                 }
             },
@@ -777,7 +782,20 @@ impl FileLowering<'_, '_, '_, '_> {
                     ..
                 }
         );
-        self.reads_only_what_is_left_out(test, true, truth_is_never_known)
+        !self.asks_for_truth(test)
+            && self.reads_only_what_is_left_out(test, true, truth_is_never_known)
+    }
+
+    fn asks_for_truth(&self, test: ExprId) -> bool {
+        self.hir.asks_for_truth(test, &|part| {
+            let decisions = self.decisions();
+            decisions.is_dead_expr(part)
+                || matches!(decisions.constant(self.hir, part), FoldedValue::Constant(_))
+                || self.is_read_left_out_by_bun_run(part)
+                || matches!(self.hir[part].kind, ExprKind::Ident(name)
+                    if self.bound.binding(part) == bun_sema::bind::Binding::Free
+                        && is_name_left_out_by_bun_run(self.queries.atom_bytes(name)))
+        })
     }
 
     fn reads_only_what_is_left_out(
@@ -805,6 +823,20 @@ impl FileLowering<'_, '_, '_, '_> {
                 continue;
             }
             match hir[part].kind {
+                ExprKind::Unary {
+                    op: UnOp::Not,
+                    operand: test,
+                }
+                | ExprKind::Binary {
+                    op: BinOp::And | BinOp::Or,
+                    left: test,
+                    ..
+                }
+                | ExprKind::Cond { test, .. }
+                    if self.asks_for_truth(test) =>
+                {
+                    return false;
+                }
                 ExprKind::Unary {
                     op: UnOp::Void,
                     operand,

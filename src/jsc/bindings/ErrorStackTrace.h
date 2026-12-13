@@ -227,10 +227,8 @@ inline bool hasOriginalSourcePosition(const JSC::StackFrame& frame)
         auto position = frame.compiledPosition();
         return position && (position->source || hasExternalSourceMap());
     }
-#else
-    UNUSED_PARAM(frame);
 #endif
-    return false;
+    return frame.codeBlock() && frame.codeBlock()->isPython();
 }
 
 // An async function whose code was dropped while it was suspended (old age, Bun.shrink()) still knows its file and where it starts.

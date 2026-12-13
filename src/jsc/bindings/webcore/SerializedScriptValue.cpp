@@ -2002,6 +2002,7 @@ extern "C" void WebCore__CloneSerializer__write(CloneSerializer* serializer, con
 
 SerializationReturnCode CloneSerializer::serialize(JSValue in)
 {
+    UncheckedKeyHashMap<JSObject*, JSObject*> cloneablesOfPythonObjects;
     VM& vm = m_lexicalGlobalObject->vm();
     Vector<uint32_t, 16> indexStack;
     Vector<uint32_t, 16> lengthStack;
@@ -2264,10 +2265,17 @@ SerializationReturnCode CloneSerializer::serialize(JSValue in)
         stateUnknown:
         case StateUnknown: {
             if (inValue.isCell() && JSTypeRange { PyCallableType, PyLazyImportType }.contains(inValue.asCell()->type())) [[unlikely]] {
-                inValue = Py::toCloneable(asObject(inValue));
-                RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
-                if (!inValue)
-                    return SerializationReturnCode::DataCloneError;
+                JSObject* cloneable = cloneablesOfPythonObjects.get(asObject(inValue));
+                if (!cloneable) {
+                    cloneable = Py::toCloneable(asObject(inValue));
+                    RETURN_IF_EXCEPTION(scope, SerializationReturnCode::ExistingExceptionError);
+                    if (!cloneable)
+                        return SerializationReturnCode::DataCloneError;
+                    m_gcBuffer.appendWithCrashOnOverflow(inValue);
+                    m_gcBuffer.appendWithCrashOnOverflow(cloneable);
+                    cloneablesOfPythonObjects.add(asObject(inValue), cloneable);
+                }
+                inValue = cloneable;
             }
             auto terminalCode = SerializationReturnCode::SuccessfullyCompleted;
             auto dumped = dumpIfTerminal(inValue, terminalCode);

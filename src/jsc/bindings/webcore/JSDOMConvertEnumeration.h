@@ -29,6 +29,7 @@
 #include "JSDOMConvertBase.h"
 #include "JSDOMGlobalObject.h"
 #include "BunIDLConvertBase.h"
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/StringObject.h>
 
 namespace WebCore {
@@ -51,7 +52,7 @@ template<typename T> struct Converter<IDLEnumeration<T>> : DefaultConverter<IDLE
     {
         auto& vm = JSC::getVM(&lexicalGlobalObject);
         auto throwScope = DECLARE_THROW_SCOPE(vm);
-        if (!value.isString() && !value.inherits<JSC::StringObject>()) {
+        if (!value.isString() && !value.inherits<JSC::StringObject>() && !(value.isCell() && JSC::Py::apparentType(value.asCell()) == JSC::DerivedStringObjectType)) {
             ctx.throwNotString(lexicalGlobalObject, throwScope);
             return {};
         }

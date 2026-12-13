@@ -414,6 +414,8 @@ impl LoaderExt for Loader {
             Loader::Jsonc
         } else if mime_type.value.starts_with(b"application/json") {
             Loader::Json
+        } else if mime_type.value.starts_with(b"text/x-python") {
+            Loader::Python
         } else if mime_type.category == bun_http_types::MimeType::Category::Text {
             Loader::Text
         } else {

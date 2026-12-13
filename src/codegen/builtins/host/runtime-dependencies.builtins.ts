@@ -762,7 +762,7 @@ const nativeCalls = [
     ],
     calls: environmentObjectMade(),
     otherMentions: [
-      { file: inBindings("JSEnvironmentVariableMap.cpp") },
+      { file: inBindings("JSEnvironmentVariableMap.cpp"), times: 2 },
       { file: inBindings("JSEnvironmentVariableMap.h") },
       { file: inBindings("JSPropertyIterator.cpp") },
       { file: inBindings("ZigGlobalObject.cpp"), times: 4 },
@@ -782,6 +782,12 @@ const nativeCalls = [
         file: inBindings("BunProcessReportObjectWindows.cpp"),
         caller: "constructReportObjectWindows",
         onBehalfOf: ["process.report.getReport"],
+        calls: environmentObjectHandedOut,
+      },
+      {
+        file: inBindings("BunPython.cpp"),
+        caller: "variables",
+        onBehalfOf: ["Bun.python"],
         calls: environmentObjectHandedOut,
       },
       { file: inBindings("ImportMetaEnv.cpp"), caller: "ImportMetaEnv::processEnv", onBehalfOf: ["%ImportMeta%.env"] },

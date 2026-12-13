@@ -276,7 +276,7 @@ impl JSValue {
     /// (`JSType::String`); excludes `StringObject` / `DerivedStringObject`.
     #[inline]
     pub fn is_string_literal(self) -> bool {
-        self.is_cell() && self.js_type().is_string()
+        self.is_cell() && self.stored_js_type().is_string()
     }
     /// `JSValue.isPrimitive` — true for non-cell or string/symbol/bigint cells.
     #[inline]
@@ -285,7 +285,7 @@ impl JSValue {
     }
     #[inline]
     pub fn is_object(self) -> bool {
-        self.is_cell() && self.js_type().is_object()
+        self.is_cell() && self.stored_js_type().is_object()
     }
     #[inline]
     pub fn is_array(self) -> bool {
@@ -416,6 +416,58 @@ impl JSValue {
     /// the real body is just `movzbl 0x5(%rdi),%eax` after the cell check.
     #[inline]
     pub fn js_type(self) -> JSType {
+        unsafe extern "C" {
+            safe fn Bun__Python__apparentType(this: JSValue) -> JSType;
+        }
+        let stored = self.stored_js_type();
+        if (JSType::PyObject.0..=JSType::PySet.0).contains(&stored.0) {
+            core::hint::cold_path();
+            return Bun__Python__apparentType(self);
+        }
+        stored
+    }
+    /// A real `Date` for a Python object that passes for one, which may run code.
+    pub fn genuine_date(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__Python__genuineDate(this: JSValue) -> JSValue;
+        }
+        if !self.stored_js_type().is_python() {
+            return Ok(self);
+        }
+        host_fn::from_js_host_call(global, || Bun__Python__genuineDate(self))
+    }
+    /// What `structuredClone` takes for a Python object, which is itself if it passes for a plain object, or `null`.
+    pub fn python_to_cloneable(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__Python__toCloneable(this: JSValue) -> JSValue;
+        }
+        if !self.stored_js_type().is_python() {
+            return Ok(JSValue::NULL);
+        }
+        host_fn::from_js_host_call(global, || Bun__Python__toCloneable(self))
+    }
+    /// `os.fspath(self)` for a Python object that has `__fspath__`, otherwise `self`.
+    pub fn python_fspath(self, global: &JSGlobalObject) -> JsResult<JSValue> {
+        unsafe extern "C" {
+            safe fn Bun__Python__pathOf(this: JSValue) -> JSValue;
+        }
+        if !self.stored_js_type().is_python() {
+            return Ok(self);
+        }
+        host_fn::from_js_host_call(global, || Bun__Python__pathOf(self))
+    }
+    /// `Boolean(self)`, which calls the `__bool__` of a Python object.
+    pub fn call_boolean(self, global: &JSGlobalObject) -> JsResult<bool> {
+        unsafe extern "C" {
+            safe fn Bun__Python__isTruthy(this: JSValue, global: &JSGlobalObject) -> bool;
+        }
+        if !self.stored_js_type().is_python() {
+            return Ok(self.to_boolean());
+        }
+        host_fn::from_js_host_call_generic(global, || Bun__Python__isTruthy(self, global))
+    }
+    #[inline]
+    fn stored_js_type(self) -> JSType {
         if self.is_cell() {
             // `JSCell::m_type` lives at byte offset 5 of every cell header
             // (StructureID:u32, indexingTypeAndMisc:u8, type:u8, …) — see

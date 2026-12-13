@@ -415,8 +415,20 @@ extern "C" void bun_remember_inherited_file_descriptors()
 
 extern "C" void Bun__willRestartProcess();
 
+extern "C" char** environ;
+static char** environmentBeforePython;
+extern "C" void bun_remember_environment()
+{
+    size_t count = 0;
+    while (environ && environ[count])
+        ++count;
+    environmentBeforePython = std::transform(environ, environ + count, new char*[count + 1] {}, strdup) - count;
+}
+
 extern "C" void on_before_reload_process_posix([[maybe_unused]] bool closeInheritedFileDescriptors)
 {
+    if (environmentBeforePython)
+        environ = environmentBeforePython;
     unset_cloexec(STDIN_FILENO);
     unset_cloexec(STDOUT_FILENO);
     unset_cloexec(STDERR_FILENO);
@@ -716,7 +728,7 @@ extern "C" bool bun_is_own_thread(int id)
 
 extern "C" void bun_prepare_for_fork()
 {
-    pthread_atfork(nullptr, nullptr, [] { threads_in_create.store(0); });
+    pthread_atfork(nullptr, nullptr, [] { threads_in_create.store(0), execve_counting_pid = getpid(); });
 }
 
 // The attempt bound keeps a real limit, hit while an exec never completes, from looping forever.

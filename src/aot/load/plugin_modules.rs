@@ -96,6 +96,7 @@ pub(crate) struct PluginModules<'a> {
     modules: ShardedMap<Vec<u8>, OnceLock<ModuleLoad>>,
     virtual_modules: ShardedMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
     paths_asked_for_load_plugin: ShardedMap<Vec<u8>, bool>,
+    stubs_of_python: ShardedMap<Vec<u8>, OnceLock<Vec<u8>>>,
     deferred: Guarded<Vec<DeferredModule>>,
     holds_failures: AtomicBool,
     failed_loads: Guarded<Vec<(Vec<u8>, Log)>>,
@@ -131,6 +132,7 @@ impl<'a> PluginModules<'a> {
             modules: ShardedMap::default(),
             virtual_modules: ShardedMap::default(),
             paths_asked_for_load_plugin: ShardedMap::default(),
+            stubs_of_python: ShardedMap::default(),
             deferred: Guarded::new(Vec::new()),
             holds_failures: AtomicBool::new(false),
             failed_loads: Guarded::new(Vec::new()),
@@ -149,7 +151,8 @@ impl<'a> PluginModules<'a> {
     }
 
     pub(crate) fn resolve(&self, request: &CodeRequest<'_>) -> PluginResolution {
-        if !self.provider.has_resolve_plugins() && !request.specifier.starts_with(b"python:") {
+        if !self.provider.has_resolve_plugins() && !bun_ast::python::is_specifier(request.specifier)
+        {
             return PluginResolution::NotHandled;
         }
         let key = (
@@ -404,6 +407,21 @@ impl<'a> PluginModules<'a> {
         }
         let answer = self.provider.has_load_plugin(self.module_name(path));
         *(self.paths_asked_for_load_plugin).insert_ref(path.to_vec(), answer)
+    }
+
+    pub(crate) fn note_python(&self, path: &[u8]) -> &OnceLock<Vec<u8>> {
+        (self.noted_python(path))
+            .unwrap_or_else(|| (self.stubs_of_python).insert_ref(path.to_vec(), OnceLock::new()))
+    }
+
+    pub(crate) fn noted_python(&self, path: &[u8]) -> Option<&OnceLock<Vec<u8>>> {
+        self.stubs_of_python.get_ref(path)
+    }
+
+    pub(crate) fn stub_of_python(&self, path: &[u8], written: Option<&[u8]>) -> &[u8] {
+        let module = self.module_name(path);
+        let write = |log: &mut Log| self.provider.write_stub_of_python(module, written, log);
+        (self.note_python(path)).get_or_init(|| self.messages.with_log(write).unwrap_or_default())
     }
 
     pub(crate) fn was_read(&self, path: &[u8]) -> bool {

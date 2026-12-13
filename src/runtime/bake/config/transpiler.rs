@@ -35,6 +35,9 @@ impl Framework {
             Graph::Client => bun_ast::Target::Browser,
             Graph::Server | Graph::Ssr => bun_ast::Target::Bun,
         };
+        if renderer != Graph::Client {
+            out.options.loaders.insert(b".py", bun_ast::Loader::Python);
+        }
         out.options.public_path = match renderer {
             Graph::Client => dev_server::CLIENT_PREFIX.as_bytes().into(),
             Graph::Server | Graph::Ssr => Box::default(),

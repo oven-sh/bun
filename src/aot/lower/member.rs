@@ -383,7 +383,9 @@ pub(in crate::lower) fn emit_member_read(
     name: PropertyName,
 ) -> ValueId {
     lowering.report_at_member(access);
-    let value = lowering.emit_get(object, name);
+    let operator = crate::ir::generated::OverloadedOperator::GetItem;
+    let overload = lowering.overload_of_member(access, operator, object, name, None);
+    let value = lowering.unless_overloaded(overload, |it| it.emit_get(object, name));
     lowering.set_position(lowering.file.hir[access].pos);
     warn_of_function_introspection(lowering, access);
     value

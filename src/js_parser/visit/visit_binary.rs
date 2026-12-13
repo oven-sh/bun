@@ -6,6 +6,7 @@ use crate::p::P;
 use crate::parser::{UsedAs, float_to_int32, prefill};
 use crate::scan::scan_side_effects::SideEffects;
 use bun_ast::fold_string_addition::{FoldStringAdditionKind, fold_string_addition};
+use bun_ast::python::may_be_object;
 use bun_ast::{
     self as js_ast, E, Expr, ExprData, Op, StoreRef, Symbol,
     expr::{Equality, LooseEql, StrictEql},
@@ -421,11 +422,21 @@ impl BinaryExpressionVisitor {
                     }
                 }
             }
-            Op::Code::BinAdd => {
+            Op::Code::BinAdd => 'add: {
                 if p.should_fold_typescript_constant_expressions {
                     if let Some(vals) = Expr::extract_numeric_values(&e_.left.data, &e_.right.data)
                     {
                         return p.new_expr(E::Number::new(vals[0] + vals[1]), v.loc);
+                    }
+
+                    let is_sum_of_objects = |operand: &Expr| {
+                        matches!(operand.data, ExprData::EBinary(_) | ExprData::EIf(_))
+                            && may_be_object(&operand.data)
+                    };
+                    if p.options.features.keeps_overloads
+                        && (is_sum_of_objects(&e_.left) || is_sum_of_objects(&e_.right))
+                    {
+                        break 'add;
                     }
 
                     // "'abc' + 'xyz'" => "'abcxyz'"

@@ -90,6 +90,10 @@ impl<S: Storage> BoundIn<S> {
         find_symbol(own_bindings, inner)
     }
 
+    pub(crate) fn has_decorated_classes(&self) -> bool {
+        !(self.runtime.declarations.own_bindings_of_decorated_classes).is_empty()
+    }
+
     pub fn function_flags(&self, function: FnId) -> FunctionFlags {
         let flags = self.runtime.function_flags.get(function.idx());
         flags.copied().unwrap_or_default()

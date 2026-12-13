@@ -4,6 +4,7 @@
 #include "ErrorCode.h"
 #include "SigintWatcher.h"
 
+#include <JavaScriptCore/PyHooks.h>
 #include <JavaScriptCore/TopExceptionScope.h>
 #include <JavaScriptCore/VM.h>
 
@@ -59,6 +60,8 @@ void NodeVMRunTermination::finish(ThrowScope& scope)
     if (!WebCore::clientData(vm)->scriptAllowed())
         return;
 
+    Py::didCutShort(vm);
+    m_isWithdrawn = true;
     vm.cancelTermination();
     // A stop requested between the check above and the withdrawal went with it: re-request, the stop wins.
     if (!WebCore::clientData(vm)->scriptAllowed()) [[unlikely]] {
@@ -93,10 +96,14 @@ const NodeVMRunTermination* NodeVMRunTermination::enclosingRunCutShort() const
     return nullptr;
 }
 
-bool NodeVMRunTermination::isThisThreadCutShort()
+TriState NodeVMRunTermination::isThisThreadCutShort()
 {
     auto* run = s_innermostRunOnThisThread;
-    return run && (run->wasCutShort() || run->enclosingRunCutShort());
+    if (run && run->m_isWithdrawn)
+        run = run->m_enclosing;
+    if (!run)
+        return TriState::False;
+    return run->wasCutShort() || run->enclosingRunCutShort() ? TriState::True : TriState::Indeterminate;
 }
 
 JSObject* NodeVMRunTermination::errorForEnclosingRunCutShort() const

@@ -18,6 +18,16 @@ impl Removable<'_, '_> {
         node.flags.contains(Flags::AMBIENT) || self.is_valid_heritage(node.extends)
     }
 
+    /// A class of Python hears of those that derive from it.
+    pub(super) fn may_tell_base_class(&self, heritage: ExprId) -> bool {
+        self.reckons_with_python()
+            && heritage.is_some()
+            && !matches!(
+                self.builtins.of_pure_expr(heritage),
+                Some(Resolved::Builtin(_))
+            )
+    }
+
     fn is_valid_heritage(&self, mut heritage: ExprId) -> bool {
         let hir = self.hir;
         loop {

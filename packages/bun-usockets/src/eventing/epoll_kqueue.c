@@ -20,6 +20,7 @@
 #include "internal/fault_inject.h"
 #include <limits.h>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <stdlib.h>
 #include <time.h>
 #if defined(LIBUS_USE_EPOLL) || defined(LIBUS_USE_KQUEUE)
@@ -253,9 +254,7 @@ struct us_loop_t *us_create_loop(void *hint, void (*wakeup_cb)(struct us_loop_t 
     return loop;
 }
 
-/* For a program that owns all of its descriptors for as long as it does not use the loop. */
-void us_loop_close_descriptors(struct us_loop_t *loop) {
-    if (loop->num_polls) return;
+static void close_descriptors(struct us_loop_t *loop) {
     close(loop->fd);
     loop->fd = -1;
 #ifdef LIBUS_USE_EPOLL
@@ -266,6 +265,36 @@ void us_loop_close_descriptors(struct us_loop_t *loop) {
 #endif
 }
 
+/* For a program that owns all of its descriptors for as long as it does not use the loop. */
+void us_loop_close_descriptors(struct us_loop_t *loop) {
+    if (!loop->num_polls) close_descriptors(loop);
+}
+
+/* Whoever uses it finds that the peer has gone. */
+static void leave_to_parent(struct us_socket_t *s, int dead) {
+    s->timeout = s->long_timeout = 255;
+    if (s->p.state.fd > 2 && dup2(dead, s->p.state.fd) != -1) fcntl(s->p.state.fd, F_SETFD, FD_CLOEXEC);
+}
+
+void us_loop_did_fork(struct us_loop_t *loop) {
+    if (loop->fd == -1) return;
+    close_descriptors(loop);
+    loop->num_ready_polls = 0;
+    loop->data.dns_ready_head = NULL;
+    memset(&loop->data.mutex, 0, sizeof(loop->data.mutex));
+    int pair[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair)) return;
+    close(pair[1]);
+    fcntl(pair[0], F_SETFL, O_NONBLOCK);
+    for (struct us_socket_t *s = loop->data.low_prio_head; s; s = s->next) leave_to_parent(s, pair[0]);
+    for (struct us_socket_group_t *group = loop->data.head; group; group = group->next) {
+        for (struct us_socket_t *s = group->head_sockets; s; s = s->next) leave_to_parent(s, pair[0]);
+        for (struct us_listen_socket_t *ls = group->head_listen_sockets; ls; ls = ls->next) leave_to_parent(&ls->s, pair[0]);
+        for (struct us_connecting_socket_t *c = group->head_connecting_sockets; c; c = c->next_pending) c->timeout = c->long_timeout = 255;
+    }
+    close(pair[0]);
+}
+
 static int above_standard_files(int fd) {
     if (fd >= 0 && fd <= 2) {
         int low = fd;
@@ -273,6 +302,22 @@ static int above_standard_files(int fd) {
         close(low);
     }
     return fd;
+}
+
+static int elsewhere_if_possible(int fd) {
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    return copy == -1 ? fd : copy;
+}
+
+int us_loop_next_descriptor(struct us_loop_t *loop, int first, int vacates) {
+    if (vacates && loop->fd == first) loop->fd = elsewhere_if_possible(first);
+    int next = loop->fd >= first ? loop->fd : INT_MAX;
+#ifdef LIBUS_USE_EPOLL
+    struct us_poll_t *wakeup = (struct us_poll_t *) loop->data.wakeup_async;
+    if (vacates && wakeup->state.fd == first) wakeup->state.fd = elsewhere_if_possible(first);
+    if (wakeup->state.fd >= first && wakeup->state.fd < next) next = wakeup->state.fd;
+#endif
+    return next;
 }
 
 int us_loop_open_descriptors(struct us_loop_t *loop) {

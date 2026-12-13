@@ -53,7 +53,9 @@ function isURL(self: any): self is URL {
 
 function toPathIfFileURL(fileURLOrPath: any) {
   if (fileURLOrPath instanceof URL) return Bun.fileURLToPath(fileURLOrPath);
-  return isURL(fileURLOrPath) ? require("node:url").fileURLToPath(fileURLOrPath) : fileURLOrPath;
+  if (isURL(fileURLOrPath)) return require("node:url").fileURLToPath(fileURLOrPath);
+  const fspath = $isObject(fileURLOrPath) ? fileURLOrPath.__fspath__ : undefined;
+  return $isCallable(fspath) ? fspath.$call(fileURLOrPath) : fileURLOrPath;
 }
 
 export default {

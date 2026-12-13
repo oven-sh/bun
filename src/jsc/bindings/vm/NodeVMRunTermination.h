@@ -42,7 +42,7 @@ public:
     JSC::VM& vm() const { return m_vm; }
     void setSigintReceived() { m_sigintReceived = true; }
 
-    static bool isThisThreadCutShort();
+    static TriState isThisThreadCutShort(); // Indeterminate: in a run that may yet be.
 
 private:
     void disarm(); // stop listening: nothing of this run's can fire once it returns
@@ -59,6 +59,7 @@ private:
     // The run this one is nested in, if any: runs nest on the stack, so the innermost is tracked per thread.
     NodeVMRunTermination* const m_enclosing;
     bool m_finished { false };
+    bool m_isWithdrawn { false };
 };
 
 } // namespace Bun

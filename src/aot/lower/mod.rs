@@ -29,6 +29,7 @@ mod member;
 mod module;
 mod object;
 mod operator;
+mod overload;
 mod parameters;
 mod parts;
 mod pattern;
@@ -65,6 +66,7 @@ pub use self::layouts::{NamesCreatedOnExports, ObjectTypeKey};
 pub use self::module::{
     LeftOutDeclarations, LibraryFunctions, collect_library_functions, lower_file_that_throws,
 };
+pub use self::overload::Overloads;
 pub use self::said_types::SaidTypes;
 pub use self::tables::{SharedTables, TableLengths, UnitTables};
 

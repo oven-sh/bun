@@ -60,6 +60,7 @@ pub(crate) struct FunctionLowering<'f, 'a, 'c, 'p, 's> {
     /// Variables declared by `var type = typeof value` in the statement lists around the current statement, and before it.
     pub(in crate::lower) typeof_variables: smallvec::SmallVec<[bun_sema::bind::SymbolId; 4]>,
     pub(in crate::lower) appended_pieces: smallvec::SmallVec<[AppendedPiece; 1]>,
+    pub(in crate::lower) expects: crate::lower::overload::Expects,
     handler: Option<Handler>,
     position: u32,
     nesting_depth: u32,
@@ -76,6 +77,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
         let key = file.function_key(function);
         let position = header.position;
         let returned = header.results.first().copied();
+        let expects = file.what_function_expects(&header);
         let scratch = file.task.scratch.take().unwrap_or_default();
         let builder = FunctionBuilder::new(header, scratch);
         let mut lowering = FunctionLowering {
@@ -106,6 +108,7 @@ impl<'f, 'a, 'c, 'p, 's> FunctionLowering<'f, 'a, 'c, 'p, 's> {
             check_of_class: None,
             typeof_variables: smallvec::SmallVec::new(),
             appended_pieces: smallvec::SmallVec::new(),
+            expects,
             handler: None,
             position,
             nesting_depth: 0,

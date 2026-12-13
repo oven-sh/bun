@@ -706,6 +706,12 @@ pub(crate) fn sleep_sync<'a>(heap: &JsHeap<'a>, milliseconds: f64) -> bindgen::R
         ));
     };
 
+    let vm = VirtualMachine::get().jsc_vm();
+    if vm.python_minds_blocking() {
+        let _ = vm.let_python_threads_run_until_readable(-1, duration as i64 * 1_000_000);
+        return Ok(());
+    }
+
     // mimalloc's scavenger sweeps this thread's heaps while it sleeps, as it does across the event loop's poll.
     // SAFETY: nothing allocates or frees on this thread until `mi_on_thread_idle_end` below.
     let handed_off = unsafe { bun_alloc::mimalloc::mi_on_thread_idle_start() };

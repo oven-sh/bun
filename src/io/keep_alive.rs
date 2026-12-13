@@ -7,6 +7,8 @@
 
 use core::cell::Cell;
 
+use bun_core::fork::generation;
+
 use crate::EventLoopCtx;
 use crate::posix_event_loop::js_vm_ctx;
 
@@ -19,7 +21,8 @@ pub struct KeepAlive {
 
 #[derive(Copy, Clone, PartialEq, Eq, Default)]
 enum Status {
-    Active,
+    /// With the generation of the process.
+    Active(u8),
     #[default]
     Inactive,
     Done,
@@ -28,7 +31,7 @@ enum Status {
 impl KeepAlive {
     #[inline]
     pub fn is_active(&self) -> bool {
-        self.status.get() == Status::Active
+        self.status.get() == Status::Active(generation())
     }
 
     /// Make calling ref() on this poll into a no-op.
@@ -43,7 +46,7 @@ impl KeepAlive {
 
     /// Prevent a poll from keeping the process alive.
     pub fn unref(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Active {
+        if !self.is_active() {
             return;
         }
         self.status.set(Status::Inactive);
@@ -55,7 +58,7 @@ impl KeepAlive {
 
     /// Prevent a poll from keeping the process alive on the next tick.
     pub fn unref_on_next_tick(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Active {
+        if !self.is_active() {
             return;
         }
         self.status.set(Status::Inactive);
@@ -68,10 +71,10 @@ impl KeepAlive {
 
     /// Allow a poll to keep the process alive.
     pub fn ref_(&self, event_loop_ctx: EventLoopCtx) {
-        if self.status.get() != Status::Inactive {
+        if self.is_active() || self.status.get() == Status::Done {
             return;
         }
-        self.status.set(Status::Active);
+        self.status.set(Status::Active(generation()));
         event_loop_ctx.loop_ref();
     }
 

@@ -935,7 +935,10 @@ pub(crate) mod internal {
         }
     }
 
-    static GLOBAL_CACHE: Guarded<GlobalCache> = Guarded::new(GlobalCache::new());
+    bun_core::statics_of_threads! {
+        pub(crate) fn did_fork;
+        static GLOBAL_CACHE: Guarded<GlobalCache> = Guarded::new(GlobalCache::new());
+    }
     #[inline]
     fn global_cache() -> &'static Guarded<GlobalCache> {
         &GLOBAL_CACHE

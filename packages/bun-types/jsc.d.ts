@@ -326,10 +326,10 @@ declare module "bun:jsc" {
    * again, so a function with a high count is being deoptimized repeatedly.
    *
    * JavaScriptCore leaves a few of those times out of the count, because the
-   * next compile is not expected to fail the same way: the function reached
-   * code that had never run before it was compiled, or something that the
-   * compiled code relied on changed (for example, a getter on a prototype was
-   * redefined). They do not lengthen the wait, and
+   * next compile is not expected to fail the same way: a large function
+   * reached code that had never run before it was compiled, or something that
+   * the compiled code relied on changed (for example, a getter on a prototype
+   * was redefined). They do not lengthen the wait, and
    * {@link numberOfDFGCompiles} counts them.
    *
    * Returns `0` for functions that have not been compiled by the baseline JIT

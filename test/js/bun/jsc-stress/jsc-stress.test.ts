@@ -19,6 +19,14 @@ function parseJSCFlags(filePath: string): Record<string, string> {
   const content = fs.readFileSync(filePath, "utf-8");
   const env: Record<string, string> = {};
 
+  // Behind `// @bun` a file is not transpiled, and Bun reads its bytes as Latin-1: a literal with a character above
+  // U+007F would be another string there. Such a fixture has no pragma, or writes the character as an escape.
+  if (content.startsWith("// @bun") && /[^\x00-\x7f]/.test(content)) {
+    throw new Error(
+      `${path.basename(filePath)} is behind "// @bun" and has a character above U+007F, which Bun would read as Latin-1`,
+    );
+  }
+
   for (const line of content.split("\n")) {
     if (line === "// @bun" || line.trim() === "") continue;
     if (!line.startsWith("//@")) break;
@@ -185,6 +193,9 @@ const jsFixtures = [
   "array-prototype-flat-trailing-holes-and-empty-arrays.js",
   "big-int-to-string-small.js",
   "typedarray-constructor-iterator-before-length.js",
+  // Reoptimization: after a watchpoint fires, and after exits at the entry of optimized code
+  "recompile-after-watchpoints-fire-one-after-another.js",
+  "repeated-entry-exits-accumulate-baseline-time.js",
   // Parser
   "class-field-named-static-or-async-before-close-brace.js",
 ];

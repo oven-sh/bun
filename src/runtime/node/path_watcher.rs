@@ -1125,13 +1125,8 @@ impl Kqueue {
         kind: WatchItemKind,
     ) -> sys::Result<()> {
         use bun_sys::freebsd::{EV, EVFILT, Kevent, NOTE};
-        // O_EVTONLY: we only need the fd for kevent registration, never for I/O.
-        // (No-op on FreeBSD where EVTONLY is 0; semantic here for kqueue-on-macOS.)
-        let file = match sys::File::open(
-            abs_path,
-            sys::O::EVTONLY | sys::O::RDONLY | sys::O::CLOEXEC,
-            0,
-        ) {
+        // Only for kevent registration, never for I/O.
+        let file = match sys::File::open(abs_path, sys::O::RDONLY | sys::O::CLOEXEC, 0) {
             Err(e) => {
                 if !subpath.is_empty() && matches!(e.get_errno(), E::ENOENT | E::ENOTDIR) {
                     return Ok(());

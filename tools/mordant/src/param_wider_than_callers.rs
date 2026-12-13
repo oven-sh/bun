@@ -28,12 +28,11 @@ rustc_lint::declare_lint! {
     "panicking arm for a variant no existing call site passes"
 }
 
-#[derive(Default)]
 struct CallFacts {
     passed: HashSet<DefId>,
     sites: usize,
     /// The first argument recorded, for the note.
-    first: Option<Span>,
+    first: Span,
     unknown: bool,
 }
 
@@ -58,9 +57,13 @@ impl ParamWiderThanCallers {
         i: usize,
         value: &Expr<'tcx>,
     ) {
-        let facts = self.calls.entry((def, i)).or_default();
+        let facts = self.calls.entry((def, i)).or_insert_with(|| CallFacts {
+            passed: HashSet::new(),
+            sites: 0,
+            first: value.span,
+            unknown: false,
+        });
         facts.sites += 1;
-        facts.first.get_or_insert(value.span);
         match crate::enum_facts::ctor_literal_variant(cx, value) {
             Some(v) => {
                 facts.passed.insert(v);
@@ -184,9 +187,6 @@ impl<'tcx> LateLintPass<'tcx> for ParamWiderThanCallers {
                 // Never called: nothing provable about its domain.
                 continue;
             };
-            let Some(first) = calls.first else {
-                continue;
-            };
             if calls.unknown {
                 continue;
             }
@@ -209,7 +209,7 @@ impl<'tcx> LateLintPass<'tcx> for ParamWiderThanCallers {
                         calls.sites,
                         passed.join(", "),
                     ),
-                    first,
+                    calls.first,
                     format!(
                         "narrow `{fn_name}`'s parameter to a type that cannot be `{variant}`, such as a smaller enum or the payload itself. A caller passing `{variant}` then fails to compile"
                     ),

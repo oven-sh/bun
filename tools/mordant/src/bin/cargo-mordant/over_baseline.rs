@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use crate::baseline_file::write_mode;
 use crate::records::{self, Over, Unit};
-use crate::unused_pub::RunUnit;
+use crate::report::RunUnit;
 
 /// Reads the `.over` file of every unit in `units` and of every build
 /// script in `build_scripts`, from `over_baseline_counts` beside `facts`,

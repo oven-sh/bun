@@ -232,7 +232,8 @@ impl Bin {
         Ok(Bin::default())
     }
 
-    pub(crate) fn to_json<W: fmt::Write, const STYLE: ToJsonStyle>(
+    /// On a single line if there is no `indent`.
+    pub(crate) fn to_json<W: fmt::Write>(
         &self,
         indent: Option<&mut u32>,
         buf: &[u8],
@@ -241,7 +242,7 @@ impl Bin {
         write_indent: fn(&mut W, &mut u32) -> fmt::Result,
     ) -> fmt::Result {
         debug_assert!(self.tag != Tag::None);
-        if STYLE == ToJsonStyle::SingleLine {
+        let Some(indent) = indent else {
             match self.tag {
                 Tag::None => {}
                 Tag::File => {
@@ -283,9 +284,7 @@ impl Bin {
             }
 
             return Ok(());
-        }
-
-        let indent = indent.unwrap();
+        };
 
         match self.tag {
             Tag::None => {}
@@ -379,12 +378,6 @@ impl Bin {
         debug_assert!(self.tag == Tag::Map);
         &bun_core::cast_slice(core::slice::from_ref(&self.value))[0]
     }
-}
-
-#[derive(core::marker::ConstParamTy, PartialEq, Eq)]
-pub enum ToJsonStyle {
-    SingleLine,
-    MultiLine,
 }
 
 // The canonical
@@ -483,17 +476,18 @@ impl<'a> NamesIterator<'a> {
         if self.done {
             return Ok(None);
         }
-        if self.dir_iterator.is_none() {
-            let package_name = self.package_name.slice(self.string_buffer);
-            let target = path::from_portable(self.bin.dir().slice(self.string_buffer));
-            let bin_dir = Path::join(&[package_name, &target]);
-            let child_dir = sys::Dir::borrow(&self.destination_node_modules)
-                .open_at(&bin_dir)
-                .map_err(Error::from)?;
-            self.dir_iterator = Some(sys::dir_iterator::iterate_owned(child_dir));
-        }
-
-        let iter = self.dir_iterator.as_mut().unwrap();
+        let iter = match &mut self.dir_iterator {
+            Some(iter) => iter,
+            unopened @ None => {
+                let package_name = self.package_name.slice(self.string_buffer);
+                let target = path::from_portable(self.bin.dir().slice(self.string_buffer));
+                let bin_dir = Path::join(&[package_name, &target]);
+                let child_dir = sys::Dir::borrow(&self.destination_node_modules)
+                    .open_at(&bin_dir)
+                    .map_err(Error::from)?;
+                unopened.insert(sys::dir_iterator::iterate_owned(child_dir))
+            }
+        };
         while let Some(entry) = iter.next().unwrap_or(None) {
             if !is_bin_entry(&entry) {
                 continue;

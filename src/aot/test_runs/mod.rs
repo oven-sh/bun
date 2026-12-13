@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bun_core::strings::contains_char;
-use bun_sema::atom::{Atom, Interner};
+use bun_sema::atom::{Atom, Interner, known};
 use bun_sema::fold::FoldInputs;
 use bun_sema::hir::ExprId;
 use bun_sema::import_sites::{ImportSite, ImportSiteKind, ImportSpecifier};
@@ -129,7 +129,10 @@ pub(crate) fn look_at_file_of_run(
     for (site, &resolution) in analysis.import_sites.iter().zip(resolutions) {
         let is_dead = (site.kind.call()).is_some_and(|call| analysis.decisions.is_dead_expr(call));
         if !is_dead {
-            found.takes_from_test_runner |= loads_test_runner(resolution);
+            // The host makes a module of the test runner and of chai for this name, which is a file to the resolver.
+            let names_vitest_with_chai =
+                site.specifier == ImportSpecifier::Constant(known::vitest_with_chai);
+            found.takes_from_test_runner |= loads_test_runner(resolution) || names_vitest_with_chai;
             found.runs_unseen_code |= loads_unseen_code(request, site);
         }
     }

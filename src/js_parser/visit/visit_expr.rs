@@ -1821,7 +1821,13 @@ impl<'a, const TYPESCRIPT: bool> P<'a, '_, TYPESCRIPT> {
         //
         // TODO: make this more like esbuild by emitting warnings that explain
         // why this import was not analyzed. (see esbuild 'unsupported-dynamic-import')
-        if p.expr_can_be_removed_if_unused(&e_.options) {
+        //
+        // `bun test --coverage` turns dead code elimination off. The import still gets its import record there: a test
+        // module is found by its record, and so is an `import("vitest")` that reads `assert`.
+        if p.expr_can_be_removed_if_unused(&e_.options)
+            || (p.options.features.test_role.injects_globals()
+                && p.expr_can_be_removed_if_unused_without_dce_check(&e_.options))
+        {
             let consumer = match (p.then_catch_chain.next_target, p.await_target) {
                 (Data::EImport(nt), _)
                     if p.then_catch_chain.has_catch

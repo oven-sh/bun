@@ -1463,6 +1463,61 @@ fn json_that_json_parse_refuses_fails_where_a_test_run_loads_it() {
     });
 }
 
+#[test]
+fn vitest_with_chai_is_one_module_for_each_chai_that_an_importer_finds() {
+    let chai = "{ \"name\": \"chai\", \"type\": \"module\", \"main\": \"./index.js\" }";
+    let files = [
+        ("main.ts", ""),
+        ("node_modules/chai/package.json", chai),
+        ("node_modules/chai/index.js", "export const assert = 1;"),
+        ("lib/node_modules/chai/package.json", chai),
+        ("lib/node_modules/chai/index.js", "export const assert = 2;"),
+    ];
+    let resolve_from = |fixture: &Fixture<'_, '_>, directory: &[u8]| {
+        let resolved = fixture.host.resolve_code(&CodeRequest {
+            specifier: VITEST_WITH_CHAI,
+            importer: &[directory, b"/a.ts"].concat(),
+            directory,
+            kind: CodeImportKind::Import,
+            form: CodeImportForm::Static,
+        });
+        match resolved {
+            HostResolution::Path(path) => path,
+            other => panic!("expected a path, got {other:?}"),
+        }
+    };
+    with_test_run_host(&files, |fixture| {
+        let module = resolve_from(fixture, b"/project");
+        assert!(is_host_path(&module), "{}", BStr::new(&module));
+        assert_eq!(resolve_from(fixture, b"/project/src/deep"), module);
+        assert_eq!(fixture.resolve_to_path(VITEST_WITH_CHAI), module);
+        let text = "export * from \"bun:test/vitest\";export { default } from \"bun:test/vitest\";export { assert, should } from \"/project/node_modules/chai/index.js\";";
+        assert_eq!(BStr::new(&fixture.read_code(&module)), text);
+        assert_eq!(fixture.host.default_loader(&module), Loader::Js);
+        let parsed = fixture.parse(&module, BY_NAME);
+        assert!(!parsed.hir.has_errors);
+        let name = payload_of(&parsed).plugin_module.as_ref();
+        let name = name.map(|name| BStr::new(&name.path).to_string());
+        let key = "bun:test/vitest-with-chai?%2Fproject%2Fnode_modules%2Fchai%2Findex.js";
+        assert_eq!(name.as_deref(), Some(key));
+        let of_lib = resolve_from(fixture, b"/project/lib");
+        assert_ne!(of_lib, module);
+        let text = fixture.read_code(&of_lib);
+        assert!(text.ends_with(b" from \"/project/lib/node_modules/chai/index.js\";"));
+        assert!(fixture.take_messages().is_empty());
+    });
+    with_test_run_host(&[("main.ts", "")], |fixture| {
+        let without_chai = fixture.resolve(VITEST_WITH_CHAI, MAIN);
+        assert!(matches!(without_chai, HostResolution::Module(_)));
+        assert_eq!(without_chai, fixture.resolve(b"bun:test/vitest", MAIN));
+        assert!(fixture.take_messages().is_empty());
+    });
+    with_host(&files, |fixture| {
+        let outside_test_run = fixture.resolve(VITEST_WITH_CHAI, MAIN);
+        assert_eq!(outside_test_run, HostResolution::Unclaimed);
+    });
+}
+
 fn describe_file_of_test_run(name: &str, text: &str) -> String {
     let files = [
         (name, text),
@@ -1523,6 +1578,10 @@ fn a_test_run_leaves_a_file_under_the_mark_as_it_is_written() {
         ),
         (
             "import { assert } from 'vitest'; assert;",
+            "import vitest | expression | 0 made | 0 import()",
+        ),
+        (
+            "import * as all from 'vitest'; all.assert;",
             "import vitest | expression | 0 made | 0 import()",
         ),
     ];

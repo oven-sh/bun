@@ -268,6 +268,20 @@ pub fn builtin_alias_index(str: &[u8]) -> i32 {
         .map_or(-1, i32::from)
 }
 
+/// C++ entry point: the source text of the module at `key` when it is a key of `bun_resolve_builtins::vitest_with_chai`,
+/// or else a dead string.
+#[unsafe(no_mangle)]
+extern "C" fn Bun__sourceOfVitestWithChai(key: &bun_core::String) -> bun_core::String {
+    use bun_resolve_builtins::vitest_with_chai;
+    if !key.starts_with_ascii(bun_ast::import_record::VITEST_WITH_CHAI) {
+        return bun_core::String::DEAD;
+    }
+    match vitest_with_chai::chai_of_key(key.to_utf8().slice()) {
+        Some(chai) => bun_core::String::clone_utf8(&vitest_with_chai::source(&chai)),
+        None => bun_core::String::DEAD,
+    }
+}
+
 /// C++ entry point: picks the loader when a plugin returns contents without one, from the import's `type` attribute or
 /// else the file extension. Returns `_none` for a `type` whose loader reads the path rather than the contents.
 #[unsafe(no_mangle)]

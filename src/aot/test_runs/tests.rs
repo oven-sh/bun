@@ -141,6 +141,54 @@ fn the_list_of_the_runner_and_the_imports_say_whose_a_file_is() {
 }
 
 #[test]
+fn a_file_that_reads_all_of_vitest_takes_from_the_test_runner_with_and_without_chai() {
+    let readers = [
+        (
+            "src/namespace.ts",
+            "import * as all from 'vitest';\nexport const one = all.assert;\n",
+        ),
+        (
+            "src/star.ts",
+            "export * from 'vitest';\nexport const two = 1;\n",
+        ),
+        (
+            "src/names.ts",
+            "export { assert } from 'vitest';\nexport const three = 1;\n",
+        ),
+        (
+            "src/loads.ts",
+            "export const four = () => import('vitest');\n",
+        ),
+    ];
+    let chai = [
+        (
+            "node_modules/chai/package.json",
+            r#"{ "name": "chai", "version": "6.0.0", "type": "module", "main": "index.js" }"#,
+        ),
+        (
+            "node_modules/chai/index.js",
+            "export const assert = 1;\nexport const should = 2;\n",
+        ),
+    ];
+    let test_file = (
+        "checks/latest.ts",
+        "import { test } from 'bun:test';\nimport { one } from '../src/namespace';\nimport { two } from '../src/star';\nimport { three } from '../src/names';\nimport { four } from '../src/loads';\ntest('a', () => { one; two; three; four; });\n",
+    );
+    let without_chai = [&[test_file, MANIFEST][..], &readers].concat();
+    let with_chai = [&without_chai[..], &chai].concat();
+    for files in [with_chai, without_chai] {
+        with_run(&files, (1, 0), |files, run| {
+            for (name, _) in readers {
+                let source = parsed_source(files, file_at(files, name));
+                let source = source.expect("the file is compiled");
+                assert!(source.of_run.takes_from_test_runner, "{name}");
+                assert_eq!(whose(files, run, name), WhoseFile::OfTests, "{name}");
+            }
+        });
+    }
+}
+
+#[test]
 fn a_file_that_the_runner_starts_is_of_the_tests_whoever_else_imports_it() {
     let files = [
         (

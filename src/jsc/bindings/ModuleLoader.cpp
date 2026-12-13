@@ -1214,6 +1214,20 @@ JSC::JSObject* appendNativeModuleExports(Zig::GlobalObject* globalObject, uint32
     return deferredExportsSource;
 }
 
+extern "C" BunString Bun__sourceOfVitestWithChai(const BunString* key);
+
+// Under `bun test`, the module that `VITEST_WITH_CHAI` (import_record.rs) resolves to: "vitest" with the `assert` and `should` of the chai that `key` names.
+static JSC::JSSourceCode* sourceCodeOfVitestWithChai(JSC::VM& vm, const BunString* key)
+{
+    BunString text = Bun__sourceOfVitestWithChai(key);
+    if (text.isDead())
+        return nullptr;
+    String moduleKey = key->toWTFString();
+    // The text is Bun's own around a quoted path, so `--disallow-code-generation-from-strings=strict` lets it run.
+    Ref provider = JSC::StringSourceProvider::create(WTF::move(text).transferToWTFString(), Zig::toSourceOrigin(moduleKey, true), moduleKey, JSC::SourceTaintedOrigin::Untainted, WTF::TextPosition(), JSC::SourceProviderSourceType::Module, JSC::SourceProvenance::Static);
+    return JSC::JSSourceCode::create(vm, JSC::SourceCode(WTF::move(provider)));
+}
+
 template<bool allowPromise>
 static JSValue fetchESMSourceCode(
     Zig::GlobalObject* globalObject,
@@ -1264,13 +1278,19 @@ static JSValue fetchESMSourceCode(
     const ModuleFetch fetch { graph, specifierJS, typeAttribute, onLoad };
     const bool asksPlugins = !onLoadDeclined && !pluginContents;
 
-    // When "bun test" is enabled, allow users to override builtin modules
-    // This is important for being able to trivially mock things like the filesystem.
-    if (isBunTest && asksPlugins) {
-        JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, onLoad);
-        RETURN_IF_EXCEPTION(scope, {});
-        if (virtualModuleResult) {
-            RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock));
+    if (isBunTest) {
+        // When "bun test" is enabled, allow users to override builtin modules
+        // This is important for being able to trivially mock things like the filesystem.
+        if (asksPlugins) {
+            JSC::JSValue virtualModuleResult = Bun::runVirtualModule(globalObject, specifier, wasModuleMock, onLoad);
+            RETURN_IF_EXCEPTION(scope, {});
+            if (virtualModuleResult) {
+                RELEASE_AND_RETURN(scope, handleVirtualModuleResult<allowPromise>(globalObject, virtualModuleResult, res, specifier, referrer, fetch, wasModuleMock));
+            }
+        }
+        if (!pluginContents) {
+            if (auto* source = sourceCodeOfVitestWithChai(vm, specifier))
+                RELEASE_AND_RETURN(scope, rejectOrResolve(source));
         }
     }
 

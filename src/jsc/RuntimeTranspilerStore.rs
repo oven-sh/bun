@@ -753,7 +753,14 @@ impl TranspilerJob {
                 {
                     continue;
                 }
-                import_record.path.text = replacement.path.as_bytes();
+                import_record.path.text = if import_record
+                    .flags
+                    .contains(ImportRecordFlags::READS_CHAI_OF_VITEST)
+                {
+                    bun_ast::import_record::VITEST_WITH_CHAI
+                } else {
+                    replacement.path.as_bytes()
+                };
                 import_record.tag = replacement.tag;
                 import_record
                     .flags

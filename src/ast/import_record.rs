@@ -116,13 +116,28 @@ bitflags::bitflags! {
         /// `require()` of an ES module that has an export named "module.exports":
         /// the call returns that export and not the namespace.
         const RETURNS_MODULE_EXPORTS = 1 << 22;
+
+        /// Under `bun test`, an import of "vitest" that can read `assert` or `should` by
+        /// another way than a named import: a namespace, `export *`, `export { assert }`,
+        /// or `import()`. It is printed as [`VITEST_WITH_CHAI`].
+        const READS_CHAI_OF_VITEST = 1 << 23;
     }
 }
 
 pub type List<'a> = bun_alloc::ArenaVec<'a, ImportRecord<'a>>;
 
+/// Under `bun test`, "vitest" with the `assert` and `should` of the chai that the importing
+/// file resolves. Vitest exports the two from its own chai. The builtin "bun:test/vitest"
+/// cannot: it has no importing file to resolve chai from, and would load chai for every file.
+/// The module loader resolves this name to a module that re-exports "bun:test/vitest" and
+/// the two names, or to "bun:test/vitest" when the importing file finds no chai.
+pub const VITEST_WITH_CHAI: &[u8] = b"bun:test/vitest-with-chai";
+
 pub const fn is_test_module(path: &[u8]) -> bool {
-    matches!(path, b"bun:test" | b"vitest" | b"@jest/globals")
+    matches!(
+        path,
+        b"bun:test" | b"vitest" | b"@jest/globals" | VITEST_WITH_CHAI
+    )
 }
 
 #[repr(u8)]

@@ -1289,3 +1289,27 @@ test("a row that is only read becomes a prototype while a loop caches its places
   `;
   expect(await compileAndRun(text)).toEqual({ stdout: "0 2\n", stderr: "", exitCode: 0 });
 }, 120_000);
+
+test("Threads of a node:vm context that share a VM each have their own RegExp.$1", async () => {
+  const text = `
+    const OtherThread = require("node:vm").runInNewContext("Thread");
+    function work(state, id, text) {
+      for (let turn = id; turn < 8; turn += 2) {
+        /t([0-9]+)/.test(text);
+        for (let seen; (seen = Atomics.load(state, "turn")) !== turn; ) Atomics.wait(state, "turn", seen);
+        Atomics.add(state, "turn", 1);
+        Atomics.notify(state, "turn");
+      }
+      return "t" + RegExp.$1 !== text;
+    }
+    let wrong = 0;
+    for (let round = 0; round < 40; round++) {
+      const state = { turn: 0 };
+      const threads = [0, 1].map(id => new (round >> id & 1 ? Thread : OtherThread)(work, state, id, "t" + round + id));
+      for (const thread of threads) wrong += thread.join();
+    }
+    console.log(wrong);
+  `;
+  const env = { BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" };
+  expect(await compileAndRun(text, [], [], env)).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
+}, 120_000);

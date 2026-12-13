@@ -1,7 +1,8 @@
 use bun_sema::atom::Interner;
 use bun_sema::bind::{Binding, Bound, Decl, SymbolId};
 use bun_sema::hir::{
-    ExportSpecId, ExprId, ExprKind, File, FnId, PatId, PatKind, StmtKind, VarDeclId, VarKind,
+    ClassId, ExportSpecId, ExprId, ExprKind, File, Flags, FnId, MemberKind, PatId, PatKind,
+    StmtKind, VarDeclId, VarKind,
 };
 use bun_sema::resolve::TreeChange;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -17,6 +18,7 @@ struct Variable {
 struct Function {
     symbol: Option<SymbolId>,
     created_by: u32,
+    runs_at_once: bool,
     start: u32,
     end: u32,
 }
@@ -70,9 +72,46 @@ impl Finder<'_, '_> {
         self.add_function(Function {
             symbol,
             created_by: 0,
+            runs_at_once: false,
             start,
             end,
         });
+    }
+
+    fn add_class(&mut self, statement: u32, class: ClassId, symbol: Option<SymbolId>) {
+        let hir = self.hir;
+        let mut members = hir[class].members.iter();
+        let runs_at_once = !hir.decorators.is_empty()
+            || members.any(|id| match hir[id].kind {
+                MemberKind::StaticBlock => true,
+                MemberKind::Property => {
+                    hir[id].flags.contains(Flags::STATIC) && hir[id].init.is_some()
+                }
+                _ => false,
+            });
+        for id in hir[class].members.iter() {
+            let member = hir[id];
+            let start = match member.kind {
+                MemberKind::Property if member.flags.contains(Flags::STATIC) => None,
+                MemberKind::Property => member.init.some().map(|value| hir[value].pos),
+                MemberKind::Method
+                | MemberKind::Getter
+                | MemberKind::Setter
+                | MemberKind::Constructor => {
+                    member.func.some().map(|function| hir[function].anchor)
+                }
+                _ => None,
+            };
+            if let Some(start) = start {
+                self.add_function(Function {
+                    symbol,
+                    created_by: statement,
+                    runs_at_once,
+                    start,
+                    end: member.loc.end,
+                });
+            }
+        }
     }
 
     fn add_statements(&mut self) -> bool {
@@ -86,6 +125,10 @@ impl Finder<'_, '_> {
             self.statements.push((statement.start, statement.loc.end));
             match statement.kind {
                 StmtKind::Fn(function) => self.add_declared_function(index, function),
+                StmtKind::Class(class) => {
+                    let symbol = self.bound.declared_symbol(Decl::Class(class)).some();
+                    self.add_class(index, class, symbol);
+                }
                 StmtKind::Var(declarations) => {
                     let mut constants = Vec::new();
                     for declaration in declarations.iter() {
@@ -97,13 +140,16 @@ impl Finder<'_, '_> {
                             continue;
                         }
                         let value = hir[written.init];
-                        if matches!(value.kind, ExprKind::Fn(_)) {
-                            self.add_function(Function {
+                        match value.kind {
+                            ExprKind::Fn(_) => self.add_function(Function {
                                 symbol: Some(symbol),
                                 created_by: index,
+                                runs_at_once: false,
                                 start: value.pos,
                                 end: value.end,
-                            });
+                            }),
+                            ExprKind::Class(class) => self.add_class(index, class, Some(symbol)),
+                            _ => {}
                         }
                         if written.kind == VarKind::Var && !written.ty.is_some() {
                             constants.push((symbol, declaration, written.loc.end));
@@ -167,7 +213,9 @@ impl Finder<'_, '_> {
                     Place::Unknown => waiting.push(Reverse((0, index))),
                 }
             }
-            if function.symbol.is_none_or(|it| self.may_run_from_outside(it)) {
+            if function.runs_at_once
+                || function.symbol.is_none_or(|it| self.may_run_from_outside(it))
+            {
                 waiting.push(Reverse((0, index)));
             }
         }

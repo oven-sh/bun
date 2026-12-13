@@ -54,6 +54,24 @@ said.push(String(recursive(2)));
 var STEP = 2;
 said.push(recursive(2));
 
+{ const args = [1]; args.push(2); function local() { let late2 = 1; late2++; return late2; } said.push(args.length, local()); }
+var args = Symbol("args"), late2 = "top";
+said.push(args.description, late2);
+
+class Reader {
+  kind = KIND;
+  static made = 0;
+  read() { return [SHOWN?.description, parse(this)]; }
+}
+var Writer = class { write() { return SHOWN?.description; } get [String(typeof SHOWN)]() { return 1; } };
+class Early { static early = new Early().look(); look() { return typeof AFTER; } }
+class Plain { look() { return AFTER + this.more; } more = AFTER; }
+class Below extends Plain {}
+var parse = function (reader) { return reader.kind; };
+var SHOWN = Symbol('shown'), KIND = 'kind';
+var AFTER = 'after';
+said.push(new Reader().read().join(), new Writer().write(), Object.keys(Object.getOwnPropertyDescriptors(Writer.prototype)).join(), Early.early, new Below().look());
+
 export function seen() { return SEEN; }
 export var SEEN = 'seen';
 said.push(seen());

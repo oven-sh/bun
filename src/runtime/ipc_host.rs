@@ -1,6 +1,6 @@
 //! Child-side IPC channel state and JS host entry points for `crate::ipc`.
 //!
-//! The VM records only a `PendingIpc { fd, advanced }` at env load; the
+//! The VM records only a `PendingIpc { fd, mode }` at env load; the
 //! channel itself (one per JS thread) lives here.
 
 use core::sync::atomic::Ordering;
@@ -97,10 +97,8 @@ fn send_through_main_thread(
     is_internal: IsInternal,
     callback: JSValue,
 ) -> SerializeAndSendResult {
-    let mode = match global.bun_vm().realm_state().ipc_is_advanced.get() {
-        Some(true) => IPC::Mode::Advanced,
-        _ => IPC::Mode::Json,
-    };
+    let mode = global.bun_vm().realm_state().ipc_mode.get();
+    let mode = mode.copied().unwrap_or(IPC::Mode::Json);
     let mut data = Default::default();
     if IPC::serialize(mode, &mut data, global, message, is_internal).is_err() {
         return SerializeAndSendResult::Failure;
@@ -558,12 +556,7 @@ pub(crate) fn get_ipc_instance(vm: &VirtualMachine) -> Option<&'static IPCInstan
         return None;
     }
     let pending = vm.pending_ipc.take()?;
-    let fd = pending.fd;
-    let mode = if pending.advanced {
-        IPC::Mode::Advanced
-    } else {
-        IPC::Mode::Json
-    };
+    let (fd, mode) = (pending.fd, pending.mode);
     bun_core::scoped_log!(IPC, "getIPCInstance {:?}", fd);
 
     vm.event_loop().ensure_waker();
@@ -616,7 +609,7 @@ pub(crate) fn global_object_connected_ipc(global: &JSGlobalObject) -> bool {
 pub(crate) fn global_object_has_ipc(global: &JSGlobalObject) -> bool {
     let vm = global.bun_vm();
     if vm.is_js_thread() {
-        return vm.realm_state().ipc_is_advanced.get().is_some();
+        return vm.realm_state().ipc_mode.get().is_some();
     }
     CHANNEL.get().is_some() || vm.pending_ipc.get().is_some()
 }

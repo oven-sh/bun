@@ -18,7 +18,7 @@
 //! Shared by the library and `cargo-mordant`, which includes this file by
 //! path, so nothing here may depend on the compiler.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -113,15 +113,31 @@ impl Unit {
         dir.join(format!("{}.refs", self.stem()))
     }
 
+    /// In `world`, beside the directory of the `.refs` and `.defs` files.
+    pub fn facts(&self, dir: &Path) -> PathBuf {
+        dir.with_file_name("world")
+            .join(format!("{}.facts", self.stem()))
+    }
+
     /// `dir` is the directory of the `.refs` and `.defs` files; the `.over`
     /// file is in `over_baseline_counts` beside it.
     pub fn over(&self, dir: &Path) -> PathBuf {
         dir.with_file_name("over_baseline_counts")
             .join(format!("{}.over", self.stem()))
     }
+
+    /// Beside the `.over` file.
+    pub fn found(&self, dir: &Path) -> PathBuf {
+        dir.with_file_name("over_baseline_counts")
+            .join(format!("{}.found", self.stem()))
+    }
 }
 
-pub fn write_defs<'a>(path: &Path, section: &str, defs: impl Iterator<Item = &'a Def>) {
+pub fn write_defs<'a>(
+    path: &Path,
+    section: &str,
+    defs: impl Iterator<Item = &'a Def>,
+) -> Result<(), NotWritten> {
     let mut out = format!("{section}\n");
     for d in defs {
         // Compact JSON has no tab or newline outside its escaped strings.
@@ -131,7 +147,7 @@ pub fn write_defs<'a>(path: &Path, section: &str, defs: impl Iterator<Item = &'a
             d.key, d.file, d.lo, d.hi, d.descr, d.path, d.parent, d.level
         ));
     }
-    write_whole(path, &out);
+    write_whole(path, &out)
 }
 
 /// `None` if the file is missing.
@@ -158,23 +174,41 @@ pub fn read_defs(path: &Path) -> Option<Defs> {
     Some(Defs { section, defs })
 }
 
-pub fn write_refs(path: &Path, refs: &BTreeSet<String>) {
+pub fn write_refs(path: &Path, refs: &BTreeSet<String>) -> Result<(), NotWritten> {
     let mut out = String::new();
     for r in refs {
         out.push_str(r);
         out.push('\n');
     }
-    write_whole(path, &out);
+    write_whole(path, &out)
+}
+
+/// What a compilation found, within the baseline or not.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct Found {
+    pub section: String,
+    /// By baseline entry.
+    pub counts: BTreeMap<String, u64>,
+}
+
+impl Found {
+    pub fn write(&self, path: &Path) -> Result<(), NotWritten> {
+        write_whole(path, toml::to_string(self).unwrap_or_default())
+    }
+
+    pub fn read(path: &Path) -> Option<Found> {
+        toml::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    }
 }
 
 /// Writes `section` and its number of findings over the baseline count to the
 /// `.over` file at `path`, or an empty file when there are none.
-pub fn write_over(path: &Path, over: Option<(&str, usize)>) {
+pub fn write_over(path: &Path, over: Option<(&str, usize)>) -> Result<(), NotWritten> {
     let out = match over {
         Some((section, n)) => format!("{section}\t{n}\n"),
         None => String::new(),
     };
-    write_whole(path, &out);
+    write_whole(path, &out)
 }
 
 /// What a `.over` file says.
@@ -221,12 +255,20 @@ pub fn all_def_keys(dir: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn write_whole(path: &Path, contents: &str) {
+pub struct NotWritten {
+    pub path: PathBuf,
+    pub cause: std::io::Error,
+}
+
+pub fn write_whole(path: &Path, contents: impl AsRef<[u8]>) -> Result<(), NotWritten> {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    if std::fs::write(&tmp, contents).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, contents)
+        .and_then(|()| std::fs::rename(&tmp, path))
+        .map_err(|cause| NotWritten {
+            path: path.to_path_buf(),
+            cause,
+        })
 }

@@ -1,7 +1,8 @@
-// Bool fields that the crate only ever builds in some of their combinations.
+// compile-flags: --crate-type=lib
+// Bool fields of which some combination never occurs.
 #![allow(dead_code)]
 
-// Flagged: three bools, built in two of their eight combinations.
+// Flagged: the two bools that vary are opposites.
 struct Refusals {
     too_big: bool,
     exhausted: bool,
@@ -27,8 +28,7 @@ fn refuse_fragmented() -> Refusals {
     }
 }
 
-// Flagged: the same fn builds two combinations, so the variants are named
-// after the bools they set. A second build of a combination adds nothing.
+// Flagged: three bools, built in two of their eight combinations.
 struct Mode {
     read: bool,
     write: bool,
@@ -98,7 +98,7 @@ fn once() -> Once {
     }
 }
 
-// Fine: a later assignment can make any combination.
+// Flagged: the later assignment makes one more combination, of eight.
 struct Assigned {
     a: bool,
     b: bool,
@@ -123,7 +123,7 @@ fn assigned_b() -> Assigned {
     s
 }
 
-// Fine: a computed value can be either.
+// Fine: never both true, but nothing says that they belong together.
 struct Computed {
     a: bool,
     b: bool,
@@ -146,7 +146,7 @@ fn computed_b() -> Computed {
     }
 }
 
-// Fine: `..base` copies values not known here.
+// Fine: `..base` can put `b` beside `a`.
 struct Copied {
     a: bool,
     b: bool,
@@ -165,7 +165,7 @@ fn copied_b(base: Copied) -> Copied {
     Copied { b: true, ..base }
 }
 
-// Fine: a `&mut` to one bool can change it alone.
+// Flagged without `c`: a `&mut` to it can change it alone.
 struct Lent {
     a: bool,
     b: bool,
@@ -215,7 +215,7 @@ pub fn open_b() -> Open {
     }
 }
 
-// Fine: two bools is under the threshold.
+// Flagged: two are enough.
 struct Pair {
     a: bool,
     b: bool,
@@ -274,7 +274,7 @@ fn hw_b() -> HwFlags {
     }
 }
 
-// Fine: a tuple struct has no field names to report.
+// Fine: built only once.
 struct Positional(bool, bool, bool);
 
 fn main() {

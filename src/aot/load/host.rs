@@ -31,7 +31,9 @@ use bun_sema_driver::Libs;
 use bun_sema_driver::host::{
     AlreadyRead, Disk, from_argument, from_native, is_bundled, is_regular_file, to_native,
 };
-use bun_sema_parser::{CompileParseOptions, appears_to_be_binary, parse_for_compile};
+use bun_sema_parser::{
+    CompileParseOptions, JsDocComments, appears_to_be_binary, parse_for_compile,
+};
 use bun_threading::Guarded;
 
 use crate::builtins::{BuiltinNames, LanguageMembers, Platforms};
@@ -279,7 +281,7 @@ fn holds_statements_that_run(path: &[u8], text: &[u8]) -> bool {
         script_kind: Some(ScriptKind::Ts),
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
@@ -299,7 +301,7 @@ fn parses_as_program(name: &[u8], text: &[u8], loader: Loader) -> bool {
         script_kind: script_kind_of(loader),
         experimental_decorators: false,
         every_file_is_a_module: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         accepts_legacy_octal: false,
         ignores_pure_comments: false,
     };
@@ -314,7 +316,7 @@ fn is_javascript_too(typescript_options: &CompileParseOptions<'_>, text: &[u8]) 
     let parse_options = CompileParseOptions {
         script_kind: Some(ScriptKind::Jsx),
         experimental_decorators: false,
-        reads_jsdoc: false,
+        jsdoc: JsDocComments::Ignored,
         ..*typescript_options
     };
     let hir = parse_for_compile(session.arena(), &parse_options, text, &atoms);
@@ -1852,7 +1854,7 @@ impl CodeHost for LoadHost<'_> {
                         script_kind: Some(ScriptKind::Js),
                         experimental_decorators: false,
                         every_file_is_a_module: false,
-                        reads_jsdoc: false,
+                        jsdoc: JsDocComments::Ignored,
                         accepts_legacy_octal: false,
                         ignores_pure_comments: false,
                     };
@@ -1888,7 +1890,7 @@ impl CodeHost for LoadHost<'_> {
                 script_kind: Some(ScriptKind::Js),
                 experimental_decorators: false,
                 every_file_is_a_module: false,
-                reads_jsdoc: false,
+                jsdoc: JsDocComments::Ignored,
                 accepts_legacy_octal: false,
                 ignores_pure_comments: false,
             };
@@ -1912,7 +1914,7 @@ impl CodeHost for LoadHost<'_> {
             experimental_decorators: request.options.experimental_decorators
                 && !script_kind.is_javascript(),
             every_file_is_a_module: request.options.module_detection == ModuleDetection::Force,
-            reads_jsdoc: request.reads_jsdoc,
+            jsdoc: request.jsdoc,
             accepts_legacy_octal: load.runs_tests,
             ignores_pure_comments: self.input.options.removable.ignores_pure_annotations
                 || hir::find_transpiled_mark(text).is_some(),
@@ -2153,7 +2155,7 @@ impl CodeHost for LoadHost<'_> {
         };
         source.contents = scan_file(request, &source.builtins, &scan);
         let builtins = &source.builtins;
-        let starts_workers = source.contents.names_worker_constructor
+        let starts_workers = source.contents.worker_constructor.is_named()
             || builtins.mentions_evaluator()
             || builtins.exposes_global_object();
         if starts_workers {

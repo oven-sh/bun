@@ -1024,7 +1024,13 @@ fn pages_of(cwd: &[u8], page: &[u8]) -> Vec<Vec<u8>> {
     } else if let Ok(Ok(mut walker)) =
         // `scanSync`'s defaults: files only.
         BunGlobWalker::init_with_cwd(
-            page, cwd, false, false, false, false, true, None,
+            page,
+            cwd,
+            walk::Options {
+                only_files: true,
+                ..Default::default()
+            },
+            None,
         )
     {
         let mut matches = walk::Iterator::new(&mut walker);

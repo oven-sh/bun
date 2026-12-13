@@ -2353,7 +2353,7 @@ impl<'a> MappedFile<'a> {
         if !reported.external_source.is_empty() {
             return in_original(start, end, reported);
         }
-        let span = (self.mapped.span_map.as_ref())
+        let span = (self.mapped.transform.span_map())
             .map(|span_map| span_map.virtual_to_original_span(start, end));
         match span {
             Some(span) if span.fidelity != Fidelity::None => {
@@ -2378,7 +2378,7 @@ impl<'a> MappedFile<'a> {
     /// `displayMessageArgs`: if `start..end` is exactly an alias segment, the message shows the original name wherever
     /// an argument is the generated name.
     fn show_original_name(&self, start: u32, end: u32, reported: &mut Diagnostic) {
-        let span_map = self.mapped.span_map.as_ref();
+        let span_map = self.mapped.transform.span_map();
         let Some(alias) = span_map.and_then(|it| it.alias_for_virtual_span(start, end)) else {
             return;
         };

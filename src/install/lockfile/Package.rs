@@ -2229,7 +2229,7 @@ impl Package<u64> {
                     workspace_path = Some(String::from(b"."));
                     version_buf = &pm.workspace_root_version;
                     let parsed = SemverVersion::parse_utf8(version_buf);
-                    workspace_version = (parsed.valid && parsed.wildcard == Wildcard::None)
+                    workspace_version = (parsed.is_valid() && parsed.wildcard == Wildcard::None)
                         .then(|| parsed.version.min());
                 }
                 if let Some(path) = workspace_path {
@@ -3049,7 +3049,7 @@ impl Package<u64> {
                                 .value
                                 .sliced(string_builder.string_bytes.as_slice());
                             let result = SemverVersion::parse(sliced);
-                            if result.valid && result.wildcard == Wildcard::None {
+                            if result.is_valid() && result.wildcard == Wildcard::None {
                                 break 'brk Some(result.version.min());
                             }
                         }

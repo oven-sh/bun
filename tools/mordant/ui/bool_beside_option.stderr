@@ -1,55 +1,55 @@
-warning: `Conn.connected` is only ever written next to `peer`, `true` with `Some` and `false` with `None`, in all 3 places. It is `peer.is_some()` stored twice
-  --> $DIR/bool_beside_option.rs:7:5
+warning: `connected` of `Conn` is always `is_some()` of `peer`
+  --> $DIR/bool_beside_option.rs:8:5
    |
 LL |     connected: bool,
-   |     ^^^^^^^^^^^^^^^
+   |     ^^^^^^^^^
    |
-note: one of the paired writes
-  --> $DIR/bool_beside_option.rs:15:13
+note: `connected` can be `true` from here
+  --> $DIR/bool_beside_option.rs:23:9
    |
-LL |             connected: false,
-   |             ^^^^^^^^^^^^^^^^
-   = help: delete `connected` and call `peer.is_some()` where it was read
+LL |         self.connected = true;
+   |         ^^^^^^^^^^^^^^^^^^^^^
+   = help: delete `connected` and call `is_some()` where it was read
    = note: `#[warn(bool_beside_option)]` on by default
 
-warning: `Cache.stale` is only ever written next to `fresh`, `true` with `None` and `false` with `Some`, in all 2 places. It is `fresh.is_none()` stored twice
-  --> $DIR/bool_beside_option.rs:44:5
+warning: `stale` of `Cache` is always `is_none()` of `fresh`
+  --> $DIR/bool_beside_option.rs:45:5
    |
 LL |     stale: bool,
-   |     ^^^^^^^^^^^
+   |     ^^^^^
    |
-note: one of the paired writes
-  --> $DIR/bool_beside_option.rs:51:13
+note: `stale` can be `true` from here
+  --> $DIR/bool_beside_option.rs:58:9
    |
-LL |             stale: false,
-   |             ^^^^^^^^^^^^
-   = help: delete `stale` and call `fresh.is_none()` where it was read
+LL |         self.stale = true;
+   |         ^^^^^^^^^^^^^^^^^
+   = help: delete `stale` and call `is_none()` where it was read
 
-warning: `Link.linked` is only ever written next to `up`, `true` with `Some` and `false` with `None`, in all 3 places. It is `up.is_some()` stored twice
-  --> $DIR/bool_beside_option.rs:73:5
+warning: `linked` of `Link` is always `is_some()` of `up`
+  --> $DIR/bool_beside_option.rs:74:5
    |
 LL |     linked: bool,
-   |     ^^^^^^^^^^^^
+   |     ^^^^^^
    |
-note: one of the paired writes
-  --> $DIR/bool_beside_option.rs:84:9
+note: `linked` can be `true` from here
+  --> $DIR/bool_beside_option.rs:85:9
    |
 LL |         self.linked = true;
    |         ^^^^^^^^^^^^^^^^^^
-   = help: delete `linked` and call `up.is_some()` where it was read
+   = help: delete `linked` and call `is_some()` where it was read
 
-warning: `ConnTwin.connected` is only ever written next to `peer`, `true` with `Some` and `false` with `None`, in all 4 places. It is `peer.is_some()` stored twice
-  --> $DIR/bool_beside_option.rs:510:5
+warning: `connected` of `ConnTwin` is always `is_some()` of `peer`
+  --> $DIR/bool_beside_option.rs:428:5
    |
 LL |     connected: bool,
-   |     ^^^^^^^^^^^^^^^
+   |     ^^^^^^^^^
    |
-note: one of the paired writes
-  --> $DIR/bool_beside_option.rs:517:13
+note: `connected` can be `true` from here
+  --> $DIR/bool_beside_option.rs:441:9
    |
-LL |             connected: false,
-   |             ^^^^^^^^^^^^^^^^
-   = help: delete `connected` and call `peer.is_some()` where it was read
+LL |         self.connected = true;
+   |         ^^^^^^^^^^^^^^^^^^^^^
+   = help: delete `connected` and call `is_some()` where it was read
 
 warning: 4 warnings emitted
 

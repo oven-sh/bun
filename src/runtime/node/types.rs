@@ -871,7 +871,7 @@ impl PathLikeExt for PathLike<'_> {
         {
             let str = arg.to_bun_string(ctx)?;
             arguments.eat();
-            let path = path_like_from_string(ctx, str, arguments.will_be_async)?;
+            let path = path_like_from_string(ctx, str, arguments.will_be_async())?;
             return Valid::path_length(path, ctx, arguments).map(Some);
         }
         Self::from_js_resolved_by(ctx, arguments, RelativePaths::StartAtWorkingDirectory)
@@ -892,7 +892,7 @@ impl PathLikeExt for PathLike<'_> {
         arguments: &mut ArgumentsSlice,
         relative_paths: RelativePaths,
     ) -> JsResult<Option<PathLike<'static>>> {
-        let will_be_async = arguments.will_be_async;
+        let will_be_async = arguments.will_be_async();
         let from_string =
             |str: bun_core::String| path_like_resolved_by(ctx, str, relative_paths, will_be_async);
         let Some(arg) = arguments.next() else {
@@ -901,7 +901,7 @@ impl PathLikeExt for PathLike<'_> {
         use jsc::JSType;
         let path = match arg.js_type() {
             JSType::Uint8Array | JSType::DataView | JSType::ArrayBuffer => {
-                let mut buffer = if arguments.will_be_async {
+                let mut buffer = if arguments.will_be_async() {
                     PinnedArrayBuffer::root(ctx, arg)
                 } else {
                     PinnedArrayBuffer::pin(ctx, arg)
@@ -1108,7 +1108,7 @@ impl Valid {
         Some(system_error)
     }
 
-    /// Sync bindings throw; async ones get it as `arguments.deferred_error` and a placeholder path.
+    /// Sync bindings throw; async ones get it as their `deferred_error` and a placeholder path.
     pub(crate) fn path_length(
         path: PathLike<'static>,
         ctx: &JSGlobalObject,
@@ -1118,11 +1118,11 @@ impl Valid {
             return Ok(path);
         };
         drop(path);
-        if !arguments.will_be_async {
+        let jsc::CallKind::Async { deferred_error } = &mut arguments.call else {
             return Err(ctx.throw_value(err.to_error_instance(ctx)));
-        }
-        if arguments.deferred_error.is_none() {
-            arguments.deferred_error = Some(Box::new(err));
+        };
+        if deferred_error.is_none() {
+            *deferred_error = Some(Box::new(err));
         }
         Ok(PathLike::default())
     }
@@ -1477,7 +1477,7 @@ impl FileSystemFlags {
             // `syscall/js` bridge reads arguments out of wasm memory with
             // getFloat64, so valid flags like 578 (O_RDWR|O_CREAT|O_TRUNC)
             // arrive double-boxed and must not be rejected.
-            let number = validators::validate_int32(ctx, val, "flags", None, None)?;
+            let number = validators::validate_int32(ctx, val, "flags", i32::MIN..=i32::MAX)?;
             let flags = number.max(0);
             // On Windows, numeric flags from fs.constants (e.g. O_CREAT=0x100)
             // use the platform's native MSVC/libuv values which differ from the

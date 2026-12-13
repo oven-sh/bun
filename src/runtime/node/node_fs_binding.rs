@@ -57,7 +57,11 @@ fn run_sync_with_threads<R: FsReturn, A: FsArgument>(
     let mut slice = ArgumentsSlice::init(vm, arguments);
     // Other threads run script during the call, so buffers are pinned as they are for the thread pool.
     let pins_buffers = lends_buffer(arguments);
-    slice.will_be_async = pins_buffers;
+    if pins_buffers {
+        slice.call = bun_jsc::CallKind::Async {
+            deferred_error: None,
+        };
+    }
     let mut args = <A as FsArgument>::from_js(global, &mut slice)?;
     if pins_buffers {
         throw_deferred_error(global, &mut slice)?;
@@ -79,10 +83,12 @@ fn run_sync_with_threads<R: FsReturn, A: FsArgument>(
 
 #[inline(never)]
 fn throw_deferred_error(global: &JSGlobalObject, slice: &mut ArgumentsSlice<'_>) -> JsResult<()> {
-    match slice.deferred_error.take() {
-        Some(err) => Err(global.throw_value((*err).to_error_instance(global))),
-        None => Ok(()),
+    if let bun_jsc::CallKind::Async { deferred_error } = &mut slice.call
+        && let Some(err) = deferred_error.take()
+    {
+        return Err(global.throw_value((*err).to_error_instance(global)));
     }
+    Ok(())
 }
 
 #[inline(never)]
@@ -314,7 +320,10 @@ fn parse_async_args<A: FsArgument>(
             return Ok(ParsedAsyncArgs::Rejected(abort_error));
         }
     }
-    if let Some(err) = slice.deferred_error.take() {
+    if let bun_jsc::CallKind::Async {
+        deferred_error: Some(err),
+    } = slice.call
+    {
         return Ok(ParsedAsyncArgs::Rejected((*err).to_error_instance(global)));
     }
     Ok(ParsedAsyncArgs::Args(args))

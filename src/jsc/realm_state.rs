@@ -18,7 +18,7 @@ pub struct RealmState {
     /// The last `dns.setServers()`, for the default resolvers of the other threads.
     pub dns_servers: Guarded<Option<DnsServers>>,
     /// Set if the realm has a channel to the parent process.
-    pub ipc_is_advanced: OnceLock<bool>,
+    pub ipc_mode: OnceLock<crate::virtual_machine::IpcMode>,
     /// Kept only with threads.
     pub ipc_is_disconnected: AtomicBool,
 }

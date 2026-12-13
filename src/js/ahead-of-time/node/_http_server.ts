@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/node/_http_server.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 478dbe0fa41815175ff9d4c1de5c67a308ecaaf27b514a84a467bde6b5784a4f.
+// Written against that file with the SHA-256 f1e829e9b26850bca9b09221e83a91c07f5d747918e84e7bb629aa57c9c0ea58.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 // Hardcoded module "node:_http_server"
@@ -4482,6 +4482,7 @@ function renderHeaderInto(
   } else if (key === "keep-alive") bit = HeaderBits.keep_alive;
   else if (key === "transfer-encoding") bit = HeaderBits.transfer_encoding;
   else if (key === "content-length") bit = HeaderBits.content_length;
+  else if (key === "trailer") bit = HeaderBits.trailer;
   pushRenderedHeader(flat, res, key, name, value);
   return bit;
 }
@@ -4494,7 +4495,12 @@ function transferEncodingAmong(res: $Node.ServerResponse, entries: unknown[] | n
 }
 
 // `isItself`: `res` is the response of `exchange`, and no proxy or heir of it.
-function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | undefined, isItself: boolean): unknown[] {
+function renderNativeHeaders(
+  res: $Node.ServerResponse,
+  exchange: Exchange | undefined,
+  isItself: boolean,
+  fromEnd: boolean,
+): unknown[] {
   const own = USES_THREADS ? ofThisThread() : (undefined as never);
   let autoHeaders = 0;
   let keepAliveSecs = 0;
@@ -4563,7 +4569,11 @@ function renderNativeHeaders(res: $Node.ServerResponse, exchange: Exchange | und
     } else if (!chunkedByDefault) {
       closeDelimited = true;
       res._last = true;
-    } else if (res._removedTE) {
+    } else if (
+      res._removedTE &&
+      // Node's _storeHeader sends the length that end() knows before it looks at _removedTE.
+      (!fromEnd || res._removedContLen || res[kFramingFrozenChunked] || (bits & HeaderBits.trailer) !== 0)
+    ) {
       closeDelimited = true;
       res._last = true;
     } else if (
@@ -5720,7 +5730,7 @@ ServerResponse.prototype.end = function (
   let isQueued = false;
   // A replaced writeHead() can have sent the head itself, with write().
   if (!this._headerSent) {
-    const renderedHeaders = renderNativeHeaders(this, exchange, true) as string[];
+    const renderedHeaders = renderNativeHeaders(this, exchange, true, true) as string[];
     const statusCode =
       (exchange.flags & ExchangeFlags.may_have_taken_head) !== 0 ||
       !(IS_COMPILED_AHEAD_OF_TIME && $isPlainInstanceOf(this, ServerResponse))
@@ -6201,7 +6211,7 @@ function writeToHandle(
 ): number {
   if (res._headerSent) return handle.write(chunk, encoding, undefined, strict);
   const isOfExchange = exchange !== undefined && exchange.response === res;
-  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange) as string[];
+  const renderedHeaders = renderNativeHeaders(res, exchange, isOfExchange, false) as string[];
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   const autoHeaders = USES_THREADS ? ofThisThread().autoHeaders : renderedAutoHeaders;
@@ -6653,7 +6663,12 @@ function writeHeadToHandle(
   exchange: Exchange | undefined,
   handle: $Node.NodeHTTPResponse,
 ): void {
-  const renderedHeaders = renderNativeHeaders(res, exchange, exchange !== undefined && exchange.response === res);
+  const renderedHeaders = renderNativeHeaders(
+    res,
+    exchange,
+    exchange !== undefined && exchange.response === res,
+    false,
+  );
   const statusCode = statusCodeToSend(res);
   const statusMessage = statusMessageToSend(res);
   handle.writeHead(
@@ -6738,6 +6753,7 @@ function endInFullBehindHead(
       res,
       exchange,
       exchange !== undefined && exchange.response === res,
+      true,
     ) as string[];
     // It throws before it sends anything.
     let contentLength = handle.writeHeadAndEnd(

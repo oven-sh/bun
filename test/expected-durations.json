@@ -176,6 +176,14 @@
     "default": 3000,
     "asan": 12000
   },
+  "aot/a-load-goes-on-in-jobs-that-uncompiled-code-drains.test.ts": {
+    "default": 4000,
+    "asan": 16000
+  },
+  "aot/loads-that-overlap-run-their-modules-in-the-loaders-order.test.ts": {
+    "default": 12000,
+    "asan": 48000
+  },
   "aot/mocked-file-that-imports-a-missing-file.test.ts": {
     "default": 5000,
     "asan": 14000

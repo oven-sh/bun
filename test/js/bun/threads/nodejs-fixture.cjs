@@ -80,6 +80,20 @@ async function serveAndAskFromEveryThread(http, tls) {
 }
 
 const cases = {
+  async "threads that are the first to read console.Console get one class"() {
+    assert.strictEqual(new Set(await race(() => console.Console)).size, 1);
+  },
+
+  async "the first read of a stream of console keeps what another thread has done to it meanwhile"() {
+    const whileItIsRead = change => ({ get: () => (new Thread(change).join(), "made"), configurable: true });
+    Object.defineProperties(process, {
+      stdout: whileItIsRead(() => (console._stdout = "stored")),
+      stderr: whileItIsRead(() => delete console._stderr),
+    });
+    assert(console._stdout && console._stderr);
+    assert.deepStrictEqual([console._stdout, console._stderr], ["stored", undefined]);
+  },
+
   async "of the threads that call listen() on one server, one listens"() {
     const tls = JSON.parse(process.env.TLS_OPTIONS);
     const modules = [

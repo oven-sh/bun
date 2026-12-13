@@ -30,7 +30,7 @@
 use super::errors_aliases::AliasDeclarations;
 use super::*;
 use crate::bind::{Decl, Parent, ScopeId, ScopeKind, SymbolId};
-use crate::program::Circularity;
+use crate::program::{Circularity, ExcludedMeanings};
 use crate::resolve::{ModuleKind, is_relative};
 use crate::util::SharedSort;
 use bun_collections::ArrayHashMap;
@@ -1017,7 +1017,7 @@ impl Checker<'_, '_> {
             let declarations = files.decls_of(alias);
             let mut declarations = declarations.iter();
             declarations.any(|&(of, _)| {
-                files.module(of).is_lib && self.is_checked_no_later_than(of, cx.file)
+                files.module(of).is_lib() && self.is_checked_no_later_than(of, cx.file)
             })
         })
     }
@@ -1090,7 +1090,7 @@ impl Checker<'_, '_> {
     fn modules_import(&mut self, cx: &Cx<'_>, s: StmtId, i: ImportId, container: StatementParent) {
         let (hir, files) = (self.hir(cx.file), self.files());
         let (import, pos) = (hir[i], hir[s].start);
-        let context_error = if hir.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js() { 1473 } else { 1232 };
         // An `@import` tag is a comment.
         let class = DiagnosticClass::early_error_if(
             !hir.is_in_jsdoc(pos),
@@ -1269,7 +1269,7 @@ impl Checker<'_, '_> {
     ) {
         let (hir, bound, files) = (self.hir(cx.file), self.bound(cx.file), self.files());
         let (import, decl) = (hir[i], Decl::ImportEquals(i));
-        let context_error = if hir.is_js { 1473 } else { 1232 };
+        let context_error = if hir.is_js() { 1473 } else { 1232 };
         let class = DiagnosticClass::TypeScriptGrammar;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             let spec = import.target.spec();
@@ -1492,7 +1492,7 @@ impl Checker<'_, '_> {
     ) {
         let hir = self.hir(cx.file);
         let export = hir[x];
-        let context_error = if hir.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js() { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             self.check_external_module_name_in_global_scope(cx, s, export.spec, container);
@@ -1586,7 +1586,7 @@ impl Checker<'_, '_> {
             });
         if is_global {
             // In TypeScript `bun run` drops the specifier.
-            let is_early = hir.is_js && !type_only && !hir[x].type_only && !is_ambient;
+            let is_early = hir.is_js() && !type_only && !hir[x].type_only && !is_ambient;
             let reported = self.error(cx.file, location, 2661, &[Arg::Atom(name)]);
             reported.class = if is_early {
                 DiagnosticClass::EarlyError
@@ -1631,7 +1631,7 @@ impl Checker<'_, '_> {
         let is_resolved_for_file = alias.is_none()
             && bound.export_stars.iter().any(is_of_file)
             && (files.export(files.file_symbol(cx.file), known::export_equals)).is_none();
-        let context_error = if hir.is_js { 1474 } else { 1233 };
+        let context_error = if hir.is_js() { 1474 } else { 1233 };
         let class = DiagnosticClass::EarlyError;
         if self.check_grammar_module_element_context(cx, s, container, context_error, class) {
             if is_resolved_for_file {
@@ -1777,7 +1777,7 @@ impl Checker<'_, '_> {
         }
         let own = files.flags(sym);
         if !own.intersects(SymFlags::VALUE) {
-            let non_local_flags = files.symbol_flags_ex(sym, false, true);
+            let non_local_flags = files.symbol_flags_ex(sym, ExcludedMeanings::Local);
             if own.contains(SymFlags::ALIAS)
                 && non_local_flags.intersects(SymFlags::TYPE)
                 && !non_local_flags.intersects(SymFlags::VALUE)
@@ -2079,7 +2079,7 @@ impl Checker<'_, '_> {
                 let params = self.type_params_of_symbol(symbol);
                 let count = hir.ids(args).count();
                 !params.is_empty()
-                    && (hir.is_js
+                    && (hir.is_js()
                         || (self.min_type_argument_count(&params)..=params.len()).contains(&count))
             });
             if !are_resolved {

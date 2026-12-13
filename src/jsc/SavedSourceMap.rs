@@ -6,8 +6,7 @@ use std::sync::Arc;
 use bun_collections::{HashMap, IdentityContext};
 use bun_core::MutableString;
 use bun_core::Ordinal;
-use bun_sourcemap::parsed_source_map::AnySourceProvider;
-use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap};
+use bun_sourcemap::{self as SourceMap, InternalSourceMap, ParsedSourceMap, RegisteredSource};
 use bun_threading::Guarded;
 use bun_wyhash::hash;
 
@@ -19,8 +18,8 @@ pub struct SavedSourceMap {
 enum Value {
     /// The `InternalSourceMap` blob of a module that the runtime transpiled.
     Internal(Box<[u8]>),
-    /// A lazy external source provider. It is alive for as long as the entry is here.
-    Provider(AnySourceProvider),
+    /// Its map has not been looked for yet.
+    Provider(Arc<RegisteredSource>),
     Parsed(Arc<ParsedSourceMap>),
 }
 
@@ -38,7 +37,7 @@ impl SavedSourceMap {
     /// Registers a lazy external source provider for `path`, replacing any
     /// existing entry. Its owner unregisters it via
     /// [`Self::remove_source_provider`] before freeing it.
-    pub fn put_source_provider(&self, provider: AnySourceProvider, path: &[u8]) {
+    pub fn put_source_provider(&self, provider: Arc<RegisteredSource>, path: &[u8]) {
         self.put_value(path, Value::Provider(provider));
     }
 
@@ -60,7 +59,7 @@ impl SavedSourceMap {
             Some(Value::Parsed(parsed)) => parsed.underlying_provider.provider(),
             Some(Value::Internal(_)) | None => None,
         };
-        if provider.is_some_and(|provider| provider.ptr() == opaque_source_provider) {
+        if provider.is_some_and(|provider| provider.is_of(opaque_source_provider)) {
             map.remove(&key);
         }
     }
@@ -70,12 +69,12 @@ impl SavedSourceMap {
     fn finish_provider(
         &self,
         key: u64,
-        provider: &AnySourceProvider,
+        provider: &Arc<RegisteredSource>,
         map: Option<Arc<ParsedSourceMap>>,
     ) {
         let mut table = self.map.lock();
         let is_registered =
-            matches!(table.get(&key), Some(Value::Provider(entry)) if entry.is_same(provider));
+            matches!(table.get(&key), Some(Value::Provider(entry)) if Arc::ptr_eq(entry, provider));
         if !is_registered {
             return;
         }
@@ -153,7 +152,7 @@ impl SavedSourceMap {
                     ..Default::default()
                 };
             }
-            Value::Provider(provider) => provider.clone(),
+            Value::Provider(provider) => Arc::clone(provider),
         };
         drop(map);
 

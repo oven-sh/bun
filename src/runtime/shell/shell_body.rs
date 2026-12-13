@@ -793,9 +793,10 @@ pub(crate) mod testing_apis {
             }
         };
 
-        Ok(format!(
-            "{}",
-            bun_shell_parser::json_fmt::script_json_fmt(&script_ast)
-        ))
+        let mut json = String::new();
+        let script_json = bun_shell_parser::json_fmt::script_json_fmt(&script_ast);
+        core::fmt::write(&mut json, format_args!("{script_json}"))
+            .map_err(|_| global.throw_stack_overflow())?;
+        Ok(json)
     }
 }

@@ -129,6 +129,7 @@ const cases = {
       same(map.findEntry(1, 0).originalLine, 1);
       assert(s3.presign(`${step}`).startsWith(`http://d/c/${step}?`));
       assert(file.presign().startsWith("http://d/c/e?"));
+      same(file.bucket, "c");
       same(crypto.randomUUID().length, 36);
     });
   },

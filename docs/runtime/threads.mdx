@@ -19,6 +19,9 @@ description: Run a function on another core, with the same globals, modules and 
 - **three**, **highlight.js**, **magic-string**, **source-map-js** and **fast-xml-parser** return wrong results. **Handlebars** throws, and **decimal.js** can loop forever.
 - **markdown-it**, **commonmark** and **KaTeX** can return wrong results when their first calls overlap, which a test that warms them up can miss.
 - **Express** decodes the body for `express.json()` with **iconv-lite**, which fills its table of encodings on first use. When the first requests on two threads overlap, one can fail with `unsupported charset "UTF-8"`. To prevent that, call `require("iconv-lite").getDecoder("utf-8")` before you start the threads, on the same copy of iconv-lite that Express uses.
+- **depd**, which **Express** and **Koa** use, replaces `Error.prepareStackTrace` for a moment while they load. When two threads load them at once, the replacement can stay, and every `error.stack` becomes an array. Load them before you start threads. **resolve**, **callsites** and **get-caller-file** do the same when you call them.
+- **Fastify** (through **secure-json-parse**) and **Zod** change `Error.stackTraceLimit` for a moment. When calls overlap, it can stay at 0, and errors on every thread lose their `stack`. Loading them first doesn't prevent that.
+- **signal-exit**, which **execa** uses, replaces `process.emit` and can leave the wrong one in place.
 
 Unless a package says that it's thread-safe, make every call to it while you hold the same [`Lock`](#lock), which runs the calls one at a time. The lock doesn't cover the package's own timers or callbacks that run after the call returns. To run the calls in parallel, use [Workers](/runtime/workers), which have their own copy of every module, or [give each thread a copy of the package](#give-each-thread-a-copy-of-a-package).
 

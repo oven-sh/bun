@@ -38,7 +38,6 @@ public:
     ~SourceProvider();
     unsigned hash() const override;
     StringView source() const override;
-    WTF::String sourceString() const { return m_source.copyRef(); }
 
     RefPtr<JSC::CachedBytecode> cachedBytecode() const final
     {

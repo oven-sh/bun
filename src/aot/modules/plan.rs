@@ -79,13 +79,20 @@ pub enum View {
     Exports(ModuleRef),
 }
 
+/// What the build knows of `__esModule`.
+#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+pub enum KnownMarker {
+    Present,
+    Absent,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Member {
     Variable(SyntheticExportId),
     Copy(SyntheticExportId),
     Binding(Sym),
     Undefined,
-    Marker(bool),
+    Marker(KnownMarker),
     OnObject,
 }
 
@@ -1675,15 +1682,15 @@ impl ModuleGraph {
         self.plan.has(&self.plan.is_marker_stored, module)
     }
 
-    pub fn marker(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.shape(module) {
-            Shape::EsModule => (!self.is_marker_stored(module)).then_some(true),
+            Shape::EsModule => (!self.is_marker_stored(module)).then_some(KnownMarker::Present),
             Shape::Names | Shape::Value => self.commonjs().marker(module),
             Shape::AsToday => None,
         }
     }
 
-    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<bool> {
+    pub fn marker_for_imports(&self, module: ModuleRef) -> Option<KnownMarker> {
         match self.shape(module) {
             Shape::Names | Shape::Value => self.commonjs().marker_for_imports(module),
             Shape::EsModule | Shape::AsToday => self.marker(module),

@@ -6,8 +6,9 @@ use std::borrow::Cow;
 
 #[derive(Eq, PartialEq, Debug, Clone, Copy)]
 pub(crate) enum StringLiteralParentKind {
-    /// An expression, or the value of a JSX attribute.
     Expression,
+    /// The value of a JSX attribute.
+    JsxAttribute,
     /// The name of an import attribute.
     ImportAttribute,
     /// `"use strict"`. Only the quotes change, and only if there are no quotes inside.
@@ -18,7 +19,6 @@ pub(crate) enum StringLiteralParentKind {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FormatLiteralStringToken<'a> {
     string: &'a [u8],
-    jsx: bool,
     parent_kind: StringLiteralParentKind,
 }
 
@@ -87,7 +87,7 @@ pub(crate) fn is_canonical_simple_number(text: &[u8]) -> bool {
 /// Prettier's `__isInHtmlAttribute`: between an attribute's double quotes, a string gets single quotes no matter what's
 /// in it. `quote_style` is set accordingly.
 fn is_in_html_attribute(options: &FormatOptions) -> bool {
-    options.in_html.is_in_attribute
+    options.in_html.place.is_in_attribute()
 }
 
 struct StringInformation {
@@ -98,10 +98,9 @@ struct StringInformation {
 }
 
 impl<'a> FormatLiteralStringToken<'a> {
-    pub(crate) fn new(string: &'a [u8], jsx: bool, parent_kind: StringLiteralParentKind) -> Self {
+    pub(crate) fn new(string: &'a [u8], parent_kind: StringLiteralParentKind) -> Self {
         Self {
             string,
-            jsx,
             parent_kind,
         }
     }
@@ -136,42 +135,40 @@ impl<'a> FormatLiteralStringToken<'a> {
     /// The text that's printed for the literal.
     pub(crate) fn clean_text(&self, f: &Formatter<'a>) -> CleanedStringLiteralText<'a> {
         let options = f.options();
-        let chosen_quote_style = if self.jsx {
-            options.jsx_quote_style
-        } else {
-            options.quote_style
-        };
         let is_quote_needed = match options.quote_properties {
             QuoteProperties::AsNeeded => false,
             QuoteProperties::Preserve => true,
             QuoteProperties::Consistent => f.context().is_quote_needed(),
         };
 
-        if self.jsx && self.parent_kind == StringLiteralParentKind::Expression {
-            return CleanedStringLiteralText {
-                text: self.normalize_jsx_attribute(chosen_quote_style),
-            };
-        }
-
-        let is_directive = self.parent_kind == StringLiteralParentKind::Directive;
-        let mut information =
-            self.compute_string_information(match is_in_html_attribute(options) && is_directive {
-                true => options.in_html.quote_style,
-                false => chosen_quote_style,
-            });
-        if is_in_html_attribute(options) && !is_directive {
-            information.preferred_quote = QuoteStyle::Single;
-        }
+        let information = || {
+            let is_directive = self.parent_kind == StringLiteralParentKind::Directive;
+            let mut information = self.compute_string_information(
+                match is_in_html_attribute(options) && is_directive {
+                    true => options.in_html.quote_style,
+                    false => options.quote_style,
+                },
+            );
+            if is_in_html_attribute(options) && !is_directive {
+                information.preferred_quote = QuoteStyle::Single;
+            }
+            information
+        };
         let content = self.raw_content();
         let text = match self.parent_kind {
-            StringLiteralParentKind::Expression => self.normalize_string_literal(&information),
-            StringLiteralParentKind::Directive => self.normalize_directive(&information),
+            StringLiteralParentKind::Expression => self.normalize_string_literal(&information()),
+            StringLiteralParentKind::JsxAttribute => {
+                self.normalize_jsx_attribute(options.jsx_quote_style)
+            }
+            StringLiteralParentKind::Directive => self.normalize_directive(&information()),
             StringLiteralParentKind::ImportAttribute
                 if !is_quote_needed && is_name_without_quotes(content, options.flavor) =>
             {
                 Cow::Borrowed(content)
             }
-            StringLiteralParentKind::ImportAttribute => self.normalize_string_literal(&information),
+            StringLiteralParentKind::ImportAttribute => {
+                self.normalize_string_literal(&information())
+            }
         };
         CleanedStringLiteralText { text }
     }
@@ -324,8 +321,7 @@ impl FormatLiteralStringToken<'_> {
     #[inline]
     fn is_clean_ascii(&self, f: &Formatter<'_>) -> bool {
         let quote = f.options().quote_style.as_byte();
-        !self.jsx
-            && self.parent_kind == StringLiteralParentKind::Expression
+        self.parent_kind == StringLiteralParentKind::Expression
             && matches!(self.string, [first, content @ .., last]
                 if *first == quote && *last == quote && is_printable_ascii_without(content, quote))
     }

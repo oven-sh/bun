@@ -49,7 +49,7 @@
 //   // Env of the build: A=b            the same, for the build alone
 //   // Build prints: 2 x <line>         how often the build prints exactly that line
 //   // Build prints on x64: 2 x <line>  the same where process.arch is that word, and nothing anywhere else: what a compiler says of its machine code
-//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that do not begin with --aot
+//   // Reference: bun build --compile  it is compared with an executable built without --aot, with the flags that such a build takes
 //   // Exit code: 3                    what both runs end with. Without the line a reference that does not end with 0 fails the program: two runs that
 //                                      stop at the same error agree and show nothing
 //   // Todo: <what>: <why>             it does not pass today. It is run all the same and reported as skipped, and fails once it passes: the line goes out.
@@ -1386,7 +1386,7 @@ async function run(program: Program): Promise<void> {
       const other = nextExecutable("reference");
       let remove = () => {};
       try {
-        const flags = program.flags.filter(flag => !flag.startsWith("--aot"));
+        const flags = program.flags.filter(flag => !/^--(aot|no-compile-function-source$)/.test(flag));
         const built = await withSlot(() =>
           start(
             [

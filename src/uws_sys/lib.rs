@@ -138,6 +138,13 @@ impl create_bun_socket_error_t {
 
 pub use bun_websocket::frame::Opcode;
 
+/// Which side of the TLS handshake a socket takes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TlsRole {
+    Client,
+    Server,
+}
+
 /// From best to worst.
 #[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Debug)]
 pub enum SendStatus {
@@ -381,7 +388,7 @@ pub use socket_owner::{
     AnySocketCell, SocketCell, SocketOwner, SocketOwnerRef, SocketWithOwner, UnownedSocket,
     register_vtable,
 };
-pub use us_socket::{CloseCode, QueuedInput, UsIoVec, us_socket_t};
+pub use us_socket::{CloseCode, QueuedInput, SniAnswer, UsIoVec, us_socket_t};
 pub use web_socket::{AnyWebSocket, WebSocketBehavior, WebSocketUpgradeContext};
 
 /// Legacy aliases for `App<SSL>` / `Response<SSL>`.

@@ -613,7 +613,11 @@ impl PackageManager {
         match *item {
             TaskCallbackContext::Dependency(dependency_id)
             | TaskCallbackContext::RootDependency(dependency_id) => {
-                let is_root = matches!(item, TaskCallbackContext::RootDependency(_));
+                let asked_by = if matches!(item, TaskCallbackContext::RootDependency(_)) {
+                    enqueue::AskedBy::RuntimeImport
+                } else {
+                    enqueue::AskedBy::PackageJson
+                };
                 // Cloned out of the buffer, which the enqueue can grow.
                 let dependency = self.lockfile.buffers.dependencies[dependency_id as usize].clone();
                 let resolution = self.lockfile.buffers.resolutions[dependency_id as usize];
@@ -624,15 +628,10 @@ impl PackageManager {
                     &dependency,
                     resolution,
                     install_peer,
-                    if is_root {
-                        PackageManager::assign_root_resolution
-                    } else {
-                        PackageManager::assign_resolution
-                    },
-                    is_root,
+                    asked_by,
                 )?;
                 // An import of the runtime has put itself on the list of the task it waits for.
-                if row != enqueue::Row::Done && !is_root {
+                if row != enqueue::Row::Done && asked_by == enqueue::AskedBy::PackageJson {
                     (self.lockfile.scratch.dependency_list_queue).push(QueuedRows {
                         rows: DependencySlice::new(dependency_id, 1),
                         install_peer,

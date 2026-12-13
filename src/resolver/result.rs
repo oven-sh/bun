@@ -332,7 +332,7 @@ pub struct MatchResult {
     pub(crate) package_json: Option<&'static PackageJSON>,
     pub(crate) dir_info: Option<DirInfoRef>,
     pub(crate) module_type: options::ModuleType,
-    pub(crate) is_external: bool,
+    pub(crate) external_kind: ExternalKind,
 }
 
 impl Default for MatchResult {
@@ -345,7 +345,7 @@ impl Default for MatchResult {
             package_json: None,
             dir_info: None,
             module_type: options::ModuleType::Unknown,
-            is_external: false,
+            external_kind: ExternalKind::NotExternal,
         }
     }
 }

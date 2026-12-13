@@ -34,13 +34,13 @@ fn code_edge_target_is_not_leaf() {
         assert!(main != FileId(0) && required != FileId(0));
         assert!(files.module(main).edges.is_empty());
         assert_eq!(files.module(main).code_edges, [required]);
-        assert!(files.module(main).is_leaf);
-        assert!(!files.module(required).is_leaf);
+        assert!(files.module(main).is_leaf());
+        assert!(!files.module(required).is_leaf());
     });
     let (is_first, is_leaf) = from_bun_check(&REQUIRE_IN_TYPESCRIPT, |files| {
         let required = files.by_path.get(b"/project/required.ts");
         let required = required.expect("a root file under `include`");
-        (required == FileId(0), files.module(required).is_leaf)
+        (required == FileId(0), files.module(required).is_leaf())
     });
     assert!(!is_first);
     assert!(is_leaf);

@@ -416,6 +416,166 @@ describe.each([
     ["joined"],
     { env },
   );
+
+  const logsExit = `${gate}
+    const isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
+    process.on("exit", code => console.log("exit", code));`;
+  const failed = (stdout: string[], exitCode = 1) => ({
+    stdout,
+    stderr: expect.stringContaining("error: boom"),
+    exitCode,
+  });
+
+  for (const [state, wait] of Object.entries({
+    "is idle": "isReady.open();",
+    "is in join()": "isReady.open(), thread.join();",
+    "spins": `try { for (isReady.open(); ; ); } finally { console.log("went on"); }`,
+    "waits for a Condition": "const lock = new Lock(); lock.hold(() => (isReady.open(), new Condition().wait(lock)));",
+    "waits on a typed array": "isReady.open(), Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);",
+    "spins in microtasks": "for (isReady.open(); ; ) await null;",
+    "calls process.exit()": "for (isReady.open(); !process._exiting; ) Bun.sleepSync(1); process.exit(0);",
+  })) {
+    check(
+      `listeners run after a thread's error while the main thread ${state}`,
+      `${logsExit} const thread = new Thread(() => (isReady.wait(), setTimeout(fail))); ${wait}`,
+      failed(["exit 1"]),
+      { env },
+    );
+  }
+
+  for (const [cause, start, exitCode, seen = exitCode] of [
+    ["a rejection", "void Promise.resolve().then(fail)", 1],
+    ["a handler that throws", `process.on("uncaughtException", fail), setTimeout(fail)`, 7],
+    [
+      "a handler that exits",
+      `process.on("uncaughtException", e => (console.error(e), process.exit(4))), setTimeout(fail)`,
+      4,
+    ],
+    ["its own listener that exits", `process.on("exit", () => process.exit(3)), setTimeout(fail)`, 3, 1],
+  ] as const) {
+    check(
+      `listeners run after a thread has ${cause}`,
+      `${logsExit} new Thread(() => (${start}));`,
+      failed([`exit ${seen}`], exitCode),
+      { env },
+    );
+  }
+
+  check(
+    "a listener and the handler both throw",
+    `${logsExit} process.on("uncaughtException", fail).on("exit", fail); new Thread(() => process.exit(5));`,
+    failed(["exit 5"], 7),
+    { env },
+  );
+
+  check(
+    "a listener throws and the handler emits an error",
+    `${logsExit}
+     process.on("uncaughtException", error => process.emit("error", error)).on("exit", fail);
+     new Thread(() => process.exit(5));`,
+    failed(["exit 5"], 7),
+    { env },
+  );
+
+  for (const [order, source] of Object.entries({
+    "long before": `report(); new Thread(() => process.exit(0)).join();`,
+    before: `new Thread(() => (isReady.wait(), process.exit(0))); report(); isReady.open(); gate().wait();`,
+    during: `new Thread(() => process.on("exit", () => (isExiting.open(), isReady.wait())).exit(0));
+             isExiting.wait(); report(); isReady.open(); gate().wait();`,
+  })) {
+    check(
+      `an error of the main thread ${order} a thread's process.exit(0) fails the process`,
+      `${gate} const isReady = gate(), isExiting = gate(), report = () => reportError(new Error("bo" + "om")); ${source}`,
+      failed([""]),
+      { env },
+    );
+  }
+
+  check(
+    "the main thread can reset the code of its error before a thread's process.exit(0)",
+    `new Thread(() => {}).join();
+     reportError(new Error("bo" + "om")), (process.exitCode = 0);
+     new Thread(() => process.exit(0)).join();`,
+    failed([""], 0),
+    { env },
+  );
+
+  prints(
+    "a rejection that a matcher takes does not fail a thread's process.exit(0)",
+    `new Thread(() => {}).join();
+     require("bun:test").expect(async () => { throw new Error("a"); }).toThrow();
+     new Thread(() => process.exit(0));`,
+    [""],
+    { env: { ...env } },
+  );
+
+  const oneCarrier = { env: { ...env, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" } };
+  // The listener leaves the native thread to the other one for many turns.
+  const exitsSlowly = `${logsExit}
+    const isNext = gate();
+    new Thread(() => process.on("exit", () => { isReady.open(), isNext.wait(); for (let i = 0; i < 100; i++) Bun.sleepSync(1); }).exit(5));`;
+
+  prints(
+    "a timeout of node:vm expires while a thread waits for its turn to exit",
+    `${exitsSlowly}
+     globalThis.exitNext = () => (isNext.open(), process.exit(0));
+     new Thread(() => { for (isReady.wait(); ; ) try { require("node:vm").runInThisContext("exitNext()", { timeout: 20 }); } catch {} });`,
+    ["exit 5"],
+    { ...oneCarrier, exitCode: 5 },
+  );
+
+  for (const count of [1, 8]) {
+    check(
+      `the handler throws for ${count} of the threads that share a native thread`,
+      `${gate}
+       const state = { turns: 0, failures: 0 }, isReady = gate(), fail = () => { throw new Error("bo" + "om"); };
+       process.on("uncaughtException", () => (Atomics.add(state, "failures", 1), fail()));
+       process.on("exit", code => {
+         for (const end = state.turns + 20; Atomics.load(state, "turns") < end || Atomics.load(state, "failures") < ${count}; ) Bun.sleepSync(1);
+         console.log("exit", code);
+       });
+       for (let i = 0; i < 4; i++) new Thread(() => setTimeout(() => { for (; ; Bun.sleepSync(1)) if (Atomics.add(state, "turns", 1) === 20) isReady.open(); }));
+       for (let i = 0; i < ${count}; i++) new Thread(() => (isReady.wait(), setTimeout(fail)));`,
+      failed(["exit 7"], 7),
+      oneCarrier,
+    );
+  }
+
+  prints(
+    "a listener requires the module that the exiting thread is in",
+    `process.on("exit", () => console.log(require("./exits.cjs").a)); new Thread(() => require("./exits.cjs"));`,
+    ["1"],
+    { env: { ...env }, exitCode: 5, files: { "exits.cjs": "exports.a = 1; process.exit(5);" } },
+  );
+
+  prints(
+    "a thread that a listener joins can set the code",
+    `process.on("exit", () => new Thread(() => (process.exitCode = 3)).join()); new Thread(() => process.exit(0));`,
+    [""],
+    { env, exitCode: 3 },
+  );
+
+  prints(
+    "the exiting thread runs the listeners while the main thread stays in a Lock",
+    `${gate}
+     const isHeld = gate(), mayLeave = gate(), hasLeft = gate();
+     process.on("exit", code => (mayLeave.open(), hasLeft.wait(), console.log(code, Thread.current.id !== 0)));
+     new Thread(() => (isHeld.wait(), process.exit(5)));
+     new Lock().hold(() => (isHeld.open(), mayLeave.wait()));
+     hasLeft.open();`,
+    ["5 true"],
+    { env, exitCode: 5 },
+  );
+
+  prints(
+    "listeners run in front of a replaced process.reallyExit()",
+    `${onExit}
+     const { reallyExit } = process;
+     process.reallyExit = code => (console.log("replaced"), reallyExit(code));
+     new Thread(() => process.exit(5));`,
+    ["exit 5", "replaced"],
+    { env, exitCode: 5 },
+  );
 });
 
 describe("uncaught errors", () => {

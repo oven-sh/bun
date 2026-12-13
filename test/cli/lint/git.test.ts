@@ -1,6 +1,6 @@
 // Tests for `--staged` and `--changed` in `bun lint` and `bun fmt`.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isWindows, pathWithGit, tempDir, testsAtOnce } from "harness";
 import {
   chmodSync,
   cpSync,
@@ -13,10 +13,14 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { availableParallelism } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { endChildren, spawn } from "../children";
 
 afterAll(endChildren);
+
+// On Windows the time goes into starting processes, so more tests at once end no sooner, and each takes longer.
+if (isWindows) testsAtOnce(2 * availableParallelism());
 
 // An empty global git config, so the machine's own config doesn't affect the tests.
 const machine = tempDir("bun-lint-git-config", { "gitconfig": "" });
@@ -24,6 +28,7 @@ afterAll(() => machine[Symbol.dispose]());
 
 const env = {
   ...bunEnv,
+  PATH: pathWithGit(),
   AGENT: "0",
   CLAUDECODE: undefined,
   REPL_ID: undefined,

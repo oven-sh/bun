@@ -1,6 +1,6 @@
 use bstr::BStr;
 use bun_alloc::Arena;
-use bun_aot::load::source_provider::{Failed, Loaded, ModuleName};
+use bun_aot::load::source_provider::{Failed, Loaded, ModuleName, SourceOrigin};
 use bun_ast::{Loader, Loc, Log};
 use bun_ptr::{ParentRef, detach_lifetime};
 use std::borrow::Cow;
@@ -29,11 +29,11 @@ pub(crate) fn run_before_parse(
         Loaded::Source {
             contents,
             loader,
-            is_from_plugin: false,
+            origin: SourceOrigin::File,
         } => (&**contents, *loader),
         // The bundler parses what `onLoad` yields as it is.
         Loaded::Source {
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
             ..
         }
         | Loaded::Deferred
@@ -100,7 +100,7 @@ fn run_plugins(
         Ok(entry) if from_plugin => Ok(Some(Loaded::Source {
             contents: Cow::Owned(entry.contents.to_vec()),
             loader,
-            is_from_plugin: true,
+            origin: SourceOrigin::Plugin,
         })),
         Ok(_) => Ok(None),
         Err(error) => {
@@ -138,14 +138,14 @@ mod tests {
                 let source = Loaded::Source {
                     contents: Cow::Borrowed(b"let a;"),
                     loader: Loader::Ts,
-                    is_from_plugin: true,
+                    origin: SourceOrigin::Plugin,
                 };
                 assert!(matches!(
                     run_before_parse(context, MODULE, source, &mut log),
                     Ok(Loaded::Source {
                         contents: Cow::Borrowed(b"let a;"),
                         loader: Loader::Ts,
-                        is_from_plugin: true,
+                        origin: SourceOrigin::Plugin,
                     })
                 ));
                 assert!(matches!(

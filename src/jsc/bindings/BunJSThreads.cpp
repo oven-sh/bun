@@ -449,6 +449,11 @@ extern "C" void Bun__JSThreads__sleep(VM* vm, double milliseconds)
     ThreadScheduler::sleep(*vm, Seconds::fromMilliseconds(milliseconds));
 }
 
+extern "C" void Bun__JSThreads__waitWithLocksSetAside(VM* vm, void (*wait)())
+{
+    ThreadScheduler::waitWithLocksSetAside(*vm, [&] { wait(); });
+}
+
 extern "C" void Bun__JSThreads__terminate(VM* vm)
 {
     vm->group()->scheduler().terminateThreads();

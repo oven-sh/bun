@@ -9,8 +9,9 @@ use bun_sema::hir::{self, ExprId};
 use bun_sema::hir_from_data::{DataValue, HostValue};
 use bun_sema::program::{FileRole, HostLoader, HostModuleId};
 use bun_sema::resolve::{
-    CachedConfig, CodeHost, CodeOptions, CodeParseRequest, CodeRequest, ExternalKind, FinishedFile,
-    HostPayload, HostResolution, LoaderRequest, MacroRequest, ParseOptions, ParsedCode, Paths,
+    CachedConfig, CaseSensitivity, CodeHost, CodeOptions, CodeParseRequest, CodeRequest,
+    ExternalKind, FinishedFile, HostPayload, HostResolution, LoaderRequest, MacroRequest,
+    ParseOptions, ParsedCode, Paths,
 };
 use bun_sema_standalone as _;
 use std::num::NonZeroUsize;
@@ -583,8 +584,8 @@ macro_rules! delegate_host_without_reads_to_disk {
         fn entries(&self, path: &[u8]) -> (Vec<Vec<u8>>, Vec<Vec<u8>>) {
             self.0.entries(path)
         }
-        fn is_case_sensitive(&self) -> bool {
-            self.0.is_case_sensitive()
+        fn case_sensitivity(&self) -> CaseSensitivity {
+            self.0.case_sensitivity()
         }
         fn script_kind(&self, path: &[u8]) -> Option<ScriptKind> {
             self.0.script_kind(path)

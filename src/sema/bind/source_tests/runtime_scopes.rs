@@ -73,7 +73,7 @@ fn function_directive_makes_scopes_of_function_strict() {
 #[test]
 fn module_without_module_syntax_is_strict() {
     analyzed("a.mjs", "function f() { { let a; } }", |s| {
-        assert!(!s.hir.is_strict_by_syntax);
+        assert_ne!(s.hir.strictness, Strictness::BySyntax);
         for scope in (0..s.bound.scopes.len() as u32).map(ScopeId) {
             assert!(s.bound.is_strict_scope(scope), "{scope:?}");
         }

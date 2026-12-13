@@ -343,14 +343,14 @@ impl<'a> Format<'a> for FormatConditionalLike<'a> {
                         space(),
                         FormatJsxChainExpression {
                             expression: yes,
-                            is_alternate: false
+                            branch: Branch::Consequent
                         },
                         space(),
                         ":",
                         space(),
                         FormatJsxChainExpression {
                             expression: no,
-                            is_alternate: true
+                            branch: Branch::Alternate
                         }
                     ]
                 );
@@ -392,6 +392,15 @@ impl<'a> Format<'a> for FormatConditionalLike<'a> {
     }
 }
 
+/// An operand after the test of a conditional.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Branch {
+    /// After the `?`.
+    Consequent,
+    /// After the `:`.
+    Alternate,
+}
+
 /// An operand of a conditional that has a JSX element in it. If the conditional breaks, the operand is wrapped in
 /// parentheses, unless it's `null`, `undefined` or a conditional after the `:`.
 ///
@@ -408,8 +417,7 @@ impl<'a> Format<'a> for FormatConditionalLike<'a> {
 /// ```
 struct FormatJsxChainExpression<'a> {
     expression: Expr<'a>,
-    /// It's the operand after the `:`.
-    is_alternate: bool,
+    branch: Branch,
 }
 
 impl<'a> Format<'a> for FormatJsxChainExpression<'a> {
@@ -424,7 +432,7 @@ impl<'a> Format<'a> for FormatJsxChainExpression<'a> {
         let no_wrap = match expression.kind() {
             ExprKind::Ident(name) => name.bytes() == b"undefined",
             ExprKind::Null => true,
-            _ => is_conditional && self.is_alternate,
+            _ => is_conditional && self.branch == Branch::Alternate,
         };
 
         let format_expression = format_with(|f| match is_conditional {

@@ -102,6 +102,22 @@ test.concurrent.each(Object.entries(snapshots))(
 );
 
 test.concurrent(
+  "a frozen array keeps its storage when an heir gets a property",
+  async () => {
+    const text = `
+      import { describe } from "bun:jsc";
+      const stores = [heir => { heir.name = 1; }, heir => { heir[Symbol()] = 1; }, heir => Object.assign(heir, { name: 1 }), (heir, list) => Reflect.set(list, "name", 1, heir)];
+      for (const store of stores) {
+        const list = Object.freeze(Array.from({ length: 3 }, (_, i) => i + 1)), heir = Object.create(list);
+        store(heir, list);
+        console.log(Reflect.ownKeys(heir).length, /CopyOnWrite/.test(describe(list)));
+      }`;
+    expect(await compileAndRun(text)).toEqual({ stdout: "1 true\n".repeat(4), stderr: "", exitCode: 0 });
+  },
+  120_000,
+);
+
+test.concurrent(
   "the shared heirs of a frozen array cannot be given its elements",
   async () => {
     const text = `

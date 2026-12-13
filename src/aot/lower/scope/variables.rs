@@ -284,9 +284,9 @@ impl FileLowering<'_, '_, '_, '_> {
     }
 
     fn compute_flags(&self, binding: BindingRef) -> VariableFlags {
-        match (self.scopes.placement(binding), binding) {
-            (Some(placement), _) if placement.is_immutable => VariableFlags::IS_IMMUTABLE,
-            (_, BindingRef::Symbol(symbol)) if self.is_replaceable(symbol) => {
+        match binding {
+            _ if self.is_stored_once(binding) => VariableFlags::IS_IMMUTABLE,
+            BindingRef::Symbol(symbol) if self.is_replaceable(symbol) => {
                 VariableFlags::IS_REPLACEABLE
             }
             _ if self.keeps_first_object(binding) => VariableFlags::KEEPS_FIRST_OBJECT,

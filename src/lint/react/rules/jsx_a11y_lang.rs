@@ -59,14 +59,19 @@ fn is_valid_lang_prop(item: Prop) -> bool {
 /// The kind of subtag parsed last.
 #[derive(Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum After {
-    /// A language of two or three letters, or its extended language.
+    /// A language of two or three letters.
     Language,
+    ExtendedLanguage,
     /// A longer language.
     LongLanguage,
     Script,
     /// Or a variant.
     Region,
+    /// It needs a subtag after it.
+    ExtensionSingleton,
     Extension,
+    /// It needs a subtag after it.
+    PrivateUseSingleton,
     PrivateUse,
 }
 
@@ -91,34 +96,33 @@ fn is_valid_language_tag(tag: &[u8]) -> bool {
         return false;
     }
     let mut after = if language.len() < 4 { After::Language } else { After::LongLanguage };
-    // True while an extension or private-use singleton has no subtag after it yet.
-    let mut is_empty = false;
-    let (mut has_extended_language, mut variants, mut extensions) = (false, 0u128, 0u128);
+    let (mut variants, mut extensions) = (0u128, 0u128);
     for subtag in subtags {
         if !(1..=8).contains(&subtag.len()) || !subtag.iter().all(u8::is_ascii_alphanumeric) {
             return false;
         }
         match *subtag {
-            _ if after == After::PrivateUse => is_empty = false,
+            _ if after >= After::PrivateUseSingleton => after = After::PrivateUse,
             [singleton] => {
                 let bit = 1 << singleton;
-                if is_empty || extensions & bit != 0 {
+                if after == After::ExtensionSingleton || extensions & bit != 0 {
                     return false;
                 }
                 extensions |= bit;
-                after = if singleton == b'x' { After::PrivateUse } else { After::Extension };
-                is_empty = true;
+                after = if singleton == b'x' { After::PrivateUseSingleton } else { After::ExtensionSingleton };
             }
-            _ if after == After::Extension => is_empty = false,
-            [_, _, _] if after == After::Language && is_alphabetic(subtag) => {
+            _ if after >= After::ExtensionSingleton => after = After::Extension,
+            [_, _, _] if after <= After::ExtendedLanguage && is_alphabetic(subtag) => {
                 let follows = |it: &[u8]| {
                     strings::split_once_char(it, b':')
                         .is_some_and(|(prefix, all)| prefix == language && all.as_chunks::<3>().0.iter().any(|it| it == subtag))
                 };
-                if has_extended_language || !strings::split(EXTENDED_LANGUAGES.as_bytes(), b" ").any(follows) {
+                if after == After::ExtendedLanguage
+                    || !strings::split(EXTENDED_LANGUAGES.as_bytes(), b" ").any(follows)
+                {
                     return false;
                 }
-                has_extended_language = true;
+                after = After::ExtendedLanguage;
             }
             [_, _, _, _] if after <= After::LongLanguage && is_alphabetic(subtag) => {
                 if !between(subtag, "qaaa", "qabx") && !SCRIPTS.as_bytes().as_chunks::<4>().0.iter().any(|it| it == subtag) {
@@ -153,7 +157,7 @@ fn is_valid_language_tag(tag: &[u8]) -> bool {
             _ => return false,
         }
     }
-    !is_empty
+    !matches!(after, After::ExtensionSingleton | After::PrivateUseSingleton)
 }
 
 fn between(subtag: &[u8], first: &str, last: &str) -> bool {

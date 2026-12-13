@@ -86,10 +86,6 @@ impl HeldSpan {
         }
     }
 
-    pub(crate) fn has_ended(&self) -> bool {
-        self.get().is_none_or(|span| span.payload().get_ended())
-    }
-
     /// Ends the span now, or when the promise that the handler returned settles.
     #[inline(always)]
     pub fn end_with_result(&self, global: &JSGlobalObject, result: JSValue) {

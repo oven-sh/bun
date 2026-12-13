@@ -683,7 +683,6 @@ impl ServerWebSocket {
         };
 
         span.end_with_result(global_object, result);
-        self.traced.keep_if_unsettled(span);
 
         if let Some(promise) = result.as_any_promise() {
             match promise.status() {
@@ -795,7 +794,6 @@ impl ServerWebSocket {
         let server = handler.server;
         let was_closed = self.is_closed();
         self.update_flags(|f| f.set_closed(true));
-        self.traced.closed();
         // Whoever set the closed flag owns the decrement; close()/terminate()
         // and on_open's error path each decrement themselves when they flip it.
         scopeguard::defer! {

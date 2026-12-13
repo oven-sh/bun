@@ -480,38 +480,84 @@ describe("WebSocket", () => {
     ).toEqual([[2, "401", 401]]);
   });
 
-  test("a message handler still pending when the socket closes is ended then, not leaked", async () => {
-    using dir = tempDir("otel-ws-pending", {
-      "index.js": `
+  test.each([
+    ["ws.close() in a later microtask", "await 1; ws.close();", [0, []]],
+    ["ws.terminate() in a later microtask", "await 1; ws.terminate();", [0, []]],
+    ["ws.close() before the first await", "ws.close(); await closed;", [0, []]],
+    ["ws.close(), then more work", "await 1; ws.close(); await closed;", [0, []]],
+    ["ws.close(), then a throw", `await 1; ws.close(); throw new RangeError("late");`, [2, ["late"]]],
+    ["the client closes", `ws.send(""); await closed;`, [0, []]],
+    ["the client closes, then a throw", `ws.send(""); await closed; throw new RangeError("late");`, [2, ["late"]]],
+  ])("the span of an async message handler outlasts the socket: %s", async (_, body, expected) => {
+    const { promise: closed, resolve: onClosed } = Promise.withResolvers<void>();
+    const { promise: settled, resolve: onSettled } = Promise.withResolvers<void>();
+    const handler = new Function("ws", "closed", `return (async () => { ${body} })()`);
+    using server = Bun.serve({
+      port: 0,
+      fetch: (req, srv) => void srv.upgrade(req),
+      websocket: {
+        message(ws) {
+          const result = handler(ws, closed);
+          result.then(onSettled, onSettled);
+          return result;
+        },
+        close: () => void setImmediate(onClosed),
+      },
+    });
+    const client = new WebSocket(`ws://127.0.0.1:${server.port}/`);
+    client.onopen = () => client.send("x");
+    client.onmessage = () => client.close();
+    await Promise.all([settled, closed, new Promise(resolve => (client.onclose = resolve))]);
+    const messages = (await collect()).filter(s => s.name === "websocket.message");
+    expect(messages.map(s => [s.status.code, s.events.map(e => e.attributes["exception.message"])])).toEqual([
+      expected,
+    ]);
+  });
+
+  test("message handlers that never settle go with their promise after the socket has closed", async () => {
+    await using proc = Bun.spawn({
+      cmd: [
+        bunExe(),
+        "-e",
+        `
         const spans = [];
+        let closed = 0;
         Bun.otel.start({ exporters: [{ export(b) { spans.push(...b); } }], instrumentations: ["websocket"] });
         const server = Bun.serve({
           port: 0,
-          fetch(req, srv) { if (srv.upgrade(req)) return; return new Response("no"); },
-          websocket: { message() { return new Promise(() => {}); } },
+          fetch(req, srv) { srv.upgrade(req); },
+          websocket: {
+            message(ws, m) {
+              if (m === "last") ws.terminate();
+              return new Promise(() => {});
+            },
+            close() { closed++; },
+          },
         });
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < 20; i++) {
           const ws = new WebSocket("ws://127.0.0.1:" + server.port + "/");
           await new Promise((resolve, reject) => ((ws.onopen = resolve), (ws.onerror = ws.onclose = reject)));
-          ws.send("x");
-          ws.close();
-          await new Promise(r => (ws.onclose = r));
+          for (let i = 0; i < 10; i++) ws.send("");
+          ws.send("last");
+          await new Promise(resolve => (ws.onerror = ws.onclose = resolve));
         }
-        let m;
-        do await Bun.sleep(1), await Bun.otel.forceFlush();
-        while ((m = spans.filter(s => s.name === "websocket.message")).length < 3);
-        console.log(JSON.stringify([m.length, m[0]?.status.code, Bun.otel.stats().spansPending]));
-        server.stop(true);
+        await Bun.otel.forceFlush();
+        Bun.gc(true);
+        const alive = require("bun:jsc").heapStats().objectTypeCounts.Span ?? 0;
+        console.log(JSON.stringify([closed, spans.filter(s => s.name === "websocket.message").length, alive < 20 || alive]));
         process.exit(0);
-      `,
+        `,
+      ],
+      env: bunEnv,
+      stderr: "inherit",
     });
-    await using proc = Bun.spawn({ cmd: [bunExe(), "index.js"], cwd: String(dir), env: bunEnv, stderr: "inherit" });
     const [stdout, exitCode] = await Promise.all([proc.stdout.text(), proc.exited]);
-    expect(stdout.trim()).toBe(JSON.stringify([3, 2, 0]));
+    expect(stdout.trim()).toBe(JSON.stringify([20, 0, true]));
     expect(exitCode).toBe(0);
   });
 
-  test("a handler that terminates its socket and stays pending ends its span, and that of the pending one before it", async () => {
+  test("a handler that terminates its socket leaves the pending one before it to its promise", async () => {
+    const pending: (() => void)[] = [];
     using server = Bun.serve({
       port: 0,
       fetch: (req, srv) => void srv.upgrade(req),
@@ -520,13 +566,15 @@ describe("WebSocket", () => {
           if (m === "second") ws.terminate();
           else client.send("second");
           Bun.otel.span(`in ${m}`, () => {});
-          return new Promise(() => {});
+          return new Promise<void>(resolve => pending.push(resolve));
         },
       },
     });
     const client = new WebSocket(`ws://127.0.0.1:${server.port}/`);
     client.onopen = () => client.send("1");
     await new Promise(resolve => (client.onclose = resolve));
+    Bun.gc(true);
+    for (const resolve of pending) resolve();
     const got = await collect();
     const messages = got.filter(s => s.name === "websocket.message");
     expect(
@@ -537,8 +585,8 @@ describe("WebSocket", () => {
         got.filter(child => child.parentSpanId === s.spanId).map(child => child.name),
       ]),
     ).toEqual([
-      [1, undefined, 2, ["in 1"]],
-      [6, undefined, 2, ["in second"]],
+      [1, undefined, 0, ["in 1"]],
+      [6, undefined, 0, ["in second"]],
     ]);
   });
 
@@ -570,8 +618,8 @@ describe("WebSocket", () => {
         do await Bun.sleep(1), await Bun.otel.forceFlush();
         while ((ended = spans.filter(s => s.name === "websocket.message")).length < 300);
         Bun.gc(true);
-        const alive = require("bun:jsc").heapStats().objectTypeCounts.Span;
-        console.log(JSON.stringify([ended.length, ended.every(s => s.status.code === 0), alive < 100 || alive]));
+        const alive = require("bun:jsc").heapStats().objectTypeCounts.Span ?? 0;
+        console.log(JSON.stringify([ended.length, ended.every(s => s.status.code === 0), alive < 20 || alive]));
         process.exit(0);
         `,
       ],

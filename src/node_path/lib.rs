@@ -63,21 +63,9 @@ fn eql_ignore_case_t<T: PathCharCwd>(a: &[T], b: &[T]) -> bool {
 /// Lowers ASCII values, non-ASCII values are returned directly
 #[inline]
 fn to_lower_t<T: PathCharCwd>(a_c: T) -> T {
-    if !T::IS_U16 {
-        return T::from_u8(
-            u8::try_from(a_c.as_u32())
-                .expect("int cast")
-                .to_ascii_lowercase(),
-        );
-    }
-    if a_c.as_u32() < 128 {
-        T::from_u8(
-            u8::try_from(a_c.as_u32())
-                .expect("int cast")
-                .to_ascii_lowercase(),
-        )
-    } else {
-        a_c
+    match u8::try_from(a_c.as_u32()) {
+        Ok(byte) => T::from_u8(byte.to_ascii_lowercase()),
+        Err(_) => a_c,
     }
 }
 
@@ -237,9 +225,7 @@ pub fn basename_posix_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]>)
         let mut ext_idx: Option<usize> = Some(_suffix_len - 1);
         // We use an optional value instead of -1, as in Node code, for easier number type use.
         let mut first_non_slash_end: Option<usize> = None;
-        let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-        while i_i64 >= i64::try_from(start).expect("int cast") {
-            let i = usize::try_from(i_i64).expect("int cast");
+        for i in (start..len).rev() {
             let byte = path[i];
             if byte == T::from_u8(CHAR_FORWARD_SLASH) {
                 // If we reached a path separator that was not part of a set of path
@@ -274,7 +260,6 @@ pub fn basename_posix_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]>)
                     }
                 }
             }
-            i_i64 -= 1;
         }
 
         if let Some(_end) = end {
@@ -287,9 +272,7 @@ pub fn basename_posix_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]>)
         return &path[start..len];
     }
 
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-    while i_i64 > -1 {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (0..len).rev() {
         let byte = path[i];
         if byte == T::from_u8(CHAR_FORWARD_SLASH) {
             // If we reached a path separator that was not part of a set of path
@@ -304,7 +287,6 @@ pub fn basename_posix_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]>)
             matched_slash = false;
             end = Some(i + 1);
         }
-        i_i64 -= 1;
     }
 
     if let Some(_end) = end {
@@ -349,9 +331,7 @@ pub fn basename_windows_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]
         let mut ext_idx: Option<usize> = Some(_suffix_len - 1);
         // We use an optional value instead of -1, as in Node code, for easier number type use.
         let mut first_non_slash_end: Option<usize> = None;
-        let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-        while i_i64 >= i64::try_from(start).expect("int cast") {
-            let i = usize::try_from(i_i64).expect("int cast");
+        for i in (start..len).rev() {
             let byte = path[i];
             if is_sep_t(byte) {
                 // If we reached a path separator that was not part of a set of path
@@ -386,7 +366,6 @@ pub fn basename_windows_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]
                     }
                 }
             }
-            i_i64 -= 1;
         }
 
         if let Some(_end) = end {
@@ -399,9 +378,7 @@ pub fn basename_windows_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]
         return &path[start..len];
     }
 
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-    while i_i64 >= i64::try_from(start).expect("int cast") {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (start..len).rev() {
         let byte = path[i];
         if is_sep_t(byte) {
             if !matched_slash {
@@ -412,7 +389,6 @@ pub fn basename_windows_t<'a, T: PathCharCwd>(path: &'a [T], suffix: Option<&[T]
             matched_slash = false;
             end = Some(i + 1);
         }
-        i_i64 -= 1;
     }
 
     if let Some(_end) = end {
@@ -551,9 +527,7 @@ pub fn dirname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     let mut end: Option<usize> = None;
     let mut matched_slash: bool = true;
 
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-    while i_i64 >= i64::try_from(offset).expect("int cast") {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (offset..len).rev() {
         if is_sep_t(path[i]) {
             if !matched_slash {
                 end = Some(i);
@@ -563,7 +537,6 @@ pub fn dirname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
             // We saw the first non-path separator
             matched_slash = false;
         }
-        i_i64 -= 1;
     }
 
     if let Some(_end) = end {
@@ -599,9 +572,9 @@ pub fn extname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
     // We use an optional value instead of -1, as in Node code, for easier number type use.
     let mut pre_dot_state: Option<usize> = Some(0);
 
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-    while i_i64 > -1 {
-        let i = usize::try_from(i_i64).expect("int cast");
+    let mut at = len.cast_signed() - 1;
+    while at >= 0 {
+        let i = at.cast_unsigned();
         let byte = path[i];
         if byte == T::from_u8(CHAR_FORWARD_SLASH) {
             // If we reached a path separator that was not part of a set of path
@@ -610,7 +583,7 @@ pub fn extname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
                 start_part = i + 1;
                 break;
             }
-            i_i64 -= 1;
+            at -= 1;
             continue;
         }
 
@@ -633,7 +606,7 @@ pub fn extname_posix_t<T: PathCharCwd>(path: &[T]) -> &[T] {
             // have a good chance at having a non-empty extension
             pre_dot_state = None;
         }
-        i_i64 -= 1;
+        at -= 1;
     }
 
     let _end = end.unwrap_or(0);
@@ -684,9 +657,7 @@ pub fn extname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
         start_part = start;
     }
 
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
-    while i_i64 >= i64::try_from(start).expect("int cast") {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (start..len).rev() {
         let byte = path[i];
         if is_sep_windows_t(byte) {
             // If we reached a path separator that was not part of a set of path
@@ -695,7 +666,6 @@ pub fn extname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
                 start_part = i + 1;
                 break;
             }
-            i_i64 -= 1;
             continue;
         }
         if end.is_none() {
@@ -718,7 +688,6 @@ pub fn extname_windows_t<T: PathCharCwd>(path: &[T]) -> &[T] {
             // have a good chance at having a non-empty extension
             pre_dot_state = None;
         }
-        i_i64 -= 1;
     }
 
     let _end = end.unwrap_or(0);
@@ -1417,7 +1386,6 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     // We use an optional value instead of -1, as in Node code, for easier number type use.
     let mut end: Option<usize> = None;
     let mut matched_slash = true;
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
 
     // Track the state of characters (if any) we see before our first dot and
     // after any path separator we find
@@ -1426,8 +1394,7 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     let mut pre_dot_state: Option<usize> = Some(0);
 
     // Get non-dir info
-    while i_i64 >= i64::try_from(start).expect("int cast") {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (start..len).rev() {
         let byte = path[i];
         if byte == T::from_u8(CHAR_FORWARD_SLASH) {
             // If we reached a path separator that was not part of a set of path
@@ -1436,7 +1403,6 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
                 start_part = i + 1;
                 break;
             }
-            i_i64 -= 1;
             continue;
         }
         if end.is_none() {
@@ -1459,7 +1425,6 @@ pub fn parse_posix_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
             // have a good chance at having a non-empty extension
             pre_dot_state = None;
         }
-        i_i64 -= 1;
     }
 
     if let Some(_end) = end {
@@ -1626,7 +1591,6 @@ pub fn parse_windows_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     // We use an optional value instead of -1, as in Node code, for easier number type use.
     let mut end: Option<usize> = None;
     let mut matched_slash = true;
-    let mut i_i64 = i64::try_from(len - 1).expect("int cast");
 
     // Track the state of characters (if any) we see before our first dot and
     // after any path separator we find
@@ -1635,8 +1599,7 @@ pub fn parse_windows_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
     let mut pre_dot_state: Option<usize> = Some(0);
 
     // Get non-dir info
-    while i_i64 >= i64::try_from(root_end).expect("int cast") {
-        let i = usize::try_from(i_i64).expect("int cast");
+    for i in (root_end..len).rev() {
         byte = path[i];
         if is_sep_t(byte) {
             // If we reached a path separator that was not part of a set of path
@@ -1645,7 +1608,6 @@ pub fn parse_windows_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
                 start_part = i + 1;
                 break;
             }
-            i_i64 -= 1;
             continue;
         }
         if end.is_none() {
@@ -1668,7 +1630,6 @@ pub fn parse_windows_t<T: PathCharCwd>(path: &[T]) -> PathParsed<'_, T> {
             // have a good chance at having a non-empty extension
             pre_dot_state = None;
         }
-        i_i64 -= 1;
     }
 
     if let Some(_end) = end {
@@ -2032,18 +1993,14 @@ pub fn resolve_posix_t<'a, T: PathCharCwd>(
 
     let mut buf_size: usize;
 
-    let mut i_i64: i64 = if paths.is_empty() {
-        -1
-    } else {
-        i64::try_from(paths.len() - 1).expect("int cast")
-    };
-    while i_i64 > -2 && !resolved_absolute {
+    // `None` is the cwd.
+    for path in paths.iter().copied().rev().map(Some).chain([None]) {
         // Borrowck: `path` may borrow from tmp_buf which lives
         // in this scope; copy into buf2 before reusing.
         // Sized to the larger of the two T variants.
         let mut tmp_buf: [T; MAX_PATH_SIZE_UPPER];
-        let path: &[T] = if i_i64 >= 0 {
-            paths[usize::try_from(i_i64).expect("int cast")]
+        let path: &[T] = if let Some(path) = path {
+            path
         } else {
             // cwd is limited to MAX_PATH_BYTES.
             tmp_buf = [T::default(); MAX_PATH_SIZE_UPPER];
@@ -2054,7 +2011,6 @@ pub fn resolve_posix_t<'a, T: PathCharCwd>(
 
         // Skip empty paths.
         if len == 0 {
-            i_i64 -= 1;
             continue;
         }
 
@@ -2075,8 +2031,9 @@ pub fn resolve_posix_t<'a, T: PathCharCwd>(
         buf2[buf_size] = T::default();
         resolved_path_len = buf_size;
         resolved_absolute = path[0] == T::from_u8(CHAR_FORWARD_SLASH);
-
-        i_i64 -= 1;
+        if resolved_absolute {
+            break;
+        }
     }
 
     // Exit early for empty path.
@@ -2146,19 +2103,13 @@ pub fn resolve_windows_t<'a, T: PathCharCwd>(
     let mut resolved_tail_len: usize = 0;
     let mut resolved_absolute: bool = false;
 
-    let mut i_i64: i64 = if paths.is_empty() {
-        -1
-    } else {
-        i64::try_from(paths.len() - 1).expect("int cast")
-    };
-    while i_i64 > -2 {
-        let path: &[T] = if i_i64 >= 0 {
-            let p = paths[usize::try_from(i_i64).expect("int cast")];
+    // `None` is the cwd.
+    for path in paths.iter().copied().rev().map(Some).chain([None]) {
+        let path: &[T] = if let Some(p) = path {
             // validateString of `path` is performed in pub fn resolve.
 
             // Skip empty paths.
             if p.is_empty() {
-                i_i64 -= 1;
                 continue;
             }
             p
@@ -2307,7 +2258,6 @@ pub fn resolve_windows_t<'a, T: PathCharCwd>(
             // A UNC root ends the loop, so it is never compared with another one.
             (Some(_), Some(_)) => {
                 // This path points to another device, so it is not applicable
-                i_i64 -= 1;
                 continue;
             }
         }
@@ -2336,7 +2286,6 @@ pub fn resolve_windows_t<'a, T: PathCharCwd>(
                 break;
             }
         }
-        i_i64 -= 1;
     }
 
     // Exit early for empty path.

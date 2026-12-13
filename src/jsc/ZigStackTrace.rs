@@ -85,20 +85,17 @@ impl<'a> ZigStackTrace<'a> {
     }
 
     pub(crate) fn source_line_iterator(&self) -> SourceLineIterator<'_, 'a> {
-        let mut i: i32 = -1;
-        let nums = self.source_line_numbers();
-        for (j, &num) in nums.iter().enumerate() {
-            if num >= 0 {
-                i = i32::try_from(j).expect("int cast").max(i);
-            }
+        let last = self.source_line_numbers().iter().rposition(|&num| num >= 0);
+        SourceLineIterator {
+            trace: self,
+            remaining: last.map_or(0, |last| last + 1),
         }
-        SourceLineIterator { trace: self, i }
     }
 }
 
 pub(crate) struct SourceLineIterator<'t, 'a> {
     pub(crate) trace: &'t ZigStackTrace<'a>,
-    pub(crate) i: i32,
+    pub(crate) remaining: usize,
 }
 
 pub(crate) struct SourceLine<'a> {
@@ -118,11 +115,10 @@ impl SourceLine<'_> {
 impl<'t> SourceLineIterator<'t, '_> {
     fn get_length(&mut self) -> usize {
         let mut count: usize = 0;
-        let n = usize::try_from(self.i + 1).expect("int cast");
         // SAFETY: source_lines_ptr points to a caller-owned buffer of at least
-        // source_lines_len elements; self.i < source_lines_len by construction in
+        // source_lines_len elements; remaining <= source_lines_len by construction in
         // source_line_iterator().
-        let lines = unsafe { bun_core::ffi::slice(self.trace.source_lines_ptr, n) };
+        let lines = unsafe { bun_core::ffi::slice(self.trace.source_lines_ptr, self.remaining) };
         for line in lines {
             count += line.length();
         }
@@ -130,18 +126,14 @@ impl<'t> SourceLineIterator<'t, '_> {
     }
 
     pub(crate) fn until_last(&mut self) -> Option<SourceLine<'t>> {
-        if self.i < 1 {
+        if self.remaining < 2 {
             return None;
         }
         self.next()
     }
 
     pub(crate) fn next(&mut self) -> Option<SourceLine<'t>> {
-        if self.i < 0 {
-            return None;
-        }
-
-        let idx = usize::try_from(self.i).expect("int cast");
+        let idx = self.remaining.checked_sub(1)?;
         // SAFETY: idx < source_lines_len by construction in source_line_iterator();
         // both buffers have at least source_lines_len valid elements.
         let (source_line, line_number): (&'t BunString, i32) = unsafe {
@@ -154,7 +146,7 @@ impl<'t> SourceLineIterator<'t, '_> {
             line: line_number,
             text: source_line.to_utf8(),
         };
-        self.i -= 1;
+        self.remaining = idx;
         Some(result)
     }
 }

@@ -2677,16 +2677,14 @@ pub(crate) mod args {
             let len: BlobSizeType = if len_value.is_undefined() {
                 0
             } else {
-                BlobSizeType::try_from(
-                    validators::validate_integer(
-                        ctx,
-                        len_value,
-                        "len",
-                        i52::MIN..=BLOB_SIZE_MAX as i64,
-                    )?
-                    .max(0),
-                )
-                .expect("infallible: validated range")
+                validators::validate_integer(
+                    ctx,
+                    len_value,
+                    "len",
+                    i52::MIN..=BLOB_SIZE_MAX as i64,
+                )?
+                .max(0)
+                .unsigned_abs()
             };
             Ok(FTruncate { fd, len: Some(len) })
         }
@@ -3630,13 +3628,13 @@ pub(crate) mod args {
                         if current.is_undefined_or_null() || current.is_function() {
                             break 'parse;
                         }
-                        args.offset = u64::try_from(validators::validate_integer(
+                        args.offset = validators::validate_integer(
                             ctx,
                             current,
                             "offset",
                             0..=9007199254740991,
-                        )?)
-                        .expect("infallible: validated range");
+                        )?
+                        .unsigned_abs();
                         arguments.eat();
                         // Node bounds `offset` by the buffer whether or not a
                         // `length` follows (`length` defaults to the rest).
@@ -3661,18 +3659,20 @@ pub(crate) mod args {
                         }
                         let length = current.to_int64();
                         let max_len = ((buf_len as u64 - args.offset) as i64).min(i32::MAX as i64);
-                        if length > max_len || length < 0 {
-                            return Err(ctx.throw_range_error(
-                                length as f64,
-                                bun_jsc::RangeErrorOptions {
-                                    field_name: b"length",
-                                    min: 0,
-                                    max: max_len,
-                                    ..Default::default()
-                                },
-                            ));
-                        }
-                        args.length = u64::try_from(length).expect("int cast");
+                        args.length = match u64::try_from(length) {
+                            Ok(valid) if length <= max_len => valid,
+                            _ => {
+                                return Err(ctx.throw_range_error(
+                                    length as f64,
+                                    bun_jsc::RangeErrorOptions {
+                                        field_name: b"length",
+                                        min: 0,
+                                        max: max_len,
+                                        ..Default::default()
+                                    },
+                                ));
+                            }
+                        };
                         arguments.eat();
                         let Some(next) = arguments.next() else {
                             break 'parse;
@@ -3788,13 +3788,13 @@ pub(crate) mod args {
             let mut offset: u64 = if offset_value.is_undefined_or_null() {
                 0
             } else {
-                u64::try_from(validators::validate_integer(
+                validators::validate_integer(
                     ctx,
                     offset_value,
                     "offset",
                     0..=bun_jsc::MAX_SAFE_INTEGER,
-                )?)
-                .expect("infallible: validated range")
+                )?
+                .unsigned_abs()
             };
 
             // length |= 0;
@@ -3865,11 +3865,7 @@ pub(crate) mod args {
                     },
                 ));
             }
-            if i64::try_from(offset)
-                .expect("int cast")
-                .saturating_add(length_int)
-                > buf_len as i64
-            {
+            if offset.saturating_add_signed(length_int) > buf_len as u64 {
                 return Err(ctx.throw_range_error(
                     length_float,
                     bun_jsc::RangeErrorOptions {

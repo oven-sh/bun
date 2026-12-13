@@ -247,7 +247,7 @@ impl StatWatcherScheduler {
         let now = Instant::now();
 
         let mut min_interval: i32 = i32::MAX;
-        let mut closest_next_check: u64 = u64::try_from(min_interval).expect("int cast");
+        let mut closest_next_check = u64::from(min_interval.unsigned_abs());
         // Before the queue is taken and `closed` is read: what is closed later raises the flag again.
         let any_closed = this.any_closed.swap(false, Ordering::Acquire);
         let mut scheduled = this.scheduled.lock();

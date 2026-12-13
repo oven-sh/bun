@@ -260,10 +260,12 @@ export default b.declarations(
     uses: { name: convertedToCharacters, value: convertedToCharacters, options: [b.everything] },
   }),
   // JSWebViewConstructor.cpp: it kills the processes of the browsers. What waits for them hears of it in a later turn of the event loop.
+  // It throws on a Thread.
   b.static("Bun.WebView.closeAll", {
     args: {},
     returns: b.undefined,
-    capability: "none",
+    capability: "heap",
+    throws: true,
     writes: externalState,
     implementation: b.generic,
   }),

@@ -256,6 +256,7 @@ impl<'tcx> Recorder<'tcx> {
                         DefFlags::COLD,
                         attrs.flags.contains(CodegenFnAttrFlags::COLD),
                     )
+                    .with(DefFlags::INLINE_ALWAYS, attrs.inline.always())
             }
             DefKind::Static { mutability, .. } => flags
                 .with(DefFlags::MUTABLE_STATIC, mutability.is_mut())

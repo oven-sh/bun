@@ -38,7 +38,6 @@ mod facts;
 mod forbidden_reach;
 mod freed_while_borrowed;
 mod frees;
-mod generic_body_not_generic;
 mod guard_blind_to_action;
 mod hir_clone;
 mod hir_shapes;
@@ -179,32 +178,6 @@ pub struct MordantConfig {
     /// Functions a parameter group must pass between, unchanged, before
     /// `parallel_params` names it.
     pub parallel_params_min_fns: usize = 3,
-    /// Opt-in: run `generic_body_not_generic`. Off by default because its
-    /// counts are exact but the bytes a fix saves are not. They depend on
-    /// whether the compiler inlines the new function back and on whether the
-    /// linker already folds identical copies. For small parts the saving
-    /// measured near zero. It is a survey to run once over a size-sensitive
-    /// crate, largest findings first.
-    pub generic_body_not_generic_enabled: bool,
-    /// The smallest number of statements the shared part of a generic fn's
-    /// body needs before `generic_body_not_generic` names the fn. The shared
-    /// part is one set of the body's blocks with a single entry and a single
-    /// exit that mentions no type or const parameter, and whose values in and
-    /// out have types free of those parameters. The count is of MIR statements
-    /// and terminators; storage markers and plain jumps are not counted, so
-    /// a fn that only forwards its arguments stays under it.
-    ///
-    /// There is no second threshold on how much of the body the shared part
-    /// covers. A part that passes moves into a separate non-generic fn the
-    /// same way however large the rest of the body is, and saves the same
-    /// bytes: its own, and only if the compiler keeps that fn out of line.
-    /// A threshold on its share of the body would only stop the lint from
-    /// reporting fns whose fix is the same.
-    pub generic_body_not_generic_min_statements: usize = 24,
-    /// Distinct concrete generic-argument sets this crate must instantiate
-    /// the fn at before its body counts as duplicated. One instantiation
-    /// duplicates nothing.
-    pub generic_body_not_generic_min_instantiations: usize = 2,
     /// Types that must stay on the thread that made them, for
     /// `unsafe_send_covers_more_than_pointers`: a handle a runtime ties to
     /// one thread although its fields are only pointers. Spelled like
@@ -331,11 +304,10 @@ fn register(
         arg_named_like_other_param::ArgNamedLikeOtherParam, baseline::BaselineWriter,
         cast_bypasses_from::CastBypassesFrom, defaulted_failure::DefaultedFailure,
         discarded_error::DiscardedError, error_collapsed_to_bool::ErrorCollapsedToBool,
-        forbidden_reach::ForbiddenReach, generic_body_not_generic::GenericBodyNotGeneric,
-        guard_blind_to_action::GuardBlindToAction, index_of_other_kind::IndexOfOtherKind,
-        insert_then_unwrap::InsertThenUnwrap, interchangeable_aliases::InterchangeableAliases,
-        key_not_identity::KeyNotIdentity, lock_order::LockOrder,
-        narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
+        forbidden_reach::ForbiddenReach, guard_blind_to_action::GuardBlindToAction,
+        index_of_other_kind::IndexOfOtherKind, insert_then_unwrap::InsertThenUnwrap,
+        interchangeable_aliases::InterchangeableAliases, key_not_identity::KeyNotIdentity,
+        lock_order::LockOrder, narrowed_two_ways::NarrowedTwoWays, parallel_params::ParallelParams,
         parallel_vecs::ParallelVecs, param_wider_than_callers::ParamWiderThanCallers,
         return_wider_than_body::ReturnWiderThanBody, runtime_typestate::RuntimeTypestate,
         sentinel_integer::SentinelInteger, stale_across_reentry::StaleAcrossReentry,
@@ -406,9 +378,6 @@ fn register(
     });
     r.add(config.some_still_unchecked_enabled, || {
         some_still_unchecked::SomeStillUnchecked
-    });
-    r.add(config.generic_body_not_generic_enabled, move || {
-        GenericBodyNotGeneric::new(config)
     });
     r.add(
         true,
@@ -542,10 +511,7 @@ fn config_default_thresholds_match_docs() {
     assert!(!c.unchecked_input_len_enabled);
     assert!(!c.parallel_params_enabled);
     assert!(!c.some_still_unchecked_enabled);
-    assert!(!c.generic_body_not_generic_enabled);
     assert_eq!(c.parallel_params_min_fns, 3);
-    assert_eq!(c.generic_body_not_generic_min_statements, 24);
-    assert_eq!(c.generic_body_not_generic_min_instantiations, 2);
 }
 
 /// An empty table (file present, keys omitted) must not drift from
@@ -698,6 +664,7 @@ fn disabled_expands_a_group_to_its_members() {
             [
                 "same_match_twice",
                 "reimplemented_helper",
+                "const_param_copies_code",
                 "generic_body_not_generic",
                 "group:nope"
             ]

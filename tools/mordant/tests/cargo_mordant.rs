@@ -776,8 +776,9 @@ fn list_workspace_lints_prints_one_name_on_each_line() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         "bare_bool_args\nbool_beside_option\nbool_cluster\nbool_named_like_variant\n\
-         bool_picks_one_of_two\nbool_tags_result\nderived_field\nenum_collapsed_to_bool\n\
-         field_valid_only_when\noption_bool_as_enum\noptions_as_enum\nunused_pub\n"
+         bool_picks_one_of_two\nbool_tags_result\nconst_param_copies_code\nderived_field\n\
+         enum_collapsed_to_bool\nfield_valid_only_when\ngeneric_body_not_generic\n\
+         option_bool_as_enum\noptions_as_enum\nunused_pub\n"
     );
     assert!(out.status.success());
 }
@@ -2266,6 +2267,22 @@ fn an_allow_does_not_let_another_bool_lint_hold_on_one_target_alone() {
         &[],
     ));
     assert!(!out.contains("`is_port`"), "{out}");
+}
+
+#[test]
+fn copied_code_that_differs_between_targets_is_reported_once() {
+    let steps = "    n = n.rotate_left(3) ^ std::hint::black_box(n);\n".repeat(60);
+    let main = format!(
+        "fn mix<const ON: bool>(mut n: u32) -> u32 {{\n    if ON {{\n        n = 1;\n    }}\n\
+         {steps}    #[cfg(windows)]\n    let n = n.rotate_left(1);\n    n\n}}\n\
+         fn main() {{\n    mix::<true>(1);\n    mix::<false>(1);\n}}\n"
+    );
+    let config = "[mordant]\ncopied-code-min-statements = 100\n";
+    let files = [("src/main.rs", &main[..]), ("mordant.toml", config)];
+    let root = workspace("world_copies_once", &files);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert_eq!(out.matches("`ON` makes the compiler").count(), 1, "{out}");
 }
 
 #[test]

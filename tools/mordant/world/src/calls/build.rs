@@ -60,6 +60,8 @@ pub(super) struct Builder<'a> {
     pub foreign_calls: FastMap<Def, Vec<Def>>,
     /// What code out of sight is given to run later or elsewhere: the callee, and the argument.
     pub given: Vec<(Def, Ty, Option<Cell>)>,
+    /// The blocks that can run, for the nodes whose arguments rule some out.
+    pub live: FastMap<u32, Vec<bool>>,
 }
 
 impl<'a> Builder<'a> {
@@ -88,6 +90,7 @@ impl<'a> Builder<'a> {
             runners: world.foreign.runners.find(world),
             foreign_calls,
             given: Vec::new(),
+            live: FastMap::default(),
         };
         // The node of an item without arguments has the number of the item.
         for def in world.defs() {
@@ -201,6 +204,9 @@ impl<'a> Builder<'a> {
             if live.get(data.block as usize) != Some(&false) {
                 self.act(At { node, site }, data, env);
             }
+        }
+        if !live.is_empty() {
+            self.live.insert(node, live);
         }
     }
 

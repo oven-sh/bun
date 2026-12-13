@@ -83,6 +83,7 @@ flags!(DefFlags {
     COLD = 8,
     /// Another crate can call the function, or build the type or change a field of it.
     PUBLIC = 9,
+    INLINE_ALWAYS = 10,
 });
 
 flags!(TyFlags {

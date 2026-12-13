@@ -49,14 +49,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "return_wider_than_body",
         ],
     ),
-    (
-        "duplication",
-        &[
-            "same_match_twice",
-            "reimplemented_helper",
-            "generic_body_not_generic",
-        ],
-    ),
+    ("duplication", &["same_match_twice", "reimplemented_helper"]),
     (
         "naming",
         &[
@@ -131,6 +124,7 @@ mod tests {
                 &[
                     "same_match_twice",
                     "reimplemented_helper",
+                    "const_param_copies_code",
                     "generic_body_not_generic",
                 ][..]
             )

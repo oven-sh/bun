@@ -3,8 +3,10 @@ mod bool_named_like_variant;
 mod bool_picks_one_of_two;
 mod bool_tags_result;
 mod bools;
+mod const_param_copies_code;
 mod derived_constant;
 mod enum_collapsed_to_bool;
+mod generic_body_not_generic;
 mod impossible_state;
 mod option_bool_as_enum;
 
@@ -47,6 +49,10 @@ config! {
     foreign_callback_runners: Patterns,
     /// The functions of the workspace that a foreign function calls before it returns.
     foreign_calls: Vec<ForeignCall>,
+    /// How many statements of MIR the instances of generic code have to repeat for a finding.
+    copied_code_min_statements: Option<u64>,
+    /// Macros and functions that do nothing in an optimized build.
+    debug_only_code: Patterns,
 }
 
 impl Config {
@@ -65,9 +71,11 @@ pub const LINTS: &[Lint] = &[
     bool_named_like_variant::LINT,
     bool_picks_one_of_two::LINT,
     bool_tags_result::LINT,
+    const_param_copies_code::LINT,
     impossible_state::DERIVED_FIELD,
     enum_collapsed_to_bool::LINT,
     impossible_state::FIELD_VALID_ONLY_WHEN,
+    generic_body_not_generic::LINT,
     option_bool_as_enum::LINT,
     impossible_state::OPTIONS_AS_ENUM,
 ];
@@ -93,6 +101,16 @@ pub(crate) fn passes<'a>(
     add(
         &bools::LINTS,
         Box::new(bools::BoolLints::new(config, is_on)),
+    );
+    let min = config.copied_code_min_statements.unwrap_or(1000);
+    let debug_only = &config.debug_only_code;
+    add(
+        &[const_param_copies_code::LINT],
+        Box::new(const_param_copies_code::ConstParamCopiesCode { min, debug_only }),
+    );
+    add(
+        &[generic_body_not_generic::LINT],
+        Box::new(generic_body_not_generic::GenericBodyNotGeneric { min, debug_only }),
     );
     passes
 }

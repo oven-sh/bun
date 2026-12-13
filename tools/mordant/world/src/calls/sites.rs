@@ -85,7 +85,7 @@ pub(super) struct Carriers {
     bounded: FastMap<Def, Vec<Ty>>,
 }
 
-pub(super) fn is_fn_trait(path: &str) -> bool {
+pub(crate) fn is_fn_trait(path: &str) -> bool {
     path.starts_with("core::ops::function::Fn") || path.starts_with("core::ops::async_function::")
 }
 

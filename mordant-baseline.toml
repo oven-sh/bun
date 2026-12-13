@@ -216,12 +216,7 @@
 
 [bun_react_compiler]
 "bool_beside_option:src/react_compiler/lowering/build_hir/mod.rs" = 1
-"bool_cluster:src/react_compiler/validation/validate_no_ref_access_in_render.rs" = 1
-"bool_picks_one_of_two:src/react_compiler/codegen.rs" = 1
-"bool_picks_one_of_two:src/react_compiler/lowering/build_hir/expr.rs" = 1
 "bool_picks_one_of_two:src/react_compiler/validation/validate_exhaustive_dependencies.rs" = 2
-"bool_tags_result:src/react_compiler/hir/cfg_utils.rs" = 1
-"derived_field:src/react_compiler/inference/infer_mutation_aliasing_ranges.rs" = 1
 "derived_field:src/react_compiler/lowering/build_hir/function.rs" = 1
 "enum_collapsed_to_bool:src/react_compiler/hir/reactive.rs" = 1
 "field_valid_only_when:src/react_compiler/hir/object_shape.rs" = 1

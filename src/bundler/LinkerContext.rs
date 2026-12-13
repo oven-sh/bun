@@ -4479,11 +4479,6 @@ impl<'l, 'a> LinkerContext<'l, 'a> {
             1,
             crate::Index::init(source_index),
         )?;
-        let top_level = &mut self
-            .graph
-            .meta
-            .items_top_level_symbol_to_parts_overlay_mut()[source_index as usize];
-        top_level.put(r#ref, bun_alloc::AstAlloc::vec_from_slice(&[part_index]))?;
 
         let resolved_exports =
             &mut self.graph.meta.items_resolved_exports_mut()[source_index as usize];

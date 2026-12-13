@@ -222,6 +222,9 @@ pub(crate) fn generate_code_for_lazy_export(
             // Otherwise, generate ES6 export statements. These are added as additional
             // parts so they can be tree shaken individually.
             if let ExprData::EObject(e_object) = &expr.data {
+                // Not every key becomes a part.
+                this.graph.ast.items_parts_mut()[source_index as usize]
+                    .reserve(e_object.properties.len().min(16) + 1);
                 for property in e_object.properties.slice() {
                     let _: &G::Property = property;
                     let Some(key) = property.key else { continue };

@@ -447,6 +447,9 @@ pub(crate) fn schedule_barrel_deferred_imports(
 
     // Read-only deref — valid through Phase 2 (see the raw-read note above).
     let file_import_records = file_import_records.get();
+    if file_import_records.is_empty() {
+        return Ok(0);
+    }
 
     // Build a set of import_record_indices that have named_imports entries,
     // so we can detect bare imports (those with no specific export bindings).

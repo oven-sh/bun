@@ -206,22 +206,16 @@ fn hash<'a>(bump: &'a Bump, args: Arguments<'_>, at_start: bool) -> &'a [u8] {
 }
 
 pub fn scoped_name(scratch: &Bump, pretty_path: &[u8], local: &[u8]) -> Box<[u8]> {
-    use std::io::Write as _;
+    use bstr::ByteSlice as _;
     let path_hash = hash(
         scratch,
         // use path relative to cwd for determinism
-        format_args!("{}", bstr::BStr::new(pretty_path)),
+        format_args!("{}", pretty_path.to_str_lossy()),
         false,
     );
-    let mut name = Vec::<u8>::new();
-    write!(
-        &mut name,
-        "{}_{}",
-        bstr::BStr::new(local),
-        bstr::BStr::new(path_hash)
-    )
-    .expect("infallible: in-memory write");
-    name.into_boxed_slice()
+    [local.to_str_lossy().as_bytes(), b"_", path_hash]
+        .concat()
+        .into()
 }
 
 /// One of the space-separated names in the string a CSS module exports for a local.

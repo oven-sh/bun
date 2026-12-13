@@ -1937,6 +1937,10 @@ mod __css_validation {
         all_css_asts: &CssAsts<'bump>,
         all_sources: &[Source],
     ) {
+        if root_css_ast.composes.count() == 0 {
+            return;
+        }
+
         #[derive(Default)]
         struct PropertyInFile {
             source_index: IndexInt,

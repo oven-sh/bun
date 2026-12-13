@@ -286,6 +286,7 @@ describe.concurrent("creating a zip archive", () => {
     expect(Buffer.from(await archive.bytes())).toEqual(build([]));
     expect(await texts(archive)).toEqual({});
     expect(await texts(new Bun.Archive(build([])))).toEqual({});
+    expect(Buffer.from(await new Bun.Archive([] as any, zip).bytes())).toEqual(build([]));
   });
 
   test("not from what keeps its contents to itself", async () => {
@@ -295,7 +296,8 @@ describe.concurrent("creating a zip archive", () => {
     revoked.revoke();
     expect(() => new Bun.Archive(revoked.proxy as any, zip)).toThrow(TypeError);
     const proxies = [new Proxy(opaque[0], {}), new Proxy(new Proxy(opaque[0], {}), {})];
-    for (const data of [...opaque, ...proxies, new Blob(["a"]).stream(), () => {}] as any[]) {
+    const emptyName = Object.assign(new Map(), { "": "" });
+    for (const data of [...opaque, ...proxies, new Blob(["a"]).stream(), () => {}, emptyName] as any[]) {
       expect(() => new Bun.Archive(data, zip)).toThrow("Expected an object, Blob, TypedArray, or ArrayBuffer");
     }
     for (const a of [...opaque, {}] as any[]) {

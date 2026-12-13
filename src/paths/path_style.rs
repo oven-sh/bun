@@ -340,7 +340,7 @@ pub(crate) fn last_index_of_sep<S: PathStyle>(path: &[impl PathUnit]) -> Option<
 }
 
 /// The range is empty if `path` has no component after its root.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn last_component<S: PathStyle>(path: &[impl PathUnit]) -> (Root, Range<usize>) {
     let root = Root::parse::<S>(path);
     let end = len_without_trailing_sep::<S>(path, root.len);
@@ -420,7 +420,7 @@ impl<'a, S: PathStyle, C: PathUnit> Iterator for Components<'a, S, C> {
 }
 
 impl<'a, S: PathStyle, C: PathUnit> DoubleEndedIterator for Components<'a, S, C> {
-    #[inline(never)]
+    #[inline]
     fn next_back(&mut self) -> Option<&'a [C]> {
         let rest = &self.rest[..len_without_trailing_sep::<S>(self.rest, 0)];
         if rest.is_empty() {

@@ -690,7 +690,7 @@ impl<'a> File<'a> {
 
     /// True if `pos` is inside a JSDoc comment in a JavaScript file. A node there was synthesized from a tag for the
     /// type checker and isn't real syntax.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn is_in_jsdoc(&self, pos: u32) -> bool {
         let comments = self.hir.jsdoc_comments;
         !comments.is_empty() && {
@@ -732,7 +732,7 @@ impl<'a> File<'a> {
     }
 
     /// The cast synthesized from a JSDoc comment around the expression `id`, if any.
-    #[inline(never)]
+    #[inline]
     pub(crate) fn enclosing_jsdoc_cast(&self, id: hir::ExprId) -> Option<hir::ExprId> {
         if !self.hides_casts {
             return None;

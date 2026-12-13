@@ -435,6 +435,40 @@ test.concurrent.each(cases)("%s", async (name, _, expected) => {
 });
 
 test.concurrent(
+  "threads import through the loader at once in a test run",
+  async () => {
+    const names = Array.from({ length: isDebug || isASAN ? 40 : 200 }, (_, index) => `lib${index}`);
+    using tests = tempDir("threads-compiled-loader", {
+      // With a require() of its importer, even one that never runs, a graph goes through the loader that all threads share.
+      ...Object.fromEntries(
+        names.flatMap(name => [
+          [`${name}.mjs`, `import "./${name}.cjs"; export const name = "${name}";`],
+          [`${name}.cjs`, `exports.ran = true; if (process.env.NEVER) require("./${name}.mjs");`],
+        ]),
+      ),
+      "helpers.cjs": helpers,
+      "a.test.js": `
+        import { expect, test } from "bun:test";
+        import { signal, until } from "./helpers.cjs";
+        const loads = [${names.map(name => `() => import("./${name}.mjs")`)}];
+        const arrived = new Int32Array(1);
+        function work(part) {
+          const pending = loads.filter((_, i) => i % 4 === part).map(load => load());
+          signal("all"), until("all", 4), Atomics.add(arrived, 0, 1);
+          for (const end = performance.now() + 20; Atomics.load(arrived, 0) < 4 && performance.now() < end; );
+          return Promise.all(pending);
+        }
+        test("imports", async () => {
+          const loaded = await Promise.all([...[1, 2, 3].map(part => new Thread(work, part).asyncJoin()), work(0)]);
+          expect(new Set(loaded.flat()).size).toBe(loads.length);
+        });`,
+    });
+    expect(await run(bunExe(), "test", `--cwd=${tests}`, "--aot")).toMatchObject(endOfCompiledTestRun(1));
+  },
+  120_000,
+);
+
+test.concurrent(
   "threads wait for the factory of a mock, in each realm of a test run",
   async () => {
     const testFile = (factory: string) => `

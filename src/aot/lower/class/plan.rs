@@ -10,7 +10,7 @@ use super::constructor::find_initial_fields;
 use super::{
     ClassElement, ClassPlan, ClassText, ClassTransform, FieldSemantics, FieldValue,
     FieldsInConstructor, InitializerCall, InjectionPoint, KeyThatHoldsDecorators,
-    PrintedForEachObject,
+    PrintedConstructor, PrintedForEachObject,
 };
 use crate::ir::ClassSlot;
 use crate::lower::decorators::{self, InitializerLists};
@@ -506,7 +506,8 @@ fn find_what_standard_decorators_print(
         waits_for_field = is_decorated(member);
         printed.stands_at_statement |= waits_for_field;
     }
-    printed.makes_constructor = waits_for_field || (runs_before_first_field && !has_field);
+    printed.constructor =
+        PrintedConstructor::made_if(waits_for_field || (runs_before_first_field && !has_field));
     printed
 }
 
@@ -592,19 +593,20 @@ pub(in crate::lower) fn find_what_is_printed_for_each_object(
     let printed = match plan.transform {
         ClassTransform::Standard => find_what_standard_decorators_print(hir, class),
         _ if plan.field_semantics == FieldSemantics::Assign => PrintedForEachObject {
-            makes_constructor: runtime_members(hir, class).any(is_instance_field),
+            constructor: PrintedConstructor::made_if(
+                runtime_members(hir, class).any(is_instance_field),
+            ),
             ..PrintedForEachObject::default()
         },
         ClassTransform::Legacy => PrintedForEachObject {
-            makes_constructor: moves_fields,
+            constructor: PrintedConstructor::made_if(moves_fields),
             stands_at_statement: moves_fields && plan.constructor.is_none(),
             ..PrintedForEachObject::default()
         },
         ClassTransform::None => PrintedForEachObject::default(),
     };
     PrintedForEachObject {
-        written_constructor: plan.constructor,
-        makes_constructor: printed.makes_constructor && plan.constructor.is_none(),
+        constructor: (plan.constructor).map_or(printed.constructor, PrintedConstructor::Written),
         ..printed
     }
 }

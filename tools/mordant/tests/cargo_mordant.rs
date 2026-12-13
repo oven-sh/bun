@@ -1072,6 +1072,26 @@ fn unused_pub_judges_a_member_only_with_its_dependents_in_the_run() {
     assert!(!whole.contains("`a::by_b` is public"), "{whole}");
 }
 
+#[test]
+fn a_silenced_bool_lint_leaves_the_declaration_to_the_next() {
+    let main = |attribute| {
+        format!(
+            "#[derive(PartialEq)]\nenum Side {{\n    Left,\n    Right,\n}}\n{attribute}\n\
+             fn pad(is_left: bool) -> bool {{\n    is_left\n}}\n\
+             fn main() {{\n    let sides = [Side::Left, Side::Right];\n    \
+             let _ = pad(sides[0] == Side::Left);\n}}\n"
+        )
+    };
+    let off = "[mordant]\ndisabled = [\"enum_collapsed_to_bool\"]\n";
+    let allow = "#[allow(enum_collapsed_to_bool)]";
+    for (attribute, config, is_first) in [("", "", true), ("", off, false), (allow, "", false)] {
+        let files = [("src/main.rs", &*main(attribute)), ("mordant.toml", config)];
+        let out = stderr(&cargo_mordant(&workspace("silenced_bool_lint", &files)));
+        assert_eq!(out.contains("only ever set by telling"), is_first, "{out}");
+        assert_eq!(out.contains("for what `Side` calls"), !is_first, "{out}");
+    }
+}
+
 /// The calls are in another member, and the run starts in a directory below
 /// the root that the names of files start from.
 #[test]
@@ -1984,11 +2004,17 @@ fn workspace_lints_leave_what_unseen_code_can_build() {
         ("EITHER", false),
         ("WINDOWS", true),
         ("<u8 as Never>::EVER", true),
+        ("<u8 as Never>::EITHER", true),
+        ("<u16 as Never>::EVER", false),
+        ("<u16 as Never>::EITHER", false),
+        ("ever::<u8>()", false),
     ] {
         let main = format!(
             "{EITHER}const HARDENED: bool = cfg!(hardened);\nconst WINDOWS: bool = cfg!(windows);\n\
              const EITHER: bool = HARDENED || WINDOWS;\n\
-             trait Never {{\n    const EVER: bool;\n}}\n\
+             trait Never {{\n    const EVER: bool;\n    const EITHER: bool = Self::EVER;\n}}\n\
+             impl Never for u16 {{\n    const EVER: bool = cfg!(hardened);\n}}\n\
+             fn ever<T: Never>() -> bool {{\n    T::EVER || T::EITHER\n}}\n\
              impl Never for u8 {{\n    const EVER: bool = false;\n}}\n\
              fn main() {{\n    each();\n    if {predicate} {{\n        {}\n    }}\n}}\n",
             both("crate")
@@ -2079,4 +2105,149 @@ fn the_old_name_disables_a_lint_and_a_write_keeps_its_entries() {
     assert!(out.contains("renamed to `bool_cluster`"), "{out}");
     let written = fs::read_to_string(root.join("mordant-baseline.toml")).expect("read it");
     assert_eq!(written, old);
+}
+
+const DENY_STALE: &str = "--deny-stale-baseline";
+
+fn stale_workspace(name: &str, main: &str, baseline: &str) -> PathBuf {
+    let files = [
+        ("src/main.rs", main),
+        ("mordant.toml", MORDANT_TOML),
+        ("mordant-baseline.toml", baseline),
+    ];
+    workspace(name, &files)
+}
+
+fn stderr_failed(out: &Output, code: i32) -> String {
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(out.status.code(), Some(code), "{stderr}");
+    stderr
+}
+
+#[test]
+fn a_stale_baseline_fails_when_asked_and_can_be_lowered() {
+    let main = format!("{EITHER}fn main() {{\n    each();\n    \"1\".parse::<u8>().ok();\n}}\n");
+    let exact = "[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = 1\n\
+                 \"options_as_enum:src/main.rs\" = 1\n";
+    let stale = "[\"demo (bin demo)\"]\n\"options_as_enum:src/main.rs\" = 2\n\
+                 \"discarded_error:src/gone.rs\" = 1\n\"discarded_error:src/main.rs\" = 4\n\n\
+                 [deleted]\n\"no_such_lint:src/main.rs\" = 1\n";
+    let root = stale_workspace("stale_baseline", &main, stale);
+    stderr(&cargo_mordant(&root));
+    // Nothing is compiled again, so the counts are the recorded ones.
+    let out = stderr_failed(&cargo_mordant_with(&root, &[DENY_STALE], &[]), 101);
+    for expected in [
+        "error: mordant: `options_as_enum:src/main.rs` went down from 2 to 1",
+        "--> mordant-baseline.toml:2:1",
+        "error: mordant: `discarded_error:src/gone.rs` went down from 1 to 0",
+        "help: remove this line",
+        "error: mordant: `discarded_error:src/main.rs` went down from 4 to 1",
+        "help: lower it to 1",
+        "--> mordant-baseline.toml:7:1",
+        "error: mordant: the baseline allows 6 finding(s) that are gone",
+    ] {
+        assert!(out.contains(expected), "{expected}\n{out}");
+    }
+    let out = stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    assert!(out.contains("took 6 finding(s) out"), "{out}");
+    let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(lowered, exact);
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+}
+
+#[test]
+fn a_baseline_is_exact_at_the_largest_count_of_any_target() {
+    let main = "fn main() {\n    \"1\".parse::<u8>().ok();\n    #[cfg(windows)]\n    \
+                \"2\".parse::<u8>().ok();\n}\n";
+    let baseline = "[\"demo (bin demo)\"]\n\"discarded_error:src/main.rs\" = 2\n";
+    let root = stale_workspace("stale_targets", main, baseline);
+    let linux = [&LINUX[..], &[DENY_STALE]].concat();
+    let both = [&linux[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    stderr(&cargo_mordant_with(&root, &both, &[]));
+    let out = stderr_failed(&cargo_mordant_with(&root, &linux, &[]), 101);
+    assert!(out.contains("went down from 2 to 1"), "{out}");
+}
+
+#[test]
+fn lowering_the_baseline_never_raises_it() {
+    let baseline = "[\"demo (bin demo)\"]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let main = "fn main() {\n    \"1\".parse::<u8>().ok();\n}\n";
+    let root = stale_workspace("stale_and_over", main, baseline);
+    stderr_over(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    let lowered = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(lowered, "");
+}
+
+#[test]
+fn a_stale_baseline_is_not_judged_by_a_part_of_the_workspace() {
+    let baseline = "[demo]\n\"discarded_error:src/lib.rs\" = 1\n";
+    let root = stale_workspace("stale_partial", "fn main() {}\n", baseline);
+    fs::write(root.join("src/lib.rs"), "").expect("write the library");
+    let out = cargo_mordant_with(&root, &["--lib", "--lower-baseline"], &[]);
+    let out = stderr_failed(&out, 1);
+    assert!(out.contains("need a run over the whole workspace"), "{out}");
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}
+
+#[test]
+fn a_baseline_that_does_not_parse_is_left_alone() {
+    let baseline = "<<<<<<< HEAD\n[demo]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let root = stale_workspace("stale_broken", "fn main() {}\n", baseline);
+    for flag in [DENY_STALE, "--lower-baseline"] {
+        let out = stderr_failed(&cargo_mordant_with(&root, &[flag], &[]), 101);
+        assert!(out.contains("error: mordant: could not read `"), "{out}");
+    }
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_baseline_that_cannot_be_lowered_fails_the_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let config = "[mordant]\nbaseline = \"tests/baseline.toml\"\n";
+    let baseline = "[demo]\n\"discarded_error:src/gone.rs\" = 1\n";
+    let files = [
+        ("src/main.rs", "fn main() {}\n"),
+        ("mordant.toml", config),
+        ("tests/baseline.toml", baseline),
+    ];
+    let root = workspace("stale_read_only", &files);
+    let set_mode = |mode| {
+        fs::set_permissions(root.join("tests"), fs::Permissions::from_mode(mode)).expect("chmod")
+    };
+    set_mode(0o555);
+    // Root writes whatever the mode says.
+    if fs::write(root.join("tests/probe"), "").is_ok() {
+        return;
+    }
+    let out = cargo_mordant_with(&root, &["--lower-baseline"], &[]);
+    set_mode(0o755);
+    let out = stderr_failed(&out, 101);
+    assert!(out.contains("error: mordant: could not write `"), "{out}");
+}
+
+#[test]
+fn the_entries_of_a_workspace_lint_that_is_off_are_not_stale() {
+    let baseline = "[demo]\n\"options_as_enum:src/main.rs\" = 1\n";
+    let root = stale_workspace("stale_disabled", "fn main() {}\n", baseline);
+    let config = format!("{MORDANT_TOML}disabled = [\"options_as_enum\"]\n");
+    fs::write(root.join("mordant.toml"), config).expect("write the configuration");
+    stderr(&cargo_mordant_with(&root, &[DENY_STALE], &[]));
+    stderr(&cargo_mordant_with(&root, &["--lower-baseline"], &[]));
+    let kept = fs::read_to_string(root.join("mordant-baseline.toml")).expect("the baseline");
+    assert_eq!(kept, baseline);
+}
+
+#[test]
+fn a_bool_lint_that_one_target_allows_is_reported_for_the_other() {
+    let main = "#[cfg_attr(windows, allow(unknown_lints, bool_picks_one_of_two))]\n\
+                fn side(is_server: bool) -> &'static str {\n    \
+                if is_server { \"server\" } else { \"client\" }\n}\n\
+                fn main() {\n    side(std::env::args().count() > 1);\n}\n";
+    let root = workspace("world_allow_one_target", &[("src/main.rs", main)]);
+    let both = [&LINUX[..], &["--target", "x86_64-pc-windows-msvc"]].concat();
+    let out = stderr(&cargo_mordant_with(&root, &both, &[]));
+    assert!(out.contains("stands for one of two things"), "{out}");
 }

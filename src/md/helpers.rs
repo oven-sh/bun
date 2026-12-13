@@ -497,64 +497,71 @@ pub(crate) fn generate_slug<'a>(
 
 /// Shared heading-ID state used by all renderers (HTML, React AST, JS callbacks).
 /// Tracks whether we're inside a heading, accumulates text for slug generation,
-/// and deduplicates slugs via a count map.
+/// and deduplicates slugs via a count map. `None` when headings get no IDs.
+pub struct HeadingIdTracker(Option<HeadingIds>);
+
 #[derive(Default)]
-pub struct HeadingIdTracker {
-    pub(crate) enabled: bool,
-    pub(crate) in_heading: bool,
-    pub(crate) text_buf: Vec<u8>,
-    pub(crate) slug_counts: bun_collections::StringHashMap<u32>,
+struct HeadingIds {
+    in_heading: bool,
+    text_buf: Vec<u8>,
+    slug_counts: bun_collections::StringHashMap<u32>,
 }
 
 impl HeadingIdTracker {
     pub fn init(enabled: bool) -> HeadingIdTracker {
-        HeadingIdTracker {
-            enabled,
-            ..Default::default()
-        }
+        HeadingIdTracker(enabled.then(HeadingIds::default))
     }
 
     // deinit → Drop: text_buf (Vec) and slug_counts (owns its Box<[u8]> keys) free automatically.
 
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.0.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn in_heading(&self) -> bool {
+        self.0.as_ref().is_some_and(|ids| ids.in_heading)
+    }
+
     /// Call on entering a heading block.
     pub fn enter_heading(&mut self) {
-        if self.enabled {
-            self.in_heading = true;
+        if let Some(ids) = &mut self.0 {
+            ids.in_heading = true;
         }
     }
 
     /// Call from text callback to accumulate text for slug.
     /// No-op if not inside a heading or disabled.
     pub fn track_text(&mut self, text_type: TextType, content: &[u8]) {
-        if !self.in_heading {
+        let Some(ids) = self.0.as_mut().filter(|ids| ids.in_heading) else {
             return;
-        }
+        };
         match text_type {
-            TextType::NullChar => self.text_buf.extend_from_slice(b"\xEF\xBF\xBD"),
-            TextType::Br | TextType::Softbr => self.text_buf.extend_from_slice(b" "),
+            TextType::NullChar => ids.text_buf.extend_from_slice(b"\xEF\xBF\xBD"),
+            TextType::Br | TextType::Softbr => ids.text_buf.extend_from_slice(b" "),
             TextType::Html => {} // skip HTML tags in slug
             TextType::Entity => {
                 let mut buf: [u8; 8] = [0; 8];
                 match decode_entity_to_utf8(content, &mut buf) {
-                    Some(decoded) => self.text_buf.extend_from_slice(decoded),
-                    None => self.text_buf.extend_from_slice(content),
+                    Some(decoded) => ids.text_buf.extend_from_slice(decoded),
+                    None => ids.text_buf.extend_from_slice(content),
                 }
             }
-            _ => self.text_buf.extend_from_slice(content),
+            _ => ids.text_buf.extend_from_slice(content),
         }
     }
 
     /// Call on leaving a heading block. Returns slug (valid until clear_after_heading).
     pub fn leave_heading(&mut self) -> Option<&[u8]> {
-        if !self.enabled {
-            return None;
-        }
-        self.in_heading = false;
-        Some(generate_slug(&mut self.text_buf, &mut self.slug_counts))
+        let ids = self.0.as_mut()?;
+        ids.in_heading = false;
+        Some(generate_slug(&mut ids.text_buf, &mut ids.slug_counts))
     }
 
     /// Call after using the slug to reset text buffer.
     pub fn clear_after_heading(&mut self) {
-        self.text_buf.clear();
+        if let Some(ids) = &mut self.0 {
+            ids.text_buf.clear();
+        }
     }
 }

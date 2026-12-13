@@ -1,7 +1,7 @@
 use bun_sema::hir::{StmtId, VarDeclId};
 
 use super::FunctionLowering;
-use crate::ir::generated::{BlockRole, RuntimeErrorKind};
+use crate::ir::generated::RuntimeErrorKind;
 use crate::ir::{StringId, ValueId};
 
 impl FunctionLowering<'_, '_, '_, '_, '_> {
@@ -28,12 +28,12 @@ impl FunctionLowering<'_, '_, '_, '_, '_> {
         finalizer: StmtId,
     ) {
         if finalizer.is_some() {
-            self.begin_cleanup_that_reads_fields(BlockRole::CleanupHandler);
+            self.begin_cleanup_that_reads_fields();
         }
         if catch_body.is_some() {
             let hir = self.file.hir;
             let after = self.create_block();
-            let handler = self.begin_handler_that_reads_fields(BlockRole::CatchHandler);
+            let handler = self.begin_handler_that_reads_fields();
             self.lower_statement(block);
             self.end_handler(handler);
             self.jump(after);

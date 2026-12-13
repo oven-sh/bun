@@ -2,10 +2,15 @@ use crate::util_eslint::is_space_between_tokens;
 use bun_lint::prelude::*;
 use bun_lint::rule::Plugin;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Never,
+    Always,
+}
+
 /// Enforce or disallow spaces around equal signs in JSX attributes
 pub struct JsxEqualsSpacing {
-    /// True for `"always"`, false for `"never"`.
-    always: bool,
+    mode: Mode,
 }
 
 const NO_SPACE_BEFORE: &Message = &Message::new("noSpaceBefore", "There should be no space before '='");
@@ -19,7 +24,7 @@ impl Rule for JsxEqualsSpacing {
     no_state!();
 
     fn new(options: &Options) -> Self {
-        JsxEqualsSpacing { always: options.str(0) == Some("always") }
+        JsxEqualsSpacing { mode: if options.str(0) == Some("always") { Mode::Always } else { Mode::Never } }
     }
 
     fn expr<'a>(&self, e: Expr<'a>, cx: &mut Cx<'a, Self>) {
@@ -38,7 +43,7 @@ impl Rule for JsxEqualsSpacing {
             let value = skip_trivia(file.text(), equal_token.end);
             let spaced_before = is_spaced(file, name, at);
             let spaced_after = is_spaced(file, equal_token, value);
-            if self.always {
+            if self.mode == Mode::Always {
                 if !spaced_before {
                     cx.report_at(at, NEED_SPACE_BEFORE).fix(|fixer| fixer.insert_before(equal_token, " "));
                 }

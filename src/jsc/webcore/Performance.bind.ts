@@ -11,6 +11,7 @@ const name = b.string.atom;
 const time = b.f64.loose.finite;
 const each = <T>(names: readonly string[], value: T) => Object.fromEntries(names.map(name => [name, value]));
 
+// `finish.PerformanceObserver` in src/js/internal/v8/snapshot_natives.ts repeats this order.
 export const PerformanceEntryType = b.enumeration(
   { Mark: "mark", Measure: "measure", Resource: "resource", Navigation: "navigation" },
   { toJS: true },

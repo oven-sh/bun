@@ -111,6 +111,14 @@ pub(crate) enum ListenerType {
     None,
 }
 
+/// The socket that node:net has already made for its dial.
+#[derive(Clone, Copy)]
+pub(crate) enum PreviousSocket<'a> {
+    Tcp(&'a RefPtr<TCPSocket>),
+    Tls(&'a RefPtr<TLSSocket>),
+    None,
+}
+
 impl Listener {
     pub(crate) fn get_data<'a>(&self, heap: &JsHeap<'a>) -> JsLocal<'a> {
         log!("getData()");
@@ -707,8 +715,7 @@ impl Listener {
     pub(crate) fn connect(cx: &mut JsScope<'_>, options: JsLocal<'_>) -> JsResult<JSValue> {
         Self::connect_inner(
             &cx.js_thread(),
-            None,
-            None,
+            PreviousSocket::None,
             options.to_js(),
             super::HandlersOwner::Bun,
         )
@@ -717,8 +724,7 @@ impl Listener {
     /// `Bun.connect`, and node:net's dial (which hands in the socket it already made).
     pub(crate) fn connect_inner(
         cx: &bun_jsc::JsThread<'_>,
-        prev_maybe_tcp: Option<&RefPtr<TCPSocket>>,
-        prev_maybe_tls: Option<&RefPtr<TLSSocket>>,
+        previous: PreviousSocket<'_>,
         opts: JSValue,
         owner: super::HandlersOwner,
     ) -> JsResult<JSValue> {
@@ -741,7 +747,7 @@ impl Listener {
         let mut socket_config = SocketConfig::from_js(vm, opts, cx.global(), SocketMode::Client)?;
         let handlers = Rc::clone(&socket_config.handlers);
         handlers.owner.set(owner);
-        if socket_config.fd.is_none() && (prev_maybe_tcp.is_some() || prev_maybe_tls.is_some()) {
+        if socket_config.fd.is_none() && !matches!(previous, PreviousSocket::None) {
             crate::permission::check_again(cx.global(), crate::permission::Scope::Net, b"")?;
         } else {
             crate::permission::check_socket(cx.global(), socket_config.fd)?;
@@ -798,7 +804,10 @@ impl Listener {
         if ssl_enabled {
             connect_finish::<true>(
                 cx,
-                prev_maybe_tls,
+                match previous {
+                    PreviousSocket::Tls(socket) => Some(socket),
+                    PreviousSocket::Tcp(_) | PreviousSocket::None => None,
+                },
                 handlers,
                 connection,
                 local_binding,
@@ -814,7 +823,10 @@ impl Listener {
         } else {
             connect_finish::<false>(
                 cx,
-                prev_maybe_tcp,
+                match previous {
+                    PreviousSocket::Tcp(socket) => Some(socket),
+                    PreviousSocket::Tls(_) | PreviousSocket::None => None,
+                },
                 handlers,
                 connection,
                 local_binding,

@@ -1,6 +1,7 @@
 use super::bools::Cx;
-use crate::bools::names::{Claim, alike, contrast, terms, words};
-use crate::bools::{Facts, Slot};
+use crate::bools::names::{Claim, Opposites, alike, contrast, share_a_term, terms, words};
+use crate::bools::{Facts, Slot, Use};
+use crate::ir::Span;
 use crate::{FastMap, Lint};
 
 /// An `is_x: bool` field or parameter in a file that has values of a two-variant enum with a
@@ -9,15 +10,16 @@ use crate::{FastMap, Lint};
 /// The declarations that the value passes through under the same name are reported with it.
 ///
 /// Stays quiet when the other variant only says "not" (`Yes` / `No`, `Tls` / `Plain`), when the
-/// other variant has a `bool` of its own beside this one, and on words that describe too many
-/// things, such as `first` or `done`.
+/// other variant has a `bool` of its own beside this one, when a branch on the value names
+/// another opposite, when the value changes, and on words that
+/// describe too many things, such as `first` or `done`.
 pub const LINT: Lint = Lint {
     name: "bool_named_like_variant",
     group: "enums",
     summary: "a bool named after a variant of a two-variant enum that the file uses",
 };
 
-pub(super) fn check(cx: &mut Cx<'_>, clusters: &[Vec<(Slot, &Facts)>]) {
+pub(super) fn check(cx: &mut Cx<'_>, clusters: &[Vec<(Slot, &Facts)>], opposites: &Opposites) {
     let (world, bools) = (cx.world, cx.bools);
     let mut claims: FastMap<_, Vec<String>> = FastMap::default();
     for (slot, facts) in bools.slots.iter().filter(|it| cx.is_flag(*it.0, it.1)) {
@@ -49,6 +51,18 @@ pub(super) fn check(cx: &mut Cx<'_>, clusters: &[Vec<(Slot, &Facts)>]) {
         let Some((_, adt, yes, no)) = flags.iter().find_map(named_like) else {
             continue;
         };
+        let names_another = |it: &(Use, Span)| match &it.0 {
+            Use::Picks(all) => all.iter().any(|it| {
+                let [a, b] = it.each_ref().map(|it| terms(&it.name(world)));
+                opposites.between(&a, &b)
+                    && share_a_term(&a, &terms(yes))
+                    && !share_a_term(&b, &terms(no))
+            }),
+            _ => false,
+        };
+        if (cluster.iter()).any(|it| it.1.changes || it.1.uses.iter().any(names_another)) {
+            continue;
+        }
         let flags = (flags.into_iter()).filter(|it| bools.knows(world, it.0.owner(), adt));
         let (note, adt) = ((world.def(adt).span, "the enum".into()), world.name(adt));
         for &(slot, facts) in flags {

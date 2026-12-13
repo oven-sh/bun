@@ -829,8 +829,7 @@ fn value_to_record<'a>(cx: &mut JsScope<'a>, val: JSValue) -> bindgen::Result<'a
         JSBigInt::from_js(&val)
     };
     let Some(big_int) = big_int else {
-        let value =
-            validators::validate_integer(cx.global(), val, "val", Some(0), Some(MAX_SAFE_INTEGER))?;
+        let value = validators::validate_integer(cx.global(), val, "val", 0..=MAX_SAFE_INTEGER)?;
         return Ok(value as u64);
     };
     if !val.is_big_int_in_int64_range(0, i64::MAX) {
@@ -995,8 +994,7 @@ impl Histogram {
                 cx.global(),
                 interval,
                 "expectedInterval",
-                Some(1),
-                Some(MAX_SAFE_INTEGER),
+                1..=MAX_SAFE_INTEGER,
             )?,
         };
         let ((), grown) =

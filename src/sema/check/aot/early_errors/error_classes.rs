@@ -102,19 +102,19 @@ impl Checker<'_, '_> {
 
     pub(in crate::check) fn is_new_target_outside_function(&self, file: FileId, e: ExprId) -> bool {
         let hir = self.hir(file);
-        let mut container = hir.get_this_container(hir.node(e), false, false);
+        let mut container = hir.get_this_container(hir.node(e));
         while matches!(
             hir.kind(container),
             Kind::ModuleDeclaration | Kind::EnumDeclaration
         ) {
-            container = hir.get_this_container(container, false, false);
+            container = hir.get_this_container(container);
         }
         hir.kind(container) == Kind::SourceFile && !self.is_compiled_as_commonjs(file)
     }
 
     pub(in crate::check) fn is_in_class_initializer(hir: &File<'_>, node: Node) -> bool {
         matches!(
-            hir.kind(hir.get_this_container(node, false, false)),
+            hir.kind(hir.get_this_container(node)),
             Kind::PropertyDeclaration | Kind::ClassStaticBlockDeclaration
         ) && !hir.is_in_type_query(node)
     }

@@ -48,7 +48,7 @@ fn subnet_from_js(
     let network = sockaddr_from_js(global, network, "network", family)?;
     let bits = if network.as_sin6().is_some() { 128 } else { 32 };
     let name = format_args!("prefix");
-    let prefix = validators::validate_int32(global, prefix, name, Some(0), Some(bits))?;
+    let prefix = validators::validate_int32(global, prefix, name, 0..=bits)?;
     let prefix = prefix as u8;
     Ok(Rule::Subnet { network, prefix })
 }

@@ -479,7 +479,7 @@ impl<'p> DeclarationEmit<'_, 'p, '_> {
             hir[c].extends.is_some() && !matches!(hir[hir[c].extends].kind, ExprKind::Null);
         let mut collected = Vec::new();
         for e in assignments {
-            let container = hir.get_this_container(hir.node(e), false, false);
+            let container = hir.get_this_container(hir.node(e));
             if hir.parent(container) != class {
                 continue;
             }

@@ -902,8 +902,7 @@ struct Follower<'i, 'a, 's> {
     follows_key: bool,
     folder: Folder,
     open_parameters: Vec<OpenParameter>,
-    stand_in: Option<SymbolId>,
-    stand_in_property: Option<Atom>,
+    stand_in: Option<StandIn>,
     asked_who_takes: FxHashMap<(ExprId, u32), bool>,
     asked_while_open: Vec<(ExprId, u32)>,
     shallowest_being_asked: FxHashMap<ExprId, u32>,
@@ -918,6 +917,12 @@ struct CallsUnderName {
 
 const STAND_IN: &[u8] = b"\0";
 
+#[derive(Copy, Clone)]
+struct StandIn {
+    parameter: SymbolId,
+    property: Option<Atom>,
+}
+
 #[derive(Copy, Clone, PartialEq, Eq, Hash)]
 pub(super) enum Folder {
     OfFile,
@@ -925,10 +930,16 @@ pub(super) enum Folder {
     OfCaller,
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub(super) enum FoundForm {
+    Written,
+    FromOwnDirectory,
+    Resolved(ResolvedForm),
+}
+
 pub(super) struct Found {
     pub(super) alternatives: Vec<ImportSpecifier>,
-    pub(super) start_at_own_directory: bool,
-    pub(super) resolved_form: Option<ResolvedForm>,
+    pub(super) form: FoundForm,
     pub(super) is_from_data_file: bool,
 }
 
@@ -988,7 +999,6 @@ impl<'i, 'a, 's> Follower<'i, 'a, 's> {
             folder,
             open_parameters: Vec::new(),
             stand_in: None,
-            stand_in_property: None,
             asked_who_takes: FxHashMap::default(),
             asked_while_open: Vec::new(),
             shallowest_being_asked: FxHashMap::default(),
@@ -1251,8 +1261,10 @@ pub(super) fn find_caller_relative_alternatives(
     if let Some(findings) = findings_of_file.0.borrow().get(&of_any_caller.mode()) {
         (follower.findings.kept_as_written).clone_from(&findings.kept_as_written);
     }
-    follower.stand_in = Some(parameter);
-    follower.stand_in_property = property;
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property,
+    });
     follower.keeps_known_alternatives = true;
     find_alternatives_with(&mut follower, argument)
 }
@@ -1334,13 +1346,17 @@ pub(super) fn find_path_around_parameter(
         return None;
     };
     let mut follower = Follower::new(inputs, written_names, &asked, false, Folder::OfFile);
-    follower.stand_in = Some(parameter);
+    follower.stand_in = Some(StandIn {
+        parameter,
+        property: None,
+    });
     let found = find_alternatives_with(&mut follower, path)?;
-    let (&[ImportSpecifier::Constant(text)], None, false) = (
-        &found.alternatives[..],
-        found.resolved_form,
-        found.is_from_data_file,
-    ) else {
+    let (
+        &[ImportSpecifier::Constant(text)],
+        FoundForm::Written | FoundForm::FromOwnDirectory,
+        false,
+    ) = (&found.alternatives[..], found.form, found.is_from_data_file)
+    else {
         return None;
     };
     let text = inputs.atoms.bytes(text);
@@ -1353,7 +1369,7 @@ pub(super) fn find_path_around_parameter(
         mention,
         start: start.to_vec(),
         end: end.to_vec(),
-        starts_at_own_directory: found.start_at_own_directory,
+        starts_at_own_directory: found.form == FoundForm::FromOwnDirectory,
     })
 }
 
@@ -1401,23 +1417,29 @@ fn find_alternatives_among(
     if forms.iter().any(|&form| form != resolved_form) {
         return None;
     }
-    let start_at_own_directory = match resolved_form {
-        Some(_) => false,
-        None => texts.first()?.starts_at_own_directory(),
+    let form = match resolved_form {
+        Some(form) => FoundForm::Resolved(form),
+        None if texts.first()?.starts_at_own_directory() => FoundForm::FromOwnDirectory,
+        None => FoundForm::Written,
     };
-    if inputs.decisions.is_path_from_own_directory(argument) && !start_at_own_directory {
+    if inputs.decisions.is_path_from_own_directory(argument) && form != FoundForm::FromOwnDirectory
+    {
         return None;
     }
     let mut alternatives: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::with_capacity(texts.len());
     for mut text in texts {
         let is_below_folder =
             text.start.starts_with(b"./") || text.end.is_none() && text.start == b".";
-        if resolved_form.is_none() && text.starts_at_own_directory() != start_at_own_directory
-            || text.starts_at_own_directory() && !is_below_folder
-        {
+        let starts_unlike_first = match form {
+            FoundForm::Written => text.starts_at_own_directory(),
+            FoundForm::FromOwnDirectory => !text.starts_at_own_directory(),
+            FoundForm::Resolved(_) => false,
+        };
+        if starts_unlike_first || text.starts_at_own_directory() && !is_below_folder {
             return None;
         }
-        let is_asked_of_resolver = resolved_form.is_some() && !inputs.hir.runs_beside_loader;
+        let is_asked_of_resolver =
+            matches!(form, FoundForm::Resolved(_)) && !inputs.hir.runs_beside_loader;
         if is_asked_of_resolver && text.start.starts_with(b"./../") {
             text.start.drain(..2);
         }
@@ -1445,8 +1467,7 @@ fn find_alternatives_among(
     });
     Some(Found {
         alternatives: alternatives.collect(),
-        start_at_own_directory,
-        resolved_form,
+        form,
         is_from_data_file: follower.has_read_data_file.get(),
     })
 }
@@ -2567,10 +2588,12 @@ impl Follower<'_, '_, '_> {
         if bound.dynamic_lookup_scope(NodeData::Expr(name)).is_some() || is_unknown {
             return None;
         }
-        if self.stand_in == Some(symbol) {
+        if let Some(stand_in) = self.stand_in
+            && stand_in.parameter == symbol
+        {
             let text = match self.folder {
                 Folder::OfFile | Folder::WorkingDirectory => Text::whole(STAND_IN),
-                Folder::OfCaller if self.stand_in_property.is_some() => return None,
+                Folder::OfCaller if stand_in.property.is_some() => return None,
                 Folder::OfCaller => caller_url_placeholder(),
             };
             return Some(vec![Held::Text(text)]);
@@ -3415,9 +3438,9 @@ impl Follower<'_, '_, '_> {
         else {
             return None;
         };
-        if let (Some(parameter), &[name]) = (self.stand_in, &path[..])
-            && self.stand_in_property == Some(name)
-            && bound.binding(source) == Binding::Symbol(parameter)
+        if let (Some(stand_in), &[name]) = (self.stand_in, &path[..])
+            && stand_in.property == Some(name)
+            && bound.binding(source) == Binding::Symbol(stand_in.parameter)
             && bound.stores_to(symbol).is_empty()
         {
             return Some(vec![Held::Text(caller_url_placeholder())]);
@@ -5283,9 +5306,9 @@ impl Follower<'_, '_, '_> {
 
     fn values_of_member(&mut self, member: ExprId, chain: Chain) -> Option<Values> {
         let (object, key) = self.inputs.hir.member_key(member)?;
-        if let (Some(parameter), MemberKey::Name(name)) = (self.stand_in, key)
-            && self.stand_in_property == Some(name)
-            && self.inputs.bound.binding(object) == Binding::Symbol(parameter)
+        if let (Some(stand_in), MemberKey::Name(name)) = (self.stand_in, key)
+            && stand_in.property == Some(name)
+            && self.inputs.bound.binding(object) == Binding::Symbol(stand_in.parameter)
         {
             return Some(vec![Held::Text(caller_url_placeholder())]);
         }

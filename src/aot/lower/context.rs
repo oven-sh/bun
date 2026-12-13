@@ -62,8 +62,8 @@ use crate::modules::{CommonJsExports, KnownMemberValues, KnownObjects, ModuleGra
 use crate::options::RemovableOptions;
 use crate::statistics::{LimitId, LimitValues};
 
-pub(in crate::lower) use self::function::CreatedRequire;
 pub(crate) use self::function::FunctionLowering;
+pub(in crate::lower) use self::function::{CreatedRequire, TypeofVariable};
 
 pub(super) fn regexp_pattern_as_printed(written: &[u8]) -> Cow<'_, [u8]> {
     let is_printed_as_written = |character: u32| (FIRST_ASCII..=LAST_ASCII).contains(&character);

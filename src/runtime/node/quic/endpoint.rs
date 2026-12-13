@@ -1416,7 +1416,7 @@ impl QuicEndpoint {
                 )
                 .throw());
         };
-        let mut settings = lsquic::Settings::new(role == TlsRole::Server, is_http);
+        let mut settings = lsquic::Settings::new(role, is_http);
         // Node always advertises datagram support.
         settings.datagrams(1);
         // RFC 9218 sends the streams of one urgency one after the other. Without HTTP/3 they take turns.

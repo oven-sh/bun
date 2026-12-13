@@ -1768,6 +1768,33 @@ test.concurrent("the dev server answers 500 after a plugin's setup() threw", asy
   });
 });
 
+describe.each(["true", "{ hmr: false }", "false"])("development: %s", development => {
+  test.concurrent.each([
+    ["returns", "setup() { server.stop(true); }"],
+    ["throws", "setup() { server.stop(true); throw new Error('setup failed on purpose'); }"],
+    ["stays pending", "async setup() { server.stop(true); await new Promise(resolve => setImmediate(resolve)); }"],
+  ])("a plugin's setup() stops the server and %s", async (_, setup) => {
+    using dir = tempDir("bun-serve-html-plugin-stops-server", {
+      "bunfig.toml": `[serve.static]\nplugins = ["./plugin.ts"]\n`,
+      "index.html": `<!DOCTYPE html><html><head><title>t</title></head><body></body></html>`,
+      "plugin.ts": `export default { name: "stops-the-server", ${setup} };`,
+      "serve.ts": /*ts*/ `
+        import html from "./index.html";
+        // Already loaded, so that setup() runs inside the request handler.
+        import "./plugin.ts";
+
+        globalThis.server = Bun.serve({ port: 0, development: ${development}, routes: { "/": html } });
+        const result = await fetch(server.url).then(response => response.status, error => error.code);
+        await server.stop(true);
+        console.log(result, server.pendingRequests);
+        process.exit(0);
+      `,
+    });
+    const { stdout, stderr, exitCode } = await runServeFixture(dir);
+    expect({ stdout, exitCode }, stderr).toEqual({ stdout: "ECONNRESET 0", exitCode: 0 });
+  });
+});
+
 // process.chdir() leaves the cached top-level directory with a trailing slash,
 // which the dev server then used as its root. Reporting a bundle failure
 // relativizes the failing file against that root and hit a debug assertion

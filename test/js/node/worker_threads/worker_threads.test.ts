@@ -3854,3 +3854,24 @@ test("a shared lock waits for an exclusive request that is queued behind another
   await finished;
   expect(order).toEqual(["exclusive", "shared"]);
 });
+
+test("only the env option gives a worker a NODE_OPTIONS of its own", async () => {
+  const source = `
+    const { Worker } = require("node:worker_threads");
+    process.env.NODE_OPTIONS = "--title=x";
+    for (const options of [{}, { env: { NODE_OPTIONS: "--title=y" } }]) {
+      try {
+        new Worker("", { eval: true, ...options });
+        console.log("started");
+      } catch (error) {
+        console.log(error.code);
+      }
+    }`;
+  await using proc = Bun.spawn({ cmd: [bunExe(), "-e", source], env: bunEnv, stderr: "pipe" });
+  const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
+  expect({ stdout, stderr, exitCode }).toEqual({
+    stdout: "started\nERR_WORKER_INVALID_EXEC_ARGV\n",
+    stderr: "",
+    exitCode: 0,
+  });
+});

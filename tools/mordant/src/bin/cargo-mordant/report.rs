@@ -15,6 +15,7 @@ use crate::baseline_file;
 use crate::over_baseline;
 use crate::printer::{Located, Printer, Severity, join};
 use crate::records::{Note, Unit};
+use crate::stale_baseline;
 
 /// A unit of the run, as cargo's artifact message named it.
 pub(crate) struct RunUnit {
@@ -82,9 +83,9 @@ pub(crate) fn report(
     facts: &Path,
     units: &[RunUnit],
     analysis: Analysis<'_>,
-    output: &Output,
-    styled: bool,
+    (output, styled): (&Output, bool),
     baseline: Option<&str>,
+    counts: &mut stale_baseline::Counts,
 ) -> (bool, Vec<over_baseline::OverBaselineLine>) {
     let mut printer = Printer::new(root, output, styled, units.first());
     let (found, sections) = match analysis.records {
@@ -155,6 +156,10 @@ pub(crate) fn report(
     let mut over: BTreeMap<String, usize> = BTreeMap::new();
     for (path, group) in &governed {
         hold(&mut printer, path, group, &mut over);
+        for finding in &group.findings {
+            let entry = baseline_file::entry(finding.lint, &group.file(finding));
+            *counts.of(path, &finding.section, entry) += 1;
+        }
     }
     let mut lines = Vec::new();
     for (section, n) in over {

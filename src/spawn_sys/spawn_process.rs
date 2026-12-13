@@ -14,6 +14,8 @@ use bun_core::CStrList;
 use bun_core::CStrRef;
 #[cfg(target_os = "macos")]
 use bun_core::Output;
+#[cfg(unix)]
+use bun_core::spawn_ffi::{SpawnFailure, SpawnStep};
 use bun_sys::{self, Fd, File};
 
 #[cfg(not(windows))]
@@ -396,6 +398,15 @@ pub enum Stdio {
     Dup2(Dup2),
 }
 
+/// The flags that open a [`Stdio::Path`] at child fd `slot`. The child only reads fd 0, and the direction of an extra slot is unknown.
+pub fn path_open_flags(slot: usize) -> i32 {
+    match slot {
+        0 => bun_sys::O::RDONLY,
+        1 | 2 => bun_sys::O::WRONLY | bun_sys::O::CREAT,
+        _ => bun_sys::O::RDWR | bun_sys::O::CREAT,
+    }
+}
+
 #[derive(Default)]
 pub struct SpawnResult {
     pub pid: PidT,
@@ -739,7 +750,7 @@ pub fn spawn_process_posix(
                 actions.open_z(fileno, c"/dev/null", flag | bun_sys::O::CREAT as u32, 0o664)?;
             }
             Stdio::Path(path) => {
-                actions.open(fileno, path, flag | bun_sys::O::CREAT as u32, 0o664)?;
+                actions.open(fileno, path, path_open_flags(i) as u32, 0o664)?;
             }
             Stdio::Buffer => {
                 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -866,12 +877,7 @@ pub fn spawn_process_posix(
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Path(path) => {
-                actions.open(
-                    fileno,
-                    path,
-                    (bun_sys::O::RDWR | bun_sys::O::CREAT) as u32,
-                    0o664,
-                )?;
+                actions.open(fileno, path, path_open_flags(3 + i) as u32, 0o664)?;
                 extra_fds.push(ExtraPipe::Unavailable);
             }
             Stdio::Ipc | Stdio::Buffer | Stdio::SocketFd => {
@@ -924,11 +930,32 @@ pub fn spawn_process_posix(
 
     let argv0 = options.argv0.or_else(|| argv.first());
     let argv0_cstr = argv0.expect("argv[0] is required").to_cstr();
-    let spawn_result = posix_spawn::spawn_z(argv0_cstr, Some(&actions), Some(&attr), argv, envp);
+    let mut failure = SpawnFailure::default();
+    let spawn_result = posix_spawn::spawn_z(
+        argv0_cstr,
+        Some(&actions),
+        Some(&attr),
+        &mut failure,
+        argv,
+        envp,
+    );
 
     match spawn_result {
         Err(err) => {
-            return Ok(Err(err));
+            let mut slots = stdio_options.into_iter().chain(&*options.extra_fds);
+            let failed_slot = usize::try_from(failure.fd)
+                .ok()
+                .and_then(|fd| slots.nth(fd));
+            let errno = err.get_errno();
+            return Ok(Err(match (failure.step, failed_slot) {
+                // The open of a `Bun.file()` failed: the error names that file, not the command.
+                (SpawnStep::Open, Some(Stdio::Path(path))) => {
+                    bun_sys::Error::from_code(errno, bun_sys::Tag::open).with_path(path)
+                }
+                // The child could not be placed in `cgroup_fd`. The caller knows the cgroup's path; don't blame argv[0].
+                (SpawnStep::Cgroup, _) => bun_sys::Error::from_code(errno, bun_sys::Tag::clone3),
+                _ => err,
+            }));
         }
         Ok(pid) => {
             spawned.pid = pid;

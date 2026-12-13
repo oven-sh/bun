@@ -159,5 +159,5 @@ pub use spawn_process::process_rusage;
 pub use spawn_process::spawn_process_posix;
 pub use spawn_process::{
     Dup2, ExtraPipe, PidT, Rusage, RusageFields, SpawnOptions, SpawnResult, Stdio, StdioKind,
-    rusage_zeroed,
+    path_open_flags, rusage_zeroed,
 };

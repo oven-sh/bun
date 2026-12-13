@@ -44,7 +44,7 @@ console.log(text); // "const input = "hello world".repeat(400); ..."
 | `null`                   | **Default.** Provide no input to the subprocess  |
 | `"pipe"`                 | Return a `FileSink` for fast incremental writing |
 | `"inherit"`              | Inherit the `stdin` of the parent process        |
-| `Bun.file()`             | Read from the specified file                     |
+| `Bun.file()`             | Read from a file on disk, which must exist       |
 | `TypedArray \| DataView` | Use a binary buffer as input                     |
 | `Response`               | Use the response `body` as input                 |
 | `Request`                | Use the request `body` as input                  |

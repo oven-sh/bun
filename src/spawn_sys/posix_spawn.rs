@@ -426,7 +426,9 @@ pub mod posix_spawn {
     // (single source of truth for bun-spawn.cpp's `bun_spawn_request_t`). The
     // `sys::Result`-wrapping spawn helper stays here because `bun_core` cannot
     // depend on `bun_sys`.
-    pub(super) use bun_core::spawn_ffi::{ActionsList, BunSpawnRequest, posix_spawn_bun};
+    pub(super) use bun_core::spawn_ffi::{
+        ActionsList, BunSpawnRequest, SpawnFailure, posix_spawn_bun,
+    };
 
     fn spawn_bun(
         path: &CStr,
@@ -458,12 +460,6 @@ pub mod posix_spawn {
 
         if rc == 0 {
             return sys::Result::Ok(pid_t::try_from(pid).expect("int cast"));
-        }
-
-        // Negative: the child could not be placed in `cgroup_fd`. The caller
-        // knows the cgroup's path; don't blame argv[0].
-        if rc < 0 {
-            return sys::Result::Err(sys::Error::from_code_int((-rc) as _, sys::Tag::clone3));
         }
 
         sys::Result::Err(sys::Error {
@@ -542,10 +538,12 @@ pub mod posix_spawn {
         Ok((posix_actions, posix_attr))
     }
 
+    /// On an error, `failure` says which step failed if that step has a name.
     pub(crate) fn spawn_z(
         path: &CStr,
         actions: Option<&Actions>,
         attr: Option<&Attr>,
+        failure: &mut SpawnFailure,
         argv: CStrList<'_>,
         envp: Option<CStrList<'_>>,
     ) -> sys::Result<pid_t> {
@@ -592,6 +590,7 @@ pub mod posix_spawn {
                     set_uid: uid.is_some(),
                     set_gid: gid.is_some(),
                     cgroup_fd: attr.map_or(-1, |a| a.cgroup_fd),
+                    failure,
                 },
                 argv,
                 envp,
@@ -634,6 +633,28 @@ pub mod posix_spawn {
 
             if rc == 0 {
                 return sys::Result::Ok(pid);
+            }
+
+            // The kernel gives only an errno. Its opens run before its chdir, so access() from here finds a stdin path that is missing or not readable. Other open failures keep the command as the path.
+            let stdin_path = actions.and_then(|act| {
+                let opens = |action: &&bun_spawn::Action| {
+                    action.kind == bun_spawn::FileActionType::Open
+                        && action.fds[0] == 0
+                        && action.flags & libc::O_CREAT == 0
+                };
+                act.actions.iter().find(opens).map(|action| action.path)
+            });
+            if let Some(stdin_path) = stdin_path {
+                // SAFETY: the path of an `Open` action is a NUL-terminated string that `act.paths` owns.
+                let cannot_read = unsafe {
+                    libc::faccessat(libc::AT_FDCWD, stdin_path, libc::R_OK, libc::AT_EACCESS)
+                } != 0;
+                if cannot_read && sys::posix::errno() == rc {
+                    *failure = SpawnFailure {
+                        step: bun_core::spawn_ffi::SpawnStep::Open,
+                        fd: 0,
+                    };
+                }
             }
 
             return sys::Result::Err(sys::Error {

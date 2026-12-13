@@ -21,11 +21,15 @@ const helpers = /* js */ `
 
   // A module that calls until("all", 4) is still being evaluated when the last thread asks for it.
   exports.inParallel = fn => Array.from({ length: 4 }, (_, i) => new Thread(() => (signal("all"), fn(i)))).map(thread => thread.join());
+  // Nothing shows that a thread waits for a module. No result depends on whether it has got that far.
+  exports.letOthersBlock = () => Bun.sleepSync(20);
   exports.outcome = fn => { try { return fn(); } catch (error) { return error.name; } };
 `;
 
 const four = <T>(value: T) => [value, value, value, value];
 const cycle = isDebug || isASAN ? 200 : 3000;
+// The time to compile it grows faster than its square.
+const commonJSCycle = Math.min(cycle, 1000);
 const many = Array.from({ length: 200 }, (_, index) => `lib${index}.cjs`);
 
 /** The default export of main.mjs is compared. Every file has the helpers. */
@@ -39,6 +43,39 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "lib.cjs": `ran("lib"); until("all", 4); exports.value = 1;`,
     },
     [four(1), { lib: 1 }],
+  ],
+  [
+    "a thread that waits for an unrelated module does not make one run early",
+    {
+      "main.mjs": `
+        new Thread(() => require("./slow.cjs"));
+        new Thread(() => (until("slow"), signal("asks"), require("./slow.cjs")));
+        until("asks");
+        letOthersBlock();
+        export default await import("./app.mjs").then(app => app.port, String).finally(() => signal("done"));`,
+      "slow.cjs": `signal("slow"); until("done");`,
+      "app.mjs": `import "./boot.cjs"; export const port = config.port;`,
+      "boot.cjs": `require("./wire.mjs");`,
+      "wire.mjs": `import "./setup.cjs"; import "./app.mjs";`,
+      "setup.cjs": `try { require("./app.mjs"); } catch {} globalThis.config = { port: 80 };`,
+    },
+    80,
+  ],
+  [
+    "imports of a cycle that throws are rejected while another thread runs one of its files",
+    {
+      "main.mjs": `
+        const thread = new Thread(() => (until("slow"), Promise.allSettled([import("./outer.mjs"), import("./member.mjs")])));
+        await import("./slow.cjs");
+        export default (await thread.asyncJoin()).map(result => result.reason.message);`,
+      "outer.mjs": `import "./cycle.mjs";`,
+      "cycle.mjs": `import "./member.mjs"; import "./throws.mjs";`,
+      "member.mjs": `import "./cycle.mjs"; letOthersBlock();`,
+      "throws.mjs": `import "./back.cjs"; import "./slow.cjs"; import "./member.mjs"; throw new Error("thrown");`,
+      "back.cjs": `signal("back"); try { require("./member.mjs"); } catch {} throw new Error("thrown");`,
+      "slow.cjs": `signal("slow"); until("back"); letOthersBlock();`,
+    },
+    ["thrown", "thrown"],
   ],
   [
     "threads first import an export of a built-in module that has a getter",
@@ -147,13 +184,13 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
         const { times } = require("./index.cjs");
         export default Math.min(...times.slice(-80)) < 4 * Math.min(...times.slice(20, 100));`,
       "index.cjs": `
-        exports.times = [${Array.from({ length: cycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
+        exports.times = [${Array.from({ length: commonJSCycle }, (_, index) => `() => require("./lib${index}.cjs")`)}].map(load => {
           const start = performance.now();
           load();
           return performance.now() - start;
         });`,
       ...Object.fromEntries(
-        Array.from({ length: cycle }, (_, index) => [
+        Array.from({ length: commonJSCycle }, (_, index) => [
           `lib${index}.cjs`,
           `exports.all = [${[1, 2, 3].map(back => `require("./${index < back ? "index" : `lib${index - back}`}.cjs")`)}];`,
         ]),
@@ -170,6 +207,17 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "b.mjs": `import "./a.mjs"; ran("b");`,
     },
     { b: 1 },
+  ],
+  [
+    "a thread waits for the rest of a cycle",
+    {
+      "main.mjs": `
+        new Thread(() => require("./a.cjs"));
+        export default new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone)).join() ?? null;`,
+      "a.cjs": `require("./b.cjs"); signal("b"); until("asks"); exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
   ],
   [
     "a member of a cycle starts a thread that imports a later member",
@@ -204,6 +252,35 @@ const cases: [name: string, files: Record<string, string>, expected: unknown][] 
       "dep.mjs": `ran("dep"); until("all", 4); export const one = Object.keys(runs).length;`,
     },
     [four(2), { dep: 1, lib: 1 }],
+  ],
+  [
+    "an older thread waits for a cycle that has started a thread",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("b"), signal("asks"), require("./b.cjs").a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `
+        require("./b.cjs");
+        new Thread(() => (require("./b.cjs"), signal("b")));
+        until("asks");
+        exports.isDone = true;`,
+      "b.cjs": `exports.a = require("./a.cjs");`,
+    },
+    true,
+  ],
+  [
+    "an older thread waits for a cycle that a started thread has added to",
+    {
+      "main.mjs": `
+        const older = new Thread(() => (until("q"), signal("asks"), require("./q.cjs").p.a.isDone));
+        new Thread(() => require("./a.cjs"));
+        export default older.join() ?? null;`,
+      "a.cjs": `new Thread(() => (require("./p.cjs"), signal("q"))); until("asks"); exports.isDone = true;`,
+      "p.cjs": `require("./q.cjs"); exports.a = require("./a.cjs");`,
+      "q.cjs": `exports.p = require("./p.cjs");`,
+    },
+    true,
   ],
   [
     "threads get a large cycle of modules when all of it has run",
@@ -410,7 +487,7 @@ async function run(...cmd: string[]) {
 }
 
 beforeAll(async () => {
-  const names = "{ runs, ran, signal, until, inParallel, outcome }";
+  const names = "{ runs, ran, signal, until, inParallel, letOthersBlock, outcome }";
   const loads = cases.map(([name], index) => `${JSON.stringify(name)}: () => import("./${index}/main.mjs")`);
   const files: Record<string, string> = {
     "helpers.cjs": helpers,
@@ -432,6 +509,19 @@ afterAll(() => dir[Symbol.dispose]());
 
 test.concurrent.each(cases)("%s", async (name, _, expected) => {
   expect(await run(executable, name)).toEqual({ stdout: JSON.stringify(expected), stderr: "", exitCode: 0 });
+});
+
+test.concurrent.each([
+  "a thread waits for the rest of a cycle",
+  "an older thread waits for a cycle that has started a thread",
+  "an older thread waits for a cycle that a started thread has added to",
+])("on one carrier, %s", async name => {
+  await using proc = Bun.spawn({
+    cmd: [executable, name],
+    env: { ...bunEnv, BUN_JSC_jsThreadCarriers: "1", BUN_JSC_jsThreadSpareCarriers: "0" },
+    stderr: "pipe",
+  });
+  expect(await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited])).toEqual(["true\n", "", 0]);
 });
 
 test.concurrent(

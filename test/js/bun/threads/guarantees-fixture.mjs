@@ -609,7 +609,8 @@ const cases = {
             n = { s, runs: 0 },
             gone = () => fail("removed listener");
           s.addEventListener("abort", () => {
-            same(me(), id, "listener thread");
+            // One that its thread has not waited for runs on a new thread once that has ended.
+            if (!n.isLeft || me() <= threads) same(me(), id, "listener thread");
             same(s.aborted, true, "aborted in listener");
             same(n.runs++, 0, "ran twice");
           });
@@ -625,6 +626,7 @@ const cases = {
         });
       await until(() => notes.every(n => !n.due || n.runs), "abort listener");
       notes.forEach((n, i) => {
+        n.isLeft = true;
         same(n.s.reason, cs[i].signal.reason, "reason");
         if ("reason" in n) same(n.reason, cs[i].signal.reason, "first reason");
       });
@@ -1584,9 +1586,8 @@ const cases = {
         same(k & 1 ? c.close(-1) : c.socket(-1, 1, 0), -1, "result");
         spin();
         const errno = read.i32(c.__errno_location()),
-          { EBADF, EAFNOSUPPORT, EINVAL } = require("node:os").constants.errno;
-        // EINVAL is left by an allocator that names its mappings, on a kernel that cannot.
-        if (errno !== EINVAL) same(errno, k & 1 ? EBADF : EAFNOSUPPORT, "errno");
+          { EBADF, EAFNOSUPPORT } = require("node:os").constants.errno;
+        same(errno, k & 1 ? EBADF : EAFNOSUPPORT, "errno");
         if (!rand(9)) c.usleep(200);
         await hop();
         same(c.gettid(), tid, "native thread");

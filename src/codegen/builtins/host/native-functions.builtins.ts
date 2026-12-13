@@ -426,6 +426,12 @@ export default b.declarations(
     writes: externalState,
     implementation: b.hostCall,
   }),
+  b.static(cpp("InternalThreads.cpp", "jsFunctionIsAnyThreadExiting"), {
+    returns: b.bool,
+    capability: "none",
+    reads: externalState,
+    implementation: b.hostCall,
+  }),
   b.static(cpp("InternalThreads.cpp", "jsFunctionShareOutputOfWorker"), {
     args: { isStderr: b.any, port: b.any },
     returns: b.undefined,

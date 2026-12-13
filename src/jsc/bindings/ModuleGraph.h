@@ -62,7 +62,15 @@ public:
 
     // require.cache of the graph's require(): one object, made on first use.
     JSC::JSValue requireCache() const { return m_requireCache.get(); }
-    void setRequireCache(JSC::VM& vm, JSC::JSValue cache) { m_requireCache.set(vm, this, cache); }
+    // Returns the one that another thread has set meanwhile, if any.
+    JSC::JSValue setRequireCache(JSC::VM& vm, JSC::JSValue cache)
+    {
+        JSC::CellLocker locker { this };
+        if (JSC::JSValue existing = m_requireCache.get())
+            return existing;
+        m_requireCache.set(vm, this, cache);
+        return cache;
+    }
 
     // The linked wrapper function of a CommonJS module this graph evaluated (ModuleGraphState::commonJSWrappers).
     void keepCommonJSWrapper(JSC::VM&, JSC::CodeBlock*);

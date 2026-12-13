@@ -4,6 +4,7 @@
 #include "BunClientData.h"
 #include "GeneratedBlob.h"
 #include "JSNextTickQueue.h"
+#include "RemovableFeatures.h"
 #include "SharedNative.h"
 #include "streams/JSReadableStream.h"
 #include <JavaScriptCore/InternalFieldTuple.h>
@@ -137,18 +138,26 @@ JSC_DEFINE_HOST_FUNCTION(jsFunctionUnlockForBuiltinModule, (JSGlobalObject * glo
     return encodedJSUndefined();
 }
 
+extern "C" bool Bun__JSThreads__isAnyExiting(void* bunVM);
+
+JSC_DEFINE_HOST_FUNCTION(jsFunctionIsAnyThreadExiting, (JSGlobalObject * globalObject, CallFrame*))
+{
+    return JSValue::encode(jsBoolean(Bun__JSThreads__isAnyExiting(WebCore::clientData(globalObject->vm())->bunVM)));
+}
+
+// Only a Worker gets here, and an executable that can start one keeps MessageChannel.
 extern "C" void Bun__WorkerThreads__shareOutput(JSGlobalObject*, bool isStderr, EncodedJSValue port);
 extern "C" EncodedJSValue Bun__WorkerThreads__sendOutput(JSGlobalObject*, bool isStderr, EncodedJSValue chunks);
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionShareOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    Bun__WorkerThreads__shareOutput(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
+    callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__shareOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
     return JSValue::encode(jsUndefined());
 }
 
 JSC_DEFINE_HOST_FUNCTION(jsFunctionSendOutputOfWorker, (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
-    return Bun__WorkerThreads__sendOutput(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
+    return callRemovable<Feature::MessageChannel, RemovedFeatureStub::Abort, Bun__WorkerThreads__sendOutput>(globalObject, callFrame->argument(0).isTrue(), JSValue::encode(callFrame->argument(1)));
 }
 
 }

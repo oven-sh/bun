@@ -474,6 +474,16 @@ const cases = {
     new Thread(() => void process.stdin.unref().read()).join();
   },
 
+  async "open stdin: a thread does not keep it in the tick in which another destroys it"() {
+    process.stdin.destroy();
+    new Thread(() => void process.stdin.on("readable", () => {})).join();
+  },
+
+  async "open stdin: a thread cannot listen to what its reader has destroyed"() {
+    await require("node:events").once(process.stdin.ref().destroy(), "close");
+    new Thread(() => assert.throws(() => process.stdin.on("readable", assert.fail), ConcurrentAccessError)).join();
+  },
+
   async "open stdin: a thread takes it by ref() in the tick in which another destroys it"() {
     process.stdin.destroy();
     new Thread(() => void process.stdin.ref().unref()).join();
@@ -516,6 +526,21 @@ const cases = {
   async "any thread can read stdin once it has ended"() {
     const read = () => new Thread(() => process.stdin.resume().pause().read()).join();
     assert.strictEqual(await new Promise(resolve => process.stdin.on("end", () => resolve(read())).resume()), null);
+  },
+
+  async "open stdin: a listener does not keep what a thread has destroyed"() {
+    const { stdin } = process;
+    await new Promise(setImmediate);
+    new Thread(() => void stdin.destroy()).join();
+    stdin.on("readable", () => {});
+    await assert.rejects(text(stdin), { code: "ERR_STREAM_PREMATURE_CLOSE" });
+  },
+
+  async "a thread cannot pause stdin after an exit that has returned"() {
+    process.stdin.resume();
+    process.reallyExit = () => {};
+    new Thread(() => process.exit()).join();
+    new Thread(() => assert.throws(() => process.stdin.pause(), ConcurrentAccessError)).join();
   },
 
   async "a thread reads stdin"() {

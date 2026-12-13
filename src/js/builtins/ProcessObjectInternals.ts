@@ -201,6 +201,16 @@ export function getStdinStream(
     }
   }
 
+  // The thread that has destroyed it cannot release a reader of this one. own() refuses a source of another thread.
+  function staysReleased(): boolean {
+    return stream.destroyed && (!isOpen() || isOpenOnThisThread());
+  }
+
+  // process._exiting stays true after a process.exit() that has returned.
+  function isExiting(): boolean {
+    return USES_THREADS && $newCppFunction("InternalThreads.cpp", "jsFunctionIsAnyThreadExiting", 0)();
+  }
+
   function disown(wasHeldByAnotherReader = !reader && native.locked) {
     $debug("unref();");
 
@@ -238,7 +248,7 @@ export function getStdinStream(
     // Therefore the following hack is only specific to `process.stdin`
     // and does not apply to the underlying Stream implementation.
     if (event === "readable") {
-      own();
+      if (!USES_THREADS || !staysReleased()) own();
     }
     return originalOn.$call(this, event, listener);
   };
@@ -277,7 +287,7 @@ export function getStdinStream(
   const originalPause = stream.pause;
   stream.pause = function () {
     // "exit" listeners run on whichever thread exits.
-    if (USES_THREADS && stream.readableFlowing && !process._exiting) checkIsReader();
+    if (USES_THREADS && stream.readableFlowing && !isExiting()) checkIsReader();
     return originalPause.$call(this);
   };
 
@@ -376,7 +386,7 @@ export function getStdinStream(
   stream._readableState.reading = false;
 
   stream.on("pause", () => {
-    if (USES_THREADS && (process._exiting || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
+    if (USES_THREADS && (isExiting() || stream.readableEnded) && isOpen() && !isOpenOnThisThread()) return;
     const wasUnopened = USES_THREADS && !findSource();
     const wasHeldByAnotherReader = !wasUnopened && !reader && native.locked;
     process.nextTick(() => {

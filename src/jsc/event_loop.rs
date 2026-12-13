@@ -12,7 +12,7 @@
 use core::cell::{Cell, OnceCell, UnsafeCell};
 use core::marker::PhantomData;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering, fence};
 
 use bun_core::js_threads::SeatId;
 use bun_core::scoped::{ScopedCell as _, ScopedFlag as _};
@@ -96,8 +96,9 @@ pub struct EventLoop {
     pub deferred_tasks: DeferredTaskQueue::DeferredTaskQueue,
     /// The uws loop this `EventLoop` runs on: the process loop for the VM's
     /// embedded loop, a private one for a spawnSync loop. Set by
-    /// `ensure_waker` / `with_uws_loop`.
-    pub(crate) uws_loop: Cell<Option<&'static uws::Loop>>,
+    /// `ensure_waker` / `with_uws_loop`, and when the VM changes its poller.
+    /// `wakeup` loads it on any thread.
+    uws_loop: AtomicPtr<uws::Loop>,
 
     pub(crate) entered_event_loop_count: Cell<isize>,
     /// How many times `tasks` was drained. One uws loop iteration drains it several times, so a
@@ -140,7 +141,7 @@ impl EventLoop {
             virtual_machine: vm,
             holds_forever_poll: Cell::new(false),
             deferred_tasks: DeferredTaskQueue::DeferredTaskQueue::default(),
-            uws_loop: Cell::new(None),
+            uws_loop: AtomicPtr::new(core::ptr::null_mut()),
             entered_event_loop_count: Cell::new(0),
             task_drains: AtomicU64::new(0),
             concurrent_ref: AtomicI32::new(0),
@@ -153,7 +154,7 @@ impl EventLoop {
     pub(crate) fn with_uws_loop(vm: &VirtualMachine, uws_loop: &'static uws::Loop) -> Self {
         Self {
             global: Cell::new(NonNull::new(vm.global.get())),
-            uws_loop: Cell::new(Some(uws_loop)),
+            uws_loop: AtomicPtr::new(core::ptr::from_ref(uws_loop).cast_mut()),
             ..Self::new(NonNull::from(vm))
         }
     }
@@ -730,9 +731,20 @@ impl EventLoop {
 
     /// The uws loop this `EventLoop` runs on.
     pub fn usockets_loop(&self) -> &'static uws::Loop {
-        self.uws_loop
-            .get()
+        self.uws_loop_if_set()
             .expect("usockets_loop: uws_loop not initialized (call ensure_waker first)")
+    }
+
+    fn uws_loop_if_set(&self) -> Option<&'static uws::Loop> {
+        // SAFETY: null, or from a `&'static`.
+        unsafe { self.uws_loop.load(Ordering::Acquire).as_ref() }
+    }
+
+    pub(crate) fn set_uws_loop(&self, loop_: &'static uws::Loop) {
+        // Another thread can use a new loop as soon as it finds it here.
+        (self.uws_loop).store(core::ptr::from_ref(loop_).cast_mut(), Ordering::Release);
+        // Either `wakeup` finds this loop, or the VM finds what it was called for.
+        fence(Ordering::SeqCst);
     }
 
     #[inline]
@@ -1064,10 +1076,10 @@ impl EventLoop {
 
     pub fn ensure_waker(&self) {
         jsc::mark_binding();
-        if self.uws_loop.get().is_none() {
+        if self.uws_loop_if_set().is_none() {
             // The VM's embedded loop runs on the thread's loop, the one
             // `vm.event_loop_handle` names below.
-            self.uws_loop.set(Some(uws::Loop::get()));
+            self.set_uws_loop(uws::Loop::get());
         }
         let vm = self.vm_ref();
         if vm.event_loop_handle.get().is_none() {
@@ -1155,7 +1167,11 @@ impl EventLoop {
     }
 
     pub fn wakeup(&self) {
-        if let Some(loop_) = self.uws_loop.get() {
+        // Only with threads does a VM change its loop.
+        if bun_core::js_threads::enabled() {
+            fence(Ordering::SeqCst);
+        }
+        if let Some(loop_) = self.uws_loop_if_set() {
             loop_.wakeup();
         }
     }

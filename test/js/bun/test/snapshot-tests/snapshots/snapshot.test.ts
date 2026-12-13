@@ -2785,6 +2785,31 @@ describe.concurrent("what script hands to the printer of snapshots", () => {
     expect(results.map(({ log, exitCode }) => ({ log, exitCode }))).toEqual([expected, expected, expected]);
   });
 
+  test("an array in the property matchers that holds itself, or is nested too deeply to walk, is a RangeError", async () => {
+    const file = (module: string) => `
+        import { test, expect } from ${JSON.stringify(module)};
+        test("t", () => {
+          const cycle = [];
+          cycle.push(cycle);
+          let deep = 1;
+          for (let i = 0; i < 100_000; i++) deep = [deep];
+          for (const a of [cycle, deep]) {
+            try {
+              expect({ a }).toMatchSnapshot({ a });
+            } catch (error) {
+              console.log(error.name + ": " + error.message);
+            }
+          }
+        });
+      `;
+    const results = await Promise.all([
+      logOf({ "a.test.js": file("vitest") }),
+      logOf({ "a.test.js": file("bun:test"), "__snapshots__/a.test.js.snap": headers.jest }),
+    ]);
+    const expected = { log: Array(2).fill("RangeError: Maximum call stack size exceeded."), exitCode: 0 };
+    expect(results.map(({ log, exitCode }) => ({ log, exitCode }))).toEqual([expected, expected]);
+  });
+
   // Up to nine stack overflows per test, about half a second each on a release build.
   const timeoutOfCycles = 60_000;
   test(

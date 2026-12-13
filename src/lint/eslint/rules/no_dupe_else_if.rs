@@ -124,7 +124,7 @@ struct Earlier<'a> {
 
 impl<'a> Earlier<'a> {
     fn add(&mut self, test: Expr<'a>) {
-        const SHORT_CHAIN: usize = 6;
+        const SHORT_CHAIN: usize = 2;
         let indexed = if self.by_hash.is_empty() { 0 } else { self.operands.len() };
         self.operands.extend(split_by_or_and(test).into_iter().map(|it| (test, it)));
         if self.operands.len() <= SHORT_CHAIN {

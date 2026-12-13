@@ -4,10 +4,10 @@ import { describe, expect, test } from "bun:test";
 import {
   bunEnv,
   bunExe,
-  isASAN,
   compileFixture,
   disableAggressiveGCScope,
   expectRssDeltaBelow,
+  isASAN,
   isIPv6,
   isLinux,
   isWindows,

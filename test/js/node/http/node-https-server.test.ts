@@ -975,7 +975,7 @@ describe("https.Server has the methods of tls.Server", () => {
 
     let response = "";
     open.on("data", chunk => (response += chunk));
-    open.end("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    open.write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
     await once(open, "close");
     expect(response).toEndWith("ok");
 

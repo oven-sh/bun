@@ -1,5 +1,6 @@
 //! Native state that script sees as one per realm, so the `Thread`s of a realm share it although each has a `VirtualMachine`.
 
+use core::any::Any;
 use core::net::IpAddr;
 use core::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
@@ -21,6 +22,8 @@ pub struct RealmState {
     pub ipc_mode: OnceLock<crate::virtual_machine::IpcMode>,
     /// Kept only with threads.
     pub ipc_is_disconnected: AtomicBool,
+    /// `bun_sourcemap_jsc`'s table of the files that coverage counts.
+    pub coverage: OnceLock<Box<dyn Any + Send + Sync>>,
 }
 
 const _: () = {

@@ -1,15 +1,16 @@
 use bun_sort::SortByNumber;
-use core::cell::RefCell;
 use core::ffi::{c_int, c_void};
 use std::borrow::Cow;
+use std::sync::{Arc, OnceLock};
 
 use bun_collections::VecExt;
 use bun_collections::bit_set::DynamicBitSet;
+use bun_core;
 use bun_core::ffi::FfiSlice;
-use bun_core::{self, Utf8Bytes};
 use bun_jsc::{JSGlobalObject, JSValue, VM, bun_string_jsc};
 use bun_removable_features::{Feature, is_removed, removable_body_behind_value};
 use bun_sourcemap::{InternalSourceMap, Ordinal, ParsedSourceMap};
+use bun_threading::Guarded;
 
 type LinesHits = Vec<u32>;
 type Bitset = DynamicBitSet;
@@ -97,7 +98,8 @@ impl<'a> Report<'a> {
 
         let mut generator = Generator::default();
 
-        for &source_id in &byte_range_mapping.source_ids {
+        let source_ids = byte_range_mapping.source_ids.lock().clone();
+        for source_id in source_ids {
             // SAFETY: `vm` is the live VM of `global_this`; the callback runs before the call returns.
             let ok = unsafe {
                 CodeCoverage__withBlocksAndFunctions(
@@ -112,7 +114,7 @@ impl<'a> Report<'a> {
             }
         }
 
-        if generator.loads == 0 && byte_range_mapping.compiled.is_none() {
+        if generator.loads == 0 && byte_range_mapping.compiled.get().is_none() {
             return None;
         }
         if generator.loads > 1 {
@@ -600,12 +602,12 @@ pub struct ByteRangeMapping {
     /// Code unit offset of the first unit of each line of the text.
     line_starts: Vec<u32>,
     /// JSC records coverage per `SourceProvider`, and each load of the file makes one.
-    pub(crate) source_ids: Vec<i32>,
+    source_ids: Guarded<Vec<i32>>,
     /// Of the text.
     source_hash: u64,
-    pub source_url: Utf8Bytes<'static>,
+    pub source_url: Box<[u8]>,
     /// `bun test --aot --coverage`: JSC has compiled no text of the file, or not every time it was loaded.
-    compiled: Option<CompiledCounts>,
+    compiled: OnceLock<CompiledCounts>,
 }
 
 /// How often the parts of a file ran as compiled code. The offsets count code units of the file as it is written, which is what the
@@ -821,16 +823,22 @@ impl<'a, T> PlacesOfMappings<'a, T> {
 // `find`), so use the identity context instead of
 // re-hashing them.
 pub type ByteRangeMappingHashMap =
-    bun_collections::HashMap<u64, ByteRangeMapping, bun_collections::IdentityContext<u64>>;
+    bun_collections::HashMap<u64, Arc<ByteRangeMapping>, bun_collections::IdentityContext<u64>>;
 
-thread_local! {
-    static MAP: RefCell<ByteRangeMappingHashMap> = RefCell::default();
+/// The `Thread`s of a realm share it. No JSC call may be made under the lock.
+fn table() -> &'static Guarded<ByteRangeMappingHashMap> {
+    bun_jsc::VirtualMachine::VirtualMachine::get()
+        .realm_state()
+        .coverage
+        .get_or_init(|| Box::new(Guarded::<ByteRangeMappingHashMap>::default()))
+        .downcast_ref()
+        .expect("only this function sets it")
 }
 
 impl ByteRangeMapping {
-    /// Panics if `f` re-enters and mutates the map.
-    pub fn with_map<R>(f: impl FnOnce(&ByteRangeMappingHashMap) -> R) -> R {
-        MAP.with_borrow(f)
+    /// Of each file that this realm has loaded so far.
+    pub fn all() -> Vec<Arc<ByteRangeMapping>> {
+        table().lock().values().cloned().collect()
     }
 
     pub(crate) fn generate_report_from_blocks(
@@ -839,7 +847,7 @@ impl ByteRangeMapping {
         function_blocks: &[BasicBlockRange],
         ignore_sourcemap: bool,
     ) -> Result<Report<'_>, bun_alloc::AllocError> {
-        let source_url = self.source_url.slice();
+        let source_url = &*self.source_url;
         let saved_source_map = || {
             bun_jsc::VirtualMachine::VirtualMachine::get()
                 .source_mappings
@@ -878,9 +886,9 @@ impl ByteRangeMapping {
         let mut lines = LineCounts::default();
 
         // Compiled code knows where it stands in the file as written, so each mapping is asked after by where it comes from.
-        let compiled_counts = (self.compiled.as_ref())
+        let compiled_counts = (self.compiled.get())
             .map(|compiled| ExecutionCounts::new(&compiled.blocks, &compiled.functions));
-        let source_map_of_compiled = match &self.compiled {
+        let source_map_of_compiled = match self.compiled.get() {
             Some(_) => source_map.clone().or_else(saved_source_map),
             None => None,
         };
@@ -896,7 +904,7 @@ impl ByteRangeMapping {
             }
         }
         if let (Some(compiled), Some(compiled_counts), Some(source_map)) = (
-            &self.compiled,
+            self.compiled.get(),
             &compiled_counts,
             source_map_of_compiled.as_deref(),
         ) {
@@ -981,7 +989,7 @@ impl ByteRangeMapping {
             });
         }
 
-        if let Some(compiled) = &self.compiled {
+        if let Some(compiled) = self.compiled.get() {
             // A function that JSC has found in the text is one of the file's: the one whose head the start of JSC's range comes from, or the
             // next one, where the transpiler maps no token of the head.
             let mut of_file = compiled.all_functions.clone();
@@ -1064,8 +1072,8 @@ impl ByteRangeMapping {
     pub(crate) fn compute(
         source: &bun_core::String,
         source_hash: u64,
-        source_id: i32,
-        source_url: Utf8Bytes<'static>,
+        source_id: Option<i32>,
+        source_url: Box<[u8]>,
     ) -> ByteRangeMapping {
         let (line_starts, executable_units) = if source.is_utf16() {
             scan(source.utf16().iter().copied())
@@ -1075,10 +1083,10 @@ impl ByteRangeMapping {
         ByteRangeMapping {
             executable_units,
             line_starts,
-            source_ids: vec![source_id],
+            source_ids: Guarded::init(source_id.into_iter().collect()),
             source_hash,
             source_url,
-            compiled: None,
+            compiled: OnceLock::new(),
         }
     }
 
@@ -1095,24 +1103,24 @@ impl ByteRangeMapping {
         let Some(compiled) = CompiledCounts::parse(ranges, counts, text) else {
             return;
         };
-        MAP.with_borrow_mut(|map| {
-            let path = &bun_core::StringView::from_bytes(path);
-            find_or_insert(map, path, transpiled, None, already_bundled).compiled = Some(compiled);
-        });
+        let path = &bun_core::StringView::from_bytes(path);
+        let entry = find_or_insert(path, transpiled, None, already_bundled);
+        let is_first = entry.compiled.set(compiled).is_ok();
+        debug_assert!(is_first, "a process adds its compiled files once");
     }
 
     /// `scan` sets no brace. Those of an object literal are code, and the printer marks them.
     fn set_object_braces_executable(&mut self, text: &[u8], already_bundled: bool) {
         if already_bundled {
             // JSC compiles a `// @bun` file as written, so the original positions are in `text`.
-            if let Some(blob) = print_for_coverage(self.source_url.slice(), text)
+            if let Some(blob) = print_for_coverage(&*self.source_url, text)
                 && let Some(map) = InternalSourceMap::new(&blob.list)
             {
                 map.for_each_object_brace(|brace| self.set_executable(brace.original));
             }
         } else if let Some(source_map) = bun_jsc::VirtualMachine::VirtualMachine::get()
             .source_mappings
-            .get(self.source_url.slice())
+            .get(&*self.source_url)
         {
             source_map.for_each_object_brace(|brace| self.set_executable(brace.generated));
         }
@@ -1305,42 +1313,40 @@ extern "C" fn ByteRangeMapping__generate(
     already_bundled: bool,
 ) {
     removable_body_behind_value!(CodeCoverage, {
-        MAP.with_borrow_mut(|map| {
-            find_or_insert(
-                map,
-                str_,
-                source_contents_str,
-                Some(source_id),
-                already_bundled,
-            );
-        });
+        find_or_insert(str_, source_contents_str, Some(source_id), already_bundled);
     })
 }
 
 /// The entry of the file with that text, which JSC knows under `source_id` too.
-fn find_or_insert<'a>(
-    map: &'a mut ByteRangeMappingHashMap,
+fn find_or_insert(
     str_: &bun_core::String,
     source_contents_str: &bun_core::String,
     source_id: Option<i32>,
     already_bundled: bool,
-) -> &'a mut ByteRangeMapping {
-    let source_url = str_.clone().into_utf8();
+) -> Arc<ByteRangeMapping> {
+    let source_url = str_.to_utf8();
     let hash = bun_wyhash::hash(source_url.slice());
     let source_contents = source_contents_str.to_utf8();
     let source_hash = bun_wyhash::hash(source_contents.slice());
 
-    // Another text replaces the entry: the line table and the saved source map describe one text.
-    if let Some(existing) = map.get_mut(&hash)
-        && existing.source_hash == source_hash
-    {
-        existing.source_ids.extend(source_id);
+    let find_in = |map: &ByteRangeMappingHashMap| {
+        let existing = map.get(&hash)?;
+        if existing.source_hash != source_hash {
+            return None;
+        }
+        existing.source_ids.lock().extend(source_id);
+        Some(Arc::clone(existing))
+    };
+    if let Some(existing) = find_in(&table().lock()) {
         return existing;
     }
 
-    let mut new_value = ByteRangeMapping::compute(source_contents_str, source_hash, 0, source_url);
-    new_value.source_ids.clear();
-    new_value.source_ids.extend(source_id);
+    let mut new_value = ByteRangeMapping::compute(
+        source_contents_str,
+        source_hash,
+        source_id,
+        source_url.slice().into(),
+    );
     // `node:inspector` turns the profiler on too. Nothing is marked for it.
     if bun_jsc::VirtualMachine::VirtualMachine::get()
         .transpiler
@@ -1350,8 +1356,14 @@ fn find_or_insert<'a>(
     {
         new_value.set_object_braces_executable(source_contents.slice(), already_bundled);
     }
-    map.insert(hash, new_value);
-    map.get_mut(&hash).unwrap()
+    let new_value = Arc::new(new_value);
+    let mut map = table().lock();
+    if let Some(existing) = find_in(&map) {
+        return existing;
+    }
+    // Another text replaces the entry: the line table and the saved source map describe one text.
+    map.insert(hash, Arc::clone(&new_value));
+    new_value
 }
 
 /// For a provider that wraps another one. `module._compile()` wraps a text of its own.
@@ -1366,24 +1378,20 @@ extern "C" fn ByteRangeMapping__addSourceID(
         return;
     }
     removable_body_behind_value!(CodeCoverage, {
-        MAP.with_borrow_mut(|map| {
-            if let Some(this) = find(map, source_url)
-                && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
-            {
-                this.source_ids.push(source_id);
-            }
-        });
+        if let Some(this) = find(source_url)
+            && this.source_hash == bun_wyhash::hash(source_contents.to_utf8().slice())
+        {
+            this.source_ids.lock().push(source_id);
+        }
     })
 }
 
-fn find<'a>(
-    map: &'a mut ByteRangeMappingHashMap,
-    path: &bun_core::String,
-) -> Option<&'a mut ByteRangeMapping> {
+fn find(path: &bun_core::String) -> Option<Arc<ByteRangeMapping>> {
+    let map = table().lock();
     if map.is_empty() {
         return None;
     }
-    map.get_mut(&bun_wyhash::hash(path.to_utf8().slice()))
+    map.get(&bun_wyhash::hash(path.to_utf8().slice())).cloned()
 }
 
 /// The table row of `source_url`. `undefined`: nothing compiled yet. `null`: not instrumented.
@@ -1394,10 +1402,10 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
     ignore_sourcemap: bool,
 ) -> JSValue {
     let mut buf: Vec<u8> = Vec::new();
-    let written = MAP.with_borrow_mut(|map| {
-        let this = find(map, source_url).ok_or(JSValue::NULL)?;
+    let written = (|| {
+        let this = find(source_url).ok_or(JSValue::NULL)?;
         let report =
-            Report::generate(global_this, this, ignore_sourcemap).ok_or(JSValue::UNDEFINED)?;
+            Report::generate(global_this, &this, ignore_sourcemap).ok_or(JSValue::UNDEFINED)?;
         let thresholds = Fraction::default();
         Ok(text::write_format::<false>(
             &report,
@@ -1407,7 +1415,7 @@ extern "C" fn ByteRangeMapping__findExecutedLines(
             b"",
             &mut buf,
         ))
-    });
+    })();
     match written {
         Ok(Ok(())) => {}
         Ok(Err(_)) => return global_this.throw_out_of_memory_value(),

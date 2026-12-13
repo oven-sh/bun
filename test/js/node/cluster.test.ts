@@ -2895,21 +2895,27 @@ test.concurrent.skipIf(isWindows).each(
 test.concurrent("a worker that is gone can be collected", async () => {
   using dir = tempDir("cluster-worker-collected", {
     "index.mjs": `
-      import { heapStats } from "bun:jsc";
+      import { ChildProcess } from "node:child_process";
       import cluster from "node:cluster";
       import { once } from "node:events";
 
       if (cluster.isPrimary) {
+        const kHandle = Object.getOwnPropertySymbols(ChildProcess.prototype).find(it => it.description === "kHandle");
+        const refs = [];
         await Promise.all(
           Array.from({ length: 6 }, () => {
             const worker = cluster.fork();
+            refs.push(new WeakRef(worker), new WeakRef(worker.process), new WeakRef(worker.process[kHandle]));
             return Promise.all([once(worker, "exit"), once(worker, "disconnect")]);
           }),
         );
-        const alive = () => (Bun.gc(true), heapStats().objectTypeCounts.Subprocess ?? 0);
-        // The last one can still be in its 'exit' event.
-        for (let i = 0; i < 20 && alive() > 1; i++) await new Promise(resolve => setImmediate(resolve));
-        console.log(alive());
+        let alive = refs.length;
+        for (let i = 0; i < 20 && alive > 0; i++) {
+          await new Promise(resolve => setImmediate(resolve));
+          Bun.gc(true);
+          alive = refs.filter(ref => ref.deref()).length;
+        }
+        console.log(alive);
       } else {
         process.exit(0);
       }
@@ -2923,5 +2929,5 @@ test.concurrent("a worker that is gone can be collected", async () => {
     stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([proc.stdout.text(), proc.stderr.text(), proc.exited]);
-  expect({ stdout, stderr, exitCode }).toEqual({ stdout: expect.stringMatching(/^[01]\n$/), stderr: "", exitCode: 0 });
+  expect({ stdout, stderr, exitCode }).toEqual({ stdout: "0\n", stderr: "", exitCode: 0 });
 });

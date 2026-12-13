@@ -140,7 +140,7 @@ impl Host for DeclarationsHost<'_> {
 fn build_tree<'s>(source: &SourceFile, atoms: &Interner<'s>, arena: &'s Arena) -> File<'s> {
     let (kind, flags) = match is_declaration_file_name(source.path.as_bytes()) {
         true => (FileKind::Declaration, Flags::AMBIENT),
-        false => (FileKind::Ts, Flags::empty()),
+        false => (FileKind::Code(ScriptKind::Ts), Flags::empty()),
     };
     let mut tree = TreeBuilder {
         file: FileBuilder {

@@ -661,7 +661,7 @@ impl Checker<'_, '_> {
     /// result that follows from such a type doesn't report its errors.
     /// Returns true if `pos` is in such a type.
     pub(super) fn keep_unreached_jsdoc_until_checked(&mut self, file: FileId, pos: u32) -> bool {
-        if file == NOWHERE.0 || !self.hir(file).is_js || !self.reports_semantic_errors(file) {
+        if file == NOWHERE.0 || !self.hir(file).is_js() || !self.reports_semantic_errors(file) {
             return false;
         }
         let is_in_file = |q: &Query| matches!(q, Query::TypeNode(of, _) if *of == file);
@@ -781,7 +781,7 @@ impl Checker<'_, '_> {
 
     /// True if only the visited file and the files that import it can get to the queries in `stack[from..]`.
     fn is_left_to_importers(&self, from: usize) -> bool {
-        (self.task.file).is_some_and(|file| self.files().module(file).is_closed)
+        (self.task.file).is_some_and(|file| self.files().module(file).is_closed())
             && self.is_reachable_only_by_importers(from..self.stack.len())
     }
 
@@ -873,7 +873,7 @@ impl Checker<'_, '_> {
         };
         let index = p.0 - hir[bound.param_fn[p.idx()]].params.start;
         let is_spread = |e: ExprId| matches!(self.hir(caller)[e].kind, ExprKind::Spread(_));
-        (hir.is_js || hir[p].flags.contains(Flags::OPTIONAL))
+        (hir.is_js() || hir[p].flags.contains(Flags::OPTIONAL))
             && !hir[p].flags.contains(Flags::REST)
             && index as usize >= arguments.len()
             && !self.hir(caller).ids(arguments).any(is_spread)

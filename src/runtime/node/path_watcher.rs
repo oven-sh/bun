@@ -489,7 +489,7 @@ impl WalkScratch {
         let mut it = sys::dir_iterator::iterate(dir.fd());
         let mut found_dir = false;
         while let Ok(Some(entry)) = it.next() {
-            let kind = match entry.kind {
+            let kind = match entry.kind() {
                 sys::EntryKind::Directory => WatchItemKind::Directory,
                 _ => WatchItemKind::File,
             };

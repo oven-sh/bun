@@ -524,6 +524,7 @@ In `bun test`, `"vitest"` is a built-in module, like `"bun:test"` and `"@jest/gl
 - A named import of other names never loads chai. A file with `import * as`, `export * from "vitest"` or `export { assert } from "vitest"` loads chai if it's installed, even if nothing reads `assert` or `should`.
 - Without chai, `import { assert } from "vitest"` fails with `Cannot find package 'chai'`, and `export { assert } from "vitest"` with `export 'assert' not found`. The other ways to import `"vitest"` still load, and have no `assert` and `should`.
 - `import("vitest")`, `require("vitest")`, the default export and `vi.importActual("vitest")` don't have them.
+- If `node_modules/chai` is a link to a folder outside of a `node_modules/chai`, only a named import has them.
 - A `mock.module("vitest", ...)` factory doesn't replace them. A mock of `"chai"` that returns both does.
 
 In a file that imports from `"vitest"`, the globals (`test`, `describe`, `beforeEach`, ...) come from `"vitest"` too. Set [`globals = "vitest"`](/test/configuration#globals) in `bunfig.toml` to do that for every file.
